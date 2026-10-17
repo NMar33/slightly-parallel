@@ -25,7 +25,8 @@ rest; you see the result on the page named.
 
 | Command | What it does | Where you see it |
 |---|---|---|
-| `#task <hint>` | Writes the task you are pointing at onto the board, in the agent column. | Kanban |
+| `#task <hint>` | Writes the task you are pointing at onto the board, in the agent column, for later. `#task {ui} …` names the lane. | Kanban |
+| `#now <text>` | Writes the task this chat starts on: into doing, in the lane for #now (Settings › Tasks) or the one in braces, `#now {ui} …`; then the agent works on it. `#done` closes it. | Kanban |
 | `#evidence` | Attaches the proof for the task: what it touched and what it did, the way you asked for it. | The task's window |
 | `#done` | Moves the task to done: the one named, else the last task named since the previous `#done`. Its messages up to here count as its work. | Kanban · the task's window |
 
@@ -37,6 +38,7 @@ rest; you see the result on the page named.
 | `#rule <text>` | Keeps the message as a rule for agents; the agent writes what it means. | Rules |
 | `#problem <text>` | Keeps the message as a problem; the agent writes what it means. | Problems |
 | `#problem solved <id or text>` | Marks that problem solved. | Problems |
+| `#entrypoint <topic>` | Keeps the message as the entry point of a topic; the agent writes what it is, where it lives, how to run it, where the work stopped and what is next. | Entry points |
 | `#prompt` | Keeps the message in your prompt library, to send again. | Prompts |
 | `#skill` | Turns what was done in this chat into a skill agents can use. | Skills |
 | `#artifact <what>` | Makes an artifact: a dataset, a document, a page or an app, kept as a folder. | Artifacts |

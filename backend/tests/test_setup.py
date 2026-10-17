@@ -46,7 +46,7 @@ def test_integrate_creates_agents_and_bridge(env) -> None:
     claude = (project_dir / "CLAUDE.md").read_text(encoding="utf-8")
     assert BRIDGE_LINE in claude
 
-    actions = {r["file"].split("/")[-1]: r["action"] for r in out["results"]}
+    actions = {Path(r["file"]).name: r["action"] for r in out["results"]}
     assert actions == {
         "AGENTS.md": "created",
         "CLAUDE.md": "created",
@@ -171,12 +171,12 @@ def test_integrate_writes_opencode_plugin(env) -> None:
     text = plugin.read_text(encoding="utf-8")
     assert 'project: "my-app"' in text
     assert "capture-cli.py" in text
-    actions = {r["file"].split("/")[-1]: r["action"] for r in out["results"]}
+    actions = {Path(r["file"]).name: r["action"] for r in out["results"]}
     assert actions["slightly-parallel.js"] == "created"
 
     # Re-integrating is idempotent.
     out2 = _integrate(client, project_dir, write_opencode_plugin=True)
-    actions2 = {r["file"].split("/")[-1]: r["action"] for r in out2["results"]}
+    actions2 = {Path(r["file"]).name: r["action"] for r in out2["results"]}
     assert actions2["slightly-parallel.js"] == "unchanged"
 
 
@@ -368,10 +368,10 @@ def test_integrate_writes_codex_hooks(env) -> None:
     for event in ("UserPromptSubmit", "Stop"):
         cmds = [h["command"] for e in data["hooks"][event] for h in e["hooks"]]
         assert len(cmds) == 1 and "claude-code-capture.py" in cmds[0] and "--tool codex" in cmds[0]
-    actions = {r["file"].split("/")[-1]: r["action"] for r in out["results"]}
+    actions = {Path(r["file"]).name: r["action"] for r in out["results"]}
     assert actions["hooks.json"] == "created"
     out2 = _integrate(client, project_dir, write_codex_hooks=True)
-    actions2 = {r["file"].split("/")[-1]: r["action"] for r in out2["results"]}
+    actions2 = {Path(r["file"]).name: r["action"] for r in out2["results"]}
     assert actions2["hooks.json"] == "unchanged"
 
 
@@ -422,7 +422,7 @@ def test_hook_command_never_exits_2_when_its_script_is_gone(env, tmp_path: Path)
 
     command = setup._hook_command("my-app", tmp_path)
     assert command.endswith(" || exit 0")
-    gone = command.replace(str(setup._CAPTURE_SCRIPT), str(tmp_path / "moved" / "claude-code-capture.py"))
+    gone = command.replace(setup._arg(setup._CAPTURE_SCRIPT), setup._arg(tmp_path / "moved" / "claude-code-capture.py"))
     bare = gone[: -len(" || exit 0")]
     assert subprocess.run(bare, shell=True, input="{}", capture_output=True, text=True).returncode == 2
     assert subprocess.run(gone, shell=True, input="{}", capture_output=True, text=True).returncode == 0
@@ -437,9 +437,98 @@ def test_setup_info_flags_a_hook_whose_script_no_longer_exists(env, tmp_path: Pa
     # The repository moves: the hook still names the old path.
     settings = project_dir / ".claude" / "settings.local.json"
     from backend.routers import setup
-    old = str(setup._CAPTURE_SCRIPT)
-    moved = str(tmp_path / "old-place" / "claude-code-capture.py")
-    settings.write_text(settings.read_text(encoding="utf-8").replace(old, moved), encoding="utf-8")
+    # Paths as the hook line writes them (forward slashes on Windows).
+    old = setup._arg(setup._CAPTURE_SCRIPT)
+    moved = setup._arg(tmp_path / "old-place" / "claude-code-capture.py")
+    # The file is JSON: the path stands in it escaped.
+    settings.write_text(settings.read_text(encoding="utf-8").replace(json.dumps(old)[1:-1], json.dumps(moved)[1:-1]), encoding="utf-8")
     row = client.get("/api/setup/info").json()["integrations"][0]
     assert row["hooks"] is True
     assert row["hooks_missing_script"] == [moved]
+
+
+def test_info_says_which_tools_record_each_project(env) -> None:
+    """A tool the project is not wired to loses its chats without a word:
+    the page needs to know, per project, which tools record there."""
+    client, _data_root, project_dir = env
+    _integrate(client, project_dir)
+    row = client.get("/api/setup/info").json()["integrations"][0]
+    assert row["tools"] == {"claude": True, "codex": False, "opencode": False, "cursor": False}
+    _integrate(client, project_dir, write_codex_hooks=True, write_opencode_plugin=True, write_cursor_hooks=True)
+    row = client.get("/api/setup/info").json()["integrations"][0]
+    assert row["tools"] == {"claude": True, "codex": True, "opencode": True, "cursor": True}
+
+
+def test_installed_tools_are_found_by_command_or_by_their_settings_folder(tmp_path: Path, monkeypatch) -> None:
+    from backend.routers import setup
+    home = tmp_path / "home"
+    (home / ".codex" / "sessions").mkdir(parents=True)         # the tool has been used
+    (home / ".cursor").mkdir()
+    monkeypatch.setattr(setup.shutil, "which", lambda c: "/usr/bin/opencode" if c == "opencode" else None)
+    assert setup.tools_installed(home) == {"claude": False, "codex": True, "opencode": True, "cursor": True}
+    # ~/.codex with only the MCP block Setup writes is not Codex being there.
+    other = tmp_path / "other"; (other / ".codex").mkdir(parents=True); (other / ".codex" / "config.toml").write_text("x")
+    monkeypatch.setattr(setup.shutil, "which", lambda c: None)
+    assert setup.tools_installed(other)["codex"] is False
+
+
+def test_the_codex_box_also_gives_codex_the_mcp_server(env) -> None:
+    """Codex reads MCP servers from ~/.codex/config.toml only: without the
+    block a Codex agent can record nothing it is asked to."""
+    from backend.routers import setup as setup_router
+    client, _data_root, project_dir = env
+    out = _integrate(client, project_dir, write_codex_hooks=True)
+    cfg = setup_router.CODEX_CONFIG_PATH
+    assert "[mcp_servers.slightly-parallel]" in cfg.read_text(encoding="utf-8")
+    assert {r["file"]: r["action"] for r in out["results"]}[str(cfg)] == "created"
+    again = _integrate(client, project_dir, write_codex_hooks=True)
+    assert {r["file"]: r["action"] for r in again["results"]}[str(cfg)] == "unchanged"
+    assert cfg.read_text(encoding="utf-8").count("[mcp_servers.slightly-parallel]") == 1
+
+
+def test_the_codex_mcp_block_never_makes_a_second_table(env) -> None:
+    """A config that names our server another way, or that Codex cannot read,
+    is left alone; the block carries PYTHONUTF8 like the other tools' entries."""
+    from backend.routers import setup as setup_router
+    client, _data_root, project_dir = env
+    cfg = setup_router.CODEX_CONFIG_PATH
+    cfg.parent.mkdir(parents=True, exist_ok=True)
+    quoted = '[mcp_servers."slightly-parallel"]\ncommand = "x"\n'
+    cfg.write_text(quoted, encoding="utf-8")
+    _integrate(client, project_dir, write_codex_hooks=True)
+    assert cfg.read_text(encoding="utf-8") == quoted
+    cfg.write_text("this is = = not toml", encoding="utf-8")
+    _integrate(client, project_dir, write_codex_hooks=True)
+    assert cfg.read_text(encoding="utf-8") == "this is = = not toml"
+    cfg.unlink()
+    _integrate(client, project_dir, write_codex_hooks=True)
+    assert "PYTHONUTF8" in cfg.read_text(encoding="utf-8")
+
+
+def test_a_windows_hook_line_never_ends_a_path_with_a_backslash(monkeypatch) -> None:
+    """A data folder at a drive's root wrote --data-root "D:\\" : the backslash
+    escaped the quote in the tool's shell, and every prompt was refused."""
+    from backend.routers import setup as setup_router
+    monkeypatch.setattr(setup_router, "_windows", lambda: True)
+    line = setup_router._hook_command("app", Path("D:\\"))
+    assert '\\"' not in line and '--data-root "D:/"' in line
+    unc = setup_router._cursor_hook_command("app", Path("\\\\nas\\sp"))
+    assert '--data-root "//nas/sp' in unc and '\\"' not in unc
+
+
+def test_the_codex_hook_line_on_windows_is_powershell(monkeypatch) -> None:
+    """Codex runs a hook in PowerShell on Windows: the line calls the program
+    with & and ends in ; exit 0 (no ||, which Windows PowerShell 5.1 lacks)."""
+    from backend.routers import setup as setup_router
+    monkeypatch.setattr(setup_router, "_windows", lambda: True)
+    line = setup_router._hook_command("app", Path("D:\\data"), tool="codex")
+    assert line.startswith("& ") and line.endswith("; exit 0") and "||" not in line and "--tool codex" in line
+    assert setup_router._hook_command("app", Path("D:\\data")).endswith(" || exit 0")      # Claude Code keeps its shape
+
+
+def test_codex_home_follows_codex_home(monkeypatch, tmp_path) -> None:
+    from backend.hookshared import codex_home
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "ch"))
+    assert codex_home() == tmp_path / "ch"
+    monkeypatch.delenv("CODEX_HOME")
+    assert codex_home() == Path.home() / ".codex"

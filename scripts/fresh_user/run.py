@@ -65,7 +65,8 @@ def main(argv: list[str] | None = None) -> int:
         wanted = [x for x in wanted if x not in PAID]
     on = lambda stage: stage in wanted  # noqa: E731
 
-    space = Space(Path(tempfile.mkdtemp(prefix="sp-fresh-")), free_port())
+    # Resolved: on macOS the temp folder is /var/…, a link to /private/var/…, and the server names folders resolved.
+    space = Space(Path(tempfile.mkdtemp(prefix="sp-fresh-")).resolve(), free_port())
     report = Report()
     code, second = "calc", "notes"
     shots = space.root / "screens"
@@ -163,12 +164,23 @@ def main(argv: list[str] | None = None) -> int:
             proc = None
             base = args.upgrade_from
             if not base:
+                # The newest release tag that is not HEAD itself, else five commits back.
+                head = stages.sh(["git", "rev-parse", "HEAD"], Path(args.source)).stdout.strip()
                 tags = stages.sh(["git", "tag", "--list", "v*", "--sort=-creatordate"], Path(args.source)).stdout.split()
-                base = tags[0] if tags else "HEAD~5"
-            stages.upgrade(space, report, Path(args.source), base, args.boot_seconds)
+                # A tag in this history, before HEAD: in the working repository the
+                # release tags sit on the orphan release branch, outside it.
+                behind = [t for t in tags if stages.sh(["git", "rev-parse", t + "^{commit}"], Path(args.source)).stdout.strip() != head
+                          and stages.sh(["git", "merge-base", "--is-ancestor", t, "HEAD"], Path(args.source)).returncode == 0]
+                # Release tags all at HEAD: the first release, with nothing before it to upgrade from.
+                base = behind[0] if behind else ("" if tags else "HEAD~5")
+            if base and stages.sh(["git", "rev-parse", "--verify", "--quiet", base + "^{commit}"], Path(args.source)).returncode == 0:
+                stages.upgrade(space, report, Path(args.source), base, args.boot_seconds)
+            else:
+                # A fresh repository, or a shallow clone: nothing earlier to install first.
+                report.add("upgrade", f"no earlier commit to upgrade from: {base or 'the only release tag is HEAD'}", False, soft=True)
     finally:
         stages.stop(proc)
-        stages.sh(["./sp.sh", "down"], space.clone, space.env()) if (space.clone / "sp.sh").is_file() else None
+        stages.sh(stages.sp_sh("down"), space.clone, space.env()) if (space.clone / "sp.py").is_file() else None
     return finish(space, report, args, started, shots)
 
 
@@ -178,6 +190,12 @@ def finish(space: Space, report: Report, args: argparse.Namespace, started: floa
     if shots.is_dir():
         shutil.rmtree(OUT / "screens", ignore_errors=True)
         shutil.copytree(shots, OUT / "screens")
+    # The browser runs' and the servers' own logs, beside the report: a CI run keeps only this folder.
+    logs = OUT / "logs"
+    shutil.rmtree(logs, ignore_errors=True)
+    logs.mkdir(parents=True, exist_ok=True)
+    for log in space.root.glob("*.log"):
+        shutil.copy2(log, logs / log.name)
     report.notes["seconds"] = round(time.time() - started)
     report.notes["folder"] = str(space.root) if args.keep else "removed"
     report.write(OUT / "report.json")

@@ -13,7 +13,6 @@ venv/
 
 # Node
 node_modules/
-dist/
 build/
 .vite/
 
@@ -50,6 +49,11 @@ frontend/tailwind.config.d.ts
 /AGENTS.md
 /CLAUDE.md
 /.claude/
+# What Setup writes for the other tools when this repository is integrated: this machine's paths.
+/.codex/
+/.cursor/
+/.opencode/
+/opencode.json
 # .merkhet was the state folder before the rename; the log still reads it
 /.merkhet/
 /.sp/

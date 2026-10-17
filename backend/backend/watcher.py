@@ -19,6 +19,14 @@ from watchdog.events import (
 )
 from watchdog.observers import Observer
 
+if os.name == "nt":
+    # Windows reports a read as a change too (the last-access time moved),
+    # and a request reads the files this watches: the loop described at
+    # DebouncedHandler.CHANGES, once per request. The observer is asked
+    # for everything but that.
+    from watchdog.observers import winapi
+    winapi.WATCHDOG_FILE_NOTIFY_FLAGS &= ~winapi.FILE_NOTIFY_CHANGE_LAST_ACCESS
+
 log = logging.getLogger("sp.watcher")
 
 
@@ -107,6 +115,12 @@ class DebouncedHandler(FileSystemEventHandler):
         if event.event_type not in self.CHANGES:
             return
         if event.is_directory:
+            # A folder's own "modified" says nothing a child's event does not
+            # say (created, deleted, moved all pass below), and on Windows
+            # NTFS writes a child's times into the folder when a read handle
+            # closes, so every first read reported the folder as modified.
+            if event.event_type == "modified":
+                return
             # Directory events are useful (new project folder) — pass them,
             # unless they are inside a folder we deliberately ignore.
             if not self._ignored(self._inside(event.src_path, self._root), self._root):

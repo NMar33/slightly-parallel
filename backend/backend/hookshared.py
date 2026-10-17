@@ -227,15 +227,52 @@ def _ps_parents() -> dict[int, int]:
     return table
 
 
+def _win_parents() -> dict[int, int]:
+    """Every process's parent on Windows, from the kernel's own snapshot
+    (Toolhelp32): no ps there, and a shell command per prompt is slow."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Entry(ctypes.Structure):
+        _fields_ = [("dwSize", wintypes.DWORD), ("cntUsage", wintypes.DWORD), ("th32ProcessID", wintypes.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", wintypes.DWORD),
+                    ("cntThreads", wintypes.DWORD), ("th32ParentProcessID", wintypes.DWORD),
+                    ("pcPriClassBase", ctypes.c_long), ("dwFlags", wintypes.DWORD), ("szExeFile", ctypes.c_char * 260)]
+
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    except (OSError, AttributeError):
+        return {}
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.Process32First.argtypes = k32.Process32Next.argtypes = [wintypes.HANDLE, ctypes.POINTER(Entry)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    snap = k32.CreateToolhelp32Snapshot(0x2, 0)  # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        return {}
+    table: dict[int, int] = {}
+    try:
+        e = Entry()
+        e.dwSize = ctypes.sizeof(Entry)
+        ok = k32.Process32First(snap, ctypes.byref(e))
+        while ok:
+            table[int(e.th32ProcessID)] = int(e.th32ParentProcessID)
+            ok = k32.Process32Next(snap, ctypes.byref(e))
+    finally:
+        k32.CloseHandle(snap)
+    return table
+
+
 def ancestors(limit: int = 12) -> list[int]:
     """This process's parents, nearest first. The tool that runs a chat is a
     parent of both its capture hook and its MCP server, so the two can
-    recognise each other by it. Empty where it cannot be read (Windows).
-    Linux reads /proc; elsewhere one ``ps`` call lists every process and
-    the walk happens in memory (this runs on every prompt and MCP write)."""
+    recognise each other by it. Linux reads /proc; Windows the kernel's
+    process snapshot; elsewhere one ``ps`` call lists every process. The
+    walk happens in memory (this runs on every prompt and MCP write)."""
     if os.name == "nt":
-        return []
-    if os.path.isdir(f"/proc/{os.getpid()}"):
+        table = _win_parents()
+        parent_of = lambda pid: table.get(pid, 0)  # noqa: E731
+    elif os.path.isdir(f"/proc/{os.getpid()}"):
         parent_of = _proc_parent
     else:
         table = _ps_parents()
@@ -259,3 +296,24 @@ def load_beside(name: str) -> Any:
     mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
     spec.loader.exec_module(mod)  # type: ignore[union-attr]
     return mod
+
+
+def session_key(tool: str, session: str) -> str:
+    """The 8 characters of a session id that name its agent. Codex's ids are
+    UUIDv7: their first characters are the time, about a minute a step, so
+    two sessions started in one minute shared them and became one agent;
+    for Codex the last 8, the random part. OpenCode's (ses_<time><random>)
+    the same; its plugin names the agent the same way. Claude Code's and
+    Cursor's ids are random throughout and keep their first 8, as before."""
+    s = session or "unknown"
+    if tool == "opencode":
+        return s[-8:].lower()  # letters of both cases; a folder name ignores case on macOS and Windows
+    return s.replace("-", "")[-8:] if tool == "codex" else s[:8]
+
+
+def codex_home() -> Path:
+    """Where Codex keeps its config and sessions: $CODEX_HOME, else ~/.codex.
+    (On Windows Codex finds the home folder through the system, not
+    USERPROFILE: CODEX_HOME is the one setting both sides read.)"""
+    import os
+    return Path(os.environ["CODEX_HOME"]) if os.environ.get("CODEX_HOME") else Path.home() / ".codex"

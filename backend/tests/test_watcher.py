@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import threading
 import time
 
@@ -25,8 +26,11 @@ def test_writes_fire_and_reads_never_reach_the_handler(tmp_path, monkeypatch):
     seen: list[str] = []
     real = DebouncedHandler.on_any_event
 
+    t0 = time.monotonic()
+
     def counting(self, event):
-        seen.append(event.event_type)
+        # What arrived, on what, and when: a failure here names the event.
+        seen.append(f"{event.event_type} {'dir' if event.is_directory else 'file'} {os.path.basename(event.src_path)} +{time.monotonic() - t0:.2f}s")
         return real(self, event)
 
     monkeypatch.setattr(DebouncedHandler, "on_any_event", counting)
@@ -34,12 +38,18 @@ def test_writes_fire_and_reads_never_reach_the_handler(tmp_path, monkeypatch):
     w = Watcher(tmp_path, on_change=fired.set, delay_ms=50)
     w.start()
     try:
-        time.sleep(0.2)
+        # macOS and Windows deliver the file's creation above late, after the start: let it land, then count from here.
+        time.sleep(1.0 if sys.platform in ("darwin", "win32") else 0.2)
+        seen.clear()
+        fired.clear()
         for _ in range(20):                      # what a request does
             f.read_text(encoding="utf-8")
             list(os.scandir(tmp_path / "chats"))
         time.sleep(0.3)
-        assert seen == [] and not fired.is_set()
+        # Windows: closing a read handle writes the file's times into its folder, which arrives as the
+        # folder's "modified"; the handler drops a folder's own modified (it says nothing), so nothing fires.
+        assert [e for e in seen if not (os.name == "nt" and e.startswith("modified dir "))] == []
+        assert not fired.is_set(), seen
 
         with f.open("a", encoding="utf-8") as fh:  # a captured turn
             fh.write("two\n")

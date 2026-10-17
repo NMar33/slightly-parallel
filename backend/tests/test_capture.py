@@ -437,11 +437,11 @@ def test_codex_notify_reads_the_real_field_names_and_keys_the_agent_by_thread(ro
             "cwd": str(proj), "input-messages": [q], "last-assistant-message": a,
         })
     chats = sorted(p.name for p in (root / "projects/my-app/chats").iterdir())
-    assert chats == ["codex-thread-a"]  # one agent per thread, not per turn
-    chat = (root / "projects/my-app/chats/codex-thread-a/chat.md").read_text(encoding="utf-8")
+    assert chats == ["codex-abcdef12"]  # one agent per thread, named by the end of its id
+    chat = (root / "projects/my-app/chats/codex-abcdef12/chat.md").read_text(encoding="utf-8")
     assert "**User**: first?\n**Agent**: first." in chat
     assert "**User**: second?\n**Agent**: second." in chat
-    meta = json.loads((root / "projects/my-app/chats/codex-thread-a/meta.json").read_text(encoding="utf-8"))
+    meta = json.loads((root / "projects/my-app/chats/codex-abcdef12/meta.json").read_text(encoding="utf-8"))
     assert meta["tool"] == "codex" and meta["session_ref"] == "thread-abcdef12"
 
 
@@ -458,16 +458,17 @@ def test_hooks_adapter_serves_codex_with_its_own_prefix_and_no_stdout(root: Path
 
     out = run({"hook_event_name": "UserPromptSubmit", "session_id": "0195c0de-1234", "cwd": str(tmp_path),
                "prompt": "let's use postgres for this"})
-    assert out == ""  # Codex reads stdout as control JSON, so nothing is printed
+    # Codex reads stdout as control JSON: what is printed is that JSON, the notice as context.
+    assert json.loads(out)["hookSpecificOutput"]["hookEventName"] == "UserPromptSubmit"
     run({"hook_event_name": "Stop", "session_id": "0195c0de-1234", "transcript_path": None,
          "last_assistant_message": "Done."})
-    folder = root / "projects/alpha/chats/codex-0195c0de"
+    folder = root / "projects/alpha/chats/codex-c0de1234"
     chat = (folder / "chat.md").read_text(encoding="utf-8")
     assert "**User**: let's use postgres for this\n**Agent**: Done." in chat
     meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
     assert meta["tool"] == "codex"
     crumbs = list((root / ".sessions").glob("*.json"))
-    assert crumbs and json.loads(crumbs[0].read_text(encoding="utf-8"))["agent_id"] == "codex-0195c0de"
+    assert crumbs and json.loads(crumbs[0].read_text(encoding="utf-8"))["agent_id"] == "codex-c0de1234"
 
 
 def test_opencode_plugin_is_valid_and_uses_the_hook_and_the_fetch() -> None:
@@ -509,6 +510,31 @@ def test_evidence_notice_names_the_task(tmp_path):
     # A word that only contains the tag is not the command.
     cap.complete_turn("ok")
     assert "#evidence" not in capture.format_signals(cap.open_turn("see docs#evidence-panel"))
+
+
+def test_task_and_now_notices_carry_the_lane_the_board_has(root: Path) -> None:
+    """#task {lane} / #now {lane}: the notice names the lane as the board spells
+    it, or says it is not there and lists the board's lanes."""
+    import csv
+    with open(root / "tasks.csv", "w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["id", "project", "title", "status", "lane", "assignee", "archived_at"])
+        w.writerow(["tk_1", "alpha", "a", "todo", "Bugs", "Bugs", ""])
+        w.writerow(["tk_2", "alpha", "b", "todo", "", "Kanban Board", ""])
+        w.writerow(["tk_3", "alpha", "c", "todo", "Gone", "Gone", "2026-09-01T10:00:00"])
+        w.writerow(["tk_4", "beta", "d", "todo", "Other", "Other", ""])
+    cap = capture.TurnCapture(root, "alpha", "cc-lane0001")
+    now = capture.format_signals(cap.open_turn("#now {bugs} fix the login timeout"))
+    line = next(x for x in now.splitlines() if x.startswith("[slightly-parallel] #now"))
+    assert "write-a-task" in line and "status doing" in line and "The lane: Bugs" in line
+    cap.complete_turn("ok")
+    task = capture.format_signals(cap.open_turn("#task {ux} the form accepts an empty trigger_id"))
+    line = next(x for x in task.splitlines() if x.startswith("[slightly-parallel] #task"))
+    assert "'ux' is not on the board" in line and "Bugs, Kanban Board" in line and "Gone" not in line and "Other" not in line
+    assert "ask the operator" in line
+    cap.complete_turn("which lane?")
+    plain = capture.format_signals(cap.open_turn("#now fix it"))
+    assert "lane" not in next(x for x in plain.splitlines() if x.startswith("[slightly-parallel] #now")).lower().split("start with")[1]
 
 
 def test_every_answered_turn_stamps_its_start_and_end(root: Path) -> None:
@@ -764,3 +790,39 @@ def test_map_asks_the_operator_and_names_the_model_before_anything_runs(root: Pa
     line = next(x for x in text.splitlines() if x.startswith("[slightly-parallel] #map"))
     assert "ask the user now" in line and "helper agent on sonnet, or later?" in line
     assert "Do not call map_material" in line
+
+
+
+def test_the_codex_hook_hands_its_notices_as_json_context(tmp_path: Path) -> None:
+    """Codex drops a hook's plain stdout and reads only JSON additional
+    context: the project and agent line must reach a Codex agent that way."""
+    import subprocess, sys
+    root = tmp_path / "data"
+    (root / "projects" / "alpha").mkdir(parents=True)
+    hook = Path(__file__).resolve().parents[2] / "scripts" / "hooks" / "claude-code-capture.py"
+    event = {"hook_event_name": "UserPromptSubmit", "session_id": "01a144ed-026f-7092-b414-d8f787fdf7fa",
+             "cwd": str(tmp_path), "prompt": "hello"}
+    out = subprocess.run([sys.executable, str(hook), "--data-root", str(root), "--project", "alpha", "--tool", "codex"],
+                         input=json.dumps(event), capture_output=True, text=True, timeout=60)
+    assert out.returncode == 0, out.stderr
+    said = json.loads(out.stdout)["hookSpecificOutput"]
+    assert said["hookEventName"] == "UserPromptSubmit" and "codex-87fdf7fa" in said["additionalContext"]
+
+
+
+def test_a_hook_reads_and_writes_utf8_whatever_the_system_code_page(tmp_path: Path) -> None:
+    """Windows gives a hook its code page on stdin and stdout: a Cyrillic
+    prompt was stored garbled and the notice's "·" broke the tool's reader."""
+    import os, subprocess, sys
+    root = tmp_path / "data"
+    (root / "projects" / "alpha").mkdir(parents=True)
+    hook = Path(__file__).resolve().parents[2] / "scripts" / "hooks" / "claude-code-capture.py"
+    event = {"hook_event_name": "UserPromptSubmit", "session_id": "5a5a5a5a-0000-4000-8000-000000000001",
+             "cwd": str(tmp_path), "prompt": "Проверка: прочитай заметки"}
+    env = {**os.environ, "PYTHONIOENCODING": "cp1252", "PYTHONUTF8": "0"}
+    out = subprocess.run([sys.executable, str(hook), "--data-root", str(root), "--project", "alpha"],
+                         input=json.dumps(event, ensure_ascii=False).encode("utf-8"), capture_output=True, env=env, timeout=60)
+    assert out.returncode == 0, out.stderr
+    assert "·" in out.stdout.decode("utf-8")
+    chat = (root / "projects" / "alpha" / "chats" / "cc-5a5a5a5a" / "chat.md").read_text(encoding="utf-8")
+    assert "Проверка: прочитай заметки" in chat

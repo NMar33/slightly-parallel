@@ -27,10 +27,10 @@ import os
 import subprocess
 import re
 import tempfile
+import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime, timedelta
-
 from pathlib import Path
 
 try:
@@ -41,6 +41,15 @@ try:
     import msvcrt  # Windows: the same advisory lock, on the first byte
 except ImportError:  # pragma: no cover
     msvcrt = None  # type: ignore[assignment]
+
+# The tools send and read UTF-8 (JSON on stdin and stdout). Windows would
+# use its own code page here: a Cyrillic prompt was stored garbled and the
+# "·" in a notice broke the reader. Every hook imports this module first.
+for _stream in (sys.stdin, sys.stdout, sys.stderr):
+    try:
+        _stream.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, ValueError, OSError):
+        pass
 
 
 def record_failure(data_root: str | Path, project: str, agent: str, tool: str, error: str) -> None:
@@ -117,11 +126,11 @@ _DECISION_RE = re.compile(
 # hook names the id the moment the message arrives, so the agent can write
 # its interpretation in the same turn. ``#problem solved <id>`` is a command.
 _KEEP_TAG_RE = re.compile(
-    r"(?<![\w#])#(vision|rule|problem|skill|artifact)(?:\([^)\n]{1,80}\))?(?![\w-])(?!\s+solved\b)",
+    r"(?<![\w#])#(vision|rule|problem|entrypoint|skill|artifact)(?:\([^)\n]{1,80}\))?(?![\w-])(?!\s+solved\b)",
     re.IGNORECASE,
 )
 _ANY_TAG_RE = re.compile(
-    r"(?<![\w#])#(?:prompt|vision|rule|problem|skill|artifact)(?:\([^)\n]{1,80}\))?(?![\w-])",
+    r"(?<![\w#])#(?:prompt|vision|rule|problem|entrypoint|skill|artifact)(?:\([^)\n]{1,80}\))?(?![\w-])",
     re.IGNORECASE,
 )
 # ``#evidence`` is a command, not a kept message: nothing is stored for it.
@@ -141,6 +150,9 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     "map": ("map-the-program", "asking the operator, then MCP tool map_material"),
     "architecture": ("update-the-architecture", "MCP tool architecture_status"),
     "task": ("write-a-task", "MCP tool write_entry, lens task, status agent"),
+    # The task the chat starts on: the server puts it in doing, in the lane
+    # the message names or #now's own (backend/routers/tasks_extra.py).
+    "now": ("write-a-task", "MCP tool write_entry, lens task, status doing"),
     "decision": ("log-a-decision", "MCP tool write_entry, lens decision, with a weight"),
     "standup": ("daily-standup", "MCP tool standup_material"),
     "prompt": ("", "nothing to write: the server keeps the message in the prompt library"),
@@ -165,6 +177,28 @@ _COMMAND_RE = re.compile(
 # The server's pattern for a task id (backend/backend/sessions.py), tasks only;
 # tests/test_hook_parity.py holds the two equal.
 _TASK_ID_RE = re.compile(r"\b(tk_[a-z0-9][a-z0-9_-]{2,40})(?:\.\d{1,3})?\b")
+# ``#task {ui} …`` and ``#now {ui} …`` name the board lane in braces. The
+# server's pattern (backend/backend/sessions.py TASK_CMD_RE); the parity
+# test holds the two equal.
+_TASK_CMD_RE = re.compile(r"(?<![\w#])#(task|now)(?![\w-])(?:[ \t]*\{([^}\n]{1,80})\})?", re.IGNORECASE)
+
+
+def _task_lane(data_root: Path, project: str, user_text: str) -> dict | None:
+    """The lane the operator's #task / #now names in braces, and whether the
+    board has it: ``{"named": "ui", "lane": "UI" or None, "lanes": [...]}``;
+    None when the message names no lane (the server picks the default)."""
+    hits = list(_TASK_CMD_RE.finditer(user_text or ""))
+    named = " ".join((hits[-1].group(2) or "").split()) if hits else ""
+    if not named:
+        return None
+    lanes: dict[str, str] = {}
+    for r in _read_csv(data_root / "tasks.csv"):
+        if r.get("project") != project or (r.get("archived_at") or "").strip():
+            continue
+        name = (r.get("lane") or r.get("assignee") or "").strip()
+        if name:
+            lanes.setdefault(name.lower(), name)
+    return {"named": named, "lane": lanes.get(named.lower()), "lanes": sorted(lanes.values(), key=str.lower)}
 
 
 def _task_title(data_root: Path, task_id: str) -> str:
@@ -184,6 +218,7 @@ _KEEP_ROUTES = {
     "vision": ("vs_", "visions"),
     "rule": ("rl_", "rules"),
     "problem": ("pb_", "problems"),
+    "entrypoint": ("ep_", "entrypoints"),
     "skill": ("sk_", "skills"),
     "artifact": ("ar_", "artifacts"),
 }
@@ -472,6 +507,9 @@ class TurnCapture:
             # #map costs a helper run: its notice asks the operator, naming
             # the model Settings give, the way the standup's does.
             "map_model": _map_model(self.data_root) if "map" in commands else None,
+            # #task {lane} / #now {lane}: the server refuses a lane the board
+            # does not have; the notice says so first, so the agent asks.
+            "task_lane": _task_lane(self.data_root, self.project, user_text) if {"task", "now"} & set(commands) else None,
             "kept": [
                 # An artifact is a folder the agent writes itself; the notice
                 # names where, so the agent never guesses the data root.
@@ -753,7 +791,7 @@ def _turntimes():
 def _git(cwd: str, *args: str) -> str | None:
     try:
         proc = subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True,
+            ["git", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
             timeout=_GIT_TIMEOUT, check=False,
         )
     except (OSError, subprocess.SubprocessError):
@@ -1070,6 +1108,16 @@ def format_signals(signals: dict) -> str:
             f"[slightly-parallel] #{name} — " + (f"the skill {skill} holds the steps. Start with {start}."
                                       if skill else f"{start}.")
         )
+        lane = signals.get("task_lane")
+        if name in ("task", "now") and lane:
+            if lane.get("lane"):
+                notes[-1] += f" The lane: {lane['lane']} (the server sets it from the message)."
+            else:
+                notes[-1] += (
+                    f" The lane {lane['named']!r} is not on the board"
+                    + (f" (its lanes: {', '.join(lane['lanes'])})" if lane.get("lanes") else " (it has no lanes yet)")
+                    + ": ask the operator which, in one line, before writing."
+                )
     ev = signals.get("evidence_for")
     if ev is not None:
         if ev.get("id"):
@@ -1154,5 +1202,15 @@ def format_signals(signals: dict) -> str:
             f"{k['id']}; do not post an entry for it. Write its interpretation "
             f"(SLIGHTLY-PARALLEL.md §4, Kept messages): MCP tool interpret "
             f"{{lens: \"{k['kind']}\", id: \"{k['id']}\", text}}."
+        )
+    if any("MCP tool " in n for n in notes):
+        # Claude Code loads MCP tools only when searched for: a small model
+        # searched ten times, or gave up and said it had written. One exact
+        # query finds the tool at once.
+        m = re.search(r"MCP tool (\w+)", "\n".join(notes))
+        notes.append(
+            "[slightly-parallel] tools — the MCP tools may need loading first: in Claude Code, ToolSearch "
+            f"\"select:mcp__slightly-parallel__{m.group(1) if m else 'write_entry'}\". A write that did not "
+            "answer with an id did not happen: never say it did."
         )
     return "\n".join(notes)

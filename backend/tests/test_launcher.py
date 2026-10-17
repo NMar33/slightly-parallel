@@ -218,16 +218,39 @@ def test_the_supervisor_starts_the_run_into_the_log_without_a_window(launcher, m
     with open(tmp_path / "server.log", "ab") as log:
         kw = launcher.run_options(log)
         assert kw["stdout"] is log and kw["stderr"] is subprocess.STDOUT and kw["stdin"] is subprocess.DEVNULL
-        assert "creationflags" not in kw
+        assert ("creationflags" in kw) is launcher.WINDOWS   # Windows: no console window; elsewhere nothing
         monkeypatch.setattr(launcher, "WINDOWS", True)
         assert launcher.run_options(log)["creationflags"] == getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+
+def test_a_production_start_needs_node_only_without_the_shipped_ui(launcher, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
+    """A release ships frontend/dist: a production start with no Node serves
+    it; the hot-reload start, or a tree without the build, still asks for Node."""
+    monkeypatch.setattr(launcher.shutil, "which", lambda name: None)
+    monkeypatch.setattr(launcher, "settings", lambda: {})
+    monkeypatch.setattr(launcher, "port_free", lambda host, port: True)
+    monkeypatch.setattr(launcher, "venv_python", lambda: Path("/nowhere/python"))
+    monkeypatch.setattr(launcher, "prebuilt_ui", lambda: True)
+    launcher.preflight(dev=False)                       # no fail: the shipped UI is served
+    assert launcher.builds_ui(dev=False) is False
+    assert launcher.builds_ui(dev=True) is True
+    with pytest.raises(SystemExit):
+        launcher.preflight(dev=True)
+    assert "Node 20+" in capsys.readouterr().err
+    monkeypatch.setattr(launcher, "prebuilt_ui", lambda: False)
+    with pytest.raises(SystemExit):
+        launcher.preflight(dev=False)
+    assert "Node 20+" in capsys.readouterr().err
+    assert launcher.builds_ui(dev=False) is True
 
 
 def test_a_port_someone_listens_on_is_busy(launcher) -> None:
     import socket
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as srv:
         srv.bind(("127.0.0.1", 0))
-        srv.listen(1)
+        # Nobody accepts here: port_free connects once per call, and macOS
+        # refuses the second connection when the backlog is one.
+        srv.listen(5)
         port = srv.getsockname()[1]
         assert launcher.port_free("127.0.0.1", port) is False
         assert launcher.port_free("0.0.0.0", port) is False
@@ -298,7 +321,10 @@ def test_preflight_refuses_a_python_without_the_tar_safety_filter(launcher, monk
 
 
 def test_sp_sh_prefers_a_named_newer_python(tmp_path: Path) -> None:
+    import os
     import shutil
+    if os.name == "nt":
+        pytest.skip("sp.sh is the POSIX launcher; Windows has sp.py")
     import subprocess
     root = Path(__file__).resolve().parents[2]
     bin_ = tmp_path / "bin"
@@ -317,5 +343,28 @@ def test_sp_sh_prefers_a_named_newer_python(tmp_path: Path) -> None:
 def test_sp_cmd_checks_that_python_runs_before_handing_over() -> None:
     """The Microsoft Store alias named `python` exists but runs nothing."""
     text = (Path(__file__).resolve().parents[2] / "sp.cmd").read_text(encoding="utf-8")
-    line = next(ln for ln in text.splitlines() if "python sp.py" in ln)
-    assert line.index('python -c "import sys"') < line.index("python sp.py")
+    line = next(ln for ln in text.splitlines() if "goto :python" in ln)
+    assert line.index('python -c "import sys"') < line.index("goto :python")
+
+
+def test_sp_cmd_ends_with_sp_py_s_own_exit_code() -> None:
+    """`cmd /c sp.cmd status` returned 0 with nothing running: a script
+    could not tell. Each handover ends the batch with sp.py's code."""
+    lines = (Path(__file__).resolve().parents[2] / "sp.cmd").read_text(encoding="utf-8").splitlines()
+    runs = [i for i, ln in enumerate(lines) if ln.strip().endswith("sp.py %*")]
+    assert len(runs) == 2 and all(lines[i + 1].strip() == "exit /b %errorlevel%" for i in runs)
+
+
+def test_the_hot_reload_start_sends_pages_to_the_vite_port(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """sp.py with no --prod names the Vite UI in SP_UI_DEV: a page asked of
+    the backend's port goes there with its path and query; the API stays."""
+    from fastapi.testclient import TestClient
+    from backend.server import create_app
+    monkeypatch.setenv("SP_UI_DEV", "http://127.0.0.1:5181/")
+    with TestClient(create_app(data_root=tmp_path / "data", watch=False)) as c:
+        r = c.get("/project/alpha?tab=sprints", follow_redirects=False)
+        assert r.status_code == 307 and r.headers["location"] == "http://127.0.0.1:5181/project/alpha?tab=sprints"
+        r = c.get("/", follow_redirects=False)
+        assert r.status_code == 307 and r.headers["location"] == "http://127.0.0.1:5181/"
+        assert c.get("/api/nothing-here").status_code == 404
+        assert c.get("/api/health").status_code == 200

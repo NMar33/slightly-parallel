@@ -16,6 +16,7 @@ so the page can show status and refresh stale blocks after a contract move.
 from __future__ import annotations
 
 import json
+import shutil
 import os
 import re
 import string
@@ -34,6 +35,7 @@ from ..project_admin import (
 from ..date_utils import today_yymm_dd
 from ..db import ViewStore
 from ..file_safety import write_in_place
+from ..hookshared import codex_home
 from .deps import get_store
 
 router = APIRouter()
@@ -116,17 +118,21 @@ def _compose_opencode_plugin(project_code: str, data_root: Path) -> str:
 _CAPTURE_SCRIPT = _REPO_ROOT / "scripts" / "hooks" / "claude-code-capture.py"
 
 
+def _windows() -> bool:
+    return os.name == "nt"
+
+
 def _venv_python() -> Path:
     """The backend's own interpreter, where each system puts it."""
     v = _REPO_ROOT / "backend" / ".venv"
-    return v / "Scripts" / "python.exe" if os.name == "nt" else v / "bin" / "python"
+    return v / "Scripts" / "python.exe" if _windows() else v / "bin" / "python"
 
 
 def _plugin_python() -> list[str]:
     """The interpreter for the OpenCode plugin, as argv words (its shell
     template spreads an array). The same choice as the hooks: python3 where
     it exists; on Windows the backend's own interpreter, else the py launcher."""
-    if os.name != "nt":
+    if not _windows():
         return ["python3"]
     venv = _venv_python()
     return [str(venv)] if venv.exists() else ["py", "-3"]
@@ -137,10 +143,18 @@ def _hook_python() -> str:
     (a changed line would read as an outdated install). Windows has no
     python3: the backend's own interpreter by its full path, else the py
     launcher."""
-    if os.name != "nt":
+    if not _windows():
         return "python3"
     venv = _venv_python()
-    return f'"{venv}"' if venv.exists() else "py -3"
+    return f'"{_arg(venv)}"' if venv.exists() else "py -3"
+
+
+def _arg(path: Path) -> str:
+    """A path inside the quotes of a hook line, with forward slashes. Python
+    takes them on Windows too, and a backslash before the closing quote
+    (a data folder at a drive's root, D:\\) escaped it in the shell the
+    tool runs, which then refused every prompt; a UNC path lost a slash."""
+    return str(path).replace("\\", "/") if _windows() else str(path)
 
 
 def _hook_command(project_code: str, data_root: Path, tool: str = "claude-code") -> str:
@@ -150,9 +164,17 @@ def _hook_command(project_code: str, data_root: Path, tool: str = "claude-code")
     UserPromptSubmit as "block this prompt" and on Stop as "keep going".
     A hook must never do either."""
     suffix = "" if tool == "claude-code" else f" --tool {tool}"
+    if tool == "codex" and _windows():
+        # Codex runs a hook in PowerShell on Windows: a quoted path there is a
+        # string, not a command, without the call operator, and Windows
+        # PowerShell 5.1 has no ||. The hook failed on every prompt.
+        return (
+            f'& {_hook_python()} "{_arg(_CAPTURE_SCRIPT)}" '
+            f'--project {project_code} --data-root "{_arg(data_root)}"{suffix}; exit 0'
+        )
     return (
-        f'{_hook_python()} "{_CAPTURE_SCRIPT}" '
-        f'--project {project_code} --data-root "{data_root}"{suffix} || exit 0'
+        f'{_hook_python()} "{_arg(_CAPTURE_SCRIPT)}" '
+        f'--project {project_code} --data-root "{_arg(data_root)}"{suffix} || exit 0'
     )
 
 
@@ -168,8 +190,8 @@ def _cursor_hook_command(project_code: str, data_root: Path) -> str:
     reads on stdout. The same ``|| exit 0`` tail as the other hooks: Cursor
     reads exit 2 as "block", and a moved repository must never block a prompt."""
     return (
-        f'{_hook_python()} "{_CURSOR_SCRIPT}" '
-        f'--data-root "{data_root}" --project {project_code} || exit 0'
+        f'{_hook_python()} "{_arg(_CURSOR_SCRIPT)}" '
+        f'--data-root "{_arg(data_root)}" --project {project_code} || exit 0'
     )
 
 
@@ -495,6 +517,51 @@ def _hooks_installed(path_raw: str) -> bool:
     )
 
 
+def _hooks_file_has(path_raw: str, rel: str, script: str) -> bool:
+    """Does this folder's hooks file (``rel``) hold an entry that runs ``script``?"""
+    try:
+        data = json.loads((Path(path_raw) / rel).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    hooks = data.get("hooks") if isinstance(data, dict) else None
+    if not isinstance(hooks, dict):
+        return False
+    return any(script in c for entries in hooks.values() if isinstance(entries, list)
+               for e in entries for c in _hook_commands(e))
+
+
+#: The tools Setup can wire a project to, in the order the page lists them.
+TOOLS = ("claude", "codex", "opencode", "cursor")
+
+
+def _tools_wired(path_raw: str, codex_global: bool = False) -> dict[str, bool]:
+    """Which tools record their chats in this folder. Codex counts as wired
+    by the global notify hook too, which serves every integrated project."""
+    return {
+        "claude": _hooks_installed(path_raw),
+        "codex": codex_global or _hooks_file_has(path_raw, ".codex/hooks.json", "claude-code-capture.py"),
+        "opencode": (Path(path_raw) / ".opencode" / "plugin" / _OPENCODE_PLUGIN).is_file(),
+        "cursor": _hooks_file_has(path_raw, ".cursor/hooks.json", "cursor-capture.py"),
+    }
+
+
+def tools_installed(home: Path | None = None) -> dict[str, bool]:
+    """Which tools this computer has: the command on PATH, or the folder the
+    tool keeps its settings in (an app started from a menu leaves that too)."""
+    home = home or Path.home()
+    marks = {
+        "claude": (("claude",), (".claude",)),
+        # Not ~/.codex itself: Setup writes the MCP server there for everyone.
+        "codex": (("codex",), (".codex/sessions", ".codex/auth.json")),
+        "opencode": (("opencode",), (".config/opencode", ".local/share/opencode")),
+        "cursor": (("cursor", "cursor-agent"), (".cursor",)),
+    }
+    return {
+        tool: any(shutil.which(c) for c in commands) or any((home / d).exists() for d in dirs)
+        for tool, (commands, dirs) in marks.items()
+    }
+
+
 def _is_git_repo(path_raw: str) -> bool:
     """Optional: a repo lets file entries fill line counts automatically."""
     p = Path(path_raw)
@@ -528,6 +595,10 @@ def setup_info(
     store: ViewStore = Depends(get_store),
 ) -> dict:
     """Everything the Setup page needs: detected paths + known integrations."""
+    codex = codex_status()
+    from .. import capturewatch
+    skip = capturewatch.ignored(store.data_root)
+    gone = capturewatch.check(store).get("lost", [])
     integrations = [
         {
             "project": r.get("project", ""),
@@ -535,6 +606,14 @@ def setup_info(
             "created_date": r.get("created_date", ""),
             "status": _integration_status(r.get("path", "")),
             "hooks": _hooks_installed(r.get("path", "")),
+            # Which tools record their chats here; a tool this computer has
+            # and the project lacks loses its chats without a word.
+            "tools": _tools_wired(r.get("path", ""), codex_global=codex["state"] == "installed"),
+            # Sessions of the last week the tool ran here and nothing recorded.
+            "lost": {g["tool"]: g["sessions"] for g in gone if g["project"] == r.get("project") and g["sessions"] and not g["ignored"]},
+            # Sessions nothing recorded that can still be imported from the tool's own log.
+            "importable": {g["tool"]: g["sessions"] + g["earlier"] for g in gone if g["project"] == r.get("project")},
+            "ignored": sorted(k.split(":", 1)[1] for k in skip if k.split(":", 1)[0] == r.get("project")),
             # A hook whose script path no longer exists records nothing:
             # Setup has to be run again from where the app now lives.
             "hooks_missing_script": _missing_hook_scripts(r.get("path", "")),
@@ -561,8 +640,9 @@ def setup_info(
         "example": example.describe(request.app),
         "api_url": _api_url(request),
         "integrations": integrations,
-        "codex": codex_status(),
+        "codex": codex,
         "adapters": adapters,
+        "tools_installed": tools_installed(),
     }
 
 
@@ -674,6 +754,19 @@ def integrate(
         results.append(
             {"file": str(codex_path), "action": action, "content": new_text}
         )
+        # Codex lists its MCP servers in ~/.codex/config.toml only, one block
+        # for every project. Without it a Codex agent reads the contract and
+        # can write nothing it asks for.
+        try:
+            config = CODEX_CONFIG_PATH.read_text(encoding="utf-8") if CODEX_CONFIG_PATH.exists() else ""
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail=f"cannot read {CODEX_CONFIG_PATH}: {exc}")
+        block = codex_mcp_block(_api_url(request))
+        new_config, mcp_action = _upsert_codex_mcp(config, block)
+        if not dry_run and mcp_action not in ("unchanged", "kept"):
+            CODEX_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
+            write_in_place(CODEX_CONFIG_PATH, new_config)
+        results.append({"file": str(CODEX_CONFIG_PATH), "action": mcp_action, "content": block})
 
     if write_cursor:
         # Cursor hooks: per project, three events in Cursor's own shape.
@@ -734,7 +827,8 @@ def integrate(
         if write_opencode:
             oc_entry = {"type": "local", "command": [entry["command"], *entry["args"]],
                         "environment": entry["env"], "enabled": True}
-            results.append(_write_mcp_file(project_dir / "opencode.json", "mcp", oc_entry, dry_run=dry_run))
+            results.append(_write_mcp_file(project_dir / "opencode.json", "mcp", oc_entry, dry_run=dry_run,
+                                           also=_allow_opencode_folder))
 
     if not dry_run:
         # Make the project visible in the sidebar immediately.
@@ -836,6 +930,9 @@ def forget(
         try:
             if mcp_path.exists():
                 new_text, action = _drop_json_key(mcp_path.read_text(encoding="utf-8"), top, MCP_SERVER)
+                if top == "mcp":
+                    new_text, more = _drop_opencode_folder(new_text)
+                    action = "updated" if "updated" in (action, more) else action
                 if action == "updated":
                     mcp_action = action
                     _write_or_remove(mcp_path, new_text)
@@ -988,7 +1085,7 @@ def setup_data_root(
 # ---------------------------------------------------------------------------
 
 _CODEX_SCRIPT = _REPO_ROOT / "scripts" / "hooks" / "codex-capture.py"
-CODEX_CONFIG_PATH = Path.home() / ".codex" / "config.toml"
+CODEX_CONFIG_PATH = codex_home() / "config.toml"
 
 # ---------------------------------------------------------------------------
 # The MCP server — how agents write
@@ -1000,7 +1097,7 @@ _MCP_PYTHON = _venv_python()
 def mcp_server_entry(api_url: str) -> dict:
     """The one launch line every tool gets: this repo's interpreter, the
     translator module, the server it forwards to."""
-    python = str(_MCP_PYTHON if _MCP_PYTHON.exists() else ("python3" if os.name != "nt" else "python"))
+    python = str(_MCP_PYTHON if _MCP_PYTHON.exists() else ("python3" if not _windows() else "python"))
     return {
         "command": python,
         "args": ["-m", "backend.mcp"],
@@ -1029,16 +1126,76 @@ def _upsert_json_key(existing_text: str, top: str, name: str, entry: dict) -> tu
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n", action
 
 
-def _write_mcp_file(path: Path, top: str, entry: dict, *, dry_run: bool) -> dict:
+def _write_mcp_file(path: Path, top: str, entry: dict, *, dry_run: bool, also=None) -> dict:
     try:
         existing = path.read_text(encoding="utf-8") if path.exists() else ""
     except OSError as exc:
         raise HTTPException(status_code=422, detail=f"cannot read {path}: {exc}")
     new_text, action = _upsert_json_key(existing, top, MCP_SERVER, entry)
+    if also:
+        new_text, more = also(new_text)
+        if more != "unchanged" and action == "unchanged":
+            action = "updated"
     if not dry_run and action != "unchanged":
         path.parent.mkdir(parents=True, exist_ok=True)
         write_in_place(path, new_text)
     return {"file": str(path), "action": action, "content": new_text}
+
+
+def _opencode_folder_pattern() -> str:
+    """Slightly Parallel's folder as an OpenCode permission pattern. The
+    contract (SLIGHTLY-PARALLEL.md) lives there, outside the project: OpenCode
+    asks before reading outside the project, and `opencode run` says no
+    without asking, so the agent never read the contract."""
+    return _arg(_REPO_ROOT) + "/*"
+
+
+def _allow_opencode_folder(text: str) -> tuple[str, str]:
+    """``permission.external_directory`` in opencode.json allows our folder,
+    keeping the user's own setting for every other folder (a word such as
+    "ask" becomes the ``*`` rule; OpenCode applies the last matching rule)."""
+    try:
+        data = json.loads(text) if text.strip() else {}
+    except json.JSONDecodeError:
+        return text, "unchanged"
+    if not isinstance(data, dict):
+        return text, "unchanged"
+    perm = data.get("permission")
+    if isinstance(perm, str):
+        perm = {"*": perm}
+    elif not isinstance(perm, dict):
+        perm = {}
+    rule = perm.get("external_directory")
+    if isinstance(rule, str):
+        rule = {"*": rule}
+    elif not isinstance(rule, dict):
+        rule = {}
+    pattern = _opencode_folder_pattern()
+    if rule.get(pattern) == "allow" and list(rule)[-1] == pattern:
+        return text, "unchanged"
+    rule.pop(pattern, None)
+    rule[pattern] = "allow"
+    perm["external_directory"] = rule
+    data["permission"] = perm
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n", "updated"
+
+
+def _drop_opencode_folder(text: str) -> tuple[str, str]:
+    """Take our folder's rule out of opencode.json again; the user's stay."""
+    try:
+        data = json.loads(text) if text.strip() else {}
+    except json.JSONDecodeError:
+        return text, "unchanged"
+    perm = data.get("permission") if isinstance(data, dict) else None
+    rule = perm.get("external_directory") if isinstance(perm, dict) else None
+    if not isinstance(rule, dict) or _opencode_folder_pattern() not in rule:
+        return text, "unchanged"
+    del rule[_opencode_folder_pattern()]
+    if not rule:
+        del perm["external_directory"]
+    if not perm:
+        del data["permission"]
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n", "updated"
 
 
 _CODEX_MCP_RE = re.compile(r"^\[mcp_servers\.slightly-parallel\]\n(?:(?!\[).*\n?)*", re.MULTILINE)
@@ -1047,16 +1204,31 @@ _CODEX_MCP_RE = re.compile(r"^\[mcp_servers\.slightly-parallel\]\n(?:(?!\[).*\n?
 def codex_mcp_block(api_url: str) -> str:
     e = mcp_server_entry(api_url)
     args = ", ".join(json.dumps(a) for a in e["args"])
+    # Every variable the other tools get (PYTHONUTF8 among them: without it a
+    # non-Latin title ends the server on Windows), with this server's address.
+    env = {**e["env"], "SP_API": api_url}
+    pairs = ", ".join(f"{k} = {json.dumps(v)}" for k, v in env.items())
     return (
         f"[mcp_servers.{MCP_SERVER}]\n"
         f"command = {json.dumps(e['command'])}\n"
         f"args = [{args}]\n"
-        f"env = {{ SP_API = {json.dumps(api_url)}, PYTHONPATH = {json.dumps(e['env']['PYTHONPATH'])} }}\n"
+        f"env = {{ {pairs} }}\n"
     )
 
 
 def _upsert_codex_mcp(text: str, block: str) -> tuple[str, str]:
+    """Our block into Codex's config, in place. A file Codex could not read,
+    or one that holds our server in a shape this does not edit (a quoted
+    name, a sub-table), is left as it is: "kept" — never a second table."""
+    import tomllib
+    try:
+        parsed = tomllib.loads(text) if text.strip() else {}
+    except tomllib.TOMLDecodeError:
+        return text, "kept"
     m = _CODEX_MCP_RE.search(text)
+    ours = isinstance(parsed.get("mcp_servers"), dict) and MCP_SERVER in parsed["mcp_servers"]
+    if ours and (not m or "[mcp_servers." + MCP_SERVER + "." in text):
+        return text, "kept"
     if m:
         if m.group(0).rstrip("\n") == block.rstrip("\n"):
             return text, "unchanged"
@@ -1084,7 +1256,7 @@ def _insert_top_level(text: str, line: str) -> str:
 def _codex_notify_line(data_root: Path) -> str:
     # json.dumps quotes each part as TOML reads it: a Windows path's
     # backslashes would otherwise be escapes.
-    program = "python3" if os.name != "nt" else str(_venv_python()) if _venv_python().exists() else "python"
+    program = "python3" if not _windows() else str(_venv_python()) if _venv_python().exists() else "python"
     return "notify = [" + ", ".join(json.dumps(x) for x in (program, str(_CODEX_SCRIPT), "--data-root", str(data_root))) + "]"
 
 
