@@ -17,11 +17,11 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 
-from .. import archpage, artifactlib, donelib, entry_fields, frontmatter, keeplib, skilllib, repomap
+from .. import archpage, artifactlib, donelib, entry_fields, frontmatter, keeplib, skilllib, repomap, undolib
 from ..csvio import append_if_absent, rewrite_rows
 from ..db import ViewStore
 from ..docs_md import build_detail, read_detail, resolve_under, safe_ref_part
@@ -37,6 +37,13 @@ from .integrate import sync_all_rules
 
 # Writes that are the operator's alone. Sprints are planned by a person.
 OPERATOR_ONLY: dict[str, str] = {
+    # A rule is the operator's own #rule message, kept by the server. An
+    # agent's rule was accepted with a warning, made active, and served to
+    # every agent of the project as the operator's (sp://rules).
+    "rule": (
+        "a rule is the operator's own #rule message, kept by the server — write "
+        "its interpretation with the MCP tool interpret {lens: \"rule\", id, text}"
+    ),
     "sprint": "sprints are the operator's — an agent does not start, end or change one",
     # The operator's prompt is already captured verbatim in the chat log.
     # An agent writing a second copy of it can only disagree with the first,
@@ -389,19 +396,6 @@ def _warn_problem(body: dict) -> list[str]:
     return warnings
 
 
-def _warn_rule(body: dict) -> list[str]:
-    """A rule is kept from the operator's own #rule message. An agent that
-    posts one as an entry is told where the text belongs instead; the
-    operator writing a rule on the Rules page is not coached."""
-    if not written_by_agent(body):
-        return []
-    return [
-        "a rule is the operator's message, kept by the server on #rule. "
-        "Write its interpretation with the MCP tool interpret "
-        "{lens: \"rule\", id, text} instead of an entry."
-    ]
-
-
 def _warn_file(body: dict) -> list[str]:
     warnings = []
     paths = body.get("paths") if isinstance(body.get("paths"), list) else []
@@ -430,7 +424,6 @@ def _warn_file(body: dict) -> list[str]:
 CONTRACT_CHECKS: dict[str, Callable[[dict], list[str]]] = {
     "decision": _warn_decision,
     "problem": _warn_problem,
-    "rule": _warn_rule,
     "file": _warn_file,
 }
 
@@ -753,7 +746,7 @@ def update_entity(
 
 
 def _filter_docs(ent: Entity) -> str:
-    specs = FILTERS.get(ent.name, _COMMON)
+    specs = _specs_for(ent)
     names = ", ".join(
         f"`{p}`" + (f" (alias {', '.join(a)})" if a else "")
         for p, a, _, _ in specs
@@ -764,7 +757,13 @@ def _filter_docs(ent: Entity) -> str:
     )
 
 
-def _list_filters(specs: list, qp: Any) -> tuple[list[str], list[Any], list[str]]:
+def _specs_for(ent: Entity) -> list:
+    """The filters of a kind's list. ?project= on a kind with no project
+    column (prompt runs) is no filter: it was a DuckDB binder error, a 500."""
+    return [s for s in FILTERS.get(ent.name, _COMMON) if s is not _PROJECT or "project" in ent.columns]
+
+
+def _list_filters(specs: Sequence, qp: Any) -> tuple[list[str], list[Any], list[str]]:
     """The WHERE clauses, their parameters and the ETag's fingerprint for a
     list read's query string."""
     clauses: list[str] = ["1=1"]
@@ -819,7 +818,7 @@ def _attach_text(store: ViewStore, ent: Entity, rows: list[dict[str, Any]]) -> N
 
 def _register(ent: Entity) -> None:
     base = ROUTE_BASES[ent.name]
-    specs = FILTERS.get(ent.name, _COMMON)
+    specs = _specs_for(ent)
     order = ORDER_BY.get(ent.name, _DEFAULT_ORDER)
     default_limit = DEFAULT_LIST_LIMIT.get(ent.name, 500)
 
@@ -838,6 +837,13 @@ def _register(ent: Entity) -> None:
             adopt_when_changed(store, "done", donelib.adopt)
         qp = request.query_params
         clauses, params, fingerprint = _list_filters(specs, qp)
+        if ent.name in undolib.HIDDEN_BY_DATE:
+            # An entry the operator archived with #undo leaves the lists;
+            # ?include_archived=1 reads it, and the detail read always does.
+            if qp.get("include_archived", "").lower() in ("1", "true", "yes"):
+                fingerprint.append("include_archived=1")
+            else:
+                clauses.append("COALESCE(archived_at, '') = ''")
         limit = _list_limit(qp, default_limit)
 
         state = ETAG_STATE.get(ent.name)
