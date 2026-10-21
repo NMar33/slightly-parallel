@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -46,6 +47,7 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
 from . import app_settings, backup as backup_engine, logbook
+from .csvio import DamagedFile
 from .config import Settings, lan_refusal
 from .db import FIXTURES, ViewStore
 from .routers import (
@@ -155,6 +157,27 @@ def _warm_git(store: ViewStore) -> None:
     log.info("task statistics warm", extra={"ms": int((time.perf_counter() - t1) * 1000)})
 
 
+#: Held by the server that serves a data folder (the served app, not a
+#: test's): a second one on the same folder is refused, since two of them
+#: would each rebuild, back up and time the same files. The lock goes with
+#: the process, so a crash leaves nothing to clean; backups skip *.lock.
+SERVER_LOCK = "server.lock"
+ROOT_TAKEN = ("another Slightly Parallel server is using the data folder {root}. "
+              "Stop that one (python sp.py down in its folder), or point this one at another data folder.")
+
+
+def hold_data_root(root: Path) -> Any | None:
+    """The open, locked ``server.lock`` of ``root``; None when another
+    process holds it."""
+    from .file_safety import _try_lock
+    root.mkdir(parents=True, exist_ok=True)
+    fh = open(root / SERVER_LOCK, "a+", encoding="utf-8")
+    if _try_lock(fh):
+        return fh
+    fh.close()
+    return None
+
+
 def _backfill_turn_times(root: Path) -> None:
     try:
         from .turntimes import backfill
@@ -214,6 +237,18 @@ def _scheduled_backup(root: Path, dest: Path, every: int) -> tuple[Any, str]:
         backup_engine.BUSY.release()
 
 
+async def _memory_loop() -> None:
+    """The process's memory into the log every few minutes (logbook.note_memory):
+    the report reads it back across restarts. Reading it is a few
+    microseconds of the OS's own counters."""
+    while True:
+        try:
+            logbook.note_memory()
+        except Exception:  # noqa: BLE001 — a missing line is no reason to stop
+            log.exception("memory line not written")
+        await asyncio.sleep(logbook.MEMORY_EVERY_S)
+
+
 async def _backup_loop(app: FastAPI) -> None:
     """Scheduled archives of the data root, taken off the request path.
 
@@ -251,6 +286,10 @@ async def _backup_loop(app: FastAPI) -> None:
         except Exception:
             log.exception("scheduled backup failed — the schedule continues")
 
+
+# The largest JSON body the server reads: a story with its pictures is the
+# biggest write, well under it. Uploads are not JSON and do not pass here.
+MAX_JSON_BODY = 64 * 1024 * 1024
 
 MCP_VIA_HEADER = b"x-sp-via"
 # An MCP server started before the rename (a session still running since)
@@ -468,12 +507,22 @@ class AgentsViaMcp:
                 return
             await self.app(scope, receive, send)
             return
-        body = b""
+        # Chunks gathered once, not concatenated per chunk (each += copied the
+        # body so far), and a ceiling: no JSON write here is near it.
+        chunks: list[bytes] = []
+        size = 0
         more = True
         while more:
             message = await receive()
-            body += message.get("body", b"")
+            chunk = message.get("body", b"")
+            size += len(chunk)
+            if size > MAX_JSON_BODY:
+                await JSONResponse({"detail": f"a JSON body is at most {MAX_JSON_BODY // 1_000_000} MB"},
+                                   status_code=413)(scope, receive, send)
+                return
+            chunks.append(chunk)
             more = message.get("more_body", False)
+        body = b"".join(chunks)
 
         async def replay():
             return {"type": "http.request", "body": body, "more_body": False}
@@ -621,10 +670,16 @@ def create_app(
         install_builtin_skills()
         offer_example()
         if watch:
+            held = hold_data_root(app.state.settings.data_root)
+            if held is None:
+                log.error(ROOT_TAKEN.format(root=app.state.settings.data_root))
+                raise RuntimeError(ROOT_TAKEN.format(root=app.state.settings.data_root))
+            app.state.root_lock = held
             app.state.watchers = _start_watchers(
                 app.state.settings.data_root, app.state.store
             )
             app.state.backup_task = asyncio.create_task(_backup_loop(app))
+            app.state.memory_task = asyncio.create_task(_memory_loop())
             # The first page that asks for a day's commits paid for reading
             # every repository's log — 4.8 s on the calendar after a start.
             # Read them now, off the request path, so the first ask is warm.
@@ -659,9 +714,14 @@ def create_app(
             if timer is not None:
                 timer.stop()
             terminal.close_all()
-            task = getattr(app.state, "backup_task", None)
-            if task is not None:
-                task.cancel()
+            held = getattr(app.state, "root_lock", None)
+            if held is not None:
+                held.close()
+                app.state.root_lock = None
+            for name in ("backup_task", "memory_task"):
+                task = getattr(app.state, name, None)
+                if task is not None:
+                    task.cancel()
 
     app = FastAPI(
         title="Slightly Parallel API",
@@ -675,6 +735,9 @@ def create_app(
     app.state.store = store
     app.state.settings = settings
     app.state.operator_token = load_operator_token(settings.data_root)
+    # The terminal's token, made once before the first request, new at every
+    # start: two first asks made two before.
+    terminal.token_of(app)
     app.state.monitor = None
     app.state.timer = None
     # Where the agent prompt files live (the repo); tests point it elsewhere.
@@ -702,6 +765,29 @@ def create_app(
         return JSONResponse(
             status_code=422, content={"detail": str(exc) or f"invalid value in {request.method} {request.url.path}"}
         )
+
+    @app.exception_handler(DamagedFile)
+    def _damaged(request: Request, exc: DamagedFile) -> JSONResponse:
+        log.warning("refused: %s", exc, extra={"method": request.method, "path": request.url.path, "status": 409})
+        return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+    # The disk or the folder refuses a write: what to do, not an error id.
+    # Atomic writes leave the old file as it was.
+    _DISK = {errno.ENOSPC: (507, "The disk is full: nothing was written. Free some space and try again."),
+             errno.EROFS: (503, "The data folder is read-only: nothing was written. Check where it is mounted."),
+             errno.EACCES: (503, "The data folder cannot be written (permission denied): nothing was written. Check its permissions."),
+             errno.EPERM: (503, "The data folder cannot be written (not permitted): nothing was written. Check its permissions.")}
+    if hasattr(errno, "EDQUOT"):
+        _DISK[errno.EDQUOT] = (507, "The disk quota is used up: nothing was written. Free some space and try again.")
+
+    @app.exception_handler(OSError)
+    def _os_error(request: Request, exc: OSError) -> JSONResponse:
+        known = _DISK.get(exc.errno or -1)
+        if known is None:
+            raise exc               # any other OSError is a bug: the catch-all below takes it
+        log.warning("write refused by the system: %s %s: %s", request.method, request.url.path, exc,
+                    extra={"method": request.method, "path": request.url.path, "status": known[0]})
+        return JSONResponse(status_code=known[0], content={"detail": known[1]})
 
     @app.exception_handler(Exception)
     def _unhandled(request: Request, exc: Exception) -> JSONResponse:
@@ -734,8 +820,18 @@ def create_app(
         ever read the store/settings through ``app.state``, so the swap is
         visible immediately.
         """
+        held = None
+        if watch:
+            held = hold_data_root(new_root)
+            if held is None:
+                raise ValueError(ROOT_TAKEN.format(root=new_root))
         for w in app.state.watchers:
             w.stop()
+        if held is not None:
+            old = getattr(app.state, "root_lock", None)
+            app.state.root_lock = held
+            if old is not None:
+                old.close()
         new_store = ViewStore(data_root=new_root)
         app.state.store = new_store
         app.state.settings = dataclasses.replace(
@@ -778,14 +874,15 @@ def create_app(
             new_timer = timeauto.of(app)
             if was_running:
                 new_timer.start()
-        # Three module caches are keyed on the old root's facts and one
+        # Four module caches are keyed on the old root's facts and one
         # repo's HEAD; each has a ``forget()`` written for exactly this
-        # moment.
+        # moment (the search index held the old root's text until now).
         try:
-            from . import gitwork, projectfacts, repomap
+            from . import gitwork, projectfacts, repomap, searchlib
             gitwork.forget()
             projectfacts.forget()
             repomap.forget()
+            searchlib.forget()
         except OSError as exc:  # pragma: no cover — a cache that will not clear
             log.warning("caches not cleared on swap: %s", exc)
         log.info("data root swapped to %s", new_root)
