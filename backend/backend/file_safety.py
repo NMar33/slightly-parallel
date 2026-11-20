@@ -22,61 +22,22 @@ the moment Windows refuses a replace.
 from __future__ import annotations
 
 import copy
-import errno
 import json
 import logging
 import os
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator, Union
 
-try:  # pragma: no cover — non-Unix platforms
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
-try:  # pragma: no cover — Windows: the same lock, spelled msvcrt.locking
-    import msvcrt
-except ImportError:  # pragma: no cover
-    msvcrt = None  # type: ignore[assignment]
+# ``os.replace``, patient on Windows, and the one-try lock: the capture hook
+# replaces and locks files the same way, so the one copy is in hookshared.py.
+from .hookshared import fcntl, msvcrt, replace_file
+from .hookshared import try_lock as _try_lock
+from .hookshared import unlock as _unlock
 
-
-# ``os.replace``, patient on Windows. The capture hook replaces files the
-# same way, so the one copy is in hookshared.py.
-from .hookshared import replace_file  # noqa: E402
-
-
-def _try_lock(fh: Any) -> bool:
-    """One non-blocking try at an exclusive lock; True when held."""
-    if fcntl is not None:
-        try:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-            return True
-        except BlockingIOError:
-            return False
-        except OSError as exc:
-            if exc.errno == errno.EWOULDBLOCK:
-                return False
-            raise
-    # Windows: lock the first byte; a lock may lie past the end of an empty file.
-    fh.seek(0)  # pragma: no cover
-    try:  # pragma: no cover
-        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)  # pyright: ignore[reportAttributeAccessIssue] — Windows only
-        return True
-    except OSError:  # pragma: no cover
-        return False
-
-
-def _unlock(fh: Any) -> None:
-    try:
-        if fcntl is not None:
-            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-        else:  # pragma: no cover
-            fh.seek(0)
-            msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # pyright: ignore[reportAttributeAccessIssue] — Windows only
-    except OSError:
-        pass
 
 __all__ = [
     "atomic_write",
@@ -84,6 +45,7 @@ __all__ = [
     "safe_read_json",
     "acquire_flock",
     "edit_json",
+    "given_path",
     "lock_path",
     "replace_file",
     "FileSafetyError",
@@ -91,6 +53,10 @@ __all__ = [
 
 
 PathLike = Union[str, os.PathLike]
+
+READ_RETRY_DELAY_S = 0.01
+FILE_LOCK_TIMEOUT_S = 5.0
+FILE_LOCK_POLL_INTERVAL_S = 0.01
 
 
 class FileSafetyError(OSError):
@@ -212,7 +178,7 @@ def safe_read_json(
     path: PathLike,
     *,
     retries: int = 1,
-    retry_delay_s: float = 0.01,
+    retry_delay_s: float = READ_RETRY_DELAY_S,
 ) -> Any:
     """Read + ``json.loads`` a file, retrying on ``ENOENT`` and truncated JSON.
 
@@ -237,6 +203,10 @@ def safe_read_json(
             return json.loads(data.decode("utf-8"))
         except FileNotFoundError as exc:
             last_exc = exc
+        except PermissionError as exc:
+            # Windows refuses to open a file while another process replaces
+            # it, for a moment: the same window as the missing file above.
+            last_exc = exc
         except json.JSONDecodeError as exc:
             last_exc = exc
         if attempt < retries:
@@ -248,6 +218,15 @@ def safe_read_json(
 # ---------------------------------------------------------------------------
 # File locks
 # ---------------------------------------------------------------------------
+
+
+def given_path(raw: Any) -> Path | None:
+    """A folder or file named in a ledger or meta.json, or None when none is
+    named. ``Path("")`` is ``.`` — the server's own working folder — so an
+    empty field read straight into a Path pointed every caller at the
+    server's checkout instead of at nothing."""
+    text = str(raw or "").strip()
+    return Path(text).expanduser() if text else None
 
 
 def lock_path(path: PathLike) -> Path:
@@ -328,8 +307,8 @@ def acquire_flock(
     path: PathLike,
     *,
     mode: str = "a",
-    timeout_s: float = 5.0,
-    poll_s: float = 0.01,
+    timeout_s: float = FILE_LOCK_TIMEOUT_S,
+    poll_s: float = FILE_LOCK_POLL_INTERVAL_S,
 ) -> Iterator[Any]:
     """Acquire an exclusive ``fcntl.flock`` on ``path`` (context manager).
 
@@ -364,12 +343,17 @@ def acquire_flock(
     fh = open(p, mode, encoding="utf-8")
     try:
         deadline = time.monotonic() + timeout_s
+        # On Windows time.sleep waits indefinitely for a separate timer to
+        # signal. Contended terminal writes have stalled in that wait. Use
+        # a finite synchronization wait so the lock deadline can be checked.
+        wait = time.sleep if fcntl is not None else threading.Event().wait
         while not _try_lock(fh):
-            if time.monotonic() >= deadline:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise FileSafetyError(
                     f"could not acquire flock on {p} within {timeout_s}s"
                 )
-            time.sleep(poll_s)
+            wait(min(poll_s, remaining))
         if fcntl is None:  # pragma: no cover — the Windows lock moved the position
             fh.seek(0, os.SEEK_END)
         yield fh

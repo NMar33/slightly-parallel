@@ -1,5 +1,5 @@
 import type { ReactNode } from 'react'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Clock, ExternalLink, Focus } from 'lucide-react'
 import { Link } from 'react-router-dom'
@@ -27,11 +27,13 @@ import { ChatSettings, SettingsButton } from './ChatSettings'
 import { isGroupKey } from '../../lib/groups'
 import { messageTarget, useMarks, useMarkToggle } from '../../lib/marks'
 import { StarButton } from '../../components/StarButton'
+import { MsgMarkButtons } from '../../components/MsgMarkButtons'
+import { ChatPins } from './ChatPins'
 import { agentLines, gapLabel, ofAgent, producedWords, toSession, type Row } from './data'
-import { paneColumns, readChatsPrefs, storeChatsPrefs, type ChatsPrefs } from './prefs'
+import { USAGE_PREF_KEY, paneColumns, readChatsPrefs, storeChatsPrefs, type ChatsPrefs } from './prefs'
 
 import { t, tn } from '../../i18n/scope/views'
-import { isTypingTarget } from '../../lib/typing'
+import { letter, isTypingTarget } from '../../lib/typing'
 /**
  * /chats — every captured chat, read as a day book.
  *
@@ -71,6 +73,15 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
 
   const [prefs, setPrefs] = useState<ChatsPrefs>(readChatsPrefs)
   const applyPrefs = (p: ChatsPrefs) => { setPrefs(p); storeChatsPrefs(p) }
+  // The agent page's reader may change "usage" on this page too: follow it.
+  useEffect(() => {
+    const on = (e: Event) => {
+      const d = (e as CustomEvent<{ key: string; value: string | null }>).detail
+      if (d?.key === USAGE_PREF_KEY) setPrefs((p) => (p.usage === (d.value !== 'off') ? p : { ...p, usage: d.value !== 'off' }))
+    }
+    window.addEventListener('sp:pref', on)
+    return () => window.removeEventListener('sp:pref', on)
+  }, [])
   const [settings, setSettings] = useState(false)
 
   const [scope, setScope] = useState<Scope>(() => {
@@ -193,13 +204,28 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
   const onKeyRef = useRef<(e: KeyboardEvent) => void>(() => {})
   onKeyRef.current = (e: KeyboardEvent) => {
     if (isTypingTarget(e)) return
-    if (e.key === 'f' && !e.metaKey && !e.ctrlKey && !e.altKey && cur && !focus) { e.preventDefault(); setFocus(true) }
+    if (letter(e) === 'f' && !e.metaKey && !e.ctrlKey && !e.altKey && cur && !focus) { e.preventDefault(); setFocus(true) }
+    // U shows and hides the tokens line of each reply.
+    if (letter(e) === 'u' && !e.metaKey && !e.ctrlKey && !e.altKey && !e.repeat && cur && !focus) { e.preventDefault(); applyPrefs({ ...prefs, usage: !prefs.usage }) }
   }
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => onKeyRef.current(e)
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
   }, [])
+
+  // The pin, carry and fork buttons on each message: stable, so the reader's
+  // messages are not drawn again on every render (the buttons read the marks).
+  const msgExtra = useCallback((sid: string, n: number, who: 'user' | 'agent', full: string) => {
+    const row = (sessions.find((s) => s.id === sid) ?? cur) as Row | undefined
+    if (!row) return null
+    return (
+      <MsgMarkButtons msg={{
+        agent_id: row.agent_id, turn: n, side: who === 'agent' ? 'reply' : '', project: row.project, session_id: sid,
+        excerpt: full.split('\n').find((l) => l.trim())?.trim().slice(0, 160) ?? '',
+      }} />
+    )
+  }, [sessions, cur])
 
   const { open: openDrawer, drawer } = useDrawer()
   const { open: openTask, modal } = useTaskOpener(cur?.project ?? project)
@@ -306,6 +332,13 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
       )}
 
       {cur && (
+        <ChatPins agentId={cur.agent_id} onGo={(m) => {
+          const known = sessions.some((s) => s.id === m.session_id)
+          setHash({ sel: all || !known ? cur.id : m.session_id, turn: String(m.turn) })
+        }} />
+      )}
+
+      {cur && (
         <div
           className="grid gap-12 min-w-0 h-[72vh] min-h-[420px]"
           style={{ gridTemplateColumns: all ? 'minmax(0, 1fr)' : paneColumns(prefs.width) }}
@@ -380,9 +413,10 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
                     })} />
                 )
               }}
+              msgExtra={msgExtra}
               find={hash.q ?? ''}
               onFind={(v) => setHash({ q: v })}
-              reading={{ size: prefs.chat, md: prefs.md, reverse: prefs.order === 'newest', work: prefs.work }}
+              reading={{ size: prefs.chat, md: prefs.md, reverse: prefs.order === 'newest', work: prefs.work, usage: prefs.usage }}
               extra={(v: Row | ProfileSession) => {
                 // The chat this header speaks for: the open one, or in the
                 // whole history the one in view.

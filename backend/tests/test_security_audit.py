@@ -10,7 +10,6 @@ from __future__ import annotations
 import base64
 import shlex
 import subprocess
-import os
 from pathlib import Path
 
 import pytest
@@ -19,7 +18,7 @@ from fastapi.testclient import TestClient
 from backend import config, gitwork, termlib
 from backend.routers import setup as setup_router
 from backend.server import create_app
-from tests.conftest import git_env
+from tests.conftest import git_env, symlink_or_need
 
 
 @pytest.fixture()
@@ -163,10 +162,13 @@ def test_git_never_runs_what_a_repository_names(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("shell", ["/bin/sh", "/usr/bin/dash", "/usr/bin/fish", "/usr/bin/nu"])
-def test_a_command_typed_into_another_shell_stays_one_command(shell: str) -> None:
-    """A task's text is inside the command; a quote in it must not end it."""
+def test_a_command_typed_into_another_shell_stays_one_command(shell: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A task's text is inside the command; a quote in it must not end it.
+    The macOS and Linux rule, checked on every system: on Windows typed_form
+    hands a command over as built, for the shell it was quoted for."""
+    monkeypatch.setattr(termlib, "WINDOWS", False)
     task = {"id": "tk_1", "title": "it's '; touch /tmp/x; ' done", "description": "a\\'b `c` $(d)"}
-    command = termlib.start_command("claude-code", task)
+    command = termlib.start_command("claude-code", task, family="bash")
     typed = termlib.typed_form(command, shell)
     assert typed.startswith("bash -lc ")
     words = shlex.split(typed)
@@ -247,6 +249,22 @@ def test_an_evidence_image_outside_its_folder_is_not_served(root: Path) -> None:
         assert c.get("/api/tasks/evidence/te_out/file").status_code == 404
 
 
+def test_a_tour_picture_that_links_out_of_its_folder_is_not_served(root: Path, tmp_path: Path) -> None:
+    """A symlink in tour_shots named like a shot was served whatever it
+    pointed at (found by tests/test_local_boundaries.py, 2026-11-10)."""
+    from backend.routers.tour import SHOTS_DIR
+    secret = tmp_path / "secret.png"
+    secret.write_bytes(b"not a shot of this tour")
+    shots = root / SHOTS_DIR
+    shots.mkdir(parents=True)
+    (shots / "real.png").write_bytes(b"\x89PNG\r\n")
+    symlink_or_need(shots / "leak.png", secret)
+    with TestClient(create_app(data_root=root, watch=False)) as c:
+        assert c.get("/api/tour/shot/real.png").status_code == 200
+        r = c.get("/api/tour/shot/leak.png")
+        assert r.status_code == 404 and b"not a shot" not in r.content
+
+
 def test_the_tour_photographs_only_this_computer(client: TestClient) -> None:
     r = client.post("/api/tour/capture", json={"beats": [{"id": "a"}], "base": "https://evil.example"})
     assert r.status_code == 422
@@ -269,11 +287,8 @@ def test_a_socket_from_another_sites_page_is_refused_before_any_route(client: Te
     with pytest.raises(WebSocketDisconnect) as e:
         with client.websocket_connect("/ws/terminal/t1?token=x", headers={"Origin": "http://127.0.0.1:5173"}) as ws:
             ws.receive_bytes()
-    if os.name == "nt":
-        # The route itself answers, with its own 4403: the terminal needs macOS or Linux.
-        assert e.value.reason == "the terminal needs macOS or Linux"
-    else:
-        assert e.value.code != 4403
+    # Every system has the terminal now (Windows: pywinpty): never the route's own 4403.
+    assert e.value.code != 4403, e.value.reason
 
 
 def test_the_page_is_never_drawn_in_another_sites_frame(tmp_path: Path, monkeypatch) -> None:

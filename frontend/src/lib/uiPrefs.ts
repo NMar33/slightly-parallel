@@ -28,15 +28,37 @@ import { useState } from 'react'
 
 import { getJson, postJson } from './getJson'
 
+const PREF_HYDRATE_TIMEOUT_MS = 1500
+
 const PREFIX = 'sp-'
 const OLD_PREFIX = 'merkhet-'
+const PREF_SYNC_DEBOUNCE_MS = 400
 
 const EXCLUDE_PREFIXES = [
   'sp-note-draft:',
   'sp-note-edit:',
   'sp-task-draft:',
+  'sp-aqua-draft:',
   'sp-doc-block-draft:',
   'sp-release-draft:',
+  // The terminal window's health day (features/aqua/app/health): a running
+  // count the page saves every few seconds by itself. Synced, the server's
+  // first copy came back over the live one on every reload, and a new window
+  // started from another window's day (tk_a9306fb1).
+  'sp-term-health-day',
+  // Collapsed messages per terminal (features/terminal/foldStore.ts): a view
+  // of one window's terminals. Synced, the server's first copy came back over
+  // the live one on reload and the collapses made since were lost.
+  'sp-term-folds',
+  // Terminal selection belongs to this window's browser profile. A server
+  // copy would overwrite later choices and leak them into other profiles.
+  'sp-aqua-active',
+  'sp-aqua-workspace',
+  'sp-aqua-ws-tabs',
+  'sp-aqua-tab-order',
+  // Sidebar/window placement belongs to this desktop profile.
+  'sp-aqua-sidebar-mode',
+  'sp-aqua-window-layout',
 ]
 
 export function isSyncable(key: string): boolean {
@@ -91,7 +113,7 @@ function queue(key: string, value: string | null): void {
   if (!isSyncable(key)) return
   pending[key] = value
   if (timer) clearTimeout(timer)
-  timer = setTimeout(flush, 400)
+  timer = setTimeout(flush, PREF_SYNC_DEBOUNCE_MS)
 }
 
 /**
@@ -127,7 +149,7 @@ export function removePref(key: string): void {
  * backend must never blank the UI, so the fetch races a short timeout and
  * every failure resolves to "use the cache as-is".
  */
-export async function hydratePrefs(timeoutMs = 1500): Promise<void> {
+export async function hydratePrefs(timeoutMs = PREF_HYDRATE_TIMEOUT_MS): Promise<void> {
   adoptOldKeys()
   try {
     const data = await Promise.race([
@@ -136,9 +158,14 @@ export async function hydratePrefs(timeoutMs = 1500): Promise<void> {
     ])
     if (!data) return
     const server = data?.prefs && typeof data.prefs === 'object' ? data.prefs : {}
+    const stale: Record<string, null> = {}
     for (const [k, v] of Object.entries(server)) {
+      // A key that stays in the browser: a copy the server kept from before
+      // is never written over the browser's own, and goes from the server.
+      if (k.startsWith(PREFIX) && !isSyncable(k)) { stale[k] = null; continue }
       try { localStorage.setItem(k, String(v)) } catch { /* quota */ }
     }
+    if (Object.keys(stale).length > 0) void postJson('/api/prefs', { values: stale }).catch(() => { /* next boot retries */ })
     // The server's copy may still be under the old prefix: adopted now,
     // the new keys go up with the orphans below.
     adoptOldKeys()

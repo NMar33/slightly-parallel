@@ -5,8 +5,12 @@
 # fastapi 0.132 is the first release with strict_content_type.
 fastapi>=0.132,<1
 uvicorn[standard]>=0.32,<1
+websockets>=15,<18
 duckdb>=1.2,<2
 watchdog>=5.0,<7
 pydantic>=2.9,<3
 PyYAML>=6.0,<7
 psutil>=6.0,<8
+# Windows ConPTY. Newer releases can steal Windows wake-ups during teardown.
+# https://github.com/andfoy/winpty-rs/issues/152
+pywinpty==3.1.0 ; sys_platform == "win32"

@@ -38,9 +38,15 @@ export async function saveSettings(
   values: Record<string, number | boolean | string>,
 ): Promise<void> {
   await postJson('/api/settings', { values })
+  try {
+    const channel = new BroadcastChannel(SETTINGS_CHANNEL)
+    channel.postMessage(null)
+    channel.close()
+  } catch { /* windows can still reload settings on focus */ }
 }
 
 export const SETTINGS_QUERY_KEY = ['settings'] as const
+export const SETTINGS_CHANNEL = 'sp-settings'
 
 /** All settings as a flat key→value map (undefined while loading). */
 export function useSettingsValues(): Record<string, number | boolean | string> | undefined {
@@ -125,7 +131,11 @@ const FRESHNESS_QUERY_KEY = ['freshness'] as const
 export function areasOf(key: readonly unknown[]): string[] | null {
   const [head, second] = key
   if (head === 'session-turns' || head === 'chat') return ['chats']
-  if (head === 'scans-page') return ['scans']
+  if (head === 'scans-page') return ['scans', 'chats']   // its rows carry agent names
+  // A core's ledgers land in "rest"; its linked tasks and their events in "tasks".
+  if (head === 'cores' || head === 'core') return ['rest', 'tasks']
+  // Publish: the cards are kept entries ("rest"), their tasks, commits and images task data.
+  if (head === 'publish' || head === 'publish-card') return ['rest', 'tasks']
   if (head === 'lens') {
     if (second === 'sessions') return ['chats']
     if (second === 'scans' || second === 'files' || second === 'architecture') return ['scans']
@@ -152,7 +162,7 @@ export function areasOf(key: readonly unknown[]): string[] | null {
     || (typeof head === 'string' && head.startsWith('time-'))) return ['tasks']
   if (head === 'visions' || head === 'rules' || head === 'problems' || head === 'entrypoints' || head === 'skills'
     || head === 'artifacts' || head === 'standups-page' || head === 'standups-calendar' || head === 'standups'
-    || head === 'decisions-page' || head === 'prompt-library' || head === 'integrate' || head === 'reason'
+    || head === 'decisions-page' || head === 'prompt-library' || head === 'integrate' || head === 'reason' || head === 'notes'
     || head === 'tour') return ['rest']
   // Constants of the server's code: no write ever changes them.
   if (head === 'story-templates') return []

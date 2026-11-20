@@ -41,7 +41,7 @@ export const GUIDE_PAGES: GuidePage[] = [
     route: '/agent/:id',
     title: t('Agent'),
     text:
-      t('One agent. Its name and project are at the top; the sections are listed on the left: overview, chats, files, decisions, tasks, features & fixes, links and subagents. The arrows open the previous and next agent of the same project. The open section is kept in the URL.'),
+      t('One agent. Its name and project are at the top; the sections are listed on the left: overview, chats, files, decisions, tasks, features & fixes, links and subagents, and helpers when it started any. The arrows open the previous and next agent of the same project. The open section is kept in the URL.'),
   },
   {
     route: '/architecture',
@@ -187,6 +187,18 @@ export const GUIDE_PAGES: GuidePage[] = [
       t('Everything you marked important, in three sections: messages, agents and tasks. Type #important in a message to mark it, its agent and the task it names; #important-agent, #important-task or #important-message marks only one. You can also click ★ on the board, on agent cards and in the chat reader. A task\'s ★ is the same star as on the board.'),
   },
   {
+    route: '/pins',
+    title: t('Pins'),
+    text:
+      t('The messages you marked to do something with later, in three lists. #pin: a message to come back to; the agent reads it again when you say "go back to the pin". #carry: after a context compaction the agent is given the message back whole, with its reply. #carry-brief: the agent writes a short brief of it now, and the brief is given back instead. #fork-later: work another agent could take later, with the command that starts a copy of that chat with the message as its first prompt, and a state you set. Each tag is also a button on every message in the chat reader.'),
+  },
+  {
+    route: '/notes',
+    title: t('Notes'),
+    text:
+      t('Long texts agents wrote for you instead of a long reply or a file: context for later, a text to paste, a review with pictures, a plan for helpers, a report, the steps only you can do. Read them one after another, or as tiles shelved by what you do. Tick the steps, pick an answer to a choice, copy a text: the agent reads your ticks and answers back. A task\'s notes also show in its window.'),
+  },
+  {
     route: '/stats',
     title: t('Statistics'),
     text:
@@ -209,6 +221,19 @@ export const GUIDE_PAGES: GuidePage[] = [
     title: t('Monitor'),
     text:
       t('This computer\'s CPU, memory, disk, network, connection and temperature, read every few seconds. Unusual readings are saved as events with the processes running at that moment; readings are thinned out as they age, events are kept longer. The switch turns monitoring off; Settings set what is read, how often, and what counts as unusual. Under the charts, the server itself: uptime, memory, whether every data file was read, reloads, capture and backups, the request time per path and the log by level. One button copies that section as text for an AI.'),
+  },
+  {
+    route: '/usage',
+    title: t('Usage'),
+    text:
+      t('The tokens your agents used and how much of each plan\'s limits is used. At the top, the 5-hour and weekly limit of Claude Code and Codex, with when each resets; the mark on a bar is even pace. Then the totals against your usual day, a table by tool and model (click a row to narrow the lists), and the chats and tasks that used the most. New counts tokens read for the first time, cache those read again from cache. In a chat, the numbers of a reply show on its row; the gear on the Chats page shows or hides them.'),
+  },
+  {
+    route: '/publish',
+    title: t('Publish'),
+    command: '#publish',
+    text:
+      t('What shipped and is worth telling. Type #publish with your text, or "#publish about X" for the agent to write it; the agent adds the context and attaches the tasks, commits, files and screenshots. #publish pu_… adds to a card. On the right, the documents you make: a release note, a post, a video script, each in versions. Press a number or drag a card onto a tab to place it there. Each card shows its life: the original, the edits and the documents it went into.'),
   },
   {
     route: '/backups',

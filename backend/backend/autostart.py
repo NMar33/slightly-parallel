@@ -32,6 +32,8 @@ NAME = "Slightly Parallel"
 SLUG = "slightly-parallel"
 LABEL = "dev.slightly-parallel.server"
 KINDS = ("autostart", "shortcut")
+DESKTOP_TRUST_TIMEOUT_S = 10
+WINDOWS_SHORTCUT_TIMEOUT_S = 30
 
 
 def platform_key(plat: str | None = None) -> str:
@@ -135,7 +137,7 @@ def _trust(path: Path) -> None:
     gio = shutil.which("gio")
     if gio:
         subprocess.run([gio, "set", str(path), "metadata::trusted", "true"],
-                       capture_output=True, timeout=10, check=False)
+                       capture_output=True, timeout=DESKTOP_TRUST_TIMEOUT_S, check=False)
 
 
 def _launch_agent(root: Path, python: str) -> bytes:
@@ -148,6 +150,9 @@ def _launch_agent(root: Path, python: str) -> bytes:
         "AbandonProcessGroup": True,
         "StandardOutPath": str(root / ".sp" / "autostart.log"),
         "StandardErrorPath": str(root / ".sp" / "autostart.log"),
+        # launchd gives no shell PATH: without Homebrew's folders a server
+        # started at login found neither tmux, node nor claude.
+        "EnvironmentVariables": {"PATH": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"},
     })
 
 
@@ -173,6 +178,9 @@ def _windowless(python: str) -> str:
 def _windows_startup_cmd(root: Path, python: str) -> str:
     return (
         "@echo off\r\n"
+        # The file is UTF-8 and cmd reads a batch file in the OEM code page:
+        # a user folder with a non-ASCII letter started nothing, silently.
+        "chcp 65001 >nul\r\n"
         f'cd /d "{root}"\r\n'
         f'start "" /b "{_windowless(python)}" "{root / "sp.py"}" up\r\n'
     )
@@ -204,7 +212,7 @@ def _powershell(script: str) -> str:
     script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; " + script
     done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
                           capture_output=True, text=True, encoding="utf-8", errors="replace",
-                          timeout=30, check=False)
+                          timeout=WINDOWS_SHORTCUT_TIMEOUT_S, check=False)
     if done.returncode != 0:
         raise OSError(done.stderr.strip() or "PowerShell refused")
     return done.stdout.strip().splitlines()[-1]

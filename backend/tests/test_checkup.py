@@ -73,6 +73,9 @@ def test_a_guessed_chat_is_unknown_not_a_concern(client: TestClient, monkeypatch
     assert sure["status"] == "concern" and sure["title"].startswith("No message recorded in this chat for")
     assert checkup.mcp(True, "folder")["title"] == "MCP answers this caller"
     assert checkup.mcp(True, "process")["title"] == "MCP answers from this chat"
+    # A Codex chat named by its own thread (tk_49aa81aa) is as sure as its process.
+    assert checkup.this_chat(store, "cc-other001", now, "thread")["status"] == "concern"
+    assert checkup.mcp(True, "thread")["title"] == "MCP answers from this chat"
 
 
 def test_every_reason_a_check_can_give_has_a_recipe_that_says_who_acts() -> None:
@@ -108,10 +111,10 @@ def test_a_recipe_is_served_by_its_reason(client: TestClient) -> None:
 
 def test_the_hook_checked_is_the_one_of_this_chats_tool(monkeypatch, tmp_path: Path) -> None:
     """A folder wired for Claude Code only is not fine for a Codex chat."""
-    from backend.routers import setup
-    monkeypatch.setattr(setup, "_integration_status", lambda p: "fresh")
-    monkeypatch.setattr(setup, "_missing_hook_scripts", lambda p: [])
-    monkeypatch.setattr(setup, "_tools_wired", lambda p: {"claude": True, "codex": False, "opencode": False, "cursor": False})
+    from backend import folderstate
+    monkeypatch.setattr(folderstate, "integration_status", lambda p: "fresh")
+    monkeypatch.setattr(folderstate, "missing_hook_scripts", lambda p: [])
+    monkeypatch.setattr(folderstate, "tools_wired", lambda p: {"claude": True, "codex": False, "opencode": False, "cursor": False})
     hooks = lambda aid: next(f for f in checkup.integration("alpha", str(tmp_path), aid) if f["id"] == "hooks")  # noqa: E731
     assert hooks("cc-1234abcd")["status"] == "ok"
     codex = hooks("codex-1234abcd")

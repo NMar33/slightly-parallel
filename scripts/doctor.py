@@ -38,15 +38,21 @@ from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Iterable
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "backend"))
+from backend.data_root import home_data_root, named_data_root, read_data_root_env  # noqa: E402
+from backend.server_address import DEFAULT_PORT  # noqa: E402
+
 # ---------------------------------------------------------------------------
 # Defaults + constants
 # ---------------------------------------------------------------------------
 
+
+_HOME_ROOT = home_data_root()
 DEFAULT_AGENTS_ROOT = Path(
-    os.environ.get("SP_DATA_ROOT")
-    or os.environ.get("SCAN_DATA_ROOT")
-    or os.environ.get("DATA_ROOT")
-    or Path(__file__).resolve().parents[1] / "fixtures"
+    named_data_root(os.environ)
+    or read_data_root_env(REPO_ROOT / ".env")
+    or (_HOME_ROOT if _HOME_ROOT.is_dir() else Path(__file__).resolve().parents[1] / "fixtures")
 ).expanduser()
 # The repository this script sits in — it used to be hard-coded to a sibling
 # folder named "mvp" that no longer exists, so every run warned about a venv
@@ -68,7 +74,7 @@ ACTIVITY_REQUIRED_ANY = [
 
 YYMMDD_RE = re.compile(r"^\d{4}-\d{2}$")  # e.g. 2608-06
 
-DASHBOARD_PORT = 8123
+DASHBOARD_PORT = DEFAULT_PORT
 
 # ---------------------------------------------------------------------------
 # Finding model

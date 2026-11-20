@@ -29,9 +29,11 @@ import { ResurfaceRow } from './editor/Resurface'
 import { ThenSteps } from './editor/ThenSteps'
 import { SprintPicker, useSprintChoice } from './editor/Sprint'
 import { useMilestone } from './editor/milestone'
+import { useTaskCoreField } from './editor/cores'
 import { EditorFooter } from './editor/Footer'
 import { TaskLinks } from './editor/Links'
 import { TaskStory } from './editor/Story'
+import { TaskNotesSection } from '../../notes/page/TaskNotesSection'
 import { TaskEventsTimeline, TaskMentions } from './editor/History'
 import type { Asking } from './editor/types'
 import { t, tn } from '../../../i18n/scope/project'
@@ -45,13 +47,17 @@ import { t, tn } from '../../../i18n/scope/project'
  */
 
 export function TaskAddModal({
-  projectCode, boardProjects, initialStatus, initialAssignee, initialSprint, initialDue, initialTitle, existingTask, onClose, onSaved, onOpenOther, onLinksChanged, onRelease,
+  projectCode, boardProjects, initialStatus, initialAssignee, initialSprint, initialDue, initialTitle, initialDescription, initialCores, existingTask, onClose, onSaved, onOpenOther, onLinksChanged, onRelease,
 }: {
   projectCode: string
+  /** A core's page asked for a task: it belongs to that core. */
+  initialCores?: string[]
   /** The calendar opened the window on a day: the new task is due then. */
   initialDue?: string
   /** A quick-add line asked for a task: its words become the title. */
   initialTitle?: string
+  /** Start a new task with the supplied text, independently of the board's task draft. */
+  initialDescription?: string
   /** A sprint filter was active on the board: new tasks join that block. */
   initialSprint?: string
   /** Links section: open another task (the host swaps the editor). */
@@ -82,7 +88,9 @@ export function TaskAddModal({
   const [evidenceRequired, setEvidenceRequired] = useState(() =>
     existingTask ? existingTask.evidence_required === 'yes' : readModalPrefs().evidenceNew)
   const [evidencePromptId, setEvidencePromptId] = useState(existingTask?.evidence_prompt ?? '')
-  const [priority, setPriority] = useState(existingTask?.priority ?? 'med')
+  // An existing task keeps its priority as it is (none included): the box
+  // showed "high" for a task with none, and a save wrote that in.
+  const [priority, setPriority] = useState(existingTask ? (existingTask.priority ?? '') : 'med')
   const [impact, setImpact] = useState(existingTask?.impact ?? '')
   const [effort, setEffort] = useState(existingTask?.effort ?? '')
   const [tokens, setTokens] = useState(existingTask?.tokens ?? '')
@@ -128,11 +136,15 @@ export function TaskAddModal({
   // takes the comma list and the options are grouped by project.
   const milestoneProject = Array.from(new Set([existingTask?.project || projects[0] || projectCode, ...projects, ...(boardProjects ?? [])].filter(Boolean))).join(',')
   const { milestones, milestoneId, setMilestoneId, syncMilestone } = useMilestone(milestoneProject, existingTask)
+  const { coreOptions, cores, setCores, syncCores } = useTaskCoreField(existingTask?.project || projects[0] || projectCode, existingTask, initialCores)
   const [assignee, setAssignee] = useState(existingTask?.assignee ?? initialAssignee ?? '')
   const [dueDate, setDueDate] = useState(existingTask?.due_date ?? initialDue ?? '')
   const [tags, setTags] = useState(existingTask?.tags ?? '')
-  const [body, setBody] = useState('')
+  const [body, setBody] = useState(isEdit ? '' : (initialDescription ?? ''))
   const [bodyLoaded, setBodyLoaded] = useState(!isEdit)
+  // The text as it was read: sent back only when it changed, so a save of
+  // the title alone does not re-upload the text or log an edit of it.
+  const [loadedText, setLoadedText] = useState('')
   // The description as stored, with every round it already holds; `body`
   // is only the round being written. Splitting them is what lets the next
   // round be added without retyping — or disturbing — the earlier ones.
@@ -142,18 +154,19 @@ export function TaskAddModal({
   // New task: title and description autosave locally until saved, so a
   // closed popup or a reload does not lose a long description.
   const taskDraftKey = `sp-task-draft:${projectCode}`
+  const useBoardDraft = !isEdit && initialDescription === undefined
   const [draftRestored, setDraftRestored] = useState(false)
   useEffect(() => {
-    if (isEdit) return
+    if (!useBoardDraft) return
     const d = readDraft<{ title: string; body: string }>(taskDraftKey)
     if (d && (d.title || d.body)) { setTitle(d.title || ''); setBody(d.body || ''); setDraftRestored(true) }
     // Restored once, when the window opens; the draft written after is this window's own.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   useEffect(() => {
-    if (isEdit) return
+    if (!useBoardDraft) return
     if (title.trim() || body.trim()) writeDraft(taskDraftKey, { title, body })
-  }, [title, body, isEdit, taskDraftKey])
+  }, [title, body, useBoardDraft, taskDraftKey])
   const [err, setErr] = useState<string | null>(null)
   const [readErr, setReadErr] = useState<string | null>(null)
 
@@ -177,6 +190,7 @@ export function TaskAddModal({
         const ts: Turn[] = Array.isArray(d.turns) ? d.turns : []
         setSrcTurns(ts)
         setBody(ts.length ? ts[ts.length - 1].text : '')
+        setLoadedText(ts.length ? ts[ts.length - 1].text : '')
         setNewTurn(false)
         setBodyLoaded(true)
       })
@@ -241,10 +255,14 @@ export function TaskAddModal({
         const kept = newTurn ? (srcTurns[srcTurns.length - 1]?.text ?? '') : body.trim()
         // A description not read yet (or not readable) is not sent: the
         // empty box would overwrite the stored text.
-        const textPayload = !bodyLoaded || (newTurn && srcTurns.length === 0)
+        const textPayload = !bodyLoaded || (newTurn && srcTurns.length === 0) || kept === loadedText.trim()
           ? {}
           : srcTurns.length > 1 ? { turn: { text: kept } } : { description: kept }
-        await postJson(`/api/tasks/${encodeURIComponent(existingTask.id)}/update`, {
+        // Only what changed goes to the server. Every field went before, so
+        // a title fix sent `status` too, which the server reads as the
+        // operator's verdict (it cleared the agent's report), and it wrote
+        // back stale values over changes made while the window was open.
+        const full: Record<string, string> = {
           title: title.trim(),
           status,
           priority,
@@ -264,8 +282,19 @@ export function TaskAddModal({
           resurface_to: resurfaceTo,
           resurface_every_days: resurfaceEvery,
           remember: remember ? 'yes' : '',
-          ...textPayload,
           projects: projects.join(','),
+        }
+        const was = (k: string) => {
+          const v = (existingTask as unknown as Record<string, unknown>)[k]
+          if (k === 'lane') return String(existingTask.lane || existingTask.assignee || '') || 'unassigned'
+          if (k === 'projects') return String(existingTask.projects || existingTask.project || '')
+          if (k === 'resurface_to') return String(v || 'todo')
+          return v === null || v === undefined ? '' : String(v)
+        }
+        const changed = Object.fromEntries(Object.entries(full).filter(([k, v]) => v !== was(k)))
+        await postJson(`/api/tasks/${encodeURIComponent(existingTask.id)}/update`, {
+          ...changed,
+          ...textPayload,
           actor: OPERATOR_ACTOR,
         })
         if (newTurn && body.trim()) {
@@ -341,7 +370,7 @@ export function TaskAddModal({
         }
       }
       const id = String(made?.id ?? '')
-      if (!isEdit) clearDraft(taskDraftKey)
+      if (useBoardDraft) clearDraft(taskDraftKey)
       if (chain && !isEdit) {
         // Keep the window open for the next one: everything that describes
         // *where* the work sits stays, only the words are cleared.
@@ -360,12 +389,14 @@ export function TaskAddModal({
         setBody('')
         setThenSteps([])
         await syncMilestone([id, ...stepIds])
+        await syncCores([id, ...stepIds])
         setSaving(false)
         onSaved({ keepOpen: true, id })
         titleRef.current?.focus()
         return
       }
       await syncMilestone([id, ...stepIds])
+      await syncCores([id, ...stepIds])
       onSaved({ id })
     } catch (e) {
       setErr(String((e as Error)?.message ?? e))
@@ -392,7 +423,7 @@ export function TaskAddModal({
         {/* Title */}
         <TitleField titleRef={titleRef} title={title} setTitle={setTitle}
           onSave={(chain) => void save(chain)}
-          showDraft={!isEdit && !!(draftRestored || title.trim() || body.trim())}
+          showDraft={useBoardDraft && !!(draftRestored || title.trim() || body.trim())}
           draftRestored={draftRestored}
           onDiscardDraft={() => { clearDraft(taskDraftKey); setTitle(''); setBody(''); setDraftRestored(false) }} />
 
@@ -402,9 +433,9 @@ export function TaskAddModal({
           startNextTurn={startNextTurn} cancelNextTurn={cancelNextTurn}
           minHeight={MODAL_DESC_PX[prefs.desc]} />
 
-        {/* Metadata row: priority + assignee + due + tags */}
+        {/* Metadata row: priority + assignee + due + core + tags */}
         <MetaFields priority={priority} setPriority={setPriority} assignee={assignee} setAssignee={setAssignee}
-          dueDate={dueDate} setDueDate={setDueDate} milestones={milestones} milestoneId={milestoneId}
+          dueDate={dueDate} setDueDate={setDueDate} coreOptions={coreOptions} cores={cores} setCores={setCores} milestones={milestones} milestoneId={milestoneId}
           setMilestoneId={setMilestoneId} tags={tags} setTags={setTags} />
 
         {/* Projects — only when the board spans several; home = the first tick */}
@@ -449,6 +480,7 @@ export function TaskAddModal({
             {prefs.sections.links && (
               <TaskLinks taskId={existingTask.id} projectCode={homeProject} onOpen={(id) => onOpenOther?.(id)} onChanged={onLinksChanged} />
             )}
+            <TaskNotesSection taskId={existingTask.id} />
             {prefs.sections.story && <TaskStory taskId={existingTask.id} />}
             {prefs.sections.history && <TaskEventsTimeline taskId={existingTask.id} />}
             {prefs.sections.chat && <TaskMentions taskId={existingTask.id} />}

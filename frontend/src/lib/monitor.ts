@@ -9,9 +9,13 @@
 import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
+import { toast } from '../components/primitives'
 import { getJson, postJson } from './getJson'
 import { SETTINGS_QUERY_KEY, saveSettings, useSettingsValues } from './settings'
 import { dayMonth } from './months'
+
+const MONITOR_EVENTS_REFETCH_MS = 30_000
+const MONITOR_STORAGE_REFETCH_MS = 60_000
 
 interface Disk { mount: string; used: number; total: number }
 
@@ -154,7 +158,7 @@ export function useMonitorEvents(params: { days?: number; severity?: string; q?:
     queryKey: ['monitor', 'events', qs.toString()],
     queryFn: ({ signal }) => getJson<{ events: MonitorEvent[]; total: number; days?: Record<string, { n: number; worst: Severity }>; watched?: string[] }>(
       `/api/monitor/events?${qs}`, signal),
-    refetchInterval: 30_000,
+    refetchInterval: MONITOR_EVENTS_REFETCH_MS,
     placeholderData: (prev) => prev,
   })
 }
@@ -184,7 +188,7 @@ export function useMonitorStorage() {
     queryKey: ['monitor', 'storage'],
     queryFn: ({ signal }) => getJson<{ file: string; bytes: number; tiers: Record<string, { rows: number; oldest: number }>; events: { rows: number; oldest: number | null } }>(
       '/api/monitor/storage', signal),
-    refetchInterval: 60_000,
+    refetchInterval: MONITOR_STORAGE_REFETCH_MS,
   })
 }
 
@@ -198,6 +202,7 @@ export function useMonitorSettings() {
       void qc.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY })
       void qc.invalidateQueries({ queryKey: ['monitor'] })
     },
+    onError: (e: Error) => toast.error(t('Could not save the monitor setting'), { description: e.message }),
   })
   return { values, save: save.mutate, saving: save.isPending, error: save.error as Error | null }
 }
@@ -207,6 +212,7 @@ export function useSeenAll() {
   return useMutation({
     mutationFn: (id?: number) => postJson(id == null ? '/api/monitor/events/seen' : `/api/monitor/events/${id}/seen`, { actor: 'operator' }),
     onSuccess: () => void qc.invalidateQueries({ queryKey: ['monitor'] }),
+    onError: (e: Error) => toast.error(t('Could not mark the events as seen'), { description: e.message }),
   })
 }
 

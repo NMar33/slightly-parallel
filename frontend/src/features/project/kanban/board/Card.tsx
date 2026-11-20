@@ -14,9 +14,12 @@ import { mentionWho } from '../../mentions'
 import { type Turn } from '../../../tasks/turns'
 import { ReleaseButton } from '../ReleasePrompt'
 import { CopyButton } from '../parts'
-import { DEFAULT_MODAL_PREFS, SELECTION, ageBucket, isQuickWin, normalizeStatus, taskText } from '../model'
-import type { Axis, Glow, LinkInfo, MentionSummary, TaskRow } from '../model'
+import { DEFAULT_MODAL_PREFS, SELECTION, ageBucket, isQuickWin, isToday, normalizeStatus, taskText } from '../model'
+import type { Axis, Folded, Glow, LinkInfo, MentionSummary, TaskRow } from '../model'
+import type { GridProps } from './types'
 import { useEvidenceAsk } from './evidenceAsk'
+import { useCoreTaskIndex } from '../../../architecture/cores/data'
+import { TypeDot } from '../../../architecture/cores/parts'
 import { t, tn } from '../../../../i18n/scope/project'
 
 /**
@@ -73,6 +76,9 @@ export const TaskCard = memo(function TaskCard({
   onRelease?: (t: TaskRow) => void
 }) {
   const evidenceAsk = useEvidenceAsk()
+  // The cores this task belongs to: one read per project, shared by every card.
+  const coreIndex = useCoreTaskIndex(String(task.project || ''))
+  const cores = coreIndex.data?.tasks?.[task.id] ?? []
   // Distinguish click from drag — when a drag actually happened, suppress the click.
   const dragOccurredRef = useRef(false)
   const priority = String(task.priority || '').toLowerCase()
@@ -81,7 +87,8 @@ export const TaskCard = memo(function TaskCard({
     priority === 'med'  ? 'border-l-status-amber' :
     priority === 'low'  ? 'border-l-tertiary' : ''
   const done = normalizeStatus(task.status) === 'done'
-  const tagsList = String(task.tags || '').split(/[,\s]+/).filter(Boolean)
+  // Comma-separated, as the window's field says: a tag with a space in it stays one tag.
+  const tagsList = String(task.tags || '').split(',').map((x) => x.trim()).filter(Boolean)
   const due = task.due_date || ''
   const blocked = (link?.blockedBy ?? []).some((b) => b.open)
   // Just returned: the special color for two days after a scheduled comeback.
@@ -201,6 +208,14 @@ export const TaskCard = memo(function TaskCard({
             <span key={t} className="bg-elevated px-6 py-1 rounded-input">#{t}</span>
           ))}
           {due && <span className="text-status-amber">{t('due')} {due}</span>}
+          {cores.length > 0 && (
+            <span className="inline-flex items-center gap-4 bg-elevated px-6 py-1 rounded-input text-secondary max-w-[160px]"
+              title={t('Core: {names}', { names: cores.map((c) => c.name).join(', ') })}>
+              <TypeDot type={cores[0]!.type} size={7} />
+              <span className="truncate">{cores[0]!.name}</span>
+              {cores.length > 1 && <span className="text-tertiary">+{cores.length - 1}</span>}
+            </span>
+          )}
         </div>
       )}
       {compact && due && (
@@ -305,7 +320,7 @@ export const TaskCard = memo(function TaskCard({
  * the card say there is more; the chip says how far along the queue is and
  * opens it in place.
  */
-export function StackWrap({
+function StackWrap({
   stack, open, onToggle, renderBehind, children,
 }: {
   stack: { behind: TaskRow[]; ordinal: number; total: number }
@@ -349,18 +364,58 @@ export function StackWrap({
   )
 }
 
+type StackCardGrid = Pick<GridProps,
+  'openStacks' | 'toggleStack' | 'linkProps' | 'showDesc' | 'copyMode' | 'multi' | 'axes' | 'today'
+  | 'onCardToday' | 'selection' | 'toggleSelect' | 'onCardEdit' | 'onCardRelease'
+  | 'mentions' | 'noteCounts' | 'evidenceCounts' | 'statusSince'>
+
+export function StackCard({ item, grid, compact }: { item: Folded; grid: StackCardGrid; compact?: boolean }) {
+  const { task, behind, ordinal, total } = item
+  const {
+    openStacks, toggleStack, linkProps, showDesc, copyMode, multi, axes, today, onCardToday,
+    selection, toggleSelect, onCardEdit, onCardRelease, mentions, noteCounts, evidenceCounts, statusSince,
+  } = grid
+  const stackId = task.stack_id || ''
+  return (
+    <StackWrap
+      stack={{ behind, ordinal, total }}
+      open={openStacks.has(stackId)}
+      onToggle={() => toggleStack(stackId)}
+      renderBehind={(tail) => (
+        <TaskCard key={tail.id} task={tail} {...linkProps(tail)} compact showDesc={showDesc}
+          copyMode={copyMode} showProject={multi} axes={axes} today={isToday(tail, today)} onToggleToday={onCardToday}
+          selectedIndex={selection.indexOf(tail.id) + 1 || null} onSelect={toggleSelect} onEdit={onCardEdit} onRelease={onCardRelease}
+        />
+      )}
+    >
+      <TaskCard task={task} today={isToday(task, today)} onToggleToday={onCardToday}
+        selectedIndex={selection.indexOf(task.id) + 1 || null} onSelect={toggleSelect}
+        compact={compact} showDesc={showDesc} copyMode={copyMode} showProject={multi}
+        mention={mentions[task.id]} notesN={noteCounts[task.id]} evidenceN={evidenceCounts[task.id]}
+        agedSince={statusSince[task.id]} axes={axes} {...linkProps(task)} onEdit={onCardEdit} onRelease={onCardRelease}
+      />
+    </StackWrap>
+  )
+}
+
+type TodayCardGrid = Pick<GridProps,
+  'toggleToday' | 'linkProps' | 'copyMode' | 'multi' | 'axes' | 'onCardToday' | 'onCardEdit' | 'onCardRelease'>
+
 /**
  * A card seen a second time in the Today lane — the same task, not a copy.
  * The × drops it from today; the card itself behaves exactly as it does in
  * its home column (drag moves both, click opens, ctrl-click unplans).
  */
-export function TodayShadow({ children, onDrop }: { children: ReactNode; onDrop: () => void }) {
+export function TodayCard({ task, grid }: { task: TaskRow; grid: TodayCardGrid }) {
+  const { toggleToday, linkProps, copyMode, multi, axes, onCardToday, onCardEdit, onCardRelease } = grid
   return (
     <div className="relative group">
-      {children}
+      <TaskCard task={task} {...linkProps(task, true)} compact showDesc={false} copyMode={copyMode}
+        showProject={multi} axes={axes} today onToggleToday={onCardToday} onEdit={onCardEdit} onRelease={onCardRelease}
+      />
       <button
         type="button"
-        onClick={(e) => { e.stopPropagation(); onDrop() }}
+        onClick={(e) => { e.stopPropagation(); void toggleToday(task) }}
         aria-label={t('Remove from today')}
         title={t('Remove from today')}
         className="absolute -top-4 -right-4 h-16 w-16 rounded-pill bg-surface border border-border-default text-10 text-tertiary hover:text-status-red hover:border-status-red opacity-0 group-hover:opacity-100 transition-opacity inline-flex items-center justify-center"
@@ -443,8 +498,14 @@ function ValueChips({
  * the card shows the one an agent would be given now, marked with where
  * it sits in the thread. The whole thread is in the editor.
  */
+/** What a card shows of a text: the start. A 90 000-character paste went into
+ *  the page and the tooltip whole, once per card; the window has it all. */
+export const CARD_TEXT_CHARS = 600
+export const cardText = (text: string): string => (text.length > CARD_TEXT_CHARS ? `${text.slice(0, CARD_TEXT_CHARS).trimEnd()}…` : text)
+
 function CardDesc({ last, turnsN, compact }: { last: Turn | null; turnsN: number; compact?: boolean }) {
   if (!last || !last.text) return null
+  const shown = cardText(last.text)
   return (
     <div className="flex flex-col gap-2 min-w-0">
       {turnsN > 1 && (
@@ -461,9 +522,9 @@ function CardDesc({ last, turnsN, compact }: { last: Turn | null; turnsN: number
           WebkitBoxOrient: 'vertical',
           WebkitLineClamp: compact ? 3 : 6,
         }}
-        title={last.text}
+        title={shown}
       >
-        {last.text}
+        {shown}
       </div>
     </div>
   )

@@ -13,8 +13,16 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+OPERATOR_COOKIE_TIMEOUT_S = 10
+API_REQUEST_TIMEOUT_S = 30
+DOWNLOAD_TIMEOUT_S = 120
+START_PROBE_TIMEOUT_S = 3
+
 REPO = Path(__file__).resolve().parents[2]
 WINDOWS = os.name == "nt"
+#: A key a new user has in their environment, as many do: the server's
+#: report must never show it (stages.server_report).
+PLANTED_KEY = "sk-proj-freshPlanted7f3a91c0e5b24d68aa"
 
 
 @dataclass
@@ -83,6 +91,7 @@ class Space:
         # Codex finds its home through the system on Windows, not USERPROFILE:
         # CODEX_HOME is what both the server under test and Codex read.
         env["CODEX_HOME"] = str(self.home / ".codex")
+        env["FRESH_PLANTED_API_KEY"] = PLANTED_KEY
         env.update(HOME=str(self.home), SP_PORT=str(self.port), SHELL="/bin/sh",
                    # git in the sample project and in the clone needs an author
                    GIT_AUTHOR_NAME="Fresh User", GIT_AUTHOR_EMAIL="fresh@example.com",
@@ -105,14 +114,17 @@ def _operator_cookie(url: str) -> str:
     base = "/".join(url.split("/")[:3])
     if base not in _COOKIES:
         req = urllib.request.Request(base + "/api/health", headers={"Sec-Fetch-Site": "same-origin"})
-        with urllib.request.urlopen(req, timeout=10) as r:
+        with urllib.request.urlopen(req, timeout=OPERATOR_COOKIE_TIMEOUT_S) as r:
             _COOKIES[base] = (r.headers.get("Set-Cookie") or "").split(";", 1)[0]
     return _COOKIES[base]
 
 
-def http(url: str, body: dict | None = None, timeout: float = 30) -> Any:
+def http(url: str, body: dict | None = None, timeout: float = API_REQUEST_TIMEOUT_S) -> Any:
     data = json.dumps(body).encode() if body is not None else None
-    headers = {"Content-Type": "application/json", "Cookie": _operator_cookie(url)} if data else {}
+    # The cookie on every request, a read too: the run stands in for the
+    # person at the browser, and the terminal's state is handed only to
+    # the operator's pages.
+    headers = {"Cookie": _operator_cookie(url), **({"Content-Type": "application/json"} if data else {})}
     req = urllib.request.Request(url, data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         raw = r.read()
@@ -120,6 +132,13 @@ def http(url: str, body: dict | None = None, timeout: float = 30) -> Any:
         return json.loads(raw)
     except ValueError:
         return raw.decode("utf-8", "replace")
+
+
+def fetch_bytes(url: str, timeout: float = DOWNLOAD_TIMEOUT_S) -> bytes:
+    """A file the page downloads (a backup), as it comes."""
+    req = urllib.request.Request(url, headers={"Cookie": _operator_cookie(url)})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
 
 
 def get(space: Space, path: str) -> Any:
@@ -132,7 +151,7 @@ def wait_for(space: Space, path: str, seconds: float, alive=lambda: True) -> boo
         if not alive():
             return False
         try:
-            http(space.url + path, timeout=3)
+            http(space.url + path, timeout=START_PROBE_TIMEOUT_S)
             return True
         except (urllib.error.URLError, OSError, ValueError):
             time.sleep(1)

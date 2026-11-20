@@ -203,15 +203,36 @@ ENTITIES: dict[str, Entity] = {
             mutable=("category", "impact", "effort", "tags"),
         ),
         _e(
-            # An entry point: the way into a topic — what it is, where its
-            # files and links are, how to run it, where the work stopped,
-            # what comes next. Kept from a #entrypoint message; the agent
-            # writes the text, in versions. Open until the topic is done.
+            # A publish card: a message the operator tagged #publish — what
+            # shipped and is worth telling. Kept as typed; the operator's
+            # edits of its text are its versions (keeplib). The Publish page
+            # (publishlib.py) places cards into documents.
+            "publish", "publish.csv", "publish_details", "pu_",
+            (
+                "id", "created_date", "created_time", "project", "agent_id",
+                "l1", "md_ref", "source", "session_id", "source_turn", "versions_n",
+                "tags", "archived_at",
+            ),
+            ints=("source_turn", "versions_n"),
+            mutable=("tags",),
+            list_key="publish",
+        ),
+        _e(
+            # An entry point: the outside of a project — a topic the
+            # operator opens and comes back to, with its ways in, the feed
+            # of where it stopped and the screenshots (entrypointlib.py).
+            # Kept from a #entrypoint message; the agent writes the record
+            # (What, Where, How, State, Next), in versions. `topic` is its
+            # name; `state` active · paused · dead (`status` open/closed is
+            # kept beside it for older readers); `no_project` marks a thing
+            # filed under Slightly Parallel's own project; `home` the folder
+            # an agent starts in.
             "entrypoint", "entrypoints.csv", "entrypoint_details", "ep_",
             (
                 "id", "created_date", "created_time", "project", "agent_id",
                 "l1", "topic", "status", "md_ref", "source", "session_id",
                 "source_turn", "versions_n", "tags", "archived_at",
+                "state", "no_project", "home",
             ),
             ints=("source_turn", "versions_n"),
             mutable=("topic", "status", "tags"),
@@ -324,12 +345,20 @@ ENTITIES: dict[str, Entity] = {
             ),
             headline_field="title",
         ),
+        # Notes: the long texts agents write for the operator (notelib.py).
+        # The first eight columns are the old library lens's; the rest came
+        # with the Notes page (tk_3e544086) and are added to an old header
+        # on the first write. Versions, pictures and the operator's marks
+        # are ledgers of their own (NOTE_*_COLUMNS below).
         _e(
             "note", "notes.csv", "note_details", "nt_",
             (
                 "id", "created_date", "created_time", "project", "agent_id",
                 "title", "tags", "md_ref",
+                "kind", "task_id", "entrypoint_id", "replaces", "versions_n",
+                "updated_at", "updated_by", "archived_at",
             ),
+            ints=("versions_n",),
             headline_field="title",
         ),
         # The prompt library. Rows are harvested from the chat logs by
@@ -530,10 +559,139 @@ MILESTONE_COLUMNS: tuple[str, ...] = (
 MILESTONE_STATUSES: tuple[str, ...] = ("planned", "active", "reached", "dropped")
 MILESTONE_TASK_COLUMNS: tuple[str, ...] = ("id", "milestone_id", "task_id", "created_at", "actor")
 
+# Cores (corelib.py): the program's core elements, named by the operator,
+# each with its story (notes) and what is attached to it (links).
+CORE_COLUMNS: tuple[str, ...] = (
+    "id", "project", "name", "type", "reason", "status", "position",
+    "tracking_on", "tracking_until", "created_at", "updated_at", "actor", "off_at",
+)
+CORE_TYPES: tuple[str, ...] = (
+    "capability", "feature", "interface", "store", "integration", "internals", "workflow", "experiment",
+)
+CORE_STATUSES: tuple[str, ...] = ("view", "off")
+# A note: the operator's text as typed (text) and the agent's comment; who
+# wrote it; kind founding (the #core-new message) · note (#core-note) ·
+# auto (an agent's one line on finishing work, tracking on); approval.
+CORE_NOTE_COLUMNS: tuple[str, ...] = (
+    "id", "core_id", "at", "author", "kind", "text", "comment",
+    "task_id", "session_id", "turn", "approved_at", "approved_by",
+)
+# A link: task · anchor (file or file:symbol) · map (a map row's name) ·
+# release · vision · decision · message (agent_id#turn).
+CORE_LINK_COLUMNS: tuple[str, ...] = ("id", "core_id", "kind", "target", "note", "at", "actor")
+# What happened to a core itself, for its history: created · tracking_on
+# (value: the end date, or empty for none) · tracking_off · off · view.
+CORE_EVENT_COLUMNS: tuple[str, ...] = ("id", "core_id", "at", "kind", "value", "actor")
+
+# Entry points (entrypointlib.py): the ways in of a topic, the feed of
+# where it stopped, the screenshots of its ways in, and the topic of a task.
+# A way in: kind page · site · app · file · folder · script · artifact.
+ENTRYPOINT_WAY_COLUMNS: tuple[str, ...] = (
+    "id", "entrypoint_id", "name", "kind", "url", "path", "command", "folder", "port",
+    "note", "position", "created_at", "updated_at", "actor", "removed_at",
+)
+ENTRYPOINT_WAY_KINDS: tuple[str, ...] = ("page", "site", "app", "file", "folder", "script", "artifact")
+ENTRYPOINT_STATES: tuple[str, ...] = ("active", "paused", "dead")
+# A message of "where it stopped": the operator's or an agent's (author).
+ENTRYPOINT_STOP_COLUMNS: tuple[str, ...] = (
+    "id", "entrypoint_id", "at", "author", "text", "task_id", "removed_at", "turn",
+)
+# A screenshot of a way in: the file under entrypoint_shots/<ep>/, the chat
+# it was taken in (agent_id), and the shot it replaced.
+ENTRYPOINT_SHOT_COLUMNS: tuple[str, ...] = (
+    "id", "entrypoint_id", "way_id", "file", "caption", "at", "author", "agent_id",
+    "replaces", "removed_at", "width", "height", "turn",
+)
+# A task's topic: one row per task (an empty entrypoint_id clears it). A
+# ledger, so the task schema stays as it is.
+TASK_TOPIC_COLUMNS: tuple[str, ...] = ("id", "task_id", "entrypoint_id", "at", "actor")
+# An operator's #entrypoint command; the id is the kept id the hook named.
+# ``how``: pending (not chosen yet), name (the exact name of a named topic:
+# a new version at once), chosen (an existing topic the operator chose: a
+# new version), new (a new topic, made when chosen), dropped (the answer
+# chose nothing). ``asked``: written by the version before 2026-11-15 only.
+# ``chosen_at``: when the topic was chosen (the latest chosen writes).
+ENTRYPOINT_COMMAND_COLUMNS: tuple[str, ...] = (
+    "id", "entrypoint_id", "project", "agent_id", "session_id", "turn", "at", "name", "how", "asked",
+    "chosen_at",
+)
+# The question an #entrypoint asks the operator (entrypointask.py): one row
+# per command; ``lines`` the numbered list shown, as JSON; ``state`` offered
+# · question · unclear · chosen · dropped.
+ENTRYPOINT_ASK_COLUMNS: tuple[str, ...] = (
+    "id", "project", "agent_id", "command_turn", "rev", "offered_turn", "offered_at", "proposed", "lines",
+    "state", "answered_turn", "answer", "chosen", "name", "made", "answered_at",
+)
+# Who wrote each version of an entry point's record: the chat (agent_id, or
+# operator) and the command it answered.
+ENTRYPOINT_VERSION_COLUMNS: tuple[str, ...] = ("id", "entrypoint_id", "n", "at", "agent_id", "command_id")
+# Each change of an entry point's name: when, the old name and the new, who
+# (a chat, or operator) and the #entrypoint whose answer gave it.
+ENTRYPOINT_NAME_COLUMNS: tuple[str, ...] = ("id", "entrypoint_id", "at", "old", "new", "agent_id", "command_id")
+
+# A commit linked to a task after the fact (MCP task_commits): the agent's
+# word, the same as a ``Task:`` line in the commit, for one it did not sign.
+COMMIT_LINK_COLUMNS: tuple[str, ...] = ("id", "sha", "task_id", "agent_id", "at", "actor")
+
+# The Publish page (publishlib.py): the operator's documents (a release
+# note, a post …), each in numbered versions, and the cards placed into a
+# version with the text as placed (edited there or not).
+PUBLISH_DOC_COLUMNS: tuple[str, ...] = ("id", "project", "name", "created_at", "actor", "archived_at")
+PUBLISH_VERSION_COLUMNS: tuple[str, ...] = ("id", "doc_id", "n", "at", "actor", "note")
+PUBLISH_ITEM_COLUMNS: tuple[str, ...] = (
+    "id", "doc_id", "version_n", "card_id", "text", "position", "at", "actor", "removed_at",
+)
+# What is attached to a card, stored as it was attached (the server finds
+# nothing by itself): an image (target: its file under publish_images/), a
+# link (the URL), a file (its copy under publish_files/; source: the path it
+# was copied from; size in bytes), a task (tk_…), a note (nt_…) or a commit
+# (target: the sha; source: the repository). By the operator on the page or
+# by the agent (MCP publish_write).
+PUBLISH_ATTACHMENT_COLUMNS: tuple[str, ...] = (
+    "id", "card_id", "kind", "title", "target", "at", "actor", "removed_at", "source", "size",
+)
+# The operator's messages a card carries beyond the one that made it: a
+# `#publish pu_… …` from any chat of the project (from_card empty), or a
+# card merged into this one (from_card: the merged card, hidden while the
+# row stands). The id of an appended message is the keep id of its turn.
+PUBLISH_SOURCE_COLUMNS: tuple[str, ...] = (
+    "id", "card_id", "from_card", "project", "agent_id", "session_id", "turn", "at", "text", "actor", "removed_at",
+)
+# Who wrote each version of a card's text and context (part: text | context).
+PUBLISH_WRITE_COLUMNS: tuple[str, ...] = ("id", "card_id", "part", "n", "at", "actor", "note")
+
+# Notes (notelib.py): what a note is for; each write a version (its text
+# under note_details/<nt>/vNNN.md); its pictures; the operator's ticks,
+# answers and copies, one row per act, the latest per item winning.
+NOTE_KINDS: tuple[str, ...] = ("context", "paste", "review", "plan", "report", "actions")
+NOTE_VERSION_COLUMNS: tuple[str, ...] = ("id", "note_id", "n", "at", "agent_id", "title", "kind", "words", "file")
+NOTE_IMAGE_COLUMNS: tuple[str, ...] = (
+    "id", "note_id", "file", "caption", "at", "agent_id", "width", "height", "removed_at",
+)
+NOTE_MARK_COLUMNS: tuple[str, ...] = ("id", "note_id", "item", "kind", "value", "at", "actor")
+NOTE_COMMENT_COLUMNS: tuple[str, ...] = ("id", "note_id", "item", "text", "at", "version", "section", "label")
+
 # Every append-only ledger that is not a full Entity but still needs a
 # typed view: (view name, csv file, columns).
 LEDGERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
+    ("publish_docs_mutual", "publish_docs.csv", PUBLISH_DOC_COLUMNS),
+    ("publish_versions_mutual", "publish_versions.csv", PUBLISH_VERSION_COLUMNS),
+    ("publish_items_mutual", "publish_items.csv", PUBLISH_ITEM_COLUMNS),
+    ("publish_attachments_mutual", "publish_attachments.csv", PUBLISH_ATTACHMENT_COLUMNS),
+    ("publish_sources_mutual", "publish_sources.csv", PUBLISH_SOURCE_COLUMNS),
+    ("publish_writes_mutual", "publish_writes.csv", PUBLISH_WRITE_COLUMNS),
+    ("entrypoint_ways_mutual", "entrypoint_ways.csv", ENTRYPOINT_WAY_COLUMNS),
+    ("entrypoint_stops_mutual", "entrypoint_stops.csv", ENTRYPOINT_STOP_COLUMNS),
+    ("entrypoint_shots_mutual", "entrypoint_shots.csv", ENTRYPOINT_SHOT_COLUMNS),
+    ("task_topics_mutual", "task_topics.csv", TASK_TOPIC_COLUMNS),
+    ("entrypoint_commands_mutual", "entrypoint_commands.csv", ENTRYPOINT_COMMAND_COLUMNS),
+    ("entrypoint_versions_mutual", "entrypoint_versions.csv", ENTRYPOINT_VERSION_COLUMNS),
+    ("cores_mutual", "cores.csv", CORE_COLUMNS),
+    ("core_notes_mutual", "core_notes.csv", CORE_NOTE_COLUMNS),
+    ("core_links_mutual", "core_links.csv", CORE_LINK_COLUMNS),
+    ("core_events_mutual", "core_events.csv", CORE_EVENT_COLUMNS),
     ("task_events_mutual", "task_events.csv", TASK_EVENT_COLUMNS),
+    ("commit_links_mutual", "commit_links.csv", COMMIT_LINK_COLUMNS),
     ("task_links_mutual", "task_links.csv", TASK_LINK_COLUMNS),
     ("agent_links_mutual", "agent_links.csv", AGENT_LINK_COLUMNS),
     ("task_notes_mutual", "task_notes.csv", TASK_NOTE_COLUMNS),
@@ -546,4 +704,8 @@ LEDGERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("calendar_entries_mutual", "calendar_entries.csv", CALENDAR_ENTRY_COLUMNS),
     ("milestones_mutual", "milestones.csv", MILESTONE_COLUMNS),
     ("milestone_tasks_mutual", "milestone_tasks.csv", MILESTONE_TASK_COLUMNS),
+    ("note_versions_mutual", "note_versions.csv", NOTE_VERSION_COLUMNS),
+    ("note_images_mutual", "note_images.csv", NOTE_IMAGE_COLUMNS),
+    ("note_marks_mutual", "note_marks.csv", NOTE_MARK_COLUMNS),
+    ("note_comments_mutual", "note_comments.csv", NOTE_COMMENT_COLUMNS),
 )

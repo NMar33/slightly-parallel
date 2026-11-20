@@ -15,17 +15,20 @@ to stamp on entries — agents stop carrying identity by hand.
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
 from ..db import ViewStore
-from ..hookshared import process_started
+from ..hookshared import process_started, session_key
 from .deps import etag_for, get_store, json_response, maybe_304
 from ..entities import ENTITIES
+from ..tasklib import AGENT_TAGS
 from .. import entry_fields
 from ..mcp import TOOLS as _MCP_TOOLS
+from ..entitylib import AGENT_CREATE_REFUSED
 from .lenses import ENUM_FIELDS, HEADLINE_REQUIRED, OPERATOR_ONLY
 from .architecture import GROUPS as _ARCH_GROUPS, OPS as _ARCH_OPS
 
@@ -43,7 +46,7 @@ _WHEN = {
     "decision": "A choice was made between alternatives; `alternatives` holds what was rejected and why.",
     "vision": "A product idea worth keeping, not yet a commitment.",
     "problem": "You are blocked — log it before workarounds bury it.",
-    "entrypoint": "The operator wrote #entrypoint: the way into a topic — what, where, how, state, next — written through `interpret`, never as a new entry.",
+    "entrypoint": "The operator wrote #entrypoint: a topic they come back to; its record (what, where, how, state, next) is written through `interpret`, never as a new entry.",
     "file": "The per-path judgment behind a scan: what moved and which moves matter.",
     "architecture": "The form behind a scan: eight groups, each checked or with its changes.",
     "idea": "A thought worth keeping, filed by title.",
@@ -88,7 +91,11 @@ def build_schema() -> dict:
             # the translator's name gate refused every #task.
             fields["description"] = {"type": "string",
                                      "description": "2–6 plain lines: what is wrong or wanted, and where"}
-        refused = OPERATOR_ONLY.get(ent.name)
+            # An agent's tags: the names as text, comma-separated; a list of
+            # the same names is accepted (tasklib.agent_tags).
+            fields["tags"] = {"type": "string", "description": (
+                "1–3 of " + ", ".join(AGENT_TAGS) + ", comma-separated; a list of these names is the same")}
+        refused = OPERATOR_ONLY.get(ent.name) or AGENT_CREATE_REFUSED.get(ent.name)
         lenses.append({
             "name": ent.name,
             "base": ent.list_key.replace("_", "-") if ent.name != "activity" else "activity",
@@ -98,6 +105,9 @@ def build_schema() -> dict:
             # says so in its own line, and the MCP translator keeps it out of
             # the lens list an agent picks from.
             "agent_write": not refused,
+            # Made only by the operator, yet an agent changes some of its
+            # fields (an entry point's topic): update_entry offers it.
+            "agent_update": not OPERATOR_ONLY.get(ent.name),
             "when_to_use": f"Operator only — {refused}." if refused else _WHEN.get(ent.name, ""),
             "fields": fields,
             "headline": headline,
@@ -168,9 +178,15 @@ SESSIONS_DIR = ".sessions"
 
 
 def breadcrumb_path(data_root: Path, cwd: str) -> Path:
+    """The folder's breadcrumb, named by its one spelling (hookshared.folder_key)."""
+    from ..hookshared import folder_digest
+    return data_root / SESSIONS_DIR / f"{folder_digest(cwd)}.json"
+
+
+def _raw_breadcrumb_path(data_root: Path, cwd: str) -> Path:
+    """The name a hook from before round 5 gave it: the path as the tool spelled it."""
     import hashlib
-    digest = hashlib.sha1(cwd.encode("utf-8")).hexdigest()[:12]
-    return data_root / SESSIONS_DIR / f"{digest}.json"
+    return data_root / SESSIONS_DIR / f"{hashlib.sha1(cwd.encode('utf-8')).hexdigest()[:12]}.json"
 
 
 #: How near the shared process must be, in both chains, to be the chat's
@@ -181,7 +197,7 @@ def breadcrumb_path(data_root: Path, cwd: str) -> Path:
 OWN_TOOL_DEPTH = 1
 
 
-def _crumb_by_process(folder: Path, pids: str) -> tuple[dict | None, str]:
+def _crumb_by_process(folder: Path, pids: str, everywhere: bool = False) -> tuple[dict | None, str]:
     """The chat in this folder that shares a parent process with the client,
     and how sure that is: ``process`` when the shared process is near both
     (the chat's own tool), ``shared-parent`` when it is only a common
@@ -195,6 +211,7 @@ def _crumb_by_process(folder: Path, pids: str) -> tuple[dict | None, str]:
     if not chain or not folder.is_dir():
         return None, ""
     best: tuple[tuple[bool, int, float], dict, bool] | None = None
+    matches: list[tuple[dict, list[int]]] = []
     started: dict[int, float | None] = {}
 
     def reused(pid: int, crumb: dict) -> bool:
@@ -205,7 +222,7 @@ def _crumb_by_process(folder: Path, pids: str) -> tuple[dict | None, str]:
         at = float(crumb.get("at") or 0)
         return bool(at and started[pid] and started[pid] > at + 2)
 
-    for file in folder.glob("*.json"):
+    for file in folder.glob("*/*.json" if everywhere else "*.json"):
         try:
             crumb = json.loads(file.read_text(encoding="utf-8"))
             theirs = [int(p) for p in crumb.get("pids") or []]
@@ -214,6 +231,7 @@ def _crumb_by_process(folder: Path, pids: str) -> tuple[dict | None, str]:
         near = next((i for i, pid in enumerate(chain) if pid in theirs and not reused(pid, crumb)), None)
         if near is None:
             continue
+        matches.append((crumb, [p for p in theirs if not reused(p, crumb)]))
         own = near <= OWN_TOOL_DEPTH and theirs.index(chain[near]) <= OWN_TOOL_DEPTH
         # A chat's own tool wins over a guess through a shared terminal,
         # whatever the distances; then the nearest, then the newest.
@@ -222,13 +240,52 @@ def _crumb_by_process(folder: Path, pids: str) -> tuple[dict | None, str]:
             best = (key, crumb, own)
     if best is None:
         return None, ""
+    agent = str(best[1].get("agent_id") or "")
+    if agent.startswith("codex-"):
+        # Codex's shared app-server daemon is above the hook and the MCP
+        # server of every Codex chat: a process two Codex chats share names
+        # neither (a Codex that sends no thread id, an MCP server started
+        # before the fix).
+        pid = chain[best[0][1]]
+        rivals = {str(c.get("agent_id") or "") for c, mine in matches if pid in mine}
+        if len({a for a in rivals if a.startswith("codex-")}) > 1:
+            return None, "ambiguous"
     return best[1], "process" if best[2] else "shared-parent"
+
+
+def _crumb_by_thread(data_root: Path, thread: str) -> dict | None:
+    """The Codex chat whose thread is ``thread``: its own breadcrumb (the
+    hook names it by the thread), else its chat folder, which a subagent's
+    thread has without a breadcrumb. None when no captured chat has it."""
+    crumb: dict | None = None
+    for file in (data_root / SESSIONS_DIR).glob(f"*/{thread}.json"):
+        try:
+            got = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(got, dict) and str(got.get("agent_id") or "").startswith("codex-") and (
+                crumb is None or float(got.get("at") or 0) > float(crumb.get("at") or 0)):
+            crumb = got
+    if crumb is not None:
+        return crumb
+    agent = f"codex-{session_key('codex', thread)}"
+    for meta_path in sorted(data_root.glob(f"projects/*/chats/{agent}/meta.json")):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            at = meta_path.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta, dict) and str(meta.get("session_ref") or "").lower() == thread.lower():
+            return {"agent_id": agent, "project": meta.get("project") or meta_path.parents[2].name,
+                    "session_id": thread, "at": at}
+    return None
 
 
 @router.get("/api/whoami")
 def whoami(
     cwd: str = Query(..., description="the client's working directory"),
     pids: str = Query("", description="the client's parent processes, nearest first"),
+    thread: str = Query("", description="the Codex thread the call came from (its _meta)"),
     store: ViewStore = Depends(get_store),
 ) -> dict:
     """Identity for the session running in ``cwd``.
@@ -239,13 +296,49 @@ def whoami(
     it shares — the nearest one, so two chats in one folder each get their
     own. With no match the newest chat in the folder answers. 404 means no
     captured session runs there.
+
+    Codex runs every chat under one app-server daemon, so processes cannot
+    tell its chats apart: its MCP calls name their ``thread``, which is the
+    chat. A process that several Codex chats share answers 409, never the
+    newest of them.
     """
-    path = breadcrumb_path(store.data_root, cwd)
-    crumb, source = _crumb_by_process(path.with_suffix(""), pids)
-    try:
+    if thread:
+        # A Codex call names its own thread: that chat, or none — never a
+        # guess by folder or by the daemon's processes.
+        crumb = _crumb_by_thread(store.data_root, thread) if re.fullmatch(r"[0-9A-Za-z-]{8,80}", thread) else None
         if crumb is None:
-            crumb, source = json.loads(path.read_text(encoding="utf-8")), "folder"
-    except (OSError, json.JSONDecodeError):
+            raise HTTPException(status_code=404, detail=(
+                f"cannot tell which Codex chat is calling: thread {thread[:80]} has no captured "
+                "chat (its first message not recorded yet, or capture not set up here). "
+                "Tell the user, and write nothing as an agent."))
+        return _identity(crumb, "thread")
+    crumb, source = None, ""
+    for path in dict.fromkeys((breadcrumb_path(store.data_root, cwd), _raw_breadcrumb_path(store.data_root, cwd))):
+        crumb, source = _crumb_by_process(path.with_suffix(""), pids)
+        if source == "ambiguous":
+            break
+        if crumb is None:
+            try:
+                crumb, source = json.loads(path.read_text(encoding="utf-8")), "folder"
+            except (OSError, json.JSONDecodeError):
+                crumb = None
+        if crumb is not None:
+            break
+    if crumb is None and source != "ambiguous":
+        # Nothing for this folder: the chat may run in another spelling of it
+        # or in a subfolder (a chat started there, or a cd). Its own tool
+        # process, shared with this client, still names it; a guess through a
+        # shared terminal does not.
+        crumb, source = _crumb_by_process(store.data_root / SESSIONS_DIR, pids, everywhere=True)
+        if source not in ("process", "ambiguous"):
+            crumb = None
+    if source == "ambiguous":
+        raise HTTPException(status_code=409, detail=(
+            "cannot tell which Codex chat is calling: its processes are the shared Codex "
+            "app-server's, which several Codex chats run under, and the call named no thread. "
+            "Nothing was written or read as this chat; restart Codex (its MCP servers) or "
+            "update it, or tell the user."))
+    if crumb is None:
         raise HTTPException(
             status_code=404,
             detail=(
@@ -255,13 +348,18 @@ def whoami(
                 "set up or failing here. Tell the user, and write nothing as an agent."
             ),
         )
+    return _identity(crumb, source)
+
+
+def _identity(crumb: dict, source: str) -> dict:
     age_min = round((time.time() - float(crumb.get("at") or 0)) / 60)
     return {
         "agent_id": str(crumb.get("agent_id") or ""),
         "project": str(crumb.get("project") or ""),
         "session_id": str(crumb.get("session_id") or ""),
         "age_min": age_min,
-        # How the chat was found: its own tool process (sure), a shared
-        # terminal or shell (a guess), or the newest chat in the folder (a guess).
+        # How the chat was found: its Codex thread or its own tool process
+        # (sure), a shared terminal or shell (a guess), or the newest chat in
+        # the folder (a guess).
         "identity_source": source,
     }

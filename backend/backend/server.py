@@ -46,7 +46,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
-from . import app_settings, backup as backup_engine, logbook
+from .server_address import DEFAULT_PORT
+from . import __version__, app_settings, backup as backup_engine, logbook
 from .csvio import DamagedFile
 from .config import Settings, lan_refusal
 from .db import FIXTURES, ViewStore
@@ -65,10 +66,14 @@ from .routers import (
     core,
     files_extra,
     integrate,
+    entrypoints,
+    notes,
     keep,
     lenses,
     logs,
     marks,
+    messages as messages_routes,
+    pins,
     done,
     undo,
     stats,
@@ -91,10 +96,15 @@ from .routers import (
     timelapse,
     tour,
     terminal,
+    termlog as termlog_routes,
+    termwin as termwin_routes,
     time_tracking,
     evidence,
     calendar,
+    cores,
+    publish,
     story_release,
+    usage,
 )
 from .turns import migrate_task_docs
 from .watcher import Watcher
@@ -115,6 +125,8 @@ def _configure_logging() -> None:
 
 _configure_logging()
 log = logging.getLogger("sp.server")
+
+MIN_GZIP_BODY_BYTES = 2048
 
 
 # ---------------------------------------------------------------------------
@@ -169,10 +181,10 @@ ROOT_TAKEN = ("another Slightly Parallel server is using the data folder {root}.
 def hold_data_root(root: Path) -> Any | None:
     """The open, locked ``server.lock`` of ``root``; None when another
     process holds it."""
-    from .file_safety import _try_lock
+    from .hookshared import try_lock
     root.mkdir(parents=True, exist_ok=True)
     fh = open(root / SERVER_LOCK, "a+", encoding="utf-8")
-    if _try_lock(fh):
+    if try_lock(fh):
         return fh
     fh.close()
     return None
@@ -188,6 +200,23 @@ def _backfill_turn_times(root: Path) -> None:
         log.exception("turn times not backfilled")
 
 
+def _backfill_usage(root: Path) -> None:
+    from .usagebackfill import run_once
+    run_once(root)
+
+
+def _backfill_from_logs(root: Path) -> None:
+    """The start's backfills from the tools' own logs, one after the other
+    in one thread: the helper chats recorded before the hooks marked them
+    (helperbackfill.py) first, so their commands stop acting soonest; the
+    answers' ends; then the tokens of the chats recorded before the hooks
+    kept them (usagebackfill.py)."""
+    from .helperbackfill import run_once as mark_helpers
+    mark_helpers(root)
+    _backfill_turn_times(root)
+    _backfill_usage(root)
+
+
 def _start_watchers(root: Path, store: ViewStore) -> list[Watcher]:
     """Watch a data root: one recursive watcher on the root itself.
 
@@ -197,7 +226,7 @@ def _start_watchers(root: Path, store: ViewStore) -> list[Watcher]:
     two or three rebuilds — and the debounce coalesces the rest.
     """
     (root / "snapshots").mkdir(parents=True, exist_ok=True)
-    watchers = [Watcher(root, on_change=store.rebuild, delay_ms=200, recursive=True)]
+    watchers = [Watcher(root, on_change=store.rebuild, recursive=True)]
     for w in watchers:
         w.start()
     return watchers
@@ -247,6 +276,25 @@ async def _memory_loop() -> None:
         except Exception:  # noqa: BLE001 — a missing line is no reason to stop
             log.exception("memory line not written")
         await asyncio.sleep(logbook.MEMORY_EVERY_S)
+
+
+#: How often a message that waits is tried in its chat's terminal again.
+MESSAGE_TICK_SECONDS = 3.0
+
+
+async def _message_loop(app: FastAPI) -> None:
+    """Messages between agents that could not be typed into their chat's
+    terminal (the operator was typing, the agent showed a menu): tried
+    again, off the request path. A round with nothing waiting is a stat."""
+    from . import msgdeliver
+    while True:
+        await asyncio.sleep(MESSAGE_TICK_SECONDS)
+        try:
+            await asyncio.to_thread(msgdeliver.retry_waiting, app.state.store.data_root)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — one failed round must not end the loop
+            log.exception("waiting messages not tried")
 
 
 async def _backup_loop(app: FastAPI) -> None:
@@ -299,7 +347,11 @@ from .mcp import TOOLS as _MCP_TOOLS  # noqa: E402 — the one tool list
 
 _WRITE_TOOLS = ("write_entry", "update_entry", "task_update", "task_report", "task_evidence",
                 "task_story", "interpret", "skill_draft", "artifact_write", "doc_version",
-                "architecture_page", "map_write", "standup_postpone", "undo_propose", "undo_apply", "undo_restore")
+                "architecture_page", "map_write", "standup_postpone", "undo_propose", "undo_apply", "undo_restore", "task_commits",
+                "task_done", "next_tasks",
+                "core_new", "core_note", "core_attach", "core_off", "publish_attach", "publish_write", "usage_prices_write",
+                "entrypoint_stop", "entrypoint_way", "entrypoint_shot", "entrypoint_ask", "entrypoint_answer",
+                "task_topic", "carry_brief", "note_write", "note_image", "message", "messages")
 assert set(_WRITE_TOOLS) <= set(_MCP_TOOLS), "a write tool named here is not served"
 MCP_REFUSAL = (
     f"agents write through the Slightly Parallel MCP tools ({', '.join(_WRITE_TOOLS)}), not by HTTP. "
@@ -325,11 +377,25 @@ _MCP_WRITE_PATHS = (
     r"/api/artifacts/[^/]+/write",
     r"/api/docs/[^/]+/versions",
     r"/api/skills/[^/]+/draft",
-    r"/api/tasks/[^/]+/(update|report|evidence|story)",
+    r"/api/tasks/[^/]+/(update|report|evidence|story|commits)",
     r"/api/standups/(claim|postpone)",
     r"/api/architecture/page",
     r"/api/map",
     r"/api/undo/(propose|apply|restore)",
+    r"/api/done-tags",
+    r"/api/next-tasks/make",
+    r"/api/cores",
+    r"/api/cores/[^/]+/(notes|links|off)",
+    r"/api/publishing/cards/[^/]+/(attach|write)",
+    r"/api/entrypoints/[^/]+/(stops|ways|shots)",
+    r"/api/entrypoints/(ask|answer)",
+    r"/api/tasks/[^/]+/topic",
+    r"/api/usage/prices",
+    r"/api/carries/brief",
+    r"/api/notes/write",
+    r"/api/notes/[^/]+/images",
+    r"/api/messages",
+    r"/api/messages/inbox",
 )
 MCP_PATH_REFUSAL = (
     "the Slightly Parallel MCP tools do not write here, so an agent cannot either. "
@@ -407,7 +473,7 @@ def load_operator_token(root: Path) -> str:
 
 def operator_cookie_name(app: Any) -> str:
     # By port: a sandbox on another port of 127.0.0.1 keeps its own cookie.
-    return f"sp_operator_{getattr(app.state.settings, 'port', 8123)}"
+    return f"sp_operator_{getattr(app.state.settings, 'port', DEFAULT_PORT)}"
 
 
 def operator_cookie(app: Any) -> tuple[str, str]:
@@ -626,7 +692,41 @@ def create_app(
             log.info("task documents migrated to Description/Turn sections: %d", migrated)
     except OSError as exc:
         log.warning("task document migration skipped: %s", exc)
+    # Entry points written before ways in existed: their ways read out of
+    # the record once (entrypointlib.migrate), never on the shipped fixtures.
+    if root.resolve() != FIXTURES.resolve():
+        try:
+            from .entrypointlib import migrate as migrate_entrypoints
+            got = migrate_entrypoints(root)
+            if got["migrated"]:
+                log.info("entry points migrated: %d, ways in read from their records: %d",
+                         len(got["migrated"]), got["ways"])
+        except (OSError, RuntimeError) as exc:
+            log.warning("entry point migration skipped: %s", exc)
+    # Time entries written before their moments carried a UTC offset get it,
+    # once (timelib.migrate_offsets, tk_3a363c87; the file is copied to the
+    # backup folder first). Never on the shipped fixtures.
+    if root.resolve() != FIXTURES.resolve():
+        try:
+            from .timelib import migrate_offsets
+            got = migrate_offsets(root)
+            if got["changed"]:
+                log.info("time entries migrated: %d of %d rows given their UTC offset (copy before: %s)",
+                         got["changed"], got["rows"], got["backup"])
+        except (OSError, RuntimeError, ValueError, DamagedFile) as exc:
+            log.warning("time entry migration skipped: %s", exc)
     store = ViewStore(data_root=root)
+    # Publish cards whose task the server used to guess at every read: the
+    # sound guesses frozen into stored links once (publishlib.migrate).
+    if root.resolve() != FIXTURES.resolve():
+        try:
+            from .publishlib import migrate as migrate_publish
+            got = migrate_publish(store)
+            if got["frozen"] or got["dropped"]:
+                log.info("publish cards migrated: %d task links kept, %d of another project dropped",
+                         got["frozen"], got["dropped"])
+        except (OSError, RuntimeError, ValueError) as exc:
+            log.warning("publish migration skipped: %s", exc)
     # A new data root starts with example visions, rules and problems, once.
     if os.environ.get("SP_EXAMPLES", "1") != "0":
         try:
@@ -680,6 +780,9 @@ def create_app(
             )
             app.state.backup_task = asyncio.create_task(_backup_loop(app))
             app.state.memory_task = asyncio.create_task(_memory_loop())
+            # Messages between agents that wait for their chat's terminal
+            # (msgdeliver.py): tried again every few seconds.
+            app.state.message_task = asyncio.create_task(_message_loop(app))
             # The first page that asks for a day's commits paid for reading
             # every repository's log — 4.8 s on the calendar after a start.
             # Read them now, off the request path, so the first ask is warm.
@@ -695,21 +798,48 @@ def create_app(
             except Exception as exc:  # noqa: BLE001 — no psutil, no monitor; the rest runs
                 log.warning("system monitor not started: %s", exc)
             # The smart timer reads the operator's idle time and pauses their
-            # timers: the served app only, never a sandbox's demo data.
-            if run_monitor:
+            # timers: the served app only, never a sandbox's demo data — but
+            # SP_SMART_TIMER=1 runs it on a sandbox too (the terminal window's
+            # end-to-end suite checks that typing there counts).
+            if run_monitor or os.environ.get("SP_SMART_TIMER") == "1":
                 from . import timeauto
                 timeauto.of(app).start()
+            if run_monitor:
                 # Old Claude Code chats get their answers' ends from the
-                # transcripts, once, off the request path (turntimes.py).
-                threading.Thread(target=_backfill_turn_times, args=(app.state.settings.data_root,), daemon=True).start()
+                # transcripts, once, off the request path (turntimes.py);
+                # then old chats their tokens, once each (usagebackfill.py).
+                threading.Thread(target=_backfill_from_logs, args=(app.state.settings.data_root,), daemon=True).start()
+                # A folder connected before the status line existed gets it
+                # now, beside its hooks: Claude Code's plan limits need it.
+                from .routers.setup import ensure_statuslines
+                threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), daemon=True).start()
+                # Codex's plan limits, read on a schedule through codex
+                # app-server (no chat, no tokens): the Usage page's Codex row.
+                from . import toolwaits
+                if toolwaits.enabled():
+                    try:
+                        collector = toolwaits.Collector(app.state.settings.data_root)
+                        collector.start()
+                        app.state.wait_collector = collector
+                    except (OSError, RuntimeError) as exc:
+                        log.warning("tool wait collection unavailable: %s", exc)
+                from .codexlimits import Poller
+                app.state.codex_poller = Poller(app.state.settings.data_root)
+                app.state.codex_poller.start()
         try:
             yield
         finally:
+            collector = getattr(app.state, "wait_collector", None)
+            if collector is not None:
+                collector.stop()
             for w in app.state.watchers:
                 w.stop()
             mon = getattr(app.state, "monitor", None)
             if mon is not None:
                 mon.stop()
+            poller = getattr(app.state, "codex_poller", None)
+            if poller is not None:
+                poller.stop()
             timer = getattr(app.state, "timer", None)
             if timer is not None:
                 timer.stop()
@@ -718,14 +848,14 @@ def create_app(
             if held is not None:
                 held.close()
                 app.state.root_lock = None
-            for name in ("backup_task", "memory_task"):
+            for name in ("backup_task", "memory_task", "message_task"):
                 task = getattr(app.state, name, None)
                 if task is not None:
                     task.cancel()
 
     app = FastAPI(
         title="Slightly Parallel API",
-        version="1.0.0",
+        version=__version__,
         description=(
             "Read-mostly projection of an agents filesystem. The filesystem "
             "is the source of truth; DuckDB views are a disposable cache."
@@ -902,7 +1032,7 @@ def create_app(
     # The whole-history chat view is 3.6 MB of text in one answer and the
     # sessions list 170 KB; both go down to a fifth. Small answers are left
     # as they are.
-    app.add_middleware(GZipMiddleware, minimum_size=2048)
+    app.add_middleware(GZipMiddleware, minimum_size=MIN_GZIP_BODY_BYTES)
     # Added last, so it is asked first.
     app.add_middleware(OwnPagesOnly, app_ref=app)
 
@@ -947,6 +1077,8 @@ def create_app(
     app.include_router(schema_api.router)
     app.include_router(logs.router)
     app.include_router(marks.router)
+    app.include_router(pins.router)
+    app.include_router(messages_routes.router)
     app.include_router(done.router)
     app.include_router(undo.router)
     app.include_router(stats.router)
@@ -975,9 +1107,14 @@ def create_app(
     app.include_router(story.router)
     app.include_router(story_release.router)
     app.include_router(calendar.router)
+    app.include_router(cores.router)
+    app.include_router(publish.router)
+    app.include_router(usage.router)
     app.include_router(snippets_extra.router)
     app.include_router(tasks_extra.detail_router)
     app.include_router(keep.router)
+    app.include_router(entrypoints.router)  # before the lens router: /api/entrypoints/desk
+    app.include_router(notes.router)  # before the lens router: /api/notes/feed, /api/notes/write
     app.include_router(standups.router)  # before the lens router: /api/standups/material
     app.include_router(skills.router)
     app.include_router(artifacts.router)
@@ -990,12 +1127,20 @@ def create_app(
     # (setting terminal.enabled, or SP_ENABLE_TERMINAL); the token is
     # made here and handed to Slightly Parallel's own pages (routers/terminal.py).
     app.include_router(terminal.build_router(settings))
+    # The terminal's own log (termlog.py): answers whether the terminal is on or not.
+    app.include_router(termlog_routes.router)
+    # The window's tab strip (termwin.py): titles, chat facts, the "+" menu's reads.
+    app.include_router(termwin_routes.router)
 
     _mount_frontend(app)
     return app
 
 
-PAGE_HEADERS = {"X-Frame-Options": "SAMEORIGIN", "Content-Security-Policy": "frame-ancestors 'self'"}
+PAGE_HEADERS = {
+    "X-Frame-Options": "SAMEORIGIN",
+    "Content-Security-Policy": "frame-ancestors 'self'",
+    "Cache-Control": "no-cache",
+}
 
 
 def _mount_frontend(app: FastAPI) -> None:

@@ -12,6 +12,11 @@
                                          the running server, no restart
     python3 sp.py open              open the app in the browser, starting the
                                          server first when it is not running
+    python3 sp.py window [menu|off] the terminal in a window of its own, apart
+                                         from the browser (Electron, installed
+                                         into desktop/ on the first start); on
+                                         Linux `menu` adds it to the applications
+                                         menu, `off` removes it
     python3 sp.py autostart on|off  start the server when you log in
     python3 sp.py shortcut [off]    a desktop and menu shortcut that runs open
     python3 sp.py report            one file to send when something is wrong
@@ -32,15 +37,26 @@ the hot-reload start.
 from __future__ import annotations
 
 import os
+import runpy
 import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from pathlib import Path
+from typing import NoReturn
 
 ROOT = Path(__file__).resolve().parent
+
+_address = runpy.run_path(str(ROOT / "backend" / "backend" / "server_address.py"))
+DEFAULT_HOST = _address["DEFAULT_HOST"]
+server_port = _address["server_port"]
+_data_root = runpy.run_path(str(ROOT / "backend" / "backend" / "data_root.py"))
+_home_data_root = _data_root["home_data_root"]
+named_data_root = _data_root["named_data_root"]
+read_launcher_env = _data_root["read_launcher_env"]
 
 # UTF-8 out, here and in every process this starts. Under `sp up` the output
 # goes to server.log, and Windows would write it in the locale's code page:
@@ -52,9 +68,6 @@ for _stream in (sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
     except (AttributeError, ValueError, OSError):
         pass
-def _home_data_root() -> Path:
-    """Mirrors backend.db.home_data_root: ~/.slightly-parallel."""
-    return Path.home() / ".slightly-parallel"
 
 
 STATE = ROOT / ".sp"
@@ -71,7 +84,7 @@ def say(msg: str) -> None:
     print(f"[sp] {msg}", flush=True)
 
 
-def fail(msg: str) -> None:
+def fail(msg: str) -> NoReturn:
     print(f"[sp] ERROR: {msg}", file=sys.stderr, flush=True)
     sys.exit(1)
 
@@ -80,28 +93,10 @@ def fail(msg: str) -> None:
 
 
 def read_env() -> dict[str, str]:
-    """KEY=value lines, as bash's `set -a; source .env` reads the simple ones:
-    `export` allowed, quotes stripped, # comments, $VAR expanded."""
-    out: dict[str, str] = {}
-    if not ENV_FILE.exists():
-        return out
-    for raw in ENV_FILE.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        if line.startswith("export "):
-            line = line[7:].lstrip()
-        key, _, value = line.partition("=")
-        key, value = key.strip(), value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            quoted, value = value[0], value[1:-1]
-        else:
-            quoted = ""
-            value = value.split(" #", 1)[0].rstrip()
-        if quoted != "'":
-            value = os.path.expandvars(value)
-        out[key] = value
-    return out
+    try:
+        return read_launcher_env(ENV_FILE)
+    except UnicodeDecodeError as exc:
+        sys.exit(f"[sp] .env is not UTF-8 (byte {exc.start}): save it as UTF-8 and run sp again")
 
 
 def env_set(key: str, value: str) -> None:
@@ -109,9 +104,22 @@ def env_set(key: str, value: str) -> None:
     lines = ENV_FILE.read_text(encoding="utf-8").splitlines() if ENV_FILE.exists() else []
     lines = [ln for ln in lines if not ln.startswith(f"{key}=")]
     lines.append(f'{key}="{value}"')
-    tmp = STATE / "env.tmp"
+    # This process's own temp name: two launchers at once (start and a
+    # stop, or two terminals) shared env.tmp, and one replace found none.
+    tmp = STATE / f"env.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.replace(tmp, ENV_FILE)
+    # Windows refuses to replace a file another replace or a reader holds
+    # for a moment (PermissionError): try again for a second, as
+    # hookshared.replace_file does.
+    for attempt in range(40):
+        try:
+            os.replace(tmp, ENV_FILE)
+            return
+        except PermissionError:
+            if attempt == 39:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.025)
 
 
 def settings() -> dict[str, str]:
@@ -121,8 +129,8 @@ def settings() -> dict[str, str]:
 
 def base_url() -> str:
     e = settings()
-    port = e.get("SP_PORT") or e.get("SCAN_PORT") or e.get("PORT") or "8123"
-    return f"http://{e.get('HOST') or '127.0.0.1'}:{port}"
+    port = server_port(e)
+    return f"http://{e.get('HOST') or DEFAULT_HOST}:{port}"
 
 
 def app_url() -> str:
@@ -193,6 +201,11 @@ def spawn(args: list[str], **kw) -> subprocess.Popen:
     what it started too (npm → sh → node vite → esbuild)."""
     if WINDOWS:
         kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP  # type: ignore[attr-defined]
+        if Path(sys.executable).name.lower() == "pythonw.exe":
+            # Started without a console (at login, from the shortcut): a
+            # console child would open its own window, and closing that
+            # window killed the server.
+            kw["creationflags"] |= subprocess.CREATE_NO_WINDOW  # type: ignore[attr-defined]
     else:
         kw["process_group"] = 0
     # Its own group is not the terminal's foreground group, so a read of the
@@ -225,7 +238,10 @@ def proc_start(pid: int) -> str:
     except (OSError, IndexError):
         pass
     try:
-        got = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5)
+        # In the C locale: the stamp is compared with one written by a
+        # LaunchAgent (no locale), and ps spells the date by the locale.
+        got = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
+                             timeout=5, env={**os.environ, "LC_ALL": "C"})
         return " ".join(got.stdout.split())
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -339,7 +355,8 @@ def port_free(host: str, port: int) -> bool:
     finds a listener on 0.0.0.0 that macOS lets a 127.0.0.1 bind share."""
     import socket
     target = "127.0.0.1" if host in ("", "0.0.0.0") else host
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as c:
+    family = socket.AF_INET6 if ":" in target else socket.AF_INET
+    with socket.socket(family, socket.SOCK_STREAM) as c:
         c.settimeout(0.5)
         try:
             if c.connect_ex((target, port)) == 0:
@@ -388,16 +405,38 @@ def builds_ui(dev: bool) -> bool:
     return (settings().get("SP_REBUILD_UI") or "").lower() in ("1", "true", "yes", "on")
 
 
+def python_hint() -> str:
+    """How to get a supported Python on this system, in one clause. The
+    launcher picks it up by itself afterwards (sp.sh, sp.cmd look for
+    python3.14 … python3.11 first)."""
+    if WINDOWS:
+        return "install Python 3.12 from https://www.python.org/downloads/windows/ and start again"
+    if sys.platform == "darwin":
+        return ("install it with brew install python@3.12, or from https://www.python.org/downloads/macos/, "
+                "and start again")
+    try:
+        release = Path("/etc/os-release").read_text(encoding="utf-8").lower()
+    except OSError:
+        release = ""
+    if "ubuntu" in release or "debian" in release:
+        # Ubuntu 22.04 ships 3.10: python3.12 comes from the deadsnakes PPA there.
+        return ("install it with sudo apt install python3.12 python3.12-venv (on Ubuntu 22.04 first: "
+                "sudo add-apt-repository ppa:deadsnakes/ppa), and start again")
+    if "fedora" in release or "rhel" in release:
+        return "install it with sudo dnf install python3.12, and start again"
+    return "install Python 3.12 (https://www.python.org/downloads/) and start again"
+
+
 def preflight(dev: bool) -> None:
     """What a first start needs, checked before minutes are spent installing:
     each miss is one line that says what to do."""
     if sys.version_info < (3, 11):
-        fail(f"Python 3.11+ is needed, this is {sys.version.split()[0]} — install a newer Python and run this with it")
+        fail(f"Python 3.11+ is needed, this is {sys.version.split()[0]} — {python_hint()}")
     import tarfile
     if not hasattr(tarfile, "data_filter"):
         # Restoring a backup unpacks it with tarfile's safety filter, which
         # Python 3.11.0–3.11.3 does not have.
-        fail(f"Python 3.11.4+ is needed, this is {sys.version.split()[0]} — install a newer Python and run this with it")
+        fail(f"Python 3.11.4+ is needed, this is {sys.version.split()[0]} — {python_hint()}")
     if not venv_python().exists():
         import importlib.util
         # `python -m venv` needs ensurepip to give the environment its pip.
@@ -412,10 +451,10 @@ def preflight(dev: bool) -> None:
         if got[1] < 20:
             fail(f"Node 20+ is needed, this is {got[0]} — install a newer Node (https://nodejs.org)")
     e = settings()
-    host = e.get("HOST") or "127.0.0.1"
+    host = e.get("HOST") or DEFAULT_HOST
     if host.lower() not in ("127.0.0.1", "localhost", "::1") and (e.get("SP_ALLOW_LAN") or "").lower() not in ("1", "true", "yes", "on"):
         fail(f"HOST={host} opens Slightly Parallel to the network, and Slightly Parallel has no login — leave HOST unset, or add SP_ALLOW_LAN=1 to .env to start anyway")
-    port = int(e.get("SP_PORT") or e.get("SCAN_PORT") or e.get("PORT") or "8123")
+    port = int(server_port(e))
     if not port_free(host, port):
         fail(f"port {port} is already in use — stop what is using it, or set SP_PORT=<another port> in .env")
     if dev:
@@ -453,11 +492,14 @@ def base_python(version: tuple[int, int] | None = None) -> list[str]:
     if OLDEST_PYTHON <= (version or tuple(sys.version_info[:2])) <= NEWEST_PYTHON:
         return [sys.executable]
     versions = [(3, m) for m in range(NEWEST_PYTHON[1], OLDEST_PYTHON[1] - 1, -1)]
+    py = shutil.which("py") if os.name == "nt" else None
     for major, minor in versions:
-        found = ([shutil.which("py"), f"-{major}.{minor}"] if os.name == "nt" and shutil.which("py")
-                 else [shutil.which(f"python{major}.{minor}")])
-        if found[0] and subprocess.run([*found, "-c", "import venv, ensurepip"], capture_output=True).returncode == 0:
-            return [str(x) for x in found]
+        exe = py or shutil.which(f"python{major}.{minor}")
+        if not exe:
+            continue
+        found = [exe, f"-{major}.{minor}"] if py else [exe]
+        if subprocess.run([*found, "-c", "import venv, ensurepip"], capture_output=True).returncode == 0:
+            return found
     fail(f"Python {sys.version.split()[0]} is newer than the backend's packages are built for "
          f"(DuckDB has none past {NEWEST_PYTHON[0]}.{NEWEST_PYTHON[1]}). Install Python "
          f"{NEWEST_PYTHON[0]}.{NEWEST_PYTHON[1]} from https://www.python.org and start again: "
@@ -525,7 +567,7 @@ def prepare(ui: bool = True) -> dict[str, str]:
 
     env = settings()
     # SP_DATA_ROOT > SCAN_DATA_ROOT (former name) > DATA_ROOT > ~/.slightly-parallel
-    data = env.get("SP_DATA_ROOT") or env.get("SCAN_DATA_ROOT") or env.get("DATA_ROOT") or ""
+    data = named_data_root(env)
     if not data:
         # The server fills it with the demo data on the first start (backend.db.seed_data_root).
         data = str(_home_data_root())
@@ -540,8 +582,8 @@ def prepare(ui: bool = True) -> dict[str, str]:
     # with each of its ~40 threads. 357 → 294 MB under load, no slower
     # (docs/performance.md). glibc only; macOS and Windows ignore it.
     env.setdefault("MALLOC_ARENA_MAX", "2")
-    env["HOST"] = env.get("HOST") or "127.0.0.1"
-    env["PORT"] = env.get("PORT") or env.get("SP_PORT") or env.get("SCAN_PORT") or "8123"
+    env["HOST"] = env.get("HOST") or DEFAULT_HOST
+    env["PORT"] = server_port(env, prefer_port=True)
     return env
 
 
@@ -715,7 +757,7 @@ def cmd_down(_: list[str] | None = None) -> None:
     # The supervisor leads its own group: stopping the group stops it, the
     # run, and both servers.
     stop_tree(pid)
-    for _ in range(10):
+    for _wait in range(10):
         if not alive(pid):
             break
         time.sleep(1)
@@ -860,7 +902,7 @@ def cmd_check(_: list[str] | None = None) -> None:
         sys.exit(1 if result["counts"].get("concern") else 0)
     say(f"the server does not answer on {base_url()}")
     env = settings()
-    data = Path(env.get("SP_DATA_ROOT") or env.get("SCAN_DATA_ROOT") or env.get("DATA_ROOT") or str(_home_data_root()))
+    data = Path(named_data_root(env) or str(_home_data_root()))
     host, port = base_url().split("//", 1)[1].rsplit(":", 1)
     print(f"  {'ok  ' if running() else '!!  '} supervisor: {'running' if running() else 'not running'}"
           + ("" if running() else "  → python sp.py up"))
@@ -899,7 +941,7 @@ def cmd_report(_: list[str] | None = None) -> None:
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
         env = settings()
-        data = env.get("SP_DATA_ROOT") or env.get("SCAN_DATA_ROOT") or env.get("DATA_ROOT") or str(_home_data_root())
+        data = named_data_root(env) or str(_home_data_root())
         text = mod.report(app_root=ROOT, data_root=Path(data), log_file=APP_LOG, supervisor_file=LOG_FILE)
     out.write_text(text, encoding="utf-8")
     say(f"report: {out}")
@@ -915,6 +957,99 @@ def cmd_open(_: list[str] | None = None) -> None:
     url = app_url() if dev else base_url()
     say(f"opening {url}")
     webbrowser.open(url)
+
+
+WINDOW_ENTRY = "slightly-parallel-terminal.desktop"
+DESKTOP = ROOT / "desktop"
+
+
+def window_entry(python: str) -> str:
+    """The menu entry (Linux): starts the server when it is down, then the window."""
+    exec_line = " ".join('"' + part.replace('"', '\\"') + '"' for part in (python, str(ROOT / "sp.py"), "window"))
+    return ("[Desktop Entry]\nType=Application\nName=Slightly Parallel Terminal\n"
+            "Comment=The terminal of Slightly Parallel in a window of its own\n"
+            f"Exec={exec_line}\nIcon=utilities-terminal\nTerminal=false\n"
+            "Categories=Development;TerminalEmulator;\nStartupWMClass=slightly-parallel-terminal\n")
+
+
+def electron_bin() -> Path:
+    """Electron's own program, not npm's `electron` launcher: that one is a
+    Node script, and a start from the applications menu has no Node on its
+    PATH when Node came from nvm."""
+    dist = DESKTOP / "node_modules" / "electron" / "dist"
+    try:
+        name = (DESKTOP / "node_modules" / "electron" / "path.txt").read_text(encoding="utf-8").strip()
+    except OSError:
+        name = "electron.exe" if WINDOWS else "electron"
+    return dist / name
+
+
+def sandbox_usable(dist: Path) -> bool:
+    """Whether Chromium's sandbox can start on this Linux. Ubuntu 24.04 and
+    later forbid the user namespaces it uses to programs without an AppArmor
+    profile; then it needs its helper owned by root with the setuid bit,
+    which only an administrator can set."""
+    if not sys.platform.startswith("linux"):
+        return True
+    try:
+        restricted = Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").read_text().strip() == "1"
+    except OSError:
+        restricted = False
+    if not restricted:
+        return True
+    helper = dist / "chrome-sandbox"
+    try:
+        st = helper.stat()
+    except OSError:
+        return False
+    return st.st_uid == 0 and bool(st.st_mode & 0o4000)
+
+
+def cmd_window(args: list[str]) -> None:
+    """The terminal in a window of its own (desktop/, Electron)."""
+    word = args[0] if args else ""
+    if word in ("menu", "off"):
+        if WINDOWS or sys.platform == "darwin":
+            fail("the menu entry is written for Linux so far; start the window with: sp window")
+        entry = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "applications" / WINDOW_ENTRY
+        if word == "menu":
+            entry.parent.mkdir(parents=True, exist_ok=True)
+            entry.write_text(window_entry(sys.executable), encoding="utf-8")
+            say(f"window: {entry} — “Slightly Parallel Terminal” is in the applications menu")
+        else:
+            gone = entry.exists()
+            entry.unlink(missing_ok=True)
+            say("window: removed from the applications menu" if gone else "window: it was not in the menu")
+        return
+    if not electron_bin().exists():
+        npm = shutil.which("npm")
+        if not npm:
+            fail("the window needs Node 20+ with npm to install Electron once (https://nodejs.org)")
+        say("window: installing Electron into desktop/ (about 100 MB, once)…")
+        if subprocess.run([npm, "install", "--no-audit", "--no-fund"], cwd=DESKTOP).returncode != 0:
+            fail("npm install in desktop/ failed: run it there by hand to see why")
+    if not health():
+        cmd_up([])
+    import json
+    import urllib.request
+    try:
+        req = urllib.request.Request(f"{base_url()}/api/terminal/state", headers={"Cookie": operator_cookie()})
+        state = json.loads(urllib.request.urlopen(req, timeout=5).read())
+    except Exception:  # noqa: BLE001 — the window itself says what is wrong
+        state = {}
+    if state and not state.get("enabled"):
+        say("the terminal is switched off: sp terminal on (the window opens, and says the same)")
+    extra: list[str] = []
+    dist = DESKTOP / "node_modules" / "electron" / "dist"
+    if not sandbox_usable(dist):
+        # The window shows only this computer's own server and refuses to
+        # navigate anywhere else, so it runs without Chromium's sandbox
+        # rather than not at all.
+        extra.append("--no-sandbox")
+        say("window: this Linux does not let Chromium's sandbox start without an administrator; running without it.")
+        say(f"        to switch it on: sudo chown root '{dist / 'chrome-sandbox'}' && sudo chmod 4755 '{dist / 'chrome-sandbox'}'")
+    pid = detached([str(electron_bin()), str(DESKTOP), *extra, f"--url={base_url()}", *args], STATE / "window.log")
+    say(f"window: started (pid {pid}); its log is {STATE / 'window.log'}")
 
 
 def _switch(kind: str, args: list[str], what_on: str) -> None:
@@ -943,7 +1078,7 @@ def cmd_shortcut(args: list[str]) -> None:
 COMMANDS = {
     "run": cmd_run, "up": cmd_up, "down": cmd_down, "restart": cmd_restart, "status": cmd_status,
     "logs": cmd_logs, "terminal": cmd_terminal, "open": cmd_open, "autostart": cmd_autostart,
-    "shortcut": cmd_shortcut, "report": cmd_report, "check": cmd_check, "__supervise": cmd_supervise,
+    "shortcut": cmd_shortcut, "window": cmd_window, "report": cmd_report, "check": cmd_check, "__supervise": cmd_supervise,
 }
 
 

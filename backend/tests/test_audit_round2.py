@@ -578,22 +578,21 @@ def test_all_rules_sync_keeps_a_set_recorded_meanwhile(client: TestClient, tmp_p
 @pytest.mark.parametrize("text", ['{"hooks": null}', '{"hooks": []}', '{"hooks": {"Stop": {}}}',
                                   '{"hooks": {"Stop": [{"hooks": null}]}}'])
 def test_hook_settings_of_another_shape(text: str) -> None:
-    from fastapi import HTTPException
-
     from backend import integration_text
 
+    # Refused in words (a ValueError the server answers as 422), never a crash.
     try:
         new, action = integration_text._upsert_hooks(text, "python3 claude-code-capture.py")
         assert "claude-code-capture.py" in new
-    except HTTPException as exc:
-        assert exc.status_code == 422
+    except ValueError as exc:
+        assert "settings.local.json" in str(exc)
     assert integration_text._remove_hooks(text)[1] in ("unchanged", "updated")
 
 
 # 21 — what is typed into a terminal is written off the event loop ------------
 
 
-@pytest.mark.skipif(__import__("os").name == "nt", reason="the terminal needs macOS or Linux")
+@pytest.mark.skipif(__import__("os").name == "nt", reason="a Unix pty: it patches PtySession (the Windows one: tests/test_conpty.py)")
 def test_terminal_input_is_written_off_the_event_loop(tmp_path: Path, monkeypatch) -> None:
     import asyncio
     import time as _time

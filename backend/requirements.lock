@@ -15,12 +15,13 @@ fastapi==0.142.2
 h11==0.16.0
 httptools==0.8.0
 idna==3.20
-opentelemetry-api==1.45.1
+opentelemetry-api==1.45.2
 psutil==7.2.2
 pydantic==2.13.5
 pydantic_core==2.46.5
 python-dotenv==1.2.4
 PyYAML==6.0.3
+pywinpty==3.1.0 ; sys_platform == "win32"
 starlette==1.7.0
 typing-inspection==0.4.4
 typing_extensions==4.16.0
