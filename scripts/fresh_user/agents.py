@@ -16,6 +16,9 @@ from pathlib import Path
 
 from common import Space
 
+VERSION_TIMEOUT_S = 15
+OPENCODE_SDK_INSTALL_TIMEOUT_S = 60
+
 
 @dataclass
 class Turn:
@@ -44,6 +47,17 @@ class Tool:
 
     def installed(self) -> bool:
         return shutil.which(self.binary) is not None
+
+    def version(self) -> str:
+        cli = shutil.which(self.binary)
+        if not cli:
+            return "not installed"
+        try:
+            result = subprocess.run([cli, "--version"], capture_output=True, text=True, encoding="utf-8",
+                                    errors="replace", timeout=VERSION_TIMEOUT_S, check=True)
+        except (subprocess.SubprocessError, OSError):
+            return "unavailable"
+        return result.stdout.strip() or result.stderr.strip() or "unavailable"
 
     def command(self, message: str, model: str, space: Space) -> list[str]:
         raise NotImplementedError
@@ -204,11 +218,62 @@ class Codex(Tool):
         return [*base, message] if self.turns == 0 else again
 
 
+class OpenCodeSDKError(RuntimeError):
+    """The preinstalled SDK cannot be used by the disposable CLI."""
+
+
+def validate_opencode_sdk(seed: Path, version: str) -> None:
+    metadata = seed / "node_modules" / "@opencode-ai" / "plugin" / "package.json"
+    if not all(path.is_file() for path in (metadata, seed / "package.json", seed / "package-lock.json")):
+        raise OpenCodeSDKError("OpenCode plugin SDK seed is missing required files")
+    try:
+        package = json.loads(metadata.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise OpenCodeSDKError("OpenCode plugin SDK seed metadata is unreadable") from None
+    if not isinstance(package, dict) or package.get("version") != version:
+        raise OpenCodeSDKError("OpenCode plugin SDK version does not match the CLI")
+
+
 class OpenCode(Tool):
     """`opencode run`, its events as JSON lines. The message goes on stdin:
     given as an argument, `opencode run` puts quotes around a message with
     spaces, and the chat would record the quotes as typed. No --auto: the
     permissions are the project's own, as Setup writes them."""
+
+    def extra_env(self) -> dict[str, str]:
+        # Keep the pinned CLI in the test. Updater and Node warnings can
+        # overwrite OpenCode's Windows PTY before the composer is detected.
+        return {"OPENCODE_DISABLE_AUTOUPDATE": "1", "NODE_NO_WARNINGS": "1"}
+
+    def prepare_interactive(self, space: Space, folder: Path, env: dict[str, str], *, sdk_seed: Path | None = None) -> None:
+        """Install the SDK before the CLI starts drawing, in the disposable profile only."""
+        version = self.version()
+        npm = shutil.which("npm") if sdk_seed is None else None
+        if sdk_seed is None and not npm:
+            raise RuntimeError("OpenCode's plugin SDK requires npm")
+        if sdk_seed is not None:
+            validate_opencode_sdk(sdk_seed, version)
+        config = space.home / ".config"
+        prefixes = (config / "opencode", folder / ".opencode")
+        if sdk_seed is None:
+            assert npm is not None
+            sdk_seed = prefixes[0]
+            sdk_seed.mkdir(parents=True, exist_ok=True)
+            package = f"@opencode-ai/plugin@{version}"
+            subprocess.run([npm, "install", "--no-audit", "--no-fund", "--ignore-scripts", "--prefix", str(sdk_seed), package],
+                           env=space.env(), check=True, timeout=OPENCODE_SDK_INSTALL_TIMEOUT_S, capture_output=True)
+        for prefix in prefixes:
+            if prefix != sdk_seed:
+                prefix.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(sdk_seed / "node_modules", prefix / "node_modules", dirs_exist_ok=True)
+                for name in ("package.json", "package-lock.json"):
+                    shutil.copy2(sdk_seed / name, prefix / name)
+        exclude = folder / ".git" / "info" / "exclude"
+        exclude.parent.mkdir(parents=True, exist_ok=True)
+        with exclude.open("a", encoding="utf-8") as ignored:
+            ignored.write("\n/.opencode/node_modules/\n/.opencode/package.json\n/.opencode/package-lock.json\n")
+        env.update(XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(space.home / ".local" / "share"),
+                   XDG_CACHE_HOME=str(space.home / ".cache"), XDG_STATE_HOME=str(space.home / ".local" / "state"))
 
     def stdin(self, message: str) -> str | None:
         return message
@@ -280,15 +345,12 @@ def tools() -> dict[str, Tool]:
 
 #: The model each tool is given when the run says "sonnet" (the default).
 def model_for(tool: str, model: str) -> str:
-    """The model a tool runs on: --model mapped for it; Codex takes
-    CODEX_MODEL when set (the repository variable the Agents and Machine
-    workflows pass), its own default otherwise."""
+    """Map --model unless the workflow pins this particular CLI's model."""
     import os
-    if tool == "codex" and os.environ.get("CODEX_MODEL"):
-        return os.environ["CODEX_MODEL"]
-    return MODELS[tool].get(model, model)
+    return os.environ.get(MODEL_ENV[tool]) or MODELS[tool].get(model, model)
 
 
+MODEL_ENV = {"claude-code": "SP_CLAUDE_MODEL", "codex": "CODEX_MODEL", "opencode": "SP_OPENCODE_MODEL"}
 MODELS = {
     "claude-code": {"sonnet": "sonnet", "haiku": "haiku", "opus": "opus"},
     "codex": {"sonnet": "", "haiku": "", "opus": ""},          # Codex runs its own default model
@@ -300,9 +362,24 @@ def give_login(tool: Tool, real_home: Path, space: Space, env: dict[str, str]) -
     """Let the tool in the throwaway home answer as the person running the
     test. Returns how, or '' when there is no login to give."""
     import os
-    for key in tool.login_env:
+    login_keys = tool.login_env
+    if tool.name == "opencode" and os.environ.get(MODEL_ENV[tool.name], "").startswith("openai/"):
+        login_keys = ("OPENAI_API_KEY",)
+    for key in login_keys:
         if os.environ.get(key):
             env[key] = os.environ[key]
+            if tool.name == "claude-code" and key == "ANTHROPIC_API_KEY":
+                # The CLI stores its approval as a suffix of the supplied key.
+                # Seed only the disposable profile so startup never renders it.
+                config = space.home / ".claude.json"
+                profile = json.loads(config.read_text(encoding="utf-8")) if config.exists() else {}
+                responses = profile.setdefault("customApiKeyResponses", {})
+                tail = env[key][-20:]
+                responses["approved"] = list(dict.fromkeys([*responses.get("approved", []), tail]))
+                responses["rejected"] = [value for value in responses.get("rejected", []) if value != tail]
+                config.parent.mkdir(parents=True, exist_ok=True)
+                config.write_text(json.dumps(profile), encoding="utf-8")
+                config.chmod(0o600)
             return f"${key}"
     for rel in tool.login_files:
         src = real_home / rel

@@ -197,22 +197,57 @@ def test_the_copied_patterns_are_equal() -> None:
     assert capture._EVIDENCE_RE.flags == sessions.DONE_TAG_RE.flags
 
 
+def test_the_braces_and_the_membership_fold_are_one_copy() -> None:
+    """#task / #now braces (tk_d1d25a4d step 3): the hook reads them with the
+    server's functions, loaded from the same files, and the same pattern
+    picks the tag (tests/test_membership_braces.py runs one table through both)."""
+    from backend import hookshared, membership_fold
+    capture = _hook()
+    for name in ("task_braces", "resolve_braces", "pick_task_hit"):
+        assert getattr(capture.shared, name).__code__.co_code == getattr(hookshared, name).__code__.co_code, name
+    fold = capture._membership_fold()
+    assert Path(fold.__file__).resolve() == Path(membership_fold.__file__).resolve()
+    for name in ("fold", "aliases", "read"):
+        assert getattr(fold, name).__code__.co_code == getattr(membership_fold, name).__code__.co_code, name
+    assert sessions.task_hit("#task {a} x #now {b} y").group(1) == "now"
+
+
 def test_the_shared_module_needs_nothing_but_python() -> None:
-    """The hooks load it by path with the operator's own Python: no package
-    around it, no third-party import."""
+    """The hooks load them by path with the operator's own Python: no package
+    around them, no third-party import (hookshared; chatstore, where every
+    chat folder's path is built; membership_fold, the one reading of an
+    agent's projects)."""
     import ast
+    import re
 
-    from backend import hookshared
-
-    tree = ast.parse(Path(hookshared.__file__).read_text(encoding="utf-8"))
-    names = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            names |= {a.name.split(".")[0] for a in node.names}
-        elif isinstance(node, ast.ImportFrom):
-            assert node.level == 0, "a relative import cannot be loaded by path"
-            names.add((node.module or "").split(".")[0])
-    assert names <= set(sys.stdlib_module_names), names - set(sys.stdlib_module_names)
+    # Every module a script loads by path, read from the scripts themselves
+    # (_backend_module("…") in the hooks; the CI stand's mcp_args), so a new
+    # one cannot be left out of this list (tk_0b8a32d2).
+    repo = Path(__file__).resolve().parents[2]
+    loaded = set()
+    for script in (repo / "scripts").rglob("*.py"):
+        text = script.read_text(encoding="utf-8")
+        loaded |= set(re.findall(r'_backend_module\("([a-z_]+)"\)', text))
+        loaded |= set(re.findall(r'"backend" / "backend" / "([a-z_]+)\.py"', text))
+    assert {"hookshared", "chatstore", "membership_fold", "mcp_args"} <= loaded, loaded
+    import subprocess
+    for name in sorted(loaded):
+        path = repo / "backend" / "backend" / f"{name}.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        names = set()
+        for node in tree.body:     # what loading the file runs (a function's own imports wait)
+            if isinstance(node, ast.Import):
+                names |= {a.name.split(".")[0] for a in node.names}
+            elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                names.add((node.module or "").split(".")[0])
+        assert names <= set(sys.stdlib_module_names), (name, names - set(sys.stdlib_module_names))
+        # And it loads by path, as the hook loads it: no package around it,
+        # no site-packages at all (-S), the operator's own Python.
+        code = ("import importlib.util, sys; p = sys.argv[1]; "
+                "s = importlib.util.spec_from_file_location('probe', p); m = importlib.util.module_from_spec(s); "
+                "s.loader.exec_module(m)")
+        got = subprocess.run([sys.executable, "-I", "-S", "-c", code, str(path)], capture_output=True, text=True)
+        assert got.returncode == 0, (name, got.stderr[-400:])
 
 
 def test_the_model_settings_take_a_typed_model_name() -> None:
@@ -261,7 +296,7 @@ def test_done_notice_shows_confirmed_tasks_and_doubt_with_the_copyable_command(m
     note = capture.format_signals({"commands": ["done"], "done_lookup": ("/sandbox", "cc-test"), "turn_number": 8})
     assert seen == [("/sandbox", "cc-test", 8)]
     assert "Closed tk_closed." in note
-    assert "tk_foreign (another project)" in note
+    assert "tk_foreign (not a project of this agent)" in note
     assert "tk_paste (mentioned outside the explicit list)" in note
     assert "\n#done tk_foreign tk_paste\n" in note
 

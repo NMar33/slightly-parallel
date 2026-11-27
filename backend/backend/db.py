@@ -29,6 +29,7 @@ from typing import Any, Iterable
 
 import duckdb
 
+from . import chatstore, membership_fold
 from .data_root import home_data_root, named_data_root
 from .entities import ENTITIES, LEDGERS, Entity
 
@@ -277,7 +278,7 @@ class ProjectFolder:
     decisions_csv: Path | None
     activity_csv: Path | None
     log_md: Path | None
-    chats_dir: Path | None
+    chats_root: Path | None
 
     @classmethod
     def discover(cls, path: Path) -> "ProjectFolder":
@@ -291,7 +292,7 @@ class ProjectFolder:
             decisions_csv=_if_exists(path / "decisions.csv"),
             activity_csv=_if_exists(path / "activity_log.csv"),
             log_md=_if_exists(path / "log.md"),
-            chats_dir=_if_exists(path / "chats"),
+            chats_root=_if_exists(chatstore.chats_in(path)),
         )
 
 
@@ -381,6 +382,9 @@ class ViewStore:
         self.load_errors: list[dict[str, str]] = []
         # One build at a time, off the read lock — see rebuild().
         self._build_cv = threading.Condition()
+        # Cached queries can continue during restore. Builds must close the
+        # live source files first so Windows can rename their directories.
+        self.source_files_lock = threading.Lock()
         self._building = False
         self._requested = 0
         self._completed = 0
@@ -430,9 +434,10 @@ class ViewStore:
         from . import app_settings
         parts: list[tuple[str, float, int]] = []
         for pf in projects:
-            if pf.chats_dir is None:
+            if pf.chats_root is None:
                 continue
-            for f in sorted(pf.chats_dir.glob("*/*")):
+            for f in (entry for _p, _a, chat in chatstore.iter_chats(self.data_root, pf.code)
+                      for entry in sorted(chat.glob("*"))):
                 # Not usage.jsonl: no session is derived from it, and the hook
                 # appends to it every turn (it moves view_mtime through
                 # _collect_stamps, which is all the turns' usage needs).
@@ -453,12 +458,16 @@ class ViewStore:
     def _area(rel: Path) -> str:
         parts = rel.parts
         if parts and parts[0] == "projects":
-            if len(parts) >= 3 and parts[2] == "chats":
+            if chatstore.is_chat_file(rel):
                 return "chats"
             if "architecture" in parts:
                 return "scans"
             return "rest"
         n = parts[0].lower() if parts else ""
+        # Which projects list a chat (tk_d1d25a4d): a join changes the chat
+        # pages, as a chat's own file does.
+        if n == membership_fold.LEDGER:
+            return "chats"
         if any(w in n for w in ("task", "sprint", "milestone", "evidence", "story", "board", "time_")):
             return "tasks"
         if any(w in n for w in ("scan", "snapshot", "file", "architecture")):
@@ -493,13 +502,13 @@ class ViewStore:
             for f in (pf.goals_csv, pf.decisions_csv, pf.activity_csv, pf.log_md):
                 if f is not None:
                     note(f)
-            if pf.chats_dir is not None:
+            if pf.chats_root is not None:
                 # skills.jsonl and work.jsonl are appended by the hook after
                 # meta.json is written; each feeds a table of its own.
                 # usage.jsonl too: the chat viewer's turns carry it.
-                for name in ("*/meta.json", "*/skills.jsonl", "*/work.jsonl", "*/usage.jsonl"):
-                    for f in pf.chats_dir.glob(name):
-                        note(f)
+                for name in ("meta.json", "skills.jsonl", "work.jsonl", "usage.jsonl"):
+                    for _p, _a, chat in chatstore.iter_chats(self.data_root, pf.code, has=name, sort=False):
+                        note(chat / name)
             # The architecture page: markdown versions under the project,
             # written by an MCP tool and by no CSV. Without them here, a new
             # version left view_mtime where it was and every page that keys
@@ -575,7 +584,8 @@ class ViewStore:
             while True:
                 with self._build_cv:
                     target = self._requested
-                self._build_once()
+                with self.source_files_lock:
+                    self._build_once()
                 with self._build_cv:
                     self._completed = target
                     if self._requested == target:
@@ -966,6 +976,11 @@ class ViewStore:
                  k["column_"], k["lane"], k["answered"], k["body"])
                 for r in rows for k in r.now_tags if acts(r, k)
             ],
+            "think_tags": [
+                (k["kind"], k["project"], k["agent_id"], k["session_id"], k["turn"], k["at"],
+                 k["tasks"], k["creates"])
+                for r in rows for k in r.think_tags if acts(r, k)
+            ],
             "skill_uses": [tuple(u) for u in read_uses(chats, rows)],
             "turn_prints": [
                 (p["print"], p["project"], p["agent_id"], p["session_id"], p["turn"],
@@ -994,6 +1009,8 @@ class ViewStore:
     #                 board and records each task's stretch of the chat.
     # now_tags      — turns tagged #now / #now-<column>; nowlib.py writes the
     #                 card when the agent answered without writing it.
+    # think_tags    — turns tagged #think / #think-off; thinklib.py applies
+    #                 the operator's think mark to the tasks they name.
     # skill_uses    — the skills that ran in each turn, from skills.jsonl
     #                 beside each chat; a use without a turn is placed in
     #                 its session by time.
@@ -1037,6 +1054,10 @@ class ViewStore:
             "project": "VARCHAR", "agent_id": "VARCHAR", "session_id": "VARCHAR",
             "turn": "INTEGER", "at_ts": "VARCHAR", "column_": "VARCHAR", "lane": "VARCHAR",
             "answered": "VARCHAR", "body": "VARCHAR",
+        },
+        "think_tags": {
+            "kind": "VARCHAR", "project": "VARCHAR", "agent_id": "VARCHAR", "session_id": "VARCHAR",
+            "turn": "INTEGER", "at_ts": "VARCHAR", "tasks": "VARCHAR", "creates": "VARCHAR",
         },
         "skill_uses": {
             "project": "VARCHAR", "agent_id": "VARCHAR", "session_id": "VARCHAR",
@@ -1100,9 +1121,10 @@ class ViewStore:
     def _load_agents(self, projects: Iterable[ProjectFolder]) -> list[dict[str, Any]]:
         agents: list[dict[str, Any]] = []
         for pf in projects:
-            if pf.chats_dir is None:
+            if pf.chats_root is None:
                 continue
-            for meta_path in sorted(pf.chats_dir.glob("*/meta.json")):
+            for _p, _a, chat in chatstore.iter_chats(self.data_root, pf.code, has="meta.json"):
+                meta_path = chat / "meta.json"
                 try:
                     with open(meta_path, encoding="utf-8") as fh:
                         obj = json.load(fh)

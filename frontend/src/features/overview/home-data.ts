@@ -10,6 +10,7 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { getJson } from '../../lib/getJson'
 import { useDayStart } from '../../lib/clock'
 import { formatYYMMDD, parseYYMMDD } from '../../utils/dateUtils'
+import { liveElapsed, type TimeEntry } from '../project/timeEntry'
 
 const YEAR_SESSIONS_REFETCH_MS = 60_000
 
@@ -20,6 +21,8 @@ export interface YearSession {
   created_date: string
   start_time: string
   end_time: string
+  /** Minutes from the first turn to the last: the span the operator was at it. */
+  duration_min?: number
   agent_min: number
   turns_n: number
   tasks?: number
@@ -135,6 +138,75 @@ export function yearGrid(days: Map<string, YearSession[]>, now = new Date(), mos
   return out
 }
 
+/** The year heatmap's layers, in the order the pill steps through them. */
+export const LAYERS = ['agent', 'you', 'ratio', 'lines'] as const
+export type Layer = typeof LAYERS[number]
+
+/** Below this many minutes of the operator's time a day has no ratio. */
+export const RATIO_FLOOR_MIN = 30
+
+/** One entry of the operator's timer, as `/api/time-entries` lists it. */
+export type OperatorEntry = TimeEntry & { agent_id?: string }
+
+/**
+ * The operator's minutes per day (YYMM-DD), from the timer: each
+ * `agent_id: operator` entry counts its active time × share / 100, the
+ * Timer page's own count (`liveElapsed`, so a running timer counts up to
+ * `nowMs`). An entry past midnight is split between its days by the wall
+ * clock it covered. The sessions never feed this: agents keep them open
+ * while they work alone.
+ */
+export function yourMinutesByDay(entries: OperatorEntry[], nowMs = Date.now()): Map<string, number> {
+  const out = new Map<string, number>()
+  for (const e of entries) {
+    if (e.agent_id !== 'operator') continue
+    const min = (liveElapsed(e, nowMs) / 60) * ((e.share_pct ?? 100) / 100)
+    const a = Date.parse(e.started_at ?? '')
+    if (!(min > 0) || Number.isNaN(a)) continue
+    // The wall clock the entry covered: to its end, its pause, or now.
+    let b = Date.parse(e.ended_at ?? '')
+    if (Number.isNaN(b)) b = Date.parse(e.paused_at ?? '')
+    if (Number.isNaN(b)) b = nowMs
+    if (b <= a) {
+      const k = formatYYMMDD(new Date(a))
+      out.set(k, (out.get(k) ?? 0) + min)
+      continue
+    }
+    for (let t = a; t < b;) {
+      const d = new Date(t)
+      const next = Math.min(b, new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime())
+      const k = formatYYMMDD(d)
+      out.set(k, (out.get(k) ?? 0) + (min * (next - t)) / (b - a))
+      t = next
+    }
+  }
+  return out
+}
+
+/** Agent minutes per minute of the operator's time; 0 below the floor. */
+export function ratioOf(agent: number, you: number): number {
+  return you < RATIO_FLOOR_MIN ? 0 : agent / you
+}
+
+/** One day's value on each layer; `you` is the day's timer minutes (`yourMinutesByDay`). */
+export function layerValues(sessions: YearSession[], you = 0): Record<Layer, number> {
+  const agent = sessions.reduce((s, x) => s + (Number(x.agent_min) || 0), 0)
+  return {
+    agent,
+    you,
+    ratio: ratioOf(agent, you),
+    lines: sessions.reduce((s, x) => s + (Number(x.git?.add) || 0), 0),
+  }
+}
+
+/** The quantile cuts (25/50/80 % of the days with a value) and a value's step, 0–4. */
+export function stepsOf(values: number[]): (v: number) => number {
+  const nonzero = values.filter((v) => v > 0).sort((a, b) => a - b)
+  const q = (p: number) => nonzero[Math.floor(p * (nonzero.length - 1))] ?? 0
+  const cuts = [q(0.25), q(0.5), q(0.8)] as const
+  return (v) => (v <= 0 ? 0 : v <= cuts[0] ? 1 : v <= cuts[1] ? 2 : v <= cuts[2] ? 3 : 4)
+}
+
 /** Days in a row with agent time, ending today (or yesterday, while today is still empty). */
 export function streak(days: Map<string, YearSession[]>, now = new Date()): number {
   const has = (off: number) => countsOf(days.get(dayKey(off, now)) ?? []).minutes > 0
@@ -165,10 +237,30 @@ export function period(days: Map<string, YearSession[]>, n: number, offset = 0, 
 /** The most chats the year asks for; a fuller year shows its latest this many. */
 export const YEAR_LIMIT = 5000
 
-/** A year of rows by day; `truncated` when the server stopped at the limit. */
-export function yearOf(sessions: YearSession[] | undefined) {
+/** The most rows the lens answers in one page. */
+const ENTRIES_PAGE = 5000
+
+type EntryRow = OperatorEntry & { created_date?: string }
+
+/** The operator's timer entries since `from`, paged back by date past the lens's limit. */
+async function operatorEntries(from: string, signal?: AbortSignal): Promise<OperatorEntry[]> {
+  const out = new Map<string, EntryRow>()
+  let to = ''
+  for (;;) {
+    const q = `/api/time-entries?agent_id=operator&from_date=${from}&limit=${ENTRIES_PAGE}${to ? `&to_date=${to}` : ''}`
+    const rows = (await getJson<{ time_entries: EntryRow[] }>(q, signal)).time_entries
+    for (const r of rows) out.set(r.id, r)
+    const oldest = rows[rows.length - 1]?.created_date ?? ''
+    if (rows.length < ENTRIES_PAGE || !oldest || oldest === to) break
+    to = oldest
+  }
+  return [...out.values()]
+}
+
+/** A year of rows by day; `truncated` when the server stopped at the limit; `you` the operator's minutes by day. */
+export function yearOf(sessions: YearSession[] | undefined, you: Map<string, number> = new Map()) {
   const days = byDay(sessions ?? [])
-  return { ready: !!sessions, sessions: sessions ?? [], days, truncated: (sessions?.length ?? 0) >= YEAR_LIMIT }
+  return { ready: !!sessions, sessions: sessions ?? [], days, you, truncated: (sessions?.length ?? 0) >= YEAR_LIMIT }
 }
 
 export function useYear() {
@@ -182,8 +274,18 @@ export function useYear() {
     // At midnight `from` moves a day: keep showing the old year until the new one arrives.
     placeholderData: keepPreviousData,
   })
+  // The operator's time is the timer's, never the chats' spans (tk_42ccddc1).
+  const timer = useQuery({
+    queryKey: ['overview', 'year-you', from],
+    queryFn: ({ signal }) => operatorEntries(from, signal),
+    staleTime: 30_000,
+    refetchInterval: YEAR_SESSIONS_REFETCH_MS,
+    placeholderData: keepPreviousData,
+  })
   const sessions = q.data?.sessions
-  return useMemo(() => yearOf(sessions), [sessions])
+  // A running timer counts up to the last fetch, which comes every minute.
+  const you = useMemo(() => yourMinutesByDay(timer.data ?? [], timer.dataUpdatedAt || Date.now()), [timer.data, timer.dataUpdatedAt])
+  return useMemo(() => yearOf(sessions, you), [sessions, you])
 }
 
 export type Year = ReturnType<typeof useYear>

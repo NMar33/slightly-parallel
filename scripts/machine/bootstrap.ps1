@@ -12,7 +12,8 @@ $RepoUrl = if ($env:SP_REPO_URL) { $env:SP_REPO_URL } else { "https://github.com
 $Dest = if ($env:SP_DEST) { $env:SP_DEST } else { Join-Path $HOME "slightly-parallel" }
 # SP_LOCAL=1: run from the repository this script sits in (a CI checkout), no
 # clone. CI or SP_NONINTERACTIVE: no login prompts; the keys come from
-# ANTHROPIC_API_KEY and OPENAI_API_KEY.
+# ANTHROPIC_API_KEY for Claude Code, CODEX_OPENAI_API_KEY for Codex,
+# and OPENAI_API_KEY for OpenCode.
 $Local = [bool]$env:SP_LOCAL
 if ($Local) { $Dest = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path }
 $Quiet = [bool]($env:SP_NONINTERACTIVE -or $env:CI)
@@ -55,12 +56,24 @@ git --version | Out-Null; Must "git"
 npm.cmd --version | Out-Null; Must "npm"
 
 Say "Claude Code, Codex and OpenCode"
-npm.cmd install -g --silent @anthropic-ai/claude-code @openai/codex opencode-ai | Out-Host; Must "npm install of the agents"
+$packages = @("@anthropic-ai/claude-code", "@openai/codex", "opencode-ai")
+if ($Local -and $env:SP_AGENT_CHANNEL) {
+  $packages = @(py -3.14 (Join-Path $Dest "scripts/ci/agent_packages.py") $env:SP_AGENT_CHANNEL)
+  Must "select agent versions"
+}
+npm.cmd install -g --silent @packages | Out-Host; Must "npm install of the agents"
 Refresh-Path
 
 if ($Quiet) {
   Say "No login prompts: the keys come from the environment"
-  if ($env:OPENAI_API_KEY -and -not (Test-Path (Join-Path $HOME ".codex\auth.json"))) { $env:OPENAI_API_KEY | codex.cmd login --with-api-key; Must "codex login" }
+  if ($env:CODEX_OPENAI_API_KEY -and ($env:GITHUB_ACTIONS -eq "true" -or -not (Test-Path (Join-Path $HOME ".codex\auth.json")))) {
+    $openCodeKey = $env:OPENAI_API_KEY
+    try {
+      Remove-Item Env:OPENAI_API_KEY -ErrorAction SilentlyContinue
+      $env:CODEX_OPENAI_API_KEY | codex.cmd login --with-api-key
+      Must "codex login"
+    } finally { $env:OPENAI_API_KEY = $openCodeKey }
+  }
 } else {
 Say "Log in to each agent now - the only step that needs you"
 if (-not (Test-Path (Join-Path $HOME ".claude\.credentials.json"))) {
@@ -84,5 +97,6 @@ if (-not (git config --global user.name)) { git config --global user.name "Machi
 
 Say "Running everything (about an hour). Leave it be."
 Set-Location $Dest
+py -3.14 -m pip install -r scripts\fresh_user\requirements-pty.txt | Out-Host; Must "PTY tools for the interactive agent test"
 py -3.14 scripts\machine\run.py @args
 exit $LASTEXITCODE

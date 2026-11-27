@@ -20,10 +20,12 @@ import signal
 import subprocess
 import time
 import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
-from common import PLANTED_KEY, REPO, WINDOWS, Report, Space, eventually, fetch_bytes, get, http, rows, wait_for
+from common import API_REQUEST_TIMEOUT_S, PLANTED_KEY, REPO, WINDOWS, Report, Space, chatstore, eventually, fetch_bytes, get, http, rows, wait_for
 
 COMMAND_TIMEOUT_S = 600
 SERVER_RETRY_DELAY_S = 3
@@ -178,10 +180,11 @@ def install(space: Space, report: Report, source: Path, boot_seconds: int) -> su
     return proc
 
 
-def start(space: Space, args: list[str], log_name: str, extra: dict[str, str] | None = None) -> subprocess.Popen:
-    log = open(space.root / log_name, "w", encoding="utf-8")
-    return subprocess.Popen(args, cwd=space.clone, env={**space.env(), **(extra or {})}, stdout=log,
-                            stderr=subprocess.STDOUT, **SPAWN)
+def start(space: Space, args: list[str], log_name: str, extra: dict[str, str] | None = None,
+          *, cwd: Path | None = None) -> subprocess.Popen:
+    with (space.root / log_name).open("w", encoding="utf-8") as log:
+        return subprocess.Popen(args, cwd=cwd or space.clone, env={**space.env(), **(extra or {})}, stdout=log,
+                                stderr=subprocess.STDOUT, **SPAWN)
 
 
 def stop(proc: subprocess.Popen | None) -> None:
@@ -207,13 +210,22 @@ def stop(proc: subprocess.Popen | None) -> None:
 
 # ----------------------------------------------------- the browser (Playwright)
 
+PAGE_WALK_SPEC = "tests/e2e/every-page.spec.ts"
+
+
 def playwright(space: Space, report: Report, stage: str, name: str, args: list[str], extra: dict[str, str] | None = None) -> bool:
     """Run browser tests from this repository against the server under test.
     The browser belongs to whoever runs the test, so it keeps the real home."""
     if not (FRONTEND / "node_modules" / "@playwright").is_dir():
         return report.add(stage, name, False, "Playwright is not installed here: cd frontend && npm install && npx playwright install chromium")
     env = {**os.environ, "SP_E2E_URL": space.url, **(extra or {})}
-    p = sh([NPX, "playwright", "test", *args, "--reporter=line"], FRONTEND, env, timeout=BROWSER_TEST_TIMEOUT_S)
+    options = []
+    if WINDOWS and PAGE_WALK_SPEC in args:
+        # Reuse one browser context per theme/language, including the asset
+        # cache. Three complete walks can otherwise exhaust Windows buffers.
+        env["SP_E2E_PAGE_WALK_BATCH"] = "1"
+        options = ["--workers=1", "--retries=0"]
+    p = sh([NPX, "playwright", "test", *args, *options, "--reporter=line"], FRONTEND, env, timeout=BROWSER_TEST_TIMEOUT_S)
     out = (p.stdout + p.stderr).strip()
     spec = next((a for a in reversed(args) if a.endswith(".ts")), "run").split("/")[-1].removesuffix(".spec.ts")
     (space.root / f"playwright-{stage.replace(':', '-')}-{spec}.log").write_text(out, encoding="utf-8")
@@ -226,7 +238,7 @@ def playwright(space: Space, report: Report, stage: str, name: str, args: list[s
 
 
 def pages(space: Space, report: Report) -> None:
-    playwright(space, report, "pages", "every page opens without a crash", ["tests/e2e/every-page.spec.ts"])
+    playwright(space, report, "pages", "every page opens without a crash", [PAGE_WALK_SPEC])
 
 
 # -------------------------------------------------------------------- setup
@@ -317,7 +329,7 @@ def yesterday(space: Space, report: Report, code: str) -> bool:
     for asked, answered in turns:
         fire_hook(space, {"hook_event_name": "UserPromptSubmit", "session_id": YESTERDAY_SESSION, "cwd": str(space.sample), "prompt": asked}, days_ago=1)
         fire_hook(space, {"hook_event_name": "Stop", "session_id": YESTERDAY_SESSION, "cwd": str(space.sample), "last_assistant_message": answered}, days_ago=1)
-    chat = space.data / "projects" / code / "chats" / f"cc-{YESTERDAY_SESSION[:8]}" / "chat.md"
+    chat = chatstore.folder(space.data, code, f"cc-{YESTERDAY_SESSION[:8]}") / "chat.md"
     text = chat.read_text(encoding="utf-8") if chat.is_file() else ""
     day = time.strftime("%Y-%m-%d", time.localtime(time.time() - 86400))
     return report.add("wiring", "a chat dated yesterday is captured (for the standup)", text.count(f"· {day}T") >= 3, text[:300])
@@ -357,7 +369,7 @@ def wiring(space: Space, report: Report, code: str) -> None:
     first = fire({"hook_event_name": "UserPromptSubmit", "session_id": session, "cwd": str(space.sample), "prompt": asked})
     report.add(s, "the hook runs on a message", first.returncode == 0, (first.stderr or first.stdout)[-300:])
     report.add(s, "it tells the agent its project and id", f"project {code}" in first.stdout and agent in first.stdout, first.stdout[:300])
-    chat = space.data / "projects" / code / "chats" / agent / "chat.md"
+    chat = chatstore.folder(space.data, code, agent) / "chat.md"
     report.add(s, "the message is in the chat file", chat.is_file() and asked in chat.read_text(encoding="utf-8"), str(chat))
     fire({"hook_event_name": "Stop", "session_id": session, "cwd": str(space.sample),
           "last_assistant_message": "calc.py has one function, add."})
@@ -508,6 +520,19 @@ def _contents(space: Space) -> dict[str, list]:
     return {"projects": projects, "chats": chats, "tasks": tasks}
 
 
+def _said(exc: Exception) -> str:
+    """A failed request as the server put it: «HTTP Error 409: Conflict —
+    <its detail>», not the bare status (a Windows restore 409 said nothing)."""
+    import urllib.error
+    if isinstance(exc, urllib.error.HTTPError):
+        try:
+            detail = json.loads(exc.read() or b"{}").get("detail", "")
+        except (ValueError, OSError, AttributeError):
+            detail = ""
+        return f"{exc} — {detail}" if detail else str(exc)
+    return str(exc)
+
+
 def backup_restore(space: Space, report: Report, code: str) -> None:
     """Settings › Backups › Back up now, the archive downloaded, then
     restored into a new data folder: the projects, chats and tasks are there.
@@ -552,7 +577,7 @@ def backup_restore(space: Space, report: Report, code: str) -> None:
         report.add(s, "the data check finds nothing damaged", not get(space, "/api/health").get("load_errors"),
                    json.dumps(get(space, "/api/health").get("load_errors"))[:300])
     except Exception as exc:
-        report.add(s, "it restores into the new data folder", False, str(exc)[:300])
+        report.add(s, "it restores into the new data folder", False, _said(exc)[:300])
     finally:
         http(space.url + "/api/setup/data-root", {"path": str(space.data)})
     report.add(s, "the server is back on the data folder Setup chose", get(space, "/api/health").get("data_root") == str(space.data))
@@ -573,7 +598,7 @@ def server_report(space: Space, report: Report, code: str) -> None:
                       "prompt": f"Keep this in mind: {words}. My key is {in_chat}."}, folder=folder)
     fire_hook(space, {"hook_event_name": "Stop", "session_id": session, "cwd": str(folder),
                       "last_assistant_message": f"Noted: {words}."}, folder=folder)
-    chat = space.data / "projects" / code / "chats" / f"cc-{session[:8]}" / "chat.md"
+    chat = chatstore.folder(space.data, code, f"cc-{session[:8]}") / "chat.md"
     report.add(s, "the planted chat is recorded", chat.is_file() and words in chat.read_text(encoding="utf-8"), str(chat))
     try:
         get(space, f"/api/search?q={words}")
@@ -872,7 +897,7 @@ def failures(space: Space, report: Report, running_port: bool) -> None:
             session = "0dd00000-0000-4000-8000-000000000003"
             asked = "Проверка: прочитай заметки."
             fired = fire_hook(space, {"hook_event_name": "UserPromptSubmit", "session_id": session, "cwd": str(odd_project), "prompt": asked}, folder=odd_project)
-            chat = odd_data / "projects" / "odd" / "chats" / f"cc-{session[:8]}" / "chat.md"
+            chat = chatstore.folder(odd_data, "odd", f"cc-{session[:8]}") / "chat.md"
             report.add(s, "its hook captures a message in another alphabet", fired.returncode == 0 and chat.is_file() and asked in chat.read_text(encoding="utf-8"),
                        (fired.stderr or fired.stdout)[-300:])
             try:
@@ -932,7 +957,7 @@ def volume(space: Space, report: Report, tasks_n: int = 400, turns_n: int = 1500
     )
     wrote = sh([str(py), "-c", writer, str(space.clone / "scripts" / "hooks"), str(data), long_session,
                 str(target / "repos" / "shopfront"), str(turns_n)], space.clone, env, timeout=DEMO_STRETCH_TIMEOUT_S)
-    chat = data / "projects" / "shopfront" / "chats" / f"cc-{long_session[:8]}" / "chat.md"
+    chat = chatstore.folder(data, "shopfront", f"cc-{long_session[:8]}") / "chat.md"
     size = chat.stat().st_size if chat.is_file() else 0
     report.add(s, f"a chat of {turns_n} turns is captured ({size // 1024} KB)", wrote.returncode == 0 and size > 500_000, (wrote.stderr or wrote.stdout)[-400:])
 
@@ -993,7 +1018,7 @@ def volume(space: Space, report: Report, tasks_n: int = 400, turns_n: int = 1500
             report.add(s, f"{name} answers in {best * 1000:.0f} ms", not failed and best < 2.0, failed or f"{best * 1000:.0f} ms")
         report.notes["volume_read_ms"] = slow
 
-        playwright(big, report, s, "every page opens on a month of data", ["tests/e2e/every-page.spec.ts"])
+        playwright(big, report, s, "every page opens on a month of data", [PAGE_WALK_SPEC])
         playwright(big, report, s, "the heavy pages show their content in time", ["--config", "playwright.fresh.config.ts", "volume.spec.ts"],
                    {"FRESH_AGENT": agent, "FRESH_CODE": "shopfront"})
     finally:
@@ -1064,7 +1089,7 @@ def upgrade(space: Space, report: Report, source: Path, base: str, boot_seconds:
                    f"before {before.get('projects')}/{before.get('agents')}, after {after.get('projects')}/{after.get('agents')}")
         tasks = rows(get(old, "/api/tasks?project=kept"), "tasks")
         report.add(s, "the task is there", any("before the upgrade" in str(t.get("title")) for t in tasks))
-        chat = old.data / "projects" / "kept" / "chats" / f"cc-{session[:8]}" / "chat.md"
+        chat = chatstore.folder(old.data, "kept", f"cc-{session[:8]}") / "chat.md"
         report.add(s, "the chat reads as it was", chat.is_file() and "Hello, before the upgrade." in chat.read_text(encoding="utf-8"))
         info = get(old, "/api/setup/info")
         mine = [i for i in info.get("integrations", []) if i.get("project") == "kept"]
@@ -1072,7 +1097,7 @@ def upgrade(space: Space, report: Report, source: Path, base: str, boot_seconds:
                    bool(mine) and mine[0].get("status") in ("fresh", "stale"), json.dumps(mine)[:200])
         fired = fire_hook(old, {"hook_event_name": "UserPromptSubmit", "session_id": session, "cwd": str(old.sample), "prompt": "After the upgrade: still here."}, folder=old.sample)
         report.add(s, "the old project's hook still captures", fired.returncode == 0 and "After the upgrade" in chat.read_text(encoding="utf-8"), (fired.stderr or fired.stdout)[-300:])
-        playwright(old, report, s, "every page opens after the upgrade", ["tests/e2e/every-page.spec.ts"])
+        playwright(old, report, s, "every page opens after the upgrade", [PAGE_WALK_SPEC])
         # The new release's own parts reach an old install: the built-in
         # skills in the home folder, a refreshed integration, and #sp.
         skills = space.home / ".claude" / "skills"
@@ -1092,8 +1117,96 @@ def upgrade(space: Space, report: Report, source: Path, base: str, boot_seconds:
         report.add(s, "#sp after the upgrade: the folder, the contract and the hooks are fine",
                    all(by.get(k, {}).get("status") == "ok" for k in ("folder", "contract", "hooks")),
                    json.dumps({k: by.get(k, {}).get("title") for k in ("folder", "contract", "hooks")})[:300])
+        membership_after_upgrade(old, report, s, session, chat)
     finally:
         stop(proc)
+
+
+def membership_after_upgrade(old: Space, report: Report, s: str, session: str, chat: Path) -> None:
+    """An install from before the membership ledger (tk_d1d25a4d step 2): the
+    chat joins a second project through the API, is listed there, and its
+    next hook turn lands in the folder it always had."""
+    import urllib.error
+    agent = f"cc-{session[:8]}"
+    report.add(s, "the upgraded install starts with no membership ledger", not (old.data / "agent_memberships.csv").exists())
+    second = old.root / "second-app"
+    second.mkdir(exist_ok=True)
+    (second / "app.py").write_text("print('two')\n", encoding="utf-8")
+    http(old.url + "/api/setup/integrate", {"project_code": "second", "project_dir": str(second)})
+    other = "0eae0000-0000-4000-8000-000000000006"  # its own agent id (cc-0eae0000)
+    fire_hook(old, {"hook_event_name": "UserPromptSubmit", "session_id": other, "cwd": str(second), "prompt": "The second project's own chat."}, folder=second)
+    fire_hook(old, {"hook_event_name": "Stop", "session_id": other, "cwd": str(second), "last_assistant_message": "Its own reply."}, folder=second)
+    try:
+        joined = http(old.url + f"/api/agents/{agent}/membership", {"op": "join", "project": "second"})
+    except urllib.error.HTTPError as exc:
+        joined = {"error": exc.code, "detail": exc.read().decode("utf-8", "replace")[:300]}
+    report.add(s, "a join through the API makes the chat a member of a second project",
+               isinstance(joined, dict) and joined.get("members") == ["kept", "second"], json.dumps(joined)[:300])
+    listed = eventually(lambda: [r for r in rows(get(old, "/api/sessions?project=second"), "sessions")
+                                 if r.get("agent_id") == agent] or None, 20) or []
+    report.add(s, "the chat is listed in the second project, filed under its own",
+               bool(listed) and all(r.get("project") == "kept" and r.get("projects") == "kept,second" for r in listed),
+               json.dumps(listed)[:300])
+    fired = fire_hook(old, {"hook_event_name": "UserPromptSubmit", "session_id": session, "cwd": str(old.sample), "prompt": "After the join: filed where it was."}, folder=old.sample)
+    report.add(s, "a hook turn after the join lands where it did before",
+               fired.returncode == 0 and "After the join" in chat.read_text(encoding="utf-8")
+               and not chatstore.folder(old.data, "second", agent).exists(), (fired.stderr or fired.stdout)[-300:])
+    routing_after_upgrade(old, report, s, session, agent, second)
+
+
+def _says(out: str | None, text: str) -> bool:
+    """The hook's notice holds ``text``, printed as is or inside JSON."""
+    out = out or ""
+    return text in out or json.dumps(text)[1:-1] in out
+
+
+def _mcp_post(url: str, body: dict) -> tuple[int, Any]:
+    """A write as the MCP translator sends it (the agent stamped, the mark set)."""
+    import urllib.error
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "X-SP-Via": "mcp"})
+    try:
+        with urllib.request.urlopen(req, timeout=API_REQUEST_TIMEOUT_S) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as exc:
+        return exc.code, json.loads(exc.read() or b"{}")
+
+
+def routing_after_upgrade(old: Space, report: Report, s: str, session: str, agent: str, second: Path) -> None:
+    """tk_d1d25a4d step 3 (note nt_258a7ed7 §8): the joined chat's task goes to
+    the member project, its `Task:` commit is the task's, the hook notice
+    names where the task went, and #done closes it."""
+    said = fire_hook(old, {"hook_event_name": "UserPromptSubmit", "session_id": session, "cwd": str(old.sample),
+                           "prompt": "#task {second} check the second app"}, folder=old.sample)
+    report.add(s, "the hook's notice names the member project the braces name",
+               said.returncode == 0 and _says(said.stdout, "→ second"), (said.stdout or said.stderr)[-400:])
+    status, made = _mcp_post(old.url + "/api/tasks", {"agent_id": agent, "project": "second",
+                                                      "title": "Check the second app", "tags": "ag_bug"})
+    tid = str(((made or {}).get("metadata") or {}).get("id") or "")
+    report.add(s, "the agent's task goes to the member project",
+               status == 201 and tid and made["metadata"].get("project") == "second", json.dumps(made)[:300])
+    status, refused = _mcp_post(old.url + "/api/tasks", {"agent_id": agent, "project": "nowhere",
+                                                         "title": "x", "tags": "ag_bug"})
+    report.add(s, "a project the chat is not in is refused in one line", status == 403, json.dumps(refused)[:300])
+    fire_hook(old, {"hook_event_name": "Stop", "session_id": session, "cwd": str(old.sample),
+                    "last_assistant_message": f"Filed {tid} → second."}, folder=old.sample)
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
+    sh(["git", "init", "-q", "-b", "main"], second, env)
+    sh(["git", "add", "app.py"], second, env)
+    sh(["git", "commit", "-q", "-m", f"check the second app\n\nTask: {tid}\nAgent: {agent}"], second, env)
+    work = eventually(lambda: [c for c in rows(get(old, f"/api/tasks/{tid}/work").get("work") or {}, "commit_list")
+                               if c.get("how") == "signed"] or None, 20) or []
+    report.add(s, "its Task: commit in the member project's repository is the task's", bool(work), json.dumps(work)[:300])
+    told = fire_hook(old, {"hook_event_name": "UserPromptSubmit", "session_id": session, "cwd": str(old.sample),
+                           "prompt": f"#done {tid}"}, folder=old.sample)
+    report.add(s, "the next notice says where the task went",
+               _says(told.stdout, f"{tid} → second"), (told.stdout or told.stderr)[-400:])
+    fire_hook(old, {"hook_event_name": "Stop", "session_id": session, "cwd": str(old.sample),
+                    "last_assistant_message": "Closed."}, folder=old.sample)
+    done = eventually(lambda: [t for t in rows(get(old, f"/api/done-tags?agent_id={agent}"), "tasks")
+                               if t.get("id") == tid and t.get("result") == "moved"] or None, 20) or []
+    report.add(s, "#done with its id closes the task in the member project", bool(done), json.dumps(done)[:300])
 
 
 def screens(space: Space, report: Report, moment: str, routes: list[str], out: Path) -> None:
@@ -1120,7 +1233,7 @@ def cleanup(space: Space, keep: bool) -> None:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
-    for rel in (".claude/.credentials.json", ".codex/auth.json", ".local/share/opencode/auth.json"):
+    for rel in (".claude/.credentials.json", ".claude.json", ".codex/auth.json", ".local/share/opencode/auth.json"):
         try:
             (space.home / rel).unlink()
         except OSError:

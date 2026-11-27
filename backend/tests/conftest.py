@@ -29,7 +29,8 @@ import tempfile
 # sets it with monkeypatch. test_clean_environment.py keeps this.
 TEST_KNOBS = frozenset({
     "SP_TEST_CLOCK", "SP_CRASH_SEED", "SP_HYPOTHESIS", "SP_REAL_CLI",
-    "SP_REAL_CODEX", "SP_GOLDEN_WRITE", "SP_UPDATE_GOLDEN",
+    "SP_REAL_CODEX", "SP_REAL_INTERACTIVE", "SP_INTERACTIVE_ARTIFACTS", "SP_OPENCODE_SDK_SEED",
+    "SP_GOLDEN_WRITE", "SP_UPDATE_GOLDEN",
 })
 #: Variables the backend or its hooks read that a developer's shell carries.
 LEAKED_NAMES = frozenset({
@@ -471,6 +472,27 @@ def _agents_may_write_over_http(monkeypatch):
     switched on by name in test_cleanup.py, which proves the refusal."""
     from backend import server as _server
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: False)
+
+
+class _EveryProject(list):
+    """The member projects of an agent the suite never recorded: every one."""
+
+    def __contains__(self, _code: object) -> bool:
+        return True
+
+
+@pytest.fixture(autouse=True)
+def _unrecorded_agents_write_anywhere(request, monkeypatch):
+    """The suite posts as agents it never gave a chat (``cc-test``, ``x``):
+    in the product an agent Slightly Parallel has not recorded is refused
+    (memberships.may_write, tk_d1d25a4d step 3). Here such an agent is a
+    member of every project; a recorded agent is checked as in the product.
+    Tests marked ``strict_membership`` see the product's refusal."""
+    if request.node.get_closest_marker("strict_membership") is not None:
+        return
+    from backend import memberships
+    monkeypatch.setattr(memberships, "unrecorded",
+                        lambda agent: memberships.AgentView(agent, _EveryProject(), "", 2))
 
 
 @pytest.fixture(autouse=True)

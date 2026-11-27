@@ -4,17 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import logging
-import re
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
-from fastapi import Request, Response
+from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
 from ..server_address import DEFAULT_PORT
 from .. import frontmatter
+from ..chatstore import PROJECT_CODE_RE  # one folder name under projects/, never a path
 from ..db import ViewStore
 from ..docs_md import parse_sections, resolve_under
 from ..entities import DONE_STATUSES
@@ -106,12 +106,6 @@ def foreign_origin(headers: Any, settings: Any) -> bool:
     return str(headers.get("sec-fetch-site", "") or "").strip().lower() == "cross-site"
 
 
-# A project code is a folder name under ``projects/``: letters, digits and
-# a few punctuation marks, never a path. The same shape ``artifactlib``
-# has always enforced — the other three guards checked only ``is_dir()``,
-# and ``..`` passes that (``<data_root>/projects/..`` is a directory), so a
-# write addressed to project ".." landed outside the projects tree.
-PROJECT_CODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 
 #: Names Windows keeps for devices, with or without an extension: a folder
 #: ``projects/con`` cannot be made there, and ``nul`` swallows what is written.
@@ -123,6 +117,22 @@ def windows_reserved(code: str) -> bool:
     """A name Windows refuses or changes as a folder: a device name (``con``,
     ``COM1``, ``nul.txt``) or one that ends in a dot or a space."""
     return code.split(".", 1)[0].strip().lower() in WINDOWS_DEVICE_NAMES or code.endswith((".", " "))
+
+
+def material_for(store: ViewStore, code: str, agent_id: str, cwd: str) -> dict[str, str]:
+    """What a scan's, a map's or an architecture page's material adds for
+    the agent that asks (tk_d1d25a4d step 3): refused (403) when ``code`` is
+    not one of its projects; ``folder_warning`` when the project's folder is
+    not where it works. Nothing when no agent or no folder is named."""
+    from .. import memberships
+    from ..file_entries import folder_warning
+    agent = str(agent_id or "").strip()
+    if agent and is_agent(agent):
+        ok, line = memberships.may_write(store, agent, code)
+        if not ok:
+            raise HTTPException(status_code=403, detail=line)
+    warning = folder_warning(store, code, str(cwd or "").strip())
+    return {"folder_warning": warning} if warning else {}
 
 
 def known_project(store: ViewStore, project: Any) -> str:

@@ -15,7 +15,8 @@ REPO_URL="${SP_REPO_URL:-https://github.com/NMar33/slightly-parallel.git}"
 DEST="${SP_DEST:-$HOME/slightly-parallel}"
 # SP_LOCAL=1: run from the repository this script sits in (a CI checkout),
 # no clone. CI or SP_NONINTERACTIVE: no login prompts — the keys come from
-# ANTHROPIC_API_KEY and OPENAI_API_KEY.
+# ANTHROPIC_API_KEY for Claude Code, CODEX_OPENAI_API_KEY for Codex,
+# and OPENAI_API_KEY for OpenCode.
 if [[ -n ${SP_LOCAL:-} ]]; then DEST="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"; fi
 QUIET="${SP_NONINTERACTIVE:-${CI:-}}"
 say() { printf '\n\033[1m[sp] %s\033[0m\n' "$*"; }
@@ -61,11 +62,19 @@ nvm install 22 >/dev/null && nvm use 22 >/dev/null
 
 # ---------------------------------------------------------------- the agents
 say "Claude Code, Codex and OpenCode"
-npm install -g --silent @anthropic-ai/claude-code @openai/codex opencode-ai
+packages=(@anthropic-ai/claude-code @openai/codex opencode-ai)
+if [[ -n ${SP_LOCAL:-} && -n ${SP_AGENT_CHANNEL:-} ]]; then
+  specs=$("$PY" "$DEST/scripts/ci/agent_packages.py" "$SP_AGENT_CHANNEL")
+  packages=()
+  while IFS= read -r spec; do packages+=("$spec"); done <<< "$specs"
+fi
+npm install -g --silent "${packages[@]}"
 
 if [[ -n $QUIET ]]; then
   say "No login prompts: the keys come from the environment"
-  if [[ -n ${OPENAI_API_KEY:-} && ! -f $HOME/.codex/auth.json ]]; then printenv OPENAI_API_KEY | codex login --with-api-key || true; fi
+  if [[ -n ${CODEX_OPENAI_API_KEY:-} && ( ${GITHUB_ACTIONS:-} == true || ! -f $HOME/.codex/auth.json ) ]]; then
+    printenv CODEX_OPENAI_API_KEY | env -u OPENAI_API_KEY -u CODEX_OPENAI_API_KEY codex login --with-api-key
+  fi
 else
 say "Log in to each agent now — the only step that needs you"
 if [[ ! -f $HOME/.claude/.credentials.json ]]; then
@@ -89,4 +98,4 @@ git -C "$DEST" config user.email >/dev/null || git config --global user.email "m
 git -C "$DEST" config user.name >/dev/null || git config --global user.name "Machine Test"
 say "Running everything (about an hour). Leave it be."
 cd "$DEST"
-"$HOME/.local/bin/python3.14" scripts/machine/run.py "$@"
+uv run --no-project --python "$PY" --with-requirements scripts/fresh_user/requirements-pty.txt scripts/machine/run.py "$@"
