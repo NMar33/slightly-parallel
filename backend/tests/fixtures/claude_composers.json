@@ -1,0 +1,51 @@
+[
+  {
+    "name": "empty",
+    "cursor_row": 1,
+    "cursor_column": 2,
+    "empty": true,
+    "screen": "──────────────────────────────────────────────────────────────────────────────────\n❯ \u001b[7m \u001b[0m\n──────────────────────────────────────────────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts · ← for agents\n"
+  },
+  {
+    "name": "status",
+    "cursor_row": 1,
+    "cursor_column": 2,
+    "empty": true,
+    "screen": "──────────────────────────────────────────────────────────────────────────────────\n❯ \u001b[7m \u001b[0m\n──────────────────────────────────────────────────────────────────────────────────\n  SP fixture status\n  ⏸ manual mode on · ← for agents\n"
+  },
+  {
+    "name": "compacted",
+    "cursor_row": 15,
+    "cursor_column": 2,
+    "empty": true,
+    "screen": "\n❯ /compact\n  ⎿  Compacted (ctrl+o to see full summary)\n\n\n\n\n\n\n\n\n\n\n                                                                ● high · /effort\n──────────────────────────────────────────────────────────────────────────────────\n❯ \u001b[7m \u001b[0m\n──────────────────────────────────────────────────────────────────────────────────\n  SP fixture status\n  ⏸ manual mode on · ← for agents\n"
+  },
+  {
+    "name": "draft",
+    "cursor_row": 1,
+    "cursor_column": 15,
+    "empty": false,
+    "screen": "──────────────────────────────────────────────────────────────────────────────────\n❯ fixture draft\u001b[7m \u001b[0m\n──────────────────────────────────────────────────────────────────────────────────\n  SP fixture status\n  ⏸ manual mode on\n"
+  },
+  {
+    "name": "draft-home",
+    "cursor_row": 1,
+    "cursor_column": 2,
+    "empty": false,
+    "screen": "──────────────────────────────────────────────────────────────────────────────────\n❯ \u001b[7mf\u001b[0mixture draft\n──────────────────────────────────────────────────────────────────────────────────\n  SP fixture status\n  ⏸ manual mode on\n"
+  },
+  {
+    "name": "multiline-draft",
+    "cursor_row": 2,
+    "cursor_column": 19,
+    "empty": false,
+    "screen": "──────────────────────────────────────────────────────────────────────────────────\n❯ fixture draft\n  second draft line\u001b[7m\n\u001b[0m──────────────────────────────────────────────────────────────────────────────────\n  SP fixture status\n  ⏸ manual mode on\n"
+  },
+  {
+    "name": "contextual-suggestion",
+    "cursor_row": 1,
+    "cursor_column": 2,
+    "empty": true,
+    "screen": "──────────────────────────────────────────────────────────────────────────────────\n❯ \u001b[2mreview\u001b[0m \u001b[2mchanges\u001b[0m\n──────────────────────────────────────────────────────────────────────────────────\n  SP fixture status\n  ⏸ manual mode on · ← for agents\n"
+  }
+]

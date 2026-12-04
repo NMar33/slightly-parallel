@@ -1,0 +1,228 @@
+"""Messages between agents (tk_c1caab80; msgledger.py, msgdeliver.py).
+
+``POST /api/messages`` sends one (``{to, text, reply_to?}``): an agent's
+write comes through the MCP tool ``message`` (``agent_id`` stamped), the
+operator's from Slightly Parallel's own page (no agent: ``from`` is
+``operator``). A notice is typed into the chat's terminal when that is
+safe, and otherwise waits for the next try or the chat's next prompt. The
+body is read through the inbox.
+
+``POST /api/messages/inbox`` (``{agent_id}``, the MCP tool ``messages``)
+answers the chat's unread messages and marks them read, then its newest
+read ones.
+
+``GET /api/messages`` (``?agent_id=&project=&limit=``) is the ledger,
+newest first, for a page to show: no write.
+
+``GET /api/messages/terminal`` is what the Stop hook asks
+before it blocks a Claude Code Stop for a waiting message: whether this
+server types that chat's messages into its terminal (msgdeliver.stop_leaves).
+No write, nothing typed.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from secrets import compare_digest
+from typing import Any
+
+from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
+
+from .. import chatstore, mcp_args, msgdeliver, msgledger, writekeys
+from ..actors import identity_of, is_agent, refuse_agent
+
+router = APIRouter()
+
+
+def _root(request: Request):
+    return request.app.state.settings.data_root
+
+
+def _ledger_busy(exc: msgledger.LedgerBusy) -> HTTPException:
+    return HTTPException(status_code=503, detail=f"{exc}. Retry in 1 second.", headers={"Retry-After": "1"})
+
+
+@router.post("/api/messages", status_code=201)
+def send(request: Request, response: Response, body: dict = Body(...)) -> dict[str, Any]:
+    """``{to, text, reply_to?, agent_id?}`` — a message to a chat."""
+    try:
+        out = send_message(request, body)
+        if out.get("existing"):
+            response.status_code = 200
+        return out
+    except msgledger.LedgerBusy as exc:
+        raise _ledger_busy(exc) from exc
+
+
+def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[str, Any]:
+    """Send through the ordinary message path, with an optional server-assigned return key."""
+    root = _root(request)
+    sender = identity_of(body) or msgledger.OPERATOR
+    if sender != msgledger.OPERATOR and not is_agent(sender):
+        sender = msgledger.OPERATOR
+    to = str(body.get("to") or "").strip()
+    text = msgledger.clean_text(str(body.get("text") or ""))
+    reply_to = str(body.get("reply_to") or "").strip()
+    if not to:
+        raise HTTPException(status_code=422, detail="to is the agent_id of the chat the message is for")
+    key = writekeys.key(body, sender)
+    if key and not return_key:
+        return_key = "request:" + key
+
+    def record(project: str) -> tuple[dict[str, str], bool]:
+        try:
+            return msgledger.record(root, project=project, from_agent=sender, to_agent=to, text=text,
+                                    reply_to=reply_to, return_key=return_key)
+        except ValueError as exc:
+            if key:
+                raise writekeys.conflict() from exc
+            raise
+
+    existing = msgledger.find_return(root, return_key) if return_key else None
+    if existing is not None:
+        row, _ = record(existing["project"])
+        return _send_result(row, False, "already in the message ledger", replay=bool(key))
+    target = msgdeliver.chat_meta(root, to)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"no chat {to!r}: to is a chat's agent_id (cc-…, codex-…)")
+    if to == sender:
+        raise HTTPException(status_code=422, detail="a chat does not send a message to itself")
+    if not text:
+        raise HTTPException(status_code=422, detail="text is the message, and it is empty")
+    if len(text) > msgledger.TEXT_MAX:
+        raise HTTPException(status_code=422, detail=(
+            f"a message is at most {msgledger.TEXT_MAX} characters ({len(text)} here): "
+            "put the long part in a note (note_write) and send its id"))
+    if reply_to:
+        if not msgledger.ID_RE.match(reply_to) or msgledger.find(root, reply_to, for_write=True) is None:
+            raise HTTPException(status_code=404, detail=f"reply_to {reply_to!r} is no message (msg_…)")
+    # A message is filed in the sender's home, never where the body says
+    # (tk_d1d25a4d step 3, note nt_258a7ed7 §7); the operator's in the target's.
+    from .. import memberships
+    store = request.app.state.store
+    who = memberships.agent_view(store, to if sender == msgledger.OPERATOR else sender)
+    if sender != msgledger.OPERATOR and who is None:
+        # A sender Slightly Parallel has no chat of was filed as written
+        # (tk_0b8a32d2); every other agent write refuses it the same way.
+        raise HTTPException(status_code=403, detail=memberships.UNINDEXED.format(agent=sender))
+    project = who.home if who is not None and who.home else str(target.get("project") or "")
+    if sender != msgledger.OPERATOR and (who is None or not who.home):
+        own = msgdeliver.chat_meta(root, sender)
+        if own is not None and own.get("project"):
+            project = str(own["project"])
+    row, replay = record(project)
+    if replay:
+        return _send_result(row, False, "already in the message ledger", replay=bool(key))
+    try:
+        typed, why = msgdeliver.try_delivery(root, row["id"])
+    except Exception as exc:  # noqa: BLE001 — the message is kept; the next round tries again
+        typed, why = False, f"{type(exc).__name__}: {exc}"
+    if not typed:
+        msgdeliver.track_waiting(root, {row["id"]: msgdeliver.waiting_reason(to, why)})
+    row = msgledger.find(root, row["id"]) or row
+    return _send_result(row, typed, why)
+
+
+def _send_result(row: dict[str, str], typed: bool, why: str, *, replay: bool = False) -> dict[str, Any]:
+    waiting = ""
+    if not row["delivered_via"]:
+        if row["codex_thread"] and not row["codex_checked"]:
+            waiting = "checking Codex thread history for the earlier send"
+        else:
+            waiting = f"awaiting delivery ({why}); available at Stop, on the next prompt or in the inbox"
+    return {
+        "message": row,
+        "delivered_via": row["delivered_via"],
+        "waiting": waiting,
+        "typed": typed and row["delivered_via"] == "terminal",
+        **({"existing": True} if replay else {}),
+    }
+
+
+@router.post("/api/messages/inbox")
+def inbox(request: Request, body: dict = Body(...),
+          recent: int = Query(10, ge=0, le=mcp_args.MESSAGES_RECENT_LIMIT)) -> dict[str, Any]:
+    """``{agent_id}`` — the chat's unread messages (marked read now), then its newest read ones."""
+    who = identity_of(body)
+    if not is_agent(who):
+        refuse_agent("An inbox is a chat's", "the operator reads the messages on GET /api/messages")
+    if not msgledger.AGENT_RE.match(who):
+        raise HTTPException(status_code=422, detail="agent_id is a chat's agent_id")
+    try:
+        got = msgledger.inbox(_root(request), who, recent)
+    except msgledger.LedgerBusy as exc:
+        raise _ledger_busy(exc) from exc
+    return {**got, "how_to_reply": "MCP tool message {to: <from_agent>, text, reply_to: <id>}"}
+
+
+@router.get("/api/messages")
+def listing(request: Request, agent_id: str = Query(""), project: str = Query(""),
+            limit: int = Query(100, ge=1, le=1000)) -> dict[str, Any]:
+    """The ledger, newest first: one chat's (sent or received), one project's, or all."""
+    rows = msgledger.read_rows(_root(request))
+    if agent_id:
+        rows = [r for r in rows if agent_id in (r["from_agent"], r["to_agent"])]
+    if project:
+        # The project's messages and its member chats' (memberships.Listing).
+        from .. import memberships
+        listed = memberships.listing(request.app.state.store, project)
+        rows = [r for r in rows if r["project"] == project or listed.has(r["project"], r["from_agent"])
+                or listed.has(r["project"], r["to_agent"])]
+    rows.sort(key=lambda r: (r["sent_at"], r["id"]), reverse=True)
+    return {"total": len(rows), "messages": rows[:limit]}
+
+
+def _owns_stop_lookup(root, agent_id: str, proof: str) -> bool:
+    if not msgledger.AGENT_RE.fullmatch(agent_id) or not re.fullmatch(r"[0-9a-f]{64}", proof):
+        return False
+    for _, folder in chatstore.folders_of(root, agent_id, has="meta.json"):
+        try:
+            token = json.loads((folder / msgledger.STOP_TOKEN_FILE).read_text(encoding="utf-8")).get("token")
+            if isinstance(token, str) and compare_digest(msgledger.stop_proof(root, token), proof):
+                return True
+        except (OSError, ValueError, AttributeError):
+            continue
+    return False
+
+
+@router.get("/api/messages/terminal")
+def terminal(request: Request, agent_id: str = Query(""), terminal: str = Query("")) -> dict[str, bool]:
+    """Does this server type the calling chat's waiting messages here?"""
+    root = _root(request)
+    if not _owns_stop_lookup(root, agent_id, request.headers.get(msgledger.STOP_PROOF_HEADER, "")):
+        raise HTTPException(status_code=403, detail="a terminal verdict is for its own capture hook")
+    sid, why = msgdeliver.stop_leaves(root, agent_id)
+    return {"types": bool(sid and sid == terminal and not why)}
+
+
+@router.get("/api/messages/waiting")
+def waiting_listing(request: Request) -> dict[str, Any]:
+    """Draft holds and overdue messages for the operator."""
+    rows = msgledger.waiting_messages(_root(request))
+    return {"total": len(rows), "messages": rows}
+
+
+@router.get("/api/messages/{message_id}")
+def detail(request: Request, message_id: str) -> dict[str, Any]:
+    """Read one message and its reply thread without marking them read."""
+    rows = msgledger.read_rows(_root(request))
+    message = next((row for row in rows if row["id"] == message_id), None)
+    if message is None:
+        raise HTTPException(status_code=404, detail="No such message")
+    participants = {message["from_agent"], message["to_agent"]}
+    conversation = {row["id"]: row for row in rows if {row["from_agent"], row["to_agent"]} == participants}
+    neighbors: dict[str, list[str]] = {}
+    for row in conversation.values():
+        parent = row["reply_to"]
+        if parent in conversation:
+            neighbors.setdefault(parent, []).append(row["id"])
+            neighbors.setdefault(row["id"], []).append(parent)
+    visited = {message_id}
+    pending = [message_id]
+    while pending:
+        for related in neighbors.get(pending.pop(), []):
+            if related not in visited:
+                visited.add(related)
+                pending.append(related)
+    return {"message": message, "thread": [row for key, row in conversation.items() if key in visited]}

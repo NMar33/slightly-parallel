@@ -1,0 +1,162 @@
+name: Dashboard A/B
+run-name: ${{ inputs.expect_failure && format('Pipeline probe {0} / Dashboard A/B', inputs.probe_id) || 'Dashboard A/B' }}
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: Dashboard workload
+        type: choice
+        required: true
+        default: quick
+        options:
+          - quick
+          - profile
+      expect_failure:
+        type: boolean
+        default: false
+      probe_id:
+        type: string
+        default: ''
+      base_ref:
+        description: Reference baseline
+        type: string
+        required: true
+        default: main
+      candidate_ref:
+        description: Candidate to compare
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    if: inputs.expect_failure || inputs.mode != 'profile'
+    timeout-minutes: 15
+    steps: &comparison_steps
+      - name: Pipeline probe starts
+        if: inputs.expect_failure
+        working-directory: .
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure
+        working-directory: .
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        shell: pwsh
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          path: harness
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          ref: ${{ inputs.base_ref }}
+          path: baseline
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          ref: ${{ inputs.candidate_ref }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: '3.12'
+      - run: python -m pip install -r requirements.lock -r requirements-dev.txt
+        if: ${{ !inputs.expect_failure }}
+        working-directory: harness/backend
+      - name: Compare four alternating pairs on this runner
+        if: ${{ !inputs.expect_failure && inputs.mode != 'profile' }}
+        id: measurement
+        run: |
+          env -i PATH="$PATH" HOME="$HOME" LANG=C.UTF-8 python harness/scripts/perf/compare.py baseline candidate --report-only 2>&1 | tee comparison.txt
+      - name: Prepare headless terminals for the profile
+        if: ${{ !inputs.expect_failure && inputs.mode == 'profile' }}
+        run: |
+          if command -v tmux >/dev/null; then
+            tmux -V
+          else
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends tmux
+            tmux -V
+          fi
+      - name: Compare the synthetic profile on this runner
+        if: ${{ !inputs.expect_failure && inputs.mode == 'profile' }}
+        id: profile
+        run: |
+          mkdir -p "$RUNNER_TEMP/dashboard-profile"
+          base_sha=$(git -C baseline rev-parse --verify 'HEAD^{commit}')
+          candidate_sha=$(git -C candidate rev-parse --verify 'HEAD^{commit}')
+          if env -i PATH="$PATH" HOME="$RUNNER_TEMP/dashboard-profile" LANG=C.UTF-8 GITHUB_ACTIONS=true \
+            python harness/scripts/verify.py queue --timeout 9300 -- \
+            python harness/scripts/perf/profile_compare.py baseline candidate --full --output profile.json; then
+            status=0
+          else
+            status=$?
+          fi
+          verdict=$(jq -er --arg base "$base_sha" --arg candidate "$candidate_sha" '
+            def populated: type == "object" and length > 0;
+            def valid_sample:
+              .miniature == false and (.seed | populated) and (.readback | populated)
+              and (.resources | populated) and (.telemetry | populated)
+              and (.windows | keys == ["cold", "ordinary", "peak"])
+              and all(.windows[]; .missing == [] and .violations == [] and (.counts | populated));
+            def decisive:
+              .experiments.full as $exp
+              | ([$exp.runs[] | [.pair, .side]] | sort) ==
+                [range(1;5) as $pair | [$pair,"base"], [$pair,"candidate"]]
+              and all($exp.runs[]; .sample | valid_sample)
+              and ($exp.metrics | populated)
+              and (if .verdict == "regression" then any($exp.metrics[]; .verdict == "regression")
+                   else all($exp.metrics[]; .verdict == "within limit") end);
+            select(.mode == "full" and (has("error") | not)
+              and .base_sha == $base and .candidate_sha == $candidate
+              and .experiments.full.verdict == .verdict
+              and (.experiments.full.runs | type == "array")
+              and (.verdict == "not proven" or decisive)) | .verdict
+          ' profile.json)
+          jq -r '"Synthetic profile: " + .verdict, "Base: " + .base_sha, "Candidate: " + .candidate_sha' profile.json > comparison.txt
+          case "$status/$verdict" in
+            '1/regression'|'0/within limit'|'0/not proven') ;;
+            *) exit 2 ;;
+          esac
+      - name: Publish the measurement summary
+        if: always() && !inputs.expect_failure
+        env:
+          MEASUREMENT: ${{ steps.measurement.outcome }}
+          PROFILE: ${{ steps.profile.outcome }}
+        run: |
+          if [[ "$MEASUREMENT" != success && "$PROFILE" != success ]]; then
+            echo "not proven (the comparison did not complete)" >> comparison.txt
+          fi
+          sed 's/^/    /' comparison.txt >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        if: always() && !inputs.expect_failure
+        with:
+          name: dashboard-ab
+          path: |
+            comparison.txt
+            profile.json
+  profile:
+    if: ${{ !inputs.expect_failure && inputs.mode == 'profile' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 165
+    steps: *comparison_steps
