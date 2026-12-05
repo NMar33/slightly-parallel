@@ -825,7 +825,6 @@ def row_of_write(store: ViewStore, path: str) -> tuple[list[tuple[str, ...]], st
         groups = got if isinstance(got, list) else [got]
         return [g if isinstance(g, tuple) else (g,) for g in groups], what
     return None
-PROJECT_SHAPE = "project is one project code, as text"
 PROJECTS_SHAPE = "projects is project codes: comma-separated text or a list of texts"
 
 
@@ -833,7 +832,7 @@ def membership_refusal(store: ViewStore, path: str, data: Any, actor: str) -> Re
     """Why an agent's write may not go where it names (tk_d1d25a4d step 3,
     note nt_258a7ed7 §2): every reason, or none.
 
-    A create's ``project`` and every code in its ``projects`` must be the
+    The codes in ``project``, ``project_code`` and ``projects`` must be the
     agent's member projects (memberships.may_write); a write on a task by
     its id must be on a task of a member project (the operator's answer 1,
     dc_f59e2918). Writes on other rows by id are checked in their libraries
@@ -847,11 +846,15 @@ def membership_refusal(store: ViewStore, path: str, data: Any, actor: str) -> Re
     if not isinstance(data, dict):
         return out
     codes: list[str] = []
-    project = data.get("project")
-    if project not in (None, ""):
+    for field in ("project", "project_code"):
+        project = data.get(field)
+        if project in (None, ""):
+            continue
         if not isinstance(project, str):
-            return out.add(PROJECT_SHAPE, code="shape", field="project")
-        codes.append(project.strip())
+            return out.add(f"{field} is one project code, as text", code="shape", field=field)
+        code = project.strip()
+        if code not in codes:
+            codes.append(code)
     raw = data.get("projects")
     if raw not in (None, ""):
         if not (isinstance(raw, str) or (isinstance(raw, list) and all(isinstance(x, str) for x in raw))):
@@ -981,10 +984,9 @@ class AgentsViaMcp:
             # (routers/deps.refuse_agent); this ASGI gate sends the answer directly.
             await refusal_response(MCP_REFUSAL, deps.AGENT_REFUSED)(scope, replay, send)
             return
-        elif not deps.is_agent(actor) and not operator:
-            # A write that names no agent is the operator's, and the
-            # operator's pages carry the cookie (OperatorCookie). Anything
-            # else on this computer posting as the operator is refused.
+        if not operator and (not deps.is_agent(actor) or not mcp_may_write(path)):
+            # Raw HTTP mode changes how agents reach their tools. A write
+            # outside the tools still requires the operator's cookie.
             await refusal_response(OPERATOR_REFUSAL, 403)(scope, replay, send)
             return
         if deps.is_agent(actor):

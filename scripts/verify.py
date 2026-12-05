@@ -28,6 +28,7 @@ WINDOWS_QUEUE_POLL_S = 0.5
 TASKKILL_TIMEOUT_S = 5
 PROCESS_EXIT_TIMEOUT_S = 5
 QUEUE_TIMEOUT_S = 45 * 60
+MIN_AVAILABLE_MIB = 10240  # the operator, 5 Dec 2026: admit a run with more than 10 GiB free
 PYTEST_TRACE_TIMEOUT_S = 300
 
 REPO = Path(__file__).resolve().parents[1]
@@ -406,7 +407,7 @@ def available_mib() -> int:
 
 
 def wait_for_memory(deadline: float, entry: Path | None = None) -> bool:
-    threshold = setting("MIN_AVAILABLE_MIB", 12288)
+    threshold = setting("MIN_AVAILABLE_MIB", MIN_AVAILABLE_MIB)
     announced = False
     while True:
         available = available_mib()

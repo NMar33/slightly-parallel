@@ -77,7 +77,7 @@ extraPaths = ["../scripts/hooks"]
 # separate so demo/common.py and fresh_user/common.py resolve independently.
 executionEnvironments = [
   { root = "../scripts/ci", extraPaths = [".", "../scripts/fresh_user"] },
-  { root = "../scripts/perf", extraPaths = [".", "../scripts"] },
+  { root = "../scripts/perf", extraPaths = [".", "../scripts", ".."] },
   { root = "../scripts/demo", extraPaths = ["."] },
   { root = "../scripts/dev" },
   { root = "../scripts/feature_map", extraPaths = ["."] },

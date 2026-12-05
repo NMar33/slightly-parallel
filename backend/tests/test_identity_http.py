@@ -91,20 +91,22 @@ def test_a_lens_create_refuses_a_stamped_name_even_where_the_lens_has_its_column
 
 
 def test_an_agent_cannot_mark_or_link_as_the_operator(agent) -> None:
-    """/api/marks judged the writer by `actor` alone: a body naming an agent
-    by agent_id passed as the operator (and stored its session_id, or marked
-    another chat). /api/agents/links had no check at all."""
-    raw, _c, root, _task, _tr = agent
+    """Operator-only marking and linking require the cookie and a house actor."""
+    raw, browser, root, _task, _tr = agent
     before = tree(root)
-    r = raw.post("/api/marks", json={"kind": "message", "target": f"{A}#1", "project": "ALPHA", "agent_id": A,
-                                     "session_id": "FORGEDSESSION", "turn": 1})
-    assert r.status_code == 422 and "the operator's" in r.json()["detail"], r.text
-    r = raw.post("/api/marks", json={"kind": "agent", "target": B, "project": "ALPHA", "agent_id": A})
-    assert r.status_code == 422, r.text
-    r = raw.post("/api/marks/unmark", json={"kind": "agent", "target": B, "agent_id": A})
-    assert r.status_code == 422, r.text
-    r = raw.post("/api/agents/links", json={"from": B, "to": A, "kind": "handoff", "agent_id": A})
-    assert r.status_code == 422 and "the operator's" in r.json()["detail"], r.text
+    writes = [
+        ("/api/marks", {"kind": "message", "target": f"{A}#1", "project": "ALPHA",
+                        "session_id": "FORGEDSESSION", "turn": 1}),
+        ("/api/marks", {"kind": "agent", "target": B, "project": "ALPHA"}),
+        ("/api/marks/unmark", {"kind": "agent", "target": B}),
+        ("/api/agents/links", {"from": B, "to": A, "kind": "handoff"}),
+    ]
+    for path, body in writes:
+        payload = {**body, "agent_id": A}
+        r = raw.post(path, json=payload)
+        assert (r.status_code, r.json()["detail"]) == (403, _server.OPERATOR_REFUSAL)
+        r = browser.post(path, json=payload)
+        assert r.status_code == 422 and "the operator's" in r.json()["detail"], r.text
     assert tree(root) == before
 
 

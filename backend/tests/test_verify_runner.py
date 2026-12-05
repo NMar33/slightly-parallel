@@ -279,7 +279,7 @@ def test_memory_gate_times_out_before_start(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(runner, "LOCK", tmp_path / "slot")
     monkeypatch.setattr(runner, "local_linux", lambda: True)
     monkeypatch.setattr(runner, "stop_scope", lambda: None)
-    monkeypatch.setattr(runner, "available_mib", lambda: 12288)
+    monkeypatch.setattr(runner, "available_mib", lambda: 10240)
     monkeypatch.setenv("VERIFY_WAIT_SECONDS", "1")
     ran = tmp_path / "ran"
     assert runner.queue_command([sys.executable, "-c", f"open({str(ran)!r}, 'w').close()"]) == 124
@@ -348,3 +348,9 @@ def test_blocked_native_wait_expires_and_releases_its_place(tmp_path):
                 pytest.fail("entered a held slot")
     with runner.machine_queue(lock, time.monotonic() + 2):
         assert lock.exists()
+
+
+def test_memory_gate_admits_above_ten_gib_by_default(monkeypatch):
+    monkeypatch.delenv("VERIFY_MIN_AVAILABLE_MIB", raising=False)
+    monkeypatch.setattr(runner, "available_mib", lambda: 10241)
+    assert runner.wait_for_memory(time.monotonic() + 1) is False

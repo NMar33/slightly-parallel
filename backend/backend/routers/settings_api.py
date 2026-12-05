@@ -6,7 +6,7 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
 from .. import app_settings, example, request_profile, termlib, ultralog
 from ..db import ViewStore
-from .deps import get_store
+from .deps import get_store, operator_only
 from .terminal import enabled as terminal_on
 
 router = APIRouter()
@@ -59,6 +59,8 @@ def update_settings(
     updates = body.get("values")
     if not isinstance(updates, dict) or not updates:
         raise HTTPException(status_code=422, detail="values object is required")
+    if "agents.mcp_only" in updates:
+        operator_only(body, "Changing agents.mcp_only")
     try:
         values = app_settings.save(store.data_root, updates)
     except ValueError as exc:
