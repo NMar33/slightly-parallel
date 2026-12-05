@@ -329,47 +329,69 @@ def cluster(signatures: list[tuple[str, frozenset[int], int]]) -> dict[str, str]
     The cluster key is the smallest member key, so the mapping is stable
     across rebuilds as long as the same texts are present.
     """
-    parent: dict[str, str] = {k: k for k, _, _ in signatures}
+    clusters = TurnClusters()
+    clusters.add(signatures)
+    return clusters.result()
 
-    def find(x: str) -> str:
+
+class TurnClusters:
+    """The clusters of a growing set of texts (``cluster``). Texts are only
+    added: a pair is proposed when the samples of its two texts share a
+    shingle, so adding a text compares it with exactly the texts a full run
+    would, and the union of the same pairs is the same partition. The store
+    keeps one between builds while the chats only gain turns."""
+
+    def __init__(self) -> None:
+        self.parent: dict[str, str] = {}
+        self.index: dict[int, list[str]] = {}
+        self.sample: dict[str, list[int]] = {}
+        self.by_key: dict[str, tuple[frozenset[int], int]] = {}
+
+    def _find(self, x: str) -> str:
+        parent = self.parent
         while parent[x] != x:
             parent[x] = parent[parent[x]]
             x = parent[x]
         return x
 
-    def union(a: str, b: str) -> None:
-        ra, rb = find(a), find(b)
+    def _union(self, a: str, b: str) -> None:
+        ra, rb = self._find(a), self._find(b)
         if ra != rb:
-            parent[max(ra, rb)] = min(ra, rb)
+            self.parent[max(ra, rb)] = min(ra, rb)
 
-    # A fixed sample per text, so a 5,800-word paste indexes as cheaply as a
-    # 40-word one and still overlaps its own near-duplicates.
-    index: dict[int, list[str]] = {}
-    sample: dict[str, list[int]] = {}
-    by_key = {k: (sh, w) for k, sh, w in signatures}
-    for k, sh, _ in signatures:
-        picked = sorted(sh)[::max(1, len(sh) // PROBE)][:PROBE]
-        sample[k] = picked
-        for g in picked:
-            index.setdefault(g, []).append(k)
+    def add(self, signatures: list[tuple[str, frozenset[int], int]]) -> None:
+        added: list[str] = []
+        for k, sh, w in signatures:
+            if k not in self.parent:
+                added.append(k)
+            self.parent.setdefault(k, k)
+            self.by_key[k] = (sh, w)
+            # A fixed sample per text, so a 5,800-word paste indexes as cheaply
+            # as a 40-word one and still overlaps its own near-duplicates.
+            picked = sorted(sh)[::max(1, len(sh) // PROBE)][:PROBE]
+            self.sample[k] = picked
+            for g in picked:
+                self.index.setdefault(g, []).append(k)
+        seen: set[tuple[str, str]] = set()
+        for k in added:
+            sh, w = self.by_key[k]
+            partners: set[str] = set()
+            for g in self.sample[k]:
+                partners.update(self.index.get(g, ()))
+            partners.discard(k)
+            for other in partners:
+                pair = (k, other) if k < other else (other, k)
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                osh, ow = self.by_key[other]
+                if max(w, ow) > min(w, ow) * LENGTH_BAND:
+                    continue
+                if resemblance(sh, osh) >= SAME_PROMPT:
+                    self._union(k, other)
 
-    seen: set[tuple[str, str]] = set()
-    for k, sh, w in signatures:
-        partners: set[str] = set()
-        for g in sample[k]:
-            partners.update(index.get(g, ()))
-        partners.discard(k)
-        for other in partners:
-            pair = (k, other) if k < other else (other, k)
-            if pair in seen:
-                continue
-            seen.add(pair)
-            osh, ow = by_key[other]
-            if max(w, ow) > min(w, ow) * LENGTH_BAND:
-                continue
-            if resemblance(sh, osh) >= SAME_PROMPT:
-                union(k, other)
-    return {k: find(k) for k in parent}
+    def result(self) -> dict[str, str]:
+        return {k: self._find(k) for k in self.parent}
 
 
 #: Turns the tool hands in as "user" that the operator never typed: a

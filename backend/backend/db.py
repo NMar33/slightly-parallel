@@ -272,6 +272,11 @@ FROM read_csv_auto('{path}', header=True, all_varchar=True, ignore_errors=True,
 """
 
 
+def _ndjson_line(keys: list[str], row: tuple | list) -> str:
+    """One row as the JSON object line ViewStore._bulk_insert hands DuckDB."""
+    return json.dumps(dict(zip(keys, row)), ensure_ascii=False)
+
+
 def _sql_escape(path: str) -> str:
     return path.replace("'", "''")
 
@@ -335,6 +340,18 @@ _TIME_BLOCKS_SQL = """CREATE OR REPLACE VIEW time_blocks AS
            CAST(NULL AS INTEGER) AS turns_n,
            duration_min AS agent_min, CAST(0 AS INTEGER) AS waiting_min
     FROM activity_mutual"""
+
+
+@dataclass(frozen=True)
+class _ChatBlock:
+    """One chat's rows in the published per-chat tables (ViewStore._chat_layout)."""
+    key: str
+    parse: tuple
+    acts_from: float
+    counts: dict[str, int]
+    # The cluster of each of the chat's turn prints, in order (turn_prints).
+    groups: tuple[str, ...] = ()
+
 
 @dataclass(frozen=True)
 class _Publication:
@@ -412,6 +429,14 @@ class ViewStore:
         self._chats_sig: tuple | None = None
         # chat path → (its stat and settings, its sessions); see _derive.
         self._chat_cache: dict[str, tuple[tuple, list]] = {}
+        # The published per-chat tables as blocks, one per chat in the order
+        # _derive reads them: (chat, its parse from _chat_cache, the turn its
+        # commands act from, rows per table). A build replaces only the blocks
+        # of the chats that changed (_materialize_sessions); None: the next
+        # build writes every table in full.
+        self._chat_layout: list[_ChatBlock] | None = None
+        self._staged_layout: list[_ChatBlock] | None = None
+        self._turn_clusters: Any = None
         self.think_source_cache: dict[Path, tuple[tuple, list[dict[str, Any]]]] = {}
         # file path → the area its change is felt in; see _collect_stamps.
         self._area_memo: dict[str, str] = {}
@@ -827,6 +852,9 @@ class ViewStore:
             if not swaps and replace(publication, revision=self._published.revision) == self._published:
                 return
             self._commit_publication(publication, {name: f"{name}__n" for name in swaps}, aliases=bool(swaps))
+            if "sessions" in swaps:
+                # The per-chat tables now published are the ones just staged.
+                self._chat_layout = self._staged_layout
             self._sigs.update({name: sig for name, sig in self._built.items() if sig is not None and name in swaps})
             self._view_errors.update({name: self._built_errors[name] for name in swaps})
             self._chats_sig = chats_sig
@@ -997,14 +1025,15 @@ class ViewStore:
             self._built_areas.add("chats")
         return errors, projects, agents, chats_sig, collected, stamps
 
-    def _derive(self, agents: list[dict[str, Any]]) -> dict[str, list[tuple]]:
-        """Everything the chat logs say, parsed once: the rows of every
-        derived table, keyed by table. Pure Python and no connection, so it
-        runs off the lock. A changed chat signature replaces the tables;
+    def _derive(self, agents: list[dict[str, Any]]) -> dict[str, Any]:
+        """Everything the chat logs say, parsed once: ``_blocks`` (each chat
+        with its parse and the turn its commands act from), ``_groups`` (each
+        turn print's cluster) and the rows of the tables written whole. Pure
+        Python and no connection, so it runs off the lock. A changed chat signature replaces the tables;
         unchanged builds reuse the materialized tables."""
         from . import app_settings
         from . import turntimes
-        from .sessions import cluster as cluster_turns, derive_sessions, first_operator_turn
+        from .sessions import TurnClusters, derive_sessions, first_operator_turn
         from .skilllib import read_uses
 
         gap = int(app_settings.load(self.data_root).get("sessions.gap_minutes", 30))
@@ -1022,8 +1051,6 @@ class ViewStore:
             if first := first_operator_turn(a):
                 muted[str(a.get("agent_id") or "")] = first
 
-        def acts(r: Any, k: dict[str, Any]) -> bool:
-            return int(k.get("turn") or 0) >= muted.get(r.agent_id, 0)
         chats = []
         for a in agents:
             chat_path = given_path(a.get("_chat_path"))
@@ -1034,6 +1061,7 @@ class ViewStore:
         # One chat is parsed again only when its file moved. A new turn in
         # one chat used to re-read all forty-six.
         kept: dict[str, tuple[tuple, list]] = {}
+        blocks: list[tuple[str, tuple, float]] = []
         rows = []
         for project, agent_id, chat_path in chats:
             try:
@@ -1047,6 +1075,7 @@ class ViewStore:
             if hit is None or hit[0] != sig:
                 hit = (sig, derive_sessions([(project, agent_id, chat_path)], gap_minutes=gap))
             kept[key] = hit
+            blocks.append((key, hit, muted.get(agent_id, 0)))
             rows.extend(hit[1])
         self._chat_cache = kept
 
@@ -1057,62 +1086,97 @@ class ViewStore:
         prints = [p for r in rows for p in r.turn_prints]
         for p in prints:
             p["key"] = f"{p['project']}|{p['agent_id']}|{p['session_id']}|{p['turn']}"
-        groups = cluster_turns(
-            [(p["key"], p["shingles"], p["words"]) for p in prints if p["shingles"]]
-        )
+        signatures = [(p["key"], p["shingles"], p["words"]) for p in prints if p["shingles"]]
+        # While the chats only gain turns, the clusters of the last build
+        # take the new prints (TurnClusters): the same partition a run over
+        # every print makes. A print gone or changed starts them again.
+        current = {k: (sh, w) for k, sh, w in signatures}
+        kept_clusters = self._turn_clusters
+        if (kept_clusters is None or len(current) != len(signatures)
+                or any(current.get(k) != v for k, v in kept_clusters.by_key.items())):
+            kept_clusters = TurnClusters()
+            kept_clusters.add(signatures)
+        else:
+            kept_clusters.add([s for s in signatures if s[0] not in kept_clusters.by_key])
+        self._turn_clusters = kept_clusters
+        groups = kept_clusters.result()
         return {
-            "sessions": [
+            # The per-chat tables come as blocks: _materialize_sessions makes
+            # the rows of a chat that changed and copies the others' (_chat_rows).
+            "_blocks": blocks,
+            "_groups": groups,
+            "skill_uses": [tuple(u) for u in read_uses(chats, rows)],
+        }
+
+    @staticmethod
+    def _chat_rows(table: str, sessions: list[Any], acts_from: float, groups: tuple[str, ...] = ()) -> list[tuple]:
+        """One chat's rows of a per-chat table, in _derive's order. A command
+        in a turn before ``acts_from`` is read, never acted on (_derive);
+        ``groups`` is the cluster of each of its turn prints, in order."""
+        def acts(k: dict[str, Any]) -> bool:
+            return int(k.get("turn") or 0) >= acts_from
+        if table == "sessions":
+            return [
                 (r.id, r.project, r.agent_id, r.created_date, r.start_time, r.end_time,
                  r.duration_min, r.turns_n, r.l1, json.dumps(r.turns, ensure_ascii=False),
                  r.chat_start_line, r.chat_end_line, r.agent_min, r.waiting_min, r.timed, r.helper_min)
-                for r in rows
-            ],
-            "task_mentions": [
+                for r in sessions
+            ]
+        if table == "task_mentions":
+            return [
                 (m["task_id"], m["project"], m["agent_id"], m["session_id"], m["turn"],
                  m["at"], m["role"], m["excerpt"], int(m.get("task_turn") or 0))
-                for r in rows for m in r.mentions
-            ],
-            "prompt_marks": [
+                for r in sessions for m in r.mentions
+            ]
+        if table == "prompt_marks":
+            return [
                 (m["project"], m["agent_id"], m["session_id"], m["turn"], m["at"],
                  m["title"], m["body"], m["print"])
-                for r in rows for m in r.prompt_marks if acts(r, m)
-            ],
-            "keep_marks": [
+                for r in sessions for m in r.prompt_marks if acts(m)
+            ]
+        if table == "keep_marks":
+            return [
                 (k["kind"], k["project"], k["agent_id"], k["session_id"], k["turn"],
                  k["at"], k["title"], k["body"])
-                for r in rows for k in r.keep_marks if acts(r, k)
-            ],
-            "important_tags": [
+                for r in sessions for k in r.keep_marks if acts(k)
+            ]
+        if table == "important_tags":
+            return [
                 (k["kind"], k["project"], k["agent_id"], k["session_id"], k["turn"],
                  k["at"], k["excerpt"], k["tasks"])
-                for r in rows for k in r.important_tags if acts(r, k)
-            ],
-            "done_tags": [
+                for r in sessions for k in r.important_tags if acts(k)
+            ]
+        if table == "done_tags":
+            return [
                 (k["project"], k["agent_id"], k["session_id"], k["turn"], k["at"],
                  k["excerpt"], k["tasks"], k["direct_tasks"])
-                for r in rows for k in r.done_tags if acts(r, k)
-            ],
-            "now_tags": [
+                for r in sessions for k in r.done_tags if acts(k)
+            ]
+        if table == "now_tags":
+            return [
                 (k["project"], k["agent_id"], k["session_id"], k["turn"], k["at"],
                  k["column_"], k["lane"], k["answered"], k["body"])
-                for r in rows for k in r.now_tags if acts(r, k)
-            ],
-            "think_tags": [
+                for r in sessions for k in r.now_tags if acts(k)
+            ]
+        if table == "think_tags":
+            return [
                 (k["kind"], k["project"], k["agent_id"], k["session_id"], k["turn"], k["at"],
                  k["tasks"], k["creates"], k["capture_order"])
-                for r in rows for k in r.think_tags if acts(r, k)
-            ],
-            "easy_tags": [
+                for r in sessions for k in r.think_tags if acts(k)
+            ]
+        if table == "easy_tags":
+            return [
                 (k["agent_id"], k["session_id"], k["turn"], k["at"], k["marked"], k["tasks"], k["capture_order"])
-                for r in rows for k in r.easy_tags if acts(r, k)
-            ],
-            "skill_uses": [tuple(u) for u in read_uses(chats, rows)],
-            "turn_prints": [
+                for r in sessions for k in r.easy_tags if acts(k)
+            ]
+        if table == "turn_prints":
+            prints = [p for r in sessions for p in r.turn_prints]
+            return [
                 (p["print"], p["project"], p["agent_id"], p["session_id"], p["turn"],
-                 p["at"], p["words"], p["head"], groups.get(p["key"], ""), p["body"])
-                for p in prints
-            ],
-        }
+                 p["at"], p["words"], p["head"], group, p["body"])
+                for p, group in zip(prints, groups, strict=True)
+            ]
+        raise KeyError(table)
 
     # The tables derived from the chat logs, in the column order _derive
     # writes them. Real tables, not views over files: the source is
@@ -1201,18 +1265,153 @@ class ViewStore:
         },
     }
 
+    # The tables made one chat at a time (_chat_rows). A turn print's cluster
+    # can change with another chat: a chat's prints are kept only while its
+    # clusters are too. skill_uses is written whole.
+    _PER_CHAT_TABLES = ("sessions", "task_mentions", "prompt_marks", "keep_marks", "important_tags",
+                        "done_tags", "now_tags", "think_tags", "easy_tags", "turn_prints")
+    # More changed chats than this in one build: every table is written whole.
+    INCREMENTAL_MAX_CHANGED = 24
+
     def _materialize_sessions(
-        self, con: duckdb.DuckDBPyConnection, derived: dict[str, list[tuple]] | None,
+        self, con: duckdb.DuckDBPyConnection, derived: dict[str, Any] | None,
     ) -> None:
         """The derived tables, staged on ``con`` as ``<table>__n``, from what
         _derive last produced. (time_blocks, the view over them, is made at
-        the swap.)"""
-        for table, columns in self._DERIVED_TABLES.items():
-            con.execute(
-                f"CREATE OR REPLACE TABLE {table}__n ("
-                + ", ".join(f"{c} {t}" for c, t in columns.items()) + ")"
-            )
-            self._bulk_insert(con, f"{table}__n", columns, (derived or {}).get(table) or [])
+        the swap.)
+
+        A build after a few chats changed copies the other chats' rows from
+        the published tables, in place and order, and writes only the changed
+        chats' rows: re-encoding and re-reading every session of every
+        project took most of each build, and the hooks write a chat file on
+        every turn. The result is the table a full build writes, row for row
+        in the same order; any doubt (no layout yet, a duplicate chat, many
+        changes, a count that does not add up, an error) writes it in full.
+        """
+        groups: dict[str, str] = (derived or {}).get("_groups") or {}
+        blocks = [
+            (key, parse, acts_from, tuple(groups.get(p["key"], "") for r in parse[1] for p in r.turn_prints))
+            for key, parse, acts_from in (derived or {}).get("_blocks") or []
+        ]
+        self._staged_layout = None
+        for table in self._DERIVED_TABLES:
+            if table not in self._PER_CHAT_TABLES:
+                self._stage_rows(con, table, (derived or {}).get(table) or [])
+        if derived is None:
+            for table in self._PER_CHAT_TABLES:
+                self._stage_rows(con, table, [])
+            return
+        old = self._chat_layout
+        if old is not None:
+            try:
+                if (layout := self._stage_changed_chats(con, blocks, old)) is not None:
+                    self._staged_layout = layout
+                    return
+            except Exception:  # noqa: BLE001 — the full build is always right
+                log.exception("incremental session tables failed — writing them in full")
+        layout = []
+        rows: dict[str, list[tuple]] = {table: [] for table in self._PER_CHAT_TABLES}
+        for key, parse, acts_from, chat_groups in blocks:
+            counts = {}
+            for table in self._PER_CHAT_TABLES:
+                made = self._chat_rows(table, parse[1], acts_from, chat_groups)
+                rows[table].extend(made)
+                counts[table] = len(made)
+            layout.append(_ChatBlock(key, parse, acts_from, counts, chat_groups))
+        for table in self._PER_CHAT_TABLES:
+            self._stage_rows(con, table, rows[table])
+        self._staged_layout = layout
+
+    def _stage_rows(self, con: duckdb.DuckDBPyConnection, table: str, rows: list[tuple]) -> None:
+        columns = self._DERIVED_TABLES[table]
+        con.execute(f"CREATE OR REPLACE TABLE {table}__n (" + ", ".join(f"{c} {t}" for c, t in columns.items()) + ")")
+        self._bulk_insert(con, f"{table}__n", columns, rows)
+
+    def _stage_changed_chats(
+        self, con: duckdb.DuckDBPyConnection, blocks: list[tuple[str, tuple, float, tuple[str, ...]]],
+        old: list[_ChatBlock],
+    ) -> list[_ChatBlock] | None:
+        """Stage the per-chat tables from the published ones and the changed
+        chats' new rows; None when a full build is due instead."""
+        before = {b.key: b for b in old}
+        if len(before) != len(old) or len({block[0] for block in blocks}) != len(blocks):
+            return None
+        changed = [key for key, parse, acts_from, _ in blocks
+                   if (b := before.get(key)) is None or b.parse is not parse or b.acts_from != acts_from]
+        if len(changed) > self.INCREMENTAL_MAX_CHANGED:
+            return None
+        published = {r["table_name"] for r in self._fetch_dicts(
+            con, "SELECT table_name FROM duckdb_tables() WHERE schema_name = 'main'")}
+        if any(table not in published for table in self._PER_CHAT_TABLES):
+            return None
+        # Where each old chat's rows start in each published table.
+        starts: dict[str, dict[str, int]] = {table: {} for table in self._PER_CHAT_TABLES}
+        totals = dict.fromkeys(self._PER_CHAT_TABLES, 0)
+        for b in old:
+            for table in self._PER_CHAT_TABLES:
+                starts[table][b.key] = totals[table]
+                totals[table] += b.counts[table]
+        for table in self._PER_CHAT_TABLES:
+            # A published table that is not what the layout says: full build.
+            if self._fetch_dicts(con, f"SELECT count(*) AS n FROM {table}")[0]["n"] != totals[table]:
+                log.warning("session table %s does not match its layout — writing the tables in full", table)
+                return None
+        layout: list[_ChatBlock] = []
+        fresh: dict[str, list[tuple]] = {table: [] for table in self._PER_CHAT_TABLES}
+        # Per table, the new table's pieces in order: (source, first row, rows).
+        pieces: dict[str, list[tuple[str, int, int]]] = {table: [] for table in self._PER_CHAT_TABLES}
+        for key, parse, acts_from, chat_groups in blocks:
+            b = before.get(key)
+            same = b is not None and b.parse is parse and b.acts_from == acts_from
+            counts = {}
+            for table in self._PER_CHAT_TABLES:
+                keep = same and (table != "turn_prints" or (b is not None and b.groups == chat_groups))
+                if keep:
+                    assert b is not None
+                    counts[table] = b.counts[table]
+                    piece = ("old", starts[table][key], counts[table])
+                else:
+                    made = self._chat_rows(table, parse[1], acts_from, chat_groups)
+                    piece = ("new", len(fresh[table]), len(made))
+                    fresh[table].extend(made)
+                    counts[table] = len(made)
+                if piece[2]:
+                    last = pieces[table][-1] if pieces[table] else None
+                    if last is not None and last[0] == piece[0] and last[1] + last[2] == piece[1]:
+                        pieces[table][-1] = (last[0], last[1], last[2] + piece[2])
+                    else:
+                        pieces[table].append(piece)
+            layout.append(_ChatBlock(key, parse, acts_from, counts, chat_groups))
+        for table in self._PER_CHAT_TABLES:
+            columns = self._DERIVED_TABLES[table]
+            con.execute(f"CREATE OR REPLACE TEMP TABLE {table}__c ("
+                        + ", ".join(f"{c} {t}" for c, t in columns.items()) + ")")
+            self._bulk_insert(con, f"{table}__c", columns, fresh[table])
+            # Row ids follow insertion order: a table made with ORDER BY
+            # keeps it, and the pieces are taken back in the same order.
+            parts = [
+                f"SELECT *, {i} AS sp_piece_, rowid AS sp_row_ FROM {table if src == 'old' else table + '__c'} "
+                f"WHERE rowid >= {first} AND rowid < {first + n}"
+                for i, (src, first, n) in enumerate(pieces[table])
+            ]
+            cols = ", ".join(columns)
+            if parts:
+                con.execute(f"CREATE OR REPLACE TABLE {table}__n AS SELECT {cols} FROM ("
+                            + " UNION ALL ".join(parts) + ") ORDER BY sp_piece_, sp_row_")
+            else:
+                self._stage_rows(con, table, [])
+            con.execute(f"DROP TABLE IF EXISTS {table}__c")
+            want = sum(n for _, _, n in pieces[table])
+            if self._fetch_dicts(con, f"SELECT count(*) AS n FROM {table}__n")[0]["n"] != want:
+                log.warning("staged %s has the wrong row count — writing the tables in full", table)
+                return None
+        return layout
+
+    @staticmethod
+    def _fetch_dicts(con: duckdb.DuckDBPyConnection, sql: str) -> list[dict[str, Any]]:
+        cur = con.execute(sql)
+        names = [d[0] for d in cur.description or []]
+        return [dict(zip(names, row)) for row in cur.fetchall()]
 
     @staticmethod
     def _bulk_insert(
@@ -1235,9 +1434,8 @@ class ViewStore:
         fd, tmp_path = tempfile.mkstemp(prefix="sp-rows-", suffix=".ndjson")
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                for r in rows:
-                    fh.write(json.dumps(dict(zip(keys, r)), ensure_ascii=False))
-                    fh.write("\n")
+                # Streamed: one string of every row would double the build's peak.
+                fh.writelines(_ndjson_line(keys, r) + "\n" for r in rows)
             spec = "{" + ", ".join(f"'{c}':'{t}'" for c, t in columns.items()) + "}"
             con.execute(
                 f"INSERT INTO {table} SELECT * FROM read_ndjson("
