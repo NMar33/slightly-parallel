@@ -1,0 +1,996 @@
+{
+  "note": "Invented facilities, tasks and proposals for similarity regression tests.",
+  "board": [
+    {
+      "id": "tk_f1c70000",
+      "title": "Repair the azimuth encoder on the planetarium projector"
+    },
+    {
+      "id": "tk_f1c70001",
+      "title": "Calibrate the hygrometer in the orchid conservatory"
+    },
+    {
+      "id": "tk_f1c70002",
+      "title": "Replace the pressure relief valve on the kiln"
+    },
+    {
+      "id": "tk_f1c70003",
+      "title": "Archive the hydrophone recordings from Gull Bay"
+    },
+    {
+      "id": "tk_f1c70004",
+      "title": "Rebalance the pendulum in the atrium clock"
+    },
+    {
+      "id": "tk_f1c70005",
+      "title": "Document the bellows settings for the glass furnace"
+    },
+    {
+      "id": "tk_f1c70006",
+      "title": "Repair the solenoid that opens the irrigation sluice"
+    },
+    {
+      "id": "tk_f1c70007",
+      "title": "Protect the riverside anemometer from nesting birds"
+    },
+    {
+      "id": "tk_f1c70008",
+      "title": "Recover the negatives from the lighthouse darkroom"
+    },
+    {
+      "id": "tk_f1c70009",
+      "title": "Restore the fluorometer in the plankton laboratory"
+    },
+    {
+      "id": "tk_f1c7000a",
+      "title": "Align the spectrograph prism on the rooftop telescope"
+    },
+    {
+      "id": "tk_f1c7000b",
+      "title": "Inspect the treadle bearing of the bookbinding press"
+    },
+    {
+      "id": "tk_f1c7000c",
+      "title": "Waterproof the piezometer junction in the tidal marsh"
+    },
+    {
+      "id": "tk_f1c7000d",
+      "title": "Repaint the marimba resonators at the rehearsal hall"
+    },
+    {
+      "id": "tk_f1c7000e",
+      "title": "Index the wax cylinders from the folklore collection"
+    },
+    {
+      "id": "tk_f1c7000f",
+      "title": "Repair the orrery gearbox in the exhibition alcove"
+    },
+    {
+      "id": "tk_f1c70010",
+      "title": "Replace the desiccant tray in the herbarium cabinet"
+    },
+    {
+      "id": "tk_f1c70011",
+      "title": "Test the sluicegate counterweight at Pebble Weir"
+    },
+    {
+      "id": "tk_f1c70012",
+      "title": "Rebuild the winch pawl on the ridge cableway"
+    },
+    {
+      "id": "tk_f1c70013",
+      "title": "Inventory the lithography stones in the print studio"
+    },
+    {
+      "id": "tk_f1c70014",
+      "title": "Настроить барограф на горной метеостанции"
+    },
+    {
+      "id": "tk_f1c70015",
+      "title": "Заменить форсунку туманообразователя в саду папоротников"
+    },
+    {
+      "id": "tk_f1c70016",
+      "title": "Починить резонатор колокола над северной аркой"
+    },
+    {
+      "id": "tk_f1c70017",
+      "title": "Оцифровать журналы ледомерного поста у озера"
+    },
+    {
+      "id": "tk_f1c70018",
+      "title": "Проверить изоляторы канатной дороги на перевале"
+    },
+    {
+      "id": "tk_f1c70019",
+      "title": "Смазать храповик подъёмника в театральной мастерской"
+    },
+    {
+      "id": "tk_f1c7001a",
+      "title": "Перенести гербарные этикетки в каталог ботанического музея"
+    },
+    {
+      "id": "tk_f1c7001b",
+      "title": "Заменить диафрагму насоса в рыбоводном бассейне"
+    },
+    {
+      "id": "tk_f1c7001c",
+      "title": "Откалибровать сейсмограф под каменной галереей"
+    },
+    {
+      "id": "tk_f1c7001d",
+      "title": "Проветрить витрину с янтарными образцами в выставочном зале"
+    },
+    {
+      "id": "tk_f1c7001e",
+      "title": "Inspect the brass brackets on the terrace railing"
+    },
+    {
+      "id": "tk_f1c7001f",
+      "title": "Sort the rehearsal hall ticket stubs by month"
+    },
+    {
+      "id": "tk_f1c70020",
+      "title": "Mark the static pressure relief valve in the diving manual"
+    },
+    {
+      "id": "tk_f1c70021",
+      "title": "Translate the conservatory seed inventory into Italian"
+    },
+    {
+      "id": "tk_f1c70022",
+      "title": "Check the planetarium exit signs during a drill"
+    },
+    {
+      "id": "tk_f1c70023",
+      "title": "Сверить список экспонатов в дальнем выставочном зале"
+    },
+    {
+      "id": "tk_f1c70024",
+      "title": "Проверить освещение перехода под каменной галереей"
+    },
+    {
+      "id": "tk_f1c70025",
+      "title": "Собрать упаковку для стеклянных цилиндров"
+    },
+    {
+      "id": "tk_f1c70026",
+      "title": "Посчитать скамейки возле озера и лодочной станции"
+    },
+    {
+      "id": "tk_f1c70027",
+      "title": "Count the glazing brushes at the ceramics classroom"
+    },
+    {
+      "id": "tk_f1c70028",
+      "title": "Count the linen baskets at the seaside hostel"
+    },
+    {
+      "id": "tk_f1c70029",
+      "title": "Count the spare oars at the rowing clubhouse"
+    },
+    {
+      "id": "tk_f1c7002a",
+      "title": "Count the dough scrapers at the municipal bakery"
+    },
+    {
+      "id": "tk_f1c7002b",
+      "title": "Count the shuttle spools at the weaving cooperative"
+    },
+    {
+      "id": "tk_f1c7002c",
+      "title": "Count the boarding passes at the island ferry office"
+    },
+    {
+      "id": "tk_f1c7002d",
+      "title": "Count the felt costumes at the puppet workshop"
+    },
+    {
+      "id": "tk_f1c7002e",
+      "title": "Count the atlas trays at the map library"
+    },
+    {
+      "id": "tk_f1c7002f",
+      "title": "Count the sorting bins at the recycling depot"
+    },
+    {
+      "id": "tk_f1c70030",
+      "title": "Count the music stands at the brass band pavilion"
+    },
+    {
+      "id": "tk_f1c70031",
+      "title": "Count the bicycle locks at the coastal hostel"
+    },
+    {
+      "id": "tk_f1c70032",
+      "title": "Count the enamel plates at the railway canteen"
+    },
+    {
+      "id": "tk_f1c70033",
+      "title": "Count the display racks at the pottery market"
+    },
+    {
+      "id": "tk_f1c70034",
+      "title": "Count the phonics cards at the village school"
+    },
+    {
+      "id": "tk_f1c70035",
+      "title": "Count the badminton nets at the community gym"
+    },
+    {
+      "id": "tk_f1c70036",
+      "title": "Count the screwdriver sets at the repair café"
+    },
+    {
+      "id": "tk_f1c70037",
+      "title": "Count the buoyancy vests at the sailing school"
+    },
+    {
+      "id": "tk_f1c70038",
+      "title": "Count the paper blocks at the watercolour club"
+    },
+    {
+      "id": "tk_f1c70039",
+      "title": "Count the picking ladders at the apple orchard"
+    },
+    {
+      "id": "tk_f1c7003a",
+      "title": "Count the feeding buckets at the aquarium annex"
+    },
+    {
+      "id": "tk_f1c7003b",
+      "title": "Make shelf labels for the glazing brushes at the ceramics classroom"
+    },
+    {
+      "id": "tk_f1c7003c",
+      "title": "Make shelf labels for the linen baskets at the seaside hostel"
+    },
+    {
+      "id": "tk_f1c7003d",
+      "title": "Make shelf labels for the spare oars at the rowing clubhouse"
+    },
+    {
+      "id": "tk_f1c7003e",
+      "title": "Make shelf labels for the dough scrapers at the municipal bakery"
+    },
+    {
+      "id": "tk_f1c7003f",
+      "title": "Make shelf labels for the shuttle spools at the weaving cooperative"
+    },
+    {
+      "id": "tk_f1c70040",
+      "title": "Make shelf labels for the boarding passes at the island ferry office"
+    },
+    {
+      "id": "tk_f1c70041",
+      "title": "Make shelf labels for the felt costumes at the puppet workshop"
+    },
+    {
+      "id": "tk_f1c70042",
+      "title": "Make shelf labels for the atlas trays at the map library"
+    },
+    {
+      "id": "tk_f1c70043",
+      "title": "Make shelf labels for the sorting bins at the recycling depot"
+    },
+    {
+      "id": "tk_f1c70044",
+      "title": "Make shelf labels for the music stands at the brass band pavilion"
+    },
+    {
+      "id": "tk_f1c70045",
+      "title": "Make shelf labels for the bicycle locks at the coastal hostel"
+    },
+    {
+      "id": "tk_f1c70046",
+      "title": "Make shelf labels for the enamel plates at the railway canteen"
+    },
+    {
+      "id": "tk_f1c70047",
+      "title": "Make shelf labels for the display racks at the pottery market"
+    },
+    {
+      "id": "tk_f1c70048",
+      "title": "Make shelf labels for the phonics cards at the village school"
+    },
+    {
+      "id": "tk_f1c70049",
+      "title": "Make shelf labels for the badminton nets at the community gym"
+    },
+    {
+      "id": "tk_f1c7004a",
+      "title": "Make shelf labels for the screwdriver sets at the repair café"
+    },
+    {
+      "id": "tk_f1c7004b",
+      "title": "Make shelf labels for the buoyancy vests at the sailing school"
+    },
+    {
+      "id": "tk_f1c7004c",
+      "title": "Make shelf labels for the paper blocks at the watercolour club"
+    },
+    {
+      "id": "tk_f1c7004d",
+      "title": "Make shelf labels for the picking ladders at the apple orchard"
+    },
+    {
+      "id": "tk_f1c7004e",
+      "title": "Make shelf labels for the feeding buckets at the aquarium annex"
+    },
+    {
+      "id": "tk_f1c7004f",
+      "title": "Allocate a storage locker for the glazing brushes at the ceramics classroom"
+    },
+    {
+      "id": "tk_f1c70050",
+      "title": "Allocate a storage locker for the linen baskets at the seaside hostel"
+    },
+    {
+      "id": "tk_f1c70051",
+      "title": "Allocate a storage locker for the spare oars at the rowing clubhouse"
+    },
+    {
+      "id": "tk_f1c70052",
+      "title": "Allocate a storage locker for the dough scrapers at the municipal bakery"
+    },
+    {
+      "id": "tk_f1c70053",
+      "title": "Allocate a storage locker for the shuttle spools at the weaving cooperative"
+    },
+    {
+      "id": "tk_f1c70054",
+      "title": "Allocate a storage locker for the boarding passes at the island ferry office"
+    },
+    {
+      "id": "tk_f1c70055",
+      "title": "Allocate a storage locker for the felt costumes at the puppet workshop"
+    },
+    {
+      "id": "tk_f1c70056",
+      "title": "Allocate a storage locker for the atlas trays at the map library"
+    },
+    {
+      "id": "tk_f1c70057",
+      "title": "Allocate a storage locker for the sorting bins at the recycling depot"
+    },
+    {
+      "id": "tk_f1c70058",
+      "title": "Allocate a storage locker for the music stands at the brass band pavilion"
+    },
+    {
+      "id": "tk_f1c70059",
+      "title": "Allocate a storage locker for the bicycle locks at the coastal hostel"
+    },
+    {
+      "id": "tk_f1c7005a",
+      "title": "Allocate a storage locker for the enamel plates at the railway canteen"
+    },
+    {
+      "id": "tk_f1c7005b",
+      "title": "Allocate a storage locker for the display racks at the pottery market"
+    },
+    {
+      "id": "tk_f1c7005c",
+      "title": "Allocate a storage locker for the phonics cards at the village school"
+    },
+    {
+      "id": "tk_f1c7005d",
+      "title": "Allocate a storage locker for the badminton nets at the community gym"
+    },
+    {
+      "id": "tk_f1c7005e",
+      "title": "Allocate a storage locker for the screwdriver sets at the repair café"
+    },
+    {
+      "id": "tk_f1c7005f",
+      "title": "Allocate a storage locker for the buoyancy vests at the sailing school"
+    },
+    {
+      "id": "tk_f1c70060",
+      "title": "Allocate a storage locker for the paper blocks at the watercolour club"
+    },
+    {
+      "id": "tk_f1c70061",
+      "title": "Allocate a storage locker for the picking ladders at the apple orchard"
+    },
+    {
+      "id": "tk_f1c70062",
+      "title": "Allocate a storage locker for the feeding buckets at the aquarium annex"
+    },
+    {
+      "id": "tk_f1c70063",
+      "title": "Compose a lending sheet for the glazing brushes at the ceramics classroom"
+    },
+    {
+      "id": "tk_f1c70064",
+      "title": "Compose a lending sheet for the linen baskets at the seaside hostel"
+    },
+    {
+      "id": "tk_f1c70065",
+      "title": "Compose a lending sheet for the spare oars at the rowing clubhouse"
+    },
+    {
+      "id": "tk_f1c70066",
+      "title": "Compose a lending sheet for the dough scrapers at the municipal bakery"
+    },
+    {
+      "id": "tk_f1c70067",
+      "title": "Compose a lending sheet for the shuttle spools at the weaving cooperative"
+    },
+    {
+      "id": "tk_f1c70068",
+      "title": "Compose a lending sheet for the boarding passes at the island ferry office"
+    },
+    {
+      "id": "tk_f1c70069",
+      "title": "Compose a lending sheet for the felt costumes at the puppet workshop"
+    },
+    {
+      "id": "tk_f1c7006a",
+      "title": "Compose a lending sheet for the atlas trays at the map library"
+    },
+    {
+      "id": "tk_f1c7006b",
+      "title": "Compose a lending sheet for the sorting bins at the recycling depot"
+    },
+    {
+      "id": "tk_f1c7006c",
+      "title": "Compose a lending sheet for the music stands at the brass band pavilion"
+    },
+    {
+      "id": "tk_f1c7006d",
+      "title": "Compose a lending sheet for the bicycle locks at the coastal hostel"
+    },
+    {
+      "id": "tk_f1c7006e",
+      "title": "Compose a lending sheet for the enamel plates at the railway canteen"
+    },
+    {
+      "id": "tk_f1c7006f",
+      "title": "Compose a lending sheet for the display racks at the pottery market"
+    },
+    {
+      "id": "tk_f1c70070",
+      "title": "Compose a lending sheet for the phonics cards at the village school"
+    },
+    {
+      "id": "tk_f1c70071",
+      "title": "Compose a lending sheet for the badminton nets at the community gym"
+    },
+    {
+      "id": "tk_f1c70072",
+      "title": "Compose a lending sheet for the screwdriver sets at the repair café"
+    },
+    {
+      "id": "tk_f1c70073",
+      "title": "Compose a lending sheet for the buoyancy vests at the sailing school"
+    },
+    {
+      "id": "tk_f1c70074",
+      "title": "Compose a lending sheet for the paper blocks at the watercolour club"
+    },
+    {
+      "id": "tk_f1c70075",
+      "title": "Compose a lending sheet for the picking ladders at the apple orchard"
+    },
+    {
+      "id": "tk_f1c70076",
+      "title": "Compose a lending sheet for the feeding buckets at the aquarium annex"
+    },
+    {
+      "id": "tk_f1c70077",
+      "title": "Arrange a pickup of surplus glazing brushes from the ceramics classroom"
+    },
+    {
+      "id": "tk_f1c70078",
+      "title": "Arrange a pickup of surplus linen baskets from the seaside hostel"
+    },
+    {
+      "id": "tk_f1c70079",
+      "title": "Arrange a pickup of surplus spare oars from the rowing clubhouse"
+    },
+    {
+      "id": "tk_f1c7007a",
+      "title": "Arrange a pickup of surplus dough scrapers from the municipal bakery"
+    },
+    {
+      "id": "tk_f1c7007b",
+      "title": "Arrange a pickup of surplus shuttle spools from the weaving cooperative"
+    },
+    {
+      "id": "tk_f1c7007c",
+      "title": "Arrange a pickup of surplus boarding passes from the island ferry office"
+    },
+    {
+      "id": "tk_f1c7007d",
+      "title": "Arrange a pickup of surplus felt costumes from the puppet workshop"
+    },
+    {
+      "id": "tk_f1c7007e",
+      "title": "Arrange a pickup of surplus atlas trays from the map library"
+    },
+    {
+      "id": "tk_f1c7007f",
+      "title": "Arrange a pickup of surplus sorting bins from the recycling depot"
+    },
+    {
+      "id": "tk_f1c70080",
+      "title": "Arrange a pickup of surplus music stands from the brass band pavilion"
+    },
+    {
+      "id": "tk_f1c70081",
+      "title": "Arrange a pickup of surplus bicycle locks from the coastal hostel"
+    },
+    {
+      "id": "tk_f1c70082",
+      "title": "Arrange a pickup of surplus enamel plates from the railway canteen"
+    },
+    {
+      "id": "tk_f1c70083",
+      "title": "Arrange a pickup of surplus display racks from the pottery market"
+    },
+    {
+      "id": "tk_f1c70084",
+      "title": "Arrange a pickup of surplus phonics cards from the village school"
+    },
+    {
+      "id": "tk_f1c70085",
+      "title": "Arrange a pickup of surplus badminton nets from the community gym"
+    },
+    {
+      "id": "tk_f1c70086",
+      "title": "Arrange a pickup of surplus screwdriver sets from the repair café"
+    },
+    {
+      "id": "tk_f1c70087",
+      "title": "Arrange a pickup of surplus buoyancy vests from the sailing school"
+    },
+    {
+      "id": "tk_f1c70088",
+      "title": "Arrange a pickup of surplus paper blocks from the watercolour club"
+    },
+    {
+      "id": "tk_f1c70089",
+      "title": "Arrange a pickup of surplus picking ladders from the apple orchard"
+    },
+    {
+      "id": "tk_f1c7008a",
+      "title": "Arrange a pickup of surplus feeding buckets from the aquarium annex"
+    },
+    {
+      "id": "tk_f1c7008b",
+      "title": "Ask volunteers to clean the glazing brushes at the ceramics classroom"
+    },
+    {
+      "id": "tk_f1c7008c",
+      "title": "Ask volunteers to clean the linen baskets at the seaside hostel"
+    },
+    {
+      "id": "tk_f1c7008d",
+      "title": "Ask volunteers to clean the spare oars at the rowing clubhouse"
+    },
+    {
+      "id": "tk_f1c7008e",
+      "title": "Ask volunteers to clean the dough scrapers at the municipal bakery"
+    },
+    {
+      "id": "tk_f1c7008f",
+      "title": "Ask volunteers to clean the shuttle spools at the weaving cooperative"
+    },
+    {
+      "id": "tk_f1c70090",
+      "title": "Ask volunteers to clean the boarding passes at the island ferry office"
+    },
+    {
+      "id": "tk_f1c70091",
+      "title": "Ask volunteers to clean the felt costumes at the puppet workshop"
+    },
+    {
+      "id": "tk_f1c70092",
+      "title": "Ask volunteers to clean the atlas trays at the map library"
+    },
+    {
+      "id": "tk_f1c70093",
+      "title": "Ask volunteers to clean the sorting bins at the recycling depot"
+    },
+    {
+      "id": "tk_f1c70094",
+      "title": "Ask volunteers to clean the music stands at the brass band pavilion"
+    },
+    {
+      "id": "tk_f1c70095",
+      "title": "Ask volunteers to clean the bicycle locks at the coastal hostel"
+    },
+    {
+      "id": "tk_f1c70096",
+      "title": "Ask volunteers to clean the enamel plates at the railway canteen"
+    },
+    {
+      "id": "tk_f1c70097",
+      "title": "Ask volunteers to clean the display racks at the pottery market"
+    },
+    {
+      "id": "tk_f1c70098",
+      "title": "Ask volunteers to clean the phonics cards at the village school"
+    },
+    {
+      "id": "tk_f1c70099",
+      "title": "Ask volunteers to clean the badminton nets at the community gym"
+    },
+    {
+      "id": "tk_f1c7009a",
+      "title": "Ask volunteers to clean the screwdriver sets at the repair café"
+    },
+    {
+      "id": "tk_f1c7009b",
+      "title": "Ask volunteers to clean the buoyancy vests at the sailing school"
+    },
+    {
+      "id": "tk_f1c7009c",
+      "title": "Ask volunteers to clean the paper blocks at the watercolour club"
+    },
+    {
+      "id": "tk_f1c7009d",
+      "title": "Ask volunteers to clean the picking ladders at the apple orchard"
+    },
+    {
+      "id": "tk_f1c7009e",
+      "title": "Ask volunteers to clean the feeding buckets at the aquarium annex"
+    }
+  ],
+  "same": [
+    {
+      "same_as": "tk_f1c70000",
+      "title": "Planetarium projector azimuth encoder jumps",
+      "line": "Keep the bearing steady after startup"
+    },
+    {
+      "same_as": "tk_f1c70001",
+      "title": "Orchid conservatory hygrometer calibration drifts",
+      "line": "Check the reading with a reference probe"
+    },
+    {
+      "same_as": "tk_f1c70002",
+      "title": "Kiln pressure relief valve sticks",
+      "line": "Fit the spare before the next firing"
+    },
+    {
+      "same_as": "tk_f1c70003",
+      "title": "Hydrophone recordings from Gull Bay need archiving",
+      "line": "Keep the raw audio alongside an index"
+    },
+    {
+      "same_as": "tk_f1c70004",
+      "title": "Atrium clock pendulum needs rebalancing",
+      "line": "The swing is uneven at midday"
+    },
+    {
+      "same_as": "tk_f1c70005",
+      "title": "Glass furnace bellows settings need documentation",
+      "line": "Record the positions used at each firing stage"
+    },
+    {
+      "same_as": "tk_f1c70006",
+      "title": "Irrigation sluice solenoid fails to open",
+      "line": "Repair the solenoid wiring"
+    },
+    {
+      "same_as": "tk_f1c70007",
+      "title": "Nesting birds obstruct the riverside anemometer",
+      "line": "Design a guard that lets the cups still turn"
+    },
+    {
+      "same_as": "tk_f1c70008",
+      "title": "Lighthouse darkroom negatives need recovery",
+      "line": "Check which sleeves have water damage"
+    },
+    {
+      "same_as": "tk_f1c70009",
+      "title": "Plankton laboratory fluorometer needs restoration",
+      "line": "A baseline scan now gives a flat trace"
+    },
+    {
+      "same_as": "tk_f1c7000a",
+      "title": "Rooftop telescope spectrograph prism is misaligned",
+      "line": "Repeat the alignment after sunset"
+    },
+    {
+      "same_as": "tk_f1c7000b",
+      "title": "Bookbinding press treadle bearing makes noise",
+      "line": "Inspect it while the foot pedal is unloaded"
+    },
+    {
+      "same_as": "tk_f1c7000c",
+      "title": "Tidal marsh piezometer junction needs waterproofing",
+      "line": "Seal the housing before spring tides"
+    },
+    {
+      "same_as": "tk_f1c7000d",
+      "title": "Rehearsal hall marimba resonators need repainting",
+      "line": "Match the pigment on the spare tube"
+    },
+    {
+      "same_as": "tk_f1c7000e",
+      "title": "Folklore collection wax cylinders need indexing",
+      "line": "List each speaker and the year of recording"
+    },
+    {
+      "same_as": "tk_f1c7000f",
+      "title": "Exhibition alcove orrery gearbox needs repair",
+      "line": "The outer planets advance unevenly"
+    },
+    {
+      "same_as": "tk_f1c70010",
+      "title": "Herbarium cabinet desiccant tray is spent",
+      "line": "Check the indicator colour when changing it"
+    },
+    {
+      "same_as": "tk_f1c70011",
+      "title": "Pebble Weir sluicegate counterweight needs testing",
+      "line": "Test the counterweight at Pebble Weir"
+    },
+    {
+      "same_as": "tk_f1c70012",
+      "title": "Ridge cableway winch pawl needs rebuilding",
+      "line": "The ratchet slides back under load"
+    },
+    {
+      "same_as": "tk_f1c70013",
+      "title": "Print studio lithography stones need an inventory",
+      "line": "Record dimensions and chips on each edge"
+    },
+    {
+      "same_as": "tk_f1c70014",
+      "title": "На горной метеостанции сбилась настройка барографа",
+      "line": "Сверить бумажную диаграмму с эталоном"
+    },
+    {
+      "same_as": "tk_f1c70015",
+      "title": "Форсунка туманообразователя в саду папоротников засорилась",
+      "line": "После замены проверить мелкость капель"
+    },
+    {
+      "same_as": "tk_f1c70016",
+      "title": "У колокола над северной аркой треснул резонатор",
+      "line": "На записи слышен дребезг"
+    },
+    {
+      "same_as": "tk_f1c70017",
+      "title": "Журналы ледомерного поста у озера нужно оцифровать",
+      "line": "Сохранить даты замеров и толщину льда"
+    },
+    {
+      "same_as": "tk_f1c70018",
+      "title": "На перевале нужна проверка изоляторов канатной дороги",
+      "line": "Перечислить опоры со сколами"
+    },
+    {
+      "same_as": "tk_f1c70019",
+      "title": "Храповику подъёмника театральной мастерской нужна смазка",
+      "line": "Проверить ход пустой платформы"
+    },
+    {
+      "same_as": "tk_f1c7001a",
+      "title": "Для каталога ботанического музея перенести гербарные этикетки",
+      "line": "Записать место сбора каждого растения"
+    },
+    {
+      "same_as": "tk_f1c7001b",
+      "title": "Диафрагма насоса рыбоводного бассейна требует замены",
+      "line": "Проверить подачу воды при нагрузке"
+    },
+    {
+      "same_as": "tk_f1c7001c",
+      "title": "Сейсмограф под каменной галереей нуждается в калибровке",
+      "line": "Проверить отклик на контрольный толчок"
+    },
+    {
+      "same_as": "tk_f1c7001d",
+      "title": "Витрина янтарных образцов в выставочном зале запотела",
+      "line": "Проверить вентиляцию утром"
+    }
+  ],
+  "pairs": [
+    {
+      "from": "tk_f1c700c8",
+      "same_as": "tk_f1c70002",
+      "title": "Replace the pressure relief valve on the kiln",
+      "proposal": "Kiln pressure relief valve sticks",
+      "on_board": true,
+      "same_project": true,
+      "language": "same"
+    },
+    {
+      "from": "tk_f1c700c9",
+      "same_as": "tk_f1c70006",
+      "title": "Repair the solenoid that opens the irrigation sluice",
+      "proposal": "Irrigation sluice solenoid fails to open",
+      "on_board": true,
+      "same_project": true,
+      "language": "same"
+    },
+    {
+      "from": "tk_f1c70009",
+      "same_as": "tk_f1c7012e",
+      "title": "Restore the fluorometer in the plankton laboratory",
+      "proposal": "A failed optical instrument needs attention",
+      "on_board": false,
+      "same_project": true,
+      "language": "same"
+    },
+    {
+      "from": "tk_f1c700cb",
+      "same_as": "tk_f1c7000a",
+      "title": "Align the spectrograph prism on the rooftop telescope",
+      "proposal": "Rooftop telescope spectrograph prism is misaligned",
+      "on_board": true,
+      "same_project": true,
+      "language": "same"
+    },
+    {
+      "from": "tk_f1c700cc",
+      "same_as": "tk_f1c7000e",
+      "title": "Index the wax cylinders from the folklore collection",
+      "proposal": "Folklore collection wax cylinders need indexing",
+      "on_board": true,
+      "same_project": true,
+      "language": "same"
+    },
+    {
+      "from": "tk_f1c70012",
+      "same_as": "tk_f1c70131",
+      "title": "Rebuild the winch pawl on the ridge cableway",
+      "proposal": "Ratchet lets the carriage creep backwards",
+      "on_board": false,
+      "same_project": true,
+      "language": "same"
+    },
+    {
+      "from": "tk_f1c700ce",
+      "same_as": "tk_f1c70014",
+      "title": "Настроить барограф на горной метеостанции",
+      "proposal": "На горной метеостанции сбилась настройка барографа",
+      "on_board": true,
+      "same_project": true,
+      "language": "same"
+    },
+    {
+      "from": "tk_f1c700cf",
+      "same_as": "tk_f1c70015",
+      "title": "Заменить форсунку туманообразователя в саду папоротников",
+      "proposal": "Форсунка туманообразователя в саду папоротников засорилась",
+      "on_board": true,
+      "same_project": true,
+      "language": "same"
+    },
+    {
+      "from": "tk_f1c7001c",
+      "same_as": "tk_f1c70134",
+      "title": "Откалибровать сейсмограф под каменной галереей",
+      "proposal": "Сейсмограф под каменной галереей нуждается в калибровке",
+      "on_board": false,
+      "same_project": true,
+      "language": "same"
+    },
+    {
+      "from": "tk_f1c700d1",
+      "same_as": "tk_f1c70000",
+      "title": "Repair the azimuth encoder on the planetarium projector",
+      "proposal": "Настроить датчик азимута проектора в планетарии",
+      "on_board": true,
+      "same_project": true,
+      "language": "different"
+    },
+    {
+      "from": "tk_f1c700d2",
+      "same_as": "tk_f1c70136",
+      "title": "Reassemble the semaphore lever at Juniper Halt",
+      "proposal": "Juniper Halt semaphore lever needs reassembly",
+      "on_board": false,
+      "same_project": false,
+      "language": "same"
+    }
+  ],
+  "different": [
+    {
+      "title": "Draw a salamander on the birchwood sign",
+      "line": "Keep the animal recognisable from the footpath."
+    },
+    {
+      "title": "Choose a diagonal stitch for the wool blanket",
+      "line": "Try a test strip before using the remaining yarn."
+    },
+    {
+      "title": "Measure the salinity of the brine in the cheese vat",
+      "line": "Log the reading before the next batch is salted."
+    },
+    {
+      "title": "Record the tempo of the folk dance on a metronome",
+      "line": "Compare the half speed version with the rehearsal."
+    },
+    {
+      "title": "Scan the comet ephemeris for the school newsletter",
+      "line": "List the dates it will be visible from the playground."
+    },
+    {
+      "title": "Enlarge the lathe chuck for wooden spheres",
+      "line": "The larger blanks need more room between the jaws."
+    },
+    {
+      "title": "Find a celery supplier for the soup kitchen",
+      "line": "Ask for a standing delivery on Tuesday mornings."
+    },
+    {
+      "title": "Identify the dragonfly on the postage stamp",
+      "line": "Compare the wing markings with the field guide."
+    },
+    {
+      "title": "Forecast the evening fog at the tram terminus",
+      "line": "Check whether visibility drops before the last departure."
+    },
+    {
+      "title": "Prepare a choreography for the winter wedding",
+      "line": "The first dance starts in a narrow part of the room."
+    },
+    {
+      "title": "Write a crossword clue about a mountain pass",
+      "line": "Use a seven-letter answer with two vowels in the middle."
+    },
+    {
+      "title": "Sharpen the shovel for the gravel path",
+      "line": "Take out the notch before the next load arrives."
+    },
+    {
+      "title": "Check the soundproofing near the rehearsal hall",
+      "line": "The marimba should not be audible from the stairwell."
+    },
+    {
+      "title": "Repair a loose mount for the irrigation controller",
+      "line": "The sluice controller needs two new screws."
+    },
+    {
+      "title": "Count the pebbles beside the youth hostel",
+      "line": "Start after the first bend in the path."
+    },
+    {
+      "title": "Check the greenhouse pressure alarm after visitors leave",
+      "line": "Write a note about the relief valve alarms."
+    },
+    {
+      "title": "Make a route map for the planetarium café",
+      "line": "Put an arrow to the projector balcony."
+    },
+    {
+      "title": "Draw a control panel for the practice telescope",
+      "line": "The rooftop telescope workshop needs a paper template."
+    },
+    {
+      "title": "Подобрать рамку для рисунка камышовки",
+      "line": "Проверить, не бликует ли стекло под настольной лампой."
+    },
+    {
+      "title": "Сверить рецепт пряников с бабушкиной тетрадью",
+      "line": "Уточнить количество патоки для большой порции."
+    },
+    {
+      "title": "Уточнить расписание трамваев по субботам",
+      "line": "Проверить время последнего рейса через площадь."
+    },
+    {
+      "title": "Выбрать рисунок для занавески в столовой",
+      "line": "Нужен рисунок с мелкими листьями и светлым фоном."
+    },
+    {
+      "title": "Измерить ширину нового садового моста",
+      "line": "Оставить проход для двух велосипедов."
+    },
+    {
+      "title": "Собрать чехол для шахматной доски",
+      "line": "Проверить, помещаются ли фигуры между слоями."
+    },
+    {
+      "title": "Проверить освещение перехода под каменной галереей",
+      "line": "У галереи рядом с сейсмографом погасла лампа."
+    }
+  ]
+}

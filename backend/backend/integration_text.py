@@ -1,0 +1,588 @@
+"""Setup's text edits: our block in AGENTS.md, the bridge line in CLAUDE.md,
+our hook entries in each tool's hooks JSON, our MCP server in a JSON or TOML
+config. Each takes the file's text and answers (new text, action); reading
+and writing the files stays with the router (routers/setup.py)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shlex
+from itertools import groupby
+from pathlib import Path
+
+# One rule for "a status line of ours", with statusline.py (hookshared).
+from .hookshared import STATUSLINE_SCRIPT, is_sp_statusline  # noqa: F401 — re-exported
+from .setup_work import BRIDGE_CREATED_MARK, BRIDGE_LINE as BRIDGE_LINE
+
+# A file of the wrong shape is refused with ValueError and its sentence; the
+# server answers it as 422 with that sentence (server.py _bad_value).
+BEGIN_MARK = "<!-- slightly-parallel:begin -->"
+END_MARK = "<!-- slightly-parallel:end -->"
+BRIDGE_MARK = "<!-- slightly-parallel: Setup added the next line; Disconnect removes it -->"
+_BRIDGE_SEPARATOR = re.compile(r"<!-- slightly-parallel: Setup added the next line after ([0-9a-f]{64}) -->")
+MCP_SERVER = "slightly-parallel"
+
+
+def _marks_in(text: str) -> tuple[str, str] | None:
+    """The pair of markers when this text holds both; None otherwise."""
+    return (BEGIN_MARK, END_MARK) if BEGIN_MARK in text and END_MARK in text else None
+
+
+
+#: The Cursor events Setup hooks (https://cursor.com/docs/agent/hooks): the
+#: prompt, the reply, and the end of the loop (closes a turn whose reply
+#: never came).
+CURSOR_EVENTS = ("beforeSubmitPrompt", "afterAgentResponse", "stop")
+#: The events that capture a turn (Claude Code and Codex alike).
+CAPTURE_EVENTS = ("UserPromptSubmit", "Stop")
+#: Claude Code's, with the two that only record the tokens read so far: the
+#: session ended, or the turn ended on an API error (Stop does not come then;
+#: https://code.claude.com/docs/en/hooks, SessionEnd and StopFailure); and
+#: SessionStart after a compaction, whose output joins the context: the
+#: chat's #carry and #carry-brief messages are given back there.
+CODEX_EVENTS = (*CAPTURE_EVENTS, "SessionStart")
+CLAUDE_EVENTS = (*CAPTURE_EVENTS, "SessionEnd", "StopFailure", "SessionStart")
+#: Deliver context only after resume or compaction.
+HOOK_MATCHERS: dict[str, str] = {"SessionStart": "compact|resume"}
+
+
+def _hook_commands(entry) -> list[str]:
+    """The command lines of one hook entry: Cursor's holds its command
+    itself, Claude Code's and Codex's hold a list under ``hooks``."""
+    if not isinstance(entry, dict):
+        return []
+    out = [str(entry["command"])] if "command" in entry else []
+    for h in entry.get("hooks") or []:
+        if isinstance(h, dict):
+            out.append(str(h.get("command", "")))
+    return out
+
+
+def _hook_entry(command: str, matcher: str = "") -> dict:
+    entry: dict = {"hooks": [{"type": "command", "command": command}]}
+    if matcher:
+        entry = {"matcher": matcher, **entry}
+    return entry
+
+
+def _ours(text: str) -> bool:
+    """A file Setup wrote."""
+    return "Slightly Parallel" in text
+
+
+def _is_sp_hook(entry: dict) -> bool:
+    hooks = entry.get("hooks")
+    return isinstance(hooks, list) and any(
+        "claude-code-capture.py" in str(h.get("command", ""))
+        for h in hooks
+        if isinstance(h, dict)
+    )
+
+
+def _upsert_hooks(
+    existing_text: str, command: str, label: str = ".claude/settings.local.json",
+    events: tuple[str, ...] = CAPTURE_EVENTS, *, preserve_commands: bool = False,
+) -> tuple[str, str]:
+    """Merge our hook entries (one per event of ``events``) into settings
+    JSON, preserving the rest.
+
+    The same shape serves Claude Code (``.claude/settings.local.json``,
+    CLAUDE_EVENTS) and Codex (``.codex/hooks.json``, CODEX_EVENTS):
+    ``hooks.<Event>[].hooks[].command``.
+    """
+    existing_text = existing_text.lstrip("\ufeff")   # an editor's byte-order mark
+    try:
+        settings = json.loads(existing_text) if existing_text.strip() else {}
+        if not isinstance(settings, dict):
+            raise ValueError
+    except (json.JSONDecodeError, ValueError):
+        raise ValueError(f"{label} exists but is not valid JSON")
+    # Valid JSON of another shape is refused in words, not with a 500:
+    # `"hooks": null` and `"hooks": []` are both seen in the wild.
+    if settings.get("hooks") is None:
+        settings["hooks"] = {}
+    hooks = settings["hooks"]
+    if not isinstance(hooks, dict):
+        raise ValueError(f"{label}: `hooks` is not an object")
+    matchers = dict(HOOK_MATCHERS)
+    if Path(label).parent.name == ".codex":
+        matchers["SessionStart"] = "startup|compact|resume"
+    changed = False
+    for event in events:
+        if hooks.get(event) is None:
+            hooks[event] = []
+        entries = hooks[event]
+        if not isinstance(entries, list):
+            raise ValueError(f"{label}: `hooks.{event}` is not a list")
+        ours = [e for e in entries if isinstance(e, dict) and _is_sp_hook(e)]
+        if ours:
+            for e in ours:
+                if event in matchers and e.get("matcher") != matchers[event]:
+                    # Split in place, keeping every handler in execution order.
+                    at = entries.index(e)
+                    groups = []
+                    for owned, handlers in groupby(e["hooks"], key=lambda h: _is_sp_hook({"hooks": [h]})):
+                        group = {**e, "hooks": list(handlers)}
+                        if owned:
+                            group["matcher"] = matchers[event]
+                        groups.append(group)
+                    entries[at:at + 1] = groups
+                    changed = True
+                for h in e["hooks"]:
+                    if isinstance(h, dict) and "claude-code-capture.py" in str(h.get("command", "")):
+                        if not preserve_commands and h.get("command") != command:
+                            h["command"] = command
+                            changed = True
+        else:
+            entries.append(_hook_entry(command, matchers.get(event, "")))
+            changed = True
+    new_text = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    if not existing_text.strip():
+        return new_text, "created"
+    return new_text, ("updated" if changed else "unchanged")
+
+
+def our_hook_command(existing_text: str) -> str:
+    """The command of our Stop hook in a settings file ("" when there is none)."""
+    try:
+        settings = json.loads(existing_text.lstrip("\ufeff") or "{}")
+    except json.JSONDecodeError:
+        return ""
+    hooks = settings.get("hooks") if isinstance(settings, dict) else None
+    entries = hooks.get("Stop") if isinstance(hooks, dict) else None
+    for e in entries if isinstance(entries, list) else []:
+        for h in (e.get("hooks") or []) if isinstance(e, dict) else []:
+            if isinstance(h, dict) and "claude-code-capture.py" in str(h.get("command", "")):
+                return str(h["command"])
+    return ""
+
+
+def _remove_hooks(existing_text: str) -> tuple[str, str]:
+    existing_text = existing_text.lstrip("\ufeff")   # an editor's byte-order mark
+    try:
+        settings = json.loads(existing_text) if existing_text.strip() else {}
+        if not isinstance(settings, dict):
+            return existing_text, "unchanged"
+    except json.JSONDecodeError:
+        return existing_text, "unchanged"
+    hooks = settings.get("hooks", {})
+    if not isinstance(hooks, dict):
+        return existing_text, "unchanged"  # not a shape we wrote: nothing of ours to take out
+    changed = False
+    for event in CLAUDE_EVENTS:
+        entries = hooks.get(event, [])
+        if not isinstance(entries, list):
+            continue
+        kept = [
+            e for e in entries
+            if not (isinstance(e, dict) and _is_sp_hook(e))
+        ]
+        if len(kept) != len(entries):
+            changed = True
+            if kept:
+                hooks[event] = kept
+            else:
+                hooks.pop(event, None)
+    if not hooks and "hooks" in settings:
+        settings.pop("hooks")
+    if not changed:
+        return existing_text, "unchanged"
+    return json.dumps(settings, indent=2, ensure_ascii=False) + "\n", "updated"
+
+
+def _is_sp_cursor_hook(entry) -> bool:
+    return isinstance(entry, dict) and "cursor-capture.py" in str(entry.get("command", ""))
+
+
+def _upsert_cursor_hooks(existing_text: str, command: str) -> tuple[str, str]:
+    """Merge our three hook entries into ``.cursor/hooks.json``, preserving
+    the rest. Cursor's shape (schema version 1) is
+    ``{"version": 1, "hooks": {"<event>": [{"command": "…"}]}}``: one
+    level flatter than Claude Code's, so it has its own merge."""
+    label = ".cursor/hooks.json"
+    try:
+        settings = json.loads(existing_text) if existing_text.strip() else {}
+        if not isinstance(settings, dict):
+            raise ValueError
+    except (json.JSONDecodeError, ValueError):
+        raise ValueError(f"{label} exists but is not valid JSON")
+    changed = False
+    if settings.get("version") is None:
+        settings["version"] = 1
+        changed = True
+    if settings.get("hooks") is None:
+        settings["hooks"] = {}
+    hooks = settings["hooks"]
+    if not isinstance(hooks, dict):
+        raise ValueError(f"{label}: `hooks` is not an object")
+    for event in CURSOR_EVENTS:
+        if hooks.get(event) is None:
+            hooks[event] = []
+        entries = hooks[event]
+        if not isinstance(entries, list):
+            raise ValueError(f"{label}: `hooks.{event}` is not a list")
+        ours = [e for e in entries if _is_sp_cursor_hook(e)]
+        if ours:
+            for e in ours:
+                if e.get("command") != command:
+                    e["command"] = command
+                    changed = True
+        else:
+            entries.append({"command": command})
+            changed = True
+    new_text = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    if not existing_text.strip():
+        return new_text, "created"
+    return new_text, ("updated" if changed else "unchanged")
+
+
+def _remove_cursor_hooks(existing_text: str) -> tuple[str, str]:
+    """Take our entries out of ``.cursor/hooks.json``; other hooks stay. A
+    file left with only its version number is emptied, so the caller
+    removes it."""
+    try:
+        settings = json.loads(existing_text) if existing_text.strip() else {}
+        if not isinstance(settings, dict):
+            return existing_text, "unchanged"
+    except json.JSONDecodeError:
+        return existing_text, "unchanged"
+    hooks = settings.get("hooks", {})
+    if not isinstance(hooks, dict):
+        return existing_text, "unchanged"
+    changed = False
+    for event in CURSOR_EVENTS:
+        entries = hooks.get(event, [])
+        if not isinstance(entries, list):
+            continue
+        kept = [e for e in entries if not _is_sp_cursor_hook(e)]
+        if len(kept) != len(entries):
+            changed = True
+            if kept:
+                hooks[event] = kept
+            else:
+                hooks.pop(event, None)
+    if not changed:
+        return existing_text, "unchanged"
+    if not hooks:
+        settings.pop("hooks", None)
+        if set(settings) <= {"version"}:
+            settings = {}
+    return json.dumps(settings, indent=2, ensure_ascii=False) + "\n", "updated"
+
+
+def _drop_json_key(existing_text: str, top: str, name: str) -> tuple[str, str]:
+    """Take ``<top>.<name>`` out of a JSON file's text, keeping everything else."""
+    try:
+        data = json.loads(existing_text) if existing_text.strip() else {}
+    except json.JSONDecodeError:
+        return existing_text, "unchanged"
+    if not isinstance(data, dict) or not isinstance(data.get(top), dict) or name not in data[top]:
+        return existing_text, "unchanged"
+    del data[top][name]
+    if not data[top]:
+        del data[top]
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n", "updated"
+
+
+def _upsert_block(existing: str, block: str) -> tuple[str, str]:
+    """Insert or replace the fenced block. Returns (new_text, action)."""
+    marks = _marks_in(existing)
+    if marks:
+        start = existing.index(marks[0])
+        end = existing.index(marks[1]) + len(marks[1])
+        new_text = existing[:start] + block + existing[end:]
+        action = "unchanged" if new_text == existing else "updated"
+        return new_text, action
+    if not existing.strip():
+        return block + "\n", "created"
+    sep = "\n\n" if not existing.endswith("\n\n") else ""
+    if not existing.endswith("\n"):
+        sep = "\n\n"
+    return existing + sep + block + "\n", "appended"
+
+
+_SHARED_BLOCK = re.compile(r"<!-- slightly-parallel: shared instructions block(?: after ([0-9a-f]{64}))? -->")
+
+
+def shared_instructions(path: Path) -> bool:
+    """Whether Claude reads this AGENTS.md through its own filename."""
+    try:
+        return path.resolve() == path.with_name("CLAUDE.md").resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+def upsert_shared_block(existing: str, current: str | None, block: str, end: str) -> tuple[str, str]:
+    """Write a fenced block and record the line endings that it adds."""
+    source = existing if current is None else current
+    newline = "\r\n" if "\r\n" in source else "\n"
+    prefix = ""
+    if current is None:
+        fingerprint = ""
+        if existing and not existing.endswith(("\n", "\r")):
+            prefix = newline
+            fingerprint = " after " + hashlib.sha256(existing.encode()).hexdigest()
+        marker = f"<!-- slightly-parallel: shared instructions block{fingerprint} -->"
+    else:
+        found = _SHARED_BLOCK.search(current)
+        marker = found[0] if found else ""
+    if marker:
+        block = block.replace(end, marker + "\n" + end, 1)
+    block = newline.join(block.split("\n"))
+    if current is None:
+        return existing + prefix + block + newline, "appended" if existing else "created"
+    new = existing.replace(current, block, 1)
+    return new, "unchanged" if new == existing else "updated"
+
+
+def shared_block_content(block: str) -> str:
+    """The rendered instructions without the boundary record."""
+    return "".join(line for line in block.splitlines(keepends=True)
+                   if not _SHARED_BLOCK.fullmatch(line.rstrip("\r\n")))
+
+
+def remove_shared_block(before: str, block: str, after: str) -> str:
+    """Remove only the block and the separators it added."""
+    if marker := _SHARED_BLOCK.search(block):
+        after = after[2:] if after.startswith("\r\n") else after.removeprefix("\n")
+        if marker[1] and not after:
+            candidate = before.removesuffix("\n").removesuffix("\r")
+            if hashlib.sha256(candidate.encode()).hexdigest() == marker[1]:
+                before = candidate
+    return before + after
+
+
+def upsert_shared_agents(existing: str, block: str) -> tuple[str, str]:
+    _, start, rest = existing.partition(BEGIN_MARK)
+    body, end, _ = rest.partition(END_MARK)
+    current = start + body + end if start and end else None
+    return upsert_shared_block(existing, current, block, END_MARK)
+
+
+def remove_shared_agents(text: str) -> tuple[str, str]:
+    before, start, rest = text.partition(BEGIN_MARK)
+    block, end, after = rest.partition(END_MARK)
+    if not start or not end:
+        return text, "unchanged"
+    return remove_shared_block(before, block, after), "removed"
+
+
+def _upsert_bridge(existing: str, *, created: bool = False) -> tuple[str, str]:
+    """Mark only Setup's own import, including whether Setup created its file."""
+    if any(line.strip() == BRIDGE_LINE for line in existing.splitlines()):
+        return existing, "unchanged"
+    newline = "\r\n" if "\r\n" in existing else "\n"
+    mark = BRIDGE_CREATED_MARK if created else BRIDGE_MARK
+    separator = ""
+    if existing and not existing.endswith(("\n", "\r")):
+        digest = hashlib.sha256(existing.encode()).hexdigest()
+        mark = f"<!-- slightly-parallel: Setup added the next line after {digest} -->"
+        separator = newline
+    return existing + separator + newline.join((mark, BRIDGE_LINE, "")), "created" if created else "appended"
+
+
+def remove_bridge(existing: str) -> tuple[str, str]:
+    """Remove a single exact import block whose ownership Setup recorded."""
+    lines = existing.splitlines(keepends=True)
+    matches = []
+    for i, line in enumerate(lines[:-1]):
+        mark = line.rstrip("\r\n")
+        digest = _BRIDGE_SEPARATOR.fullmatch(mark)
+        if (mark in (BRIDGE_MARK, BRIDGE_CREATED_MARK) or digest) and lines[i + 1].rstrip("\r\n") == BRIDGE_LINE:
+            matches.append((i, mark, digest))
+    if len(matches) != 1:
+        remains = any(line.strip() == BRIDGE_LINE for line in lines)
+        return existing, "preserved" if remains else "unchanged"
+
+    i, mark, digest = matches[0]
+    before, after = "".join(lines[:i]), "".join(lines[i + 2:])
+    if digest and not after:
+        # Undo our extra newline only if the user's original text is intact.
+        candidate = before.removesuffix("\n").removesuffix("\r")
+        if hashlib.sha256(candidate.encode()).hexdigest() == digest[1]:
+            before = candidate
+    new = before + after
+    if not new and mark == BRIDGE_CREATED_MARK:
+        return new, "deleted"
+    remains = any(line.strip() == BRIDGE_LINE for line in new.splitlines())
+    return new, "preserved" if remains else "removed"
+
+
+def _upsert_json_key(existing_text: str, top: str, name: str, entry: dict) -> tuple[str, str]:
+    """Set ``<top>.<name>`` in a JSON file's text, keeping everything else."""
+    existing_text = existing_text.lstrip("\ufeff")
+    try:
+        data = json.loads(existing_text) if existing_text.strip() else {}
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"not valid JSON: {exc}")
+    if not isinstance(data, dict):
+        raise ValueError("the file is not a JSON object")
+    servers = data.get(top)
+    if not isinstance(servers, dict):
+        servers = {}
+        data[top] = servers
+    if servers.get(name) == entry:
+        return existing_text, "unchanged"
+    action = "updated" if name in servers or existing_text.strip() else "created"
+    servers[name] = entry
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n", action
+
+
+# Our table runs to the next header. An indented ``  [mcp_servers.mine]`` is
+# a header too (TOML allows the indent): read as part of our block, it was
+# deleted with it. Line ends may be CRLF.
+_CODEX_MCP_RE = re.compile(r"^\[mcp_servers\.slightly-parallel\][ \t]*\r?\n(?:(?![ \t]*\[).*\r?\n?)*", re.MULTILINE)
+
+
+def _upsert_codex_mcp(text: str, block: str) -> tuple[str, str]:
+    """Our block into Codex's config, in place. A file Codex could not read,
+    or one that holds our server in a shape this does not edit (a quoted
+    name, a sub-table), is left as it is: "kept" — never a second table."""
+    import tomllib
+    try:
+        parsed = tomllib.loads(text) if text.strip() else {}
+    except tomllib.TOMLDecodeError:
+        return text, "kept"
+    m = _CODEX_MCP_RE.search(text)
+    ours = isinstance(parsed.get("mcp_servers"), dict) and MCP_SERVER in parsed["mcp_servers"]
+    if ours and (not m or "[mcp_servers." + MCP_SERVER + "." in text):
+        return text, "kept"
+    if m:
+        if m.group(0).replace("\r\n", "\n").rstrip("\n") == block.rstrip("\n"):
+            return text, "unchanged"
+        out, action = text[:m.start()] + block + text[m.end():], "updated"
+    else:
+        out = (text.rstrip("\r\n") + "\n\n" if text.strip() else "") + block
+        action = "created" if not text.strip() else "updated"
+    try:
+        tomllib.loads(out)
+    except tomllib.TOMLDecodeError:
+        return text, "kept"   # the edit would leave a file Codex cannot read
+    return out, action
+
+
+_TOML_TABLE_RE = re.compile(r"^\s*\[", re.MULTILINE)
+
+
+def _insert_top_level(text: str, line: str) -> str:
+    """Put a top-level key into TOML text: before the first ``[table]``.
+
+    A key written after a table header belongs to that table, so a line
+    appended to the end of a config with any table in it was never read.
+    """
+    m = _TOML_TABLE_RE.search(text)
+    if m is None:
+        return (text.rstrip("\n") + "\n\n" if text.strip() else "") + line + "\n"
+    head, rest = text[:m.start()], text[m.start():]
+    return (head.rstrip("\n") + "\n\n" if head.strip() else "") + line + "\n\n" + rest
+
+
+# ---------------------------------------------------------------------------
+# Claude Code's status line: ours, wrapped around the operator's own
+# ---------------------------------------------------------------------------
+#
+# Claude Code reads one ``statusLine`` per settings file, and project-local
+# settings outrank the shared project file and the user's
+# (https://code.claude.com/docs/en/settings, "Settings precedence"). Ours goes
+# into ``.claude/settings.local.json`` and runs the one it hides after
+# itself. Which one is in a side file of the data root (hookshared, "The
+# status line's wrapped command"); the line names it with ``--then-key``.
+# An older Setup wrote ``--then '<command>' [--was-local]`` into the line:
+# such a line still runs, and is read here to move it to a side file.
+
+_WAS_LOCAL = "--was-local"
+_THEN_KEY_RE = re.compile(r"--then-key\s+([0-9a-f]{12})\b")
+
+
+def statusline_key_of(command: str) -> str:
+    """The side file's key a status line command names ("" when none)."""
+    m = _THEN_KEY_RE.search(command or "")
+    return m.group(1) if m else ""
+
+
+def statusline_then(command: str, windows: bool = False) -> tuple[str, bool]:
+    """(the command an older line of ours runs after itself, whether it was
+    the same file's), from ``--then`` in the line."""
+    try:
+        words = shlex.split(command, posix=not windows)
+    except ValueError:
+        return "", False
+    old = ""
+    if "--then" in words:
+        i = words.index("--then")
+        old = words[i + 1] if i + 1 < len(words) else ""
+        if windows and len(old) >= 2 and old[0] == old[-1] and old[0] in "'\"":
+            old = old[1:-1]
+    return old, _WAS_LOCAL in words
+
+
+def _load_settings_text(existing_text: str, label: str) -> dict:
+    try:
+        settings = json.loads(existing_text) if existing_text.strip() else {}
+        if not isinstance(settings, dict):
+            raise ValueError
+    except (json.JSONDecodeError, ValueError):
+        raise ValueError(f"{label} exists but is not valid JSON")
+    return settings
+
+
+def _upsert_statusline(existing_text: str, command: str, inherited: dict | None = None,
+                       windows: bool = False, label: str = ".claude/settings.local.json",
+                       ) -> tuple[str, str, dict | None]:
+    """Put our statusLine (``command``: python, the script, --data-root,
+    --then-key) into settings JSON, keeping the rest. Answers (text, action,
+    the operator's own entry from this file) — that entry, whole, is what
+    the side file keeps and what goes back when the folder is disconnected;
+    None when the file has none (``inherited``, the shared project settings'
+    or the user's, is then run by ours from where it stands, and its refresh
+    and padding are copied, since ours hides it). A status line of ours
+    already here keeps its other keys."""
+    existing_text = existing_text.lstrip("\ufeff")
+    settings = _load_settings_text(existing_text, label)
+    current = settings.get("statusLine")
+    own: dict | None = None
+    if isinstance(current, dict) and is_sp_statusline(current):
+        entry = {**current, "type": "command", "command": command}
+        old, was_local = statusline_then(str(current.get("command", "")), windows)
+        if was_local and old:
+            own = {**current, "command": old}      # an older line of ours: its wrapped one moves out
+    elif isinstance(current, dict) and str(current.get("command") or "").strip():
+        own = dict(current)
+        entry = {**current, "type": "command", "command": command}
+    else:
+        entry = {"type": "command", "command": command}
+        if isinstance(inherited, dict) and str(inherited.get("command") or "").strip() \
+                and not is_sp_statusline(inherited):
+            for key in ("padding", "refreshInterval"):
+                if key in inherited:
+                    entry[key] = inherited[key]
+    if current == entry:
+        return existing_text, "unchanged", own
+    settings["statusLine"] = entry
+    new_text = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    return new_text, ("created" if not existing_text.strip() else "updated"), own
+
+
+def _remove_statusline(existing_text: str, windows: bool = False,
+                       restore: dict | None = None) -> tuple[str, str]:
+    """Take our statusLine out. ``restore``: the operator's own entry the
+    side file kept, put back as it was; an older line of ours puts back the
+    one it named with ``--was-local``."""
+    existing_text = existing_text.lstrip("\ufeff")
+    try:
+        settings = json.loads(existing_text) if existing_text.strip() else {}
+    except json.JSONDecodeError:
+        return existing_text, "unchanged"
+    if not isinstance(settings, dict) or not is_sp_statusline(settings.get("statusLine")):
+        return existing_text, "unchanged"
+    entry: dict = settings["statusLine"]
+    old, was_local = statusline_then(str(entry.get("command", "")), windows)
+    if isinstance(restore, dict) and str(restore.get("command") or "").strip():
+        settings["statusLine"] = restore
+    elif was_local and old:
+        settings["statusLine"] = {**entry, "command": old}
+    else:
+        settings.pop("statusLine")
+    return json.dumps(settings, indent=2, ensure_ascii=False) + "\n", "updated"

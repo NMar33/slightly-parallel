@@ -1,0 +1,251 @@
+# The bench of the terminal window (desktop/e2e/bench, `npm run bench`):
+# memory by windows and by tabs, the speed of 20 MB of output, on Linux,
+# macOS and Windows. A measurement, not a check: no number fails it.
+# It runs apart from the window's suite, so the two never wait for the same
+# macOS runner (a free repository gets few at once):
+#   - when a benchmark snapshot is pushed to ci-bench;
+#   - by hand on the published ref (Actions › Terminal bench › Run workflow);
+#   - every Monday, to keep the numbers current (GitHub runs a schedule on
+#     the default branch only, so this starts once the file is on main).
+# The runners are VMs without a GPU (Windows and Linux draw in software):
+# their numbers compare across systems, not with a laptop. The JSON (and
+# its table) is the artifact bench-<os>.
+name: Terminal bench
+run-name: ${{ inputs.expect_failure && format('Pipeline probe {0} / Terminal bench', inputs.probe_id) || 'Terminal bench' }}
+
+on:
+  push:
+    branches: [ci-bench]
+  workflow_dispatch:
+    inputs:
+      output_ladder:
+        description: "Compare output paths and native Windows terminals"
+        type: boolean
+        default: false
+      output_profile:
+        description: "Profile the Windows Console.Out.Write paths with two measured rounds"
+        type: boolean
+        default: false
+      output_content:
+        description: "Compare Get-Content in SP and native Windows terminals with two measured rounds"
+        type: boolean
+        default: false
+      expect_failure:
+        description: Inject and check a failure in every job without running normal steps
+        type: boolean
+        default: false
+      probe_id:
+        description: ID of the pipeline self-test dispatching this run
+        type: string
+        default: ''
+  schedule:
+    - cron: "47 4 * * 1"   # Monday 04:47 UTC
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  bench:
+    name: Bench (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 100
+    continue-on-error: ${{ !inputs.expect_failure }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(inputs.output_ladder && (inputs.output_content || inputs.output_profile)
+          && '[{"os":"windows-latest","name":"windows"}]'
+          || '[{"os":"ubuntu-latest","name":"linux"},{"os":"macos-latest","name":"macos"},{"os":"windows-latest","name":"windows"}]') }}
+    steps:
+      - name: Pipeline probe starts
+        if: inputs.expect_failure
+        working-directory: .
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure
+        working-directory: .
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        shell: pwsh
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
+      - uses: actions/setup-node@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+      - name: tmux, and Xvfb for a display (Linux); tmux (macOS)
+        if: ${{ !inputs.expect_failure && (runner.os != 'Windows') }}
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then sudo apt-get install -y -qq tmux xvfb; else brew install tmux; fi
+      - name: Backend environment
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        shell: bash
+        run: |
+          python -m venv .venv
+          .venv/${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}/python -m pip install -q -r requirements.lock -r requirements-dev.txt
+      - name: Frontend build and Playwright
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Electron
+        if: ${{ !inputs.expect_failure }}
+        working-directory: desktop
+        run: npm ci
+      - name: "Bench, Linux: an X11 window under Xvfb"
+        if: ${{ !inputs.expect_failure && !inputs.output_ladder && runner.os == 'Linux' }}
+        working-directory: desktop
+        run: xvfb-run -a --server-args="-screen 0 1920x1080x24" npm run bench
+      - name: Bench, ${{ runner.os }}
+        if: ${{ !inputs.expect_failure && !inputs.output_ladder && runner.os != 'Linux' }}
+        working-directory: desktop
+        run: npm run bench
+      - name: The bench's JSON and table
+        if: ${{ always() && !inputs.expect_failure && !inputs.output_ladder }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: bench-${{ matrix.name }}
+          path: |
+            desktop/e2e/bench/out/bench-*.json
+            desktop/e2e/bench/out/bench-*.md
+          if-no-files-found: warn
+
+      - name: Try to install the official Windows Terminal MSIX bundle
+        if: ${{ !inputs.expect_failure && inputs.output_ladder && (!inputs.output_profile || inputs.output_content) && runner.os == 'Windows' }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          try {
+            $release = Invoke-RestMethod https://api.github.com/repos/microsoft/terminal/releases/latest
+            $asset = $release.assets | Where-Object { $_.name -match '^Microsoft[.]WindowsTerminal_.*[.]msixbundle$' } | Select-Object -First 1
+            if (!$asset) { throw 'Stable release has no MSIX bundle' }
+            $bundle = Join-Path $env:RUNNER_TEMP $asset.name
+            Invoke-WebRequest -UseBasicParsing $asset.browser_download_url -OutFile $bundle
+            if ($asset.digest -like 'sha256:*') {
+              if ((Get-FileHash $bundle -Algorithm SHA256).Hash -ne $asset.digest.Substring(7)) {
+                throw 'Windows Terminal bundle checksum did not match'
+              }
+            }
+            Add-AppxPackage -Path $bundle
+            $installed = Get-AppxPackage Microsoft.WindowsTerminal
+            if (!$installed) { throw 'Windows Terminal bundle was not registered' }
+            $aliases = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps'
+            $alias = Join-Path $aliases 'wt.exe'
+            try { $located = Get-Command wt.exe } catch { $located = $null }
+            if (Test-Path $alias) { $terminal = $alias }
+            elseif ($located) { $terminal = $located.Source }
+            else { $terminal = Join-Path $installed.InstallLocation 'WindowsTerminal.exe' }
+            "SP_BENCH_OUTPUT_WT=$terminal" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Windows Terminal $($installed.Version) installed."
+          } catch {
+            $reason = $_.Exception.Message -replace '[\r\n]+', ' '
+            "SP_BENCH_OUTPUT_WT_REASON=$reason" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+            Write-Host "Windows Terminal unavailable: $reason"
+          }
+      - name: Benchmark output paths on one runner
+        if: ${{ !inputs.expect_failure && inputs.output_ladder }}
+        working-directory: desktop
+        shell: bash
+        env:
+          SP_E2E_KEEP: plain
+          SP_E2E_NO_BUILD: "1"
+          SP_BENCH_ONLY: output-ladder
+          SP_BENCH_OUTPUT_PROFILE: ${{ inputs.output_content && 'get-content' || (inputs.output_profile && '1' || '') }}
+          SP_BENCH_OUTPUT_PROFILE_PATH: ${{ (inputs.output_profile || inputs.output_content) && format('{0}/desktop/e2e/bench/out/output-profile.ndjson', github.workspace) || '' }}
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a --server-args="-screen 0 1920x1080x24" npm run bench -- -g 'output ladder'
+          else
+            npm run bench -- -g 'output ladder'
+          fi
+      - name: Raw output trials
+        if: ${{ always() && !inputs.expect_failure && inputs.output_ladder }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: output-trials-${{ matrix.name }}
+          path: |
+            desktop/e2e/bench/out/output-trials.*
+            desktop/e2e/bench/out/output-profile.ndjson
+          if-no-files-found: error
+
+  output-report:
+    if: ${{ always() && !inputs.expect_failure && inputs.output_ladder }}
+    needs: bench
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v8
+        if: inputs.output_profile || inputs.output_content
+        with:
+          name: output-trials-windows
+          path: output-trials/output-trials-windows
+      - uses: actions/download-artifact@v8
+        if: ${{ !inputs.output_profile && !inputs.output_content }}
+        with:
+          pattern: output-trials-*
+          path: output-trials
+      - run: python -m pip install matplotlib
+      - run: python desktop/e2e/bench/output_report.py output-trials output-report
+      - name: Require measured trials for the selected output paths
+        shell: python
+        env:
+          OUTPUT_CONTENT: ${{ inputs.output_content }}
+          OUTPUT_PROFILE: ${{ inputs.output_profile }}
+        run: |
+          import json
+          import os
+          from collections import Counter
+          from pathlib import Path
+
+          focused = Path("output-trials/output-trials-windows/output-trials.json")
+          content = os.environ["OUTPUT_CONTENT"] == "true"
+          profile = os.environ["OUTPUT_PROFILE"] == "true"
+          files = [focused] if content or profile else [
+              Path("output-trials") / f"output-trials-{os_name}" / "output-trials.json"
+              for os_name in ("linux", "macos", "windows")
+          ]
+          for path in files:
+              rows = json.loads(path.read_text(encoding="utf-8"))
+              rounds = 3 if len(files) == 1 else 6
+              expected = (5 if content else 3) if len(files) == 1 else (14 if path == focused else 5)
+              counts = Counter(row["case"] for row in rows)
+              if len(counts) != expected or set(counts.values()) != {rounds} or any(r["status"] == "failed" for r in rows):
+                  raise SystemExit(f"{path}: required output trial missing or failed")
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: output-benchmark-report
+          path: output-report/
+          if-no-files-found: error

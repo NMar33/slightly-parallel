@@ -1,0 +1,635 @@
+"""CSV read/append/rewrite primitives for the mutual tables.
+
+Concurrency model: every mutating operation on ``<table>.csv`` takes an
+exclusive ``flock`` on a *sidecar* lock file (``<table>.csv.lock``). The lock
+file is never replaced, so the lock stays meaningful across the
+write-temp-then-rename pattern used by :func:`rewrite_rows` — locking the data
+file itself would leave a second writer holding a lock on a deleted inode.
+"""
+
+from __future__ import annotations
+
+import csv
+import errno
+import io
+import os
+import shutil
+import tempfile
+from contextlib import contextmanager
+from itertools import zip_longest
+from pathlib import Path
+from typing import IO, Any, Callable, Iterable, Iterator, Sequence, cast
+
+from . import file_safety
+from .entities import DONE_MOVE_COLUMN, DONE_MOVE_REOPENED, ENTITIES, is_done
+from .file_safety import acquire_flock
+
+
+def lock_path(csv_path: Path) -> Path:
+    return csv_path.with_name(csv_path.name + ".lock")
+
+
+def as_int(value: Any, default: int = 0) -> int:
+    """A ledger cell as a whole number; ``default`` for an empty or damaged
+    one (a hand-edited row never takes a whole reader down)."""
+    try:
+        return int(str(value or "").strip() or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def csv_escape(value: Any) -> str:
+    """RFC-4180 minimal-quoting single-field encoder."""
+    if value is None:
+        return ""
+    s = str(value)
+    if any(ch in s for ch in (",", '"', "\n", "\r")):
+        return '"' + s.replace('"', '""') + '"'
+    return s
+
+
+class DamagedFile(Exception):
+    """A ledger that cannot be read row for row: rewriting it from what was
+    read would lose the rows it hides. The server answers 409 with this text."""
+
+
+class CsvReadUnavailable(OSError):
+    """The ledger could not be read before a write."""
+
+
+def read_rows_for_write(csv_path: Path) -> list[dict[str, str]]:
+    """A validated snapshot for checks that precede a write."""
+    return _read_for_write(csv_path)[1]
+
+
+def swallowed_rows(csv_path: Path) -> list[int]:
+    """Lines where a quote left open makes the reader take the next rows as
+    part of one field: the record numbers (the header is 1) whose fields hold
+    whole rows of this file. Empty when the file reads row for row, and for a
+    file with no ``id`` column (nothing to tell a row from prose by).
+
+    A text field may hold line breaks and commas — a note's paragraphs do.
+    It does not hold a line that parses into as many fields as the header
+    and starts with an id of this file's kind (``tk_…``, ``nt_…``).
+    """
+    if not csv_path.exists():
+        return []
+    out: list[int] = []
+    with open(csv_path, encoding="utf-8-sig", newline="") as fh:
+        reader = csv.reader(fh)
+        header = [c.strip() for c in next(reader, [])]
+        if len(header) < 4 or "id" not in header:
+            return []
+        width, at = len(header), header.index("id")
+        kinds: set[str] = set()
+        try:
+            for n, row in enumerate(reader, start=2):
+                if at < len(row) and "_" in row[at]:
+                    kinds.add(row[at].split("_", 1)[0] + "_")
+                for field in row:
+                    if "\n" not in field:
+                        continue
+                    for ln in field.split("\n")[1:]:
+                        cells = next(csv.reader([ln]), []) if ln.strip() else []
+                        if len(cells) >= width - 1 and at < len(cells) and \
+                                any(cells[at].startswith(k) and len(cells[at]) > len(k) + 2 for k in kinds):
+                            out.append(n)
+                            break
+                    else:
+                        continue
+                    break
+        except csv.Error:
+            out.append(reader.line_num)
+    return out
+
+
+def read_rows(csv_path: Path, *, strict: bool = False) -> list[dict[str, str]]:
+    """All rows as dicts (empty list if the file is missing)."""
+    if not csv_path.exists():
+        return []
+    with open(csv_path, encoding="utf-8-sig", newline="") as fh:
+        rd = csv.DictReader(fh, strict=strict)
+        # A header cell with spaces around it ("id, title") names the same
+        # column as the stripped header the writers use; keyed raw, every
+        # r.get("title") read "" and the first rewrite emptied the column.
+        rd.fieldnames = [f.strip() for f in rd.fieldnames or []]
+        return list(rd)
+
+
+def _damaged_csv(path: Path, line: int | None, reason: str) -> DamagedFile:
+    location = f" near line {line}" if line is not None else ""
+    repair = "Fix that line" if line is not None else "Fix the file"
+    return DamagedFile(f"{path.name} is damaged{location}: {reason}. Nothing was written. "
+                       f"{repair} or restore the file from a backup.")
+
+
+@contextmanager
+def _classify_read_error(csv_path: Path) -> Iterator[None]:
+    try:
+        yield
+    except UnicodeDecodeError as exc:
+        # Decoding reads ahead, so there is no reliable line number.
+        raise _damaged_csv(csv_path, None, "the file contains invalid UTF-8") from exc
+    except csv.Error as exc:
+        raise _damaged_csv(csv_path, None, "the CSV cannot be parsed") from exc
+    except OSError as exc:
+        raise CsvReadUnavailable(f"{csv_path.name} cannot be read. Try again.") from exc
+
+
+def _read_for_write(csv_path: Path, *, collect: bool = True) -> tuple[list[str], list[dict[str, str]]]:
+    """Check every record under the writer's lock. Keep short legacy rows."""
+    rows: list[dict[str, str]] = []
+    with _classify_read_error(csv_path):
+        try:
+            source = open(csv_path, encoding="utf-8-sig", newline="")
+        except FileNotFoundError:
+            return [], rows
+        with source as handle:
+            reader = csv.reader(handle, strict=True)
+            try:
+                header = [cell.strip() for cell in next(reader, [])]
+                width = len(header)
+                for cells in reader:
+                    if len(cells) > width:
+                        raise _damaged_csv(csv_path, reader.line_num, "the record is wider than the header")
+                    if cells and collect:
+                        # Like DictReader, missing cells in a short row are None.
+                        rows.append(cast(dict[str, str], dict(zip_longest(header, cells))))
+            except csv.Error as exc:
+                reason = "a quote is left open or the CSV cannot be parsed"
+                raise _damaged_csv(csv_path, max(reader.line_num, 1), reason) from exc
+    return header, rows
+
+
+def append_row(csv_path: Path, columns: Sequence[str], row: dict[str, Any]) -> None:
+    """Append one row, writing the header first when the file is new.
+
+    The header check happens *inside* the lock so two concurrent creators
+    cannot both write a header.
+    """
+    with acquire_flock(lock_path(csv_path), mode="a"):
+        _read_for_write(csv_path, collect=False)
+        _append_locked(csv_path, columns, row)
+
+
+def append_if_absent(
+    csv_path: Path,
+    columns: Sequence[str],
+    row: dict[str, Any],
+    same: "Callable[[dict[str, str]], bool] | None" = None,
+    *,
+    replace_taken_id: "Callable[[set[str]], str] | None" = None,
+    before_append: Callable[[], None] | None = None,
+    after_append: Callable[[], None] | None = None,
+) -> dict[str, str] | None:
+    """Append ``row`` unless the file already holds it; the check and the
+    write are one step under the lock.
+
+    ``same`` says which stored row counts as this one (by default: the same
+    ``id``). Returns the stored row when there is one — nothing is written —
+    and ``None`` when the row was appended. A create that looked first and
+    appended after let two identical posts both pass the look. A caller
+    deduplicating by content can supply an ID allocator for a different row
+    whose proposed ID is taken. The allocator also runs under the lock.
+    ``before_append`` writes any required companion file under the same lock.
+    ``after_append`` runs only for the appended row, under the same lock.
+    If it fails, truncate the append back to its starting byte offset.
+    """
+    if same is None:
+        rid = str(row.get("id") or "")
+        same = lambda r: r.get("id") == rid  # noqa: E731
+    with acquire_flock(lock_path(csv_path), mode="a"):
+        _, stored = _read_for_write(csv_path)
+        for r in stored:
+            if same(r):
+                return r
+        if replace_taken_id is not None:
+            taken = {r.get("id", "") for r in stored}
+            if row.get("id") in taken:
+                row["id"] = replace_taken_id(taken)
+        if before_append is not None:
+            before_append()
+        _append_locked(csv_path, columns, row, after_append=after_append)
+        return None
+
+
+def append_checked(
+    csv_path: Path,
+    columns: Sequence[str],
+    row: dict[str, Any],
+    check: "Callable[[list[dict[str, str]]], str | None]",
+    *,
+    held: bool = False,
+) -> str | None:
+    """Append ``row`` when ``check`` passes on the rows already there; the
+    read, the check and the write are one step under the lock.
+
+    ``check`` gets the stored rows in file order and returns a refusal (one
+    line) or None. A refusal is returned and nothing is written. A file that
+    cannot be read raises: it is never taken for an empty one (P17).
+    ``held``: the caller holds the file's lock already (``lock_path``)."""
+    if held:
+        return _check_then_append(csv_path, columns, row, check)
+    with acquire_flock(lock_path(csv_path), mode="a"):
+        return _check_then_append(csv_path, columns, row, check)
+
+
+def _check_then_append(csv_path: Path, columns: Sequence[str], row: dict[str, Any],
+                       check: "Callable[[list[dict[str, str]]], str | None]") -> str | None:
+    _, stored = _read_for_write(csv_path)
+    refusal = check(stored)
+    if refusal:
+        return refusal
+    _append_locked(csv_path, columns, row)
+    return None
+
+
+def _flush_csv(file: IO[Any]) -> None:
+    file.flush()
+    if file_safety.DURABLE:
+        os.fsync(file.fileno())
+
+
+def prepare_append(csv_path: Path, columns: Sequence[str]) -> Callable[[dict[str, Any]], None]:
+    """Validate an append now and return its writer. The caller holds the lock
+    from preparation through the last append."""
+    _read_for_write(csv_path, collect=False)
+    return _prepare_append(csv_path, columns)
+
+
+def _append_locked(csv_path: Path, columns: Sequence[str], row: dict[str, Any], *,
+                   after_append: Callable[[], None] | None = None) -> None:
+    _prepare_append(csv_path, columns, after_append=after_append)(row)
+
+
+def _prepare_append(csv_path: Path, columns: Sequence[str], *,
+                    after_append: Callable[[], None] | None = None) -> Callable[[dict[str, Any]], None]:
+    write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+    separator = not write_header and _ends_open(csv_path)
+    cols = list(columns)
+    upgrade = None
+    if not write_header:
+        cols, upgrade = _header_upgrade(csv_path, columns)
+        if upgrade is not None:
+            separator = False  # The replacement ends with a line break.
+
+    def append(row: dict[str, Any]) -> None:
+        nonlocal write_header, separator, upgrade
+        line = ",".join(csv_escape(row.get(c, "")) for c in cols) + "\n"
+        if upgrade is not None:
+            # Publish the widened schema and its first new row in one rename.
+            if after_append is None:
+                _write_header_upgrade(csv_path, upgrade + line)
+            else:
+                # Reserve the original bytes before publication. Restoring
+                # them after a failed detail write requires only a rename.
+                with tempfile.TemporaryDirectory(dir=csv_path.parent) as backup_dir:
+                    backup = Path(backup_dir) / csv_path.name
+                    shutil.copy2(csv_path, backup)
+                    _write_header_upgrade(csv_path, upgrade + line)
+                    try:
+                        after_append()
+                    except BaseException:
+                        file_safety.replace_file(backup, csv_path)
+                        raise
+            upgrade = None
+        else:
+            existed = csv_path.exists()
+            start = csv_path.stat().st_size if existed else 0
+            prefix = ",".join(cols) + "\n" if write_header else "\n" if separator else ""
+            payload = prefix + line
+            try:
+                with open(csv_path, "a", encoding="utf-8", newline="") as fh:
+                    if fh.write(payload) != len(payload):
+                        raise OSError(errno.EIO, "short CSV append", csv_path)
+                    _flush_csv(fh)
+                if after_append is not None:
+                    after_append()
+            except BaseException:
+                # Flush and close can also fail after writing a prefix.
+                if not existed:
+                    csv_path.unlink(missing_ok=True)
+                elif csv_path.stat().st_size != start:
+                    with open(csv_path, "r+b") as rollback:
+                        rollback.truncate(start)
+                        _flush_csv(rollback)
+                raise
+        write_header = separator = False
+
+    return append
+
+
+def _ends_open(csv_path: Path) -> bool:
+    """True when the file's last line has no line break: a file saved by
+    hand without one, or an append cut short. The next row written straight
+    after it would be glued onto that line."""
+    with _classify_read_error(csv_path), open(csv_path, "rb") as fh:
+        fh.seek(-1, os.SEEK_END)
+        return fh.read(1) not in (b"\n", b"\r")
+
+
+def _header_upgrade(csv_path: Path, columns: Sequence[str]) -> tuple[list[str], str | None]:
+    """Return the column order and, when needed, the replacement CSV."""
+    with _classify_read_error(csv_path), open(csv_path, encoding="utf-8-sig", newline="") as fh:
+        first = next(csv.reader(fh), [])
+    existing = [c.strip() for c in first if c.strip()]
+    missing = [c for c in columns if c not in existing]
+    if not existing:
+        return list(columns), None
+    if not missing:
+        return existing, None
+    merged = existing + missing
+    rows = read_rows_for_write(csv_path)
+    buf = io.StringIO()
+    writer = csv.DictWriter(buf, fieldnames=merged, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    return merged, buf.getvalue()
+
+
+def _write_header_upgrade(csv_path: Path, upgrade: str) -> None:
+    tmp = csv_path.with_suffix(csv_path.suffix + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            if fh.write(upgrade) != len(upgrade):
+                raise OSError(errno.EIO, "short CSV replacement", tmp)
+            _flush_csv(fh)
+        file_safety.replace_file(tmp, csv_path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _upgrade_header(csv_path: Path, columns: Sequence[str]) -> list[str]:
+    """Extend the schema for callers that migrate a ledger under its lock."""
+    cols, upgrade = _header_upgrade(csv_path, columns)
+    if upgrade is not None:
+        _write_header_upgrade(csv_path, upgrade)
+    return cols
+
+
+class LedgerWriteError(OSError):
+    """The ledger changed and its own incomplete write could not be undone."""
+
+    def __init__(self, cause: OSError, *, schema_only: bool = False) -> None:
+        super().__init__(cause.errno, cause.strerror or str(cause))
+        self.schema_only = schema_only
+
+
+class RowUndo:
+    """Undo one ledger record using its original byte position.
+
+    An append after our record stays on disk. Any change to the prefix or
+    to our record makes us refuse the splice and let the caller report what
+    landed, rather than taking a chance on another record's bytes.
+    """
+
+    def __init__(self, path: Path, before: bytes | None, prefix: bytes, old: bytes,
+                 new: bytes, *, schema_changed: bool = False) -> None:
+        self.path = path
+        self.before = before
+        self.prefix = prefix
+        self.old = old
+        self.new = new
+        self.schema_changed = schema_changed
+
+    def __call__(self) -> None:
+        with acquire_flock(lock_path(self.path), mode="a"):
+            data = self.path.read_bytes()
+            written = self.prefix + self.new
+            if not data.startswith(written):
+                raise OSError(f"{self.path.name}: the record or its prefix changed during rollback")
+            if data == written and not self.old:
+                if self.before is None:
+                    self.path.unlink()
+                else:
+                    os.truncate(self.path, len(self.before))
+            else:
+                file_safety.atomic_write(self.path, self.prefix + self.old + data[len(written):])
+            if self.schema_changed:
+                raise LedgerWriteError(OSError(f"{self.path.name}: the header was extended"), schema_only=True)
+
+
+def _append_version_row(csv_path: Path, columns: Sequence[str], row: dict[str, Any],
+                        before: bytes | None, header: list[str]) -> RowUndo:
+    """Append a version row with the same format as the regular writer."""
+    schema_changed = bool(header and any(c not in header for c in columns))
+    if before:
+        cols, upgrade = _header_upgrade(csv_path, columns)
+        if upgrade is not None:
+            _write_header_upgrade(csv_path, upgrade)
+            before = upgrade.encode("utf-8")
+    else:
+        cols = list(columns)
+    if not before:
+        lead = (",".join(cols) + "\n").encode("utf-8")
+    else:
+        lead = b"" if before.endswith((b"\r", b"\n")) else b"\n"
+    line = (",".join(csv_escape(row.get(c, "")) for c in cols) + "\n").encode("utf-8")
+    try:
+        with open(csv_path, "ab") as fh:
+            fh.write(lead + line)
+            _flush_csv(fh)
+    except BaseException as exc:
+        try:
+            if before is None:
+                csv_path.unlink(missing_ok=True)
+            elif csv_path.stat().st_size != len(before):
+                os.truncate(csv_path, len(before))
+        except OSError as undo_error:
+            if isinstance(exc, OSError):
+                raise LedgerWriteError(exc) from undo_error
+            raise
+        if schema_changed and isinstance(exc, OSError):
+            raise LedgerWriteError(exc, schema_only=True) from exc
+        raise
+    return RowUndo(csv_path, before, (before or b"") + lead, b"", line, schema_changed=schema_changed)
+
+
+def write_version_row(csv_path: Path, columns: Sequence[str], row: dict[str, Any],
+                      whole: Callable[[dict[str, str]], bool]) -> "RowUndo | None":
+    """Keep one version's ledger row and return its undo. A complete row
+    already there needs no write. A torn row is repaired in place without
+    serializing its neighbors. The check and change hold the ledger lock.
+    """
+    rid = str(row["id"])
+    with acquire_flock(lock_path(csv_path), mode="a"):
+        _read_for_write(csv_path, collect=False)
+        with _classify_read_error(csv_path):
+            try:
+                before = csv_path.read_bytes()
+            except FileNotFoundError:
+                before = None
+        lines = (before or b"").splitlines(keepends=True)
+        reader = csv.reader(line.decode("utf-8-sig" if i == 0 else "utf-8", "replace")
+                            for i, line in enumerate(lines))
+        header = [c.strip() for c in next(reader, [])]
+        last_line = reader.line_num
+        offset = sum(map(len, lines[:last_line]))
+        for cells in reader:
+            old = b"".join(lines[last_line:reader.line_num])
+            parsed = dict(zip(header, cells))
+            if parsed.get("id") == rid:
+                if whole(parsed):
+                    return None
+                body = old.rstrip(b"\r\n")
+                new = ",".join(csv_escape(row.get(c, "")) for c in header).encode("utf-8")
+                assert before is not None
+                prefix = before[:offset]
+                file_safety.atomic_write(csv_path, prefix + new + before[offset + len(body):])
+                return RowUndo(csv_path, before, prefix, body, new)
+            offset += len(old)
+            last_line = reader.line_num
+        return _append_version_row(csv_path, columns, row, before, header)
+
+
+def rewrite_rows(
+    csv_path: Path,
+    columns: Sequence[str],
+    mutate: Callable[[list[dict[str, str]]], bool],
+    *,
+    then: Callable[[], None] | None = None,
+) -> bool:
+    """Read-modify-write the whole file under the sidecar lock.
+
+    ``mutate`` receives the row list (dicts) and edits it in place, returning
+    True when a change was made. Columns present in the file but missing from
+    ``columns`` are preserved, so a rewrite never silently drops data written
+    by a newer schema.
+
+    Returns ``mutate``'s result. The read happens inside the lock, so
+    concurrent rewrites cannot lose each other's changes.
+
+    ``then`` runs still under the lock, after the file is replaced (or left
+    as it was, when ``mutate`` changed nothing): a file that follows the
+    rows (a task's document) is written only once the rows have landed,
+    and never when the replace failed.
+    """
+    with acquire_flock(lock_path(csv_path), mode="a"):
+        existing_cols, rows = _read_for_write(csv_path)
+        fieldnames = list(columns) + [c for c in existing_cols if c and c not in columns]
+
+        closed = {}
+        if csv_path.name == ENTITIES["task"].csv:
+            closed = {row["id"]: mark for row in rows
+                      if (mark := row.get(DONE_MOVE_COLUMN)) and not mark.endswith(DONE_MOVE_REOPENED)
+                      and row.get("id") and is_done(row.get("status"))}
+        changed = mutate(rows)
+        if not changed:
+            if then is not None:
+                then()
+            return False
+
+        # Record the status transition with the row, even when its history
+        # is written later. Only a fresh #done replaces the move identity.
+        for row in rows if closed else ():
+            mark = closed.get(row.get("id", ""))
+            if mark and row.get(DONE_MOVE_COLUMN) == mark and not is_done(row.get("status")):
+                row[DONE_MOVE_COLUMN] = mark + DONE_MOVE_REOPENED
+
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=fieldnames, lineterminator="\n")
+        writer.writeheader()
+        for r in rows:
+            writer.writerow({k: r.get(k, "") for k in fieldnames})
+
+        tmp = csv_path.with_suffix(".csv.tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="") as fh:
+                fh.write(buf.getvalue())
+                _flush_csv(fh)
+            file_safety.replace_file(tmp, csv_path)
+        except BaseException:
+            # A write the system refused (a full disk) leaves the file as it
+            # was and no temp file beside it; still under the lock, so the
+            # temp is this write's own (tk_109ea48c).
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        if then is not None:
+            then()
+        return True
+
+
+def append_rows_raw(
+    csv_path: Path, columns: Sequence[str], rows: Iterable[Sequence[Any]], *, unique_by: str = "",
+    replace_receipt: bool = True,
+) -> None:
+    """Append pre-ordered rows. With ``unique_by``, dedupe under the lock.
+
+    Receipt batches default to atomic replacement and repair of torn rows.
+    Set ``replace_receipt=False`` to append missing IDs without replacement.
+    """
+    if unique_by and replace_receipt:
+        pending = {}
+        for row in rows:
+            entry = {key: "" if value is None else str(value) for key, value in zip(columns, row)}
+            pending.setdefault(entry[unique_by], entry)
+
+        def merge_receipt(stored: list[dict[str, str]]) -> bool:
+            changed = False
+            for old in stored:
+                entry = pending.pop(old.get(unique_by, ""), None)
+                # An older append may have written the ID and only part of
+                # the payload. Another rewrite can pad missing cells, so
+                # compare the receipt's values rather than the row's width.
+                if entry is not None and any(old.get(key) != value for key, value in entry.items()):
+                    old.update(entry)
+                    changed = True
+            stored.extend(pending.values())
+            return changed or bool(pending)
+
+        rewrite_rows(csv_path, columns, merge_receipt)
+        return
+    with acquire_flock(lock_path(csv_path), mode="a"):
+        _, stored = _read_for_write(csv_path, collect=bool(unique_by))
+        if unique_by:
+            index = columns.index(unique_by)
+            known = {row.get(unique_by) for row in stored}
+            fresh = []
+            for row in rows:
+                if row[index] not in known:
+                    fresh.append(row)
+                    known.add(row[index])
+            if not fresh:
+                return
+            _append_prepared_rows(csv_path, columns, fresh)
+            return
+        write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+        with open(csv_path, "a", encoding="utf-8", newline="") as fh:
+            if write_header:
+                fh.write(",".join(columns) + "\n")
+            elif _ends_open(csv_path):
+                fh.write("\n")
+            for row in rows:
+                fh.write(",".join(csv_escape(v) for v in row) + "\n")
+            _flush_csv(fh)
+
+
+def _append_prepared_rows(csv_path: Path, columns: Sequence[str], rows: list[Sequence[Any]]) -> None:
+    """Caller holds the ledger lock. Roll back only this append on I/O failure."""
+    header = ",".join(columns) + "\n" if not csv_path.exists() or csv_path.stat().st_size == 0 else ""
+    if not header:
+        with _classify_read_error(csv_path), open(csv_path, encoding="utf-8-sig", newline="") as source:
+            stored_columns = [field.strip() for field in next(csv.reader(source), [])]
+        if not set(columns).issubset(stored_columns):
+            raise DamagedFile(f"{csv_path.name} is missing required columns. Nothing was written.")
+        if stored_columns != list(columns):
+            positions = {field: index for index, field in enumerate(columns)}
+            rows = [[row[positions[field]] if field in positions else "" for field in stored_columns] for row in rows]
+    separator = "\n" if not header and _ends_open(csv_path) else ""
+    payload = (header + separator + "".join(",".join(csv_escape(v) for v in row) + "\n" for row in rows)).encode("utf-8")
+    with open(csv_path, "ab", buffering=0) as target:
+        start = os.fstat(target.fileno()).st_size
+        try:
+            if target.write(payload) != len(payload):
+                raise OSError(errno.EIO, "short CSV append", csv_path)
+            _flush_csv(target)
+        except OSError:
+            target.truncate(start)
+            raise

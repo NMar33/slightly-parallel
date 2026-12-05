@@ -1,0 +1,368 @@
+"""Filesystem safety utilities for Slightly Parallel.
+
+Parallel agents all write into the same ``projects/`` tree. Two agents
+in the same project can update the
+same ``meta.json`` concurrently; a naive ``open(...).write(...)`` will corrupt
+it. Two more can append to ``chat.md`` at the same time and interleave lines.
+
+This module provides the primitives that make those writes safe:
+
+1. ``atomic_write(path, content)`` — write-to-temp + fsync + rename.
+2. ``safe_read_json(path, retries=1)`` — retry on ``ENOENT`` once, so a reader
+   that races the rename doesn't fail spuriously.
+3. ``acquire_flock(path)`` — an exclusive lock as a context manager.
+4. ``edit_json(path, change)`` — read, change and write one JSON file under
+   one lock.
+
+Cross-platform note: the lock is ``fcntl.flock`` on Linux and macOS and
+``msvcrt.locking`` on the first byte on Windows; ``replace_file`` waits out
+the moment Windows refuses a replace.
+"""
+
+from __future__ import annotations
+
+import copy
+import errno
+import json
+import logging
+import os
+import tempfile
+import time
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Callable, Iterator, TypeVar, Union
+
+# ``os.replace``, patient on Windows, and the one-try lock: the capture hook
+# replaces and locks files the same way, so the one copy is in hookshared.py.
+from . import hookshared, request_profile
+from .hookshared import lock_path, replace_file
+
+
+__all__ = [
+    "atomic_write",
+    "atomic_write_json",
+    "safe_read_json",
+    "acquire_flock",
+    "edit_json",
+    "given_path",
+    "lock_path",
+    "replace_file",
+    "FileSafetyError",
+]
+
+
+PathLike = Union[str, os.PathLike]
+
+READ_RETRY_DELAY_S = 0.01
+WINDOWS_READ_MAX_ATTEMPTS = 20
+FILE_LOCK_TIMEOUT_S = 5.0
+FILE_LOCK_POLL_INTERVAL_S = 0.01
+_ReadResult = TypeVar("_ReadResult")
+
+
+class FileSafetyError(OSError):
+    """Raised when a filesystem-safety primitive cannot be honored."""
+
+
+# ---------------------------------------------------------------------------
+# Atomic writes
+# ---------------------------------------------------------------------------
+
+
+# Whether writes wait for the disk. On by default — a power cut must not
+# leave a half-written ledger. SP_FSYNC=0 turns it off where nothing
+# outlives the run: the test suite, which starts ~800 data roots.
+DURABLE = os.environ.get("SP_FSYNC", "1") != "0"
+
+
+def atomic_write(
+    path: PathLike,
+    content: Union[str, bytes],
+    *,
+    encoding: str = "utf-8",
+    mode: int = 0o644,
+    fsync: bool = True,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
+    """Atomically write ``content`` to ``path``.
+
+    Writes to a sibling tempfile (same directory ⇒ same filesystem ⇒
+    ``os.replace`` is atomic on POSIX), fsyncs the temp file, then renames
+    it into place. Readers see either the old or new content — never a
+    partial write.
+
+    ``fsync=True`` guarantees durability on power-loss; disable for tests
+    that hammer the filesystem. If supplied, ``before_replace`` may raise
+    to discard the staged file before any replace attempt.
+    """
+    p = Path(path)
+    parent = p.parent
+    parent.mkdir(parents=True, exist_ok=True)
+
+    if isinstance(content, str):
+        data = content.encode(encoding)
+    elif isinstance(content, (bytes, bytearray)):
+        data = bytes(content)
+    else:
+        raise TypeError(f"content must be str or bytes, got {type(content).__name__}")
+
+    # Cyrillic filenames: Path/os.replace/tempfile all accept unicode paths.
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f".{p.name}.",
+        suffix=".tmp",
+        dir=str(parent),
+    )
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            if fsync and DURABLE:
+                os.fsync(f.fileno())
+        os.chmod(tmp_path, mode)
+        if before_replace is None:
+            replace_file(tmp_path, str(p))
+        else:
+            replace_file(tmp_path, str(p), before_replace=before_replace)
+    except BaseException:
+        # cleanup the temp on any failure (including KeyboardInterrupt)
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def write_in_place(path: PathLike, text: str | bytes, *, before_replace: Callable[[], None] | None = None) -> None:
+    """Write a file of the operator's (AGENTS.md, CLAUDE.md, a tool's
+    settings) atomically and as it stands: through a symlink to the file it
+    names, and with the file's own permissions. Pass bytes to keep line
+    endings exactly as provided.
+
+    A plain ``atomic_write`` renames a new file over the path. Where
+    CLAUDE.md is a link to AGENTS.md, that replaced the link with a copy,
+    and a settings file kept private (0600) came back readable by all.
+    """
+    p = Path(path)
+    target = Path(os.path.realpath(p)) if p.is_symlink() else p
+    try:
+        mode = target.stat().st_mode & 0o7777
+    except OSError:
+        mode = 0o644
+    if isinstance(text, bytes):
+        atomic_write(target, text, mode=mode, before_replace=before_replace)
+        return
+    # The file's own line ends: text read in Python came in with \n, and a
+    # CRLF file written back as LF showed every line changed in git.
+    try:
+        with open(target, "rb") as fh:
+            crlf = b"\r\n" in fh.read(65536)
+    except OSError:
+        crlf = False
+    if crlf:
+        text = text.replace("\r\n", "\n").replace("\n", "\r\n")
+    atomic_write(target, text, mode=mode, before_replace=before_replace)
+
+
+def atomic_write_json(
+    path: PathLike,
+    obj: Any,
+    *,
+    indent: int = 2,
+    fsync: bool = True,
+) -> None:
+    """Atomic JSON dump — convenience wrapper around ``atomic_write``.
+
+    ``ensure_ascii=False`` so Cyrillic keys/values write as UTF-8 (not \\uXXXX).
+    """
+    payload = json.dumps(obj, indent=indent, ensure_ascii=False, sort_keys=False)
+    # Trailing newline is a filesystem convention; grep, diff, cat behave better.
+    atomic_write(path, payload + "\n", fsync=fsync)
+
+
+# ---------------------------------------------------------------------------
+# Reads that race atomic writes
+# ---------------------------------------------------------------------------
+
+
+def read_with_windows_retry(read: Callable[[], _ReadResult]) -> _ReadResult:
+    """Retry a Windows sharing denial, sleeping at most 190 ms in total.
+
+    Python's Windows CRT may report a sharing violation as EACCES without
+    a native error code. A persistent access denial still reaches the caller.
+    """
+    if os.name == "nt":
+        for _ in range(WINDOWS_READ_MAX_ATTEMPTS - 1):
+            try:
+                return read()
+            except PermissionError as exc:
+                if exc.errno != errno.EACCES or getattr(exc, "winerror", None) not in (None, 32, 33):
+                    raise
+                time.sleep(READ_RETRY_DELAY_S)
+    return read()
+
+
+def safe_read_json(
+    path: PathLike,
+    *,
+    retries: int = 1,
+    retry_delay_s: float = READ_RETRY_DELAY_S,
+) -> Any:
+    """Read + ``json.loads`` a file, retrying on ``ENOENT`` and truncated JSON.
+
+    Between an atomic-writer's ``unlink(old)`` and ``rename(tmp, dst)`` there
+    is a microsecond window where a reader can see ``FileNotFoundError``.
+    Retrying once resolves it. We also retry on ``json.JSONDecodeError``: on
+    some kernels the reader can observe the file *during* the write to the
+    temp path if the temp path was mistaken for the final path (belt +
+    suspenders; costs nothing when the file is well-formed).
+
+    ``retries`` is the retry count. Windows sharing failures have their own
+    budget and propagate when that budget is exhausted.
+    """
+    assert retries >= 0
+    p = Path(path)
+    remaining = iter(range(retries))
+
+    def read_json() -> Any:
+        while True:
+            try:
+                with open(p, "rb") as f:
+                    data = f.read()
+                if not data:
+                    raise json.JSONDecodeError("empty file", "", 0)
+                return json.loads(data.decode("utf-8-sig"))
+            except (FileNotFoundError, PermissionError, json.JSONDecodeError) as exc:
+                if isinstance(exc, PermissionError) and os.name == "nt":
+                    raise  # The outer retry owns the Windows sharing budget.
+                if next(remaining, None) is None:
+                    raise
+                time.sleep(retry_delay_s)
+
+    return read_with_windows_retry(read_json)
+
+
+# ---------------------------------------------------------------------------
+# File locks
+# ---------------------------------------------------------------------------
+
+
+def given_path(raw: Any) -> Path | None:
+    """A folder or file named in a ledger or meta.json, or None when none is
+    named. ``Path("")`` is ``.`` — the server's own working folder — so an
+    empty field read straight into a Path pointed every caller at the
+    server's checkout instead of at nothing."""
+    text = str(raw or "").strip()
+    return Path(text).expanduser() if text else None
+
+
+def edit_json(path: PathLike, change: Any, *, default: Any = None) -> Any:
+    """Read, change and write one JSON state file under one lock.
+
+    Fourteen JSON files at the data root are load-mutate-save cycles inside
+    request handlers. Four of them took a lock; the rest did not, so two
+    concurrent posts each read the file, each added a row and the second
+    write forgot the first — never a corrupt file, just a missing row. Half
+    of them also read with a bare ``json.loads``, which sees an empty file
+    if it lands in an atomic writer's rename window and then writes a
+    document with everything else dropped.
+
+    This is the one cycle: the lock beside the file, ``safe_read_json``'s
+    retry, the caller's change, and an atomic write. ``change(data)`` may
+    mutate ``data`` in place and return ``None``, or return the document to
+    write instead. Returns what was written.
+
+    A file that is missing or empty reads as ``default`` (``{}`` unless
+    given). One that holds something else — JSON that does not parse, or
+    of the wrong shape — reads as ``default`` too, and is first set aside
+    beside itself (``_set_aside``): before, the write replaced it, so a
+    hand edit with one typo in settings.json lost every setting in it. A
+    file that exists and cannot be read is an error, not an empty one.
+    """
+    p = Path(path)
+    base = {} if default is None else default
+    with acquire_flock(lock_path(p)):
+        try:
+            data = safe_read_json(p)
+        except FileNotFoundError:
+            data = None
+        except ValueError:          # JSON that does not parse (or not UTF-8)
+            _set_aside(p)
+            data = None
+        if data is not None and not isinstance(data, type(base)):
+            _set_aside(p)
+            data = None
+        if data is None:
+            data = copy.deepcopy(base)
+        out = change(data)
+        if out is None:
+            out = data
+        atomic_write_json(p, out)
+    return out
+
+
+def _set_aside(p: Path) -> None:
+    """Keep a JSON state file that does not read as its kind, as
+    ``<name>.unreadable-<stamp>`` beside it, before a write replaces it.
+    An empty file holds nothing to keep."""
+    try:
+        if p.stat().st_size == 0:
+            return
+    except FileNotFoundError:
+        return
+    stem = f"{p.name}.unreadable-{time.strftime('%Y%m%d-%H%M%S')}"
+    kept, n = p.with_name(stem), 1
+    while kept.exists():            # two in one second: never one over the other
+        n += 1
+        kept = p.with_name(f"{stem}-{n}")
+    replace_file(p, kept)
+    logging.getLogger("sp.files").warning("%s did not read as JSON of its kind: kept as %s", p.name, kept.name)
+
+
+@contextmanager
+def acquire_flock(
+    path: PathLike,
+    *,
+    mode: str = "a",
+    timeout_s: float = FILE_LOCK_TIMEOUT_S,
+    poll_s: float = FILE_LOCK_POLL_INTERVAL_S,
+) -> Iterator[Any]:
+    """Acquire an exclusive ``fcntl.flock`` on ``path`` (context manager).
+
+    Yields the open file handle. On exit, the lock is released automatically
+    when the fd closes.
+
+    ``mode`` is passed to ``open()``; ``"a"`` for appenders (chat.md), ``"r+"``
+    for read-modify-write.
+
+    ``timeout_s`` bounds the wait; raises ``FileSafetyError`` if the lock
+    can't be acquired in time (prevents one wedged agent from stalling
+    another indefinitely).
+
+    Usage::
+
+        with acquire_flock("chat.md") as f:
+            f.write("--- turn ---\\n")
+
+    Note: ``flock`` is advisory — code that ignores it can still corrupt.
+    All Slightly Parallel writers (the capture hooks) must cooperate.
+    """
+    if hookshared.fcntl is None and hookshared.msvcrt is None:  # pragma: no cover
+        raise FileSafetyError("no file locking on this platform")
+
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+
+    # Ensure the file exists so open("a") + LOCK_EX has something to lock.
+    if not p.exists():
+        p.touch()
+
+    profile = request_profile.counts.get()
+    started = time.perf_counter() if profile is not None else 0
+    with hookshared.lock_file(p, mode=mode, timeout_s=timeout_s, poll_s=poll_s) as (fh, held):
+        if profile is not None:
+            profile.file_lock_wait_ms += (time.perf_counter() - started) * 1000
+        if not held:
+            raise FileSafetyError(f"could not acquire flock on {p} within {timeout_s}s")
+        if hookshared.fcntl is None:  # pragma: no cover — the Windows lock moved the position
+            fh.seek(0, os.SEEK_END)
+        yield fh
