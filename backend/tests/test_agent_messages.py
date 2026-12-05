@@ -869,3 +869,23 @@ def test_a_damaged_ledger_is_still_reported_to_a_chat_with_nothing_overdue(root,
     assert msgledger.read_rows(root)
     with pytest.raises(msgledger.LedgerDamaged):
         msgledger.claim_wait_notices(root, COORD)
+
+
+@pytest.mark.parametrize(("agent", "why", "reason"), [
+    ("cc-bbbb0002", "this message already has a terminal send", "unsafe"),
+    ("cc-bbbb0002", "tmux did not confirm the submission", "unsafe"),
+    ("cc-bbbb0002", msgdeliver.WHY_NO_TERMINAL, "terminal"),
+    ("codex-bbbb0002", "local Unix socket unavailable", "codex_offline"),
+])
+def test_the_delivery_measurement_names_the_reason_of_the_recipients_kind(tmp_path, monkeypatch, agent, why, reason):
+    from backend import ultralog
+
+    row = msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent=agent, text="body")
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(ultralog, "enabled", lambda: True)
+    monkeypatch.setattr(ultralog, "emit", lambda kind, **fields: events.append({"kind": kind, **fields}))
+    monkeypatch.setattr(termlib, "startup_for_agent", lambda *_: False)
+    monkeypatch.setattr(msgdeliver, "try_terminal", lambda *_: (False, why))
+    monkeypatch.setattr(msgdeliver.codexdelivery, "try_delivery", lambda *_: (False, why))
+    assert msgdeliver.try_delivery(tmp_path, row["id"]) == (False, why)
+    assert [(e["kind"], e["delivered"], e["reason"]) for e in events] == [("delivery", False, reason)]

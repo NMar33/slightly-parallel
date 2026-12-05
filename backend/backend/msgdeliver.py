@@ -46,9 +46,7 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
-import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -336,61 +334,20 @@ def _clients_owned(data_root: Path, sid: str, pane: dict[str, str]) -> bool:
 _SAME_PROCESS_S = 2.0
 
 
-_CrumbStamp = tuple[int, int, int, int, int]
-#: Each ``.sessions`` folder's parsed breadcrumbs by file path, with the file's
-#: stamp. A call reads only the files whose stamp changed since the last one.
-_crumb_cache: dict[str, dict[str, tuple[_CrumbStamp, dict[str, Any] | None]]] = {}
-_crumb_lock = threading.Lock()
-
-
-def _read_breadcrumb(path: str) -> dict[str, Any] | None:
-    with open(path, encoding="utf-8") as handle:
-        text = handle.read()
-    try:
-        c = json.loads(text)
-        pids = [int(x) for x in c.get("pids") or []]
-        at = float(c.get("at") or 0)
-    except (ValueError, TypeError, AttributeError):
-        return None
-    return {**c, "pids": pids, "at": at} if isinstance(c, dict) and pids and at else None
-
-
 def process_breadcrumbs(data_root: Path) -> list[dict[str, Any]]:
     """Every chat's own breadcrumb (``.sessions/<folder>/<session>.json``,
     written by the capture hook on each prompt): its agent, when, and the
     processes above the hook then, nearest first."""
-    base = os.path.join(data_root, ".sessions")
-    with _crumb_lock:
-        known = _crumb_cache.get(base, {})
-    seen: dict[str, tuple[_CrumbStamp, dict[str, Any] | None]] = {}
     out: list[dict[str, Any]] = []
-    try:
-        with os.scandir(base) as listed:
-            folders = [entry.path for entry in listed]
-    except OSError:
-        folders = []
-    for folder in folders:
+    for p in (Path(data_root) / ".sessions").glob("*/*.json"):
         try:
-            with os.scandir(folder) as listed:
-                paths = [entry.path for entry in listed if entry.name.endswith(".json")]
-        except OSError:  # a file beside the folders, or a folder removed meanwhile
+            c = json.loads(p.read_text(encoding="utf-8"))
+            pids = [int(x) for x in c.get("pids") or []]
+            at = float(c.get("at") or 0)
+        except (OSError, ValueError, TypeError, AttributeError):
             continue
-        for path in paths:
-            try:
-                # The stamp is read before the file: a write between the two
-                # leaves an older stamp, and the next call reads the file again.
-                st = os.stat(path)
-                stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
-                cached = known.get(path)
-                crumb = cached[1] if cached is not None and cached[0] == stamp else _read_breadcrumb(path)
-            except OSError:
-                continue
-            seen[path] = (stamp, crumb)
-            if crumb is not None:
-                # Each caller owns its list: the kept copy is never handed out.
-                out.append({**crumb, "pids": list(crumb["pids"])})
-    with _crumb_lock:
-        _crumb_cache[base] = seen
+        if isinstance(c, dict) and pids and at:
+            out.append({**c, "pids": pids, "at": at})
     return out
 
 
@@ -1054,16 +1011,21 @@ def try_delivery(data_root: Path, msg_id: str) -> tuple[bool, str]:
     started = time.perf_counter()
     reason = "error"
     ok = False
+    seen: dict[str, str] = {}
     try:
-        ok, why = _try_delivery(data_root, msg_id)
-        reason = "sent" if ok else waiting_reason("codex-", why)
+        ok, why = _try_delivery(data_root, msg_id, seen)
+        # The reason as the recipient's own kind of chat names it: a Claude
+        # Code chat's refusals are not a Codex thread's.
+        reason = "sent" if ok else waiting_reason(seen.get("agent", ""), why)
     finally:
         ultralog.emit("delivery", ms=ultralog.elapsed(started), delivered=ok, reason=reason)
     return ok, why
 
 
-def _try_delivery(data_root: Path, msg_id: str) -> tuple[bool, str]:
+def _try_delivery(data_root: Path, msg_id: str, seen: dict[str, str] | None = None) -> tuple[bool, str]:
     row = msgledger.find(data_root, msg_id)
+    if row is not None and seen is not None:
+        seen["agent"] = row["to_agent"]
     if row and not any(row[key] for key in ("delivered_via", "terminal_state", "codex_thread", "strayed")):
         if termlib.startup_for_agent(data_root, row["to_agent"]):
             return False, WHY_STARTUP

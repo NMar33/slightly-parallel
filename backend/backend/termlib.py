@@ -2351,17 +2351,14 @@ def _codex_tui_agent(pane: dict[str, Any], display: DisplayProcesses | None = No
 PlainStatus = dict[str, dict[str, Any]]
 
 
-def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus, set[str]]] | None = None,
-            parents: dict[int, int] | None = None, fresh_links: bool = False,
-            display: DisplayProcesses | None = None) -> list[dict[str, Any]]:
-    """Every terminal with its state; a tmux one that is gone is 'ended'.
-    `parents` (pid → parent pid) is a process-table snapshot the caller read
-    already; without it the first shell row reads one (_parent_pids)."""
-    now = time.time()
+def _registered(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus, set[str]]] | None,
+                ) -> tuple[list[dict[str, Any]], PlainStatus, set[str], dict[str, dict[str, Any]]]:
+    """The registry's rows with what holds each one now: the plain PTYs,
+    the ids still opening, and tmux's panes."""
     rs = rows(data_root)
     if not rs:
         # Nothing to ask tmux about: a read must not write (its config, a folder).
-        return []
+        return [], {}, set(), {}
     # Sample held PTYs after reading the registry. A newly persisted row
     # can already be in the registry while its shell is still opening.
     if callable(plain):
@@ -2377,6 +2374,32 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
     else:
         plain, pending = plain or {}, set()
     panes = tmux_panes(data_root) if any(row.get("backend") == "tmux" for row in rs) else {}
+    return rs, plain, pending, panes
+
+
+def live_ids(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus, set[str]]] | None = None) -> set[str]:
+    """The ids `listing` reports in a state other than 'ended' and 'asleep',
+    without reading what each terminal runs: a tmux row whose pane is alive,
+    a plain row whose PTY is held."""
+    rs, plain, _pending, panes = _registered(data_root, plain)
+    out = set()
+    for r in rs:
+        p = panes.get(r["id"]) if r.get("backend") == "tmux" else plain.get(r["id"])
+        if p and not (r.get("backend") == "tmux" and p["dead"]):
+            out.add(r["id"])
+    return out
+
+
+def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus, set[str]]] | None = None,
+            parents: dict[int, int] | None = None, fresh_links: bool = False,
+            display: DisplayProcesses | None = None) -> list[dict[str, Any]]:
+    """Every terminal with its state; a tmux one that is gone is 'ended'.
+    `parents` (pid → parent pid) is a process-table snapshot the caller read
+    already; without it the first shell row reads one (_parent_pids)."""
+    now = time.time()
+    rs, plain, pending, panes = _registered(data_root, plain)
+    if not rs:
+        return []
     links = agent_links(data_root, fresh=True) if fresh_links else agent_links(data_root)
     remembered = links.remembered if isinstance(links, _AgentLinks) else {}
     out = []

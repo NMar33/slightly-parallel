@@ -2748,6 +2748,8 @@ def test_terminal_limit_reports_live_sessions_and_can_be_raised(env, monkeypatch
     ]
     opened = []
     monkeypatch.setattr(termlib, "listing", lambda *_: live)
+    # The count before an open reads only which terminals are alive.
+    monkeypatch.setattr(termlib, "live_ids", lambda *_: {row["id"] for row in live if row["state"] != "asleep"})
     monkeypatch.setattr(termlib, "tmux_read", lambda *_: subprocess.CompletedProcess(
         [], 0, stdout=f"{termlib.PREFIX}recent\t1\t150\n", stderr=""))
 

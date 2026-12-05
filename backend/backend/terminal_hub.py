@@ -286,6 +286,13 @@ class TerminalHub:
             status[sid] = {"fg": foreground, "activity": session.last_output, "pid": session.pid}
         return status, pending
 
+    def _held_plain(self) -> tuple[termlib.PlainStatus, set[str]]:
+        """The plain terminals this hub holds, without reading their foreground programs."""
+        self.reap_dead()
+        with self.lock:
+            return ({sid: {"fg": "", "activity": session.last_output, "pid": session.pid}
+                     for sid, session in self.sessions.items()}, self.opening | self._pending_plain)
+
     def _poll_plain_snapshot(
         self, display: terminal_limit.DisplayProcesses | None = None,
     ) -> tuple[termlib.PlainStatus, set[str]]:
@@ -368,9 +375,18 @@ class TerminalHub:
 
     def _reserve_capacity(self, root: Path, sid: str, limit: int) -> tuple[list[dict[str, Any]], int]:
         with self.capacity_change:
-            live = self.live_sessions(root)
+            # The count needs which terminals are alive, not what each one runs.
+            alive = termlib.live_ids(root, self._held_plain)
             with self.lock:
                 # A session may already have a pane while its startup is pending.
+                used = len(self.opening | alive)
+                if not limit or used < limit:
+                    self.opening.add(sid)
+                    self.display_revision += 1
+                    return [], used
+            # At the limit the answer lists the terminals to close: count them from that list.
+            live = self.live_sessions(root)
+            with self.lock:
                 used = len(self.opening | {row["id"] for row in live})
                 if not limit or used < limit:
                     self.opening.add(sid)
