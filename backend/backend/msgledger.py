@@ -43,6 +43,7 @@ import os
 import re
 import secrets
 import tempfile
+import threading
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -135,14 +136,18 @@ def stop_proof(data_root: Any, token: str) -> str:
     return hashlib.sha256(os.fsencode(Path(data_root).resolve()) + b"\0" + token.encode("ascii")).hexdigest()
 
 
+def _parse(fh: Any, *, strict: bool) -> list[dict[str, str]]:
+    rows = []
+    for row in csv.DictReader(fh, strict=strict):
+        if strict and None in row:
+            raise csv.Error("the record is wider than the header")
+        rows.append({c: str(row.get(c) or "") for c in _STORAGE_COLUMNS})
+    return rows
+
+
 def _read(path: Path, *, strict: bool = False) -> list[dict[str, str]]:
     with open(path, encoding="utf-8", newline="") as fh:
-        rows = []
-        for row in csv.DictReader(fh, strict=strict):
-            if strict and None in row:
-                raise csv.Error("the record is wider than the header")
-            rows.append({c: str(row.get(c) or "") for c in _STORAGE_COLUMNS})
-        return rows
+        return _parse(fh, strict=strict)
 
 
 class LedgerDamaged(csv.Error):
@@ -155,7 +160,10 @@ class LedgerReadUnavailable(OSError):
 
 def _read_for_write(path: Path) -> list[dict[str, str]]:
     try:
-        return _read(path, strict=True)
+        rows, damage = _parsed(path)
+        if damage is not None:
+            raise csv.Error(damage)
+        return [dict(row) for row in rows]
     except FileNotFoundError:
         return []
     except UnicodeDecodeError as exc:
@@ -172,10 +180,48 @@ def _public_message(row: dict[str, str]) -> dict[str, str]:
     return {key: row[key] for key in COLUMNS}
 
 
-def read_rows(data_root: Any) -> list[dict[str, str]]:
-    """Every message; none when the ledger is missing or cannot be read."""
+#: The last parsed ledger per file: its content's digest, its rows, and
+#: the error a strict read of it raised (rows then come from a lenient
+#: read, as read_rows always took them). A reader hashes the file's bytes
+#: (a few ms) instead of parsing them again (~90 ms for a 6.7 MB ledger, 6 600 messages)
+#: when nothing changed since: the server's lookups, sends and deliveries
+#: each read the whole ledger. Keyed by content, not by modification
+#: time, so a write the clock or the file system cannot tell apart is
+#: never missed. Every caller gets its own copies of the rows. It costs
+#: about 20 MB of steady memory per ledger kept.
+_PARSED: dict[str, tuple[bytes, tuple[dict[str, str], ...], str | None]] = {}
+_PARSED_MAX = 4
+_PARSED_LOCK = threading.Lock()
+
+
+def _parsed(path: Path) -> tuple[tuple[dict[str, str], ...], str | None]:
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    digest = hashlib.sha256(raw).digest()
+    key = str(path)
+    hit = _PARSED.get(key)
+    if hit is not None and hit[0] == digest:
+        return hit[1], hit[2]
+    text = raw.decode("utf-8")
+    damage: str | None = None
     try:
-        return [_public_message(row) for row in _read(ledger_path(data_root))]
+        rows = tuple(_parse(io.StringIO(text, newline=""), strict=True))
+    except csv.Error as exc:
+        # Its text only: the error's traceback would keep the file's bytes.
+        damage = str(exc)
+        rows = tuple(_parse(io.StringIO(text, newline=""), strict=False))
+    with _PARSED_LOCK:
+        if key not in _PARSED and len(_PARSED) >= _PARSED_MAX:
+            _PARSED.pop(next(iter(_PARSED)), None)
+        _PARSED[key] = (digest, rows, damage)
+    return rows, damage
+
+
+def read_rows(data_root: Any) -> list[dict[str, str]]:
+    """Every message, each row the caller's own copy; none when the ledger
+    is missing or cannot be read."""
+    try:
+        return [_public_message(row) for row in _parsed(ledger_path(data_root))[0]]
     except (OSError, csv.Error, UnicodeDecodeError):
         return []
 
@@ -661,6 +707,26 @@ def claim_wait_notices(data_root: Any, sender: str) -> list[dict[str, str]]:
     cutoff = at - _wait_seconds(data_root)
     now = datetime.fromtimestamp(at)
     stamp = now.astimezone().isoformat()
+
+    def due_now(row: dict[str, str]) -> bool:
+        if row["from_agent"] != sender or not _overdue(row, cutoff):
+            return False
+        earlier = _shared.epoch_of(row["wait_reported_at"])
+        return earlier is None or (not row["wait_reminded_at"] and at - earlier >= WAIT_REMINDER_S)
+
+    # Every prompt and Stop of every chat asks; almost always nothing is
+    # due. Look without the lock first, so the ledger is not held from the
+    # server's sends for a whole parse; whatever is due is checked again
+    # under the lock below. A row only becomes due as time passes, so a
+    # look at a moment-older ledger misses nothing a later look would not.
+    # The look is as strict as the locked read: a ledger that read would
+    # refuse (unreadable, damaged) goes on to it and is reported as before.
+    try:
+        seen = _read(ledger_path(data_root), strict=True)
+    except (OSError, csv.Error, UnicodeDecodeError):
+        seen = None
+    if seen is not None and not any(due_now(row) for row in seen):
+        return []
     with editing(data_root) as rows:
         for row in rows:
             if row["from_agent"] != sender or not _overdue(row, cutoff):

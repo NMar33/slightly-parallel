@@ -46,7 +46,9 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -334,27 +336,73 @@ def _clients_owned(data_root: Path, sid: str, pane: dict[str, str]) -> bool:
 _SAME_PROCESS_S = 2.0
 
 
+_CrumbStamp = tuple[int, int, int, int, int]
+#: Each ``.sessions`` folder's parsed breadcrumbs by file path, with the file's
+#: stamp. A call reads only the files whose stamp changed since the last one.
+_crumb_cache: dict[str, dict[str, tuple[_CrumbStamp, dict[str, Any] | None]]] = {}
+_crumb_lock = threading.Lock()
+
+
+def _read_breadcrumb(path: str) -> dict[str, Any] | None:
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    try:
+        c = json.loads(text)
+        pids = [int(x) for x in c.get("pids") or []]
+        at = float(c.get("at") or 0)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return {**c, "pids": pids, "at": at} if isinstance(c, dict) and pids and at else None
+
+
 def process_breadcrumbs(data_root: Path) -> list[dict[str, Any]]:
     """Every chat's own breadcrumb (``.sessions/<folder>/<session>.json``,
     written by the capture hook on each prompt): its agent, when, and the
     processes above the hook then, nearest first."""
+    base = os.path.join(data_root, ".sessions")
+    with _crumb_lock:
+        known = _crumb_cache.get(base, {})
+    seen: dict[str, tuple[_CrumbStamp, dict[str, Any] | None]] = {}
     out: list[dict[str, Any]] = []
-    for p in (Path(data_root) / ".sessions").glob("*/*.json"):
+    try:
+        with os.scandir(base) as listed:
+            folders = [entry.path for entry in listed]
+    except OSError:
+        folders = []
+    for folder in folders:
         try:
-            c = json.loads(p.read_text(encoding="utf-8"))
-            pids = [int(x) for x in c.get("pids") or []]
-            at = float(c.get("at") or 0)
-        except (OSError, ValueError, TypeError, AttributeError):
+            with os.scandir(folder) as listed:
+                paths = [entry.path for entry in listed if entry.name.endswith(".json")]
+        except OSError:  # a file beside the folders, or a folder removed meanwhile
             continue
-        if isinstance(c, dict) and pids and at:
-            out.append({**c, "pids": pids, "at": at})
+        for path in paths:
+            try:
+                # The stamp is read before the file: a write between the two
+                # leaves an older stamp, and the next call reads the file again.
+                st = os.stat(path)
+                stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                cached = known.get(path)
+                crumb = cached[1] if cached is not None and cached[0] == stamp else _read_breadcrumb(path)
+            except OSError:
+                continue
+            seen[path] = (stamp, crumb)
+            if crumb is not None:
+                # Each caller owns its list: the kept copy is never handed out.
+                out.append({**crumb, "pids": list(crumb["pids"])})
+    with _crumb_lock:
+        _crumb_cache[base] = seen
     return out
 
 
-def occupant_why(data_root: Path, agent_id: str, pane_pid: int) -> str:
+def occupant_why(data_root: Path, agent_id: str, pane_pid: int,
+                 crumbs: list[dict[str, Any]] | None = None) -> str:
     """'' when the chat is the one running in the pane whose shell is
-    ``pane_pid``; else why that cannot be said (nothing is typed then)."""
-    return occupant_from_breadcrumbs(process_breadcrumbs(data_root), agent_id, pane_pid)
+    ``pane_pid``; else why that cannot be said (nothing is typed then).
+    ``crumbs``: the breadcrumbs already read by a caller asking for
+    several chats at once."""
+    if crumbs is None:
+        crumbs = process_breadcrumbs(data_root)
+    return occupant_from_breadcrumbs(crumbs, agent_id, pane_pid)
 
 
 def occupant_from_breadcrumbs(crumbs: list[dict[str, Any]], agent_id: str, pane_pid: int) -> str:

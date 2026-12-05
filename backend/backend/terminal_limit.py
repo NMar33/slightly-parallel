@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
+import subprocess
+import sys
 import time as clock
 from collections import defaultdict
 from datetime import datetime, time, timedelta
@@ -36,14 +39,55 @@ def kind_of(row: dict[str, Any]) -> str:
     return "shell"
 
 
+PS_TIMEOUT_S = 5
+
+
+def _ps_parents() -> dict[int, int] | None:
+    """pid → parent from one ``ps`` run, or None when it cannot be read.
+
+    On Linux psutil builds the table in Python, one /proc file per process;
+    each read gives up the GIL, and while another thread of the server runs
+    Python (a view rebuild) every one of them waits to get it back. With 520
+    processes that took 6.6 s instead of 16 ms, the whole of a slow terminal
+    list. One child process waits for the GIL a few times instead.
+    macOS and Windows read the table in one C call: they keep psutil.
+    """
+    try:
+        child = subprocess.Popen(["ps", "-A", "-o", "pid=", "-o", "ppid="], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                 encoding="ascii", errors="replace", env={**os.environ, "LC_ALL": "C"})
+    except OSError:
+        return None
+    try:
+        out, _ = child.communicate(timeout=PS_TIMEOUT_S)
+    except subprocess.SubprocessError:
+        child.kill()
+        child.communicate()
+        return None
+    if child.returncode != 0:
+        return None
+    parents: dict[int, int] = {}
+    for line in out.splitlines():
+        fields = line.split()
+        if len(fields) == 2 and fields[0].isdecimal() and fields[1].isdecimal():
+            parents[int(fields[0])] = int(fields[1])
+    # Not the reader itself: it is gone by now.
+    parents.pop(child.pid, None)
+    return parents or None
+
+
 @request_profile.terminal_stage("pid_walk")
 def _process_parents(*, fallback: bool = True) -> dict[int, int]:
     # This is the snapshot used by psutil's own Process.children. On
     # Windows a call to Process.ppid would rescan the process table.
     snapshot = getattr(psutil, "_ppid_map", None)
+    linux = sys.platform.startswith("linux")
+    if (linux or snapshot is not None) and not fallback and (timing := request_profile.terminal_timings()) is not None:
+        # One whole-table read per call, by ps or by psutil's snapshot.
+        timing.full_map_attempts += 1
+    if linux and (table := _ps_parents()) is not None:
+        return table
     if snapshot is not None:
-        if not fallback and (timing := request_profile.terminal_timings()) is not None:
-            timing.full_map_attempts += 1
         try:
             return snapshot()
         except (psutil.Error, OSError):

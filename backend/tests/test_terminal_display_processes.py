@@ -80,7 +80,7 @@ class ProcessFixture:
         monkeypatch.setattr(termlib, "tmux_path", lambda: "/synthetic/tmux")
         monkeypatch.setattr(termlib, "tmux_read", self.tmux_read)
         monkeypatch.setattr(termlib, "tmux_panes", lambda _: self.panes)
-        monkeypatch.setattr(termlib, "_pane_startup_question", lambda *_: "")
+        monkeypatch.setattr(termlib, "_startup_questions", lambda _, panes: {pane[0]: "" for pane in panes})
 
     def add(self, sid, pid, fg):
         self.rows[sid] = {"id": sid, "backend": "tmux", "project": "ALPHA"}

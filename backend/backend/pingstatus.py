@@ -6,7 +6,7 @@ import math
 import re
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import app_settings, msgdeliver, pingstate, termlib
 from .hookshared import epoch_of
@@ -27,7 +27,8 @@ def _next_check(quiet_hours: str, earliest: float) -> float:
 
 
 def _status(root: Path, agent: str, state: dict[str, Any], now: float, seconds: int,
-            quiet_hours: str, terminals: dict[str, dict[str, Any]]) -> dict[str, str | None]:
+            quiet_hours: str, terminals: dict[str, dict[str, Any]],
+            crumbs: Callable[[], list[dict[str, Any]]]) -> dict[str, str | None]:
     meta = msgdeliver.chat_meta(root, agent) or {}
     tool = meta.get("tool")
     sid = str(meta.get("terminal") or "")
@@ -41,7 +42,7 @@ def _status(root: Path, agent: str, state: dict[str, Any], now: float, seconds: 
     if tool == "codex" and not meta.get("prompt_hook"):
         return {"state": "waiting_input", "next_at": None}
     pid = str(pane.get("pid") or "")
-    if not pid.isdecimal() or msgdeliver.occupant_why(root, agent, int(pid)):
+    if not pid.isdecimal() or msgdeliver.occupant_why(root, agent, int(pid), crumbs()):
         kind = "waiting_input" if tool == "codex" else "unavailable"
         return {"state": kind, "next_at": None}
     ended = epoch_of(meta.get("last_answer_at", meta.get("last_active")))
@@ -83,9 +84,18 @@ def statuses(root: Path, *, now: datetime | None = None) -> dict[str, dict[str, 
     settings = app_settings.load(root)
     seconds = int(settings["ping.interval_minutes"]) * _MINUTE_SECONDS
     timestamp = (now if now is not None else datetime.now()).timestamp()
+    # The breadcrumbs are read once per call, on the first chat that needs
+    # them, instead of once per enrolled chat.
+    read: list[list[dict[str, Any]]] = []
+
+    def crumbs() -> list[dict[str, Any]]:
+        if not read:
+            read.append(msgdeliver.process_breadcrumbs(root))
+        return read[0]
+
     for agent, state in states.items():
         try:
-            out[agent] = _status(root, agent, state, timestamp, seconds, settings["ping.quiet_hours"], terminals)
+            out[agent] = _status(root, agent, state, timestamp, seconds, settings["ping.quiet_hours"], terminals, crumbs)
         except (OSError, ValueError, TypeError, OverflowError):
             out[agent] = {"state": "unknown", "next_at": None}
     return out

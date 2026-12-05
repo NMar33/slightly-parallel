@@ -67,8 +67,13 @@ def _cuts(n: int):
     return st.lists(st.integers(min_value=1, max_value=max(1, n - 1)), max_size=8, unique=True).map(sorted)
 
 
+# One folder for the whole module, removed when the interpreter exits: Hypothesis
+# runs hundreds of examples and a folder per example used to stay in /tmp.
+_ROOT = tempfile.TemporaryDirectory(prefix="sp-prop-")
+
+
 def _tmp() -> Path:
-    return Path(tempfile.mkdtemp(prefix="sp-prop-"))
+    return Path(tempfile.mkdtemp(dir=_ROOT.name))
 
 
 # ----------------------------------------------------------- tail_lines

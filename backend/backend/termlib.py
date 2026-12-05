@@ -987,16 +987,78 @@ def startup_question(screen: str, tool: str, row: int, column: int) -> str:
     return ""
 
 
-@lru_cache(maxsize=256)
+_STARTUP_ANSWERS: dict[tuple[Path, str, str, str, float], str] = {}
+_STARTUP_ANSWERS_LOCK = threading.Lock()
+_STARTUP_ANSWERS_MAX_ENTRIES = 256
+#: Panes read by one tmux process. The argument list stays short.
+_STARTUP_BATCH_MAX_PANES = 32
+
+
+def _read_startup_screens(data_root: Path, sids: list[str]) -> dict[str, tuple[str, str, str]] | None:
+    """Each pane's cursor row, cursor column and screen from one tmux process. None when any
+    read failed: tmux stops a command sequence at its first error."""
+    mark = "sp-" + secrets.token_hex(8)
+    args: list[str] = []
+    for index, sid in enumerate(sids):
+        target = PREFIX + sid
+        args += [";"] if args else []
+        args += ["display-message", "-p", "-t", target, f"{mark} {index} #{{cursor_y}}:#{{cursor_x}}",
+                 ";", "capture-pane", "-pe", "-t", target]
+    got = tmux_read(data_root, *args)
+    if got.returncode:
+        return None
+    lines = got.stdout.split("\n")
+    if lines and not lines[-1]:
+        lines.pop()
+    blocks: list[tuple[str, list[str]]] = []
+    for line in lines:
+        if line.startswith(mark + " "):
+            blocks.append((line[len(mark) + 1:], []))
+        elif blocks:
+            blocks[-1][1].append(line)
+    if len(blocks) != len(sids):
+        return None
+    out: dict[str, tuple[str, str, str]] = {}
+    for position, (head, screen) in enumerate(blocks):
+        index, _, cursor = head.partition(" ")
+        if index != str(position):
+            return None
+        row, _, column = cursor.strip().partition(":")
+        out[sids[position]] = (row, column, "".join(line + "\n" for line in screen))
+    return out
+
+
+def _startup_questions(data_root: Path, panes: list[tuple[str, str, str, float]]) -> dict[str, str]:
+    """The startup question of each (sid, tool, pid, activity) pane.
+    The foreground process and its last redraw invalidate this read-only probe."""
+    out: dict[str, str] = {}
+    missing: list[tuple[str, str, str, float]] = []
+    with _STARTUP_ANSWERS_LOCK:
+        for pane in panes:
+            if (answer := _STARTUP_ANSWERS.get((data_root, *pane))) is None:
+                missing.append(pane)
+            else:
+                out[pane[0]] = answer
+    for start in range(0, len(missing), _STARTUP_BATCH_MAX_PANES):
+        batch = missing[start:start + _STARTUP_BATCH_MAX_PANES]
+        read = _read_startup_screens(data_root, [pane[0] for pane in batch])
+        for pane in batch:
+            # A pane that closed during the batch fails every read after it:
+            # read the rest one by one, as a pane that does not answer has no question.
+            got = read if read is not None else _read_startup_screens(data_root, [pane[0]]) or {}
+            row, column, screen = got.get(pane[0], ("", "", ""))
+            answer = (startup_question(screen, pane[1], int(row), int(column))
+                      if row.isdecimal() and column.isdecimal() else "")
+            out[pane[0]] = answer
+            with _STARTUP_ANSWERS_LOCK:
+                _STARTUP_ANSWERS[(data_root, *pane)] = answer
+                while len(_STARTUP_ANSWERS) > _STARTUP_ANSWERS_MAX_ENTRIES:
+                    del _STARTUP_ANSWERS[next(iter(_STARTUP_ANSWERS))]
+    return out
+
+
 def _pane_startup_question(data_root: Path, sid: str, tool: str, pid: str, activity: float) -> str:
-    # The foreground process and its last redraw invalidate this read-only probe.
-    target = PREFIX + sid
-    cursor = tmux_read(data_root, "display-message", "-p", "-t", target, "#{cursor_y}:#{cursor_x}")
-    row, _, column = cursor.stdout.strip().partition(":")
-    if cursor.returncode or not row.isdecimal() or not column.isdecimal():
-        return ""
-    screen = tmux_read(data_root, "capture-pane", "-pe", "-t", target)
-    return startup_question(screen.stdout, tool, int(row), int(column)) if screen.returncode == 0 else ""
+    return _startup_questions(data_root, [(sid, tool, pid, activity)])[sid]
 
 
 def startup_for_agent(data_root: Path, agent: str) -> str:
@@ -2318,6 +2380,7 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
     links = agent_links(data_root, fresh=True) if fresh_links else agent_links(data_root)
     remembered = links.remembered if isinstance(links, _AgentLinks) else {}
     out = []
+    probes: list[tuple[dict[str, Any], tuple[str, str, str, float]]] = []
     having: Any = ... if parents is None else (set(parents.values()) or None)  # pids with a child
     for r in rs:
         sid = r["id"]
@@ -2354,8 +2417,8 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
             tool = "codex" if agent.startswith("codex-") or fg == "codex" else (
                 "claude-code" if agent.startswith("cc-") or fg == "claude" else ""
             )
-            if tool and (question := _pane_startup_question(data_root, sid, tool, p["pid"], p["activity"])):
-                item.update(state="waiting", startup_question=question)
+            if tool:
+                probes.append((item, (sid, tool, p["pid"], p["activity"])))
         if r.get("restore_status") == "failed" and p:
             item["restore_screen"] = True
         owner = item["agent_id"] or remembered.get(sid, ("", ""))[1]
@@ -2369,6 +2432,12 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
             else:
                 item["wake_cwd"] = cwd
         out.append(item)
+    if probes:
+        # One tmux process reads every pane whose screen changed since its last probe.
+        questions = _startup_questions(data_root, [pane for _, pane in probes])
+        for item, pane in probes:
+            if question := questions[pane[0]]:
+                item.update(state="waiting", startup_question=question)
     out.sort(key=lambda x: x.get("created") or "")
     return out
 

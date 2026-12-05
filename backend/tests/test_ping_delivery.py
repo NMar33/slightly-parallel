@@ -381,3 +381,31 @@ def test_draft_appearing_on_final_check_does_not_spend_the_ping(tmp_path, monkey
     calls = _terminal(monkeypatch, tmp_path, AGENT, screen=CLAUDE)
     assert msgdeliver.ping_due(tmp_path, now=NOW + timedelta(seconds=60)) == 1
     assert calls == ["load-buffer", "if-shell"]
+
+
+def test_ping_status_reads_the_breadcrumbs_once_for_all_chats(tmp_path, monkeypatch):
+    """Several enrolled chats in panes: one read of the breadcrumbs per call,
+    and each chat still gets its own occupant verdict from them."""
+    from backend import pingstatus
+
+    agents = [AGENT, "cc-p1ng0002", "cc-p1ng0003"]
+    for agent in agents:
+        _prepare(tmp_path, agent=agent)
+    monkeypatch.setattr(termlib, "rows", lambda *_: [{"id": PANE, "backend": "tmux"}])
+    monkeypatch.setattr(termlib, "tmux_panes", lambda *_: {PANE: {"fg": "claude", "pid": "123"}})
+    reads: list[Path] = []
+    crumbs = [{"agent_id": AGENT, "pids": [999, 123], "at": 1.0}]
+    monkeypatch.setattr(msgdeliver, "process_breadcrumbs", lambda root: reads.append(root) or crumbs)
+    seen: list[str] = []
+
+    def verdict(_crumbs, agent, _pid):
+        assert _crumbs is crumbs
+        seen.append(agent)
+        return "" if agent == AGENT else "another chat"
+
+    monkeypatch.setattr(msgdeliver, "occupant_from_breadcrumbs", verdict)
+    got = pingstatus.statuses(tmp_path, now=NOW)
+    assert reads == [tmp_path]
+    assert sorted(seen) == sorted(agents)
+    assert got[AGENT]["state"] != "unavailable"
+    assert got["cc-p1ng0002"]["state"] == got["cc-p1ng0003"]["state"] == "unavailable"

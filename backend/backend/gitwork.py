@@ -896,6 +896,29 @@ def _turn_starts(chat: Path) -> dict[int, str]:
     return out
 
 
+def _stamp_files(chats: Path) -> tuple[list[Path], tuple]:
+    """Every chat's work.jsonl of one project and the key that changes when
+    any of them does (path, mtime, size)."""
+    files = sorted(chats.glob("*/work.jsonl"))
+    try:
+        key = tuple((str(f), (st := f.stat()).st_mtime_ns, st.st_size) for f in files)
+    except OSError:
+        key = ()
+    return files, key
+
+
+def stamps_signature(chat_path: Path) -> str:
+    """What ``_stamped_by`` reads for this chat's project: an answer built
+    from a chat's work depends on the other chats' stamps too (a commit they
+    claim is not this chat's), so its ETag carries this."""
+    # The key of the snapshot the answer will read (read within the same
+    # recheck window), not a fresher one: a tag over newer stamps than the
+    # body would pin a stale body to it.
+    _stamped_by(chat_path)
+    hit = _owners_cache.get(str(chatstore.chats_root_of(chat_path.parent)))
+    return repr(hit[0]) if hit is not None else ""
+
+
 def _stamped_by(chat_path: Path) -> dict[str, list[Claim]]:
     """sha → every chat of the same project whose stamps list it. Read once
     per change of any work.jsonl in the project."""
@@ -908,11 +931,7 @@ def _stamped_by(chat_path: Path) -> dict[str, list[Claim]]:
     if hit is not None and now - _owners_checked.get(str(chats), 0.0) < OWNERS_RECHECK_S:
         return hit[1]
     _owners_checked[str(chats)] = now
-    files = sorted(chats.glob("*/work.jsonl"))
-    try:
-        key = tuple((str(f), f.stat().st_mtime_ns, f.stat().st_size) for f in files)
-    except OSError:
-        key = ()
+    files, key = _stamp_files(chats)
     if hit is not None and hit[0] == key:
         return hit[1]
     out: dict[str, list[Claim]] = {}

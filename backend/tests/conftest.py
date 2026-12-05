@@ -582,6 +582,20 @@ def _mark_only_agent_writes(request) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _faked_process_table_is_read(monkeypatch):
+    """Tests fake the process table through psutil._ppid_map. On Linux the
+    product reads it with one ``ps`` run (terminal_limit._ps_parents); a test
+    that replaced psutil's table gets its own table, not the machine's."""
+    import psutil
+
+    from backend import terminal_limit
+
+    real_table, real_ps = getattr(psutil, "_ppid_map", None), terminal_limit._ps_parents
+    monkeypatch.setattr(terminal_limit, "_ps_parents",
+                        lambda: real_ps() if getattr(psutil, "_ppid_map", None) is real_table else None)
+
+
+@pytest.fixture(autouse=True)
 def _agents_may_write_over_http(monkeypatch):
     """The suite posts as agents over plain HTTP everywhere; in the product
     those writes come through the MCP translator. The gate is off here and

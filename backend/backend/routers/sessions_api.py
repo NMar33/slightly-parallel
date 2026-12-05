@@ -8,6 +8,7 @@ the exact chat.md line range the session covers.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from itertools import islice
 from pathlib import Path
@@ -160,17 +161,39 @@ async def sessions_turns(
     return await request_profile.timed_worker(_sessions_turns, request, ids, store)
 
 
+def _content_etag(built_from: str) -> str:
+    """A weak tag over what an answer is built from, without the store's clock."""
+    return 'W/"' + hashlib.sha256(built_from.encode("utf-8", errors="surrogateescape")).hexdigest()[:16] + '"'
+
+
 def _sessions_turns(request: Request, ids: str, store: ViewStore) -> Response:
     wanted = [x.strip() for x in ids.split(",") if x.strip()][:500]
     if not wanted:
         return json_response({"turns": {}}, etag_for("sessions-turns:", store))
-    ph = ",".join("?" * len(wanted))
-    rows = store.query(f"SELECT * FROM sessions WHERE id IN ({ph})", tuple(wanted))
+    # One parameter carries the ids: an IN list of 500 bound parameters
+    # took ~50 ms to plan, more than the read. The ids hold no comma (split
+    # on it above). Table order, as the IN list gave it.
+    which = "FROM sessions WHERE id IN (SELECT unnest(string_split(?, ','))) ORDER BY rowid"
+    joined = (",".join(wanted),)
+    # The tag is checked on a light read: what the answer is built from
+    # (each session's chat, its times and a digest of its turns' text), not
+    # the text itself, nor the catalogue's clock — a write to another chat
+    # or a task leaves these turns as they were, and answers 304.
+    light = store.query(f"SELECT id, agent_id, created_date, end_time, hash(turns_json) AS turns_hash {which}", joined)
+    agents = {str(r.get("agent_id") or "") for r in light}
     book = usagelib.use_prices(store.data_root)
-    sig = sessions.usage_signature(store, {str(r.get("agent_id") or "") for r in rows}, price_stamp=book["stamp"])
-    etag = etag_for(f"sessions-turns:{','.join(wanted)}:{sig}", store)
+    sig = sessions.usage_signature(store, agents, price_stamp=book["stamp"])
+    chats = {a: sessions.chat_path(store, a) for a in sorted(agents)}
+    paths = {a: str(c or "") for a, c in chats.items()}
+    # The work on a turn depends on every chat of its project: a commit
+    # another chat's stamps claim is taken away from this one (gitwork._stamped_by).
+    stamps = sorted({gitwork.stamps_signature(c) for c in chats.values() if c is not None})
+    built_from = json.dumps([[r.get(k) for k in ("id", "agent_id", "created_date", "end_time", "turns_hash")]
+                             for r in light], default=str)
+    etag = _content_etag(f"sessions-turns:{','.join(wanted)}:{sig}:{json.dumps(paths)}:{json.dumps(stamps)}:{built_from}")
     if (r := maybe_304(request, etag, git_store=store)) is not None:
         return r
+    rows = store.query(f"SELECT * {which}", joined)
     memo: dict[str, dict[int, dict[str, Any]]] = {}
     return json_response({"turns": {str(r["id"]): _turns_with_work(store, r, memo, book=book) for r in rows}}, etag, git_store=store)
 

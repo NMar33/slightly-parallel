@@ -792,3 +792,80 @@ def test_two_chats_in_one_program_the_newer_one_holds_the_pane(root: Path) -> No
     assert msgdeliver.occupant_why(root, WORKER, pane) == ""
     assert "newer chat" in msgdeliver.occupant_why(root, OLD, pane)
     assert "no breadcrumb" in msgdeliver.occupant_why(root, COORD, pane)
+
+
+def test_ledger_reads_see_every_change_and_hand_out_their_own_rows(tmp_path):
+    """The parsed ledger is reused only for the same bytes: a rewrite of the
+    same size and modification time is still read, and a caller changing
+    its rows changes nothing for the next reader."""
+    import os
+
+    row = msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="first")
+    path = msgledger.ledger_path(tmp_path)
+    got = msgledger.read_rows(tmp_path)
+    assert [r["text"] for r in got] == ["first"]
+    got[0]["text"] = "changed by a caller"
+    got.append({"id": "msg_extra"})
+    assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["first"]
+
+    st = path.stat()
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b"first", b"secnd"))
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert path.stat().st_size == st.st_size and path.stat().st_mtime_ns == st.st_mtime_ns
+    assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["secnd"]
+    assert msgledger.find(tmp_path, row["id"])["text"] == "secnd"
+    path.unlink()
+    assert msgledger.read_rows(tmp_path) == []
+
+
+def test_a_damaged_ledger_refuses_every_edit_while_reads_still_list_it(tmp_path):
+    """The parse is reused for the same bytes, the damage with it: each
+    edit is refused, not only the first, and a repaired file is read."""
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="kept")
+    path = msgledger.ledger_path(tmp_path)
+    good = path.read_bytes()
+    path.write_bytes(good + b'msg_0000dead,alpha,"broken\n')
+    for _ in range(2):
+        with pytest.raises(msgledger.LedgerDamaged):
+            msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="refused")
+        with pytest.raises(msgledger.LedgerDamaged):
+            msgledger.find(tmp_path, "msg_0000dead", for_write=True)
+    assert "kept" in [r["text"] for r in msgledger.read_rows(tmp_path)]
+    path.write_bytes(good)
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="after repair")
+    assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["kept", "after repair"]
+
+
+def test_a_chat_with_nothing_overdue_reads_the_wait_notices_without_the_ledger_lock(root, monkeypatch):
+    """Every prompt and Stop asks for overdue sends; with none due the
+    answer comes without waiting for the ledger's lock, which the server's
+    sends need. A due one is still claimed under the lock."""
+    from backend import hookshared
+
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:00:00")
+    row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent="cc-bbbb0002", text="body")
+    path = msgledger.ledger_path(root)
+    before = path.read_bytes()
+    with hookshared.locked(path, timeout_s=None) as held:
+        assert held
+        started = time.monotonic()
+        assert msgledger.claim_wait_notices(root, COORD) == []
+        assert msgledger.claim_wait_notices(root, "cc-bbbb0002") == []
+        assert time.monotonic() - started < msgledger.MESSAGE_LEDGER_LOCK_TIMEOUT_S
+    assert path.read_bytes() == before
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:06:00")
+    assert [r["id"] for r in msgledger.claim_wait_notices(root, COORD)] == [row["id"]]
+    assert msgledger.claim_wait_notices(root, COORD) == []
+
+
+def test_a_damaged_ledger_is_still_reported_to_a_chat_with_nothing_overdue(root, monkeypatch):
+    """A record wider than the header: the lenient read takes it, the
+    strict one refuses it. With nothing due the hook still hears of it."""
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:00:00")
+    msgledger.add(root, project="alpha", from_agent=COORD, to_agent="cc-bbbb0002", text="body")
+    path = msgledger.ledger_path(root)
+    path.write_bytes(path.read_bytes() + b"msg_0000wide" + b",x" * (len(msgledger.COLUMNS) + 2) + b"\n")
+    assert msgledger.read_rows(root)
+    with pytest.raises(msgledger.LedgerDamaged):
+        msgledger.claim_wait_notices(root, COORD)
