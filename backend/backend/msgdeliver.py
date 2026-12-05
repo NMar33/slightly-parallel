@@ -351,10 +351,15 @@ def process_breadcrumbs(data_root: Path) -> list[dict[str, Any]]:
     return out
 
 
-def occupant_why(data_root: Path, agent_id: str, pane_pid: int) -> str:
+def occupant_why(data_root: Path, agent_id: str, pane_pid: int,
+                 crumbs: list[dict[str, Any]] | None = None) -> str:
     """'' when the chat is the one running in the pane whose shell is
-    ``pane_pid``; else why that cannot be said (nothing is typed then)."""
-    return occupant_from_breadcrumbs(process_breadcrumbs(data_root), agent_id, pane_pid)
+    ``pane_pid``; else why that cannot be said (nothing is typed then).
+    ``crumbs``: the breadcrumbs already read by a caller asking for
+    several chats at once."""
+    if crumbs is None:
+        crumbs = process_breadcrumbs(data_root)
+    return occupant_from_breadcrumbs(crumbs, agent_id, pane_pid)
 
 
 def occupant_from_breadcrumbs(crumbs: list[dict[str, Any]], agent_id: str, pane_pid: int) -> str:
