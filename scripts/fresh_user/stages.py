@@ -1022,6 +1022,55 @@ def volume(space: Space, report: Report, tasks_n: int = 400, turns_n: int = 1500
 
 # ------------------------------------------------------------------ upgrade
 
+def upgrade_git(repo: Path, *args: str) -> str:
+    result = sh(["git", *args], repo)
+    result.check_returncode()
+    return result.stdout.strip()
+
+
+def upgrade_base(source: Path) -> str:
+    head = upgrade_git(source, "rev-parse", "HEAD")
+    if upgrade_git(source, "ls-files", "--", "frontend/dist/index.html"):
+        refs = upgrade_git(source, "-c", "versionsort.suffix=-", "ls-remote", "--refs",
+                           "--sort=-version:refname", "origin", "refs/tags/v*")
+        for row in refs.splitlines():
+            tag_object, ref = row.split()
+            if not re.fullmatch(r"refs/tags/v\d+\.\d+\.\d+(?:-[\w.-]+)?", ref):
+                continue
+            upgrade_git(source, "fetch", "--no-tags", "origin", ref)
+            if upgrade_git(source, "rev-parse", "FETCH_HEAD") != tag_object:
+                raise ValueError("the published release tag changed during fetch")
+            commit = upgrade_git(source, "rev-parse", "FETCH_HEAD^{commit}")
+            if commit != head:
+                return commit
+        raise ValueError("no distinct public release tag to upgrade from")
+    tags = upgrade_git(source, "tag", "--list", "v*", "--sort=-creatordate").split()
+    for tag in tags:
+        commit = upgrade_git(source, "rev-parse", tag + "^{commit}")
+        if commit != head and sh(["git", "merge-base", "--is-ancestor", commit, head], source).returncode == 0:
+            return commit
+    return "" if tags else "HEAD~5"
+
+
+def upgrade_remote(source: Path, remote: Path, base: str) -> tuple[str, str, str]:
+    """Stage the candidate as a fast-forward release in a disposable bare repository."""
+    candidate = upgrade_git(source, "rev-parse", "HEAD")
+    previous = upgrade_git(source, "rev-parse", "--verify", base + "^{commit}")
+    upgrade_git(remote.parent, "init", "--bare", str(remote))
+    upgrade_git(remote, "fetch", "--no-tags", str(source), previous, candidate)
+    tree = upgrade_git(remote, "rev-parse", candidate + "^{tree}")
+    target = candidate
+    ancestry = sh(["git", "merge-base", "--is-ancestor", previous, candidate], remote)
+    if ancestry.returncode == 1:
+        target = upgrade_git(remote, "-c", "user.name=Upgrade test", "-c", "user.email=test@example.invalid",
+                             "commit-tree", tree, "-p", previous, "-m", "Install the candidate release tree")
+    else:
+        ancestry.check_returncode()
+    upgrade_git(remote, "update-ref", "refs/heads/main", target)
+    upgrade_git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+    return previous, target, tree
+
+
 def upgrade(space: Space, report: Report, source: Path, base: str, boot_seconds: int) -> None:
     """Someone installed an earlier commit and used it; now they `git pull`.
     Their data, their project and their chat are all still there."""
@@ -1031,14 +1080,14 @@ def upgrade(space: Space, report: Report, source: Path, base: str, boot_seconds:
     old.root.mkdir()
     old.home.mkdir()
     env = {**old.env(), "HOME": str(space.home)}
-    sh(["git", "clone", "--quiet", "--no-hardlinks", str(source), str(old.clone)], old.root)
-    head = sh(["git", "rev-parse", "--short", "HEAD"], old.clone).stdout.strip()
-    back = sh(["git", "reset", "--hard", "--quiet", base], old.clone)
-    was = sh(["git", "rev-parse", "--short", "HEAD"], old.clone).stdout.strip()
-    behind = sh(["git", "rev-list", "--count", f"HEAD..origin/{sh(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], old.clone).stdout.strip()}"], old.clone).stdout.strip()
-    if not report.add(s, f"an earlier commit is installed ({was}, {behind} commits behind {head})", back.returncode == 0 and was != head, back.stderr[-300:]):
+    release = old.root / "release.git"
+    previous, head, tree = upgrade_remote(source, release, base)
+    upgrade_git(old.root, "clone", "--quiet", "--no-hardlinks", str(release), str(old.clone))
+    upgrade_git(old.clone, "reset", "--hard", "--quiet", previous)
+    was = upgrade_git(old.clone, "rev-parse", "HEAD")
+    if not report.add(s, f"the earlier release is installed ({was[:12]})", was == previous and was != head):
         return
-    report.notes["upgrade"] = f"{was} → {head}"
+    report.notes["upgrade"] = f"{was} → {head}, candidate tree {tree}"
 
     def boot(log_name: str) -> subprocess.Popen | None:
         log = open(old.root / log_name, "w", encoding="utf-8")
@@ -1070,8 +1119,9 @@ def upgrade(space: Space, report: Report, source: Path, base: str, boot_seconds:
     dirty = sh(["git", "status", "--porcelain"], old.clone).stdout.strip()
     report.add(s, "using it changed no file of the repository", not dirty, dirty[:300])
     pulled = sh(["git", "pull", "--ff-only", "--quiet"], old.clone, env)
-    now = sh(["git", "rev-parse", "--short", "HEAD"], old.clone).stdout.strip()
-    if not report.add(s, f"git pull brings the newest commit ({now})", pulled.returncode == 0 and now == head, (pulled.stdout + pulled.stderr)[-400:]):
+    now = upgrade_git(old.clone, "rev-parse", "HEAD")
+    installed_tree = upgrade_git(old.clone, "rev-parse", "HEAD^{tree}")
+    if not report.add(s, f"git pull brings the newest commit ({now})", pulled.returncode == 0 and now == head and installed_tree == tree, (pulled.stdout + pulled.stderr)[-400:]):
         return
 
     proc = boot("server-new.log")

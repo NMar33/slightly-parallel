@@ -22,6 +22,7 @@ from __future__ import annotations
 import argparse
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -243,19 +244,15 @@ def main(argv: list[str] | None = None) -> int:
             proc = None
             base = args.upgrade_from
             if not base:
-                # The newest release tag that is not HEAD itself, else five commits back.
-                head = stages.sh(["git", "rev-parse", "HEAD"], Path(args.source)).stdout.strip()
-                tags = stages.sh(["git", "tag", "--list", "v*", "--sort=-creatordate"], Path(args.source)).stdout.split()
-                # A tag in this history, before HEAD: in the working repository the
-                # release tags sit on the orphan release branch, outside it.
-                behind = [t for t in tags if stages.sh(["git", "rev-parse", t + "^{commit}"], Path(args.source)).stdout.strip() != head
-                          and stages.sh(["git", "merge-base", "--is-ancestor", t, "HEAD"], Path(args.source)).returncode == 0]
-                # Release tags all at HEAD: the first release, with nothing before it to upgrade from.
-                base = behind[0] if behind else ("" if tags else "HEAD~5")
+                try:
+                    base = stages.upgrade_base(Path(args.source))
+                except (subprocess.CalledProcessError, ValueError) as error:
+                    report.add("upgrade", "select and fetch the earlier release", False, str(error))
+                    base = ""
             if base and stages.sh(["git", "rev-parse", "--verify", "--quiet", base + "^{commit}"], Path(args.source)).returncode == 0:
                 stages.upgrade(space, report, Path(args.source), base, args.boot_seconds)
             else:
-                report.add("upgrade", f"no earlier commit to upgrade from: {base or 'the only release tag is HEAD'}", False)
+                report.add("upgrade", f"no earlier commit to upgrade from: {base or 'no eligible release'}", False)
     finally:
         aborted = sys.exc_info()[0] is not None
         try:

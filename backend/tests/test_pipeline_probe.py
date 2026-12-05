@@ -1,7 +1,10 @@
 """Offline evidence and dispatch checks for the deliberate CI failure probe."""
 
 import json
+import os
 import re
+import shutil
+import subprocess
 import sys
 from itertools import product
 from pathlib import Path
@@ -539,11 +542,77 @@ def test_dashboard_ab_modes_run_separate_comparators_and_publish_separate_eviden
     assert summary["env"]["PROFILE"] == "${{ steps.profile.outcome }}"
 
 
-def make_dashboard_checkout(path, label):
-    import subprocess
+def dashboard_shell(*, windows):
+    git = shutil.which("git")
+    if not windows:
+        return shutil.which("bash"), git
+    roots = []
+    if git:
+        roots.extend(Path(git).parents[:3])
+    for folder in ("ProgramW6432", "ProgramFiles", "ProgramFiles(x86)"):
+        if value := os.environ.get(folder):
+            roots.append(Path(value) / "Git")
+    # PATH can resolve bash.exe to the WSL launcher before Git for Windows.
+    for root in roots:
+        for path in (root / "bin/bash.exe", root / "usr/bin/bash.exe"):
+            if path.is_file():
+                bundled_git = root / "cmd/git.exe"
+                return str(path), str(bundled_git) if bundled_git.is_file() else git
+    return None, git
 
-    subprocess.run(["git", "init", "--quiet", str(path)], capture_output=True, check=True)
-    checkout = ["git", "-C", str(path)]
+
+@pytest.fixture(scope="module")
+def dashboard_tools():
+    bash, git = dashboard_shell(windows=sys.platform == "win32")
+    if not bash:
+        pytest.skip("dashboard profile shell test requires Git Bash on Windows or Bash on Unix")
+    if not git:
+        pytest.skip("dashboard profile shell test requires Git")
+    env = {**os.environ, "PATH": os.pathsep.join((str(Path(git).parent), os.environ["PATH"]))}
+    shell = [bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c"]
+    # An explicit non-login Git Bash needs its own Unix tools on PATH.
+    prefix = 'export PATH="/usr/bin:$PATH"\n' if sys.platform == "win32" else ""
+    probe = subprocess.run(
+        [*shell, prefix + 'for tool in git jq; do command -v "$tool" >/dev/null || printf "%s\n" "$tool"; done'],
+        env=env, check=True, capture_output=True, text=True,
+    )
+    if missing := probe.stdout.split():
+        pytest.skip(f"dashboard profile shell is missing required tools: {', '.join(missing)}")
+    return shell, git, env, prefix
+
+
+def test_dashboard_shell_prefers_git_bash_over_system32(tmp_path, monkeypatch):
+    git = tmp_path / "Git" / "cmd" / "git.exe"
+    bash = git.parent.parent / "bin" / "bash.exe"
+    bash.parent.mkdir(parents=True)
+    bash.touch()
+    wsl = tmp_path / "Windows" / "System32" / "bash.exe"
+    monkeypatch.setattr(shutil, "which", lambda tool: str(git if tool == "git" else wsl))
+    assert dashboard_shell(windows=True) == (str(bash), str(git))
+
+
+def test_dashboard_shell_finds_standard_windows_install_without_git_on_path(tmp_path, monkeypatch):
+    git = tmp_path / "Git" / "cmd" / "git.exe"
+    bash = git.parent.parent / "usr" / "bin" / "bash.exe"
+    for program in (git, bash):
+        program.parent.mkdir(parents=True)
+        program.touch()
+    monkeypatch.setenv("ProgramW6432", str(tmp_path))
+    monkeypatch.setattr(shutil, "which", lambda tool: None)
+    assert dashboard_shell(windows=True) == (str(bash), str(git))
+
+
+def test_dashboard_shell_rejects_system32_when_git_bash_is_missing(tmp_path, monkeypatch):
+    monkeypatch.delenv("ProgramW6432", raising=False)
+    monkeypatch.delenv("ProgramFiles", raising=False)
+    monkeypatch.delenv("ProgramFiles(x86)", raising=False)
+    monkeypatch.setattr(shutil, "which", lambda tool: str(tmp_path / "System32" / f"{tool}.exe"))
+    assert dashboard_shell(windows=True)[0] is None
+
+
+def make_dashboard_checkout(path, label, git):
+    subprocess.run([git, "init", "--quiet", str(path)], capture_output=True, check=True)
+    checkout = [git, "-C", str(path)]
     subprocess.run(
         [*checkout, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
          "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null",
@@ -597,19 +666,13 @@ def decisive_dashboard_sample():
     ],
 )
 def test_dashboard_profile_shell_only_accepts_matching_exit_and_valid_report(
-    tmp_path, exit_status, verdict, defect, successful,
+    tmp_path, dashboard_tools, exit_status, verdict, defect, successful,
 ):
-    import os
-    import shlex
-    import shutil
-    import subprocess
-
-    if any(shutil.which(tool) is None for tool in ("bash", "git", "jq")):
-        pytest.skip("the workflow shell check requires Bash, Git, and jq")
+    shell, git, env, prefix = dashboard_tools
     compare = dashboard_ab_workflow()["jobs"]["compare"]
     profile, = [step for step in compare["steps"] if step.get("id") == "profile"]
-    base_sha = make_dashboard_checkout(tmp_path / "baseline", "baseline fixture commit")
-    candidate_sha = make_dashboard_checkout(tmp_path / "candidate", "candidate fixture commit")
+    base_sha = make_dashboard_checkout(tmp_path / "baseline", "baseline fixture commit", git)
+    candidate_sha = make_dashboard_checkout(tmp_path / "candidate", "candidate fixture commit", git)
     bindir = tmp_path / "bin"
     bindir.mkdir()
     shim = bindir / "python"
@@ -649,7 +712,7 @@ def test_dashboard_profile_shell_only_accepts_matching_exit_and_valid_report(
     report = None if defect == "missing-file" else "{malformed" if defect == "malformed-json" else json.dumps(payload)
     if report is not None:
         fake.write_text(report, encoding="utf-8")
-    command = f"/bin/cp {shlex.quote(str(fake))} profile.json\n" if report is not None else ""
+    command = "/bin/cp ./fake-profile.json profile.json\n" if report is not None else ""
     shim.write_text(
         "#!/bin/bash\n"
         '[[ -z "${SP_TEST_TOKEN+x}" ]] || exit 97\n'
@@ -657,13 +720,13 @@ def test_dashboard_profile_shell_only_accepts_matching_exit_and_valid_report(
         + command
         + f"exit {exit_status}\n",
         encoding="utf-8",
+        newline="\n",
     )
     shim.chmod(0o700)
     result = subprocess.run(
-        ["bash", "-e", "-o", "pipefail", "-c", profile["run"]],
+        [*shell, prefix + 'export PATH="$PWD/bin:$PATH" RUNNER_TEMP="$PWD"\n' + profile["run"]],
         cwd=tmp_path,
-        env={**os.environ, "PATH": f"{bindir}{os.pathsep}{os.environ['PATH']}",
-             "RUNNER_TEMP": str(tmp_path), "SP_TEST_TOKEN": "synthetic"},
+        env={**env, "SP_TEST_TOKEN": "synthetic"},
         capture_output=True,
         text=True,
         check=False,
