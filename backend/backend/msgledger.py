@@ -39,6 +39,7 @@ import csv
 import hashlib
 import io
 import json
+import logging
 import os
 import re
 import secrets
@@ -56,6 +57,8 @@ except ImportError:  # loaded by path (the capture hook): no package
     _spec = _ilu.spec_from_file_location("sp_hookshared_for_msgledger", Path(__file__).resolve().parent / "hookshared.py")
     _shared = _ilu.module_from_spec(_spec)  # type: ignore[arg-type]
     _spec.loader.exec_module(_shared)  # type: ignore[union-attr]
+
+log = logging.getLogger(__name__)
 
 LEDGER = "messages.csv"
 STOP_TOKEN_FILE = ".stop-terminal-token.json"
@@ -188,18 +191,35 @@ def _public_message(row: dict[str, str]) -> dict[str, str]:
 #: each read the whole ledger. Keyed by content, not by modification
 #: time, so a write the clock or the file system cannot tell apart is
 #: never missed. Every caller gets its own copies of the rows. It costs
-#: about 20 MB of steady memory per ledger kept.
+#: about twice the file's size in steady memory (12 MB for 6.7 MB), so a
+#: ledger over _PARSED_MAX_BYTES is not kept (about +65 MB at the limit;
+#: some 50 days from 6.7 MiB at 0.5 MiB a day): from then it is parsed on
+#: every read, as before the cache, and the log says so once.
 _PARSED: dict[str, tuple[bytes, tuple[dict[str, str], ...], str | None]] = {}
 _PARSED_MAX = 4
+_PARSED_MAX_BYTES = 32 * 2 ** 20
 _PARSED_LOCK = threading.Lock()
+_OVER_LIMIT_WARNED: set[str] = set()
 
 
 def _parsed(path: Path) -> tuple[tuple[dict[str, str], ...], str | None]:
     with open(path, "rb") as fh:
         raw = fh.read()
-    digest = hashlib.sha256(raw).digest()
     key = str(path)
-    hit = _PARSED.get(key)
+    keep = len(raw) <= _PARSED_MAX_BYTES
+    if not keep:
+        with _PARSED_LOCK:
+            _PARSED.pop(key, None)
+            first = key not in _OVER_LIMIT_WARNED
+            _OVER_LIMIT_WARNED.add(key)
+        # Only where a log is set up (the server): a hook or MCP process
+        # has none, and Python would print the line on its stderr each run.
+        if first and log.hasHandlers():
+            log.warning("message ledger %s is %.1f MiB, over the %d MiB the read cache keeps: "
+                        "every message read and send parses it again from now on",
+                        key, len(raw) / 2 ** 20, _PARSED_MAX_BYTES // 2 ** 20)
+    digest = hashlib.sha256(raw).digest() if keep else b""
+    hit = _PARSED.get(key) if keep else None
     if hit is not None and hit[0] == digest:
         return hit[1], hit[2]
     text = raw.decode("utf-8")
@@ -210,6 +230,8 @@ def _parsed(path: Path) -> tuple[tuple[dict[str, str], ...], str | None]:
         # Its text only: the error's traceback would keep the file's bytes.
         damage = str(exc)
         rows = tuple(_parse(io.StringIO(text, newline=""), strict=False))
+    if not keep:
+        return rows, damage
     with _PARSED_LOCK:
         if key not in _PARSED and len(_PARSED) >= _PARSED_MAX:
             _PARSED.pop(next(iter(_PARSED)), None)

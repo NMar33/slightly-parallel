@@ -24,6 +24,9 @@ ALL = {LINUX, MAC, WIN}
 ALLOWED: list[tuple[str, set[str]]] = [
     (r"a Unix pty|Unix PTY process groups", {WIN}),  # Windows coverage: tests/test_conpty.py and test_agent_screen.py
     (r"ConPTY is Windows only", {LINUX, MAC}),
+    # Runs on Linux: tests/test_process_table_ps.py. macOS and Windows read
+    # the process table in one psutil call and have no ps reader to test.
+    (r"the ps reader is Linux's", {MAC, WIN}),
     (r"a symlink needs privileges on Windows", {WIN}),
     (r"tmux is not (installed|on this machine)|no tmux on Windows", {WIN}),
     (r"requires Unix sockets", {WIN}),           # direct Codex delivery uses a Unix socket

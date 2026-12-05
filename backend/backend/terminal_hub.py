@@ -813,8 +813,14 @@ class TerminalHub:
         with self._change_lock(self.resume_changes, aid), self.session_change(sid):
             available = ("shell", "ended", "asleep")
             row, rows = self._remembered_tab(root, sid, aid)
-            if (row["state"] not in available and not _running_resume_pane(root, aid)
-                    and termlib.wait_for_tmux_shell(root, sid)):
+            deadline = time.monotonic() + termlib.SHELL_PROMPT_TIMEOUT_S
+            while row["state"] not in available and not _running_resume_pane(root, aid):
+                # A login shell is in front for a moment and then runs its
+                # profile: the tab read after the wait can meet one of the
+                # profile's programs. Wait for the shell again, inside the same limit.
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not termlib.wait_for_tmux_shell(root, sid, remaining):
+                    break
                 # A shell can replace its login process while we wait. Recheck
                 # the tab owner and all other tabs before starting anything.
                 row, rows = self._remembered_tab(root, sid, aid)

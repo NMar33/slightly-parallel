@@ -889,3 +889,44 @@ def test_the_delivery_measurement_names_the_reason_of_the_recipients_kind(tmp_pa
     monkeypatch.setattr(msgdeliver.codexdelivery, "try_delivery", lambda *_: (False, why))
     assert msgdeliver.try_delivery(tmp_path, row["id"]) == (False, why)
     assert [(e["kind"], e["delivered"], e["reason"]) for e in events] == [("delivery", False, reason)]
+
+
+def test_a_ledger_over_the_cache_limit_is_read_every_time_and_not_kept(tmp_path, monkeypatch, caplog):
+    """Memory stays bounded as the ledger grows: over the limit nothing is
+    kept, and reads and edits still see every change."""
+    monkeypatch.setattr(msgledger, "_PARSED", {})
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="first")
+    assert msgledger.read_rows(tmp_path) and msgledger._PARSED
+    monkeypatch.setattr(msgledger, "_PARSED_MAX_BYTES", 10)
+    monkeypatch.setattr(msgledger, "_OVER_LIMIT_WARNED", set())
+    with caplog.at_level("WARNING", logger=msgledger.log.name):
+        assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["first"]
+        msgledger.read_rows(tmp_path)
+    assert [r.getMessage() for r in caplog.records].count(caplog.records[0].getMessage()) == 1
+    assert "over the" in caplog.records[0].getMessage()
+    assert msgledger._PARSED == {}
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="second")
+    assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["first", "second"]
+    assert msgledger._PARSED == {}
+
+
+def test_a_process_without_a_log_says_nothing_when_the_ledger_is_over_the_limit(tmp_path, monkeypatch, capfd):
+    """A hook or MCP process sets up no log: Python's last-resort handler
+    would print the warning on its stderr on every run. Nothing is printed,
+    and reads still see every change."""
+    import logging
+
+    bare = logging.Logger("sp-test-bare-msgledger")
+    bare.propagate = False
+    monkeypatch.setattr(msgledger, "log", bare)
+    monkeypatch.setattr(msgledger, "_PARSED", {})
+    monkeypatch.setattr(msgledger, "_OVER_LIMIT_WARNED", set())
+    monkeypatch.setattr(msgledger, "_PARSED_MAX_BYTES", 10)
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="first")
+    capfd.readouterr()
+    assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["first"]
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="second")
+    assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["first", "second"]
+    out, err = capfd.readouterr()
+    assert (out, err) == ("", "")
+    assert msgledger._PARSED == {}

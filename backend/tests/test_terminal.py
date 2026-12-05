@@ -4192,6 +4192,67 @@ def test_resume_tab_waits_for_a_starting_shell_and_launches_once(env, monkeypatc
     assert len(windows) == (1 if owner_changes else 2)
 
 
+def _resume_tab_with_scripted_panes(env, monkeypatch, programs):
+    """A remembered tab with a real shell; the listing reads the front program from ``programs``, then the real one."""
+    from backend.db import ViewStore
+
+    client, root, work = env
+    _on(client)
+    aid = "cc-aabb1234"
+    agent = {"agent_id": aid, "tool": "claude-code", "session_ref": "remembered", "cwd": str(work)}
+    monkeypatch.setattr(ViewStore, "agents", lambda _: [agent])
+    script = work / "agent.py"
+    script.write_text(f"import time\nprint({_RESTORE_COMPOSER!r}, end='', flush=True)\ntime.sleep(60)\n", encoding="utf-8")
+    monkeypatch.setattr(termlib, "resume_command", lambda *_: shlex.join([sys.executable, str(script)]))
+    sid = _open(client, agent=aid)["id"]
+    termlib.wait_for_prompt(root, sid)
+    panes, wait = termlib.tmux_panes, termlib.wait_for_tmux_shell
+    shown, waits = iter(programs), []
+
+    def scripted(data_root):
+        snapshot = panes(data_root)
+        if sid in snapshot and (program := next(shown, None)) is not None:
+            snapshot[sid] = {**snapshot[sid], "fg": program}
+        return snapshot
+
+    def counted(data_root, tab, timeout=termlib.SHELL_PROMPT_TIMEOUT_S):
+        waits.append(timeout)
+        return wait(data_root, tab, timeout)
+
+    monkeypatch.setattr(termlib, "tmux_panes", scripted)
+    monkeypatch.setattr(termlib, "wait_for_tmux_shell", counted)
+    return client, root, sid, aid, waits
+
+
+@needs_tmux
+def test_resume_tab_waits_again_when_the_login_shell_is_still_running_its_profile(env, monkeypatch):
+    # The starting program, then the shell (seen by the wait), then a program of the login profile.
+    client, root, sid, aid, waits = _resume_tab_with_scripted_panes(env, monkeypatch, ["python3", "id", "locale"])
+
+    reply = client.post(f"/api/terminal/sessions/{sid}/resume-agent", json={"agent": aid})
+
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["status"] == "restored"
+    assert len(waits) == 3
+    assert termlib.SHELL_PROMPT_TIMEOUT_S >= waits[0] > waits[1] > waits[2] > 0  # one limit for all of them
+
+
+@needs_tmux
+def test_resume_tab_refuses_a_program_that_stays_in_front_within_the_same_limit(env, monkeypatch):
+    monkeypatch.setattr(termlib, "SHELL_PROMPT_TIMEOUT_S", 0.6)
+    client, root, sid, aid, waits = _resume_tab_with_scripted_panes(env, monkeypatch, ["vim"] * 10_000)
+    started = time.monotonic()
+
+    reply = client.post(f"/api/terminal/sessions/{sid}/resume-agent", json={"agent": aid})
+
+    assert reply.status_code == 409, reply.text
+    assert "already a program running in this tab" in reply.json()["detail"]
+    assert time.monotonic() - started < 3
+    assert waits and all(0 < limit <= 0.6 for limit in waits)
+    target = termlib.PREFIX + sid
+    assert len(termlib.tmux_read(root, "list-windows", "-t", target, "-F", "#{window_id}").stdout.splitlines()) == 1
+
+
 @needs_tmux
 @pytest.mark.parametrize("foreground", ("", "/", None), ids=("empty", "no-basename", "missing-pane"))
 def test_resume_tab_requires_observed_shell_before_launch(env, monkeypatch, foreground):
