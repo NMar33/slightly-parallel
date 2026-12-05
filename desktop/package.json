@@ -7,8 +7,10 @@
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "test": "node --test",
+    "test": "node ../scripts/test-hub-guard.cjs desktop",
     "e2e": "node e2e/run.mjs",
+    "e2e:x11": "node e2e/run.mjs --private-x11",
+    "prebench": "node ../scripts/test-hub-guard.cjs bench",
     "bench": "node e2e/bench/run-bench.mjs"
   },
   "devDependencies": {

@@ -24,6 +24,28 @@ def scripted_onboarding(monkeypatch):
     return interactive
 
 
+def test_parallel_scenario_uses_steps_for_both_turns(scripted_onboarding, monkeypatch, tmp_path):
+    scenario = scripted_onboarding.scenario
+    tool = SimpleNamespace(installed=lambda: True, session="stub-session")
+    space = SimpleNamespace(env=lambda: {})
+    rendered = {}
+
+    def chat(_space, _report, _stage, state, plan, *_rest):
+        rendered.update({step.prompt(state): step.label for step in plan})
+
+    monkeypatch.setattr(scenario, "tools", lambda: {"codex": tool})
+    monkeypatch.setattr(scenario, "give_login", lambda *_args: True)
+    monkeypatch.setattr(scenario, "chat", chat)
+    monkeypatch.setattr(scenario, "eventually", lambda _lookup: [])
+
+    scenario.parallel(space, scenario.Report(), ("first", tmp_path), ("second", tmp_path),
+                      "codex", "stub", tmp_path, 1)
+
+    for word in ("alpha", "beta", "gamma", "delta"):
+        assert rendered[f"Create a file {word}.txt that holds the single word {word}. Do not commit."] == "a request"
+        assert rendered[f"We name such files after their content, so this one is {word}.txt. #decision"] == "#decision"
+
+
 @pytest.mark.parametrize(("dialog", "keys", "action"), [
     ("Do you want to use this API key? Yes ❯ No (recommended)", ["\x1b[A", "\r"], "accepted CI API key"),
     ("❯ 1. No, exit\n2. Yes, I trust this folder", ["\x1b[B", "\r"], "project folder trusted"),
@@ -310,7 +332,7 @@ def test_windows_stub_shell_uses_workspace_permissions(monkeypatch, tmp_path):
 
     plan = Plan(tmp_path)
     workspace = tmp_path / "sample ü"
-    plan.start("a plain request", shell=("Get-Content -LiteralPath 'calc.py'",))
+    plan.start("calculator edit", shell=("Get-Content -LiteralPath 'calc.py'",))
     model = CoreModel(plan, lambda _rule: [], workspace_shell=workspace)
     tool, args = model([{"role": "user"}], {"exec_command"})
     assert tool == "exec_command"
@@ -393,7 +415,7 @@ def test_codex_core_submits_work_prompt_or_keeps_failed_frame(monkeypatch, tmp_p
         def start(self, name, calls=(), **kwargs):
             super().start(name, calls, **kwargs)
             mcp_calls[name] = calls
-            if name == scenario.WORK[0]:
+            if name == scenario.WORK.label:
                 planned.extend(kwargs["shell"])
 
         def result(self):
@@ -446,8 +468,10 @@ def test_codex_core_submits_work_prompt_or_keeps_failed_frame(monkeypatch, tmp_p
     monkeypatch.setattr(interactive, "get", lambda *_: {"tasks": [], "agents": [{"agent_id": agent, "session_ref": "core-session"}]})
     monkeypatch.setattr(interactive, "new_task_rows", lambda *_: [card])
     monkeypatch.setattr(core_mcp, "Plan", ModelPlan)
-    decision = (*scenario.DECISION[:2], lambda *_: None)
-    monkeypatch.setattr(scenario, "CORE", [decision, scenario.WORK])
+    monkeypatch.setattr(scenario, "listed", lambda *_: [])
+    monkeypatch.setattr(scenario.DECISION, "check", lambda *_: None)
+    monkeypatch.setattr(scenario.WORK, "label", "Calculator tests")
+    monkeypatch.setattr(scenario, "CORE", [scenario.DECISION, scenario.WORK])
 
     report = Report()
     interactive.smoke(space, report, "calc", folder, tool, "stub", tmp_path, 1, core=True)
@@ -526,7 +550,7 @@ def test_core_runs_later_turns_only_after_recovering_the_composer(monkeypatch, t
 
     def steps():
         for name in ("before the failure", "middle failure", "after the failure"):
-            yield (name, lambda _state, name=name: name, lambda *_args, name=name: checks.append(name))
+            yield scenario.Step(name, lambda _state, name=name: name, lambda *_args, name=name: checks.append(name))
 
     monkeypatch.setattr(tool, "installed", lambda: True)
     monkeypatch.setattr(interactive, "give_login", lambda *_: True)
@@ -705,11 +729,12 @@ def test_windows_codex_core_tells_the_agent_its_actual_workspace(monkeypatch, tm
 def test_windows_edit_never_confirms_shell_escalation(monkeypatch, command):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts" / "fresh_user"))
     from interactive import _core_approval
+    import scenario
 
     frame = ("Would you like to run the following command?\n"
              f"Environment: local\n\n$ {command}\n\n› 1. Yes, proceed (y)\n3. No")
     keys = []
-    check = _core_approval(SimpleNamespace(rendered=frame, send=keys.append), "a plain request")
+    check = _core_approval(SimpleNamespace(rendered=frame, send=keys.append), scenario.EDIT)
     assert check() == "unexpected Codex command approval"
     assert keys == []
 
@@ -717,6 +742,7 @@ def test_windows_edit_never_confirms_shell_escalation(monkeypatch, command):
 def test_windows_fallback_confirms_only_literal_workspace_commands_once(monkeypatch, tmp_path):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts" / "fresh_user"))
     from interactive import ENTER, _core_approval, _powershell_path, _windows_read_commands
+    import scenario
 
     project = tmp_path / "sample ü"
     approved = _windows_read_commands(project, "calc.py")
@@ -726,7 +752,7 @@ def test_windows_fallback_confirms_only_literal_workspace_commands_once(monkeypa
     edit = f"Add-Content -LiteralPath {_powershell_path(project / 'calc.py')} -Value '    return a - b'"
     keys = []
     screen = SimpleNamespace(rendered="", send=keys.append)
-    check = _core_approval(screen, "a plain request", command=edit, read_commands=approved)
+    check = _core_approval(screen, scenario.EDIT, command=edit, read_commands=approved)
 
     def ask(command, choice="1. Yes, proceed (y)"):
         screen.rendered = ("Would you like to run the following command?\n"
@@ -748,13 +774,15 @@ def test_windows_edit_approval_accepts_only_the_exact_pending_read_and_edit(monk
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts" / "fresh_user"))
     from core_mcp import EDIT_POWERSHELL
     from interactive import ENTER, _core_approval
+    import scenario
 
     calc = "'C:/Users/runneradmin/AppData/Local/Temp/sp fresh ü-bucbxpz2/sample/calc.py'"
     read = f"Get-Content -LiteralPath {calc}"
     edit = EDIT_POWERSHELL.format(path=calc)
     keys = []
     screen = SimpleNamespace(rendered="", send=keys.append)
-    check = _core_approval(screen, "a plain request", offline_command=read, command=edit)
+    monkeypatch.setattr(scenario.EDIT, "label", "Calculator edit")
+    check = _core_approval(screen, scenario.EDIT, offline_command=read, command=edit)
 
     def ask(command):
         screen.rendered = ("Would you like to run the following command?\n"
@@ -789,6 +817,43 @@ def test_windows_edit_approval_accepts_only_the_exact_pending_read_and_edit(monk
         assert keys == ([ENTER] if variant == "read_already_approved" else [])
 
 
+def test_windows_core_replays_read_and_append_from_scheduled_run(scripted_onboarding):
+    from core_mcp import EDIT_POWERSHELL, TESTS_POWERSHELL
+    import scenario
+
+    # Rendered PTY frames in run 46481991174, job 142071662157. The abbreviated
+    # report collapses spaces inside the quoted Python source.
+    project = "C:/Users/runneradmin/AppData/Local/Temp/sp fresh ü-ilbpngog/sample"
+    calc = f"'{project}/calc.py'"
+    read = f"Get-Content -LiteralPath {calc}"
+    edit = EDIT_POWERSHELL.format(path=calc)
+    observed = f"Add-Content -LiteralPath {calc} -Value @('', 'def sub(a, b):', '    return a - b')"
+    batch = f"{read}; {observed}"
+    keys = []
+    screen = SimpleNamespace(rendered="", send=keys.append)
+    approve = scripted_onboarding._core_approval(screen, scenario.EDIT, offline_command=read, command=edit)
+
+    def show(command):
+        screen.rendered = ("Would you like to run the following command?\n"
+                           f"  $ {command}\n\n› 1. Yes, proceed (y)")
+        return approve()
+
+    for other in (f"{observed}; {read}", f"{batch}; Get-Location", batch.replace("    return", " return")):
+        assert show(other) == "unexpected Codex command approval"
+    assert not keys
+    assert show(batch) == ""
+    assert show(read) == "unexpected Codex command approval"
+    assert show(observed) == "unexpected Codex command approval"
+    assert keys == [scripted_onboarding.ENTER]
+
+    approve = scripted_onboarding._core_approval(
+        screen, scenario.WORK, offline_command=TESTS_POWERSHELL.format(path=f"'{project}/test_calc.py'"),
+        read_commands=(read,),
+    )
+    assert show(observed) == "unexpected Codex command approval"
+    assert keys == [scripted_onboarding.ENTER]
+
+
 def test_screen_diagnostic_hides_the_visible_suffix_of_a_masked_key(monkeypatch) -> None:
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts" / "fresh_user"))
     from interactive import _screen_tail
@@ -806,7 +871,25 @@ def test_claude_login_menu_is_named_in_startup_evidence(monkeypatch) -> None:
 
     menu = "Select login method:\n❯ Claude account\n  Anthropic Console\n  Cloud provider"
     screen = SimpleNamespace(rendered=menu, text=menu)
-    assert _startup_failure(screen) == "L1 Claude Code requires login:\n" + menu
+    assert _startup_failure(screen, "claude-code") == "L1 Claude Code requires login:\n" + menu
+
+
+def test_startup_evidence_only_uses_the_selected_cli_dialogs(scripted_onboarding):
+    menu = "Recent transcript: Trust this folder? Trust and continue"
+    screen = SimpleNamespace(rendered=menu, text=menu)
+    assert scripted_onboarding._startup_failure(screen, "opencode") == f"L1 unknown screen:\n{menu}"
+
+
+def test_codex_waits_for_its_composer_after_a_sandbox_setup_frame(scripted_onboarding):
+    interactive = scripted_onboarding
+    frames = iter(["Setup the Codex agent sandbox", "› Ask Codex to do anything · ? for shortcuts"])
+    screen = SimpleNamespace(rendered="", text="", send=lambda *_: pytest.fail("unexpected key"))
+
+    def read():
+        screen.rendered = next(frames, screen.rendered)
+
+    screen.read = read
+    assert interactive._ready(screen, interactive.scenario.tools()["codex"], 2, [])
 
 
 def test_opencode_keeps_the_pinned_cli_without_updater_output(monkeypatch):
@@ -875,7 +958,8 @@ def test_opencode_prepares_the_pinned_plugin_before_the_interactive_tty(monkeypa
     assert "/.opencode/node_modules/" in excludes
 
 
-def test_opencode_sdk_install_timeout_reaches_report_without_child_output(monkeypatch, tmp_path):
+@pytest.mark.parametrize(("windows", "canary"), [(True, False), (False, True)])
+def test_opencode_sdk_install_timeout_reaches_report_without_child_output(monkeypatch, tmp_path, windows, canary):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts" / "fresh_user"))
     import agents
     import interactive
@@ -884,7 +968,8 @@ def test_opencode_sdk_install_timeout_reaches_report_without_child_output(monkey
     tool = agents.tools()["opencode"]
     monkeypatch.setattr(tool, "version", lambda: "1.19.3")
     monkeypatch.setattr(agents.shutil, "which", lambda _: "npm")
-    monkeypatch.setattr(interactive, "WINDOWS", True)
+    monkeypatch.setattr(interactive, "WINDOWS", windows)
+    monkeypatch.setattr(interactive, "Screen", lambda *_args, **_kwargs: pytest.fail("PTY started before SDK setup"))
     monkeypatch.setattr(interactive, "give_login", lambda *_: True)
 
     def timed_out(command, *, timeout, **_kwargs):
@@ -893,7 +978,7 @@ def test_opencode_sdk_install_timeout_reaches_report_without_child_output(monkey
     monkeypatch.setattr(agents.subprocess, "run", timed_out)
     space = Space(tmp_path, 1)
     report = Report()
-    assert interactive.smoke(space, report, "calc", space.sample, tool, "", space.home, 10) is None
+    assert interactive.smoke(space, report, "calc", space.sample, tool, "", space.home, 10, one_turn=canary) is None
     [failure] = report.failed()
     assert failure.name == "L1 the pinned OpenCode plugin is ready"
     assert failure.detail == "npm install for the pinned OpenCode plugin SDK timed out after 60 seconds"
@@ -926,16 +1011,16 @@ def test_opencode_local_model_uses_only_a_matching_preinstalled_sdk(monkeypatch,
         assert (prefix / "package-lock.json").is_file()
 
 
-@pytest.mark.parametrize(("menu", "name"), [
-    ("Do you want to use this API key?", "Claude Code API key confirmation"),
-    ("Trust this folder? Trust and continue", "Codex project folder trust"),
-    ("Review hooks\n❯ Trust all and continue", "Codex project hooks trust"),
+@pytest.mark.parametrize(("cli", "menu", "name"), [
+    ("claude-code", "Do you want to use this API key?", "Claude Code API key confirmation"),
+    ("codex", "Trust this folder? Trust and continue", "Codex project folder trust"),
+    ("codex", "Review hooks\n❯ Trust all and continue", "Codex project hooks trust"),
 ])
-def test_startup_evidence_names_known_dialogs(monkeypatch, menu, name) -> None:
+def test_startup_evidence_names_known_dialogs(monkeypatch, cli, menu, name) -> None:
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts" / "fresh_user"))
     from interactive import _startup_failure
 
-    assert _startup_failure(SimpleNamespace(rendered=menu, text=menu)) == f"L1 {name}:\n{menu}"
+    assert _startup_failure(SimpleNamespace(rendered=menu, text=menu), cli) == f"L1 {name}:\n{menu}"
 
 
 def test_claude_approves_the_ci_key_in_its_disposable_profile(monkeypatch, tmp_path):
@@ -1199,30 +1284,31 @@ def test_codex_only_confirms_the_pending_canary_task(monkeypatch, server, operat
 
 
 @pytest.mark.parametrize(("step", "tool", "arguments", "choice", "allowed"), [
-    ("#scan", "scan_material", "", "1. Allow Run the tool and continue", True),
-    ("#scan", "scan_material", "  unexpected: true\n", "1. Allow", False),
-    ("#scan", "write_entry", "  lens: decision\n", "1. Allow", False),
-    ("#done", "task_done", "", "1. Allow Run the tool and continue", True),
-    ("#done", "task_done", '  proposals: [{"title":"extra"}]\n', "1. Allow", False),
-    ("#rule", "write_entry", '  lens: rule\n', "1. Allow", False),
-    ("#decision", "write_entry", '  lens: decision\n'
+    ("SCAN", "scan_material", "", "1. Allow Run the tool and continue", True),
+    ("SCAN", "scan_material", "  unexpected: true\n", "1. Allow", False),
+    ("SCAN", "write_entry", "  lens: decision\n", "1. Allow", False),
+    ("DONE", "task_done", "", "1. Allow Run the tool and continue", True),
+    ("DONE", "task_done", '  proposals: [{"title":"extra"}]\n', "1. Allow", False),
+    ("RULE", "write_entry", '  lens: rule\n', "1. Allow", False),
+    ("DECISION", "write_entry", '  lens: decision\n'
      '  fields: {"decision": "Use pytest for the calculator tests."}\n', "1. Allow", True),
-    ("#decision", "write_entry", '  lens: decision\n'
+    ("DECISION", "write_entry", '  lens: decision\n'
      '  fields: {"decision": "Use pytest for the calculator tests.", "x...\n', "1. Allow", False),
-    ("#decision", "write_entry", '  lens: decision\n'
+    ("DECISION", "write_entry", '  lens: decision\n'
      '  fields: {"decision": "Use another runner."}\n', "1. Allow", False),
-    ("#done", "task_done", "", "3. Always allow", False),
+    ("DONE", "task_done", "", "3. Always allow", False),
 ])
 def test_codex_core_only_confirms_the_exact_expected_mcp_call(
     monkeypatch, step, tool, arguments, choice, allowed,
 ):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts" / "fresh_user"))
     from interactive import ENTER, _core_approval
+    import scenario
 
     frame = (f'Field 1/1\n  Allow the slightly-parallel MCP server to run tool "{tool}"?\n'
              f'{arguments}\n  › {choice}\n  2. Allow for this session')
     keys = []
-    check = _core_approval(SimpleNamespace(rendered=frame, send=keys.append), step)
+    check = _core_approval(SimpleNamespace(rendered=frame, send=keys.append), getattr(scenario, step))
     assert bool(check()) is not allowed
     assert keys == ([ENTER] if allowed else [])
     if allowed:
@@ -1314,6 +1400,7 @@ def test_helper_refusal_requests_a_valid_task_payload_first(monkeypatch, tmp_pat
 def test_codex_rule_approval_waits_for_the_new_saved_rule(monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts" / "fresh_user"))
     from interactive import ENTER, RULE_INTERPRETATION, _core_approval
+    import scenario
 
     keys = []
     current_id = ""
@@ -1322,7 +1409,7 @@ def test_codex_rule_approval_waits_for_the_new_saved_rule(monkeypatch):
         '  id: rl_new\n  lens: rule\n'
         f'  text: {RULE_INTERPRETATION}\n\n  › 1. Allow Run the tool and continue'
     ))
-    check = _core_approval(screen, "#rule", lambda: current_id)
+    check = _core_approval(screen, scenario.RULE, lambda: current_id)
     assert not check() and not keys
     current_id = "rl_old"
     assert check() == "unexpected Codex MCP approval arguments" and not keys
@@ -1342,13 +1429,14 @@ def test_codex_rule_approval_waits_for_the_new_saved_rule(monkeypatch):
 def test_codex_core_accepts_only_the_exact_local_commit_command(monkeypatch, operation, choice, allowed):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts" / "fresh_user"))
     from interactive import ENTER, _core_approval
+    import scenario
 
     keys = []
     frame = (f"  Would you like to run the following command?\n"
              f"  Environment: local\n\n  $ {operation}\n\n"
              f"  › {choice}\n  3. No")
     screen = SimpleNamespace(rendered=frame, send=keys.append)
-    check = _core_approval(screen, "the work",
+    check = _core_approval(screen, scenario.WORK,
                            command="git add calc.py test_calc.py && git commit -m 'Add calculator tests'")
     assert bool(check()) is not allowed
     assert keys == ([ENTER] if allowed else [])
@@ -1498,7 +1586,7 @@ def test_opencode_core_requires_the_captured_id_and_requested_card(scripted_onbo
     assert bool(result) is (not invalid or invalid == "permission")
     if invalid == "permission":
         [failure] = report.failed()
-        assert failure.name == "a plain request: the operator turn and answer are captured"
+        assert failure.name == f"{scenario.EDIT.label}: the operator turn and answer are captured"
         assert failure.detail.startswith("unexpected OpenCode permission prompt\n")
         assert "Access external directory" in failure.detail
         assert frames == ["unexpected OpenCode permission prompt"]
@@ -1634,10 +1722,10 @@ def test_paid_core_shell_approval_frames(scripted_onboarding, case):
     screen = SimpleNamespace(rendered=case["frame"], send=keys.append)
     if len(case["commands"]) == 2:
         read, edit = case["commands"]
-        approve = scripted_onboarding._core_approval(screen, "a plain request",
+        approve = scripted_onboarding._core_approval(screen, scripted_onboarding.scenario.EDIT,
                                                       offline_command=read.strip(), command=edit.strip())
     else:
-        approve = scripted_onboarding._core_approval(screen, "the work", read_commands=tuple(case["commands"]))
+        approve = scripted_onboarding._core_approval(screen, scripted_onboarding.scenario.WORK, read_commands=tuple(case["commands"]))
     assert approve() == case["decision"]
     assert keys == ([] if case["decision"] else [scripted_onboarding.ENTER])
 
@@ -1659,7 +1747,7 @@ def test_windows_read_approval_matches_only_the_same_literal_operation(scripted_
              f"  $ {command}\n\n› 1. Yes, proceed (y)")
     screen = SimpleNamespace(rendered=frame, send=keys.append)
     approve = scripted_onboarding._core_approval(
-        screen, "#scan", read_commands=("Get-Content -LiteralPath 'C:/Temp/sample/scan-payloads.json' -Raw",),
+        screen, scripted_onboarding.scenario.SCAN, read_commands=("Get-Content -LiteralPath 'C:/Temp/sample/scan-payloads.json' -Raw",),
     )
     assert (approve() == "") is accepted
     assert keys == ([scripted_onboarding.ENTER] if accepted else [])
@@ -1704,3 +1792,63 @@ def test_codex_hook_trust_retries_one_dropped_directional_key(scripted_onboardin
     assert keys == [interactive.DOWN, interactive.DOWN, interactive.ENTER]
     assert any("key not taken" in entry for entry in answered)
     assert "Codex project hooks trusted" in answered
+
+
+@pytest.mark.parametrize("partial_choice", ["W", "2. No", "3. No"])
+def test_windows_core_waits_for_the_command_approval_redraw(scripted_onboarding, partial_choice):
+    command = "Add-Content -LiteralPath 'C:/Temp/sp fresh ü/sample/calc.py' -Value '    return a - b'"
+    question = "Would you like to run the following command?\n"
+    keys = []
+    # Windows first painted only part of the preview and the menu's leading W
+    # (run 45983683860, attempt 1). Reading it twice still must not answer it.
+    screen = SimpleNamespace(
+        rendered=question + f"  $ Add-Content -LiteralPath 'C:/Temp/sp\n› {partial_choice}",
+        send=keys.append,
+    )
+    check = scripted_onboarding._core_approval(screen, scripted_onboarding.scenario.EDIT, command=command)
+    assert check() == check() == ""
+    assert keys == []
+
+    screen.rendered = question + f"  $ {command}/outside\n› 1. Yes, proceed (y)"
+    assert check() == "unexpected Codex command approval"
+    for number in (2, 3):
+        screen.rendered = question + f"  $ {command}\n› {number}. No, and tell Codex what to do differently (esc)"
+        assert check() == "unexpected Codex command approval"
+    assert keys == []
+
+    screen.rendered = question + f"  $ {command}\n› 1. Yes, proceed (y)"
+    assert check() == check() == ""
+    assert keys == [scripted_onboarding.ENTER]
+
+
+
+def test_windows_core_edit_names_both_exact_reads_in_order(scripted_onboarding, tmp_path):
+    contract = "Get-Content -LiteralPath 'C:/Temp/sp fresh ü/sample/SLIGHTLY-PARALLEL.md'"
+    calc = "Get-Content -LiteralPath 'C:/Temp/sp fresh ü/sample/calc.py'"
+    edit = "Add-Content -LiteralPath 'C:/Temp/sp fresh ü/sample/calc.py' -Value '    return a - b'"
+    project_contract = tmp_path / "SLIGHTLY-PARALLEL.md"
+    project_contract.write_text("# Existing contract\n", encoding="utf-8")
+    prompt = scripted_onboarding._windows_edit_prompt("Add subtraction.", calc, contract, edit, project_contract)
+    assert f"`{contract}`" in prompt
+    assert "instead of trying other commands" in prompt
+    assert calc not in prompt and edit not in prompt
+    section = scripted_onboarding.WINDOWS_CORE_EDIT_SECTION
+    assert section in prompt
+    instructions = project_contract.read_text(encoding="utf-8")
+    assert instructions.startswith("# Existing contract\n")
+    assert instructions.index(section) < instructions.index(calc) < instructions.index(edit)
+
+
+def test_windows_core_edit_prompt_fits_the_conpty_composer(scripted_onboarding, tmp_path):
+    from core_mcp import EDIT_POWERSHELL
+
+    workspace = "C:/Users/runneradmin/AppData/Local/Temp/pytest-of-runneradmin/pytest-1/test_codex_runs_full_core_agai0/sample"
+    contract = f"Get-Content -LiteralPath '{workspace}/SLIGHTLY-PARALLEL.md'"
+    calc_path = f"'{workspace}/calc.py'"
+    calc = f"Get-Content -LiteralPath {calc_path}"
+    edit = EDIT_POWERSHELL.format(path=calc_path)
+    message = (f"Add a function sub(a, b) to calc.py that returns a - b. Do not commit yet. "
+               f"Set the command working directory to `{workspace}` and use absolute paths "
+               "under that directory for the calculator files.")
+    prompt = scripted_onboarding._windows_edit_prompt(message, calc, contract, edit, tmp_path / "contract.md")
+    assert len(prompt) <= scripted_onboarding.WINDOWS_CORE_APPROVAL_COLUMNS - 16

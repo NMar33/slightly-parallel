@@ -1,6 +1,6 @@
 """scripts/release-ready.sh: a release needs CI (ci.yml) and the Terminal
 window (terminal.yml) green on their first attempt for the branch's head
-commit. The terminal bench (terminal-bench.yml) never gates.
+commit. The terminal bench must also prove its Windows Get-Content paths.
 
 The publish folder is a real git repository with a "github" remote (a bare
 one); gh is a stub that answers from files and logs what it was asked.
@@ -23,6 +23,16 @@ from tests.conftest import git_env
 
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "release-ready.sh"
 
+# Recorded from gh run list for the ci-next21 dispatch on 4 December 2026.
+RECORDED_BENCH_FAILURE = [{
+    "conclusion": "failure",
+    "databaseId": 47237318344,
+    "displayTitle": "Terminal bench",
+    "event": "workflow_dispatch",
+    "headSha": "bfe040e7968a97919d2ec1e9691a9b966817d4e2",
+    "status": "completed",
+}]
+
 pytestmark = pytest.mark.skipif(sys.platform == "win32" or not shutil.which("bash"),
                                 reason="a bash script, run on Linux and macOS")
 
@@ -33,9 +43,21 @@ if [[ $1 == run && $2 == list ]]; then
   cat "$FAKE_GH/$wf" 2>/dev/null
   exit 0
 fi
+if [[ $1 == run && $2 == download ]]; then
+  id=$3
+  while [[ $# -gt 0 ]]; do
+    [[ $1 == --dir ]] && dest=$2
+    [[ $1 == --name ]] && artifact=$2
+    shift
+  done
+  [[ $artifact == output-trials-windows ]] || exit 1
+  cp "$FAKE_GH/trials_$id" "$dest/output-trials.json"
+  exit $?
+fi
 if [[ $1 == api ]]; then
-  if [[ $* == *'/attempts/1/jobs?'* ]]; then
+  if [[ $* == *'/attempts/1/jobs?'* || $* == *'/jobs?'* ]]; then
     path=${*: -1}
+    path=${path%/jobs*}
     path=${path%/attempts*}
     cat "$FAKE_GH/jobs_${path##*/}"
     exit $?
@@ -79,12 +101,41 @@ def world(tmp_path):
     sha = _git(publish, "rev-parse", "HEAD")
     required_jobs = runpy.run_path(str(SCRIPT.parent / "ci" / "release_jobs.py"))["required_jobs"]
 
-    def run(*, proof_days_old: int = 1, **workflows: str) -> subprocess.CompletedProcess:
+    bench_runs = [{
+        "databaseId": 88, "headSha": sha, "status": "completed",
+        "conclusion": "success", "event": "workflow_dispatch", "displayTitle": "Terminal bench",
+    }]
+    bench_steps = {
+        "Bench (windows)": ("Benchmark output paths on one runner", "Raw output trials"),
+        "output-report": ("Require measured trials for the selected output paths",),
+    }
+    trials = [
+        {"case": case, "os": "win32", "status": "ok", "round": round_, "warmup": round_ == 0,
+         **integrity}
+        for case, integrity in (
+            ("pty_powershell", {"record_count": 238304, "records_in_order": True, "reader_ms": 39000}),
+            ("ws_powershell", {"record_count": 238304, "records_in_order": True, "reader_ms": 40200}),
+            ("window_powershell", {"record_count": 238304, "records_in_order": True,
+                                  "reader_ms": 41000, "visible_ms": 43700}),
+            ("conhost", {}), ("windows_terminal", {}),
+        )
+        for round_ in range(3)
+    ]
+    for filename, rows in (
+        ("terminal-bench.yml", bench_runs),
+        ("jobs_88", {"total_count": 2, "jobs": [
+            {"name": name, "head_sha": sha, "conclusion": "success",
+             "steps": [{"name": step, "conclusion": "success"} for step in steps]}
+            for name, steps in bench_steps.items()
+        ]}),
+        ("trials_88", trials),
+    ):
+        (fake / filename).write_text(json.dumps(rows))
+
+    def run(*, proof_days_old: int = 1, benchmark_run: str = "", **workflows: str) -> subprocess.CompletedProcess:
         for name, line in workflows.items():
             filename = name.replace("_", "-").replace("-yml", ".yml")
             (fake / filename).write_text(line + "\n")
-            if filename == "terminal-bench.yml":
-                continue
             path = fake / f"jobs_{line.split()[0]}"
             if not path.exists():
                 try:
@@ -103,7 +154,8 @@ def world(tmp_path):
                     for job, steps in matrix.items()
                 ]}))
         env = {**git_env(), "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
-               "FAKE_GH": str(fake), "SP_PUBLISH": str(publish), "SP_PUBLISH_REPO": "o/r"}
+               "FAKE_GH": str(fake), "SP_PUBLISH": str(publish), "SP_PUBLISH_REPO": "o/r",
+               "SP_TERMINAL_BENCH_RUN": benchmark_run}
         return subprocess.run(["bash", str(SCRIPT), "ci-windows", "v9.9.9"], env=env,
                               capture_output=True, text=True, timeout=60)
 
@@ -187,13 +239,141 @@ def test_machine_cannot_release_without_measuring_all_model_costs(world) -> None
     assert "Report CLI version and model cost" in r.stderr
 
 
-def test_the_bench_never_gates(world) -> None:
-    r = world(ci_yml="11 completed success", terminal_yml="22 completed success",
-              weekly_yml="33 completed success", agents_yml="44 completed success", machine_yml="55 completed success",
-              user_profiles_yml="66 completed success", pipeline_self_test_yml="77 completed success",
-              terminal_bench_yml="33 completed failure")
+@pytest.mark.parametrize(("change", "reason"), [
+    ("missing", "no run"),
+    ("failure", "run 47237318344 ended: failure"),
+    ("cancelled", "run 88 ended: cancelled"),
+    ("running", "run 88 is still in_progress"),
+    ("other commit", "run 47237318344 is for bfe040e"),
+    ("pipeline probe", "no run"),
+    ("scheduled", "no run"),
+    ("missing report", "required job missing: output-report"),
+    ("red report", "job did not pass: output-report"),
+    ("skipped report check", "Require measured trials for the selected output paths (skipped)"),
+    ("missing trials", "did not prove the required output paths"),
+    ("other profile", "expected all Windows Get-Content paths"),
+    ("failed path", "pty_powershell round 0 is failed"),
+    ("unavailable required path", "pty_powershell round 0 is unavailable"),
+    ("lost record", "did not deliver all 238304 records in order"),
+    ("out of order", "did not deliver all 238304 records in order"),
+    ("missing reader time", "pty_powershell round 1 is missing a positive reader_ms"),
+    ("invalid reader time", "ws_powershell round 1 is missing a positive reader_ms"),
+    ("missing visible time", "window_powershell round 1 is missing a positive visible_ms"),
+    ("invalid visible time", "window_powershell round 2 is missing a positive visible_ms"),
+    ("missing round", "expected all Windows Get-Content paths"),
+])
+def test_terminal_bench_blocks_release_without_matching_proof(world, change, reason):
+    runs_path = world.fake / "terminal-bench.yml"
+    jobs_path = world.fake / "jobs_88"
+    trials_path = world.fake / "trials_88"
+    runs = json.loads(runs_path.read_text())
+    jobs = json.loads(jobs_path.read_text())
+    trials = json.loads(trials_path.read_text())
+    if change == "missing":
+        runs.clear()
+    elif change == "failure":
+        runs = [dict(RECORDED_BENCH_FAILURE[0], headSha=runs[0]["headSha"])]
+    elif change == "cancelled":
+        runs[0]["conclusion"] = "cancelled"
+    elif change == "running":
+        runs[0].update(status="in_progress", conclusion="")
+    elif change == "other commit":
+        runs = RECORDED_BENCH_FAILURE
+    elif change == "pipeline probe":
+        runs[0]["displayTitle"] = "Pipeline probe 777 / Terminal bench"
+    elif change == "scheduled":
+        runs[0]["event"] = "schedule"
+    elif change == "missing report":
+        jobs["jobs"].pop()
+        jobs["total_count"] -= 1
+    elif change == "red report":
+        jobs["jobs"][1]["conclusion"] = "failure"
+    elif change == "skipped report check":
+        jobs["jobs"][1]["steps"][0]["conclusion"] = "skipped"
+    elif change == "missing trials":
+        trials_path.unlink()
+    elif change == "other profile":
+        trials[0]["case"] = "pty_console_write"
+    elif change == "failed path":
+        trials[0]["status"] = "failed"
+    elif change == "unavailable required path":
+        trials[0]["status"] = "unavailable"
+    elif change == "lost record":
+        trials[0]["record_count"] -= 1
+    elif change == "out of order":
+        trials[0]["records_in_order"] = False
+    elif change == "missing reader time":
+        trials[1].pop("reader_ms")
+    elif change == "invalid reader time":
+        trials[4]["reader_ms"] = True
+    elif change == "missing visible time":
+        trials[7].pop("visible_ms")
+    elif change == "invalid visible time":
+        trials[8]["visible_ms"] = float("inf")
+    else:
+        trials[0]["round"] = 1
+    runs_path.write_text(json.dumps(runs))
+    jobs_path.write_text(json.dumps(jobs))
+    if trials_path.exists():
+        trials_path.write_text(json.dumps(trials))
+
+    r = world(**BASE_RUNS, user_profiles_yml="66 completed success",
+              pipeline_self_test_yml="77 completed success")
+    assert r.returncode == 1
+    assert "git merge" not in r.stdout and "git tag" not in r.stdout
+    assert len(r.stderr.splitlines()) == 1
+    assert "Terminal bench" in r.stderr
+    assert reason in r.stderr
+    assert "gh workflow run terminal-bench.yml --repo o/r --ref ci-windows -f output_ladder=true -f output_content=true" in r.stderr
+
+
+def test_terminal_bench_selects_the_candidate_and_allows_optional_native_comparisons(world):
+    runs_path = world.fake / "terminal-bench.yml"
+    candidate, = json.loads(runs_path.read_text())
+    runs_path.write_text(json.dumps([
+        dict(candidate, databaseId=89, displayTitle="Pipeline probe 777 / Terminal bench"),
+        dict(candidate, databaseId=90, headSha="a" * 40),
+        candidate,
+    ]))
+    trials_path = world.fake / "trials_88"
+    trials = json.loads(trials_path.read_text())
+    for row in trials:
+        if row["case"] in ("conhost", "windows_terminal"):
+            row["status"] = "unavailable"
+    trials_path.write_text(json.dumps(trials))
+
+    r = world(**BASE_RUNS, user_profiles_yml="66 completed success",
+              pipeline_self_test_yml="77 completed success")
     assert r.returncode == 0, r.stderr
-    assert "terminal-bench.yml" not in (world.fake / "calls").read_text()
+    assert "Terminal bench run 88 passed" in r.stdout
+    assert "Compare" in r.stdout and "manual" in r.stdout
+    assert "git tag -a v9.9.9" in r.stdout
+
+
+def test_release_can_select_an_older_focused_dispatch(world):
+    path = world.fake / "terminal-bench.yml"
+    candidate, = json.loads(path.read_text())
+    path.write_text(json.dumps([
+        dict(candidate, databaseId=89),
+        dict(candidate, databaseId=90, displayTitle="Pipeline probe 777 / Terminal bench"),
+        candidate,
+    ]))
+    ordinary_jobs = json.loads((world.fake / "jobs_88").read_text())
+    ordinary_jobs["jobs"] += [
+        dict(ordinary_jobs["jobs"][0], name=f"Bench ({system})")
+        for system in ("linux", "macos")
+    ]
+    ordinary_jobs["total_count"] = 4
+    (world.fake / "jobs_89").write_text(json.dumps(ordinary_jobs))
+    workflows = dict(BASE_RUNS, user_profiles_yml="66 completed success",
+                     pipeline_self_test_yml="77 completed success")
+    assert world(**workflows).returncode == 1
+    selected = world(benchmark_run="88", **workflows)
+    assert selected.returncode == 0, selected.stderr
+    assert "Terminal bench run 88 passed" in selected.stdout
+    rejected = world(benchmark_run="90", **workflows)
+    assert rejected.returncode == 1
+    assert "run 90 is not a Terminal bench dispatch" in rejected.stderr
 
 
 @pytest.mark.parametrize("variant", ["one tool", "no key", "smoke instead of core", "different SHA"])
@@ -262,3 +442,34 @@ def test_release_needs_the_named_coverage_in_each_new_gate(world, run_id, text):
     assert result.returncode == 1
     assert text in result.stderr
     assert "git tag" not in result.stdout
+
+
+@pytest.mark.parametrize("change", ["missing", "skipped", "cancelled", "duplicated", "renamed", "wrong SHA",
+                                    "skipped suite", "extra suite"])
+@pytest.mark.parametrize("linux_job", ["Terminal window (ubuntu-latest)", "Terminal window plain (ubuntu-latest)"])
+def test_terminal_release_rejects_incomplete_split(linux_job, change):
+    checker = runpy.run_path(str(SCRIPT.parent / "ci" / "release_jobs.py"))
+    required = checker["required_jobs"]("terminal.yml")
+    jobs = [{"name": name, "head_sha": "abc", "conclusion": "success",
+             "steps": [{"name": step, "conclusion": "success"} for step in steps]}
+            for name, steps in required.items()]
+    evidence = {"jobs": jobs, "total_count": len(jobs)}
+    assert not checker["problem"]("terminal.yml", evidence, "abc")
+    target = next(job for job in jobs if job["name"] == linux_job)
+    if change == "missing":
+        jobs.remove(target)
+    elif change == "duplicated":
+        jobs.append(target)
+    elif change == "renamed":
+        target["name"] += " renamed"
+    elif change == "wrong SHA":
+        target["head_sha"] = "def"
+    elif change == "skipped suite":
+        target["steps"][0]["conclusion"] = "skipped"
+    elif change == "extra suite":
+        other = next(job for job in jobs if "ubuntu-latest" in job["name"] and job != target)
+        other["steps"].append(target["steps"][0].copy())
+    else:
+        target["conclusion"] = change
+    evidence["total_count"] = len(jobs)
+    assert checker["problem"]("terminal.yml", evidence, "abc")

@@ -12,6 +12,8 @@ compile, the setting defaults) is held equal by tests/test_hook_parity.py.
 
 from __future__ import annotations
 
+import base64
+import binascii
 import bisect
 import errno
 import hashlib
@@ -19,11 +21,16 @@ import json
 import math
 import os
 import re
+import signal
+import subprocess
+import tempfile
+import threading
+import sys
 import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterable
 
 PROCESS_LOOKUP_TIMEOUT_S = 2
 WINDOWS_REPLACE_MAX_ATTEMPTS = 40
@@ -75,12 +82,14 @@ NOT_OPERATOR: tuple[str, ...] = (
 #: well open a message with "Caveat:", so the hook does not skip on it.
 TRANSCRIPT_NOISE: tuple[str, ...] = ("<command-", "<local-command", "Caveat:")
 
-#: Records of a Claude Code transcript that never reach the prompt hook, so
-#: a chat recorded live has no turn for them: "[Request interrupted …" (the
-#: tool's note when Esc stops a reply) and a "!" shell line with its output
-#: (<bash-input>, <bash-stdout>). A chat read from the log afterwards
-#: (sessionimport.py) leaves them out the same way.
-NO_PROMPT: tuple[str, ...] = ("[Request interrupted", "<bash-")
+# The full synthetic messages written when Claude Code interrupts a request.
+_CLAUDE_INTERRUPTION_NOTES = frozenset({
+    "[Request interrupted by user]",
+    "[Request interrupted by user for tool use]",
+    "[Request interrupted: the session ended before this agent finished. Nobody asked it to stop.]",
+})
+_CLAUDE_TRANSCRIPT_PREFIXES = NOT_OPERATOR + TRANSCRIPT_NOISE + ("<bash-",)
+
 
 #: Where a Claude Code prompt came from, as its transcript record says
 #: (``turnOrigin``, ``origin.kind``): the operator is "human"; ``claude -p``
@@ -105,6 +114,17 @@ OPERATOR_SOURCES = frozenset({"typed", "suggestion_accepted", "queued", "sdk"})
 def _origin_kind(rec: dict[str, Any]) -> str:
     o = rec.get("origin")
     return str(o.get("kind") or "") if isinstance(o, dict) else ""
+
+
+def is_claude_transcript_prompt(rec: dict[str, Any], text: str) -> bool:
+    """Exclude transcript-only records, using text for unmarked interruption notes."""
+    text = text.strip()
+    if not text or text.startswith(_CLAUDE_TRANSCRIPT_PREFIXES):
+        return False
+    return (text not in _CLAUDE_INTERRUPTION_NOTES
+            or str(rec.get("turnOrigin") or "") in OPERATOR_ORIGINS
+            or _origin_kind(rec) in OPERATOR_ORIGINS
+            or str(rec.get("promptSource") or "") in OPERATOR_SOURCES)
 
 
 def tool_wrote(rec: Any) -> bool:
@@ -192,6 +212,11 @@ def operator_wrote(text: str) -> bool:
     return not (text or "").lstrip().startswith(NOT_OPERATOR)
 
 
+def standalone_operator_tag(text: str, tag: str) -> bool:
+    """A command typed on its own by the operator."""
+    return operator_wrote(text) and text.strip().casefold() == tag
+
+
 # ---------------------------------------------------------------------------
 # The ### suppressor
 # ---------------------------------------------------------------------------
@@ -232,6 +257,10 @@ def command_text(text: str) -> str:
 #: ``#think`` and ``#think-off``; ``#thinking`` and ``##think`` are text.
 THINK_TAG_RE = re.compile(r"(?<![\w#])#think(?![\w-])", re.IGNORECASE)
 THINK_OFF_TAG_RE = re.compile(r"(?<![\w#])#think-off(?![\w-])", re.IGNORECASE)
+EASY_TAG_RE = re.compile(r"(?<![\w#])#easy(?![\w-])", re.IGNORECASE)
+EASY_OFF_TAG_RE = re.compile(r"(?<![\w#])#easy-off(?![\w-])", re.IGNORECASE)
+DUE_TAG_RE = re.compile(r"(?<![\w#])#due(?![\w-])", re.IGNORECASE)
+EASY_ORDER_MARKER = "sp-easy-order"
 #: A task id as the server reads one (task_refs.py); the parity test holds them equal.
 _THINK_ID_RE = re.compile(r"\b(tk_[a-z0-9][a-z0-9_-]{2,40})(?:\.\d{1,3})?\b")
 #: What may stand between the tag and its ids, and between two ids.
@@ -249,10 +278,19 @@ def think_targets(command: str, creates: bool = False) -> dict[str, list[str]]:
     tags goes to the one written later. A kind not in the message is not a
     key. The hook's notice and the server read the message by this one rule."""
     del creates  # the card's mark is the creator's business (tasklib, nowlib)
+    return _mark_targets(command, (("think", THINK_TAG_RE), ("think-off", THINK_OFF_TAG_RE)))
+
+
+def easy_targets(command: str) -> dict[str, list[str]]:
+    """The task IDs adjacent to each Easy command, using the Think grammar."""
+    return _mark_targets(command, (("easy", EASY_TAG_RE), ("easy-off", EASY_OFF_TAG_RE)))
+
+
+def _mark_targets(command: str, marks: tuple[tuple[str, re.Pattern[str]], ...]) -> dict[str, list[str]]:
     ids = list(_THINK_ID_RE.finditer(command or ""))
     found: dict[str, tuple[int, str]] = {}   # id → (position of its tag, kind)
     kinds: list[str] = []
-    for kind, rx in (("think", THINK_TAG_RE), ("think-off", THINK_OFF_TAG_RE)):
+    for kind, rx in marks:
         tags = list(rx.finditer(command or ""))
         if not tags:
             continue
@@ -340,6 +378,119 @@ def _lane_variant(a: str, b: str) -> bool:
     return ma is not None and mb is not None and ma.group(1) == mb.group(1)
 
 
+_EN_KEYS = "`qwertyuiop[]asdfghjkl;'zxcvbnm,./"
+_RU_KEYS = "ёйцукенгшщзхъфывапролджэячсмитьбю."
+_EN_TO_RU = str.maketrans(_EN_KEYS, _RU_KEYS)
+_RU_TO_EN = str.maketrans(_RU_KEYS, _EN_KEYS)
+
+
+def fold_lane(name: str) -> str:
+    """Compare lane names with Unicode canonical normalization and full case folding."""
+    from unicodedata import normalize
+
+    return normalize("NFC", normalize("NFC", name).casefold())
+
+
+def lane_matches(name: str, lanes: list[str]) -> list[str]:
+    """Rank nearby lane names, including keyboard-layout errors."""
+    from difflib import SequenceMatcher
+
+    name = fold_lane(name)
+    layouts = (name.translate(_RU_TO_EN), name.translate(_EN_TO_RU))
+    matches: list[tuple[float, str]] = []
+    for lane in lanes:
+        key = fold_lane(lane)
+        if key == name or _lane_variant(name, key):
+            continue
+        if key in layouts:
+            matches.append((1.0, lane))
+            continue
+        shortest = min(len(name), len(key))
+        if shortest >= 2 and abs(len(name) - len(key)) <= 2:
+            distance = _lane_distance(name, key)
+            if distance <= max(1, (max(len(name), len(key)) + 1) // 3):
+                matches.append((1 - distance / max(len(name), len(key)), lane))
+                continue
+        ratio = SequenceMatcher(None, name, key, autojunk=False).ratio()
+        if ratio >= NEAR_MISS:
+            matches.append((ratio, lane))
+    return [lane for _, lane in sorted(matches, key=lambda entry: (-entry[0], fold_lane(entry[1])))]
+
+
+def parse_lane_choice(value: Any) -> dict[str, Any] | None:
+    try:
+        choice = json.loads(value)
+    except (TypeError, ValueError):
+        return None
+    if not isinstance(choice, dict) or not isinstance(choice.get("name"), str):
+        return None
+    options = choice.get("options")
+    if not isinstance(options, list) or not all(isinstance(item, str) for item in options):
+        return None
+    return choice
+
+
+def lane_choice_notice(choice: dict[str, Any]) -> str:
+    return (f"Card created, lane not chosen: use its lane chip to create new „{choice['name']}“ "
+            f"or pick one of: {', '.join(choice['options'])}.")
+
+
+def _lane_distance(a: str, b: str) -> int:
+    """Edit distance with adjacent transpositions costing one edit."""
+    previous = list(range(len(b) + 1))
+    before_previous = previous
+    for i, x in enumerate(a, 1):
+        current = [i]
+        for j, y in enumerate(b, 1):
+            cost = min(previous[j] + 1, current[-1] + 1, previous[j - 1] + (x != y))
+            if i > 1 and j > 1 and x == b[j - 2] and a[i - 2] == y:
+                cost = min(cost, before_previous[j - 2] + 1)
+            current.append(cost)
+        before_previous, previous = previous, current
+    return previous[-1]
+
+
+BOARD_LANES_FILE = "board-lanes.json"
+
+
+def saved_board_lanes(data_root: Path, project: str) -> list[str]:
+    try:
+        data = json.loads((data_root / BOARD_LANES_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    lanes = data.get(project) if isinstance(data, dict) else None
+    return [lane for lane in lanes if isinstance(lane, str) and lane] if isinstance(lanes, list) else []
+
+
+def task_lane_name(row: dict[str, Any]) -> str:
+    lane = str(row.get("lane") or "").strip()
+    assignee = str(row.get("assignee") or "").strip()
+    # Older editors saved blank assignees with this literal in the lane cell.
+    if lane == "unassigned" and not assignee and row.get("lane_kind") != "agent":
+        return ""
+    return lane or assignee
+
+
+def board_lanes(rows: Iterable[dict[str, Any]], project: str, saved: Iterable[str] = ()) -> dict[str, str]:
+    """Live board lanes and their kinds, using the same rows in hook and server."""
+    operator_lanes = {fold_lane(name): (name, "board") for name in saved}
+    seen = dict(operator_lanes)
+    for row in rows:
+        if row.get("project") != project or row.get("archived_at"):
+            continue
+        name = task_lane_name(row)
+        if not name:
+            continue
+        kind = "agent" if row.get("lane_kind") == "agent" else "board"
+        key = fold_lane(name)
+        previous = seen.get(key)
+        # Explicit board lanes win. For older lanes derived from cards, an
+        # agent marker remains in force until promotion clears those markers.
+        if key not in operator_lanes and (previous is None or previous[1] == "board" and kind == "agent"):
+            seen[key] = (name, kind)
+    return dict(sorted(seen.values(), key=lambda pair: fold_lane(pair[0])))
+
+
 def brace_refusal_member(agent: str, code: str, members: list[str]) -> str:
     return (f"agent {agent} is not a member of {code}; its projects: {', '.join(members) or 'none'}. "
             "The operator adds it on the agent card")
@@ -347,8 +498,9 @@ def brace_refusal_member(agent: str, code: str, members: list[str]) -> str:
 
 def resolve_braces(groups: list[str], *, agent: str, home: str, members: list[str],
                    codes: list[str], aliases: dict[str, str],
-                   lanes_of: Any) -> dict[str, str]:
-    """``{"project", "lane", "refusal"}`` for the groups of one command.
+                   lanes_of: Any) -> dict[str, Any]:
+    """``{"project", "lane", "refusal", "ask", "reasons"}`` for the groups of
+    one command.
 
     Each group, in order: ``{project:x}`` / ``{lane:x}``; an exact project
     code or alias (any case) — a member's, else refused; an exact live lane
@@ -364,18 +516,23 @@ def resolve_braces(groups: list[str], *, agent: str, home: str, members: list[st
     unless another group names a project), and ``ask`` holds what the
     agent asks the operator afterwards, the unclear groups joined
     (tk_970d6b2d: a refused #now card was lost). The target is the project
-    named, else ``home``. ``project`` is "" when none is named; ``refusal``
-    and ``ask`` one line each, or ""."""
+    named, else ``home``. ``project`` is "" when none is named; ``ask`` one
+    line, or "". Every refusal is named at once (tk_90c1ba5f): ``reasons``
+    holds each line and ``refusal`` joins them with "; " ("" when none). A
+    project the agent is not a member of is said alone: no access ends the
+    answer."""
     import difflib
 
     by_name: dict[str, str] = {c.lower(): c for c in codes}
     for alias, code in aliases.items():
         by_name.setdefault(alias.lower(), code)
-    out = {"project": "", "lane": "", "refusal": "", "ask": ""}
+    out: dict[str, Any] = {"project": "", "lane": "", "refusal": "", "ask": "", "reasons": []}
     asks: list[str] = []
+    project_asks: list[str] = []
+    refused: list[str] = []
 
-    def refuse(line: str) -> dict[str, str]:
-        return {"project": "", "lane": "", "refusal": line, "ask": ""}
+    def refuse(lines: list[str]) -> dict[str, Any]:
+        return {"project": "", "lane": "", "refusal": "; ".join(lines), "ask": "", "reasons": lines}
 
     def as_project(name: str) -> str:
         return by_name.get(name.lower(), "")
@@ -383,72 +540,100 @@ def resolve_braces(groups: list[str], *, agent: str, home: str, members: list[st
     # A bare name both a project and a lane — a lane of the home's board or
     # of that project's own — names no target: the other groups are read
     # against the board the card lands on without it.
-    home_live = {str(x).lower(): str(x) for x in (lanes_of(home) or [])}
+    home_live = {fold_lane(str(x)): str(x) for x in (lanes_of(home) or [])}
 
     def both(g: str) -> str:
         """The lane's spelling when the bare group ``g`` is a project and a lane, else ""."""
         low = g.lower()
         if low.startswith((PROJECT_PREFIX, LANE_PREFIX)) or not as_project(g):
             return ""
-        own = {str(x).lower(): str(x) for x in (lanes_of(as_project(g)) or [])}
-        return home_live.get(low) or own.get(low, "")
+        own = {fold_lane(str(x)): str(x) for x in (lanes_of(as_project(g)) or [])}
+        lane_key = fold_lane(g)
+        return home_live.get(lane_key) or own.get(lane_key, "")
 
     # The target first: a lane is looked up on the board of the project named.
     named = [g[len(PROJECT_PREFIX):].strip() for g in groups if g.lower().startswith(PROJECT_PREFIX)]
     named += [g for g in groups if not g.lower().startswith((PROJECT_PREFIX, LANE_PREFIX))
               and as_project(g) and not both(g)]
     target = as_project(named[0]) if named and as_project(named[0]) else home
-    live = {str(x).lower(): str(x) for x in (lanes_of(target) or [])}
+    target_lanes = lanes_of(target) or {}
+    live = {fold_lane(str(x)): str(x) for x in target_lanes}
     # Or a lane on the board it lands on.
     either = {**home_live, **live}
     projects: list[str] = []
     lanes: list[str] = []
+    choices: dict[str, dict[str, Any]] = {}
+
+    def as_lane(name: str) -> None:
+        exact = live.get(fold_lane(name))
+        if exact:
+            lanes.append(exact)
+            return
+        matches = lane_matches(name, list(live.values()))
+        if matches:
+            choices.setdefault(fold_lane(name), {"name": name, "options": matches})
+            asks.append(f"{{{name}}} is not a lane of {target}'s board — did you mean {', '.join(matches)}, "
+                        f"or a new lane {name}? (choose on the card)")
+            return
+        lanes.append(name)
+
     for g in groups:
         low = g.lower()
         if low.startswith(PROJECT_PREFIX):
             name = g[len(PROJECT_PREFIX):].strip()
             code = as_project(name)
             if not code:
-                return refuse(f"{{{g}}}: {name} is not a project of this agent")
+                refused.append(f"{{{g}}}: {name} is not a project of this agent")
+                continue
             projects.append(code)
         elif low.startswith(LANE_PREFIX):
             name = g[len(LANE_PREFIX):].strip()
             if not name:
-                return refuse(f"{{{g}}} names no lane")
-            lanes.append(live.get(name.lower(), name))
+                refused.append(f"{{{g}}} names no lane")
+                continue
+            as_lane(name)
         elif as_project(g):
-            spelt = both(g) or either.get(low, "")
+            spelt = both(g) or either.get(fold_lane(g), "")
             if spelt:
-                asks.append(f"{{{g}}} is both a project and a lane — did you mean project {as_project(g)} "
+                project_asks.append(f"{{{g}}} is both a project and a lane — did you mean project {as_project(g)} "
                             f"or lane {spelt}? (to name one: {{project:{g}}} or {{lane:{g}}})")
                 continue
             projects.append(as_project(g))
-        elif low in live:
-            lanes.append(live[low])
+        elif (lane_key := fold_lane(g)) in live:
+            lanes.append(live[lane_key])
         else:
             best = max(by_name, key=lambda n: difflib.SequenceMatcher(None, low, n).ratio(), default="")
             if best and difflib.SequenceMatcher(None, low, best).ratio() >= NEAR_MISS:
                 hint = {**{c.lower(): c for c in codes}, **{a.lower(): a for a in aliases}}.get(best, best)
-                return refuse(f"{{{g}}} is not a project of this agent — did you mean {hint}?")
-            # A near miss of a live lane is a typo, not a new lane ({bug} for Bugs).
-            close = [n for n in live if not _lane_variant(low, n)]
-            lane = max(close, key=lambda n: difflib.SequenceMatcher(None, low, n).ratio(), default="")
-            if lane and difflib.SequenceMatcher(None, low, lane).ratio() >= NEAR_MISS:
-                asks.append(f"{{{g}}} is not a lane of {target}'s board — did you mean {live[lane]}, "
-                            f"or a new lane {g}? (to name a new one: {{lane:{g}}})")
+                refused.append(f"{{{g}}} is not a project of this agent — did you mean {hint}?")
                 continue
-            lanes.append(g)
+            as_lane(g)
     if len(set(projects)) > 1:
-        return refuse(f"two projects in braces ({', '.join(dict.fromkeys(projects))}): name one")
-    if len({x.lower() for x in lanes}) > 1:
-        return refuse(f"two lanes in braces ({', '.join(dict.fromkeys(lanes))}): name one")
-    if projects and projects[0] not in members:
-        return refuse(brace_refusal_member(agent, projects[0], members))
+        refused.append(f"two projects in braces ({', '.join(dict.fromkeys(projects))}): name one")
+    elif projects and projects[0] not in members:
+        # No access is said alone, whatever else the braces hold.
+        return refuse([brace_refusal_member(agent, projects[0], members)])
+    if len({fold_lane(x) for x in lanes}) > 1:
+        refused.append(f"two lanes in braces ({', '.join(dict.fromkeys(lanes))}): name one")
+    elif len(choices) > 1:
+        names = ", ".join(choice["name"] for choice in choices.values())
+        refused.append(f"two lanes in braces ({names}): name one")
+    if refused:
+        return refuse(refused)
     out["project"] = projects[0] if projects else ""
     # An ask sends the card to the default lane, as the ask says: a lane
     # another group named is not kept beside it (the operator answers).
-    out["lane"] = lanes[0] if lanes and not asks else ""
-    out["ask"] = " Also: ".join(asks)
+    all_asks = [*project_asks, *asks]
+    out["lane"] = lanes[0] if lanes and not all_asks else ""
+    out["ask"] = " Also: ".join(all_asks)
+    if project_asks:
+        out["project_ask"] = " Also: ".join(project_asks)
+    if out["lane"] or choices:
+        out["lane_project"] = target
+    if choices:
+        out["lane_choice"] = next(iter(choices.values()))
+    if out["lane"] and isinstance(target_lanes, dict) and target_lanes.get(out["lane"]) == "agent":
+        out["promote_lane"] = out["lane"]
     return out
 
 
@@ -683,19 +868,19 @@ def local_iso(ts: Any) -> str:
 # ---------------------------------------------------------------------------
 
 
-def replace_file(src: Any, dst: Any) -> None:
+def replace_file(src: Any, dst: Any, *, before_replace: Callable[[], None] | None = None) -> None:
     """``os.replace``, patient on Windows: there a file another process has
     open (a reader, an antivirus scan) refuses to be replaced for a moment,
     where POSIX would just swap it."""
-    if os.name != "nt":
-        os.replace(src, dst)
-        return
-    for attempt in range(WINDOWS_REPLACE_MAX_ATTEMPTS):  # pragma: no cover — Windows only
+    attempts = WINDOWS_REPLACE_MAX_ATTEMPTS if os.name == "nt" else 1
+    for attempt in range(attempts):
+        if before_replace is not None:
+            before_replace()
         try:
             os.replace(src, dst)
             return
         except PermissionError:
-            if attempt == WINDOWS_REPLACE_MAX_ATTEMPTS - 1:
+            if attempt == attempts - 1:
                 raise
             time.sleep(WINDOWS_REPLACE_RETRY_DELAY_S)
 
@@ -720,8 +905,12 @@ def try_lock(fh: Any) -> bool:
     try:  # pragma: no cover
         msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)  # pyright: ignore[reportAttributeAccessIssue] — Windows only
         return True
-    except OSError:  # pragma: no cover
-        return False
+    except OSError as exc:  # pragma: no cover — Windows locking
+        # The CRT maps a conflicting byte-range lock to EACCES. An
+        # invalid argument, bad handle or I/O error is not contention.
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK) or getattr(exc, "winerror", None) == 33:
+            return False
+        raise
 
 
 def unlock(fh: Any) -> None:
@@ -735,23 +924,42 @@ def unlock(fh: Any) -> None:
         pass
 
 
-@contextmanager
-def locked(path: Any, timeout_s: float = HOOK_LOCK_TIMEOUT_S):
-    """Hold the lock beside ``path`` (``<name>.lock``, file_safety.lock_path's
-    spelling) for a read-then-write. A hook must never hang the session it
-    observes: after ``timeout_s`` the block runs without the lock."""
+def lock_path(path: Any) -> Path:
+    """The sidecar keeps the original extension before ``.lock``."""
     p = Path(path)
-    with open(p.with_name(p.name + ".lock"), "a", encoding="utf-8") as lock:
-        deadline = time.monotonic() + timeout_s
+    return p.with_name(p.name + ".lock")
+
+
+@contextmanager
+def lock_file(path: Any, *, mode: str = "a", timeout_s: float | None = HOOK_LOCK_TIMEOUT_S,
+              poll_s: float = HOOK_LOCK_POLL_INTERVAL_S):
+    """Yield the open lock file and whether it was acquired by the deadline."""
+    if timeout_s is None and fcntl is None and msvcrt is None:
+        raise OSError("file locking is unavailable")
+    with open(path, mode, encoding="utf-8") as lock:
+        deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        # On Windows use a finite synchronization wait even when a deadline
+        # is set. Contended writes have stalled in time.sleep there.
+        wait = time.sleep if fcntl is not None else threading.Event().wait
         held = try_lock(lock)
-        while not held and time.monotonic() < deadline:
-            time.sleep(HOOK_LOCK_POLL_INTERVAL_S)
+        while not held:
+            remaining = poll_s if deadline is None else deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            wait(min(poll_s, remaining))
             held = try_lock(lock)
         try:
-            yield
+            yield lock, held
         finally:
             if held:
                 unlock(lock)
+
+
+@contextmanager
+def locked(path: Any, timeout_s: float | None = HOOK_LOCK_TIMEOUT_S):
+    """Hold the sidecar. Capture may continue on a timeout, or pass None to wait."""
+    with lock_file(lock_path(path), timeout_s=timeout_s) as (_, held):
+        yield held
 
 
 def _append_bytes(p: Path, text: str) -> None:
@@ -771,6 +979,43 @@ def append_locked(path: Any, text: str, timeout_s: float = HOOK_LOCK_TIMEOUT_S) 
     p = Path(path)
     with locked(p, timeout_s):
         _append_bytes(p, text)
+
+
+def append_skill_uses(path: Path, uses: Iterable[dict], *, whole_history: bool = False,
+                      timeout_s: float | None = None) -> int:
+    """Deduplicate and append skill records under the lock, or raise on a timeout."""
+    pending: dict[tuple[str, str], dict] = {}
+    for use in uses:
+        pending.setdefault((str(use["at"]), str(use["skill"])), use)
+    if not pending:
+        return 0
+    with locked(path, timeout_s=timeout_s) as held:
+        if not held:
+            raise TimeoutError(f"could not acquire {path.name}.lock within {timeout_s}s")
+        if not whole_history:
+            _remove_known_skill_uses(tail_lines(path), pending)
+        if pending:
+            # A backfill can put older entries after a recent live record.
+            # A tail miss alone can't prove that a use is new.
+            try:
+                with path.open(encoding="utf-8", errors="replace", newline="\n") as previous:
+                    _remove_known_skill_uses(previous, pending)
+            except FileNotFoundError:
+                pass
+        if pending:
+            _append_bytes(path, "".join(json.dumps(use) + "\n" for use in pending.values()))
+        return len(pending)
+
+
+def _remove_known_skill_uses(lines: Iterable[str], pending: dict[tuple[str, str], dict]) -> None:
+    for line in lines:
+        try:
+            rec = json.loads(line)
+            pending.pop((str(rec.get("at") or ""), str(rec.get("skill") or "")), None)
+        except (ValueError, AttributeError):
+            continue
+        if not pending:
+            break
 
 
 def _ends_with_newline(p: Path) -> bool:
@@ -893,7 +1138,22 @@ def _win_parents() -> dict[int, int]:
     return table
 
 
+hook_telemetry = None
+
+
 def ancestors(limit: int = PROCESS_ANCESTOR_LIMIT) -> list[int]:
+    runtime = sys.modules.get("backend.ultralog")
+    emit = hook_telemetry or (runtime.emit if runtime is not None and runtime.enabled() else None)
+    if emit is None:
+        return _ancestors(limit)
+    started = time.perf_counter()
+    try:
+        return _ancestors(limit)
+    finally:
+        emit("process_table", operation="ancestors", ms=round((time.perf_counter() - started) * 1000, 3))
+
+
+def _ancestors(limit: int) -> list[int]:
     """This process's parents, nearest first. The tool that runs a chat is a
     parent of both its capture hook and its MCP server, so the two can
     recognise each other by it. Linux reads /proc; Windows the kernel's
@@ -1004,6 +1264,26 @@ def codex_home() -> Path:
 # chat.md's own format: what a message may not start a line with
 # ---------------------------------------------------------------------------
 
+_TURN_SESSION_RE = re.compile(r"<!-- sp-turn-session=([A-Za-z0-9+/]+={0,2}) -->")
+
+
+def turn_session_marker(session_ref: str) -> str:
+    """Write the originating session as a single structural line in chat.md."""
+    encoded = base64.b64encode(session_ref.encode("utf-8")).decode("ascii")
+    return f"<!-- sp-turn-session={encoded} -->\n" if encoded else ""
+
+
+def parse_turn_session(line: str) -> str:
+    """Read an event's session reference, or return empty for an unstamped turn."""
+    match = _TURN_SESSION_RE.fullmatch(line)
+    if not match:
+        return ""
+    try:
+        return base64.b64decode(match.group(1), validate=True).decode("utf-8")
+    except (binascii.Error, UnicodeDecodeError):
+        return ""
+
+
 # Lines in captured content that would collide with chat.md's own structure
 # (a user pasting a session page quotes real turn headers) are escaped with
 # a leading backslash; the sessions parser strips it when reading.
@@ -1029,13 +1309,101 @@ def escape_content(text: str) -> str:
 
 
 # ---------------------------------------------------------------------------
-# git's file names, as the files are named
+# Read-only git calls and their file names
 # ---------------------------------------------------------------------------
 
 #: Paths as they are: by default git prints a name outside ASCII as an
 #: octal-escaped quoted string ("\320\267…" for заметки.md), which matched
 #: no file and no stamp.
-GIT_PLAIN_PATHS = ("-c", "core.quotePath=false")
+GIT_READ_TIMEOUT_S = 5
+GIT_CANCEL_POLL_INTERVAL_S = 0.1
+GIT_CANCEL_TREE_TIMEOUT_S = 2
+_GIT_READ_OPTIONS = (
+    "--no-optional-locks", "-c", "core.quotePath=false", "-c", "core.fsmonitor=false",
+    "-c", f"core.hooksPath={os.devnull}",
+)
+
+
+def _git_run(repo: str | Path, args: tuple[str, ...], timeout: float, *, env=None) -> subprocess.CompletedProcess[str] | None:
+    try:
+        return subprocess.run(["git", *_GIT_READ_OPTIONS, *args], cwd=repo,
+                              capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=timeout, check=False, **({"env": env} if env is not None else {}))
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _stop_git_process(proc: subprocess.Popen) -> None:
+    try:
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                timeout=GIT_CANCEL_TREE_TIMEOUT_S, check=False,
+            )
+        else:
+            os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    if proc.poll() is None:
+        proc.kill()
+
+
+def _git_read_cancellable(repo: str | Path, args: tuple[str, ...], timeout: float,
+                          cancel: threading.Event) -> str | None:
+    if cancel.is_set():
+        return None
+    deadline = time.monotonic() + timeout
+    try:
+        # A temporary stream lets cancellation kill and reap Git without
+        # waiting for a pipe to drain or retaining partial output in memory.
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as output, subprocess.Popen(
+            ["git", *_GIT_READ_OPTIONS, *args], cwd=repo,
+            stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.DEVNULL,
+            start_new_session=os.name != "nt",
+        ) as proc:
+            while proc.poll() is None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or cancel.wait(min(remaining, GIT_CANCEL_POLL_INTERVAL_S)):
+                    _stop_git_process(proc)
+                    return None
+            if proc.returncode == 0 and not cancel.is_set():
+                output.seek(0)
+                return output.read()
+    except OSError:
+        pass
+    return None
+
+
+def git_read(repo: str | Path, *args: str, timeout: float = GIT_READ_TIMEOUT_S,
+             cancel: threading.Event | None = None) -> str | None:
+    """Return stdout, including an empty result, or None on failure.
+
+    Use plumbing for worktree diffs: porcelain `git diff` can refresh the
+    index even with optional locks disabled. `status` respects the flag.
+    """
+    if args and args[0] in ("diff-index", "diff-tree"):
+        args = (args[0], "--no-ext-diff", "--no-textconv", *args[1:])
+    if cancel is not None:
+        return _git_read_cancellable(repo, args, timeout, cancel)
+    proc = _git_run(repo, args, timeout)
+    return proc.stdout if proc is not None and proc.returncode == 0 else None
+
+
+def git_worktree(folder: Path) -> str | None:
+    """Return the root, an empty string for no worktree, or None on failure."""
+    proc = _git_run(folder, ("rev-parse", "--show-toplevel"), GIT_READ_TIMEOUT_S, env={**os.environ, "LC_ALL": "C"})
+    if proc is None:
+        return None
+    if proc.returncode == 0:
+        return proc.stdout.strip()
+    if proc.returncode == 128 and proc.stderr.startswith((
+        "fatal: not a git repository", "fatal: this operation must be run in a work tree",
+    )):
+        return ""
+    return None
+
 
 _RENAME_BRACES = re.compile(r"\{([^{}]*) => ([^{}]*)\}")
 
@@ -1986,12 +2354,145 @@ def limits_series_key(rec: dict[str, Any]) -> tuple[str, str]:
     return (str(rec.get("tool") or ""), str(rec.get("account") or ""))
 
 
+#: The tool whose readings come from a status line: an idle session's line
+#: sends its last reading again, so a reading counts from when its session
+#: first showed it (``seen``), and the newest such reading holds — a lower
+#: one too, as after a limit reset that came before the stored reset time.
+#: Codex's readings keep the rule below (the highest of the newest reset).
+LIMITS_NEWEST_TOOL = "claude-code"
+
+
+def _limit_value(v: Any) -> tuple[float | None, str] | None:
+    """(used, resets_at) of a window of a limits line; None without one."""
+    if not isinstance(v, dict):
+        return None
+    return (_finite_or_none(v.get("used")), str(v.get("resets_at") or ""))
+
+
+def limits_seen_stamp(line: dict[str, Any] | None, prev: Any) -> dict[str, Any]:
+    """Stamp a status-line reading with when its session first showed it.
+    ``prev``: what the session showed before, ``{window: {used, resets_at,
+    seen}}`` (kept in the session's state file). A window that shows the
+    same value again is the session's last reading sent again (an idle
+    session's status line re-renders it): it keeps the old ``seen``; a new
+    value is seen now (the line's ``at``). Every window of the line carries
+    its ``seen`` — the inference of limits_own_times is only for lines
+    written before the stamp. Returns what the session shows now, to keep
+    for the next run."""
+    keep: dict[str, Any] = {w: dict(v) for w, v in prev.items() if isinstance(v, dict)} \
+        if isinstance(prev, dict) else {}
+    if not line:
+        return keep
+    at = str(line.get("at") or "")
+    for w in ("five_hour", "seven_day"):
+        v = line.get(w)
+        got = _limit_value(v)
+        if got is None or not isinstance(v, dict):
+            continue
+        before = keep.get(w)
+        seen = at
+        if isinstance(before, dict) and _limit_value(before) == got and str(before.get("seen") or ""):
+            seen = min(str(before["seen"]), at)
+        v["seen"] = seen
+        keep[w] = {"used": got[0], "resets_at": got[1], "seen": seen}
+    return keep
+
+
+def limits_repeat(line: dict[str, Any] | None, prev: Any) -> bool:
+    """Whether a status-line reading is its session's repeat, decided from
+    the hook's own state for the session (``prev``: its ``limits_seen``),
+    never from the log: every window the reading gives shows the value the
+    session showed before (an idle session's status line re-rendering its
+    last reading). A repeat is never news (limits_append, ``repeat``): only the heartbeat, marked."""
+    if not line or not isinstance(prev, dict):
+        return False
+    given = [w for w in ("five_hour", "seven_day") if _limit_value(line.get(w)) is not None]
+    if not given:
+        return False
+    for w in given:
+        before = prev.get(w)
+        if not isinstance(before, dict) or not str(before.get("seen") or "") \
+                or _limit_value(before) != _limit_value(line.get(w)):
+            return False
+    return True
+
+
+def limits_own_times(lines: list[dict[str, Any]]) -> list[dict[str, tuple[str, bool]]]:
+    """Per line (in the order given, oldest first), per window, (own time,
+    repeat): when the reading was first shown — its ``seen``, else (a line
+    written before readings were stamped) the own time of the same
+    session's previous line when that showed the same value, else its
+    ``at`` — and whether it is that session's repeat: the same own time as
+    its session's previous line of that window. usagelib._Limits keeps the
+    same rule."""
+    last: dict[tuple[str, str], tuple[tuple[float | None, str], str]] = {}
+    out: list[dict[str, tuple[str, bool]]] = []
+    for rec in lines:
+        own: dict[str, tuple[str, bool]] = {}
+        at = str(rec.get("at") or "")
+        session = str(rec.get("session") or "")
+        for w in ("five_hour", "seven_day"):
+            v = rec.get(w)
+            got = _limit_value(v)
+            if got is None or not isinstance(v, dict):
+                continue
+            before = last.get((session, w)) if session else None
+            t = min(str(v.get("seen") or ""), at)
+            if not t:
+                t = min(before[1], at) if before is not None and before[0] == got else at
+            own[w] = (t, before is not None and before[1] == t)
+            if session:
+                last[(session, w)] = (got, t)
+        out.append(own)
+    return out
+
+
+def limits_takes(held: tuple[str, str] | None, own: str, repeat: bool, session: str) -> bool:
+    """Whether a Claude Code reading (its own time, whether it is its
+    session's repeat, its session) takes the place of the one a window
+    holds (``held``: its own time and session), lines taken in arrival
+    order. A repeat never displaces another session's line — it only
+    refreshes its own session's held one; a first showing takes the place
+    of one shown before or in the same second (two values first shown in
+    the same second by two sessions: either may show until the next fresh
+    reading — the later arrival here)."""
+    if held is None:
+        return True
+    if repeat:
+        return held == (own, session)
+    return own >= held[0]
+
+
 def _limits_news(seen: list[dict[str, Any]], line: dict[str, Any]) -> bool:
     """Whether ``line`` tells more than the lines of its series ``seen``
-    (oldest first): a window with a later reset than any written, or a
-    higher percentage than the highest written for the same reset. Within
-    one window the percentage never goes down, so an equal or lower one is
-    an idle session's status line sending its last reading again."""
+    (oldest first). Claude Code (LIMITS_NEWEST_TOOL): a window first shown
+    by its session after the reading the series holds (limits_takes) — the
+    same value too, so a late line shown before it cannot win — or in the
+    same second with another value; a session's repeat (the same ``seen``
+    as its own previous line of that window) is never news, whatever other
+    sessions wrote. Codex: a window with a later reset than any written, or
+    a higher percentage than the highest written for the same reset; within
+    one window its percentage never goes down, so an equal or lower one is
+    old news."""
+    if str(line.get("tool") or "") == LIMITS_NEWEST_TOOL:
+        owns = limits_own_times([*seen, line])
+        mine = owns[-1]
+        for w in ("five_hour", "seven_day"):
+            got = _limit_value(line.get(w))
+            if got is None or w not in mine:
+                continue
+            own, repeat = mine[w]
+            if repeat:
+                continue
+            held: tuple[str, str] | None = None
+            value: tuple[float | None, str] | None = None
+            for rec, o in zip(seen, owns):
+                if w in o and limits_takes(held, o[w][0], o[w][1] or rec.get("repeat") is True,
+                                           str(rec.get("session") or "")):
+                    held, value = (o[w][0], str(rec.get("session") or "")), _limit_value(rec.get(w))
+            if held is None or own > held[0] or (own == held[0] and got != value):
+                return True
+        return False
     for w in ("five_hour", "seven_day"):
         v = line.get(w)
         if not isinstance(v, dict):
@@ -2021,17 +2522,23 @@ def _finite_or_none(v: Any) -> float | None:
     return float(v)
 
 
-def limits_append(data_root: Any, line: dict[str, Any] | None, now: float | None = None) -> bool:
+def limits_append(data_root: Any, line: dict[str, Any] | None, now: float | None = None,
+                  repeat: bool = False) -> bool:
     """Append a plan-limits reading to ``<data root>/.usage/limits.jsonl``
     (history kept) for its series — tool and account (limits_series_key) —
-    when it tells something new (``_limits_news``: a window reset later
-    than any written, or a percentage higher than the highest written for
-    that reset), when the plan changed, or when the series' last line is
-    older than LIMITS_REFRESH_S (a heartbeat: the page's "read HH:MM" stays
-    fresh). An equal or lower reading of the same reset within that time
-    is skipped. The series' lines looked at are those in the last 64 KB.
-    The look and the append are one step under the file's lock. Never
-    builds a data root. True when a line was written."""
+    when it tells something new (``_limits_news``: for Claude Code a window
+    first shown by its session after the one held, never a repeat; for Codex a window
+    reset later than any written, or a percentage higher than the highest
+    written for that reset), when the plan changed, or when the series'
+    last line is older than LIMITS_REFRESH_S (a heartbeat: the page's "read
+    HH:MM" stays fresh). Old news within that time is skipped. The series'
+    lines looked at are those in the last 64 KB. ``repeat`` (the status
+    line, limits_repeat: its session's own state says it showed this
+    reading before) is never news: it goes in only as the heartbeat, marked
+    ``"repeat": true`` — the reader never lets such a line compete for the
+    value a window holds; it keeps the reading fresh and serves a turn's
+    limit. The look and the append are one step under the file's lock.
+    Never builds a data root. True when a line was written."""
     if not line or not line.get("tool") or not Path(data_root).is_dir():
         return False
     if "five_hour" not in line and "seven_day" not in line:
@@ -2039,6 +2546,8 @@ def limits_append(data_root: Any, line: dict[str, Any] | None, now: float | None
     path = Path(data_root) / ".usage" / "limits.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     key = limits_series_key(line)
+    if repeat:
+        line = {**line, "repeat": True}
     with locked(path):
         seen: list[dict[str, Any]] = []
         for raw in tail_lines(path, max_bytes=64 * 1024):
@@ -2055,7 +2564,7 @@ def limits_append(data_root: Any, line: dict[str, Any] | None, now: float | None
             except (ValueError, OverflowError, OSError):
                 age = LIMITS_REFRESH_S + 1
             if age < LIMITS_REFRESH_S and last.get("plan") == line.get("plan") \
-                    and not _limits_news(seen, line):
+                    and (repeat or not _limits_news(seen, line)):
                 return False
         _append_bytes(path, json.dumps(line, ensure_ascii=False) + "\n")
     return True
@@ -2147,7 +2656,7 @@ def statusline_then_command(rec: dict[str, Any] | None) -> str:
         return ""
     if rec.get("from") == "local":
         return str(rec.get("command") or "")
-    for path in (Path(str(rec.get("folder") or "")) / ".claude" / "settings.json" if rec.get("folder") else None,
+    for path in (Path(str(rec["folder"])) / ".claude" / "settings.json" if rec.get("folder") else None,
                  rec.get("user_settings")):
         if not path:
             continue
@@ -2218,10 +2727,32 @@ def tag_mark_id(kind: str, target: str, agent_id: str, turn: Any) -> str:
     return "mk_" + hashlib.sha256(seed.encode()).hexdigest()[:8]
 
 
+CHAT_PING_SUFFIX = " · ping"
 _CHAT_TURN_RE = re.compile(r"^## Turn (\d+) · (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
 _CHAT_ESCAPED_RE = re.compile(r"^\\(## Turn \d+ · |\*\*User\*\*: ?|\*\*Agent\*\*: ?)")
 _CHAT_USER_RE = re.compile(r"^\*\*User\*\*: ?(.*)")
 _CHAT_AGENT_RE = re.compile(r"^\*\*Agent\*\*: ?(.*)")
+
+
+def ping_turn_numbers(chat_path: Any) -> set[int]:
+    """The captured keep-alive turn numbers, independent of their timing stamps."""
+    pings: set[int] = set()
+    try:
+        with Path(chat_path).open(encoding="utf-8", errors="replace", newline="\n") as stream:
+            for line in stream:
+                if not line.rstrip("\r\n").endswith(CHAT_PING_SUFFIX):
+                    continue
+                header = _CHAT_TURN_RE.match(line)
+                if header is None:
+                    continue
+                try:
+                    datetime.fromisoformat(header.group(2))
+                except ValueError:
+                    continue
+                pings.add(int(header.group(1)))
+    except OSError:
+        return set()
+    return pings
 
 
 def chat_turns(chat_path: Any) -> list[tuple[int, str, str, str]]:
@@ -2373,6 +2904,7 @@ def carried_items(data_root: Any, agent_id: str, chat_path: Any, *, reply_cap: i
     """Each carried message of the chat with what is given back for it:
     ``text`` the message, ``reply`` the reply that followed (capped), or
     ``brief`` the agent's brief. Whole ones first, then briefs; newest first."""
+    pings = ping_turn_numbers(chat_path)
     turns = chat_turns(chat_path)
     by_n = {n: (at, user, agent) for n, at, user, agent in turns}
     briefs = briefs_of(data_root, agent_id)
@@ -2382,6 +2914,8 @@ def carried_items(data_root: Any, agent_id: str, chat_path: Any, *, reply_cap: i
         if parsed is None:
             continue
         _agent, n, side = parsed
+        if n in pings:
+            continue
         at, user, agent = by_n.get(n, ("", "", ""))
         text = agent if side == REPLY_SIDE else user
         item: dict[str, Any] = {"target": r["target"], "kind": r["kind"], "turn": n, "side": side,

@@ -665,11 +665,11 @@ export const LIBRARY: Beat[] = [
     // with both buttons, wholly on screen.
     selector: 'section[aria-label="Needs you"] li:nth-child(2)',
     title: t('Needs you'),
-    text: t('Needs you lists the serious open problems and the tasks in Review. Accept moves a task to Done; Send back returns it to Doing.'),
+    text: t('Needs you shows urgent problems and pending reviews. Accept closes the task. Send back asks for a reason and moves it to Doing.'),
     captions: [
       { voice: 'sell', title: 'Everything that waits for you', text: 'Tasks to review and serious problems are listed on the home page, each with the buttons to act on it.' },
       { voice: 'story', title: 'Accept a task', text: 'You read a task in Review and press Accept. A toast says Accepted, and the task moves to Done.' },
-      { voice: 'tech', title: 'One status update', text: 'Accept and Send back post status done or doing to /api/tasks/{id}/update. The server appends the change to task_events.csv.' },
+      { voice: 'tech', title: 'Return a handover', text: 'Send back checks the current report, records the reason in the task history and messages the reporting agent.' },
     ],
     zoom: 'push',
     hold: 5.5,
@@ -1404,7 +1404,6 @@ export const LIBRARY: Beat[] = [
     kind: 'slide',
     chapter: CH.install,
     page: '',
-    image: '/tour/qr-repo.png',
     title: t('Python 3.11+ and git, and that is all.'),
     text: '> github.com/NMar33/slightly-parallel\n\n' + t('- Linux, macOS and Windows\n- The UI comes built: Node stays optional\n- Everything stays on your computer'),
     zoom: 'full',

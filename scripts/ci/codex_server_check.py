@@ -30,6 +30,7 @@ import tempfile
 import time
 import urllib.request
 from pathlib import Path
+from typing import Any, cast
 
 import psutil
 
@@ -97,7 +98,7 @@ def main(*, expect_signed_out: bool = False) -> int:
     before = codex_or_node()
     log = open(data.parent / f"{data.name}.log", "w", encoding="utf-8")
     env = {**os.environ, "SP_DATA_ROOT": str(data), "SP_PORT": str(port), "PYTHONUTF8": "1", "SP_EXAMPLE": "0"}
-    flags: dict = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
+    flags: dict = {"creationflags": cast(Any, subprocess).CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
     proc = subprocess.Popen([sys.executable, "-m", "backend.server"], cwd=ROOT / "backend", env=env,
                             stdout=log, stderr=subprocess.STDOUT, **flags)
     server = Server(port)

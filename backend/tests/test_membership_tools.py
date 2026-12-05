@@ -12,8 +12,10 @@ the project's folder is not where the chat works.
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from fastapi.testclient import TestClient
@@ -51,7 +53,7 @@ class _GatedApi(mcp.Api):
 
 @pytest.fixture()
 def world(data_root: Path, tmp_path: Path, monkeypatch):
-    make_chat(data_root, "ALPHA", A, [("2026-11-20T10:00:00", "work", "ok")])
+    make_chat(data_root, "ALPHA", A, [("2026-11-20T10:00:00", "work", "ok")], session_ref="session-a")
     (data_root / "projects" / "GAMMA").mkdir(parents=True)
     alpha_dir, beta_dir = tmp_path / "alpha-work", tmp_path / "beta-work"
     (alpha_dir / "sub").mkdir(parents=True)
@@ -60,7 +62,7 @@ def world(data_root: Path, tmp_path: Path, monkeypatch):
         f"project,path\nALPHA,{alpha_dir}\nBETA,{beta_dir}\n", encoding="utf-8")
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: True)
     monkeypatch.setattr(mcp.Translator, "identity", lambda self: {
-        "project": "ALPHA", "agent_id": A, "home": "ALPHA", "members": ["ALPHA", "BETA"], "level": 2})
+        "project": "ALPHA", "agent_id": A, "session_id": "session-a", "identity_source": "process", "home": "ALPHA", "members": ["ALPHA", "BETA"], "level": 2})
     with TestClient(create_app(data_root=data_root, watch=False, run_monitor=False)) as c:
         assert c.post(f"/api/agents/{A}/membership", json={"op": "join", "project": "BETA"}).status_code == 200
         yield mcp.Translator(_GatedApi(c), cwd=str(alpha_dir / "sub")), c, data_root
@@ -169,3 +171,61 @@ def test_the_create_tools_ask_to_repeat_where(world) -> None:
         assert "project" in defs[tool]["inputSchema"]["properties"], tool
     for tool in ("standup_material", "standup_postpone"):
         assert "project" not in defs[tool]["inputSchema"].get("properties", {}), tool
+
+
+
+@pytest.mark.parametrize(("tool", "args", "path"), [
+    ("tasks", {}, "/api/tasks"),
+    ("cores", {}, "/api/cores"),
+    ("pins", {}, "/api/pins"),
+    ("notes", {}, "/api/notes/list"),
+    ("usage", {}, "/api/usage"),
+    ("project", {}, "/api/project"),
+    ("architecture_status", {}, "/api/architecture/status"),
+    ("entrypoint_offer", {"name": "Terminal"}, "/api/entrypoints/similar"),
+    ("entrypoints", {}, "/api/entrypoints/desk"),
+])
+def test_project_reads_default_to_home(world, monkeypatch, tool, args, path) -> None:
+    tr, _c, _root = world
+    who = tr.identity()
+    monkeypatch.setattr(tr, "identity", lambda: {**who, "home": "BETA"})
+    for given, code in (({}, "BETA"), ({"project": "ALPHA"}, "ALPHA")):
+        tr.call(tool, {**args, **given})
+        request = urlsplit(tr.api.calls[-1][1])
+        if tool == "project":
+            assert request.path == f"{path}/{code}"
+        else:
+            assert request.path == path
+            assert parse_qs(request.query)["project"] == [code]
+
+
+def test_rules_resource_uses_the_chat_home(world, monkeypatch) -> None:
+    tr, client, _root = world
+    rule_ids = {}
+    for project in ("ALPHA", "BETA"):
+        response = client.post("/api/rules", json={
+            "project": project, "actor": "operator", "l1": f"Rule in {project}", "status": "active",
+        })
+        assert response.status_code == 201, response.text
+        rule_ids[project] = response.json()["metadata"]["id"]
+
+    who = tr.identity()
+    monkeypatch.setattr(tr, "identity", lambda: {**who, "home": "BETA"})
+    resource, mime_type = tr.read_resource("sp://rules")
+    assert mime_type == "application/json"
+    assert [rule["id"] for rule in json.loads(resource)["rules"]] == [rule_ids["BETA"]]
+
+
+@pytest.mark.parametrize(("tool", "args", "path", "expected"), [
+    ("architecture_status", {}, "/api/architecture/status", {"project": "GAMMA"}),
+    ("entrypoint_offer", {"name": "Terminal"}, "/api/entrypoints/similar", {"similar": []}),
+])
+def test_project_reads_allow_an_existing_non_member_project(world, tool, args, path, expected) -> None:
+    tr, _c, _root = world
+    assert "GAMMA" not in tr.identity()["members"]
+    result = tr.call(tool, {**args, "project": "GAMMA"})
+    assert {key: result[key] for key in expected} == expected
+    method, url, _body = tr.api.calls[-1]
+    request = urlsplit(url)
+    assert method == "GET" and request.path == path
+    assert parse_qs(request.query)["project"] == ["GAMMA"]

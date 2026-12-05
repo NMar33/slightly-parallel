@@ -108,6 +108,34 @@ def test_the_menu_task_gets_the_provisional_title_and_the_flag(env):
     assert hookshared.title_waits(root, OTHER) == []
 
 
+def test_retried_create_restores_a_missing_title_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from backend.csvio import read_rows
+
+    root = tmp_path / "data"
+    _chat(root, [("what breaks in the terminal?", REPLY)])
+    open_wait = titlelib.open_wait
+
+    def fail_once(*args, **kwargs):
+        monkeypatch.setattr(titlelib, "open_wait", open_wait)
+        raise OSError("injected title wait failure")
+
+    monkeypatch.setattr(titlelib, "open_wait", fail_once)
+    body = {"created_date": "2611-16", "created_time": "10:00", "project": "alpha", "agent_id": "operator",
+            "title": "Provisional title", "status": "todo", "description": REPLY,
+            "title_from": "message", "title_source": f"{AGENT}#1/reply"}
+    with TestClient(create_app(data_root=root, watch=False), raise_server_exceptions=False) as c:
+        assert c.post("/api/tasks", json=body).status_code == 500
+        retry = c.post("/api/tasks", json=body)
+        assert retry.status_code == 200 and retry.json()["existing"] is True
+        task_id = retry.json()["metadata"]["id"]
+        assert c.post(f"/api/tasks/{task_id}/update", json={"actor": AGENT, "title": "Given title"}).status_code == 200
+        repeated = c.post("/api/tasks", json=body)
+        assert repeated.status_code == 200 and repeated.json()["metadata"]["title"] == "Given title"
+
+    rows = read_rows(root / hookshared.TITLES_CSV)
+    assert [r["state"] for r in rows if r["task_id"] == task_id] == ["waiting", "agent"]
+
+
 def test_without_the_field_nothing_changes(env):
     c, root = env
     r = c.post("/api/tasks", json={"project": "alpha", "actor": "operator", "title": "Понял: plain",
@@ -264,3 +292,31 @@ def test_the_claude_code_hook_prints_it(env, tmp_path: Path):
     out = hook({**base, "hook_event_name": "UserPromptSubmit", "prompt": "next"})
     assert f"#task-title — the operator made {tid}" in out
     assert "#task-title" not in hook({**base, "hook_event_name": "UserPromptSubmit", "prompt": "more"})
+
+
+def test_a_keyed_title_and_comment_retry_repairs_history_after_the_title_is_set(env, monkeypatch):
+    import errno
+
+    from backend.routers import tasks_extra
+
+    c, root = env
+    tid = _make(c)["id"]
+    endpoint = f"/api/tasks/{tid}/update"
+    body = {"actor": AGENT, "title": "  Terminal focus  ", "comment": "Reproduced twice", "request_id": "title-and-note"}
+
+    def unavailable(*args, **kwargs):
+        raise OSError(errno.ENOSPC, "history storage unavailable")
+
+    with monkeypatch.context() as failed:
+        failed.setattr(tasks_extra, "append_history", unavailable)
+        assert c.post(endpoint, json=body).status_code == 507
+    assert titlelib.state_of(root, tid)["state"] == "agent"
+
+    retry = c.post(endpoint, json=body)
+    assert retry.status_code == 200, retry.text
+    assert _title(c, tid) == "Terminal focus"
+    assert c.get(f"/api/tasks/{tid}").json()["description"].count("Reproduced twice") == 1
+    events = c.get(f"/api/tasks/{tid}/events").json()["events"]
+    assert sum(event["field"] == "comment" for event in events) == 1
+    assert sum(event["field"] == "title" for event in events) == 1
+    assert c.post(endpoint, json={**body, "request_id": "new-title-attempt"}).status_code == 422

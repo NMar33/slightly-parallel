@@ -328,10 +328,14 @@ def test_the_usage_page_counts_the_chats_from_the_log(world) -> None:
 
 def test_the_server_starts_it_only_in_the_served_app(tmp_path: Path, monkeypatch) -> None:
     called: list[Path] = []
+    entered = threading.Event()
+    release = threading.Event()
     done = threading.Event()
 
     def fake(root: Path) -> None:
         called.append(Path(root))
+        entered.set()
+        release.wait(10)
         done.set()
 
     monkeypatch.setattr(server, "_backfill_turn_times", lambda root: None)
@@ -345,7 +349,7 @@ def test_the_server_starts_it_only_in_the_served_app(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(timeauto, "of", lambda app: _Idle())
     monkeypatch.setattr(setup_mod, "ensure_statuslines", lambda root: [])
-    monkeypatch.setattr(server, "_warm_git", lambda store: None)
+    monkeypatch.setattr(server, "_warm_git", lambda *_: None)
     for watch, monitor in ((False, True), (True, False), (False, False)):
         root = tmp_path / f"r{int(watch)}{int(monitor)}"
         root.mkdir()
@@ -356,8 +360,17 @@ def test_the_server_starts_it_only_in_the_served_app(tmp_path: Path, monkeypatch
     served.mkdir()
     import backend.sysmon as sysmon
     monkeypatch.setattr(sysmon, "Monitor", lambda root: _Idle())
-    with TestClient(server.create_app(data_root=served, watch=True, run_monitor=True)):
-        assert done.wait(10)
+    from concurrent.futures import ThreadPoolExecutor
+
+    with TestClient(server.create_app(data_root=served, watch=True, run_monitor=True)) as client:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                assert entered.wait(5)
+                assert pool.submit(client.get, "/api/sessions").result(timeout=5).status_code == 200
+                assert not done.is_set()
+            finally:
+                release.set()
+        assert done.wait(5)
     assert called == [served]
 
 

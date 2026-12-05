@@ -164,7 +164,7 @@ def test_stale_leftovers_are_removed_and_the_operators_data_is_listed(roots):
 def test_the_state_lists_folders_a_failed_restore_left(client, data_root):
     dest = backup.backup_root_for(data_root)
     (dest / "sp-replaced-xyz").mkdir(parents=True)
-    body = client.get("/api/backup").json()
+    body = client.get("/api/backup", headers={"X-SP-Via": ""}).json()
     assert [a["name"] for a in body["kept_aside"]] == ["sp-replaced-xyz"]
 
 
@@ -307,6 +307,6 @@ def test_links_in_the_data_root_are_counted_not_silently_skipped(roots):
 
 
 def test_the_state_shows_how_many_links_are_left_out(client, data_root):
-    assert client.get("/api/backup").json()["source"]["skipped_links"] == 0
+    assert client.get("/api/backup", headers={"X-SP-Via": ""}).json()["source"]["skipped_links"] == 0
     (data_root / "linked").symlink_to(data_root.parent)
-    assert client.get("/api/backup").json()["source"]["skipped_links"] == 1
+    assert client.get("/api/backup", headers={"X-SP-Via": ""}).json()["source"]["skipped_links"] == 1

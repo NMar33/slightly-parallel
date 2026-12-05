@@ -12,7 +12,9 @@ in, a done or archived task.
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
@@ -193,6 +195,42 @@ def test_the_rest_of_the_card_goes_with_it_or_is_let_go_and_said(world) -> None:
     assert head["stack_head_at"], "the next card of the stack became its head"
 
 
+def test_move_drops_a_milestone_link_before_its_view_is_published(world, monkeypatch) -> None:
+    from backend.csvio import read_rows
+
+    c, root = world
+    _level(c, 3)
+    store = c.app.state.store
+    entered, release = Event(), Event()
+    original = store._build_views
+
+    def paused(con):
+        entered.set()
+        assert release.wait(15)
+        return original(con)
+
+    monkeypatch.setattr(store, "_build_views", paused)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        making = workers.submit(c.post, "/api/milestones", json={
+            "project": "ALPHA", "title": "Alpha release", "outcome": "ship", "check": "yes",
+            "target_date": "2026-12-01", "tasks": [TASK],
+        })
+        try:
+            assert entered.wait(5)
+            path = root / "milestone_tasks.csv"
+            link, = [r for r in read_rows(path) if r["task_id"] == TASK]
+            moved = workers.submit(c.post, f"/api/tasks/{TASK}/move",
+                                   json={"agent_id": A, "to": "BETA"}, headers=VIA).result(timeout=4)
+            assert moved.status_code == 200, moved.text
+            assert moved.json()["milestones_dropped"] == [link["milestone_id"]]
+            assert all(r["task_id"] != TASK for r in read_rows(path))
+        finally:
+            release.set()
+        made = making.result(timeout=5)
+        assert made.status_code == 201, made.text
+    assert not store.query("SELECT * FROM milestone_tasks_mutual WHERE task_id = ?", (TASK,))
+
+
 def test_the_story_and_the_evidence_go_with_the_task(world) -> None:
     # The critic of f260b177: story requests and story images carry the
     # project too, and a later delete of A sweeps every row filed under A.
@@ -258,15 +296,53 @@ def test_an_agent_does_not_move_a_think_task(world) -> None:
     assert TASK in _board(c, "ALPHA")
 
 
-def test_a_marked_closed_task_gets_the_moves_own_reason_first(world) -> None:
+def test_a_marked_closed_task_gets_the_moves_own_reason_first_and_the_mark_after(world) -> None:
+    # tk_90c1ba5f: every reason, the most general first.
     c, root = world
     _level(c, 3)
     task = "tk_alpha_cyr"   # done
     assert c.post(f"/api/tasks/{task}/update", json={"actor": "operator", "think": True}).status_code == 200
     before = tree(root)
     r = c.post(f"/api/tasks/{task}/move", json={"agent_id": A, "to": "BETA"}, headers=VIA)
-    assert (r.status_code, r.json()["detail"]) == (409, f"{task} is done or archived: a closed task is not moved")
+    lines = r.json()["detail"].split("\n")
+    assert r.status_code == 409
+    assert lines[0] == f"{task} is done or archived: a closed task is not moved"
+    assert len(lines) == 2 and "«think»" in lines[1] and "moving it to another project" in lines[1]
+    assert [x["code"] for x in r.json()["reasons"]] == ["closed", "think"]
     assert tree(root) == before
+
+
+def test_a_low_level_and_a_foreign_target_are_both_named(world) -> None:
+    c, root = world
+    before = tree(root)
+    r = c.post(f"/api/tasks/{TASK}/move", json={"agent_id": A, "to": "GAMMA"}, headers=VIA)
+    assert r.status_code == 403
+    assert r.json()["detail"] == (
+        f"agent {A} may not move tasks (level 2); the operator raises it to level 3 on the agent card\n"
+        f"agent {A} is not a member of GAMMA; its projects: ALPHA, BETA. The operator adds it on the agent card")
+    assert tree(root) == before
+
+
+def test_a_closed_task_moved_to_its_own_project_hears_both(world) -> None:
+    c, root = world
+    task = "tk_alpha_cyr"   # done, in ALPHA
+    before = tree(root)
+    r = c.post(f"/api/tasks/{task}/move", json={"actor": "operator", "to": "ALPHA"})
+    assert r.status_code == 409
+    assert r.json()["detail"] == (f"{task} is done or archived: a closed task is not moved\n"
+                                  f"{task} is in ALPHA already")
+    assert tree(root) == before
+
+
+def test_no_access_hides_the_tasks_state(world) -> None:
+    # A closed, marked task the agent may not move: the level alone, nothing
+    # about the task (no access ends the answer).
+    c, _root = world
+    task = "tk_alpha_cyr"
+    assert c.post(f"/api/tasks/{task}/update", json={"actor": "operator", "think": True}).status_code == 200
+    r = c.post(f"/api/tasks/{task}/move", json={"agent_id": A, "to": "ALPHA"}, headers=VIA)
+    assert (r.status_code, r.json()["detail"]) == (
+        403, f"agent {A} may not move tasks (level 2); the operator raises it to level 3 on the agent card")
 
 
 def test_no_access_comes_before_a_closed_task(world) -> None:
@@ -294,3 +370,97 @@ def test_the_operator_moves_a_think_task_and_the_mark_goes_with_it(world) -> Non
     assert r.status_code == 200, r.text
     row = c.get(f"/api/tasks/{TASK}").json()["metadata"]
     assert row["project"] == "BETA" and row["think_at"] == mark and row["think_by"] == "operator"
+
+
+def test_the_operator_moves_home_and_replaces_the_projects_in_one_request(world) -> None:
+    c, _root = world
+    assert c.post(f"/api/tasks/{TASK}/update", json={"projects": "ALPHA,GAMMA"}).status_code == 200
+    reply = c.post(f"/api/tasks/{TASK}/move", json={
+        "to": "BETA", "projects": "BETA", "projects_from": {"project": "ALPHA", "projects": "GAMMA, ALPHA"},
+    })
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["projects"] == "BETA"
+    assert TASK in _board(c, "BETA")
+    assert TASK not in _board(c, "ALPHA")
+    assert TASK not in _board(c, "GAMMA")
+    assert any(
+        (event["field"], event["old_value"], event["new_value"]) == ("projects", "ALPHA,GAMMA", "BETA")
+        for event in _events(c, TASK)
+    )
+
+
+@pytest.mark.parametrize("projects", ["", "ALPHA", "BETA,UNKNOWN", ["BETA"]])
+def test_invalid_projects_leave_a_home_move_untouched(world, projects) -> None:
+    c, root = world
+    before = tree(root)
+    reply = c.post(f"/api/tasks/{TASK}/move", json={
+        "to": "BETA", "projects": projects, "projects_from": {"project": "ALPHA", "projects": ""},
+    })
+    assert reply.status_code == 422, reply.text
+    assert tree(root) == before
+
+
+def test_an_agent_cannot_supply_projects_when_moving_a_task(world) -> None:
+    c, root = world
+    _level(c, 3)
+    before = tree(root)
+    reply = c.post(f"/api/tasks/{TASK}/move", json={
+        "to": "BETA", "projects": "BETA,GAMMA", "agent_id": A,
+        "projects_from": {"project": "ALPHA", "projects": ""},
+    }, headers=VIA)
+    assert reply.status_code == 403, reply.text
+    assert tree(root) == before
+
+
+def test_project_choices_do_not_change_a_closed_task(world) -> None:
+    c, root = world
+    assert c.post(f"/api/tasks/{TASK}/update", json={"status": "done", "projects": "ALPHA,GAMMA"}).status_code == 200
+    before = tree(root)
+    reply = c.post(f"/api/tasks/{TASK}/move", json={
+        "to": "BETA", "projects": "BETA", "projects_from": {"project": "ALPHA", "projects": "GAMMA, ALPHA"},
+    })
+    assert reply.status_code == 409, reply.text
+    assert "closed task is not moved" in reply.text
+    assert tree(root) == before
+
+
+@pytest.mark.parametrize("other_edit", ["membership", "home"])
+def test_home_change_refuses_an_outdated_project_selection(world, other_edit) -> None:
+    c, root = world
+    assert c.post(f"/api/tasks/{TASK}/update", json={"projects": "ALPHA,BETA"}).status_code == 200
+    opened = {"project": "ALPHA", "projects": "ALPHA,BETA"}
+    if other_edit == "membership":
+        assert c.post(f"/api/tasks/{TASK}/update", json={"projects": "ALPHA,BETA,GAMMA"}).status_code == 200
+    else:
+        assert c.post(f"/api/tasks/{TASK}/move", json={"to": "GAMMA"}).status_code == 200
+    before = tree(root)
+
+    reply = c.post(f"/api/tasks/{TASK}/move", json={
+        "to": "BETA", "projects": "BETA", "projects_from": opened,
+    })
+    assert reply.status_code == 409, reply.text
+    assert "projects changed" in reply.text
+    assert tree(root) == before
+
+
+def test_membership_update_refuses_an_outdated_project_selection(world) -> None:
+    c, root = world
+    assert c.post(f"/api/tasks/{TASK}/update", json={"projects": "ALPHA,BETA,GAMMA"}).status_code == 200
+    before = tree(root)
+
+    reply = c.post(f"/api/tasks/{TASK}/update", json={
+        "projects": "ALPHA", "title": "An edit that must not land",
+        "projects_from": {"project": "ALPHA", "projects": "ALPHA,BETA"},
+    })
+    assert reply.status_code == 409, reply.text
+    assert "projects changed" in reply.text
+    assert tree(root) == before
+
+
+def test_replacing_projects_requires_the_previous_membership(world) -> None:
+    c, root = world
+    before = tree(root)
+    reply = c.post(f"/api/tasks/{TASK}/move", json={"to": "BETA", "projects": "BETA"})
+    assert reply.status_code == 422, reply.text
+    assert "projects_from" in reply.text
+    assert tree(root) == before

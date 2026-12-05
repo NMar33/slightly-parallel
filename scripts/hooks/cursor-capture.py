@@ -160,7 +160,7 @@ def handle(payload: dict, data_root: Path, project: str) -> dict:
         cap.note_origin(TOOL, conversation, cwd, helper_kind=kind, helper_of=parent, helper_of_by=by)
         _load_beside("claude-code-capture").write_breadcrumb(
             str(data_root), project, conversation, cwd, tool=TOOL, agent_id=agent)
-        cap.open_turn(prompt)
+        cap.open_turn(prompt, session_ref=conversation)
         return ALLOW
     if event == "afterAgentResponse":
         text = first_text(payload, "text", "response", "message", "last_assistant_message")
@@ -223,4 +223,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from capture import timed_hook
+
+    sys.exit(timed_hook(main, "cursor"))

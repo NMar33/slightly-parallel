@@ -23,7 +23,7 @@ import re
 import sys
 import threading
 import time
-from collections import deque
+from collections import Counter, deque
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -38,14 +38,23 @@ SLOW_REBUILD_MS = 2000
 
 STARTED_AT = time.time()
 EXTRA_FIELDS = ("method", "path", "status", "ms", "etag", "client", "why",
-                "rss_mb", "peak_mb", "threads", "open_files")
+                "rss_mb", "peak_mb", "threads", "open_files", "profile", "python_threads", "child_processes", "asyncio_tasks", "growing")
 
 _ID = re.compile(r"/(?:[a-z]{2,3}_[0-9a-f]{6,}|cc-[0-9a-f]{6,}|ses_[0-9a-f]{6,})(?=/|$)")
 
 
-# A secret in a URL stays out of the log: uvicorn names every socket it
-# accepts with its query, and the terminal's carries its token.
-_SECRET = re.compile(r"((?:token|sp_token)=)[^&\s\"']+", re.IGNORECASE)
+def _query_key(name: str) -> str:
+    """Match the ASCII key that the server sees after URL decoding."""
+    return "".join(
+        f"(?:{re.escape(char)}|%{ord(char):02x}|%{ord(char.upper()):02x})"
+        for char in name
+    )
+
+
+# Uvicorn logs the original URL; the query name can include percent escapes.
+_TOKEN_KEY = _query_key("token")
+_SP_TOKEN_KEY = _query_key("sp_token")
+_SECRET = re.compile(rf"((?:{_TOKEN_KEY}|{_SP_TOKEN_KEY})=)[^&\s\"']+", re.IGNORECASE)
 
 
 def redact(text: str) -> str:
@@ -74,9 +83,9 @@ class RingHandler(logging.Handler):
             for k in EXTRA_FIELDS:
                 v = getattr(record, k, None)
                 if v is not None:
-                    row[k] = v
+                    row[k] = redact(v) if isinstance(v, str) else v
             if record.exc_info and record.exc_info[1] is not None:
-                row["exc"] = f"{type(record.exc_info[1]).__name__}: {record.exc_info[1]}"
+                row["exc"] = redact(f"{type(record.exc_info[1]).__name__}: {record.exc_info[1]}")
             with self._lock_:
                 self.records.append(row)
         except Exception:  # noqa: BLE001 — a log line must never raise
@@ -108,10 +117,28 @@ class JsonFormatter(logging.Formatter):
         for k in EXTRA_FIELDS:
             v = getattr(record, k, None)
             if v is not None:
-                payload[k] = v
+                payload[k] = redact(v) if isinstance(v, str) else v
         if record.exc_info:
-            payload["exc"] = self.formatException(record.exc_info)
+            payload["exc"] = redact(self.formatException(record.exc_info))
         return json.dumps(payload, ensure_ascii=False)
+
+
+class _RedactingFormatter(logging.Formatter):
+    def __init__(self, formatter: logging.Formatter | None) -> None:
+        super().__init__()
+        self.formatter = formatter or logging.Formatter()
+
+    def format(self, record: logging.LogRecord) -> str:
+        return redact(self.formatter.format(record))
+
+
+def protect_uvicorn_logs() -> None:
+    # Uvicorn installs its own handlers. Keep its access formatter's structured
+    # arguments and mask the finished line before it reaches stdout or stderr.
+    for name in ("uvicorn", "uvicorn.error", "uvicorn.access", "uvicorn.asgi"):
+        for handler in logging.getLogger(name).handlers:
+            if not isinstance(handler.formatter, _RedactingFormatter):
+                handler.setFormatter(_RedactingFormatter(handler.formatter))
 
 
 RING = RingHandler()
@@ -150,6 +177,57 @@ def process_memory() -> dict[str, Any]:
     return out
 
 
+RESOURCE_EVERY_S = 60
+# Minimum total growth over two consecutive increases.
+RESOURCE_GROWTH = {"threads": 8, "open_files": 8, "child_processes": 4, "asyncio_tasks": 8, "rss_mb": 64}
+
+
+def resource_sample(asyncio_tasks: int) -> dict[str, Any]:
+    import psutil
+
+    sample = process_memory()
+    prefixes = ("pty", "asyncio", "AnyIO", "Thread", "MainThread", "sysmon", "sp-ultralog")
+    groups = Counter(next((p for p in prefixes if t.name.startswith(p)), "other") for t in threading.enumerate())
+    if "sp-ultralog" in groups:
+        groups["ultra"] = groups.pop("sp-ultralog")
+    try:
+        children = len(psutil.Process().children())
+    except psutil.Error:
+        children = None
+    sample.update(sampled_at=time.time(), python_threads=dict(groups), child_processes=children,
+                  asyncio_tasks=asyncio_tasks)
+    return sample
+
+
+def record_resources(history: deque, sample: dict[str, Any]) -> None:
+    from . import ultralog
+
+    history.append(sample)
+    growing = []
+    if len(history) == 3:
+        for key, threshold in RESOURCE_GROWTH.items():
+            first, mid, last = (row[key] for row in history)
+            if None not in (first, mid, last) and first < mid < last and last - first >= threshold:
+                growing.append(key)
+    logging.getLogger("sp.resources").log(logging.WARNING if growing else logging.INFO,
+                                          "server resources", extra={**sample, "growing": growing})
+    ultralog.emit("resources", source="server_minute", **sample, growing=growing)
+
+
+def thread_stacks() -> list[dict[str, Any]]:
+    """Code locations in this interpreter. Keep source text, locals and absolute paths out."""
+    names = {t.ident: t.name for t in threading.enumerate()}
+    rows = []
+    for ident, frame in sys._current_frames().items():
+        stack = []
+        while frame is not None:
+            stack.append({"file": os.path.basename(frame.f_code.co_filename),
+                          "line": frame.f_lineno, "function": frame.f_code.co_name})
+            frame = frame.f_back
+        rows.append({"id": ident, "name": names.get(ident, "unknown"), "stack": stack})
+    return rows
+
+
 def note_memory() -> dict[str, Any]:
     """One line in the log with the process's memory: kept in the rotating
     file, so a report after a restart still has the hours before it. A
@@ -163,6 +241,20 @@ def note_memory() -> dict[str, Any]:
         f"memory {m['rss_mb']:.0f} MB, peak {m['peak_mb']:.0f} MB" + (f" (+{jump:.0f} MB)" if why == "jump" else ""),
         extra={**m, **({"why": why} if why else {})},
     )
+    from . import ultralog
+    if ultralog.enabled():
+        try:
+            import psutil
+        except ImportError:
+            ultralog.emit("resources", **m)
+        else:
+            try:
+                process = psutil.Process()
+                cpu = process.cpu_times()
+                ultralog.emit("resources", **m, cpu_user_s=cpu.user, cpu_system_s=cpu.system,
+                              system_cpu_pct=psutil.cpu_percent())
+            except (OSError, psutil.Error):
+                ultralog.emit("resources", **m)
     _last_rss = m["rss_mb"]
     return m
 
@@ -184,8 +276,9 @@ def log_dir() -> Path:
 
 def install(*, file: bool = True) -> None:
     """Wire the root logger once: the ring, the rotating file, warnings to
-    stdout. Safe to call again; it does nothing the second time."""
+    stdout. On repeat, also protect any handlers Uvicorn has set up since."""
     global LOG_FILE
+    protect_uvicorn_logs()
     root = logging.getLogger()
     if any(getattr(h, "_sp_logbook", False) for h in root.handlers):
         return
@@ -327,6 +420,9 @@ def text(summary: dict[str, Any], tail: list[dict[str, Any]]) -> str:
         "",
         f"{'n':>6} {'p50 ms':>7} {'max ms':>7} {'errors':>6}  path",
     ]
+    if ultra := s.get("ultra_log"):
+        from .ultralog import describe
+        out.insert(5, describe(ultra))
     for p in s["requests"]["by_path"]:
         out.append(f"{p['n']:>6} {p['p50_ms']:>7} {p['max_ms']:>7} {p['errors']:>6}  {p['path']}")
     if s["load_errors"]:

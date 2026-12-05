@@ -5,7 +5,7 @@ import { OPERATOR_ACTOR } from '../project/types'
 
 /**
  * Publish: the cards the operator kept with #publish in a chat, and the
- * documents he makes from them (docs/publish.md, routers/publish.py). The
+ * documents he makes from them (the Publish API, routers/publish.py). The
  * wire shapes, the reads, the operator's writes, and the pure helpers the
  * page draws with. Every route is under /api/publishing; /api/publish is
  * the kept entity's own list and is not read here.

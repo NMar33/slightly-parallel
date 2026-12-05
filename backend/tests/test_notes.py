@@ -6,6 +6,8 @@ and the identity the tools stamp."""
 
 from __future__ import annotations
 
+import base64
+import errno
 import json
 import struct
 from pathlib import Path
@@ -13,7 +15,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import mcp
+from backend import csvio, mcp
 from backend import notelib as N
 from backend import server as _server
 from backend.csvio import read_rows
@@ -90,6 +92,101 @@ def _write(tr: mcp.Translator, task: str, **more) -> dict:
     return tr.call("note_write", {"text": BODY.replace("tk_TASK", task), "kind": "actions", "task_id": task, **more})
 
 
+@pytest.mark.parametrize(("action", "ledger"), [
+    ("write", "notes.csv"),
+    ("write-with-image", "note_versions.csv"),
+    ("comments", "note_comments.csv"),
+    ("marks", "note_marks.csv"),
+    ("images", "note_images.csv"),
+    ("archive", "notes.csv"),
+])
+@pytest.mark.parametrize("fault", ["encoding", "io"])
+def test_note_write_classifies_csv_read_failures(env, monkeypatch, action, ledger, fault):
+    tr, c, root, task, _who = env
+    note_id = _write(tr, task)["id"]
+    image = {"data_base64": base64.b64encode(_png()).decode("ascii"), "name": "image.png"}
+    headers = {mcp.VIA_HEADER: mcp.VIA_VALUE}
+    if action in ("write", "write-with-image"):
+        url = "/api/notes/write"
+        body = {"project": "alpha", "agent_id": AGENT, "text": "# New note", "kind": "actions"}
+        if action == "write-with-image":
+            body["images"] = [image]
+    else:
+        url = f"/api/notes/{note_id}/{action}"
+        if action == "images":
+            body = {"agent_id": AGENT, **image}
+        else:
+            headers = {}
+            item = next(it for it in N.parse(note_id, BODY)["items"] if it["type"] == "check")
+            body = {
+                "archive": {},
+                "comments": {"text": "feedback", "request_id": "feedback-1"},
+                "marks": {"kind": "tick", "item": item["id"], "value": True},
+            }[action]
+    path = root / ledger
+    if not path.exists():
+        path.write_bytes(b"id\n")
+    if fault == "encoding":
+        path.write_bytes(path.read_bytes() + b"\xff\n")
+    else:
+        def read_fault(target, *args, **kwargs):
+            if target == path:
+                raise OSError(errno.EIO, "injected read error")
+            return open(target, *args, **kwargs)
+
+        monkeypatch.setattr(csvio, "open", read_fault, raising=False)
+    before = snapshot(root)
+    source = path.read_bytes()
+
+    result = c.post(url, json=body, headers=headers)
+
+    assert result.status_code == (409 if fault == "encoding" else 503), result.text
+    detail = result.json()["detail"]
+    assert ledger in detail
+    assert ("invalid UTF-8" if fault == "encoding" else "cannot be read") in detail
+    assert "codec" not in detail and "injected" not in detail
+    assert path.read_bytes() == source
+    assert snapshot(root) == before
+
+
+@pytest.mark.parametrize(("ledger", "revision"), [
+    ("notes.csv", False),
+    ("note_versions.csv", False),
+    ("note_versions.csv", True),
+    ("note_images.csv", False),
+    ("note_images.csv", True),
+])
+def test_note_append_tail_failure_keeps_its_files(env, monkeypatch, ledger, revision):
+    _tr, c, root, _task, _who = env
+    image = {"data_base64": base64.b64encode(_png()).decode("ascii"), "name": "seed.png"}
+    headers = {mcp.VIA_HEADER: mcp.VIA_VALUE}
+    seed = c.post("/api/notes/write", json={
+        "project": "alpha", "agent_id": AGENT, "text": "# Seed", "kind": "actions", "images": [image],
+    }, headers=headers)
+    assert seed.status_code == 200, seed.text
+    note_id = seed.json()["id"]
+    path = root / ledger
+    before = snapshot(root)
+
+    def fail_tail(target, mode="r", *args, **kwargs):
+        if target == path and mode == "rb":
+            raise OSError(errno.EIO, "injected tail read error")
+        return open(target, mode, *args, **kwargs)
+
+    monkeypatch.setattr(csvio, "open", fail_tail, raising=False)
+    upload = {"data_base64": base64.b64encode(_png(w=9)).decode("ascii"), "name": "change.png"}
+    body = {"project": "alpha", "agent_id": AGENT, "text": "# Change",
+            "kind": "actions", "images": [upload]}
+    if revision:
+        body["id"] = note_id
+
+    result = c.post("/api/notes/write", json=body, headers=headers)
+
+    assert result.status_code == 503, result.text
+    assert f"{ledger} cannot be read" in result.json()["detail"]
+    assert snapshot(root) == before
+
+
 def test_hash_matches_the_page() -> None:
     # The same vectors the frontend's render/model test holds.
     assert N.hash_of("hello") == "4f9f2cab"
@@ -100,6 +197,7 @@ def test_a_note_is_written_through_the_tool_with_its_chat_and_task(env) -> None:
     tr, c, root, task, _who = env
     out = _write(tr, task)
     nid = out["id"]
+    assert out["reply_instruction"] == f"Include note ID {nid} in your reply to the operator."
     assert nid.startswith("nt_") and out["version"] == 1 and out["kind"] == "actions"
     assert out["title"] == "Release checklist"
     assert out["open"] == {"to_tick": 2, "ticked": 1, "to_answer": 1, "answered": 0, "to_copy": 0, "copies": 1}
@@ -142,6 +240,7 @@ def test_marks_survive_a_new_version_for_items_that_did_not_change(env) -> None:
     with pytest.raises(mcp.ApiError, match="is at v1 now, not v3"):
         tr.call("note_write", {"id": nid, "text": text2, "kind": "actions", "base": 3})
     out = tr.call("note_write", {"id": nid, "text": text2, "kind": "actions", "base": 1})
+    assert out["reply_instruction"] == f"Include note ID {nid} in your reply to the operator."
     assert out["version"] == 2
     assert out["open"]["to_tick"] == 1 and out["open"]["answered"] == 1
     full = c.get(f"/api/notes/{nid}/full").json()
@@ -311,7 +410,7 @@ def test_shapes_an_agent_sends_wrong_are_refused_before_a_request(env) -> None:
         ({"text": "# x"}, "kind is required"),
         ({"text": "# x", "kind": "plan", "images": "a.png"}, "images is a list"),
         ({"text": "# x", "kind": "plan", "images": [{"path": str(root / "nothere.png")}]}, "is not a file"),
-        ({"text": "# x", "kind": "plan", "base": True}, "base is the version number"),
+        ({"text": "# x", "kind": "plan", "base": True}, "base is an integer, not a boolean"),
         ({"text": "# x", "kind": "plan", "task_id": [task]}, "task_id is text"),
     ]:
         with pytest.raises(mcp.ApiError, match=says):

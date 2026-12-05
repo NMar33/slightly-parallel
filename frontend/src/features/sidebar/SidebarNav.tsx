@@ -4,6 +4,7 @@ import { ChevronDown, EyeOff, Settings2 } from 'lucide-react'
 import { CATALOG_BY_KEY, type NavEntry } from './catalog'
 import { HIDDEN_GROUP, toggleFold, type Layout } from './layout'
 import { update, useSidebarLayout } from './store'
+import { waitingCount } from '../../lib/waitingMessages'
 import { t, tn } from '../../i18n/scope/shell'
 
 /**
@@ -32,11 +33,12 @@ function sectionsOf(layout: Layout): Section[] {
 }
 
 export function SidebarNav({
-  collapsed, layout: given, inert,
+  collapsed, layout: given, inert, messagesWaiting = 0,
 }: {
   collapsed: boolean
   layout?: Layout
   inert?: boolean
+  messagesWaiting?: number
 }) {
   const live = useSidebarLayout()
   const layout = given ?? live
@@ -91,7 +93,7 @@ export function SidebarNav({
               </button>
             )}
             {!folded && s.entries.map((e) => (
-              <SidebarLink key={e.key} entry={e} collapsed={collapsed} muted={s.hidden} />
+              <SidebarLink key={e.key} entry={e} collapsed={collapsed} muted={s.hidden} waiting={e.key === '/messages' ? messagesWaiting : 0} />
             ))}
           </div>
         )
@@ -111,23 +113,29 @@ export function SidebarNav({
   )
 }
 
-function SidebarLink({ entry, collapsed, muted }: { entry: NavEntry; collapsed: boolean; muted: boolean }) {
+function SidebarLink({ entry, collapsed, muted, waiting }: { entry: NavEntry; collapsed: boolean; muted: boolean; waiting: number }) {
   const Icon = entry.icon
   const rest = muted ? 'text-tertiary hover:bg-hover hover:text-primary' : 'text-secondary hover:bg-hover hover:text-primary'
   return (
     <NavLink
       to={entry.to ?? entry.key}
       end={entry.end}
-      title={collapsed ? entry.label : undefined}
+      title={collapsed ? [entry.label, waiting > 0 ? waitingCount(waiting) : ''].filter(Boolean).join(' · ') : undefined}
+      aria-description={waiting ? waitingCount(waiting) : undefined}
       aria-label={collapsed ? entry.label : undefined}
       className={({ isActive }) =>
-        `flex items-center h-32 rounded-input text-13 transition-colors duration-fast ease-out
+        `relative flex items-center h-32 rounded-input text-13 transition-colors duration-fast ease-out
          ${collapsed ? 'justify-center w-32 mx-auto' : 'gap-8 px-8'}
          ${isActive ? 'bg-hover text-primary' : rest}`
       }
     >
       <Icon size={16} aria-hidden="true" className="shrink-0" />
       {!collapsed && <span className="truncate">{entry.label}</span>}
+      {waiting > 0 && (
+        <span aria-hidden="true" className={`shrink-0 rounded-full px-4 text-10 tabular-nums text-[var(--status-amber)] bg-surface ${collapsed ? 'absolute right-0 top-0' : 'ml-auto'}`}>
+          {waiting}
+        </span>
+      )}
     </NavLink>
   )
 }

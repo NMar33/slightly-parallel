@@ -89,8 +89,8 @@ export function useDayPlan({ tasks, setTasks, patchMany, bump }: {
     const writes = rows.map((t) => ({ id: t.id, patch: { today_on: carry.includes(t.id) ? today : '' } }))
     closeCarry()
     if (await patchMany(writes)) return
-    const carried = carry.length ? `${carry.length} planned for today` : ''
-    const gone = letGo.length ? `${letGo.length} dropped` : ''
+    const carried = carry.length ? t('{n} planned for today', { n: carry.length }) : ''
+    const gone = letGo.length ? t('{n} dropped', { n: letGo.length }) : ''
     toast.success([carried, gone].filter(Boolean).join(', '), {
       action: { label: t('Undo'), onClick: () => void patchMany(before) },
     })

@@ -38,22 +38,32 @@ import logging
 import os
 import re
 import secrets
-import signal
-import struct
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
+from functools import partial
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
-from anyio import from_thread as anyio_from_thread
+from anyio import CapacityLimiter, to_thread
+from fastapi import APIRouter, Body, Depends, FastAPI, HTTPException, Query, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import JSONResponse
 
-from .. import app_settings, conpty, termlib, termlog, timeauto
+from .. import request_profile
+from .. import (
+    app_settings, codexdelivery, conpty, draftdelivery, msgdeliver, notelib,
+    terminal_diagnostics, terminal_limit, termlib, termlog, timeauto,
+)
 from ..config import Settings
 from ..db import ViewStore
-from .deps import foreign_origin, get_store, not_found, operator_only, to_int
+from ..terminal_hub import (
+    MAX_TERMINAL_VIEWS, PLAIN_POLL_CACHE_S, TerminalHub, _NoScreen, _TooMany, _cfg, _confirm_folder, _group_or_422,
+    _pending as _pending, _resume_agent, _resume_of, _resume_revision,
+)
+from ..terminal_pty import PtySession, WinPtySession, _size
+from .deps import foreign_origin, get_read_store, get_store, not_found, operator_only, to_int
 
 log = logging.getLogger("sp.terminal")
 
@@ -67,7 +77,6 @@ TMUX_PANE_RESIZE_POLL_S = 0.015
 # The folder rule moved to termlib; the old name stays for its callers.
 resolve_terminal_cwd = termlib.resolve_cwd
 
-_MAX_SESSIONS = 32
 # What a terminal asks the screen (who are you, where is the cursor): kept
 # out of a replay, or the new screen answers into the shell as if typed.
 _QUERIES = re.compile(rb"\x1b\[[>=?]?[0-9;]*c|\x1b\[[56]n")
@@ -84,21 +93,11 @@ if os.name == "nt":  # pragma: no cover — Windows
     SUPPORTED = conpty.available()
     UNSUPPORTED = conpty.MISSING
 else:
-    import fcntl
-    import pty
     import termios
     SUPPORTED = True
     UNSUPPORTED = ""
 #: The socket's close reason when there is no terminal here (4403).
 UNSUPPORTED_WS = "the terminal needs pywinpty"
-
-#: The pty's size limits: a Unix winsize and a Windows COORD are 16-bit.
-_MAX_ROWS, _MAX_COLS = 500, 1000
-
-
-def _size(cols: int, rows: int) -> tuple[int, int]:
-    return min(max(cols, 1), _MAX_COLS), min(max(rows, 1), _MAX_ROWS)
-
 
 def _wait_for_tmux_pane_size(root: Path, sid: str, size: tuple[int, int], deadline: float) -> None:
     """The client and tmux grid can resize before the tty that signals the shell."""
@@ -127,197 +126,14 @@ def _wait_for_tmux_pane_size(root: Path, sid: str, size: tuple[int, int], deadli
         os.close(fd)
 
 
-# The pumps' own threads. Each open terminal holds one in a blocking read for
-# as long as it lives; in the default executor about eight idle terminals
-# took every thread asyncio.to_thread uses, and the server stalled.
-# Sized from the caps below: every plain terminal and every tmux view can
-# hold one read at once.
-_PTY_READS = ThreadPoolExecutor(max_workers=_MAX_SESSIONS * 5, thread_name_prefix="pty")
-
-# Set by build_router: closes every pty the router holds. Called at
-# shutdown, so no thread is left blocked in a read of a shell still open
-# (the pool joins its threads at exit, and the server would hang there).
-# The pool itself stays: a test client starts and stops the app many
-# times in one process, and a pump must still find a thread afterwards.
-_close_all: "Callable[[], None] | None" = None
 
 
-def close_all() -> None:
-    if _close_all is not None:
-        _close_all()
-
-
-async def _read_pty(fd: int) -> bytes:
-    """The next output of a pty, read on the pumps' own threads."""
-    return await asyncio.get_running_loop().run_in_executor(_PTY_READS, os.read, fd, 8192)
-
-
-async def _read_session(session: "PtySession") -> bytes:
-    """The next output of a terminal (either kind of pty), on the pumps' threads."""
-    return await asyncio.get_running_loop().run_in_executor(_PTY_READS, session.read_chunk)
-
-
-class PtySession:
-    """One pty the server holds: a shell (plain) or a tmux client (tmux)."""
-
-    def __init__(self, session_id: str, argv: list[str], cwd: str, cols: int, rows: int, env: dict[str, str]):
-        self.session_id = session_id
-        # Built before the fork: the child of a threaded server only chdirs
-        # and execs, it does not touch os.environ.
-        full_env = {**os.environ, **env}
-        pid, fd = pty.fork()
-        if pid == 0:  # child
-            try:
-                os.chdir(cwd)
-            except OSError:
-                pass
-            try:
-                os.execvpe(argv[0], argv, full_env)
-            finally:
-                # The exec failed (no such shell, no tmux): this child is a copy
-                # of the server and must end here, whatever happened.
-                os._exit(127)
-        self.pid = pid
-        self.fd = fd
-        self.resize(cols, rows)
-        self.buffer = bytearray()  # recent output, replayed on reconnect
-        self.subscribers: set[WebSocket] = set()
-        self.pump_task: asyncio.Task | None = None
-        self.type_task: asyncio.Task | None = None
-        self.last_output = time.time()
-        self.closed = False
-
-    def read_chunk(self) -> bytes:
-        """The next output, blocking (a pump thread); b"" or OSError at the end."""
-        return os.read(self.fd, 8192)
-
-    def in_raw_mode(self) -> bool:
-        """True once the Unix client's terminal input mode has been set."""
-        try:
-            return not (termios.tcgetattr(self.fd)[3] & termios.ICANON)
-        except (OSError, termios.error):
-            return False
-
-    def foreground(self) -> str:
-        return termlib.foreground_of_fd(self.fd)
-
-    def resize(self, cols: int, rows: int) -> None:
-        # The pty takes 16-bit sizes: past them struct.pack raised after the
-        # fork, and the shell lived on with no owner.
-        cols, rows = _size(cols, rows)
-        winsize = struct.pack("HHHH", rows, cols, 0, 0)
-        try:
-            fcntl.ioctl(self.fd, termios.TIOCSWINSZ, winsize)
-        except OSError:
-            pass
-
-    def write(self, data: bytes) -> None:
-        if self.closed:
-            return
-        try:
-            os.write(self.fd, data)
-        except OSError:
-            pass
-
-    def alive(self) -> bool:
-        try:
-            return os.waitpid(self.pid, os.WNOHANG) == (0, 0)
-        except ChildProcessError:
-            return False
-
-    def close(self) -> None:
-        """Once only. Kill the child and reap it (off this thread: a zombie per
-        closed view otherwise). The fd is closed by whoever reads it, when its
-        read returns — closed under a read, its number could go to the next pty
-        and the stale read would swallow that terminal's output."""
-        if self.closed:
-            return
-        self.closed = True
-        try:
-            os.kill(self.pid, signal.SIGKILL)
-        except OSError:
-            pass
-
-        def reap(pid: int = self.pid) -> None:
-            try:
-                os.waitpid(pid, 0)
-            except ChildProcessError:
-                pass
-        threading.Thread(target=reap, daemon=True).start()
-        if self.pump_task is None or self.pump_task.done():
-            self.release()
-
-    def release(self) -> None:
-        """Close the fd, once, when nothing reads it any more."""
-        if self.fd < 0:
-            return
-        fd, self.fd = self.fd, -1
-        try:
-            os.close(fd)
-        except OSError:
-            pass
-
-
-class WinPtySession(PtySession):
-    """A plain terminal on Windows: the same session (buffer, views, pump),
-    its pty a ConPTY (conpty.py). There is no fd: ``fd`` stays -1, and the
-    pump reads through ``read_chunk``."""
-
-    def __init__(self, session_id: str, argv: list[str], cwd: str, cols: int, rows: int, env: dict[str, str],
-                 module: Any = None):
-        self.session_id = session_id
-        cols, rows = _size(cols, rows)
-        self.con = conpty.ConPty(argv, cwd, cols, rows, {**os.environ, **env}, module=module)
-        self.pid = self.con.pid
-        self.fd = -1
-        self.buffer = bytearray()
-        self.subscribers: set[WebSocket] = set()
-        self.pump_task: asyncio.Task | None = None
-        self.type_task: asyncio.Task | None = None
-        self.last_output = time.time()
-        self.closed = False
-
-    def read_chunk(self) -> bytes:
-        return self.con.read()
-
-    def foreground(self) -> str:
-        return self.con.foreground()
-
-    def resize(self, cols: int, rows: int) -> None:
-        self.con.resize(*_size(cols, rows))
-
-    def write(self, data: bytes) -> None:
-        if not self.closed:
-            self.con.write(data)
-
-    def alive(self) -> bool:
-        return self.con.alive()
-
-    def close(self) -> None:
-        """Once only: the shell and its whole tree end, a blocked read wakes;
-        the pseudo console goes when nothing reads it (release)."""
-        if self.closed:
-            return
-        self.closed = True
-        self.con.kill()
-        if self.pump_task is None or self.pump_task.done():
-            self.release()
-
-    def release(self) -> None:
-        self.con.release()
-
-
-def open_pty(session_id: str, argv: list[str], cwd: str, cols: int, rows: int, env: dict[str, str]) -> PtySession:
+def open_pty(session_id: str, argv: list[str], cwd: str, cols: int, rows: int, env: dict[str, str], *,
+             strict_cwd: bool = False) -> PtySession:
     """A pty of this system's kind running `argv`."""
-    kind = WinPtySession if os.name == "nt" else PtySession
-    return kind(session_id, argv, cwd, cols, rows, env)
-
-
-def _cfg(data_root: Path) -> dict[str, Any]:
-    try:
-        return app_settings.load(data_root)
-    except Exception:  # noqa: BLE001 — a bad settings file must not open a shell
-        return app_settings.defaults()
+    if os.name == "nt":
+        return WinPtySession(session_id, argv, cwd, cols, rows, env)
+    return PtySession(session_id, argv, cwd, cols, rows, env, strict_cwd=strict_cwd)
 
 
 def enabled(request_app: Any) -> bool:
@@ -366,6 +182,13 @@ def _operator_page(headers: Any, app: Any) -> bool:
     return has_operator_cookie(dict(headers.raw), app)
 
 
+def _private_read(request: Request, response: Response, what: str) -> None:
+    _guard(request)
+    if not _operator_page(request.headers, request.app):
+        raise HTTPException(status_code=403, detail=f"only the operator's pages read {what}")
+    response.headers["Cache-Control"] = "no-store"
+
+
 def _need_on(request: Request) -> None:
     _guard(request)
     if not SUPPORTED:
@@ -379,170 +202,39 @@ def _tmux_503(exc: "termlib.TmuxError", what: str) -> HTTPException:
     return HTTPException(status_code=503, detail=f"{exc}: {what} Try again in a moment.")
 
 
-def _group_or_422(root: Path, value: Any, project: str) -> str:
-    """Resolve a group allowed for this terminal's project, or "" for no group."""
-    gid = str(value or "")
-    if not gid:
-        return ""
-    group = next((g for g in termlib.groups(root) if g.get("id") == gid), None)
-    if group is None:
-        raise HTTPException(status_code=422, detail=f"no group {gid}")
-    if "project" in group and group["project"] != project:
-        raise HTTPException(status_code=422, detail="the tab group belongs to another project")
-    return gid
+def _run_plain(session: PtySession, pending: str, *, enter: bool) -> None:
+    """On the event loop: read the shell and type its claimed command once."""
+    if session.closed:
+        return
+    if session.pump_task is None or session.pump_task.done():
+        session.pump_task = asyncio.create_task(_pump(session))
+    if not pending or session.type_task is not None:
+        return
+
+    async def type_later() -> None:
+        await asyncio.sleep(PLAIN_SHELL_COMMAND_DELAY_S)
+        typed = termlib.session_command(pending, termlib.plain_shell()[0], session.confirmed_folder)
+        await run_in_threadpool(session.write, (typed + ("\r" if enter else "")).encode())
+    # Held on the session: a task nothing references can be collected before it runs.
+    session.type_task = asyncio.create_task(type_later())
 
 
-def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for the old call site
+def build_router(app: FastAPI) -> APIRouter:
     router = APIRouter()
-    sessions: dict[str, PtySession] = {}      # plain terminals, shared by their views
-    clients: dict[str, PtySession] = {}       # one tmux client per view, "<id>#<n>"
-    lock = threading.Lock()
-    changes = tuple(threading.Lock() for _ in range(32))
-    group_change = threading.Lock()
-
-    def _session_change(sid: str) -> threading.Lock:
-        # Serialize lifecycle changes to one terminal without holding up every view.
-        return changes[hash(sid) % len(changes)]
-
-    def _drop(sid: str) -> None:
-        """Every pty of a terminal: its plain shell, and each view's tmux client."""
-        with lock:
-            gone = [sessions.pop(sid)] if sid in sessions else []
-            gone += [clients.pop(k) for k in [k for k in clients if k.split("#")[0] == sid]]
-        for g in gone:
-            g.close()
-
-    def _close_terminal(root: Path, sid: str, sender: PtySession | None = None) -> None:
-        with _session_change(sid):
-            if sender is not None and sender.closed:
-                return
-            _drop(sid)
-            termlib.close(root, sid)
-
-    def _drop_all() -> None:
-        with lock:
-            gone = list(sessions.values()) + list(clients.values())
-            sessions.clear()
-            clients.clear()
-        for g in gone:
-            g.close()
-
-    global _close_all
-    _close_all = _drop_all
-
-    def _reap_dead() -> None:
-        with lock:
-            dead = [(sid, sessions.pop(sid, None)) for sid, sess in list(sessions.items()) if not sess.alive()]
-        for _, sess in dead:
-            if sess is not None:
-                sess.close()
-
-    def _plain_status() -> dict[str, dict[str, Any]]:
-        _reap_dead()
-        with lock:
-            live = list(sessions.items())
-        return {sid: {"fg": s.foreground(), "activity": s.last_output} for sid, s in live}
-
-    # ---------------------------------------------------- a plain terminal's shell
-    # A plain terminal's shell starts when the terminal opens (or wakes), as a
-    # tmux one does, not when a view first attaches: before, a terminal opened
-    # through the API, by Start on a task or by Wake listed as `ended` until
-    # something attached, and the window then showed its "ended" card instead
-    # of the screen that would have started it — every terminal on Windows.
-
-    def _hold_plain(root: Path, row: dict[str, Any], cols: int = 100, rows: int = 30) -> tuple[PtySession, bool]:
-        """The pty of a plain terminal: the one the server holds, else a new
-        shell (True). Raises _TooMany at the cap, or whatever stopped the shell."""
-        sid = row["id"]
-        with lock:
-            found = sessions.get(sid)
-            if found is not None:
-                return found, False
-            if len(sessions) >= _MAX_SESSIONS:
-                raise _TooMany
-            env = {"TERM": "xterm-256color", "COLORTERM": "truecolor", "SP_TERMINAL": sid}
-            found = open_pty(sid, termlib.plain_shell(), str(row.get("cwd") or root), cols, rows, env)
-            sessions[sid] = found
-        return found, True
-
-    def _plain_command(root: Path, row: dict[str, Any]) -> str:
-        pending = _pending(row)
-        if row.get("typed") or not pending:
-            return ""
-        # Claim the pending command while the row and its PTY still belong
-        # together. A late socket must not write a row after Close removed it.
-        termlib.put(root, {"id": row["id"], "typed": True})
-        return pending
-
-    def _attach(root: Path, sid: str, cols: int, rows: int) -> tuple[dict[str, Any], str, PtySession, bool, str]:
-        with _session_change(sid):
-            row = termlib.get(root, sid)
-            if row is None:
-                raise _NoScreen("ended")
-            if row.get("asleep"):
-                raise _NoScreen("asleep")
-            if row.get("backend") != "tmux":
-                session, fresh = _hold_plain(root, row, cols, rows)
-                return row, sid, session, fresh, _plain_command(root, row)
-            if not termlib.alive_tmux(root, sid):
-                # Leave its command and creation order for Wake or Restore.
-                raise _NoScreen("ended")
-            # tmux draws its own view, so there is no old screen to replay.
-            key = f"{sid}#{secrets.token_hex(3)}"
-            env = {"TERM": "xterm-256color", "COLORTERM": "truecolor", "SP_TERMINAL": sid}
-            with lock:
-                if len(clients) >= _MAX_SESSIONS * 4:
-                    raise _TooMany("too many views")
-                session = open_pty(sid, termlib.attach_argv(root, sid), str(row.get("cwd") or root), cols, rows, env)
-                clients[key] = session
-            return row, key, session, True, ""
-
-    def _run_plain(session: PtySession, pending: str, *, enter: bool) -> None:
-        """On the event loop: read the shell and type its claimed command once."""
-        if session.closed:
-            return
-        if session.pump_task is None or session.pump_task.done():
-            session.pump_task = asyncio.create_task(_pump(session))
-        if not pending or session.type_task is not None:
-            return
-
-        async def type_later() -> None:
-            await asyncio.sleep(PLAIN_SHELL_COMMAND_DELAY_S)
-            typed = termlib.typed_form(pending, termlib.plain_shell()[0])
-            await run_in_threadpool(session.write, (typed + ("\r" if enter else "")).encode())
-        # Held on the session: a task nothing references can be collected before it runs.
-        session.type_task = asyncio.create_task(type_later())
-
-    def _start_plain(root: Path, sid: str) -> None:
-        """From a route's worker thread: the shell of a plain terminal just
-        opened or woken, running now. A new terminal whose shell does not
-        start is taken away again; either way the caller gets a 500 with why."""
-        row = termlib.get(root, sid)
-        if row is None or row.get("asleep") or row.get("backend") == "tmux":
-            return
-        try:
-            session, _ = _hold_plain(root, row)
-        except _TooMany:
-            raise HTTPException(status_code=429, detail=f"{_MAX_SESSIONS} terminals are open: close one first.")
-        except Exception as exc:  # noqa: BLE001 — Windows: no shell, no pseudo console
-            log.warning("terminal %s did not open: %s", sid, exc)
-            if not row.get("woken_at"):
-                termlib.close(root, sid)
-            raise HTTPException(status_code=500, detail=f"the shell did not start: {str(exc) or type(exc).__name__}"[:300])
-        pending = _plain_command(root, row)
-        anyio_from_thread.run_sync(lambda: _run_plain(session, pending, enter=row.get("launch") == "run"))
+    hub = TerminalHub(lambda *args, **kwargs: open_pty(*args, **kwargs), _run_plain)
+    # Input to connected views has its own bound. A burst from those views
+    # cannot use every worker needed to answer independent HTTP requests.
+    write_workers = CapacityLimiter(MAX_TERMINAL_VIEWS)
+    app.state.terminal_hub = hub
+    app.state.close_terminals = hub.close_all
+    restore_change = threading.Lock()
+    restoring: dict[str, Any] | None = None
 
     # ---------------------------------------------------------------- state
     @router.get("/api/terminal/state")
     def terminal_state(request: Request, response: Response) -> dict[str, Any]:
-        _guard(request)
-        if not _operator_page(request.headers, request.app):
-            # The token opens the socket that types into a shell: a GET from
-            # any program on this computer must not be handed it.
-            raise HTTPException(status_code=403, detail="only the operator's pages read the terminal's state")
-        # It carries the token: never from a cache, so after a restart the page
-        # gets the new one.
-        response.headers["Cache-Control"] = "no-store"
+        # The state carries a socket token that changes when the server restarts.
+        _private_read(request, response, "the terminal's state")
         boot: Settings = request.app.state.settings
         cfg = _cfg(boot.data_root)
         on = enabled(request.app)
@@ -557,6 +249,7 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
             "tmux": termlib.tmux_path() is not None,
             "tmux_version": termlib.tmux_version(),
             "open_shell": True,
+            "max_sessions": cfg[app_settings.TERMINAL_SESSION_LIMIT],
             "keep": cfg.get("terminal.keep", "tmux"),
             "launch": cfg.get("terminal.launch", "run"),
             "agent": cfg.get("terminal.agent", "claude"),
@@ -569,97 +262,141 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
             "projects": {k: str(v) for k, v in termlib.registered_project_dirs(boot.data_root).items()},
         }
 
-    @router.get("/api/terminal/sessions")
-    def terminal_sessions(request: Request, project: str = Query(""),
-                          store: ViewStore = Depends(get_store)) -> dict[str, Any]:
-        _guard(request)
-        root = request.app.state.settings.data_root
-        items = termlib.listing(root, _plain_status())
+    display_cache: tuple[Path, tuple[int, int, int] | None, int, str, float, bytes, int] | None = None
+
+    def registry_signature(root: Path) -> tuple[int, int, int] | None:
+        try:
+            stamp = termlib.registry_path(root).stat()
+        except OSError:
+            return None
+        return stamp.st_mtime_ns, stamp.st_size, stamp.st_ino
+
+    def read_sessions(root: Path, project: str, store: ViewStore, notes: str | None = None, *,
+                      fresh: bool = False) -> tuple[Response, int, bool]:
+        display = None if fresh else terminal_limit.DisplayProcesses()
+        items = hub.listing(root, polling=not fresh, fresh_links=fresh, display=display)
         if project:
             # The project's terminals and its member chats' (memberships.Listing).
             from .. import memberships
             listed = memberships.listing(store, project)
             items = [x for x in items if listed.has(x.get("project"), x.get("agent_id"))]
-        counts = {s: sum(1 for x in items if x["state"] == s)
-                  for s in ("shell", "working", "waiting", "running", "ended", "asleep")}
-        return {"sessions": items, "counts": counts}
+        counts = {state: sum(1 for row in items if row["state"] == state)
+                  for state in ("shell", "working", "waiting", "running", "ended", "asleep")}
+        starting = any(row.get("starting") for row in items)
+        return JSONResponse({"sessions": items, "counts": counts,
+                             "notes_revision": notelib.feed_stamp(store) if notes is None else notes},
+                            headers={"Cache-Control": "no-store"} if fresh or starting else None), len(items), starting
+
+    @router.get("/api/terminal/sessions", response_model=dict[str, Any])
+    async def terminal_sessions(request: Request, project: str = Query(""), fresh: bool = Query(False)) -> Response:
+        nonlocal display_cache
+        _guard(request)
+        root = request.app.state.settings.data_root
+        store = request.app.state.store
+        profile = request_profile.counts.get()
+        if profile is not None and not fresh:
+            profile.observe_terminal_display()
+        if fresh or project:
+            response, count, _ = await request_profile.timed_worker(read_sessions, root, project, store, fresh=fresh)
+            if profile is not None:
+                profile.response_rows = count
+            return response
+        signature, revision = registry_signature(root), hub.display_revision
+        notes = notelib.feed_stamp(store)
+        if display_cache is not None:
+            cached_root, recorded, sampled_revision, sampled_notes, sampled, body, count = display_cache
+            if ((root, signature, revision, notes) == (cached_root, recorded, sampled_revision, sampled_notes)
+                    and time.monotonic() - sampled < PLAIN_POLL_CACHE_S):
+                if profile is not None:
+                    profile.response_rows = count
+                return Response(body, media_type="application/json")
+        response, count, starting = await request_profile.timed_worker(read_sessions, root, project, store, notes)
+        if profile is not None:
+            profile.response_rows = count
+        # A starting label requires current liveness and has a deadline.
+        if not starting and (registry_signature(root), hub.display_revision) == (signature, revision):
+            display_cache = (root, signature, revision, notes, time.monotonic(), bytes(response.body), count)
+        return response
+
+    @router.get("/api/terminal/limit")
+    def terminal_limit_status(request: Request, response: Response,
+                              store: ViewStore = Depends(get_read_store)) -> dict[str, Any]:
+        _private_read(request, response, "terminal recovery details")
+        root = request.app.state.settings.data_root
+        # One process-table snapshot for the idle shells and the memory sample alike.
+        parents = terminal_limit._process_parents()
+        live = hub.live_sessions(root, parents)
+        memory, usage = terminal_limit.terminal_memory(root, live, hub.plain_pids(), parents)
+        now = time.time()
+        recent = terminal_limit.recent_turns(store, {row["agent_id"] for row in live if row.get("agent_id")}, now)
+        items = hub.close_candidates(root, live)
+        reports = terminal_limit.reported_inputs(root, set(usage))
+        for item in items:
+            turns, recorded = recent.get(item["agent_id"], (0, 0.0))
+            typed = max(recorded, item["last_input"] or 0, reports.get(item["id"], 0))
+            item["last_activity"] = max(item["last_activity"] or 0, typed) or None
+            item["activity"] = turns + (max(0, 1 - (now - typed) / terminal_limit.WEEK_SECONDS) if typed else 0)
+            item["memory_bytes"] = usage[item["id"]]
+        return {"count": len(live), "limit": _cfg(root)[app_settings.TERMINAL_SESSION_LIMIT],
+                "maximum": app_settings.MAX_TERMINAL_SESSIONS, "memory": memory, "sessions": items}
+
+    @router.get("/api/terminal/sessions/{sid}/excerpts")
+    def terminal_excerpts(sid: str, request: Request, response: Response,
+                          store: ViewStore = Depends(get_read_store)) -> dict[str, Any]:
+        _private_read(request, response, "terminal excerpts")
+        root = request.app.state.settings.data_root
+        row = termlib.get(root, sid)
+        if row is None:
+            raise not_found("terminal", sid)
+        return terminal_limit.excerpts(root, store, row)
+
+    @router.get("/api/terminal/sessions/{sid}/input-line")
+    def terminal_input_line(sid: str, request: Request, response: Response) -> dict[str, Any]:
+        """The cursor's line and column, and whether the shell runs nothing:
+        «Close unneeded» (tk_62ac0568) calls a terminal empty only from these,
+        read again right before each close. Reads only; the operator's pages only."""
+        _private_read(request, response, "a terminal's input line")
+        root = request.app.state.settings.data_root
+        row = termlib.get(root, sid)
+        if row is None:
+            raise not_found("terminal", sid)
+        if row.get("backend") != "tmux":
+            return {"readable": False, "line": "", "x": 0, "idle_shell": False}
+        try:
+            return {"readable": True, **termlib.input_line(root, sid)}
+        except termlib.TmuxError as exc:
+            raise _tmux_503(exc, "the input line was not read.") from None
 
     # ---------------------------------------------------------------- open
-    @router.post("/api/terminal/sessions", status_code=201)
-    def terminal_open(request: Request, body: dict = Body(default={}), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+
+
+    @router.get("/api/terminal/resume/{agent_id}")
+    def terminal_resume_preview(agent_id: str, request: Request, store: ViewStore = Depends(get_store)) -> dict[str, str]:
+        _need_on(request)
+        root = request.app.state.settings.data_root
+        agent, command = _resume_agent(store, agent_id)
+        project, cwd = str(agent.get("project") or ""), str(agent.get("cwd") or "")
+        resolved = str(termlib.resolve_cwd(root, project, cwd).resolve())
+        confirmed = _confirm_folder(resolved)
+        out = {"cwd": confirmed.path, "resume_revision": _resume_revision(agent_id, command, project, cwd)}
+        if _operator_page(request.headers, request.app):
+            # The command names the chat's session: the operator's pages only.
+            out["command"] = command
+        return out
+
+    @router.post("/api/terminal/sessions", status_code=201, response_model=None)
+    def terminal_open(request: Request, body: dict = Body(default={}),
+                      store: ViewStore = Depends(get_store)) -> dict[str, Any] | Response:
         _need_on(request)
         # Whoever the body names, in either field: an agent named in
         # agent_id is an agent opening a terminal, as everywhere else.
         operator_only(body, "Opening a terminal")
         root = request.app.state.settings.data_root
-        cfg = _cfg(root)
         kind = str(body.get("kind") or "shell")
-        project = str(body.get("project") or "")
-        cwd = str(body.get("cwd") or "")
-        label = str(body.get("label") or "")
-        # `agent`, not `agent_id`: a body naming an agent in agent_id reads
-        # as written by that agent, and operator_only refused it above.
+        # A body naming an agent in agent_id reads as written by that agent.
         agent_id = str(body.get("agent") or "")
-        task_id = str(body.get("task_id") or "")
-        command = ""
-        if kind == "resume":
-            agent = next((dict(a) for a in store.agents() if str(a.get("agent_id")) == agent_id), None)
-            if not agent:
-                raise not_found("agent", agent_id)
-            command = termlib.resume_command(str(agent.get("tool") or ""), str(agent.get("session_ref") or ""))
-            if not command:
-                raise HTTPException(status_code=422, detail="This chat cannot be resumed: its tool or session id was not recorded.")
-            project = project or str(agent.get("project") or "")
-            cwd = cwd or str(agent.get("cwd") or "")
-            # The name the pages show: a real name, else the chat's title, else the id.
-            name = str(agent.get("agent_name") or "")
-            label = label or (name if name and name != agent_id else str(agent.get("chat_title") or agent_id))
-            # One terminal per resumed agent: an open one is reused.
-            for r in termlib.listing(root, _plain_status()):
-                if r.get("kind") == "resume" and r.get("agent_id") == agent_id and r["state"] != "ended":
-                    return {"session": r, "existing": True}
-        elif kind == "start":
-            task = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
-            if not task:
-                raise not_found("task", task_id)
-            # The task's text lives in its own document, as the task window reads it.
-            from ..turns import description_of
-            from .tasks_extra import _task_doc
-            _, turns = _task_doc(store, str(task.get("md_ref") or ""), dict(task), task_id)
-            task = {**dict(task), "description": description_of(turns)}
-            command = termlib.start_command(str(cfg.get("terminal.agent") or "claude"), task)
-            project = project or str(task.get("project") or "")
-            label = label or str(task.get("title") or task_id)
-        elif kind == "shell":
-            command = str(body.get("command") or "")
-        else:
-            raise HTTPException(status_code=422, detail="kind must be shell, resume or start")
-        if sum(1 for r in termlib.listing(root, _plain_status()) if r["state"] not in ("ended", "asleep")) >= _MAX_SESSIONS:
-            raise HTTPException(status_code=429, detail=f"{_MAX_SESSIONS} terminals are open: close one first.")
-        group = _group_or_422(root, body.get("group"), project)
-        try:
-            row = termlib.open_session(root, cfg, kind=kind, project=project, cwd=cwd, command=command,
-                                       label=label, agent_id=agent_id, task_id=task_id,
-                                       role=str(body.get("role") or ""), group=group)
-        except Exception as exc:  # noqa: BLE001 — tmux failing is the operator's to see
-            raise HTTPException(status_code=500, detail=f"the terminal could not open: {exc}")
-        with _session_change(row["id"]):
-            _start_plain(root, row["id"])
-        return {"session": {**row, "state": "working" if command else "shell"}, "existing": False}
+        return hub.open(root, body, store, kind, agent_id)
 
-    # Where each terminal's last command was typed (absolute history line):
-    # stamped when Enter crosses the socket, read by capture mode "last". In
-    # memory only, so after a restart the button falls back to the screen.
-    _last_enter: dict[str, int] = {}
-
-    def _stamp_enter(root: Path, sid: str) -> None:
-        try:
-            pos = termlib.pane_pos(root, sid)
-            _last_enter[sid] = pos["history"] - pos["scroll"] + pos["cursor"]
-            if len(_last_enter) > 256:
-                _last_enter.pop(next(iter(_last_enter)))
-        except Exception:  # noqa: BLE001 — a missed stamp only weakens a button
-            pass
 
     def _tmux_row(root: Path, sid: str) -> dict[str, Any]:
         row = termlib.get(root, sid)
@@ -714,6 +451,34 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
             raise _tmux_503(exc, "the view did not jump to the newest line.") from None
         return {"ok": True, **termlib.pane_pos(root, sid)}
 
+    @router.get("/api/terminal/drafts")
+    def terminal_drafts(request: Request, response: Response) -> dict:
+        _private_read(request, response, "saved drafts")
+        return {"drafts": draftdelivery.recoveries(request.app.state.settings.data_root)}
+
+    @router.get("/api/terminal/drafts/{sid}")
+    def terminal_draft(sid: str, request: Request, response: Response) -> dict:
+        _private_read(request, response, "saved drafts")
+        if not termlib.SAFE_ID.fullmatch(sid):
+            raise not_found("draft", sid)
+        try:
+            record = draftdelivery.saved(request.app.state.settings.data_root, sid)
+        except (OSError, ValueError):
+            raise not_found("draft", sid) from None
+        if not record:
+            raise not_found("draft", sid)
+        return {"text": record["text"]}
+
+    @router.post("/api/terminal/drafts/{sid}/restore")
+    def terminal_restore_draft(sid: str, request: Request, response: Response, body: dict = Body(default={})) -> dict:
+        _private_read(request, response, "saved drafts")
+        operator_only(body, "Restoring a saved draft")
+        root = request.app.state.settings.data_root
+        _tmux_row(root, sid)
+        if not msgdeliver.restore_saved_draft(root, sid):
+            raise HTTPException(status_code=409, detail="The draft could not be restored to this terminal.")
+        return {"restored": True}
+
     @router.post("/api/terminal/sessions/{sid}/capture")
     def terminal_capture(sid: str, request: Request, body: dict = Body(...)) -> dict:
         """Text out of the terminal: the visible screen, everything since the
@@ -721,7 +486,7 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
         (mode "range", from, to). Wrapped lines come back joined."""
         _guard(request)
         root = request.app.state.settings.data_root
-        _tmux_row(root, sid)
+        row = _tmux_row(root, sid)
         mode = str(body.get("mode") or "screen")
         if mode == "selection":
             try:
@@ -736,7 +501,7 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
                 raise HTTPException(status_code=422, detail="mode range needs from and to, the absolute line ids the page computed from /pos") from None
             return {**termlib.capture(root, sid, a, b), "mode": mode}
         if mode == "last":
-            start = _last_enter.get(sid)
+            start = hub.last_enter.get(sid)
             pos = termlib.pane_pos(root, sid)
             if start is None:
                 # Nothing typed since the server started: the screen is the answer.
@@ -751,7 +516,32 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
             return {**termlib.history_rows(root, sid, rows), "mode": mode}
         if mode != "screen":
             raise HTTPException(status_code=422, detail="mode must be screen, last, range, history or selection")
+        if row.get("restore_status") == "failed":
+            return {**termlib.capture(root, sid, include_diagnostic_history=True), "mode": "screen"}
         return {**termlib.capture(root, sid), "mode": "screen"}
+
+    @router.post("/api/terminal/sessions/{sid}/diagnostics", status_code=201)
+    async def terminal_diagnostic(sid: str, request: Request) -> dict[str, str | bool]:
+        _guard(request)
+        if not _operator_page(request.headers, request.app):
+            raise HTTPException(status_code=403, detail="only the operator can capture terminal diagnostics")
+        if not termlib.SAFE_ID.fullmatch(sid):
+            raise HTTPException(status_code=404, detail="no such terminal")
+        browser = await terminal_diagnostics.read_browser(request)
+        root = request.app.state.settings.data_root
+
+        def capture() -> Path:
+            row = termlib.get(root, sid)
+            if not row:
+                raise HTTPException(status_code=404, detail="no such terminal")
+            backend = "tmux" if row.get("backend") == "tmux" else "plain"
+            return terminal_diagnostics.save(root, sid, backend, browser, hub.plain_size(sid))
+
+        try:
+            path = await run_in_threadpool(capture)
+        except OSError as exc:
+            raise HTTPException(status_code=409, detail="the terminal snapshot could not be saved") from exc
+        return {"path": str(path), "owner_only": os.name != "nt"}
 
     @router.post("/api/terminal/sessions/{sid}/type")
     def terminal_type(sid: str, request: Request, body: dict = Body(...)) -> dict[str, Any]:
@@ -770,10 +560,16 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
             if not typed:
                 raise HTTPException(status_code=409, detail="The terminal has closed. Nothing was typed.")
         else:
-            s = sessions.get(sid)
+            s = hub.plain_session(sid)
             if s is None:
                 raise HTTPException(status_code=409, detail="the terminal is not open")
-            s.write((text + ("\r" if enter else "")).encode())
+            data = (text + ("\r" if enter else "")).encode()
+            outcome = s.write(data)
+            if outcome != "written":
+                log.warning("terminal input %s: %s (%d bytes)", outcome, sid, len(data))
+                raise HTTPException(status_code=409, detail=f"terminal input {outcome}")
+        if text or enter:
+            hub.mark_input(sid)
         return {"typed": True}
 
     @router.post("/api/terminal/sessions/{sid}/rename")
@@ -781,53 +577,28 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
         _need_on(request)
         operator_only(body, "Renaming a terminal")
         root = request.app.state.settings.data_root
-        if not termlib.get(root, sid):
+        updated = termlib.update(root, sid, {"label": str(body.get("label") or "").strip()[:80]})
+        if updated is None:
             raise not_found("terminal", sid)
-        return {"session": termlib.put(root, {"id": sid, "label": str(body.get("label") or "").strip()[:80]})}
+        return {"session": updated}
 
     @router.post("/api/terminal/sessions/{sid}/close")
     def terminal_close(sid: str, request: Request, body: dict = Body(default={})) -> dict[str, Any]:
         _guard(request)
         operator_only(body, "Closing a terminal")
         root = request.app.state.settings.data_root
+        expected = body.get("expected")
+        if "expected" in body and not isinstance(expected, dict):
+            raise HTTPException(status_code=422, detail="Expected terminal state must be an object.")
         try:
-            _close_terminal(root, sid)
+            hub.close(root, sid, confirm=body.get("from_limit") is not True or body.get("confirmed") is True,
+                      expected=expected)
         except termlib.TmuxError as exc:
             raise _tmux_503(exc, "the terminal was not closed.") from None
         return {"closed": sid}
 
     # ------------------------------------------------- sleep, wake, restore
-    def _resume_of(store: ViewStore, row: dict[str, Any]) -> str:
-        """The command that brings this terminal's agent back, "" for none."""
-        agent_id = str(row.get("agent_id") or "")
-        if not agent_id:
-            return ""
-        agent = next((dict(a) for a in store.agents() if str(a.get("agent_id")) == agent_id), None)
-        if not agent:
-            return ""
-        return termlib.resume_command(str(agent.get("tool") or ""), str(agent.get("session_ref") or ""))
 
-    def _listed(root: Path, sid: str) -> dict[str, Any]:
-        row = next((r for r in termlib.listing(root, _plain_status()) if r["id"] == sid), None)
-        if row is None:
-            raise not_found("terminal", sid)
-        return row
-
-    def _wake(root: Path, cfg: dict[str, Any], store: ViewStore, row: dict[str, Any], *, shell: bool = False) -> dict[str, Any]:
-        awake = sum(1 for r in termlib.listing(root, _plain_status()) if r["state"] not in ("ended", "asleep"))
-        if awake >= _MAX_SESSIONS:
-            raise HTTPException(status_code=429, detail=f"{_MAX_SESSIONS} terminals are open: close one first.")
-        # What sleep kept; a terminal lost to a restart never slept, so its
-        # command is worked out now.
-        cmd = ""
-        if not shell:
-            cmd = str(row.get("wake") or "") if row.get("asleep") else termlib.wake_command(row, _resume_of(store, row))
-        try:
-            termlib.wake(root, cfg, row["id"], cmd)
-        except Exception as exc:  # noqa: BLE001 — tmux failing is the operator's to see
-            raise HTTPException(status_code=500, detail=f"the terminal could not open: {exc}")
-        _start_plain(root, row["id"])
-        return _listed(root, row["id"])
 
     @router.post("/api/terminal/sessions/{sid}/sleep")
     def terminal_sleep(sid: str, request: Request, body: dict = Body(default={}),
@@ -837,17 +608,22 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
         _need_on(request)
         operator_only(body, "Putting a terminal to sleep")
         root = request.app.state.settings.data_root
-        with _session_change(sid):
-            row = _listed(root, sid)
-            if row["state"] == "asleep":
-                return {"session": row}
-            cmd = termlib.wake_command(row, _resume_of(store, row))
-            _drop(sid)
-            try:
-                termlib.sleep(root, sid, cmd)
-            except termlib.TmuxError as exc:
-                raise _tmux_503(exc, "the terminal was not put to sleep.") from None
-            return {"session": _listed(root, sid)}
+        try:
+            return {"session": hub.sleep(root, sid, store)}
+        except termlib.TmuxError as exc:
+            raise _tmux_503(exc, "the terminal was not put to sleep.") from None
+
+    @router.post("/api/terminal/sessions/{sid}/resume-agent")
+    def resume_tab_agent(sid: str, request: Request, body: dict = Body(default={}),
+                         store: ViewStore = Depends(get_store)) -> dict[str, str]:
+        _need_on(request)
+        operator_only(body, "Resuming a tab's agent")
+        root = request.app.state.settings.data_root
+        aid = str(body.get("agent") or "")
+        try:
+            return hub.resume_tab_agent(root, sid, aid, store)
+        except termlib.TmuxError as exc:
+            raise _tmux_503(exc, "the agent could not be resumed.") from None
 
     @router.post("/api/terminal/sessions/{sid}/wake")
     def terminal_wake(sid: str, request: Request, body: dict = Body(default={}),
@@ -855,52 +631,131 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
         _need_on(request)
         operator_only(body, "Waking a terminal")
         root = request.app.state.settings.data_root
-        with _session_change(sid):
-            row = _listed(root, sid)
-            shell = body.get("shell") is True
-            if shell and row.get("asleep"):
-                raise HTTPException(status_code=409, detail="the terminal is asleep")
-            if row["state"] not in ("asleep", "ended"):
-                return {"session": row}
-            return {"session": _wake(root, _cfg(root), store, row, shell=shell)}
+        return {"session": hub.wake(root, sid, store, body)}
 
-    def _lost(root: Path) -> list[dict[str, Any]]:
-        return termlib.lost(termlib.listing(root, _plain_status()), termlib.tmux_server_pid(root))
+    def _restore_refs(store: ViewStore) -> dict[str, str]:
+        return {str(agent["agent_id"]): str(agent["session_ref"]) for agent in store.agents()
+                if agent.get("agent_id") and agent.get("session_ref")}
+
+    @router.get("/api/terminal/services")
+    def terminal_services(request: Request) -> dict[str, Any]:
+        """The control socket and the processes in saved server tabs."""
+        _guard(request)
+        root = request.app.state.settings.data_root
+        state, reason, fallback = codexdelivery.control_status()
+        services = [{"id": "codex-app-server", "label": "Codex app-server", "kind": "codex",
+                     "state": state, "reason": reason, "terminal_fallback": fallback}]
+        servers = [row for row in termlib.rows(root) if termlib.role_of(row) == "server"]
+        uses_tmux = any(row.get("backend") == "tmux" for row in servers)
+        panes = termlib.tmux_panes(root) if uses_tmux else {}
+        server_pid = termlib.tmux_server_pid(root) if uses_tmux else ""
+        plain, _ = hub._plain_snapshot(None) if any(row.get("backend") != "tmux" for row in servers) else ({}, set())
+        for row in servers:
+            sid = row["id"]
+            is_tmux = row.get("backend") == "tmux"
+            pane = (panes if is_tmux else plain).get(sid, {})
+            up = False
+            if pane and not pane.get("dead") and not row.get("asleep"):
+                foreground, pid = str(pane.get("fg") or ""), str(pane.get("pid") or "")
+                if not is_tmux and (termlib.WINDOWS or not pid.isdecimal()):
+                    # ConPTY reports its live foreground program without Unix job control.
+                    up = bool(foreground and Path(foreground).name.lstrip("-").lower() not in termlib.SHELLS)
+                else:
+                    up = termlib.service_process(foreground, pid) is not None
+            error = str(row.get("restore_reason") or "") if row.get("restore_status") == "failed" else ""
+            if up:
+                reason = "process_running"
+            elif row.get("asleep"):
+                reason = "sleeping"
+            elif error:
+                reason = "restore_failed"
+            elif is_tmux and not pane and row.get("server") and str(row["server"]) != server_pid:
+                reason = "terminal_lost" if termlib.wake_command(row) else "no_command"
+            else:
+                reason = "process_stopped"
+            services.append({"id": sid, "label": row.get("label") or sid, "kind": "server",
+                             "state": "up" if up else "down", "reason": reason,
+                             **({"error": error} if reason == "restore_failed" else {})})
+        return {"services": services}
 
     @router.get("/api/terminal/restore")
     def terminal_restore_state(request: Request, store: ViewStore = Depends(get_store)) -> dict[str, Any]:
-        """Terminals that ended without being closed or put to sleep — after
-        a restart of the computer — and what each would run if restored."""
+        """Lost terminals and the progress of the current restore, if any."""
         _guard(request)
         root = request.app.state.settings.data_root
-        items = [{**r, "wake": termlib.wake_command(r, _resume_of(store, r))} for r in _lost(root)]
-        return {"needed": len(items), "sessions": items}
+        with restore_change:
+            progress = ({key: restoring[key] for key in ("total", "current")}
+                        | {"results": list(restoring["results"])}) if restoring is not None else None
+        items = [{**r, "wake": termlib.wake_command(r, "" if termlib.role_of(r) == "server" else _resume_of(store, r))}
+                 for r in hub.lost(root, _restore_refs(store))]
+        return {"needed": len(items), "sessions": items, "progress": progress}
+
+    def _restore_one(root: Path, cfg: dict[str, Any], store: ViewStore, refs: dict[str, str], row: dict[str, Any]) -> dict:
+        sid = row["id"]
+        label = row.get("label") or ""
+        try:
+            got = hub.restore(root, cfg, row, store, refs)
+            if got is None:
+                return {"id": sid, "label": label, "ok": True, "status": "already_open", "error": "", "command": ""}
+            status = got.get("restore_status") or "restored"
+            reason = got.get("restore_reason") or ""
+            command = got.get("wake") or ""
+        except HTTPException as exc:
+            status, reason, command = "failed", str(exc.detail), ""
+        if status == "failed":
+            # The tab keeps the diagnostic screen. Log the first sentence,
+            # not the screen excerpt that may follow it.
+            log.warning("terminal restore failed for %s: %s", sid, reason.split(". ", 1)[0])
+        return {"id": sid, "label": label, "ok": status == "restored",
+                "status": status, "error": reason, "command": command}
 
     @router.post("/api/terminal/restore")
     def terminal_restore(request: Request, body: dict = Body(default={}),
                          store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+        nonlocal restoring
         _need_on(request)
         operator_only(body, "Restoring terminals")
         root = request.app.state.settings.data_root
-        cfg = _cfg(root)
-        only = {str(x) for x in body.get("ids") or []}
-        results = []
-        for row in _lost(root):
-            if only and row["id"] not in only:
-                continue
+        ids = body.get("ids", [])
+        if not isinstance(ids, list) or any(not isinstance(sid, str) for sid in ids):
+            raise HTTPException(status_code=422, detail="ids must be a list of strings")
+        only = frozenset(ids)
+        batch: dict[str, Any]
+        while True:
+            with restore_change:
+                if restoring is None:
+                    batch = {"done": threading.Event(), "total": 0, "current": "", "results": [], "only": only}
+                    restoring = batch
+                    lead = True
+                    break
+                batch = restoring
+            batch["done"].wait()
+            if batch["only"] == only:
+                if "error" in batch:
+                    raise HTTPException(status_code=503, detail="The shared restore did not finish.")
+                lead = False
+                break
+        if lead:
             try:
-                sid = row["id"]
-                with _session_change(sid):
-                    current = next((r for r in _lost(root) if r["id"] == sid), None)
-                    if current is None:
-                        continue
-                    got = _wake(root, cfg, store, current)
-                results.append({"id": row["id"], "label": row.get("label") or "", "ok": True, "error": "",
-                                "command": got.get("wake") or ""})
-            except HTTPException as exc:
-                results.append({"id": row["id"], "label": row.get("label") or "", "ok": False,
-                                "error": str(exc.detail), "command": ""})
-        return {"results": results, "restored": sum(1 for r in results if r["ok"])}
+                cfg = _cfg(root)
+                refs = _restore_refs(store)
+                rows = [r for r in hub.lost(root, refs) if not only or r["id"] in only]
+                with restore_change:
+                    batch["total"] = len(rows)
+                for row in rows:
+                    with restore_change:
+                        batch["current"] = row.get("label") or row["id"]
+                    result = _restore_one(root, cfg, store, refs, row)
+                    with restore_change:
+                        batch["results"].append(result)
+            except Exception as exc:
+                batch["error"] = exc
+                raise
+            finally:
+                with restore_change:
+                    restoring = None
+                    batch["done"].set()
+        return {"results": batch["results"], "restored": sum(r["status"] == "restored" for r in batch["results"])}
 
     # ---------------------------------------------------------------- groups
     @router.get("/api/terminal/groups")
@@ -931,7 +786,7 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
         tabs = _tab_selection(body) if "tabs" in body else None
         if tabs is not None and project is None:
             raise HTTPException(status_code=422, detail="a tab selection needs a project")
-        with group_change:
+        with hub.group_change:
             try:
                 g = (termlib.group_selected_tabs(root, tabs, project, name, color) if tabs is not None and project is not None
                      else termlib.group_put(root, "", name, color, project=project))
@@ -954,7 +809,7 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
         project, gid = body.get("project"), body.get("group")
         if not isinstance(project, str) or not isinstance(gid, str):
             raise HTTPException(status_code=422, detail="project and group must be strings")
-        with group_change:
+        with hub.group_change:
             if gid and not any(g.get("id") == gid and g.get("project") == project for g in termlib.groups(root)):
                 raise HTTPException(status_code=422, detail="choose a tab group in this project")
             try:
@@ -977,7 +832,7 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
     def terminal_group_remove(gid: str, request: Request, body: dict = Body(default={})) -> dict[str, Any]:
         _need_on(request)
         operator_only(body, "Removing a group of terminals")
-        with group_change:
+        with hub.group_change:
             removed = termlib.group_remove(request.app.state.settings.data_root, gid)
         if not removed:
             raise not_found("group", gid)
@@ -990,7 +845,7 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
         _need_on(request)
         operator_only(body, "Moving a terminal")
         root = request.app.state.settings.data_root
-        with group_change:
+        with hub.group_change:
             session = termlib.get(root, sid)
             if not session:
                 raise not_found("terminal", sid)
@@ -1000,7 +855,7 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
                 termlib.set_tab_groups(root, {sid}, project, group)
             except ValueError:
                 raise not_found("terminal", sid) from None
-        return {"session": _listed(root, sid)}
+        return {"session": hub.listed(root, sid)}
 
     # ---------------------------------------------------------------- typing
     @router.post("/api/terminal/typing")
@@ -1061,9 +916,12 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
 
         # Registry and PTY work share the terminal's lifecycle lock and stay
         # off the event loop, including when two views attach together.
-        await run_in_threadpool(_reap_dead)
         try:
-            row, key, session, fresh, pending = await run_in_threadpool(_attach, root, session_id, cols, rows)
+            row, key, session, fresh, pending = await run_in_threadpool(hub.attach, root, session_id, cols, rows, websocket)
+            hub.note_opened(root, session_id)
+        except asyncio.CancelledError:
+            hub.abandon_attachment(websocket)
+            raise
         except _NoScreen as exc:
             await websocket.close(code=4000, reason=str(exc))
             return
@@ -1076,19 +934,27 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
             await websocket.close(code=4500, reason=f"the shell did not start: {failed}"[:120])
             return
         in_tmux = row.get("backend") == "tmux"
+        async def resize_view(width: int, height: int) -> None:
+            if isinstance(session, WinPtySession):
+                # A resize shares the host pipe with potentially blocking input.
+                await run_in_threadpool(session.resize, width, height)
+            else:
+                session.resize(width, height)
+
         if not fresh:
-            session.resize(cols, rows)
-            # Taken and subscribed with no await between: a chunk the pump
-            # reads meanwhile is in the replay or sent to this view, never lost.
-            replay = _QUERIES.sub(b"", bytes(session.buffer[-_REPLAY_BYTES:]))
-            session.subscribers.add(websocket)
-            if replay:
-                try:
-                    await websocket.send_bytes(replay)
-                except Exception:  # noqa: BLE001 — reconnect replay is best-effort
-                    pass
-        else:
-            session.subscribers.add(websocket)
+            await resize_view(cols, rows)
+        live, replay = hub.subscribe(
+            key, session, websocket, in_tmux=in_tmux,
+            read_replay=None if fresh else lambda: _QUERIES.sub(b"", bytes(session.buffer[-_REPLAY_BYTES:])),
+        )
+        if not live:
+            await websocket.close(code=4000, reason="ended")
+            return
+        if replay:
+            try:
+                await websocket.send_bytes(replay)
+            except Exception:  # noqa: BLE001 — reconnect replay is best-effort
+                pass
         tmux_ready = asyncio.Event() if in_tmux else None
         if tmux_ready is not None:
             session.pump_task = asyncio.create_task(_pump(session, tmux_ready))
@@ -1107,6 +973,21 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
         # page says which is which (`typed` on an input message); a message
         # that does not say is read by its bytes.
         async def write(b: bytes, marked: Any = None) -> None:
+            typed = bool(b) and (marked is True or (marked is not False and not termlib.is_terminal_reply(b)))
+            if in_tmux:
+                with termlib.operator_intent(root, session_id, typed=typed):
+                    outcome = await write_input(b, typed)
+            else:
+                outcome = await write_input(b, typed)
+            if outcome != "written":
+                log.warning("terminal input %s: %s (%d bytes)", outcome, session_id, len(b))
+                # A close can race the pump or a remote disconnect. This
+                # frame belongs to this view and is never sent again.
+                with suppress(RuntimeError, OSError):
+                    await websocket.close(code=1011, reason=f"terminal input {outcome}")
+                raise WebSocketDisconnect(code=1011)
+
+        async def write_input(b: bytes, typed: bool) -> termlib.InputWrite:
             nonlocal selection_possible, tmux_input_started, pane_resize_deadline
             if tmux_ready is not None and not tmux_input_started:
                 # Accepting the socket forks the tmux client, whose tty setup
@@ -1119,18 +1000,18 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
                     # mode and stay quiet until its first key arrives.
                     while not session.in_raw_mode():
                         if session.closed or not session.buffer or (session.pump_task and session.pump_task.done()):
-                            return
+                            return "failed"
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             raise TimeoutError
                         await asyncio.sleep(min(remaining, TMUX_INPUT_MODE_POLL_S))
                 except TimeoutError:
+                    log.warning("terminal input failed: %s (tmux did not become ready)", session_id)
                     await websocket.close(code=4500, reason="tmux did not become ready for input")
                     raise WebSocketDisconnect(code=4500) from None
                 if session.closed or not session.buffer or (session.pump_task and session.pump_task.done()):
-                    return  # the pump ended before terminal input was ready
+                    return "failed"  # the pump ended before terminal input was ready
                 tmux_input_started = True
-            typed = marked is True or (marked is not False and not termlib.is_terminal_reply(b))
             if in_tmux:
                 if typed and pane_resize_deadline:
                     deadline, pane_resize_deadline = pane_resize_deadline, 0.0
@@ -1151,17 +1032,25 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
                         log.warning("terminal %s could not cancel its selection: %s", session_id, exc)
                 # Stamp before the shell sees Enter, while the cursor is still on its input line.
                 if b"\r" in b:
-                    await run_in_threadpool(_stamp_enter, root, session_id)
+                    await run_in_threadpool(hub.stamp_enter, root, session_id)
             # Timed for the terminal log (termlog.py): a slow write is a stall.
             with termlog.timed("write", session_id, len(b)):
-                await run_in_threadpool(session.write, b)
-            if typed:
+                if in_tmux:
+                    write = partial(termlib.write_operator, root, session_id, session.write, b, typed=typed)
+                    outcome = await to_thread.run_sync(write, limiter=write_workers)
+                else:
+                    outcome = await to_thread.run_sync(session.write, b, limiter=write_workers)
+            if typed and outcome == "written":
+                hub.mark_input(session_id)
                 timer.beat(str(row.get("project") or ""), str(row.get("task_id") or ""), "terminal")
+            return outcome
 
         # A write to the terminal waits while the program in it reads no
         # input and the tty's queue is full (a long paste into a running
         # build): on a worker thread, never on the event loop.
         try:
+            if websocket.query_params.get("input_ready") == "1":
+                await websocket.send_json({"type": "terminal-ready"})
             while True:
                 msg = await websocket.receive()
                 if msg.get("type") == "websocket.disconnect":
@@ -1182,63 +1071,63 @@ def build_router(settings: Settings) -> APIRouter:  # noqa: ARG001 — kept for 
                         if in_tmux and size != view_size:
                             pane_resize_deadline = time.monotonic() + TMUX_PANE_RESIZE_TIMEOUT_S
                         view_size = size
-                        session.resize(*size)
+                        await resize_view(*size)
                     elif kind == "input":
                         data = str(payload.get("data") or "")
                         await write(data.encode(), payload.get("typed"))
                     elif kind == "close":
                         # Off the event loop: ending a shell's tree takes a while on Windows.
                         try:
-                            await run_in_threadpool(_close_terminal, root, session_id, session)
+                            await run_in_threadpool(hub.close, root, session_id, session)
                         except termlib.TmuxError as exc:
                             log.warning("terminal %s did not close: %s", session_id, exc)
                         break
         except WebSocketDisconnect:
             pass
         finally:
-            session.subscribers.discard(websocket)
-            # A view's tmux client goes with the view: tmux keeps the shell.
-            if in_tmux:
-                with lock:
-                    clients.pop(key, None)
-                session.close()
+            hub.detach(key, session, websocket, in_tmux=in_tmux)
 
     return router
-
-
-class _NoScreen(Exception):
-    """A terminal went to sleep or ended before its view could attach."""
-
-
-class _TooMany(Exception):
-    """Every plain terminal the server may hold is open."""
 
 
 async def _pump(session: PtySession, ready: asyncio.Event | None = None) -> None:
     """Read a pty until it ends: keep its recent output for the next view,
     send it to every view now, and tell them when the shell has ended."""
-    while not session.closed:
-        try:
-            data = await _read_session(session)
-        except OSError:
-            break
-        if session.closed:
-            break
-        if not data:
-            break
-        session.last_output = time.time()
-        session.buffer.extend(data)
-        if ready is not None and not ready.is_set():
-            ready.set()
-        if len(session.buffer) > _BUFFER_BYTES:
-            del session.buffer[: len(session.buffer) - _BUFFER_BYTES]
-        for ws in list(session.subscribers):
+    # A pump owns one blocking reader. Streaming a PTY can never grow its
+    # worker count, and idle PTYs leave the default executor free for HTTP.
+    reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="pty")
+    loop = asyncio.get_running_loop()
+    try:
+        while not session.closed:
             try:
-                # Timed for the terminal log: a slow view holds up every view's output.
-                with termlog.timed("send", session.session_id, len(data)):
-                    await ws.send_bytes(data)
-            except Exception:  # noqa: BLE001 — drop dead subscribers
-                session.subscribers.discard(ws)
+                data = await loop.run_in_executor(reader, session.read_chunk)
+            except OSError:
+                break
+            if session.closed:
+                break
+            if not data:
+                break
+            session.last_output = time.time()
+            session.buffer.extend(data)
+            if ready is not None and not ready.is_set():
+                ready.set()
+            if len(session.buffer) > _BUFFER_BYTES:
+                del session.buffer[: len(session.buffer) - _BUFFER_BYTES]
+            for ws in list(session.subscribers):
+                try:
+                    # Timed for the terminal log: a slow view holds up every view's output.
+                    with termlog.timed("send", session.session_id, len(data)):
+                        await ws.send_bytes(data)
+                except Exception:  # noqa: BLE001 — drop dead subscribers
+                    session.subscribers.discard(ws)
+    except asyncio.CancelledError:
+        # Closing wakes a blocked read. Release its fd or ConPTY on the
+        # same worker, after that read, even if shutdown cancels us again.
+        session.close()
+        await asyncio.shield(loop.run_in_executor(reader, session.release))
+        raise
+    finally:
+        reader.shutdown(wait=False)
     if ready is not None:
         ready.set()
     if session.closed:
@@ -1249,14 +1138,6 @@ async def _pump(session: PtySession, ready: asyncio.Event | None = None) -> None
             await ws.close(code=4000, reason="ended")
         except Exception:  # noqa: BLE001
             pass
-
-
-def _pending(row: dict[str, Any]) -> str:
-    """What a plain terminal types when its shell starts: the command it was
-    opened with; once woken, what it wakes with ("" for a shell woken empty)."""
-    if row.get("woken_at"):
-        return str(row.get("wake") or "")
-    return str(row.get("command") or "")
 
 
 _to_int = to_int  # a whole number, or the default (deps)

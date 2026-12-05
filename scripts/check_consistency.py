@@ -1,4 +1,4 @@
-"""Do the parts add up to the whole, on a real data folder? (docs/testing.md case 4)
+"""Do the parts add up to the whole, on a real data folder? (the test suite case 4)
 
     backend/.venv/bin/python scripts/check_consistency.py <data folder>
 
@@ -19,7 +19,6 @@ the operator's folder after a change to usage or the board.
 
 from __future__ import annotations
 
-import csv
 import os
 import shutil
 import sys
@@ -46,7 +45,7 @@ def _copy(src: Path) -> Path:
 def check(src: Path, out=print) -> list[str]:
     from fastapi.testclient import TestClient
 
-    from backend import usagelib
+    from backend import csvio, usagelib
     from backend.server import create_app, operator_cookie
 
     usagelib.TOP_CHATS = 10 ** 6
@@ -79,10 +78,7 @@ def check(src: Path, out=print) -> list[str]:
                     fail(f"usage {rng} split: parts {parts:.4f} against a total of {mix.get('total_pct')}")
                 out(f"ok   usage {rng}: {len(chats)} chats, new_output {totals.get('new_output')}, "
                     f"split {parts:.4f}/{mix.get('total_pct')}")
-            rows: list[dict] = []
-            if (root / "tasks.csv").exists():
-                with open(root / "tasks.csv", encoding="utf-8", newline="") as fh:
-                    rows = list(csv.DictReader(fh))
+            rows: list[dict] = csvio.read_rows(root / "tasks.csv")
             for project in sorted({r.get("project") or "" for r in rows} - {""}):
                 want = Counter(r.get("status") or "" for r in rows
                                if r.get("project") == project)

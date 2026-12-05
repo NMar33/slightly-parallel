@@ -32,6 +32,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from . import chatstore
+from .integration_text import remove_bridge
 from .csvio import append_row, read_rows, rewrite_rows
 from .db import ViewStore
 from .docs_md import resolve_under
@@ -72,17 +73,25 @@ def remove_block(existing: str, begin: str, end: str) -> tuple[str, str]:
     return new, "removed"
 
 
-def remove_bridge(existing: str, bridge: str) -> tuple[str, str]:
-    lines = existing.splitlines()
-    kept = [ln for ln in lines if ln.strip() != bridge]
-    if len(kept) == len(lines):
-        return existing, "unchanged"
-    new = "\n".join(kept)
-    if new.strip():
-        new = new.rstrip("\n") + "\n"
-    else:
-        new = ""
-    return new, "removed"
+def strip_claude_bridge(path: Path) -> str:
+    """Keep every pre-existing CLAUDE.md, including an empty file or a link."""
+    try:
+        before = path.read_bytes().decode()
+    except FileNotFoundError:
+        return "absent"
+    except (OSError, UnicodeDecodeError):
+        return "unreadable"
+    after, action = remove_bridge(before)
+    if after == before:
+        return action
+    try:
+        if action == "deleted" and not path.is_symlink():
+            path.unlink()
+            return action
+        write_in_place(path, after.encode())
+    except OSError:
+        return "unwritable"
+    return "removed" if action == "deleted" else action
 
 
 def strip_file(path: Path, transform) -> str:
@@ -219,8 +228,14 @@ class _Renames:
         dst = self.trash / rel
         try:
             _rename(src, dst)
-        except OSError as e:
-            self.refuse(rel, e.strerror or str(e))
+        except BaseException as e:
+            # Any exception, KeyboardInterrupt too: a rename that went
+            # through is recorded first, so the rollback puts it back.
+            if not (src.exists() or src.is_symlink()) and (dst.exists() or dst.is_symlink()):
+                self.done.append((src, dst, rel))
+            if isinstance(e, OSError):
+                self.refuse(rel, e.strerror or str(e))
+            raise
         self.done.append((src, dst, rel))
         return True
 
@@ -467,6 +482,8 @@ def members_from_elsewhere(data_root: Path, code: str) -> list[str]:
         if code in origins:
             continue
         fold = mf.fold([r for r in rows if r.get("agent_id") == agent], existing, {agent: origins}, cut)
+        if fold.home(agent) == code:
+            raise DeleteRefused(409, f"{code} is the home of {agent}: move the home first")
         if code in fold.joined(agent):
             out.append(agent)
     return out
@@ -485,7 +502,9 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
     restored project re-joins nobody. A leave needs the project to exist,
     so the leaves come before the renames; a delete then refused
     (``DeleteRefused``) writes each of those agents a ``join`` back, value
-    «project delete refused». A failure after the renames, in the ledger
+    «project delete refused»; so does any other failure before the ledger
+    phase, a 500 naming what is left in the trash (tk_12279f82). A failure
+    after the renames, in the ledger
     phase, is a 500 naming the trash folder and what is where; the folder is
     marked unfinished, and the next delete of the project finishes into it
     rather than starting a second archive."""
@@ -496,36 +515,61 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
         held = held_elsewhere(data_root, code)
         if held:
             raise ProjectHeld(code, held)
-        left = []
-        for agent in members_from_elsewhere(data_root, code):
-            memberships.write(data_root, agent, "leave", code, mf.DELETED, held=True)
-            left.append(agent)
-        # Then the files, all or nothing (DeleteRefused names a failure),
-        # then the ledger rows.
-        # A delete that stopped in its ledger phase is finished into its own
-        # folder: one archive holds the whole project.
-        unfinished = _unfinished(data_root, code)
-        trash = unfinished or data_root / TRASH_DIR / f"{code}-{_stamp()}"
-        trash.mkdir(parents=True, exist_ok=True)
-        renames = _Renames(trash, code)
+        left: list[str] = []
+        candidates = members_from_elsewhere(data_root, code)
+        unfinished: Path | None = None
+        trash: Path | None = None
+        made = False
+        renames: _Renames | None = None
         try:
+            for agent in candidates:
+                memberships.write(data_root, agent, "leave", code, mf.DELETED, held=True)
+                left.append(agent)
+            # Then the files, all or nothing (DeleteRefused names a failure),
+            # then the ledger rows.
+            # A delete that stopped in its ledger phase is finished into its own
+            # folder: one archive holds the whole project.
+            unfinished = _unfinished(data_root, code)
+            trash = unfinished or data_root / TRASH_DIR / f"{code}-{_stamp()}"
+            made = not trash.exists()
+            trash.mkdir(parents=True, exist_ok=True)
+            renames = _Renames(trash, code)
             counts = _rename_all(data_root, code, renames)
         except DeleteRefused as refused:
-            missed = _rejoin(data_root, code, left)
+            _gone, missed, unsure = _give_back(data_root, code, candidates)
             if missed:
                 refused.detail += f" {', '.join(missed)} left {code} and could not join it again."
+            if unsure:
+                refused.detail += f" {_unsure(code, unsure)}"
+            if made and trash is not None and (trash.exists() or trash.is_symlink()) and unfinished is None:
+                refused.detail = (refused.detail.replace("everything is where it was", "every file is where it was")
+                                  + f" The trash folder it made could not be removed: {trash}.")
             if unfinished is not None:
                 refused.detail += (f" An earlier delete of {code} stopped halfway: what it moved is "
                                    f"in {trash}.")
             refused.args = (refused.detail,)
             raise
-        except BaseException:
-            renames.back()
-            _rejoin(data_root, code, left)
-            raise
-        marker = _marker(trash)
-        marker.touch()
+        except BaseException as e:
+            # Any other failure (tk_12279f82): what moved goes back, every
+            # agent the ledger shows as left joins again (an append can
+            # write its row and still raise), and the line says what is left
+            # in the trash. Nothing written at all: the error goes on as it was.
+            moved = renames is not None and bool(renames.done)
+            back = renames.back() if renames is not None else []
+            if renames is None and trash is not None and made:
+                try:
+                    trash.rmdir()   # the empty folder this delete made
+                except OSError:
+                    pass
+            gone, missed, unsure = _give_back(data_root, code, candidates)
+            kept = (trash if made and unfinished is None and trash is not None
+                    and (trash.exists() or trash.is_symlink()) else None)
+            if not isinstance(e, Exception) or not (gone or unsure or made or moved or unfinished is not None):
+                raise
+            raise DeleteRefused(500, _failed(code, e, back, kept, missed, unsure, unfinished, trash)) from e
         try:
+            marker = _marker(trash)
+            marker.touch()
             out = _delete_project_data(store, code, trash, counts)
         except Exception as e:  # noqa: BLE001 - the files are in the trash: say what is where
             moved = sorted(p.stem for p in trash.glob("*.csv"))
@@ -541,6 +585,89 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
     if left:
         out["left"] = left
     return out
+
+
+def _left_now(data_root: Path, code: str, agents: list[str]) -> list[str] | None:
+    """Of ``agents``, those whose last ledger row for ``code`` is a leave,
+    read back from the disk; None when the ledger cannot be read."""
+    from . import memberships
+    try:
+        rows, _cut = memberships.read_ledger(data_root)
+    except Exception:  # noqa: BLE001 - said as uncertain instead
+        return None
+    last: dict[str, str] = {}
+    for r in rows:
+        if str(r.get("project") or "") == code and r.get("agent_id") in agents:
+            last[str(r.get("agent_id"))] = str(r.get("op") or "")
+    return [a for a in agents if last.get(a) == "leave"]
+
+
+def _give_back(data_root: Path, code: str, agents: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """Every agent the ledger shows as having left ``code`` joins it again;
+    returns (those that had left, those still left after, those whose state
+    could not be read). Read from the ledger, not from what the writes
+    returned: an append can write its row and still raise."""
+    gone = _left_now(data_root, code, agents)
+    if gone is None:
+        return [], [], list(agents)
+    _rejoin(data_root, code, gone)
+    after = _left_now(data_root, code, gone)
+    if after is None:
+        return gone, [], gone
+    return gone, after, []
+
+
+def _unsure(code: str, agents: list[str]) -> str:
+    return (f"The membership ledger could not be read back: {', '.join(agents)} may have left {code}; "
+            "check the agent card.")
+
+
+def _failed(code: str, e: BaseException, back: list[tuple[Path, Path, str]], kept: Path | None,
+            missed: list[str], unsure: list[str], unfinished: Path | None, trash: Path | None) -> str:
+    """The line of a delete stopped before its ledger phase by an error
+    other than a refused rename, from the state read back: what is left in
+    the trash, who could not join again."""
+    why = " ".join(f"{type(e).__name__}: {getattr(e, 'detail', None) or e}".split())
+    head = f"Delete of {code} failed ({why})"
+    if back:
+        where = "; ".join(f"{r} is at {d}" for _s, d, r in back)
+        line = (f"{head}, and {len(back)} of what had moved could not be put back: {where}. "
+                "Move those back by hand.")
+    elif kept is not None:
+        line = (f"{head}; nothing deleted, but the trash folder it made could not be removed: {kept}. "
+                f"{_holds(kept)}")
+    else:
+        line = f"{head}; nothing deleted, nothing of it is left in the trash."
+    if missed:
+        line += f" {', '.join(missed)} left {code} and could not join it again."
+    if unsure:
+        line += f" {_unsure(code, unsure)}"
+    if not (missed or unsure):
+        line += (" Everything else is where it was." if back or kept is not None
+                 else " Everything is where it was.")
+    if unfinished is not None:
+        line += f" An earlier delete of {code} stopped halfway: what it moved is in {trash}."
+    return line
+
+
+def _holds(folder: Path, shown: int = 10) -> str:
+    """What a trash folder holds, listed from the disk, never assumed: a
+    walk error (``rglob`` would swallow it) is said, never taken for empty."""
+    def fail(e: OSError) -> None:
+        raise e
+
+    try:
+        files = []
+        for top, dirs, names in os.walk(folder, onerror=fail):
+            for name in names + [d for d in dirs if os.path.islink(os.path.join(top, d))]:
+                files.append(Path(top, name).relative_to(folder).as_posix())
+        files.sort()
+    except OSError as e:
+        return f"What it holds could not be listed ({e.strerror or e})."
+    if not files:
+        return "It holds no files."
+    more = f" and {len(files) - shown} more" if len(files) > shown else ""
+    return f"It holds {len(files)} file(s): {', '.join(files[:shown])}{more}."
 
 
 def _marker(trash: Path) -> Path:

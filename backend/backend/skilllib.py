@@ -45,7 +45,7 @@ from .file_safety import (
     acquire_flock, atomic_write, atomic_write_json, given_path, lock_path, safe_read_json,
 )
 # One copy for the capture hook and for the backfill here (hookshared.py).
-from .hookshared import local_iso, skill_uses as uses_in_record
+from .hookshared import append_skill_uses, local_iso, skill_uses as uses_in_record
 from .promptlib import Version, render_doc
 
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -953,8 +953,8 @@ def backfill(store: ViewStore, claude_root: Path | None = None) -> dict[str, int
         ((p, os.path.realpath(path)) for p, path in _targets(store).items()),
         key=lambda x: -len(x[1]),
     )
-    seen: dict[Path, set[tuple[str, str]]] = {}
-    scanned = added = 0
+    pending: dict[Path, dict[tuple[str, str], str]] = {}
+    scanned = 0
     for transcript in (sorted(root.glob("*/*.jsonl")) if root.is_dir() else []):
         scanned += 1
         try:
@@ -976,37 +976,24 @@ def backfill(store: ViewStore, claude_root: Path | None = None) -> dict[str, int
                     chat = chatstore.folder(store.data_root, str(project), f"cc-{sid[:8]}")
                     if project is None or not chat.is_dir():
                         continue
-                    if chat not in seen:
-                        seen[chat] = _known_uses(chat)
-                    lines = []
+                    entries = pending.setdefault(chat, {})
                     for name, how in uses:
-                        if (at, name) in seen[chat]:
-                            continue
-                        seen[chat].add((at, name))
-                        lines.append(json.dumps({"turn": None, "at": at, "skill": name, "how": how, "from": "transcript"}))
-                    if lines:
-                        with open(chat / USES_FILE, "a", encoding="utf-8") as out:
-                            out.write("\n".join(lines) + "\n")
-                        added += len(lines)
+                        entries.setdefault((at, name), how)
+        except OSError:
+            continue
+
+    added = 0
+    for chat, entries in pending.items():
+        try:
+            added += append_skill_uses(chat / USES_FILE, (
+                {"turn": None, "at": at, "skill": name, "how": how, "from": "transcript"}
+                for (at, name), how in entries.items()
+            ), whole_history=True)
         except OSError:
             continue
     if added:
         store.rebuild()
     return {"transcripts": scanned, "added": added}
-
-
-def _known_uses(chat: Path) -> set[tuple[str, str]]:
-    keys: set[tuple[str, str]] = set()
-    try:
-        for line in (chat / USES_FILE).read_text(encoding="utf-8").split("\n"):
-            try:
-                u = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            keys.add((str(u.get("at") or ""), str(u.get("skill") or "")))
-    except OSError:
-        pass
-    return keys
 
 
 def usage(store: ViewStore, days: int = 30) -> dict[str, Any]:

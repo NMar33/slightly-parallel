@@ -115,7 +115,6 @@ export interface Model {
   blocks: GroupBlock[]
   cells: TypeCell[]
   scans: ScanAnswer[]
-  loose: Change[]
   owes: Change[]
   days: Day[]
   tree: PathNode
@@ -269,7 +268,6 @@ function buildModel(state: State): Model {
     project: state.project,
     groups, typeOf, entities, byKey, blocks, cells,
     scans: state.scans,
-    loose: state.loose,
     owes: state.owes,
     days, tree, paths,
     answered: state.scans.filter((s) => s.answered).length,

@@ -74,7 +74,9 @@ def _register(kind: str) -> None:
                 ),
             )
         who = identity_of(body)
-        on_version: Callable[[Version], None] | None = None
+        on_version: Callable[[Version], object] | None = None
+        whole: Callable[[Version], bool] | None = None
+        guard: Callable[[dict], None] | None = None
         if kind == "entrypoint":
             # The record follows the operator's #entrypoint: the chat of the
             # topic's last command writes it (a later command in another chat
@@ -85,17 +87,29 @@ def _register(kind: str) -> None:
                     command = E.may_write_record(store, row, who)
                 except E.EntryRefused as exc:
                     refuse_agent(str(exc))
+                # Asked again where the version commits, under the row's
+                # lock: archived since the look above, nothing is written.
+                guard = E.refuse_if_archived
             ep_id, cmd_id = str(row["id"]), str((command or {}).get("id") or "") if is_agent(who) else ""
 
-            def keep_author(v: Version) -> None:
-                E.note_version(store, ep_id, v.n, v.at, who, cmd_id)
+            def keep_author(v: Version) -> Callable[[], None] | None:
+                # How to take the row back alone when a later step of the
+                # write is refused (tk_109ea48c).
+                return E.note_version_undoable(store, ep_id, v.n, v.at, who, cmd_id)
+            keep_author.what = "the author row"  # type: ignore[attr-defined]
             on_version = keep_author
+
+            def author_whole(v: Version) -> bool:
+                return E.author_whole(store, ep_id, v.n)
+            whole = author_whole
         try:
             keeplib.interpret(
                 store, kind, row,
                 str(body.get("text") or ""), str(body.get("note") or ""),
-                by_agent=written_by_agent(body), on_version=on_version,
+                by_agent=written_by_agent(body), on_version=on_version, guard=guard, whole=whole,
             )
+        except E.EntryRefused as exc:
+            refuse_agent(str(exc))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if kind == "rule":

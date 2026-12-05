@@ -25,9 +25,10 @@ from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 
-from .. import app_settings, codexlimits, toolwaits, usageinsights, usagelib
-from ..actors import identity_of, refuse_agent
+from .. import app_settings, codexlimits, model_outcomes, subscription_prices, toolwaits, usageinsights, usagelib
+from ..actors import identity_of, operator_only, refuse_agent
 from ..db import ViewStore
 from .deps import etag_for, get_store, json_response, known_project, maybe_304, not_found
 
@@ -59,26 +60,62 @@ def usage_summary(request: Request, project: str = Query("all"),
     the most, the usual day, the plan limits and what was not recorded."""
     code = _scope(store, project)
     at = usagelib.now()
-    sig = usagelib.signature(store.data_root) + usagelib.clock_marks(store.data_root, at)
+    book = usagelib.use_prices(store.data_root)
+    sig = usagelib.signature(store.data_root, price_stamp=book["stamp"]) + usagelib.clock_marks(store.data_root, at)
     if toolwaits.enabled():
         try:
             sig += f":waits:{(store.data_root / '.usage/tool-waits.json').stat().st_mtime_ns}"
         except OSError:
             sig += ":waits:pending"
-    etag = etag_for(f"usage:{code or 'all'}:{range}:{_minute(at)}:{sig}", store)
-    if (r := maybe_304(request, etag)) is not None:
-        return r
-    with _lock:
-        got = _answers.get(etag)
+    etag = None if book.get("unreadable") else etag_for(f"usage:{code or 'all'}:{range}:{_minute(at)}:{sig}", store)
+    got = None
+    if etag is not None:
+        if (r := maybe_304(request, etag)) is not None:
+            return r
+        with _lock:
+            got = _answers.get(etag)
     if got is None:
-        got = usagelib.summary(store, code, range, now=at)
+        got = usagelib.summary(store, code, range, now=at, book=book)
         if toolwaits.enabled():
             got = {**got, "tool_waits": toolwaits.summary(store.data_root, code, {"today": 1, "7d": 7, "30d": 30}[range], at)}
-        with _lock:
-            if len(_answers) >= _KEEP:
-                _answers.clear()
-            _answers[etag] = got
+        if etag is not None:
+            with _lock:
+                if len(_answers) >= _KEEP:
+                    _answers.clear()
+                _answers[etag] = got
+    if etag is None:
+        return JSONResponse(got, headers={"Cache-Control": "no-store"})
     return json_response(got, etag)
+
+
+@router.get("/api/usage/subscriptions")
+def subscription_history(store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+    try:
+        return {"prices": subscription_prices.read(store.data_root)}
+    except subscription_prices.HistoryUnavailable as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/api/usage/subscriptions")
+def save_subscription(body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+    operator_only(body, "Setting a subscription price")
+    try:
+        row = subscription_prices.Terms.model_validate(body.get("terms"))
+        prior = body.get("previous")
+        previous = subscription_prices.Terms.model_validate(prior) if prior is not None else None
+        return {"prices": subscription_prices.save(store.data_root, row, previous)}
+    except (subscription_prices.HistoryUnavailable, subscription_prices.PriceConflict) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="Invalid subscription terms or effective date.") from exc
+
+
+@router.get("/api/usage/outcomes")
+def usage_outcomes(project: str = Query("all"),
+                   range: str = Query("today", pattern="^(today|7d|30d)$"),  # noqa: A002
+                   store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+    at = usagelib.now()
+    return model_outcomes.report(store, _scope(store, project), usagelib.range_days(range, at.date()), at)
 
 
 @router.get("/api/usage/limits")
@@ -122,6 +159,8 @@ def usage_prices_write(body: dict = Body(...), store: ViewStore = Depends(get_st
     """One update of the API prices; the days before keep theirs. MCP: usage_prices_write."""
     try:
         return usagelib.write_prices(store.data_root, body, identity_of(body) or "operator")
+    except usagelib.PricesBusy as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except usagelib.PricesRefused as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
@@ -191,11 +230,12 @@ def usage_chat(agent_id: str, request: Request, block: bool = Query(False),
         raise not_found("agent", agent_id)
     project = str(a.get("project") or "")
     at = usagelib.now()
-    sig = usagelib.signature(store.data_root, folder) + usagelib.clock_marks(store.data_root, at, folder)
+    book = usagelib.use_prices(store.data_root)
+    sig = usagelib.signature(store.data_root, folder, price_stamp=book["stamp"]) + usagelib.clock_marks(store.data_root, at, folder)
     etag = etag_for(f"usage-chat:{agent_id}:{int(block)}:{_minute(at)}:{sig}", store)
     if (r := maybe_304(request, etag)) is not None:
         return r
-    turns = usagelib.turns_in(folder, store.data_root)
+    turns = usagelib.turns_in(folder, store.data_root, book=book)
     out: dict[str, Any] = {
         "agent_id": agent_id, "project": project,
         "show": usagelib.show_usage(store.data_root, folder),
@@ -203,5 +243,5 @@ def usage_chat(agent_id: str, request: Request, block: bool = Query(False),
     }
     if block:
         out["block"] = usagelib.usage_block(store.data_root, project, agent_id,
-                                            str(request.base_url).rstrip("/"), now=at, folder=folder)
+                                            str(request.base_url).rstrip("/"), now=at, folder=folder, book=book)
     return json_response(out, etag)

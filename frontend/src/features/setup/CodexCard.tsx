@@ -41,7 +41,7 @@ export function CodexCard({
             tone={
               status.state === 'installed'
                 ? 'done'
-                : status.state === 'foreign'
+                : status.state === 'foreign' || status.state === 'unreadable'
                   ? 'warning'
                   : 'neutral'
             }
@@ -58,6 +58,9 @@ export function CodexCard({
           {t('Your config already has a notify entry from another program. It is kept as it is; merge the two by hand to run both.')}
         </p>
       )}
+      {status.state === 'unreadable' && (
+        <p className="text-12 text-status-amber">{status.error}</p>
+      )}
       <div className="flex items-center gap-8">
         {status.state === 'installed' ? (
           <Button
@@ -72,7 +75,7 @@ export function CodexCard({
           <Button
             variant="secondary"
             size="sm"
-            disabled={act.isPending || status.state === 'foreign'}
+            disabled={act.isPending || status.state !== 'absent'}
             onClick={() => act.mutate('install')}
           >
             {t('Install')}

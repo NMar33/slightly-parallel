@@ -38,6 +38,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any
 
+from . import ultralog
 from . import app_settings
 from .sysmon_detect import Detectors, Signal
 
@@ -323,8 +324,11 @@ class Reader:
         with self.me.oneshot():
             s["self_rss"] = float(self.me.memory_info().rss)
             s["self_cpu"] = self.me.cpu_percent(None) / self.ncpu
+        ultralog.emit("resources", source="monitor", cpu_pct=s["cpu"], memory_pct=s["mem_pct"],
+                      rss_bytes=s["self_rss"], process_cpu_pct=s["self_cpu"])
         return s
 
+    @ultralog.measured("process_table", "system_monitor")
     def processes(self, now: float) -> list[dict[str, Any]]:
         """Every process: memory, and CPU since the last scan (% of the whole machine)."""
         dt = now - self._proc_at if self._proc_at else 0.0

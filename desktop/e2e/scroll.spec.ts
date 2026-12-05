@@ -460,3 +460,46 @@ test('plain: smooth scrolling keeps search and the newest pill', async ({ win, s
   const after = await offsetNow(page)
   expect(Math.abs((after! - before!) - -20)).toBeLessThanOrEqual(1)
 })
+
+
+test('plain: refocusing an alternate screen clears the normal buffer’s fractional offset', async ({ win, shell, server }) => {
+  test.skip(shell.backend !== 'plain', 'the fractional offset belongs to the plain terminal')
+  test.skip(MODE === 'rows', 'the smooth view only')
+  const { page } = win
+  await ready(page)
+  await fill(page)
+
+  const dir = fs.mkdtempSync(path.join(server.dir, 'alternate-'))
+  const start = path.join(dir, 'start')
+  const script = path.join(dir, 'alternate.cjs')
+  fs.writeFileSync(script, `
+    const fs = require('node:fs')
+    process.stdout.write('alternate armed\\r\\n')
+    if (process.stdin.isTTY) process.stdin.setRawMode(true)
+    process.stdin.once('data', () => {
+      process.stdout.write('\\x1b[?1049l')
+      process.exit(0)
+    })
+    const timer = setInterval(() => {
+      if (!fs.existsSync(${JSON.stringify(start)})) return
+      clearInterval(timer)
+      process.stdout.write('\\x1b[?1049h\\x1b[Halternate active')
+    }, 15)
+  `)
+  const quote = (s: string) => `'${s.replace(/'/g, WINDOWS ? "''" : "'\\''")}'`
+  await typeLine(page, `${WINDOWS ? '& ' : ''}${quote(NODE)} ${quote(script)}`)
+  await expectLine(page, 'alternate armed')
+
+  const screen = page.locator('.aqua-screen .xterm-screen')
+  const height = await screen.evaluate((el) => el.querySelector('.xterm-rows > div')!.getBoundingClientRect().height)
+  await runPlan(page, [[{ dy: 3 - height }]], 5)
+  await expect(screen).toHaveCSS('transform', 'matrix(1, 0, 0, 1, 0, -3)')
+  fs.writeFileSync(start, '')
+  await expectLine(page, 'alternate active')
+
+  const input = page.getByRole('textbox', { name: 'Terminal input' })
+  await input.blur()
+  await input.focus()
+  await expect(screen).toHaveCSS('transform', 'none')
+  await page.keyboard.press('q')
+})

@@ -1,4 +1,4 @@
-"""The usage audit's checks by hand (docs/audit/rounds/2611-10.md), as far as
+"""The usage audit's checks by hand (the November audit), as far as
 a CI runner can do them. Every test here runs on Linux, macOS and Windows in
 CI's backend job; what differs by system is said where it does.
 
@@ -181,16 +181,34 @@ def test_the_switch_to_winter_time_keeps_the_next_attempt(new_york, tmp_path: Pa
     assert not codexlimits.due(tmp_path, _values(), now=first + 60)           # 01:51 EDT: not yet
     assert not codexlimits.due(tmp_path, _values(), now=first + 840)          # 01:04 EST
     assert codexlimits.due(tmp_path, _values(), now=first + 900)              # 01:05 EST
-    # A success at 00:45 EDT with a 1-hour interval: next at 01:45 EDT, due at 01:15 EST (an hour later).
+    # A success at 00:45 EDT with a 1-hour interval is due at 01:45 EDT,
+    # and remains due at 01:15 EST even though the local clock went back.
     early = datetime.fromisoformat("2026-11-01T00:45:00-04:00").timestamp()
-    st = codexlimits.poll(tmp_path, _values(**{"usage.codex_poll_hours": 1}), now=early, reader=_ok_reader)
+    hourly = _values(**{"usage.codex_poll_hours": 1})
+    st = codexlimits.poll(tmp_path, hourly, now=early, reader=_ok_reader)
     assert st["next_attempt"] == "2026-11-01T01:45:00"
-    assert not codexlimits.due(tmp_path, _values(), now=early + 3000)
-    assert codexlimits.due(tmp_path, _values(), now=early + 3600 + 1800)
-    # A state written before next_epoch: the local time, read as its first moment.
+    assert st["next_epoch"] == early + 3600
+    assert not codexlimits.due(tmp_path, hourly, now=early + 3599)
+    assert codexlimits.due(tmp_path, hourly, now=early + 3600)
+    assert codexlimits.due(tmp_path, hourly, now=early + 3600 + 1800)
+
+    # Raising the interval to six hours postpones this already scheduled poll.
+    six_hourly = _values(**{"usage.codex_poll_hours": 6})
+    assert not codexlimits.due(tmp_path, six_hourly, now=early + 3600 + 1800)
+    assert not codexlimits.due(tmp_path, six_hourly, now=early + 6 * 3600 - 1)
+    assert codexlimits.due(tmp_path, six_hourly, now=early + 6 * 3600)
+
+    # Without next_epoch, a successful state can still use last_success.
     path = tmp_path / ".usage" / codexlimits.POLL_FILE
     old = json.loads(path.read_text(encoding="utf-8"))
     old.pop("next_epoch")
     path.write_text(json.dumps(old), encoding="utf-8")
-    assert not codexlimits.due(tmp_path, _values(), now=early + 3000)
-    assert codexlimits.due(tmp_path, _values(), now=early + 3600)
+    assert not codexlimits.due(tmp_path, hourly, now=early + 3599)
+    assert codexlimits.due(tmp_path, hourly, now=early + 3600)
+
+    # Without either timestamp, next_attempt is a local time. Read the
+    # ambiguous 01:45 as its first occurrence (EDT), regardless of the setting.
+    old.pop("last_success")
+    path.write_text(json.dumps(old), encoding="utf-8")
+    assert not codexlimits.due(tmp_path, six_hourly, now=early + 3599)
+    assert codexlimits.due(tmp_path, six_hourly, now=early + 3600)

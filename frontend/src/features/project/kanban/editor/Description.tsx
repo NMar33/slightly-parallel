@@ -14,13 +14,15 @@ import { LABEL } from '../../../promptlib/taskstyle'
 import { t } from '../../../../i18n/scope/project'
 
 export function DescriptionField({
-  body, setBody, isEdit, taskId, newTurn, srcTurns, priorTurns, turnNumber, startNextTurn, cancelNextTurn, minHeight,
+  body, setBody, isEdit, taskId, readOnly, loading, newTurn, srcTurns, priorTurns, turnNumber, startNextTurn, cancelNextTurn, minHeight,
 }: {
   body: string
   setBody: Dispatch<SetStateAction<string>>
   isEdit: boolean
   /** The task being edited; the turn reference is copied under its id. */
   taskId?: string
+  readOnly: boolean
+  loading: boolean
   newTurn: boolean
   srcTurns: Turn[]
   priorTurns: Turn[]
@@ -46,12 +48,14 @@ export function DescriptionField({
             that turned out to be a task. Taking it empties the note, and
             the note keeps a version of what it handed over. */}
         <TakeQuickNote
+          disabled={readOnly}
           onTake={(note) => setBody((b) => (b.trim() ? `${b.replace(/\s+$/, '')}\n\n${note}` : note))}
         />
         {isEdit && (newTurn ? (
           <Button
             variant="text"
             size="bare"
+            disabled={readOnly}
             onClick={cancelNextTurn}
             className="ml-auto normal-case"
           >
@@ -60,6 +64,7 @@ export function DescriptionField({
         ) : srcTurns.some((t) => t.text.trim()) ? (
           <button
             type="button"
+            disabled={readOnly}
             onClick={startNextTurn}
             title={t('Ask for the next step on this task. The current text is kept as an earlier round.')}
             className="ml-auto normal-case text-10 font-mono text-brand hover:underline"
@@ -71,8 +76,9 @@ export function DescriptionField({
       <textarea
         id="task-desc"
         value={body}
+        readOnly={readOnly}
         onChange={(e) => setBody(e.target.value)}
-        placeholder={priorTurns.length > 0 ? t('The next step on this task') : t('Context, links, what done means')}
+        placeholder={loading ? t('Loading description…') : priorTurns.length > 0 ? t('The next step on this task') : t('Context, links, what done means')}
         className="bg-elevated text-primary border border-border-default rounded-input px-10 py-6 text-13 resize-y"
         style={{ minHeight }}
       />

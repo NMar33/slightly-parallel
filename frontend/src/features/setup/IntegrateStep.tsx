@@ -115,12 +115,16 @@ function useRemovals() {
   }
   const disconnectMut = useMutation({
     mutationFn: (it: { project: string; path: string }) =>
-      postJson<{ forgotten: string }>('/api/setup/forget', {
+      postJson<{ forgotten: string; claude_md?: string }>('/api/setup/forget', {
         project_code: it.project,
         path: it.path,
       }),
     onSuccess: (r) => {
-      toast.success(t('Disconnected {path}. Its data is kept.', { path: r.forgotten }))
+      const message = t('Disconnected {path}. Its data is kept.', { path: r.forgotten })
+      const bridge = r.claude_md === 'preserved'
+        ? t('The @AGENTS.md import remains in CLAUDE.md. You can remove the line yourself.')
+        : ''
+      toast.success([message, bridge].filter(Boolean).join(' '))
       setDisconnecting(null)
       refreshAll()
     },
@@ -393,7 +397,7 @@ export function IntegrateStep({ info }: { info: SetupInfo }) {
           title={t('Disconnect {project}', { project: disconnecting.project })}
           body={
             <>
-              {rich(t("Stops recording this project. Removes it from this list, and removes the capture hooks, the OpenCode plugin, the `AGENTS.md` section and the `CLAUDE.md` line from {path}. The rest of the folder is untouched. The project's data is kept; Delete data removes it."), { path: <code className="break-all">{disconnecting.path}</code> })}
+              {rich(t("Stops recording this project. Removes it from this list, and removes the capture hooks, the OpenCode plugin, the `AGENTS.md` section and the `CLAUDE.md` line added by Setup from {path}. The rest of the folder is untouched. The project's data is kept; Delete data removes it."), { path: <code className="break-all">{disconnecting.path}</code> })}
             </>
           }
           confirmLabel={t('Disconnect')}

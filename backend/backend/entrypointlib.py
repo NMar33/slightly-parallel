@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+import functools
 import hashlib
 import ipaddress
 import json
@@ -49,13 +50,15 @@ import re
 import socket
 import time
 import urllib.parse
+from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar, cast
 
 from . import limits, memberships
 from .actors import identity_of, is_agent
-from .csvio import append_if_absent, append_row, as_int, read_rows, rewrite_rows
+from .csvio import append_if_absent, append_row, as_int, read_rows, rewrite_rows, write_version_row
 from .date_utils import as_local, iso_moment, now_iso
 from .db import ViewStore
 from .docs_md import read_detail, resolve_under
@@ -96,7 +99,23 @@ LOCAL_HOSTS: dict[str, str] = {
 
 
 class EntryRefused(ValueError):
-    """A write the server will not make; answered as 422 with the sentence."""
+    """A write the server will not make; answered as 422 with the sentence.
+    ``lines``: every reason, when there are several (tk_90c1ba5f); the
+    sentence is then they, one per line."""
+
+    def __init__(self, *args: object, lines: list[str] | None = None) -> None:
+        super().__init__(*args)
+        self.lines: list[str] = lines or [str(args[0]) if args else ""]
+
+
+def refuse_all(lines: list[str]) -> None:
+    """Raise one EntryRefused naming every line; nothing when there is none."""
+    if lines:
+        raise EntryRefused("\n".join(lines), lines=list(lines))
+
+
+class EntryForbidden(EntryRefused):
+    """No access to the row: answered as 403, like the membership gate."""
 
 
 def _mint(prefix: str, *parts: str) -> str:
@@ -302,38 +321,62 @@ def _body(body: Any) -> dict:
     return body
 
 
-def checked_way(raw: Any) -> dict[str, str]:
-    """A way in from a request, every field checked; nothing written yet."""
+def checked_way(raw: Any, lines: list[str] | None = None) -> dict[str, str]:
+    """A way in from a request, every field checked; nothing written yet.
+    Every fault is named at once (tk_90c1ba5f); with ``lines`` they are
+    added there for the caller to refuse with its own."""
     if not isinstance(raw, dict):
         raise EntryRefused("way is an object: {name, kind, url?, path?, command?, folder?, port?, note?}")
     from . import mcp_args
+    out: list[str] = [] if lines is None else lines
     # Identity inside the way was dropped without a word (tk_0b8a32d2).
     stamped = sorted(k for k in raw if k in mcp_args.STAMPED and raw[k] not in (None, ""))
     if stamped:
-        raise EntryRefused(mcp_args.stamped_refusal(stamped) + " (inside way)")
+        out.append(mcp_args.stamped_refusal(stamped) + " (inside way)")
     if raw.get("project") not in (None, ""):
-        raise EntryRefused("a way in has no project of its own: it is the topic's; leave it out (inside way)")
-    kind =_text(raw, "kind", 20, required=True).lower()
-    if kind not in ENTRYPOINT_WAY_KINDS:
-        raise EntryRefused(f"kind is one of {', '.join(ENTRYPOINT_WAY_KINDS)}")
-    url = _text(raw, "url", URL_MAX)
+        out.append("a way in has no project of its own: it is the topic's; leave it out (inside way)")
+
+    def take(check: Any, *args: Any, **kwargs: Any) -> str:
+        try:
+            return check(*args, **kwargs)
+        except EntryRefused as exc:
+            out.append(str(exc))
+            return ""
+
+    kind = take(_text, raw, "kind", 20, required=True).lower()
+    if kind and kind not in ENTRYPOINT_WAY_KINDS:
+        out.append(f"kind is one of {', '.join(ENTRYPOINT_WAY_KINDS)}")
+    # The faults of the fields that say where it opens, counted apart.
+    where = len(out)
+    url = take(_text, raw, "url", URL_MAX)
     if url and not url.lower().startswith(("http://", "https://")):
-        raise EntryRefused("url starts with http:// or https://")
+        out.append("url starts with http:// or https://")
+    where_faults = len(out) - where
+    name = take(_text, raw, "name", NAME_MAX, required=True)
+    where = len(out)
+    path = take(_text, raw, "path", PATH_MAX)
+    command = take(_text, raw, "command", COMMAND_MAX)
+    where_faults += len(out) - where
     way = {
-        "name": _text(raw, "name", NAME_MAX, required=True),
+        "name": name,
         "kind": kind,
         "url": url,
-        "path": _text(raw, "path", PATH_MAX),
-        "command": _text(raw, "command", COMMAND_MAX),
-        "folder": _text(raw, "folder", PATH_MAX),
-        "port": _port(raw.get("port")),
-        "note": _text(raw, "note", NOTE_MAX),
+        "path": path,
+        "command": command,
+        "folder": take(_text, raw, "folder", PATH_MAX),
+        "port": take(_port, raw.get("port")),
+        "note": take(_text, raw, "note", NOTE_MAX),
     }
-    if not (way["url"] or way["path"] or way["command"]):
-        raise EntryRefused("a way in needs where it opens (url or path) or the command that starts it")
+    # Where it opens is asked only when url, path and command read: a url
+    # refused above is not also "missing"; another field's fault hides
+    # nothing.
+    if not where_faults and not (way["url"] or way["path"] or way["command"]):
+        out.append("a way in needs where it opens (url or path) or the command that starts it")
     for k in ("name", "command", "note"):
         if "\n" in way[k]:
-            raise EntryRefused(f"{k} is one line")
+            out.append(f"{k} is one line")
+    if lines is None:
+        refuse_all(out)
     return way
 
 
@@ -342,10 +385,57 @@ def checked_way(raw: Any) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 
-def _need(store: ViewStore, ep_id: str) -> dict[str, str]:
+def archived_at(row: dict[str, Any]) -> str:
+    return str(row.get("archived_at") or "").strip()
+
+
+def archived_line(row: dict[str, Any]) -> str:
+    """Why an agent's write onto an archived topic is refused."""
+    return (f"{row['id']} is archived (since {archived_at(row)}): an archived entry point takes no writes, and "
+            f"restoring it is the operator's. Nothing was written")
+
+
+def refuse_if_archived(row: dict[str, Any]) -> None:
+    if archived_at(row):
+        raise EntryRefused(archived_line(row))
+
+
+def topic_lock(store: ViewStore, who: str = "") -> AbstractContextManager[Any]:
+    """The topics file's lock, held while an agent's write onto one topic
+    commits elsewhere (a stop, a way, a shot, a task's topic, a note): the
+    archive is written under it, so a topic read live under it stays live
+    until that write lands (tk_4bad3754). The operator's writes take none.
+    Never held around a write to the topics file itself: not reentrant."""
+    if not is_agent(who):
+        return nullcontext()
+    return acquire_flock(lock_path(store.data_root / ENTITIES["entrypoint"].csv), mode="a")
+
+
+_Write = TypeVar("_Write", bound=Callable[..., Any])
+
+
+def _under_topic_lock(fn: _Write) -> _Write:
+    """``fn(store, id, body)`` run under topic_lock for the body's agent: its
+    own look at the topic (_need) and its write are one step."""
+    @functools.wraps(fn)
+    def run(store: ViewStore, item_id: str, body: Any) -> Any:
+        with topic_lock(store, identity_of(body) if isinstance(body, dict) else ""):
+            return fn(store, item_id, body)
+    return cast(_Write, run)
+
+
+def _need(store: ViewStore, ep_id: str, who: str = "", *, forbidden: bool = False) -> dict[str, str]:
+    """The live topic. An archived one is not found for the operator (as
+    before); an agent is told it is archived (tk_4bad3754), after the
+    membership check, so a non-member learns nothing more of it."""
     row = entry_of(store, ep_id)
-    if row is None or str(row.get("archived_at") or "").strip():
+    if row is None:
         raise LookupError(ep_id)
+    if archived_at(row):
+        if not is_agent(who):
+            raise LookupError(ep_id)
+        _member_of_row(store, row, who, forbidden=forbidden)
+        refuse_if_archived(row)
     return row
 
 
@@ -361,15 +451,17 @@ def _last_turn(store: ViewStore, agent: str) -> int:
     return best
 
 
-def _member_of_row(store: ViewStore, row: dict[str, Any], who: str, what: str = "topic") -> None:
-    """An agent writes on a topic (or a task) of its member projects only."""
+def _member_of_row(store: ViewStore, row: dict[str, Any], who: str, what: str = "topic",
+                   forbidden: bool = False) -> None:
+    """An agent writes on a topic (or a task) of its member projects only.
+    ``forbidden``: refused as the membership gate refuses (403)."""
     if not is_agent(who):
         return
     from .entitylib import project_codes
     ok, line = memberships.may_write_row(store, who, str(row.get("project") or ""), what,
                                          also=project_codes(row.get("projects")))
     if not ok:
-        raise EntryRefused(line)
+        raise (EntryForbidden if forbidden else EntryRefused)(line)
 
 
 # ---------------------------------------------------------------------------
@@ -482,6 +574,8 @@ def may_write_record(store: ViewStore, row: dict[str, Any], who: str) -> dict[st
     another project, and for a chat other than the one the operator typed
     the topic's last #entrypoint in."""
     _member_of_row(store, row, who)
+    # From the file: the view may not have the archive written a moment ago.
+    refuse_if_archived(entry_of(store, str(row["id"])) or row)
     last = last_command(store, row)
     if last.get("agent_id") != who:
         raise EntryRefused(
@@ -496,6 +590,31 @@ def note_version(store: ViewStore, ep_id: str, n: int, at: str, who: str, comman
     rec = {"id": f"{ep_id}#{n}", "entrypoint_id": ep_id, "n": str(n), "at": at,
            "agent_id": who if is_agent(who) else "operator", "command_id": command_id}
     append_if_absent(store.data_root / AUTHORS_FILE, ENTRYPOINT_VERSION_COLUMNS, rec)
+
+
+_AUTHOR_NEEDS = ("id", "entrypoint_id", "n", "at", "agent_id")
+
+
+def _whole_author(r: dict[str, Any]) -> bool:
+    return all(str(r.get(k) or "").strip() for k in _AUTHOR_NEEDS)
+
+
+def author_whole(store: Any, ep_id: str, n: int) -> bool:
+    """A retry needs an author row with all of its required fields."""
+    rid = f"{ep_id}#{n}"
+    return any(r.get("id") == rid and _whole_author(r) for r in _rows(store, AUTHORS_FILE))
+
+
+def note_version_undoable(store: ViewStore, ep_id: str, n: int, at: str, who: str,
+                          command_id: str) -> Callable[[], None] | None:
+    """note_version for interpret's commit (tk_109ea48c): the same bytes on
+    success, and how to take this row back alone when a later step is
+    refused (csvio.RowUndo, under the ledger's lock: another topic's row
+    written meanwhile stays). A torn row of this version is replaced in
+    place, that line only; None when the row is there and whole."""
+    rec = {"id": f"{ep_id}#{n}", "entrypoint_id": ep_id, "n": str(n), "at": at,
+           "agent_id": who if is_agent(who) else "operator", "command_id": command_id}
+    return write_version_row(store.data_root / AUTHORS_FILE, ENTRYPOINT_VERSION_COLUMNS, rec, _whole_author)
 
 
 def authors(store: Any, row: dict[str, Any]) -> dict[int, dict[str, str]]:
@@ -540,6 +659,14 @@ def command_view(store: ViewStore, item_id: str) -> dict[str, Any]:
     name = label_of(store, row, record)
     n = as_int(row.get("versions_n"))
     ep_id = row["id"]
+    if archived_at(row):
+        # Archived (tk_4bad3754): read as it is, nothing to write.
+        return {
+            "id": ep_id, "command": str(cmd.get("id") or ""), "name": name, "project": row.get("project") or "",
+            "opened": "archived", "archived_at": archived_at(row), "writer": "", "versions": n, "record": record,
+            "next": (f"«{name}» ({ep_id}) is archived (since {archived_at(row)}): write nothing to it — no record, "
+                     f"stop, way in or shot. Restoring it is the operator's; say in one line that it is archived."),
+        }
     write = f'interpret {{lens: "entrypoint", id: "{ep_id}", text, note}}'
     version = cmd.get("how") in OPENS_VERSION
     if version:
@@ -564,14 +691,15 @@ def command_view(store: ViewStore, item_id: str) -> dict[str, Any]:
     }
 
 
+@_under_topic_lock
 def add_stop(store: ViewStore, ep_id: str, body: Any) -> dict[str, Any]:
     """One "where it stopped" message. The same text by the same author for
     the same task is the same message (a repeated call adds nothing)."""
     body = _body(body)
-    row = _need(store, ep_id)
+    who = identity_of(body) or "operator"
+    row = _need(store, ep_id, who)
     text = _text(body, "text", STOP_MAX, required=True)
     task_id = _text(body, "task_id", 40)
-    who = identity_of(body) or "operator"
     _member_of_row(store, row, who)
     if task_id and topics_by_task(store).get(task_id) != ep_id:
         raise EntryRefused(f"{task_id} is not a task of {ep_id}: set its topic first (task_topic)")
@@ -610,24 +738,33 @@ def _mark_removed(store: ViewStore, name: str, columns: tuple[str, ...], ep_id: 
     return True
 
 
+@_under_topic_lock
 def put_way(store: ViewStore, ep_id: str, body: Any) -> dict[str, Any]:
     """Add a way in, or change one (``id``). The operator or an agent."""
     body = _body(body)
-    row = _need(store, ep_id)
-    way = checked_way(body.get("way"))
     who = identity_of(body) or "operator"
+    row = _need(store, ep_id, who)
+    # No access first, and alone; then every fault of the way and of its id
+    # at once (tk_90c1ba5f).
     _member_of_row(store, row, who)
-    way_id = _text(body, "id", 40)
+    lines: list[str] = []
+    way = checked_way(body.get("way"), lines)
+    way_id = ""
+    try:
+        way_id = _text(body, "id", 40)
+    except EntryRefused as exc:
+        lines.append(str(exc))
     # The way's id has one place, next to way (tk_0b8a32d2): inside `way` it
     # was dropped, and a second way was added in silence.
     inner = body["way"].get("id")
     if inner not in (None, ""):
         shape = f'{{"id":"{ep_id}","way_id":"{inner}","way":{{…}}}}'
         if not way_id:
-            raise EntryRefused(f"put the way's id next to way: {shape}")
-        if str(inner).strip() != way_id:
-            raise EntryRefused(f"the way's id is given twice and differs: {way_id!r} next to way, "
-                               f"{inner!r} inside it; send it once, next to way")
+            lines.append(f"put the way's id next to way: {shape}")
+        elif str(inner).strip() != way_id:
+            lines.append(f"the way's id is given twice and differs: {way_id!r} next to way, "
+                         f"{inner!r} inside it; send it once, next to way")
+    refuse_all(lines)
     now = now_iso()
     current = ways_of(store, ep_id)
     if way_id:
@@ -702,6 +839,7 @@ def _image_kind(raw: bytes) -> str:
     return ""
 
 
+@_under_topic_lock
 def add_shot(store: ViewStore, ep_id: str, body: Any) -> dict[str, Any]:
     """A screenshot of a way in: the bytes checked as an image (its kind
     read from the bytes, not from the name given), stored under
@@ -709,8 +847,8 @@ def add_shot(store: ViewStore, ep_id: str, body: Any) -> dict[str, Any]:
     takes the place of (kept in the history, out of the series)."""
     from .story_images import dimensions
     body = _body(body)
-    row = _need(store, ep_id)
     who = identity_of(body) or "operator"
+    row = _need(store, ep_id, who)
     _member_of_row(store, row, who)
     way_id = _text(body, "way_id", 40, required=True)
     if not any(w.get("id") == way_id for w in ways_of(store, ep_id)):
@@ -841,6 +979,7 @@ def set_name(store: ViewStore, ep_id: str, body: Any) -> dict[str, str]:
     return rename(store, ep_id, name, who=identity_of(body) or "operator", more=fields)
 
 
+@_under_topic_lock
 def set_task_topic(store: ViewStore, task_id: str, body: Any) -> dict[str, Any]:
     """The task's topic (``entrypoint_id``; "" clears it). The topic is of
     the task's own project."""
@@ -851,14 +990,16 @@ def set_task_topic(store: ViewStore, task_id: str, body: Any) -> dict[str, Any]:
         raise LookupError(task_id)
     who = identity_of(body) or "operator"
     if ep_id:
-        row = _need(store, ep_id)
+        row = _need(store, ep_id, who, forbidden=True)
+        # No access first, and alone, as the gate answers it (403): a
+        # non-member learns nothing of where the topic is (tk_90c1ba5f).
+        _member_of_row(store, row, who, forbidden=True)
         if not in_project(task, str(row.get("project") or "")):
             raise EntryRefused(f"{ep_id} is a topic of {row.get('project')}; {task_id} is in {task.get('project')}")
-        _member_of_row(store, row, who)
     elif is_agent(who):
         # Clearing: the task's own project stands in for the topic's.
         _member_of_row(store, {"id": task_id, "project": str(task.get("project") or ""),
-                               "projects": str(task.get("projects") or "")}, who, "task")
+                               "projects": str(task.get("projects") or "")}, who, "task", forbidden=True)
     rec = {"id": _mint("tt_", task_id), "task_id": task_id, "entrypoint_id": ep_id, "at": now_iso(), "actor": who}
     def mutate(rows: list[dict[str, str]]) -> bool:
         # One step under the lock, the file's creation included: two calls
@@ -1182,7 +1323,8 @@ def _spans(turns: list[Any], numbers: set[int]) -> list[tuple[str, str]]:
     return out
 
 
-def context(store: ViewStore, ep_id: str, *, now: datetime | None = None) -> dict[str, Any]:
+def context(store: ViewStore, ep_id: str, *, now: datetime | None = None,
+            book: dict[str, Any] | None = None) -> dict[str, Any]:
     """Everything the topic's card shows below its head, and the briefing."""
     from . import donelib
     row = entry_of(store, ep_id)
@@ -1348,10 +1490,12 @@ def context(store: ViewStore, ep_id: str, *, now: datetime | None = None) -> dic
 
     # Spend: the usage of the topic's turns, each turn once.
     from . import usagelib
+    if chats and book is None:
+        book = usagelib.use_prices(store.data_root)
     by_chat: dict[str, dict[str, Any]] = {}
     for c in chats:
         try:
-            usage = usagelib.chat_turns(store, project, c["id"])
+            usage = usagelib.chat_turns(store, project, c["id"], book=book)
         except Exception:  # noqa: BLE001 — usage is best effort
             usage = {}
         tok = 0

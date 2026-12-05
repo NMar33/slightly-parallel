@@ -4,9 +4,16 @@ section: 4
 title: Undo a mistake
 enabled: true
 command: #undo <what was the mistake> | MCP tool undo_find, list the candidates by number, then undo_propose with the operator's numbers and show its confirm text (the skill undo-a-mistake)
-command: #undo-yes | The operator confirmed: MCP tool undo_apply. The server archives only on this reply right after your proposal
+command: #undo-yes | The operator confirmed: MCP tool undo_apply. The server archives or reverses the approved edits on this reply
 brief: **Undo** (`#undo`). The operator archives entries made by mistake. List the candidates from `undo_find` by number; send their numbers' ids to `undo_propose` and show its confirm text; on `#undo-yes`, call `undo_apply`. Never archive without both. The skill `undo-a-mistake` holds the steps.
 ---
+
+**Reverse a `#sudo` proposal.** A bare `#undo` after an applied proposal
+in this chat shows the whole reverse batch. Call `undo_find` and show its
+`sudo_batch` and `summary` with the current value and the value to restore
+for each numbered edit. Ask the operator to reply with `#undo-yes` alone.
+On that reply, call `undo_apply` and show the outcome. Any intervening
+answer expires the proposal. Changed values refuse the entire reversal.
 
 **Undo a mistake — `#undo`.** A tag typed or pasted by accident makes an
 entry nobody wanted: a pasted announcement that mentions #vision and #rule

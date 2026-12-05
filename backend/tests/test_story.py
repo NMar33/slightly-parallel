@@ -164,7 +164,7 @@ def _translator(client: TestClient, agent: str = "cc-writer01"):
 @pytest.fixture()
 def start_of_a_minute():
     """The test asks for "the same minute" twice: a minute's tick between the
-    two asks made a second version (CI, 2026-11-10; docs/testing.md case 7).
+    two asks made a second version (CI, 2026-11-10; the test suite case 7).
     The clock starts at the minute's first second and runs on."""
     import time_machine
     from datetime import datetime

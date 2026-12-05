@@ -252,11 +252,11 @@ test.describe('message menu', () => {
     await expectLine(page, 'plain shell output, no chat here')
 
     // 1. The reply: its list, then Pin.
-    const p = await pointOf(page, 'name wrapped the command onto a second row')
     const menu = page.getByRole('menu', { name: 'Agent\'s reply · 1' })
     // The window learns the terminal's chat on its next read of the terminals (every 2 s):
     // until then the right click is the screen's own menu.
     await expect.poll(async () => {
+      const p = await pointOf(page, 'name wrapped the command onto a second row')
       await expectClickTarget(page.locator('.aqua-screen'), p)
       await page.mouse.click(p.x, p.y, { button: 'right' })
       if (await menu.waitFor({ state: 'visible', timeout: 2000 }).then(() => true, () => false)) return true
@@ -320,6 +320,12 @@ test.describe('message menu', () => {
     await nd.getByRole('button', { name: 'Send comment' }).click()
     await expect(nd.getByRole('paragraph').filter({ hasText: 'Keep this linked to the current chat.' })).toBeVisible()
     await expect(nd.getByRole('checkbox', { name: 'read it in place' })).not.toBeChecked()
+    const revised = await server.api.post('/api/notes/write', {
+      headers: { 'x-sp-via': 'mcp' },
+      data: { id: note, base: 1, agent_id: AGENT, project: PROJECT, text: '# Revised from the chat\n\nThe new version.' },
+    })
+    expect(revised.ok(), await revised.text()).toBeTruthy()
+    await expect(nd.getByRole('heading', { name: 'Revised from the chat' }).first()).toBeVisible({ timeout: 5000 })
     await page.keyboard.press('Escape')
     await expect(nd).toHaveCount(0)
 

@@ -228,7 +228,7 @@ paths:
   tags:
   - infra
   why: Per-turn primitive — every agent integration depends on it.
-- path: docs/logging.md
+- path: capture-notes.md
   action: created
   lines_add: 246
   lines_del: 0
@@ -302,7 +302,7 @@ paths:
 - `frontend/src/App.tsx` — sidebar navigation updated to 10+ items with proper icons.
 - `frontend/src/pages/Project.tsx` — SprintBands component wrapping GoalsTree per sprint.
 - `scripts/the capture hooks` — per-turn logging primitive, self-contained no-dep script.
-- `docs/logging.md` — contract documentation for agents integrating with Slightly Parallel.
+- `capture-notes.md` — contract documentation for agents integrating with Slightly Parallel.
 
 ## L3
 
@@ -318,7 +318,7 @@ paths:
 
 **`scripts/the capture hooks`** — new file, 244 lines. Standalone Python script, no dependencies. Resolves data root via env, appends to chat.md, updates meta.json, returns JSON signals (standup_due, summarize_due, decision_hint). Why standalone: agents integrating with Slightly Parallel shouldn't need to install anything.
 
-**`docs/logging.md`** — new file, 246 lines. Contract spec — every Slightly Parallel-integrated agent must rely on the capture hooks at start of every turn. Integration recipes (Claude Code hook, LangGraph subprocess, HTTP wrapper). Anti-patterns list. Why doc first: without it, new adopters cargo-cult without understanding invariants.
+**`capture-notes.md`** — new file, 246 lines. Contract spec — every Slightly Parallel-integrated agent must rely on the capture hooks at start of every turn. Integration recipes (Claude Code hook, LangGraph subprocess, HTTP wrapper). Anti-patterns list. Why doc first: without it, new adopters cargo-cult without understanding invariants.
 
 ## L4
 

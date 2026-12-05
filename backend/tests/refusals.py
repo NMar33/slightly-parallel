@@ -2,7 +2,7 @@
 (test_agent_shaped_writes.py, test_write_fuzzer.py).
 
 - It must not contradict itself: a value refused by name must not be listed
-  among the allowed ones in the same message (docs/testing.md case 5: the
+  among the allowed ones in the same message (the test suite case 5: the
   tags list refused with ``ag_followup`` named as allowed).
 - It must change no file of the data root.
 """

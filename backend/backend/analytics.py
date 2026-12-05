@@ -22,7 +22,7 @@ from typing import Any
 
 import duckdb
 
-from . import statslib
+from . import gitwork, statslib
 from .db import ViewStore
 from .task_refs import task_ids
 
@@ -202,8 +202,12 @@ def _engine(store: ViewStore) -> tuple[duckdb.DuckDBPyConnection, dict[str, int]
         if _state["key"] != key or _state["con"] is None:
             # The old copy is left to go when the last query on it ends: closing
             # it here would pull it from under a query still running.
-            _state["con"], _state["counts"] = _load(store)
-            _state["key"] = key
+            with gitwork.history_request() as history:
+                con, counts = _load(store)
+                if not history.complete:
+                    return con, counts
+                _state["con"], _state["counts"] = con, counts
+                _state["key"] = key
         return _state["con"], _state["counts"]
 
 

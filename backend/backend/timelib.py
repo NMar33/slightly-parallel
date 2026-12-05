@@ -22,6 +22,11 @@ from .rowedit import rewrite_one
 
 ENT = ENTITIES["time_entry"]
 
+# A row's attributed minutes in SQL: its length times its share, a row
+# with no share counting in full. The sprints page and the daybook both sum
+# this, so a span the manual and the auto timer split counts once.
+ATTRIBUTED_MIN_SQL = "COALESCE(duration_min, 0) * COALESCE(share_pct, 100) / 100.0"
+
 # A timer left running this long is almost certainly forgotten, not worked.
 RUNAWAY_HOURS = 8
 

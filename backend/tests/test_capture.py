@@ -7,6 +7,7 @@ import json
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -31,6 +32,60 @@ def root(tmp_path: Path) -> Path:
     # Setup makes the data root; the hook refuses to build one itself.
     (tmp_path / "data").mkdir(exist_ok=True)
     return tmp_path / "data"
+
+
+def test_stop_records_the_answer_when_another_process_holds_the_skill_log(root: Path, tmp_path: Path) -> None:
+    session = "skills1a-0000"
+    transcript = tmp_path / "transcript.jsonl"
+    hook = [sys.executable, str(_HOOKS / "claude-code-capture.py"),
+            "--project", "alpha", "--data-root", str(root)]
+
+    def run_hook(event: str, **fields) -> None:
+        payload = {"hook_event_name": event, "session_id": session,
+                   "cwd": str(tmp_path), "transcript_path": str(transcript), **fields}
+        result = subprocess.run(hook, input=json.dumps(payload), capture_output=True, text=True, timeout=10)
+        assert result.returncode == 0, result.stderr
+
+    run_hook("UserPromptSubmit", prompt="Keep this turn")
+    transcript.write_text(json.dumps({
+        "type": "assistant", "timestamp": "2026-11-30T01:00:00Z",
+        "message": {"content": [{"type": "tool_use", "name": "Skill", "input": {"skill": "sp-help"}}]},
+    }) + "\n", encoding="utf-8")
+
+    chat = root / "projects/alpha/chats/cc-skills1a"
+    lock = chat / "skills.jsonl.lock"
+    ready = tmp_path / "lock-held"
+    hold = """
+import sys
+from pathlib import Path
+from backend.file_safety import acquire_flock
+
+with acquire_flock(Path(sys.argv[1])):
+    Path(sys.argv[2]).touch()
+    sys.stdin.buffer.read()
+"""
+    with subprocess.Popen([sys.executable, "-c", hold, str(lock), str(ready)],
+                          cwd=_HOOKS.parents[1] / "backend", stdin=subprocess.PIPE) as locker:
+        try:
+            deadline = time.monotonic() + 10
+            while locker.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and locker.poll() is None
+            run_hook("Stop", last_assistant_message="The answer is recorded.")
+            assert locker.poll() is None
+        finally:
+            try:
+                locker.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                locker.kill()
+                locker.wait(timeout=5)
+                raise
+
+    assert "**Agent**: The answer is recorded." in (chat / "chat.md").read_text(encoding="utf-8")
+    assert not (chat / "skills.jsonl").exists()
+    errors = (root / ".capture/errors.jsonl").read_text(encoding="utf-8")
+    assert "skill uses not kept: TimeoutError" in errors
+    assert "skills.jsonl.lock" in errors
 
 
 def test_two_phase_turn_is_verbatim_and_multiline(root: Path) -> None:
@@ -171,6 +226,26 @@ def test_codex_project_resolution(root: Path, tmp_path: Path) -> None:
     assert codex.resolve_project(root, str(inner / "src")) == "my-app"
     assert codex.resolve_project(root, str(outer)) == "outer"
     assert codex.resolve_project(root, str(tmp_path / "elsewhere")) == ""
+
+
+@pytest.mark.parametrize("header,line", [
+    # Saved by an editor that writes a UTF-8 BOM (Excel, Notepad).
+    ("\ufeffproject,path,created_date", "my-app,{inner},2608-14"),
+    # Columns in another order, spaced header cells, an extra column.
+    ("created_date, path , note,project", "2608-14,{inner},x,my-app"),
+])
+def test_codex_project_resolution_reads_integrations_like_csvio(
+        root: Path, tmp_path: Path, header: str, line: str) -> None:
+    from backend.csvio import read_rows
+    codex = _load("sp_codex", "codex-capture.py")
+    inner = tmp_path / "code" / "my-app"
+    inner.mkdir(parents=True)
+    root.mkdir(parents=True, exist_ok=True)
+    csv_path = root / "integrations.csv"
+    csv_path.write_text(f"{header}\n{line.format(inner=inner)}\n", encoding="utf-8")
+    # The server sees the row; the hook must see the same one.
+    assert [(r["project"], r["path"]) for r in read_rows(csv_path)] == [("my-app", str(inner))]
+    assert codex.resolve_project(root, str(inner / "src")) == "my-app"
 
 
 def test_system_payloads_are_not_turns(root: Path, tmp_path: Path) -> None:
@@ -508,6 +583,53 @@ def test_hooks_adapter_serves_codex_with_its_own_prefix_and_no_stdout(root: Path
     assert meta["tool"] == "codex"
     crumbs = list((root / ".sessions").glob("*.json"))
     assert crumbs and json.loads(crumbs[0].read_text(encoding="utf-8"))["agent_id"] == "codex-c0de1234"
+
+
+def test_codex_batch_provenance_requires_a_readable_rollout(root: Path, tmp_path: Path) -> None:
+    from backend.sessions import parse_turns
+
+    session = "0195c0de-1234"
+    base = [sys.executable, str(_HOOKS / "claude-code-capture.py"), "--project", "alpha",
+            "--data-root", str(root), "--tool", "codex"]
+
+    def prompt(text: str, rollout: Path) -> None:
+        payload = {"hook_event_name": "UserPromptSubmit", "session_id": session,
+                   "prompt": text, "transcript_path": str(rollout), "cwd": str(tmp_path)}
+        result = subprocess.run(base, input=json.dumps(payload), capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+
+    parent = tmp_path / f"rollout-{session}.jsonl"
+    parent.write_text(json.dumps({"type": "session_meta", "payload": {"id": session, "source": "cli"}}),
+                      encoding="utf-8")
+    prompt("Prepare the batch.", parent)
+    # A helper hook event can report the parent's ID even when its own rollout
+    # can't be read. Placement falls back to the parent for display.
+    prompt("#sudo", tmp_path / "rollout-helper-missing.jsonl")
+
+    chat = root / "projects/alpha/chats/codex-c0de1234/chat.md"
+    turns = parse_turns(chat)
+    assert [turn.user_summary for turn in turns] == ["Prepare the batch.", "#sudo"]
+    assert [turn.session_ref for turn in turns] == [session, ""]
+
+
+def test_claude_batch_provenance_requires_its_own_transcript(root: Path, tmp_path: Path) -> None:
+    from backend.sessions import parse_turns
+
+    session = "claude-session-abcdef12"
+    base = [sys.executable, str(_HOOKS / "claude-code-capture.py"), "--project", "alpha", "--data-root", str(root)]
+    actual = tmp_path / f"{session}.jsonl"
+    other = tmp_path / "different-session.jsonl"
+    for path, text in ((actual, "Prepare the batch."), (other, "#sudo")):
+        path.touch()
+        payload = {"hook_event_name": "UserPromptSubmit", "session_id": session,
+                   "prompt": text, "transcript_path": str(path), "cwd": str(tmp_path)}
+        result = subprocess.run(base, input=json.dumps(payload), capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+
+    chat = root / "projects/alpha/chats/cc-claude-s/chat.md"
+    turns = parse_turns(chat)
+    assert [turn.user_summary for turn in turns] == ["Prepare the batch.", "#sudo"]
+    assert [turn.session_ref for turn in turns] == [session, ""]
 
 
 def test_opencode_plugin_is_valid_and_uses_the_hook_and_the_fetch() -> None:
@@ -1004,6 +1126,7 @@ def test_a_first_turn_commit_counts_even_when_the_noted_head_came_after_it(root:
     turn made (Codex on a Linux runner): the commits since the turn began
     count by their time."""
     import time as _time
+    from datetime import datetime
     folder = tmp_path / "repo"
     folder.mkdir()
     git = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=folder, check=True,  # noqa: E731
@@ -1021,13 +1144,19 @@ def test_a_first_turn_commit_counts_even_when_the_noted_head_came_after_it(root:
                               capture_output=True, text=True)
         assert proc.returncode == 0, proc.stderr
     hook({"hook_event_name": "UserPromptSubmit", "prompt": "#now build it and commit"})
-    _time.sleep(2.2)
+    chat = next((root / "projects" / "alpha" / "chats").glob("cc-1a7e0000*"))
+    meta = json.loads((chat / "meta.json").read_text(encoding="utf-8"))
+    # Git timestamps have second precision. The first-turn fallback starts
+    # counting one second after the captured prompt.
+    first_commit_time = datetime.fromisoformat(meta["pending_started"]).timestamp() + 1
+    deadline = _time.monotonic() + 5
+    while _time.time() < first_commit_time and _time.monotonic() < deadline:
+        _time.sleep(0.01)
+    assert _time.time() >= first_commit_time, "the first-turn commit boundary was not reached"
     (folder / "b.txt").write_text("b\n")
     git("add", ".")
     git("commit", "-qm", "built in the first turn")
     made = subprocess.run(["git", "rev-parse", "HEAD"], cwd=folder, capture_output=True, text=True).stdout.strip()
-    chat = next((root / "projects" / "alpha" / "chats").glob("cc-1a7e0000*"))
-    meta = json.loads((chat / "meta.json").read_text(encoding="utf-8"))
     meta["base_head"] = made                           # noted after the commit
     (chat / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
     hook({"hook_event_name": "Stop", "last_assistant_message": "built and committed"})
@@ -1082,3 +1211,101 @@ def test_a_reply_after_the_tools_own_wake_up_continues_the_turn(root: Path, tmp_
     t.write_text("\n".join(lines) + "\n", encoding="utf-8")
     run({"hook_event_name": "Stop", "session_id": "cont12345", "transcript_path": str(t)})
     assert "Written too." not in chat_path.read_text(encoding="utf-8")
+
+
+def test_easy_notice_distinguishes_operator_marks_from_a_bare_list_request(root: Path) -> None:
+    cap = capture.TurnCapture(root, "alpha", "cc-abc12345")
+    task = "tk_easyabc"
+    bare = capture.format_signals(cap.open_turn("#easy"))
+    assert "take-easy-work" in bare and "easy_tasks {}" in bare
+
+    mark = capture.format_signals(cap.open_turn(f"#easy {task}"))
+    assert f"the server sets the Easy mark on {task}" in mark
+    assert "easy_tasks" not in mark
+
+    clear = capture.format_signals(cap.open_turn(f"#easy-off {task}"))
+    assert f"the server clears the Easy mark and claim on {task}" in clear
+    assert "ask the operator" in capture.format_signals(cap.open_turn("#easy-off"))
+
+    assert "#easy" not in capture.format_signals(cap.open_turn(f"#mute #easy {task}"))
+    assert "#easy" not in capture.format_signals(cap.open_turn(f"##easy {task}"))
+
+
+def test_sudo_hook_reads_the_exact_operator_command_and_names_stale_rows(root: Path, monkeypatch) -> None:
+    def outcome(route, data_root, agent, turn, *, project, session_id):
+        assert (route, data_root, agent) == ("/api/sudo/capture", str(root.resolve()), "cc-abc12345")
+        assert (project, session_id) == ("alpha", "full-session-ref")
+        return {"turn": turn, "id": "p_one", "state": "stale",
+                "stale": [{"task": "tk_one", "field": "status", "expected": "todo", "actual": "done"}]}
+
+    monkeypatch.setattr(capture, "_read_capture_outcome", outcome)
+    cap = capture.TurnCapture(root, "alpha", "cc-abc12345")
+    cap.note_origin(tool="claude-code", session_id="other-session")
+    assert "#sudo" not in capture.format_signals(cap.open_turn("Example: #sudo", session_ref="full-session-ref"))
+    notice = capture.format_signals(cap.open_turn("#sudo", session_ref="full-session-ref"))
+    assert "p_one" in notice and "tk_one" in notice and "expected 'todo', found 'done'" in notice
+
+
+
+def test_turn_session_stamp_is_separate_from_captured_content(root: Path) -> None:
+    from backend.sessions import parse_turns
+
+    cap = capture.TurnCapture(root, "alpha", "cc-abc12345")
+    session_ref = "full-session-ref"
+    pasted = capture.shared.turn_session_marker(session_ref).strip()
+    cap.full_turn(f"A pasted marker:\n{pasted}", "OK.")
+    cap.full_turn("#easy tk_example", "OK.", session_ref=session_ref)
+    cap.open_turn("Working.", session_ref=session_ref)
+    cap.answer_usage("#usage", session_ref=session_ref)
+    cap.complete_turn("Done.")
+
+    turns = parse_turns(cap.chat_path)
+    assert [turn.session_ref for turn in turns] == ["", session_ref, session_ref, session_ref]
+    assert pasted in turns[0].user_summary
+    assert turns[1].easy_order > 0
+    assert turns[1].user_summary == "#easy tk_example"
+    assert turns[3].user_summary == "#usage"
+
+
+@pytest.mark.parametrize("started", [1780000000.0008, 1780000000.0018])
+@pytest.mark.parametrize("recovery", [False, True])
+def test_codex_reused_turn_id_closes_only_the_answer_to_the_pending_prompt(root, tmp_path, recovery, started, monkeypatch):
+    from datetime import datetime, timezone
+
+    # The turn history rounds .0008 up to .001, while the native log records .000.
+    monkeypatch.setattr(capture.shared, "now_epoch", lambda: started)
+
+    cap = capture.TurnCapture(root, "alpha", "codex-test")
+    cap.open_turn("first", session_ref="thread")
+    cap.complete_turn("old answer", codex_turn_id="run")
+    cap.open_turn("next", session_ref="thread")
+    transcript = tmp_path / "rollout.jsonl"
+
+    def item(kind, text, at=started, **fields):
+        stamp = datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="milliseconds")
+        return {"type": "event_msg", "timestamp": stamp,
+                "payload": {"type": "item_completed", "thread_id": "thread", "turn_id": "run",
+                            "item": {"type": kind, "content": [{"type": "text", "text": text}], **fields}}}
+
+    rows = [item("UserMessage", "next"), item("AgentMessage", "new answer", phase="final_answer")]
+    stale = [item("UserMessage", "next", at=started - 0.002), rows[1]]
+    transcript.write_text("".join(json.dumps(row) + "\n" for row in stale))
+    cap.complete_turn("new answer", transcript=str(transcript), codex_turn_id="run")
+    assert cap._load_meta()["pending_turn"] == 2
+    transcript.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    cap.complete_turn("old answer", transcript=str(transcript), codex_turn_id="run")
+    assert cap._load_meta()["pending_turn"] == 2
+    if recovery:
+        cap.note_stop([], found_text=True, transcript=(str(transcript), transcript.stat().st_size))
+        cap.complete_turn("", transcript=str(transcript), recover_session="thread")
+        assert cap._load_meta()["pending_turn"] == 2
+        with transcript.open("a") as stream:
+            stream.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "run"}}) + "\n")
+        cap.complete_turn("", transcript=str(transcript), recover_session="other")
+        assert cap._load_meta()["pending_turn"] == 2
+        cap.complete_turn("", transcript=str(transcript), recover_session="thread")
+    else:
+        cap.complete_turn("new answer", transcript=str(transcript), codex_turn_id="run")
+    assert cap._load_meta().get("pending_turn") is None
+    cap.complete_turn("new answer", transcript=str(transcript), codex_turn_id="run")
+    assert cap.chat_path.read_text().count("**Agent**: new answer") == 1

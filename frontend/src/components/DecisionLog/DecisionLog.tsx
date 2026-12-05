@@ -1,8 +1,9 @@
 import { getJson } from '../../lib/getJson'
 import type { EntryDetailLike } from '../../lib/entryText'
 import { LABEL } from '../ui'
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Pencil, Sparkles, ChevronRight, X } from 'lucide-react'
+import { Button } from '../primitives/Button'
 import { Card } from '../primitives/Card'
 import { Row } from '../primitives/Row'
 import { Chip } from '../primitives/Chip'
@@ -292,6 +293,7 @@ interface DecisionRowProps {
 }
 
 function DecisionRow({ decision, showProjectColumn, expanded, onToggle, isLast, cacheEpoch }: DecisionRowProps) {
+  const rowButton = useRef<HTMLButtonElement>(null)
   const SourceIcon = decision.source === 'explicit' ? Pencil : Sparkles
   const sourceLabel = decision.source === 'explicit' ? t('Human decision') : t('Agent-inferred decision')
   const borderCls = isLast ? '' : 'border-b border-border-subtle'
@@ -300,6 +302,7 @@ function DecisionRow({ decision, showProjectColumn, expanded, onToggle, isLast, 
     <li className={borderCls}>
       <button
         type="button"
+        ref={rowButton}
         onClick={onToggle}
         aria-expanded={expanded}
         aria-controls={`decision-detail-${decision.id}`}
@@ -364,7 +367,7 @@ function DecisionRow({ decision, showProjectColumn, expanded, onToggle, isLast, 
               {decision.rationale}
             </p>
           )}
-          <DecisionDrill key={`${decision.id}:${cacheEpoch}`} decisionId={decision.id} />
+          <DecisionDrill key={`${decision.id}:${cacheEpoch}`} decisionId={decision.id} focusRow={() => rowButton.current?.focus()} />
 
           <Row gap="12" wrap>
             <MetaCell label="ID" value={decision.id} mono />
@@ -403,13 +406,14 @@ function DecisionRow({ decision, showProjectColumn, expanded, onToggle, isLast, 
 const MAX_DRILL_CACHE = 200
 const _detailCache = new Map<string, { l2: string; l3: string[]; l4: string }>()
 
-function DecisionDrill({ decisionId }: { decisionId: string }) {
+function DecisionDrill({ decisionId, focusRow }: { decisionId: string; focusRow: () => void }) {
   const cached = _detailCache.get(decisionId) ?? null
   const [state, setState] = useState<
     | { kind: 'loading' }
     | { kind: 'ok'; l2: string; l3: string[]; l4: string }
     | { kind: 'err'; msg: string }
   >(cached ? { kind: 'ok', ...cached } : { kind: 'loading' })
+  const [attempt, setAttempt] = useState(0)
   const [openL3, setOpenL3] = useState(true)
   const [openL4, setOpenL4] = useState(false)
 
@@ -437,7 +441,7 @@ function DecisionDrill({ decisionId }: { decisionId: string }) {
     return () => {
       cancelled = true
     }
-  }, [decisionId, cached])
+  }, [decisionId, cached, attempt])
 
   if (state.kind === 'loading') {
     return (
@@ -446,8 +450,13 @@ function DecisionDrill({ decisionId }: { decisionId: string }) {
   }
   if (state.kind === 'err') {
     return (
-      <div className="text-12 text-error">
-        Couldn't load detail: {state.msg}
+      <div className="flex items-center gap-8 text-12 text-error">
+        <span role="alert">{t("Couldn't load detail: {message}", { message: state.msg })}</span>
+        <Button size="sm" onClick={() => {
+          focusRow()
+          setState({ kind: 'loading' })
+          setAttempt(attempt + 1)
+        }}>{t('Retry')}</Button>
       </div>
     )
   }

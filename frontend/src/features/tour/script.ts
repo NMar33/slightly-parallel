@@ -93,7 +93,7 @@ export type Beat = {
   kind?: Kind
   /** Route with hash, exactly as the address bar would hold it; empty on a slide or a terminal. */
   page: string
-  /** A slide's picture: the address of an image this app serves (/tour/qr-repo.png). */
+  /** A slide's picture: the address of an image this app serves (/app-icon.png). */
   image?: string
   /** Which part of the story this belongs to, for the lab's grouping. */
   chapter: string

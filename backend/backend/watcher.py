@@ -7,8 +7,10 @@ quiet window.
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
+import sys
 import threading
 import time
 from pathlib import Path
@@ -20,6 +22,7 @@ from watchdog.events import (
 )
 from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
+from watchdog.observers.polling import PollingObserver
 
 if os.name == "nt":
     # Windows reports a read as a change too (the last-access time moved),
@@ -30,6 +33,76 @@ if os.name == "nt":
     winapi.WATCHDOG_FILE_NOTIFY_FLAGS &= ~winapi.FILE_NOTIFY_CHANGE_LAST_ACCESS
 
 log = logging.getLogger("sp.watcher")
+
+_ClosingInotifyObserver: Callable[[], BaseObserver] | None = None
+_InotifyObserver: type[BaseObserver] | None = None
+if sys.platform.startswith("linux"):
+    # watchdog's Inotify opens its inotify fd and a wake-up pipe, then adds
+    # the watches; when one fails (out of watches: ENOSPC) the constructor
+    # raises before anything owns the object, and the fd and both pipe ends
+    # stay open, three per failed start. These subclasses are watchdog's own
+    # classes with that one hole closed. InotifyBuffer.__init__ and
+    # InotifyEmitter.on_thread_start are copied from watchdog 6.0.0;
+    # tests/test_watcher_inotify_limits.py fails when an upgrade changes them.
+    from watchdog.observers.api import DEFAULT_OBSERVER_TIMEOUT
+    from watchdog.observers.inotify import InotifyEmitter, InotifyObserver
+    from watchdog.observers.inotify_buffer import InotifyBuffer
+    from watchdog.observers.inotify_c import Inotify, InotifyEvent
+    from watchdog.utils import BaseThread
+    from watchdog.utils.delayed_queue import DelayedQueue
+
+    def _close_inotify_fds(ino: Inotify) -> None:
+        """Close an Inotify's fd and wake-up pipe directly, for one no reader
+        thread ever ran on: ``Inotify.close()`` would signal that reader
+        (``_is_reading`` starts True) and leave the closing to it."""
+        ino.__dict__["_closed"] = True
+        ino.__dict__["_is_reading"] = False
+        for name in ("_kill_w", "_kill_r", "_inotify_fd"):
+            fd = ino.__dict__.pop(name, None)
+            if isinstance(fd, int) and fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+    class _ClosingInotify(Inotify):
+        def __init__(self, path: bytes, *, recursive: bool = False, event_mask: int | None = None) -> None:
+            try:
+                super().__init__(path, recursive=recursive, event_mask=event_mask)
+            except BaseException:
+                _close_inotify_fds(self)
+                raise
+
+    class _ClosingInotifyBuffer(InotifyBuffer):
+        def __init__(self, path: bytes, *, recursive: bool = False, event_mask: int | None = None) -> None:
+            BaseThread.__init__(self)
+            self._queue = DelayedQueue[InotifyEvent | tuple[InotifyEvent, InotifyEvent]](self.delay)
+            self._inotify = _ClosingInotify(path, recursive=recursive, event_mask=event_mask)
+            try:
+                self.start()  # the reader thread; until it runs, nothing else owns the fds
+            except BaseException:
+                _close_inotify_fds(self._inotify)
+                raise
+
+    class _ClosingInotifyEmitter(InotifyEmitter):
+        def on_thread_start(self) -> None:
+            path = os.fsencode(self.watch.path)
+            event_mask = self.get_event_mask_from_filter()
+            self._inotify = _ClosingInotifyBuffer(path, recursive=self.watch.is_recursive, event_mask=event_mask)
+
+    class _ClosingInotifyObserverImpl(InotifyObserver):
+        def __init__(self, *, timeout: float = DEFAULT_OBSERVER_TIMEOUT) -> None:
+            BaseObserver.__init__(self, _ClosingInotifyEmitter, timeout=timeout)
+
+    _ClosingInotifyObserver = _ClosingInotifyObserverImpl
+    _InotifyObserver = InotifyObserver
+
+
+def _new_observer() -> BaseObserver:
+    """The native observer; on Linux the inotify one that cleans up a failed start."""
+    if _ClosingInotifyObserver is not None and Observer is _InotifyObserver:
+        return _ClosingInotifyObserver()
+    return Observer()
 
 CHANGE_DEBOUNCE_MS = 200
 CALLBACK_FINISH_POLL_INTERVAL_S = 0.05
@@ -195,6 +268,29 @@ CHANGE_EVENTS = [
 ]
 
 
+#: Out of inotify watches (ENOSPC) or instances (EMFILE): the kernel limits
+#: ``fs.inotify.max_user_watches`` / ``max_user_instances``. The watcher then
+#: polls the same path instead of failing the server's start; the limits are
+#: never raised from here.
+INOTIFY_LIMIT_ERRNOS = (errno.ENOSPC, errno.EMFILE)
+#: How often the polling fallback rescans the watched tree.
+POLLING_TIMEOUT_S = 1.0
+
+
+def _stop_quietly(obs: BaseObserver) -> None:
+    """Stop a half-started observer: emitters it may have started, and its thread if it runs."""
+    try:
+        obs.unschedule_all()
+    except Exception:  # noqa: BLE001 - best effort on a broken observer
+        log.debug("unschedule after inotify failure", exc_info=True)
+    try:
+        obs.stop()
+        if obs.is_alive():
+            obs.join(timeout=OBSERVER_JOIN_TIMEOUT_S)
+    except Exception:  # noqa: BLE001
+        log.debug("stop after inotify failure", exc_info=True)
+
+
 class Watcher:
     """Thin wrapper managing the observer lifecycle."""
 
@@ -216,11 +312,35 @@ class Watcher:
         if not self.path.exists():
             log.warning("watch path does not exist: %s", self.path)
             return
-        obs = Observer()
-        obs.schedule(self._handler, str(self.path), recursive=self.recursive, event_filter=CHANGE_EVENTS)
-        obs.start()
+        obs: BaseObserver = _new_observer()
+        try:
+            self._start_observer(obs)
+        except OSError as exc:
+            if exc.errno not in INOTIFY_LIMIT_ERRNOS:
+                raise
+            limit = "fs.inotify.max_user_watches" if exc.errno == errno.ENOSPC else "fs.inotify.max_user_instances"
+            log.warning(
+                "inotify limit reached watching %s (%s, %s); polling every %.1fs instead. "
+                "Raise the limit to get instant updates back: fs.inotify.max_user_watches "
+                "(out of watches, ENOSPC) or fs.inotify.max_user_instances (out of instances, EMFILE), "
+                "e.g. sudo sysctl %s=<higher>",
+                self.path, errno.errorcode.get(exc.errno, exc.errno), exc, POLLING_TIMEOUT_S, limit,
+            )
+            obs = PollingObserver(timeout=POLLING_TIMEOUT_S)
+            self._start_observer(obs)
         self._observer = obs
-        log.info("watching %s (recursive=%s)", self.path, self.recursive)
+        log.info("watching %s (recursive=%s, %s)", self.path, self.recursive, type(obs).__name__)
+
+    def _start_observer(self, obs: BaseObserver) -> None:
+        """Schedule and start ``obs``; on any failure (a watch, the buffer's
+        reader, the emitter or the dispatcher thread) stop and join whatever
+        started, then re-raise. A failed start leaves no fd, pipe or thread."""
+        try:
+            obs.schedule(self._handler, str(self.path), recursive=self.recursive, event_filter=CHANGE_EVENTS)
+            obs.start()
+        except BaseException:
+            _stop_quietly(obs)
+            raise
 
     def stop(self) -> None:
         self._handler.close()

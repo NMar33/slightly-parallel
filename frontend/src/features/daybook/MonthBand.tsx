@@ -80,7 +80,7 @@ export function DaySection({ day, active, heading, children }: {
 /** A day that had work and nothing of this kind written. */
 export function NothingDay({ day, word, numbers }: { day: string; word: string; numbers?: ReactNode }) {
   return (
-    <section id={`day-${day}`} aria-label={dayHeading(day)} className="scroll-mt-16 flex items-baseline gap-10 py-6 border-b border-border-subtle">
+    <section id={`day-${day}`} aria-label={dayHeading(day)} className="scroll-mt-16 flex flex-wrap items-baseline gap-10 py-6 border-b border-border-subtle">
       <span className="text-12 font-mono text-tertiary w-[120px] shrink-0">{dayHeading(day)}</span>
       {/* One width on every row, so the numbers after it line up. */}
       <span className="text-11 font-mono text-tertiary w-[80px] shrink-0 whitespace-nowrap">{word}</span>

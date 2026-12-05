@@ -23,7 +23,7 @@ import os
 import re
 import threading
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -39,7 +39,6 @@ COLUMNS = mf.COLUMNS
 LEVEL_WORDS = mf.LEVEL_WORDS
 #: The ops the operator's route writes; ``moved`` is the move's alone.
 ROUTE_OPS: tuple[str, ...] = ("join", "leave", "home", "level")
-HOME_WAITS = "moving the home arrives with routing and accounting (steps 3 and 8)"
 ORIGIN_WAITS = "the origin is left after the home moves"
 #: How long a write waits for the ledger's lock (a delete or a move holds it).
 LOCK_WAIT_S = 30.0
@@ -100,6 +99,8 @@ def _read_meta(folder: Path) -> dict[str, Any]:
 def chats_on_disk(root: str | Path, agent: str) -> list[tuple[str, Path, dict[str, Any]]]:
     """``(origin, folder, meta)`` for each chat folder of ``agent``, read
     from the disk (under the lock, not from the store's cache)."""
+    if not agent or agent in {".", ".."} or any(mark in agent for mark in ("/", "\\", ":")):
+        return []
     out = []
     for _proj, folder in chatstore.folders_of(root, agent, has="meta.json"):
         meta = _read_meta(folder)
@@ -268,18 +269,18 @@ def aliases_file(root: str | Path) -> Path:
     return Path(mf.aliases_path(root))
 
 
-def alias_map(store: Any) -> dict[str, str]:
+def alias_map(store: Any, *, codes: set[str] | None = None) -> dict[str, str]:
     """alias → project for this request, cached on the file and the store.
     An unreadable file reads as no aliases, logged: the braces then name
     projects by their codes only."""
     path = aliases_file(store.data_root)
-    key = (_sig(path), store.view_mtime)
+    key = (_sig(path), store.view_mtime if codes is None else frozenset(codes))
     hit = _alias_cache.get(str(store.data_root))
     if hit is not None and hit[0] == key:
         return hit[1]
     try:
         rows, _cut = mf.read(path)
-        got = mf.aliases(rows, {pf.code for pf in store.projects})
+        got = mf.aliases(rows, {pf.code for pf in store.projects} if codes is None else codes)
     except (OSError, UnicodeDecodeError) as exc:
         log.warning("project aliases unreadable (%s): braces name projects by code only", exc)
         got = {}
@@ -365,7 +366,7 @@ _folds: dict[str, bool] = {}
 def folds_case(root: str | Path) -> bool:
     """Is the data root on a file system that does not tell letter case
     apart (Windows, macOS by default)? There ``projects/alpha`` is the
-    folder ``projects/ALPHA``: one project spelled two ways (docs/testing.md
+    folder ``projects/ALPHA``: one project spelled two ways (the test suite
     #10), so a code compares without case."""
     key = str(root)
     if key not in _folds:
@@ -394,7 +395,7 @@ def unrecorded(agent: str) -> AgentView | None:
     return None
 
 
-def agent_view(store: Any, agent: str) -> AgentView | None:
+def agent_view(store: Any, agent: str, *, for_write: bool = False) -> AgentView | None:
     """The agent's member projects, home and level, or None when Slightly
     Parallel has no chat of it: not in the store's index and no chat folder
     on disk (a chat folder the watcher has not indexed yet counts). Never
@@ -402,11 +403,16 @@ def agent_view(store: Any, agent: str) -> AgentView | None:
     agent = str(agent or "")
     if not agent:
         return None
-    m = current(store)
-    if m.origins(agent):
-        stay = tuple(o for o in m.origins(agent) if o not in m.left(agent))
-        return AgentView(agent, m.members(agent), m.home(agent), m.level(agent), stay)
-    origins = tuple(dict.fromkeys(o for o, _f, _m in chats_on_disk(store.data_root, agent)))
+    if not for_write:
+        m = current(store)
+        if m.origins(agent):
+            stay = tuple(o for o in m.origins(agent) if o not in m.left(agent))
+            return AgentView(agent, m.members(agent), m.home(agent), m.level(agent), stay)
+    captured = store.captured_agents(agent) if for_write else []
+    origins = tuple(dict.fromkeys(str(row["project"]) for row in captured if row.get("project")))
+    if not origins:
+        origins = tuple(dict.fromkeys(o for o, _f, meta in chats_on_disk(store.data_root, agent)
+                                    if not for_write or str(meta.get("agent_id", agent)) == agent))
     if not origins:
         return unrecorded(agent)
     try:
@@ -420,11 +426,11 @@ def agent_view(store: Any, agent: str) -> AgentView | None:
     return AgentView(agent, one.members(agent), one.home(agent), one.level(agent), stay)
 
 
-def may_write(store: Any, agent: str, project: str) -> tuple[bool, str]:
+def may_write(store: Any, agent: str, project: str, *, for_write: bool = False) -> tuple[bool, str]:
     """May ``agent`` write a new entry in ``project``? ``(True, "")`` for a
     member project; ``(False, line)`` otherwise, the line the refusal shows.
     An agent Slightly Parallel has not recorded is refused."""
-    view = agent_view(store, agent)
+    view = agent_view(store, agent, for_write=for_write)
     if view is None:
         return False, UNINDEXED.format(agent=agent)
     if _member(store, view, project):
@@ -434,13 +440,13 @@ def may_write(store: Any, agent: str, project: str) -> tuple[bool, str]:
 
 
 def may_write_row(store: Any, agent: str, project: str, what: str,
-                  also: Iterable[str] = ()) -> tuple[bool, str]:
+                  also: Iterable[str] = (), *, for_write: bool = False) -> tuple[bool, str]:
     """``may_write`` for a write on an existing row (a task, a note, a card,
     a topic) of ``project``: the refusal names whose row it is. A row with
     no project passes (nothing to compare)."""
     if not project:
         return True, ""
-    view = agent_view(store, agent)
+    view = agent_view(store, agent, for_write=for_write)
     if view is None:
         return False, UNINDEXED.format(agent=agent)
     # ``also``: the row's other projects (a task's ``projects``); a member of
@@ -488,7 +494,7 @@ def locked(root: str | Path) -> Iterator[None]:
 def new_row(agent: str, op: str, project: str = "", value: str = "", actor: str = "operator") -> dict[str, str]:
     return {
         "id": "am_" + uuid.uuid4().hex[:12],
-        "at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "at": datetime.now().astimezone().isoformat(timespec="microseconds"),
         "agent_id": agent, "op": op, "project": project, "value": value, "actor": actor,
     }
 
@@ -520,7 +526,11 @@ def _rule(root: Path, agent: str, op: str, project: str, value: str,
     if project not in existing:
         return Refused(404, f"no project «{project}»")
     if op == "home":
-        return Refused(409, HOME_WAITS)
+        if project not in members:
+            return Refused(409, f"{agent} is not in {project}")
+        if project == home:
+            return Refused(409, f"{project} is the home of {agent} already")
+        return None
     if op == "join":
         if project in members:
             return Refused(409, f"{agent} is in {project} already")
@@ -546,7 +556,6 @@ def write(root: str | Path, agent: str, op: str, project: str = "", value: str =
     """Append one row when the rules allow it; raise ``Refused`` otherwise
     (nothing written). ``held``: the caller holds ``locked(root)``."""
     root = Path(root)
-    row = new_row(agent, op, project, value, actor)
     why: list[Refused] = []
 
     def check(rows: list[dict[str, str]]) -> str | None:
@@ -556,12 +565,9 @@ def write(root: str | Path, agent: str, op: str, project: str = "", value: str =
             return r.detail
         return None
 
-    path = ledger(root)
-    if held:
-        refusal = append_checked(path, COLUMNS, row, check, held=True)
-    else:
-        with acquire_flock(lock_path(path), mode="a", timeout_s=LOCK_WAIT_S):
-            refusal = append_checked(path, COLUMNS, row, check, held=True)
+    with nullcontext() if held else locked(root):
+        row = new_row(agent, op, project, value, actor)
+        refusal = append_checked(ledger(root), COLUMNS, row, check, held=True)
     if refusal:
         raise why[0] if why else Refused(409, refusal)
     return row

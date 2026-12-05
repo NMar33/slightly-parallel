@@ -24,9 +24,9 @@ import time
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Path as PathParam, Query, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Path as PathParam, Query, Request, Response
 
-from .. import sysmon
+from .. import logbook, sysmon, testhub
 from ..db import ViewStore
 from .deps import get_store, not_found, operator_only
 
@@ -63,6 +63,7 @@ def monitor_now(request: Request, store: ViewStore = Depends(get_store)) -> dict
     out: dict[str, Any] = {
         "enabled": bool(cfg.get("monitor.enabled", True)),
         "running": bool(mon and mon.running),
+        "server_resources": getattr(request.app.state, "server_resources", None),
         "interval": float(cfg.get("monitor.interval_seconds") or 5),
         "topbar": cfg.get("monitor.topbar", "sparks"),
         "host": sysmon.host_facts(),
@@ -94,6 +95,22 @@ def monitor_now(request: Request, store: ViewStore = Depends(get_store)) -> dict
     finally:
         con.close()
     return out
+
+
+@router.get("/api/monitor/thread-stacks")
+def server_thread_stacks(request: Request, response: Response) -> dict[str, Any]:
+    from ipaddress import ip_address
+    from ..server import mcp_marked
+    from .terminal import _private_read
+
+    try:
+        local = request.client is not None and ip_address(request.client.host).is_loopback
+    except ValueError:
+        local = False
+    if not local or mcp_marked(request.headers.raw):
+        raise HTTPException(403, "Only the local operator can read server thread stacks")
+    _private_read(request, response, "server thread stacks")
+    return {"threads": logbook.thread_stacks()}
 
 
 @router.get("/api/monitor/series")
@@ -320,3 +337,7 @@ def monitor_clear(body: dict = Body(...), store: ViewStore = Depends(get_store))
     finally:
         con.close()
     return {"cleared": what}
+
+@router.get("/api/monitor/test-hub")
+def test_hub() -> dict:
+    return {"runs": testhub.snapshot()}

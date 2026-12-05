@@ -25,6 +25,9 @@ describe('a terminal row read without the new fields', () => {
     expect(shownOf(row({ state: 'ended' }))).toBe('ended')
     expect(shownOf(row({ state: 'running' }))).toBe('working')
     expect(shownOf(row({ state: 'shell' }))).toBe('idle')
+    expect(shownOf(row({ state: 'unknown' }))).toBe('unknown')
+    expect(shownOf(row({ state: 'unknown', starting: true }))).toBe('starting')
+    expect(shownOf(row({ state: 'ended', starting: true }))).toBe('ended')
   })
 })
 

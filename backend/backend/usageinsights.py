@@ -4,8 +4,8 @@ were used, kept in ``<data root>/.usage/insights.json``.
 A message is written once and keeps its numbers. The feed gets at most one
 ordinary message a day (the heaviest kind not shown in the last seven days),
 and a message for each 5-hour window that ran out in the last three days, at
-most two a day. The page reads the feed with GET, which writes the day's
-messages first when the day has none yet. The operator pins a message, hides
+most two a day. The first GET of the day can add an ordinary message.
+Later reads can add caps as new limits readings arrive. The operator pins a message, hides
 one, or hides every message that is not pinned.
 
 The texts are the page's (frontend features/usage/LimitsAnalysis.tsx,
@@ -19,12 +19,13 @@ import copy
 import json
 import logging
 import secrets
-import threading
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import file_safety, hookshared, usagelib
+from . import file_safety, usageanalysis, usagelib
 
 log = logging.getLogger("backend.usageinsights")
 
@@ -32,14 +33,15 @@ FILE = "insights.json"
 REPEAT_DAYS = 7
 CAP_DAYS = 3
 CAPS_A_DAY = 2
-
-# Threads of this server; the file lock beside insights.json holds against
-# another process (a second server on the same data root).
-_lock = threading.Lock()
+LOCK_TIMEOUT_S = file_safety.FILE_LOCK_TIMEOUT_S
 
 
 class Unreadable(Exception):
     """insights.json is there and cannot be read: nothing is written over it."""
+
+
+class Busy(Unreadable):
+    """The feed's lock could not be acquired within the deadline."""
 
 
 def _path(data_root: Path) -> Path:
@@ -67,10 +69,15 @@ def _read(data_root: Path) -> dict[str, Any]:
     return got
 
 
-def _held(data_root: Path) -> Any:
-    path = _path(data_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return hookshared.locked(path)
+@contextmanager
+def _held(data_root: Path) -> Iterator[None]:
+    lock = file_safety.lock_path(_path(data_root))
+    with ExitStack() as stack:
+        try:
+            stack.enter_context(file_safety.acquire_flock(lock, timeout_s=LOCK_TIMEOUT_S))
+        except file_safety.FileSafetyError as exc:
+            raise Busy("the insights file is busy. Try again shortly.") from exc
+        yield
 
 
 def _write(data_root: Path, doc: dict[str, Any]) -> None:
@@ -137,51 +144,98 @@ def _new(kind: str, params: dict[str, Any], at: str, key: str = "") -> dict[str,
             "pinned": False, "hidden_at": ""}
 
 
+def _cap_keys(doc: dict[str, Any]) -> set[str]:
+    return {i["key"] for i in doc["items"] if i.get("kind") == "cap" and isinstance(i.get("key"), str)}
+
+
+def _cap_slots(doc: dict[str, Any], ref: datetime) -> int:
+    today = ref.date()
+    used = sum(
+        (at := usagelib._moment(i.get("at"))) is not None and at.date() == today
+        for i in doc["items"] if i.get("kind") == "cap"
+    )
+    return CAPS_A_DAY - used
+
+
+def _add_caps(doc: dict[str, Any], a: dict[str, Any], ref: datetime) -> list[dict[str, Any]]:
+    slots = _cap_slots(doc, ref)
+    if slots <= 0:
+        return []
+    at = ref.replace(microsecond=0).isoformat()
+    seen = _cap_keys(doc)
+    added = []
+    for c in caps(a, ref):
+        if c["key"] not in seen:
+            added.append(_new("cap", c["params"], at, c["key"]))
+            seen.add(c["key"])
+            if len(added) == slots:
+                break
+    doc["items"].extend(added)
+    return added
+
+
 def write_day(doc: dict[str, Any], a: dict[str, Any], ref: datetime) -> list[dict[str, Any]]:
-    """Today's messages into ``doc``: the window that ran out first, then one
-    ordinary message whose kind was not shown in the last seven days."""
+    """Start the day with outstanding caps and the next ordinary message."""
     at = ref.replace(microsecond=0).isoformat()
     items = doc["items"]
-    added: list[dict[str, Any]] = []
-    seen_caps = {i.get("key") for i in items if i.get("kind") == "cap"}
-    for c in caps(a, ref):
-        if len(added) >= CAPS_A_DAY:
-            break
-        if c["key"] not in seen_caps:
-            added.append(_new("cap", c["params"], at, c["key"]))
+    added = _add_caps(doc, a, ref)
     recent = {i.get("kind") for i in items if (usagelib._moment(i.get("at")) or ref) >= ref - timedelta(days=REPEAT_DAYS)}
     for c in candidates(a):
         if c["kind"] not in recent:
-            added.append(_new(c["kind"], c["params"], at))
+            item = _new(c["kind"], c["params"], at)
+            items.append(item)
+            added.append(item)
             break
-    items.extend(added)
     doc["day"] = ref.date().isoformat()
     return added
 
 
-def feed(store: Any, ref: datetime | None = None) -> dict[str, Any]:
-    """The feed, newest first, pinned ones on top; the day's messages are
-    written first when the day has none yet."""
-    ref = ref or usagelib.now()
-    root = Path(store.data_root)
-    with _lock, _held(root):
+def _late_cap_analysis(store: Any, root: Path, doc: dict[str, Any], ref: datetime) -> dict[str, Any] | None:
+    if _cap_slots(doc, ref) <= 0:
+        return None
+    # Check the limit readings first. Only a new cap needs chat costs to
+    # name its main model, and this read does not refresh the warning units.
+    series = usageanalysis._series(root)
+    seen = _cap_keys(doc)
+    if not any(c["key"] not in seen for c in caps({"history": usageanalysis.history(series, {}, ref)}, ref)):
+        return None
+    book = usagelib.use_prices(root)
+    return {"history": usageanalysis.history(series, usageanalysis._slots(store, book), ref)}
+
+
+def _refresh_feed(store: Any, root: Path, ref: datetime) -> dict[str, Any]:
+    with _held(root):
+        doc = _read(root)
+        new_day = doc.get("day") != ref.date().isoformat()
         try:
-            doc = _read(root)
-        except Unreadable as exc:
-            log.warning("insights not read, nothing written: %s", exc)
-            return {"items": [], "hidden": 0}
-        if doc.get("day") != ref.date().isoformat():
-            # The day's messages are a later step: when it fails (the
-            # analysis, a message, the disk), the feed as it was is shown and
-            # kept, and the next read tries the day again (round 5).
-            kept = copy.deepcopy(doc)
-            try:
+            if new_day:
                 a = usagelib.summary(store, None, "7d", now=ref).get("analysis") or {}
-                write_day(doc, a, ref)
-                _write(root, doc)
-            except Exception as exc:  # noqa: BLE001 — any failure of the day's step
-                log.warning("the day's insights not written, the feed shown as it was: %s", exc)
-                doc = kept
+            else:
+                a = _late_cap_analysis(store, root, doc, ref)
+            if a is not None:
+                updated = copy.deepcopy(doc)
+                added = write_day(updated, a, ref) if new_day else _add_caps(updated, a, ref)
+                if new_day or added:
+                    _write(root, updated)
+                    doc = updated
+        except Exception as exc:  # noqa: BLE001 — the next read retries with the saved feed
+            log.warning("insights not written, the feed shown as it was: %s", exc)
+        return doc
+
+
+def feed(store: Any, ref: datetime | None = None) -> dict[str, Any]:
+    """Add the day's messages and any newly capped windows, then show the feed."""
+    root = Path(store.data_root)
+    try:
+        try:
+            doc = _refresh_feed(store, root, ref or usagelib.now())
+        except Busy:
+            # Writers replace the document atomically. A read of the saved
+            # feed is safe here, with all generation deferred to the next GET.
+            doc = _read(root)
+    except Unreadable as exc:
+        log.warning("insights not read, nothing written: %s", exc)
+        return {"items": [], "hidden": 0}
     shown = [i for i in doc["items"] if not i.get("hidden_at")]
     shown.sort(key=lambda i: str(i.get("at") or ""), reverse=True)
     shown.sort(key=lambda i: not i.get("pinned"))     # stable: pinned on top, each part newest first
@@ -190,7 +244,7 @@ def feed(store: Any, ref: datetime | None = None) -> dict[str, Any]:
 
 def change(store: Any, item_id: str, *, pinned: bool | None = None, hide: bool = False) -> dict[str, Any]:
     root = Path(store.data_root)
-    with _lock, _held(root):
+    with _held(root):
         doc = _read(root)
         item = next((i for i in doc["items"] if i.get("id") == item_id), None)
         if item is None:
@@ -207,7 +261,7 @@ def change(store: Any, item_id: str, *, pinned: bool | None = None, hide: bool =
 def clear(store: Any) -> int:
     """Hide every message that is not pinned; how many."""
     root = Path(store.data_root)
-    with _lock, _held(root):
+    with _held(root):
         doc = _read(root)
         at = usagelib.now().replace(microsecond=0).isoformat()
         n = 0

@@ -70,6 +70,30 @@ def test_update_persists_and_round_trips(env) -> None:
     assert by_key["agent.standup_enabled"] is True
 
 
+def test_settings_round_trip_a_utf8_bom_without_setting_the_file_aside(env) -> None:
+    client, data_root = env
+    path = data_root / "settings.json"
+    path.write_text(json.dumps({"ping": {"interval_minutes": 90}}), encoding="utf-8-sig")
+    values = {setting["key"]: setting["value"] for group in client.get("/api/settings").json()["groups"]
+              for setting in group["settings"]}
+    assert values["ping.interval_minutes"] == 90
+    saved = client.post("/api/settings", json={"values": {"ui.poll_seconds": 10}})
+    assert saved.status_code == 200
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["ping"]["interval_minutes"] == 90 and data["ui"]["poll_seconds"] == 10
+    assert list(data_root.glob("settings.json.unreadable-*")) == []
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_message_wait_and_diagnostics_read_the_same_utf8_settings(tmp_path: Path, encoding: str) -> None:
+    from backend import diagnostics, msgledger
+
+    (tmp_path / "settings.json").write_text(json.dumps({"agent": {"message_wait_minutes": 7}}), encoding=encoding)
+    assert (msgledger._wait_seconds(tmp_path), diagnostics.settings_section(tmp_path)) == (
+        420, ["agent.message_wait_minutes = 7"],
+    )
+
+
 def test_update_rejects_invalid_values_atomically(env) -> None:
     client, data_root = env
     for bad in (
@@ -84,6 +108,33 @@ def test_update_rejects_invalid_values_atomically(env) -> None:
     assert not (data_root / "settings.json").exists()
 
 
+def test_settings_save_preserves_unedited_keys_and_values(env) -> None:
+    client, data_root = env
+    path = data_root / "settings.json"
+    original = {
+        "ui": {"poll_seconds": 5, "future_mode": ["a", {"flag": True}]},
+        "agent": {"contract_refresh_turns": "45"},
+        "future_section": {"flag": True},
+        "future_scalar": "on",
+    }
+    path.write_text(json.dumps(original), encoding="utf-8")
+
+    response = client.post("/api/settings", json={"values": {"ui.poll_seconds": 10}})
+    assert response.status_code == 200
+    values = response.json()["values"]
+    assert values["ui.poll_seconds"] == 10
+    assert values["agent.contract_refresh_turns"] == 25
+    assert "ui.future_mode" not in values and "future_section.flag" not in values
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        **original, "ui": {**original["ui"], "poll_seconds": 10},
+    }
+
+    saved = path.read_bytes()
+    bad = client.post("/api/settings", json={"values": {"ui.poll_seconds": 15, "ui.future_mode": False}})
+    assert bad.status_code == 422
+    assert path.read_bytes() == saved
+
+
 def test_unreadable_settings_file_degrades_to_defaults(env) -> None:
     client, data_root = env
     (data_root / "settings.json").write_text("{not json", encoding="utf-8")
@@ -95,11 +146,12 @@ def test_unreadable_settings_file_degrades_to_defaults(env) -> None:
     assert by_key["agent.contract_refresh_turns"] == 25
 
 
-def test_script_contract_refresh_follows_settings(tmp_path: Path) -> None:
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+def test_script_contract_refresh_follows_settings(tmp_path: Path, encoding: str) -> None:
     data_root = tmp_path / "data"
     data_root.mkdir()
     (data_root / "settings.json").write_text(
-        json.dumps({"agent": {"contract_refresh_turns": 2}}), encoding="utf-8"
+        json.dumps({"agent": {"contract_refresh_turns": 2}}), encoding=encoding
     )
     cap = _capture(data_root)
     results = []
@@ -169,8 +221,7 @@ def test_snapshot_capabilities_and_no_daily_activity(env) -> None:
 
 
 def test_a_retired_setting_in_settings_json_still_loads(env) -> None:
-    """overview.daily_activity_days was removed; a file that still holds it loads,
-    the other values survive, and the next save drops the retired key."""
+    """A retired setting stays in the file without appearing in the schema."""
     client, data_root = env
     (data_root / "settings.json").write_text(
         json.dumps({"overview": {"daily_activity_days": 14, "recent_activity_limit": 9}}),
@@ -184,7 +235,7 @@ def test_a_retired_setting_in_settings_json_still_loads(env) -> None:
     r = client.post("/api/settings", json={"values": {"overview.open_tasks_limit": 5}})
     assert r.status_code == 200
     stored = json.loads((data_root / "settings.json").read_text(encoding="utf-8"))
-    assert "daily_activity_days" not in stored["overview"]
+    assert stored["overview"]["daily_activity_days"] == 14
     assert stored["overview"]["recent_activity_limit"] == 9
 
 
@@ -244,6 +295,16 @@ def test_terminal_resource_settings_persist_with_ordered_thresholds(env) -> None
         "resource_meter": False, "resource_color": False, "resource_yellow": 60, "resource_red": 45,
     }}), encoding="utf-8")
     assert read_values() == {**defaults, "terminal.resource_meter": False, "terminal.resource_color": False}
+    assert client.post("/api/settings", json={"values": {"terminal.resource_meter": True}}).status_code == 200
+    path = data_root / "settings.json"
+    saved = path.read_bytes()
+    assert json.loads(saved)["terminal"]["resource_yellow"] == 60
+    assert json.loads(saved)["terminal"]["resource_red"] == 45
+    assert client.post("/api/settings", json={"values": {"terminal.resource_yellow": 50}}).status_code == 422
+    assert path.read_bytes() == saved
+    assert client.post("/api/settings", json={"values": {"terminal.resource_yellow": 40}}).status_code == 200
+    assert read_values()["terminal.resource_yellow"] == 40
+    assert read_values()["terminal.resource_red"] == 45
 
 
 def test_terminal_restore_windows_defaults_to_restore_and_takes_the_three_choices(env) -> None:

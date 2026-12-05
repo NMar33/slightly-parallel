@@ -10,8 +10,15 @@ keeps:
 
 - ``rate_limits`` (Pro, Max and Ultra plans, after the first reply): one
   line in ``<data root>/.usage/limits.jsonl`` when it tells something new
-  for the account (a later reset, a higher percentage) or the account's
-  last line is older than five minutes (hookshared.limits_append). The
+  for the account (a window first shown after the one held) or the
+  account's last line is older than five minutes (hookshared.limits_append);
+  a repeat — every window showing the value this session showed before, by
+  its own state — is never news, and goes in only as that heartbeat,
+  marked ``"repeat": true``.
+  A window this session showed before with the same value is its last
+  reading sent again (an idle session): the line keeps when the session
+  first showed it (``seen``; kept as ``limits_seen`` in the state file
+  below), so it never wins over a newer reading. The
   line names the config folder's key (``CLAUDE_CONFIG_DIR`` of this
   process, else ``~/.claude``), and as data the ``model.id`` and the
   session's first 8 characters;
@@ -135,12 +142,25 @@ def session_state(data: dict, shared) -> dict | None:
     return out
 
 
+def _state_path(data_root: Path, session_id: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id or "")[:80] or "session"
+    return data_root / ".usage" / "sessions" / f"claude-code-{safe}.json"
+
+
+def _read_state(data_root: Path, session_id: str) -> dict:
+    """This chat's state file as the last run left it; {} without one."""
+    try:
+        got = json.loads(_state_path(data_root, session_id).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return got if isinstance(got, dict) else {}
+
+
 def write_session(data_root: Path, state: dict, shared) -> None:
     """Overwrite this chat's state file."""
     folder = data_root / ".usage" / "sessions"
-    safe = re.sub(r"[^A-Za-z0-9_.-]", "_", state.get("session_id") or "")[:80] or "session"
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"claude-code-{safe}.json"
+    path = _state_path(data_root, str(state.get("session_id") or ""))
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         tmp.write_text(json.dumps(state, ensure_ascii=False, allow_nan=False), encoding="utf-8")
@@ -210,9 +230,23 @@ def keep(raw: bytes, data_root: Path) -> None:
             account=shared.config_key(shared.claude_config_dir()),
             model=str(model.get("id") or "") if isinstance(model, dict) else "",
             session=str(data.get("session_id") or ""))
-        shared.limits_append(data_root, line, now=shared.now_epoch())
+        sid = str(data.get("session_id") or "")
+        # When this session first showed each window's value: an idle
+        # session's status line sends its last reading again, and that
+        # older reading must not win over a newer one (hookshared.limits_seen_stamp).
+        before = _read_state(data_root, sid).get("limits_seen") if sid else None
+        # A reading this session showed before, by its own state (not the
+        # log, which may have skipped or no longer hold its first showing),
+        # is a repeat: never news, only the heartbeat, marked.
+        repeat = shared.limits_repeat(line, before)
+        shown = shared.limits_seen_stamp(line, before)
+        shared.limits_append(data_root, line, now=shared.now_epoch(), repeat=repeat)
         state = session_state(data, shared)
+        if state is None and sid and shown:
+            state = {"at": _now(shared), "session_id": sid}
         if state is not None and state.get("session_id"):
+            if shown:
+                state["limits_seen"] = shown
             write_session(data_root, state, shared)
     except Exception:  # noqa: BLE001 — a status line must never fail
         pass

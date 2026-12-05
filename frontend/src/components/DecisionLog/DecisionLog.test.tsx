@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeEach } from 'vitest'
-import { render, screen, within, fireEvent, cleanup } from '@testing-library/react'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { act, render, screen, within, fireEvent, cleanup } from '@testing-library/react'
 import { DecisionLog } from './DecisionLog'
 import type { Decision } from './types'
 
@@ -94,6 +94,39 @@ describe('DecisionLog', () => {
     expect(detail).toBeTruthy()
     expect(within(detail).getByText('Rationale')).toBeTruthy()
     expect(within(detail).getByText('#design')).toBeTruthy()
+  })
+
+  it.each(['stay', 'switch', 'close'])('retries once and respects the open row (%s)', async action => {
+    let finish!: (response: Response) => void
+    const fetchDetail = vi.spyOn(globalThis, 'fetch')
+      .mockRejectedValueOnce(new Error('offline'))
+      .mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
+      .mockImplementation(async () => Response.json({ l3: ['Fresh detail'] }))
+    try {
+      render(<DecisionLog decisions={decisions} />)
+      const row = screen.getByRole('button', { name: /Adopt jade/ })
+      fireEvent.click(row)
+      const retry = await screen.findByRole('button', { name: 'Retry' })
+      expect(screen.getByRole('alert').textContent).toContain('offline')
+      retry.focus()
+      act(() => { retry.click(); retry.click() })
+      expect(fetchDetail).toHaveBeenCalledTimes(2)
+      expect(row.getAttribute('aria-expanded')).toBe('true')
+      expect(document.activeElement).toBe(row)
+      if (action === 'switch') fireEvent.click(screen.getByRole('button', { name: /Cut Docker/ }))
+      if (action === 'close') fireEvent.click(row)
+      await act(async () => finish(Response.json({ l3: ['Retried detail'] })))
+      expect(screen.queryByRole('alert')).toBeNull()
+      if (action === 'stay') {
+        expect(screen.getByText('Retried detail')).toBeTruthy()
+      } else {
+        expect(screen.queryByText('Retried detail')).toBeNull()
+        fireEvent.click(row)
+        expect(await screen.findByText('Fresh detail')).toBeTruthy()
+      }
+    } finally {
+      fetchDetail.mockRestore()
+    }
   })
 
   it('filters by date range (inclusive, lex-sorted YYMM-DD)', () => {

@@ -3,8 +3,9 @@
 A task with the think mark is the operator's to think about. An agent never
 picks it up, starts it or finishes it: the server refuses an agent's status
 change, lane or assignee change, its report of done, its archive and moving
-it to another project while the mark is on (``refusal``). An agent may still read it, comment, write
-notes, attach evidence and links, propose options and ask.
+it to another project while the mark is on (``refusal``). An agent may still
+read it, comment, write notes, attach evidence and links, propose options and
+ask.
 
 The mark is two task columns: ``think_at`` (when it was set) and
 ``think_by`` (who set it: the operator). Only the operator sets or removes
@@ -27,13 +28,15 @@ first ran).
 
 from __future__ import annotations
 
+import csv
 import hashlib
+import json
 import logging
 import threading
 from typing import TYPE_CHECKING, Any
 
 from .csvio import as_int, read_rows, rewrite_rows
-from .date_utils import now_iso
+from .date_utils import as_local, now_iso
 from .hookshared import THINK_OFF_TAG_RE, THINK_TAG_RE  # noqa: F401 — one copy, the hook reads it too
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -81,10 +84,21 @@ def refusal(store: "ViewStore", task_id: str, actor: str, what: str,
     write that changes one of those fields is refused. A #think the operator
     just typed is applied first, so the mark is on before the agent's next
     call."""
-    from .actors import is_agent, refuse_agent
+    from .actors import refuse_agent
+
+    got = reason(store, task_id, actor, what, asked)
+    if got is not None:
+        refuse_agent(*got)
+
+
+def reason(store: "ViewStore", task_id: str, actor: str, what: str,
+           asked: dict[str, Any] | None = None) -> tuple[str, str] | None:
+    """``refusal``'s ``(reason, instead)``, or None: for a check that names
+    every reason at once (refusals.Reasons)."""
+    from .actors import is_agent
 
     if not is_agent(actor):
-        return
+        return None
     # The chat the operator just typed in may not be in the store yet. A
     # failure here (an unreadable think.csv) is logged, never the agent's
     # error: the mark on the row is checked all the same.
@@ -93,21 +107,33 @@ def refusal(store: "ViewStore", task_id: str, actor: str, what: str,
     # and an agent's write must not be the read that writes it.
     try:
         if (store.data_root / STATE).exists():
-            store.rebuild()
-            adopt(store)
+            with _lock:
+                _adopt_locked(store, from_files=True)
     except Exception:  # noqa: BLE001 — as deps.adopt_when_changed
         log.warning("the #think adoption failed; the mark on the row decides", exc_info=True)
-    row = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
+    from .entities import ENTITIES
+    try:
+        row = next((row for row in read_rows(store.data_root / ENTITIES["task"].csv)
+                    if row.get("id") == task_id), None)
+    except (OSError, ValueError, csv.Error):
+        row = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
+    return marked_reason(task_id, row, what, asked)
+
+
+def marked_reason(task_id: str, row: dict[str, Any] | None, what: str,
+                  asked: dict[str, Any] | None = None) -> tuple[str, str] | None:
+    """Check the current task row, including while a task writer holds its lock."""
     if asked is not None and row is not None and all(
             str(v if v is not None else "") == str(row.get(k) or "") for k, v in asked.items()):
-        return
-    if marked(row):
-        refuse_agent(
-            f"{task_id} carries the operator's «{MARK}» mark: {what} is refused while it is on",
-            "the operator thinks this task through himself. You may comment (task_update {id, comment}), "
-            "add notes, evidence and links, propose options and ask the operator; only the operator "
-            "removes the mark",
-        )
+        return None
+    if not marked(row):
+        return None
+    return (
+        f"{task_id} carries the operator's «{MARK}» mark: {what} is refused while it is on",
+        "the operator thinks this task through himself. You may comment (task_update {id, comment}), "
+        "add notes, evidence and links, propose options and ask the operator; only the operator "
+        "removes the mark",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -134,28 +160,91 @@ def adopt(store: "ViewStore") -> list[dict[str, str]]:
         return _adopt_locked(store)
 
 
-def _adopt_locked(store: "ViewStore") -> list[dict[str, str]]:
+def _source_tags(store: "ViewStore", start: str) -> list[dict[str, Any]]:
+    from pathlib import Path
+
+    from . import app_settings, turntimes
+    from .sessions import chat_think_tags, first_operator_turn, is_helper
+
+    gap = int(app_settings.load(store.data_root).get("sessions.gap_minutes", 30))
+    captured = store.captured_agents()
+    helpers = {str(a["agent_id"]) for a in captured if is_helper(a)}
+    floors = {str(a["agent_id"]): first for a in captured if (first := first_operator_turn(a))}
+    cache = store.think_source_cache
+    kept = {}
+    tags = []
+    for meta in captured:
+        agent = str(meta["agent_id"])
+        if agent in helpers:
+            continue
+        path = Path(meta["_chat_path"])
+        try:
+            stamp = path.stat()
+        except OSError:
+            continue
+        project = str(meta.get("project") or "")
+        sig = (stamp.st_ino, stamp.st_mtime_ns, stamp.st_size, agent, project, gap, turntimes.signature(path.parent))
+        archived = cache.get(path)
+        if archived is None or archived[0] != sig:
+            try:
+                archived = (sig, chat_think_tags(path, project, agent, gap))
+            except OSError as exc:
+                log.warning("cannot read #think in %s: %s", path, exc)
+                continue
+        kept[path] = archived
+        floor = floors.get(agent, 0)
+        tags.extend(t for t in archived[1] if t["at_ts"] >= start and t["turn"] >= floor)
+    store.think_source_cache = kept
+    return sorted(tags, key=lambda t: (t["at_ts"], t["capture_order"], t["agent_id"], t["turn"]))
+
+
+def _pending_tags(store: "ViewStore", start: str, *, from_files: bool = False) -> list[dict[str, Any]]:
     from .sessions import helper_ids
 
+    if from_files:
+        tags = _source_tags(store, start)
+    else:
+        # The shared Easy capture marker orders turns within a second.
+        helpers = helper_ids(store)
+        tags = [tag for tag in store.query(
+            "SELECT kind, project, agent_id, session_id, turn, at_ts, tasks, creates FROM think_tags "
+            "WHERE at_ts >= ? ORDER BY at_ts, capture_order, agent_id, turn", (start,))
+            if str(tag["agent_id"] or "") not in helpers]
+    if not tags:
+        return []
+    settled = {(r.get("agent_id") or "", as_int(r.get("turn")), r.get("kind") or "") for r in rows(store)}
+    return [tag for tag in tags
+            if (str(tag["agent_id"] or ""), as_int(tag["turn"]), str(tag["kind"] or "")) not in settled]
+
+
+def pending_marks(store: "ViewStore") -> dict[str, bool]:
+    """Project pending operator commands without initializing or writing a ledger."""
+    with _lock:
+        try:
+            state = json.loads((store.data_root / STATE).read_text(encoding="utf-8-sig"))
+            start = state.get("since") if isinstance(state, dict) else None
+            if not isinstance(start, str) or as_local(start) is None:
+                return {}
+            tags = _pending_tags(store, start)
+        except (OSError, ValueError, csv.Error):
+            # A missing projection leaves the persisted task marks in charge.
+            return {}
+        return {task_id: tag["kind"] == "think"
+                for tag in tags for task_id in str(tag["tasks"] or "").split(",") if task_id}
+
+
+def _adopt_locked(store: "ViewStore", *, from_files: bool = False) -> list[dict[str, str]]:
     start = since(store)
     if start is None:
         return []
-    tags = store.query(
-        "SELECT kind, project, agent_id, session_id, turn, at_ts, tasks, creates FROM think_tags "
-        "WHERE at_ts >= ? ORDER BY at_ts, agent_id, turn", (start,))
+    tags = _pending_tags(store, start, from_files=from_files)
     if not tags:
         return []
     path = store.data_root / THINK_CSV
-    ledger = read_rows(path)
-    settled = {(r.get("agent_id") or "", as_int(r.get("turn")), r.get("kind") or "") for r in ledger}
-    # A helper's prompt was written by another agent: no operator's command.
-    helpers = helper_ids(store)
-    tags = [t for t in tags
-            if (str(t["agent_id"] or ""), as_int(t["turn"]), str(t["kind"] or "")) not in settled
-            and str(t["agent_id"] or "") not in helpers]
-    if not tags:
-        return []
-    known = {str(t["id"]) for t in store.query("SELECT id FROM tasks_mutual")}
+    from .entities import ENTITIES
+
+    ent = ENTITIES["task"]
+    known = {str(r.get("id") or "") for r in read_rows(store.data_root / ent.csv)}
     added: list[dict[str, str]] = []
     # task → each mark asked for it, in the order the tags were typed.
     final: dict[str, list[tuple[bool, dict]]] = {}
@@ -201,8 +290,6 @@ def _adopt_locked(store: "ViewStore") -> list[dict[str, str]]:
                         led["result"] = "already"
             return hit
 
-        from .entities import ENTITIES
-        ent = ENTITIES["task"]
         rewrite_rows(store.data_root / ent.csv, ent.columns, mutate)
     for r in added:
         r["result"] = r["result"] or "already"
@@ -219,7 +306,7 @@ def _adopt_locked(store: "ViewStore") -> list[dict[str, str]]:
         return bool(new)
 
     rewrite_rows(path, THINK_COLUMNS, record)
-    store.rebuild()
+    store.rebuild_tasks()
     return added
 
 

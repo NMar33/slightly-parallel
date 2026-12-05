@@ -35,12 +35,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shutil
 import signal
 import subprocess
 import threading
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -278,12 +280,17 @@ def read(timeout: float = READ_TIMEOUT_S, exe: str | None = None, at: str | None
     # older shape) decides nothing: the limits read does.
     account = answers.get(2) or {}
     acc = account.get("result") if isinstance(account, dict) else None
-    if isinstance(acc, dict) and "account" in acc and acc.get("account") is None:
+    identity = acc.get("account") if isinstance(acc, dict) else None
+    if isinstance(acc, dict) and "account" in acc and identity is None:
         return {"ok": False, "cause": "not signed in"}
     limits = answers.get(3)
     if not isinstance(limits, dict) or not isinstance(limits.get("result"), dict):
         msg = _error_text(limits)
-        if "auth" in msg.lower() or "login" in msg.lower():
+        error = msg.lower()
+        if (error == "chatgpt authentication required to read rate limits"
+                and isinstance(identity, dict) and identity.get("type") == "apiKey"):
+            return {"ok": False, "cause": "plan limits need a ChatGPT login"}
+        if "auth" in error or "login" in error:
             return {"ok": False, "cause": "not signed in"}
         return {"ok": False, "cause": msg or "unreadable answer"}
     line = limits_line(limits["result"], stamp)
@@ -374,24 +381,53 @@ def state(data_root: Path, values: dict[str, Any] | None = None) -> dict[str, An
     failures}``."""
     values = values if values is not None else app_settings.load(Path(data_root))
     st = _read_state(data_root)
-    return {**detect(), "enabled": enabled(values), "every_hours": interval_s(values) // 3600,
+    interval = interval_s(values)
+    success_deadline = _success_deadline(st, interval)
+    return {**detect(), "enabled": enabled(values), "every_hours": interval // 3600,
             "last_attempt": str(st.get("last_attempt") or ""), "last_success": str(st.get("last_success") or ""),
-            "next_attempt": str(st.get("next_attempt") or ""), "cause": str(st.get("cause") or ""),
+            "next_attempt": (hookshared.epoch_local(success_deadline) if success_deadline is not None
+                             else str(st.get("next_attempt") or "")), "cause": str(st.get("cause") or ""),
             "failures": int(st.get("failures") or 0)}
 
 
+def _success_deadline(st: dict[str, Any], interval: int) -> float | None:
+    if st.get("cause") or st.get("failures"):
+        return None
+    try:
+        moment = datetime.fromisoformat(str(st.get("last_success") or ""))
+        candidates = sorted({moment.timestamp(), moment.replace(fold=1).timestamp()}, reverse=True)
+    except (ValueError, OverflowError, OSError):
+        return None
+    saved = st.get("next_epoch")
+    if isinstance(saved, (int, float)) and not isinstance(saved, bool) and math.isfinite(saved):
+        for success in candidates:
+            # A real deadline is success plus a valid whole-hour interval. It
+            # can rule out one occurrence and recover the missing milliseconds.
+            elapsed = saved - success
+            old_hours = round(elapsed / 3600)
+            if abs(elapsed - old_hours * 3600) > 1:
+                continue
+            try:
+                app_settings.coerce("usage.codex_poll_hours", old_hours)
+            except ValueError:
+                continue
+            return saved - old_hours * 3600 + interval
+    # If the local timestamp is still ambiguous, use its later occurrence to
+    # avoid polling before the interval has passed.
+    return candidates[0] + interval
+
+
 def due(data_root: Path, values: dict[str, Any], now: float | None = None) -> bool:
-    """Whether the scheduled poll should run now: on, Codex found, and the
-    state's ``next_attempt`` passed (or none yet)."""
+    """Whether the scheduled poll should run now, using the current interval
+    after a success and the stored backoff after a failure."""
     if not enabled(values) or not detect()["found"]:
         return False
     st = _read_state(data_root)
-    # Epoch seconds on both sides: in the hour the clocks go back a local
-    # time names two moments. ``next_epoch`` is the moment itself; a state
-    # written before it has the local time only.
-    nxt = st.get("next_epoch")
-    if isinstance(nxt, bool) or not isinstance(nxt, (int, float)):
-        nxt = hookshared.epoch_of(st.get("next_attempt"))
+    nxt = _success_deadline(st, interval_s(values))
+    if nxt is None:
+        # Preserve the backoff's exact epoch and accept older local-only files.
+        saved = st.get("next_epoch")
+        nxt = saved if type(saved) in (int, float) else hookshared.epoch_of(st.get("next_attempt"))
     if nxt is None:
         return True
     return nxt <= (now if now is not None else hookshared.now_epoch())
@@ -462,7 +498,7 @@ class Poller:
         try:
             values = app_settings.load(self.data_root)
             wall = hookshared.now_epoch()
-            if self._settled(wall) and wall >= self._not_before and due(self.data_root, values):
+            if self._settled(wall) and wall >= self._not_before and due(self.data_root, values, now=wall):
                 poll(self.data_root, values)
                 return True
         except Exception as exc:  # noqa: BLE001 — the poll must never end the thread

@@ -1,6 +1,6 @@
 """Fail a green pytest run whose skips are not the ones expected on this system.
 
-A skip hides code that was never tested (docs/testing.md case 2: 17 tests
+A skip hides code that was never tested (the test suite case 2: 17 tests
 skipped on Windows found a bug the day they ran). A pytest run writes
 --junitxml; this reads every skipped test's reason and fails on one that is
 not in ALLOWED for this system, naming it. Each allowed reason says why the
@@ -32,10 +32,15 @@ ALLOWED: list[tuple[str, set[str]]] = [
     (r"needs a file its owner cannot read|read-only by permissions|permissions do not stop this user|root reads every file", {WIN}),
     (r"Linux entries are written on Linux", {WIN}),
     (r"reads /proc|Linux /proc", {MAC, WIN}),
+    (r"requires Linux GIO", {MAC, WIN}),  # test_window_launcher.py exercises gio launch on Linux
+    (r"inotify is Linux only", {MAC, WIN}),  # test_watcher_inotify_limits.py: watchdog's inotify observer
     (r"sp\.sh is the POSIX launcher", {WIN}),
     (r"Windows reads the process table from the kernel", {WIN}),
-    (r"POSIX lines", {WIN}),
+    (r"POSIX lines|requires POSIX directory descriptors", {WIN}),
+    (r"startup work counts run on Linux Python 3\.12", ALL),
+    (r"legacy flock admission order runs on Linux", {MAC, WIN}),  # Linux mixes legacy and hub waiters.
     (r"fcntl\.flock is POSIX only", {WIN}),
+    (r"POSIX process-group kill", {WIN}),  # release publisher cancellation uses SIGKILL on a Bash process group
     (r"Windows: a process('s)? (cannot set its( own)? time zone|time zone cannot be set)", {WIN}),
     (r"a file held open without sharing exists on Windows only", {LINUX, MAC}),
     (r"drive letters are a Windows spelling", {LINUX, MAC}),

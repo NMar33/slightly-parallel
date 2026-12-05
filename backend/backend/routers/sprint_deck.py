@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from ..db import ViewStore
 from ..entitylib import project_lists
 from ..entities import is_done
+from ..mcp_args import SPRINT_DECK_DAYS_LIMIT
 from .deps import DONE_SQL, etag_for, get_store, json_response, maybe_304
 from .sprints import (
     _by_sprint, _events_of, _member_spans_many, _ph, _sessions_of, _sprint_clocks_many, _sprint_day,
@@ -20,7 +21,7 @@ router = APIRouter()
 @router.get("/api/sprints/deck")
 def sprints_deck(
     request: Request,
-    days: int = Query(0, ge=0, le=120),
+    days: int = Query(0, ge=0, le=SPRINT_DECK_DAYS_LIMIT),
     store: ViewStore = Depends(get_store),
 ) -> Response:
     """Every running block of every project, with everything the cross-project

@@ -16,6 +16,7 @@ import {
   fmtDay,
 } from './parts'
 import { fmtMinutes, profileHeadline, type AgentProfile } from './profile'
+import { PingStatus } from './PingStatus'
 
 import { t } from '../../i18n/scope/views'
 /**
@@ -50,6 +51,7 @@ export function AgentCard({
     <StarButton on={important} what={t('this agent')} quiet
       onToggle={(next) => toggleStar(next, 'agent', p.agent.agent_id, { project: code, agent_id: p.agent.agent_id })} />
   )
+  const ping = <PingStatus agentId={p.agent.agent_id} />
   const lastSession = p.sessions[p.sessions.length - 1]
   const doors: Array<[string, () => void, boolean]> = [
     [t('last scan'), () => p.scans[0] && onOpenLens('scans', p.scans[0].id), p.scans.length > 0],
@@ -80,6 +82,7 @@ export function AgentCard({
           <AgentIdentity p={p} size="sm" linkTo={false} />
           <span className="ml-auto shrink-0 inline-flex items-center gap-2" onClick={stop}>{starButton}<ActivityBadge p={p} /></span>
         </header>
+        {ping}
         <p className={`text-12 leading-snug ${headline ? 'text-secondary' : 'text-tertiary italic'}`} style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
           {headline || t('No messages yet')}
         </p>
@@ -102,15 +105,18 @@ export function AgentCard({
       tabIndex={interactive ? 0 : undefined}
       aria-expanded={interactive ? expanded : undefined}
     >
-      <header className="flex items-start gap-8">
+      <header className="dash-agent-header flex items-start gap-8">
         <AgentIdentity p={p} size="md" linkTo={!interactive} />
         <div className="ml-auto flex items-center gap-2 shrink-0" onClick={stop}>
-          {starButton}
-          <ActivityBadge p={p} />
-          <OpenAgentButton p={p} />
-          <EditAgentButton p={p} code={code} />
+          <span className="dash-card-status inline-flex"><ActivityBadge p={p} /></span>
+          <span className="dash-card-actions inline-flex items-center gap-2">
+            {starButton}
+            <OpenAgentButton p={p} />
+            <EditAgentButton p={p} code={code} />
+          </span>
         </div>
       </header>
+      {ping}
 
       <p className={`text-13 leading-relaxed ${headline ? 'text-secondary' : 'text-tertiary italic'}`} style={{ display: '-webkit-box', WebkitLineClamp: 3, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>
         {headline || t('No summary line for this agent yet')}

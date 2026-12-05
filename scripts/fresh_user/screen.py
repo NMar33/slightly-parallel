@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from typing import cast
 
 from common import WINDOWS, redact_diagnostics
 
@@ -161,10 +162,11 @@ class Screen:
                 self._receive(got)
             return
         import select
+        fd = cast(int, self.fd)  # the Unix PTY was opened in __init__
         end = time.monotonic() + SCREEN_POLL_INTERVAL_S
-        while (remaining := end - time.monotonic()) > 0 and select.select([self.fd], [], [], remaining)[0]:
+        while (remaining := end - time.monotonic()) > 0 and select.select([fd], [], [], remaining)[0]:
             try:
-                got = os.read(self.fd, 65536)
+                got = os.read(fd, 65536)
             except OSError:
                 self.exited = True
                 return
@@ -247,9 +249,10 @@ class Screen:
         if WINDOWS:
             self.proc.write(keys)
         else:
+            fd = cast(int, self.fd)  # the Unix PTY was opened in __init__
             remaining = memoryview(keys.encode())
             while remaining:
-                remaining = remaining[os.write(self.fd, remaining):]
+                remaining = remaining[os.write(fd, remaining):]
 
     def close(self) -> None:
         if WINDOWS:

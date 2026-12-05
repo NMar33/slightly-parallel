@@ -22,7 +22,7 @@ export function StarButton({ on, onToggle, what, quiet = false, size = 12 }: {
       aria-label={on ? t('Unmark {what} as important', { what }) : t('Mark {what} as important', { what })}
       title={on ? t('Unmark {what} as important', { what }) : t('Mark {what} as important', { what })}
       onClick={(e) => { e.stopPropagation(); e.preventDefault(); onToggle(!on) }}
-      className={`shrink-0 leading-none inline-flex items-center justify-center rounded-input hover:bg-hover ${
+      className={`dash-star shrink-0 leading-none inline-flex items-center justify-center rounded-input hover:bg-hover ${
         on ? '' : quiet ? 'opacity-0 group-hover:opacity-100 focus:opacity-100 text-tertiary' : 'text-tertiary'}`}
       style={{ fontSize: size, width: size + 4, height: size + 4, color: on ? STAR_COLOR : undefined }}
     >

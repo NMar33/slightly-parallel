@@ -31,6 +31,10 @@ rest; you see the result on the page named.
 | `#now-todo <text>` | Your message, as you wrote it, filed in To do and not started; `-next`, `-backlog`, `-review`, `-parked`, `-done` file it in those columns. | Kanban |
 | `#think` | Marks a task as yours to think through: agents never start, move or finish it, they only gather context, comment and ask. With `#now-todo` (or `#now`, `#task`) the new task gets the mark; `#think tk_…` marks those tasks. Remove it with the × on the badge. | Kanban · the task's window |
 | `#think-off <tk_…>` | Removes the think mark from those tasks. | Kanban · the task's window |
+| `#easy` | Lists easy tasks. With a task id, marks it as available for an agent to take on request. | Kanban · the task's window |
+| `#easy-off <tk_…>` | Clears the easy mark and its claim. | Kanban · the task's window |
+| `#due <task or with #now / #task>` | Lets the agent set the requested due date, return date or recurrence once, on the tasks your message names or creates. The agent confirms the saved values. | Kanban · the task and its history |
+| `#sudo` | Approves the numbered task proposal in this chat. Send it alone as your next reply after the proposal. | Kanban · the task's history |
 | `#evidence` | Attaches the proof for the task: what it touched and what it did, the way you asked for it. | The task's window |
 | `#done` | Closes the tasks named next to the tag. A bare tag uses the last local task named in this chat since the previous tag. The notice lists doubtful IDs and gives a command to confirm them. | Kanban · the task's window |
 
@@ -66,6 +70,7 @@ rest; you see the result on the page named.
 | `#usage-off` | Hides the tokens after each reply in this chat. They are still recorded. | The terminal |
 | `#usage-warnings-on` | Shows the usage warnings under the replies of this chat again: a chat about to be compacted, a long chat, a reply that read the whole chat again after a break, a chat that used more than 25% of the 5-hour limit. Claude Code only. | The terminal |
 | `#usage-warnings-off` | Turns the usage warnings off in this chat. Tokens are still recorded. Claude Code only. | The terminal |
+| `#ping <optional agent id and off>` | A bare `#ping` switches keep-alive on or off for this chat. Use `#ping <agent id>` to turn it on for that chat. Add `off` to turn it off. | The terminal · Settings for interval and quiet hours |
 | `#usage-price` | Updates the API prices the Usage page counts dollars with: a helper agent reads the providers' pricing pages. The days before keep their prices. | Usage |
 
 **Mark**
@@ -85,6 +90,7 @@ Each of these marks also has a button on every message of the chat page.
 
 | Command | What it does | Where you see it |
 |---|---|---|
+| `#undo` | Shows the changes needed to reverse the last approved `#sudo` proposal in this chat. Confirm with `#undo-yes`. | The task's history |
 | `#undo <what was the mistake>` | Archives entries a tag made by mistake. The agent lists the candidates by number; you answer with the numbers, then confirm with `#undo-yes`. Nothing is deleted, and each entry can be restored. | The entry's page; ask the agent to restore one |
 | `#undo-yes` | Confirms the archive the agent proposed, right after its proposal. Without it nothing is archived; any other reply cancels. | — |
 

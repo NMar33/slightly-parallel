@@ -142,10 +142,11 @@ def test_mentions_by_agent_carry_titles(client: TestClient, root: Path) -> None:
     assert by["cc-lane0001"][0]["title"] == "Named task"
 
 
-def test_status_since_prefers_the_last_move(client: TestClient) -> None:
+def test_status_since_prefers_the_last_move(client: TestClient, root: Path) -> None:
+    (root / "projects" / "beta").mkdir()
     tid = client.post("/api/tasks", json={
         "created_date": "2608-18", "created_time": "09:00", "project": "alpha",
-        "agent_id": "operator", "title": "Ager", "status": "todo",
+        "agent_id": "operator", "title": "Ager", "status": "todo", "projects": "alpha,beta",
     }).json()["metadata"]["id"]
     fresh = client.post("/api/tasks", json={
         "created_date": "2608-20", "created_time": "01:00", "project": "alpha",
@@ -155,3 +156,5 @@ def test_status_since_prefers_the_last_move(client: TestClient) -> None:
     since = client.get("/api/tasks/status-since?project=alpha").json()["since"]
     assert since[fresh] == "2026-08-20T01:00:00"      # creation fallback
     assert since[tid].startswith("20") and since[tid] > "2026-08-18T09:00:00"  # the move
+    beta = client.get("/api/tasks/status-since?project=beta").json()["since"]
+    assert beta == {tid: since[tid]}

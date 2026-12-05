@@ -19,11 +19,12 @@ import shutil
 import signal
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from common import API_REQUEST_TIMEOUT_S, PLANTED_KEY, REPO, WINDOWS, Report, Space, chatstore, eventually, fetch_bytes, get, http, rows, wait_for
 
@@ -47,7 +48,7 @@ FRONTEND = REPO / "frontend"
 #: npx is npx.cmd on Windows, which a program list does not find by its bare name.
 NPX = shutil.which("npx") or "npx"
 #: The server and everything it starts in a group of its own, for stop().
-SPAWN: dict = {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
+SPAWN: dict = {"creationflags": cast(Any, subprocess).CREATE_NEW_PROCESS_GROUP} if WINDOWS else {"start_new_session": True}
 
 
 def run_sh(*args: str) -> list[str]:
@@ -127,13 +128,7 @@ def install(space: Space, report: Report, source: Path, boot_seconds: int) -> su
         return None
     report.notes["commit"] = sh(["git", "rev-parse", "--short", "HEAD"], space.clone).stdout.strip()
     # A file that names a folder of the machine it was committed on is wrong on every other machine.
-    # What the release leaves out (scripts/release-exclude.txt) never reaches one.
-    try:
-        unreleased = [f":!{line.strip()}" for line in (space.clone / "scripts" / "release-exclude.txt").read_text(encoding="utf-8").splitlines()
-                      if line.strip() and not line.startswith("#")]
-    except OSError:
-        unreleased = []
-    mine = sh(["git", "grep", "-l", "-F", str(Path.home()), "--", ".", ":!*.test.*", ":!*/tests/*", ":!articles", *unreleased],
+    mine = sh(["git", "grep", "-l", "-F", str(Path.home()), "--", ".", ":!*.test.*", ":!*/tests/*"],
               space.clone).stdout.split()
     report.add(s, "no committed file names a folder of this machine", not mine, f"{Path.home()} is in: {', '.join(mine)}")
     report.add(s, "the clone has no leftovers of a previous install",
@@ -705,7 +700,7 @@ def restart(space: Space, report: Report, proc: subprocess.Popen | None, codes: 
     report.add(s, "the projects and the agents are all there",
                after.get("projects") == before.get("projects") and after.get("agents") == before.get("agents"),
                f"before {before.get('projects')}/{before.get('agents')}, after {after.get('projects')}/{after.get('agents')}")
-    have = {p.get("code") for p in rows(get(space, "/api/snapshot"), "projects")}
+    have = {cast(str, p.get("code")) for p in rows(get(space, "/api/snapshot"), "projects")}
     report.add(s, "each project is still in the app", set(codes) <= have, f"{sorted(have)}")
     report.add(s, "the second start changed no file of the repository", not sh(["git", "status", "--porcelain"], space.clone).stdout.strip())
     return proc
@@ -1027,6 +1022,55 @@ def volume(space: Space, report: Report, tasks_n: int = 400, turns_n: int = 1500
 
 # ------------------------------------------------------------------ upgrade
 
+def upgrade_git(repo: Path, *args: str) -> str:
+    result = sh(["git", *args], repo)
+    result.check_returncode()
+    return result.stdout.strip()
+
+
+def upgrade_base(source: Path) -> str:
+    head = upgrade_git(source, "rev-parse", "HEAD")
+    if upgrade_git(source, "ls-files", "--", "frontend/dist/index.html"):
+        refs = upgrade_git(source, "-c", "versionsort.suffix=-", "ls-remote", "--refs",
+                           "--sort=-version:refname", "origin", "refs/tags/v*")
+        for row in refs.splitlines():
+            tag_object, ref = row.split()
+            if not re.fullmatch(r"refs/tags/v\d+\.\d+\.\d+(?:-[\w.-]+)?", ref):
+                continue
+            upgrade_git(source, "fetch", "--no-tags", "origin", ref)
+            if upgrade_git(source, "rev-parse", "FETCH_HEAD") != tag_object:
+                raise ValueError("the published release tag changed during fetch")
+            commit = upgrade_git(source, "rev-parse", "FETCH_HEAD^{commit}")
+            if commit != head:
+                return commit
+        raise ValueError("no distinct public release tag to upgrade from")
+    tags = upgrade_git(source, "tag", "--list", "v*", "--sort=-creatordate").split()
+    for tag in tags:
+        commit = upgrade_git(source, "rev-parse", tag + "^{commit}")
+        if commit != head and sh(["git", "merge-base", "--is-ancestor", commit, head], source).returncode == 0:
+            return commit
+    return "" if tags else "HEAD~5"
+
+
+def upgrade_remote(source: Path, remote: Path, base: str) -> tuple[str, str, str]:
+    """Stage the candidate as a fast-forward release in a disposable bare repository."""
+    candidate = upgrade_git(source, "rev-parse", "HEAD")
+    previous = upgrade_git(source, "rev-parse", "--verify", base + "^{commit}")
+    upgrade_git(remote.parent, "init", "--bare", str(remote))
+    upgrade_git(remote, "fetch", "--no-tags", str(source), previous, candidate)
+    tree = upgrade_git(remote, "rev-parse", candidate + "^{tree}")
+    target = candidate
+    ancestry = sh(["git", "merge-base", "--is-ancestor", previous, candidate], remote)
+    if ancestry.returncode == 1:
+        target = upgrade_git(remote, "-c", "user.name=Upgrade test", "-c", "user.email=test@example.invalid",
+                             "commit-tree", tree, "-p", previous, "-m", "Install the candidate release tree")
+    else:
+        ancestry.check_returncode()
+    upgrade_git(remote, "update-ref", "refs/heads/main", target)
+    upgrade_git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+    return previous, target, tree
+
+
 def upgrade(space: Space, report: Report, source: Path, base: str, boot_seconds: int) -> None:
     """Someone installed an earlier commit and used it; now they `git pull`.
     Their data, their project and their chat are all still there."""
@@ -1036,14 +1080,14 @@ def upgrade(space: Space, report: Report, source: Path, base: str, boot_seconds:
     old.root.mkdir()
     old.home.mkdir()
     env = {**old.env(), "HOME": str(space.home)}
-    sh(["git", "clone", "--quiet", "--no-hardlinks", str(source), str(old.clone)], old.root)
-    head = sh(["git", "rev-parse", "--short", "HEAD"], old.clone).stdout.strip()
-    back = sh(["git", "reset", "--hard", "--quiet", base], old.clone)
-    was = sh(["git", "rev-parse", "--short", "HEAD"], old.clone).stdout.strip()
-    behind = sh(["git", "rev-list", "--count", f"HEAD..origin/{sh(['git', 'rev-parse', '--abbrev-ref', 'HEAD'], old.clone).stdout.strip()}"], old.clone).stdout.strip()
-    if not report.add(s, f"an earlier commit is installed ({was}, {behind} commits behind {head})", back.returncode == 0 and was != head, back.stderr[-300:]):
+    release = old.root / "release.git"
+    previous, head, tree = upgrade_remote(source, release, base)
+    upgrade_git(old.root, "clone", "--quiet", "--no-hardlinks", str(release), str(old.clone))
+    upgrade_git(old.clone, "reset", "--hard", "--quiet", previous)
+    was = upgrade_git(old.clone, "rev-parse", "HEAD")
+    if not report.add(s, f"the earlier release is installed ({was[:12]})", was == previous and was != head):
         return
-    report.notes["upgrade"] = f"{was} → {head}"
+    report.notes["upgrade"] = f"{was} → {head}, candidate tree {tree}"
 
     def boot(log_name: str) -> subprocess.Popen | None:
         log = open(old.root / log_name, "w", encoding="utf-8")
@@ -1075,8 +1119,9 @@ def upgrade(space: Space, report: Report, source: Path, base: str, boot_seconds:
     dirty = sh(["git", "status", "--porcelain"], old.clone).stdout.strip()
     report.add(s, "using it changed no file of the repository", not dirty, dirty[:300])
     pulled = sh(["git", "pull", "--ff-only", "--quiet"], old.clone, env)
-    now = sh(["git", "rev-parse", "--short", "HEAD"], old.clone).stdout.strip()
-    if not report.add(s, f"git pull brings the newest commit ({now})", pulled.returncode == 0 and now == head, (pulled.stdout + pulled.stderr)[-400:]):
+    now = upgrade_git(old.clone, "rev-parse", "HEAD")
+    installed_tree = upgrade_git(old.clone, "rev-parse", "HEAD^{tree}")
+    if not report.add(s, f"git pull brings the newest commit ({now})", pulled.returncode == 0 and now == head and installed_tree == tree, (pulled.stdout + pulled.stderr)[-400:]):
         return
 
     proc = boot("server-new.log")
@@ -1162,7 +1207,6 @@ def _says(out: str | None, text: str) -> bool:
 
 def _mcp_post(url: str, body: dict) -> tuple[int, Any]:
     """A write as the MCP translator sends it (the agent stamped, the mark set)."""
-    import urllib.error
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
                                  headers={"Content-Type": "application/json", "X-SP-Via": "mcp"})
     try:
@@ -1184,7 +1228,7 @@ def routing_after_upgrade(old: Space, report: Report, s: str, session: str, agen
                                                       "title": "Check the second app", "tags": "ag_bug"})
     tid = str(((made or {}).get("metadata") or {}).get("id") or "")
     report.add(s, "the agent's task goes to the member project",
-               status == 201 and tid and made["metadata"].get("project") == "second", json.dumps(made)[:300])
+               status == 201 and bool(tid) and made["metadata"].get("project") == "second", json.dumps(made)[:300])
     status, refused = _mcp_post(old.url + "/api/tasks", {"agent_id": agent, "project": "nowhere",
                                                          "title": "x", "tags": "ag_bug"})
     report.add(s, "a project the chat is not in is refused in one line", status == 403, json.dumps(refused)[:300])

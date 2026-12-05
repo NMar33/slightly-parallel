@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter, useNavigate } from 'react-router-dom'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
@@ -25,6 +25,8 @@ function Go() {
 }
 
 describe('the search page between two words', () => {
+  beforeEach(() => { asked.length = 0 })
+
   it('keeps saying "searching…" for the second word after the first is dropped', async () => {
     // The page's guide reads the query client (its "remove the examples" button).
     render(<QueryClientProvider client={new QueryClient()}><MemoryRouter initialEntries={['/search?q=one']}><Go /><SearchPage /></MemoryRouter></QueryClientProvider>)
@@ -42,7 +44,6 @@ describe('the search page between two words', () => {
   })
 
   it("does not show the last word's rows under a word whose search failed", async () => {
-    asked.length = 0
     render(<QueryClientProvider client={new QueryClient()}><MemoryRouter initialEntries={['/search?q=alpha']}><Go /><SearchPage /></MemoryRouter></QueryClientProvider>)
     await act(async () => {
       asked[0]!.answer({ query: 'alpha', total: 1, counts: { task: 1 }, hits: [
@@ -58,7 +59,6 @@ describe('the search page between two words', () => {
   })
 
   it('leaves keys typed into another field (the topbar search, the Quick note) alone', async () => {
-    asked.length = 0
     render(<QueryClientProvider client={new QueryClient()}><MemoryRouter initialEntries={['/search?q=gamma']}><Go /><textarea aria-label="Quick note" /><SearchPage /></MemoryRouter></QueryClientProvider>)
     await act(async () => {
       asked[0]!.answer({ query: 'gamma', total: 1, counts: { task: 1 }, hits: [

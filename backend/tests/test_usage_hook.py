@@ -326,6 +326,49 @@ def test_codex_stop_records_tokens_and_limits_from_the_rollout(root: Path, tmp_p
     assert limits[-1]["tool"] == "codex" and limits[-1]["five_hour"]["used"] == 12.0
 
 
+@pytest.mark.parametrize("stop_mode", ["legacy", "legacy-delayed", "with-id", "notify-only"])
+def test_codex_stop_and_legacy_notify_capture_each_turn_once(root, tmp_path, monkeypatch, stop_mode):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex-home"))
+    monkeypatch.setenv("SP_PORT", "1")
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    (root / "integrations.csv").write_text(f'project,path\nalpha,"{cwd}"\n', encoding="utf-8")
+    session = "019a0000-1111-2222-3333-444444444444"
+    base = {"session_id": session, "cwd": str(cwd)}
+    chat_path = root / "projects" / "alpha" / "chats" / "codex-44444444" / "chat.md"
+    pending = []
+    expected = []
+
+    for number in (1, 2):
+        tid = f"t{number}"
+        prompt, answer = (f"fix {number} #ping", f"done fixing {number}") if stop_mode == "legacy-delayed" else (
+            "fix it #ping", "done fixing",
+        )
+        expected.extend((f"**User**: {prompt}", f"**Agent**: {answer}"))
+        if stop_mode != "notify-only":
+            opened = _hook(root, {**base, "hook_event_name": "UserPromptSubmit", "prompt": prompt}, tool="codex")
+            assert opened.returncode == 0, opened.stderr
+            stop = {**base, "hook_event_name": "Stop", "last_assistant_message": answer}
+            if stop_mode == "with-id":
+                stop["turn_id"] = tid
+            closed = _hook(root, stop, tool="codex")
+            assert closed.returncode == 0, closed.stderr
+
+        pending.append({"type": "agent-turn-complete", "thread-id": session, "turn-id": tid,
+                        "cwd": str(cwd), "input-messages": [prompt],
+                        "last-assistant-message": "a differently formatted answer" if stop_mode == "with-id" else answer})
+        if stop_mode != "legacy-delayed" or number == 2:
+            for event in pending:
+                for _ in range(2):  # A retried notify also has the same tool turn ID.
+                    subprocess.run([sys.executable, str(_HOOKS / "codex-capture.py"), "--data-root", str(root),
+                                    json.dumps(event)], capture_output=True, check=True, timeout=60)
+            pending.clear()
+
+        text = chat_path.read_text(encoding="utf-8")
+        assert text.count("## Turn ") == number
+        assert [line for line in text.splitlines() if line.startswith(("**User**:", "**Agent**:"))] == expected
+
+
 def test_opencode_hands_its_tokens_through_the_cli(root: Path) -> None:
     cli = _HOOKS / "capture-cli.py"
     common = [sys.executable, str(cli), "--project", "alpha", "--data-root", str(root), "--agent", "oc-x", "--json-stdin"]
@@ -361,7 +404,8 @@ def test_the_status_line_keeps_the_limits_and_the_chat_state(root: Path) -> None
     assert p.returncode == 0 and p.stdout.decode() == "SP · 5-hour 62% · week 31%\n"
     line = json.loads((root / ".usage" / "limits.jsonl").read_text(encoding="utf-8"))
     assert line["tool"] == "claude-code" and line["source"] == "statusline"
-    assert line["five_hour"] == {"used": 62.0, "resets_at": datetime.fromtimestamp(1793516141).strftime("%Y-%m-%dT%H:%M:%S")}
+    assert line["five_hour"] == {"used": 62.0, "resets_at": datetime.fromtimestamp(1793516141).strftime("%Y-%m-%dT%H:%M:%S"),
+                                 "seen": line["at"]}
     files = list((root / ".usage" / "sessions").glob("*.json"))
     assert [f.name for f in files] == ["claude-code-abc_.._x.json"]
     state = json.loads(files[0].read_text(encoding="utf-8"))
@@ -674,8 +718,8 @@ def test_usage_typed_after_an_interrupt_gets_no_tokens_and_keeps_the_turns_in_or
                     "last_assistant_message": "ok"}, "2026-11-01T09:02:10")
     assert {x["id"]: x["turn"] for x in _usage(root, "cc-s1")} == {"m1": 1, "m2": 3}
     chat = (folder / "chat.md").read_text(encoding="utf-8")
-    assert chat.index("## Turn 1 ·") < chat.index("## Turn 2 · 2026-11-01T09:01:00\n**User**: #usage\n**Agent**: ") \
-        < chat.index("## Turn 3 ·")
+    deferred = "## Turn 2 · 2026-11-01T09:01:00\n**User**: #usage\n**Agent**: "
+    assert chat.index("## Turn 1 ·") < chat.index(deferred) < chat.index("## Turn 3 ·")
     meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
     assert [h[0] for h in meta["turns"]] == [1, 2, 3] and [h[2] for h in meta["turns"]] == [False, True, False]
 
@@ -690,7 +734,8 @@ def test_usage_typed_while_the_agent_works_is_written_after_its_reply(root: Path
     assert _usage(root, "cc-s1")[0]["turn"] == 1
     assert json.loads(p.stdout)["systemMessage"].startswith("→ ")     # #usage-on took effect for this reply
     chat = (root / "projects/alpha/chats/cc-s1/chat.md").read_text(encoding="utf-8")
-    assert chat.index("**Agent**: ok") < chat.index("## Turn 2 · 2026-11-01T09:00:30\n**User**: #usage-on")
+    deferred = "## Turn 2 · 2026-11-01T09:00:30\n**User**: #usage-on"
+    assert chat.index("**Agent**: ok") < chat.index(deferred)
 
 
 def test_the_hour_the_clocks_go_back_is_told_apart(root: Path, tmp_path: Path) -> None:
@@ -745,6 +790,31 @@ def test_the_line_after_a_reply_is_shown_once_per_turn(root: Path, tmp_path: Pat
     stop = {"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(t), "last_assistant_message": "ok"}
     assert json.loads(_hook(root, stop).stdout)["systemMessage"].startswith("→ ")
     assert _hook(root, {**stop, "stop_hook_active": True}).stdout == ""
+
+
+def test_stop_formats_only_the_requested_usage_line(root: Path, monkeypatch) -> None:
+    from backend import usagelib
+
+    cap = capture.TurnCapture(root, "alpha", "cc-format")
+    cap.folder.mkdir(parents=True)
+    records = [
+        {"turn": turn, "at": f"2026-11-01T09:0{turn}:00", "id": f"m{turn}", "tool": "claude-code",
+         "model": "claude-opus-5-5", "new": 12, "output": 3, "cache": 100, "limit": limit}
+        for turn, limit in ((1, {"five_hour": 59}), (4, None), (9, {"five_hour": 71}))
+    ]
+    assert hookshared.usage_append(cap.folder / "usage.jsonl", records)
+
+    calls = []
+    format_line = usagelib.turn_line
+
+    def counted(current, before=None):
+        calls.append(current["turn"])
+        return format_line(current, before)
+
+    monkeypatch.setattr(capture, "_usagelib", lambda: usagelib)
+    monkeypatch.setattr(usagelib, "turn_line", counted)
+    assert cap.usage_line(9) == "→ 12 ↑ 3 ↓ (100) · 5-hour 71%"
+    assert calls == [9]
 
 
 def _load_cc(name: str):
@@ -882,22 +952,171 @@ def test_the_status_line_writes_exactly_this(root: Path) -> None:
     assert (root / ".usage" / "limits.jsonl").read_text(encoding="utf-8") == (
         '{"at": "2026-11-01T14:02:11", "tool": "claude-code", '
         f'"account": "{hookshared.config_key(_CONFIG_DIR)}", "model": "claude-opus-4-5", "session": "sess-1", '
-        '"five_hour": {"used": 62.5, "resets_at": "2026-11-01T16:40:00"}, '
-        '"seven_day": {"used": 31.0, "resets_at": "2026-11-05T09:00:00"}, "source": "statusline"}\n')
+        '"five_hour": {"used": 62.5, "resets_at": "2026-11-01T16:40:00", "seen": "2026-11-01T14:02:11"}, '
+        '"seven_day": {"used": 31.0, "resets_at": "2026-11-05T09:00:00", "seen": "2026-11-01T14:02:11"}, '
+        '"source": "statusline"}\n')
     state = (root / ".usage" / "sessions" / "claude-code-sess-1.json").read_text(encoding="utf-8")
     assert json.loads(state) == {
         "at": "2026-11-01T14:02:11", "session_id": "sess-1", "model": "claude-opus-4-5",
         "context": {"used_pct": 61, "size": 200000, "input": 2, "cache": 108233, "cache_write": 1622},
         "prompt_cache": {"warm": True, "hit_ratio": 0.98, "last_miss_cause": "model_changed",
                          "expires_at": "2026-11-01T14:05:11", "last_miss_at": "2026-11-01T13:43:20"},
+        # When this session first showed each window's value.
+        "limits_seen": {"five_hour": {"used": 62.5, "resets_at": "2026-11-01T16:40:00", "seen": "2026-11-01T14:02:11"},
+                        "seven_day": {"used": 31.0, "resets_at": "2026-11-05T09:00:00", "seen": "2026-11-01T14:02:11"}},
     }
     assert "Infinity" not in state and "secret" not in state and "cost" not in state
-    # The same reading 4 minutes later: no line. 6 minutes later: one.
+    # The same reading 4 minutes later: no line. 6 minutes later: the
+    # heartbeat, marked as this session's repeat (by its own state), keeping
+    # when the session first showed the value.
     _status_at(root, "2026-11-01T14:06:11")
     assert len((root / ".usage" / "limits.jsonl").read_text(encoding="utf-8").splitlines()) == 1
     _status_at(root, "2026-11-01T14:08:12")
-    assert len((root / ".usage" / "limits.jsonl").read_text(encoding="utf-8").splitlines()) == 2
+    lines = [json.loads(x) for x in (root / ".usage" / "limits.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 2 and lines[1]["at"] == "2026-11-01T14:08:12" and lines[1]["repeat"] is True
+    assert lines[1]["five_hour"] == {"used": 62.5, "resets_at": "2026-11-01T16:40:00", "seen": "2026-11-01T14:02:11"}
+    assert "repeat" not in lines[0]
     assert not list((root / ".usage" / "sessions").glob(".*.tmp"))
+
+
+def _status_reading(session: str, five: float, week: float, five_resets: int = 1793551200) -> bytes:
+    return json.dumps({"session_id": session, "model": {"id": "claude-opus-5-5"},
+                       "rate_limits": {"five_hour": {"used_percentage": five, "resets_at": five_resets},
+                                       "seven_day": {"used_percentage": week, "resets_at": 1793869200}}}).encode()
+
+
+def test_a_limit_reset_before_the_stored_reset_time_shows_at_once(root: Path) -> None:
+    """The operator's limits were reset before the stored reset time (the
+    same resets_at, a lower percentage): the newest reading from the status
+    line holds at once, and an idle chat's status line sending its last,
+    older reading again does not bring the old percentage back."""
+    from backend import usagelib
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("sess-old", 40.0, 96.0))
+    _status_at(root, "2026-11-01T14:01:00", _status_reading("sess-new", 41.0, 96.0))
+    # The reset: the same reset times, lower numbers, a minute later.
+    _status_at(root, "2026-11-01T14:02:00", _status_reading("sess-new", 0.0, 0.0))
+    got = usagelib.limits(root, datetime(2026, 11, 1, 14, 3))["claude-code"]
+    assert (got["five_hour"]["used"], got["seven_day"]["used"]) == (0.0, 0.0)
+    # The idle chat re-renders its old reading, minutes later: the heartbeat, marked as its repeat.
+    _status_at(root, "2026-11-01T14:08:00", _status_reading("sess-old", 40.0, 96.0))
+    lines = _limit_lines(root)
+    assert lines[-1]["session"] == "sess-old" and lines[-1]["repeat"] is True
+    assert lines[-1]["seven_day"]["seen"] == "2026-11-01T14:00:00"
+    got = usagelib.limits(root, datetime(2026, 11, 1, 14, 9))["claude-code"]
+    assert (got["five_hour"]["used"], got["seven_day"]["used"]) == (0.0, 0.0)
+    # A new reading of the idle chat, once it is used again: it holds.
+    _status_at(root, "2026-11-01T14:10:00", _status_reading("sess-old", 2.0, 1.0))
+    got = usagelib.limits(root, datetime(2026, 11, 1, 14, 11))["claude-code"]
+    assert (got["five_hour"]["used"], got["seven_day"]["used"]) == (2.0, 1.0)
+
+
+def _shown(root: Path, at: str) -> tuple[float, float]:
+    from backend import usagelib
+    got = usagelib.limits(root, datetime.fromisoformat(at))["claude-code"]
+    return got["five_hour"]["used"], got["seven_day"]["used"]
+
+
+def test_a_session_back_at_its_old_value_after_a_reset_is_fresh(root: Path) -> None:
+    """Critic case 1: A=0, B=2, A freshly 2 (another session's value), then
+    a reset brings A back to 0 — the value A logged first. That 0 is new,
+    not A's old one sent again: it holds."""
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("aaaa0001", 0.0, 0.0))
+    _status_at(root, "2026-11-01T14:01:00", _status_reading("bbbb0001", 2.0, 2.0))
+    _status_at(root, "2026-11-01T14:02:00", _status_reading("aaaa0001", 2.0, 2.0))
+    _status_at(root, "2026-11-01T14:03:00", _status_reading("aaaa0001", 0.0, 0.0))
+    assert _shown(root, "2026-11-01T14:04:00") == (0.0, 0.0)
+    # Every line carries when its session first showed each value.
+    assert all("seen" in x[w] for x in _limit_lines(root) for w in ("five_hour", "seven_day"))
+
+
+def test_a_newer_sighting_of_the_same_value_beats_a_late_older_reading(root: Path) -> None:
+    """Critic case 2: A=2, B freshly sees 2 a little later, then a reading
+    taken between them (0) arrives late: the newest sighting, 2, holds."""
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("aaaa0002", 2.0, 2.0))
+    _status_at(root, "2026-11-01T14:02:00", _status_reading("bbbb0002", 2.0, 2.0))
+    _status_at(root, "2026-11-01T14:01:00", _status_reading("cccc0002", 0.0, 0.0))
+    assert _shown(root, "2026-11-01T14:03:00") == (2.0, 2.0)
+    # An idle repeat of the same value is still not written.
+    _status_at(root, "2026-11-01T14:02:30", _status_reading("aaaa0002", 2.0, 2.0))
+    assert [x["session"] for x in _limit_lines(root)] == ["aaaa0002", "bbbb0002"]
+
+
+def test_two_readings_in_one_second_the_later_holds(root: Path) -> None:
+    """Critic case 3: A=96, then B=0 in the same second: the later line holds."""
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("aaaa0003", 96.0, 96.0))
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("bbbb0003", 0.0, 0.0))
+    assert len(_limit_lines(root)) == 2
+    assert _shown(root, "2026-11-01T14:00:30") == (0.0, 0.0)
+
+
+def test_an_idle_repeat_never_brings_back_a_displaced_reading(root: Path) -> None:
+    """Critic round 3: A=96, B=0 in the same second (the page shows 0), then
+    A's idle status line repeats 96 a second later with its old ``seen``:
+    not written, and even when such a line is in the file it does not win."""
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("aaaa0004", 96.0, 96.0))
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("bbbb0004", 0.0, 0.0))
+    _status_at(root, "2026-11-01T14:00:01", _status_reading("aaaa0004", 96.0, 96.0))
+    assert [x["session"] for x in _limit_lines(root)] == ["aaaa0004", "bbbb0004"]
+    assert _shown(root, "2026-11-01T14:00:30") == (0.0, 0.0)
+    # Past the heartbeat the repeat goes in marked, and still does not win.
+    _status_at(root, "2026-11-01T14:06:00", _status_reading("aaaa0004", 96.0, 96.0))
+    lines = _limit_lines(root)
+    assert [x["session"] for x in lines] == ["aaaa0004", "bbbb0004", "aaaa0004"] and lines[-1]["repeat"] is True
+    assert _shown(root, "2026-11-01T14:06:30") == (0.0, 0.0)
+
+
+def test_a_suppressed_first_sighting_stays_a_repeat_past_the_heartbeat(root: Path) -> None:
+    """Critic final case 1: A first sees 96 (written), C first sees the same
+    96 (not written: nothing new), B first sees 0 (written), the page shows
+    0. At 14:06 idle C re-renders its 96: C's own state says it showed it
+    before, so it goes in only as the heartbeat, marked as a repeat, and the
+    page stays at 0."""
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("aaaa0005", 96.0, 96.0))
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("cccc0005", 96.0, 96.0))
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("bbbb0005", 0.0, 0.0))
+    assert [x["session"] for x in _limit_lines(root)] == ["aaaa0005", "bbbb0005"]
+    assert _shown(root, "2026-11-01T14:00:30") == (0.0, 0.0)
+    _status_at(root, "2026-11-01T14:06:00", _status_reading("cccc0005", 96.0, 96.0))
+    lines = _limit_lines(root)
+    assert [x["session"] for x in lines] == ["aaaa0005", "bbbb0005", "cccc0005"] and lines[-1]["repeat"] is True
+    assert _shown(root, "2026-11-01T14:06:30") == (0.0, 0.0)
+
+
+def test_a_turn_long_after_the_last_change_still_has_its_limit(root: Path) -> None:
+    """The heartbeat of a repeat keeps a turn's limit: 25%/40% read at 14:00,
+    unchanged since; a turn at 14:40 (no limit of its own) takes it from the
+    marked heartbeat lines, not from nothing."""
+    from backend import usagelib
+    for at in ("14:00:00", "14:06:00", "14:12:00", "14:18:00", "14:24:00", "14:30:00", "14:36:00"):
+        _status_at(root, f"2026-11-01T{at}", _status_reading("aaaa0007", 25.0, 40.0))
+    lines = _limit_lines(root)
+    assert len(lines) == 7 and all(x.get("repeat") is True for x in lines[1:])
+    reader = usagelib._limits_of(root)
+    with reader.lock:
+        assert usagelib._limit_at(reader, "claude-code", "2026-11-01T14:40:00") == {"five_hour": 25.0, "seven_day": 40.0}
+    got = usagelib.limits(root, datetime(2026, 11, 1, 14, 40))["claude-code"]
+    assert got["read_at"] == "2026-11-01T14:36:00" and got["stale"] is False
+
+
+def test_a_repeat_whose_first_line_left_the_writers_tail_is_not_written(root: Path) -> None:
+    """Critic final case 2: A's 96 is in the file but beyond the 64 KB the
+    writer looks at; idle A re-renders it a second later. The repeat is A's
+    own state's call, not the log's: with no line of the series in view it
+    goes in as a heartbeat, marked as a repeat, and the page stays at 0."""
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("aaaa0006", 96.0, 96.0))
+    _status_at(root, "2026-11-01T14:00:00", _status_reading("bbbb0006", 0.0, 0.0))
+    pad = {"at": "2026-11-01T14:00:00", "tool": "claude-code", "account": "ffffffffffff", "session": "pad",
+           "five_hour": {"used": 1.0, "resets_at": "2026-11-01T16:40:00", "seen": "2026-11-01T14:00:00"},
+           "source": "statusline"}
+    path = root / ".usage" / "limits.jsonl"
+    with path.open("a", encoding="utf-8") as fh:
+        fh.writelines([json.dumps(pad) + "\n"] * 800)
+    assert path.stat().st_size > 64 * 1024 + 10_000
+    before = len(_limit_lines(root))
+    _status_at(root, "2026-11-01T14:00:01", _status_reading("aaaa0006", 96.0, 96.0))
+    lines = _limit_lines(root)
+    assert len(lines) == before + 1 and lines[-1]["session"] == "aaaa0006" and lines[-1]["repeat"] is True
+    assert _shown(root, "2026-11-01T14:00:30") == (0.0, 0.0)
 
 
 def test_the_status_line_names_the_account_and_the_model(root: Path, tmp_path: Path) -> None:
@@ -930,31 +1149,64 @@ def _limit_lines(root: Path) -> list[dict]:
 
 def test_two_models_alternating_write_only_what_is_new(root: Path) -> None:
     """Two chats on two models update their status lines in turn, every
-    second; the idle one sends its last, older reading again. The account's
-    limits are one series: a line only for a higher percentage, a later
-    reset, or every five minutes — not one per update."""
+    second; the idle one sends its last, older reading again (stamped with
+    when it first showed it). The account's limits are one series: a line
+    only for a newer value, or every five minutes (a repeat's heartbeat,
+    marked) — not one per update."""
     base = datetime(2026, 11, 1, 14, 0, 0)
+    # The fable chat showed its reading an hour before, when it was last used.
+    shown: dict[str, dict] = {
+        "fable": hookshared.limits_seen_stamp(_cc_line(base - timedelta(hours=1), "claude-fable-5-1", 4.0, 60.0), {}),
+        "opus": {}}
     for s in list(range(20)) + [360, 361]:
         at = base + timedelta(seconds=s)
-        line = _cc_line(at, "claude-opus-5-5", 57.0 if s >= 10 else 56.0) if s % 2 == 0 \
+        who = "opus" if s % 2 == 0 else "fable"
+        line = _cc_line(at, "claude-opus-5-5", 57.0 if s >= 10 else 56.0) if who == "opus" \
             else _cc_line(at, "claude-fable-5-1", 4.0, 60.0)
-        hookshared.limits_append(root, line, now=at.timestamp())
-    assert [(x["model"], x["at"][-5:], x["five_hour"]["used"]) for x in _limit_lines(root)] == [
-        ("claude-opus-5-5", "00:00", 56.0),
-        ("claude-opus-5-5", "00:10", 57.0),      # higher: new
-        ("claude-opus-5-5", "06:00", 57.0),      # five minutes on: the heartbeat
+        repeat = hookshared.limits_repeat(line, shown[who])
+        shown[who] = hookshared.limits_seen_stamp(line, shown[who])
+        hookshared.limits_append(root, line, now=at.timestamp(), repeat=repeat)
+    assert [(x["model"], x["at"][-5:], x["five_hour"]["used"], x.get("repeat")) for x in _limit_lines(root)] == [
+        ("claude-opus-5-5", "00:00", 56.0, None),
+        ("claude-opus-5-5", "00:10", 57.0, None),     # higher: new
+        ("claude-opus-5-5", "06:00", 57.0, True),     # five minutes on: the heartbeat, a repeat
     ]
 
 
-def test_the_writer_skips_lower_readings_of_the_same_reset(root: Path) -> None:
+def test_the_writer_writes_the_newest_reading_and_skips_old_news(root: Path) -> None:
+    """Claude Code: a value other than the one held, shown after it, is
+    news — a lower one too (a limit reset before the stored reset time);
+    the same value again, or a session's older reading sent again, is not."""
     base = datetime(2026, 11, 1, 14, 0, 0)
-    for s, v in enumerate((38.0, 39.0, 26.0, 40.0, 40.0, 39.0)):
+    for s, v in enumerate((38.0, 39.0, 39.0, 6.0, 6.0, 7.0)):
         at = base + timedelta(seconds=s)
         hookshared.limits_append(root, _cc_line(at, "claude-opus-5-5", v), now=at.timestamp())
     at = base + timedelta(seconds=10)    # a new window starts at its own reading
     hookshared.limits_append(root, _cc_line(at, "claude-opus-5-5", 1.0, resets=1793569200), now=at.timestamp())
-    at = base + timedelta(seconds=11)    # the window before, sent again: old news
-    hookshared.limits_append(root, _cc_line(at, "claude-opus-5-5", 40.0), now=at.timestamp())
+    at = base + timedelta(seconds=11)    # another session's reading of the window before, sent again: old news
+    old = _cc_line(at, "claude-fable-5-1", 39.0)
+    for w in ("five_hour", "seven_day"):
+        old[w]["seen"] = "2026-11-01T13:59:00"
+    hookshared.limits_append(root, old, now=at.timestamp())
+    at = base + timedelta(seconds=12)    # the same reading repeated: old news
+    hookshared.limits_append(root, _cc_line(at, "claude-opus-5-5", 1.0, resets=1793569200), now=at.timestamp())
+    assert [x["five_hour"]["used"] for x in _limit_lines(root)] == [38.0, 39.0, 6.0, 7.0, 1.0]
+
+
+def test_codex_keeps_the_highest_reading_of_a_reset(root: Path) -> None:
+    """Codex's writer rule is unchanged: a lower reading of the same reset is skipped."""
+    base = datetime(2026, 11, 1, 14, 0, 0)
+
+    def cx(at: datetime, used: float, resets: str = "2026-11-01T16:00:00") -> dict:
+        return {"at": at.strftime("%Y-%m-%dT%H:%M:%S"), "tool": "codex", "account": "cccccccccccc", "model": "gpt",
+                "session": "x", "five_hour": {"used": used, "resets_at": resets}, "source": "rollout"}
+    for s, v in enumerate((38.0, 39.0, 26.0, 40.0, 40.0, 39.0)):
+        at = base + timedelta(seconds=s)
+        hookshared.limits_append(root, cx(at, v), now=at.timestamp())
+    at = base + timedelta(seconds=10)
+    hookshared.limits_append(root, cx(at, 1.0, "2026-11-01T19:00:00"), now=at.timestamp())
+    at = base + timedelta(seconds=11)
+    hookshared.limits_append(root, cx(at, 40.0), now=at.timestamp())
     assert [x["five_hour"]["used"] for x in _limit_lines(root)] == [38.0, 39.0, 40.0, 1.0]
 
 

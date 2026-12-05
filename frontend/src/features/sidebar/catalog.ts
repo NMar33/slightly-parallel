@@ -41,6 +41,7 @@ export const CATALOG: NavEntry[] = [
   { key: '/kanban', label: t('Kanban'), icon: KanbanSquare, home: 'views', blurb: t('the task boards of all projects') },
   { key: '/calendar', label: t('Calendar'), icon: CalendarDays, home: 'views', blurb: t('due dates, plans, meetings and milestones') },
   { key: '/agent', label: t('Agents'), icon: Users, end: true, home: 'views', blurb: t('every agent and when it worked') },
+  { key: '/messages', label: t('Messages'), icon: MessagesSquare, home: 'views', blurb: t('messages still waiting for delivery') },
   { key: '/important', label: t('Important'), icon: Star, home: 'views', blurb: t('the messages, agents and tasks you starred') },
   { key: '/pins', label: t('Pins'), icon: Pin, home: 'views', blurb: t('messages pinned, carried over a compaction, or kept to fork later') },
   { key: '/notes', label: t('Notes'), icon: NotebookText, home: 'views', blurb: t('long texts agents wrote for you: context, texts to paste, reviews, plans, reports, steps to do') },

@@ -23,7 +23,7 @@ export function AgentHeader({ p, nav, actions }: { p: AgentProfile; nav?: ReactN
   ]
   return (
     <header className="flex flex-col gap-8 min-w-0 border-b border-border-subtle pb-12">
-      <div className="flex items-start gap-10 min-w-0">
+      <div className="agent-profile-title flex items-start gap-10 min-w-0">
         <AgentIdentity p={p} size="lg" linkTo={false} />
         <span className="mt-4"><ActivityBadge p={p} /></span>
         <div className="ml-auto flex items-center gap-4 shrink-0">
@@ -32,7 +32,7 @@ export function AgentHeader({ p, nav, actions }: { p: AgentProfile; nav?: ReactN
         </div>
       </div>
       {headline && <p className="text-13 text-secondary leading-relaxed max-w-[1000px]" style={{ display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden' }}>{headline}</p>}
-      <div className="flex items-center gap-8 flex-wrap">
+      <div className="agent-profile-totals flex items-center gap-8 flex-wrap">
         {chips.map(([label, value]) => (
           <span key={label} className="inline-flex items-baseline gap-6 rounded-pill border border-border-subtle bg-base/40 px-10 py-3">
             <span className="text-10 uppercase tracking-wide font-mono text-tertiary">{label}</span>

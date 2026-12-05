@@ -6,6 +6,8 @@ import { fileURLToPath } from 'node:url'
 import { defineConfig, devices } from '@playwright/test'
 import { cleanEnv } from './tests/e2e/cleanEnv'
 import { buildIfStale } from './tests/e2e/buildDist'
+import { guard } from '../scripts/test-hub-guard.cjs'
+guard('playwright')
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 

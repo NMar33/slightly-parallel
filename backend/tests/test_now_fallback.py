@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
+from threading import Event
 
 import pytest
 from fastapi.testclient import TestClient
@@ -138,14 +140,137 @@ def test_a_done_already_applied_reads_no_chat_again(env, monkeypatch) -> None:
     assert donelib.adopt(c.app.state.store) == [] and calls == []
 
 
-def test_todo_files_it_in_its_column_and_a_late_write_is_pointed_at_it(env) -> None:
+def test_todo_files_it_in_its_column_and_a_late_mcp_write_enriches_it(env, monkeypatch) -> None:
+    from backend import mcp
+
     c, root = env
     _chat(root, [(_at(-5), "#now-todo look at the import later", "noted"), (_at(-1), "and?", "")])
     (card,) = _cards(c)
     assert card["status"] == "todo" and card["title"] == "look at the import later"
-    r = c.post("/api/tasks", json={"created_date": "2609-01", "created_time": "10:01", "project": "alpha",
-                                   "agent_id": AGENT, "title": "Import", "status": "todo", "tags": "ag_idea"})
-    assert r.status_code >= 400 and card["id"] in r.text and "task_update" in r.text
+
+    class Api(mcp.Api):
+        def _call(self, method: str, path: str, body: dict | None = None):
+            r = c.request(method, path, json=body, headers={mcp.VIA_HEADER: mcp.VIA_VALUE})
+            assert r.status_code < 400, r.text
+            return r.json()
+
+    monkeypatch.setattr(mcp.Translator, "identity", lambda self: {"project": "alpha", "agent_id": AGENT})
+    tr = mcp.Translator(Api("http://testserver"), cwd=str(root))
+    args = {"lens": "task", "fields": {"title": "Import", "status": "todo", "tags": "ag_idea"}}
+    for _ in range(2):
+        out = tr.call("write_entry", args)
+        assert out["existing"] and out["metadata"]["id"] == card["id"]
+    (latest,) = _cards(c)
+    assert latest["status"] == "todo" and latest["title"] == "Import" and latest["tags"] == "ag_idea"
+    assert c.get(f"/api/tasks/{card['id']}").json()["description"] == "#now-todo look at the import later"
+
+    finding = tr.call("write_entry", {"lens": "task", "fields": {
+        "title": "Another finding", "status": "agent", "tags": "ag_idea",
+    }})
+    assert not finding["existing"] and finding["metadata"]["id"] != card["id"]
+
+
+def test_fallback_during_a_slow_agent_write_keeps_the_agents_card(env, monkeypatch) -> None:
+    from backend import nowlib, tasklib
+
+    c, root = env
+    msg = "#now build the exporter"
+    at = _at(-5)
+    _chat(root, [(at, msg, "")])
+    c.app.state.store.rebuild()
+    history_due, resume, fallback_entered, fallback_wrote = Event(), Event(), Event(), Event()
+    append, adopt, write = tasklib.append_history, nowlib.adopt, nowlib._write_card
+
+    def delay_history(store, events, **kwargs):
+        if any(field == "started" for _task_id, _actor, field, _old, _new in events):
+            history_due.set()
+            assert resume.wait(15)
+        return append(store, events, **kwargs)
+
+    def see_adopt(store):
+        fallback_entered.set()
+        return adopt(store)
+
+    def see_fallback(store, tag):
+        written = write(store, tag)
+        fallback_wrote.set()
+        return written
+
+    monkeypatch.setattr(tasklib, "append_history", delay_history)
+    monkeypatch.setattr(nowlib, "adopt", see_adopt)
+    monkeypatch.setattr(nowlib, "_write_card", see_fallback)
+    with ThreadPoolExecutor(2) as pool:
+        agent = pool.submit(c.post, "/api/tasks", json={
+            "project": "alpha", "agent_id": AGENT, "title": "Build exporter", "status": "doing", "tags": "ag_idea",
+        })
+        try:
+            assert history_due.wait(10)
+            _chat(root, [(at, msg, "done")])
+            board = pool.submit(_cards, c)
+            assert fallback_entered.wait(10)
+            fallback_wrote.wait(3)  # The fixed adoption can wait for the agent's write to finish.
+        finally:
+            resume.set()
+        r = agent.result(timeout=15)
+        assert r.status_code == 201, r.text
+        board.result(timeout=15)
+
+    (card,) = _cards(c)
+    assert card["id"] == r.json()["metadata"]["id"] and card["title"] == "Build exporter"
+    assert card["tags"] == "ag_idea" and card["status"] == "doing"
+    assert c.get(f"/api/tasks/{card['id']}").json()["description"] == msg
+
+    retry = c.post("/api/tasks", json={
+        "project": "alpha", "agent_id": AGENT, "title": "Build exporter", "status": "doing", "tags": "ag_idea",
+    })
+    assert retry.status_code == 200 and retry.json()["metadata"]["id"] == card["id"]
+
+
+def test_identical_now_messages_in_the_same_second_get_distinct_cards(env) -> None:
+    c, root = env
+    at = _at(-1)
+    message = "#now-todo check the export"
+    body = {"project": "alpha", "agent_id": AGENT, "title": "Export", "status": "todo", "tags": "ag_idea"}
+    answered = (at, message, "filed")
+    _chat(root, [(at, message, "")])
+    first = c.post("/api/tasks", json=body)
+    _chat(root, [answered, (at, message, "")])
+    second = c.post("/api/tasks", json=body)
+    assert first.status_code == second.status_code == 201, second.text
+    ids = {r.json()["metadata"]["id"] for r in (first, second)}
+    assert len(ids) == 2
+    _chat(root, [answered, answered])
+    assert {r["id"] for r in _cards(c)} == ids
+
+
+def test_agent_write_after_a_plain_followup_can_arrive_before_fallback(env) -> None:
+    c, root = env
+    message = "#now-todo review the export"
+    _chat(root, [(_at(-5), message, "noted"), (_at(-1), "what changed?", "")])
+    c.app.state.store.rebuild()
+    assert not (root / "now.csv").exists()
+    result = c.post("/api/tasks", json={
+        "project": "alpha", "agent_id": AGENT, "title": "Review export", "status": "todo", "tags": "ag_idea",
+    })
+    assert result.status_code == 201, result.text
+    (card,) = _cards(c)
+    assert card["id"] == result.json()["metadata"]["id"]
+    assert card["title"] == "Review export" and card["tags"] == "ag_idea"
+    assert c.get(f"/api/tasks/{card['id']}").json()["description"] == message
+
+
+def test_a_new_task_command_ends_the_matching_now_window(env) -> None:
+    c, root = env
+    first = (_at(-5), "#now-todo review export", "noted")
+    _chat(root, [first])
+    (card,) = _cards(c)
+    _chat(root, [first, (_at(-2), "#task investigate the import", ""), (_at(-1), "more detail", "")])
+    result = c.post("/api/tasks", json={
+        "project": "alpha", "agent_id": AGENT, "title": "Review export", "status": "todo", "tags": "ag_idea",
+    })
+    assert result.status_code == 422, result.text
+    (original,) = _cards(c)
+    assert original["id"] == card["id"] and not original["tags"]
 
 
 def test_the_chats_agent_titles_the_now_card_and_no_other_agent_does(env) -> None:
@@ -426,14 +551,44 @@ def test_an_adoption_that_raises_does_not_fail_the_list(env, monkeypatch) -> Non
     assert r.status_code == 200 and r.json()["tasks"] == []
 
 
+@pytest.mark.parametrize("contents", ['{"since": "not a time"}', '{"since": ""}', '{}', '[]'])
+def test_unusable_since_stamp_is_kept_without_starting_over(tmp_path: Path, caplog, contents: str) -> None:
+    from backend import nowlib
+
+    path = tmp_path / "done.json"
+    path.write_text(contents, encoding="utf-8")
+    assert nowlib.since_stamp(path, "#done") is None
+    assert path.read_text(encoding="utf-8") == contents
+    assert "#done not applied" in caplog.text and "done.json" in caplog.text
+
+
+def test_invalid_since_stamp_warns_once_per_file_version(env, caplog) -> None:
+    c, root = env
+    path = root / "done.json"
+    good = path.read_bytes()
+
+    def poll():
+        for _ in range(3):
+            assert c.get(f"/api/done-tags?agent_id={AGENT}").status_code == 200
+
+    warning = "#done not applied: done.json holds no readable moment"
+    path.write_text('{"since": "x"}', encoding="utf-8")
+    poll()
+    assert caplog.messages.count(warning) == 1
+    path.write_text('{"since": "changed"}', encoding="utf-8")
+    poll()
+    assert caplog.messages.count(warning) == 2
+    path.write_bytes(good)
+    poll()
+    assert caplog.messages.count(warning) == 2
+
+
 def test_the_since_stamp_is_kept_and_a_failed_write_applies_nothing(tmp_path: Path, monkeypatch) -> None:
     from backend import nowlib
     path = tmp_path / "now.json"
     first = nowlib.since_stamp(path, "#now")
     assert first and json.loads(path.read_text(encoding="utf-8")) == {"since": first}
     assert nowlib.since_stamp(path, "#now") == first           # kept, not "now" again
-    path.write_text('{"since": "not a time"}', encoding="utf-8")
-    assert nowlib.since_stamp(path, "#now") not in (None, "not a time")
     path.unlink()
 
     def refuse(*_a, **_k):

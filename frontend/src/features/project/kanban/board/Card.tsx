@@ -4,9 +4,13 @@
  * and the Today lane's second view of a card.
  */
 
-import { memo, useRef, type ReactNode } from 'react'
-import { Layers, Link2, Paperclip } from 'lucide-react'
-import { Button } from '../../../../components/primitives'
+import { memo, useRef, useState, type ReactNode } from 'react'
+import { ChevronDown, Layers, Link2, Paperclip } from 'lucide-react'
+import { useQueryClient } from '@tanstack/react-query'
+import { postJson } from '../../../../lib/getJson'
+import { OPERATOR_ACTOR } from '../../types'
+import { BOARD_KEY } from '../boardData'
+import { Button, toast } from '../../../../components/primitives'
 import { StarButton } from '../../../../components/StarButton'
 import { STAR_COLOR } from '../../../../lib/marks'
 import { formatStamp } from '../../../../utils/dateUtils'
@@ -14,13 +18,60 @@ import { mentionWho } from '../../mentions'
 import { type Turn } from '../../../tasks/turns'
 import { ReleaseButton } from '../ReleasePrompt'
 import { CopyButton, ThinkBadge } from '../parts'
-import { DEFAULT_MODAL_PREFS, SELECTION, ageBucket, isQuickWin, isToday, normalizeStatus, taskText } from '../model'
+import { DEFAULT_MODAL_PREFS, SELECTION, ageBucket, hasPendingHandover, isQuickWin, isToday, displayStatus, normalizeStatus, taskText } from '../model'
 import type { Axis, Folded, Glow, LinkInfo, MentionSummary, TaskRow } from '../model'
 import type { GridProps } from './types'
 import { useEvidenceAsk } from './evidenceAsk'
 import { useCoreTaskIndex } from '../../../architecture/cores/data'
 import { TypeDot } from '../../../architecture/cores/parts'
 import { t, tn } from '../../../../i18n/scope/project'
+
+function LaneChoice({ task }: { task: TaskRow }) {
+  const queryClient = useQueryClient()
+  const [open, setOpen] = useState(false)
+  const [saving, setSaving] = useState(false)
+  let choice: { name: string; options: string[] }
+  try {
+    choice = JSON.parse(task.lane_choice ?? '')
+    if (!choice?.name || !Array.isArray(choice.options)) return null
+  } catch {
+    return null
+  }
+  const choose = async (lane: string) => {
+    setSaving(true)
+    try {
+      await postJson(`/api/tasks/${encodeURIComponent(task.id)}/lane-choice`, { lane, actor: OPERATOR_ACTOR })
+      await queryClient.invalidateQueries({ queryKey: BOARD_KEY })
+      setOpen(false)
+    } catch {
+      toast.error(t('Could not choose the lane'))
+    } finally {
+      setSaving(false)
+    }
+  }
+  return (
+    <div className="self-start flex flex-col items-start gap-2">
+      <Button variant="text" size="bare" aria-expanded={open}
+        onClick={(event) => { event.stopPropagation(); setOpen(!open) }}>
+        {t('Choose lane')} <ChevronDown size={11} aria-hidden />
+      </Button>
+      {open && (
+        <div className="flex flex-wrap gap-4">
+          <Button variant="secondary" size="sm" disabled={saving}
+            onClick={(event) => { event.stopPropagation(); void choose(choice.name) }}>
+            {t('Create {name}', { name: choice.name })}
+          </Button>
+          {choice.options.map((lane) => (
+            <Button key={lane} variant="secondary" size="sm" disabled={saving}
+              onClick={(event) => { event.stopPropagation(); void choose(lane) }}>
+              {lane}
+            </Button>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
 
 /**
  * Memoized: the board re-renders as one piece (hover, selection, an
@@ -100,8 +151,9 @@ export const TaskCard = memo(function TaskCard({
   const nextUp = !returned && task.stack_head_at && Date.now() - Date.parse(task.stack_head_at) < 86400e3
   // The agent-done loop: a fresh auto-move glows for two days; a pending
   // report (no verdict yet) shows until the operator's next status change.
-  const agentMoved = task.agent_moved_at && Date.now() - Date.parse(task.agent_moved_at) < 2 * 86400e3
-  const agentDone = !agentMoved && task.agent_done_by
+  const pendingHandover = hasPendingHandover(task)
+  const agentMoved = pendingHandover && normalizeStatus(task.status) === 'review' && task.agent_moved_at && Date.now() - Date.parse(task.agent_moved_at) < 2 * 86400e3
+  const agentDone = !agentMoved && pendingHandover
   // Aging corner: a page-fold in the bottom-right, only where time matters.
   // Done in any form never ages; neither do the future-shelves.
   const age = ['done', 'done-archived', 'parked', 'review-later'].includes(normalizeStatus(task.status)) || task.archived_at
@@ -128,7 +180,7 @@ export const TaskCard = memo(function TaskCard({
     <div
       role="button"
       tabIndex={0}
-      aria-label={`${onTarget ? 'Link to task' : 'Edit task'}: ${task.title ?? task.id}${today ? ' · planned for today' : ''}`}
+      aria-label={`${onTarget ? t('Link to task') : t('Edit task')}: ${task.title ?? task.id}${today ? t(' · planned for today') : ''}`}
       data-task-id={task.id}
       data-link-anchor={shadow ? undefined : task.id}
       onMouseEnter={onHover ? () => onHover(task.id, true) : undefined}
@@ -156,7 +208,7 @@ export const TaskCard = memo(function TaskCard({
       className={`group relative bg-surface rounded-input border hover:border-brand cursor-pointer active:cursor-grabbing transition-opacity ${
         blocked ? 'border-l-[3px] border-l-status-red border-border-default' : priorityColor ? `border-l-[3px] ${priorityColor} border-border-default` : 'border-border-default'
       } ${glow === 'direct' ? '!border-brand shadow-sm' : glow === 'near' ? '!border-brand/45' : ''} ${armed ? '!border-brand ring-2 ring-brand/30' : ''} ${done && !glow ? 'opacity-70' : ''} ${task.archived_at ? 'opacity-50 border-dashed' : ''} ${returned || nextUp ? '!border-status-purple' : ''} ${today ? 'ring-1 ring-brand/45 bg-brand/[0.06]' : ''} ${selectedIndex ? 'ring-2 ring-brand' : ''} ${glow === 'off' ? 'opacity-25' : ''} ${onTarget ? 'cursor-crosshair' : ''} ${compact ? 'p-4' : 'p-6'} flex flex-col gap-2`}
-      title={blocked ? `blocked by: ${(link?.blockedBy ?? []).filter((b) => b.open).map((b) => b.title).join(', ')}` : undefined}
+      title={blocked ? t('blocked by: {tasks}', { tasks: (link?.blockedBy ?? []).filter((b) => b.open).map((b) => b.title).join(', ') }) : undefined}
     >
       {!!selectedIndex && (
         <span
@@ -177,7 +229,7 @@ export const TaskCard = memo(function TaskCard({
           <button
             type="button"
             onClick={(e) => { e.stopPropagation(); onArm?.(task.id) }}
-            aria-label={armed ? t('Cancel linking') : `Link from ${task.title ?? task.id}`}
+            aria-label={armed ? t('Cancel linking') : t('Link from {task}', { task: task.title ?? task.id })}
             aria-pressed={armed}
             title={armed ? t('Now click the other card (Esc cancels)') : t('Link: click, then click another card')}
             className={`shrink-0 h-16 w-16 inline-flex items-center justify-center rounded-input transition-colors ${
@@ -188,12 +240,13 @@ export const TaskCard = memo(function TaskCard({
           </button>
         )}
       </div>
+      {task.lane_choice && <LaneChoice task={task} />}
       {link && link.parent && (
         <button
           type="button"
           onClick={(e) => { e.stopPropagation(); onOpenTask?.(link.parent!.id) }}
           className="text-10 font-mono text-tertiary hover:text-brand text-left truncate"
-          title={`sub-task of: ${link.parent.title}`}
+          title={t('sub-task of: {task}', { task: link.parent.title })}
         >
           ↑ {link.parent.title}
         </button>
@@ -226,7 +279,7 @@ export const TaskCard = memo(function TaskCard({
       {age && (
         <span
           aria-hidden
-          title={t('in {status} for {days} (since {since})', { status: normalizeStatus(task.status), days: tn(age.days, '{n} day', '{n} days'), since: String(agedSince).slice(0, 10) })}
+          title={t('in {status} for {days} (since {since})', { status: displayStatus(normalizeStatus(task.status)), days: tn(age.days, '{n} day', '{n} days'), since: String(agedSince).slice(0, 10) })}
           className="absolute bottom-0 right-0 pointer-events-auto"
           style={{
             width: 0, height: 0,
@@ -243,6 +296,7 @@ export const TaskCard = memo(function TaskCard({
         {onImportant
           ? <StarButton on={task.remember === 'yes'} onToggle={(next) => onImportant(task, next)} what={t('this task')} quiet size={11} />
           : task.remember === 'yes' && <span className="text-11 leading-none" style={{ color: STAR_COLOR }} title={t('Important')} aria-label={t('Important')}>★</span>}
+        {task.easy_at && <span className="rounded-pill bg-elevated px-6 text-10 font-mono text-secondary">#easy</span>}
         {task.think_at && <ThinkBadge at={task.think_at} onClear={onThinkOff ? () => onThinkOff(task) : undefined} />}
         {returned && (
           <span className="text-10 font-mono rounded-pill px-6 py-1" style={{ color: 'var(--status-purple)', backgroundColor: 'color-mix(in srgb, var(--status-purple) 14%, transparent)' }} title={t('Returned on schedule · {date}', { date: String(task.resurfaced_at).slice(0, 10) })}>
@@ -274,10 +328,10 @@ export const TaskCard = memo(function TaskCard({
           <span
             className={`text-10 font-mono inline-flex items-center gap-2 ${blocked ? 'text-status-red' : 'text-tertiary'}`}
             title={[
-              link.blockedBy.length ? `blocked by: ${link.blockedBy.map((b) => b.title + (b.open ? '' : ' ✓')).join(', ')}` : '',
-              link.blocks.length ? `blocks: ${link.blocks.map((b) => b.title).join(', ')}` : '',
-              link.children.length ? `sub-tasks: ${link.children.filter((c) => c.done).length}/${link.children.length} done` : '',
-              link.relates.length ? `relates: ${link.relates.map((r) => r.title).join(', ')}` : '',
+              link.blockedBy.length ? t('blocked by: {tasks}', { tasks: link.blockedBy.map((b) => b.title + (b.open ? '' : ' ✓')).join(', ') }) : '',
+              link.blocks.length ? t('blocks: {tasks}', { tasks: link.blocks.map((b) => b.title).join(', ') }) : '',
+              link.children.length ? t('sub-tasks: {done}/{total} done', { done: link.children.filter((c) => c.done).length, total: link.children.length }) : '',
+              link.relates.length ? t('relates: {tasks}', { tasks: link.relates.map((r) => r.title).join(', ') }) : '',
             ].filter(Boolean).join(' · ')}
           >
             ⛓ {link.n}
@@ -287,7 +341,7 @@ export const TaskCard = memo(function TaskCard({
           </span>
         )}
         {!!notesN && (
-          <span className="text-10 font-mono text-tertiary inline-flex items-center gap-2" title={`${notesN} story note${notesN === 1 ? '' : 's'}`}>
+          <span className="text-10 font-mono text-tertiary inline-flex items-center gap-2" title={tn(notesN, '{n} story note', '{n} story notes')}>
             ✎ {notesN}
           </span>
         )}
@@ -295,7 +349,7 @@ export const TaskCard = memo(function TaskCard({
           <span
             className="text-10 font-mono inline-flex items-center gap-2"
             style={{ color: 'var(--brand)' }}
-            title={`${evidenceN} evidence item${evidenceN === 1 ? '' : 's'}. Open the task to see them.`}
+            title={tn(evidenceN, '{n} evidence item. Open the task to see them.', '{n} evidence items. Open the task to see them.')}
           >
             <Paperclip size={9} aria-hidden /> {evidenceN}
           </span>
@@ -309,7 +363,7 @@ export const TaskCard = memo(function TaskCard({
           </span>
         )}
         {showProject && (
-          <span className="text-10 font-mono text-tertiary" title={`projects: ${task.projects || task.project}`}>
+          <span className="text-10 font-mono text-tertiary" title={t('projects: {names}', { names: String(task.projects || task.project) })}>
             {String(task.projects || task.project || '').split(',').filter(Boolean).join(' · ')}
           </span>
         )}

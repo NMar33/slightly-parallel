@@ -1,3 +1,5 @@
+import { PingMark, usePingDescription } from '../PingMark'
+import { waitingCount, waitingTitle, type WaitingMessage } from '../../../../lib/waitingMessages'
 /**
  * One tab of the window's strip (tk_a9306fb1), the operator's picks from the
  * round 3 lab (`design/round3/lab/Tabs.tsx`):
@@ -15,7 +17,7 @@
  */
 
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent, type ReactNode } from 'react'
-import { Check, GitBranch, X } from 'lucide-react'
+import { CircleAlert, Check, GitBranch, Timer, X } from 'lucide-react'
 
 import { t } from '../../../../i18n/scope/aqua'
 import { Dot, RoleIcon, SHOWN_WORD } from '../parts'
@@ -103,6 +105,8 @@ export interface TabProps {
   under?: string
   gapBefore: boolean
   canClose: boolean
+  waiting?: WaitingMessage[]
+  pingWait?: string
   tabRef: (el: HTMLButtonElement | null) => void
   onSelect: (event?: MouseEvent) => void
   onClose: () => void
@@ -113,7 +117,7 @@ export interface TabProps {
 
 const TAB_DRAG = 'application/x-sp-terminal-tab'
 
-export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapBefore, canClose, tabRef, onSelect, onClose, onRename, onMenu, onDropTab }: TabProps) {
+export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapBefore, canClose, waiting, pingWait, tabRef, onSelect, onClose, onRename, onMenu, onDropTab }: TabProps) {
   const settings = useStripSettings()
   const [editing, setEditing] = useState(false)
   const input = useRef<HTMLInputElement>(null)
@@ -123,12 +127,20 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
     input.current?.select()
   }, [editing])
   const showClose = alt && canClose
+  const reason = waiting?.length ? waitingTitle(waiting) : undefined
+  const ping = usePingDescription(s)
+  const description = [marked ? t('Selected for grouping') : undefined, reason, pingWait].filter(Boolean).join('\n')
   const color = dim ? 'var(--aq-ink)' : on ? 'var(--aq-term-fg)' : 'var(--aq-ink2)'
-  const word = SHOWN_WORD[shownOf(s)]
+  const startup = s.startup_question ? {
+    update: t('Waiting for an update decision'),
+    trust: t('Waiting for a trust decision'),
+    login: t('Waiting for sign-in'),
+  }[s.startup_question] : undefined
+  const word = startup ?? SHOWN_WORD[shownOf(s)]
   const look = useTabStateKind()
   const facts = look === 'dots' ? shownSlots(settings).map((i) => factWords(settings.kinds[i]!, f))
     : look === 'rhythm' ? [signalLine(f)].filter(Boolean) : []
-  const tip = [title, word, ...facts].join(' · ') + `${index < 9 ? ` · alt+${index + 1}` : ''}\n${t('Double click: rename. Right-click: the tab menu. Hold Alt: the facts')}`
+  const tip = [title, word, s.restore_status === 'failed' ? s.restore_reason : undefined, ...facts].filter(Boolean).join(' · ') + `${index < 9 ? ` · alt+${index + 1}` : ''}\n${t('Double click: rename. Right-click: the tab menu. Hold Alt: the facts')}`
   const style: CSSProperties = {
     paddingLeft: showClose ? 26 : 10,
     background: dim ? 'var(--aq-hover)' : on ? 'var(--aq-term-bg)' : marked ? 'var(--aq-accent-soft)' : undefined,
@@ -161,7 +173,7 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
           onBlur={() => finish(true)} />
       ) : (
         <button ref={tabRef} type="button" role="tab" aria-selected={on} data-nodrag draggable={!!onDropTab}
-          aria-description={marked ? t('Selected for grouping') : undefined} data-group-selected={marked || undefined} aria-label={`${title} · ${word}`}
+          aria-description={description || undefined} data-group-selected={marked || undefined} aria-label={[title, word, ping].filter(Boolean).join(' · ')}
           onClick={onSelect}
           onDoubleClick={(e: MouseEvent) => { e.stopPropagation(); setEditing(true) }}
           onDragStart={(e) => { e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData(TAB_DRAG, s.id) }}
@@ -178,7 +190,7 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
           title={tip}
           className="h-[var(--aq-tab-height,26px)] pr-10 inline-flex items-center gap-6 text-12 rounded-t-[6px] max-w-[190px] cursor-grab active:cursor-grabbing"
           style={{ ...style, outline: marked ? '1px solid var(--brand)' : undefined, outlineOffset: marked ? -2 : undefined }}>
-          {!showClose && <Dot s={s} />}
+          {!showClose && (startup ? <CircleAlert size={12} aria-hidden style={{ color: 'var(--status-amber)' }} /> : <Dot s={s} />)}
           {alt ? (
             <span className="flex flex-col items-start min-w-0 pt-[3px]" data-alt="b">
               <span className="truncate max-w-full text-[9px] leading-[10px] opacity-75">{title}</span>
@@ -191,7 +203,11 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
           ) : (
             <span className="truncate" data-tab-title>{title}</span>
           )}
-          {!alt && <RoleIcon s={s} />}
+          {waiting?.length ? <span className="shrink-0 text-10 tabular-nums" style={{ color: 'var(--aq-wait)' }}
+            aria-label={reason} title={reason}>{waitingCount(waiting.length)}</span> : null}
+          {pingWait && <span className="shrink-0" title={pingWait}><Timer size={12} style={{ color: 'var(--aq-wait)' }}
+            role="img" aria-label={pingWait} /></span>}
+          {!alt && <PingMark sessions={[s]} />}{!alt && <RoleIcon s={s} />}
         </button>
       )}
       {!editing && look === 'dots' && <DotStrip f={f} s={settings} />}

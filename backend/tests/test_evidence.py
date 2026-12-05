@@ -7,7 +7,10 @@ from __future__ import annotations
 import base64
 import json
 
+import pytest
+
 from fastapi.testclient import TestClient
+from backend.notelib import hash_of
 from tests.conftest import git_env, git_repo
 
 PNG = base64.b64encode(
@@ -48,6 +51,87 @@ def test_report_without_auto_stamps_but_never_moves(client: TestClient) -> None:
     assert t["status"] == "doing"                # never moved
     assert t["agent_done_by"] == "cc-test"       # but the opinion shows
     assert t["agent_done_note"] == "wired and verified"
+
+
+def test_report_writes_one_structured_note_and_revises_it(client: TestClient) -> None:
+    tid = _mk_task(client, "Operator card")
+    endpoint = f"/api/tasks/{tid}/report"
+    body = {
+        "agent_id": "cc-test",
+        "summary": "Added the reader",
+        "handover": {
+            "done": "The task reader now renders its evidence.",
+            "not_promised": "Board changes.",
+            "evidence": "Tested the queue on desktop.",
+            "questions": "Is the wide view readable?",
+        },
+    }
+    response = client.post(endpoint, json=body)
+    assert response.status_code == 200, response.text
+    note_id = response.json()["handover_note_id"]
+    assert _task(client, tid)["handover_note_id"] == note_id
+    note = client.get(f"/api/notes/{note_id}/full").json()
+    assert note["kind"] == "report" and note["task"] == tid
+    assert note["body"] == (
+        "# Operator card\n\n## What was done\n\nThe task reader now renders its evidence.\n\n"
+        "## Not promised\n\nBoard changes.\n\n## Evidence\n\nTested the queue on desktop.\n\n"
+        "## Questions\n\nIs the wide view readable?"
+    )
+    assert client.post(endpoint, json=body).json()["handover_note_id"] == note_id
+    assert client.get(f"/api/notes/{note_id}/full").json()["versions"] == 1
+
+    client.post(f"/api/tasks/{tid}/update", json={"status": "doing"})
+    body["handover"]["questions"] = "Is the narrow view readable?"
+    assert client.post(endpoint, json=body).json()["handover_note_id"] == note_id
+    note = client.get(f"/api/notes/{note_id}/full").json()
+    assert note["versions"] == 2
+    assert "Is the narrow view readable?" in note["body"]
+
+    section = "Evidence"
+    comment = client.post(f"/api/notes/{note_id}/comments", json={
+        "item": f"{note_id}:s:{hash_of(section)}", "section": section,
+        "text": "Please include the run ID.", "request_id": "evidence-feedback",
+    })
+    assert comment.status_code == 200, comment.text
+    assert comment.json()["comment"]["label"] == section
+
+
+def test_report_retry_reuses_a_note_written_before_the_task_save_failed(client: TestClient, monkeypatch) -> None:
+    from backend.csvio import read_rows
+    from backend.routers import evidence
+
+    tid = _mk_task(client, "Task saving fails")
+    endpoint = f"/api/tasks/{tid}/report"
+    body = {"agent_id": "cc-test", "summary": "First version"}
+    note_id = client.post(endpoint, json=body).json()["handover_note_id"]
+    body["summary"] = "Second version"
+
+    def fail_after_note(path, columns, mutate):
+        assert mutate(read_rows(path))
+        raise OSError("could not replace tasks.csv")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(evidence, "rewrite_rows", fail_after_note)
+        with pytest.raises(OSError, match="could not replace tasks.csv"):
+            client.post(endpoint, json=body)
+
+    task = _task(client, tid)
+    assert task["handover_note_id"] == note_id and int(task["handover_note_version"]) == 1
+    assert "First version" in client.get(f"/api/notes/{note_id}/full?v=1").json()["body"]
+
+    assert client.post(endpoint, json=body).json()["handover_note_id"] == note_id
+    assert int(_task(client, tid)["handover_note_version"]) == 2
+    assert client.get(f"/api/notes/{note_id}/full").json()["versions"] == 2
+
+
+def test_invalid_handover_leaves_the_task_untouched(client: TestClient) -> None:
+    tid = _mk_task(client, "Invalid handover")
+    response = client.post(f"/api/tasks/{tid}/report", json={
+        "agent_id": "cc-test", "summary": "Done", "handover": {"questions": []},
+    })
+    assert response.status_code == 422
+    assert not _task(client, tid).get("agent_done_by")
+    assert client.get(f"/api/notes/feed?task={tid}").json()["notes"] == []
 
 
 def test_report_with_auto_moves_to_review_and_stamps(client: TestClient) -> None:
@@ -267,6 +351,30 @@ def test_evidence_says_what_was_touched_and_what_was_done(client: TestClient) ->
     assert len(client.get(f"/api/tasks/{tid}/evidence").json()["evidence"]) == 2
 
 
+def test_change_paths_drop_blanks_before_the_cap(client: TestClient) -> None:
+    """Blank paths are dropped before the cap of 5, so they do not use up
+    the slots of the real paths; order is kept; all blanks stay empty."""
+    tid = _mk_task(client, "Change paths")
+    cases = [
+        ["", " ", "\t", "a.py", "b.py", "c.py", "d.py"],
+        ["a.py", "b.py", "c.py", "d.py", "e.py", "f.py", "g.py"],
+        ["", "  ", ""],
+    ]
+    changes = [{"op": "add", "type": "feature", "name": f"case {i}", "path": where}
+               for i, where in enumerate(cases)]
+    r = client.post(f"/api/tasks/{tid}/evidence", json={"agent_id": "cc-x", "items": [
+        {"kind": "change", "title": "Paths", "changes": changes},
+    ]})
+    assert r.status_code == 201, r.text
+    got = client.get(f"/api/tasks/{tid}/evidence").json()["evidence"]
+    landed = next(i for i in got if i["kind"] == "change")["changes"]
+    assert [c["path"] for c in landed] == [
+        ["a.py", "b.py", "c.py", "d.py"],
+        ["a.py", "b.py", "c.py", "d.py", "e.py"],
+        [],
+    ]
+
+
 def test_the_structured_kinds_have_closed_vocabularies(client: TestClient) -> None:
     tid = _mk_task(client, "Guard rails")
 
@@ -470,3 +578,94 @@ def test_a_bad_image_is_refused_with_its_slot_named(client: TestClient) -> None:
         r = client.post(f"/api/tasks/{tid}/evidence", json={
             "agent_id": "cc-test", "items": [{"kind": "image", "title": "x", **item}]})
         assert (r.status_code, r.json()["detail"]) == (422, detail)
+
+
+def test_report_retry_after_another_agent_preserves_the_current_report(client):
+    tid = _mk_task(client, "Retry after a later report")
+    endpoint = f"/api/tasks/{tid}/report"
+    first = {"agent_id": "cc-first", "summary": "Ready"}
+    second = {"agent_id": "cc-second", "summary": "Ready"}
+    original = client.post(endpoint, json=first).json()["handover_note_id"]
+    newer = client.post(endpoint, json=second).json()["handover_note_id"]
+
+    retry = client.post(endpoint, json=first)
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["handover_note_id"] == original
+    assert _task(client, tid)["handover_note_id"] == newer
+    events = client.get(f"/api/tasks/{tid}/events").json()["events"]
+    assert sum(event["field"] == "agent_report" for event in events) == 2
+
+
+def test_report_with_same_summary_and_new_handover_still_revises(client):
+    tid = _mk_task(client, "Additional evidence")
+    endpoint = f"/api/tasks/{tid}/report"
+    body = {"agent_id": "cc-test", "summary": "Ready", "handover": {"evidence": "Run one."}}
+    note_id = client.post(endpoint, json=body).json()["handover_note_id"]
+    body["handover"]["evidence"] = "Run two."
+    assert client.post(endpoint, json=body).json()["handover_note_id"] == note_id
+    for _ in range(2):
+        assert client.post(endpoint, json=body).status_code == 200
+    assert client.get(f"/api/notes/{note_id}/full").json()["versions"] == 2
+    events = client.get(f"/api/tasks/{tid}/events").json()["events"]
+    assert sum(event["field"] == "agent_report" for event in events) == 2
+
+
+def test_report_retry_recovers_history_after_the_task_save(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from backend import taskevents
+
+    tid = _mk_task(client, "Retry after a history failure", auto_manage="yes", stack_id="s1")
+    waiting = _mk_task(client, "Next card in the stack", stack_id="s1")
+    endpoint = f"/api/tasks/{tid}/report"
+    body = {"agent_id": "cc-test", "summary": "Ready"}
+
+    append = taskevents.append_rows_raw
+
+    def interrupted(path, columns, rows, **kwargs):
+        append(path, columns, list(rows)[:1], **kwargs)
+        raise OSError("history interrupted (simulated)")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(taskevents, "append_rows_raw", interrupted)
+        with pytest.raises(OSError, match="history interrupted"):
+            client.post(endpoint, json=body)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        replies = list(pool.map(lambda _: client.post(endpoint, json=body), range(2)))
+    assert [reply.status_code for reply in replies] == [200, 200]
+    events = client.get(f"/api/tasks/{tid}/events").json()["events"]
+    for field in ("agent_report", "status", "agent_moved_at"):
+        assert sum(event["field"] == field for event in events) == 1
+    waiting_events = client.get(f"/api/tasks/{waiting}/events").json()["events"]
+    assert sum(event["field"] == "stack_head_at" for event in waiting_events) == 1
+
+
+def test_same_report_is_accepted_again_after_a_minute(client, monkeypatch):
+    from backend import taskretry
+
+    now = taskretry.now_ns()
+    monkeypatch.setattr(taskretry, "now_ns", lambda: now)
+    tid = _mk_task(client, "Same report later")
+    endpoint = f"/api/tasks/{tid}/report"
+    body = {"agent_id": "cc-test", "summary": "Ready"}
+
+    assert client.post(endpoint, json=body).status_code == 200
+    now += taskretry.WINDOW_NS - 1
+    assert client.post(endpoint, json=body).status_code == 200
+    now += 1
+    assert client.post(endpoint, json=body).status_code == 200
+    events = client.get(f"/api/tasks/{tid}/events").json()["events"]
+    assert sum(event["field"] == "agent_report" for event in events) == 2
+
+
+def test_late_report_retry_does_not_undo_the_operator_status_change(client):
+    tid = _mk_task(client, "Operator already returned the task", auto_manage="yes")
+    endpoint = f"/api/tasks/{tid}/report"
+    body = {"agent_id": "cc-test", "summary": "Ready"}
+
+    assert client.post(endpoint, json=body).json()["status"] == "review"
+    assert client.post(f"/api/tasks/{tid}/update", json={"status": "doing"}).status_code == 200
+    retry = client.post(endpoint, json=body)
+    assert retry.status_code == 200, retry.text
+    assert retry.json()["status"] == "doing"
+    assert not _task(client, tid)["agent_done_at"]

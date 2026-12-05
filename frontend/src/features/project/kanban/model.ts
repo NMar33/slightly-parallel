@@ -9,7 +9,8 @@ import { persistPref, removePref } from '../../../lib/uiPrefs'
 import { isoDay } from '../../../utils/dateUtils'
 import { type Turn, turnRef } from '../../tasks/turns'
 import type { MentionAgent } from '../mentions'
-import { t } from '../../../i18n/scope/project'
+import { currentLang, t } from '../../../i18n/scope/project'
+import caseFoldExceptions from './laneCaseFold.json'
 
 export type KanbanView = 'classic' | 'workflow' | 'lanes'
 
@@ -27,6 +28,7 @@ export type TaskRow = {
   projects?: string
   sprint_id?: string
   archived_at?: string
+  review_outbox?: string
   resurface_on?: string
   resurface_to?: string
   resurface_every_days?: string | number
@@ -45,15 +47,23 @@ export type TaskRow = {
   agent_done_at?: string
   agent_done_by?: string
   agent_done_note?: string
+  handover_note_id?: string
+  handover_note_version?: string | number
   /** When an auto-managed card was moved by an agent (badge, 2 days). */
   agent_moved_at?: string
   /** The operator's «think» mark: when it was set and by whom. While it is
    *  on, the server refuses an agent's moves on the task. */
   think_at?: string
   think_by?: string
+  easy_at?: string
+  easy_by?: string
+  easy_taken_at?: string
+  easy_taken_by?: string
   assignee?: string
   due_date?: string
   lane?: string
+  lane_kind?: string
+  lane_choice?: string
   tags?: string
   position?: string | number
   created_date?: string
@@ -278,12 +288,19 @@ const BULK = '__sp_bulk__'
 /** Dragging any selected card moves the whole selection: the payload only
  *  has to say so, since the board holds the ids and their picked order. */
 export const SELECTION = '__sp_selection__'
-export const bulkPayload = (statusKey: string, lane?: string, onlyToday?: boolean) =>
-  `${BULK}:${statusKey}:${lane ?? ''}:${onlyToday ? 'today' : ''}`
-export const parseBulk = (raw: string): { status: string; lane: string; onlyToday: boolean } | null => {
+export const bulkPayload = (status: string, lane?: LaneTarget, onlyToday = false) =>
+  `${BULK}:${JSON.stringify({ status, lane, onlyToday })}`
+export const parseBulk = (raw: string): { status: string; lane?: LaneTarget; onlyToday: boolean } | null => {
   if (!raw.startsWith(`${BULK}:`)) return null
-  const [, status = '', lane = '', scope = ''] = raw.split(':')
-  return { status, lane, onlyToday: scope === 'today' }
+  try {
+    const { status, lane, onlyToday } = JSON.parse(raw.slice(BULK.length + 1))
+    if (typeof status !== 'string' || typeof onlyToday !== 'boolean') return null
+    if (lane !== undefined && typeof lane !== 'string' &&
+        (typeof lane?.project !== 'string' || typeof lane?.name !== 'string')) return null
+    return { status, lane, onlyToday }
+  } catch {
+    return null
+  }
 }
 
 // Each folded strip has a color identity — the board reads by tint:
@@ -308,39 +325,45 @@ export const STRIP_TONES: Record<string, string> = {
 // (Parked): tasks can land in it without it taking board space.
 export const VIEW_COLUMNS: Record<KanbanView, { key: string; label: string; className?: string; strip?: boolean }[]> = {
   classic: [
-    { key: 'unclassified',  label: t('Unclassified') },
-    { key: 'agent',         label: t('From agents'),    strip: true },
-    { key: 'todo',          label: t('To do'),          className: 'state-todo' },
-    { key: 'parked',        label: t('To do · parked'), strip: true },
-    { key: 'doing',         label: t('Doing'),          className: 'state-doing' },
-    { key: 'review-later',  label: t('Review later'),   strip: true },
-    { key: 'done',          label: t('Done'),           className: 'state-done' },
-    { key: 'done-archived', label: t('Done archived'),  strip: true },
+    { key: 'unclassified',  get label() { return t('Unclassified') } },
+    { key: 'agent',         get label() { return t('From agents') },    strip: true },
+    { key: 'todo',          get label() { return t('To do') },          className: 'state-todo' },
+    { key: 'parked',        get label() { return t('To do · parked') }, strip: true },
+    { key: 'doing',         get label() { return t('Doing') },          className: 'state-doing' },
+    { key: 'review',        get label() { return t('Review') },         className: 'state-review' },
+    { key: 'review-later',  get label() { return t('Review later') },   strip: true },
+    { key: 'done',          get label() { return t('Done') },           className: 'state-done' },
+    { key: 'done-archived', get label() { return t('Done archived') },  strip: true },
   ],
   workflow: [
-    { key: 'unclassified',  label: t('Unclassified') },
-    { key: 'backlog',       label: t('Backlog') },
-    { key: 'next',          label: t('Next') },
-    { key: 'agent',         label: t('From agents'),    strip: true },
-    { key: 'todo',          label: t('To do'),          className: 'state-todo' },
-    { key: 'parked',        label: t('To do · parked'), strip: true },
-    { key: 'doing',         label: t('Doing'),          className: 'state-doing' },
-    { key: 'review',        label: t('Review'),         className: 'state-review' },
-    { key: 'review-later',  label: t('Review later'),   strip: true },
-    { key: 'done',          label: t('Done'),           className: 'state-done' },
-    { key: 'done-archived', label: t('Done archived'),  strip: true },
+    { key: 'unclassified',  get label() { return t('Unclassified') } },
+    { key: 'backlog',       get label() { return t('Backlog') } },
+    { key: 'next',          get label() { return t('Next') } },
+    { key: 'agent',         get label() { return t('From agents') },    strip: true },
+    { key: 'todo',          get label() { return t('To do') },          className: 'state-todo' },
+    { key: 'parked',        get label() { return t('To do · parked') }, strip: true },
+    { key: 'doing',         get label() { return t('Doing') },          className: 'state-doing' },
+    { key: 'review',        get label() { return t('Review') },         className: 'state-review' },
+    { key: 'review-later',  get label() { return t('Review later') },   strip: true },
+    { key: 'done',          get label() { return t('Done') },           className: 'state-done' },
+    { key: 'done-archived', get label() { return t('Done archived') },  strip: true },
   ],
   lanes: [
-    { key: 'unclassified',  label: t('Unclassified') },
-    { key: 'agent',         label: t('From agents'),    strip: true },
-    { key: 'todo',          label: t('To do'),          className: 'state-todo' },
-    { key: 'parked',        label: t('To do · parked'), strip: true },
-    { key: 'doing',         label: t('Doing'),          className: 'state-doing' },
-    { key: 'review',        label: t('Review'),         className: 'state-review' },
-    { key: 'review-later',  label: t('Review later'),   strip: true },
-    { key: 'done',          label: t('Done'),           className: 'state-done' },
-    { key: 'done-archived', label: t('Done archived'),  strip: true },
+    { key: 'unclassified',  get label() { return t('Unclassified') } },
+    { key: 'agent',         get label() { return t('From agents') },    strip: true },
+    { key: 'todo',          get label() { return t('To do') },          className: 'state-todo' },
+    { key: 'parked',        get label() { return t('To do · parked') }, strip: true },
+    { key: 'doing',         get label() { return t('Doing') },          className: 'state-doing' },
+    { key: 'review',        get label() { return t('Review') },         className: 'state-review' },
+    { key: 'review-later',  get label() { return t('Review later') },   strip: true },
+    { key: 'done',          get label() { return t('Done') },           className: 'state-done' },
+    { key: 'done-archived', get label() { return t('Done archived') },  strip: true },
   ],
+}
+
+export function displayStatus(raw: string): string {
+  if (currentLang() === 'en' || !raw) return raw
+  return VIEW_COLUMNS.workflow.find(column => column.key === normalizeStatus(raw))?.label ?? raw
 }
 
 /**
@@ -353,17 +376,51 @@ export function normalizeStatus(s: unknown): string {
   return key === '' ? 'unclassified' : key
 }
 
-export const laneOf = (t: TaskRow): string => t.assignee || 'unassigned'
+export function hasPendingHandover(task: Pick<TaskRow, 'status' | 'archived_at' | 'agent_done_by'>): boolean {
+  const agent = task.agent_done_by?.trim() ?? ''
+  return !task.archived_at && !['done', 'done-archived'].includes(normalizeStatus(task.status))
+    && agent !== '' && !['operator', 'stack', 'resurface'].includes(agent)
+}
+
+export function taskLaneName(task: TaskRow): string {
+  const lane = task.lane?.trim() ?? ''
+  const assignee = task.assignee?.trim() ?? ''
+  // Older editors used a literal lane name for blank assignees.
+  if (lane === 'unassigned' && !assignee && task.lane_kind !== 'agent') return ''
+  return lane || assignee
+}
+
+export const laneOf = (task: TaskRow): string => taskLaneName(task) || 'unassigned'
+
+export type LaneRef = { project: string; name: string }
+export type LaneTarget = LaneRef | string
+export type BoardLane = LaneRef & { key: string; agent: boolean }
+
+// Unicode 15.0 full case folds that differ from a code point's lowercase form.
+const caseFolds: Readonly<Record<string, string>> = caseFoldExceptions
+export const foldLane = (name: string) =>
+  Array.from(name.normalize('NFC'), (character) => caseFolds[character] ?? character.toLowerCase())
+    .join('').normalize('NFC')
+export const laneKey = (project: string, name: string) => `${project}\n${foldLane(name)}`
+export const taskLaneKey = (task: TaskRow) => laneKey(task.project ?? '', taskLaneName(task))
+export const laneName = (lane?: LaneTarget) => typeof lane === 'string' ? lane : lane?.name
+export const taskInLaneProject = (task: TaskRow, lane?: LaneTarget) =>
+  !lane || typeof lane === 'string' || (task.project ?? '') === lane.project
+export const taskInLane = (task: TaskRow, lane?: LaneTarget) =>
+  !lane || (typeof lane === 'string'
+    ? laneOf(task) === lane
+    : taskLaneKey(task) === laneKey(lane.project, lane.name))
+
 
 /**
- * What a card dropped into a lane writes. The unassigned lane clears the
- * assignee — the lane is read from it — as renaming a lane already did; a
- * drop there used to write nothing, and the card went back to its old lane.
- * No lane (the board without swim lanes) writes nothing.
+ * A scoped row with an empty name clears both fields. Unscoped strings
+ * from older board actions still use 'unassigned' for that destination.
  */
-export function laneUpdate(targetLane: string | undefined): { assignee: string; lane: string } | Record<string, never> {
-  if (!targetLane) return {}
-  return targetLane === 'unassigned' ? { assignee: '', lane: '' } : { assignee: targetLane, lane: targetLane }
+export function laneUpdate(target: LaneTarget | undefined): { assignee: string; lane: string } | Record<string, never> {
+  const targetLane = laneName(target)
+  if (targetLane === undefined || target === '') return {}
+  const name = target === 'unassigned' ? '' : targetLane
+  return { assignee: name, lane: name }
 }
 
 /**
@@ -438,14 +495,19 @@ export type MentionSummary = {
 }
 
 export type LinkKind = 'blocks' | 'relates' | 'parent'
+type LinkedTask = { id: string; title?: string; status?: string; project?: string; archived_at?: string; missing?: boolean }
 export type TaskLink = {
   id: string
   from_id: string
   to_id: string
   kind: LinkKind
   created_at?: string
-  from: { id: string; title?: string; status?: string; project?: string }
-  to: { id: string; title?: string; status?: string; project?: string }
+  from: LinkedTask
+  to: LinkedTask
+}
+
+export function isOpenBlocker(task: LinkedTask): boolean {
+  return !task.missing && !task.archived_at && !['done', 'done-archived'].includes(normalizeStatus(task.status))
 }
 
 /** What one card needs to know about its links, from its own point of view. */
@@ -472,7 +534,7 @@ export function linkInfoByTask(links: TaskLink[]): Record<string, LinkInfo> {
     const ft = String(l.from.title || l.from_id), tt = String(l.to.title || l.to_id)
     if (l.kind === 'blocks') {
       a.blocks.push({ id: l.to_id, title: tt })
-      b.blockedBy.push({ id: l.from_id, title: ft, open: !isDone(l.from.status) })
+      b.blockedBy.push({ id: l.from_id, title: ft, open: isOpenBlocker(l.from) })
     } else if (l.kind === 'parent') {
       a.children.push({ id: l.to_id, title: tt, done: isDone(l.to.status) })
       b.parent = { id: l.from_id, title: ft }

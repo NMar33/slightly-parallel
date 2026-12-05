@@ -10,10 +10,12 @@ import sys
 from datetime import datetime, timedelta
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend import app_settings, sessions, standuplib
 from backend.entities import ENTITIES
+from backend.integration_text import CLAUDE_EVENTS, CODEX_EVENTS, CURSOR_EVENTS
 from backend.task_refs import task_ids
 
 _HOOKS = Path(__file__).resolve().parents[2] / "scripts" / "hooks"
@@ -46,6 +48,17 @@ def test_setting_defaults_match() -> None:
     for key, default in capture._USAGE_SETTING_DEFAULTS.items():
         assert specs[f"usage.{key}"].default == default, key
     assert specs["standup.model"].default == "opus" and specs["standup.ask"].default is True
+
+
+def test_ping_notice_and_scheduler_share_setting_defaults_and_validation(tmp_path: Path) -> None:
+    pings = _hook().pings
+    settings = tmp_path / app_settings.SETTINGS_FILENAME
+    for ping in ({}, {"interval_minutes": 17.5, "quiet_hours": " 23:10-08:20 "},
+                 {"interval_minutes": True, "quiet_hours": "29:00-08:20"},
+                 {"interval_minutes": 0, "quiet_hours": ""}):
+        settings.write_text(json.dumps({"ping": ping}), encoding="utf-8")
+        values = app_settings.load(tmp_path)
+        assert pings.settings(tmp_path) == (values["ping.interval_minutes"], values["ping.quiet_hours"])
 
 
 def test_kept_tags_go_to_the_servers_routes() -> None:
@@ -160,7 +173,7 @@ def test_a_command_is_found_like_a_tag_and_once(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_the_hook_and_the_server_use_one_shared_module() -> None:
+def test_the_hook_and_the_server_use_one_shared_module(tmp_path: Path) -> None:
     from backend import capturewatch, hookshared, mcp, skilllib
 
     capture = _hook()
@@ -182,9 +195,21 @@ def test_the_hook_and_the_server_use_one_shared_module() -> None:
     from backend import sessionimport
     assert capture.escape_content is capture.shared.escape_content
     assert sessionimport.escape_content is hookshared.escape_content
-    # One list of who is not the operator: the watchdog skips what the hook skips.
-    assert set(hookshared.NOT_OPERATOR) <= set(capturewatch._SYSTEM)
+    # Both transcript readers classify records with the shared predicate.
+    assert capturewatch.is_claude_transcript_prompt is hookshared.is_claude_transcript_prompt
+    assert sessionimport.is_claude_transcript_prompt is hookshared.is_claude_transcript_prompt
     assert shared.NOT_OPERATOR == hookshared.NOT_OPERATOR
+
+    # Every non-operator prefix used by the hook must also be skipped by both readers.
+    prompt_at = "2026-11-11T10:00:00Z"
+    texts = [("Operator prompt", prompt_at)]
+    texts.extend((f"{prefix} example", "2026-11-11T10:01:00Z") for prefix in cc._SYSTEM_PREFIXES)
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("".join(json.dumps({
+        "type": "user", "timestamp": at, "message": {"role": "user", "content": text},
+    }) + "\n" for text, at in texts), encoding="utf-8")
+    assert capturewatch.last_prompt(transcript) == capturewatch._utc(prompt_at)
+    assert [turn["user"] for turn in sessionimport.claude_turns(transcript)] == ["Operator prompt"]
 
 
 def test_the_copied_patterns_are_equal() -> None:
@@ -219,18 +244,23 @@ def test_the_shared_module_needs_nothing_but_python() -> None:
     agent's projects)."""
     import ast
     import re
+    import subprocess
 
-    # Every module a script loads by path, read from the scripts themselves
-    # (_backend_module("…") in the hooks; the CI stand's mcp_args), so a new
-    # one cannot be left out of this list (tk_0b8a32d2).
+    # Discover path loads in every hook and the standalone bootstrap scripts
+    # that also run without backend dependencies (tk_0b8a32d2). Other scripts
+    # use backend paths as ordinary data, including checkout validation.
     repo = Path(__file__).resolve().parents[2]
+    bootstrap = [
+        repo / "scripts" / name
+        for name in ("ci/server_address.py", "fresh_user/common.py", "fresh_user/core_mcp.py")
+    ]
+    hooks = sorted(_HOOKS.rglob("*.py"))
     loaded = set()
-    for script in (repo / "scripts").rglob("*.py"):
+    for script in [*hooks, *bootstrap]:
         text = script.read_text(encoding="utf-8")
         loaded |= set(re.findall(r'_backend_module\("([a-z_]+)"\)', text))
         loaded |= set(re.findall(r'"backend" / "backend" / "([a-z_]+)\.py"', text))
     assert {"hookshared", "chatstore", "membership_fold", "mcp_args"} <= loaded, loaded
-    import subprocess
     for name in sorted(loaded):
         path = repo / "backend" / "backend" / f"{name}.py"
         tree = ast.parse(path.read_text(encoding="utf-8"))
@@ -246,8 +276,69 @@ def test_the_shared_module_needs_nothing_but_python() -> None:
         code = ("import importlib.util, sys; p = sys.argv[1]; "
                 "s = importlib.util.spec_from_file_location('probe', p); m = importlib.util.module_from_spec(s); "
                 "s.loader.exec_module(m)")
-        got = subprocess.run([sys.executable, "-I", "-S", "-c", code, str(path)], capture_output=True, text=True)
+        got = subprocess.run([sys.executable, "-I", "-S", "-c", code, str(path)], capture_output=True, text=True, timeout=10)
         assert got.returncode == 0, (name, got.stderr[-400:])
+
+    # Hooks also import package modules inside event handlers. Walk the
+    # full syntax tree so imports in functions are included, then let Python
+    # load the transitive runtime dependencies with site-packages disabled.
+    packaged = set()
+    for hook in hooks:
+        for node in ast.walk(ast.parse(hook.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                packaged.update(alias.name for alias in node.names if alias.name.startswith("backend."))
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                if node.module == "backend":
+                    packaged.update(f"backend.{alias.name}" for alias in node.names)
+                elif node.module.startswith("backend."):
+                    packaged.add(node.module)
+    assert "backend.agent_roles" in packaged
+    code = "import importlib, sys; sys.path.insert(0, sys.argv[1]); importlib.import_module(sys.argv[2])"
+    for name in sorted(packaged):
+        got = subprocess.run([sys.executable, "-I", "-S", "-c", code, str(repo / "backend"), name],
+                             capture_output=True, text=True, timeout=10)
+        assert got.returncode == 0, (name, got.stderr)
+
+
+@pytest.mark.parametrize(("tool", "events"), [
+    ("claude-code", CLAUDE_EVENTS),
+    ("codex", CODEX_EVENTS),
+    ("cursor", CURSOR_EVENTS),
+])
+def test_capture_events_need_nothing_but_python(tmp_path: Path, tool: str, events: tuple[str, ...]) -> None:
+    import subprocess
+
+    root = tmp_path / "data"
+    root.mkdir()
+    session = "11111111-0000-4000-8000-222222222222"
+    transcript = tmp_path / (f"rollout-{session}.jsonl" if tool == "codex" else f"{session}.jsonl")
+    transcript.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": session}}) + "\n" if tool == "codex" else "",
+        encoding="utf-8",
+    )
+    payload = {
+        "session_id": session, "conversation_id": session, "transcript_path": str(transcript),
+        "cwd": str(tmp_path), "workspace_roots": [str(tmp_path)],
+        "prompt": "The isolated hook prompt", "last_assistant_message": "The isolated hook reply",
+        "source": "resume",
+    }
+    if tool == "cursor":
+        script, args = "cursor-capture.py", []
+    else:
+        script, args = "claude-code-capture.py", ["--tool", tool]
+    errors = root / ".capture" / "errors.jsonl"
+    for event in events:
+        got = subprocess.run(
+            [sys.executable, "-I", "-S", "-X", "utf8", str(_HOOKS / script),
+             "--project", "alpha", "--data-root", str(root), *args],
+            input=json.dumps({**payload, "hook_event_name": event}), capture_output=True,
+            encoding="utf-8", timeout=15,
+        )
+        assert got.returncode == 0, (event, got.stdout, got.stderr)
+        assert not errors.exists(), (event, errors.read_text(encoding="utf-8"))
+    [chat] = root.glob("projects/*/chats/*/chat.md")
+    captured = chat.read_text(encoding="utf-8")
+    assert payload["prompt"] in captured and payload["last_assistant_message"] in captured
 
 
 def test_the_model_settings_take_a_typed_model_name() -> None:

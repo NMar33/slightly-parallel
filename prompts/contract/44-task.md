@@ -8,7 +8,11 @@ command: #now <text> | Title the task this chat starts on; the server keeps the 
 command: #now-todo <text> | Title the operator's message; the server files it, as written, in To do (also `-next`, `-backlog`, `-review`, `-parked`, `-done`, `-doing`); not started in this chat (section 4)
 command: #think <tk_… or with #now / #task> | Nothing to write — the server marks the task as the operator's to think through: never start, move or finish it; comment, note and ask instead (section 4)
 command: #think-off <tk_…> | Nothing to write — the server removes the think mark; with no task named, ask which
-brief: **Agent task** (`#task <hint>`, `#now <text>`, `#now-todo <text>`). Only when the user writes one of them, with `write_entry {lens: "task"}`. `#task`: you write the task from the conversation, title and text, into the `agent` column for later. `#now`: the task this chat starts on, in `doing`; `#now-todo` (`-next`, `-backlog`, `-review`, `-parked`, `-done`) files it in that column, not started. A `#now` task's text is the operator's message as written, kept by the server: you send the title and tags only; a note of yours goes after it with `task_update {id, comment}`. `task_update` changes the title, text and day only of a task you created; on the operator's or another agent's, add a comment. `{lane}` after the tag names the board lane; the server sets it. `#think` marks a task as the operator's to think through: never start, move or finish it; comment and ask instead. Every commit you make for a task ends with `Task: tk_…` and `Agent: <your agent_id>`; a commit without it is linked with `task_commits`. The skill `write-a-task` holds the steps.
+command: #easy <tk_…> | The operator marks a task as clear enough for an agent to take on request. Without an id, list the available #easy tasks (section 4)
+command: #easy-off <tk_…> | The operator clears the mark and the claim on the named tasks (section 4)
+command: #due <task or with #now / #task> | Allow one scheduling update for the tasks this message names or creates (section 4)
+command: #sudo | The operator approves the full numbered task proposal in this chat (section 4)
+brief: **Agent task** (`#task <hint>`, `#now <text>`, `#now-todo <text>`). Only when the user writes one of them, with `write_entry {lens: "task"}`. `#task`: you write the task from the conversation, title and text, into the `agent` column for later. `#now`: the task this chat starts on, in `doing`; `#now-todo` (`-next`, `-backlog`, `-review`, `-parked`, `-done`) files it in that column, not started. A `#now` task's text is the operator's message as written, kept by the server: you send the title and tags only; a note of yours goes after it with `task_update {id, comment}`. `task_update` changes the title, text and day only of a task you created; on the operator's or another agent's, add a comment. `{lane}` after the tag names the board lane. Write the card immediately. A similar spelling leaves a choice on the card. An exact agent lane named by the operator moves onto the board. An agent can name a lane for its own card when the operator supplied none. `#think` marks a task as the operator's to think through: never start, move or finish it; comment and ask instead. Every commit you make for a task ends with `Task: tk_…` and `Agent: <your agent_id>`; a commit without it is linked with `task_commits`. The skill `write-a-task` holds the steps. With `#due`, call `task_due {turn, changes}` once in the granting turn, for cards that message names by ID or creates. Set only the requested due date, return date or repeat interval, then report the saved values.
 ---
 
 **Agent task — `#task <hint>` / `#now <text>` → `write_entry {lens: "task"}`.**
@@ -51,6 +55,40 @@ the mark: the badge's × on the board or in the task window, or
 `#think-off`. The operator's own `#done` closes it and clears the mark;
 your `task_report` after it goes through.
 
+**Set dates with `#due`.** In the current operator message, `#due` lets you
+make one scheduling update to the cards that message names by ID or creates
+with `#now`, `#now-todo` or `#task`. Create the card first if needed. Call
+`task_due {turn, changes}` with the turn from the capture notice. Each change
+has an `id` and the requested fields. Use `YYYY-MM-DD` for `due_date` and
+`resurface_on`, a whole number of days for `resurface_every_days`, or an
+empty string to clear a field when asked. For relative dates use the
+operator's local date. Report the saved dates and repeat interval in your
+reply. The grant expires with this message and never applies to another
+card. To approve a suggested date, the operator can reply with
+`#due tk_…`. The task history shows the agent and the granting turn.
+
+**Propose changes for `#sudo`.** When the operator asks for a proposal,
+call `propose_changes {changes}`. Each change has `task`, `field`, `from`,
+`to` and `reason`. Show the numbered summary and proposal ID. The
+operator can approve the whole proposal by replying with `#sudo` alone in
+their next message in this chat. The server checks every previous value and
+applies the full proposal together. A changed value refuses the whole
+proposal and names the affected tasks and fields. An applied proposal is
+recorded in each task's history and can be reversed with `#undo`.
+
+**Easy work — `#easy`, `#easy-off`.** The operator sets or clears the
+mark with `#easy tk_…` or `#easy-off tk_…`, or in the task window. With
+`#easy` alone or a question about work you can do without the operator, call
+`easy_tasks {}` (or `easy_tasks {project}`) and list the available tasks.
+If there are none, read the board with `tasks {}` (or `tasks {project}`)
+and name each suggestion with one reason. Keep suggestions in the chat.
+
+On explicit or standing operator instruction, `easy_take {id}` claims a task
+for this chat. If another chat has it, the refusal names that chat. The
+operator can clear the claim in the task window. A task with both marks
+stays with the operator under `#think`. The skill `take-easy-work`
+holds these steps.
+
 **A task made from a message — the notice `#task-title`.** The operator
 can make a task from one message of this chat (the terminal's message
 menu); the server titles it from the message's first line for now. On
@@ -78,11 +116,13 @@ turn): never amend or rewrite a commit for it.
 
 `{lane}` right after either tag names the board lane: `#now {ui} fix the
 login timeout`, `#task {Kanban Board} the cards do not sort`. The server
-reads it from the message and sets the lane; you never send `lane` or
-`assignee` (the server drops them). A lane the board does not have is
-refused with the board's lanes: ask the operator which, in one line, and
-write when they answer. The notice from the capture hook says this before
-you start.
+reads it from the message and sets the lane. If the spelling is close to
+an existing lane, write the card at once. Its chip lets the operator
+create the named lane or pick a suggestion. An exact agent lane named
+by the operator moves onto the board with its cards. A new name opens a
+board lane. An agent filing its own card can send `lane` to use an
+existing lane or create one in the collapsed Agents group. A close
+spelling in an agent's write is refused with the matching names.
 
 1. Find it. `#now` (any column): the operator's message is the task; you
    only title it — skip to step 3, title and tags. Once that card is on
@@ -108,9 +148,10 @@ you start.
    `doing` for `#now`, the named column for `#now-todo` and the rest, or
    none — the server knows which the operator wrote and refuses another.
    For any `#now` there is no `description`: the server writes the
-   operator's message in. No other field: priority, impact, effort,
-   sprint, due date, lane, assignee and the rest are the operator's; the
-   server drops them and names them back as `ignored`.
+   operator's message in. For an agent's own card, `lane` can select an
+   existing lane or start one in Agents when the operator did not name a
+   lane. Priority, impact, effort, sprint, due date and other planning
+   fields are the operator's; the server names dropped fields as `ignored`.
 4. Reply with one line: `tk_… · <title> · <tag> · <column> · <lane>`.
    "Drop it" → `task_update {id, status: "done-archived"}` — the only
    status change you ever make, on a card you created. `task_update` takes
@@ -129,5 +170,5 @@ you start.
 
 The server refuses: a status other than the one the operator's command
 asks for, no tag or a tag outside `ag_*`, more than three tags, a title
-missing or over 80 characters, a lane the board does not have. Writing
-the same task twice answers with the existing one.
+missing or over 80 characters, and an agent's lane name close to an
+existing one. Writing the same task twice answers with the existing one.

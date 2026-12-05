@@ -4,6 +4,8 @@ cites must exist, or the briefing lies. This test keeps it honest."""
 from __future__ import annotations
 
 import re
+
+import pytest
 from pathlib import Path
 
 from fastapi.testclient import TestClient
@@ -11,7 +13,7 @@ from fastapi.testclient import TestClient
 from backend.server import create_app
 
 REPO = Path(__file__).resolve().parents[2]
-README = REPO / "AGENT-README.md"
+GUIDES = [REPO / "docs" / "integration.md", *REPO.glob("AGENT-README.md")]
 
 # Repo-relative paths in backticks: files or dirs that must exist.
 _PATH_RE = re.compile(r"`((?:backend|frontend|scripts|docs|fixtures|prompts|templates)/[^`\s]+|[A-Za-z0-9_.-]+\.(?:md|sh|py|example))`")
@@ -53,14 +55,16 @@ def _cited_routes(text: str) -> set[str]:
     return {m.group(1).rstrip("/.,;)") for m in _ROUTE_RE.finditer(text)}
 
 
-def test_agent_readme_cites_only_existing_paths() -> None:
-    text = README.read_text(encoding="utf-8")
+@pytest.mark.parametrize("guide", GUIDES)
+def test_agent_readme_cites_only_existing_paths(guide) -> None:
+    text = guide.read_text(encoding="utf-8")
     missing = sorted(p for p in _cited_paths(text) if not _exists(p))
-    assert not missing, f"AGENT-README.md cites paths that do not exist: {missing}"
+    assert not missing, f"{guide.name} cites paths that do not exist: {missing}"
 
 
-def test_agent_readme_cites_only_registered_routes(tmp_path: Path) -> None:
-    text = README.read_text(encoding="utf-8")
+@pytest.mark.parametrize("guide", GUIDES)
+def test_agent_readme_cites_only_registered_routes(tmp_path: Path, guide) -> None:
+    text = guide.read_text(encoding="utf-8")
     app = create_app(data_root=tmp_path / "data", watch=False)
     with TestClient(app) as c:
         registered = {p for p in c.get("/openapi.json").json()["paths"] if p.startswith("/api/")}
@@ -74,26 +78,28 @@ def test_agent_readme_cites_only_registered_routes(tmp_path: Path) -> None:
         return any(r == concrete or r.startswith(concrete + "/") for r in registered)
 
     unknown = sorted(c for c in _cited_routes(text) if not matches(c))
-    assert not unknown, f"AGENT-README.md cites unregistered routes: {unknown}"
+    assert not unknown, f"{guide.name} cites unregistered routes: {unknown}"
 
 
-def test_agent_readme_names_the_capture_tell() -> None:
-    text = README.read_text(encoding="utf-8")
+@pytest.mark.parametrize("guide", GUIDES)
+def test_agent_readme_names_the_capture_tell(guide) -> None:
+    text = guide.read_text(encoding="utf-8")
     assert "your agent_id is" in text
     assert "SLIGHTLY-PARALLEL.md" in text and "#scan" in text
 
 
-def test_both_readmes_teach_the_current_write_path() -> None:
+@pytest.mark.parametrize("guide", GUIDES)
+def test_both_readmes_teach_the_current_write_path(guide) -> None:
     """Cold readers believe these two files. They once taught numbered levels
     and HTTP writes by agents, and pages written from them described the
     product as it had been."""
     from backend.mcp import TOOLS
 
-    for name in ("README.md", "AGENT-README.md"):
+    for name in (REPO / "README.md", guide):
         text = (REPO / name).read_text(encoding="utf-8")
         assert "MCP" in text and "write_entry" in text, name
         assert not re.search(r"\bL[1-4]\b|level contract|pyramid|(?<![\w#])/scan\b", text, re.I), name
-    agent = README.read_text(encoding="utf-8")
+    agent = guide.read_text(encoding="utf-8")
     # A tool named in backticks with a tool-like name must be a real tool.
     cited = set(re.findall(r"`((?:scan|standup|architecture)_(?:material|page|postpone)|write_entry|task_[a-z_]+)`", agent))
     assert cited and cited <= set(TOOLS), sorted(cited - set(TOOLS))

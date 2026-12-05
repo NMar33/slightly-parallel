@@ -30,11 +30,13 @@ import re
 from pathlib import Path
 from typing import Any
 
+from .file_safety import given_path
 from . import hookshared, limits, marklib, memberships, termlib
 from .actors import is_agent
 from .csvio import append_row
 from .date_utils import now_iso
 from .db import ViewStore
+from .sessions import parse_turns
 from .viewrows import agents_by_id
 
 #: The lists, by the name a route and the MCP tool use, and the mark kinds in each.
@@ -50,8 +52,8 @@ _FORK_TAG_RE = re.compile(r"(?<![\w#])#fork-later(?![\w-])", re.IGNORECASE)
 
 
 def _chat_folder(agent: dict[str, Any]) -> Path | None:
-    path = Path(str(agent.get("_chat_path") or ""))
-    return path.parent if str(path) not in ("", ".") else None
+    path = given_path(agent.get("_chat_path"))
+    return path.parent if path is not None and path != Path(".") else None
 
 
 class _Chats:
@@ -65,8 +67,11 @@ class _Chats:
     def turns(self, agent_id: str) -> dict[int, tuple[str, str, str]]:
         if agent_id not in self._turns:
             a = self.raw.get(agent_id) or {}
-            path = str(a.get("_chat_path") or "")
-            self._turns[agent_id] = {n: (at, u, r) for n, at, u, r in hookshared.chat_turns(path)} if path else {}
+            path = given_path(a.get("_chat_path"))
+            self._turns[agent_id] = {
+                t.number: (t.at.isoformat(), t.user_summary, t.agent_summary)
+                for t in parse_turns(path)
+            } if path else {}
         return self._turns[agent_id]
 
     def deliveries(self, agent_id: str) -> list[dict[str, Any]]:

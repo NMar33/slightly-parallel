@@ -245,6 +245,7 @@ function DocEditor({ doc, onChanged }: { doc: Doc; onChanged: () => void }) {
   const versions = read.data?.versions ?? []
   const mentions = read.data?.mentions ?? []
   const [editing, setEditing] = useState<{ id: string; text: string } | null>(null)
+  const [savingBlock, setSavingBlock] = useState(false)
   const [adding, setAdding] = useState<string | null>(() => readDraft<{ text: string }>(`sp-doc-block-draft:${doc.id}`)?.text ?? null)
   useEffect(() => {
     if (adding && adding.trim()) writeDraft(`sp-doc-block-draft:${doc.id}`, { text: adding })
@@ -260,6 +261,19 @@ function DocEditor({ doc, onChanged }: { doc: Doc; onChanged: () => void }) {
 
   const refresh = () => { void qc.invalidateQueries({ queryKey: ['docs', 'one', doc.id] }); onChanged() }
   const run = async (fn: () => Promise<unknown>) => { try { await fn(); refresh() } catch (e) { toast.error((e as Error).message) } }
+  const saveBlock = async () => {
+    if (!editing || savingBlock) return
+    setSavingBlock(true)
+    try {
+      await postJson(`/api/docs/${encodeURIComponent(doc.id)}/items/${encodeURIComponent(editing.id)}/update`, { text: editing.text })
+      setEditing(null)
+      refresh()
+    } catch (error) {
+      toast.error((error as Error).message)
+    } finally {
+      setSavingBlock(false)
+    }
+  }
   const dropAt = (raw: string, index: number) => {
     if (raw.startsWith(NOTE_DRAG)) {
       const noteId = raw.slice(NOTE_DRAG.length)
@@ -354,16 +368,16 @@ function DocEditor({ doc, onChanged }: { doc: Doc; onChanged: () => void }) {
                   <span className="text-tertiary uppercase tracking-wide">{t('text')}</span>
                 )}
                 <span className="ml-auto flex items-center gap-6 opacity-0 group-hover:opacity-100">
-                  {!it.note_id && <Button variant="text" size="bare" onClick={() => setEditing({ id: it.id, text: it.text })}>{t('edit')}</Button>}
-                  <Button variant="danger-text" size="bare" onClick={() => void run(() => postJson(`/api/docs/${encodeURIComponent(doc.id)}/items/${encodeURIComponent(it.id)}/delete`))} aria-label={t('Remove block')}>×</Button>
+                  {!it.note_id && <Button variant="text" size="bare" disabled={savingBlock} onClick={() => setEditing({ id: it.id, text: it.text })}>{t('edit')}</Button>}
+                  <Button variant="danger-text" size="bare" disabled={savingBlock && editing?.id === it.id} onClick={() => void run(() => postJson(`/api/docs/${encodeURIComponent(doc.id)}/items/${encodeURIComponent(it.id)}/delete`))} aria-label={t('Remove block')}>×</Button>
                 </span>
               </div>
               {editing?.id === it.id ? (
                 <div className="flex flex-col gap-4">
-                  <textarea autoFocus value={editing.text} onChange={(e) => setEditing({ id: it.id, text: e.target.value })} rows={5} className="bg-elevated text-primary border border-brand rounded-input px-8 py-4 text-12 leading-relaxed w-full" />
+                  <textarea autoFocus readOnly={savingBlock} value={editing.text} onChange={(e) => setEditing({ id: it.id, text: e.target.value })} rows={5} className="bg-elevated text-primary border border-brand rounded-input px-8 py-4 text-12 leading-relaxed w-full" />
                   <div className="flex gap-6 justify-end text-11 font-mono">
-                    <Button variant="text" size="bare" onClick={() => setEditing(null)}>{t('cancel')}</Button>
-                    <button type="button" onClick={() => { const t = editing.text; setEditing(null); void run(() => postJson(`/api/docs/${encodeURIComponent(doc.id)}/items/${encodeURIComponent(it.id)}/update`, { text: t })) }} className="text-brand">{t('save')}</button>
+                    <Button variant="text" size="bare" disabled={savingBlock} onClick={() => setEditing(null)}>{t('cancel')}</Button>
+                    <button type="button" disabled={savingBlock} onClick={() => void saveBlock()} className="text-brand">{t('save')}</button>
                   </div>
                 </div>
               ) : (

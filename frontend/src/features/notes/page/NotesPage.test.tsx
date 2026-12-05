@@ -150,6 +150,25 @@ describe('the Notes page on the server\'s notes', () => {
     expect(posts[2].body).toMatchObject({ item: null, text: 'Whole note feedback' })
   })
 
+  it('opens a fold with pending actions, draws a diagram, and copies a literal task ID', async () => {
+    const body = [
+      PLAN.body, ':::fold Shipping', '- [ ] Attach the drawing', ':::',
+      '```mermaid', 'flowchart LR', 'A[Print drawing] --> B[Bundle plans]', '```',
+      '```copy Reference', 'See tk_f1c70000.', '```',
+    ].join('\n')
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    serve({ ...FEED, notes: [{ ...PLAN, body }] })
+    const { container } = render(wrap(<NotesPage />))
+    await screen.findByText('Shipping')
+    expect(container.querySelector<HTMLDetailsElement>('[data-block="fold"]')?.open).toBe(true)
+    expect(screen.getByText('1 open')).toBeTruthy()
+    expect(screen.getByText('Print drawing')).toBeTruthy()
+    expect(container.querySelectorAll('[data-block="mermaid"] path[marker-end]')).toHaveLength(1)
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: /Copy/ })) })
+    expect(writeText).toHaveBeenCalledWith('See tk_f1c70000.')
+  })
+
   it('draws a note\'s pictures from the server by id', async () => {
     render(wrap(<NotesPage />, '/notes?note=nt_4e5f6a7b'))
     await waitFor(() => expect(document.querySelector('img[src="/api/notes/images/ni_00112233aa/file"]')).toBeTruthy())

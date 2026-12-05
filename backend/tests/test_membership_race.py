@@ -63,10 +63,10 @@ def world(data_root: Path, monkeypatch):
     checks: list[int] = []
     real = memberships.may_write
 
-    def noted(store, agent, project):
+    def noted(store, agent, project, *, for_write=False):
         if project == "BETA":
             checks.append(time.perf_counter_ns())
-        return real(store, agent, project)
+        return real(store, agent, project, for_write=for_write)
 
     monkeypatch.setattr(memberships, "may_write", noted)
     with TestClient(create_app(data_root=data_root, watch=False)) as c:

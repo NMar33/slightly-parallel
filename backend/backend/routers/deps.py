@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import time
+
 import hashlib
 import logging
+from threading import Lock
+from weakref import ReferenceType, ref
 from datetime import date
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -12,12 +16,14 @@ from fastapi import HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ValidationError
 
+from .. import gitwork
 from ..server_address import DEFAULT_PORT
-from .. import frontmatter
-from ..chatstore import PROJECT_CODE_RE  # one folder name under projects/, never a path
+from .. import frontmatter, request_profile
+from ..chatstore import PROJECT_CODE_RE  # noqa: F401 — one folder name under projects/, never a path; re-exported
 from ..db import ViewStore
 from ..docs_md import parse_sections, resolve_under
 from ..entities import DONE_STATUSES
+from ..file_safety import given_path
 # Store readers the libraries use too, kept outside the routers (a library
 # never imports a router); re-exported here for the routers that read them.
 from ..date_utils import iso_moment  # noqa: F401
@@ -34,6 +40,14 @@ log = logging.getLogger("sp.readers")
 DONE_SQL = "(" + ", ".join(f"'{s}'" for s in DONE_STATUSES) + ")"
 
 M = TypeVar("M", bound=BaseModel)
+
+def agent_meta_path(agent: dict[str, Any]) -> Path:
+    """Locate the agent's metadata before taking its write lock."""
+    chat_path = given_path(agent.get("_chat_path"))
+    if chat_path is None:
+        raise HTTPException(status_code=422, detail="cannot read meta.json: missing chat path")
+    return chat_path.parent / "meta.json"
+
 
 # The ledgers keep a day as YYMM-DD and a stamp as ISO. These three are how
 # a router reads either; each had four or five private copies.
@@ -141,11 +155,12 @@ def known_project(store: ViewStore, project: Any) -> str:
     Three byte-identical copies of it lived in ``standups``,
     ``architecture`` and (inlined) ``scans``; none of them rejected ``..``.
     """
-    code = str(project or "").strip()
-    if (not PROJECT_CODE_RE.match(code) or windows_reserved(code)
-            or not (store.data_root / "projects" / code).is_dir()):
+    from ..entitylib import project_canonical, project_code
+    code = project_code(project)
+    found = None if windows_reserved(code) else project_canonical(store, code)
+    if found is None:
         raise not_found("project", code)
-    return code
+    return found
 
 
 def rows_as(
@@ -176,13 +191,14 @@ def rows_as(
     return out
 
 
-def get_store(request: Request) -> ViewStore:
-    store = request.app.state.store
-    # Scheduled task resurfacing rides the request path (throttled inside) —
-    # no cron, no browser dependency; the lazy import avoids a cycle.
-    from ..tasklib import maybe_resurface
-    maybe_resurface(store)
-    return store
+async def get_read_store(request: Request) -> ViewStore:
+    """Return the view without running maintenance in the request."""
+    if (profile := request_profile.counts.get()) is not None and profile.dispatch_ms is None:
+        profile.dispatch_ms = round((time.perf_counter() - profile.started) * 1000, 3)
+    return request.app.state.store
+
+
+get_store = get_read_store
 
 
 def adopt_when_changed(store: ViewStore, name: str, adopt: Callable[[ViewStore], Any]) -> Any:
@@ -225,28 +241,74 @@ def etag_for(endpoint: str, store: ViewStore, *areas: str) -> str:
     """
     if areas:
         stamps = store.stamps
-        stamp = max((stamps.get(a, 0.0) for a in areas), default=0.0) or store.view_mtime
+        selected = tuple((area, stamps.get(area, 0.0)) for area in sorted(set(areas)))
+        if any(stamp for _, stamp in selected):
+            # Areas publish independently. A later timestamp in one area
+            # must never hide a change in another that this answer reads.
+            clocks = ",".join(f"{area}={stamp:.6f}" for area, stamp in selected)
+        else:
+            clocks = f"{store.view_mtime:.6f}"
     else:
-        stamp = store.view_mtime
-    raw = f"{stamp:.6f}:{endpoint}".encode()
+        clocks = f"{store.view_mtime:.6f}"
+    raw = f"{clocks}:{endpoint}".encode()
     return 'W/"' + hashlib.sha256(raw).hexdigest()[:16] + '"'
 
 
-def maybe_304(request: Request, etag: str) -> Response | None:
+GIT_ETAGS_LIMIT = 1024
+_git_etags: dict[str, tuple[ReferenceType[ViewStore], str, tuple[tuple[Path, str, int], ...], tuple[Path, ...]]] = {}
+_git_etags_lock = Lock()
+
+
+def maybe_304(request: Request, etag: str, *, git_store: ViewStore | None = None) -> Response | None:
     inm = request.headers.get("if-none-match")
-    if inm and inm == etag:
-        resp = Response(status_code=304)
-        resp.headers["ETag"] = etag
-        return resp
-    return None
+    if not inm:
+        return None
+    if git_store is None:
+        if inm != etag:
+            return None
+    else:
+        with _git_etags_lock:
+            known = _git_etags.get(inm)
+        if known is None or known[0]() is not git_store or known[1] != etag:
+            return None
+        if any(gitwork.chat_repository(chat) != (None, True) for chat in known[3]):
+            return None
+        if any(not gitwork.history_cache_current(repo, sha, count) or gitwork.history_head(repo) != sha
+               for repo, sha, count in known[2]):
+            return None
+    resp = Response(status_code=304)
+    resp.headers["ETag"] = inm
+    return resp
 
 
-def json_response(payload: Any, etag: str) -> Response:
+def _git_etag(store: ViewStore, etag: str) -> str:
+    heads = gitwork.history_dependencies()
+    without_repo = gitwork.history_without_repo()
+    digest = hashlib.sha256(str((id(store), etag, heads, without_repo)).encode("utf-8", errors="surrogateescape"))
+    tag = 'W/"' + digest.hexdigest()[:16] + '"'
+    with _git_etags_lock:
+        if tag not in _git_etags and len(_git_etags) >= GIT_ETAGS_LIMIT:
+            del _git_etags[next(iter(_git_etags))]
+        _git_etags[tag] = (ref(store), etag, heads, without_repo)
+    return tag
+
+
+def json_response(payload: Any, etag: str, *, git_store: ViewStore | None = None) -> Response:
     if hasattr(payload, "model_dump"):
         payload = payload.model_dump(mode="json")
+    if (profile := request_profile.counts.get()) is not None:
+        if isinstance(payload, list):
+            profile.response_rows = len(payload)
+        elif isinstance(payload, dict):
+            collections = [value for value in payload.values() if isinstance(value, list)]
+            if collections:
+                profile.response_rows = sum(map(len, collections))
     resp = JSONResponse(payload)
-    resp.headers["ETag"] = etag
-    resp.headers["Cache-Control"] = "no-cache"
+    if gitwork.history_complete():
+        resp.headers["ETag"] = _git_etag(git_store, etag) if git_store is not None else etag
+        resp.headers["Cache-Control"] = "no-cache"
+    else:
+        resp.headers["Cache-Control"] = "no-store"
     return resp
 
 

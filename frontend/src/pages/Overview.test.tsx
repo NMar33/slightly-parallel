@@ -190,8 +190,12 @@ describe('Overview', () => {
     expect(rows[1]!.textContent).toContain('Review the cutover plan')
     expect(within(needs).getByText('Review the cutover plan').closest('a')!.getAttribute('href')).toBe('/project/WT#tasks&task=tk_9')
     fireEvent.click(within(rows[1]!).getByRole('button', { name: 'Accept' }))
-    await waitFor(() => expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/api/tasks/tk_9/update'))).toBe(true))
-    expect(calls.find((c) => c.url.endsWith('/api/tasks/tk_9/update'))!.body).toMatchObject({ status: 'done', actor: 'operator' })
+    await waitFor(() => expect(calls.some((c) => c.method === 'POST' && c.url.endsWith('/api/tasks/tk_9/accept'))).toBe(true))
+    expect(calls.find((c) => c.url.endsWith('/api/tasks/tk_9/accept'))!.body).toMatchObject({
+      status: 'review',
+      actor: 'operator',
+      report: { by: '', at: '', note: '', note_id: '', version: '' },
+    })
   })
 
   it('the box on top writes a task on the chosen project', async () => {

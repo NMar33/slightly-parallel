@@ -34,6 +34,10 @@ mass move: transcripts stay where they started otherwise.
    cannot be written is a refusal naming where the chat and the original
    are (the fold reads the move from the chat's place).
 
+A failure that is not a refusal is a 500 read from the disk: where the
+original is, any copy left, what is in the trash (tk_12279f82). The move
+writes no leave row; its one ledger row comes last.
+
 A failure before 7 leaves the original untouched. One between 7 and 8 leaves
 two folders: the next call finds the target and refuses, saying which of the
 two is newer. When the original holds all the copy holds, ``abandon`` takes
@@ -57,7 +61,7 @@ from typing import Any
 from . import chatstore
 from . import membership_fold as mf
 from . import memberships
-from .file_safety import FileSafetyError, acquire_flock, atomic_write_json
+from .file_safety import FileSafetyError, acquire_flock, atomic_write_json, safe_read_json
 
 #: The agent counts as running when a file of its chat changed this recently.
 QUIET_S = 60
@@ -148,7 +152,7 @@ def _same(a: Path, b: Path) -> bool:
         return a == b
 
 
-def _check(root: Path, agent: str, to: str) -> tuple[str, Path, dict[str, Any]]:
+def _check(root: Path, agent: str, to: str) -> tuple[str, Path]:
     """The checks of step 1 that need no lock of the chat: the agent's one
     origin folder, the target a member project, nothing at the target."""
     chats = memberships.chats_on_disk(root, agent)
@@ -175,12 +179,16 @@ def _check(root: Path, agent: str, to: str) -> tuple[str, Path, dict[str, Any]]:
         raise MoveRefused(409, f"{agent} is not a member of {to}: a chat moves only to one of its projects")
     if chatstore.folder(root, to, agent).exists() or chatstore.folder(root, to, agent).is_symlink():
         raise MoveRefused(409, f"{to} has a folder for {agent} already")
+    _check_quiet(agent, folder, meta)
+    return origin, folder
+
+
+def _check_quiet(agent: str, folder: Path, meta: dict[str, Any]) -> None:
     if meta.get("pending_turn") is not None:
         raise MoveRefused(409, f"{agent} has a turn open: stop it and try again")
     newest = max((p.stat().st_mtime for p in _files(folder)), default=0.0)
     if time.time() - newest < QUIET_S:
         raise MoveRefused(409, f"{agent} wrote in the last {QUIET_S} s: stop it and try again")
-    return origin, folder, meta
 
 
 def _trash(root: Path, folder: Path, agent: str) -> Path:
@@ -318,33 +326,87 @@ def move(root: str | Path, agent: str, to: str) -> dict[str, Any]:
     root = Path(root)
     with memberships.locked(root):
         _code(root, to)
-        origin, folder, target, before, turns = _copy_in(root, agent, to)
-        # The chat's locks are released: no handle is open inside the original.
-        if fingerprint(folder) != before:                     # step 8
-            raise MoveRefused(409, f"the agent wrote after the copy: {_both(folder, target)}; "
-                                   f"the original is newer: stop the agent, {_abandon_then(agent, to)}")
         try:
-            trashed = _trash(root, folder, agent)
-        except OSError as e:
-            raise MoveRefused(500, f"the original could not go to the trash ({e.strerror or e}): "
-                                   f"{_both(folder, target)}; the two hold the same chat: close what holds "
-                                   f"the original open, {_abandon_then(agent, to)}") from None
-        warning = ""
-        kept = f"{TRASH_DIR}/{trashed.name}/, not in {target.relative_to(root).as_posix()}"
-        try:
-            if fingerprint_bytes(trashed) != fingerprint_bytes_of(before):
-                warning = f"a write reached the original after the copy; it is kept in {kept}"
-        except OSError as e:
-            warning = (f"the original in the trash could not be compared with the copy ({e.strerror or e}); "
-                       f"a write made during the move may be kept in {kept}")
-        value = f"{mf.MOVED_FROM}{origin}" + (f"{mf.MOVED_NOTE}{warning}" if warning else "")
-        try:
-            row = memberships.write(root, agent, "moved", to, value, held=True)  # step 9
-        except Exception as e:  # noqa: BLE001 - the move is done on disk: say where everything is
-            why = " ".join(f"{type(e).__name__}: {getattr(e, 'detail', None) or e}".split())
-            raise MoveRefused(500, f"the chat is at {target} and the original in the trash at {trashed}, but "
-                                   f"the moved row could not be written ({why}); the membership reads the "
-                                   "move from the chat's place" + (f"; {warning}" if warning else "")) from None
+            return _move(root, agent, to)
+        except (MoveRefused, memberships.LedgerUnreadable):
+            raise
+        except Exception as e:  # noqa: BLE001 - tk_12279f82: say where the chat, a copy and the trash are
+            raise MoveRefused(500, _failed(root, agent, to, e)) from e
+
+
+def _failed(root: Path, agent: str, to: str, e: BaseException) -> str:
+    """The line of a move stopped by an error that is not a refusal, read
+    from the disk: where the original is, any copy, what is in the trash."""
+    why = " ".join(f"{type(e).__name__}: {getattr(e, 'detail', None) or e}".split())
+    target = chatstore.folder(root, to, agent)
+    incoming = chatstore.incoming(root, to, agent)
+    try:
+        originals = [f for _p, f in chatstore.folders_of(root, agent) if not _same(f, target)]
+    except OSError:
+        originals = []
+    copies = [p for p in (target, incoming) if p.is_dir()]
+    if originals:
+        said = [f"the original is whole at {originals[0]}, nothing of it went to the trash"]
+    else:
+        trashed = sorted((root / TRASH_DIR).glob(f"move-{agent}-*"))
+        said = [f"the original is in the trash at {trashed[-1]}" if trashed
+                else "the original is neither at its origin nor in the trash"]
+    if copies:
+        said.append("a copy is left at " + " and ".join(str(p) for p in copies))
+    if originals and target.is_dir():
+        said.append(_abandon_then(agent, to))
+    elif originals and incoming.is_dir():
+        said.append("the next move replaces that copy")
+    return f"the move of {agent} to {to} failed ({why}): " + "; ".join(said)
+
+
+def _row_landed(root: Path, agent: str, to: str, value: str) -> bool | None:
+    """The agent's last ledger row is this move's ``moved`` row; None when
+    the ledger cannot be read."""
+    try:
+        rows, _cut = memberships.read_ledger(root)
+    except Exception:  # noqa: BLE001 - said as unknown instead
+        return None
+    mine = [r for r in rows if r.get("agent_id") == agent]
+    return bool(mine) and (mine[-1].get("op"), mine[-1].get("project"), mine[-1].get("value")) == (
+        "moved", to, value)
+
+
+def _move(root: Path, agent: str, to: str) -> dict[str, Any]:
+    """Steps 1-9 of ``move``, under the ledger's lock."""
+    origin, folder, target, before, turns = _copy_in(root, agent, to)
+    # The chat's locks are released: no handle is open inside the original.
+    if fingerprint(folder) != before:                     # step 8
+        raise MoveRefused(409, f"the agent wrote after the copy: {_both(folder, target)}; "
+                               f"the original is newer: stop the agent, {_abandon_then(agent, to)}")
+    try:
+        trashed = _trash(root, folder, agent)
+    except OSError as e:
+        if not (folder.exists() or folder.is_symlink()):   # it went, then the error
+            raise MoveRefused(500, _failed(root, agent, to, e)) from e
+        raise MoveRefused(500, f"the original could not go to the trash ({e.strerror or e}): "
+                               f"{_both(folder, target)}; the two hold the same chat: close what holds "
+                               f"the original open, {_abandon_then(agent, to)}") from None
+    warning = ""
+    kept = f"{TRASH_DIR}/{trashed.name}/, not in {target.relative_to(root).as_posix()}"
+    try:
+        if fingerprint_bytes(trashed) != fingerprint_bytes_of(before):
+            warning = f"a write reached the original after the copy; it is kept in {kept}"
+    except OSError as e:
+        warning = (f"the original in the trash could not be compared with the copy ({e.strerror or e}); "
+                   f"a write made during the move may be kept in {kept}")
+    value = f"{mf.MOVED_FROM}{origin}" + (f"{mf.MOVED_NOTE}{warning}" if warning else "")
+    try:
+        row = memberships.write(root, agent, "moved", to, value, held=True)  # step 9
+    except Exception as e:  # noqa: BLE001 - the move is done on disk: say where everything is
+        why = " ".join(f"{type(e).__name__}: {getattr(e, 'detail', None) or e}".split())
+        landed = _row_landed(root, agent, to, value)   # an append can write its row and still raise
+        row_said = ("the moved row was written, but its write reported an error" if landed
+                    else "the moved row could not be written" if landed is False
+                    else "the moved row may not have been written (the ledger cannot be read back)")
+        raise MoveRefused(500, f"the chat is at {target} and the original in the trash at {trashed}, but "
+                               f"{row_said} ({why}); the membership reads the "
+                               "move from the chat's place" + (f"; {warning}" if warning else "")) from None
     out: dict[str, Any] = {
         "agent_id": agent, "from": origin, "to": to, "folder": str(target), "trash": str(trashed),
         "turns": turns, "files": len(before), "row": row,
@@ -361,12 +423,20 @@ def _copy_in(root: Path, agent: str, to: str) -> tuple[str, Path, Path, dict[str
     holds the ledger's lock. Returns origin, original, target, the original's
     fingerprint and the turns."""
     with ExitStack() as held:
-        origin, folder, _meta = _check(root, agent, to)
+        origin, folder = _check(root, agent, to)
         for name in LOCKED_FILES:
             try:
                 held.enter_context(acquire_flock(folder / f"{name}.lock", mode="a", timeout_s=0))
             except FileSafetyError:
                 raise MoveRefused(409, f"a hook holds the {name} lock of {agent}: the agent is running") from None
+        # A hook may have written and released its lock since preflight.
+        try:
+            meta = safe_read_json(folder / "meta.json")
+        except (OSError, ValueError, RecursionError) as exc:
+            raise MoveRefused(409, f"cannot read chat metadata for {agent}") from exc
+        if not isinstance(meta, dict):
+            raise MoveRefused(409, f"cannot read chat metadata for {agent}")
+        _check_quiet(agent, folder, meta)
         before = fingerprint(folder)
         copy = chatstore.incoming(root, to, agent)
         if copy.exists():

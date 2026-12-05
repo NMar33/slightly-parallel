@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from .. import app_settings, example, termlib
+from .. import app_settings, example, request_profile, termlib, ultralog
 from ..db import ViewStore
-from .deps import get_store
+from .deps import get_store, operator_only
 from .terminal import enabled as terminal_on
 
 router = APIRouter()
@@ -59,12 +59,18 @@ def update_settings(
     updates = body.get("values")
     if not isinstance(updates, dict) or not updates:
         raise HTTPException(status_code=422, detail="values object is required")
+    if "agents.mcp_only" in updates:
+        operator_only(body, "Changing agents.mcp_only")
     try:
         values = app_settings.save(store.data_root, updates)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
     # The example project is data, not a display choice: the setting
     # builds it or removes it (both do nothing when it already is so).
+    if request_profile.KEY in updates:
+        request.app.state.profile_requests = bool(values[request_profile.KEY])
+    if ultralog.KEY in updates:
+        ultralog.configure(bool(values[ultralog.KEY]), data_root=store.data_root)
     if example.SETTING in updates:
         example.apply(request.app, bool(values.get(example.SETTING)))
     # A new colour scheme reaches the open terminals' tmux at once (its

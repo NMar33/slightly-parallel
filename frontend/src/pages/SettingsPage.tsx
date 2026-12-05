@@ -57,7 +57,6 @@ export default function SettingsPage() {
     onSuccess: () => {
       setDraft({})
       void queryClient.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY })
-      toast.success(t('Settings saved.'))
     },
     onError: (e: Error) => toast.error(e.message),
   })
@@ -176,6 +175,9 @@ export default function SettingsPage() {
             >
               {t('Discard changes')}
             </Button>
+            <span role="status" className="min-w-0 text-12 text-secondary">
+              {save.isSuccess && dirty.length === 0 && t('Settings saved.')}
+            </span>
             <span className="ml-auto text-11 font-mono text-tertiary truncate">
               {query.data.file}
             </span>

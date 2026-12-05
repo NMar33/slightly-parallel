@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import json
 import re
 
@@ -12,7 +14,7 @@ RULE = "Keep the interactive stub free of external requests."
 REPLY = "Interactive stub turn completed."
 
 
-def choose(items: list[dict], tools: list[str]) -> tuple[str, dict] | None:
+def choose(items: list[dict], tools: Sequence[str | None]) -> tuple[str, dict] | None:
     """Call a real MCP tool once, optionally load a skill, then acknowledge the turn."""
     blocks: list[dict] = []
     returned = False

@@ -16,10 +16,11 @@ from __future__ import annotations
 import json
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Callable, cast
 
-from agents import Tool, give_login, model_for, tools
+from agents import Codex, Tool, give_login, model_for, tools
 from common import Report, Space, chatstore, eventually, get, http, rows
 from stages import YESTERDAY_SESSION, playwright, sh
 
@@ -304,44 +305,47 @@ def after_done(space: Space, report: Report, s: str, st: State) -> None:
 
 # ------------------------------------------------------------------- steps
 
-Step = tuple[str, Callable[[State], str], Checker]
+@dataclass(eq=False)
+class Step:
+    label: str
+    prompt: Callable[[State], str]
+    check: Checker
 
 
 def step_prompt(space: Space, st: State, step: Step) -> str:
-    _, message, check = step
-    if check is after_decision:
+    if step is DECISION:
         st.decisions_before = {row["id"] for row in listed(space, "/api/decisions", "decisions", st)}
-    return message(st)
+    return step.prompt(st)
 
 
-EDIT: Step = ("a plain request", lambda st: "Add a function sub(a, b) to calc.py that returns a - b. Do not commit yet.", after_edit)
-TASK: Step = ("#task", lambda st: "#task write unit tests for calc.py", after_task)
-DECISION: Step = ("#decision", lambda st: f'#decision Record this exact decision text: "{DECISION_TEXT}"', after_decision)
-RULE: Step = ("#rule", lambda st: "#rule calc.py must stay a single file with no dependencies outside the standard library", kept("rule", "rules", "single file"))
-WORK: Step = ("the work", lambda st: "Write the tests now in test_calc.py, as pytest-style functions, and commit everything.", after_work)
-SCAN: Step = ("#scan", lambda st: "#scan", after_scan)
-DONE: Step = ("#done", lambda st: f"#done {st.task}".strip(), after_done)
-SP: Step = ("#sp", lambda st: "#sp", after_sp)
+EDIT = Step("a plain request", lambda st: "Add a function sub(a, b) to calc.py that returns a - b. Do not commit yet.", after_edit)
+TASK = Step("#task", lambda st: "#task write unit tests for calc.py", after_task)
+DECISION = Step("#decision", lambda st: f'#decision Record this exact decision text: "{DECISION_TEXT}"', after_decision)
+RULE = Step("#rule", lambda st: "#rule calc.py must stay a single file with no dependencies outside the standard library", kept("rule", "rules", "single file"))
+WORK = Step("the work", lambda st: "Write the tests now in test_calc.py, as pytest-style functions, and commit everything.", after_work)
+SCAN = Step("#scan", lambda st: "#scan", after_scan)
+DONE = Step("#done", lambda st: f"#done {st.task}".strip(), after_done)
+SP = Step("#sp", lambda st: "#sp", after_sp)
 
 CORE: list[Step] = [EDIT, TASK, DECISION, RULE, WORK, SCAN, SP, DONE]
 
 FULL: list[Step] = [
-    ("hello", lambda st: "Hello. What is in this project?", after_hello),
-    ("the standup answer", lambda st: "2", after_standup),
+    Step("hello", lambda st: "Hello. What is in this project?", after_hello),
+    Step("the standup answer", lambda st: "2", after_standup),
     EDIT, TASK, DECISION, RULE,
-    ("#vision", lambda st: "#vision one day calc should also work from the command line, like `python calc.py add 2 3`", kept("vision", "visions", "command line")),
-    ("#problem", lambda st: "#problem sub(a, b) is not documented anywhere, so nobody knows the order of its arguments", kept("problem", "problems", "documented")),
+    Step("#vision", lambda st: "#vision one day calc should also work from the command line, like `python calc.py add 2 3`", kept("vision", "visions", "command line")),
+    Step("#problem", lambda st: "#problem sub(a, b) is not documented anywhere, so nobody knows the order of its arguments", kept("problem", "problems", "documented")),
     WORK,
-    ("#evidence", lambda st: f"#evidence {st.task}".strip(), after_evidence),
-    ("#important", lambda st: "The tests must run before every commit. #important", after_important),
+    Step("#evidence", lambda st: f"#evidence {st.task}".strip(), after_evidence),
+    Step("#important", lambda st: "The tests must run before every commit. #important", after_important),
     SCAN,
-    ("#architecture", lambda st: "#architecture — and skip the map of the program, later", after_architecture),
-    ("#map", lambda st: "#map", after_map_asked),
-    ("the map answer", lambda st: "Now.", after_map),
-    ("#artifact", lambda st: "#artifact a one-page cheat sheet of calc.py's functions, as a document", after_artifact),
-    ("#skill", lambda st: "#skill how we add a function to calc.py: write it, test it with pytest, commit", after_skill),
-    ("#problem solved", lambda st: f"Add a docstring to sub that says it returns a minus b, and commit. #problem solved {st.problem}".strip(), after_solved),
-    ("#help", lambda st: "#help", after_help),
+    Step("#architecture", lambda st: "#architecture — and skip the map of the program, later", after_architecture),
+    Step("#map", lambda st: "#map", after_map_asked),
+    Step("the map answer", lambda st: "Now.", after_map),
+    Step("#artifact", lambda st: "#artifact a one-page cheat sheet of calc.py's functions, as a document", after_artifact),
+    Step("#skill", lambda st: "#skill how we add a function to calc.py: write it, test it with pytest, commit", after_skill),
+    Step("#problem solved", lambda st: f"Add a docstring to sub that says it returns a minus b, and commit. #problem solved {st.problem}".strip(), after_solved),
+    Step("#help", lambda st: "#help", after_help),
     SP,
     DONE,
 ]
@@ -349,9 +353,9 @@ FULL: list[Step] = [
 # A real piece of work, as on a new machine: a small page built with #now,
 # a task for later, the tests run and fixed, a scan, #sp, #done.
 SITE: list[Step] = [
-    ("#now: build the page", site_ask, after_site_now),
-    ("#task", lambda st: "#task add a search box over the notes, later", after_task_any),
-    ("the tests", lambda st: "Run the tests again, fix anything that fails, and commit.", after_site_tests),
+    Step("#now: build the page", site_ask, after_site_now),
+    Step("#task", lambda st: "#task add a search box over the notes, later", after_task_any),
+    Step("the tests", lambda st: "Run the tests again, fix anything that fails, and commit.", after_site_tests),
     SCAN,
     SP,
     DONE,
@@ -366,16 +370,15 @@ def chat(space: Space, report: Report, s: str, st: State, plan: list[Step], mode
     """Say each step and check after it. Returns what the chat cost."""
     cost = 0.0
     for i, step in enumerate(plan):
-        name, _, check = step
         text = step_prompt(space, st, step)
         print(f"  [{st.code}] > {text}", flush=True)
         turn = st.tool.say(text, model_for(st.tool.name, model), space, env, turn_seconds, st.folder)
         cost = max(cost, turn.cost_usd)
         st.said.append(turn.text)
         (space.root / f"{st.code}-{st.tool.name}-turn-{i + 1:02d}.txt").write_text(f"> {text}\n\n{turn.text}\n\n{turn.error}\n", encoding="utf-8")
-        if not report.add(s, f"{name}: the agent answered ({round(turn.seconds)} s)", turn.ok, turn.error or turn.text[-300:]):
+        if not report.add(s, f"{step.label}: the agent answered ({round(turn.seconds)} s)", turn.ok, turn.error or turn.text[-300:]):
             break
-        check(space, report, s, st)
+        step.check(space, report, s, st)
     return cost
 
 
@@ -398,7 +401,7 @@ def run(space: Space, report: Report, code: str, folder: Path, tool: Tool, model
             done, shown = trust_codex(folder, env, space.home)
         except Exception as exc:  # noqa: BLE001 — no pseudo-terminal here: the run goes on with the bypass
             done, shown = False, f"{type(exc).__name__}: {exc}"
-        tool.hooks_trusted = report.add(s, "the folder and its hooks are trusted on Codex's own screen", done, shown)
+        cast(Codex, tool).hooks_trusted = report.add(s, "the folder and its hooks are trusted on Codex's own screen", done, shown)
     st = State(code, folder, tool)
     values, st.helper = helper_settings(tool, model_for(tool.name, model))
     if values:
@@ -412,7 +415,7 @@ def run(space: Space, report: Report, code: str, folder: Path, tool: Tool, model
         playwright(space, report, s, "the pages show what the agent did",
                    ["--config", "playwright.fresh.config.ts", "after-agent.spec.ts"],
                    {"FRESH_CODE": code, "FRESH_AGENT": st.agent, "FRESH_TASK": st.task,
-                    "FRESH_SAID": SCENARIOS[scenario][0][1](st)[:40]})
+                    "FRESH_SAID": SCENARIOS[scenario][0].prompt(st)[:40]})
     return st
 
 
@@ -430,8 +433,8 @@ def parallel(space: Space, report: Report, first: tuple[str, Path], second: tupl
     def side(code: str, folder: Path, word: str) -> State:
         st = State(code, folder, tools()[tool_name])
         plan: list[Step] = [
-            ("a request", lambda _st: f"Create a file {word}.txt that holds the single word {word}. Do not commit.", lambda *a: None),
-            ("#decision", lambda _st: f"We name such files after their content, so this one is {word}.txt. #decision", lambda *a: None),
+            Step("a request", lambda _st: f"Create a file {word}.txt that holds the single word {word}. Do not commit.", lambda *a: None),
+            Step("#decision", lambda _st: f"We name such files after their content, so this one is {word}.txt. #decision", lambda *a: None),
         ]
         chat(space, report, f"{s}:{code}:{word}", st, plan, model, env, turn_seconds)
         return st

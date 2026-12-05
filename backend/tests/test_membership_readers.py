@@ -5,7 +5,7 @@ Fixture: chat A from ALPHA joins BETA. Every LIST route shows A in both
 projects, pins and starred messages included; the calendar and the
 timelapse of BETA show A's sessions «from ALPHA» and add none of its
 minutes; every ACCOUNT answer is the same before and after, and the sum over
-projects equals the total (docs/testing.md #4); commit ownership is
+projects equals the total (the test suite #4); commit ownership is
 unchanged. A join is read per request: the sessions list and its ETag
 change with no chat file written.
 """

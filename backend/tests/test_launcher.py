@@ -146,6 +146,79 @@ def test_a_pid_file_from_before_is_judged_by_its_command(state, monkeypatch: pyt
     assert [state.ours(pid, "") for pid in (7, 8, 9, 10)] == [True, True, True, False]
 
 
+def test_two_up_commands_start_only_one_supervisor(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+    import time
+
+    shim = tmp_path / "launch.py"
+    shim.write_text('''
+import importlib.util
+import os
+import sys
+import time
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("launcher", sys.argv[1])
+sp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(sp)
+sp.ROOT = sp.STATE = Path(__file__).parent
+sp.LOG_FILE = sp.STATE / "server.log"
+sp.MODE_FILE = sp.STATE / "mode"
+sp.PID_FILE = sp.STATE / "supervisor.pid"
+entered, release = (sp.STATE / name for name in ("entered", "release"))
+started = sp.STATE / "started"
+sp.running = lambda: sp.PID_FILE.exists()
+sp.health = started.exists
+sp.stamp = str
+
+def preflight(**kwargs):
+    if sys.argv[2] == "first":
+        entered.touch()
+        deadline = time.monotonic() + 20
+        while not release.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+def detached(args, log):
+    with started.open("a", encoding="utf-8") as out:
+        out.write(f"{os.getpid()}\\n")
+    return os.getpid()
+
+sp.preflight = preflight
+sp.detached = detached
+sp.cmd_up([])
+''', encoding="utf-8")
+    command = [sys.executable, str(shim), str(LAUNCHER)]
+    with subprocess.Popen([*command, "first"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True) as first:
+        try:
+            deadline = time.monotonic() + 15
+            while not (tmp_path / "entered").exists() and first.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert (tmp_path / "entered").exists()
+            second = subprocess.run([*command, "second"], capture_output=True, text=True, timeout=10)
+        finally:
+            (tmp_path / "release").touch()
+        out, err = first.communicate(timeout=10)
+    assert first.returncode == 0, (out, err)
+    assert second.returncode == 1 and "already starting" in second.stderr, (second.stdout, second.stderr)
+    [pid] = (tmp_path / "started").read_text().splitlines()
+    assert (tmp_path / "supervisor.pid").read_text() == pid
+
+
+def test_a_second_supervisor_does_not_touch_children(state, monkeypatch) -> None:
+    from backend.hookshared import locked
+
+    def stop_children():
+        pytest.fail("a second supervisor tried to stop children")
+
+    monkeypatch.setattr(state, "stop_children", stop_children)
+    with locked(state.STATE / "supervisor", timeout_s=0) as held:
+        assert held
+        with pytest.raises(SystemExit) as refused:
+            state.cmd_supervise([])
+    assert refused.value.code == 1
+
+
 # ---------------------------------------------------------------------------
 # The backend's packages are installed when their list changed, not at every start
 # ---------------------------------------------------------------------------
@@ -417,6 +490,73 @@ def test_the_environment_is_made_with_a_python_the_packages_are_built_for(launch
     have.clear()
     with pytest.raises(SystemExit):
         launcher.base_python((3, 15))
+
+
+@pytest.mark.parametrize("minor", [8, 9, 10])
+def test_unsupported_python_is_rejected_before_loading_backend(tmp_path: Path, minor: int) -> None:
+    import subprocess
+    import sys
+
+    script = tmp_path / "sp.py"
+    script.write_bytes(LAUNCHER.read_bytes())
+    check = (
+        f"import runpy, sys; sys.version_info = (3, {minor}, 0); "
+        f"sys.version = '3.{minor}.0'; "
+        "runpy.run_path(sys.argv[1], run_name='__main__')"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", check, str(script), "run", "--prod"],
+        capture_output=True, encoding="utf-8", check=False,
+    )
+    assert out.returncode == 1
+    assert not out.stdout
+    lines = out.stderr.splitlines()
+    assert len(lines) == 1, out.stderr
+    assert lines[0].startswith(f"[sp] ERROR: Python 3.11+ is needed, this is 3.{minor}.0 — ")
+    assert not (tmp_path / ".sp").exists()
+
+
+@pytest.mark.parametrize(
+    ("args", "electron_installed"),
+    [
+        (["run"], False), (["run", "--prod"], False),
+        (["up"], False), (["up", "--dev"], False),
+        (["restart"], False), (["open"], False),
+        (["window"], True), (["window"], False),
+    ],
+)
+def test_missing_venv_refuses_before_creating_state(launcher, monkeypatch, tmp_path, capsys, args, electron_installed) -> None:
+    state = tmp_path / ".sp"
+    monkeypatch.setattr(launcher, "STATE", state)
+    monkeypatch.setattr(launcher, "venv_python", lambda: tmp_path / "missing-python")
+    monkeypatch.setattr(launcher, "running", lambda: False)
+    monkeypatch.setattr(launcher, "health", lambda: None)
+    monkeypatch.setattr(launcher, "MODE_FILE", state / "mode")
+    monkeypatch.setattr(launcher, "PID_FILE", state / "supervisor.pid")
+    monkeypatch.setattr(launcher, "supervisor_pid", lambda: None)
+    monkeypatch.setattr(launcher, "stop_children", lambda: None)
+    monkeypatch.setattr(launcher.time, "sleep", lambda _: None)
+    electron = tmp_path / "electron"
+    if electron_installed:
+        electron.touch()
+    monkeypatch.setattr(launcher, "electron_bin", lambda: electron)
+    monkeypatch.setattr(launcher.shutil, "which", lambda _name: str(tmp_path / "npm"))
+
+    def unexpected_install(*_args, **_kwargs):
+        pytest.fail("the Electron installation was attempted before startup preflight")
+
+    monkeypatch.setattr(launcher.subprocess, "run", unexpected_install)
+    find_spec = importlib.util.find_spec
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None if name == "ensurepip" else find_spec(name))
+
+    with pytest.raises(SystemExit) as stopped:
+        launcher.main(args)
+
+    assert stopped.value.code == 1
+    assert capsys.readouterr().err.splitlines() == [
+        "[sp] ERROR: Python's venv module is missing — on Debian or Ubuntu: sudo apt install python3-venv",
+    ]
+    assert not state.exists()
 
 
 def test_too_old_a_python_says_how_to_get_one_on_this_system(launcher, monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:

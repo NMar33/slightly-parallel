@@ -28,10 +28,14 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
-from ..csvio import append_if_absent
+from .. import writekeys
+from ..csvio import append_checked, lock_path, read_rows, read_rows_for_write
+from ..file_safety import acquire_flock
 from ..db import ViewStore
+from ..entitylib import entry_fingerprint, project_canonical, project_code, project_problem
 from ..entities import ENTITIES
 from ..file_entries import project_path
+from ..refusals import Reasons
 from .deps import (
     create_answer, etag_for, get_store, identity_of, iso_moment, json_response,
     known_project, maybe_304, not_found, material_for,
@@ -106,6 +110,11 @@ def _mint_check(body: dict, checked: list[str]) -> str:
     return "ar_" + hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
 
 
+#: The fields of a change row its writer says; the rest the server stamps
+#: (date, time, agent, id) or are the id itself (project, scan, op, type, name).
+_CLIENT_FIELDS = ("path", "note", "fields", "task", "decision", "trigger_lens")
+
+
 def _fail(detail: str) -> HTTPException:
     return HTTPException(status_code=422, detail=detail)
 
@@ -177,6 +186,26 @@ def _validate_paths(
 # ---------------------------------------------------------------------------
 
 
+def _change_fingerprint(row: dict) -> str:
+    return writekeys.digest([row[k] for k in _CLIENT_FIELDS])
+
+
+def _form_replay(csv_path: Path, receipt: dict) -> dict | None:
+    check_id = receipt["target"]
+    with acquire_flock(lock_path(csv_path), mode="a"):
+        rows = {row["id"]: row for row in read_rows_for_write(csv_path)}
+    check = rows.get(check_id)
+    if check is None:
+        return None
+    fields = receipt.get("detail") or json.loads(check["fields"])
+    ids = fields["change_ids"]
+    expected = fields.get("change_fingerprints") or {}
+    if not all(rid in rows and (not expected or expected[rid] == _change_fingerprint(rows[rid])) for rid in ids):
+        return None
+    return {"existing": True, "warnings": fields["warnings"], "posted": 0, "skipped": 1 + len(ids),
+            "ids": ids, "check_id": check_id, "checked": fields["checked"], "trigger_id": check["trigger_id"]}
+
+
 @router.post("/api/architecture", status_code=201)
 def architecture_form(
     response: Response,
@@ -186,10 +215,26 @@ def architecture_form(
     """One answer to "what did you do to the shape?" — see SLIGHTLY-PARALLEL.md §4."""
     if not isinstance(body, dict):
         raise _fail("body must be a JSON object")
-    for req in ("project", "agent_id", "created_date", "created_time"):
+    # A project left out is a missing field; one sent is judged as sent
+    # (null, blank, unknown), with the reason the lens creates give.
+    if "project" not in body:
+        raise _fail("architecture form needs `project`")
+    if (problem := project_problem(store, body["project"])) is not None:
+        raise _fail(problem)
+    for req in ("agent_id", "created_date", "created_time"):
         if not str(body.get(req) or "").strip():
             raise _fail(f"architecture form needs `{req}`")
-    project = str(body["project"]).strip()
+    project = project_canonical(store, project_code(body["project"])) or ""
+    body["project"] = project     # the code checked is the code stored, the receipt's id too
+    csv_path = store.data_root / _ENT.csv
+    automatic = body.pop(writekeys.AUTOMATIC, False) is True
+    request_key = writekeys.key(body, identity_of(body))
+    payload = entry_fingerprint(body) if request_key else ""
+    if request_key:
+        prior = writekeys.reservation(store.data_root, "architecture", request_key, payload)
+        if prior and (replay := _form_replay(csv_path, prior)) is not None:
+            response.status_code = 200
+            return replay
 
     checked_raw = body.get("checked") or []
     if not isinstance(checked_raw, list):
@@ -209,7 +254,13 @@ def architecture_form(
         raise _fail("`changes` must be a list")
 
     trigger_id = str(body.get("trigger_id") or "").strip()
-    trigger_lens = str(body.get("trigger_lens") or ("scan" if trigger_id else "")).strip()
+    if not trigger_id:
+        raise _fail("architecture form needs the scan's `trigger_id`")
+    if not store.query_one("SELECT id FROM scans WHERE project = ? AND id = ?", (project, trigger_id)):
+        raise _fail(f"no scan {trigger_id!r} in project {project!r}; use that project's scan as `trigger_id`")
+    trigger_lens = str(body.get("trigger_lens") or "scan").strip()
+    if trigger_lens != "scan":
+        raise _fail("architecture form needs a scan as its trigger")
 
     folder = project_path(store, project)
     warnings: list[str] = []
@@ -306,6 +357,10 @@ def architecture_form(
     # The check receipt: which groups were looked at. It is what closes the
     # scan/hook reminder when nothing changed, and the screening's "no".
     check_id = _mint_check(body, checked)
+    check_fields: dict[str, Any] = {"checked": checked}
+    if request_key:
+        check_fields.update(change_ids=[row["id"] for row in rows], warnings=warnings,
+                            change_fingerprints={row["id"]: _change_fingerprint(row) for row in rows})
     receipt = {
         "id": check_id,
         "created_date": body["created_date"],
@@ -317,7 +372,7 @@ def architecture_form(
         "type": "",
         "path": "",
         "note": "",
-        "fields": json.dumps({"checked": checked}),
+        "fields": json.dumps(check_fields),
         "task": "",
         "decision": "",
         "trigger_lens": trigger_lens,
@@ -325,16 +380,51 @@ def architecture_form(
         "md_ref": "",
     }
 
-    csv_path = store.data_root / _ENT.csv
     posted, skipped = 0, 0
-    for row in rows + [receipt]:
-        # Looked for and written in one locked step (csvio.append_if_absent).
-        if append_if_absent(csv_path, _ENT.columns, row) is not None:
-            skipped += 1
-            continue
-        posted += 1
+    # The look and every write, the receipt included, are one step under the
+    # ledger's lock: two forms at once that say one change two ways cannot
+    # both pass the look (critic-b, round 2).
+    with acquire_flock(lock_path(csv_path), mode="a"):
+        # A change already written under its id (project, scan, op, type,
+        # name) that this form says otherwise is refused, the whole form with
+        # it: it was skipped, and the writer took it for written (tk_103fef81).
+        # A change's fields are the form's schema and are compared as sent,
+        # an empty one included: «note: ""» over a note is a difference. The
+        # generic lenses compare only what the client gave a value
+        # (entitylib.repost_differs): the MCP and the pages leave keys out or
+        # send them empty without meaning to change them.
+        stored = {r.get("id"): r for r in read_rows(csv_path)}
+        why = Reasons()
+        for row in rows:
+            before = stored.get(row["id"])
+            if before is None:
+                continue
+            differs = [k for k in _CLIENT_FIELDS if row[k] != (before.get(k) or "")]
+            if differs:
+                why.add(f"{row['id']} ({row['op']} {row['type']} {row['name']!r}) is already written "
+                        f"with another {', '.join(differs)}; nothing of this form was written",
+                        "send it as it was to repeat it, or post the new word as its own change "
+                        "(op change, or under the scan it belongs to)",
+                        status=409, code="differs", field="changes")
+        why.raise_if_any()
+        if request_key:
+            candidate = check_id if automatic else "ar_" + request_key[:8]
+            check_id = writekeys.reserve(store.data_root, "architecture", request_key, payload, candidate,
+                                         detail=check_fields)
+            receipt["id"] = check_id
+        for row in rows + [receipt]:
+            rid = row["id"]
+            kept = append_checked(
+                csv_path, _ENT.columns, row,
+                lambda rs, rid=rid: "kept" if any(r.get("id") == rid for r in rs) else None,
+                held=True,
+            )
+            if kept:
+                skipped += 1
+                continue
+            posted += 1
 
-    if posted:
+    if posted or request_key:
         store.rebuild()
         probe = store.query_one(
             f"SELECT id FROM {_ENT.view} WHERE id = ?", (receipt["id"],)
@@ -710,6 +800,7 @@ def map_write(
     who = identity_of(body)
     if not who:
         raise HTTPException(status_code=422, detail="agent_id is required")
-    out = repomap.write(store, code, who, body.get("map"), str(body.get("note") or ""))
+    out = repomap.write(store, code, who, body.get("map"), str(body.get("note") or ""),
+                       request_key=writekeys.key(body, who))
     return create_answer({"project": code, **out}, response, existing=bool(out.get("existing")), warnings=out.get("warnings"))
 

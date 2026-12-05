@@ -148,12 +148,14 @@ def clean_changes(item: dict[str, Any]) -> dict[str, Any]:
             where = []
         if not isinstance(where, list):
             raise ValueError(f"changes[{i}].path must be a path or a list of paths")
+        # Blanks go before the cap, so they cannot use up the real paths' slots.
+        real = [p for p in where if str(p).strip()]
         out.append({
             "op": op,
             "type": kind,
             "group": TYPE_GROUP[kind],
             "name": name,
-            "path": [_text(p, MAX_PATH, f"changes[{i}].path") for p in where[:5] if str(p).strip()],
+            "path": [_text(p, MAX_PATH, f"changes[{i}].path") for p in real[:5]],
             "note": _text(entry.get("note"), MAX_NOTE, f"changes[{i}].note"),
         })
     return {"changes": out}

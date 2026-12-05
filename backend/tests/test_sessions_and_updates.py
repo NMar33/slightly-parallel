@@ -85,6 +85,20 @@ def test_turn_parsing_and_gap_grouping() -> None:
     assert sessions[1].duration_min == 1  # single turn floors at 1
 
 
+@pytest.mark.parametrize("order", [None, 0, 2**63, 1764460800000000000])
+def test_session_provenance_follows_the_order_marker_line(tmp_path: Path, order: int | None) -> None:
+    from backend.hookshared import turn_session_marker
+
+    chat = tmp_path / "chat.md"
+    marker = f"<!-- sp-easy-order={order} -->\n" if order is not None else ""
+    chat.write_text(f"## Turn 1 · 2026-11-30T10:00:00\n{marker}{turn_session_marker('sess-1')}"
+                    "**User**: hi\n**Agent**: ok\n", encoding="utf-8")
+    (turn,) = parse_turns(chat)
+    assert turn.session_ref == "sess-1"
+    assert turn.easy_order == (order if order is not None and 0 < order < 2**63 else 0)
+    assert (turn.user_summary, turn.agent_summary) == ("hi", "ok")
+
+
 def parse_turns_from_text():
     import tempfile
 

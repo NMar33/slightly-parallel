@@ -23,6 +23,7 @@ from .db import ViewStore
 from .date_utils import day_before, day_of, iso_of
 from .entities import is_done
 from .file_entries import project_repo
+from .timelib import ATTRIBUTED_MIN_SQL
 
 # A drag on the board or a stamp the server sets is not a change a person made.
 NOISE_FIELDS = frozenset({"position", "stack_id", "stack_head_at", "today_on", "resurfaced_at",
@@ -137,14 +138,15 @@ def month(store: ViewStore, project: str, month_text: str) -> dict[str, dict[str
         for day, paths in files_by_day.items():
             days[day]["files_n"] = len(paths)
 
-    # Time the operator tracked by hand.
+    # Time tracked, by hand and by the auto-timer: each row times its share,
+    # summed and rounded the way the sprints page counts its human minutes.
     for r in store.query(
-        "SELECT created_date, SUM(duration_min) AS m FROM time_entries_mutual WHERE project = ? "
+        f"SELECT created_date, SUM({ATTRIBUTED_MIN_SQL}) AS m FROM time_entries_mutual WHERE project = ? "
         "AND created_date BETWEEN ? AND ? GROUP BY created_date", (project, first, last)
     ):
         d = days.get(str(r.get("created_date") or ""))
         if d is not None:
-            d["tracked_minutes"] = int(r.get("m") or 0)
+            d["tracked_minutes"] = round(float(r.get("m") or 0))
 
     # Map versions written that day (repomap): the diary shows "map v2".
     from . import repomap

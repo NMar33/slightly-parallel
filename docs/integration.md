@@ -21,12 +21,12 @@ Five steps from clone to recorded chats. The first is in a terminal ([running.md
    `.cursor/hooks.json`), and it writes scans, standups and decisions
    through the MCP tools. Other tools that read `AGENTS.md` follow the
    contract without a recorded chat until an adapter exists
-   ([logging.md](logging.md)). Every path in the section is absolute.
+   (see the in-app Guide). Every path in the section is absolute.
 5. **Read the pages.** They update as the chat goes on.
 
 ## What Setup writes
 
-There is one agent contract, [`SLIGHTLY-PARALLEL.md`](SLIGHTLY-PARALLEL.md)
+There is one agent contract, [`SLIGHTLY-PARALLEL.md`](../SLIGHTLY-PARALLEL.md)
 in this folder. Projects point at it rather than copy it, so `git pull` here
 updates the contract for every project. Setup writes a fenced
 `<!-- slightly-parallel:begin … end -->` section into the project's `AGENTS.md` (the
@@ -54,7 +54,7 @@ from the section. The contract covers the commands (`#scan`, `#architecture`,
 when to write which entry, and what each entry holds. Procedures live in
 built-in skills: `make-a-scan`, `keep-the-architecture-page`,
 `map-the-program`, `update-the-architecture`, `daily-standup`,
-`log-a-decision`, `write-a-task`, `task-evidence`, `make-an-artifact`,
+`log-a-decision`, `write-a-task`, `take-easy-work`, `task-evidence`, `make-an-artifact`,
 `finish-a-task`, `undo-a-mistake`, `keep-a-core`, `sp-help`, `sp-checkup`,
 `update-usage-prices`, `write-a-note`.
 Slightly Parallel installs them into `~/.claude/skills` and `~/.agents/skills`, once, for all projects.
@@ -75,7 +75,8 @@ folder that does not want the status line has `statusline = off` in
 `integrations.csv` (Setup's "write_claude_statusline: false"); the server
 adds the line to every other connected folder at its start.
 
-Details: [`logging.md`](logging.md) for how chats are recorded,
-[`api.md`](api.md) for the HTTP API and the MCP tools, interactive
+Details: [`api.md`](api.md) for the HTTP API and the MCP tools, interactive
 API docs at `http://127.0.0.1:8123/docs`, and the in-app **Guide** page for
 what each page is and what an entry holds.
+
+Agents use the MCP tool `write_entry` to record a decision.

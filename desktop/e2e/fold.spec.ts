@@ -70,15 +70,14 @@ async function centre(page: Page) {
 }
 
 /** Scroll until `text` is on view at a row between lo and hi. */
-async function scrollTo(page: Page, text: string, lo: number, hi: number) {
+async function scrollTo(page: Page, text: string, lo: number, hi: number, missingOffset = -6) {
   const c = await centre(page)
   await page.mouse.move(c.x, c.y)
   await expect.poll(async () => {
     const rows = await frontRows(page)
     const h = rows[0]?.h || 17
     const r = rows.find((x) => x.text.includes(text))
-    // Not on view: further up (the text is above, the view starts at the bottom).
-    const off = !r ? -6 : r.i < lo ? -(lo - r.i) : r.i > hi ? r.i - hi : 0
+    const off = !r ? missingOffset : r.i < lo ? -(lo - r.i) : r.i > hi ? r.i - hi : 0
     if (off === 0) return true
     // Pixel deltas under a notch: the view moves at once (no glide to wait for).
     for (let k = 0; k < Math.abs(off); k++) await page.mouse.wheel(0, Math.sign(off) * h)
@@ -210,10 +209,12 @@ test.describe('collapsing a message', () => {
       return !!(await rowOf(page, 'r1-after-the-long-line'))
     }, { intervals: [300], message: 'the reply\'s rows back' }).toBe(true)
     expect(await rowOf(page, LABEL)).toBeNull()
-    await markOn(page, 'The pin mark follows the reply')
 
+    // Expanding the first reply can push the second below the visible rows.
+    // Scroll it into view before checking the pin and collapsing above it.
+    await scrollTo(page, q2, 1, 2, 6)
+    await markOn(page, 'The pin mark follows the reply')
     // 3. The first reply wholly above the view: «Collapse all replies» leaves the text on view where it was.
-    await scrollTo(page, q2, 1, 2)
     const before = (await rowOf(page, q2))!
     const all = await menuAt(page, 'The pin mark follows the reply', 'Agent\'s reply · 2')
     await all.getByRole('menuitem', { name: 'Collapse all replies' }).click()

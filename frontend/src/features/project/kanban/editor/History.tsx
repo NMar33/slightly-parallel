@@ -4,13 +4,14 @@
  * window shows them in edit mode when the section is switched on.
  */
 
+import { DashboardAgentMention } from '../../../terminal/messageMenu/AgentTerminalMenu'
 import { LoadingSkeleton } from '../../../../components/states'
 import { useQuery } from '@tanstack/react-query'
 import { MentionsPanel } from '../../mentions'
 import { formatStamp } from '../../../../utils/dateUtils'
 import { getJson, refused } from '../../../../lib/getJson'
 import { LABEL } from '../../../promptlib/taskstyle'
-import { t } from '../../../../i18n/scope/project'
+import { t, tn } from '../../../../i18n/scope/project'
 
 type TaskEvent = {
   event_id: string
@@ -56,7 +57,7 @@ export function TaskEventsTimeline({ taskId }: { taskId: string }) {
   return (
     <details className="border-t border-border-subtle pt-8">
       <summary className={`${LABEL} cursor-pointer hover:text-brand`}>
-        {t('History')} <span className="text-tertiary/70">— {events.length} {t('event')}{events.length === 1 ? '' : 's'}</span>
+        {t('History')} <span className="text-tertiary/70">— {tn(events.length, '{n} event', '{n} events')}</span>
       </summary>
       <div className="mt-6 flex flex-col gap-2 max-h-[200px] overflow-y-auto">
         {events.map((ev) => (
@@ -65,7 +66,8 @@ export function TaskEventsTimeline({ taskId }: { taskId: string }) {
             className="flex items-baseline gap-6 text-11 font-mono py-2 border-b border-border-subtle last:border-b-0"
           >
             <span className="text-tertiary min-w-[130px]">{formatStamp(ev.timestamp)}</span>
-            <span className="text-secondary min-w-[50px]">{ev.actor}</span>
+            <DashboardAgentMention agent={ev.actor} label={ev.actor} className="text-secondary min-w-[50px]"
+              fallback={<span className="text-secondary min-w-[50px]">{ev.actor}</span>} />
             <span className="text-brand min-w-[72px]">{ev.field}</span>
             {ev.old_value ? (
               <>
@@ -75,7 +77,7 @@ export function TaskEventsTimeline({ taskId }: { taskId: string }) {
             ) : (
               <span className="text-tertiary">→</span>
             )}
-            <span className="text-primary truncate" title={ev.new_value}>{ev.new_value || '(cleared)'}</span>
+            <span className="text-primary truncate" title={ev.new_value}>{ev.new_value || t('(cleared)')}</span>
           </div>
         ))}
       </div>

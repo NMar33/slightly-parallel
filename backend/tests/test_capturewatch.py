@@ -95,6 +95,33 @@ def _rollout(root: Path, session: str, cwd: str, prompt_at: float) -> None:
     (d / f"rollout-x-{session}.jsonl").write_text("\n".join(json.dumps(x) for x in lines) + "\n", encoding="utf-8")
 
 
+def test_codex_reuses_headers_and_finds_recently_resumed_rollouts_in_old_folders(tmp_path, monkeypatch) -> None:
+    import os
+
+    now = datetime(2030, 1, 5, tzinfo=timezone.utc).timestamp()
+    _rollout(tmp_path, "quiet", WORK, now - 30 * 86400)
+    _rollout(tmp_path, "resumed", WORK, now - 60)
+    quiet, resumed = sorted(tmp_path.glob("*/*/*/rollout-*.jsonl"))
+    os.utime(quiet, (now - 30 * 86400, now - 30 * 86400))
+    os.utime(resumed, (now - 60, now - 60))
+    opened = []
+
+    def watch(path, *args, **kwargs):
+        opened.append(path)
+        return open(path, *args, **kwargs)
+
+    monkeypatch.setattr(capturewatch, "open", watch, raising=False)
+    cutoff = now - 7 * 86400
+    assert [r["session"] for r in capturewatch.codex_sessions(tmp_path, cutoff)] == ["resumed"]
+    assert opened == [resumed]
+    opened.clear()
+    assert [r["session"] for r in capturewatch.codex_sessions(tmp_path, cutoff)] == ["resumed"]
+    assert not opened
+    os.utime(quiet, (now, now))
+    assert [r["session"] for r in capturewatch.codex_sessions(tmp_path, cutoff)] == ["quiet", "resumed"]
+    assert opened == [quiet]
+
+
 def test_a_session_never_recorded_in_the_last_week_stays_lost_until_said_not_needed(tmp_path: Path) -> None:
     """A Codex session in a registered folder that nothing recorded: lost, for
     a week, not an hour; recorded ones and other folders are not; the
@@ -179,3 +206,32 @@ def test_the_errors_file_trimmed_keeps_every_line_whole(tmp_path: Path) -> None:
     lines = (tmp_path / ".capture" / "errors.jsonl").read_text(encoding="utf-8").split("\n")
     assert lines[-1] == "" and all(json.loads(ln)["error"].startswith("Stop: ") for ln in lines[:-1])
     assert json.loads(lines[-2])["error"].startswith("Stop: 899 ")
+
+
+def test_each_lost_codex_session_is_reported_once_under_its_longest_folder(tmp_path: Path) -> None:
+    """A project in two folders and a second project nested in one of them:
+    every unrecorded session comes once, under the project whose folder is
+    the longest that holds it; a recorded one does not come at all."""
+    st, claude = _setup(tmp_path)                                          # alpha at WORK
+    outer = tmp_path / "outer"
+    inner = outer / "inner"
+    inner.mkdir(parents=True)
+    append_row(st.data_root / "integrations.csv", ("project", "path"), {"project": "alpha", "path": str(outer)})
+    append_row(st.data_root / "integrations.csv", ("project", "path"), {"project": "beta", "path": str(inner)})
+    codex = tmp_path / "codex"
+    now = time.time()
+    s_work, s_outer = "01a14600-0000-7000-8000-00000000000a", "01a14601-0000-7000-8000-00000000000b"
+    s_inner, s_deep = "01a14602-0000-7000-8000-00000000000c", "01a14603-0000-7000-8000-00000000000d"
+    s_done = "01a14604-0000-7000-8000-00000000000e"
+    _rollout(codex, s_work, WORK, now - 600)                     # alpha's first folder
+    _rollout(codex, s_outer, str(outer), now - 600)              # alpha's second folder
+    _rollout(codex, s_inner, str(inner), now - 600)              # beta, nested inside alpha's folder
+    _rollout(codex, s_deep, str(inner / "src"), now - 600)       # beta, below its folder
+    _rollout(codex, s_done, str(outer), now - 600)               # alpha's, recorded
+    from backend.hookshared import session_key
+    rec = st.data_root / "projects" / "alpha" / "chats" / f"codex-{session_key('codex', s_done)}"
+    rec.mkdir(parents=True)
+    (rec / "meta.json").write_text("{}")
+    got = sorted((r["project"], r["session"]) for r in capturewatch.unrecorded(st, claude, codex, now)
+                 if r["tool"] == "codex")
+    assert got == sorted([("alpha", s_work), ("alpha", s_outer), ("beta", s_inner), ("beta", s_deep)])

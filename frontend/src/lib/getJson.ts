@@ -62,13 +62,25 @@ export const refused = <F,>(fallback: F) => (e: unknown): F => {
  * `unknown` until the caller names its shape.
  */
 export async function postJson<T = unknown>(path: string, body: unknown = {}, signal?: AbortSignal): Promise<T> {
-  const res = await fetch(path, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(body),
-    signal,
-  })
-  const data = await res.json().catch(() => ({}))
+  const payload = JSON.stringify(body)
+  let res: Response
+  let data: unknown
+  try {
+    res = await fetch(path, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: payload,
+      signal,
+    })
+    data = await res.json().catch((error: unknown) => {
+      const expectsJson = res.status !== 204 && res.headers?.get('content-type')?.includes('application/json')
+      if (res.ok && (expectsJson || !(error instanceof SyntaxError))) throw error
+      return {}
+    })
+  } catch (error) {
+    if (signal?.aborted || !(error instanceof TypeError || error instanceof SyntaxError)) throw error
+    throw new TypeError(t('The server did not confirm the write. Reconnect to Slightly Parallel. Check the saved data before retrying.'), { cause: error })
+  }
   if (!res.ok) throw new ApiError(detailOf(data) || t('{path} answered {status}', { path, status: res.status }), res.status, data)
   return data as T
 }

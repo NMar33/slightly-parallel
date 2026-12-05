@@ -3,9 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from backend import gitwork
 from tests.conftest import git_env, git_repo
@@ -157,6 +161,43 @@ import sys as _sys
 
 _sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts" / "hooks"))
 import capture as _capture  # noqa: E402
+
+
+@pytest.mark.parametrize("reader", ["hook", "scan", "file-entry", "live-diff", "timer", "project", "diagnostics", "timelapse", "setup"])
+def test_git_reads_leave_the_index_and_a_writers_lock_alone(tmp_path, reader):
+    from backend import diagnostics, file_entries, projectfacts, scanlib, timeauto
+    from backend.routers import setup, timelapse
+
+    repo = _repo(tmp_path)
+    _commit(repo, "2026-09-01T10:03:00", "base", {"same.txt": "same\n", "edit.txt": "before\n"})
+    # A real textual edit plus a touched, otherwise unchanged entry: reads
+    # were rewriting the cached stat for same.txt and taking index.lock.
+    os.utime(repo / "same.txt", (1_700_000_000, 1_700_000_000))
+    (repo / "edit.txt").write_text("after\n", encoding="utf-8")
+    index = repo / ".git" / "index"
+    lock = repo / ".git" / "index.lock"
+    before = index.read_bytes(), index.stat().st_mtime_ns
+    readers = {
+        "hook": lambda: _capture.work_stamp(str(repo)),
+        "scan": lambda: scanlib._uncommitted(repo),
+        "file-entry": lambda: file_entries.git_fill(repo, [{"path": "edit.txt"}], "HEAD", None),
+        "live-diff": lambda: gitwork.diff(repo, None, None),
+        "timer": lambda: timeauto.AutoTimer(SimpleNamespace(data_root=tmp_path))._files_changed_at("test", repo),
+        "project": lambda: projectfacts._repo_facts(repo, 1),
+        "diagnostics": lambda: diagnostics.machine(repo)[0],
+        "timelapse": lambda: timelapse._git_log(str(repo), "2026-09-01", "2026-09-02"),
+        "setup": lambda: setup._is_git_repo(str(repo)),
+    }
+
+    result = readers[reader]()
+    assert result is not None
+    assert (index.read_bytes(), index.stat().st_mtime_ns) == before
+    assert not lock.exists()
+
+    lock.write_bytes(b"another git process owns this lock")
+    assert readers[reader]() == result
+    assert lock.read_bytes() == b"another git process owns this lock"
+    assert (index.read_bytes(), index.stat().st_mtime_ns) == before
 
 
 def test_the_hook_stamps_head_new_commits_and_the_dirty_tree(tmp_path):

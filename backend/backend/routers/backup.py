@@ -26,7 +26,7 @@ from fastapi.responses import FileResponse
 
 from .. import app_settings, backup, example, limits
 from ..db import ViewStore
-from .deps import get_store, not_found
+from .deps import get_read_store, get_store, not_found
 
 router = APIRouter()
 
@@ -92,14 +92,14 @@ def _state(data_root: Path, backup_root: Path) -> dict[str, Any]:
 
 
 @router.get("/api/backup")
-async def backup_state(store: ViewStore = Depends(get_store)) -> dict:
+async def backup_state(store: ViewStore = Depends(get_read_store)) -> dict:
     """Everything the Backups page needs: the ladder, the archives, the clock."""
     data_root, backup_root = _roots(store)
     return await asyncio.to_thread(_state, data_root, backup_root)
 
 
 @router.get("/api/backup/{name}/download")
-def backup_download(name: str, store: ViewStore = Depends(get_store)) -> FileResponse:
+def backup_download(name: str, store: ViewStore = Depends(get_read_store)) -> FileResponse:
     """The archive itself — the answer to "the backups are on the same disk"."""
     _archive_name(name)
     _, backup_root = _roots(store)
@@ -109,6 +109,7 @@ def backup_download(name: str, store: ViewStore = Depends(get_store)) -> FileRes
     return FileResponse(
         archive.path, media_type="application/gzip",
         filename=name + backup.ARCHIVE_SUFFIX,
+        headers={"Cache-Control": "no-store"},
     )
 
 
@@ -188,7 +189,7 @@ async def backup_trial(name: str, store: ViewStore = Depends(get_store)) -> dict
 
 
 @router.get("/api/backup/checked")
-def backup_checked(store: ViewStore = Depends(get_store)) -> dict:
+def backup_checked(store: ViewStore = Depends(get_read_store)) -> dict:
     """The last trial restore: which archive, when, and what it found."""
     return {"checked": backup.last_trial(backup.backup_root_for(store.data_root))}
 
@@ -214,6 +215,8 @@ async def backup_pin(
     pinned = bool(body.get("pinned", True))
     try:
         archive = await asyncio.to_thread(backup.set_pinned, backup_root, name, pinned)
+    except backup.BackupMetadataError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except backup.BackupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"archive": archive.as_dict(),
@@ -260,7 +263,7 @@ async def backup_restore(
 
     def restore_live() -> dict[str, Any]:
         # The example rebuilds the views before it releases its own slot.
-        with example.ready_for_restore(request.app), store.source_files_lock:
+        with example.ready_for_restore(request.app), store.task_sources_lock, store.source_files_lock:
             return _restore(data_root, backup_root, name)
 
     try:

@@ -9,21 +9,25 @@ outside the routers so a library imports none."""
 from __future__ import annotations
 
 import hashlib
+import os
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import HTTPException
 
-from . import entry_fields, mcp_args
-from .actors import refuse_agent, written_by_agent
+from . import entry_fields, frontmatter, mcp_args, writekeys
+from .actors import identity_of, refuse_agent, written_by_agent
 from .answers import create_answer
-from .csvio import append_if_absent
+from .chatstore import PROJECT_CODE_RE
+from .csvio import append_if_absent, read_rows
 from .db import ViewStore
-from .docs_md import build_detail, read_detail, resolve_under, safe_ref_part
+from .docs_md import build_detail, parse_sections, read_detail, resolve_under, safe_ref_part
 from .entities import Entity
 from .file_entries import assessment_summary, prepare_file_entry
 from .file_safety import atomic_write
-from .vocab import HEADLINE_REQUIRED, check_enum_fields
+from .refusals import Reasons
+from .vocab import HEADLINE_REQUIRED, enum_problems
 
 # Writes that are the operator's alone. Sprints are planned by a person.
 OPERATOR_ONLY: dict[str, str] = {
@@ -92,6 +96,7 @@ def _pre_create_file(store: ViewStore, body: dict) -> None:
 
 
 def _pre_create_task(_store: ViewStore, body: dict) -> None:
+    body.pop("review_outbox", None)  # Only Send back records a pending operator message.
     body["projects"] = task_membership(str(body.get("project") or ""), body.get("projects"))
     body.setdefault("status", "unclassified")
     if not body.get("status"):
@@ -315,17 +320,170 @@ def doc_path(store: ViewStore, ent: Entity, row: dict, eid: str) -> tuple[str, P
 
 _SLOTS = frozenset({"l1", "l2", "l3", "l4"})
 
+#: What the server owns in a row: compared by no repost (tk_103fef81).
+SERVER_OWNED: frozenset[str] = frozenset({"id", "md_ref", "project"}) | mcp_args.STAMPED
 
-def create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str = "") -> dict:
+
+#: Lenses whose text (l2/l3/l4) a same-id repost does not compare: the
+#: answer is 200 existing whatever text it sends. A prompt's rating keeps no
+#: md_ref in its row; its document is named by an id suffix and no read
+#: shows it, so a repost is judged by its columns alone (tk_103fef81, round 3).
+TEXT_NOT_COMPARED: frozenset[str] = frozenset({"prompt_run"})
+
+
+def project_code(value: Any) -> str:
+    """A project code as sent, made the code it names: trimmed, nothing
+    else (no case folding). The one normalisation: what is checked is what
+    is stored."""
+    return str(value or "").strip()
+
+
+def project_canonical(store: ViewStore, code: str) -> str | None:
+    """The code of the project ``code`` names, as its folder is named, or
+    None when there is none. The folder is looked up as the product always
+    did (``projects/<code>`` is a folder), so a filesystem that folds case
+    (macOS, Windows) finds ALPHA's folder for «alpha», and Linux does not.
+    What is stored is then the folder's own name: «alpha» there is written
+    as «ALPHA», never as a code no page lists (tk_103fef81)."""
+    if not PROJECT_CODE_RE.match(code):
+        return None
+    root = store.data_root / "projects"
+    if not (root / code).is_dir():
+        return None
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return code
+    if code in names:
+        return code
+    folded = [n for n in names if n.casefold() == code.casefold()]
+    return folded[0] if len(folded) == 1 else code
+
+
+def project_exists(store: ViewStore, code: str) -> bool:
+    """Whether ``code`` names a project of this data root (project_canonical).
+    The one test: routers.deps ``known_project`` answers 404 with it."""
+    return project_canonical(store, code) is not None
+
+
+def project_problem(store: ViewStore, value: Any, lens: str = "") -> str | None:
+    """Why a sent ``project`` is no project code, or None when it is one:
+    a JSON string that names a project folder once trimmed."""
+    if not isinstance(value, str):
+        return "project must be a text code"
+    code = project_code(value)
+    if not code:
+        return "project is empty: name a project, or leave project out"
+    if not project_exists(store, code):
+        return unknown_project_reason(code, lens)
+    return None
+
+
+def unknown_project_reason(code: str, lens: str = "") -> str:
+    if code == "_all":
+        # The old cross-project standups: still read, no longer written.
+        return f"_all is not a project; write the {lens or 'entry'} to a project"
+    return f"there is no project {code!r}: write to a project that exists"
+
+
+def _empty(value: Any) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
+def repost_differs(store: ViewStore, ent: Entity, sent: set[str], body: dict,
+                   existing: dict[str, Any]) -> list[str]:
+    """The fields a repost of ``existing`` (same id) says otherwise.
+
+    Only what the client sent is compared, and only when it sent a value:
+    a retry that sends less is a repeat. What the server owns (who, when,
+    the session, the id, the document's place) is not compared; nor is a
+    value only the server fills (a file entry's git diff). A column is
+    read back from the CSV as it was written; the text (l2/l3/l4) through
+    the same document writer and reader the entry went through.
+    """
+    eid = str(existing.get("id") or "")
+    stored = next((r for r in read_rows(store.data_root / ent.csv) if r.get("id") == eid), None)
+    if stored is None:
+        stored = {k: "" if v is None else str(v) for k, v in existing.items()}
+    out: list[str] = []
+    # The headline is part of most minted IDs. A standup's day is its ID,
+    # so its headline has to be compared like the other CSV columns.
+    detail_slots = _SLOTS - {"l1"} if ent.name == "standup" else _SLOTS
+    for key in ent.columns:
+        if key in sent and key not in SERVER_OWNED and key not in detail_slots and not _empty(body.get(key)):
+            if str(body[key]) != str(stored.get(key) or ""):
+                out.append(key)
+    # The text is found as a read finds it: by the row's md_ref. A lens that
+    # keeps none (a prompt's rating) has no text a read can show, and its
+    # place is never made up from the repost's own stamps (critic-b, round 2):
+    # its columns alone are compared.
+    where = "" if ent.name in TEXT_NOT_COMPARED else str(stored.get("md_ref") or "")
+    texts = ([s for s in ("l2", "l3", "l4") if s in sent and not _empty(body.get(s))]
+             if where or ent.name == "standup" else [])
+    if texts:
+        mine = parse_sections(build_detail({s: body[s] for s in texts}, eid))
+        theirs = read_detail(store.data_root, where)
+        out += [s for s in texts if mine[("l2", "l3", "l4").index(s)] != theirs[("l2", "l3", "l4").index(s)]]
+    return out
+
+
+def _standup_identity(row: dict[str, Any]) -> tuple[str, str] | None:
+    from .standuplib import covered_day
+
+    project, day = project_code(row.get("project")), covered_day(row)
+    return (project, day) if project and day else None
+
+
+def _refuse_repost(ent: Entity, eid: str, differs: list[str]) -> None:
+    # A slot is said by the name the writer sent it under: «why (l2)».
+    names = {f.slot: f.name for f in reversed(entry_fields.fields_for(ent.name, ent.columns))}
+    said = [f"{names[k]} ({k})" if k in names and names[k] != k else k for k in differs]
+    why = Reasons()
+    fix = ("use update_entry to change this day's standup" if ent.name == "standup" else
+           "send the same text to repeat it, change the entry with update_entry, or write a new entry")
+    why.add(f"{ent.name} {eid} is already written with another {', '.join(said)}; nothing was written",
+            fix, status=409, code="differs")
+    why.raise_if_any()
+
+
+def entry_fingerprint(body: dict) -> str:
+    return writekeys.digest({k: v for k, v in body.items()
+                            if k not in (SERVER_OWNED - {"project"}) and k not in ("request_id", writekeys.AUTOMATIC)})
+
+
+def create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str = "",
+                  strict: bool = False, *, fixed_id: str = "", request_payload: str = "") -> dict:
     """Persist one entity row + its MD detail document.
 
     Idempotent on the minted id: re-POSTing an identical payload returns the
     existing row instead of appending a duplicate; the answer then carries
     ``existing: true`` so a caller can say so.
+
+    ``strict`` (the generic lens route, tk_103fef81): a project named must
+    exist (422), and a repost of the same id must say the same (409,
+    ``repost_differs``) — it was answered ``existing`` and the writer took
+    its new text for written.
     """
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="send the body as a JSON object")
+    request = writekeys.key(body, identity_of(body))
+    resource = f"entity-{ent.name}"
+    intent = writekeys.serialized(store.data_root, resource, request) if request else nullcontext()
+    with intent:
+        return _create_entity(store, ent, body, seed_extra, strict, fixed_id, request, request_payload, resource)
+
+
+def _create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str, strict: bool,
+                   fixed_id: str, request: str, request_payload: str, resource: str) -> dict:
+    payload = request_payload or (entry_fingerprint(body) if request else "")
+    automatic = body.pop(writekeys.AUTOMATIC, False) is True
+    body.pop("request_id", None)
+    body.pop("write_request", None)
     refuse_agent_write(ent, body)
+    if (reason := AGENT_CREATE_REFUSED.get(ent.name)) and written_by_agent(body):
+        refuse_agent(reason)
+    # Named with the first line's absence, in one answer (tk_90c1ba5f).
+    why = Reasons()
     if written_by_agent(body):
         # Identity an agent sends is refused (tk_0b8a32d2), a lens's own
         # column included: a vision's session_id is the server's to fill, and
@@ -334,9 +492,7 @@ def create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str = "
         stray = sorted(k for k in body if k in mcp_args.STAMPED and body[k] not in (None, "")
                        and k not in ("agent_id", "actor", "created_date", "created_time"))
         if stray:
-            raise HTTPException(status_code=422, detail=mcp_args.stamped_refusal(stray))
-    if (reason := AGENT_CREATE_REFUSED.get(ent.name)) and written_by_agent(body):
-        refuse_agent(reason)
+            why.add(mcp_args.stamped_refusal(stray), code="stamped")
     # Agents write what the entry holds by name (entry_fields.py); the names
     # land in the storage slots here, before anything reads them.
     entry_fields.to_slots(ent.name, body, ent.columns)
@@ -351,10 +507,18 @@ def create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str = "
         elif ent.name in HEADLINE_REQUIRED:
             named = entry_fields.fields_for(ent.name, ent.columns)
             first = named[0].name if named else head
-            raise HTTPException(
-                status_code=422,
-                detail=f"{ent.name} needs its first line: send {first}",
-            )
+            why.add(f"{ent.name} needs its first line: send {first}", code="empty", field=first)
+    if strict and "project" in ent.columns and "project" in body:
+        # A project, when sent, is a JSON string naming a project after
+        # trimming; anything else is refused and nothing is written. Left
+        # out, the create goes on as it always did (round 4).
+        if (problem := project_problem(store, body["project"], ent.name)) is not None:
+            why.add(problem, code="project", field="project")
+        else:
+            # The code checked is the code stored: row, document and id alike.
+            body["project"] = project_canonical(store, project_code(body["project"]))
+    why.raise_if_any()
+    sent = set(body)    # what the client sent, before the server fills defaults
     pre = PRE_CREATE.get(ent.name)
     if pre:
         pre(store, body)
@@ -362,28 +526,52 @@ def create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str = "
     # Python text ("['a value']") in every lens (round 5, agent-shaped
     # writes); the task update refuses it the same way. After
     # PRE_CREATE, which reads a list where one is meant (a task's projects).
+    # Every such column and every value outside its vocabulary, at once
+    # (tk_90c1ba5f).
     for col in ent.columns:
         if col not in _SLOTS and isinstance(body.get(col), (list, dict)):
-            raise HTTPException(status_code=422, detail=f"{col} is text, not a list or an object")
-    check_enum_fields(ent.name, body)
+            why.add(f"{col} is text, not a list or an object", code="shape", field=col)
+    for field, line in enum_problems(ent.name, body):
+        if not any(r.field == field for r in why.items):
+            why.add(line, code="vocabulary", field=field)
+    why.raise_if_any()
 
     check = CONTRACT_CHECKS.get(ent.name)
     warnings = check(body) if check else []
 
-    eid = mint_id(ent, body, seed_extra)
+    standup_key = _standup_identity(body) if ent.name == "standup" else None
+    if request and standup_key is not None:
+        project, day = standup_key
+        if reservation := writekeys.reservation(store.data_root, "standup", request, payload):
+            day = reservation["target"]
+        standup_key = project, day
+        body["for_date"] = day
+    same: Callable[[dict[str, str]], bool] | None = None
+    natural_retry = False
+    prior = None
+    if standup_key is None:
+        prior = writekeys.reservation(store.data_root, resource, request, payload) if request else None
+        if prior is not None:
+            eid = prior["target"]
+            natural_retry = prior["detail"]["natural"]
+        else:
+            natural_retry = bool(request) and automatic
+            eid = fixed_id or (ent.id_prefix + request[:8] if request and not natural_retry else mint_id(ent, body, seed_extra))
+    else:
+        project, day = standup_key
+        eid = ent.id_prefix + hashlib.sha256(f"{project}|{day}".encode()).hexdigest()[:8]
+
+        def same_standup(saved: dict[str, str]) -> bool:
+            return saved.get("id") == eid or _standup_identity(saved) == standup_key
+
+        same = same_standup
+        # A legacy row can cover the same day without a stored for_date.
+        sent.discard("for_date")
     existing = store.query_one(
         f"SELECT * FROM {ent.view} WHERE id = ?", (eid,)
     )
-    if existing is not None:
-        l2, l3, l4 = read_detail(store.data_root, existing.get("md_ref") or "")
-        return create_answer(
-            {"metadata": existing, "l2": l2, "l3": l3, "l4": l4,
-             "text": named_text(ent, existing, l2, l3, l4)},
-            existing=True, warnings=warnings,
-        )
-
     similar: list[dict[str, Any]] = []
-    if ent.name == "decision":
+    if existing is None and ent.name == "decision":
         # A warning, never a refusal: the decision already logged that this
         # one is most like, read before this one is written.
         from .similarlib import similar_decisions
@@ -397,18 +585,64 @@ def create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str = "
     md_ref, md_path = doc_path(store, ent, {**body, "md_ref": ""}, eid)
     body["md_ref"] = md_ref
 
-    md_path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(md_path, build_detail(body, eid))
-
     row = dict(body)
     row["id"] = eid
-    # The look above read the view; this one reads the file under its lock,
-    # so two identical posts at once write one row.
-    raced = append_if_absent(store.data_root / ent.csv, ent.columns, row)
+    # Even a repost that saw a row in the view waits for the append lock.
+    # Only the winner publishes its document before releasing that lock.
+    keyed = bool(request and standup_key is None and not natural_retry)
 
-    store.rebuild()
+    def remember_target(*, accepted: bool = False) -> None:
+        if request and standup_key is None:
+            writekeys.reserve(store.data_root, resource, request, payload, eid,
+                              detail={"natural": natural_retry}, accepted=accepted and natural_retry)
+
+    def remember_standup() -> None:
+        if request and standup_key is not None:
+            # Pin the covered day only after accepting this write.
+            writekeys.reserve(store.data_root, "standup", request, payload, standup_key[1])
+
+    def write_detail() -> None:
+        remember_target()
+        marker = {"write_request": [request, payload]} if keyed or natural_retry else {}
+        detail = build_detail({**body, **marker}, eid)
+        if (keyed or natural_retry) and ent.name == "task" and seed_extra:
+            from .turns import Turn, build_task_doc
+
+            head = frontmatter.block(detail)[0]
+            detail = build_task_doc(head, [Turn(1, "", "", seed_extra)])
+        atomic_write(md_path, detail)
+
+    def confirm_target() -> None:
+        remember_target(accepted=True)
+
+    after_append = None if keyed else confirm_target if natural_retry else write_detail
+    before_append = write_detail if keyed or natural_retry else None
+    if request and standup_key is not None:
+        before_append = remember_standup
+    raced = append_if_absent(store.data_root / ent.csv, ent.columns, row, same=same,
+                            before_append=before_append, after_append=after_append)
+    if raced is not None:
+        eid = raced["id"]
+        if standup_key is not None and _standup_identity(raced) != standup_key:
+            raise HTTPException(status_code=409, detail="This standup ID already belongs to another day or project.")
+
+    if ent.name == "task":
+        store.rebuild_tasks()
+    else:
+        store.rebuild()
     stored = store.query_one(f"SELECT * FROM {ent.view} WHERE id = ?", (eid,))
     if raced is not None and stored is not None:
+        accepted = bool(prior and prior.get("accepted"))
+        if keyed or (natural_retry and not accepted):
+            path = resolve_under(store.data_root, raced.get("md_ref") or "")
+            header, _ = frontmatter.meta(path.read_text(encoding="utf-8")) if path else ({}, "")
+            accepted = (header or {}).get("write_request") == [request, payload]
+            if keyed and not accepted:
+                raise writekeys.conflict()
+        if not keyed and not accepted and strict and (differs := repost_differs(store, ent, sent, body, raced)):
+            _refuse_repost(ent, eid, differs)
+        remember_target(accepted=True)
+        remember_standup()
         l2, l3, l4 = read_detail(store.data_root, stored.get("md_ref") or "")
         return create_answer(
             {"metadata": stored, "l2": l2, "l3": l3, "l4": l4,

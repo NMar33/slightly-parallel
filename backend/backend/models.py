@@ -100,7 +100,7 @@ class Agent(_Model):
     parent_agent_id: str | None = None
     # A run another program started (a codex exec, a claude -p): recorded,
     # its commands not acted on, listed under the chat that started it
-    # (``helper_of``, "" when not known). See docs/logging.md.
+    # (``helper_of``, "" when not known). See the chat capture format.
     helper: bool = False
     helper_kind: str = ""
     helper_of: str = ""
@@ -258,6 +258,7 @@ class HealthResponse(_Model):
     degraded: bool = False
     load_errors: list[LoadError] = Field(default_factory=list)
     fs_mtime: float
+    notes_revision: str
     # When each area last changed — the browser reloads only the pages
     # that read the area that moved.
     stamps: dict[str, float] = Field(default_factory=dict)

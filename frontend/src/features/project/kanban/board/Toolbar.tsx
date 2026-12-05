@@ -34,11 +34,13 @@ export function useBoardSwitches() {
   const [onlyRemembered, setOnlyRemembered] = useState(false)
   const [onlyToday, setOnlyToday] = useState(false)
   const [onlyThink, setOnlyThink] = useState(false)
+  const [onlyEasy, setOnlyEasy] = useState(false)
   return {
     showDesc, toggleDesc, copyMode, toggleCopy,
     onlyToday, toggleOnlyToday: () => setOnlyToday((v) => !v),
     onlyRemembered, toggleOnlyRemembered: () => setOnlyRemembered((v) => !v),
     onlyThink, toggleOnlyThink: () => setOnlyThink((v) => !v),
+    onlyEasy, toggleOnlyEasy: () => setOnlyEasy((v) => !v),
   }
 }
 
@@ -95,6 +97,12 @@ export function BoardToolbar({ sw, linksMode, toggleLinks, tasksN, todayN, proje
           onToggle={sw.toggleOnlyThink}
           label={t('think')}
           title={t('Show only the tasks marked «think»: yours to think through')}
+        />
+        <SwitchChip
+          on={sw.onlyEasy}
+          onToggle={sw.toggleOnlyEasy}
+          label="#easy"
+          title={t('Show only tasks marked #easy')}
         />
       </div>
       {/* The film is a page, not a lightbox. Opening it over the board

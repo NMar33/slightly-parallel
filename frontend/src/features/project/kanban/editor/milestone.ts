@@ -35,8 +35,9 @@ export function useMilestone(milestoneProject: string, existingTask: TaskRow | n
   const milestones = q.data?.milestones ?? NONE
   const taskId = existingTask?.id
   // The pick is seeded once per project and task: a later read (the stamp
-  // moved) must not undo what the operator picked meanwhile.
+  // moved) must not undo what the operator picked or a save acknowledged.
   const seeded = useRef('')
+  const acknowledgedTask = useRef('')
   useEffect(() => {
     if (!q.data) return
     const list = q.data.milestones ?? []
@@ -46,8 +47,10 @@ export function useMilestone(milestoneProject: string, existingTask: TaskRow | n
     if (taskId) {
       // The task's own link; a pick made while the list was loading is not overwritten.
       const mine = list.find((m) => m.tasks.includes(taskId))
-      if (first) setMilestoneId((cur) => cur || mine?.id || '')
-      setMilestoneWas(mine?.id ?? '')
+      if (first && acknowledgedTask.current !== taskId) {
+        setMilestoneId((cur) => cur || mine?.id || '')
+        setMilestoneWas(mine?.id ?? '')
+      }
     } else {
       // A new task under another project: a milestone of the old one cannot hold it.
       setMilestoneId((cur) => (list.some((m) => m.id === cur) ? cur : ''))
@@ -58,17 +61,22 @@ export function useMilestone(milestoneProject: string, existingTask: TaskRow | n
    *  only when the pick changed. A failed write is said, not swallowed. */
   const syncMilestone = async (taskIds: string[]) => {
     const ids = taskIds.filter(Boolean)
-    if (ids.length === 0) return
-    if (existingTask && milestoneId === milestoneWas) return
-    if (!existingTask && !milestoneId) return
+    if (ids.length === 0) return true
+    if (existingTask && milestoneId === milestoneWas) return true
+    if (!existingTask && !milestoneId) return true
     const target = milestoneId || milestoneWas
     const body = milestoneId ? { add: ids, actor: OPERATOR_ACTOR } : { remove: ids, actor: OPERATOR_ACTOR }
     const ok = await postJson(`/api/milestones/${encodeURIComponent(target)}/tasks`, body).then(() => true, () => false)
     if (!ok) {
       toast.error(t('The task is saved. The milestone link failed. Open the task and pick the milestone again.'))
-      return
+      return false
     }
-    if (existingTask) setMilestoneWas(milestoneId)
+    if (existingTask) {
+      // The saved link belongs to the task across milestone query keys.
+      acknowledgedTask.current = existingTask.id
+      setMilestoneWas(milestoneId)
+    }
+    return true
   }
   return { milestones, milestoneId, setMilestoneId, syncMilestone }
 }

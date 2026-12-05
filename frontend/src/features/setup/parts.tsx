@@ -138,6 +138,7 @@ export function ResultPanel({
             </Badge>
             <span className="text-secondary truncate" title={r.file}>{r.file}</span>
           </div>
+          {r.notice && <p className="text-12 text-secondary">{r.notice}</p>}
           <pre className="text-11 font-mono text-tertiary bg-elevated rounded-input p-8 overflow-x-auto whitespace-pre-wrap max-h-[200px]">
             {r.content}
           </pre>

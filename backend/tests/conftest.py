@@ -10,6 +10,7 @@ import atexit
 import os
 import shutil
 import tempfile
+from contextlib import contextmanager
 
 # Before anything imports the backend: a test run never reads or writes the
 # operator's data. Importing backend.server (or any create_app() a test makes
@@ -76,12 +77,12 @@ from fastapi.testclient import TestClient
 
 from backend.server import create_app
 
-@pytest.fixture(autouse=True)
-def _moved_clock():
+@contextmanager
+def moved_test_clock():
     """SP_TEST_CLOCK=<local ISO moment>: every test starts its clock there
     and the clock runs on (the "clock" CI job: a minute before midnight at
     the end of a month, and in the night the clocks go back). Two "now"s in
-    one test are a boundary (docs/testing.md case 7). Programs a test starts
+    one test are a boundary (the test suite case 7). Programs a test starts
     keep the real clock."""
     moment = os.environ.get("SP_TEST_CLOCK", "").strip()
     if not moment:
@@ -93,6 +94,12 @@ def _moved_clock():
     if at.tzinfo is None:
         at = at.astimezone()          # a local moment, in the TZ of the run
     with time_machine.travel(at, tick=True):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _moved_clock():
+    with moved_test_clock():
         yield
 
 
@@ -115,7 +122,7 @@ def pytest_collection_modifyitems(config, items) -> None:
 def need(what: str) -> NoReturn:
     """A test that cannot run without ``what``: skipped on a laptop that
     lacks it, failed on a CI machine, where a skip hides code that was never
-    tested (docs/testing.md case 2)."""
+    tested (the test suite case 2)."""
     if os.environ.get("CI"):
         pytest.fail(f"{what} is missing on this CI machine: install it or give the right")
     pytest.skip(f"{what} is missing")
@@ -166,17 +173,22 @@ TestClient.websocket_connect = _loopback_socket
 # ---------------------------------------------------------------------------
 
 
-def make_chat(root: Path, project: str, agent: str, turns: list[tuple[str, str, str]]) -> None:
+def make_chat(root: Path, project: str, agent: str, turns: list[tuple[str, str, str]], *,
+              session_ref: str = "", stamp_session: bool = False) -> None:
     """Write a chat.md the way the capture hook does; turns are (at, user, agent)."""
     d = root / "projects" / project / "chats" / agent
     d.mkdir(parents=True, exist_ok=True)
     (d / "meta.json").write_text(json.dumps({
         "agent_id": agent, "agent_name": agent, "project": project,
         "created_date": "2609-01", "last_active": "2026-09-01T10:00:00",
+        **({"session_ref": session_ref} if session_ref else {}),
     }), encoding="utf-8")
+    from backend.hookshared import turn_session_marker
+
+    marker = turn_session_marker(session_ref) if stamp_session else ""
     body = [f"# Chat log — {agent}\n"]
     for i, (at, user, said) in enumerate(turns, start=1):
-        body.append(f"\n## Turn {i} · {at}\n**User**: {user}\n**Agent**: {said}\n")
+        body.append(f"\n## Turn {i} · {at}\n{marker}**User**: {user}\n**Agent**: {said}\n")
     (d / "chat.md").write_text("".join(body), encoding="utf-8")
 
 
@@ -281,6 +293,76 @@ def free_port() -> int:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         return s.getsockname()[1]
+
+
+_RACE_PROLOGUE = """
+import json
+import socket
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+"""
+
+_RACE_PROTOCOL = """
+with socket.create_connection(("127.0.0.1", int(sys.argv[2])), timeout=60) as peer:
+    with peer.makefile("rb") as reader:
+        for line in reader:
+            start, args = json.loads(line)
+            while time.perf_counter_ns() < start:
+                pass
+            answer = write(*args)
+            peer.sendall(json.dumps(answer).encode() + b"\\n")
+"""
+
+
+@contextmanager
+def race_pair(script: str):
+    """Feed each round to two independent, already-started Python processes."""
+    import socket
+    import subprocess
+    import sys
+    import time
+    from contextlib import ExitStack
+
+    backend = str(Path(__file__).resolve().parents[1])
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    with ExitStack() as scope:
+        listener = scope.enter_context(socket.create_server(("127.0.0.1", 0)))
+        listener.settimeout(60)
+        port = str(listener.getsockname()[1])
+        procs = []
+        for _ in range(2):
+            proc = scope.enter_context(subprocess.Popen(
+                [sys.executable, "-c", _RACE_PROLOGUE + script + _RACE_PROTOCOL, backend, port],
+                stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env,
+            ))
+            scope.callback(proc.kill)
+            procs.append(proc)
+
+        peers = []
+        for _ in procs:
+            peer, _addr = listener.accept()
+            peer.settimeout(60)
+            peers.append(scope.enter_context(peer))
+        first, second = peers
+        first_reader, second_reader = [scope.enter_context(peer.makefile("rb")) for peer in peers]
+
+        def run_round(one: tuple[str, ...], two: tuple[str, ...]) -> tuple[str, str]:
+            # Both imports are finished. Give the sockets only enough lead
+            # time to deliver the same start to both processes.
+            start = time.perf_counter_ns() + 10_000_000
+            first.sendall(json.dumps([start, one]).encode() + b"\n")
+            second.sendall(json.dumps([start, two]).encode() + b"\n")
+            return json.loads(first_reader.readline()), json.loads(second_reader.readline())
+
+        yield run_round
+
+        for peer in peers:
+            peer.shutdown(socket.SHUT_WR)
+        for proc in procs:
+            _, err = proc.communicate(timeout=60)
+            assert proc.returncode == 0, err
 
 
 def git_repo(repo: Path) -> Path:
@@ -436,6 +518,40 @@ def data_root(tmp_path: Path) -> Path:
         ),
     )
     return root
+
+
+def prepared_test_data(root: Path) -> dict[Path, bytes | None]:
+    """Take the stable directories and file bytes, without lock sidecars."""
+    return {path.relative_to(root): None if path.is_dir() else path.read_bytes()
+            for path in sorted(root.rglob("*")) if not path.name.endswith(".lock")}
+
+
+def app_with_copied_data(files: dict[Path, bytes | None], root: Path):
+    """Open a fresh app and store over a private copy of prepared test data.
+
+    The data already has its built-in skills from a real startup. Avoid
+    reseeding that copy while building the app. Other roots and reseeds
+    requested after startup still take the ordinary path.
+    """
+    from backend import skilllib
+
+    root.mkdir()
+    for relative, contents in files.items():
+        path = root / relative
+        if contents is None:
+            path.mkdir()
+        else:
+            path.write_bytes(contents)
+    seed = skilllib.seed_builtin_skills
+
+    def seed_unprepared_root(store, templates=None):
+        if store.data_root == root and templates is None:
+            return []
+        return seed(store, templates)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(skilllib, "seed_builtin_skills", seed_unprepared_root)
+        return create_app(data_root=root, watch=False, run_monitor=False)
 
 
 @pytest.fixture()

@@ -8,6 +8,16 @@ const answer = (status: number, body: unknown) =>
 describe('postJson', () => {
   afterEach(() => vi.unstubAllGlobals())
 
+  it.each(['request', 'response', 'truncated JSON'])('reports an unconfirmed write if the %s connection breaks', async (when) => {
+    const broken = when === 'truncated JSON' ? new SyntaxError('Unexpected end of JSON') : new TypeError('connection closed')
+    const fetcher = when === 'request' ? vi.fn().mockRejectedValue(broken)
+      : vi.fn().mockResolvedValue({ ok: true, headers: new Headers({ 'content-type': 'application/json' }), json: async () => { throw broken } })
+    vi.stubGlobal('fetch', fetcher)
+    await expect(postJson('/api/tasks/tk_1/update', { title: 'after restart' }))
+      .rejects.toThrow('Check the saved data before retrying')
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
   it('returns the parsed answer', async () => {
     vi.stubGlobal('fetch', answer(200, { metadata: { id: 'tk_1' }, existing: true }))
     const data = await postJson<{ existing?: boolean }>('/api/tasks', { title: 'x' })

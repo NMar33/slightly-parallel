@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
-from .. import chatstore, logbook
+from .. import chatstore, logbook, ultralog
 from ..db import ViewStore
 from .deps import get_store
 from .terminal import enabled as terminal_on
@@ -39,6 +39,7 @@ def summary(store: ViewStore, request: Request) -> dict[str, Any]:
         "data_root": str(store.data_root),
         "log_file": str(log_file) if log_file else "",
         "log_file_bytes": size,
+        "ultra_log": ultralog.status(),
         "view_age_ms": max(0, int((time.time() - fs) * 1000)) if fs else 0,
         "load_errors": list(getattr(store, "load_errors", [])),
         "stamps": store.stamps,
@@ -69,6 +70,24 @@ def logs_text(
 ) -> str:
     lvl = level.upper() if level.upper() in LEVELS else "INFO"
     return logbook.text(summary(store, request), logbook.RING.tail(limit, lvl))
+
+
+@router.get("/api/logs/ultra")
+def ultra_log(
+    start: float | None = Query(None, ge=0, le=253402300799),
+    end: float | None = Query(None, ge=0, le=253402300799),
+    slow_limit: int = Query(ultralog.DEFAULT_SLOW_REQUEST_LIMIT, ge=1, le=200),
+) -> dict[str, Any]:
+    """Retained request timings and the slowest requests in the given Unix time range."""
+    through = time.time() if end is None else end
+    since = max(0, through - 86400) if start is None else start
+    if since >= through:
+        raise HTTPException(status_code=422, detail="start must precede end")
+    try:
+        report = ultralog.request_stats(ultralog.directory(), since, through, slow_limit=slow_limit)
+    except (OSError, ValueError, EOFError):
+        raise HTTPException(status_code=503, detail="ultra-log history could not be read") from None
+    return {"start": since, "end": through, "archive": ultralog.status(), **report}
 
 
 @router.get("/api/checkup")

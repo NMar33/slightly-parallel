@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { ILinkProvider, Terminal } from 'xterm'
 
 import type { ScreenApi } from '../Screen'
+import { flushPrefs } from '../../../lib/uiPrefs'
 import { resetKept } from './data'
 import { MessageLayer, type LayerSlot } from './MessageMenu'
 
@@ -21,6 +22,8 @@ let opened: string[]
 let clip: string[]
 let terminals: Array<Record<string, unknown>>
 let visionArchived: string | undefined
+/** Every request that is not a read: method and path. */
+let nonGets: Array<[string, string]>
 
 function answer(body: unknown, status = 200) {
   return Promise.resolve(new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } }))
@@ -44,8 +47,25 @@ const TOPIC = { id: 'ep_12345678', project: 'harbor', name: 'Sandbox', title: 'H
 const COMMIT = { sha: SHA, short: SHA.slice(0, 7), project: 'harbor', subject: 'Records open in place', author: 'nick', at: '2026-11-18T10:00:00',
   files: [{ path: 'frontend/a.ts', add: 10, del: 2 }], files_n: 1, add: 10, del: 2, tasks: ['tk_b3edbd84'], agent: 'cc-676175ea' }
 
+/* A message as GET /api/messages/{id} gives it (every field of the ledger row), one per state. */
+const MSG = {
+  project: 'harbor', from_agent: 'cc-676175ea', to_agent: 'codex-9f3e21b0', text: '', sent_at: '2026-11-18T10:00:00', reply_to: '',
+  delivered_at: '', delivered_via: '', landed_at: '', landed_turn: '', read_at: '', strayed: '', codex_thread: '', codex_checked: '',
+  terminal_sid: '', terminal_state: '', wait_reason: '', wait_reported_at: '', wait_reminded_at: '',
+}
+const READ = { ...MSG, id: 'msg_aaaa1111', text: 'A message the agent has read', delivered_at: '2026-11-18T10:01:00', delivered_via: 'terminal',
+  landed_at: '2026-11-18T10:01:00', landed_turn: '4', read_at: '2026-11-18T10:05:00' }
+const READ_REPLY = { ...MSG, id: 'msg_aaaa2222', from_agent: 'codex-9f3e21b0', to_agent: 'cc-676175ea', text: 'Its reply', reply_to: 'msg_aaaa1111' }
+const QUEUED = { ...MSG, id: 'msg_bbbb1111', text: 'A message still waiting for its turn', wait_reason: 'busy', wait_reported_at: '2026-11-18T10:02:00' }
+const LONE = { ...MSG, id: 'msg_cccc1111', text: 'A message nobody answered', delivered_at: '2026-11-18T10:01:00', delivered_via: 'terminal' }
+const MESSAGES: Record<string, { message: typeof MSG & { id: string }; thread: Array<typeof MSG & { id: string }> }> = {
+  '/api/messages/msg_aaaa1111': { message: READ, thread: [READ, READ_REPLY] },
+  '/api/messages/msg_bbbb1111': { message: QUEUED, thread: [QUEUED] },
+  '/api/messages/msg_cccc1111': { message: LONE, thread: [LONE] },
+}
+
 beforeEach(() => {
-  posts = []; gets = []; opened = []; clip = []; terminals = []
+  posts = []; gets = []; opened = []; clip = []; terminals = []; nonGets = []
   visionArchived = undefined
   localStorage.clear()
   resetKept()
@@ -53,6 +73,8 @@ beforeEach(() => {
   vi.spyOn(window, 'open').mockImplementation((u?: string | URL) => { opened.push(String(u)); return null })
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
     const path = String(url)
+    const method = (init?.method ?? 'GET').toUpperCase()
+    if (method !== 'GET' && method !== 'HEAD') nonGets.push([method, path])
     if (init?.method === 'POST') {
       const body = JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>
       posts.push([path, body])
@@ -62,6 +84,7 @@ beforeEach(() => {
       return answer({ ok: true })
     }
     gets.push(path)
+    if (MESSAGES[path]) return answer(MESSAGES[path])
     if (path === '/api/decisions/dc_0badc0de') return answer(DECISION)
     if (path === '/api/rules/rl_a9306fb1') return answer({ metadata: { id: 'rl_a9306fb1', l1: 'Keep replies in the inbox', status: 'active' }, l2: 'The rule body' })
     if (path === '/api/problems/pb_deadbeef') return answer({ metadata: { id: 'pb_deadbeef', l1: 'Prompt lost', status: 'open' }, l2: 'The problem body' })
@@ -85,7 +108,15 @@ beforeEach(() => {
     return answer({ detail: 'Not Found' }, 404)
   }))
 })
-afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); document.body.innerHTML = '' })
+afterEach(() => {
+  // A preference a test queued (a core's link sets one) is sent now, to this
+  // test's mock: no test sees a write left over from another.
+  flushPrefs()
+  vi.unstubAllGlobals(); vi.restoreAllMocks(); document.body.innerHTML = ''
+})
+
+/** Longer than any write's debounce (uiPrefs waits 400 ms). */
+const PAST_EVERY_DEBOUNCE_MS = 1000
 
 interface Rig { slot: LayerSlot; said: string[]; went: string[] }
 
@@ -134,10 +165,14 @@ async function open(r: Rig, row: string, id: string): Promise<HTMLElement> {
   return screen.findByRole('dialog')
 }
 
-// The preference a core's link sets (persistPref) reaches the server late, in a later test.
+// The record's own writes: the preferences a link sets (persistPref) are not the record's.
 const writes = () => posts.filter(([p]) => p !== '/api/prefs')
 
 const button = (card: HTMLElement, name: string | RegExp) => within(card).getByRole('button', { name })
+
+/* The card's status chip, the one chip of a message card. */
+const chips = (card: HTMLElement) => [...card.querySelectorAll('.aq-chip')].map((c) => c.textContent)
+const buttons = (card: HTMLElement) => within(card).getAllByRole('button').map((b) => b.textContent || b.getAttribute('aria-label'))
 
 describe('the record cards', () => {
   it('leaves ids inside printed addresses to the address handler', async () => {
@@ -336,6 +371,92 @@ describe('the record cards', () => {
     const r = rig()
     const card = await open(r, 'dc_ffffffff', 'dc_ffffffff')
     await within(card).findByText('No such decision')
+  })
+})
+
+/* Each state of a message card, and what an open or hovered card writes: nothing, with time run past every debounce. */
+describe('a message card, by its state', () => {
+  // Time is the test's: every assertion of «no write» first runs the clock
+  // past the longest debounce a write could wait behind (uiPrefs: 400 ms).
+  beforeEach(() => { vi.useFakeTimers({ shouldAdvanceTime: true }) })
+  afterEach(() => { vi.useRealTimers() })
+  const quiet = async (why: string) => {
+    await act(async () => { await vi.advanceTimersByTimeAsync(PAST_EVERY_DEBOUNCE_MS) })
+    expect(nonGets, why).toEqual([])
+  }
+
+  it('read: «Read» even though it was delivered; the reply is in its thread; it only reads', async () => {
+    const r = rig()
+    const card = await open(r, '[SP · from cc-676175ea · msg_aaaa1111] Read messages', 'msg_aaaa1111')
+    expect(card).toHaveAccessibleName('Agent message msg_aaaa1111')
+    await within(card).findByText('A message the agent has read')
+    expect(chips(card)).toEqual(['Read'])
+    expect(within(card).queryByText('Delivered')).toBeNull()
+    expect(buttons(card)).toEqual(['Close', 'Open thread', 'Copy the id'])
+    fireEvent.click(button(card, 'Open thread'))
+    expect(await within(card).findByText('Its reply')).toBeTruthy()
+    expect(within(card).queryByText('No replies')).toBeNull()
+    expect(button(card, 'msg_aaaa2222')).toBeTruthy()
+    expect(button(card, 'Hide thread')).toBeTruthy()
+    await quiet('the card was only read')
+  })
+
+  it('queued: not delivered yet, «Queued»; the same two actions', async () => {
+    const r = rig()
+    const card = await open(r, '[SP · from cc-676175ea · msg_bbbb1111] Read messages', 'msg_bbbb1111')
+    await within(card).findByText('A message still waiting for its turn')
+    expect(chips(card)).toEqual(['Queued'])
+    expect(within(card).queryByText('Delivered')).toBeNull()
+    expect(within(card).queryByText('Read')).toBeNull()
+    expect(buttons(card)).toEqual(['Close', 'Open thread', 'Copy the id'])
+    expect(within(card).getByText('cc-676175ea')).toBeTruthy()
+    expect(within(card).getByText('codex-9f3e21b0')).toBeTruthy()
+    fireEvent.click(button(card, 'Copy the id'))
+    await waitFor(() => expect(clip).toEqual(['msg_bbbb1111']))
+    await quiet('the card was only read')
+  })
+
+  it('no reply: «Delivered»; its thread says «No replies» and lists no other message', async () => {
+    const r = rig()
+    const card = await open(r, '[SP · from cc-676175ea · msg_cccc1111] Read messages', 'msg_cccc1111')
+    await within(card).findByText('A message nobody answered')
+    expect(chips(card)).toEqual(['Delivered'])
+    fireEvent.click(button(card, 'Open thread'))
+    expect(await within(card).findByText('No replies')).toBeTruthy()
+    expect(within(card).queryByRole('list')).toBeNull()
+    expect(buttons(card)).toEqual(['Close', 'Hide thread', 'Copy the id'])
+    fireEvent.click(button(card, 'Hide thread'))
+    expect(within(card).queryByText('No replies')).toBeNull()
+    await quiet('the card was only read')
+  })
+
+  it('no write before an explicit action: a printed id, the pointer over it and over the card, opening it', async () => {
+    const r = rig()
+    // The id printed and the pointer moving over the terminal row.
+    const links = await linksOf(r, 'Rule rl_a9306fb1 and msg_cccc1111')
+    expect(links.map((l) => l.text)).toEqual(['rl_a9306fb1', 'msg_cccc1111'])
+    for (const el of document.querySelectorAll('body > div:not([data-testid])')) {
+      fireEvent.mouseMove(el, { clientX: 60, clientY: 5 })
+      fireEvent.mouseLeave(el)
+    }
+    await quiet('the id printed and the pointer over it')
+
+    for (const [row, id, words] of [['msg_cccc1111', 'msg_cccc1111', 'A message nobody answered'], ['Rule rl_a9306fb1', 'rl_a9306fb1', 'Keep replies in the inbox']]) {
+      const card = await open(r, row, id)
+      await within(card).findByText(words)
+      for (const el of [card, ...within(card).getAllByRole('button')]) {
+        fireEvent.mouseEnter(el); fireEvent.mouseOver(el); fireEvent.mouseMove(el); fireEvent.focus(el); fireEvent.mouseLeave(el)
+      }
+      await quiet(`${id}: opened and hovered`)
+      if (id.startsWith('rl_')) {
+        // The explicit action is the first write, and the mock sees it.
+        fireEvent.click(button(card, 'Archive'))
+        await waitFor(() => expect(nonGets).toEqual([['POST', '/api/rules/rl_a9306fb1/update']]))
+      } else {
+        fireEvent.keyDown(window, { key: 'Escape' })
+        await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+      }
+    }
   })
 })
 

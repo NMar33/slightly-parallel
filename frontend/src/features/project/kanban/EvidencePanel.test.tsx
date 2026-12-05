@@ -89,6 +89,14 @@ describe('the evidence panel', () => {
     )
   })
 
+  it('shows files with competing edit evidence separately in an otherwise empty panel', async () => {
+    mount([], { work: { files: [], unattributed: [{ path: 'shared.py' }], commits: 0, add: 0, del: 0 } })
+    const heading = await screen.findByRole('heading', { name: 'Changed files with no clear author' })
+    const panel = heading.closest('details')
+    expect(panel).toHaveAttribute('open')
+    expect(panel).toContainElement(screen.getByText('shared.py'))
+  })
+
   it('says so plainly when an agent has posted nothing', async () => {
     mount([])
     await waitFor(() => expect(screen.getByText(/Nothing posted by an agent yet/)).toBeInTheDocument())

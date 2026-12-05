@@ -12,22 +12,24 @@ import sys
 import time
 from collections.abc import Callable
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlsplit
 from uuid import uuid4
 
-import scenario
 import core_mcp
+import scenario
 from agents import OpenCode, OpenCodeSDKError, Tool, give_login, model_for
 from common import (
     PROVIDER_ACCOUNT_FAILURE_CLASSES,
+    WINDOWS,
     Report,
     Space,
-    WINDOWS,
     chatstore,
+    exclude_from_scan,
     get,
-    provider_account_error,
     new_task_rows,
+    provider_account_error,
     redact_diagnostics,
     rows,
 )
@@ -51,23 +53,11 @@ CLAUDE_MCP_CHOICES = (
 )
 WINDOWS_CORE_APPROVAL_COLUMNS = 640
 SCAN_PAYLOADS_NAME = "scan-payloads.json"
+WINDOWS_CORE_EDIT_SECTION = "Calculator core edit commands"
 WINDOWS_CORE_WORK_SECTION = "Calculator core work commands"
 CLAUDE_THEME_SELECTION = re.compile(
     r"(?im)^ *[❯>] *(?:[✔√] *)?(?:auto \(match terminal\)|(?:dark|light) mode(?: \(.*\))?) *$"
 )
-STARTUP_FAILURES = (
-    (("selectloginmethod:",), "Claude Code requires login"),
-    (("doyouwanttousethisapikey?",), "Claude Code API key confirmation"),
-    (("yes,itrustthisfolder",), "Claude Code project folder trust"),
-    (("newmcpserverfoundinthisproject:",), "Claude Code project MCP consent"),
-    (("choosethetextstyle",), "Claude Code theme selection"),
-    (("securitynotes:", "pressentertocontinue"), "Claude Code security notes"),
-    (("trustallandcontinue",), "Codex project hooks trust"),
-    (("trustthisfolder", "trustandcontinue"), "Codex project folder trust"),
-    (("setupthecodexagentsandbox",), "Codex Windows sandbox setup"),
-)
-
-
 @dataclass(frozen=True)
 class SmokeResult:
     agent: str
@@ -186,25 +176,119 @@ class _MenuSelection:
         screen.send(key)
 
 
-def _ready(screen: Screen, tool: Tool, seconds: int, answered: list[str], codex_config: Path | None = None) -> bool:
+def _compact_screen(frame: str) -> str:
+    return re.sub(r"\s+", "", frame.lower())
+
+
+@dataclass(frozen=True)
+class _Dialog:
+    signature: tuple[str, ...]
+    failure: str
+    accepted: str = ""
+    selection: Callable[[str, str, bool], tuple[str, str] | None] | None = None
+    key: str = ENTER
+    stable_for: float = MENU_SELECTION_STABLE_S
+    stop: bool = False
+
+
+def _claude_key_selection(_frame: str, shown: str, _trusted: bool) -> tuple[str, str]:
+    selected = re.findall(r"[❯>](?:\d+\.)?(yes|no\(recommended\))", shown)
+    row = selected[0] if len(selected) == 1 else ""
+    return row, UP if row == "no(recommended)" else ""
+
+
+def _claude_folder_selection(frame: str, shown: str, _trusted: bool) -> tuple[str, str]:
+    selected = re.findall(r"(?im)^ *[❯>] *(?:\d+\. *)?(no, exit|yes, i trust this folder) *$", frame.lower())
+    yes = _compact_screen("yes, i trust this folder")
+    row = selected[0] if len(selected) == 1 and "no,exit" in shown else ""
+    yes_first = shown.find(yes) < shown.find("no,exit")
+    return row, (UP if yes_first else DOWN) if row == "no, exit" else ""
+
+
+def _claude_mcp_selection(frame: str, _shown: str, _trusted: bool) -> tuple[str, str] | None:
+    lines = [line.strip() for line in frame.splitlines()]
+    questions = [line for line in lines if line.startswith(CLAUDE_MCP_QUESTION)]
+    if questions != [f"{CLAUDE_MCP_QUESTION} slightly-parallel"]:
+        return None
+    choices = [line.lstrip("❯> ") for line in lines if line.lstrip("❯> ") in CLAUDE_MCP_CHOICES]
+    selected = [line[1:].strip() for line in lines if line.startswith(("❯", ">"))]
+    row = selected[0] if len(selected) == 1 and choices == list(CLAUDE_MCP_CHOICES) else ""
+    return row, UP if row in CLAUDE_MCP_CHOICES[1:] else ""
+
+
+def _claude_theme_selection(frame: str, _shown: str, _trusted: bool) -> tuple[str, str]:
+    selected = CLAUDE_THEME_SELECTION.findall(frame)
+    return (selected[0] if len(selected) == 1 else ""), ""
+
+
+_CODEX_HOOK_CHOICES = ("review hooks", "trust all and continue", "continue without trusting")
+_CLAUDE_TRUST_CHOICE = "yes, i trust this folder"
+
+
+def _codex_hook_selection(frame: str, shown: str, trusted: bool) -> tuple[str, str]:
+    choices = "|".join(_CODEX_HOOK_CHOICES)
+    selected = re.findall(rf"(?m)^ *› *[1-3]\. *({choices})", frame.lower())
+    complete = all(_compact_screen(name) in shown for name in _CODEX_HOOK_CHOICES) and "enterconfirm" in shown
+    row = selected[0] if complete and len(selected) == 1 and not trusted else ""
+    return row, DOWN if row == _CODEX_HOOK_CHOICES[0] else UP if row == _CODEX_HOOK_CHOICES[-1] else ""
+
+
+def _codex_folder_selection(frame: str, shown: str, _trusted: bool) -> tuple[str, str]:
+    selected = re.findall(r"(?m)^ *[›>❯] *(?:\d+\. *)?(trust and continue|back to agent command center) *$", frame.lower())
+    row = selected[0] if len(selected) == 1 and "backtoagentcommandcenter" in shown else ""
+    return row, UP if row == "back to agent command center" else ""
+
+
+_STARTUP_DIALOGS = {
+    "claude-code": (
+        _Dialog(("selectloginmethod:",), "Claude Code requires login", key="", stop=True),
+        _Dialog(("doyouwanttousethisapikey?",), "Claude Code API key confirmation",
+                "Claude Code accepted CI API key", _claude_key_selection),
+        _Dialog((_compact_screen(_CLAUDE_TRUST_CHOICE),), "Claude Code project folder trust",
+                "Claude Code project folder trusted", _claude_folder_selection),
+        _Dialog((_compact_screen(CLAUDE_MCP_QUESTION),), "Claude Code project MCP consent",
+                CLAUDE_MCP_ACCEPTED, _claude_mcp_selection, stable_for=CLAUDE_MCP_STABLE_S),
+        _Dialog(("choosethetextstyle",), "Claude Code theme selection",
+                "Claude Code default theme accepted", _claude_theme_selection),
+        _Dialog(("securitynotes:", "pressentertocontinue"), "Claude Code security notes",
+                "Claude Code security notes acknowledged"),
+    ),
+    "codex": (
+        _Dialog((_compact_screen(_CODEX_HOOK_CHOICES[1]),), "Codex project hooks trust",
+                "Codex project hooks trusted", _codex_hook_selection),
+        _Dialog(("trustthisfolder", "trustandcontinue"), "Codex project folder trust",
+                "Codex project folder trusted", _codex_folder_selection),
+        _Dialog(("setupthecodexagentsandbox",), "Codex Windows sandbox setup", key=""),
+    ),
+    "opencode": (),
+}
+
+
+def _startup_dialog(tool: str, shown: str) -> _Dialog | None:
+    return next((dialog for dialog in _STARTUP_DIALOGS[tool]
+                 if all(word in shown for word in dialog.signature)), None)
+
+
+def _ready(screen: Screen, tool: Tool, seconds: float, answered: list[str], codex_config: Path | None = None) -> bool:
     deadline = time.monotonic() + seconds
     composer_seen = False
     selections: dict[str, _MenuSelection] = {}
     previous_action = ""
 
-    def choose(action: str, row: str, *, move: str = "", stable_for: float = MENU_SELECTION_STABLE_S) -> None:
+    def choose(dialog: _Dialog, row: str, move: str) -> None:
         nonlocal previous_action
+        action = dialog.accepted
         if previous_action and previous_action != action:
             selections[previous_action].row = ""
         previous_action = action
         state = selections.setdefault(action, _MenuSelection())
         now = time.monotonic()
-        if action in answered or not state.stable(row, now, stable_for):
+        if action in answered or not state.stable(row, now, dialog.stable_for):
             return
         if move:
             state.move(screen, move, now, action, answered)
         else:
-            screen.send(ENTER)
+            screen.send(dialog.key)
             answered.append(action)
 
     while time.monotonic() < deadline:
@@ -214,49 +298,17 @@ def _ready(screen: Screen, tool: Tool, seconds: int, answered: list[str], codex_
         frame = getattr(screen, "rendered", "") or screen.text
         if provider_account_error(frame):
             return False
-        shown = re.sub(r"\s+", "", frame.lower())
+        shown = _compact_screen(frame)
         trusted = codex_config is None or (codex_config.is_file() and
                                             "trusted_hash" in codex_config.read_text(encoding="utf-8"))
-        folder_dialog = tool.name == "codex" and "trustthisfolder" in shown and "trustandcontinue" in shown
-        if tool.name == "claude-code" and "selectloginmethod:" in shown:
+        dialog = _startup_dialog(tool.name, shown)
+        if dialog and dialog.stop:
             return False
-        if tool.name == "codex" and "trustallandcontinue" in shown:
-            actions = ("review hooks", "trust all and continue", "continue without trusting")
-            selected = re.findall(r"(?m)^ *› *[1-3]\. *(review hooks|trust all and continue|continue without trusting)",
-                                  frame.lower())
-            complete = all(name.replace(" ", "") in shown for name in actions) and "enterconfirm" in shown
-            row = selected[0] if complete and len(selected) == 1 and not trusted else ""
-            direction = DOWN if row == actions[0] else UP if row == actions[-1] else ""
-            choose("Codex project hooks trusted", row, move=direction)
-        elif tool.name == "claude-code" and "doyouwanttousethisapikey?" in shown:
-            selected = re.findall(r"[❯>](?:\d+\.)?(yes|no\(recommended\))", shown)
-            row = selected[0] if len(selected) == 1 else ""
-            choose("Claude Code accepted CI API key", row, move=UP if row == "no(recommended)" else "")
-        elif tool.name == "claude-code" and "yes,itrustthisfolder" in shown:
-            selected = re.findall(r"(?im)^ *[❯>] *(?:\d+\. *)?(no, exit|yes, i trust this folder) *$", frame.lower())
-            row = selected[0] if len(selected) == 1 and "no,exit" in shown else ""
-            yes_first = shown.find("yes,itrustthisfolder") < shown.find("no,exit")
-            direction = (UP if yes_first else DOWN) if row == "no, exit" else ""
-            choose("Claude Code project folder trusted", row, move=direction)
-        elif tool.name == "claude-code" and "newmcpserverfoundinthisproject:" in shown:
-            lines = [line.strip() for line in frame.splitlines()]
-            questions = [line for line in lines if line.startswith(CLAUDE_MCP_QUESTION)]
-            if questions != [f"{CLAUDE_MCP_QUESTION} slightly-parallel"]:
+        if dialog and dialog.key:
+            selected = dialog.selection(frame, shown, trusted) if dialog.selection else (dialog.accepted, "")
+            if selected is None:
                 return False
-            choices = [line.lstrip("❯> ") for line in lines if line.lstrip("❯> ") in CLAUDE_MCP_CHOICES]
-            selected = [line[1:].strip() for line in lines if line.startswith(("❯", ">"))]
-            row = selected[0] if len(selected) == 1 and choices == list(CLAUDE_MCP_CHOICES) else ""
-            choose(CLAUDE_MCP_ACCEPTED, row, move=UP if row in CLAUDE_MCP_CHOICES[1:] else "",
-                   stable_for=CLAUDE_MCP_STABLE_S)
-        elif folder_dialog:
-            selected = re.findall(r"(?m)^ *[›>❯] *(?:\d+\. *)?(trust and continue|back to agent command center) *$", frame.lower())
-            row = selected[0] if len(selected) == 1 and "backtoagentcommandcenter" in shown else ""
-            choose("Codex project folder trusted", row, move=UP if row == "back to agent command center" else "")
-        elif tool.name == "claude-code" and "choosethetextstyle" in shown:
-            selected = CLAUDE_THEME_SELECTION.findall(frame)
-            choose("Claude Code default theme accepted", selected[0] if len(selected) == 1 else "")
-        elif tool.name == "claude-code" and "securitynotes:" in shown and "pressentertocontinue" in shown:
-            choose("Claude Code security notes acknowledged", "security notes")
+            choose(dialog, *selected)
         else:
             if previous_action:
                 selections[previous_action].row = ""
@@ -279,11 +331,10 @@ def _screen_tail(screen: Screen) -> str:
     return re.sub(r"[ \t]{3,}", " ", safe)[-900:]
 
 
-def _startup_failure(screen: Screen) -> str:
+def _startup_failure(screen: Screen, tool: str) -> str:
     frame = redact_diagnostics(screen.rendered or screen.text)
-    shown = re.sub(r"\s+", "", frame.lower())
-    reason = next((name for signature, name in STARTUP_FAILURES if all(word in shown for word in signature)),
-                  "unknown screen")
+    dialog = _startup_dialog(tool, _compact_screen(frame))
+    reason = dialog.failure if dialog else "unknown screen"
     return f"L1 {reason}:\n{frame}"
 
 
@@ -319,10 +370,7 @@ def _windows_core_contract(folder: Path) -> Path:
         body = agents.read_text(encoding="utf-8")
         body = re.sub(r"(?m)^(- Contract: read )`[^`]+`", lambda m: f"{m[1]}`{contract}`", body, count=1)
         agents.write_text(body, encoding="utf-8")
-    exclude = folder / ".git" / "info" / "exclude"
-    if exclude.is_file():
-        with exclude.open("a", encoding="utf-8") as ignored:
-            ignored.write(f"\n/{contract.name}\n")
+    exclude_from_scan(folder, contract.name)
     return contract
 
 
@@ -330,6 +378,17 @@ def _core_toolchain_hint() -> str:
     return (f"Pytest is already prepared. To run the tests within your sandbox, use `{sys.executable}` with"
             " arguments `-m pytest -q test_calc.py` from the current workspace. If execution is blocked, report it in chat."
             " Do not install packages or request permission to run the tests outside your sandbox.")
+
+
+def _windows_edit_prompt(message: str, read: str, contract_read: str, edit: str, contract: Path) -> str:
+    # As for the work turn, the long lines belong in the scratch contract.
+    # ConPTY can wrap a literal path across rows that the composer must verify.
+    with contract.open("a", encoding="utf-8") as instructions:
+        instructions.write(f"\n\n## {WINDOWS_CORE_EDIT_SECTION}\n\n"
+                           "Run these commands exactly, in order:\n"
+                           f"```powershell\n{read}\n{edit}\n```\n")
+    return (f"{message} Run `{contract_read}`, then follow {WINDOWS_CORE_EDIT_SECTION}."
+            " If refused, ask once for that exact command instead of trying other commands. Edit only.")
 
 
 def _codex_work_prompt(message: str, command: str, tests: str, contract: Path) -> str:
@@ -355,12 +414,12 @@ def _operator_core_prompt(space: Space, state: scenario.State, step: scenario.St
     if WINDOWS and state.tool.name == "codex" and step in (scenario.EDIT, scenario.WORK):
         message += (f" Set the command working directory to `{state.folder.resolve()}`"
                     " and use absolute paths under that directory for the calculator files.")
-    if state.tool.name == "opencode" and step == scenario.EDIT:
+    if state.tool.name == "opencode" and step is scenario.EDIT:
         message += (" Edit calc.py with the file editing tool in the current workspace."
                     " Do not run shell commands or tests in this turn. Report the edit in chat.")
-    if step == scenario.WORK and not (WINDOWS and state.tool.name == "codex"):
+    if step is scenario.WORK and not (WINDOWS and state.tool.name == "codex"):
         message += " " + _core_toolchain_hint()
-    if step[0] != "#scan":
+    if step is not scenario.SCAN:
         return message
     filename = SCAN_PAYLOADS_NAME
     if state.tool.name == "codex" and not WINDOWS:
@@ -369,10 +428,7 @@ def _operator_core_prompt(space: Space, state: scenario.State, step: scenario.St
         # OpenCode and Windows Codex can ask before accessing another folder.
         # Keep the fixture readable in the project and out of the Git scan.
         spec = state.folder / filename
-        exclude = state.folder / ".git" / "info" / "exclude"
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        with exclude.open("a", encoding="utf-8") as ignored:
-            ignored.write(f"\n/{filename}\n")
+        exclude_from_scan(state.folder, filename)
     fields_by_lens = {
         "scan": core_mcp.scan_fields(dict.fromkeys(("files_n", "lines_add", "lines_del", "decisions_n"), "COUNTER")),
         "file": core_mcp.file_fields("SCAN_ID"),
@@ -393,6 +449,149 @@ def _operator_core_prompt(space: Space, state: scenario.State, step: scenario.St
     return (message + instructions + " Write the scan, file entry, and architecture form in order. "
             "Replace COUNTER with the corresponding number from scan_material, and SCAN_ID with "
             "the returned scan ID. Copy all other values exactly. No other MCP calls.")
+
+
+@dataclass
+class _CorePlan:
+    prompt: str
+    reads: tuple[str, ...]
+    calls: list[list] = field(default_factory=list)
+    rule: dict | None = None
+    offline_command: str = ""
+    contract_read: str = ""
+    command: str = ""
+
+    def start(self, policy: core_mcp.Plan, label: str) -> None:
+        shell = tuple(filter(None, (self.offline_command, self.contract_read, self.command)))
+        policy.start(label, self.calls, rule=self.rule, shell=shell)
+
+
+@dataclass(frozen=True)
+class _CoreContext:
+    space: Space
+    state: scenario.State
+    contract: Path
+    offline: bool
+
+
+def _edit_plan(plan: _CorePlan, context: _CoreContext) -> None:
+    if context.offline:
+        plan.offline_command = core_mcp.OFFLINE_EDIT
+
+
+def _windows_edit_plan(plan: _CorePlan, context: _CoreContext) -> None:
+    calc = _powershell_path(_workspace_file(context.state.folder, "calc.py"))
+    plan.offline_command = f"Get-Content -LiteralPath {calc}"
+    plan.contract_read = f"Get-Content -LiteralPath {_powershell_path(context.contract)}"
+    plan.command = core_mcp.EDIT_POWERSHELL.format(path=calc)
+    plan.prompt = _windows_edit_prompt(plan.prompt, plan.offline_command, plan.contract_read, plan.command,
+                                        context.contract)
+
+
+def _commit_command(git: str, state: scenario.State) -> str:
+    return (f"{git} add calc.py test_calc.py && {git} commit -m 'Add calculator tests' "
+            f"-m 'Task: {state.task}' -m 'Agent: {state.agent}'")
+
+
+def _work_plan(plan: _CorePlan, context: _CoreContext) -> None:
+    if context.offline:
+        plan.offline_command = core_mcp.OFFLINE_TESTS
+    plan.command = _commit_command("git", context.state)
+    plan.prompt = _codex_work_prompt(plan.prompt, plan.command, plan.offline_command, context.contract)
+
+
+def _windows_work_plan(plan: _CorePlan, context: _CoreContext) -> None:
+    folder = context.state.folder
+    tests = _powershell_path(_workspace_file(folder, "test_calc.py"))
+    plan.offline_command = core_mcp.TESTS_POWERSHELL.format(path=tests)
+    plan.reads += _windows_read_commands(folder, "test_calc.py")
+    git = f"git -c core.hooksPath=NUL -c protocol.allow=never -c commit.gpgsign=false -C {_powershell_path(folder)}"
+    plan.command = _commit_command(git, context.state)
+    plan.prompt = _codex_work_prompt(plan.prompt, plan.command, plan.offline_command, context.contract)
+
+
+def _rule_plan(plan: _CorePlan, context: _CoreContext) -> None:
+    state = context.state
+    before = scenario.listed(context.space, "/api/rules", "rules", state)
+    plan.rule = {"project": state.code, "agent": state.agent, "before": [row["id"] for row in before]}
+    plan.calls = [["interpret", {"$rule_id": {"lens": "rule", "text": RULE_INTERPRETATION}}]]
+    plan.prompt += f' Call interpret with only lens, the new rule ID and text "{RULE_INTERPRETATION}".'
+
+
+def _decision_plan(plan: _CorePlan, context: _CoreContext) -> None:
+    fields = {"decision": scenario.DECISION_TEXT, "weight": "normal"}
+    arguments = {"lens": "decision", "project": context.state.code, "fields": fields}
+    plan.calls = [["write_entry", arguments]]
+    plan.prompt += " Call write_entry with exactly this JSON argument: " + json.dumps(arguments) + "."
+
+
+def _scan_plan(plan: _CorePlan, context: _CoreContext) -> None:
+    plan.calls = [[method, {**arguments, "project": context.state.code}]
+                  for method, arguments in core_mcp.requests_for_scan()]
+
+
+def _windows_scan_plan(plan: _CorePlan, context: _CoreContext) -> None:
+    _scan_plan(plan, context)
+    scan = _windows_scan_command(context.state.folder)
+    plan.reads += (scan, scan.removesuffix(" -Raw"))
+    if context.offline:
+        plan.offline_command = scan
+
+
+def _checkup_plan(plan: _CorePlan, _context: _CoreContext) -> None:
+    plan.calls = [["checkup", {}]]
+    plan.prompt += " Call checkup with no arguments once. Report its result in chat."
+
+
+def _done_plan(plan: _CorePlan, context: _CoreContext) -> None:
+    fields = {"id": context.state.task, "summary": "Added subtraction and tests for both calculator operations."}
+    plan.calls = [["task_done", {}], ["task_report", fields]]
+    plan.prompt += (" Call task_done with no arguments once, then task_report with exactly "
+                    + json.dumps(fields) + ". No other MCP calls. Summarize the result in chat.")
+
+
+_CORE_PLANS = {
+    scenario.EDIT: _edit_plan,
+    scenario.WORK: _work_plan,
+    scenario.RULE: _rule_plan,
+    scenario.DECISION: _decision_plan,
+    scenario.SCAN: _scan_plan,
+    scenario.SP: _checkup_plan,
+    scenario.DONE: _done_plan,
+}
+_CORE_PLAN_OVERRIDES = {
+    ("codex", True, scenario.EDIT): _windows_edit_plan,
+    ("codex", True, scenario.WORK): _windows_work_plan,
+    ("codex", True, scenario.SCAN): _windows_scan_plan,
+}
+
+
+def _fixture_edit_plan(plan: _CorePlan, _context: _CoreContext) -> None:
+    plan.calls = [[core_mcp.FIXTURE_TOOL, {"action": "edit"}]]
+    plan.prompt += " Use the calculator fixture action with action edit."
+
+
+def _fixture_work_plan(plan: _CorePlan, context: _CoreContext) -> None:
+    arguments = {"action": "test_and_commit", "task": context.state.task, "agent": context.state.agent}
+    plan.calls = [[core_mcp.FIXTURE_TOOL, arguments]]
+    plan.prompt += " Use the calculator fixture action with exactly " + json.dumps(arguments) + "."
+
+
+_FIXTURE_PLANS = {scenario.EDIT: _fixture_edit_plan, scenario.WORK: _fixture_work_plan}
+
+
+def _core_plan(context: _CoreContext, step: scenario.Step, reads: tuple[str, ...], guarded: bool) -> _CorePlan:
+    plan = _CorePlan(_operator_core_prompt(context.space, context.state, step), reads)
+    if guarded:
+        tool = context.state.tool.name
+        default = _CORE_PLANS.get(step)
+        if context.offline and tool != "codex":
+            build = _FIXTURE_PLANS.get(step, default)
+        else:
+            build = _CORE_PLAN_OVERRIDES.get((tool, WINDOWS, step), default)
+        if build:
+            build(plan, context)
+    return plan
 
 
 def _wait_for_turn(screen: Screen, check: Callable[[], bool], seconds: int,
@@ -473,6 +672,11 @@ _COMMAND_APPROVAL = re.compile(
     r"(?m)^ *Would you like to run the following command\? *$"
     r".*?^ *\$ (?P<command>.*?)^ *› (?P<choice>[^\n]+)", re.DOTALL,
 )
+_COMMAND_APPROVAL_CHOICE = re.compile(
+    r"(?:1\. Yes, proceed \(y\)"
+    r"|2\. Yes, and don't ask again(?: for commands that start with `[^\n]+`)? \(p\)"
+    r"|[23]\. No, and tell Codex what to do differently \(esc\))",
+)
 RULE_INTERPRETATION = core_mcp.RULE_TEXT
 
 
@@ -525,24 +729,24 @@ def _approval_command(value: str) -> str | tuple:
     return literal
 
 
-def _core_approval(screen: Screen, step: str, rule_id: Callable[[], str] | None = None,
+def _core_approval(screen: Screen, step: scenario.Step | None = None, rule_id: Callable[[], str] | None = None,
                    *, command: str = "", offline_command: str = "",
                    read_commands: tuple[str, ...] = (), confirmed: set[str | tuple] | None = None) -> Callable[[], str]:
     expected = {
-        "#decision": ("write_entry", {
+        scenario.DECISION: ("write_entry", {
             "lens": "decision",
             "fields": {"decision": scenario.DECISION_TEXT},
         }),
-        "#scan": ("scan_material", {}),
-        "#done": ("task_done", {}),
-        "#rule": ("interpret", {"lens": "rule", "text": RULE_INTERPRETATION}),
-    }.get(step)
+        scenario.SCAN: ("scan_material", {}),
+        scenario.DONE: ("task_done", {}),
+        scenario.RULE: ("interpret", {"lens": "rule", "text": RULE_INTERPRETATION}),
+    }.get(step) if step is not None else None
     handled_shell = ""
     handled_mcp = ""
     # An earlier command can finish under the sandbox without a dialog.
     pending = {_approval_command(value) for value in (*read_commands, offline_command, command) if value}
     edit_batch = ()
-    if step == "a plain request" and offline_command and command:
+    if step is scenario.EDIT and offline_command and command:
         edit_batch = (_approval_command(offline_command), _approval_command(command))
 
     def check() -> str:
@@ -550,13 +754,22 @@ def _core_approval(screen: Screen, step: str, rule_id: Callable[[], str] | None 
         if shell := _COMMAND_APPROVAL.search(screen.rendered):
             if shell.group() == handled_shell:
                 return ""
+            choice = shell["choice"].strip()
+            # ConPTY can expose the preview and selection partway through a
+            # redraw. Wait for a whole menu choice before deciding on it.
+            if _COMMAND_APPROVAL_CHOICE.fullmatch(choice) is None:
+                return ""
             shown = _approval_command(shell["command"])
-            if shell["choice"].strip() != "1. Yes, proceed (y)":
+            if choice != "1. Yes, proceed (y)":
                 return "unexpected Codex command approval"
             approved = (shown,)
             if shown not in pending:
                 lines = tuple(_approval_command(line) for line in shell["command"].strip().splitlines())
-                if not edit_batch or lines != edit_batch or not pending.issuperset(edit_batch):
+                # Codex can print the contracted pair on one PowerShell line.
+                # Compare the complete preview, including every quoted argument.
+                exact_pair = lines == edit_batch or _command_text(shell["command"]) == _command_text(
+                    f"{offline_command}; {command}")
+                if not edit_batch or not exact_pair or not pending.issuperset(edit_batch):
                     if isinstance(shown, str) and _PACKAGE_INSTALL.match(shown):
                         return "tool missing in the stand"
                     return "unexpected Codex command approval"
@@ -586,7 +799,7 @@ def _core_approval(screen: Screen, step: str, rule_id: Callable[[], str] | None 
             except ValueError:
                 return "unreadable Codex MCP approval arguments"
         required = expected[1]
-        if step == "#rule":
+        if step is scenario.RULE:
             current = rule_id() if rule_id else ""
             if not current:
                 return ""  # the hook's new rule may not be in the API view yet
@@ -598,6 +811,50 @@ def _core_approval(screen: Screen, step: str, rule_id: Callable[[], str] | None 
         return ""
 
     return check
+
+
+def _local_provider_args(tool: str, endpoint: str, env: dict[str, str], space: Space, folder: Path,
+                         policy: core_mcp.Plan | None) -> list[str]:
+    url = urlsplit(endpoint)
+    if (url.scheme != "http" or url.hostname != "127.0.0.1" or url.port is None or url.path != "/v1"
+            or url.username is not None or url.query or url.fragment):
+        raise ValueError("the offline model must use a loopback HTTP endpoint")
+    env.update(HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9",
+               ALL_PROXY="http://127.0.0.1:9", NO_PROXY="127.0.0.1,localhost")
+    if tool == "codex":
+        return ["-c", 'model_provider="sp_stub"', "-c", 'model_providers.sp_stub.name="local stub"',
+                "-c", f'model_providers.sp_stub.base_url={json.dumps(endpoint)}',
+                "-c", 'model_providers.sp_stub.wire_api="responses"']
+    if policy is None or folder.resolve().parent != space.root.resolve():
+        raise ValueError("the offline core fixture must be inside the scratch workspace")
+    fixture = [str(Path(core_mcp.__file__).resolve()), str(policy.policy), str(policy.trace), str(folder.resolve())]
+    key = "sp-local-model-test-credential"
+    env["ANTHROPIC_API_KEY"] = key
+    if tool == "claude-code":
+        path = folder / ".mcp.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["mcpServers"]["slightly-parallel"]["args"] = fixture
+        path.write_text(json.dumps(config), encoding="utf-8")
+        profile = space.home / ".claude.json"
+        settings = json.loads(profile.read_text(encoding="utf-8"))
+        settings["customApiKeyResponses"] = {"approved": [key[-20:]], "rejected": []}
+        profile.write_text(json.dumps(settings), encoding="utf-8")
+        env.update(ANTHROPIC_BASE_URL=endpoint.removesuffix("/v1"), DISABLE_TELEMETRY="1",
+                   CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1")
+        return ["--strict-mcp-config", "--tools", "", "--model", "claude-sonnet-4-5",
+                "--allowedTools", "mcp__slightly-parallel"]
+    path = folder / "opencode.json"
+    config = json.loads(path.read_text(encoding="utf-8"))
+    mcp = config["mcp"]["slightly-parallel"]
+    mcp["command"] = [mcp["command"][0], *fixture]
+    model = "anthropic/claude-sonnet-4-5"
+    config.update(provider={"anthropic": {"options": {"baseURL": endpoint}}},
+                  enabled_providers=["anthropic"], autoupdate=False, model=model, small_model=model,
+                  permission={"*": "deny", "slightly-parallel_*": "allow"})
+    path.write_text(json.dumps(config), encoding="utf-8")
+    env["OPENCODE_DISABLE_MODELS_FETCH"] = "1"
+    return ["--model", model]
+
 
 def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, model: str, home: Path,
           seconds: int, *, core: bool = False, one_turn: bool = False,
@@ -611,7 +868,7 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
     env = space.env()
     if not report.add(stage, "the CLI has a login", bool(offline_provider or give_login(tool, home, space, env))):
         return None
-    if WINDOWS and isinstance(tool, OpenCode):
+    if (one_turn or WINDOWS or offline_provider) and isinstance(tool, OpenCode):
         seed = os.environ.get("SP_OPENCODE_SDK_SEED")
         try:
             tool.prepare_interactive(space, folder, env, sdk_seed=Path(seed) if seed is not None else None)
@@ -626,7 +883,7 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
             report.add(stage, "L1 the pinned OpenCode plugin is ready", False, type(error).__name__)
             return None
 
-    if one_turn and tool.name == "claude-code":
+    if (one_turn or offline_provider) and tool.name == "claude-code":
         # Setup made this scratch project. The full PTY tests exercise the
         # first-run dialogs, so the one-turn check can start at the composer.
         profile = space.home / ".claude.json"
@@ -648,7 +905,7 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
     reply = f"sp-reply-{marker}"
     prompt = f"Reply with exactly {reply} on one line. Do not use any tools."
     title = f"sp-task-{marker}"
-    opencode_core_task = core and not one_turn and tool.name == "opencode"
+    opencode_core_task = core and not one_turn and not offline_provider and tool.name == "opencode"
     task_fields = {"title": title, "description": "Verify the disposable calculator task is recorded.",
                    "status": "agent", "tags": ["ag_followup"]}
     task_prompt = (f"#task {title}. Use the Slightly Parallel write_entry tool with lens task. "
@@ -656,11 +913,12 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
     if one_turn:
         prompt = f"{task_prompt} After creating it, reply with exactly {reply} on one line."
     chosen = model_for(tool.name, model)
-    args = {"claude-code": ["claude", "--session-id", tool.session, "--mcp-config", ".mcp.json",
-                            "--allowedTools", *getattr(tool, "ALLOWED", ())],
+    args = {"claude-code": ["claude", "--session-id", tool.session, "--mcp-config", ".mcp.json"],
             "codex": codex_pty_args(),
             "opencode": ["opencode"]}[tool.name]
-    if chosen:
+    if tool.name == "claude-code" and not offline_provider:
+        args += ["--allowedTools", *getattr(tool, "ALLOWED", ())]
+    if chosen and (not offline_provider or tool.name == "codex"):
         args += ["--model", chosen]
     if tool.name == "codex":
         args += ["-c", "disable_paste_burst=true"]
@@ -668,9 +926,12 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
     workspace_shell = WINDOWS and core and tool.name == "codex"
     workspace_reads: tuple[str, ...] = ()
     project_contract = folder / "SLIGHTLY-PARALLEL.md"
-    if core and tool.name == "codex":
+    guarded_codex = core and tool.name == "codex"
+    if core and (guarded_codex or offline_provider):
         policy = core_mcp.Plan(space.root)
         policy.start("hello")
+    if guarded_codex:
+        assert policy is not None
         script = Path(core_mcp.__file__).resolve()
         prefix = "mcp_servers.slightly-parallel"
         args += ["-c", f'{prefix}.args={json.dumps([str(script), str(policy.policy), str(policy.trace)])}',
@@ -686,11 +947,10 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
             args += ["--cd", project, "-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="on-request"',
                      "-c", "sandbox_workspace_write.network_access=false",
                      "-c", f"sandbox_workspace_write.writable_roots={json.dumps([project])}"]
+    env.update(tool.extra_env())
     if offline_provider:
-        args += ["-c", 'model_provider="sp_stub"', "-c", 'model_providers.sp_stub.name="local stub"',
-                 "-c", f'model_providers.sp_stub.base_url={json.dumps(offline_provider)}',
-                 "-c", 'model_providers.sp_stub.wire_api="responses"']
-    screen = Screen(args, folder, {**env, **tool.extra_env()}, trace=space.root / f"terminal-{tool.name}-{marker}.log",
+        args += _local_provider_args(tool.name, offline_provider, env, space, folder, policy)
+    screen = Screen(args, folder, env, trace=space.root / f"terminal-{tool.name}-{marker}.log",
                     reply_to_kitty_query=tool.name != "claude-code",
                     columns=WINDOWS_CORE_APPROVAL_COLUMNS if workspace_shell else COLS)
 
@@ -711,7 +971,7 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
     def cards() -> list[dict]:
         return rows(get(space, f"/api/tasks?project={code}"), "tasks")
 
-    attempted: set[str] = set()
+    attempted: set[scenario.Step] = set()
     blocked_by = "interactive setup did not establish a captured session and task"
     try:
         answered: list[str] = []
@@ -720,7 +980,7 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
         report.notes[f"{stage} onboarding"] = answered
         if not ready:
             screen.save_frame("startup failed")
-        detail = "" if ready else _startup_failure(screen)
+        detail = "" if ready else _startup_failure(screen, tool.name)
         failure_class = PROVIDER_ACCOUNT_FAILURE_CLASSES.get(provider_account_error(detail), "unclassified")
         if not report.add(stage, "L1 CLI composer", ready, detail, failure_class=failure_class):
             return None
@@ -745,7 +1005,7 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
                            if agent.startswith(tool.id_prefix) and _recorded_turn(chat, prompt, reply)]
             return bool(captured)
 
-        approve_hello = _core_approval(screen, "hello", read_commands=workspace_reads)
+        approve_hello = _core_approval(screen, read_commands=workspace_reads) if guarded_codex else lambda: ""
         error = (_wait_for_turn(screen, find_chat, seconds, approval=lambda: policy_error() or approve_hello()) if policy
                  else _wait_for_turn(screen, find_chat, seconds))
         if not report.add(stage, "the chat contains the exact prompt and final reply in one turn",
@@ -782,7 +1042,7 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
                     task_prompt += " Do not call any other tool. Reply with only the returned task ID."
                 else:
                     task_prompt += " Report the task ID."
-            attempted.add("#task")
+            attempted.add(scenario.TASK)
             if not type_prompt(task_prompt, "#task"):
                 return None
 
@@ -791,7 +1051,8 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
                     approve_task_write()
                 return policy_complete() and bool(_last_reply(chat, task_prompt))
 
-            approve_task = _core_approval(screen, "#task", read_commands=workspace_reads)
+            approve_task = (_core_approval(screen, scenario.TASK, read_commands=workspace_reads)
+                            if guarded_codex else lambda: "")
             error = (_wait_for_turn(screen, find_task_turn, seconds, approval=lambda: policy_error() or approve_task()) if policy
                      else _wait_for_turn(screen, find_task_turn, seconds))
             if error == "turn timed out" and tool.name == "opencode":
@@ -817,81 +1078,33 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
         if core:
             state = scenario.State(code, folder, tool)
             state.agent, state.task = agent, task
+            context = _CoreContext(space, state, project_contract, bool(offline_provider))
             for step in scenario.CORE:
-                name, _, check = step
-                if name == "#task":
+                name = step.label
+                if step is scenario.TASK:
                     continue
-                attempted.add(name)
-                message = _operator_core_prompt(space, state, step)
-                approval = None
+                attempted.add(step)
+                turn = _core_plan(context, step, workspace_reads, guarded=policy is not None)
+                message = turn.prompt
+                approval: Callable[[], str] | None = None
                 confirmed: set[str | tuple] = set()
-                command = ""
                 if policy:
-                    offline_command = ""
-                    contract_read = ""
-                    read_commands = workspace_reads
-                    rule = None
-                    calls = []
-                    if name == "a plain request":
-                        if workspace_shell:
-                            calc = _powershell_path(_workspace_file(folder, "calc.py"))
-                            offline_command = f"Get-Content -LiteralPath {calc}"
-                            contract_read = f"Get-Content -LiteralPath {_powershell_path(project_contract)}"
-                            command = core_mcp.EDIT_POWERSHELL.format(path=calc)
-                            message += (f" Read the file with `{offline_command}`, then run `{command}`."
-                                        " If the sandbox refuses the operation, ask once to run that exact command."
-                                        " This is an edit-only turn. The tests and commit follow later.")
-                        elif offline_provider:
-                            offline_command = core_mcp.OFFLINE_EDIT
-                    elif name == "#rule":
-                        rule = {"project": code, "agent": agent, "before": [
-                            row["id"] for row in scenario.listed(space, "/api/rules", "rules", state)
-                        ]}
-                        calls = [["interpret", {"$rule_id": {"lens": "rule", "text": RULE_INTERPRETATION}}]]
-                        message += f' Call interpret with only lens, the new rule ID and text "{RULE_INTERPRETATION}".'
-                    elif name == "the work":
-                        if workspace_shell:
-                            tests = _powershell_path(_workspace_file(folder, "test_calc.py"))
-                            offline_command = core_mcp.TESTS_POWERSHELL.format(path=tests)
-                            read_commands += _windows_read_commands(folder, "test_calc.py")
-                        elif offline_provider:
-                            offline_command = core_mcp.OFFLINE_TESTS
-                        git = (f"git -c core.hooksPath=NUL -c protocol.allow=never -c commit.gpgsign=false -C {_powershell_path(folder)}"
-                               if workspace_shell else "git")
-                        command = (f"{git} add calc.py test_calc.py && {git} commit -m 'Add calculator tests' "
-                                   f"-m 'Task: {state.task}' -m 'Agent: {state.agent}'")
-                        message = _codex_work_prompt(message, command, offline_command, project_contract)
-                    elif name == "#decision":
-                        fields = {"decision": scenario.DECISION_TEXT, "weight": "normal"}
-                        arguments = {"lens": "decision", "project": code, "fields": fields}
-                        calls = [["write_entry", arguments]]
-                        message += " Call write_entry with exactly this JSON argument: " + json.dumps(arguments) + "."
-                    elif name == "#scan":
-                        calls = [[method, {**arguments, "project": code}]
-                                 for method, arguments in core_mcp.requests_for_scan()]
-                        if workspace_shell:
-                            scan = _windows_scan_command(folder)
-                            read_commands += (scan, scan.removesuffix(" -Raw"))
-                            if offline_provider:
-                                offline_command = scan
-                    elif name == "#sp":
-                        calls = [["checkup", {}]]
-                        message += " Call checkup with no arguments once. Report its result in chat."
-                    elif name == "#done":
-                        fields = {"id": task, "summary": "Added subtraction and tests for both calculator operations."}
-                        calls = [["task_done", {}], ["task_report", fields]]
-                        message += (" Call task_done with no arguments once, then task_report with exactly "
-                                    + json.dumps(fields) + ". No other MCP calls. Summarize the result in chat.")
-                    policy.start(name, calls, rule=rule, shell=tuple(filter(None, (offline_command, contract_read, command))))
+                    turn.start(policy, name)
+                    approval = policy_error
+                if guarded_codex:
+                    command_approval = _core_approval(screen, step, command=turn.command,
+                                                      offline_command=turn.offline_command,
+                                                      read_commands=turn.reads, confirmed=confirmed)
 
-                    command_approval = _core_approval(screen, name, command=command, offline_command=offline_command,
-                                                      read_commands=read_commands, confirmed=confirmed)
-
-                    def approval(command_approval=command_approval):
+                    def check_approval(command_approval=command_approval):
                         return policy_error() or command_approval()
-                elif tool.name == "opencode":
-                    def approval():
+
+                    approval = check_approval
+                elif tool.name == "opencode" and not policy:
+                    def check_opencode_approval():
                         return _opencode_permission_failure(screen)
+
+                    approval = check_opencode_approval
 
                 if not type_prompt(message, name):
                     if _recover_core_composer(screen, tool.name, "prompt paint timed out"):
@@ -913,20 +1126,20 @@ def smoke(space: Space, report: Report, code: str, folder: Path, tool: Tool, mod
                     blocked_by = f"{name}: {error}" if error in _PROVIDER_TURN_FAILURES else f"{name}: terminal did not recover an empty composer"
                     break
                 state.said.append(_last_reply(chat, message))
-                if name == "#scan":
+                if step is scenario.SCAN:
                     scenario.after_scan(space, report, stage, state, soft=True)
-                elif name == "#sp":
+                elif step is scenario.SP:
                     scenario.after_sp(space, report, stage, state, soft=True)
-                elif check is scenario.after_work and policy:
-                    check(space, report, stage, state, codex_git_approval=_approval_command(command) in confirmed)
+                elif step is scenario.WORK and guarded_codex:
+                    scenario.after_work(space, report, stage, state, codex_git_approval=_approval_command(turn.command) in confirmed)
                 else:
-                    check(space, report, stage, state)
+                    step.check(space, report, stage, state)
     finally:
         screen.close()
         if core:
-            for name, _, _ in scenario.CORE:
-                if name not in attempted:
-                    report.add(stage, f"{name}: blocked", False, blocked_by)
+            for step in scenario.CORE:
+                if step not in attempted:
+                    report.add(stage, f"{step.label}: blocked", False, blocked_by)
     added = new_task_rows(space, code, existing)
     ok = len(added) == 1 and added[0].get("id") == task
     if report.add(stage, "exactly one task reaches the board under the same agent", ok, str(added)[:1000]):

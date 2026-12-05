@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest'
+import { beforeAll, describe, expect, it } from 'vitest'
+import { DICTS, loadDictionaries } from './index'
 
 /**
  * Every text the code passes to t(), tn() or tc() has a Russian entry in its
@@ -10,13 +11,12 @@ const sources = import.meta.glob<string>(['../**/*.ts', '../**/*.tsx', '!../**/*
   eager: true, query: '?raw', import: 'default',
 })
 const files = import.meta.glob<Record<string, unknown>>('./ru/*.json', { eager: true, import: 'default' })
-const DICTS: Record<string, Record<string, unknown>> = Object.fromEntries(
-  Object.entries(files).map(([p, d]) => [p.replace(/^.*\/(\w+)\.json$/, '$1'), d]),
-)
-const COMMON = DICTS.common ?? {}
+// Use the same area mapping as the app. The release builder runs this
+// suite again on the filtered sources, where preview dictionaries are absent.
+beforeAll(loadDictionaries)
 
-const IMPORT = /import\s*\{([^}]*)\}\s*from\s*['"](?:\.\.?\/)+i18n(?:\/scope\/(\w+))?['"]/
-const SCOPED = /import\s*\{([^}]*)\}\s*from\s*['"](?:\.\.?\/)+i18n\/scope\/(\w+)['"]/
+const IMPORT = /import\s*\{([^}]*)\}\s*from\s*['"](?:\.\.?\/)+i18n(?:\/scope\/(\w+))?['"]/g
+
 
 function unescape(s: string): string {
   return s.replace(/\\(['"`\\])/g, '$1').replace(/\\n/g, '\n')
@@ -50,17 +50,21 @@ function keysIn(src: string, spec: string): string[] {
   return keys
 }
 
+function* scopedKeys(src: string) {
+  for (const [, spec, area] of src.matchAll(IMPORT)) {
+    for (const key of keysIn(src, spec)) yield { area, key }
+  }
+}
+
 describe('the Russian dictionary', () => {
   it('has an entry for every t(), tn() and tc() text in the code, in its area or common', () => {
+    const common = DICTS.common ?? {}
     const missing: string[] = []
     for (const [file, src] of Object.entries(sources)) {
-      // The scope import names the area; a plain `from '../i18n'` (locale, setLang) may come first.
-      const imp = src.match(SCOPED) ?? src.match(IMPORT)
-      if (!imp) continue
-      const own = imp[2] ? DICTS[imp[2]] ?? {} : {}
-      for (const key of keysIn(src, imp[1])) {
+      for (const { area, key } of scopedKeys(src)) {
+        const own = DICTS[area] ?? {}
         const bare = key.includes('|') ? key.slice(key.indexOf('|') + 1) : key
-        if (!(key in own) && !(key in COMMON) && !(bare in own) && !(bare in COMMON)) {
+        if (!(key in own) && !(key in common) && !(bare in own) && !(bare in common)) {
           missing.push(`${file.replace('../', 'src/')}: ${key.slice(0, 80)}`)
         }
       }
@@ -68,17 +72,31 @@ describe('the Russian dictionary', () => {
     expect(missing, `${missing.length} texts without a Russian entry`).toEqual([])
   })
 
+  it('tracks each translation alias in its imported area', () => {
+    const src = `
+      import { t as shellText } from '../i18n/scope/shell'
+      import { t } from '../i18n/scope/system'
+      shellText('Shell example')
+      t('System example')
+    `
+    expect([...scopedKeys(src)]).toEqual([
+      { area: 'shell', key: 'Shell example' },
+      { area: 'system', key: 'System example' },
+    ])
+  })
+
   it('gives a plural entry its three forms', () => {
-    const bad = Object.values(DICTS).flatMap((d) => Object.entries(d)).filter(([, v]) => v && typeof v === 'object'
+    const bad = Object.values(files).flatMap((d) => Object.entries(d)).filter(([, v]) => v && typeof v === 'object'
       && !['one', 'few', 'many'].every((k) => typeof (v as Record<string, unknown>)[k] === 'string'))
     expect(bad.map(([k]) => k)).toEqual([])
   })
 
   it('keeps a key in common.json out of the area files, so one word reads one way', () => {
     const twice: string[] = []
-    for (const [area, d] of Object.entries(DICTS)) {
-      if (area === 'common') continue
-      for (const k of Object.keys(d)) if (k in COMMON) twice.push(`${area}: ${k}`)
+    const common = DICTS.common ?? {}
+    for (const [path, d] of Object.entries(files)) {
+      if (path === './ru/common.json') continue
+      for (const k of Object.keys(d)) if (k in common) twice.push(`${path}: ${k}`)
     }
     expect(twice).toEqual([])
   })

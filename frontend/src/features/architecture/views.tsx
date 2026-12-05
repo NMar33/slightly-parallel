@@ -11,7 +11,7 @@ import {
   type Change, type Entity, type Model, type PathNode, type ScanAnswer,
   fmtDate, groupTone, splitSymbol,
 } from './ledger'
-import { ChangeLine, CoverageRibbon, OpMark, PathBits, TypeChip } from './ledgerParts'
+import { ChangeLine, CoverageRibbon, OpMark, TypeChip } from './ledgerParts'
 import { t, tn } from '../../i18n/scope/system'
 
 /**
@@ -237,36 +237,15 @@ function EntityDetail({ e, m, onScan }: { e: Entity; m: Model; onScan: (id: stri
 // stream
 // ---------------------------------------------------------------------------
 
-type Row =
-  | { kind: 'scan'; key: string; date: string; scan: ScanAnswer }
-  | { kind: 'loose'; key: string; date: string; changes: Change[] }
-
 function StreamView({ m }: { m: Model }) {
   const [onlyAnswered, setOnlyAnswered] = useState(false)
   const [group, setGroup] = useState('')
   const [drawer, setDrawer] = useState<{ lens: string; id: string } | null>(null)
 
-  const rows = useMemo<Row[]>(() => {
-    const looseByDate = new Map<string, Change[]>()
-    for (const c of m.loose) {
-      const list = looseByDate.get(c.created_date) ?? []
-      list.push(c)
-      looseByDate.set(c.created_date, list)
-    }
-    const out: Row[] = [
-      ...m.scans.map((s) => ({ kind: 'scan' as const, key: s.id, date: s.date, scan: s })),
-      ...[...looseByDate.entries()].map(([date, changes]) => ({ kind: 'loose' as const, key: `loose-${date}`, date, changes })),
-    ]
-    return out.sort((a, b) => b.date.localeCompare(a.date))
-  }, [m])
-
   const keep = (c: Change) => !group || c.group === group
-  const visible = rows.filter((r) => {
-    if (r.kind === 'loose') return r.changes.some(keep)
-    if (onlyAnswered && !r.scan.answered) return false
-    if (group) return r.scan.changes.some(keep)
-    return true
-  })
+  const visible = m.scans.filter((scan) =>
+    (!onlyAnswered || scan.answered) && (!group || scan.changes.some(keep)),
+  )
 
   let lastDate = ''
   return (
@@ -293,22 +272,18 @@ function StreamView({ m }: { m: Model }) {
       </section>
 
       <div className="flex flex-col gap-6 min-w-0">
-        {visible.map((r) => {
-          const head = r.date !== lastDate
-          lastDate = r.date
+        {visible.map((scan) => {
+          const head = scan.date !== lastDate
+          lastDate = scan.date
           return (
-            <div key={r.key} className="flex flex-col gap-4 min-w-0">
+            <div key={scan.id} className="flex flex-col gap-4 min-w-0">
               {head && (
                 <div className="flex items-center gap-8 pt-6">
-                  <span className="text-11 font-mono text-tertiary">{fmtDate(r.date)}</span>
+                  <span className="text-11 font-mono text-tertiary">{fmtDate(scan.date)}</span>
                   <span className="flex-1 border-t border-border-subtle" />
                 </div>
               )}
-              {r.kind === 'loose' ? (
-                <LooseCard changes={r.changes.filter(keep)} />
-              ) : (
-                <ScanCard s={r.scan} keep={keep} filtering={Boolean(group)} onOpen={() => setDrawer({ lens: 'scans', id: r.scan.id })} />
-              )}
+              <ScanCard s={scan} keep={keep} filtering={Boolean(group)} onOpen={() => setDrawer({ lens: 'scans', id: scan.id })} />
             </div>
           )
         })}
@@ -349,29 +324,6 @@ function ScanCard({ s, keep, filtering, onOpen }: { s: ScanAnswer; keep: (c: Cha
       {!filtering && s.checked.length > 0 && (
         <div className="text-10 font-mono text-tertiary">{t('checked, no change:')} {s.checked.map((g) => t(g)).join(' · ')}</div>
       )}
-    </section>
-  )
-}
-
-function LooseCard({ changes }: { changes: Change[] }) {
-  if (changes.length === 0) return null
-  return (
-    <section className="rounded-card border border-border-subtle bg-surface px-14 py-10 flex flex-col gap-6 min-w-0">
-      <div className="flex items-baseline gap-8">
-        <span className="text-10 font-mono text-tertiary uppercase tracking-wide">{t('without a scan')}</span>
-        <span className="text-10 font-mono text-tertiary">{changes.length}</span>
-      </div>
-      <ul className="flex flex-col">
-        {changes.map((c) => (
-          <li key={c.id} className="flex items-baseline gap-8 flex-wrap min-w-0 py-2">
-            <OpMark op={c.op} />
-            <TypeChip type={c.type} group={c.group} />
-            <span className={`text-12 text-primary ${c.op === 'remove' ? 'line-through opacity-70' : ''}`}>{c.name}</span>
-            {c.note && <span className="text-11 text-secondary min-w-0 truncate">— {c.note}</span>}
-            <span className="ml-auto"><PathBits paths={c.path} limit={1} /></span>
-          </li>
-        ))}
-      </ul>
     </section>
   )
 }

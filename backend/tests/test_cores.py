@@ -4,6 +4,8 @@ routers/cores.py), their notes, links, tracking and the hook's notice."""
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -51,6 +53,68 @@ def test_a_core_needs_a_project_a_name_and_a_known_type(client: TestClient) -> N
     assert client.post("/api/cores", json={"project": "ALPHA", "name": "", "type": "feature", "text": "t"}).status_code == 422
     assert client.post("/api/cores", json={"project": "nope", "name": "x", "type": "feature", "text": "t"}).status_code == 422
     assert client.post("/api/cores", json={"project": "ALPHA", "name": "x" * 61, "type": "feature", "text": "t"}).status_code == 422
+
+
+def test_core_create_accepts_null_anchors(client: TestClient) -> None:
+    created = _core(client, anchors=None)
+    assert created["existing"] is False
+    detail = client.get(f"/api/cores/{created['core']['id']}").json()
+    assert detail["links"] == []
+
+
+@pytest.mark.parametrize(("invalid", "reason"), [
+    ({"anchors": ["src/a.py", "/outside.txt"]}, "an anchor is a path inside the project"),
+    ({"anchors": "src/a.py"}, "anchors must be a list of strings"),
+    ({"anchors": 5}, "anchors must be a list of strings"),
+    ({"anchors": ["src/a.py", 5]}, "anchors must be a list of strings"),
+    ({"task_id": "tk_missing"}, "task not found"),
+    ({"text": "x" * (corelib.NOTE_MAX + 1)}, "a note is at most"),
+])
+def test_core_create_validates_all_parts_before_writing(client: TestClient, data_root: Path, invalid: dict, reason: str) -> None:
+    body = {"project": "ALPHA", "name": "Lock order", "type": "feature", "text": "Founding note",
+            "anchors": ["src/a.py", "src/b.py"]}
+    paths = [data_root / name for name in (corelib.CORES_FILE, corelib.EVENTS_FILE, corelib.NOTES_FILE, corelib.LINKS_FILE)]
+    before = [path.read_bytes() if path.exists() else None for path in paths]
+    refused = client.post("/api/cores", json={**body, **invalid})
+    assert refused.status_code == 422 and reason in refused.json()["detail"]
+    assert [path.read_bytes() if path.exists() else None for path in paths] == before
+
+    retry = client.post("/api/cores", json=body)
+    assert retry.status_code == 201 and not retry.json()["existing"]
+    core_id = retry.json()["core"]["id"]
+    got = client.get(f"/api/cores/{core_id}").json()
+    assert [row["target"] for row in got["links"]] == body["anchors"]
+    assert [note["text"] for note in got["notes"]] == [body["text"]]
+
+
+def test_concurrent_core_creates_share_one_live_core(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    store = client.app.state.store
+    barrier = threading.Barrier(2)
+    local = threading.local()
+    read_rows = corelib._rows
+
+    def read_together(store, name):
+        rows = read_rows(store, name)
+        if name == corelib.CORES_FILE and not getattr(local, "read_core", False):
+            local.read_core = True
+            barrier.wait(timeout=5)
+        return rows
+
+    monkeypatch.setattr(corelib, "_rows", read_together)
+    body = {"project": "ALPHA", "name": "Lock order", "type": "feature", "text": "Founding note",
+            "anchors": ["src/a.py"]}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(corelib.create, store, body)
+        second = pool.submit(corelib.create, store, {**body, "name": "  LOCK ORDER  "})
+        replies = [first.result(), second.result()]
+
+    assert sorted(reply["existing"] for reply in replies) == [False, True]
+    core_id = replies[0]["core"]["id"]
+    assert replies[1]["core"]["id"] == core_id
+    for ledger in (corelib.CORES_FILE, corelib.EVENTS_FILE, corelib.NOTES_FILE, corelib.LINKS_FILE):
+        rows = read_rows(store, ledger)
+        assert len(rows) == 1
+        assert rows[0]["id" if ledger == corelib.CORES_FILE else "core_id"] == core_id
 
 
 def test_notes_tell_the_operator_from_the_agent_and_approval_keeps_the_author(client: TestClient) -> None:
@@ -165,6 +229,19 @@ def test_the_hook_names_the_tracked_cores_and_knows_the_commands(data_root: Path
     assert "cores tracked" not in mod.format_signals(cap.open_turn("second"))   # the first turn and refreshes only
 
 
+@pytest.mark.parametrize(("target", "detail"), [
+    ("missing-turn", "message is <agent_id>#<turn> or <agent_id>#<turn>/reply"),
+    (f"{AGENT}#other#4", "a message link must name a message of this chat"),
+    ("cc-other#4", "a message link must name a message of this chat"),
+])
+def test_message_links_validate_the_reference_on_the_server(client: TestClient, target: str, detail: str) -> None:
+    cid = _core(client)["core"]["id"]
+    r = client.post(f"/api/cores/{cid}/links", json={"agent_id": AGENT, "kind": "message", "target": target})
+    assert r.status_code == 422
+    assert r.json()["detail"] == detail
+    assert not any(link["kind"] == "message" for link in client.get(f"/api/cores/{cid}").json()["links"])
+
+
 def test_the_mcp_tools_reach_the_routes(data_root: Path, monkeypatch) -> None:
     from backend import mcp as mcp_mod
 
@@ -188,7 +265,7 @@ def test_the_mcp_tools_reach_the_routes(data_root: Path, monkeypatch) -> None:
     tr.call("cores", {})
     tr.call("core_new", {"name": "Capture", "type": "capability", "text": "#core-new capture", "anchors": ["a.py", ""]})
     tr.call("core_note", {"id": "cr_1", "comment": "stdin", "kind": "auto", "task_id": "tk_1"})
-    tr.call("core_attach", {"id": "cr_1", "turn": 4, "task_id": "tk_1"})
+    tr.call("core_attach", {"id": "cr_1", "message": f"{AGENT}#4", "task_id": "tk_1"})
     tr.call("core_off", {"id": "cr_1"})
     paths = [(m, p) for m, p, _ in tr.api.calls]
     assert paths == [("GET", "/api/cores?project=ALPHA"), ("POST", "/api/cores"), ("POST", "/api/cores/cr_1/notes"),

@@ -29,8 +29,10 @@ import sys
 import time as _real_time
 import types
 import zlib
+from collections.abc import Sequence
+from importlib.machinery import ModuleSpec
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, cast
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -117,7 +119,7 @@ class _FakeTime(types.ModuleType):
 
 
 FAKE_TIME = _FakeTime("time")
-FAKE_DT_MOD = types.ModuleType("datetime")
+FAKE_DT_MOD: Any = types.ModuleType("datetime")
 FAKE_DT_MOD.__dict__.update(_real_dt_mod.__dict__)
 FAKE_DT_MOD.datetime = FakeDT
 FAKE_DT_MOD.date = FakeDate
@@ -133,7 +135,7 @@ _REAL_TIME_MODULES = {
 }
 
 
-def patch_clock(prefixes: tuple[str, ...] = ("backend",), extra: list[types.ModuleType] = ()) -> int:
+def patch_clock(prefixes: tuple[str, ...] = ("backend",), extra: Sequence[types.ModuleType] = ()) -> int:
     n = 0
     mods = [m for name, m in list(sys.modules.items())
             if m is not None and name.split(".")[0] in prefixes]
@@ -141,17 +143,17 @@ def patch_clock(prefixes: tuple[str, ...] = ("backend",), extra: list[types.Modu
     for mod in mods:
         d = getattr(mod, "__dict__", {})
         if d.get("datetime") is _RealDT:
-            mod.datetime = FakeDT
+            cast(Any, mod).datetime = FakeDT
             n += 1
         elif d.get("datetime") is _real_dt_mod:
-            mod.datetime = FAKE_DT_MOD
+            cast(Any, mod).datetime = FAKE_DT_MOD
             n += 1
         if d.get("date") is _RealDate:
-            mod.date = FakeDate
+            cast(Any, mod).date = FakeDate
         if d.get("_dt") is _real_dt_mod:
-            mod._dt = FAKE_DT_MOD
+            cast(Any, mod)._dt = FAKE_DT_MOD
         if d.get("time") is _real_time and getattr(mod, "__name__", "") not in _REAL_TIME_MODULES:
-            mod.time = FAKE_TIME
+            cast(Any, mod).time = FAKE_TIME
     return n
 
 
@@ -460,8 +462,8 @@ class Sim:
             except Exception:  # noqa: BLE001
                 pass
         # The capture core, exactly as the hooks load it.
-        spec = importlib.util.spec_from_file_location(
-            "sp_capture", REPO / "scripts" / "hooks" / "capture.py")
+        spec = cast(ModuleSpec, importlib.util.spec_from_file_location(
+            "sp_capture", REPO / "scripts" / "hooks" / "capture.py"))
         self.capture = importlib.util.module_from_spec(spec)
         sys.modules["sp_capture"] = self.capture
         spec.loader.exec_module(self.capture)  # type: ignore[union-attr]
@@ -478,7 +480,7 @@ class Sim:
         seeded.token_hex = lambda n=32: ids.randbytes(n).hex()
         for name, mod in list(sys.modules.items()):
             if name.split(".")[0] == "backend" and getattr(mod, "secrets", None) is secrets:
-                mod.secrets = seeded
+                cast(Any, mod).secrets = seeded
 
         self.app = create_app(data_root=self.root, watch=False, run_monitor=False)
         # The operator's writes carry the operator's cookie, as a page's do.
@@ -582,9 +584,9 @@ class Chat:
         sim.chats[self.agent_id] = self
 
     def turn(self, at: _RealDT, user: str, agent: str, minutes: float = 6,
-             commits: list[tuple[float, str, Callable[[Repo], None]]] = (),
-             actions: list[tuple[float, Callable[[], None]]] = (),
-             helpers: list[tuple[float, float]] = (), skills: list[str] = (),
+             commits: Sequence[tuple[float, str, Callable[[Repo], None]]] = (),
+             actions: Sequence[tuple[float, Callable[[], None]]] = (),
+             helpers: Sequence[tuple[float, float]] = (), skills: Sequence[str] = (),
              dirty: Callable[[Repo], None] | None = None) -> _RealDT:
         """Schedule one turn. ``commits`` and ``actions`` are (minute offset,
         …) inside the turn; ``helpers`` are (start offset, length) in minutes.
@@ -617,7 +619,7 @@ class Chat:
 
         def close() -> None:
             if dirty is not None:
-                dirty(self.repo)
+                dirty(cast(Repo, self.repo))
             # The agent's activity: a message or tool result every few minutes.
             pts, t = [], at
             while t < end:

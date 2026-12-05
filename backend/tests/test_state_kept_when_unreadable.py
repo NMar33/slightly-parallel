@@ -1,5 +1,5 @@
 """A timer file that is there and cannot be read is never taken as empty and
-written back (P17, docs/testing.md case 6).
+written back (P17, the test suite case 6).
 
 On Windows a file another program holds open without sharing (an editor, a
 backup tool, an antivirus scan) cannot be read for a moment. ``modes()``

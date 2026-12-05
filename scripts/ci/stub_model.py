@@ -41,6 +41,7 @@ def _events(model: str, message_id: str, block: dict, delta: dict, stop: str) ->
 
 class Handler(LoggedStubHandler):
     interactive = False
+    core = None
     def do_GET(self) -> None:
         self._note({"method": "GET", "path": self.path})
         self.send_response(404)
@@ -57,9 +58,13 @@ class Handler(LoggedStubHandler):
             return self._json({"input_tokens": 10})
         model = str(req.get("model") or "")
         marker = uuid4().hex
-        tool = stub_agent_turn.choose(req.get("messages") or [], tools) if self.interactive else (
-            (WRITE, DECISION) if WRITE in tools and not results else None
-        )
+        messages = req.get("messages") or []
+        if self.core:
+            tool = self.core(messages, tools)
+        elif self.interactive:
+            tool = stub_agent_turn.choose(messages, tools)
+        else:
+            tool = (WRITE, DECISION) if WRITE in tools and not results else None
         if tool:
             name, arguments = tool
             block = {"type": "tool_use", "id": "toolu_" + marker, "name": name, "input": {}}
@@ -68,7 +73,10 @@ class Handler(LoggedStubHandler):
             stop = "tool_use"
         else:
             block = {"type": "text", "text": ""}
-            reply = stub_agent_turn.REPLY if self.interactive else REPLY
+            if self.core:
+                reply = self.core.reply(messages)
+            else:
+                reply = stub_agent_turn.REPLY if self.interactive else REPLY
             delta = {"type": "text_delta", "text": reply}
             whole = {"type": "text", "text": reply}
             stop = "end_turn"
@@ -92,8 +100,8 @@ class Handler(LoggedStubHandler):
         self.wfile.write(body)
 
 
-def serve(port: int, log_file: str, *, interactive: bool = False) -> ThreadingHTTPServer:
-    handler = type("MessagesHandler", (Handler,), {"log_file": log_file, "interactive": interactive})
+def serve(port: int, log_file: str, *, interactive: bool = False, core=None) -> ThreadingHTTPServer:
+    handler = type("MessagesHandler", (Handler,), {"log_file": log_file, "interactive": interactive, "core": core})
     return ThreadingHTTPServer(("127.0.0.1", port), handler)
 
 

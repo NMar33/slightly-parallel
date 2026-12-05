@@ -316,7 +316,7 @@ function QueryLook(c: Ctx & { builder?: boolean }) {
         </span>
       </div>
       <div className="flex items-start gap-8 flex-wrap">
-        <div className="relative flex-1 min-w-[320px]">
+        <div className="relative flex-1 min-w-[min(320px,100%)]">
           <label className={`flex items-center gap-6 h-[28px] px-8 rounded-input border bg-surface ${focus ? 'border-brand' : 'border-border-default'}`}>
             <Search size={12} className="text-tertiary" aria-hidden />
             <input ref={input} value={text} spellCheck={false}

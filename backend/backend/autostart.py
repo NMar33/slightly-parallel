@@ -14,7 +14,7 @@ Standard library only: ``sp.py`` loads this file by path, before the
 backend's own environment exists, and the server imports it for the Setup
 and Settings switches. Every file written is listed in ``.sp/autostart.json``
 in the app's folder, so turning a thing off removes exactly what turning it
-on wrote. Server memory for the Setup text: docs/performance.md.
+on wrote. Server memory for the Setup text: docs/running.md.
 """
 
 from __future__ import annotations
@@ -22,9 +22,11 @@ from __future__ import annotations
 import json
 import os
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -57,23 +59,49 @@ def _record_path(root: Path) -> Path:
     return root / ".sp" / "autostart.json"
 
 
+class RecordUnreadable(OSError):
+    """The existing record cannot safely drive a switch."""
+
+
 def _read(root: Path) -> dict[str, list[str]]:
+    path = _record_path(root)
     try:
-        data = json.loads(_record_path(root).read_text(encoding="utf-8"))
-        return {k: [str(p) for p in data.get(k) or []] for k in KINDS}
-    except (OSError, ValueError, AttributeError):
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
         return {k: [] for k in KINDS}
+    except (OSError, ValueError) as exc:
+        raise RecordUnreadable(f"cannot read the autostart record {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise RecordUnreadable(f"cannot read the autostart record {path}: expected an object")
+    record = {}
+    for kind in KINDS:
+        paths = data.get(kind, [])
+        if not isinstance(paths, list) or any(not isinstance(p, str) for p in paths):
+            raise RecordUnreadable(f"cannot read the autostart record {path}: {kind} must be a list of paths")
+        record[kind] = [p for p in paths if p.strip()]
+    return record
 
 
 def _write(root: Path, record: dict[str, list[str]]) -> None:
     path = _record_path(root)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as source:
+            source.write(json.dumps(record, indent=2) + "\n")
+            source.flush()
+            os.fsync(source.fileno())
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def status(root: Path) -> dict[str, Any]:
     """Each kind: on when every file it wrote is still there."""
-    record = _read(root)
+    try:
+        record = _read(root)
+    except RecordUnreadable:
+        record = {k: [] for k in KINDS}
     out: dict[str, Any] = {}
     for kind in KINDS:
         paths = record[kind]
@@ -86,12 +114,22 @@ def status(root: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def _desktop_string(value: str) -> str:
+    return value.replace("\\", "\\\\")
+
+
 def _desktop_arg(arg: str) -> str:
-    """One argument of a .desktop Exec line: quoted, with the four
-    characters the specification escapes inside quotes."""
+    """Quote one Exec argument, then escape it as a desktop-entry string."""
     for ch in ("\\", '"', "`", "$"):
         arg = arg.replace(ch, "\\" + ch)
+    arg = _desktop_string(arg).replace("%", "%%")
     return f'"{arg}"'
+
+
+def desktop_exec(python: str, script: Path, command: str) -> str:
+    # GIO looks up the first token before it expands field codes, even %%.
+    prefix = "/usr/bin/env -- " if "%" in python else ""
+    return f"{prefix}{_desktop_arg(python)} {_desktop_arg(str(script))} {command}"
 
 
 def _desktop_entry(root: Path, python: str, command: str, comment: str, *, hidden: bool) -> str:
@@ -100,9 +138,9 @@ def _desktop_entry(root: Path, python: str, command: str, comment: str, *, hidde
         "Type=Application",
         f"Name={NAME}",
         f"Comment={comment}",
-        f"Exec={_desktop_arg(python)} {_desktop_arg(str(root / 'sp.py'))} {command}",
-        f"Path={root}",
-        f"Icon={root / 'frontend' / 'public' / 'app-icon.png'}",
+        f"Exec={desktop_exec(python, root / 'sp.py', command)}",
+        f"Path={_desktop_string(str(root))}",
+        f"Icon={_desktop_string(str(root / 'frontend' / 'public' / 'app-icon.png'))}",
         "Terminal=false",
         "Categories=Development;",
     ]
@@ -112,7 +150,7 @@ def _desktop_entry(root: Path, python: str, command: str, comment: str, *, hidde
 
 
 def _xdg_config(home: Path) -> Path:
-    env = os.environ.get("XDG_CONFIG_HOME", "")
+    env = os.environ.get("XDG_CONFIG_HOME")
     return Path(env) if env and Path(env).is_absolute() else home / ".config"
 
 
@@ -165,7 +203,11 @@ def _mac_app(app: Path, root: Path, python: str) -> None:
         "CFBundleExecutable": "open-slightly-parallel", "CFBundleShortVersionString": "1.0",
     }))
     launcher = contents / "MacOS" / "open-slightly-parallel"
-    launcher.write_text(f'#!/bin/sh\ncd "{root}" && exec "{python}" "{root / "sp.py"}" open\n', encoding="utf-8")
+    launcher.write_text(
+        f"#!/bin/sh\ncd {shlex.quote(str(root))} && exec "
+        f"{shlex.quote(python)} {shlex.quote(str(root / 'sp.py'))} open\n",
+        encoding="utf-8",
+    )
     launcher.chmod(0o755)
 
 
@@ -229,6 +271,7 @@ def enable(root: Path, kind: str, *, home: Path | None = None, plat: str | None 
     writes the same files: a moved folder or a new Python is picked up."""
     if kind not in KINDS:
         raise ValueError(f"unknown: {kind}")
+    record = _read(root)
     home = home or Path.home()
     python = python or launcher_python(root)
     system = platform_key(plat)
@@ -273,7 +316,6 @@ def enable(root: Path, kind: str, *, home: Path | None = None, plat: str | None 
         else:
             for folder in ("Desktop", "Programs"):
                 written.append(_powershell(windows_shortcut_script(root, python, folder)))
-    record = _read(root)
     record[kind] = written
     _write(root, record)
     return written

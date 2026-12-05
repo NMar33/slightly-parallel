@@ -19,9 +19,11 @@ from typing import Any, Callable, Sequence
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 
+from ..taskreview import REVIEW_QUEUE
 from .. import (archpage, artifactlib, donelib, entry_fields, frontmatter, keeplib, memberships, nowlib, skilllib,
                repomap, thinklib, undolib)
-from ..csvio import rewrite_rows
+from ..csvio import read_rows, rewrite_rows
+from ..refusals import Reasons
 from ..date_utils import InvalidYYMMDD, format_yymm_dd, parse_yymm_dd
 from ..db import ViewStore
 from ..docs_md import build_detail, read_detail, resolve_under
@@ -30,7 +32,7 @@ from ..entities import ENTITIES, Entity
 from ..file_safety import atomic_write
 from .deps import (
     adopt_when_changed, detail_cached, etag_for, frontmatter_cached,
-    get_store, identity_of, json_response, maybe_304, parsed_file, refuse_agent, written_by_agent,
+    get_store, identity_of, json_response, maybe_304, parsed_file, written_by_agent,
 )
 from .integrate import sync_all_rules
 
@@ -153,6 +155,7 @@ FILTERS: dict[str, tuple[FilterSpec, ...]] = {
            repeat=2),
         _AGENT,
         _f("status", "status = ?"),
+        _f("review_queue", REVIEW_QUEUE, flag=True),
         _f("assignee", "assignee = ?"),
         _f("priority", "priority = ?"),
         _f("lane", "lane = ?"),
@@ -278,12 +281,23 @@ _LIBRARY_ENTITIES = {"idea", "note", "prompt"}
 # The read models, the vocabularies filtered views select on and the check
 # that keeps a write inside them live in vocab.py (the doctor and the
 # libraries read them too); this module uses and re-exports them.
-from ..vocab import ENUM_FIELDS, HEADLINE_REQUIRED, READ_MODELS, check_enum_fields  # noqa: E402,F401
+from ..vocab import ENUM_FIELDS, HEADLINE_REQUIRED, READ_MODELS  # noqa: E402,F401
+from ..vocab import enum_problems  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
 # Shared create implementation
 # ---------------------------------------------------------------------------
+
+
+def _not_in_table(ent: Entity, item_id: str) -> HTTPException:
+    return HTTPException(
+        status_code=404,
+        detail=(
+            f"{ent.name} not found in {ent.csv}: {item_id} "
+            "(rows from per-project overlay files are read-only)"
+        ),
+    )
 
 
 def update_entity(
@@ -302,33 +316,52 @@ def update_entity(
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail="send the body as a JSON object")
     refuse_agent_write(ent, body)
-    check_enum_fields(ent.name, body)
+    # A row that is not there is the only reason; no access comes next, and
+    # alone; the rest are named together (tk_90c1ba5f). Asked again in
+    # mutate, under the lock.
+    csv_path = store.data_root / ent.csv
+    if not csv_path.exists():
+        raise HTTPException(status_code=404, detail=f"{ent.csv} not found")
+    current = next((r for r in read_rows(csv_path) if r.get("id") == item_id), None)
+    if current is None:
+        raise _not_in_table(ent, item_id)
+    if written_by_agent(body):
+        ok, line = memberships.may_write_row(store, identity_of(body), str(current.get("project") or ""), ent.name)
+        if not ok:
+            raise HTTPException(status_code=403, detail=line)
+    why = Reasons()
     if ent.name in {"vision", "problem"} and "archived_at" in body:
         if written_by_agent(body):
-            refuse_agent(f"archiving a {ent.name} is the operator's")
+            why.add(f"archiving a {ent.name} is the operator's", code="operator_field", field="archived_at")
         stamp = body["archived_at"]
         try:
             valid = format_yymm_dd(parse_yymm_dd(stamp)) == stamp
         except InvalidYYMMDD:
             valid = False
         if not valid:
-            raise HTTPException(status_code=422, detail="archived_at must be a valid YYMM-DD date")
+            why.add("archived_at must be a valid YYMM-DD date", code="shape", field="archived_at")
     if ent.name in keeplib.KINDS and written_by_agent(body):
         probe = entry_fields.to_slots(ent.name, dict(body), ent.columns)
         if any(k in probe for k in ("l2", "l3", "l4", "body")):
             # The text of a kept entry is the operator's own message, kept as
             # written; an agent's reading of it is a version of the
             # interpretation, not an edit of the message.
-            refuse_agent(f"a {ent.name}'s text is the operator's own message, kept as it was written",
-                         f"write your reading of it with the MCP tool interpret {{lens: \"{ent.name}\", id, text}}")
+            why.add(f"a {ent.name}'s text is the operator's own message, kept as it was written",
+                    f"write your reading of it with the MCP tool interpret {{lens: \"{ent.name}\", id, text}}",
+                    code="own_card")
     if ent.name == "entrypoint" and written_by_agent(body):
+        from .. import entrypointlib
+        if entrypointlib.archived_at(current):
+            # An archived topic takes no agent write (tk_4bad3754).
+            why.add(entrypointlib.archived_line(current), code="archived")
         held = sorted(k for k in ("status", "state", "no_project", "home") if k in body)
         if held:
-            refuse_agent(f"an entry point's {', '.join(held)} is the operator's, set on the Entry points page",
-                         "an agent adds a stop (entrypoint_stop), a way in (entrypoint_way) or a shot (entrypoint_shot)")
-    csv_path = store.data_root / ent.csv
-    if not csv_path.exists():
-        raise HTTPException(status_code=404, detail=f"{ent.csv} not found")
+            why.add(f"an entry point's {', '.join(held)} is the operator's, set on the Entry points page",
+                    "an agent adds a stop (entrypoint_stop), a way in (entrypoint_way) or a shot (entrypoint_shot)",
+                    code="operator_field")
+    for field, line in enum_problems(ent.name, body):
+        why.add(line, code="vocabulary", field=field)
+    why.raise_if_any()
 
     changed = False
 
@@ -336,18 +369,20 @@ def update_entity(
         nonlocal changed
         target = next((r for r in rows if r.get("id") == item_id), None)
         if target is None:
-            raise HTTPException(
-                status_code=404,
-                detail=(
-                    f"{ent.name} not found in {ent.csv}: {item_id} "
-                    "(rows from per-project overlay files are read-only)"
-                ),
-            )
+            raise _not_in_table(ent, item_id)
         if written_by_agent(body):
             # update_entry: the row's project is checked (note nt_258a7ed7 §2).
             ok, line = memberships.may_write_row(store, identity_of(body), str(target.get("project") or ""), ent.name)
             if not ok:
                 raise HTTPException(status_code=403, detail=line)
+            if ent.name == "entrypoint":
+                # Asked again under the lock: archived since the look above,
+                # nothing is written (tk_4bad3754).
+                from .. import entrypointlib
+                try:
+                    entrypointlib.refuse_if_archived(target)
+                except entrypointlib.EntryRefused as exc:
+                    raise Reasons().add(str(exc), code="archived").refused() from None
         if ent.name in entry_fields.PARTS:
             entry_fields.merge_parts(ent.name, body, read_detail(store.data_root, target.get("md_ref") or "")[2]
                                      if target.get("md_ref") else "")
@@ -487,6 +522,19 @@ def _attach_text(store: ViewStore, ent: Entity, rows: list[dict[str, Any]]) -> N
             row["l2"] = l2
 
 
+# Generic operations a lens leaves out because a route of its own, included
+# before this router, answers the same method and path: the generic one would
+# never answer and would take over the path's entry in /openapi.json.
+#   task create         -> tasks_extra.tasks_create (tk_c239649a)
+#   prompt list         -> prompts.list_prompts (tk_4fd7cea4)
+#   architecture create -> architecture.architecture_form (tk_4fd7cea4)
+_OWN_ROUTES: dict[str, set[str]] = {
+    "task": {"create"},
+    "prompt": {"list"},
+    "architecture": {"create"},
+}
+
+
 def _register(ent: Entity) -> None:
     base = ROUTE_BASES[ent.name]
     specs = _specs_for(ent)
@@ -519,7 +567,8 @@ def _register(ent: Entity) -> None:
                 fingerprint.append("include_archived=1")
             else:
                 clauses.append("COALESCE(archived_at, '') = ''")
-        limit = _list_limit(qp, default_limit)
+        unbounded_review = ent.name == "task" and "review_queue=1" in fingerprint and "limit" not in qp
+        limit = None if unbounded_review else _list_limit(qp, default_limit)
 
         state = ETAG_STATE.get(ent.name)
         etag = etag_for(
@@ -531,9 +580,11 @@ def _register(ent: Entity) -> None:
 
         sql = (
             f"SELECT * FROM {ent.view} WHERE " + " AND ".join(clauses)
-            + f" ORDER BY {order} LIMIT ?"
+            + f" ORDER BY {order}"
         )
-        params.append(limit)
+        if limit is not None:
+            sql += " LIMIT ?"
+            params.append(limit)
         rows = store.query(sql, tuple(params))
 
         flags = ("1", "true", "yes")
@@ -585,14 +636,15 @@ def _register(ent: Entity) -> None:
         body: dict = Body(...),
         store: ViewStore = Depends(get_store),
     ) -> dict:
-        out = create_entity(store, ent, body)
+        out = create_entity(store, ent, body, strict=True)
         if out.get("existing"):
             response.status_code = 200      # a repeat: nothing new was written
         return out
 
     create_endpoint.__doc__ = (
         f"Append one {ent.name} (CSV row + MD detail). Identical payloads "
-        "mint the identical id and are idempotent."
+        "mint the identical id and are idempotent; a repost of the same id "
+        "that says otherwise is 409, a project that does not exist 422."
     )
 
     def update_endpoint(
@@ -608,18 +660,21 @@ def _register(ent: Entity) -> None:
         "detail document. Unknown fields are ignored."
     )
 
-    router.add_api_route(
-        f"/api/{base}", list_endpoint,
-        methods=["GET"], name=f"{base}_list",
-    )
+    own = _OWN_ROUTES.get(ent.name, set())
+    if "list" not in own:
+        router.add_api_route(
+            f"/api/{base}", list_endpoint,
+            methods=["GET"], name=f"{base}_list",
+        )
     router.add_api_route(
         f"/api/{base}/{{item_id}}", detail_endpoint,
         methods=["GET"], name=f"{base}_detail",
     )
-    router.add_api_route(
-        f"/api/{base}", create_endpoint,
-        methods=["POST"], status_code=201, name=f"{base}_create",
-    )
+    if "create" not in own:
+        router.add_api_route(
+            f"/api/{base}", create_endpoint,
+            methods=["POST"], status_code=201, name=f"{base}_create",
+        )
     if ent.mutable_fields:
         router.add_api_route(
             f"/api/{base}/{{item_id}}/update", update_endpoint,

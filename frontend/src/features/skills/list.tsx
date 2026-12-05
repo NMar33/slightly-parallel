@@ -93,14 +93,16 @@ export function SkillList({
     <div className="flex flex-col gap-16">
       {groups(skills).map((g) => {
         const folded = g.folded && !unfolded[g.key] && !g.skills.some((s) => s.row.id === openId)
+        const heading = <><span className={`${LABEL} flex-1`}>{g.title}</span>
+          <span className="text-10 font-mono text-tertiary tabular">{g.skills.length}</span></>
         return (
           <section key={g.key} aria-label={g.title} className="flex flex-col gap-2">
-            <button type="button" onClick={() => g.folded && setUnfolded((u) => ({ ...u, [g.key]: !u[g.key] }))}
-              className={`flex items-center gap-8 px-8 h-20 text-left ${g.folded ? 'hover:text-primary' : 'cursor-default'}`}>
-              {g.folded && <span className={`text-10 text-tertiary transition-transform ${folded ? '' : 'rotate-90'}`} aria-hidden>▶</span>}
-              <span className={`${LABEL} flex-1`}>{g.title}</span>
-              <span className="text-10 font-mono text-tertiary tabular">{g.skills.length}</span>
-            </button>
+            {g.folded ? <button type="button" aria-expanded={!folded}
+              onClick={() => setUnfolded(u => ({ ...u, [g.key]: !u[g.key] }))}
+              className="flex items-center gap-8 px-8 h-20 text-left hover:text-primary">
+              <span className={`text-10 text-tertiary transition-transform ${folded ? '' : 'rotate-90'}`} aria-hidden>▶</span>
+              {heading}
+            </button> : <h3 className="flex items-center gap-8 px-8 h-20">{heading}</h3>}
             {!folded && g.skills.map((s) => (
               <Row key={s.row.id} s={s} open={s.row.id === openId} onOpen={() => onOpen(s.row.id)} watch={watch?.(s.row.id)} />
             ))}

@@ -47,8 +47,49 @@ const OPEN_WAIT_MS = 15000
 // `opencode run` is a run another program (or a script) started, not a chat
 // the operator types in: Slightly Parallel records it as a helper, and no
 // command in its messages acts. The plugin runs inside that process:
-// argv is [runtime, script, 'run', …].
-const HELPER = (typeof process !== 'undefined' && Array.isArray(process.argv) && process.argv[2] === 'run') ? 'opencode-run' : ''
+// argv is [runtime, script, …the words typed]. A run when `run` is the
+// first word, or when every word before it is a flag fully known here
+// (from `opencode --help` 1.19.3). Any other spelling is no helper: never
+// guess OpenCode's reading of words we do not know, so an operator's chat
+// is never taken for a run (a rare run spelled otherwise is missed).
+// The known prefix:
+// - a flag in OPENCODE_NO_VALUE_FLAGS, alone;
+// - a flag in OPENCODE_VALUE_FLAGS with the next word as its value: a word
+//   that is no flag, or a negative number (`--port -1`);
+//   `--session run` takes `run` as its value, so no run follows;
+// - --name=value for a value flag, and --cors only in that form.
+// Unknown flags, short flags with an attached value (`-m12`) or in a group
+// (`-cm`), a folder, `--`: no helper.
+const OPENCODE_NO_VALUE_FLAGS = new Set(['-h', '--help', '-v', '--version', '--print-logs', '--pure', '--no-replay'])
+const OPENCODE_VALUE_FLAGS = new Set([
+  '--log-level', '--port', '--hostname', '--mdns-domain', '--replay-limit',
+  '-m', '--model', '-s', '--session', '--prompt', '--agent',
+])
+const OPENCODE_EQ_ONLY_FLAGS = new Set(['--cors'])
+const NUMBER = /^-?\d+(\.\d+)?$/
+const opencodeRuns = (words) => {
+  for (let i = 0; i < words.length; i++) {
+    const w = String(words[i])
+    if (w === 'run') return true
+    if (OPENCODE_NO_VALUE_FLAGS.has(w)) continue
+    const eq = w.indexOf('=')
+    if (w.startsWith('--') && eq > 2) {
+      const name = w.slice(0, eq)
+      if (OPENCODE_VALUE_FLAGS.has(name) || OPENCODE_EQ_ONLY_FLAGS.has(name)) continue
+      return false
+    }
+    if (OPENCODE_VALUE_FLAGS.has(w)) {
+      if (i + 1 >= words.length) return false
+      const value = String(words[i + 1])
+      if (value.startsWith('-') && !NUMBER.test(value)) return false
+      i++
+      continue
+    }
+    return false
+  }
+  return false
+}
+const HELPER = (typeof process !== 'undefined' && Array.isArray(process.argv) && opencodeRuns(process.argv.slice(2))) ? 'opencode-run' : ''
 
 export const SlightlyParallelCapture = async ({ client, directory, $ }) => {
   const seen = new Set()
@@ -61,7 +102,6 @@ export const SlightlyParallelCapture = async ({ client, directory, $ }) => {
       .filter((p) => p && p.type === 'text' && typeof p.text === 'string' && !p.synthetic && !p.ignored)
       .map((p) => p.text)
       .join('\n')
-      .trim()
 
   // The agent's name: the session id's last 8 characters. Its first ones
   // are the time (ses_eb5cc9…, ses_eb5cc1…): sessions minutes apart shared
@@ -232,7 +272,7 @@ export const SlightlyParallelCapture = async ({ client, directory, $ }) => {
         const info = m.info || m
         if (info.role === 'user') break
         if (info.role !== 'assistant') continue
-        return { id: String(info.id || ''), text: textOf(m.parts || info.parts) }
+        return { id: String(info.id || ''), text: textOf(m.parts || info.parts).trim() }
       }
     } catch {
       /* fall through */
@@ -269,7 +309,7 @@ export const SlightlyParallelCapture = async ({ client, directory, $ }) => {
   const helperAgents = async (cfg) => {
     try {
       const fs = await import('node:fs')
-      const settings = JSON.parse(fs.readFileSync(SP.dataRoot + '/settings.json', 'utf8'))
+      const settings = JSON.parse(fs.readFileSync(SP.dataRoot + '/settings.json', 'utf8').replace(/^\uFEFF/, ''))
       for (const job of Object.keys(HELPERS)) {
         const model = String((settings[job] && settings[job].model_opencode) || '')
         if (!model || model === 'chat' || !model.includes('/')) continue
@@ -310,14 +350,15 @@ export const SlightlyParallelCapture = async ({ client, directory, $ }) => {
         const command = typed.get(String(sessionID || ''))
         typed.delete(String(sessionID || ''))
         const text = command || textOf(output && output.parts)
-        if (HELPER && sessionID && text) helperTurns.set(sessionID, null)
+        if (!text.trim()) return
+        if (HELPER && sessionID) helperTurns.set(sessionID, null)
         // OpenCode waits for this hook before it sends the prompt: a capture
         // that hangs (a stalled disk) must not hold the prompt. Past the wait
         // the notice is left out; the capture itself still finishes.
-        const notice = text ? await Promise.race([
+        const notice = await Promise.race([
           run('open', sessionID, text),
           new Promise((done) => setTimeout(() => done(''), OPEN_WAIT_MS)),
-        ]) : ''
+        ])
         const parts = output && output.parts
         const first = Array.isArray(parts) && parts.find((p) => p && p.type === 'text')
         if (notice && first) {

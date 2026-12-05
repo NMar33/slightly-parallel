@@ -11,7 +11,10 @@ import { createContext, useContext, type ComponentType, type ReactNode } from 'r
 
 import { allBlocks, type Note } from './model'
 
-export interface Entity { id: string; title: string; status: string; project: string }
+export interface Entity {
+  id: string; title: string; status: string; project: string
+  review?: import('../../project/kanban/reviewActions').ReviewStamp
+}
 
 /** The operator's marks on notes, by item id (`nt_…:k:<hash>`): ticks, answers (the option's index), copies (when). */
 export interface Marks {

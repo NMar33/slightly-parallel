@@ -59,13 +59,15 @@ def _windows() -> float | None:  # pragma: no cover — Windows only
     import ctypes
 
     class LASTINPUTINFO(ctypes.Structure):
-        _fields_ = [("cbSize", ctypes.c_uint), ("dwTime", ctypes.c_uint)]
+        _fields_ = [("cbSize", ctypes.c_uint32), ("dwTime", ctypes.c_uint32)]
 
     info = LASTINPUTINFO()
     info.cbSize = ctypes.sizeof(LASTINPUTINFO)
     if not ctypes.windll.user32.GetLastInputInfo(ctypes.byref(info)):  # type: ignore[attr-defined]
         return None
-    return max(0, ctypes.windll.kernel32.GetTickCount() - info.dwTime) / 1000  # type: ignore[attr-defined]
+    get_tick_count = ctypes.windll.kernel32.GetTickCount  # type: ignore[attr-defined]
+    get_tick_count.restype = ctypes.c_uint32
+    return (get_tick_count() - info.dwTime) % (2**32) / 1000
 
 
 def _read() -> tuple[float | None, str]:

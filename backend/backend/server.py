@@ -38,24 +38,32 @@ import urllib.parse
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, AsyncIterator
+from typing import Any, AsyncIterator, Callable, Iterable
 
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.exception_handlers import http_exception_handler
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .file_safety import given_path
+from .keeplib import PartialWrite
 from .server_address import DEFAULT_PORT
-from . import __version__, app_settings, backup as backup_engine, logbook, memberships
+from . import __version__, app_settings, backup as backup_engine, gitwork, logbook, memberships, msgledger, request_profile, sudolib, ultralog
 from .entitylib import project_codes
-from .csvio import DamagedFile
+from .csvio import CsvReadUnavailable, DamagedFile
+from .refusals import Reasons, Refused, refusal_response, refused_response
 from .config import Settings, lan_refusal
 from .db import FIXTURES, ViewStore
+from .easychat import after_watch
 from .routers import (
     deps,
     agents_extra,
+    agent_roles,
     architecture,
     artifacts,
     backup as backup_router,
@@ -78,6 +86,7 @@ from .routers import (
     messages as messages_routes,
     pins,
     done,
+    sudo,
     undo,
     stats,
     analytics,
@@ -137,29 +146,42 @@ MIN_GZIP_BODY_BYTES = 2048
 # ---------------------------------------------------------------------------
 
 
-def _warm_git(store: ViewStore) -> None:
-    """Read each repository's commit log once, then the task statistics
-    built on them, so no page pays for either."""
-    from . import gitwork
-
+def _warm_git(store: ViewStore, stop: threading.Event | None = None) -> bool:
+    """Discover the captured repositories and warm each commit log."""
+    if stop is None:
+        stop = threading.Event()
     t0 = time.perf_counter()
-    repos: set[Path] = set()
-    for a in store.agents():
-        chat = Path(str(a.get("_chat_path") or ""))
-        if not chat.exists():
-            continue
-        try:
-            repo = gitwork.repo_for_chat(chat)
-        except Exception:  # noqa: BLE001 — a bad capture must not stop the warm-up
-            continue
-        if repo is not None and repo not in repos:
-            repos.add(repo)
+    gitwork.begin_history_discovery(stop)
+    try:
+        repos: dict[Path, None] = {}
+        for a in store.agents():
+            if stop.is_set():
+                return False
+            chat = given_path(a.get("_chat_path"))
+            if chat is None or not chat.exists():
+                continue
             try:
-                gitwork.commits(repo)
-            except Exception:  # noqa: BLE001
-                log.exception("could not read the log of %s", repo)
+                repo = gitwork.repo_for_chat(chat)
+            except Exception:  # noqa: BLE001 — a bad capture must not stop the warm-up
+                continue
+            if repo is not None:
+                repos[repo] = None
+        complete = gitwork.warm_histories(list(repos), stop)
+    finally:
+        gitwork.end_history_discovery(stop)
     log.info("git logs warm: %d repositories", len(repos),
-             extra={"ms": int((time.perf_counter() - t0) * 1000)})
+             extra={"ms": int((time.perf_counter() - t0) * 1000), "complete": complete})
+    return complete
+
+
+def _warm_startup(store: ViewStore, stop: threading.Event, git_done: threading.Event) -> None:
+    try:
+        complete = _warm_git(store, stop)
+    finally:
+        gitwork.end_history_discovery(stop)
+        git_done.set()
+    if stop.is_set() or not complete:
+        return
     # The task statistics and the analytics copy stand on those logs: the
     # first project page after a start paid 4–6 s for them. Same caches the
     # requests use, filled once here; a rebuild refills them as before.
@@ -222,7 +244,24 @@ def _backfill_from_logs(root: Path) -> None:
     log.info("start backfills finished", extra={"ms": int((time.perf_counter() - t0) * 1000)})
 
 
-def _start_watchers(root: Path, store: ViewStore) -> list[Watcher]:
+def _watch_commands(store: ViewStore) -> Callable[[], None] | None:
+    easy_sync = after_watch(store)
+    if easy_sync is None:
+        return None
+
+    def sync() -> None:
+        easy_sync()
+        try:
+            sudolib.reconcile(store)
+        except Exception:  # noqa: BLE001 — retry on the next watcher event
+            log.warning("Could not apply captured #sudo approval", exc_info=True)
+
+    return sync
+
+
+def _start_watchers(
+    root: Path, store: ViewStore, on_change: Callable[[], None] | None = None,
+) -> list[Watcher]:
     """Watch a data root: one recursive watcher on the root itself.
 
     Mutual CSVs, *_details folders, projects/ and snapshots/ all live under
@@ -231,9 +270,11 @@ def _start_watchers(root: Path, store: ViewStore) -> list[Watcher]:
     two or three rebuilds — and the debounce coalesces the rest.
     """
     (root / "snapshots").mkdir(parents=True, exist_ok=True)
-    watchers = [Watcher(root, on_change=store.rebuild, recursive=True)]
+    watchers = [Watcher(root, on_change=on_change or store.rebuild, recursive=True)]
     for w in watchers:
         w.start()
+    if on_change is not None:
+        on_change()
     return watchers
 
 
@@ -271,16 +312,22 @@ def _scheduled_backup(root: Path, dest: Path, every: int) -> tuple[Any, str]:
         backup_engine.BUSY.release()
 
 
-async def _memory_loop() -> None:
-    """The process's memory into the log every few minutes (logbook.note_memory):
-    the report reads it back across restarts. Reading it is a few
-    microseconds of the OS's own counters."""
+async def _memory_loop(app: FastAPI) -> None:
+    from collections import deque
+
+    history: deque = deque(maxlen=3)
+    next_memory = 0.0
     while True:
         try:
-            logbook.note_memory()
-        except Exception:  # noqa: BLE001 — a missing line is no reason to stop
-            log.exception("memory line not written")
-        await asyncio.sleep(logbook.MEMORY_EVERY_S)
+            sample = await asyncio.to_thread(logbook.resource_sample, len(asyncio.all_tasks()))
+            app.state.server_resources = sample
+            logbook.record_resources(history, sample)
+            if time.monotonic() >= next_memory:
+                logbook.note_memory()
+                next_memory = time.monotonic() + logbook.MEMORY_EVERY_S
+        except Exception:
+            log.exception("server resources not recorded")
+        await asyncio.sleep(logbook.RESOURCE_EVERY_S)
 
 
 #: How often a message that waits is tried in its chat's terminal again.
@@ -300,6 +347,70 @@ async def _message_loop(app: FastAPI) -> None:
             raise
         except Exception:  # noqa: BLE001 — one failed round must not end the loop
             log.exception("waiting messages not tried")
+
+
+PING_TICK_SECONDS = 60.0
+
+
+async def _ping_loop(app: FastAPI) -> None:
+    """Try keep-alives once a minute without blocking the server."""
+    from . import msgdeliver
+
+    while True:
+        await asyncio.sleep(PING_TICK_SECONDS)
+        try:
+            await asyncio.to_thread(msgdeliver.ping_due, app.state.store.data_root)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — one failed round must not end the loop
+            log.exception("keep-alives not tried")
+
+
+RESURFACE_INTERVAL_SECONDS = 60
+
+
+async def _resurface_loop(app: FastAPI, stop: asyncio.Event) -> None:
+    """Return due tasks at startup and once a minute while the server runs."""
+    from .tasklib import resurface_sweep
+
+    @ultralog.measured("loop", "resurface")
+    def run_current_store() -> None:
+        with app.state.data_root_swap_lock:
+            resurface_sweep(app.state.store)
+
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(run_current_store)
+        except Exception:  # noqa: BLE001 — one failed sweep must not end the schedule
+            log.exception("resurface sweep failed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=RESURFACE_INTERVAL_SECONDS)
+        except TimeoutError:
+            continue
+
+
+USAGE_UNITS_INTERVAL_SECONDS = 5 * 60
+
+
+async def _usage_units_loop(app: FastAPI, stop: asyncio.Event) -> None:
+    """Refresh the hook's calibration at startup and on the Usage poll cadence."""
+    from .usageanalysis import refresh_units
+
+    def run_current_store() -> None:
+        with app.state.data_root_swap_lock:
+            store = app.state.store
+            if store.data_root.resolve() != FIXTURES.resolve():
+                refresh_units(store)
+
+    while not stop.is_set():
+        try:
+            await asyncio.to_thread(run_current_store)
+        except Exception:  # noqa: BLE001 — retry on the next refresh
+            log.exception("usage calibration refresh failed")
+        try:
+            await asyncio.wait_for(stop.wait(), timeout=USAGE_UNITS_INTERVAL_SECONDS)
+        except TimeoutError:
+            continue
 
 
 async def _backup_loop(app: FastAPI) -> None:
@@ -350,11 +461,11 @@ MCP_VIA_HEADER = b"x-sp-via"
 MCP_VIA_HEADERS = (MCP_VIA_HEADER, b"x-merkhet-via")
 from .mcp import TOOLS as _MCP_TOOLS  # noqa: E402 — the one tool list
 
-_WRITE_TOOLS = ("write_entry", "update_entry", "task_update", "task_report", "task_evidence",
+_WRITE_TOOLS = ("write_entry", "update_entry", "task_update", "task_report", "easy_take", "propose_changes", "task_due", "task_evidence",
                 "task_story", "task_move", "interpret", "skill_draft", "artifact_write", "doc_version",
                 "architecture_page", "map_write", "standup_postpone", "undo_propose", "undo_apply", "undo_restore", "task_commits",
                 "task_done", "next_tasks",
-                "core_new", "core_note", "core_attach", "core_off", "publish_attach", "publish_write", "usage_prices_write",
+                "core_new", "core_note", "core_attach", "core_off", "publish_write", "usage_prices_write",
                 "entrypoint_stop", "entrypoint_way", "entrypoint_shot", "entrypoint_ask", "entrypoint_answer",
                 "task_topic", "carry_brief", "note_write", "note_image", "message", "messages")
 assert set(_WRITE_TOOLS) <= set(_MCP_TOOLS), "a write tool named here is not served"
@@ -395,12 +506,16 @@ _MCP_WRITE_PATHS = (
     r"/api/entrypoints/[^/]+/(stops|ways|shots)",
     r"/api/entrypoints/(ask|answer)",
     r"/api/tasks/[^/]+/topic",
+    r"/api/tasks/[^/]+/easy-take",
+    r"/api/sudo/proposals",
+    r"/api/tasks/due",
     r"/api/usage/prices",
     r"/api/carries/brief",
     r"/api/notes/write",
     r"/api/notes/[^/]+/images",
     r"/api/messages",
     r"/api/messages/inbox",
+    r"/api/roles/current",
 )
 MCP_PATH_REFUSAL = (
     "the Slightly Parallel MCP tools do not write here, so an agent cannot either. "
@@ -437,7 +552,7 @@ def lens_create(path: str) -> bool:
     return _lens_creates.fullmatch(path) is not None
 
 
-def stamped_in_body(path: str, data: Any) -> list[str]:
+def stamped_in_body(path: str, data: Any, *, via_mcp: bool = False) -> list[str]:
     """Identity an agent's body names besides who it is (agent_id/actor):
     refused by name, as the MCP tools refuse it (mcp_args.IDENTITY). Routers
     used to drop it without a word (tk_0b8a32d2)."""
@@ -451,23 +566,27 @@ def stamped_in_body(path: str, data: Any) -> list[str]:
     # there. The task, scan and architecture creates have routes of their
     # own and dropped the rest without a word.
     own = ("agent_id", "actor", *(("created_date", "created_time") if lens_create(path) else ()))
+    if via_mcp and path in ("/api/roles/current", "/api/tasks/due", "/api/sudo/proposals", "/api/undo/propose", "/api/undo/apply"):
+        own += ("session_id",)  # The translator stamps the full session from whoami.
     return sorted(k for k in data if k in mcp_args.STAMPED and k not in own and data[k] not in (None, ""))
 
 
-def nested_in_body(path: str, data: Any) -> str:
-    """The refusal for identity inside an object of an agent's body on the
+def nested_in_body(path: str, data: Any) -> list[str]:
+    """The refusals for identity inside an object of an agent's body on the
     MCP's writes (an evidence item, a map row): it was dropped without a
-    word (tk_0b8a32d2). The same reading as the translator's."""
+    word (tk_0b8a32d2). The same reading as the translator's; every hit is
+    a line (tk_90c1ba5f)."""
     if not isinstance(data, dict) or not mcp_may_write(path):
-        return ""
+        return []
     from . import mcp_args
-    hit = mcp_args.nested_identity(data)
-    if hit is None:
-        return ""
-    key, where = hit
-    if key == "project":
-        return f"put project next to the other fields, not inside {where}"
-    return f"{mcp_args.stamped_refusal([key])} (inside {where})"
+    out: list[str] = []
+    for where, keys in mcp_args.nested_by_object(data, allow_change_from=path == "/api/sudo/proposals"):
+        stamped = [k for k in keys if k != "project"]
+        if stamped:
+            out.append(f"{mcp_args.stamped_refusal(stamped)} (inside {where})")
+        if "project" in keys:
+            out.append(f"put project next to the other fields, not inside {where}")
+    return out
 
 
 def _json_body(content_type: bytes | None) -> bool:
@@ -653,6 +772,8 @@ _ROW_WRITES: tuple[tuple["re.Pattern[str]", str, Any], ...] = (
      _via_task("SELECT task_id FROM task_evidence_mutual WHERE id = ?")),
     (re.compile(r"/api/tasks/([^/]+)/.+"), "task", _task_project),
     (re.compile(r"/api/cores/([^/]+)/.+"), "core", _core_project),
+    (re.compile(r"/api/scans/([^/]+)/update"), "scan", _in_view("scans")),
+    (re.compile(r"/api/snippets/([^/]+)/update"), "snippet", _in_view("snippets_mutual")),
     (re.compile(r"/api/docs/([^/]+)/.+"), "document", _in_view("docs_mutual")),
     (re.compile(r"/api/(visions|rules|problems|entrypoints|artifacts|skills)/([^/]+)/.+"), "",
      None),
@@ -704,54 +825,79 @@ def row_of_write(store: ViewStore, path: str) -> tuple[list[tuple[str, ...]], st
         groups = got if isinstance(got, list) else [got]
         return [g if isinstance(g, tuple) else (g,) for g in groups], what
     return None
-PROJECT_SHAPE = "project is one project code, as text"
 PROJECTS_SHAPE = "projects is project codes: comma-separated text or a list of texts"
 
 
-def membership_refusal(store: ViewStore, path: str, data: Any, actor: str) -> tuple[int, str] | None:
+def membership_refusal(store: ViewStore, path: str, data: Any, actor: str) -> Reasons:
     """Why an agent's write may not go where it names (tk_d1d25a4d step 3,
-    note nt_258a7ed7 §2): ``(status, line)``, or None.
+    note nt_258a7ed7 §2): every reason, or none.
 
-    A create's ``project`` and every code in its ``projects`` must be the
+    The codes in ``project``, ``project_code`` and ``projects`` must be the
     agent's member projects (memberships.may_write); a write on a task by
     its id must be on a task of a member project (the operator's answer 1,
     dc_f59e2918). Writes on other rows by id are checked in their libraries
-    (memberships.may_write_row)."""
+    (memberships.may_write_row).
+
+    Every code and every row the agent is not a member of is named in one
+    answer (tk_90c1ba5f), and no access ends it: the route's own checks are
+    not run. A body of the wrong shape is the only reason; so is an agent
+    Slightly Parallel has not recorded (the same line for every code)."""
+    out = Reasons()
     if not isinstance(data, dict):
-        return None
+        return out
     codes: list[str] = []
-    project = data.get("project")
-    if project not in (None, ""):
+    for field in ("project", "project_code"):
+        project = data.get(field)
+        if project in (None, ""):
+            continue
         if not isinstance(project, str):
-            return 422, PROJECT_SHAPE
-        codes.append(project.strip())
+            return out.add(f"{field} is one project code, as text", code="shape", field=field)
+        code = project.strip()
+        if code not in codes:
+            codes.append(code)
     raw = data.get("projects")
     if raw not in (None, ""):
         if not (isinstance(raw, str) or (isinstance(raw, list) and all(isinstance(x, str) for x in raw))):
-            return 422, PROJECTS_SHAPE
+            return out.add(PROJECTS_SHAPE, code="shape", field="projects")
         codes += [c for c in project_codes(raw) if c not in codes]
+
+    def deny(ok: bool, line: str) -> bool:
+        """Add a refusal line once; True when nothing more is to be said
+        (the agent is not recorded at all)."""
+        if ok:
+            return False
+        unindexed = line == memberships.UNINDEXED.format(agent=actor)
+        if unindexed:
+            out.items.clear()
+        if line not in out.lines():
+            out.add(line, status=403, code="unindexed" if unindexed else "not_member")
+        return unindexed
+
+    fresh_capture = path == "/api/tasks" or bool(re.fullmatch(r"/api/tasks/[^/]+/(?:move|update)", path))
     for code in codes:
-        ok, line = memberships.may_write(store, actor, code)
-        if not ok:
-            return 403, line
+        if deny(*memberships.may_write(store, actor, code, for_write=fresh_capture)):
+            return out
     row = row_of_write(store, path)
     if row is not None and closed_here(store, actor, path):
-        return None
+        return out
     for group in (row[0] if row is not None else []):
-        ok, line = memberships.may_write_row(store, actor, group[0], row[1] if row else "", also=group[1:])
-        if not ok:
-            return 403, line
+        if deny(*memberships.may_write_row(store, actor, group[0], row[1] if row else "", also=group[1:],
+                                         for_write=fresh_capture)):
+            return out
     if _LINK_CREATE.fullmatch(path) and isinstance(data.get("to"), str):
         # A link joins two tasks: the other end is checked as the delete checks both.
         other = _task_project(store, data["to"].strip())
         if other is not None:
-            ok, line = memberships.may_write_row(store, actor, other[0], "task", also=other[1:])
-            if not ok:
-                return 403, line
-    return None
+            deny(*memberships.may_write_row(store, actor, other[0], "task", also=other[1:]))
+    return out
 
 
 _LINK_CREATE = re.compile(r"/api/tasks/[^/]+/link")
+
+
+def mcp_marked(headers: Iterable[tuple[bytes, bytes]]) -> bool:
+    """Recognize any MCP marker, even when the header name occurs more than once."""
+    return any(k.lower() in MCP_VIA_HEADERS and v.lower() == b"mcp" for k, v in headers)
 
 
 class AgentsViaMcp:
@@ -782,13 +928,13 @@ class AgentsViaMcp:
             await self.app(scope, receive, send)
             return
         if via_mcp and not mcp_may_write(path) and self._enforced():
-            await JSONResponse({"detail": MCP_PATH_REFUSAL}, status_code=403)(scope, receive, send)
+            await refusal_response(MCP_PATH_REFUSAL, 403)(scope, receive, send)
             return
         operator = has_operator_cookie(headers, self.app_ref)
         if not _json_body(headers.get(b"content-type")):
             # An upload or a form: only the operator's pages send those.
             if not operator:
-                await JSONResponse({"detail": OPERATOR_REFUSAL}, status_code=403)(scope, receive, send)
+                await refusal_response(OPERATOR_REFUSAL, 403)(scope, receive, send)
                 return
             await self.app(scope, receive, send)
             return
@@ -802,8 +948,8 @@ class AgentsViaMcp:
             chunk = message.get("body", b"")
             size += len(chunk)
             if size > MAX_JSON_BODY:
-                await JSONResponse({"detail": f"a JSON body is at most {MAX_JSON_BODY // 1_000_000} MB"},
-                                   status_code=413)(scope, receive, send)
+                detail = f"a JSON body is at most {MAX_JSON_BODY // 1_000_000} MB"
+                await refusal_response(detail, 413)(scope, receive, send)
                 return
             chunks.append(chunk)
             more = message.get("more_body", False)
@@ -823,53 +969,49 @@ class AgentsViaMcp:
             if len(agents) > 1:
                 # Two agents named as the writer: the actor used to win in
                 # silence (tk_0b8a32d2). One writer, one name.
-                await JSONResponse({"detail": f"actor and agent_id name different agents ({', '.join(agents)}): "
-                                              "send one of them"}, status_code=422)(scope, replay, send)
+                detail = f"actor and agent_id name different agents ({', '.join(agents)}): send one of them"
+                await refusal_response(detail, 422)(scope, replay, send)
                 return
         if via_mcp:
             # The MCP translator stamps the agent on every write. The mark
             # with no agent is a hand-made request: anyone can send the
             # header, and it is not a way to write as the operator.
             if not deps.is_agent(actor):
-                await JSONResponse({"detail": MCP_NEEDS_AGENT}, status_code=403)(scope, replay, send)
+                await refusal_response(MCP_NEEDS_AGENT, 403)(scope, replay, send)
                 return
         elif actor and deps.is_agent(actor) and self._enforced():
             # The same status every other refusal of an agent carries
-            # (routers/deps.refuse_agent) — this one cannot raise, it is
-            # ASGI below FastAPI, so it spells the answer by hand.
-            resp = JSONResponse(
-                {"detail": MCP_REFUSAL}, status_code=deps.AGENT_REFUSED
-            )
-            await resp(scope, replay, send)
+            # (routers/deps.refuse_agent); this ASGI gate sends the answer directly.
+            await refusal_response(MCP_REFUSAL, deps.AGENT_REFUSED)(scope, replay, send)
             return
-        elif not deps.is_agent(actor) and not operator:
-            # A write that names no agent is the operator's, and the
-            # operator's pages carry the cookie (OperatorCookie). Anything
-            # else on this computer posting as the operator is refused.
-            await JSONResponse({"detail": OPERATOR_REFUSAL}, status_code=403)(scope, replay, send)
+        if not operator and (not deps.is_agent(actor) or not mcp_may_write(path)):
+            # Raw HTTP mode changes how agents reach their tools. A write
+            # outside the tools still requires the operator's cookie.
+            await refusal_response(OPERATOR_REFUSAL, 403)(scope, replay, send)
             return
         if deps.is_agent(actor):
             # Every agent writer, through the MCP or (agents.mcp_only off)
             # over plain HTTP: the projects it names must be its own.
             refused = membership_refusal(self.app_ref.state.store, path, data, actor)
-            if refused is not None:
-                await JSONResponse({"detail": refused[1]}, status_code=refused[0])(scope, replay, send)
+            if refused:
+                await refused.as_response()(scope, replay, send)
                 return
             if memberships.agent_view(self.app_ref.state.store, actor) is None:
                 # A writer Slightly Parallel has no chat of: the project gate
                 # refused it, a write that names no project took it as it came
                 # (usage prices, messages; tk_0b8a32d2).
-                await JSONResponse({"detail": memberships.UNINDEXED.format(agent=actor)},
-                                   status_code=403)(scope, replay, send)
+                await refusal_response(memberships.UNINDEXED.format(agent=actor), 403)(scope, replay, send)
                 return
-            stray = stamped_in_body(path, data)
+            # Identity in the body, top level and nested, all at once.
+            stray = stamped_in_body(path, data, via_mcp=via_mcp)
+            why = Reasons()
             if stray:
                 from . import mcp_args
-                await JSONResponse({"detail": mcp_args.stamped_refusal(stray)}, status_code=422)(scope, replay, send)
-                return
-            nested = nested_in_body(path, data)
-            if nested:
-                await JSONResponse({"detail": nested}, status_code=422)(scope, replay, send)
+                why.add(mcp_args.stamped_refusal(stray), code="stamped")
+            for line in nested_in_body(path, data):
+                why.add(line, code="stamped")
+            if why:
+                await why.as_response()(scope, replay, send)
                 return
         await self.app(scope, replay, send)
 
@@ -905,12 +1047,22 @@ class OwnPagesOnly:
             await self.app(scope, receive, send)
             return
         settings = self.app_ref.state.settings
-        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers") or []}
+        raw_headers = scope.get("headers") or []
+        headers = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in raw_headers}
+        path = scope.get("path") or ""
         why = ""
         if deps.foreign_host(headers.get("host", ""), settings):
             why = "this address is not Slightly Parallel's: open it as http://127.0.0.1 or list the name in SP_CORS_ORIGINS"
         elif scope["type"] == "http" and scope.get("method") not in self._READS and deps.foreign_origin(headers, settings):
             why = "another site's page cannot change anything in Slightly Parallel"
+        elif scope["type"] == "http" and (path == "/api/backup" or path.startswith("/api/backup/")):
+            # Decide from headers and the in-memory cookie before the write
+            # middleware can open settings or a backup dependency touches data.
+            if mcp_marked(raw_headers):
+                why = ("only the operator's pages can use backups"
+                       if scope.get("method") in self._READS else MCP_PATH_REFUSAL)
+            elif not has_operator_cookie(dict(raw_headers), self.app_ref):
+                why = "only the operator's pages can use backups"
         elif scope["type"] == "websocket" and deps.foreign_origin(headers, settings):
             # A socket carries no CORS: every one is refused here, not only
             # the terminal's, which checks again after its token.
@@ -921,7 +1073,13 @@ class OwnPagesOnly:
         if scope["type"] == "websocket":
             await send({"type": "websocket.close", "code": 4403, "reason": why})
             return
-        await JSONResponse({"detail": why}, status_code=403)(scope, receive, send)
+        await refusal_response(why, 403)(scope, receive, send)
+
+
+class _ProfiledApp(FastAPI):
+    def build_middleware_stack(self):
+        # Include the final 500 sent by Starlette's outer error handler.
+        return request_profile.RequestProfile(super().build_middleware_stack(), owner=self)
 
 
 def create_app(
@@ -965,11 +1123,20 @@ def create_app(
         except (OSError, RuntimeError, ValueError, DamagedFile) as exc:
             log.warning("time entry migration skipped: %s", exc)
     store = ViewStore(data_root=root)
-    # The moments #now, #done and #think became commands here, made now if
+    from .tasklib import migrate_legacy_board_lanes
+    if root.resolve() != FIXTURES.resolve():
+        try:
+            migrate_legacy_board_lanes(store)
+        except OSError as exc:
+            log.warning("board lane migration skipped: %s", exc)
+    # The moments #now, #done, #think and #easy became commands here, made now if
     # missing (nowlib.stamp_starts); never on the shipped fixtures.
     if root.resolve() != FIXTURES.resolve():
         from .nowlib import stamp_starts
-        stamp_starts(root)
+        try:
+            stamp_starts(root)
+        except OSError as exc:
+            log.warning("command since-stamps not made at start: %s", exc)
     # Publish cards whose task the server used to guess at every read: the
     # sound guesses frozen into stored links once (publishlib.migrate).
     if root.resolve() != FIXTURES.resolve():
@@ -1021,6 +1188,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        # An embedded Uvicorn may configure its handlers after app import.
+        logbook.protect_uvicorn_logs()
+        data_root = app.state.store.data_root
+        ultralog.configure(bool(app_settings.load(data_root)[ultralog.KEY]), data_root=data_root)
+        background_stop = asyncio.Event()
+        git_warm_stop = threading.Event()
+        git_warm_done = threading.Event()
+        resurface_task = None
+        usage_units_task = None
         install_builtin_skills()
         offer_example()
         if watch:
@@ -1030,17 +1206,16 @@ def create_app(
                 raise RuntimeError(ROOT_TAKEN.format(root=app.state.settings.data_root))
             app.state.root_lock = held
             app.state.watchers = _start_watchers(
-                app.state.settings.data_root, app.state.store
+                app.state.settings.data_root, app.state.store, _watch_commands(app.state.store)
             )
             app.state.backup_task = asyncio.create_task(_backup_loop(app))
-            app.state.memory_task = asyncio.create_task(_memory_loop())
+            app.state.memory_task = asyncio.create_task(_memory_loop(app))
             # Messages between agents that wait for their chat's terminal
             # (msgdeliver.py): tried again every few seconds.
             app.state.message_task = asyncio.create_task(_message_loop(app))
-            # The first page that asks for a day's commits paid for reading
-            # every repository's log — 4.8 s on the calendar after a start.
-            # Read them now, off the request path, so the first ask is warm.
-            threading.Thread(target=_warm_git, args=(app.state.store,), daemon=True).start()
+            app.state.ping_task = asyncio.create_task(_ping_loop(app))
+            resurface_task = asyncio.create_task(_resurface_loop(app, background_stop))
+            usage_units_task = asyncio.create_task(_usage_units_loop(app, background_stop))
             # The system monitor samples the machine in the background; it
             # reads its own settings and idles while they say off.
             try:
@@ -1080,9 +1255,24 @@ def create_app(
                 from .codexlimits import Poller
                 app.state.codex_poller = Poller(app.state.settings.data_root)
                 app.state.codex_poller.start()
+        app.state.tab_rhythm.start()
+        if watch:
+            gitwork.begin_history_discovery(git_warm_stop)
+            threading.Thread(
+                target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done), daemon=True,
+            ).start()
         try:
             yield
         finally:
+            background_stop.set()
+            git_warm_stop.set()
+            if watch:
+                await asyncio.to_thread(git_warm_done.wait)
+            await asyncio.to_thread(app.state.tab_rhythm.stop)
+            # The threads must finish writing before we release the data-root lock.
+            for task in (resurface_task, usage_units_task):
+                if task is not None:
+                    await task
             collector = getattr(app.state, "wait_collector", None)
             if collector is not None:
                 collector.stop()
@@ -1097,17 +1287,19 @@ def create_app(
             timer = getattr(app.state, "timer", None)
             if timer is not None:
                 timer.stop()
-            terminal.close_all()
+            await app.state.terminal_hub.finish_opened()
+            app.state.close_terminals()
             held = getattr(app.state, "root_lock", None)
             if held is not None:
                 held.close()
                 app.state.root_lock = None
-            for name in ("backup_task", "memory_task", "message_task"):
+            for name in ("backup_task", "memory_task", "message_task", "ping_task"):
                 task = getattr(app.state, name, None)
                 if task is not None:
                     task.cancel()
+            await asyncio.to_thread(ultralog.shutdown)
 
-    app = FastAPI(
+    app = _ProfiledApp(
         title="Slightly Parallel API",
         version=__version__,
         description=(
@@ -1116,7 +1308,11 @@ def create_app(
         ),
         lifespan=lifespan,
     )
+    from .rhythm import TabRhythm
+
     app.state.store = store
+    app.state.profile_requests = bool(app_settings.load(store.data_root)[request_profile.KEY])
+    app.state.tab_rhythm = TabRhythm(store)
     app.state.settings = settings
     app.state.operator_token = load_operator_token(settings.data_root)
     # The terminal's token, made once before the first request, new at every
@@ -1146,14 +1342,42 @@ def create_app(
             extra={"method": request.method, "path": request.url.path,
                    "status": 422, "client": request.client.host if request.client else None},
         )
-        return JSONResponse(
-            status_code=422, content={"detail": str(exc) or f"invalid value in {request.method} {request.url.path}"}
-        )
+        return refusal_response(str(exc) or f"invalid value in {request.method} {request.url.path}", 422)
 
+    @app.exception_handler(msgledger.LedgerDamaged)
     @app.exception_handler(DamagedFile)
-    def _damaged(request: Request, exc: DamagedFile) -> JSONResponse:
+    def _damaged(request: Request, exc: DamagedFile | msgledger.LedgerDamaged) -> JSONResponse:
         log.warning("refused: %s", exc, extra={"method": request.method, "path": request.url.path, "status": 409})
-        return JSONResponse(status_code=409, content={"detail": str(exc)})
+        return refusal_response(str(exc), 409)
+
+    @app.exception_handler(msgledger.LedgerReadUnavailable)
+    @app.exception_handler(CsvReadUnavailable)
+    def _read_unavailable(request: Request, exc: CsvReadUnavailable | msgledger.LedgerReadUnavailable) -> JSONResponse:
+        log.warning("refused: %s", exc, extra={"method": request.method, "path": request.url.path, "status": 503})
+        return refusal_response(str(exc), 503)
+
+    @app.exception_handler(Refused)
+    def _refused(request: Request, exc: Refused) -> JSONResponse:
+        """Every reason of a refusal (refusals.py): ``detail`` as always, plus
+        ``reasons``, one object each."""
+        return refused_response(exc)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_refusal(request: Request, exc: StarletteHTTPException) -> Response:
+        if 400 <= exc.status_code < 500:
+            detail = exc.detail if isinstance(exc.detail, str) and exc.detail else "Request refused."
+            headers = dict(exc.headers) if exc.headers is not None else None
+            return refusal_response(detail, exc.status_code, headers=headers)
+        return await http_exception_handler(request, exc)
+
+    @app.exception_handler(RequestValidationError)
+    def _invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        reasons = Reasons()
+        for error in exc.errors():
+            loc = error["loc"]
+            field = ".".join(map(str, loc[1:] or loc))
+            reasons.add(f"{field} — {error['msg']}", code=error["type"], field=field)
+        return reasons.as_response()
 
     # The disk or the folder refuses a write: what to do, not an error id.
     # Atomic writes leave the old file as it was.
@@ -1167,11 +1391,14 @@ def create_app(
     @app.exception_handler(OSError)
     def _os_error(request: Request, exc: OSError) -> JSONResponse:
         known = _DISK.get(exc.errno or -1)
-        if known is None:
+        if known is None and not isinstance(exc, PartialWrite):
             raise exc               # any other OSError is a bug: the catch-all below takes it
+        status, detail = known or (500, "")
+        if isinstance(exc, PartialWrite):
+            detail = exc.detail
         log.warning("write refused by the system: %s %s: %s", request.method, request.url.path, exc,
-                    extra={"method": request.method, "path": request.url.path, "status": known[0]})
-        return JSONResponse(status_code=known[0], content={"detail": known[1]})
+                    extra={"method": request.method, "path": request.url.path, "status": status})
+        return JSONResponse(status_code=status, content={"detail": detail})
 
     @app.exception_handler(Exception)
     def _unhandled(request: Request, exc: Exception) -> JSONResponse:
@@ -1196,7 +1423,14 @@ def create_app(
             },
         )
 
+    app.state.data_root_swap_lock = threading.Lock()
+
     def swap_data_root(new_root: Path) -> None:
+        # A pass must finish before the old data-root lock is released.
+        with app.state.data_root_swap_lock:
+            install_data_root(new_root)
+
+    def install_data_root(new_root: Path) -> None:
         """Re-point the running app at another data root, no restart needed.
 
         Stops the old watchers, materialises a fresh ViewStore, swaps
@@ -1217,12 +1451,21 @@ def create_app(
             if old is not None:
                 old.close()
         new_store = ViewStore(data_root=new_root)
+        if new_root.resolve() != FIXTURES.resolve():
+            try:
+                migrate_legacy_board_lanes(new_store)
+            except OSError as exc:
+                log.warning("board lane migration skipped on swap: %s", exc)
+        cfg = app_settings.load(new_root)
+        app.state.profile_requests = bool(cfg[request_profile.KEY])
+        ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
+        app.state.tab_rhythm.reset(new_store)
         app.state.store = new_store
         app.state.settings = dataclasses.replace(
             app.state.settings, data_root=new_root
         )
         app.state.watchers = (
-            _start_watchers(new_root, new_store) if watch else []
+            _start_watchers(new_root, new_store, _watch_commands(new_store)) if watch else []
         )
         # A root switched into at runtime gets what a root started on gets,
         # in create_app's order: its example entries, then the skills
@@ -1290,6 +1533,23 @@ def create_app(
     # Added last, so it is asked first.
     app.add_middleware(OwnPagesOnly, app_ref=app)
 
+    class PublishedViewRequests:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http" and scope["path"].startswith("/api/"):
+                with app.state.store.read_request():
+                    if scope["method"] == "GET":
+                        with gitwork.history_request():
+                            await self.app(scope, receive, send)
+                    else:
+                        await self.app(scope, receive, send)
+            else:
+                await self.app(scope, receive, send)
+
+    app.add_middleware(PublishedViewRequests)
+
     @app.middleware("http")
     async def _access_log(request: Request, call_next):  # type: ignore[override]
         t0 = time.perf_counter()
@@ -1334,6 +1594,7 @@ def create_app(
     app.include_router(pins.router)
     app.include_router(messages_routes.router)
     app.include_router(done.router)
+    app.include_router(sudo.router)
     app.include_router(undo.router)
     app.include_router(stats.router)
     app.include_router(analytics.router)
@@ -1362,6 +1623,7 @@ def create_app(
     app.include_router(story.router)
     app.include_router(story_release.router)
     app.include_router(calendar.router)
+    app.include_router(agent_roles.router)
     app.include_router(cores.router)
     app.include_router(publish.router)
     app.include_router(usage.router)
@@ -1381,7 +1643,7 @@ def create_app(
     # The terminal is always routed and answers only while it is switched on
     # (setting terminal.enabled, or SP_ENABLE_TERMINAL); the token is
     # made here and handed to Slightly Parallel's own pages (routers/terminal.py).
-    app.include_router(terminal.build_router(settings))
+    app.include_router(terminal.build_router(app))
     # The terminal's own log (termlog.py): answers whether the terminal is on or not.
     app.include_router(termlog_routes.router)
     # The window's tab strip (termwin.py): titles, chat facts, the "+" menu's reads.

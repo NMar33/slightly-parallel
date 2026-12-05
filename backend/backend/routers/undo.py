@@ -15,9 +15,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
-from .. import undolib
+from .. import sudolib, sudoplan, undolib
 from ..db import ViewStore
 from .deps import get_store, identity_of
 
@@ -34,32 +34,58 @@ def undo_list(store: ViewStore = Depends(get_store)) -> dict[str, Any]:
     return {"total": len(rows), "requests": rows}
 
 
+def _proposal_chat(request: Request, agent: str, project: str, session: str) -> sudolib.Chat | None:
+    from ..server import mcp_marked
+
+    if project and session and mcp_marked(request.headers.raw):
+        return sudolib.Chat(agent, project, session)
+    return None
+
+
 @router.get("/api/undo/candidates")
-def undo_candidates(agent_id: str = Query(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+def undo_candidates(request: Request, agent_id: str = Query(...), chat_project: str = "", session_id: str = "",
+                    store: ViewStore = Depends(get_store)) -> dict[str, Any]:
     store.rebuild()          # the #undo message may be seconds old
     try:
+        chat = _proposal_chat(request, agent_id, chat_project, session_id)
+        if chat and (sudo := sudolib.undo_find(store, chat)):
+            return sudo
         return undolib.candidates(store, agent_id)
+    except sudoplan.Refused as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except undolib.UndoRefused as e:
         raise _refused(e)
 
 
 @router.post("/api/undo/propose")
-def undo_propose(body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+def undo_propose(request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
     ids = body.get("ids")
     if not isinstance(ids, list):
         raise HTTPException(status_code=422, detail="ids must be a list of entry ids")
     store.rebuild()
     try:
-        return undolib.propose(store, str(body.get("agent_id") or ""), ids)
+        agent = str(body.get("agent_id") or "")
+        chat = _proposal_chat(request, agent, str(body.get("chat_project") or ""), str(body.get("session_id") or ""))
+        if chat and (sudo := sudolib.undo_find(store, chat)):
+            return sudo
+        return undolib.propose(store, agent, ids)
+    except sudoplan.Refused as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except undolib.UndoRefused as e:
         raise _refused(e)
 
 
 @router.post("/api/undo/apply")
-def undo_apply(body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+def undo_apply(request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
     store.rebuild()          # the #undo-yes message may be seconds old
     try:
-        return undolib.apply(store, str(body.get("agent_id") or ""))
+        agent = str(body.get("agent_id") or "")
+        chat = _proposal_chat(request, agent, str(body.get("chat_project") or ""), str(body.get("session_id") or ""))
+        if chat and (sudo := sudolib.undo_outcome(store, chat)):
+            return sudo
+        return undolib.apply(store, agent)
+    except sudoplan.Refused as e:
+        raise HTTPException(status_code=422, detail=str(e)) from e
     except undolib.UndoRefused as e:
         raise _refused(e)
 

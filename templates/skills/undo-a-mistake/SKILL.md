@@ -1,13 +1,16 @@
 ---
 name: undo-a-mistake
-description: "The operator typed #undo: archive the entries a tag made by mistake, only with their numbers and their #undo-yes. Use when the [slightly-parallel] #undo or #undo-yes notice appears."
+description: "The operator typed #undo: reverse the last #sudo proposal or archive the entries a tag made by mistake, with their #undo-yes. Use when the [slightly-parallel] #undo or #undo-yes notice appears."
 ---
 
 `#undo` is the operator taking back entries nobody wanted. Archiving is
 theirs: you list, they choose, you confirm, they say `#undo-yes`.
 
-1. Call `undo_find`. Refused: there is no `#undo` in this chat — tell the
-   operator in one line and stop.
+1. Call `undo_find`. If it answers with `sudo_batch`, show its numbered
+   `summary` with the current and restored values, then ask for `#undo-yes`.
+   On that reply, call `undo_apply` and show the reversal or the stale
+   values it reports. The approval covers the whole batch. Otherwise use
+   the archive flow below. If the server refuses the request, say why.
 2. Show the candidates as a numbered list, one line each:
    `3 · rule rl_7de70501 — "Rules for all agents …" · 16:20 · this chat`.
    Mark the ones that fit what the operator said (`← from the pasted

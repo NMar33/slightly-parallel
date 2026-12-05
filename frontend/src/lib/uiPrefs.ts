@@ -24,7 +24,7 @@
  * `adoptOldKeys()`, which `hydratePrefs()` runs before the app mounts.
  */
 
-import { useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { getJson, postJson } from './getJson'
 
@@ -40,6 +40,7 @@ const EXCLUDE_PREFIXES = [
   'sp-task-draft:',
   'sp-aqua-draft:',
   'sp-doc-block-draft:',
+  'sp-doc-version-draft:',
   'sp-release-draft:',
   // The terminal window's health day (features/aqua/app/health): a running
   // count the page saves every few seconds by itself. Synced, the server's
@@ -56,15 +57,26 @@ const EXCLUDE_PREFIXES = [
   'sp-aqua-workspace',
   'sp-aqua-ws-tabs',
   'sp-aqua-tab-order',
-  // Sidebar/window placement belongs to this desktop profile.
+  'sp-aqua-collapsed-tab-groups',
+  'sp-aqua-motion',
+  'sp-msgmenu',
+  'sp-timelapse-logo',
+  'sp-aqua-lab-',
+  // Sidebar/window placement and the selected side belong to this desktop profile.
   'sp-aqua-sidebar-mode',
   'sp-aqua-window-layout',
+  'sp-aqua-window-side',
 ]
 
 export function isSyncable(key: string): boolean {
   if (!key.startsWith(PREFIX)) return false
   return !EXCLUDE_PREFIXES.some((p) => key.startsWith(p))
 }
+
+// These view choices used to be written only in the browser. On upgrade
+// prefer its full local value once, then follow the shared server copy.
+const FORMERLY_RAW = ['sp-home-heat', 'sp-usage-unit', 'sp-usage-slice', 'sp-handover-reading']
+const migrationKey = (key: string) => 'ui-prefs:migrated:' + key
 
 let pending: Record<string, string | null> = {}
 let timer: ReturnType<typeof setTimeout> | null = null
@@ -84,6 +96,7 @@ export function flushPrefs(): void { if (timer) clearTimeout(timer); flush() }
  * copy still holds it).
  */
 export async function savePrefNow(key: string, value: string): Promise<void> {
+  if (!isSyncable(key)) { persistPref(key, value); return }
   delete pending[key]
   await fetch('/api/prefs', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -112,6 +125,7 @@ function flush(): void {
 function queue(key: string, value: string | null): void {
   if (!isSyncable(key)) return
   pending[key] = value
+  if (FORMERLY_RAW.includes(key)) pending[migrationKey(key)] = '1'
   if (timer) clearTimeout(timer)
   timer = setTimeout(flush, PREF_SYNC_DEBOUNCE_MS)
 }
@@ -158,13 +172,25 @@ export async function hydratePrefs(timeoutMs = PREF_HYDRATE_TIMEOUT_MS): Promise
     ])
     if (!data) return
     const server = data?.prefs && typeof data.prefs === 'object' ? data.prefs : {}
+    const migrated: Record<string, string> = {}
+    for (const key of FORMERLY_RAW) {
+      if (server[migrationKey(key)]) continue
+      const local = readPref(key)
+      if (local === null || !(key in server)) continue
+      migrated[key] = local
+      migrated[migrationKey(key)] = '1'
+    }
     const stale: Record<string, null> = {}
     for (const [k, v] of Object.entries(server)) {
       // A key that stays in the browser: a copy the server kept from before
       // is never written over the browser's own, and goes from the server.
-      if (k.startsWith(PREFIX) && !isSyncable(k)) { stale[k] = null; continue }
+      const canonical = k.startsWith(OLD_PREFIX) ? PREFIX + k.slice(OLD_PREFIX.length)
+        : k.startsWith('merkhet.') ? PREFIX + k.slice('merkhet.'.length).replaceAll('.', '-') : k
+      if (canonical.startsWith(PREFIX) && !isSyncable(canonical)) { stale[k] = null; continue }
+      if (k.startsWith('ui-prefs:migrated:') || k in migrated) continue
       try { localStorage.setItem(k, String(v)) } catch { /* quota */ }
     }
+    if (Object.keys(migrated).length) void postJson('/api/prefs', { values: migrated }).catch(() => { /* retry on next load */ })
     if (Object.keys(stale).length > 0) void postJson('/api/prefs', { values: stale }).catch(() => { /* next boot retries */ })
     // The server's copy may still be under the old prefix: adopted now,
     // the new keys go up with the orphans below.
@@ -177,7 +203,10 @@ export async function hydratePrefs(timeoutMs = PREF_HYDRATE_TIMEOUT_MS): Promise
         const k = localStorage.key(i)
         if (!k || !isSyncable(k) || k in server) continue
         const v = localStorage.getItem(k)
-        if (v !== null) orphans[k] = v
+        if (v !== null) {
+          orphans[k] = v
+          if (FORMERLY_RAW.includes(k)) orphans[migrationKey(k)] = '1'
+        }
       }
     } catch { /* fine */ }
     if (Object.keys(orphans).length > 0) {
@@ -206,7 +235,8 @@ function adoptOldKey(key: string): string | null {
   for (const old of legacyKeys(key)) {
     const kept = localStorage.getItem(old)
     if (kept === null) continue
-    persistPref(key, kept)
+    // Hydration decides whether the server already has a newer value.
+    localStorage.setItem(key, kept)
     return kept
   }
   return null
@@ -282,4 +312,42 @@ export function useKeyedPref<T>(
     write(key, next)
   }
   return [value, set]
+}
+
+/** A terminal window choice shared by windows in the same browser profile.
+ * Read the latest stored value before a map update from a detached window.
+ * Keep a memory copy for profiles where writing storage is refused. */
+export function useWindowPref<T>(key: string, parse: (raw: string | null) => T, encode: (value: T) => string) {
+  const [value, setValue] = useState(() => parse(readPref(key)))
+  const current = useRef(value)
+  const memoryOnly = useRef(false)
+  useEffect(() => {
+    function receive(event: StorageEvent) {
+      if ((event.storageArea && event.storageArea !== localStorage) || (event.key !== null && event.key !== key)) return
+      const next = parse(readPref(key))
+      memoryOnly.current = false
+      current.current = next
+      setValue(next)
+    }
+    window.addEventListener('storage', receive)
+    return () => window.removeEventListener('storage', receive)
+  }, [key, parse])
+  const update = useCallback((change: T | ((previous: T) => T)) => {
+    const apply = () => {
+      const previous = memoryOnly.current ? current.current : parse(readPref(key))
+      const next = typeof change === 'function' ? (change as (previous: T) => T)(previous) : change
+      current.current = next
+      setValue(next)
+      const raw = encode(next)
+      if (readPref(key) !== raw) persistPref(key, raw)
+      memoryOnly.current = readPref(key) !== raw
+    }
+    if (typeof change === 'function' && navigator.locks) {
+      // Detached windows can update different entries of one map at once.
+      void navigator.locks.request(key, apply).catch(() => apply())
+    } else {
+      apply()
+    }
+  }, [key, parse, encode])
+  return [value, update] as const
 }

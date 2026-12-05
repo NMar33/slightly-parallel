@@ -42,6 +42,7 @@ from ..db import ViewStore
 from ..docs_md import read_detail
 from ..entities import ENTITIES
 from ..file_safety import edit_json, given_path, safe_read_json, write_in_place
+from ..integration_text import remove_shared_block, shared_block_content, shared_instructions, upsert_shared_block
 from .deps import get_store
 from .sets import _find as find_set
 from .sets import _read as read_sets
@@ -144,9 +145,11 @@ def _refenced(block: str, set_id: str) -> str:
     return block
 
 
-def upsert(text: str, block: str, set_id: str) -> tuple[str, str]:
+def upsert(text: str, block: str, set_id: str, *, shared: bool = False) -> tuple[str, str]:
     """(new text, created | appended | updated | unchanged)."""
     current = block_in(text, set_id)
+    if shared:
+        return upsert_shared_block(text, current, block, marks(set_id, MARK)[1])
     if current is not None:
         new = text.replace(current, block, 1)
         return new, "unchanged" if new == text else "updated"
@@ -155,11 +158,13 @@ def upsert(text: str, block: str, set_id: str) -> tuple[str, str]:
     return text.rstrip("\n") + "\n\n" + block + "\n", "appended"
 
 
-def remove(text: str, set_id: str) -> tuple[str, bool]:
+def remove(text: str, set_id: str, *, shared: bool = False) -> tuple[str, bool]:
     current = block_in(text, set_id)
     if current is None:
         return text, False
     before, after = text.split(current, 1)
+    if shared:
+        return remove_shared_block(before, current, after), True
     joined = (before.rstrip("\n") + "\n\n" + after.lstrip("\n")).strip("\n")
     return (joined + "\n" if joined else ""), True
 
@@ -167,8 +172,13 @@ def remove(text: str, set_id: str) -> tuple[str, bool]:
 _ANY_SET_RE = re.compile(rf"<!-- (?:{MARK}|{OLD_MARK}):set (\S+) -->.*?<!-- (?:{MARK}|{OLD_MARK}):set-end \1 -->", re.DOTALL)
 
 
-def remove_all_sets(text: str) -> tuple[str, str]:
+def remove_all_sets(text: str, *, preserve_surroundings: bool = False) -> tuple[str, str]:
     """Take every Slightly Parallel set block out of a file: (new text, removed | unchanged)."""
+    if preserve_surroundings:
+        matches = list(_ANY_SET_RE.finditer(text))
+        for match in reversed(matches):
+            text = remove_shared_block(text[:match.start()], match[0], text[match.end():])
+        return text, "removed" if matches else "unchanged"
     ids = [m.group(1) for m in _ANY_SET_RE.finditer(text)]
     if not ids:
         return text, "unchanged"
@@ -201,9 +211,9 @@ def _agents_md(store: ViewStore, project: str) -> Path:
     return folder / "AGENTS.md"
 
 
-def _read_text(path: Path) -> str:
+def _read_text(path: Path, *, shared: bool = False) -> str:
     try:
-        return path.read_text(encoding="utf-8")
+        return path.read_bytes().decode() if shared else path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return ""
     except (OSError, UnicodeDecodeError) as exc:
@@ -254,15 +264,16 @@ def sync_all_rules(store: ViewStore) -> list[dict[str, str]]:
             results.append({"project": project, "action": "skipped"})
             continue
         path = folder / "AGENTS.md"
+        shared = shared_instructions(path)
         try:
-            existing = path.read_text(encoding="utf-8") if path.exists() else ""
+            existing = _read_text(path, shared=shared)
             if block:
-                new, action = upsert(existing, block, ALL_RULES)
+                new, action = upsert(existing, block, ALL_RULES, shared=shared)
             else:
-                new, removed = remove(existing, ALL_RULES)
+                new, removed = remove(existing, ALL_RULES, shared=shared)
                 action = "removed" if removed else "unchanged"
             if new != existing:
-                write_in_place(path, new)
+                write_in_place(path, new.encode() if shared else new)
         except (OSError, UnicodeDecodeError) as exc:
             results.append({"project": project, "action": "failed", "error": str(exc)})
             continue
@@ -294,7 +305,7 @@ def status_of(store: ViewStore, s: dict[str, Any] | None, entry: dict[str, Any])
     block = block_in(text, str(entry["set_id"]))
     if block is None:
         return "missing"
-    return "fresh" if s is not None and _refenced(block, str(entry["set_id"])) == compose(store, s) else "stale"
+    return "fresh" if s is not None and _refenced(shared_block_content(block), str(entry["set_id"])) == compose(store, s) else "stale"
 
 
 @router.get("/api/integrations/targets")
@@ -353,13 +364,14 @@ def integrate_set(set_id: str, body: dict = Body(...), store: ViewStore = Depend
     s = find_set(read_sets(store), set_id)
     project = str(body.get("project") or "").strip()
     path = _agents_md(store, project)
-    existing = _read_text(path)
+    shared = shared_instructions(path)
+    existing = _read_text(path, shared=shared)
     block = compose(store, s)
-    new, action = upsert(existing, block, set_id)
+    new, action = upsert(existing, block, set_id, shared=shared)
     dry_run = bool(body.get("dry_run", False))
     if not dry_run:
         if action != "unchanged":
-            write_in_place(path, new)
+            write_in_place(path, new.encode() if shared else new)
         def record(rows: list[dict[str, Any]]) -> None:
             rows[:] = [e for e in rows if not (e.get("set_id") == set_id and e.get("project") == project)]
             rows.append({
@@ -379,9 +391,10 @@ def integrate_remove(set_id: str, body: dict = Body(...), store: ViewStore = Dep
     """``{project}`` — take the set's block out of that project's AGENTS.md."""
     project = str(body.get("project") or "").strip()
     path = _agents_md(store, project)
-    new, removed = remove(_read_text(path), set_id)
+    shared = shared_instructions(path)
+    new, removed = remove(_read_text(path, shared=shared), set_id, shared=shared)
     if removed:
-        write_in_place(path, new)
+        write_in_place(path, new.encode() if shared else new)
     _edit_ledger(store, lambda rows: rows.__setitem__(slice(None), [
         e for e in rows if not (e.get("set_id") == set_id and e.get("project") == project)
     ]))

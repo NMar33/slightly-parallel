@@ -22,7 +22,7 @@ import { ChevronDown, Columns2, Focus, LayoutList, ListOrdered, Minimize2, Rows2
 import { smoothOn } from './smoothScroll'
 
 import {
-  STATE_WORD, setDock, useDock, useTerminalActions, useTerminalStatus, useTerminals,
+  STATE_WORD, terminalStateWord, setDock, useDock, useTerminalActions, useTerminalStatus, useTerminals,
   type TermSession, type TermState,
 } from '../../lib/terminal'
 import { Screen, TERMINAL_GROUND, type ScreenApi } from './Screen'
@@ -194,9 +194,9 @@ function Deck({ sessions, active, onActive, bar, project, empty, layoutKey = 'dr
         onPointerDown={() => setFocus(id)}>
         {many && (
           <div className="shrink-0 h-[22px] px-8 flex items-center gap-6 bg-[var(--term-bar)] border-b border-white/10 text-11 text-[var(--term-soft)]">
-            <StateDot state={s.state} size={6} />
+            <StateDot state={s.state} starting={s.starting} size={6} />
             <span className={`truncate ${on ? 'text-[var(--term-text)]' : ''}`}>{s.label}</span>
-            <span className="text-10 font-mono text-[var(--term-muted)]">{STATE_WORD[s.state]}</span>
+            <span className="text-10 font-mono text-[var(--term-muted)]">{terminalStateWord(s.state, s.starting)}</span>
             <button type="button" onClick={(e) => { e.stopPropagation(); unsplit(id) }} title={t('Close this pane; the terminal stays open as a tab')}
               aria-label={t('Close this pane')} className="ml-auto w-16 h-16 inline-flex items-center justify-center rounded-input text-[var(--term-muted)] hover:text-[var(--term-text)] hover:bg-white/10">
               <X size={10} />
@@ -375,11 +375,11 @@ function SessionList({ sessions, active, onPick, grouped }: { sessions: TermSess
     <li key={s.id}>
       <button type="button" onClick={() => onPick(s.id)} aria-current={s.id === active}
         className={`w-full text-left px-10 py-6 flex items-start gap-8 border-l-2 ${s.id === active ? 'border-brand bg-brand-glow' : 'border-transparent hover:bg-hover'}`}>
-        <span className="pt-4"><StateDot state={s.state} /></span>
+        <span className="pt-4"><StateDot state={s.state} starting={s.starting} /></span>
         <span className="min-w-0 flex-1 flex flex-col gap-2">
           <span className="text-13 text-primary truncate">{s.label}</span>
           <span className="text-10 font-mono text-tertiary truncate">
-            {STATE_WORD[s.state]}{s.program && s.state !== 'shell' ? ` · ${s.program}` : ''} · {s.cwd.replace(/^\/home\/[^/]+/, '~')}
+            {terminalStateWord(s.state, s.starting)}{s.program && s.state !== 'shell' ? ` · ${s.program}` : ''} · {s.cwd.replace(/^\/home\/[^/]+/, '~')}
           </span>
           {(s.agent_id || s.task_id) && (
             <span className="flex items-center gap-6 text-10 font-mono">

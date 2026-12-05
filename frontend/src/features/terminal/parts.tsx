@@ -11,7 +11,7 @@ import { Plus, Power, RotateCcw, SquareTerminal, X } from 'lucide-react'
 import { Segmented } from '../../components/Segmented'
 import { api, qk } from '../../lib/api'
 import {
-  PYWINPTY, STATE_COLOR, STATE_WORD, useTerminalActions, useTerminalStatus, type TermSession, type TermState,
+  PYWINPTY, STATE_COLOR, terminalStateWord, useTerminalActions, useTerminalStatus, type TermSession, type TermState,
 } from '../../lib/terminal'
 import { agentLabel } from '../../utils/agentLabel'
 import { useWaitingNotify } from './waiting'
@@ -22,10 +22,11 @@ import { termLog, type LogMode } from './telemetry'
 import { TermWindowSettings } from '../aqua/app/tabs/WindowSettings'
 import { t, tn } from '../../i18n/scope/system'
 
-export function StateDot({ state, size = 8 }: { state: TermState; size?: number }) {
+export function StateDot({ state, starting, size = 8 }: { state: TermState; starting?: boolean; size?: number }) {
+  const word = terminalStateWord(state, starting)
   const pulse = state === 'working' || state === 'waiting'
   return (
-    <span role="img" className="relative inline-flex shrink-0" style={{ width: size, height: size }} aria-label={STATE_WORD[state]} title={STATE_WORD[state]}>
+    <span role="img" className="relative inline-flex shrink-0" style={{ width: size, height: size }} aria-label={word} title={word}>
       {pulse && <span className="absolute inset-0 rounded-pill animate-ping" style={{ background: STATE_COLOR[state], opacity: 0.35 }} />}
       <span className="relative rounded-pill w-full h-full" style={state === 'shell'
         ? { border: `1.5px solid ${STATE_COLOR.shell}` }
@@ -147,10 +148,10 @@ export function Tab({ s, on, shown = on, onPick, onClose, onRename }: {
           onPick()
         }
       }}
-      title={`${s.label} · ${STATE_WORD[s.state]}${s.program ? ` · ${s.program}` : ''}\n${s.cwd}\n${t('Double-click to rename — or Enter on the selected tab')}`}
+      title={`${s.label} · ${terminalStateWord(s.state, s.starting)}${s.program ? ` · ${s.program}` : ''}\n${s.cwd}\n${t('Double-click to rename — or Enter on the selected tab')}`}
       className={`group shrink-0 max-w-[220px] h-full flex items-center gap-6 pl-10 pr-4 border-r border-white/10 cursor-pointer select-none ${
         on ? 'bg-[var(--term-ground)] text-[var(--term-text)] shadow-[inset_0_2px_0_var(--brand)]' : shown ? 'bg-[var(--term-ground)]/60 text-[var(--term-soft)]' : 'text-[var(--term-muted)] hover:text-[var(--term-text)] hover:bg-white/5'}`}>
-      <StateDot state={s.state} size={7} />
+      <StateDot state={s.state} starting={s.starting} size={7} />
       {editing ? (
         <input autoFocus defaultValue={s.label} onClick={(e) => e.stopPropagation()}
           onBlur={(e) => { setEditing(false); if (e.target.value.trim() && e.target.value !== s.label) onRename(e.target.value.trim()) }}

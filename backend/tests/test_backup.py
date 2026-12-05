@@ -8,6 +8,7 @@ not known to be a backup.
 
 from __future__ import annotations
 
+import json
 import os
 import tarfile
 from concurrent.futures import ThreadPoolExecutor
@@ -18,12 +19,19 @@ from threading import Condition, Event
 import pytest
 
 from backend import backup, example
+from tests.refusals import snapshot
 
 
 @pytest.fixture(autouse=True)
 def _no_env_backup_root(monkeypatch):
     """The operator's own SP_BACKUP_ROOT must never steer a test."""
     monkeypatch.delenv("SP_BACKUP_ROOT", raising=False)
+
+
+@pytest.fixture()
+def client(client):
+    client.headers.pop("X-SP-Via", None)
+    return client
 
 
 def _archive(at: datetime, kind: str = "auto", pinned: bool = False) -> backup.Archive:
@@ -182,10 +190,10 @@ def test_the_archive_is_a_plain_tarball_under_one_top_directory(roots):
     assert archive.path is not None and archive.path.exists()
     with tarfile.open(archive.path, "r:gz") as tar:
         names = tar.getnames()
-    assert {n.split("/")[0] for n in names} == {"00-agents"}
-    assert "00-agents/tasks.csv" in names
-    assert "00-agents/projects/ALPHA/log.md" in names
-    assert "00-agents/empty_dir" in names
+    assert {n.split("/")[0] for n in names} == {"sp-data"}
+    assert "sp-data/tasks.csv" in names
+    assert "sp-data/projects/ALPHA/log.md" in names
+    assert "sp-data/empty_dir" in names
     assert not any(n.endswith(".lock") for n in names), "lock files are not data"
     # Regenerable page photographs, two thirds of the archive by size.
     assert not any("tour_shots" in n for n in names)
@@ -216,6 +224,118 @@ def test_a_listing_survives_losing_the_sidecar(roots):
     assert len(listed) == 1
     assert listed[0].name == archive.name and listed[0].bytes > 0
     assert listed[0].sha256 == "", "the checksum is what a lost sidecar costs"
+    assert listed[0].sidecar_state == "missing"
+
+
+@pytest.mark.parametrize("key", ["files", "source_bytes", "source_files", "source_mtime", "skipped_links"])
+def test_malformed_sidecar_keeps_the_archive_available(roots, key):
+    data, dest = roots
+    now = datetime.now().replace(second=0, microsecond=0)
+    archive = backup.create(data, dest, kind="auto", now=now - timedelta(days=400))
+    backup.set_pinned(dest, archive.name, True)
+    recent = backup.create(data, dest, kind="auto", now=now - timedelta(hours=8))
+    sidecar = dest / (archive.name + backup.SIDECAR_SUFFIX)
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    payload[key] = "invalid number"
+    damaged = json.dumps(payload).encode("utf-8")
+    sidecar.write_bytes(damaged)
+
+    listed = backup.list_archives(dest)
+    assert [a.name for a in listed] == [recent.name, archive.name]
+    assert listed[0].sha256 == recent.sha256
+    fallback = listed[1]
+    assert fallback.at == archive.at and fallback.kind == "auto" and fallback.bytes == archive.bytes
+    assert fallback.sha256 == "" and fallback.pinned is None
+    assert fallback.as_dict()["sidecar_state"] == "unreadable"
+    assert backup.find(dest, archive.name) == fallback
+    _, _, scheduled = backup.due_now(data, dest, now, 6)
+    assert scheduled == listed
+    assert archive.name not in backup.prune(dest, now)
+    assert sidecar.read_bytes() == damaged
+    assert backup.find(dest, archive.name) is not None
+
+
+@pytest.mark.parametrize("empty", [False, True])
+def test_rotation_keeps_an_archive_when_its_pin_is_unknown(roots, empty):
+    data, dest = roots
+    now = datetime.now()
+    protected = backup.create(data, dest, kind="auto", now=now - timedelta(days=401))
+    backup.set_pinned(dest, protected.name, True)
+    unpinned = backup.create(data, dest, kind="auto", now=now - timedelta(days=400))
+    newest = backup.create(data, dest, kind="auto", now=now - timedelta(hours=8))
+    sidecar = dest / (protected.name + backup.SIDECAR_SUFFIX)
+    payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    del payload["pinned"]
+    sidecar.write_text(json.dumps({} if empty else payload), encoding="utf-8")
+
+    assert backup.prune(dest, now) == [unpinned.name]
+    assert [a.name for a in backup.list_archives(dest)] == [newest.name, protected.name]
+    listed = backup.find(dest, protected.name)
+    assert listed is not None and listed.pinned is None
+    assert listed.sha256 == ("" if empty else protected.sha256)
+    kept, _ = backup.plan_prune(backup.list_archives(dest), now)
+    assert next(a for a in kept if a.name == protected.name).reasons == ["backup pin unknown"]
+    assert listed.as_dict()["pinned"] is False
+
+
+@pytest.mark.parametrize("action", ["pin-kept", "pin-dropped", "delete"])
+def test_backup_mutations_wait_for_prune(roots, monkeypatch, action):
+    data, dest = roots
+    now = datetime.now()
+    older = backup.create(data, dest, kind="auto", now=now - timedelta(days=401))
+    newest = backup.create(data, dest, kind="auto", now=now - timedelta(days=400))
+    planned, resume, waiting_or_done, finished = Event(), Event(), Event(), Event()
+    busy, plan = backup.BUSY, backup.plan_prune
+
+    class ObservedLock:
+        def __enter__(self):
+            if planned.is_set():
+                waiting_or_done.set()
+            return busy.__enter__()
+
+        def __exit__(self, *args):
+            return busy.__exit__(*args)
+
+    def slow_plan(*args):
+        result = plan(*args)
+        planned.set()
+        assert resume.wait(5)
+        return result
+
+    def mutate():
+        try:
+            if action == "delete":
+                return backup.delete(dest, newest.name)
+            target = older if action == "pin-dropped" else newest
+            return backup.set_pinned(dest, target.name, True)
+        finally:
+            finished.set()
+            waiting_or_done.set()
+
+    monkeypatch.setattr(backup, "BUSY", ObservedLock())
+    monkeypatch.setattr(backup, "plan_prune", slow_plan)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        pruning = pool.submit(backup.prune, dest, now)
+        try:
+            assert planned.wait(5)
+            mutation = pool.submit(mutate)
+            assert waiting_or_done.wait(5)
+            assert not finished.is_set(), "the mutation finished before prune released the lock"
+        finally:
+            resume.set()
+        assert pruning.result(timeout=5) == [older.name]
+        if action == "pin-dropped":
+            with pytest.raises(backup.BackupError, match="no such backup"):
+                mutation.result(timeout=5)
+            assert not (dest / (older.name + backup.SIDECAR_SUFFIX)).exists()
+        else:
+            mutation.result(timeout=5)
+
+    after = backup.find(dest, newest.name)
+    if action == "delete":
+        assert after is None
+    else:
+        assert after is not None and after.pinned == (action == "pin-kept")
 
 
 def test_a_backup_root_inside_the_data_root_is_refused(tmp_path):
@@ -408,8 +528,8 @@ def test_a_file_rewritten_while_it_is_archived_leaves_a_whole_archive(roots, mon
     assert backup.verify(dest, archive.name)["ok"] is True
     assert archive.path is not None
     with tarfile.open(archive.path, "r:gz") as tar:
-        tasks = tar.extractfile("00-agents/tasks.csv")
-        after = tar.extractfile("00-agents/zz_after.csv")
+        tasks = tar.extractfile("sp-data/tasks.csv")
+        after = tar.extractfile("sp-data/zz_after.csv")
         assert tasks is not None and after is not None
         assert tasks.read().decode() == "id,title\ntk_1,Ship it\n", "the file as it was opened"
         assert after.read().decode() == "id\nlast\n"
@@ -494,7 +614,7 @@ def test_the_state_endpoint_describes_the_ladder_and_the_source(client):
     assert body["source"]["files"] > 0
     assert [r["days"] for r in body["rungs"]] == [1, 3, 7, 14, 30, 90]
     assert body["keep"]["manual"] == 10
-    assert body["excluded"] == ["*.lock", "operator.token", "tour_shots/", "monitor/", "terminal/"]
+    assert body["excluded"] == ["*.lock", "operator.token", "tour_shots/", "monitor/", "terminal/", "diagnostics/"]
     assert body["backup_root"].endswith("-backups")
 
 
@@ -514,9 +634,69 @@ def test_run_verify_pin_and_delete_over_the_api(client):
     blob = client.get(f"/api/backup/{name}/download")
     assert blob.status_code == 200
     assert blob.headers["content-type"] == "application/gzip"
+    assert blob.headers["cache-control"] == "no-store"
     assert len(blob.content) > 0
 
     assert client.post(f"/api/backup/{name}/delete").json()["state"]["count"] == 0
+
+
+@pytest.mark.parametrize("damaged", [b"{broken", b'{"files": "many"}', b"{}", None])
+def test_pin_refuses_to_replace_unverifiable_metadata(client, data_root, damaged):
+    response = client.post("/api/backup/run")
+    assert response.status_code == 200
+    name = response.json()["archive"]["name"]
+    dest = backup.backup_root_for(data_root)
+    sidecar = dest / (name + backup.SIDECAR_SUFFIX)
+    if damaged is None:
+        sidecar.unlink()
+    else:
+        sidecar.write_bytes(damaged)
+    before = snapshot(dest)
+
+    response = client.post(f"/api/backup/{name}/pin", json={"pinned": True})
+
+    assert response.status_code == 409
+    assert "backup metadata" in response.json()["detail"]
+    assert snapshot(dest) == before
+
+
+@pytest.mark.parametrize("auth", ["no_cookie", "invalid_cookie", "mcp", "legacy_mcp"])
+def test_all_backup_routes_require_the_operator_before_accessing_data(client, data_root, monkeypatch, auth):
+    from backend.routers import backup as routes
+    from backend import app_settings
+    from backend.server import AgentsViaMcp, operator_cookie
+
+    if auth == "no_cookie":
+        client.cookies.clear()
+    elif auth == "invalid_cookie":
+        key, _ = operator_cookie(client.app)
+        client.cookies.set(key, "invalid")
+    else:
+        header = "X-SP-Via" if auth == "mcp" else "X-Merkhet-Via"
+        client.headers[header] = "mcp"
+
+    def no_access(*_args):
+        pytest.fail("A refused backup request must not access backup data")
+
+    monkeypatch.setattr(app_settings, "load", no_access)
+    monkeypatch.setattr(AgentsViaMcp, "_enforced", no_access)
+    monkeypatch.setattr(routes, "_roots", no_access)
+    monkeypatch.setattr(backup, "find", no_access)
+    name = backup.archive_name(datetime(2026, 9, 7, 15, 18, 33), "manual")
+    backup_root = backup.backup_root_for(data_root)
+    before = snapshot(data_root), snapshot(backup_root)
+    paths = {(method, route.path.replace("{name}", name))
+             for route in routes.router.routes for method in route.methods}
+    assert paths
+    for method, path in sorted(paths):
+        body = {"name": name, "confirm": name}
+        if auth in ("mcp", "legacy_mcp"):
+            body["agent_id"] = "cc-backup-test"
+        payload = {"json": body} if method == "POST" else {}
+        denied = client.request(method, path, **payload)
+        assert denied.status_code == 403, (method, path, denied.text)
+        assert "content-disposition" not in denied.headers
+        assert (snapshot(data_root), snapshot(backup_root)) == before
 
 
 def test_an_archive_the_ladder_will_drop_is_still_listed(client, data_root):
@@ -715,3 +895,177 @@ def test_a_restore_waits_until_every_file_can_be_copied_first(roots):
     finally:
         locked.chmod(0o644)
     assert locked.read_text(encoding="utf-8") == "only here\n"
+
+
+@pytest.mark.parametrize("folder", ["diagnostics", "Diagnostics"])
+def test_terminal_diagnostics_stay_out_of_an_archive(roots, folder):
+    data, dest = roots
+    diagnostics = data / folder
+    diagnostics.mkdir()
+    capture = diagnostics / "terminal-example.json"
+    capture.write_text('{"screen":"local terminal transcript"}', encoding="utf-8")
+    archive = backup.create(data, dest, kind="manual")
+    assert archive.path is not None
+    with tarfile.open(archive.path) as tar:
+        assert not any(name.casefold().startswith("sp-data/diagnostics") for name in tar.getnames())
+    assert capture.is_file()
+
+
+def _legacy_archive(dest: Path, *entries: tuple[Path, str]) -> str:
+    dest.mkdir(exist_ok=True)
+    name = backup.archive_name(datetime(2026, 1, 1), "manual")
+    with tarfile.open(dest / (name + backup.ARCHIVE_SUFFIX), "w:gz") as tar:
+        for path, arcname in entries:
+            tar.add(path, arcname=arcname)
+    return name
+
+
+@pytest.mark.parametrize("folder", ["diagnostics", "Diagnostics"])
+@pytest.mark.parametrize("has_local_capture", [False, True])
+def test_restoring_an_old_backup_keeps_diagnostics_local(roots, folder, has_local_capture):
+    source, dest = roots
+    archived = source / folder
+    archived.mkdir()
+    (archived / "terminal-archived.json").write_text('{"screen":"old capture"}', encoding="utf-8")
+    name = _legacy_archive(dest, (source / "tasks.csv", f"{source.name}/tasks.csv"), (archived, f"{source.name}/{folder}"))
+
+    target = source.parent / "restored"
+    target.mkdir()
+    local = target / folder / "terminal-local.json"
+    if has_local_capture:
+        local.parent.mkdir()
+        local.write_text('{"screen":"local capture"}', encoding="utf-8")
+    backup.restore(dest, name, target)
+    assert (target / "tasks.csv").read_bytes() == (source / "tasks.csv").read_bytes()
+    if has_local_capture:
+        assert list(local.parent.iterdir()) == [local]
+        assert local.read_text(encoding="utf-8") == '{"screen":"local capture"}'
+    else:
+        assert not local.parent.exists()
+
+
+@pytest.mark.parametrize("folder", ["diagnostics", "Diagnostics"])
+@pytest.mark.parametrize("snapshot", [False, True], ids=["empty", "snapshot-only"])
+def test_reserved_diagnostics_cannot_be_the_archive_root(roots, folder, snapshot):
+    from backend.terminal_diagnostic_name import snapshot_filename
+    data, dest = roots
+    diagnostics = data.parent / "capture"
+    diagnostics.mkdir()
+    if snapshot:
+        (diagnostics / snapshot_filename("t1234abcd")).write_text('{"screen":"old capture"}', encoding="utf-8")
+    name = _legacy_archive(dest, (diagnostics, folder))
+    original_tasks = (data / "tasks.csv").read_bytes()
+
+    with pytest.raises(backup.BackupError, match="reserved diagnostics folder"):
+        backup.restore(dest, name, data)
+
+    assert (data / "tasks.csv").read_bytes() == original_tasks
+    assert not any(path.name.startswith("terminal-") for path in data.iterdir())
+
+
+def test_trial_and_restore_read_the_same_flat_archive(roots):
+    data, dest = roots
+    diagnostics = data / "Diagnostics"
+    diagnostics.mkdir()
+    (diagnostics / "terminal.json").write_text('{"screen":"old capture"}', encoding="utf-8")
+    name = _legacy_archive(
+        dest, (data / "tasks.csv", "tasks.csv"), (data / "projects", "projects"),
+        (diagnostics, "Diagnostics"),
+    )
+
+    report = backup.trial(dest, name)
+    assert report["counts"].get("task") == 1, report
+    assert report["ok"], report["problems"]
+
+    target = data.parent / "restored"
+    target.mkdir()
+    backup.restore(dest, name, target)
+    assert (target / "tasks.csv").read_bytes() == (data / "tasks.csv").read_bytes()
+    log = "projects/ALPHA/log.md"
+    assert (target / log).read_bytes() == (data / log).read_bytes()
+    assert not (target / "Diagnostics").exists()
+
+
+@pytest.mark.parametrize("legacy", [False, True], ids=["new", "legacy"])
+def test_backup_of_data_root_named_diagnostics_can_be_restored(tmp_path, legacy):
+    data = tmp_path / "Diagnostics"
+    data.mkdir()
+    original = data / "settings.json"
+    original.write_text('{"recorded": true}', encoding="utf-8")
+    dest = backup.backup_root_for(data)
+    if legacy:
+        name = _legacy_archive(dest, (original, "old-data/settings.json"))
+    else:
+        name = backup.create(data, dest, kind="manual").name
+    assert backup.verify(dest, name)["ok"]
+
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    backup.restore(dest, name, restored)
+    assert (restored / original.name).read_bytes() == original.read_bytes()
+
+
+@pytest.mark.parametrize(("folder", "marker"), [
+    ("Diagnostics", "settings.json"), ("diagnostics", "tasks.csv"), ("DIAGNOSTICS", "integrations.csv"),
+])
+def test_a_legacy_diagnostics_wrapper_restores_data_and_omits_nested_captures(roots, folder, marker):
+    source, dest = roots
+    if marker == "settings.json":
+        (source / marker).write_text("{}", encoding="utf-8")
+    elif marker == "integrations.csv":
+        (source / marker).write_text("project,path\n", encoding="utf-8")
+    captured = source.parent / "old-captures"
+    captured.mkdir()
+    (captured / "terminal-archived.json").write_text('{"screen":"archived fixture"}', encoding="utf-8")
+    name = _legacy_archive(
+        dest, (source / marker, f"{folder}/{marker}"), (captured, f"{folder}/DiAgNoStIcS"),
+    )
+
+    assert backup.verify(dest, name)["ok"]
+    trial = backup.trial(dest, name)
+    assert trial["ok"], trial["problems"]
+    if marker == "tasks.csv":
+        assert trial["counts"]["task"] == 1
+
+    target = source.parent / "restored"
+    local = target / "diagnostics" / "terminal-local.json"
+    local.parent.mkdir(parents=True)
+    local.write_text('{"screen":"local fixture"}', encoding="utf-8")
+    backup.restore(dest, name, target)
+    assert (target / marker).read_bytes() == (source / marker).read_bytes()
+    assert [p.name for p in local.parent.iterdir()] == [local.name]
+    assert not any(p.name == "terminal-archived.json" for p in target.rglob("*.json"))
+
+
+
+def test_legacy_diagnostics_wrapper_treats_impostors_as_ordinary_data(roots):
+    from backend.terminal_diagnostic_name import snapshot_filename
+
+    source, dest = roots
+    original = source.parent / "capture"
+    original.mkdir()
+    snapshot = snapshot_filename("t1234abcd")
+    (original / snapshot).write_text('{"screen":"archived fixture"}', encoding="utf-8")
+    (original / "tasks.csv").mkdir()
+    (original / "nested").mkdir()
+    (original / "nested" / "settings.json").write_text("{}", encoding="utf-8")
+    name = _legacy_archive(dest, (original, "Diagnostics"))
+    target = source.parent / "restored"
+    target.mkdir()
+
+    backup.restore(dest, name, target)
+
+    assert (target / "tasks.csv").is_dir()
+    assert (target / "nested" / "settings.json").is_file()
+    assert not (target / snapshot).exists()
+
+
+
+@pytest.mark.parametrize("marker", [b"x-sp-via", b"x-merkhet-via"])
+@pytest.mark.parametrize("first", [False, True])
+def test_mcp_marker_policy_considers_all_header_values(marker, first):
+    from backend.server import mcp_marked
+
+    headers = [(marker, b"mcp"), (marker, b"other")]
+    assert mcp_marked(headers if first else list(reversed(headers)))
+    assert not mcp_marked([(marker, b"other")])

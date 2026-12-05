@@ -12,7 +12,7 @@ import { t } from '../../i18n/scope/system'
  * the field, the note is emptied, and a version of what it said is kept — so
  * pressing it by accident costs nothing, which is what makes one press safe.
  */
-export function TakeQuickNote({ onTake }: { onTake: (note: string) => void }) {
+export function TakeQuickNote({ onTake, disabled = false }: { onTake: (note: string) => void; disabled?: boolean }) {
   const [note, setNote] = useState(readNote)
   const [took, setTook] = useState(false)
 
@@ -30,7 +30,7 @@ export function TakeQuickNote({ onTake }: { onTake: (note: string) => void }) {
   return (
     <button
       type="button"
-      disabled={took}
+      disabled={took || disabled}
       onClick={() => {
         const taken = consumeNote()
         if (!taken.trim()) return

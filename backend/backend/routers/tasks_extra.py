@@ -2,19 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import logging
+from collections.abc import Callable
 from typing import Any
 
 import time
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
-from .. import hookshared, limits, thinklib, titlelib
-from ..csvio import rewrite_rows
+from .. import easychat, easylib, hookshared, limits, mcp_args, taskretry, taskreview, thinklib, titlelib
+from ..csvio import read_rows_for_write, rewrite_rows
 from ..db import ViewStore
 from ..docs_md import resolve_under
 from ..entities import (
-    DOC_ITEM_COLUMNS, ENTITIES, TASK_EVENT_COLUMNS, TASK_LINK_COLUMNS,
-    TASK_NOTE_COLUMNS,
+    DONE_MOVE_COLUMN, DONE_STATUSES, DOC_ITEM_COLUMNS, ENTITIES, TASK_EVENT_COLUMNS, TASK_LINK_COLUMNS,
+    TASK_NOTE_COLUMNS, is_done,
 )
 from ..project_admin import TRASH_DIR, _archive_file, _split_rows, _stamp
 from ..turns import (
@@ -22,16 +25,19 @@ from ..turns import (
 )
 from ..file_safety import acquire_flock, lock_path
 from .deps import (
-    AGENT_REFUSED, etag_for, get_store, iso_moment, json_response, maybe_304,
-    not_found, refuse_agent,
+    AGENT_REFUSED, etag_for, get_read_store, get_store, iso_moment, json_response, known_project, maybe_304,
+    not_found, refuse_agent, operator_only,
 )
-from .lenses import check_enum_fields, doc_path, task_membership
+from .lenses import doc_path, task_membership
+from ..refusals import Reasons
+from ..vocab import enum_problems
 # What a task's status, archive and comeback date set off — whoever moves it:
 # the board, an agent, #done, #undo (tasklib.py; the libraries call it there).
 from ..tasklib import (  # noqa: F401
     AGENT_TAGS, AGENT_TAGS_MAX, AGENT_TITLE_MAX, agent_tags, DESCRIPTION_MAX, TASK_STATUSES, TITLE_MAX, _board_lanes,
     _gate_agent_create, _lane_for, _operator_command, _set_archived, _task_doc, _write_task_doc,
-    after_status_change, create_task, maybe_resurface, resurface_sweep, OWN_CARD_FIELDS, own_card_refusal,
+    after_status_change, choose_lane, create_task, promote_lane, save_board_lane,
+    require_current_projects, resurface_sweep, OWN_CARD_FIELDS, own_card_refusal, RESURFACE_EVERY_MAX, refresh_lane_kind,
 )
 
 
@@ -61,17 +67,128 @@ _OPERATOR_FIELDS = frozenset({
     "lane", "assignee", "impact", "effort", "novelty", "tokens", "position", "projects", "remember",
 })
 # Keys an update body may carry that are not task columns.
-_UPDATE_META_KEYS = frozenset({"actor", "agent_id", "description", "turn", "comment", "think"})
+_UPDATE_META_KEYS = frozenset({"actor", "agent_id", "description", "turn", "comment", "think", "projects_from", "request_id"})
 #: Above an agent's comment, after the operator's text (the operator's wording).
 COMMENT_MARK = "--- comment from agent:"
-RESURFACE_EVERY_MAX = 36500   # a hundred years
+_COMMENT_RECEIPTS = "sp_comment_receipts: "
+_KEYED_COMMENT = "request:"
 
 
 # Server-side actors that are not agents (the board writes as "operator";
 # stack promotion and resurfacing stamp their own names).
 from .deps import identity_of  # the one reading, for every task gate
 from ..taskevents import DEFAULT_ACTOR as _DEFAULT_ACTOR, append_events as _append_events  # noqa: E402
+from ..taskevents import append_history, events_for  # noqa: E402
 from .deps import HOUSE_ACTORS as _HOUSE_ACTORS  # noqa: E402 — the one list of house actors
+
+
+# Task status belongs to the operator. An agent may move a card only when the
+# task opts in (auto_manage) — and the honest path even then is POST
+# /api/tasks/{id}/report, which moves it to review and stamps the badge.
+STATUS_REFUSAL = ("task status belongs to the operator: this task does not "
+                  "allow auto-manage. Report your result instead: "
+                  "MCP tool task_report {{id: \"{task_id}\", summary}}.")
+
+# Even with auto on, an agent moves a card at most to review: the verdict
+# past it is the operator's (dc_48fa64c2, dc_98ae726a; tk_98ca4c69). The
+# vocabulary has no order, so the statuses past review are named: the
+# finished ones and "review later" (the board's column after Review).
+PAST_REVIEW = frozenset((*DONE_STATUSES, "review-later"))
+AGENT_AUTO_STATUSES = TASK_STATUSES - PAST_REVIEW
+PAST_REVIEW_REFUSAL = "done is the operator's: hand it over with task_report"
+PAST_REVIEW_INSTEAD = "MCP tool task_report {{id: \"{task_id}\", summary}} moves it to review."
+
+
+def _past_review(body: dict, row: dict, actor: str) -> bool:
+    """An agent on an auto card asking for a status past review (its own
+    drop aside). A value outside the vocabulary is the vocabulary's."""
+    status = body.get("status")
+    return (isinstance(status, str) and status in TASK_STATUSES and status not in AGENT_AUTO_STATUSES
+            and not _own_drop(body, row, actor))
+
+
+def _own_drop(body: dict, row: dict, actor: str) -> bool:
+    """"Drop it": an agent may archive a card it created in the ``agent``
+    column (/task) when the user waves it off — the one status it sets."""
+    return (str(body.get("status") or "") == "done-archived"
+            and str(row.get("status") or "") == "agent"
+            and str(row.get("agent_id") or "") == actor)
+
+
+def _lane_action(body: dict, *, promote: bool = False) -> tuple[str, str]:
+    if identity_of(body) not in _HOUSE_ACTORS:
+        refuse_agent("choosing a board lane is the operator's action")
+    lane = body.get("lane")
+    project = body.get("project", "")
+    if not isinstance(lane, str) or not lane.strip() or len(lane) > 80 or not lane.isprintable():
+        raise HTTPException(status_code=422, detail="send a lane name of at most 80 characters")
+    if promote and (not isinstance(project, str) or not project.strip()):
+        raise HTTPException(status_code=422, detail="send the lane's project")
+    return lane.strip(), project
+
+
+@router.get("/api/tasks/lanes")
+def tasks_saved_lanes(project: str = Query(...), store: ViewStore = Depends(get_store)) -> dict:
+    return {"lanes": hookshared.saved_board_lanes(store.data_root, project)}
+
+
+@router.post("/api/tasks/lanes")
+def tasks_save_lane(body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
+    lane, project = _lane_action(body, promote=True)
+    op = body.get("op")
+    previous = body.get("previous", "")
+    if op not in ("add", "remove", "rename") or not isinstance(previous, str) or (op == "rename" and not previous):
+        raise HTTPException(status_code=422, detail="send add, remove, or rename with its previous lane name")
+    return {"lanes": save_board_lane(store, project, lane, op, previous)}
+
+
+@router.post("/api/tasks/lanes/promote")
+def tasks_promote_lane(body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
+    lane, project = _lane_action(body, promote=True)
+    return promote_lane(store, project, lane)
+
+
+@router.post("/api/tasks/{task_id}/lane-choice")
+def tasks_choose_lane(task_id: str, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
+    lane, _ = _lane_action(body)
+    return choose_lane(store, task_id, lane)
+
+
+@router.get("/api/tasks/easy")
+def easy_tasks(project: str, store: ViewStore = Depends(get_read_store)) -> dict:
+    code = known_project(store, project)
+    return {"project": code, "tasks": easylib.available(store, code)}
+
+
+@router.post("/api/tasks/{task_id}/easy")
+def easy_mark(task_id: str, body: dict = Body(...), store: ViewStore = Depends(get_read_store)) -> dict:
+    operator_only(body, "Changing #easy or clearing its claim")
+    fields = body.keys() - {"actor", "agent_id"}
+    if fields == {"marked"} and isinstance(body["marked"], bool):
+        return {"task": easylib.mark(store, task_id, body["marked"])}
+    if fields == {"release"} and body["release"] is True:
+        return {"task": easylib.mark(store, task_id, None)}
+    raise HTTPException(status_code=422, detail="send marked as true or false, or release as true")
+
+
+@router.post("/api/tasks/{task_id}/easy-take")
+def easy_take(task_id: str, body: dict = Body(...), store: ViewStore = Depends(get_read_store)) -> dict:
+    agent = identity_of(body)
+    if agent in _HOUSE_ACTORS:
+        raise HTTPException(status_code=422, detail="an agent claims #easy through easy_take")
+    if body.keys() - {"actor", "agent_id"}:
+        raise HTTPException(status_code=422, detail="the claim takes only the calling agent's identity")
+    return {"task": easylib.take(store, task_id, agent)}
+
+
+def _projects_from(body: dict) -> tuple[str, str]:
+    expected = body.get("projects_from")
+    if "projects" not in body or not isinstance(expected, dict) or not (
+        isinstance(expected.get("project"), str) and expected["project"].strip()
+        and isinstance(expected.get("projects"), str)
+    ):
+        raise HTTPException(status_code=422, detail="Send projects with projects_from naming its previous project and projects")
+    return expected["project"], expected["projects"]
 
 
 @router.post("/api/tasks/{task_id}/update", status_code=200)
@@ -80,6 +197,14 @@ def tasks_update(
     body: dict = Body(...),
     store: ViewStore = Depends(get_store),
 ) -> dict:
+    return _update_task(task_id, body, store)
+
+
+def _update_task(
+    task_id: str, body: dict, store: ViewStore,
+    *, return_review: Callable[[dict[str, str]], str] | None = None,
+    accept_review: Callable[[dict[str, str]], None] | None = None,
+) -> dict:
     """Update mutable fields and/or the L2/L3/L4 body of one task.
 
     Every changed field appends one row to the ``task_events.csv`` history
@@ -87,116 +212,237 @@ def tasks_update(
     concurrent updates cannot lose each other's changes.
     """
     ent = ENTITIES["task"]
-    check_enum_fields("task", body)
     csv_path = store.data_root / ent.csv
-    if not csv_path.exists():
-        raise HTTPException(status_code=404, detail="tasks.csv not found")
+    # Every reason at once (tk_90c1ba5f), all before anything moves. A task
+    # that is not there is the only reason; then who may change what (the
+    # mark, the operator's switches, the card's owner), then the values.
+    # The row read here decides the owner and the status; the same checks
+    # run again in mutate, under the lock, for a card changed meanwhile.
+    current = next((r for r in read_rows_for_write(csv_path) if r.get("id") == task_id), None)
+    if current is None:
+        raise not_found("task", task_id)
+    why = Reasons()
+    if "sudo_transaction" in body:
+        why.add("the server records #sudo transactions", code="operator_field", field="sudo_transaction")
+    if DONE_MOVE_COLUMN in body:
+        why.add("the server records #done moves", code="operator_field", field=DONE_MOVE_COLUMN)
 
     actor = identity_of(body)
     is_agent = actor not in _HOUSE_ACTORS
+    request_id = body.get("request_id")
+    automatic = body.pop(mcp_args.AUTOMATIC_REQUEST, False) is True and bool(request_id)
+    # Keep the submitted values even if a first-time edit normalizes them
+    # below. A retry must match what the caller originally sent.
+    submitted = dict(body) if request_id else {}
+    if {"easy", *easylib.MARK_FIELDS, *easylib.CLAIM_FIELDS, easychat.SEEN, easychat.LAST_CAPTURE} & body.keys():
+        why.add("the operator sets #easy or clears its claim in the task window", code="operator_field", field="easy")
+    moving = {k: body[k] for k in ("status", "lane", "assignee") if k in body} if is_agent else {}
     if is_agent:
         if "think" in body:
-            refuse_agent(f"the «{thinklib.MARK}» mark is the operator's", "only the operator sets or removes it")
-        moving = {k: body[k] for k in ("status", "lane", "assignee") if k in body}
+            why.add(f"the «{thinklib.MARK}» mark is the operator's", "only the operator sets or removes it",
+                    code="operator_field", field="think")
         if moving:
-            thinklib.refusal(store, task_id, actor, f"changing its {', '.join(moving)}", moving)
+            why.add_pair(thinklib.reason(store, task_id, actor, f"changing its {', '.join(moving)}", moving),
+                         code="think")
         held = sorted(k for k in body if k in _OPERATOR_FIELDS)
         if held:
-            refuse_agent(
+            why.add(
                 f"{', '.join(held)} is the operator's switch",
                 "an agent does not set it. Report your result instead: "
                 f"MCP tool task_report {{id: \"{task_id}\", summary}}.",
+                code="operator_field",
             )
         if "turn" in body:
             # The rounds after the first are the operator's, added on the
             # card; an agent adds its own words after the text as a comment.
-            refuse_agent("a task's later rounds are the operator's",
-                         f"add your words after the text: task_update {{id: \"{task_id}\", comment}}.")
-        if "tags" in body:
-            tags = agent_tags(body.get("tags"))
-            bad = [t for t in tags if t not in AGENT_TAGS]
-            if bad or len(tags) > AGENT_TAGS_MAX:
-                refuse_agent(
-                    ("unknown tag(s) " + ", ".join(bad) + ": " if bad else "")
-                    + f"an agent's tags are {', '.join(AGENT_TAGS)}, at most {AGENT_TAGS_MAX}",
-                    "the operator's tags stay as they are; set yours from that list.",
-                )
-            body["_agent_tags"] = tags
-    if "title" in body and len(str(body.get("title") or "")) > TITLE_MAX:
-        raise HTTPException(status_code=422, detail=f"title is at most {TITLE_MAX} characters")
+            why.add("a task's later rounds are the operator's",
+                    f"add your words after the text: task_update {{id: \"{task_id}\", comment}}.",
+                    code="operator_field", field="turn")
+        if "description" in body and store.query_one(
+                "SELECT task_id FROM task_events_mutual WHERE task_id = ? AND field IN ('started', 'filed') "
+                "AND new_value LIKE '%#now%'", (task_id,)):
+            # The operator's #now message is the card's text, kept as written.
+            why.add("a #now task's text is the operator's message, kept as it was written",
+                    f"add yours after it: task_update {{id: \"{task_id}\", comment}}",
+                    code="own_card", field="description")
     # A task made from a message (titlelib): its title waits for the source
     # chat's agent, who sets it once; no other agent, and none after the
     # operator renamed it. A task with no such row keeps the usual rules.
     title_wait = titlelib.state_of(store.data_root, task_id) if "title" in body else None
+    title_refused = None
     if title_wait is not None and is_agent:
-        refused = titlelib.agent_refusal(title_wait, actor, task_id)
-        if refused:
-            refuse_agent(*refused)
-        given = str(body.get("title") or "").strip()
-        if not given or len(given) > AGENT_TITLE_MAX:
-            raise HTTPException(status_code=422, detail=(
-                f"the title is 1–{AGENT_TITLE_MAX} characters ({len(given)} sent)"))
-        body["title"] = given
+        title_refused = titlelib.agent_refusal(title_wait, actor, task_id)
+        why.add_pair(title_refused, code="own_card", field="title")
     # The title, the text and the day of a card are its creator's: an agent
-    # changes them only on a card it created (tasklib.own_card_refusal, asked
-    # in mutate against the row). The waiting title above is the exception.
+    # changes them only on a card it created (tasklib.own_card_refusal). The
+    # waiting title above is the exception.
     own_fields = [f for f in OWN_CARD_FIELDS
                   if f in body and not (f == "title" and title_wait is not None)] if is_agent else []
-    every =str(body.get("resurface_every_days") or "").strip()
+    if own_fields:
+        why.add_pair(own_card_refusal(current, actor, task_id, own_fields), code="own_card")
+    if is_agent and "status" in body and not _own_drop(body, current, actor) \
+            and str(current.get("auto_manage") or "") != "yes":
+        why.add(STATUS_REFUSAL.format(task_id=task_id), code="operator_field", field="status")
+    elif is_agent and _past_review(body, current, actor):
+        why.add(PAST_REVIEW_REFUSAL, PAST_REVIEW_INSTEAD.format(task_id=task_id),
+                code="operator_field", field="status")
+    # The values.
+    for field, line in enum_problems("task", body):
+        why.add(line, code="vocabulary", field=field)
+    if is_agent and "tags" in body:
+        tags = agent_tags(body.get("tags"))
+        bad = [t for t in tags if t not in AGENT_TAGS]
+        if bad or len(tags) > AGENT_TAGS_MAX:
+            why.add(
+                ("unknown tag(s) " + ", ".join(bad) + ": " if bad else "")
+                + f"an agent's tags are {', '.join(AGENT_TAGS)}, at most {AGENT_TAGS_MAX}",
+                "the operator's tags stay as they are; set yours from that list.",
+                code="vocabulary", field="tags",
+            )
+        else:
+            body["_agent_tags"] = tags
+    if "title" in body and len(str(body.get("title") or "")) > TITLE_MAX:
+        why.add(f"title is at most {TITLE_MAX} characters", code="length", field="title")
+    elif title_wait is not None and is_agent and title_refused is None:
+        given = str(body.get("title") or "").strip()
+        if not given or len(given) > AGENT_TITLE_MAX:
+            why.add(f"the title is 1–{AGENT_TITLE_MAX} characters ({len(given)} sent)", code="length", field="title")
+        body["title"] = given
+    every = str(body.get("resurface_every_days") or "").strip()
     if every.isdigit() and int(every) > RESURFACE_EVERY_MAX:
         # A day count past the calendar raised OverflowError: a 500. Text
         # that is not a number is stored and never acted on, as before.
-        raise HTTPException(status_code=422,
-                            detail=f"resurface_every_days is at most {RESURFACE_EVERY_MAX} days")
+        why.add(f"resurface_every_days is at most {RESURFACE_EVERY_MAX} days", code="length",
+                field="resurface_every_days")
     comment = str(body.get("comment") or "").strip()
     if "comment" in body and not comment:
-        raise HTTPException(status_code=422, detail="a comment needs its text")
-    if is_agent and "description" in body and store.query_one(
-            "SELECT task_id FROM task_events_mutual WHERE task_id = ? AND field IN ('started', 'filed') "
-            "AND new_value LIKE '%#now%'", (task_id,)):
-        # The operator's #now message is the card's text, kept as written.
-        refuse_agent("a #now task's text is the operator's message, kept as it was written",
-                     f"add yours after it: task_update {{id: \"{task_id}\", comment}}")
+        why.add("a comment needs its text", code="empty", field="comment")
+    elif len(comment) > limits.MAX_TEXT:
+        why.add(f"a comment is at most {limits.MAX_TEXT} characters", code="length", field="comment")
+    if "request_id" in body:
+        if "comment" not in body:
+            why.add("request_id needs a comment", code="shape", field="request_id")
+        elif not mcp_args.valid_request_id(request_id):
+            why.add(mcp_args.REQUEST_ID_RULE, code="shape", field="request_id")
+    if any(k in body for k in ("l2", "l3", "l4", "body")):
+        # Whoever sent it: a task has no levels. Said before anything moves.
+        why.add("a task holds a title and a description: send `description` "
+                "(the task's text). Adding the next round is the operator's act.", status=AGENT_REFUSED,
+                code="shape")
+    for k, v in body.items():
+        if k in _MUTABLE_FIELDS and isinstance(v, (list, dict)) and not (k == "tags" and is_agent) \
+                and not any(r.field == k for r in why.items):
+            # A list would be stored as its Python text ("['ag_bug']"); a
+            # field the vocabulary already refused is not said twice.
+            why.add(f"{k} is text, not a list or an object", code="shape", field=k)
+    # An exact keyed replay can outlive a first-write permission, such as a
+    # title that the agent may set once. Shape checks still run before lookup.
+    if not request_id or any(r.code in {"shape", "empty", "length", "vocabulary"} for r in why.items):
+        why.raise_if_any()
+    projects_from = _projects_from(body) if "projects_from" in body else None
     ignored = sorted(
         k for k in body
         if k not in _MUTABLE_FIELDS and k not in _UPDATE_META_KEYS and k not in ("l2", "l3", "l4", "body")
     )
-    if any(k in body for k in ("l2", "l3", "l4", "body")):
-        # Whoever sent it: a task has no levels. Said before anything moves.
-        raise HTTPException(status_code=AGENT_REFUSED, detail=(
-            "a task holds a title and a description: send `description` "
-            "(the task's text). Adding the next round is the operator's act."
-        ))
     changes: list[tuple[str, str, str]] = []
     # What the status change sets off on other cards. Written after the
     # rewrite lands: a refused update used to leave a stack event behind.
     side_events: list[tuple[str, str, list[tuple[str, str, str]]]] = []
+    # The task's document, held until tasks.csv is replaced.
+    doc_write: list[tuple[str, str, list]] = []
+    comment_key = patch_key = document_patch = request_key = keyed_comment = keyed_patch = ""
+    if request_id:
+        keyed_comment = _KEYED_COMMENT + taskretry.fingerprint(actor or _DEFAULT_ACTOR, request_id)
+        payload = {k: v for k, v in submitted.items() if k not in ("actor", "agent_id", "request_id")}
+        payload["comment"] = comment.replace("\r\n", "\n").replace("\r", "\n")
+        keyed_patch = taskretry.fingerprint("", json.dumps(payload, sort_keys=True))
+        comment_key, patch_key = keyed_comment, keyed_patch
+    if comment and (not request_id or automatic):
+        comment_key = taskretry.fingerprint(actor or _DEFAULT_ACTOR, comment)
+        patch = {key: value for key, value in body.items()
+                 if key not in ignored and key not in ("actor", "agent_id", "comment", "request_id")}
+        patch_key = taskretry.fingerprint("", json.dumps(patch, sort_keys=True))
+        text_fields = {key: body[key] for key in ("description", "turn") if key in body}
+        document_patch = taskretry.fingerprint("", json.dumps(text_fields, sort_keys=True))
+        request_key = taskretry.fingerprint(comment_key, patch_key)
+    history_to_replay: dict[str, taskretry.Receipt] = {}
+    saved_history = False
+    replayed_comment = False
 
-    def mutate(rows: list[dict[str, str]]) -> bool:
-        target = next((r for r in rows if r.get("id") == task_id), None)
-        if target is None:
-            raise not_found("task", task_id)
+    def keep_alias(receipts: dict[str, taskretry.Receipt], key: str, receipt: taskretry.Receipt) -> None:
+        if automatic:
+            receipts[keyed_comment] = receipt._replace(result=keyed_patch, document_patch="history:" + key)
+
+    def with_receipts(fm: str, receipts: dict[str, taskretry.Receipt]) -> str:
+        lines = (fm or f"---\nid: {task_id}\n---").split("\n")
+        head = [line for line in lines[:-1] if not line.startswith(_COMMENT_RECEIPTS)]
+        return "\n".join([*head, _COMMENT_RECEIPTS + taskretry.dump(receipts), lines[-1]])
+
+    def check_current_permissions(target: dict[str, str]) -> None:
+        # Asked again on the row under the lock: the card may have changed
+        # since the checks above read it.
+        if moving and (refusal := thinklib.marked_reason(task_id, target, f"changing its {', '.join(moving)}", moving)):
+            refuse_agent(*refusal)
         not_yours = own_card_refusal(target, actor, task_id, own_fields) if own_fields else None
         if not_yours:
             refuse_agent(*not_yours)
-        # Task status belongs to the operator. An agent may move a card
-        # only when the task opts in (auto_manage) — and the honest path
-        # even then is POST /api/tasks/{id}/report, which moves it to
-        # review and stamps the badge.
-        # The one exception: "drop it" — an agent may archive a card it
-        # created in the `agent` column (/task) when the user waves it off.
-        own_drop = (
-            is_agent
-            and str(body.get("status") or "") == "done-archived"
-            and str(target.get("status") or "") == "agent"
-            and str(target.get("agent_id") or "") == actor
-        )
-        if is_agent and "status" in body and not own_drop and str(target.get("auto_manage") or "") != "yes":
-            refuse_agent(
-                "task status belongs to the operator: this task does not "
-                "allow auto-manage. Report your result instead: "
-                f"MCP tool task_report {{id: \"{task_id}\", summary}}."
-            )
+        if is_agent and "status" in body and not _own_drop(body, target, actor) \
+                and str(target.get("auto_manage") or "") != "yes":
+            refuse_agent(STATUS_REFUSAL.format(task_id=task_id))
+        if is_agent and _past_review(body, target, actor):
+            refuse_agent(PAST_REVIEW_REFUSAL, PAST_REVIEW_INSTEAD.format(task_id=task_id))
+
+    def mutate(rows: list[dict[str, str]]) -> bool:
+        nonlocal saved_history, replayed_comment
+        target = next((r for r in rows if r.get("id") == task_id), None)
+        if target is None:
+            raise not_found("task", task_id)
+        if not request_id:
+            check_current_permissions(target)
+        accepted_at = 0
+        receipts: dict[str, taskretry.Receipt] = {}
+        saved_doc = None
+        original_comment = None
+        if comment:
+            accepted_at = taskretry.now_ns()
+            md_ref, path = doc_path(store, ent, target, task_id)
+            if path.is_file():
+                saved_doc = _task_doc(store, md_ref, target, task_id, for_write=True)
+                stored = next((line[len(_COMMENT_RECEIPTS):] for line in saved_doc[0].split("\n")
+                               if line.startswith(_COMMENT_RECEIPTS)), "")
+                receipts = taskretry.recent(stored, accepted_at, keep_prefix=_KEYED_COMMENT)
+                if keyed_comment and (exact := receipts.get(keyed_comment)) is not None:
+                    if exact.result != keyed_patch:
+                        raise HTTPException(status_code=409, detail="request_id was already used for a different comment update")
+                    alias = exact.document_patch.removeprefix("history:") if exact.document_patch.startswith("history:") else ""
+                    history_to_replay[alias or keyed_comment] = exact
+                    replayed_comment = True
+                    return False
+                original_comment = receipts.get(comment_key)
+                if original_comment is not None:
+                    history_to_replay[comment_key] = original_comment
+                if original_comment is not None and original_comment.result == patch_key:
+                    replay_key, replay = comment_key, original_comment
+                else:
+                    replay_key, replay = request_key, receipts.get(request_key)
+                if replay is not None:
+                    history_to_replay[replay_key] = replay
+                    if automatic:
+                        keep_alias(receipts, replay_key, replay)
+                        fm, turns = saved_doc
+                        doc_write.append((md_ref, with_receipts(fm, receipts), turns))
+                        replayed_comment = True
+                    return False
+        if request_id:
+            why.raise_if_any()
+            check_current_permissions(target)
+        # The membership can differ because the exact write already landed.
+        # Compare it only before a new mutation.
+        require_current_projects(target, projects_from)
+        if accept_review is not None:
+            accept_review(target)
+        if return_review is not None:
+            changes.append(("review_return", "", return_review(target)))
         if not is_agent and "status" in body:
             # The operator's verdict clears the agent's pending report.
             for stamp_field in ("agent_done_at", "agent_done_by", "agent_done_note"):
@@ -233,17 +479,24 @@ def tasks_update(
                 changes.append((k, old_v, new_v))
             target[k] = new_v
 
+        if any(field in ("lane", "assignee") for field, _old, _new in changes):
+            refresh_lane_kind(store, rows, target)
+
         old_status = next((old for f, old, _new in changes if f == "status"), None)
         after_status_change(store, rows, target, old_status, changes, deferred=side_events)
 
         doc_minted = False
-        if "description" in body or "turn" in body or comment:
+        pending_comment = bool(comment and original_comment is None)
+        same_document_patch = original_comment is not None and original_comment.document_patch == document_patch
+        edit_description = "description" in body and not same_document_patch
+        edit_turn = "turn" in body and not same_document_patch
+        if edit_description or edit_turn or comment:
             md_ref, _ = doc_path(store, ent, target, task_id)
             doc_minted = md_ref != str(target.get("md_ref") or "")
             target["md_ref"] = md_ref
-            fm, turns = _task_doc(store, md_ref, target, task_id, for_write=True)
+            fm, turns = saved_doc if saved_doc is not None else _task_doc(store, md_ref, target, task_id, for_write=True)
             try:
-                if "description" in body:
+                if edit_description:
                     new_text = str(body.get("description") or "")
                     was = description_of(turns)
                     if len(new_text) > DESCRIPTION_MAX and (is_agent or len(was) <= DESCRIPTION_MAX):
@@ -260,9 +513,7 @@ def tasks_update(
                         # notes an edit only when the text changed.
                         turns = replace_turn(turns, new_text, 1)
                         changes.append(("description", "", "(updated)"))
-                if comment:
-                    if len(comment) > limits.MAX_TEXT:
-                        raise HTTPException(status_code=422, detail=f"a comment is at most {limits.MAX_TEXT} characters")
+                if pending_comment:
                     # Each comment goes after the text and the comments before it.
                     text = description_of(turns).rstrip()
                     mark = COMMENT_MARK if is_agent else "--- comment:"
@@ -272,7 +523,7 @@ def tasks_update(
                             f"the text with this comment is over {DESCRIPTION_MAX} characters: write it shorter"))
                     turns = replace_turn(turns, grown, 1)
                     changes.append(("comment", "", "(added)"))
-                if "turn" in body:
+                if edit_turn:
                     spec = body.get("turn") if isinstance(body.get("turn"), dict) else {"text": body.get("turn")}
                     n = spec.get("n")
                     try:
@@ -283,33 +534,181 @@ def tasks_update(
                     changes.append(("turn", str(n or (turns[-1].n if turns else 1)), "(edited)"))
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc))
-            _write_task_doc(store, md_ref, fm, turns)
+            if comment:
+                # Record accepted no-ops too. Repeating one after a newer
+                # edit must still leave the task as it is.
+                history = [event for batch in side_events for event in events_for(*batch)]
+                history.extend(events_for(task_id, actor, changes))
+                key = comment_key if pending_comment else request_key
+                history_to_replay[key] = receipts[key] = taskretry.Receipt(
+                    accepted_at, patch_key, history, document_patch,
+                )
+                keep_alias(receipts, key, receipts[key])
+                saved_history = True
+                fm = with_receipts(fm, receipts)
+            # The comment and receipt are stored together, after tasks.csv.
+            doc_write.append((md_ref, fm, turns))
         # A document minted for a task that had none is a change of the row
         # (its md_ref), even when the text itself did not change.
         return bool(changes) or doc_minted
 
-    rewrite_rows(csv_path, ent.columns, mutate)
+    def write_doc() -> None:
+        for md_ref, fm, turns in doc_write:
+            _write_task_doc(store, md_ref, fm, turns)
 
-    for other_id, other_actor, other_changes in side_events:
-        _append_events(store, other_id, other_actor, other_changes)
+    rewrite_rows(csv_path, ent.columns, mutate, then=write_doc)
+
+    if not saved_history:
+        for other_id, other_actor, other_changes in side_events:
+            _append_events(store, other_id, other_actor, other_changes)
     if title_wait is not None and title_wait.get("state") == hookshared.TITLE_WAITING:
         if is_agent:
             titlelib.close_wait(store.data_root, title_wait, hookshared.TITLE_BY_AGENT, actor)
         elif any(f == "title" for f, _old, _new in changes):
             # The operator's own name for it: the agent no longer gives one.
             titlelib.close_wait(store.data_root, title_wait, hookshared.TITLE_BY_OPERATOR, actor or _DEFAULT_ACTOR)
-    if changes:
+    if changes and not saved_history:
         _append_events(store, task_id, actor, changes)
+    for key, recorded in history_to_replay.items():
+        if recorded.events:
+            append_history(store, recorded.events, receipt=(key, recorded.at))
 
-    store.rebuild()
+    store.rebuild_tasks()
     updated = store.query_one(
         "SELECT * FROM tasks_mutual WHERE id = ?", (task_id,)
     )
     out: dict[str, Any] = {"task": updated or {}}
+    if replayed_comment:
+        out["existing"] = True
     if ignored:
         # Named, so a misspelt field is not a silent no-op.
         out["ignored"] = ignored
     return out
+
+
+def _review_operator(request: Request, body: dict, action: str) -> None:
+    from ..server import has_operator_cookie, mcp_marked
+
+    operator_only(body, action)
+    headers = request.headers.raw
+    if mcp_marked(headers) or not has_operator_cookie(dict(headers), request.app):
+        raise HTTPException(status_code=403, detail="only the operator's pages can decide a handover")
+
+
+@router.post("/api/tasks/{task_id}/accept")
+def task_accept(task_id: str, request: Request, body: dict = Body(...),
+                store: ViewStore = Depends(get_store)) -> dict:
+    """Accept the same pending report or open task the operator selected."""
+    _review_operator(request, body, "Accepting a handover")
+    expected = body.get("report")
+    status = body.get("status")
+    batch = body.get("batch", False)
+    if not taskreview.valid_stamp(expected) or not isinstance(status, str) or not isinstance(batch, bool):
+        raise HTTPException(status_code=422, detail="the selected task status and report are required")
+
+    def accept_review(row: dict[str, str]) -> None:
+        current = row.get("status") or ""
+        if row.get("archived_at") or is_done(current):
+            raise HTTPException(status_code=409, detail="the task is already closed")
+        if not batch and not taskreview.can_review(row):
+            raise HTTPException(status_code=409, detail="the task is no longer waiting for review")
+        if current != status or not taskreview.matches(row, expected):
+            raise HTTPException(status_code=409, detail="the selected task or handover changed; reopen it before accepting")
+
+    return _update_task(task_id, {"actor": "operator", "status": "done"}, store, accept_review=accept_review)
+
+
+@router.post("/api/tasks/{task_id}/send-back")
+def task_send_back(task_id: str, request: Request, body: dict = Body(...),
+                   store: ViewStore = Depends(get_store)) -> dict:
+    """Return the operator's current handover to Doing and notify its author."""
+    _review_operator(request, body, "Returning a handover")
+    if "resend" in body:
+        return_id = body["resend"]
+        if not isinstance(return_id, str) or not taskreview.RETURN_ID_RE.fullmatch(return_id):
+            raise HTTPException(status_code=422, detail="resend requires a return id")
+        return _send_review_message(task_id, return_id, request, store)
+    expected = body.get("report")
+    if not taskreview.valid_stamp(expected, legacy=True):
+        raise HTTPException(status_code=422, detail="the handover being returned is required")
+    reason, comment = body.get("reason", ""), body.get("comment", "")
+    if not isinstance(reason, str) or not isinstance(comment, str):
+        raise HTTPException(status_code=422, detail="reason and comment must be text")
+    reason, comment = reason.strip(), comment.strip()
+    if len(reason) > 500 or len(comment) > 4000:
+        raise HTTPException(status_code=422, detail="use at most 500 characters of reason and 4000 of comment")
+    if not reason and body.get("confirm_empty") is not True:
+        raise HTTPException(status_code=422, detail="confirm returning without a reason")
+    note = reason or "Returned without a reason."
+    if comment:
+        note += "\n\n" + comment
+    return_id = ""
+
+    def return_review(row: dict[str, str]) -> str:
+        nonlocal return_id
+        if not taskreview.can_review(row) or not taskreview.matches(row, expected):
+            raise HTTPException(status_code=409, detail="the handover changed; reopen the task before returning it")
+        agent = taskreview.pending_agent(row)
+        if agent:
+            pending = taskreview.pending_messages(row)
+            return_id = taskreview.new_return_id()
+            pending.append({"id": return_id, "to": agent, "text": f"Task {task_id} was sent back to Doing.\n\n{note}"})
+            taskreview.set_pending_messages(row, pending)
+        return note
+
+    result = _update_task(task_id, {"actor": "operator", "status": "doing"}, store, return_review=return_review)
+    return _send_review_message(task_id, return_id, request, store) if return_id else result
+
+
+def _send_review_message(task_id: str, return_id: str, request: Request, store: ViewStore) -> dict:
+    from ..msgledger import LedgerDamaged, LedgerReadUnavailable
+    from .messages import send_message
+
+    task = ENTITIES["task"]
+    csv_path = store.data_root / task.csv
+    row = next((r for r in read_rows_for_write(csv_path) if r["id"] == task_id), None)
+    if row is None:
+        raise not_found("task", task_id)
+    pending = next((p for p in taskreview.pending_messages(row) if p["id"] == return_id), None)
+    result: dict[str, Any] = {
+        "task": store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,)) or row,
+        "return_id": return_id,
+    }
+    if pending is None:
+        # A concurrent resend may already have cleared the pending message.
+        return result
+    try:
+        outgoing = send_message(request, {"to": pending["to"], "text": pending["text"]}, return_key=return_id)
+    except HTTPException as exc:
+        result["message_error"] = str(exc.detail)
+        return result
+    except (LedgerDamaged, LedgerReadUnavailable) as exc:
+        result["message_error"] = str(exc)
+        return result
+    except (OSError, ValueError) as exc:
+        logging.getLogger(__name__).warning("Could not record task return %s: %s", return_id, exc)
+        result["message_error"] = "Could not write the message."
+        return result
+
+    def clear_pending(rows: list[dict[str, str]]) -> bool:
+        current = next((r for r in rows if r["id"] == task_id), None)
+        if current is None:
+            return False
+        before = taskreview.pending_messages(current)
+        after = [p for p in before if p["id"] != return_id]
+        if after == before:
+            return False
+        taskreview.set_pending_messages(current, after)
+        return True
+
+    try:
+        rewrite_rows(csv_path, task.columns, clear_pending)
+        store.rebuild()
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Could not clear task return %s: %s", return_id, exc)
+        return {**result, "message_error": "Could not save the message status."}
+    updated = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
+    return {**result, "task": updated or {}, "message_id": outgoing["message"]["id"], "waiting": outgoing["waiting"]}
 
 
 @router.post("/api/tasks/{task_id}/turn", status_code=201)
@@ -470,25 +869,21 @@ def tasks_status_since(
     etag = etag_for(f"tasks:status-since:{project}", store, "tasks", "chats")
     if (r := maybe_304(request, etag)) is not None:
         return r
-    tasks = store.query(
-        "SELECT id, created_date, created_time FROM tasks_mutual WHERE project = ? "
-        "OR list_contains(string_split(COALESCE(projects, ''), ','), ?)",
-        (project, project),
-    )
-    if not tasks:
-        return json_response({"since": {}}, etag)
-    ids = [t["id"] for t in tasks]
-    ph = ",".join("?" * len(ids))
-    last = {
-        r["task_id"]: str(r["ts"])
-        for r in store.query(
-            f"SELECT task_id, MAX(timestamp) AS ts FROM task_events_mutual "
-            f"WHERE field = 'status' AND task_id IN ({ph}) GROUP BY task_id",
-            tuple(ids),
+    tasks = store.query("""
+        WITH selected AS (
+            SELECT id, created_date, created_time FROM tasks_mutual
+            WHERE project = ? OR list_contains(string_split(COALESCE(projects, ''), ','), ?)
+        ), moves AS (
+            SELECT task_id, MAX(timestamp) AS ts
+            FROM task_events_mutual
+            WHERE field = 'status' AND task_id IN (SELECT id FROM selected)
+            GROUP BY task_id
         )
-    }
+        SELECT t.id, t.created_date, t.created_time, m.ts
+        FROM selected t LEFT JOIN moves m ON m.task_id = t.id
+        """, (project, project))
     since = {
-        t["id"]: last.get(t["id"]) or iso_moment(t.get("created_date"), t.get("created_time"))
+        t["id"]: t["ts"] or iso_moment(t.get("created_date"), t.get("created_time"))
         for t in tasks
     }
     return json_response({"since": {k: v for k, v in since.items() if v}}, etag)
@@ -551,12 +946,21 @@ def tasks_detail(
 @router.post("/api/tasks/{task_id}/move")
 def task_move(task_id: str, body: Any = Body(...), store: ViewStore = Depends(get_store)) -> dict:
     """``{to}``: the task moves to project ``to``, keeping its id
-    (tasklib.move_task). The operator, or an agent at task level 3 that is a
-    member of both projects (MCP ``task_move``)."""
+    (tasklib.move_task). The operator can also set the resulting membership
+    with ``projects``. An agent at task level 3 that's a member of both projects
+    can move it through MCP ``task_move``."""
     from ..tasklib import move_task
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail=f"the body is one object {{to}}, not a {type(body).__name__}")
     to = body.get("to")
     if not isinstance(to, str):
         raise HTTPException(status_code=422, detail="to is one project code, as text")
-    return move_task(store, task_id, to, identity_of(body))
+    projects = None
+    projects_from = None
+    if "projects" in body or "projects_from" in body:
+        operator_only(body, "Choosing the task's projects while moving it")
+        projects_from = _projects_from(body)
+        projects = body["projects"]
+        if not isinstance(projects, str):
+            raise HTTPException(status_code=422, detail="projects is a comma-separated list of project codes")
+    return move_task(store, task_id, to, identity_of(body), projects=projects, projects_from=projects_from)

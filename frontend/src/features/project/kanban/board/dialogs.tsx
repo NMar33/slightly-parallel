@@ -47,12 +47,12 @@ export function ColumnSettings({
                   checked={on}
                   onChange={() => onToggle(r.key, on)}
                   className="accent-[var(--brand)]"
-                  aria-label={`Show ${r.label}`}
+                  aria-label={t('Show {name}', { name: r.label })}
                 />
                 <span className="text-primary">{r.label}</span>
                 {r.note && <span className="text-10 font-mono text-tertiary">{r.note}</span>}
                 <span className={`ml-auto text-11 font-mono ${!on && n > 0 ? 'text-status-amber' : 'text-tertiary'}`}>
-                  {n}{!on && n > 0 ? ' hidden' : ''}
+                  {!on && n > 0 ? t('{n} hidden', { n }) : n}
                 </span>
               </label>
             )

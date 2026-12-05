@@ -13,7 +13,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import app_settings, mcp, usagelib
+from backend import app_settings, mcp, usagelib, usagewarn
 from tests.conftest import make_chat
 
 AGENT = "cc-usage001"
@@ -128,6 +128,30 @@ def test_a_cache_rebuild_is_named_with_its_cause(tmp_path: Path) -> None:
     assert turns[4]["rebuild"]["cause"] == "model changed: claude-opus-4-5 → claude-sonnet-4-5"
     assert turns[6]["rebuild"]["cause"] == "cause not recorded"
     assert turns[6]["line"].endswith("· cache rebuilt")
+
+
+def test_stop_keeps_sparse_history_and_reads_rotated_usage(tmp_path: Path) -> None:
+    folder = _chat(tmp_path, [
+        _rec(1, T0, "old", cache=350_000, ttl="1h", limit={"five_hour": 59}),
+        _rec(300, T0 + timedelta(minutes=5), "previous", cache=100_000, ttl=""),
+        _rec(900, T0 + timedelta(minutes=6), "current", cache=150_000, limit={"five_hour": 71}),
+    ])
+    projected, usage = usagelib.hook_turn(folder, tmp_path, 900, with_line=True)
+    assert projected == usagelib.turns_in(folder, tmp_path)[900]
+    assert projected is not None and projected["line"].endswith("· 5-hour 71%")
+    assert usage["buckets"] == {}
+    assert usagewarn.due(usagelib, tmp_path, folder, 900, {}) is None  # earlier 350k means a 1M window
+
+    rotated = folder / "usage.new"
+    _write(rotated, [_rec(900, T0 + timedelta(minutes=6), "current", cache=150_000)])
+    rotated.replace(folder / usagelib.USAGE_FILE)
+    projected, _ = usagelib.hook_turn(folder, tmp_path, 900, with_line=True)
+    assert projected == usagelib.turns_in(folder, tmp_path)[900]
+    assert projected is not None and "5-hour" not in projected["line"]
+    assert usagewarn.due(usagelib, tmp_path, folder, 900, {}) == (
+        "compact", "This chat has 150k tokens. Claude Code will compact it at about 130k tokens and keep only a summary.\n"
+        + usagewarn.OFF_HINT,
+    )
 
 
 def test_claude_codes_own_miss_cause_wins_within_two_minutes(tmp_path: Path) -> None:
@@ -262,16 +286,26 @@ def test_a_line_without_an_account_is_one_series(tmp_path: Path) -> None:
     assert cc["five_hour"]["used"] == 50.0 and cc["accounts_n"] == 1 and cc["models_n"] == 0
 
 
-def test_a_window_holds_its_highest_reading(tmp_path: Path) -> None:
-    """An idle session's status line sends its last reading again: within
-    one window the percentage never goes down, so the highest holds; a new
+def _again(line: dict[str, Any], seen: str) -> dict[str, Any]:
+    """``line`` as an idle session's status line sends it again: each
+    window stamped with when the session first showed it."""
+    for w in ("five_hour", "seven_day"):
+        if isinstance(line.get(w), dict):
+            line[w] = {**line[w], "seen": seen}
+    return line
+
+
+def test_a_window_holds_its_newest_reading(tmp_path: Path) -> None:
+    """An idle session's status line sends its last reading again (stamped
+    with when it first showed it): it never wins over a newer reading; a new
     reset starts a new window at its own reading."""
     now = datetime(2026, 11, 1, 14, 48, 0)
     path = tmp_path / ".usage" / "limits.jsonl"
-    _write(path, [_cc(f"2026-11-01T14:40:{s:02d}", m, v, 60.0, session=f"s{s}")
-                  for s, v, m in ((0, 38.0, "claude-opus-5-5"), (10, 39.0, "claude-fable-5-1"),
-                                  (20, 26.0, "claude-opus-5-5"), (30, 40.0, "claude-fable-5-1"),
-                                  (40, 39.0, "claude-opus-5-5"))])
+    _write(path, [_cc("2026-11-01T14:40:00", "claude-opus-5-5", 38.0, 60.0, session="s0"),
+                  _cc("2026-11-01T14:40:10", "claude-fable-5-1", 39.0, 60.0, session="s10"),
+                  _again(_cc("2026-11-01T14:40:20", "claude-opus-5-5", 26.0, 60.0, session="s20"), "2026-11-01T14:10:00"),
+                  _cc("2026-11-01T14:40:30", "claude-fable-5-1", 40.0, 60.0, session="s30"),
+                  _again(_cc("2026-11-01T14:40:40", "claude-opus-5-5", 39.0, 60.0, session="s40"), "2026-11-01T14:20:00")])
     cc = usagelib.limits(tmp_path, now)["claude-code"]
     assert len(cc["series"]) == 1
     assert cc["five_hour"]["used"] == 40.0 and cc["read_at"] == "2026-11-01T14:40:30"
@@ -284,8 +318,81 @@ def test_a_window_holds_its_highest_reading(tmp_path: Path) -> None:
     assert cc["read_at"] == "2026-11-01T14:45:00"
     # A stale reading of the window before, sent again later: the new window holds.
     with path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(_cc("2026-11-01T14:46:00", "claude-opus-5-5", 40.0, 60.0)) + "\n")
+        fh.write(json.dumps(_again(_cc("2026-11-01T14:46:00", "claude-opus-5-5", 40.0, 60.0, session="s30"),
+                                   "2026-11-01T14:40:30")) + "\n")
     assert usagelib.limits(tmp_path, now)["claude-code"]["five_hour"]["used"] == 2.0
+
+
+def test_a_lower_newer_reading_before_the_reset_time_holds(tmp_path: Path) -> None:
+    """The bug of tk_64e1a3d3: the plan's limits were reset before the
+    stored reset time. A high reading, then a lower one with a later stamp
+    and the same reset time: the page shows the lower one — and so does a
+    turn, and the warning hook that reads limits()."""
+    path = tmp_path / ".usage" / "limits.jsonl"
+    _write(path, [_cc("2026-11-01T14:00:00", "claude-opus-5-5", 90.0, 96.0, session="a"),
+                  _cc("2026-11-01T14:10:00", "claude-opus-5-5", 2.0, 25.0, session="b")])
+    cc = usagelib.limits(tmp_path, datetime(2026, 11, 1, 14, 12))["claude-code"]
+    assert (cc["five_hour"]["used"], cc["seven_day"]["used"]) == (2.0, 25.0)
+    assert cc["five_hour"]["resets_at"] == "2026-11-01T16:40:00" and cc["read_at"] == "2026-11-01T14:10:00"
+    reader = usagelib._limits_of(tmp_path)
+    with reader.lock:
+        assert usagelib._limit_at(reader, "claude-code", "2026-11-01T14:10:30") == {"five_hour": 2.0, "seven_day": 25.0}
+        assert usagelib._limit_at(reader, "claude-code", "2026-11-01T14:05:00") == {"five_hour": 90.0, "seven_day": 96.0}
+
+
+def test_a_changed_reset_time_follows_the_newest_reading(tmp_path: Path) -> None:
+    """A newer reading with another reset time — earlier as well as later —
+    holds, value and reset time both."""
+    path = tmp_path / ".usage" / "limits.jsonl"
+    _write(path, [_cc("2026-11-01T14:00:00", "m", 90.0, 96.0),
+                  _cc("2026-11-01T14:10:00", "m", 1.0, 3.0, five_resets="2026-11-01T15:10:00",
+                      week_resets="2026-11-04T09:00:00")])
+    cc = usagelib.limits(tmp_path, datetime(2026, 11, 1, 14, 12))["claude-code"]
+    assert (cc["five_hour"]["used"], cc["five_hour"]["resets_at"]) == (1.0, "2026-11-01T15:10:00")
+    assert (cc["seven_day"]["used"], cc["seven_day"]["resets_at"]) == (3.0, "2026-11-04T09:00:00")
+
+
+def test_an_older_reading_out_of_order_never_overrides_a_newer_one(tmp_path: Path) -> None:
+    """Order is the reading's own time, not the order lines arrived in."""
+    path = tmp_path / ".usage" / "limits.jsonl"
+    _write(path, [_cc("2026-11-01T14:10:00", "m", 2.0, 25.0, session="b")])
+    now = datetime(2026, 11, 1, 14, 12)
+    assert usagelib.limits(tmp_path, now)["claude-code"]["five_hour"]["used"] == 2.0
+    with path.open("a", encoding="utf-8") as fh:     # an older, higher reading, written late
+        fh.write(json.dumps(_cc("2026-11-01T14:00:00", "m", 90.0, 96.0, session="a")) + "\n")
+    cc = usagelib.limits(tmp_path, now)["claude-code"]
+    assert (cc["five_hour"]["used"], cc["seven_day"]["used"]) == (2.0, 25.0)
+    # A late line first shown before the newest one, with a fresh stamp: the same.
+    with path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(_again(_cc("2026-11-01T14:11:00", "m", 90.0, 96.0, session="a"),
+                                   "2026-11-01T14:00:00")) + "\n")
+    cc = usagelib.limits(tmp_path, now)["claude-code"]
+    assert (cc["five_hour"]["used"], cc["seven_day"]["used"]) == (2.0, 25.0)
+
+
+def test_the_same_reading_repeated_keeps_its_value_and_reads_fresh(tmp_path: Path) -> None:
+    """A session's reading repeated (the heartbeat, a line written before
+    readings were stamped) keeps the value; the page's "read" is the newest
+    repeat. A line without ``seen`` that repeats its own session's last
+    value counts from that session's first showing: it does not override
+    another session's newer reading."""
+    path = tmp_path / ".usage" / "limits.jsonl"
+    _write(path, [_cc("2026-11-01T14:00:00", "m", 90.0, 96.0, session="old"),
+                  _cc("2026-11-01T14:05:00", "m", 2.0, 25.0, session="new"),
+                  _cc("2026-11-01T14:10:00", "m", 2.0, 25.0, session="new"),
+                  _cc("2026-11-01T14:12:00", "m", 90.0, 96.0, session="old")])
+    cc = usagelib.limits(tmp_path, datetime(2026, 11, 1, 14, 13))["claude-code"]
+    assert (cc["five_hour"]["used"], cc["seven_day"]["used"]) == (2.0, 25.0)
+    assert cc["read_at"] == "2026-11-01T14:10:00"
+
+
+def test_codex_limits_keep_the_highest_reading_of_a_reset(tmp_path: Path) -> None:
+    """Codex is unchanged: within one reset the highest reading holds."""
+    path = tmp_path / ".usage" / "limits.jsonl"
+    cx = {"tool": "codex", "account": "cccccccccccc", "model": "gpt", "source": "rollout"}
+    _write(path, [{**cx, "at": "2026-11-01T14:00:00", "session": "a", "five_hour": {"used": 90.0, "resets_at": "2026-11-01T16:00:00"}},
+                  {**cx, "at": "2026-11-01T14:10:00", "session": "b", "five_hour": {"used": 2.0, "resets_at": "2026-11-01T16:00:00"}}])
+    assert usagelib.limits(tmp_path, datetime(2026, 11, 1, 14, 12))["codex"]["five_hour"]["used"] == 90.0
 
 
 def test_a_turn_takes_what_its_account_held(tmp_path: Path) -> None:
@@ -296,7 +403,8 @@ def test_a_turn_takes_what_its_account_held(tmp_path: Path) -> None:
         _cc(t, "claude-opus-5-5", 38.0, 63.0, **resets),
         _cc((T0 + timedelta(seconds=10)).strftime("%Y-%m-%dT%H:%M:%S"), "claude-fable-5-1", 39.0, 63.0, **resets),
         # An idle session's older reading again, later.
-        _cc((T0 + timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%S"), "claude-opus-5-5", 26.0, 62.0, **resets),
+        _again(_cc((T0 + timedelta(seconds=20)).strftime("%Y-%m-%dT%H:%M:%S"), "claude-opus-5-5", 26.0, 62.0,
+                   session="idle", **resets), (T0 - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%S")),
     ])
     turns = usagelib.chat_turns(tmp_path, "ALPHA", AGENT)
     assert turns[1]["limit"] == {"five_hour": 39.0, "seven_day": 63.0}
@@ -491,6 +599,42 @@ def test_the_summary_counts_the_range(client: TestClient, data_root: Path) -> No
     assert week["totals"]["new_output"] == 6_710 + 14_000
 
 
+def test_keep_alive_is_a_scoped_subtotal_by_captured_turn_kind(client, data_root, monkeypatch):
+    marker = "[SP ping] 0123456789abcdef0123456789abcdef Reply with one word."
+    at = T0.isoformat()
+    earlier = (T0 - timedelta(days=1)).isoformat()
+    make_chat(data_root, "ALPHA", AGENT, [(at, marker, "quoted"), (at, marker, "ok"), (earlier, marker, "ok")])
+    folder = data_root / "projects" / "ALPHA" / "chats" / AGENT
+    log = folder / "chat.md"
+    log.write_text(log.read_text(encoding="utf-8").replace(f"## Turn 2 · {at}", f"## Turn 2 · {at} · ping")
+                   .replace(f"## Turn 3 · {earlier}", f"## Turn 3 · {earlier} · ping"), encoding="utf-8")
+    _write(folder / "usage.jsonl", [
+        _rec(1, T0, "quote", new=10_000),
+        _rec(2, T0, "ping-1", new=20_000, output=2, cache=300),
+        _rec(2, T0, "helper", new=1_000, helper="helper"),
+        _rec(3, T0 - timedelta(days=1), "ping-2", new=30_000),
+    ])
+    other = "cc-usage002"
+    make_chat(data_root, "BETA", other, [(at, "ordinary", "ok")])
+    _write(data_root / "projects" / "BETA" / "chats" / other / "usage.jsonl", [_rec(1, T0, "legacy", new=40_000)])
+    _write(data_root / ".usage" / usagelib.PRICES_FILE, [
+        {"at": earlier, "models": {"claude-opus-4-5": {"input": 100, "output": 100, "read": 100}}},
+    ])
+    client.app.state.store.rebuild()
+    monkeypatch.setattr(usagelib, "now", lambda: T0)
+
+    today = client.get("/api/usage?project=ALPHA&range=today").json()
+    ping = today["keep_alive"]
+    assert (ping["turns"], ping["new_output"], ping["cache"], ping["helpers"]["n"]) == (1, 20_002, 300, 1)
+    assert 0 < ping["cost_usd"] < today["totals"]["cost_usd"]
+    assert (today["totals"]["turns"], today["totals"]["new_output"]) == (2, 30_002)
+
+    week = client.get("/api/usage?project=all&range=7d").json()
+    assert (week["keep_alive"]["turns"], week["keep_alive"]["new_output"]) == (2, 50_002)
+    assert (week["totals"]["turns"], week["totals"]["new_output"]) == (4, 100_002)
+    assert client.get("/api/usage?project=BETA&range=today").json()["keep_alive"]["turns"] == 0
+
+
 def test_the_summary_answers_304_and_refuses_an_unknown_project(client: TestClient, data_root: Path) -> None:
     _today_chat(data_root)
     r = client.get("/api/usage?project=ALPHA&range=7d")
@@ -532,7 +676,7 @@ def test_a_new_usage_line_moves_the_store_but_derives_no_session(client: TestCli
     store = client.app.state.store  # type: ignore[attr-defined]
     store.rebuild()
     before = store.view_mtime
-    chats_before = store._chats_signature(store._projects)
+    chats_before = store._chats_signature(store.projects)
     path = data_root / "projects" / "ALPHA" / "chats" / AGENT / "usage.jsonl"
     with path.open("a", encoding="utf-8") as fh:
         fh.write(json.dumps(_rec(5, datetime.now(), "z", new=1, output=1)) + "\n")
@@ -541,7 +685,7 @@ def test_a_new_usage_line_moves_the_store_but_derives_no_session(client: TestCli
     store.rebuild()
     assert store.view_mtime > before
     # No session is derived from usage.jsonl: an append re-parses no chat log.
-    assert store._chats_signature(store._projects) == chats_before
+    assert store._chats_signature(store.projects) == chats_before
     assert not any(f.endswith("usage.jsonl") for f, *_ in chats_before[0])
 
 
@@ -1012,6 +1156,67 @@ def test_a_message_is_priced_as_of_its_own_day_and_a_new_book_counts_again(tmp_p
     usagelib.use_prices(tmp_path / "other")  # what the next test finds
 
 
+@pytest.mark.parametrize("operation", ["stat", "read_bytes"])
+def test_a_temporarily_unreadable_price_book_is_retried(client: TestClient, data_root: Path, monkeypatch,
+                                                       operation: str) -> None:
+    path = data_root / ".usage" / usagelib.PRICES_FILE
+    model = "claude-opus-5-5"
+    _write(path, [{"at": "2026-11-01T10:00:00", "models": {model: {"input": 8, "read": 1, "output": 100}}}])
+    original = getattr(Path, operation)
+    refuse = True
+
+    def guarded(file: Path, *args, **kwargs):
+        if file == path and refuse:
+            raise PermissionError("prices temporarily unreadable")
+        return original(file, *args, **kwargs)
+
+    monkeypatch.setattr(Path, operation, guarded)
+    endpoint = "/api/usage/prices/material"
+    fallback = client.get(endpoint)
+    assert fallback.status_code == 200
+    assert fallback.json()["prices_now"][model]["output"] == usagelib.API_PRICES[model]["output"]
+    refuse = False
+    recovered = client.get(endpoint)
+    assert recovered.status_code == 200 and recovered.json()["prices_now"][model]["output"] == 100
+    usagelib.use_prices(data_root / "missing")
+
+
+def test_the_summary_retries_a_price_read_even_within_one_etag_minute(client: TestClient, data_root: Path,
+                                                                     monkeypatch) -> None:
+    """Supported writes change the file stamp, and a transient read failure is retried even when the stamp stays put."""
+    at = datetime(2026, 11, 2, 12)
+    monkeypatch.setenv("SP_NOW", at.isoformat())
+    model = "claude-opus-5-5"
+    _chat(data_root, [_rec(1, at, "a", output=1_000_000, model=model)])
+    client.app.state.store.rebuild()
+    path = data_root / ".usage" / usagelib.PRICES_FILE
+    _write(path, [{"at": "2026-11-01T10:00:00", "models": {model: {"input": 8, "read": 1, "output": 100}}}])
+    read_bytes = Path.read_bytes
+    refuse = True
+
+    def guarded(file: Path) -> bytes:
+        if file == path and refuse:
+            raise PermissionError("prices temporarily unreadable")
+        return read_bytes(file)
+
+    monkeypatch.setattr(Path, "read_bytes", guarded)
+    endpoint = "/api/usage?project=ALPHA"
+    fallback = client.get(endpoint)
+    assert fallback.status_code == 200
+    assert fallback.json()["totals"]["cost_usd"] == usagelib.API_PRICES[model]["output"]
+    refuse = False
+    recovered = client.get(endpoint, headers={"If-None-Match": fallback.headers.get("ETag", "")})
+    assert recovered.status_code == 200
+    assert recovered.json()["totals"]["cost_usd"] == 100
+    assert fallback.headers["Cache-Control"] == "no-store" and "ETag" not in fallback.headers
+    assert client.get(endpoint, headers={"If-None-Match": recovered.headers["ETag"]}).status_code == 304
+
+    path.unlink()
+    missing = client.get(endpoint)
+    assert missing.json()["totals"]["cost_usd"] == fallback.json()["totals"]["cost_usd"]
+    assert client.get(endpoint, headers={"If-None-Match": missing.headers["ETag"]}).status_code == 304
+
+
 def test_a_long_prompt_costs_the_price_over_its_threshold(tmp_path: Path) -> None:
     f = tmp_path / "usage.jsonl"
     usagelib.use_prices(tmp_path)
@@ -1059,3 +1264,126 @@ def test_an_update_of_the_prices_that_cannot_be_right_is_refused(tmp_path: Path,
     with pytest.raises(usagelib.PricesRefused, match=word):
         usagelib.write_prices(tmp_path, body, "cc-x")
     assert not (tmp_path / ".usage" / usagelib.PRICES_FILE).exists()
+
+
+def test_price_rewrite_preserving_file_metadata_reprices_next_request(client, data_root, monkeypatch):
+    import os
+
+    at = datetime(2026, 11, 2, 12)
+    monkeypatch.setenv("SP_NOW", at.isoformat())
+    model = "claude-opus-5-5"
+    _chat(data_root, [_rec(1, at, "a", output=1_000_000, model=model)])
+    client.app.state.store.rebuild()
+    path = data_root / ".usage" / usagelib.PRICES_FILE
+    _write(path, [{"at": "2026-11-01T10:00:00", "models": {model: {"input": 8, "read": 1, "output": 100}}}])
+    before = path.stat()
+    endpoint = "/api/usage?project=ALPHA"
+    first = client.get(endpoint)
+    assert first.json()["totals"]["cost_usd"] == 100
+    chat = f"/api/usage/chat/{AGENT}?block=true"
+    first_chat = client.get(chat)
+    assert first_chat.json()["turns"]["1"]["cost_output"] == 100_000_000
+    data = path.read_bytes().replace(b"100", b"200")
+    path.write_bytes(data)
+    os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+    after = path.stat()
+    assert (after.st_ino, after.st_size, after.st_mtime_ns) == (before.st_ino, before.st_size, before.st_mtime_ns)
+    changed_chat = client.get(chat, headers={"If-None-Match": first_chat.headers["etag"]})
+    assert changed_chat.status_code == 200
+    assert changed_chat.json()["turns"]["1"]["cost_output"] == 200_000_000
+    changed = client.get(endpoint, headers={"If-None-Match": first.headers["etag"]})
+    assert changed.status_code == 200
+    assert changed.json()["totals"]["cost_usd"] == 200
+    assert client.get(endpoint, headers={"If-None-Match": changed.headers["etag"]}).status_code == 304
+
+
+def test_many_chats_share_one_price_read_per_request(client, data_root, monkeypatch):
+    model = "claude-opus-5-5"
+    for number in range(8):
+        agent = f"cc-usage{number:03d}"
+        make_chat(data_root, "ALPHA", agent, [(T0.isoformat(), "question", "answer")])
+        _write(data_root / "projects" / "ALPHA" / "chats" / agent / "usage.jsonl",
+               [_rec(1, T0, "a", output=1_000_000, model=model)])
+    path = data_root / ".usage" / usagelib.PRICES_FILE
+    _write(path, [{"at": "2000-01-01", "models": {model: {"input": 1, "read": 1, "output": 50}}}])
+    client.app.state.store.rebuild()
+    monkeypatch.setenv("SP_NOW", T0.isoformat())
+    original = Path.read_bytes
+    reads = []
+
+    def count(file):
+        if file == path:
+            reads.append(file)
+        return original(file)
+
+    monkeypatch.setattr(Path, "read_bytes", count)
+    endpoint = "/api/usage?project=ALPHA"
+    first = client.get(endpoint)
+    assert first.json()["totals"]["cost_usd"] == 400
+    assert len(reads) == 1
+    assert client.get(endpoint, headers={"If-None-Match": first.headers["etag"]}).status_code == 304
+    assert len(reads) == 2
+
+
+def test_prices_changed_during_read_fall_back_and_retry(tmp_path, monkeypatch):
+    path = tmp_path / ".usage" / usagelib.PRICES_FILE
+    model = "claude-opus-5-5"
+    _write(path, [{"at": "2000-01-01", "models": {model: {"input": 1, "read": 1, "output": 50}}}])
+    original = Path.read_bytes
+
+    def overlap(file):
+        data = original(file)
+        file.write_bytes(data.replace(b"50", b"100") + b'{"at":')
+        return data
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_bytes", overlap)
+        assert usagelib.use_prices(tmp_path)["unreadable"]
+    book = usagelib.use_prices(tmp_path)
+    assert book["models"][model][-1][1]["output"] == 100
+
+
+def test_price_write_refuses_a_busy_journal_and_can_be_retried(client, data_root):
+    from backend import hookshared
+
+    path = data_root / usagelib.USAGE_DIR / usagelib.PRICES_FILE
+    path.parent.mkdir(exist_ok=True)
+    before = path.read_bytes() if path.exists() else b""
+    body = {"models": {"audit-model": {"input": 1, "read": 0.1, "output": 2}},
+            "sources": ["https://example.com/pricing"]}
+    with hookshared.locked(path) as held:
+        assert held
+        response = client.post("/api/usage/prices", json=body)
+        assert response.status_code == 503
+        assert "retry" in response.json()["detail"].lower()
+        assert (path.read_bytes() if path.exists() else b"") == before
+    assert client.post("/api/usage/prices", json=body).status_code == 201
+    assert path.read_bytes().startswith(before)
+    lines = path.read_bytes()[len(before):].splitlines()
+    assert len(lines) == 1
+    assert json.loads(lines[0])["models"]["audit-model"]["input"] == 1
+
+
+def test_interrupted_price_replace_keeps_previous_history(tmp_path, monkeypatch):
+    from backend import file_safety
+
+    body = {"models": {"audit-model": {"input": 1, "read": 0.1, "output": 2}},
+            "sources": ["https://example.com/pricing"]}
+    usagelib.write_prices(tmp_path, body, "operator")
+    path = tmp_path / usagelib.USAGE_DIR / usagelib.PRICES_FILE
+    previous = path.read_bytes().rstrip(b"\n")
+    path.write_bytes(previous)  # Older journals can lack their last newline.
+    body["models"]["audit-model"]["input"] = 3
+
+    def interrupted(*args, **kwargs):
+        raise OSError("interrupted before replace")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_safety, "replace_file", interrupted)
+        with pytest.raises(OSError, match="interrupted"):
+            usagelib.write_prices(tmp_path, body, "operator")
+    assert path.read_bytes() == previous
+    assert usagelib.use_prices(tmp_path)["models"]["audit-model"][-1][1]["input"] == 1
+    usagelib.write_prices(tmp_path, body, "operator")
+    assert [json.loads(row)["models"]["audit-model"]["input"]
+            for row in path.read_bytes().splitlines()] == [1, 3]

@@ -38,10 +38,18 @@ function cacheTurns(id: string, v: string, turns: SessionTurn[]) {
   turnCache.set(id, { v, turns })
   while (turnCache.size > TURN_CACHE_MAX) turnCache.delete(turnCache.keys().next().value!)
 }
-type Versioned = { id: string; turns_n?: number; end_time?: string; chat_end_line?: number }
+type Versioned = {
+  id: string
+  turns_n?: number
+  end_time?: string
+  chat_end_line?: number
+  git?: { commits: number }
+}
 // The last line of the chat grows with the answer too, which can land in the
 // same minute as its question and change neither of the others.
-const versionOf = (s: Versioned) => `${s.turns_n ?? ''}|${s.end_time ?? ''}|${s.chat_end_line ?? ''}`
+// A Git total can arrive after the text during startup. An absent total
+// and a confirmed zero are distinct versions for both turn caches.
+const versionOf = (s: Versioned) => `${s.turns_n ?? ''}|${s.end_time ?? ''}|${s.chat_end_line ?? ''}|${s.git?.commits ?? ''}`
 
 export function useSessionTurns(sessions: Versioned[]) {
   const sig = sessions.map((s) => `${s.id}@${versionOf(s)}`).join(',')

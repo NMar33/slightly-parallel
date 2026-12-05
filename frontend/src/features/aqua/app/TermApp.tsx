@@ -28,40 +28,59 @@
  * window of one workspace.
  */
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react'
+import { persistPref, readPref, useWindowPref } from '../../../lib/uiPrefs'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type MutableRefObject } from 'react'
 import { useLocation } from 'react-router-dom'
-import { ChevronDown, ChevronRight, ChevronUp, LayoutGrid, Maximize, Menu, Minimize, Minus, PanelLeft, PanelRight, Plus, RotateCcw, Settings, SquareTerminal, Sun, X } from 'lucide-react'
+import { ClipboardCheck, ChevronDown, ChevronRight, ChevronUp, History, LayoutGrid, ListX, Maximize, Menu, Minimize, Minus, PanelLeft, PanelRight, PanelsTopLeft, Plus, RotateCcw, Settings, SquareTerminal, Sun, X } from 'lucide-react'
 import { smoothOn } from '../../terminal/smoothScroll'
 
 import '../design/aqua.css'
+import { Modal } from '../../../components/Modal'
+import { DraftRecovery, useSavedDrafts } from '../../terminal/DraftRecovery'
 import { Screen } from '../../terminal/Screen'
 import { MessageLayer } from '../../terminal/messageMenu/MessageMenu'
 import { PYWINPTY, useTerminalActions, useTerminalStatus } from '../../../lib/terminal'
 import type { MsgMark } from '../../../lib/pins'
 import { useMsgMarkActions } from '../../../lib/pins'
-import { sendTyping, useAquaActions, useGroups, useRestoreNeeded, useSessions, type RestoreResult } from './api'
-import { isNative, observeFullscreen, openWindow, post } from './bridge'
+import { readActionSessions, sendTyping, useAquaActions, useGroups, useRestoreNeeded, useServices, useSessions, type RestoreResult } from './api'
+import { observeAgentTerminal, type AgentTerminalTarget, hasNativeDashboard, isNative, observeFullscreen, openWindow, post, setDashboardView } from './bridge'
+import { agentTerminals, readAgentResume, readAgentTerminals, type AgentResumePreview } from './agentTerminals'
+import { DashboardRecord, useDashboard } from './dashboard'
+import Handover from '../../handover/Handover'
 import {
   LW, RW, chordOf, deriveWorkspaces, lastTabIn, rememberTab, detachUrl, fitSidebarWidths, foldTabs, groupWs, isAsleep, nextWaiting, parseView, placeSide, projectWs,
   cycleLevel, moveTab, orderedTabs, resolveWs, roleOf, seatBoth, shownOf, stepIn, stepOut, tabSections, tilesOf, widths, wsIdOf,
   type AquaSession, type LastTabs, type Level, type Seats, type Side, type Workspace,
 } from './model'
 import { AllLevel, GAP, HEAD, PAD, TILE_H, WsLevel } from './overview'
-import { Float, GroupForm, GroupMenu, Item, RestoreCard, Swatch, lane, moveTargets } from './parts'
+import { FailedRestoreScreen, Float, GroupForm, GroupMenu, Item, RestoreCard, ServicesButton, ServicesCard, Swatch, lane, moveTargets } from './parts'
+import { enrolledTabs, PingAgents } from './PingMark'
+import { usePingStatuses } from '../../agents/pingStatuses'
 import { LeftSidebar, RightSidebar, type RightTab } from './sidebars'
-import { RestoreOffer } from './restoreOffer'
 import { ResourceMeter } from './ResourceMeter'
 import { TypingBatcher } from './typing'
 import { useWorkBeats } from '../../time/beats'
 import { TimerGroup } from './timer'
 import { useWindowScheme } from './scheme'
+import { terminalLimitPending, useTerminalLimit } from '../../../lib/terminalLimit'
+import { TerminalLimitPanel } from './TerminalLimitPanel'
 import { useWindowPreferences, WindowSettings } from './WindowSettings'
 import { HealthLayer, HealthTint, HealthTitle, useHealthEdge, useHealthRuntime } from './health'
-import { factsOf, markNamed, noteOscTitle, tabTitle, useNamed, useOscTitles, useTabInfo } from './tabs/facts'
+import { factsOf, noteOscTitle, tabTitle, useNamed, useOscTitles, useTabInfo } from './tabs/facts'
 import { StripTab, useAltHeld } from './tabs/Tab'
 import { refreshStripFromServer } from './tabs/strip'
-import { PlusButton, agentOf, type AgentCmd, type PlusProps } from './tabs/Plus'
+import { PlusButton, agentOf, offeredAgents, useInstalledAgents, type AgentCmd, type PlusProps } from './tabs/Plus'
+import { NewChatPage, startOptions } from './pages/NewChatPage'
+import { AgentsPage } from './pages/AgentsPage'
+import { guarded } from './pages/batch'
+import { useResumeMany } from './pages/useResumeMany'
+import { ClosePage } from './pages/ClosePage'
+import { useCloseMany } from './pages/useCloseMany'
+import type { InputLine } from './pages/closeList'
+import type { Live } from './pages/agentsList'
 import { getJson } from '../../../lib/getJson'
+import { pingDraftWait } from '../../agents/PingStatus'
+import { useWaitingMessages, type WaitingMessage } from '../../../lib/waitingMessages'
 import { t, tn } from '../../../i18n/scope/aqua'
 
 const CLOCK_REFRESH_INTERVAL_MS = 30_000
@@ -70,6 +89,8 @@ const NOTICE_DURATION_MS = 2600
 const WINDOW_RESIZE_ACK_TIMEOUT_MS = 500
 
 type Status = NonNullable<ReturnType<typeof useTerminalStatus>['data']>
+/** A page that opens as a tab of the window (tk_9eaeace2). */
+type PageKind = 'new' | 'agents' | 'close'
 
 const BAR = 34
 const BAR_FOLDED = 12
@@ -97,43 +118,44 @@ type SidebarMode = 'outward' | 'inward'
 /** The levels' breadcrumb row. */
 const CRUMB = 28
 
-const store = {
-  get: (k: string) => { try { return localStorage.getItem(k) } catch { return null } },
-  set: (k: string, v: string) => { try { localStorage.setItem(k, v) } catch { /* private mode */ } },
+function parseLastTabs(raw: string | null): LastTabs {
+  try {
+    const value = JSON.parse(raw ?? '{}')
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? Object.fromEntries(Object.entries(value).filter(([, id]) => typeof id === 'string')) as LastTabs : {}
+  } catch { return {} }
 }
 
-function readLastTabs(): LastTabs | null {
+function parseTabOrder(raw: string | null): Record<string, string[]> {
   try {
-    const value: unknown = JSON.parse(store.get(WS_TABS_KEY) ?? 'null')
-    return value && typeof value === 'object' && !Array.isArray(value) ? value as LastTabs : null
-  } catch { return null }
-}
-
-function readTabOrder(): Record<string, string[]> {
-  try {
-    const value: unknown = JSON.parse(store.get(TAB_ORDER_KEY) ?? '{}')
+    const value: unknown = JSON.parse(raw ?? '{}')
     if (!value || typeof value !== 'object' || Array.isArray(value)) return {}
     return Object.fromEntries(Object.entries(value).filter(([, ids]) =>
       Array.isArray(ids) && ids.every((id) => typeof id === 'string')))
   } catch { return {} }
 }
 
-function readCollapsedGroups(): string[] {
+function parseCollapsedGroups(raw: string | null): string[] {
   try {
-    const value: unknown = JSON.parse(store.get(COLLAPSED_GROUPS_KEY) ?? '[]')
+    const value: unknown = JSON.parse(raw ?? '[]')
     return Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : []
   } catch { return [] }
 }
 
-function readMotion(): boolean {
+function parseMotion(raw: string | null): boolean {
   try {
     if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return true
   } catch { /* no matchMedia */ }
-  return store.get(MOTION_KEY) === 'instant'
+  return raw === 'instant'
 }
 
+const encodeMotion = (instant: boolean) => instant ? 'instant' : 'fluid'
+const parseSidebarMode = (raw: string | null): SidebarMode => raw === 'inward' ? 'inward' : 'outward'
+
 /** The page without the app's sidebar and top bar: a terminal window of its own. */
-export function TermApp() {
+type RestoreFocus = MutableRefObject<(() => void) | null>
+
+export function TermApp({ restoreFocus }: { restoreFocus?: RestoreFocus } = {}) {
   const st = useTerminalStatus()
   const line = (text: ReactNode) => (
     <div className="aq fixed inset-0 flex items-center justify-center p-24" data-v="j" style={{ background: 'var(--bg-base)' }}>
@@ -148,7 +170,7 @@ export function TermApp() {
   if (!st.data.enabled) {
     return line(<>{t('The terminal is off. Turn it on:')} <code className="font-mono px-4 rounded-[4px]" style={{ background: 'var(--bg-hover)' }}>python3 sp.py terminal on</code></>)
   }
-  return <AquaWindow status={st.data} />
+  return <AquaWindow status={st.data} restoreFocus={restoreFocus} />
 }
 
 /** Now, in ms, read again every 30 s: the minutes a chat waited move on. */
@@ -181,10 +203,20 @@ type Menu =
   | { kind: 'tabGroup'; id: string; x: number }
   | { kind: 'keys' }
 
-function AquaWindow({ status }: { status: Status }) {
+function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: RestoreFocus }) {
   const location = useLocation()
   const view = useMemo(() => parseView(location.search), [location.search])
   const { sessions, loaded, canSleep } = useSessions()
+  const { data: waiting } = useWaitingMessages()
+  const waitingByAgent = useMemo(() => {
+    const groups = new Map<string, WaitingMessage[]>()
+    for (const message of waiting?.messages ?? []) {
+      const rows = groups.get(message.to_agent)
+      if (rows) rows.push(message)
+      else groups.set(message.to_agent, [message])
+    }
+    return groups
+  }, [waiting])
   const groupsQ = useGroups()
   const groups = groupsQ.data ?? null
   const canGroup = Array.isArray(groupsQ.data)
@@ -197,18 +229,28 @@ function AquaWindow({ status }: { status: Status }) {
   const vp = useViewport()
   // The colour scheme (Settings › Terminal › Colour scheme) on the window's tokens.
   const scheme = useWindowScheme()
+  const pendingTerminal = useTerminalLimit()
   const [fullscreen, setFullscreen] = useState(false)
   useEffect(() => observeFullscreen(setFullscreen), [])
   const fullscreenLabel = fullscreen ? t('Exit fullscreen') : t('Enter fullscreen')
   const layout = useWindowPreferences()
   // The tab strip (tk_a9306fb1): titles the programs set, the chats' facts, Alt held.
   const tabInfo = useTabInfo()
+  const { data: pingStatuses } = usePingStatuses()
+  const pingAgents = useMemo(() => enrolledTabs(sessions, tabInfo, pingStatuses), [sessions, tabInfo, pingStatuses])
   const oscTitles = useOscTitles()
   const named = useNamed()
   const alt = useAltHeld()
   const nowMs = useMinuteClock()
   const titleOf = useCallback((s: AquaSession) => tabTitle(s, tabInfo?.[s.id], oscTitles, named), [tabInfo, oscTitles, named])
   const [plusOpen, setPlusOpen] = useState(false)
+  // Page tabs (tk_9eaeace2): «New chat» and «Agents» open as tabs of this
+  // window, after the terminals. One of each; a page in front covers the
+  // terminal, and nothing gives the hidden terminal the keyboard meanwhile.
+  const [pages, setPages] = useState<PageKind[]>([])
+  const [pageOn, setPageOn] = useState<PageKind | null>(null)
+  const pageOnRef = useRef<PageKind | null>(null)
+  pageOnRef.current = pageOn
   useEffect(() => {
     const again = () => void refreshStripFromServer((u) => getJson(u))
     window.addEventListener('focus', again)
@@ -218,33 +260,21 @@ function AquaWindow({ status }: { status: Status }) {
   const fixedChat = view.detached
   const fixedWs = view.ws ? resolveWs(view.ws, workspaces) : ''
   const kind: 'main' | 'ws' | 'chat' = fixedChat ? 'chat' : fixedWs ? 'ws' : 'main'
+  const hasDashboard = native && hasNativeDashboard() && !view.detached && !view.ws
+  const hasHandovers = !view.detached && !view.ws
+  const dashboard = useDashboard(hasDashboard, hasHandovers)
 
   /* ------------------------------------------------ which terminal is in front */
-  const [picked, setPicked] = useState(() => fixedChat || (kind === 'main' ? store.get(ACTIVE_KEY) || '' : ''))
-  const [lastTabs, setLastTabs] = useState<LastTabs>(() => readLastTabs() ?? {})
-  const [tabOrder, setTabOrder] = useState(readTabOrder)
+  const [picked, setPicked] = useState(() => fixedChat || (kind === 'main' ? readPref(ACTIVE_KEY) || '' : ''))
+  const [lastTabs, setLastTabs] = useWindowPref(WS_TABS_KEY, parseLastTabs, JSON.stringify)
+  const [tabOrder, setTabOrder] = useWindowPref(TAB_ORDER_KEY, parseTabOrder, JSON.stringify)
   const [split, setSplit] = useState<{ workspace: string; id: string }>()
-  useEffect(() => {
-    const sync = (event: StorageEvent) => { if (event.key === TAB_ORDER_KEY) setTabOrder(readTabOrder()) }
-    window.addEventListener('storage', sync)
-    return () => window.removeEventListener('storage', sync)
-  }, [])
   const [tabSelection, setTabSelection] = useState<{ ws: string; anchor: string; ids: string[] }>()
-  const [collapsedGroups, setCollapsedGroups] = useState(readCollapsedGroups)
+  const [collapsedGroups, setCollapsedGroups] = useWindowPref(COLLAPSED_GROUPS_KEY, parseCollapsedGroups, JSON.stringify)
   const collapseGroup = useCallback((id: string, collapsed: boolean) => {
-    const saved = readCollapsedGroups()
-    const next = collapsed ? [...new Set([...saved, id])] : saved.filter((key) => key !== id)
-    store.set(COLLAPSED_GROUPS_KEY, JSON.stringify(next))
-    setCollapsedGroups(next)
-  }, [])
-  useEffect(() => {
-    const syncGroups = (event: StorageEvent) => {
-      if (event.key === COLLAPSED_GROUPS_KEY) setCollapsedGroups(readCollapsedGroups())
-    }
-    window.addEventListener('storage', syncGroups)
-    return () => window.removeEventListener('storage', syncGroups)
-  }, [])
-  const [wsSel, setWsSel] = useState(() => kind === 'main' ? store.get(WORKSPACE_KEY) || '' : '')
+    setCollapsedGroups(saved => collapsed ? [...new Set([...saved, id])] : saved.filter(key => key !== id))
+  }, [setCollapsedGroups])
+  const [wsSel, setWsSel] = useState(() => kind === 'main' ? readPref(WORKSPACE_KEY) || '' : '')
   const byId = useMemo(() => new Map(sessions.map((s) => [s.id, s])), [sessions])
   const pickedS = byId.get(picked)
   // At first: the workspace of a chat waiting on you, else of the newest terminal.
@@ -264,16 +294,13 @@ function AquaWindow({ status }: { status: Status }) {
 
   // Whatever brought a tab to the front, its workspace opens on it next time.
   const activeId = active?.id ?? ''
+  const drafts = useSavedDrafts(!!activeId)
   const splitId = split?.workspace === ws && split.id !== activeId ? split.id : ''
   const activeWs = active ? wsIdOf(active, groups) : ''
   useEffect(() => {
     if (!ready || kind === 'chat' || !activeId || !activeWs) return
     setLastTabs((local) => rememberTab(local, activeWs, activeId))
-    // Detached workspaces share storage. Merge with the latest map they may have written.
-    const saved = readLastTabs() ?? {}
-    const next = rememberTab(saved, activeWs, activeId)
-    if (next !== saved) store.set(WS_TABS_KEY, JSON.stringify(next))
-  }, [ready, kind, activeId, activeWs])
+  }, [ready, kind, activeId, activeWs, setLastTabs])
   // The tabs last in front, newest first: their terminals stay mounted (KEEP_SCREENS).
   const [recent, setRecent] = useState<string[]>([])
   // Record the active tab before the strip can receive another click.
@@ -290,8 +317,7 @@ function AquaWindow({ status }: { status: Status }) {
   }, [level])
   const [folded, setFolded] = useState(false)
   const unfoldedAt = useRef(0)
-  const [instant, setInstantState] = useState(readMotion)
-  const setInstant = (v: boolean) => { setInstantState(v); store.set(MOTION_KEY, v ? 'instant' : 'fluid') }
+  const [instant, setInstant] = useWindowPref(MOTION_KEY, parseMotion, encodeMotion)
   const [menu, setMenu] = useState<Menu>(null)
   const [rtab, setRtab] = useState<RightTab>('messages')
   /** An ended terminal the operator chose to open a plain shell in. */
@@ -307,13 +333,31 @@ function AquaWindow({ status }: { status: Status }) {
   /** The keyboard back to the terminal, after any action of the chrome. */
   const refocus = useCallback(() => {
     setTimeout(() => {
+      if (pageOnRef.current) return
       // A double click on a tab opens its name editor after selecting the tab.
       if (document.activeElement?.matches('[data-tab] input')) return
       document.querySelector<HTMLTextAreaElement>('.aqua-screen .xterm-helper-textarea')?.focus()
     }, 0)
   }, [])
+  useEffect(() => {
+    if (!restoreFocus) return
+    restoreFocus.current = refocus
+    return () => { restoreFocus.current = null }
+  }, [restoreFocus, refocus])
+  const dashboardShown = dashboard.shown
+  const handoversShown = dashboard.handovers
+  const [handoversOpened, setHandoversOpened] = useState(handoversShown)
+  const terminalShown = !dashboardShown && !handoversShown
+  const terminalInput = useRef<HTMLTextAreaElement | null>(null)
+  const returnToTerminal = () => {
+    dashboard.show(false)
+    const input = terminalInput.current
+    if (input?.isConnected && input.closest('.aqua-screen, .aqua-right-pane')) {
+      requestAnimationFrame(() => input.focus({ preventScroll: true }))
+    } else refocus()
+  }
   const focusRight = useCallback(() => {
-    setTimeout(() => document.querySelector<HTMLTextAreaElement>('.aqua-right-pane .xterm-helper-textarea')?.focus(), 0)
+    setTimeout(() => !pageOnRef.current && document.querySelector<HTMLTextAreaElement>('.aqua-right-pane .xterm-helper-textarea')?.focus(), 0)
   }, [])
   const showRight = (id: string) => {
     setMenu(null)
@@ -327,8 +371,8 @@ function AquaWindow({ status }: { status: Status }) {
     setWsSel(workspace)
     setPicked(id)
     if (kind === 'main') {
-      store.set(WORKSPACE_KEY, workspace)
-      store.set(ACTIVE_KEY, id)
+      persistPref(WORKSPACE_KEY, workspace)
+      persistPref(ACTIVE_KEY, id)
     }
   }, [kind])
 
@@ -339,6 +383,8 @@ function AquaWindow({ status }: { status: Status }) {
     if (kind === 'chat' && id !== fixedChat) return
     if (kind === 'ws' && wsIdOf(s, groups) !== fixedWs) { openWindow(detachUrl('chat', id)); return }
     if (s.group && collapsedGroups.includes(s.group)) collapseGroup(s.group, false)
+    pageOnRef.current = null
+    setPageOn(null)
     select(wsIdOf(s, groups), id)
     setLevel('chat')
     setMenu(null)
@@ -348,7 +394,9 @@ function AquaWindow({ status }: { status: Status }) {
   const goWs = useCallback((id: string, to: Level = 'chat') => {
     if (fixedWs || kind === 'chat') return
     const w = workspaces.find((x) => x.id === id)
-    const first = lastTabIn(w, readLastTabs() ?? lastTabs)
+    const first = lastTabIn(w, lastTabs)
+    pageOnRef.current = null
+    setPageOn(null)
     select(id, first?.id ?? '')
     setMenu(null)
     setLevel(to)
@@ -365,7 +413,7 @@ function AquaWindow({ status }: { status: Status }) {
   const settingsOpen = settingsFromLeft !== null
   const [seats, setSeats] = useState<Seats>({ left: null, right: null })
   const [slide, setSlide] = useState(0)
-  const [sidebarMode, setSidebarMode] = useState<SidebarMode>(() => store.get(SIDEBAR_MODE_KEY) === 'inward' ? 'inward' : 'outward')
+  const [sidebarMode, setSidebarMode] = useWindowPref(SIDEBAR_MODE_KEY, parseSidebarMode, String)
   const sides = kind === 'chat' ? { left: false, right: false } : open
   const at: Seats = native ? { left: sides.left ? 'left' : null, right: sides.right ? 'right' : null } : { left: sides.left ? seats.left : null, right: sides.right ? seats.right : null }
   const wanted = widths(at)
@@ -391,6 +439,9 @@ function AquaWindow({ status }: { status: Status }) {
   const termX = native ? lw : Math.round((vp.w - termW) / 2) + slide
   const frameH = native ? vp.h : vp.h - 2 * MARGIN
   const bar = folded ? BAR_FOLDED : Math.round(BAR / layout.prefs.titleScale)
+  useLayoutEffect(() => {
+    if (hasDashboard) setDashboardView(dashboardShown, bar)
+  }, [hasDashboard, dashboardShown, bar])
   const strip = kind === 'chat' ? 0 : Math.round(STRIP / layout.prefs.tabsScale)
   const bodyH = Math.max(120, frameH - bar - strip - (native ? 0 : 2))
 
@@ -405,21 +456,13 @@ function AquaWindow({ status }: { status: Status }) {
     growWait.current = setTimeout(() => setPendingNativeW(null), WINDOW_RESIZE_ACK_TIMEOUT_MS)
   }
 
-  const changeSidebarMode = (mode: SidebarMode) => {
-    if (mode === sidebarMode) return
-    const sign = mode === 'outward' ? 1 : -1
+  const previousMode = useRef(sidebarMode)
+  useLayoutEffect(() => {
+    if (previousMode.current === sidebarMode) return
+    previousMode.current = sidebarMode
+    const sign = sidebarMode === 'outward' ? 1 : -1
     if (native) growWindow(sign * wanted.lw, sign * wanted.rw)
-    setSidebarMode(mode)
-  }
-  const changeSidebarModeRef = useRef(changeSidebarMode)
-  changeSidebarModeRef.current = changeSidebarMode
-  useEffect(() => {
-    const onMode = (e: StorageEvent) => {
-      if (e.key === SIDEBAR_MODE_KEY) changeSidebarModeRef.current(e.newValue === 'inward' ? 'inward' : 'outward')
-    }
-    window.addEventListener('storage', onMode)
-    return () => window.removeEventListener('storage', onMode)
-  }, [])
+  })
 
   function toggle(side: Side, on = !sides[side], focus = true) {
     if (kind === 'chat') return
@@ -476,7 +519,8 @@ function AquaWindow({ status }: { status: Status }) {
   // app's pages send, source "window"; timeauto.py counts them).
   const workProject = active?.project ?? ''
   const workTask = active?.task_id ?? ''
-  useWorkBeats(() => (workProject ? { project: workProject, taskId: workTask } : null), 'window', `${workProject}\n${workTask}`)
+  useWorkBeats(() => (workProject && terminalShown ? { project: workProject, taskId: workTask } : null), 'window',
+    !terminalShown ? '' : `${workProject}\n${workTask}`)
 
   /* ------------------------------------------------- health and time */
   // Variant a «quiet» (tk_810245f2): the main window only, so two windows never count the same work twice.
@@ -493,13 +537,51 @@ function AquaWindow({ status }: { status: Status }) {
   }, [typing])
 
   /* ------------------------------------------------------------- restore */
-  const restoreQ = useRestoreNeeded()
+  const { data: services } = useServices(kind === 'main')
+  const [servicesOpen, setServicesOpen] = useState(false)
   const [restoreOut, setRestoreOut] = useState<RestoreResult[] | null>(null)
   const [restoring, setRestoring] = useState(false)
+  const restoreQ = useRestoreNeeded(restoring)
+  const [restoreFailed, setRestoreFailed] = useState(false)
   const [restoreShut, setRestoreShut] = useState(false)
+  const [resumeResults, setResumeResults] = useState<Record<string, { pending: boolean; text: string }>>({})
+  const owner = active?.remembered_agent
+  const resumeKey = `${activeId}/${owner}`
+  const resumeResult = resumeResults[resumeKey]
+  const stopped = active && ['shell', 'ended', 'asleep'].includes(active.state)
+  const resumeDisabled = active?.backend !== 'tmux' || !status.tmux ? t('Verified resume requires tmux.') : ''
+  const resumeTab = async () => {
+    if (!active || !owner || !stopped || resumeDisabled || resumeResult?.pending) return
+    const show = (pending: boolean, text: string) => setResumeResults(old => ({ ...old, [resumeKey]: { pending, text } }))
+    show(true, t('Resuming…'))
+    try {
+      const result = await act.resumeAgent(active.id, owner)
+      show(false, result.reason || (result.status === 'restored' ? t('Agent resumed.') : t('Waiting for input')))
+    } catch (error) {
+      show(false, error instanceof Error ? error.message : String(error))
+    }
+  }
   const restoreRows = restoreQ.data?.sessions ?? []
-  const showRestore = kind === 'main' && !restoreShut && ((restoreQ.data?.needed ?? 0) > 0 || restoreOut !== null)
-  const runRestore = async () => { setRestoring(true); const r = await act.restore(); setRestoring(false); setRestoreOut(r ?? []) }
+  const restoreProgress = restoreQ.data?.progress
+  const showRestore = kind === 'main' && !restoreShut && (restoreRows.length > 0 || restoreOut !== null || restoreFailed || !!restoreProgress)
+  const runRestore = async () => {
+    setRestoring(true)
+    setRestoreFailed(false)
+    try {
+      const results = await act.restore()
+      if (!results) {
+        setRestoreFailed(true)
+      } else if (results.length) {
+        setRestoreOut((previous) => {
+          const current = new Map((previous ?? []).map((result) => [result.id, result]))
+          for (const result of results) current.set(result.id, result)
+          return [...current.values()]
+        })
+      }
+    } finally {
+      setRestoring(false)
+    }
+  }
 
   /* --------------------------------------------------------- the actions */
   const projectHere = wsObj?.kind === 'project' ? wsObj.key : active?.project || wsObj?.sessions[0]?.project || projects[0] || ''
@@ -515,14 +597,16 @@ function AquaWindow({ status }: { status: Status }) {
     setMenu(null)
     const opened = await act.open({ kind: 'shell', project: s.project, cwd: s.cwd || undefined, label: s.project || t('shell'), role: 'shell', group: s.group })
     if (!opened) return
-    const saved = readTabOrder()
-    const order = orderedTabs(strip_.tabs, saved[ws]).map(({ id }) => id)
-    order.splice(order.indexOf(s.id) + 1, 0, opened.id)
-    saveTabOrder({ ...saved, [ws]: order })
+    setTabOrder(saved => {
+      const order = orderedTabs(strip_.tabs, saved[ws]).map(({ id }) => id)
+      order.splice(order.indexOf(s.id) + 1, 0, opened.id)
+      return { ...saved, [ws]: order }
+    })
     go(opened.id, opened)
   }
   /** The agent the chat in front runs: the list offers it while the installed ones are read. */
   const currentAgent: AgentCmd = agentOf(active ? tabInfo?.[active.id]?.chat?.tool : undefined, active?.program, active?.command, status.agent)
+  const installed = useInstalledAgents()
   const openAgent = async (a: AgentCmd) => {
     setMenu(null)
     const s = await act.open({ kind: 'shell', project: projectHere, label: a, command: a, role: 'chat', group: groupHere })
@@ -542,10 +626,36 @@ function AquaWindow({ status }: { status: Status }) {
     if (s) go(s.id, s)
   }
   const sleepOne = async (s: AquaSession, asleep: boolean) => { await (asleep ? act.sleep(s.id) : act.wake(s.id)); refocus() }
+  const changingWorkspaces = useRef(new Set<string>())
   const sleepWs = async (w: Workspace, asleep: boolean) => {
-    const targets = w.sessions.filter((s) => roleOf(s) !== 'server' && s.state !== 'ended' && isAsleep(s) !== asleep)
-    for (const s of targets) await (asleep ? act.sleep(s.id) : act.wake(s.id))
-    flash(asleep ? tn(targets.length, '{n} chat put to sleep; servers keep running', '{n} chats put to sleep; servers keep running') : tn(targets.length, '{n} chat woken', '{n} chats woken'))
+    if (changingWorkspaces.current.has(w.id)) return
+    changingWorkspaces.current.add(w.id)
+    try {
+      const shown = new Set(w.sessions.map((s) => s.id))
+      const current = await readActionSessions()
+      const targets = current.filter((s) => shown.has(s.id) && wsIdOf(s, groups) === w.id
+        && roleOf(s) !== 'server' && s.state !== 'ended' && isAsleep(s) !== asleep)
+      const failed: string[] = []
+      for (const s of targets) {
+        let reason = ''
+        if (asleep) {
+          const error = await act.sleep(s.id, true)
+          if (error === null) continue
+          reason = error
+        } else if (await act.wake(s.id, undefined, (message) => { reason = message })) {
+          continue
+        }
+        failed.push(reason ? `${titleOf(s)} (${reason})` : titleOf(s))
+      }
+      const count = targets.length - failed.length
+      const result = asleep ? tn(count, '{n} chat put to sleep; servers keep running', '{n} chats put to sleep; servers keep running')
+        : tn(count, '{n} chat woken', '{n} chats woken')
+      flash(failed.length ? t('{result}. Failed ({n}): {names}', { result, n: failed.length, names: failed.join(', ') }) : result)
+    } catch (error) {
+      flash(error instanceof Error ? error.message : String(error))
+    } finally {
+      changingWorkspaces.current.delete(w.id)
+    }
   }
   const detachChat = (id: string) => { setMenu(null); openWindow(detachUrl('chat', id)) }
   const detachWs = (id: string) => { setMenu(null); openWindow(detachUrl('ws', id)) }
@@ -553,6 +663,127 @@ function AquaWindow({ status }: { status: Status }) {
     const s = await act.open({ kind: 'resume', agent: agentId, role: 'chat' })
     if (s) go(s.id, s)
   }
+  const openPage = (k: PageKind) => {
+    setMenu(null)
+    setLevel('chat')
+    setPages((p) => p.includes(k) ? p : [...p, k])
+    setPageOn(k)
+  }
+  const closePage = (k: PageKind) => {
+    setPages((p) => p.filter((x) => x !== k))
+    if (pageOnRef.current === k) { pageOnRef.current = null; setPageOn(null) }
+    refocus()
+  }
+  /**
+   * The tab a chat runs in now, for the Agents page only: a running tab
+   * first, else a sleeping one. A tab back at its shell (the agent exited,
+   * or a restore fell back to the shell: `state: 'shell'`, not asleep) does
+   * not hold the chat any more; the page offers Resume for it.
+   * (`agentTerminals` keeps those tabs for the dashboard's own path.)
+   */
+  const liveOf = useCallback((agentId: string): Live | null => {
+    const held = agentTerminals(agentId, sessions, tabInfo ?? null).filter((s) => isAsleep(s) || s.state !== 'shell')
+    const s = held.find((x) => !isAsleep(x)) ?? held[0]
+    return s ? { sid: s.id, title: titleOf(s), asleep: isAsleep(s) } : null
+  }, [sessions, tabInfo, titleOf])
+  /**
+   * Resume several chats from the Agents tab, held here so a batch outlives
+   * the tab: each through the single Resume's request, after a fresh look at
+   * the live tabs (a chat a tab holds now is skipped), checked until its agent runs.
+   */
+  const resumeMany = useResumeMany({
+    preview: readAgentResume,
+    deps: {
+      open: guarded(async (l) => {
+        const s = await act.open({ kind: 'resume', agent: l.agent, role: 'chat', expected_cwd: l.preview.cwd, resume_revision: l.preview.resume_revision })
+        return s ? { sid: s.id } : { error: t('the terminal did not open') }
+      }, async (agent) => {
+        const held = (await readAgentTerminals(agent)).find((s) => isAsleep(s) || s.state !== 'shell')
+        return held ? titleOf(held) : null
+      }),
+      sessions: readActionSessions,
+      sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
+      now: () => Date.now(),
+    },
+  })
+  /** «Close unneeded» (tk_62ac0568), held here so a run outlives its tab: the window's close and sleep paths, quiet (the page shows each error on its row). */
+  const closeMany = useCloseMany({
+    close: (id, expected) => act.close(id, true, expected),
+    sleep: (id) => act.sleep(id, true),
+    sessions: readActionSessions,
+    wait: (ms) => new Promise((done) => setTimeout(done, ms)),
+    now: () => Date.now(),
+  })
+  const closeWorld = {
+    many: closeMany, sessions: readActionSessions,
+    inputLine: (id: string) => getJson<InputLine>(`/api/terminal/sessions/${encodeURIComponent(id)}/input-line`),
+    restoring: new Set((restoreQ.data?.needed ?? 0) > 0 ? (restoreQ.data?.sessions ?? []).map((r) => r.id) : []),
+  }
+  const [agentConfirm, setAgentConfirm] = useState<({
+    seq: number; agent: string; cwd: string
+  } & ({ tab: AquaSession } | { tab: null; preview: AgentResumePreview })) | null>(null)
+  const agentRequest = useRef(0)
+  const openAgentTerminal = useRef<(target: AgentTerminalTarget) => void>(() => {})
+  openAgentTerminal.current = ({ agent, tab }) => {
+    const seq = ++agentRequest.current
+    setAgentConfirm(null)
+    dashboard.show(false)
+    void (async () => {
+      const choices = await readAgentTerminals(agent)
+      if (seq !== agentRequest.current) return
+      const target = tab ? choices.find((s) => s.id === tab) : choices[0]
+      if (target) {
+        if (!isAsleep(target)) go(target.id, target)
+        else if (target.wake_cwd_has_controls) flash(t('The terminal folder contains a control character or line break.'))
+        else if (target.wake_revision && target.wake_cwd) setAgentConfirm({ seq, agent, tab: target, cwd: target.wake_cwd })
+        else flash(t('This agent’s terminal is no longer available'))
+        return
+      }
+      if (tab) { flash(t('This agent’s terminal is no longer available')); return }
+      const preview = await readAgentResume(agent)
+      if (seq === agentRequest.current) setAgentConfirm({ seq, agent, tab: null, cwd: preview.cwd, preview })
+    })().catch((error: unknown) => {
+      if (seq === agentRequest.current) flash(String(error instanceof Error ? error.message : error))
+    })
+  }
+  useEffect(() => {
+    if (kind === 'main') return observeAgentTerminal((target) => openAgentTerminal.current(target))
+  }, [kind])
+  /** The Agents page's Resume: always a new terminal, through the confirm; never a jump to a tab back at its shell. */
+  const resumeFromPage = (agent: string) => {
+    const seq = ++agentRequest.current
+    setAgentConfirm(null)
+    readAgentResume(agent).then((preview) => {
+      if (seq === agentRequest.current) setAgentConfirm({ seq, agent, tab: null, cwd: preview.cwd, preview })
+    }).catch((error: unknown) => {
+      if (seq === agentRequest.current) flash(String(error instanceof Error ? error.message : error))
+    })
+  }
+
+  const cancelAgentTerminal = () => {
+    setAgentConfirm(null)
+    refocus()
+  }
+  const confirmAgentTerminal = async () => {
+    if (!agentConfirm || agentConfirm.seq !== agentRequest.current) return
+    const { agent, tab, cwd } = agentConfirm
+    const seq = ++agentRequest.current
+    setAgentConfirm(null)
+    if (tab) {
+      if (!tab.wake_revision) return
+      const woke = await act.wake(tab.id, { expected_agent: agent, wake_revision: tab.wake_revision, expected_cwd: cwd })
+      if (woke && seq === agentRequest.current) {
+        go(tab.id, woke)
+        if (woke.observed_cwd) flash(t('Shell folder: {path}', { path: woke.observed_cwd }))
+      }
+    } else {
+      const opened = await act.open({
+        kind: 'resume', agent, role: 'chat', expected_cwd: cwd, resume_revision: agentConfirm.preview.resume_revision,
+      })
+      if (opened && seq === agentRequest.current) go(opened.id, opened)
+    }
+  }
+
   const fork = async (m: MsgMark) => {
     const s = await act.open({ kind: 'shell', project: m.project, label: t('fork of {name}', { name: active?.label ?? m.agent_id }), command: m.command, role: 'chat', group: groupHere })
     if (s) { marks.setState(m.target, 'started'); go(s.id, s) }
@@ -579,6 +810,9 @@ function AquaWindow({ status }: { status: Status }) {
         return
       }
       if (settingsOpen) { toggleSettings(); return }
+      // A page tab in front: Esc closes it, back to the terminal tab behind it.
+      // (Not while a dialog is open over it: Esc closes that first.)
+      if (pageOn && level === 'chat' && !plusOpen && !document.querySelector('[aria-modal="true"]')) { closePage(pageOn); return }
       const focused = document.activeElement
       if (markedTabs.length && focused?.matches('[role="tab"]') && tabListRef.current?.contains(focused)) {
         setTabSelection(undefined)
@@ -591,10 +825,6 @@ function AquaWindow({ status }: { status: Status }) {
   const strip_ = foldTabs(workspaces, ws, hidden)
   const projectGroups = wsObj?.kind === 'project' ? (groups ?? []).filter((g) => g.project === wsObj.key) : []
   const sections = tabSections(orderedTabs(strip_.tabs, tabOrder[ws]), projectGroups)
-  const saveTabOrder = (order: Record<string, string[]>) => {
-    store.set(TAB_ORDER_KEY, JSON.stringify(order))
-    setTabOrder(order)
-  }
   const visibleTabs = sections.flatMap(({ group, tabs }) => group && collapsedGroups.includes(group.id) ? [] : tabs)
   const tabPositions = new Map(visibleTabs.map((s, i) => [s.id, i]))
   const selection = tabSelection?.ws === ws ? tabSelection : undefined
@@ -611,10 +841,11 @@ function AquaWindow({ status }: { status: Status }) {
     : undefined
   visibleTabs.slice(0, 9).forEach((s, i) => { keys[`alt+Digit${i + 1}`] = () => go(s.id) })
   const keysRef = useRef(keys)
-  keysRef.current = keys
+  keysRef.current = !terminalShown || agentConfirm ? {} : keys
   useEffect(() => {
     // Capture: the terminal takes every key it sees, so the window's chords are read before it.
     const onKey = (e: KeyboardEvent) => {
+      if (terminalLimitPending()) return
       if (e.target instanceof Element && e.target.closest('[data-inspector-edit]')) return
       const f = keysRef.current[chordOf(e)]
       if (!f || e.isComposing) return
@@ -666,27 +897,28 @@ function AquaWindow({ status }: { status: Status }) {
   }
   const plusProps: PlusProps = {
     agent: currentAgent, project: projectHere, path: status.projects?.[projectHere] ?? '', chatTitle: activeTitle,
-    asleep: (wsObj?.sessions ?? []).filter((x) => isAsleep(x)).map((x) => ({ id: x.id, title: titleOf(x) })),
     act: {
-      agent: (a) => void openAgent(a), shell: () => void newTerminal('shell'), server: () => void newTerminal('server'),
+      newChat: () => openPage('new'), shell: () => void newTerminal('shell'), server: () => void newTerminal('server'),
       branch: branchActive ? () => void branchActive() : undefined,
-      wake: (id) => { const x = byId.get(id); if (x) void sleepOne(x, false).then(() => go(id)) },
-      resume: (aid) => void resume(aid), task: (id) => void fromTask(id),
+      agents: () => openPage('agents'), task: (id) => void fromTask(id), tidy: () => openPage('close'),
     },
   }
   const waitingHere = wsObj ? wsObj.sessions.filter((s) => shownOf(s) === 'waiting').length : 0
   /** A terminal that can show its screen: not asleep, not ended (unless a shell was opened in it). */
-  const screenable = (x: AquaSession) => !isAsleep(x) && !(x.state === 'ended' && reopened !== x.id)
+  const screenable = (x: AquaSession) => !isAsleep(x) && (x.state !== 'ended' || reopened === x.id || x.restore_screen === true)
   const front = active && screenable(active) ? active : undefined
   const splitSession = byId.get(splitId)
   const right = splitSession && screenable(splitSession) && wsIdOf(splitSession, groups) === ws ? splitSession : undefined
   const renderTab = (s: AquaSession, under?: string) => {
-    const on = s.id === activeId
+    const on = s.id === activeId && !pageOn
     const i = tabPositions.get(s.id)!
     const previous = visibleTabs[i - 1]
+    const ping = pingStatuses?.[s.agent_id]
     return (
       <StripTab key={s.id} s={s} title={titleOf(s)} f={factsOf(s, tabInfo?.[s.id], nowMs)} index={i} on={on}
         marked={markedTabs.some((tab) => tab.id === s.id)} dim={on && level !== 'chat'} alt={alt}
+        waiting={waitingByAgent.get(s.agent_id)}
+        pingWait={ping?.state === 'waiting_draft' && ping.terminal_id === s.id ? pingDraftWait(ping, nowMs) : undefined}
         under={under} gapBefore={roleOf(s) === 'server' && !!previous && roleOf(previous) !== 'server'} canClose
         tabRef={(el) => { if (el) tabRefs.current.set(s.id, el); else tabRefs.current.delete(s.id) }}
         onSelect={(e) => {
@@ -700,11 +932,11 @@ function AquaWindow({ status }: { status: Status }) {
           }
         }}
         onClose={() => void act.close(s.id).then(refocus)}
-        onRename={(v) => { markNamed(s.id); void act.rename(s.id, v).then(refocus) }}
+        onRename={(v) => { void act.rename(s.id, v).then(refocus) }}
         onDropTab={(source, before) => {
           const order = moveTab(sections, source, s.id, before)
           if (!order) return
-          saveTabOrder({ ...readTabOrder(), [ws]: order })
+          setTabOrder(saved => ({ ...saved, [ws]: order }))
         }}
         onMenu={(el) => {
           const x = menuLeft(el)
@@ -762,7 +994,20 @@ function AquaWindow({ status }: { status: Status }) {
             </div>
           )
         })}
-        {!strip_.tabs.length && <span className="self-center px-8 text-12 aq-ink3">{t('No terminal here yet.')}</span>}
+        {!strip_.tabs.length && !pages.length && <span className="self-center px-8 text-12 aq-ink3">{t('No terminal here yet.')}</span>}
+        {pages.map((k) => {
+          const name = k === 'new' ? t('New chat') : k === 'agents' ? t('Agents') : t('Close unneeded')
+          return (
+            <div key={k} className="relative shrink-0 flex items-end" data-page-tab={k}>
+              <button type="button" role="tab" data-nodrag aria-selected={pageOn === k} className="aq-tab !h-[var(--aq-tab-height,26px)] pr-24"
+                onClick={() => { setLevel('chat'); setPageOn(k) }}>
+                {k === 'new' ? <Plus size={11} /> : k === 'agents' ? <History size={11} /> : <ListX size={11} />}<span className="truncate">{name}</span>
+              </button>
+              <button type="button" data-nodrag className="absolute right-[4px] top-1/2 -translate-y-1/2 w-[16px] h-[14px] inline-flex items-center justify-center rounded-[4px] hover:bg-[var(--aq-hover)] aq-ink3"
+                aria-label={`${t('Close the tab')} ${name}`} title={`${t('Close the tab')} ${name}`} onClick={() => closePage(k)}><X size={11} /></button>
+            </div>
+          )
+        })}
       </div>
       {kind === 'main' && strip_.folded.length > 0 && (
         <span className="self-center relative ml-4 shrink-0">
@@ -805,6 +1050,15 @@ function AquaWindow({ status }: { status: Status }) {
   const kept = [activeId, right?.id ?? '', ...recent].filter((id, i, all) => id && all.indexOf(id) === i)
     .map((id) => byId.get(id)).filter((x): x is AquaSession => !!x && screenable(x)).slice(0, KEEP_SCREENS)
     .sort((a, b) => a.id.localeCompare(b.id))
+  const recoveryOf = (x: AquaSession) => {
+    const recoverable = drafts.data?.drafts.find(({ id }) => id === x.id)
+    return <>
+      {x.restore_status === 'failed' && x.restore_reason && (
+        <div role="status" className="shrink-0 bg-surface px-12 py-6 text-12 text-secondary">{x.restore_reason}</div>
+      )}
+      {recoverable && <DraftRecovery draft={recoverable} />}
+    </>
+  }
   // Only the terminal in front wears .aqua-screen (refocus, the tests); the others are hidden whole.
   const screenOf = (x: AquaSession) => {
     const on = x.id === front?.id
@@ -819,12 +1073,14 @@ function AquaWindow({ status }: { status: Status }) {
           <button type="button" className="aq-btn icon" aria-label={t('Close the right pane')} title={t('Close the right pane')}
             onClick={() => { setSplit(undefined); refocus() }}><X size={12} /></button>
         </div>}
+        {showing && recoveryOf(x)}
         <div className="relative flex-1 min-h-0">
         {/* A right click on a message opens its menu; ids are links (messageMenu/). */}
+        {x.state === 'ended' && x.restore_screen ? <FailedRestoreScreen session={x} visible={showing} /> : (
         <MessageLayer agentId={tabInfo?.[x.id]?.agent_id || x.agent_id || ''} project={x.project} say={flash} refocus={beside ? focusRight : refocus} goTo={kind === 'chat' ? undefined : go}>
           {(layer) => (
             <Screen key={x.woken_at} sid={x.id} token={status.token} fontSize={status.font_size} scrollback={status.scrollback} smooth={smoothOn(status.smooth_scroll)} editor={status.editor}
-              project={x.project} taskId={x.task_id} backend={x.backend} visible={showing} program={x.program ?? ''} autoFocus={(beside || on && !right) && level === 'chat'}
+              project={x.project} taskId={x.task_id} backend={x.backend} visible={showing} program={x.program ?? ''} autoFocus={(beside || on && !right) && level === 'chat' && !pageOn}
               onInput={() => typing.tick(x.id)}
               onEnded={() => { void restoreQ.refetch() }}
               onTitle={(title) => noteOscTitle(x.id, title)}
@@ -832,6 +1088,7 @@ function AquaWindow({ status }: { status: Status }) {
               onZoom={(d) => void termAct.setting({ 'terminal.font_size': Math.max(10, Math.min(22, status.font_size + d)) })} />
           )}
         </MessageLayer>
+        )}
         </div>
       </div>
     )
@@ -840,13 +1097,14 @@ function AquaWindow({ status }: { status: Status }) {
     isAsleep(active) ? (
       <div className="h-full flex flex-col items-center justify-center gap-10" style={{ background: 'var(--term-ground)', color: 'var(--term-text)' }}>
         <span className="text-13">{t('{name} is asleep: the agent is stopped, the chat is kept.', { name: active.label })}</span>
-        {canSleep && <button type="button" className="aq-btn solid" onClick={() => void sleepOne(active, false)}><Sun size={12} />{t('Wake')}</button>}
+        {canSleep && !owner && <button type="button" className="aq-btn solid" onClick={() => void sleepOne(active, false)}><Sun size={12} />{t('Wake')}</button>}
       </div>
     ) : (
       <div className="h-full flex flex-col items-center justify-center gap-10" style={{ background: 'var(--term-ground)', color: 'var(--term-text)' }}>
         <span className="text-13">{t('{name} ended.', { name: active.label })}</span>
+        {recoveryOf(active)}
         <span className="flex gap-6">
-          {canSleep && <button type="button" className="aq-btn solid" onClick={() => void sleepOne(active, false)}><RotateCcw size={12} />{t('Start it again')}</button>}
+          {canSleep && !owner && <button type="button" className="aq-btn solid" onClick={() => void sleepOne(active, false)}><RotateCcw size={12} />{t('Start it again')}</button>}
           <button type="button" className="aq-btn line" style={ON_TERM} onClick={() => {
             if (status.open_shell) void termAct.wake(active.id, true).then(refocus)
             else { setReopened(active.id); refocus() } // Older servers open the shell on attach.
@@ -861,6 +1119,18 @@ function AquaWindow({ status }: { status: Status }) {
       {loaded && kind !== 'chat' && <button type="button" className="aq-btn solid" onClick={() => void newTerminal('shell')}><Plus size={12} />{t('New terminal')}</button>}
     </div>
   )
+  const pageEl = pageOn === 'new' ? (
+    <NewChatPage where={status.projects?.[projectHere] || projectHere}
+      options={startOptions(offeredAgents(installed.data ?? null, currentAgent), (a) => { closePage('new'); void openAgent(a) })} />
+  ) : pageOn === 'agents' ? (
+    <AgentsPage project={projectHere} now={nowMs} liveOf={liveOf}
+      onGo={(sid) => go(sid)}
+      onWake={(sid) => { const x = byId.get(sid); if (x) void sleepOne(x, false).then(() => go(sid)) }}
+      onResume={resumeFromPage} many={resumeMany} />
+  ) : pageOn === 'close' ? (
+    <ClosePage sessions={sessions} titleOf={titleOf} ws={ws} canSleep={canSleep} world={closeWorld}
+      wsOf={(x) => { const id = wsIdOf(x, groups); return { id, name: workspaces.find((w) => w.id === id)?.name ?? '' } }} />
+  ) : null
   // overflow-clip, not -hidden: a hidden box is still a scroll container, and
   // the All level's scale(1.05) overflows it by 14 px; the browser scrolled it
   // (a message collapsed in the reader), hiding the terminal's top row under
@@ -897,13 +1167,21 @@ function AquaWindow({ status }: { status: Status }) {
           </div>
         </div>
       )}
-      <div className="absolute inset-0 origin-top-left aqua-stage" style={{
+      <div className="absolute inset-0 origin-top-left aqua-stage flex flex-col" style={{
         transform: level === 'chat' ? 'none' : zoomTo, opacity: level === 'chat' ? 1 : 0,
         transition: `transform ${dur}ms var(--aq-ease), opacity ${Math.round(dur * 0.7)}ms`, pointerEvents: level === 'chat' ? 'auto' : 'none',
         willChange: instant || settled ? undefined : 'transform', background: 'var(--term-ground)',
       }}>
+        {!pageOn && owner && (stopped || resumeResult) && <div className="flex items-center gap-8 px-8 py-4">
+          {stopped && <button type="button" className="aq-btn line" disabled={!!resumeDisabled || resumeResult?.pending}
+            onClick={() => void resumeTab()}><RotateCcw size={12} />{t('Resume {name}', { name: owner })}</button>}
+          <span role="status" className="text-12">{resumeResult?.text || resumeDisabled}</span>
+        </div>}
+        <div className="relative flex-1 min-h-0">
         {kept.map(screenOf)}
         {!front && <div className="absolute inset-0 aqua-screen" style={right ? { right: '50%' } : undefined}>{placeholder}</div>}
+        </div>
+        {pageOn && <div className="absolute inset-0 z-[5]" data-aqua-page={pageOn}>{pageEl}</div>}
       </div>
     </div>
   )
@@ -912,7 +1190,7 @@ function AquaWindow({ status }: { status: Status }) {
   const leftSeated = (['right', 'left'] as const).filter((k) => sides[k] && at[k] === 'left')
   const rightSeated = (['right', 'left'] as const).filter((k) => sides[k] && at[k] === 'right')
   const settings = settingsOpen && <WindowSettings {...layout} instant={instant} setInstant={setInstant}
-    native={native && kind !== 'chat'} mode={sidebarMode} setMode={(mode) => { changeSidebarMode(mode); store.set(SIDEBAR_MODE_KEY, mode) }}
+    native={native && kind !== 'chat'} mode={sidebarMode} setMode={setSidebarMode}
     onClose={toggleSettings} keys={<KeyHints compact />} />
   const panel = (k: Side) => (
     <aside key={k} className={`shrink-0 min-w-0 overflow-hidden ${instant ? '' : k === 'left' ? 'r2-side-l' : 'r2-side-r'}`} aria-label={k === 'left' ? t(settingsOpen ? 'Window settings' : 'Left sidebar') : t('Right sidebar')}
@@ -968,37 +1246,67 @@ function AquaWindow({ status }: { status: Status }) {
         boxShadow: 'var(--shadow-lg)', border: `1px solid ${health && healthEdge ? healthEdge : 'var(--border-strong)'}`, borderTop: kind !== 'main' && wsObj ? `3px solid ${lane(wsObj.color)}` : undefined,
       }}>
         {/* the title row: folds to a 12px strip */}
-        <div data-window-title data-compact={layout.prefs.titleScale > 1 || undefined} className={`relative shrink-0 select-none ${native ? 'aq-app-drag' : ''}`} style={{ height: bar, background: 'var(--r2-bar)', color: 'var(--r2-bar-ink)', transition: instant ? undefined : 'height 120ms var(--aq-ease)', borderTop: native && kind !== 'main' && wsObj ? `3px solid ${lane(wsObj.color)}` : undefined }}
+        <div data-window-title data-compact={layout.prefs.titleScale > 1 || undefined} className={`relative shrink-0 select-none ${native ? 'aq-app-drag' : ''}`} style={{ height: bar, background: 'var(--r2-bar)', color: 'var(--r2-bar-ink)', transition: instant || dashboardShown ? undefined : 'height 120ms var(--aq-ease)', borderTop: native && kind !== 'main' && wsObj ? `3px solid ${lane(wsObj.color)}` : undefined }}
           onPointerDown={onBarDown} onDoubleClick={(e) => { if (!(e.target as HTMLElement).closest('button') && Date.now() - unfoldedAt.current > 600) { setFolded(!folded); refocus() } }}>
           {health && <HealthTint />}
           {kind !== 'chat' && !folded && toggleBtn('left')}
           {!folded && (
-            <div className="absolute inset-y-0 grid items-center gap-4" style={{
+            <div className="absolute inset-y-0" data-window-title-controls style={{
               left: headerLeft + (kind === 'chat' ? 8 : 36), right: headerRight + (kind === 'chat' ? 8 : 36),
-              gridTemplateColumns: 'minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr)',
             }}>
-              <span className="flex min-w-0 items-center gap-2">
-                <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Window settings')} title={t('Window settings')}
-                  aria-expanded={settingsOpen} onClick={toggleSettings}><Settings size={13} /></button>
-                <ResourceMeter />
-              </span>
-              <span className="truncate text-center text-13 pointer-events-none" data-window-name>{title}</span>
-              <span className="flex min-w-0 items-center justify-end gap-2" data-window-actions data-narrow={headerWidth < 480 || undefined}>
-                <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Fold the title row (alt+T)')} title={t('Fold the title row (alt+T)')} onClick={() => { setFolded(true); refocus() }}><ChevronUp size={14} /></button>
-                <TimerGroup project={active?.project ?? ''} prefs={layout.prefs} session={health ? <HealthTitle folded={false} /> : undefined} />
-                {kind !== 'chat' && (
-                  <button type="button" data-nodrag className="aq-btn shrink-0" aria-pressed={level !== 'chat'} onClick={cycle}
-                    title={t('Workspaces: the chat, its workspace, every workspace (Ctrl+Shift+↑)')} aria-label={t('Workspaces')}>
-                    <LayoutGrid size={13} />{wsObj && headerWidth >= 640 && <span className="text-11 max-w-[120px] truncate">{wsObj.name}</span>}
-                    {waitingHere > 0 && headerWidth >= 640 && <span className="text-11 font-semibold" style={{ color: 'var(--aq-wait)' }}>● {waitingHere}</span>}
-                  </button>
-                )}
-                {native && <>
-                  <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Minimise')} title={t('Minimise')} onClick={() => post({ op: 'minimize' })}><Minus size={13} /></button>
-                  <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={fullscreenLabel} title={fullscreenLabel} onClick={() => post({ op: 'fullscreen' })}>{fullscreen ? <Minimize size={13} /> : <Maximize size={13} />}</button>
-                  <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Close the window')} title={t('Close the window')} onClick={() => post({ op: 'close' })}><X size={13} /></button>
-                </>}
-              </span>
+              <div className="grid h-full items-center gap-4" data-window-title-grid>
+                <span className="flex min-w-0 items-center gap-2">
+                  <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Window settings')} title={t('Window settings')}
+                    aria-expanded={settingsOpen} onClick={toggleSettings}><Settings size={13} /></button>
+                  <ResourceMeter />
+                </span>
+                <span className="truncate text-center text-13 pointer-events-none" data-window-name>{title}</span>
+                <span className="flex min-w-0 items-center justify-end gap-2" data-window-actions>
+                  <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Fold the title row (alt+T)')} title={t('Fold the title row (alt+T)')} onClick={() => { setFolded(true); refocus() }}><ChevronUp size={14} /></button>
+                  <TimerGroup project={active?.project ?? ''} prefs={layout.prefs} session={health ? <HealthTitle folded={false} /> : undefined} />
+                  {kind !== 'chat' && (
+                    <button type="button" data-nodrag data-title-action className="aq-btn shrink-0" aria-pressed={level !== 'chat'} onClick={cycle}
+                      title={t('Workspaces: the chat, its workspace, every workspace (Ctrl+Shift+↑)')} aria-label={t('Workspaces')}>
+                      <LayoutGrid size={13} />{wsObj && <span data-title-action-label className="text-11 max-w-[120px] truncate">{wsObj.name}</span>}
+                      {waitingHere > 0 && <span data-title-action-label className="text-11 font-semibold" style={{ color: 'var(--aq-wait)' }}>● {waitingHere}</span>}
+                    </button>
+                  )}
+                  {kind === 'main' && services?.length && !showRestore ? (
+                    <ServicesButton services={services} open={servicesOpen} onToggle={() => setServicesOpen(!servicesOpen)} />
+                  ) : null}
+                  {hasDashboard && (
+                    <button type="button" data-nodrag data-title-action className="aq-btn line shrink-0"
+                      aria-label={dashboardShown ? t('Terminal') : t('Dashboard')}
+                      title={dashboardShown ? t('Terminal') : t('Dashboard')}
+                      onClick={() => {
+                        setMenu(null)
+                        if (dashboardShown) returnToTerminal()
+                        else dashboard.show(true)
+                      }}>
+                      {dashboardShown ? <SquareTerminal size={13} /> : <PanelsTopLeft size={13} />}
+                      <span data-title-action-label className="text-11">{dashboardShown ? t('Terminal') : t('Dashboard')}</span>
+                    </button>
+                  )}
+                  {hasHandovers && (
+                    <button type="button" data-nodrag data-title-action data-handover-switch className="aq-btn line shrink-0"
+                      aria-label={handoversShown ? t('Terminal') : t('Handovers')}
+                      title={handoversShown ? t('Terminal') : t('Handovers')}
+                      onClick={() => {
+                        setMenu(null)
+                        if (handoversShown) returnToTerminal()
+                        else { setHandoversOpened(true); dashboard.showHandovers() }
+                      }}>
+                      {handoversShown ? <SquareTerminal size={13} /> : <ClipboardCheck size={13} />}
+                      <span data-title-action-label className="text-11">{handoversShown ? t('Terminal') : t('Handovers')}</span>
+                    </button>
+                  )}
+                  {native && <>
+                    <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Minimise')} title={t('Minimise')} onClick={() => post({ op: 'minimize' })}><Minus size={13} /></button>
+                    <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={fullscreenLabel} title={fullscreenLabel} onClick={() => post({ op: 'fullscreen' })}>{fullscreen ? <Minimize size={13} /> : <Maximize size={13} />}</button>
+                    <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Close the window')} title={t('Close the window')} onClick={() => post({ op: 'close' })}><X size={13} /></button>
+                  </>}
+                </span>
+              </div>
             </div>
           )}
           {folded && <span className="absolute truncate text-center pointer-events-none text-9 aq-ink3"
@@ -1011,12 +1319,31 @@ function AquaWindow({ status }: { status: Status }) {
           {folded && health && layout.prefs.showSessionTimer && <span className="absolute z-[2]" style={{ right: headerRight + 40, top: 0 }}><HealthTitle folded /></span>}
           {kind !== 'chat' && !folded && toggleBtn('right')}
         </div>
-        <div className="relative flex min-h-0 flex-1" style={{ background: 'var(--aq-panel)' }}>
+        {dashboardShown && (
+          <div className="absolute inset-x-0 bottom-0 flex items-center justify-center bg-[var(--aq-panel)]" style={{ top: bar }}>
+            <p className="m-0 text-13 aq-ink3">{t('Loading Dashboard…')}</p>
+          </div>
+        )}
+        {hasHandovers && (handoversShown || handoversOpened) &&
+          <div className="absolute inset-x-0 bottom-0 z-10" style={{ top: bar, visibility: handoversShown ? undefined : 'hidden' }}
+            aria-hidden={!handoversShown || undefined} {...(!handoversShown ? { inert: '' } : {})}>
+            <Handover active={handoversShown} />
+          </div>}
+        {/* Keep terminal geometry and xterm's live screen while the other side is up. */}
+        <div className="relative flex min-h-0 flex-1" aria-hidden={!terminalShown || undefined}
+          {...(!terminalShown ? { inert: '' } : {})}
+          onFocusCapture={(e) => {
+            if (e.target instanceof HTMLTextAreaElement && e.target.matches('.xterm-helper-textarea')) terminalInput.current = e.target
+          }}
+          style={{ background: 'var(--aq-panel)', visibility: !terminalShown ? 'hidden' : undefined }}>
           {leftSeated.map(panel)}
           <div className="flex flex-col min-w-0 relative" style={{ width: termW }}>
             {stripEl}
             {!fixedSidebarControls && foldedToggles}
-            {body}
+            <div ref={(element) => { if (element) element.inert = pendingTerminal !== null }}>{body}</div>
+            {pendingTerminal && <div className="absolute inset-x-0 bottom-0 z-[19] flex flex-col" style={{ top: strip }}>
+              <TerminalLimitPanel pending={pendingTerminal} className="flex-1" />
+            </div>}
             {health && <HealthLayer top={strip} project={workProject} />}
           </div>
           {rightSeated.map(panel)}
@@ -1031,7 +1358,7 @@ function AquaWindow({ status }: { status: Status }) {
           style={{ left: Math.max(0, Math.min(menu.x, lw + termW - 284)), top: bar + strip + 2, maxHeight: vp.h - bar - strip - 6 }}>
           <span className="aq-label px-6 py-4 truncate">{titleOf(tabMenuS)}</span>
           {menu.form === 'rename' ? (
-            <form className="p-4" onSubmit={(e) => { e.preventDefault(); const v = String(new FormData(e.currentTarget).get('label') ?? '').trim(); if (v) { markNamed(tabMenuS.id); void act.rename(tabMenuS.id, v) } setMenu(null); refocus() }}>
+            <form className="p-4" onSubmit={(e) => { e.preventDefault(); const v = String(new FormData(e.currentTarget).get('label') ?? '').trim(); if (v) void act.rename(tabMenuS.id, v); setMenu(null); refocus() }}>
               <input name="label" autoFocus defaultValue={titleOf(tabMenuS)} aria-label={t('Name')} maxLength={80}
                 className="w-full h-[26px] px-8 rounded-[6px] text-12 outline-none" style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-default)', color: 'var(--text-primary)' }} />
             </form>
@@ -1140,8 +1467,26 @@ function AquaWindow({ status }: { status: Status }) {
           onClose={() => { setMenu(null); refocus() }} />
       )}
       {menu?.kind === 'keys' && <Keys onClose={() => { setMenu(null); refocus() }} />}
-      {kind === 'main' && native && <RestoreOffer refocus={refocus} />}
-      {showRestore && <RestoreCard rows={restoreRows} results={restoreOut} running={restoring} onRun={() => void runRestore()} onClose={() => { setRestoreShut(true); refocus() }} />}
+      {agentConfirm && <Modal key={agentConfirm.seq} label={agentConfirm.tab ? t('Wake agent terminal') : t('Resume agent terminal')}
+        onClose={cancelAgentTerminal} isolateKeys>
+        <h2 className="mt-0 mb-8 text-14">{agentConfirm.tab ? t('Wake agent terminal') : t('Resume agent terminal')}</h2>
+        <p className="m-0 text-12 break-words">{agentConfirm.agent}</p>
+        {agentConfirm.tab && <p className="my-4 text-12 break-words">
+          {agentConfirm.tab.label || agentConfirm.tab.id} · {agentConfirm.tab.id}
+        </p>}
+        <p className="my-4 text-12 break-all">{t('Terminal folder: {path}', { path: agentConfirm.cwd })}</p>
+        {agentConfirm.tab && !agentConfirm.tab.wake && <p className="my-4 text-12">
+          {t('The shell profile may change the working folder.')}
+        </p>}
+        <div className="mt-14 flex justify-end gap-8">
+          <button type="button" autoFocus className="aq-btn" onClick={cancelAgentTerminal}>{t('Cancel')}</button>
+          <button type="button" className="aq-btn solid" onClick={(event) => {
+            if (event.nativeEvent.isTrusted) void confirmAgentTerminal()
+          }}>{agentConfirm.tab ? t('Wake terminal') : t('Resume terminal')}</button>
+        </div>
+      </Modal>}
+      {showRestore && <RestoreCard rows={restoreRows} results={restoreOut} progress={restoreProgress} failedRequest={restoreFailed} running={restoring || !!restoreProgress} services={services ?? undefined} onRun={() => void runRestore()} onClose={() => { setRestoreShut(true); refocus() }} />}
+      {!showRestore && servicesOpen && services && <ServicesCard services={services} onClose={() => { setServicesOpen(false); refocus() }} />}
       {flashText && (
         <div key={flashText.n} role="status" className="absolute bottom-16 left-1/2 -translate-x-1/2 z-[50] rounded-[999px] px-14 py-6 text-12 aq-fade"
           style={{ background: 'var(--bg-base)', border: '1px solid var(--border-default)', boxShadow: 'var(--shadow-md)', color: 'var(--text-primary)' }}>{flashText.text}</div>
@@ -1151,7 +1496,7 @@ function AquaWindow({ status }: { status: Status }) {
 
   return (
     <div className="aq fixed inset-0 overflow-clip" data-v="j" data-scheme={scheme.id} data-scheme-scope={scheme.scope} style={{ ...scheme.style, background: native ? 'var(--aq-panel)' : 'var(--r2-wall)' }}>
-      {frame}
+      <DashboardRecord.Provider value={hasDashboard ? dashboard.openRecord : null}><PingAgents.Provider value={pingAgents}>{frame}</PingAgents.Provider></DashboardRecord.Provider>
     </div>
   )
 }

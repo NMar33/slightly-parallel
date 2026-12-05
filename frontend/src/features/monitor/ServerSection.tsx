@@ -35,6 +35,7 @@ interface LogsAnswer {
     requests: { n: number; slow_n: number; by_path: PathStat[] }
     rebuilds: { n: number; p50_ms: number; max_ms: number; last_ms: number }
     errors_n: number; warnings_n: number; slow_request_ms: number
+    ultra_log?: { enabled: boolean; bytes: number; first_ts: number; last_ts: number; error: string }
   }
   records: LogRecord[]
 }
@@ -132,6 +133,20 @@ export function ServerSection() {
             <Stat label={t('Errors')} value={String(s.errors_n)} valueClass={tone(s.errors_n, 3)}
               sub={t('{n} warnings · log {kb} KB, rotates at 5 MB', { n: s.warnings_n, kb: Math.round(s.log_file_bytes / 1024) })} />
           </div>
+
+          {s.ultra_log && (s.ultra_log.enabled || s.ultra_log.bytes > 0 || s.ultra_log.error) && (
+            <section aria-label="Ultra-log" className="flex flex-col gap-4 text-12 text-secondary">
+              <h2 className="text-14 font-semibold text-primary">Ultra-log</h2>
+              <p>
+                {s.ultra_log.enabled ? t('Recording') : t('Recording paused')}
+                {' · '}{t('{mb} MB stored', { mb: (s.ultra_log.bytes / 1048576).toFixed(1) })}
+                {s.ultra_log.first_ts > 0 && (
+                  <>{' · '}{new Date(s.ultra_log.first_ts * 1000).toLocaleString()} – {new Date(s.ultra_log.last_ts * 1000).toLocaleString()}</>
+                )}
+              </p>
+              {s.ultra_log.error && <p role="status" className="text-status-red">{s.ultra_log.error}</p>}
+            </section>
+          )}
 
           <CaptureSection />
           <section className="flex flex-col gap-8 min-w-0">

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import shlex
 from pathlib import Path
 
 import pytest
@@ -61,7 +62,17 @@ def test_linux_shortcut_goes_to_the_menu_and_the_desktop_by_its_own_name(where) 
 
 
 def test_a_desktop_entry_escapes_what_the_specification_says() -> None:
-    assert autostart._desktop_arg('/a b/$x"y') == '"/a b/\\$x\\"y"'
+    assert autostart._desktop_arg('/a b/$x"y') == r'"/a b/\\$x\\"y"'
+
+
+def test_mac_launcher_quotes_paths_as_shell_arguments(where) -> None:
+    _, home = where
+    root = home / 'space $cash `tick` \\ "quote" %U'
+    python = str(root / "python")
+    app = home / "test.app"
+    autostart._mac_app(app, root, python)
+    script = (app / "Contents" / "MacOS" / "open-slightly-parallel").read_text(encoding="utf-8")
+    assert shlex.split(script.splitlines()[1]) == ["cd", str(root), "&&", "exec", python, str(root / "sp.py"), "open"]
 
 
 def test_mac_writes_a_launch_agent_and_an_app(where) -> None:
@@ -120,3 +131,50 @@ def test_integrate_turns_them_on_when_ticked_and_never_off(client: TestClient, t
     # Integrating again with the box clear leaves it on: Settings turns it off.
     client.post("/api/setup/integrate", json={**body, "autostart": False})
     assert client.get("/api/setup/info").json()["computer"]["autostart"]["on"] is True
+
+
+def test_empty_autostart_record_is_ignored(where, monkeypatch) -> None:
+    root, _ = where
+    monkeypatch.chdir(root)
+    (root / ".sp").mkdir()
+    (root / ".sp" / "autostart.json").write_text('{"autostart":[""]}', encoding="utf-8")
+    assert autostart.status(root)["autostart"] == {"on": False, "paths": []}
+    assert autostart.disable(root, "autostart") == []
+
+
+@pytest.mark.parametrize("contents", [b"{", b"[]", b'{"shortcut":"unknown"}', b'{"autostart":[17],"shortcut":[]}', b"\xff"])
+def test_an_unreadable_record_refuses_switches_before_changing_files(where, contents: bytes) -> None:
+    root, home = where
+    (shortcut,) = autostart.enable(root, "shortcut", home=home, plat="darwin", python=PY)
+    record = root / ".sp" / "autostart.json"
+    original = record.read_bytes()
+    record.write_bytes(contents)
+
+    with pytest.raises(OSError, match="cannot read the autostart record"):
+        autostart.enable(root, "autostart", home=home, plat="darwin", python=PY)
+    with pytest.raises(OSError, match="cannot read the autostart record"):
+        autostart.disable(root, "shortcut")
+    assert record.read_bytes() == contents
+    assert not (home / "Library" / "LaunchAgents").exists()
+    assert Path(shortcut).is_dir()
+
+    record.write_bytes(original)
+    assert autostart.disable(root, "shortcut") == [shortcut]
+
+
+def test_autostart_record_is_replaced_atomically(where, monkeypatch) -> None:
+    root, home = where
+    autostart.enable(root, "shortcut", home=home, plat="darwin", python=PY)
+    record = root / ".sp" / "autostart.json"
+    original = record.read_bytes()
+
+    def refuse_replace(source, target):
+        assert Path(target) == record and Path(source).parent == record.parent
+        assert record.read_bytes() == original
+        raise OSError("record replace failed")
+
+    monkeypatch.setattr(autostart.os, "replace", refuse_replace)
+    with pytest.raises(OSError, match="record replace failed"):
+        autostart.enable(root, "autostart", home=home, plat="darwin", python=PY)
+    assert record.read_bytes() == original
+    assert list(record.parent.iterdir()) == [record]

@@ -19,12 +19,18 @@ import { t } from '../../i18n/scope/shell'
 
 export function Topbar() {
   return (
+    // A bar that fits is one row of the usual height. A busy one (monitor,
+    // timers, an alert) can be wider than the window: then the controls take
+    // a second row under the crumbs, and wrap within it, instead of running
+    // off the screen. `relative`: the containing block of the bar's visually
+    // hidden labels (sr-only is absolute); without it they hung off the page
+    // itself, past the app's overflow-hidden frame, and scrolled it sideways.
     <header
-      className="h-topbar min-h-topbar border-b border-border-subtle bg-base flex items-center gap-16 px-24"
+      className="relative min-h-topbar border-b border-border-subtle bg-base flex flex-wrap items-center gap-x-16 gap-y-4 px-24 py-4"
       role="banner"
     >
       <Breadcrumbs />
-      <div className="ml-auto flex items-center gap-8">
+      <div className="ml-auto flex flex-wrap items-center justify-end max-[760px]:justify-start gap-8 min-w-0 max-w-full">
         <PanelBoundary name="Capture" quiet><CaptureAlert /></PanelBoundary>
         <PanelBoundary name="Timer" quiet><TopbarTimer /></PanelBoundary>
         <PanelBoundary name="Monitor" quiet><TopbarMonitor /></PanelBoundary>
@@ -104,6 +110,7 @@ function TopbarSearch() {
       className="w-[220px] 2xl:w-[320px] max-w-[40vw]"
     >
       <Input
+        className="w-full"
         type="search"
         name="q"
         placeholder={t('Search everything…')}

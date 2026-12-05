@@ -3,9 +3,6 @@
  * file has to import TaskEditor.tsx (which imports them all).
  */
 
-/** One asking row: what would be lost, and the act. */
-export type Asking = { text: string; action: string; run: () => void }
-
 /** A sprint as the picker's chips need it. */
 export type SprintChip = { id: string; name: string }
 

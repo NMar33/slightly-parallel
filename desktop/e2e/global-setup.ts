@@ -1,27 +1,16 @@
 import { execFileSync, spawn } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
+import { applyDisplay, localDisplay } from './display.cjs'
 
-/**
- * Before the suite, after the frontend's own setup (playwright.config.ts:
- * frontend/dist rebuilt when its source is newer), on a Linux laptop: a display
- * of the suite's own that nobody sees, so no test window comes up on the
- * operator's screen and no key typed there lands in one.
- *
- * The display is GNOME Shell without a screen: `gnome-shell --headless
- * --wayland --virtual-monitor`, in a D-Bus session of its own. Its graphics
- * are the machine's real ones (GPU compositing is on, so the speed guard
- * measures what the operator gets). Each run has its own display name; the
- * teardown stops that gnome-shell by its pid — never by name, the operator's
- * desktop is a gnome-shell too.
- *
- * SP_E2E_VISIBLE=1: the real screen instead (to watch a test). Without
- * gnome-shell (CI) the display is whatever the run was given (xvfb-run);
- * SP_E2E_HEADLESS=1 is Chromium's headless Ozone, no display at all.
- * SP_E2E_MONITOR=3072x1920: the hidden display's size (1600x1000), room for
- * a window drawn at a forced scale (the bench's SP_BENCH_SCALE).
- */
+/** Local workers inherit the checked display. Hosted CI keeps its existing
+ * display setup, including the optional private GNOME session. */
 export default async function globalSetup(): Promise<void> {
+  const display = localDisplay(process.env)
+  if (display) {
+    applyDisplay(process.env, display)
+    return
+  }
   if (process.platform !== 'linux' || process.env.SP_E2E_VISIBLE === '1' || process.env.SP_E2E_HEADLESS === '1') return
   const shell = which('gnome-shell')
   const dbus = which('dbus-run-session')

@@ -5,7 +5,7 @@
 
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { renderHook, waitFor } from '@testing-library/react'
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 import { areasOf, useFreshness } from './settings'
 
@@ -49,6 +49,32 @@ describe('useFreshness', () => {
     const arg = invalidate.mock.calls[0]![0] as { predicate: (q: { queryKey: readonly unknown[] }) => boolean }
     expect(arg.predicate({ queryKey: ['freshness'] })).toBe(false)
     expect(arg.predicate({ queryKey: ['lens', 'scans'] })).toBe(true)
+  })
+
+  it('reloads an open notes feed on a new notes revision even before the filesystem stamp changes', async () => {
+    let revision = 'v1'
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => url === '/api/health'
+      ? json({ fs_mtime: 100, notes_revision: revision })
+      : json({ groups: [], environment: [], file: '' })))
+    const qc = client()
+    const read = vi.fn(async () => ({ notes_revision: revision }))
+    const feed = new QueryObserver(qc, { queryKey: ['notes', 'feed'], queryFn: read })
+    const unsubscribe = feed.subscribe(() => {})
+    const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    const { unmount } = renderHook(() => useFreshness(60_000), { wrapper })
+    try {
+      await waitFor(() => expect(qc.getQueryData(['freshness'])).toBeTruthy())
+      await qc.refetchQueries({ queryKey: ['freshness'] })
+      expect(read).toHaveBeenCalledTimes(1)
+      revision = 'v2'
+      await qc.refetchQueries({ queryKey: ['freshness'] })
+      await waitFor(() => expect(feed.getCurrentResult().data?.notes_revision).toBe('v2'))
+      await qc.refetchQueries({ queryKey: ['freshness'] })
+      expect(read).toHaveBeenCalledTimes(2)
+    } finally {
+      unsubscribe()
+      unmount()
+    }
   })
 
   it('with the areas, only the pages that read a moved area are asked again', async () => {

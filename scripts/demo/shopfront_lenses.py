@@ -3,6 +3,8 @@ standups, the kept messages' interpretations, time, the calendar."""
 
 from __future__ import annotations
 
+from typing import cast
+
 from engine import D, Chat, dated, timedelta
 from shopfront_pages import MAP_V1, MAP_V2, PAGE_V1, PAGE_V2, PAGE_V3
 
@@ -469,7 +471,7 @@ def setup(sim, w, repo, K):
     w.kept_update("problem", c1, t1, D(28, 14, 0), severity="low", tags="ci,stripe")
 
     # ------------------------------------------------------------------ skills and artifacts
-    skill_draft(sim, *K["skill_replay"], D(22, 14, 10), "stripe-webhook-replay",
+    skill_draft(sim, *cast(tuple[Chat, int], K["skill_replay"]), D(22, 14, 10), "stripe-webhook-replay",
                 "Replay Stripe webhooks against local or staging and check the handler stayed idempotent. Use when a webhook failed, "
                 "when a handler changed, or when the operator asks to replay events.",
                 """Replaying webhooks is how we recover from a failed handler and how we prove a handler is idempotent.
@@ -486,7 +488,7 @@ def setup(sim, w, repo, K):
 
 Say how many events were replayed, how many created something, and how many were no-ops.
 """)
-    skill_draft(sim, *K["skill_deploy"], D(30, 10, 16), "deploy-and-rollback",
+    skill_draft(sim, *cast(tuple[Chat, int], K["skill_deploy"]), D(30, 10, 16), "deploy-and-rollback",
                 "Deploy shopfront to staging or production and roll back when the health check fails. Use for any deploy or when a deploy went wrong.",
                 """1. On main, CI green. Migrations in this release only add (rule: migrations are additive).
 2. `ssh shop@<host> 'cd shopfront && infra/deploy.sh'` — it tags the running images as `previous`,
@@ -496,7 +498,7 @@ Say how many events were replayed, how many created something, and how many were
    no migration down — additive migrations keep old code working.
 5. Write in the chat what was deployed (commit), how long it took, and whether rollback was needed.
 """)
-    artifact(sim, *K["artifact_funnel"], D(29, 14, 30), "checkout-funnel-report", "dataset",
+    artifact(sim, *cast(tuple[Chat, int], K["artifact_funnel"]), D(29, 14, 30), "checkout-funnel-report", "dataset",
              "Checkout funnel for the first week on production: sessions reaching cart, checkout, payment and confirmation per day, with a one-page summary.",
              {"funnel.csv": "date,sessions,cart,checkout,payment,confirmed\n{iso:22},412,96,41,24,23\n{iso:23},388,88,39,22,21\n"
                             "{iso:24},455,104,47,27,27\n{iso:25},501,117,52,31,30\n{iso:26},610,139,63,37,36\n"

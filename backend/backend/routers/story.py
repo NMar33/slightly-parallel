@@ -15,6 +15,9 @@ history shows who worked on it and when.
 
 from __future__ import annotations
 
+import json
+import secrets
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
@@ -35,10 +38,12 @@ from .deps import (
 )
 from ..taskevents import append_events as _append_events
 from ..date_utils import now_iso
+from ..hookshared import epoch_of
 from .. import limits
 
 router = APIRouter()
 _ACTOR = "operator"
+NOTE_RETRY_WINDOW_SECONDS = 120
 
 # Scaffolds — plain text the note starts from; editable, agent-friendly.
 TEMPLATES: dict[str, dict[str, str]] = {
@@ -141,13 +146,24 @@ def notes_of_task(task_id: str, request: Request, store: ViewStore = Depends(get
     return json_response({"total": len(rows), "notes": rows}, etag)
 
 
+def _note_now() -> datetime:
+    return datetime.now().astimezone()
+
+
+def _unused_note_id(taken: set[str]) -> str:
+    while True:
+        note_id = "nt_" + secrets.token_hex(4)
+        if note_id not in taken:
+            return note_id
+
+
 @router.post("/api/tasks/{task_id}/notes", status_code=201)
 def notes_create(
     task_id: str, response: Response, body: dict = Body(...), store: ViewStore = Depends(get_store),
 ) -> dict:
     """``{type, body, template?, actor?}`` — type ∈ article | post | release
-    | report | faq | prompt. The same note in the same minute is one note:
-    the answer is then 200 with ``existing: true``."""
+    | report | faq | prompt. A retry of the same note by the same author
+    within two minutes answers 200 with ``existing: true``."""
     ntype = str(body.get("type") or "").strip()
     text = str(body.get("body") or "").strip()
     if ntype not in TASK_NOTE_TYPES:
@@ -157,22 +173,34 @@ def notes_create(
     task = _task(store, task_id)
     if task is None:
         raise not_found("task", task_id)
-    now = now_iso()
-    actor = str(body.get("actor") or _ACTOR)
-    # "The same note in the same minute is one note" — so the id is seeded
-    # with the minute, not the second. Seeded with the second, a double
-    # click that straddled a tick minted two ids and wrote the note twice.
-    note_id = mint_id("nt_", task_id, ntype, text, now[:16])
+    created = _note_now()
+    now = created.isoformat()
+    actor = identity_of(body) or _ACTOR
+    template = str(body.get("template") or "").strip() or "note"
+    note_id = mint_id("nt_", json.dumps((task_id, ntype, template, actor, text, now)))
     csv_path = store.data_root / "task_notes.csv"
     row = {
         "id": note_id, "task_id": task_id,
         "project": str(task.get("project") or ""), "type": ntype,
-        "template": str(body.get("template") or "note"), "body": text,
+        "template": template, "body": text,
         "created_at": now, "updated_at": now, "actor": actor,
     }
-    # Looked for and written in one locked step: both halves of a double
-    # click used to pass a look made before either had written.
-    existing = append_if_absent(csv_path, TASK_NOTE_COLUMNS, row)
+    at = created.timestamp()
+
+    def same_note(saved: dict[str, str]) -> bool:
+        if (saved.get("task_id"), saved.get("type"), saved.get("body")) != (task_id, ntype, text):
+            return False
+        if (saved.get("actor", "").strip() or _ACTOR, saved.get("template", "").strip() or "note") != (actor, template):
+            return False
+        # New rows record their offset. Older local timestamps are interpreted
+        # in the server's timezone and retain the original ID.
+        earlier = epoch_of(saved.get("created_at"))
+        # A concurrent request may acquire the ledger lock before the one
+        # that took its timestamp first.
+        return earlier is not None and abs(at - earlier) <= NOTE_RETRY_WINDOW_SECONDS
+
+    # Both the lookup (including older IDs) and append share the ledger lock.
+    existing = append_if_absent(csv_path, TASK_NOTE_COLUMNS, row, same_note, replace_taken_id=_unused_note_id)
     if existing is not None:
         # A double click or a retried request: the row is there, answer with it.
         return create_answer({"note": existing}, response, existing=True)
@@ -192,7 +220,7 @@ def notes_update(note_id: str, body: dict = Body(...), store: ViewStore = Depend
             r["body"] = str(body["body"]).strip()
         if "type" in body and str(body["type"]) in TASK_NOTE_TYPES:
             r["type"] = str(body["type"])
-        r["updated_at"] = now_iso()
+        r["updated_at"] = _note_now().isoformat()
         return True
     return {"note": _rewrite_note(store, note_id, fn)}
 

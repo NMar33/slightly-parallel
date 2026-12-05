@@ -10,6 +10,7 @@ import { api, lensApi, qk, type LensRow, type SnapshotResponse } from '../../lib
 import { getJson } from '../../lib/getJson'
 import { useDayStart } from '../../lib/clock'
 import { formatYYMMDD, stampMs } from '../../utils/dateUtils'
+import { useReviewQueue } from '../project/kanban/reviewActions'
 
 const OVERVIEW_QUEUE_LIMIT = 50
 
@@ -39,11 +40,7 @@ export function useOverviewData(fetcher: (signal?: AbortSignal) => Promise<Snaps
     queryFn: ({ signal }) => lensApi.list('problems', 'problems', { status: 'open', limit: OVERVIEW_QUEUE_LIMIT }, signal),
     staleTime: 4_000,
   })
-  const review = useQuery({
-    queryKey: qk.lensList('tasks', { status: 'review', limit: OVERVIEW_QUEUE_LIMIT }),
-    queryFn: ({ signal }) => lensApi.list('tasks', 'tasks', { status: 'review', limit: OVERVIEW_QUEUE_LIMIT }, signal),
-    staleTime: 4_000,
-  })
+  const review = useReviewQueue()
   const standups = useQuery({
     queryKey: ['overview', 'standups'],
     queryFn: ({ signal }) => getJson<{ standups: Standup[] }>('/api/standups?limit=60', signal),

@@ -12,22 +12,35 @@ write_entry next to ``lens``, never inside ``fields``.
 
 from __future__ import annotations
 
+MESSAGES_RECENT_LIMIT = 100
+SPRINT_DECK_DAYS_LIMIT = 120
+
 #: The tools that write to or read one project, and so take a top-level ``project``.
 PROJECT_TOOLS: frozenset[str] = frozenset({
     "write_entry", "scan_material",
-    "architecture_material", "architecture_page", "map_material", "map_write",
+    "architecture_status", "architecture_material", "architecture_page", "map_material", "map_write",
     "core_new", "note_write",
-    "tasks", "cores", "pins", "entrypoints", "notes", "usage", "project",
+    "tasks", "easy_tasks", "task_move", "cores", "pins", "entrypoints", "entrypoint_offer", "notes", "usage", "project",
 })
+
+LEGACY_ARGUMENTS: dict[tuple[str, str], str] = {
+    ("task_move", "to"): "task_move {id, project}",
+    ("core_attach", "turn"): "core_attach {id, message?, task_id?, note?}",
+    ("carry_brief", "turn"): "carry_brief {message, text}",
+}
 
 _ARGS: dict[str, tuple[str, ...]] = {
     "write_entry": ("lens", "fields"),
     "update_entry": ("lens", "id", "changes"),
     "tasks": ("status",),
+    "easy_tasks": (),
+    "easy_take": ("id",),
+    "propose_changes": ("changes",),
+    "task_due": ("turn", "changes"),
     "task_story": ("id", "request_id", "body", "images"),
-    "task_report": ("id", "summary"),
+    "task_report": ("id", "summary", "handover"),
     "task_commits": ("id", "shas"),
-    "task_move": ("id", "to"),
+    "task_move": ("id",),
     "task_done": ("proposals",),
     "next_tasks": ("numbers",),
     "undo_find": (),
@@ -36,10 +49,10 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "undo_restore": ("id",),
     "cores": (),
     "pins": ("kind", "scope", "q"),
-    "carry_brief": ("message", "text", "turn"),
+    "carry_brief": ("message", "text"),
     "core_new": ("name", "type", "text", "reason", "comment", "anchors", "task_id"),
     "core_note": ("id", "text", "comment", "kind", "task_id"),
-    "core_attach": ("id", "turn", "task_id", "note"),
+    "core_attach": ("id", "message", "task_id", "note"),
     "core_off": ("id",),
     "architecture_status": (),
     "architecture_material": (),
@@ -53,7 +66,6 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "task_evidence_ask": ("id",),
     "publish_write": ("id", "text", "context", "note", "merge", "base", "tasks", "notes",
                       "commits", "links", "images", "files"),
-    "publish_attach": ("id", "images", "links"),
     "entrypoints": ("id",),
     "entrypoint_stop": ("id", "text", "task_id"),
     "entrypoint_way": ("id", "way", "way_id"),
@@ -63,7 +75,7 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "entrypoint_answer": ("number", "name", "id"),
     "task_topic": ("id", "topic"),
     "task_evidence": ("id", "items"),
-    "task_update": ("id", "title", "description", "status", "comment", "today_on"),
+    "task_update": ("id", "title", "description", "status", "comment", "request_id", "today_on"),
     "interpret": ("lens", "id", "text", "note"),
     "skill_draft": ("id", "skill_md", "files", "note"),
     "artifact_write": ("id", "name", "kind", "description"),
@@ -81,12 +93,25 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "note_image": ("id", "path", "caption"),
     "notes": ("id", "task_id"),
     "message": ("to", "text", "reply_to"),
+    "my_role": (),
     "messages": ("recent",),
 }
 
+# These tools forward a caller's stable retry ID.
+WRITE_KEY_TOOLS = frozenset({"write_entry", "message", "note_write", "map_write", "task_report"})
+AUTOMATIC_REQUEST = "automatic_request"
+REQUEST_ID_MAX = 128
+REQUEST_ID_RULE = f"request_id must be 1–{REQUEST_ID_MAX} printable characters without surrounding whitespace"
+
+
+def valid_request_id(value: object) -> bool:
+    return isinstance(value, str) and 0 < len(value) <= REQUEST_ID_MAX and value.isprintable() and value.strip() == value
+
+
 #: Every tool's top-level arguments, ``project`` included where PROJECT_TOOLS says.
 TOOL_ARGS: dict[str, frozenset[str]] = {
-    name: frozenset(args) | ({"project"} if name in PROJECT_TOOLS else frozenset())
+    name: (frozenset(args) | ({"project"} if name in PROJECT_TOOLS else frozenset())
+           | ({"request_id"} if name in WRITE_KEY_TOOLS else frozenset()))
     for name, args in _ARGS.items()
 }
 
@@ -114,40 +139,56 @@ def stamped_refusal(keys: list[str]) -> str:
     return f"{', '.join(keys)} are stamped by Slightly Parallel; leave them out"
 
 
-def nested_identity(args: dict, skip: tuple[str, ...] = ()) -> tuple[str, str] | None:
-    """The first identity name inside an object the arguments carry (an
-    evidence item, a map row, a way in …), as (name, where): a stamped name
-    or ``project``. The top level is the caller's to judge; ``skip`` names
-    top-level objects with refusals of their own (write_entry's fields). A
-    map relation's ``from`` names a part, not a writer. The translator and
-    the server's gate both ask this (tk_0b8a32d2)."""
-    def walk(value: object, where: str) -> tuple[str, str] | None:
+def nested_identities(
+    args: dict, skip: tuple[str, ...] = (), *, allow_change_from: bool = False,
+) -> list[tuple[str, str]]:
+    """Every identity name inside an object the arguments carry (an evidence
+    item, a map row, a way in …), as (name, where) in the order met: a
+    stamped name or ``project``. The top level is the caller's to judge;
+    ``skip`` names top-level objects with refusals of their own (write_entry's
+    fields). A map relation's ``from`` names a part, not a writer. The
+    translator and the server's gate both ask this (tk_0b8a32d2), and name
+    every hit at once (tk_90c1ba5f)."""
+    hits: list[tuple[str, str]] = []
+
+    def walk(value: object, where: str) -> None:
         if isinstance(value, list):
             for i, item in enumerate(value):
-                if (got := walk(item, f"{where}[{i}]")):
-                    return got
-            return None
+                walk(item, f"{where}[{i}]")
+            return
         if not isinstance(value, dict):
-            return None
+            return
+        outer, _, index = where.partition("[")
+        proposal_change = allow_change_from and outer == "changes" and index.endswith("]") and index[:-1].isdigit()
         for key, inner in value.items():
             here = f"{where}.{key}"
-            if inner is not None and inner != "" and (key in STAMPED or key == "project") and not (
-                    key == "from" and "relations[" in here):
-                return str(key), where
-            if (got := walk(inner, here)):
-                return got
-        return None
+            value_from = key == "from" and ("relations[" in here or proposal_change and isinstance(inner, (str, bool)))
+            if inner is not None and inner != "" and (key in STAMPED or key == "project") and not value_from:
+                hits.append((str(key), where))
+                continue
+            walk(inner, here)
 
     for key, value in args.items():
         if key in skip and isinstance(value, dict):
             # Its own level has its own refusals; what it carries is walked.
-            inner_hits = (walk(v, f"{key}.{k}") for k, v in value.items())
-            got = next((h for h in inner_hits if h), None)
+            for k, v in value.items():
+                walk(v, f"{key}.{k}")
         else:
-            got = walk(value, key)
-        if got:
-            return got
-    return None
+            walk(value, key)
+    return hits
+
+
+def nested_by_object(
+    args: dict, skip: tuple[str, ...] = (), *, allow_change_from: bool = False,
+) -> list[tuple[str, list[str]]]:
+    """``nested_identities`` by object: ``(where, names)`` once per object in
+    the order met, its stamped names sorted, ``project`` after them. One
+    refusal line per object, as the top level groups its names."""
+    grouped: dict[str, list[str]] = {}
+    for key, where in nested_identities(args, skip, allow_change_from=allow_change_from):
+        grouped.setdefault(where, []).append(key)
+    return [(where, sorted(k for k in keys if k != "project") + [k for k in keys if k == "project"])
+            for where, keys in grouped.items()]
 
 
 def accepts(tool: str) -> frozenset[str]:

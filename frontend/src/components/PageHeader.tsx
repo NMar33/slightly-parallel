@@ -65,7 +65,7 @@ export function PageHeader({
           <span className="text-11 font-mono text-tertiary tabular">{count}</span>
         )}
         {children}
-        {actions && <div className="ml-auto flex items-center gap-12">{actions}</div>}
+        {actions && <div className="ml-auto flex flex-wrap items-center gap-12 min-w-0 max-w-full">{actions}</div>}
       </div>
     )
     return below == null || below === false

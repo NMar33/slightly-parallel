@@ -131,7 +131,7 @@ export function AgentDossier({
   return (
     <div className="flex flex-col gap-12 min-w-0 h-full min-h-0">
       {header}
-      <div className="flex gap-16 min-w-0 flex-1 min-h-0">
+      <div className="agent-sections flex gap-16 min-w-0 flex-1 min-h-0">
         {nav}
         <div className="min-w-0 flex-1 min-h-0 overflow-y-auto pr-4">{body}</div>
       </div>
@@ -275,7 +275,7 @@ function Chats({ p, range, onOpenLens, onOpenTask }: { p: AgentProfile; range: [
     if (s) { setPicked(s.id); if (all) pickScope('one') }
   }
   return (
-    <div className="grid gap-12 min-w-0 h-full min-h-0" style={{ gridTemplateColumns: all ? 'minmax(0, 1fr)' : 'minmax(200px, 260px) minmax(0, 1fr)', gridTemplateRows: 'auto minmax(0, 1fr)' }}>
+    <div className="agent-chats grid gap-12 min-w-0 h-full min-h-0" style={{ gridTemplateColumns: all ? 'minmax(0, 1fr)' : 'minmax(200px, 260px) minmax(0, 1fr)', gridTemplateRows: 'auto minmax(0, 1fr)' }}>
       <div className="flex items-end gap-10 min-w-0" style={{ gridColumn: '1 / -1' }}>
         <div className="min-w-0">
           <div className="text-10 uppercase tracking-wide font-mono text-tertiary mb-2">{t('days · click one to jump to its chat')}</div>

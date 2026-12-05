@@ -22,6 +22,7 @@ import shutil
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -81,6 +82,44 @@ def delete(op: TestClient, code: str):
 # ---------------------------------------------------------------------------
 # The delete rules
 # ---------------------------------------------------------------------------
+
+def test_home_rows_follow_the_lock_order(root: Path, monkeypatch) -> None:
+    for project in ("BETA", "GAMMA"):
+        memberships.write(root, A, "join", project)
+    waiting = threading.Event()
+    real_lock, real_row = memberships.acquire_flock, memberships.new_row
+    times = iter(("2100-01-01T10:00:00", "2100-01-01T11:00:00"))
+
+    def stamp(*args):
+        return {**real_row(*args), "at": next(times)}
+
+    def acquiring(*args, **kwargs):
+        waiting.set()
+        return real_lock(*args, **kwargs)
+
+    monkeypatch.setattr(memberships, "new_row", stamp)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with memberships.locked(root):
+            monkeypatch.setattr(memberships, "acquire_flock", acquiring)
+            later = pool.submit(memberships.write, root, A, "home", "BETA")
+            assert waiting.wait(5)
+            memberships.write(root, A, "home", "GAMMA", held=True)
+        later.result(timeout=5)
+    fold = mf.load(root, {"ALPHA", "BETA", "GAMMA"}, {A: "ALPHA"})
+    assert fold.home_at(A, "2100-01-01T10:30:00") == "GAMMA"
+    assert fold.home(A) == "BETA"
+
+
+def test_delete_current_home_is_refused_before_any_leave(op: TestClient, root: Path) -> None:
+    post(op, B, op="join", project="GAMMA")
+    post(op, A, op="join", project="GAMMA")
+    post(op, A, op="home", project="GAMMA")
+    before = tree(root)
+    r = delete(op, "GAMMA")
+    assert r.status_code == 409, r.text
+    assert "home" in r.json()["detail"] and A in r.json()["detail"]
+    assert tree(root) == before
+
 
 def test_rule_one_refuses_and_names_the_agents(op: TestClient, root: Path) -> None:
     post(op, A, op="join", project="BETA")
@@ -300,6 +339,39 @@ def test_every_move_refusal_writes_nothing(op: TestClient, root: Path, case: str
         (root / "projects" / "BETA" / "chats").glob(".incoming-*"))
 
 
+@pytest.mark.parametrize("change", ["open-turn", "recent-write"])
+def test_move_rechecks_activity_after_taking_chat_locks(op, root, monkeypatch, change):
+    post(op, A, op="join", project="BETA")
+    src = chatstore.folder(root, "ALPHA", A)
+    check = chatmove._check
+    after_hook = {}
+
+    def check_then_hook(*args):
+        result = check(*args)
+        if change == "open-turn":
+            meta = src / "meta.json"
+            with acquire_flock(src / "meta.json.lock", mode="a"):
+                payload = json.loads(meta.read_text(encoding="utf-8"))
+                payload["pending_turn"] = 3
+                meta.write_text(json.dumps(payload), encoding="utf-8")
+                os.utime(meta, (OLD, OLD))
+        else:
+            with acquire_flock(src / "turns.jsonl.lock", mode="a"):
+                (src / "turns.jsonl").write_text("{}\n", encoding="utf-8")
+        after_hook.update(tree(root))
+        return result
+
+    monkeypatch.setattr(chatmove, "_check", check_then_hook)
+    response = op.post(f"/api/agents/{A}/move-chat", json={"to": "BETA"})
+
+    assert response.status_code == 409, response.text
+    reason = "has a turn open" if change == "open-turn" else f"wrote in the last {chatmove.QUIET_S} s"
+    assert reason in response.json()["detail"]
+    assert tree(root) == after_hook
+    assert (src / "meta.json").is_file()
+    assert not chatstore.folder(root, "BETA", A).exists()
+
+
 @pytest.mark.parametrize("what", ["delete", "move"])
 def test_an_unreadable_ledger_refuses_the_delete_and_the_move(op: TestClient, root: Path, what: str) -> None:
     """P17: a ledger that cannot be read is not an empty one — 503, nothing written."""
@@ -396,7 +468,7 @@ def test_a_crash_between_rename_and_trash(op: TestClient, root: Path, monkeypatc
         raise RuntimeError("the machine went down")
 
     monkeypatch.setattr(chatmove, "_trash", crash)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(chatmove.MoveRefused):
         chatmove.move(root, A, "BETA")
     monkeypatch.undo()
     # Two folders: the next call finds the target and refuses.
@@ -578,7 +650,7 @@ def _two_folders(op: TestClient, root: Path, monkeypatch) -> tuple[Path, Path]:
 
     with monkeypatch.context() as m:
         m.setattr(chatmove, "_trash", crash)
-        with pytest.raises(RuntimeError):
+        with pytest.raises(chatmove.MoveRefused):
             chatmove.move(root, A, "BETA")
     op.app.state.store.rebuild()
     return chatstore.folder(root, "ALPHA", A), chatstore.folder(root, "BETA", A)

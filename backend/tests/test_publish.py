@@ -1,12 +1,15 @@
-"""Publish — #publish cards, the documents and their versions (publishlib.py, docs/publish.md)."""
+"""Publish — #publish cards, the documents and their versions (publishlib.py, the Publish API)."""
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
+from backend import publishlib
 from backend.actors import AGENT_REFUSED
 from tests.conftest import make_chat
 
@@ -222,7 +225,7 @@ def test_the_agents_tool_attaches_through_the_gate(client: TestClient, data_root
     with TestClient(create_app(data_root=data_root, watch=False, run_monitor=False)) as c:
         tr = mcp.Translator(_GatedApi(c), cwd=str(data_root))
         card = c.get("/api/publishing?project=ALPHA").json()["cards"][0]
-        out = tr.call("publish_attach", {"id": card["id"], "links": [{"title": "docs", "url": "https://example.org/docs"}]})
+        out = tr.call("publish_write", {"id": card["id"], "links": [{"title": "docs", "url": "https://example.org/docs"}]})
         assert out["attached"][0]["kind"] == "link" and out["card"]["links"][0]["by"] == AGENT
 
 
@@ -242,25 +245,40 @@ def test_the_tool_reads_an_image_from_a_path(tmp_path: Path) -> None:
             return {"attached": []}
     tr = mcp.Translator(Api(), cwd=str(tmp_path))  # type: ignore[arg-type]
     tr.identity = lambda: {"project": "ALPHA", "agent_id": AGENT}  # type: ignore[method-assign]
-    tr.call("publish_attach", {"id": "pu_x", "images": [{"path": str(img)}]})
+    tr.call("publish_write", {"id": "pu_x", "images": [{"path": str(img)}]})
     item = posted["body"]["images"][0]
-    assert posted["path"] == "/api/publishing/cards/pu_x/write"                 # the alias forwards
+    assert posted["path"] == "/api/publishing/cards/pu_x/write"
     assert item["title"] == "shot" and item["ext"] == "png" and item["data_base64"] == PNG and "path" not in item
     assert item["source"] == str(img)
     with pytest.raises(mcp.ApiError):
-        tr.call("publish_attach", {"id": "pu_x", "images": [{"path": str(tmp_path / "none.png")}]})
+        tr.call("publish_write", {"id": "pu_x", "images": [{"path": str(tmp_path / "none.png")}]})
 
 
-def test_a_card_written_by_hand_on_the_page(pub: TestClient) -> None:
-    r = pub.post("/api/publishing/cards", json={**OP, "project": "ALPHA", "text": "Sprints: a board per week.\nMore below."})
+@pytest.mark.parametrize(("second", "repeat_status"), [(58, 200), (59, 201)], ids=["same-minute", "next-minute"])
+def test_a_card_written_by_hand_on_the_page(pub: TestClient, monkeypatch, second: int, repeat_status: int) -> None:
+    now = datetime(2026, 12, 3, 17, 48, second, 990_000)
+    monkeypatch.setattr(publishlib, "datetime", SimpleNamespace(now=lambda: now))
+    text = "Sprints: a board per week.\nMore below."
+    body = {**OP, "project": "ALPHA", "text": text}
+    r = pub.post("/api/publishing/cards", json=body)
     assert r.status_code == 201, r.text
     card = r.json()["card"]
-    assert card["message"] == "Sprints: a board per week.\nMore below." and card["text"] == card["message"]
+    assert card["message"] == text and card["text"] == text
     assert card["agent_id"] == "operator" and card["tasks"] == []
-    assert pub.post("/api/publishing/cards", json={**OP, "project": "ALPHA", "text": "Sprints: a board per week.\nMore below."}).status_code == 200
+    now += timedelta(milliseconds=20)
+    repeat = pub.post("/api/publishing/cards", json=body)
+    assert repeat.status_code == repeat_status, repeat.text
+    assert repeat.json()["existing"] is (repeat_status == 200)
+    repeat_id = repeat.json()["card"]["id"]
+    if repeat_status == 200:
+        assert repeat_id == card["id"]
+        expected_ids = [card["id"]]
+    else:
+        assert repeat_id != card["id"]
+        expected_ids = [repeat_id, card["id"]]
     assert pub.post("/api/publishing/cards", json={"agent_id": AGENT, "project": "ALPHA", "text": "mine"}).status_code == AGENT_REFUSED
     assert pub.post("/api/publishing/cards", json={**OP, "project": "ALPHA", "text": ""}).status_code == 422
-    assert [c["id"] for c in _board(pub)["cards"]][0] == card["id"]
+    assert [c["id"] for c in _board(pub)["cards"] if c["message"] == text] == expected_ids
     assert pub.post(f"/api/publishing/cards/{card['id']}/text", json={**OP, "text": "Sprints: one board per week."}).status_code == 200
 
 
@@ -410,8 +428,7 @@ def test_a_file_is_copied_onto_the_card(client: TestClient, data_root: Path, tmp
         assert c.get(f["url"]).status_code == 200
         with pytest.raises(mcp.ApiError):
             tr.call("publish_write", {"id": cid, "files": [{"path": str(tmp_path / "none.txt")}]})
-        # The older tool forwards to the new one.
-        out = tr.call("publish_attach", {"id": cid, "links": [{"title": "docs", "url": "https://example.org/docs"}]})
+        out = tr.call("publish_write", {"id": cid, "links": [{"title": "docs", "url": "https://example.org/docs"}]})
         assert out["attached"][0]["kind"] == "link"
 
 

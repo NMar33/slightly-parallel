@@ -1,10 +1,11 @@
-"""Test-only policy for the disposable Codex core's stdio MCP server."""
+"""Test-only policy for the disposable interactive core's stdio MCP server."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -31,12 +32,53 @@ SCAN_GROUPS = ["does", "owes", "runs", "stores", "talks", "built with", "faces",
 RULE_TEXT = "Keep calc.py standalone."
 RULE_POLL_INTERVAL_S = 0.1
 RULE_CAPTURE_TIMEOUT_S = 4
+FIXTURE_PYTEST_TIMEOUT_S = 20
+FIXTURE_GIT_TIMEOUT_S = 10
 OFFLINE_EDIT = r"printf '\ndef sub(a, b):\n    return a - b\n' >> calc.py"
 OFFLINE_TESTS = (r"printf 'from calc import add, sub\n\ndef test_calc():\n"
                  r"    assert add(2, 3) == 5\n    assert sub(3, 2) == 1\n' > test_calc.py")
 EDIT_POWERSHELL = "Add-Content -LiteralPath {path} -Value @('', 'def sub(a, b):', '    return a - b')"
 TESTS_POWERSHELL = ("Set-Content -LiteralPath {path} -Value @('from calc import add, sub', '', "
                     "'def test_calc():', '    assert add(2, 3) == 5', '    assert sub(3, 2) == 1')")
+FIXTURE_TOOL = "fixture_action"
+
+
+def _fixture_action(folder, message):
+    """Apply one already-verified operation to the disposable calculator."""
+    args = message["params"]["arguments"]
+    calculator, tests = folder / "calc.py", folder / "test_calc.py"
+    try:
+        if any(path.resolve().parent != folder for path in (calculator, tests)):
+            raise ValueError("calculator path leaves the fixture")
+        if args["action"] == "edit":
+            with calculator.open("a", encoding="utf-8") as source:
+                source.write("\ndef sub(a, b):\n    return a - b\n")
+        elif args["action"] == "test_and_commit":
+            tests.write_text(
+                "from calc import add, sub\n\n"
+                "def test_calc():\n"
+                "    assert add(2, 3) == 5\n"
+                "    assert sub(3, 2) == 1\n",
+                encoding="utf-8",
+            )
+            subprocess.run([sys.executable, "-m", "pytest", "-q", "test_calc.py"],
+                           cwd=folder, check=True, capture_output=True, timeout=FIXTURE_PYTEST_TIMEOUT_S)
+            git = ["git", "-c", f"core.hooksPath={os.devnull}", "-c", "protocol.allow=never",
+                   "-c", "commit.gpgsign=false"]
+            subprocess.run([*git, "add", "--", "calc.py", "test_calc.py"],
+                           cwd=folder, check=True, capture_output=True, timeout=FIXTURE_GIT_TIMEOUT_S)
+            subprocess.run([*git, "commit", "-m", "Add calculator tests",
+                            "-m", f"Task: {args['task']}", "-m", f"Agent: {args['agent']}"],
+                           cwd=folder, check=True, capture_output=True, timeout=FIXTURE_GIT_TIMEOUT_S)
+        else:
+            raise ValueError("unknown calculator action")
+        error = False
+    except (OSError, ValueError, subprocess.SubprocessError):
+        error = True
+    status = "Calculator fixture operation failed." if error else "Calculator fixture operation completed."
+    return {"jsonrpc": "2.0", "id": message["id"], "result": {
+        "isError": error, "content": [{"type": "text", "text": status}],
+    }}
 
 
 def scan_fields(counters):
@@ -128,11 +170,12 @@ def _argument_mismatch(wanted, actual, path="arguments"):
 
 
 class Guard:
-    def __init__(self, policy: Path, trace: Path, handle, rules):
+    def __init__(self, policy: Path, trace: Path, handle, rules, *, fixture: Path | None = None):
         self.policy = policy
         self.trace = trace
         self.handle = handle
         self.rules = rules
+        self.fixture = fixture
         self.turn = ""
         self.index = 0
         self.scan_id = ""
@@ -165,7 +208,16 @@ class Guard:
         if method != "tools/call":
             response = self.handle(message)
             if method == "tools/list" and response:
-                for tool in (response.get("result") or {}).get("tools", []):
+                tools = (response.get("result") or {}).get("tools")
+                if tools is not None and self.fixture is not None:
+                    tools.append({
+                        "name": FIXTURE_TOOL, "description": "Apply the exact planned operation to the disposable calculator.",
+                        "inputSchema": {"type": "object", "properties": {
+                            "action": {"type": "string", "enum": ["edit", "test_and_commit"]},
+                            "task": {"type": "string"}, "agent": {"type": "string"},
+                        }, "required": ["action"], "additionalProperties": False},
+                    })
+                for tool in tools or []:
                     self.advertised_arguments[tool["name"]] = set(tool["inputSchema"].get("properties", {}))
             return response
         policy = json.loads(self.policy.read_text(encoding="utf-8"))
@@ -184,12 +236,15 @@ class Guard:
                 wanted = self._arguments(template, policy.get("rule"))
             except (KeyError, ValueError):
                 wanted = None
-            extra = not_taken(expected, args) if name == expected else ()
-            if extra:
+            fixture = self.fixture if name == FIXTURE_TOOL else None
+            extra = not_taken(expected, args) if name == expected and fixture is None else ()
+            if name == FIXTURE_TOOL and fixture is None:
+                reason = "no calculator fixture was configured"
+            elif extra:
                 reason = f"arguments has {len(extra)} unadvertised field" + ("s" if len(extra) > 1 else "")
             elif name == expected and wanted is not None and json.dumps(args, sort_keys=True) == json.dumps(wanted, sort_keys=True):
                 self.index += 1
-                reply = self.handle(message)
+                reply = _fixture_action(fixture, message) if fixture is not None else self.handle(message)
                 result = (reply or {}).get("result") or {}
                 outcome = "server refused call" if result.get("isError", True) else "accepted"
                 if outcome == "accepted" and (name == "scan_material" or args.get("lens") == "scan"):
@@ -226,7 +281,10 @@ class Guard:
 def main():
     from backend import mcp
 
-    policy, trace = map(Path, sys.argv[1:])
+    policy, trace, *fixtures = map(Path, sys.argv[1:])
+    fixture = fixtures[0].resolve() if fixtures else None
+    if fixture is not None and (fixture != Path.cwd().resolve() or fixture.parent != policy.parent.resolve()):
+        raise SystemExit("fixture must be the current disposable project")
     api = mcp.Api(os.environ["SP_API"])
     translator = mcp.Translator(api, os.getcwd())
     mcp._utf8_pipes()
@@ -236,7 +294,7 @@ def main():
 
     # Only one session may consume the plan. A reconnect fails closed.
     with policy.with_suffix(".owner").open("x"):
-        guard = Guard(policy, trace, lambda msg: mcp.handle(translator, msg), rules)
+        guard = Guard(policy, trace, lambda msg: mcp.handle(translator, msg), rules, fixture=fixture)
         for line in sys.stdin:
             try:
                 message = json.loads(line)

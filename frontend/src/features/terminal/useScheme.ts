@@ -34,25 +34,34 @@ export function useTermScheme(): { scheme: Scheme; scope: SchemeScope } {
   }
 }
 
-let listeners = 0
-let channel: BroadcastChannel | null = null
+const subscriptions = new WeakMap<QueryClient, { count: number; stop: () => void }>()
 
-/** One channel and one focus listener per page, however many screens read the scheme. */
+/** Share the settings invalidator between scheme readers using the same cache. */
 function useSettingsSync() {
   const qc = useQueryClient()
   useEffect(() => {
-    const again = () => void qc.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY })
-    listeners += 1
-    if (listeners === 1 && typeof BroadcastChannel !== 'undefined') {
-      try { channel = new BroadcastChannel(SETTINGS_CHANNEL) } catch { channel = null }
+    let subscription = subscriptions.get(qc)
+    if (!subscription) {
+      const again = () => void qc.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY })
+      let channel: BroadcastChannel | undefined
+      try { channel = new BroadcastChannel(SETTINGS_CHANNEL) } catch { /* Focus still refreshes settings. */ }
+      channel?.addEventListener('message', again)
+      window.addEventListener('focus', again)
+      subscription = { count: 0, stop: () => {
+        window.removeEventListener('focus', again)
+        channel?.removeEventListener('message', again)
+        channel?.close()
+      } }
+      subscriptions.set(qc, subscription)
     }
-    channel?.addEventListener('message', again)
-    window.addEventListener('focus', again)
+    const shared = subscription
+    shared.count += 1
     return () => {
-      channel?.removeEventListener('message', again)
-      window.removeEventListener('focus', again)
-      listeners -= 1
-      if (listeners === 0) { channel?.close(); channel = null }
+      shared.count -= 1
+      if (!shared.count) {
+        shared.stop()
+        subscriptions.delete(qc)
+      }
     }
   }, [qc])
 }
@@ -96,4 +105,5 @@ export function useApplyTermScheme() {
     for (const [k, v] of Object.entries(vars)) root.style.setProperty(k, v)
     return () => { for (const k of Object.keys(vars)) root.style.removeProperty(k) }
   }, [scheme])
+  return scheme
 }

@@ -77,7 +77,7 @@ export function MetaFields({
           <span className={LABEL} title={t('The milestone this task is for')}>{t('Milestone')}</span>
           <div className="overflow-x-auto">
             <Segmented label={t('Milestone')} value={milestoneId} onChange={setMilestoneId} clearable
-              options={milestones.map((m) => [m.id, `${m.title}${m.status === 'reached' ? ' · reached' : ''}`] as const)} />
+              options={milestones.map((m) => [m.id, `${m.title}${m.status === 'reached' ? t(' · reached') : ''}`] as const)} />
           </div>
         </div>
       )}
@@ -143,41 +143,6 @@ function CoreField({ options, cores, setCores }: { options: CoreOption[]; cores:
           </select>
         )}
       </div>
-    </div>
-  )
-}
-
-/** Projects — only when the board spans several; home = the first tick. */
-export function ProjectTicks({ members, projects, homeProject, toggleProject }: {
-  members: string[]
-  projects: string[]
-  homeProject: string
-  toggleProject: (code: string) => void
-}) {
-  return (
-    <div className="flex items-center gap-8 flex-wrap">
-      <span className={LABEL}>{t('Projects')}</span>
-      {[...new Set([...members, ...projects])].map((code) => {
-        const on = projects.includes(code)
-        const home = code === homeProject
-        return (
-          <button
-            key={code}
-            type="button"
-            role="checkbox"
-            aria-checked={on}
-            onClick={() => toggleProject(code)}
-            className={`inline-flex items-center gap-4 px-8 h-24 rounded-input border text-11 font-mono transition-colors ${
-              on ? 'border-brand text-brand bg-brand/8' : 'border-border-default text-tertiary hover:text-primary'
-            }`}
-            title={home ? t('Home project, where the task is stored') : on ? 'Member — click to remove' : t('Click to add')}
-          >
-            <span className={`inline-block w-8 h-8 rounded-bar ${on ? 'bg-brand' : 'border border-border-default'}`} aria-hidden />
-            {code}
-            {home && <span className="text-tertiary">{t('· home')}</span>}
-          </button>
-        )
-      })}
     </div>
   )
 }

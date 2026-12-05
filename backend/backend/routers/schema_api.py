@@ -26,8 +26,8 @@ from ..hookshared import process_started, session_key
 from .deps import etag_for, get_store, json_response, maybe_304
 from ..entities import ENTITIES
 from ..tasklib import AGENT_TAGS
-from .. import chatstore, entry_fields, memberships
-from ..mcp import TOOLS as _MCP_TOOLS
+from .. import app_settings, chatstore, entry_fields, memberships
+from ..mcp import OPTIONAL_TOOLS, TOOLS as _MCP_TOOLS
 from ..entitylib import AGENT_CREATE_REFUSED
 from .lenses import ENUM_FIELDS, HEADLINE_REQUIRED, OPERATOR_ONLY
 from .architecture import GROUPS as _ARCH_GROUPS, OPS as _ARCH_OPS
@@ -140,6 +140,8 @@ def build_schema() -> dict:
     from .evidence import MAX_ITEMS as _EVIDENCE_MAX_ITEMS
     return {
         "version": 2,
+        "retry_write_keys": True,
+        "automatic_retry_keys": True,
         "stamped_by_server": sorted(_STAMPED - {"id", "md_ref"}),
         # The caps the server enforces, so a tool description states the
         # number the refusal will use.
@@ -164,10 +166,14 @@ def build_schema() -> dict:
 
 @router.get("/api/schema")
 def schema(request: Request, store: ViewStore = Depends(get_store)) -> Response:
-    etag = etag_for("schema:v1", store)
+    roles = app_settings.load(store.data_root)["agents.multi_agent_development"]
+    etag = etag_for("schema:v1:roles" if roles else "schema:v1", store)
     if (r := maybe_304(request, etag)) is not None:
         return r
-    return json_response(build_schema(), etag)
+    payload = build_schema()
+    if roles:
+        payload["tools"].append({"name": "my_role", "summary": OPTIONAL_TOOLS["my_role"]})
+    return json_response(payload, etag)
 
 
 # ---------------------------------------------------------------------------

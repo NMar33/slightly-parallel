@@ -118,12 +118,12 @@ describe('reminders', () => {
 
   it('stretch every 60, twice, then 2 h — through «Сделал» in the store', () => {
     localStorage.clear()
-    resetHealthStore(() => clockNow)
+    let now = T0
+    resetHealthStore(() => now)
     setHealthSettings(only('r2'))
     const times: number[] = []
     for (let m = 0; m < 60 * 2 + 120 + 5; m += 1) {
-      const now = T0 + m * MIN
-      clockNow = now
+      now = T0 + m * MIN
       tick(now)
       const h = getHealth()
       if (dueOf(h.d, h.s, now)?.kind === 'remind') { times.push(Math.round(h.d.wk)); didIt() }

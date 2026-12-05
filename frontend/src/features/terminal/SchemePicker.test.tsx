@@ -110,3 +110,17 @@ describe('the page and the terminal window in the scheme', () => {
     expect(root().style.getPropertyValue('--r2-strip')).toBe('')
   })
 })
+
+it.each(['focus', 'broadcast'])('requests settings once on %s with multiple scheme readers', async (source) => {
+  const channel = Object.assign(new EventTarget(), { close: vi.fn() })
+  vi.stubGlobal('BroadcastChannel', class { constructor() { return channel } })
+  const { qc } = wrap(<Root />)
+  await waitFor(() => expect(qc.getQueryData(SETTINGS_QUERY_KEY)).toBeDefined())
+  const fetch = vi.mocked(globalThis.fetch)
+  fetch.mockClear()
+  await act(async () => {
+    if (source === 'focus') window.dispatchEvent(new Event('focus'))
+    else channel.dispatchEvent(new Event('message'))
+  })
+  expect(fetch.mock.calls.filter(([url]) => String(url) === '/api/settings')).toHaveLength(1)
+})

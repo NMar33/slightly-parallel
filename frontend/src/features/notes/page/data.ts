@@ -50,14 +50,16 @@ export function toNote(w: WireNote, body = w.body): Note {
   })
 }
 
-export function useNotesFeed(params: { task?: string; archived?: boolean } = {}, enabled = true) {
+export function useNotesFeed(params: { task?: string; archived?: boolean; reviewCandidates?: boolean } = {}, enabled = true) {
   const q = new URLSearchParams()
   if (params.task) q.set('task', params.task)
   if (params.archived) q.set('archived', 'true')
+  if (params.reviewCandidates) q.set('review_candidates', 'true')
   return useQuery({
-    queryKey: [...KEY, 'feed', params.task ?? '', !!params.archived],
+    queryKey: [...KEY, 'feed', params.task ?? '', !!params.archived, !!params.reviewCandidates],
     queryFn: ({ signal }) => getJson<Feed>(`/api/notes/feed${q.size ? `?${q}` : ''}`, signal),
     enabled,
+    refetchOnMount: params.task || params.reviewCandidates ? true : 'always',
   })
 }
 

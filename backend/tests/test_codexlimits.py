@@ -62,11 +62,17 @@ for raw in sys.stdin:
             print(json.dumps({"id": i, "error": {"code": -32600, "message": "Invalid request: missing field `params`"}}))
         elif mode == "out":
             print(json.dumps({"id": i, "result": {"account": None, "requiresOpenaiAuth": True}}))
+        elif mode in ("api-key", "api-key-neterr"):
+            print(json.dumps({"id": i, "result": {"account": {"type": "apiKey"}, "requiresOpenaiAuth": True}}))
         else:
             print(json.dumps({"id": i, "result": {"account": {"type": "chatgpt", "planType": "plus"}}}))
     elif m == "account/rateLimits/read":
         if mode == "neterr":
             print(json.dumps({"id": i, "error": {"code": -32000, "message": "failed to fetch usage: dns error for me@example.com"}}))
+        elif mode == "api-key":
+            print(json.dumps({"id": i, "error": {"code": -32600, "message": "chatgpt authentication required to read rate limits"}}))
+        elif mode == "api-key-neterr":
+            print(json.dumps({"id": i, "error": {"code": -32000, "message": "failed to fetch usage: connection timed out contacting https://auth.openai.com"}}))
         else:
             print(json.dumps({"id": i, "result": limits}))
     elif m == "account/usage/read":
@@ -132,6 +138,16 @@ def test_read_names_its_causes(tmp_path: Path) -> None:
     t0 = time.monotonic()
     assert codexlimits.read(timeout=1.5, exe=fake_codex(tmp_path / "silent", mode="silent"))["cause"] == "no answer in 1.5 s"
     assert time.monotonic() - t0 < 10   # the process was killed, not waited for
+
+
+def test_an_api_key_login_explains_why_plan_limits_are_unavailable(tmp_path: Path) -> None:
+    got = codexlimits.read(timeout=10, exe=fake_codex(tmp_path, mode="api-key"))
+    assert got == {"ok": False, "cause": "plan limits need a ChatGPT login"}
+
+
+def test_an_api_key_login_keeps_the_fallback_for_other_auth_errors(tmp_path: Path) -> None:
+    got = codexlimits.read(timeout=10, exe=fake_codex(tmp_path, mode="api-key-neterr"))
+    assert got == {"ok": False, "cause": "not signed in"}
 
 
 def test_a_hung_usage_read_keeps_the_limits(tmp_path: Path) -> None:
@@ -203,6 +219,87 @@ def test_a_failing_poll_backs_off_and_keeps_its_cause(tmp_path: Path) -> None:
     assert st["next_attempt"] == "2026-11-05T03:15:00"
     assert not (tmp_path / ".usage" / "limits.jsonl").exists()
     assert codexlimits.state(tmp_path, _values())["cause"] == "not signed in"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize(("old_hours", "new_hours"), [(6, 1), (1, 6)])
+def test_interval_change_takes_effect_on_the_next_poller_tick(tmp_path, monkeypatch, legacy, old_hours, new_hours):
+    monkeypatch.setattr(codexlimits, "detect", lambda: {"found": True})
+    at = datetime(2026, 1, 15, 12).timestamp()
+
+    def read_ok():
+        return {"ok": True, "limits_line": codexlimits.limits_line(LIMITS_RESULT, hookshared.epoch_local(at))}
+
+    codexlimits.poll(tmp_path, _values(**{"usage.codex_poll_hours": old_hours}), now=at, reader=read_ok)
+    app_settings.save(tmp_path, {"usage.codex_poll_hours": old_hours})
+    path = tmp_path / ".usage" / "codex-poll.json"
+    if legacy:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        del saved["next_epoch"]
+        path.write_text(json.dumps(saved), encoding="utf-8")
+    before = path.read_bytes()
+    scheduled = codexlimits.Poller(tmp_path)
+    calls = []
+    monkeypatch.setattr(codexlimits, "poll", lambda root, values: calls.append((root, values["usage.codex_poll_hours"])))
+
+    app_settings.save(tmp_path, {"usage.codex_poll_hours": new_hours})
+    deadline = at + new_hours * 3600
+    assert codexlimits.state(tmp_path)["next_attempt"] == hookshared.epoch_local(deadline)
+    if new_hours > old_hours:
+        assert not codexlimits.due(tmp_path, app_settings.load(tmp_path), now=at + old_hours * 3600)
+    monkeypatch.setenv("SP_NOW", hookshared.epoch_local(deadline - 60))
+    assert not scheduled.tick()
+    assert not calls
+    monkeypatch.setenv("SP_NOW", hookshared.epoch_local(deadline))
+    assert scheduled.tick()
+    assert calls == [(tmp_path, new_hours)]
+    assert path.read_bytes() == before
+
+
+def test_interval_changes_keep_an_existing_failure_backoff(tmp_path, monkeypatch):
+    monkeypatch.setattr(codexlimits, "detect", lambda: {"found": True})
+    at = datetime(2026, 1, 15, 12).timestamp()
+    codexlimits.poll(tmp_path, _values(), now=at, reader=lambda: {
+        "ok": True, "limits_line": codexlimits.limits_line(LIMITS_RESULT, hookshared.epoch_local(at)),
+    })
+    failed = codexlimits.poll(tmp_path, _values(), now=at + 6 * 3600,
+                             reader=lambda: {"ok": False, "cause": "dns error"})
+    for hours in (1, 12):
+        values = _values(**{"usage.codex_poll_hours": hours})
+        assert not codexlimits.due(tmp_path, values, now=failed["next_epoch"] - 1)
+        assert codexlimits.due(tmp_path, values, now=failed["next_epoch"])
+        assert codexlimits.state(tmp_path, values)["next_attempt"] == failed["next_attempt"]
+
+
+def test_changed_interval_keeps_the_successful_attempts_subseconds(tmp_path, monkeypatch):
+    monkeypatch.setattr(codexlimits, "detect", lambda: {"found": True})
+    at = datetime(2026, 1, 15, 12).timestamp() + 0.125
+    codexlimits.poll(tmp_path, _values(), now=at, reader=lambda: {
+        "ok": True, "limits_line": codexlimits.limits_line(LIMITS_RESULT, hookshared.epoch_local(at)),
+    })
+    values = _values(**{"usage.codex_poll_hours": 1})
+    assert not codexlimits.due(tmp_path, values, now=at + 3600 - 0.0625)
+    assert codexlimits.due(tmp_path, values, now=at + 3600)
+
+
+def test_saved_deadline_can_disambiguate_a_success_in_the_repeated_hour(tmp_path, monkeypatch):
+    if not hasattr(time, "tzset"):
+        pytest.skip("Windows: a process cannot set its own time zone (no time.tzset)")
+    monkeypatch.setattr(codexlimits, "detect", lambda: {"found": True})
+    try:
+        with monkeypatch.context() as zone:
+            zone.setenv("TZ", "Australia/Melbourne")
+            time.tzset()
+            at = datetime(2026, 4, 5, 2, 30, 0, 125000, fold=0).timestamp()
+            codexlimits.poll(tmp_path, _values(**{"usage.codex_poll_hours": 1}), now=at, reader=lambda: {
+                "ok": True, "limits_line": codexlimits.limits_line(LIMITS_RESULT, hookshared.epoch_local(at)),
+            })
+            values = _values(**{"usage.codex_poll_hours": 6})
+            assert not codexlimits.due(tmp_path, values, now=at + 6 * 3600 - 1)
+            assert codexlimits.due(tmp_path, values, now=at + 6 * 3600)
+            assert codexlimits.state(tmp_path, values)["next_attempt"] == "2026-04-05T07:30:00"
+    finally:
+        time.tzset()
 
 
 def test_another_cause_starts_the_backoff_over(tmp_path: Path) -> None:

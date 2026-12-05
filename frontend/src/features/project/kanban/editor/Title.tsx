@@ -9,10 +9,11 @@ import { Button } from '../../../../components/primitives'
 import { LABEL } from '../../../promptlib/taskstyle'
 import { t } from '../../../../i18n/scope/project'
 
-export function TitleField({ titleRef, title, setTitle, onSave, showDraft, draftRestored, onDiscardDraft }: {
+export function TitleField({ titleRef, title, setTitle, readOnly, onSave, showDraft, draftRestored, onDiscardDraft }: {
   titleRef: RefObject<HTMLInputElement>
   title: string
   setTitle: (v: string) => void
+  readOnly: boolean
   /** ⌘/Ctrl+Enter; `chain` is true with Shift held. */
   onSave: (chain: boolean) => void
   /** New task with something typed (or a draft restored). */
@@ -28,6 +29,7 @@ export function TitleField({ titleRef, title, setTitle, onSave, showDraft, draft
         autoFocus
         ref={titleRef}
         value={title}
+        readOnly={readOnly}
         onChange={(e) => setTitle(e.target.value)}
         onKeyDown={(e) => {
           if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) onSave(e.shiftKey)

@@ -131,15 +131,12 @@ def test_a_previous_now_without_a_card_keeps_its_own_and_the_new_one_gets_its_ow
     assert r2.status_code == 201 and r2.json()["metadata"]["status"] == "agent", r2.text
 
 
-def test_a_chat_the_store_has_not_seen_says_retry_not_agent_column(env, monkeypatch) -> None:
-    """The adoption cannot see the chat at all (a brand-new chat whose first
-    message is the #now, the rebuild failed): the refusal says the message is
-    not captured yet and to retry, never "write an agent card"."""
+def test_an_uncaptured_chat_says_retry_and_its_first_capture_is_read_directly(env, monkeypatch) -> None:
+    """Refuse until the capture is on disk, then read it while the store is unavailable."""
     c, root = env
     store = c.app.state.store
     store.rebuild()
     monkeypatch.setattr(type(store), "rebuild", lambda self: (_ for _ in ()).throw(RuntimeError("busy")))
-    _chat(root, [(_at(-1), "#now-todo look at the import later", "")])
     r = _write(c, "Import: look again", "todo")
     assert r.status_code == 422
     detail = r.json()["detail"]
@@ -147,3 +144,9 @@ def test_a_chat_the_store_has_not_seen_says_retry_not_agent_column(env, monkeypa
     assert "`agent` column" not in detail
     # A tool without the hook never gets a chat: it is not left retrying.
     assert 'if the operator gave no #now, write it with status "agent"' in detail
+
+    _chat(root, [(_at(-1), "#now-todo look at the import later", "")])
+    created = _write(c, "Import: look again", "todo")
+    assert created.status_code == 201, created.text
+    assert created.json()["metadata"]["status"] == "todo"
+    assert "look at the import later" in _text(c, created.json()["metadata"]["id"])

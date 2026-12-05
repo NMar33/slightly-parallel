@@ -201,6 +201,7 @@ export interface UsageSummary {
     turns: number; chats: number; helpers?: Helpers | null
     rebuilt?: number; cost_usd?: number; cost?: UsageCounts['cost']; unpriced?: number
   }
+  keep_alive?: UsageCounts
   by_tool: ToolUsage[]
   chats: ChatUsage[]
   /** How many chats used tokens in the range; `chats` holds the top ones. */

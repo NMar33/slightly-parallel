@@ -47,7 +47,8 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from capture import TurnCapture, _turntimes, format_signals, msgs, record_failure, shared, usage_only  # noqa: E402
+from capture import (TurnCapture, _turntimes, format_signals, msgs, record_failure, shared,  # noqa: E402
+                     terminal_types, usage_only)
 
 
 _PREFIX = {"claude-code": "cc", "codex": "codex"}
@@ -644,16 +645,16 @@ def codex_thread(payload: dict, session_id: str) -> str:
     the parent's). Such a turn is the subagent's: it goes to the subagent's
     own chat, a helper of the parent, and never into the parent's chat as
     the operator's message, nor makes the parent a helper (tk_2484f160).
-    ``session_id`` otherwise, and whenever the file cannot be read."""
+    Returns empty when the event has no readable rollout identity."""
     given = str(payload.get("transcript_path") or "")
     if not session_id or not given or not Path(given).name.startswith("rollout-"):
-        return session_id
+        return ""
     meta = shared.codex_session_meta(given)
     pl = meta.get("payload") if meta else None
     own = str(pl.get("id") or "") if isinstance(pl, dict) else ""
-    if own and own.lower() != session_id.lower() and re.fullmatch(r"[0-9A-Za-z-]{8,80}", own):
-        return own
-    return session_id
+    if not re.fullmatch(r"[0-9A-Za-z-]{8,80}", own):
+        return ""
+    return session_id if own.lower() == session_id.lower() else own
 
 
 def helper_signal(tool: str, payload: dict, session_id: str, data_root: str) -> tuple[str, str, str]:
@@ -711,7 +712,7 @@ def close_overtaken(cap: TurnCapture, prompt: str, transcript_path: str) -> None
     and close nothing. The read position does not move: the Stop reads the
     stretch again for its tokens."""
     meta = cap._load_meta() if cap.meta_path.exists() else {}
-    if meta.get("pending_turn") is None or meta.get("pending_user_text") == prompt.strip():
+    if meta.get("pending_turn") is None or meta.get("pending_user_text") == prompt.rstrip():
         return
     seg = Segment(transcript_path, cap.transcript_pos(transcript_path), _turntimes()) if transcript_path else None
     if seg is not None:
@@ -750,8 +751,10 @@ def main() -> int:
     # A Codex subagent's turn comes under its parent's session id: it is
     # recorded as the subagent's own chat (codex_thread).
     called_as = session_id
+    session_ref = session_id
     if args.tool == "codex":
-        session_id = codex_thread(payload, session_id)
+        session_ref = codex_thread(payload, session_id)
+        session_id = session_ref if event == "SessionStart" else session_ref or called_as
     other_thread = session_id != called_as
     agent = agent_name(session_id, args.tool)
     # Where a notice is seen: on UserPromptSubmit stdout joins the agent's
@@ -763,7 +766,7 @@ def main() -> int:
         Codex reads only JSON, as the prompt's additional context, and drops
         plain text without a word (checked with Codex 0.163)."""
         if args.tool == "codex" and event == "UserPromptSubmit":
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": text}}))
+            print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
         else:
             print(text, file=say)
     if not Path(args.data_root).is_dir():
@@ -775,20 +778,39 @@ def main() -> int:
     try:
         cap = TurnCapture(args.data_root, args.project, agent)
         if event == "SessionStart":
-            # Only a compaction: a new chat, a resume or a /clear has nothing to give back.
-            if args.tool == "claude-code" and str(payload.get("source") or "") == "compact":
+            source = payload.get("source")
+            if args.tool == "codex" and session_id and not other_thread and os.environ.get("SP_TERMINAL"):
+                cwd = str(payload.get("cwd") or "")
+                kind, _, _ = helper_signal("codex", payload, session_id, args.data_root)
+                if not kind and not shared.codex_daemon_above():
+                    cap.note_origin("codex", session_id, cwd, session_start=True)
+                    write_breadcrumb(args.data_root, args.project, session_id, cwd, tool="codex")
+            if args.tool == "claude-code" and source == "compact":
                 carried = cap.give_back_carried("session-start", shared.now_epoch())
                 if carried:
                     print(carried)
+            if session_id and source in ("resume", "compact"):
+                role = cap.role_context(session_id)
+                if role:
+                    if args.tool == "codex":
+                        print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": role}}))
+                    else:
+                        tell(role)
             return 0
         if event == "UserPromptSubmit":
+            transcript = str(payload.get("transcript_path") or "")
+            if args.tool == "claude-code":
+                path = Path(transcript)
+                if not session_id or path.name != f"{session_id}.jsonl" or not path.is_file():
+                    session_ref = ""
             prompt = str(payload.get("prompt") or "")
             if is_system_payload(prompt) or (args.tool == "claude-code" and injected_prompt(payload, prompt)):
                 return 0
             cwd = str(payload.get("cwd") or "")
             # Before the message is recorded: a helper's commands never act.
             kind, parent, by = helper_signal(args.tool, payload, session_id, args.data_root)
-            cap.note_origin(args.tool, session_id, cwd, helper_kind=kind, helper_of=parent, helper_of_by=by)
+            cap.note_origin(args.tool, session_id, cwd, helper_kind=kind, helper_of=parent,
+                            helper_of_by=by, prompt_hook=True)
             if not other_thread:
                 # A subagent shares its parent's process: its breadcrumb would
                 # make the parent's MCP calls its own.
@@ -799,23 +821,24 @@ def main() -> int:
                 # (UserPromptSubmit decision "block": its reason is shown to
                 # the user and not added to context). The exchange is a turn
                 # of the chat, so the chat viewer has it too.
-                answer = cap.answer_usage(prompt)
+                answer = cap.answer_usage(prompt, session_ref=session_ref)
                 print(json.dumps({"decision": "block", "reason": answer,
                                   "hookSpecificOutput": {"hookEventName": "UserPromptSubmit",
                                                          "suppressOriginalPrompt": True}}, ensure_ascii=False))
                 return 0
             if args.tool == "claude-code":
-                close_overtaken(cap, prompt, str(payload.get("transcript_path") or ""))
-            signals = cap.open_turn(prompt, deliver=True)
+                close_overtaken(cap, prompt, transcript)
+            elif args.tool == "codex" and transcript and session_ref:
+                cap.complete_turn("", transcript=transcript, recover_session=session_ref)
+            signals = cap.open_turn(prompt, deliver=True, session_ref=session_ref)
             notice = format_signals(signals, args.tool)
-            if args.tool == "claude-code" and not cap.is_helper():
+            if args.tool == "claude-code" and not signals.get("ping") and not cap.is_helper():
                 # A compaction no SessionStart answered (a folder set up before
                 # that hook): the carried messages come with this prompt.
                 due = cap.compactions_due(str(payload.get("transcript_path") or ""))
                 if due:
                     carried = cap.give_back_carried("prompt", due[-1])
-                    if carried:
-                        notice = f"{notice}\n{carried}" if notice else carried
+                    notice = "\n".join(filter(None, (notice, carried, cap.role_context(session_id))))
             if notice:
                 tell(notice)
         elif event == "Stop" or event in _USAGE_ONLY_EVENTS:
@@ -872,22 +895,24 @@ def main() -> int:
                           transcript=(transcript_path, seg.end) if transcript_path and kept else None)
             cap.record_skills(seg.skills)
             helper_paths = helpers.touched if helpers else []
-            cap.complete_turn(text, close_if_missing=True, transcript=transcript_path or None,
+            ping = cap.complete_turn(text, close_if_missing=True, transcript=transcript_path or None,
                               continuation=seg.woken,
                               points=seg.points if transcript_path else None,
                               touched=(seg.touched + [p for p in helper_paths if p not in seg.touched])
                               if transcript_path else None,
                               committed=seg.committed if transcript_path else None,
+                              codex_turn_id=str(payload.get("turn_id") or "") if args.tool == "codex" else None,
                               commit_calls=seg.calls.finish(shared.local_iso(datetime.now().astimezone().isoformat()))
                               if transcript_path else None)
-            cap.note_chat_title(seg.title)
+            if not ping:
+                cap.note_chat_title(seg.title)
             response = {}
-            if args.tool == "claude-code":
+            parts: list[str] = []
+            if not ping and args.tool == "claude-code":
                 # The line under the reply, then a usage warning on its own
                 # line: Stop's JSON systemMessage is shown to the user (stdout
                 # carries nothing else on Stop). A Stop that comes again for
                 # the turn (stop_hook_active) shows each once.
-                parts = []
                 if cap.usage_shown():
                     line = cap.usage_line(turn)
                     if line and cap.line_due(turn):
@@ -895,8 +920,6 @@ def main() -> int:
                 warned = cap.usage_warning(turn) if cap.usage_warned() else None
                 if warned:
                     parts.append(warned[1])
-                if parts:
-                    response["systemMessage"] = "\n".join(parts)
                 facts = seg.facts
                 if transcript_path and (facts.appended or facts.tools or warned):
                     # The effort of the turn's last reply of the main agent (the
@@ -904,10 +927,30 @@ def main() -> int:
                     effort = next((str(x.get("effort") or "") for x in reversed(seg.usage_lines())
                                    if not x.get("helper") and x.get("effort")), "")
                     cap.record_facts(turn, facts.appended, facts.tools, [warned[0]] if warned else [], effort)
+            if parts:
+                response["systemMessage"] = "\n".join(parts)
             if not payload.get("stop_hook_active"):
-                notice = msgs.stop_notice(args.data_root, agent)
-                if notice:
-                    response.update(decision="block", reason=notice)
+                # Claude Code labels every blocked Stop as a problem. In SP's
+                # own terminal the server types the message as the next
+                # prompt instead, once the input line is empty: left for it
+                # here. Elsewhere the block stays, and its reason opens with
+                # a line saying it is a message, not an error. Each message is
+                # taken once either way (msgledger: under the ledger's lock).
+                cc = args.tool == "claude-code"
+                incoming = ""
+                if not ping and not (cc and msgs.stop_waiting(args.data_root, agent)
+                                     and terminal_types(args.data_root, agent, cap.meta_path)):
+                    incoming = msgs.stop_notice(args.data_root, agent, opening=cc)
+                reasons = [incoming] if incoming else []
+                # A Codex incoming wake must remain the exact prompt marker.
+                # Its next prompt can carry any outgoing reminders instead.
+                if cc or not incoming:
+                    outgoing = cap.outgoing_wait_notices()
+                    if outgoing and cc and not incoming:
+                        reasons.append("Not an error: this is a delivery notice from Slightly Parallel.")
+                    reasons.extend(outgoing)
+                if reasons:
+                    response.update(decision="block", reason="\n".join(reasons))
             if response:
                 print(json.dumps(response, ensure_ascii=False))
     except Exception as exc:  # noqa: BLE001 — capture must never take down the session it observes
@@ -921,4 +964,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from capture import timed_hook
+
+    args = sys.argv[1:]
+    codex = "--tool=codex" in args or any(a == "--tool" and b == "codex" for a, b in zip(args, args[1:]))
+    sys.exit(timed_hook(main, "codex" if codex else "claude-code"))

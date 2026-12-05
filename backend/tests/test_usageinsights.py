@@ -3,10 +3,19 @@ message for a window that ran out, pins, hiding, clearing."""
 
 from __future__ import annotations
 
+import multiprocessing
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any
 
-from backend import usageinsights
+import pytest
+
+from backend import file_safety, hookshared, usageinsights
+
+from .test_every_get_answers import _changed, _files
 
 A: dict[str, Any] = {
     "mix": {"total_pct": 400.0, "parts": [{"key": "over_500k", "pct": 160.0}, {"key": "helpers", "pct": 50.0}]},
@@ -61,6 +70,72 @@ def test_pin_hide_and_clear_keep_the_pinned(tmp_path, monkeypatch) -> None:
     assert [i["kind"] for i in got["items"]] == ["chat"] and got["hidden"] == 2
 
 
+def test_a_cap_after_the_first_read_appears_and_counts_toward_the_daily_limit(client, monkeypatch) -> None:
+    root = Path(client.app.state.store.data_root)
+    url = "/api/usage/insights"
+    ref = datetime(2026, 11, 10, 9)
+    monkeypatch.setattr(usageinsights.usagelib, "now", lambda: ref)
+
+    def reading(used: float, reset_hour: int) -> str:
+        reset = ref.replace(hour=reset_hour).isoformat()
+        assert hookshared.limits_append(root, {
+            "at": ref.isoformat(), "tool": "claude-code", "account": "test",
+            "five_hour": {"used": used, "resets_at": reset},
+        }, now=ref.timestamp())
+        return reset
+
+    first_reset = reading(45, 13)
+    assert client.get(url).json()["items"] == []
+
+    summaries = 0
+    summarize = usageinsights.usagelib.summary
+
+    def with_ordinary_candidates(*args, **kwargs):
+        nonlocal summaries
+        summaries += 1
+        analysis = summarize(*args, **kwargs)["analysis"]
+        return {"analysis": {**A, "history": analysis["history"]}}
+
+    monkeypatch.setattr(usageinsights.usagelib, "summary", with_ordinary_candidates)
+    assert client.get(url).json()["items"] == [] and summaries == 0
+
+    store = client.app.state.store
+    agent = next(a for a in store.agents() if a["agent_id"] == "alpha-lead-2608-01")
+    folder = usageinsights.usagelib.chat_folder(agent)
+    assert folder is not None
+    assert hookshared.usage_append(folder / "usage.jsonl", [{
+        "id": "cap-reply", "turn": 42, "tool": "claude-code", "model": "claude-fable-5-1",
+        "at": ref.replace(minute=50).isoformat(), "new": 100, "output": 100,
+    }])
+    (root / ".usage" / "units.json").write_bytes(b'{"days":30,"models":{},"fallback":7}')
+    ref = ref.replace(hour=10)
+    reading(99, 13)
+    before = _files(root)
+    first = client.get(url).json()["items"]
+    assert _changed(before, _files(root), {".usage/insights.json": "late cap"}) == []
+    assert [(item["kind"], item["key"], item["params"]["fable"]) for item in first] == [
+        ("cap", first_reset, True),
+    ]
+    assert client.get(url).json()["items"] == first and summaries == 0
+    assert client.post(f"{url}/{first[0]['id']}/hide", json={}).status_code == 200
+
+    ref = ref.replace(hour=15)
+    second_reset = reading(99, 18)
+    second = client.get(url).json()
+    assert [item["key"] for item in second["items"]] == [second_reset]
+    assert second["hidden"] == 1
+
+    ref = ref.replace(hour=20)
+    third_reset = reading(99, 23)
+    assert client.get(url).json() == second  # a hidden cap still used one slot
+    assert summaries == 0
+
+    ref = ref.replace(hour=9) + timedelta(days=1)
+    assert [(item["kind"], item["key"]) for item in client.get(url).json()["items"]] == [
+        ("cap", third_reset), ("chat", ""), ("cap", second_reset),
+    ]
+
+
 def test_a_corrupt_feed_is_never_written_over(tmp_path, monkeypatch) -> None:
     import pytest
     store = _Store(tmp_path)
@@ -103,7 +178,7 @@ def test_the_routes_answer_409_for_a_corrupt_feed(client) -> None:
 # The day's messages are three steps: the analysis, the new messages, the
 # write. Each is stopped in turn; what already worked (the pins, the
 # messages of earlier days) must still be there and still be shown
-# (docs/testing.md case 6).
+# (the test suite case 6).
 
 def _feed_with_a_pin(tmp_path, monkeypatch):
     store = _Store(tmp_path)
@@ -112,6 +187,89 @@ def _feed_with_a_pin(tmp_path, monkeypatch):
     usageinsights.change(store, items[0]["id"], pinned=True)
     path = tmp_path / ".usage" / "insights.json"
     return store, path, path.read_bytes(), items[0]["id"]
+
+
+def _hold_insights_sidecar(path, ready, release):
+    with file_safety.acquire_flock(path):
+        ready.set()
+        assert release.wait(timeout=30)
+
+
+@contextmanager
+def _other_process_holds(path):
+    ctx = multiprocessing.get_context("spawn")
+    ready, release = ctx.Event(), ctx.Event()
+    holder = ctx.Process(target=_hold_insights_sidecar, args=(file_safety.lock_path(path), ready, release))
+    holder.start()
+    try:
+        assert ready.wait(timeout=15), "the other process did not acquire the sidecar"
+        yield release
+    finally:
+        release.set()
+        holder.join(timeout=5)
+        if holder.is_alive():
+            holder.terminate()
+            holder.join(timeout=5)
+        assert holder.exitcode == 0
+
+
+def test_a_busy_insights_get_shows_the_saved_feed_without_generating(client, data_root, monkeypatch) -> None:
+    _store, path, before, pinned = _feed_with_a_pin(data_root, monkeypatch)
+    monkeypatch.setattr(usageinsights, "LOCK_TIMEOUT_S", 0.025, raising=False)
+    monkeypatch.setattr(usageinsights.usagelib, "now", lambda: datetime(2026, 11, 11, 9))
+    calls = 0
+
+    def summary(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return {"analysis": A}
+
+    monkeypatch.setattr(usageinsights.usagelib, "summary", summary)
+    with _other_process_holds(path):
+        busy = client.get("/api/usage/insights")
+        assert busy.status_code == 200 and busy.json()["items"][0]["id"] == pinned
+        assert path.read_bytes() == before and calls == 0
+    recovered = client.get("/api/usage/insights")
+    assert recovered.status_code == 200 and calls == 1
+    assert len(recovered.json()["items"]) > len(busy.json()["items"])
+
+
+def test_an_insights_write_waits_for_the_other_process(client, data_root, monkeypatch) -> None:
+    from backend import hookshared
+
+    _store, path, before, pinned = _feed_with_a_pin(data_root, monkeypatch)
+    contended = threading.Event()
+    try_lock = hookshared.try_lock
+
+    def watched(fh):
+        held = try_lock(fh)
+        if not held:
+            contended.set()
+        return held
+
+    monkeypatch.setattr(hookshared, "try_lock", watched)
+    url = f"/api/usage/insights/{pinned}/pin"
+    with ThreadPoolExecutor(max_workers=1) as pool, _other_process_holds(path) as release:
+        pending = pool.submit(client.post, url, json={"pinned": False})
+        assert contended.wait(timeout=5)
+        assert not pending.done() and path.read_bytes() == before
+        release.set()
+        assert pending.result(timeout=10).json()["item"]["pinned"] is False
+    assert path.read_bytes() != before
+
+
+@pytest.mark.parametrize("operation", ["pin", "hide", "clear"])
+def test_a_busy_insights_write_is_refused_without_changing_the_feed(client, data_root, monkeypatch, operation) -> None:
+    _store, path, before, pinned = _feed_with_a_pin(data_root, monkeypatch)
+    monkeypatch.setattr(usageinsights, "LOCK_TIMEOUT_S", 0.025, raising=False)
+    suffix = operation if operation == "clear" else f"{pinned}/{operation}"
+    url = f"/api/usage/insights/{suffix}"
+    with _other_process_holds(path):
+        response = client.post(url, json={"pinned": False})
+        assert response.status_code == 409 and "busy" in response.json()["detail"]
+        assert path.read_bytes() == before
+    assert client.post(url, json={"pinned": False}).status_code == 200
+    assert path.read_bytes() != before
 
 
 def _boom(*a, **k):

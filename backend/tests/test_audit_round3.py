@@ -1,4 +1,4 @@
-"""The audit round of 2026-10-25 (docs/audit/rounds/2610-25.md): one test
+"""The audit round of 2026-10-25 (the October audit): one test
 per bug it found. Each failed before its fix.
 """
 
@@ -162,7 +162,7 @@ def test_a_done_whose_rewrite_fails_writes_no_history_for_other_cards(client, da
     events = data_root / "task_events.csv"
     before = events.read_text(encoding="utf-8") if events.exists() else ""
 
-    def refused(path, columns, mutate):
+    def refused(path, columns, mutate, **_kw):
         from backend.csvio import read_rows
         mutate(read_rows(path))
         raise OSError("replace gave up")
@@ -170,7 +170,7 @@ def test_a_done_whose_rewrite_fails_writes_no_history_for_other_cards(client, da
     monkeypatch.setattr(donelib, "rewrite_rows", refused)
     tag = {"project": "alpha", "agent_id": "cc-a", "session_id": "ses_1", "at_ts": "2026-10-25T10:00:00", "excerpt": ""}
     try:
-        donelib._move(client.app.state.store, [(head, "", 1)], {head: {"agent_id": "cc-a", "turn": 1, **tag}})
+        donelib._move(client.app.state.store, [(head, "", 1)], {head: {"id": "dn_x", "agent_id": "cc-a", "turn": 1, **tag}}, {})
     except OSError:
         pass
     after = events.read_text(encoding="utf-8") if events.exists() else ""
@@ -229,7 +229,8 @@ def test_an_agent_does_not_rewrite_the_operators_kept_message(client: TestClient
     assert client.post(f"/api/visions/{vid}/update", json={"agent_id": AGENT, "status": "active"}).status_code == 200
 
 
-def test_an_agent_restores_only_what_undo_archived_in_its_chat(client: TestClient) -> None:
+def test_an_agent_restores_only_what_undo_archived_in_its_chat(client: TestClient, data_root: Path) -> None:
+    (data_root / "projects" / "alpha").mkdir(exist_ok=True)   # a create names a project that exists
     r = client.post("/api/rules", json={"created_date": "2609-01", "created_time": "10:00", "project": "alpha",
                                         "l1": "Never push", "status": "active"})
     rid = r.json()["metadata"]["id"]

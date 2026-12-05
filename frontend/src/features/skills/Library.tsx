@@ -119,8 +119,8 @@ export function SkillsLibrary() {
       {error && <ErrorBanner title={t('Could not read skills')} hideDismiss />}
 
       {!loading && !error && (
-        <div className="grid gap-24 lg:grid-cols-[300px_minmax(0,1fr)]">
-          <nav aria-label={t('Skills')} className="flex flex-col gap-16 lg:sticky lg:top-[16px] lg:self-start lg:max-h-[calc(100vh-120px)] lg:overflow-y-auto pr-4">
+        <div className="grid min-w-0 grid-cols-1 gap-24 lg:grid-cols-[300px_minmax(0,1fr)]">
+          <nav aria-label={t('Skills')} className="min-w-0 flex flex-col gap-16 max-h-[38vh] overflow-y-auto lg:sticky lg:top-[16px] lg:self-start lg:max-h-[calc(100vh-120px)] lg:overflow-y-auto pr-4">
             {skills.length === 0 && (
               <p className="px-8 text-13 text-secondary">{t('No skills yet. Type #skill in a message to the agent when the work is done.')}</p>
             )}

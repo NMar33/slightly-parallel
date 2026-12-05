@@ -42,6 +42,7 @@ after each reply.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -76,6 +77,9 @@ WINDOWS = ("five_hour", "seven_day")
 WINDOW_WORDS = {"five_hour": "5-hour", "seven_day": "weekly"}
 #: A window's length when the reading does not say (Codex gives window_minutes).
 WINDOW_SPAN_S = {"five_hour": 5 * 3600, "seven_day": 7 * 24 * 3600}
+#: The tool whose newest reading holds (hookshared.LIMITS_NEWEST_TOOL): its
+#: status line's reading counts from when its session first showed it.
+NEWEST_TOOL = "claude-code"
 
 RANGES = {"today": 1, "7d": 7, "30d": 30}
 STALE_MIN = 15            # a limits reading older than this is drawn dimmed
@@ -428,7 +432,9 @@ def _book_of(lines: list[dict[str, Any]], stamp: str) -> dict[str, Any]:
     return {"stamp": stamp, "models": models, "as_of": as_of, "sources": sources}
 
 
-_book: dict[str, Any] = _book_of([], "")
+_BUILT_IN_BOOK = _book_of([], "")
+_UNREADABLE_BOOK = {**_BUILT_IN_BOOK, "unreadable": True}
+_book: dict[str, Any] = _BUILT_IN_BOOK
 
 
 def use_prices(data_root: Path) -> dict[str, Any]:
@@ -436,18 +442,29 @@ def use_prices(data_root: Path) -> dict[str, Any]:
     moves the stamp in chat_usage's key, so the files are counted again."""
     global _book
     path = Path(data_root) / USAGE_DIR / PRICES_FILE
-    sig = _stat_sig(path)
-    stamp = f"{path}:{sig}" if sig is not None else ""
-    with _lock:
-        if _book["stamp"] == stamp:
-            return _book
-    lines: list[dict[str, Any]] = []
-    if sig is not None:
+    try:
+        before = path.stat()
+    except FileNotFoundError:
+        book = _BUILT_IN_BOOK
+    except OSError:
+        return _UNREADABLE_BOOK
+    else:
         try:
-            lines = _json_lines(path.read_bytes())[0]
+            data = path.read_bytes()
+            after = path.stat()
         except OSError:
-            lines = []
-    book = _book_of(lines, stamp)
+            return _UNREADABLE_BOOK
+        # Reject a write or replacement overlapping the read. Ignore atime,
+        # which may move because of this read itself.
+        if (not os.path.samestat(before, after) or before.st_size != len(data)
+                or after.st_size != len(data) or before.st_mtime_ns != after.st_mtime_ns
+                or before.st_ctime_ns != after.st_ctime_ns):
+            return _UNREADABLE_BOOK
+        stamp = f"{path}:{hashlib.sha256(data).hexdigest()}"
+        with _lock:
+            if _book["stamp"] == stamp:
+                return _book
+        book = _book_of(_json_lines(data)[0], stamp)
     with _lock:
         _book = book
     return book
@@ -455,6 +472,10 @@ def use_prices(data_root: Path) -> dict[str, Any]:
 
 class PricesRefused(ValueError):
     """An update of the prices that says something it cannot mean."""
+
+
+class PricesBusy(RuntimeError):
+    """Another writer holds the price journal lock."""
 
 
 def _rate(value: Any, what: str) -> float:
@@ -501,7 +522,25 @@ def write_prices(data_root: Path, body: dict[str, Any], by: str, at: datetime | 
     if not isinstance(sources, list) or not any(str(x).startswith("https://") for x in sources):
         raise PricesRefused("sources is required: the https pages the prices were read from")
     clean = {str(m).strip(): _clean_price(str(m), p) for m, p in models.items() if str(m).strip()}
-    book = use_prices(data_root)
+    from . import file_safety, hookshared
+
+    path = Path(data_root) / USAGE_DIR / PRICES_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with hookshared.locked(path) as held:
+        if not held:
+            raise PricesBusy("The price journal is busy. No prices were written. Retry the update.")
+        try:
+            history = path.read_bytes()
+        except FileNotFoundError:
+            history = b""
+        book = _book_of(_json_lines(history)[0], "")
+        moment = (at or now()).replace(microsecond=0).isoformat()
+        line = {"at": moment, "by": by, "sources": [str(x) for x in sources], "note": str(body.get("note") or "")[:400],
+                "models": clean}
+        separator = b"\n" if history and not history.endswith(b"\n") else b""
+        entry = (json.dumps(line, ensure_ascii=False) + "\n").encode("utf-8")
+        file_safety.write_in_place(path, history + separator + entry)
+
     changed, new_models, same, warnings = [], [], [], []
     for model, price in sorted(clean.items()):
         known = book["models"].get(model)
@@ -517,14 +556,6 @@ def write_prices(data_root: Path, body: dict[str, Any], by: str, at: datetime | 
         for d in diffs:
             if d["field"] in PRICE_FIELDS and d["old"] and d["new"] and not 0.2 <= d["new"] / d["old"] <= 5:
                 warnings.append(f"{model}.{d['field']} moved from {d['old']} to {d['new']}: check it on the page")
-    moment = (at or now()).replace(microsecond=0).isoformat()
-    line = {"at": moment, "by": by, "sources": [str(x) for x in sources], "note": str(body.get("note") or "")[:400],
-            "models": clean}
-    path = Path(data_root) / USAGE_DIR / PRICES_FILE
-    from . import hookshared
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with hookshared.locked(path):
-        hookshared._append_bytes(path, json.dumps(line, ensure_ascii=False) + "\n")
     use_prices(data_root)
     return {"at": moment, "changed": changed, "new_models": new_models, "unchanged": same, "warnings": warnings}
 
@@ -538,7 +569,7 @@ def price_material(data_root: Path, store: Any) -> dict[str, Any]:
         folder = chat_folder(a)
         if folder is None:
             continue
-        cu = chat_usage(folder / USAGE_FILE)
+        cu = chat_usage(folder / USAGE_FILE, book=book)
         for b in cu["buckets"].values():
             for (model, _helper) in b["models"]:
                 if model:
@@ -576,11 +607,11 @@ def price_of(model: str, at: str, book: dict[str, Any] | None = None) -> dict[st
     return got
 
 
-def _priced(r: dict[str, Any]) -> None:
+def _priced(r: dict[str, Any], book: dict[str, Any]) -> None:
     """A message's cost by kind (millionths of a dollar at API prices), or
     its tokens in ``unpriced``. A message with 1-hour writes is priced as all
     1-hour: the log names one lifetime per message."""
-    price = price_of(r["model"], r["at"])
+    price = price_of(r["model"], r["at"], book)
     if price is None:
         r["unpriced"] = r["new"] + r["cache"] + r["output"]
         return
@@ -634,7 +665,8 @@ def _point(r: dict[str, Any]) -> dict[str, Any]:
             "cache_write": r["cache_write"]}
 
 
-def _parse_usage(data: bytes) -> dict[str, Any]:
+def _parse_usage(data: bytes, *, with_buckets: bool = True,
+                 book: dict[str, Any] | None = None) -> dict[str, Any]:
     """A chat's usage file, summed. Dedupe first (the last line of an id
     wins, at the first line's place), then sum; raw records are dropped.
 
@@ -643,6 +675,7 @@ def _parse_usage(data: bytes) -> dict[str, Any]:
     the helpers apart. ``buckets``: per (turn, day, tool) the sums a page
     adds up, a message on its own day. ``no_time``: lines without a readable
     ``at`` (counted in their turn, on no day)."""
+    book = _book if book is None else book
     raw, bad = _json_lines(data)
     by_id: dict[str, tuple[int, dict[str, Any]]] = {}
     plain: list[tuple[int, dict[str, Any]]] = []
@@ -675,11 +708,9 @@ def _parse_usage(data: bytes) -> dict[str, Any]:
         # first message after a compaction starts over and rebuilds nothing.
         last = left.get(r["helper"]) or {"held": 0}
         r["rebuilt"] = 0 if r["compacted"] else min(r["cache_write"], max(0, last["held"] - r["cache"]))
-        kind = _rebuild_kind(last, r) if r["rebuilt"] else ""
-        gap_s = _gap_s(last.get("at"), r["at"])
         left[r["helper"]] = {"held": r["cache"] + r["cache_write"], "at": r["at"], "model": r["model"],
                              "ttl": r["ttl"] or last.get("ttl") or ""}
-        _priced(r)
+        _priced(r, book)
         cost = sum(r[k] for k in _COSTS)
         if r["at"] and cost and r["tool"] == "claude-code":
             # Ten-minute slots of dollars by model: what the plan limits' readings are set against.
@@ -725,9 +756,13 @@ def _parse_usage(data: bytes) -> dict[str, Any]:
             if r["limit"] and r["at"] >= t["limit_at"]:
                 t["limit"], t["limit_at"] = dict(r["limit"]), r["at"]
 
+        if not with_buckets:
+            continue
         day = _day_of_iso(r["at"]) if r["at"] else ""
         if not day:
             continue
+        kind = _rebuild_kind(last, r) if r["rebuilt"] else ""
+        gap_s = _gap_s(last.get("at"), r["at"])
         key = (n, day, r["tool"])
         b = buckets.get(key)
         if b is None:
@@ -797,10 +832,14 @@ def _sweep() -> None:
                 _derived.pop(k, None)
 
 
-def chat_usage(path: Path) -> dict[str, Any]:
+def chat_usage(path: Path, *, with_buckets: bool = True,
+               book: dict[str, Any] | None = None) -> dict[str, Any]:
     """A chat's usage file, summed (see _parse_usage); the empty shape when
     there is none. A file that is there and cannot be read answers with
     ``unreadable: True`` and is not kept, so it is tried again."""
+    # The prices used by the parser must match the cache stamp even if
+    # another request selects prices for a different data root meanwhile.
+    book = _book if book is None else book
     path = Path(path)
     key = str(path)
     try:
@@ -809,7 +848,9 @@ def chat_usage(path: Path) -> dict[str, Any]:
             with _lock:
                 _usage.pop(key, None)
             return _EMPTY_USAGE
-        sig = (*sig, _book["stamp"])
+        sig = (*sig, book["stamp"])
+        if not with_buckets:
+            sig = (*sig, "hook")
         with _lock:
             hit = _usage.get(key)
         if hit is not None and hit[0] == sig:
@@ -824,7 +865,7 @@ def chat_usage(path: Path) -> dict[str, Any]:
         with _lock:
             _usage.pop(key, None)
         return {**_EMPTY_USAGE, "unreadable": True}
-    parsed = _parse_usage(data)
+    parsed = _parse_usage(data, with_buckets=with_buckets, book=book)
     parsed["sig"] = sig
     with _lock:
         _usage[key] = (sig, parsed)
@@ -856,14 +897,19 @@ def _window_line(v: Any, name: str) -> dict[str, Any] | None:
         return None
     minutes = _finite(v.get("window_minutes"))
     span = int(minutes * 60) if minutes is not None and minutes > 0 else WINDOW_SPAN_S[name]
-    return {"used": used, "resets_at": resets, "span_s": span}
+    out: dict[str, Any] = {"used": used, "resets_at": resets, "span_s": span}
+    seen = _iso(_moment(v.get("seen")))
+    if seen:
+        out["seen"] = seen
+    return out
 
 
 class _Limits:
     """One limits.jsonl: per tool the readings sorted by time (``keys`` the
     stamps, for bisect, built once and kept), and the same per series —
     (tool, account) — with, beside each reading, what the series holds up
-    to it (``held``: each window's highest reading of its newest reset,
+    to it (``held``: each window's reading that holds, ``_takes`` / ``_beats``:
+    Claude Code's first shown last, Codex's highest of its newest reset;
     ``_fold``), so a turn and the page look it up without a scan;
     ``models`` the models a series' lines named. Read again
     only from the byte where the last read stopped. A shorter file or
@@ -881,6 +927,8 @@ class _Limits:
         self.srows: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.held: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.models: dict[tuple[str, str], set[str]] = {}
+        # (series, session, window) -> (value, own time) of the session's last line.
+        self.shown: dict[tuple[tuple[str, str], str, str], tuple[tuple[Any, str], str]] = {}
         self.version = 0
         self.tail = b""           # the last bytes read, to see a rewrite
         self.lock = threading.Lock()
@@ -889,7 +937,7 @@ class _Limits:
         if self.offset or self.rows:
             self.version += 1
         self.offset, self.bad, self.keys, self.rows, self.tail = 0, 0, {}, {}, b""
-        self.skeys, self.srows, self.held, self.models = {}, {}, {}, {}
+        self.skeys, self.srows, self.held, self.models, self.shown = {}, {}, {}, {}, {}
 
     def _same_start(self, path: Path) -> bool:
         """The bytes just before the offset are still the ones read: the
@@ -950,13 +998,19 @@ class _Limits:
                                         "account": str(r.get("account") or ""), "model": str(r.get("model") or ""),
                                         "session": str(r.get("session") or ""),
                                         # A line from before readings named their account.
-                                        "named": "account" in r}
+                                        "named": "account" in r,
+                                        # The status line's heartbeat of a session's repeat.
+                                        "marked": r.get("repeat") is True}
+                sk = (tool, line["account"])
+                own: dict[str, str] = {}
+                line["repeat"] = {}
                 for w in WINDOWS:
                     got = _window_line(r.get(w), w)
                     if got is not None:
                         line[w] = got
+                        own[w] = self._own(sk, line, w)
+                line["own"] = own
                 _place(self.keys.setdefault(tool, []), self.rows.setdefault(tool, []), line)
-                sk = (tool, line["account"])
                 if line["model"]:
                     self.models.setdefault(sk, set()).add(line["model"])
                 keys, rows, held = self.skeys.setdefault(sk, []), self.srows.setdefault(sk, []), self.held.setdefault(sk, [])
@@ -970,19 +1024,57 @@ class _Limits:
                     held.append(win)
             self.version += 1
 
+    def _own(self, sk: tuple[str, str], line: dict[str, Any], w: str) -> str:
+        """When a reading of window ``w`` was first shown (hookshared.limits_own_times,
+        the same rule): its ``seen``, else — a line written before readings
+        were stamped — the own time of its session's previous line when that
+        showed the same value (sent again), else its ``at``. A line with the
+        same own time as its session's previous line of ``w`` is that
+        session's repeat (``line["repeat"]``)."""
+        v = line[w]
+        value = (v.get("used"), v.get("resets_at") or "")
+        t = min(str(v.get("seen") or ""), line["at"])
+        key = (sk, line["session"], w)
+        before = self.shown.get(key) if line["session"] else None
+        if not t:
+            t = min(before[1], line["at"]) if before is not None and before[0] == value else line["at"]
+        line.setdefault("repeat", {})[w] = before is not None and before[1] == t
+        if line["session"]:
+            self.shown[key] = (value, t)
+        return t
 
-def _beats(new: tuple[str, float, str], old: tuple[str, float, str]) -> bool:
-    """(resets_at, used, at) of a window: a later reset is a new window;
-    within one window the percentage never goes down (an idle session's
-    status line sends its last, older reading again), so the highest
-    reading holds — the later of two equal ones."""
+
+def _beats(new: tuple[Any, ...], old: tuple[Any, ...]) -> bool:
+    """Codex, (resets_at, used, at) of a window: a later reset is a new
+    window; within one window the percentage never goes down, so the
+    highest reading holds — the later of two equal ones."""
     return new > old
 
 
-def _rank(line: dict[str, Any], w: str) -> tuple[str, float, str] | None:
+def _takes(line: dict[str, Any], held: dict[str, Any], w: str) -> bool:
+    """Claude Code (hookshared.limits_takes, the same rule): whether
+    ``line``'s reading of ``w`` takes the place of ``held``'s. The reading
+    first shown last holds, a lower one too (a limit reset that came before
+    the stored reset time). A session's repeat (an idle session's status
+    line sending its last reading again: the same own time as its previous
+    line) never displaces another session's line, it only refreshes its own
+    session's held one; a line the status line marked as its session's
+    repeat (``"repeat": true``, the heartbeat) the same, so it never
+    competes for the value. A first showing takes the place of one shown
+    before or in the same second — two values first shown in the same
+    second by two sessions: either may show until the next fresh reading."""
+    own = line["own"].get(w) or line["at"]
+    if line.get("marked") or line.get("repeat", {}).get(w):
+        return (held["own"].get(w) or held["at"], held["session"]) == (own, line["session"])
+    return own >= (held["own"].get(w) or held["at"])
+
+
+def _rank(line: dict[str, Any], w: str) -> tuple[Any, ...] | None:
     v = line.get(w)
     if not isinstance(v, dict):
         return None
+    if line["tool"] == NEWEST_TOOL:
+        return (line["own"].get(w) or line["at"], line["at"])
     used = v.get("used")
     return (str(v.get("resets_at") or ""), -1.0 if used is None else float(used), line["at"])
 
@@ -991,7 +1083,10 @@ def _fold(win: dict[str, tuple[tuple[str, float, str], dict[str, Any]]], line: d
     """Take one reading into a series' windows: {window: (rank, line)}."""
     for w in WINDOWS:
         rank = _rank(line, w)
-        if rank is not None and (w not in win or _beats(rank, win[w][0])):
+        if rank is None:
+            continue
+        if w not in win or (_takes(line, win[w][1], w) if line["tool"] == NEWEST_TOOL
+                            else _beats(rank, win[w][0])):
             win[w] = (rank, line)
 
 
@@ -1063,10 +1158,9 @@ def _reading(last: dict[str, Any], ref: datetime) -> dict[str, Any]:
 
 def _held(newest: dict[str, Any], win: dict[str, Any]) -> dict[str, Any]:
     """What a series holds at its reading ``newest`` (``win``, its held
-    windows): each window's highest reading of its newest reset
-    (``_beats``); read when the 5-hour value was read (the weekly one
-    without it), with that reading's session and model; plan and source
-    from ``newest``."""
+    windows): each window's reading that holds (``_takes``, ``_beats``); read when the
+    5-hour value was read (the weekly one without it), with that reading's
+    session and model; plan and source from ``newest``."""
     # Read when the 5-hour window's value was (the weekly one's without it).
     read = next((win[w][1] for w in WINDOWS if w in win), newest)
     out = {**newest, "at": read["at"], "session": read["session"], "model": read["model"]}
@@ -1140,7 +1234,7 @@ def _limit_at(reader: _Limits, tool: str, at: str) -> dict[str, float]:
     """The tool's limits at a moment: the last reading up to a minute after
     it (the status line reads the limits right after the reply), and at
     most 30 minutes before — what its account's series held then: each
-    window's highest reading of its newest reset (``_beats``). Stamps are
+    window's reading that holds (``_takes``, ``_beats``). Stamps are
     normalized (``_iso``), so they compare as text. The caller holds
     ``reader.lock``."""
     if not at:
@@ -1298,6 +1392,37 @@ def turn_line(tu: dict[str, Any], prev: dict[str, Any] | None = None) -> str:
     return text
 
 
+def _context_tokens(t: dict[str, Any]) -> int:
+    last = t["last"]
+    return last["new"] + last["cache"] if last else 0
+
+
+def _turn_limit(t: dict[str, Any], reader: _Limits | None) -> dict[str, float] | None:
+    return t["limit"] or t["helper_limit"] or (
+        (_limit_at(reader, t["tool"], t["at"]) or None) if reader is not None else None
+    )
+
+
+def _derive_turn(n: int, t: dict[str, Any], prev: dict[str, Any] | None, ttl: str,
+                 limit: dict[str, float] | None, session: dict[str, Any]) -> dict[str, Any]:
+    rebuild = None
+    if prev is not None and t["first"] is not None:
+        pl = prev["last"]
+        base = pl["cache"] + pl["cache_write"]
+        if base > REBUILD_FLOOR and t["first"]["cache"] < REBUILD_SHARE * base:
+            rebuild = _rebuild_cause(prev, t, session, ttl)
+    m, h = t["main"], t["helpers"]
+    return {
+        "turn": n, "at": t["at"], "tool": t["tool"],
+        **{k: m[k] for k in _SUMS},
+        "model": t["model"], "models": list(t["models"]), "messages": t["messages"], "ttl": t["ttl"],
+        "helpers": {"n": len(t["helper_ids"]), "new_output": h["new"] + h["output"], "cache": h["cache"]},
+        "context_tokens": _context_tokens(t),
+        "share": share(m["cache"], m["new"]), "rebuild": rebuild,
+        "limit": dict(limit) if limit else None, "compacted": t["compacted"], "line": "",
+    }
+
+
 def _derive(cu: dict[str, Any], session: dict[str, Any], reader: _Limits | None) -> dict[int, dict[str, Any]]:
     """The TurnUsage of every turn (see chat_turns)."""
     out: dict[int, dict[str, Any]] = {}
@@ -1306,26 +1431,7 @@ def _derive(cu: dict[str, Any], session: dict[str, Any], reader: _Limits | None)
     ttl = ""                                  # the last cache lifetime the chat asked for
     for n in sorted(cu["turns"]):
         t = cu["turns"][n]
-        m = t["main"]
-        limit = t["limit"] or t["helper_limit"]
-        if not limit and reader is not None:
-            limit = _limit_at(reader, t["tool"], t["at"]) or None
-        rebuild = None
-        if prev is not None and t["first"] is not None:
-            pl = prev["last"]
-            base = pl["cache"] + pl["cache_write"]
-            if base > REBUILD_FLOOR and t["first"]["cache"] < REBUILD_SHARE * base:
-                rebuild = _rebuild_cause(prev, t, session, ttl)
-        h = t["helpers"]
-        tu = {
-            "turn": n, "at": t["at"], "tool": t["tool"],
-            **{k: m[k] for k in _SUMS},
-            "model": t["model"], "models": list(t["models"]), "messages": t["messages"], "ttl": t["ttl"],
-            "helpers": {"n": len(t["helper_ids"]), "new_output": h["new"] + h["output"], "cache": h["cache"]},
-            "context_tokens": (t["last"]["new"] + t["last"]["cache"]) if t["last"] else 0,
-            "share": share(m["cache"], m["new"]), "rebuild": rebuild,
-            "limit": dict(limit) if limit else None, "compacted": t["compacted"], "line": "",
-        }
+        tu = _derive_turn(n, t, prev, ttl, _turn_limit(t, reader), session)
         tu["line"] = turn_line(tu, prev_limit)
         if t["last"] is not None:
             prev = t
@@ -1335,6 +1441,39 @@ def _derive(cu: dict[str, Any], session: dict[str, Any], reader: _Limits | None)
             prev_limit = tu
         out[n] = tu
     return out
+
+
+def hook_turn(folder: Path, data_root: Path, turn: int, *, with_line: bool = False
+              ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """The Stop hook needs one derived turn and the raw summaries from the
+    whole chat for warning context, cache gaps and limits."""
+    cu = chat_usage(folder / USAGE_FILE, with_buckets=False, book=use_prices(data_root))
+    turns = cu["turns"]
+    current = turns.get(turn)
+    if current is None:
+        return None, cu
+    meta = chat_meta(folder)
+    state = session_state(data_root, _chat_tool(meta, cu), str(meta.get("session_ref") or ""))
+    reader = _limits_of(data_root)
+    prev: dict[str, Any] | None = None
+    before: dict[str, float] | None = None
+    ttl = ""
+    with reader.lock:
+        for n in sorted(turns, reverse=True):
+            if n >= turn:
+                continue
+            prior = turns[n]
+            if prev is None and prior["last"] is not None:
+                prev = prior
+            ttl = ttl or prior["last_ttl"]
+            if with_line and before is None:
+                before = _turn_limit(prior, reader)
+            if prev is not None and ttl and (not with_line or before is not None):
+                break
+        current = _derive_turn(turn, current, prev, ttl, _turn_limit(current, reader), state)
+    if with_line:
+        current["line"] = turn_line(current, {"limit": before})
+    return current, cu
 
 
 def _sig_of(path: Path | None) -> str:
@@ -1351,12 +1490,12 @@ def _sig_of(path: Path | None) -> str:
 _derived: dict[str, tuple[tuple[Any, ...], dict[int, dict[str, Any]]]] = {}
 
 
-def turns_in(folder: Path, data_root: Path) -> dict[int, dict[str, Any]]:
+def turns_in(folder: Path, data_root: Path, *, book: dict[str, Any] | None = None) -> dict[int, dict[str, Any]]:
     """The usage of every turn of the chat kept in ``folder``. Kept until
     the usage file, the chat's status-line file or the limits move; the
     answer is shared, read it only."""
     folder = Path(folder)
-    cu = chat_usage(folder / USAGE_FILE)
+    cu = chat_usage(folder / USAGE_FILE, book=use_prices(data_root) if book is None else book)
     if not cu["turns"]:
         return {}
     meta = chat_meta(folder)
@@ -1400,7 +1539,7 @@ def chat_folder(agent: dict[str, Any]) -> Path | None:
     return parent if str(parent) not in ("", ".") else None
 
 
-def chat_turns(src: Any, project: str, agent_id: str) -> dict[int, dict[str, Any]]:
+def chat_turns(src: Any, project: str, agent_id: str, *, book: dict[str, Any] | None = None) -> dict[int, dict[str, Any]]:
     """``{turn: TurnUsage}`` for one chat. ``src`` is the store or the data root.
 
     TurnUsage: ``{turn, at, tool, new, output, cache, cache_write, thinking,
@@ -1409,7 +1548,7 @@ def chat_turns(src: Any, project: str, agent_id: str) -> dict[int, dict[str, Any
     limit: {five_hour?, seven_day?} | None, compacted, line}``. The main
     agent's numbers; helpers apart."""
     root, folder = _folder_of(src, project, agent_id)
-    return turns_in(folder, root) if folder is not None else {}
+    return turns_in(folder, root, book=book) if folder is not None else {}
 
 
 # ---------------------------------------------------------------------------
@@ -1521,16 +1660,17 @@ def _cache_text(pc: dict[str, Any], ref: datetime) -> str:
 
 
 def usage_block(data_root: Path, project: str, agent_id: str, server_url: str,
-                now: datetime | None = None, folder: Path | None = None) -> str:
+                now: datetime | None = None, folder: Path | None = None, *, book: dict[str, Any] | None = None) -> str:
     """What #usage prints: this chat, the plan limits, the project's day."""
     data_root = Path(data_root)
     ref = now or _now()
     folder = folder or chatstore.folder(data_root, project, agent_id)
     meta = chat_meta(folder)
-    cu = chat_usage(folder / USAGE_FILE)
+    book = use_prices(data_root) if book is None else book
+    cu = chat_usage(folder / USAGE_FILE, book=book)
     tool = _chat_tool(meta, cu)
     session = session_state(data_root, tool, str(meta.get("session_ref") or ""))
-    turns = turns_in(folder, data_root) if cu["turns"] else {}
+    turns = turns_in(folder, data_root, book=book) if cu["turns"] else {}
     out: list[str] = []
 
     # This chat.
@@ -1566,7 +1706,7 @@ def usage_block(data_root: Path, project: str, agent_id: str, server_url: str,
         out.extend(_series_lines(t, got.get(t), ref, own=(t == tool)))
 
     # The project's day.
-    every = [chat_usage(f / USAGE_FILE) for f in _project_folders(data_root, project)]
+    every = [chat_usage(f / USAGE_FILE, book=book) for f in _project_folders(data_root, project)]
     today_key = yymm_dd(ref.date())
     usual = usual_day(every, ref.date())
     new = output = cache = 0
@@ -1745,18 +1885,6 @@ def _usd(micro: int) -> float:
     return round(micro / 1_000_000, 2)
 
 
-def _analysis(store: Any, ref: datetime, bands: dict[int, list[Any]], resumes: dict[str, Any],
-              resume_chats: dict[str, list[int]], agent_rows: dict[str, dict[str, Any]],
-              tools: list[dict[str, Any]], totals: dict[str, Any], chats: list[dict[str, Any]],
-              chat_costs: dict[str, dict[tuple[str, str], int]]) -> dict[str, Any]:
-    from . import usageanalysis, usagewarn
-    got = usageanalysis.build(store, ref, bands, resumes, resume_chats, agent_rows, tools, totals, chats,
-                              chat_costs)
-    # The hook reads the units for the warnings under a reply (usagewarn.py).
-    usagewarn.write_units(Path(store.data_root), got.get("units"))
-    return got
-
-
 def _prices_shown(book: dict[str, Any], tools: list[dict[str, Any]]) -> dict[str, Any]:
     """The newest price of each model in the range; a model with none is named apart."""
     seen = sorted({x["model"] for tl in tools for x in tl["models"] if x["model"]})
@@ -1789,14 +1917,18 @@ def _active_chats(store: Any, ids: set[str], first: date, last: date) -> set[str
     return {str(r["agent_id"] or "") for r in rows}
 
 
-def summary(store: Any, project: str | None, rng: str = "today", now: datetime | None = None) -> dict[str, Any]:
+def summary(store: Any, project: str | None, rng: str = "today", now: datetime | None = None, *,
+            book: dict[str, Any] | None = None) -> dict[str, Any]:
     """The Usage page for a project (or all, with None): totals over the
     range, by tool and model, the chats and tasks that used the most, the
     usual day, the plan limits and what was not recorded."""
+    from . import usageanalysis
+    from .hookshared import ping_turn_numbers
+
     ref = now or _now()
     rng = rng if rng in RANGES else "today"
     days = range_days(rng, ref.date())
-    book = use_prices(Path(store.data_root))
+    book = use_prices(Path(store.data_root)) if book is None else book
     causes: dict[str, dict[str, Any]] = {}
     bands: dict[int, list[Any]] = {}
     resumes: dict[str, Any] = {"events": 0, "cost": 0, "context": 0, "by_model": {}}
@@ -1806,6 +1938,7 @@ def summary(store: Any, project: str | None, rng: str = "today", now: datetime |
     scope = [a for a in store.agents() if project in (None, "", "all") or str(a.get("project") or "") == project]
 
     totals = _Row()
+    keep_alive = _Row()
     by_tool: dict[str, _Row] = {}
     by_model: dict[tuple[str, str], _Row] = {}
     # (tool, model) → {effort: new input + output}, the main agent's and its helpers'.
@@ -1828,7 +1961,7 @@ def summary(store: Any, project: str | None, rng: str = "today", now: datetime |
         folder = chat_folder(a)
         if not aid or folder is None:
             continue
-        cu = chat_usage(folder / USAGE_FILE)
+        cu = chat_usage(folder / USAGE_FILE, book=book)
         kind = str(a.get("tool") or "") or (cu["tools"][-1] if cu["tools"] else "") or "unknown"
         if cu["unreadable"]:
             notes_unreadable[kind] = notes_unreadable.get(kind, 0) + 1
@@ -1845,6 +1978,7 @@ def summary(store: Any, project: str | None, rng: str = "today", now: datetime |
             continue
         every.append(cu)
         agent_rows[aid] = a
+        ping_turns = ping_turn_numbers(folder / "chat.md")
         for (turn, day, rtool), b in cu["buckets"].items():
             if day not in wanted:
                 continue
@@ -1852,6 +1986,8 @@ def summary(store: Any, project: str | None, rng: str = "today", now: datetime |
             tool = rtool or str(a.get("tool") or "") or "unknown"
             rows = (totals, by_tool.setdefault(tool, _Row()), per_chat.setdefault(aid, _Row()),
                     per_turn.setdefault(key, _Row()))
+            if turn in ping_turns:
+                rows += (keep_alive,)
             for row in rows:
                 row.turns.add(key)
                 _add_sums(row.main, b["main"])
@@ -1995,17 +2131,20 @@ def summary(store: Any, project: str | None, rng: str = "today", now: datetime |
         return isinstance(mark, dict) and _int(mark.get("lines")) > 0
 
     t = totals.out()
+    latest_limits = limits(data_root, ref)
     return {
         "range": rng,
         "project": project or "all",
         "days": days,
-        "limits": limits(data_root, ref),
+        "limits": latest_limits,
         "usual": usual_day(every, ref.date()),
         "totals": {**{k: t[k] for k in ("new", "output", "cache", "cache_write", "thinking", "rebuilt",
                                         "new_output", "share", "turns", "cost_usd", "cost", "unpriced")},
                    "chats": len(seen), "helpers": t["helpers"]},
         "by_tool": tools,
-        "analysis": _analysis(store, ref, bands, resumes, resume_chats, agent_rows, tools, t, chats, chat_costs),
+        "keep_alive": keep_alive.out(),
+        "analysis": usageanalysis.build(store, ref, bands, resumes, resume_chats, agent_rows,
+                                        tools, t, chats, chat_costs, book=book, limit_reading=latest_limits.get("claude-code")),
         "by_cause": sorted(({"cause": k, "rebuilt": c["rebuilt"], "cost_usd": _usd(c["cost"]),
                              "events": c["events"], "chats": len(c["chats"])} for k, c in causes.items()),
                            key=lambda x: (-x["rebuilt"], x["cause"])),
@@ -2041,12 +2180,13 @@ def clock_marks(data_root: Path, at: datetime, folder: Path | None = None) -> st
     return ",".join(marks)
 
 
-def signature(data_root: Path, folder: Path | None = None) -> str:
+def signature(data_root: Path, folder: Path | None = None, *, price_stamp: str | None = None) -> str:
     """What the answers here depend on besides the store: the limits file;
     for one chat also its usage file, its meta, its status-line file and
     the settings (whether its line is shown)."""
     root = Path(data_root)
-    paths: list[Path | None] = [root / USAGE_DIR / LIMITS_FILE, root / USAGE_DIR / PRICES_FILE]
+    prices = _sig_of(root / USAGE_DIR / PRICES_FILE) if price_stamp is None else price_stamp
+    paths: list[Path | None] = []
     if folder is not None:
         folder = Path(folder)
         meta = chat_meta(folder)
@@ -2056,4 +2196,4 @@ def signature(data_root: Path, folder: Path | None = None) -> str:
             tool = cu["tools"][-1] if cu["tools"] else ""
         paths += [folder / USAGE_FILE, folder / "meta.json",
                   _session_path(root, tool, str(meta.get("session_ref") or "")), root / "settings.json"]
-    return "|".join(_sig_of(p) for p in paths)
+    return "|".join([_sig_of(root / USAGE_DIR / LIMITS_FILE), prices, *(_sig_of(p) for p in paths)])

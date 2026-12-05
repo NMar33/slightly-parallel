@@ -1,7 +1,7 @@
 """The membership ledger and its API (tk_d1d25a4d step 2, note nt_9de63b9e §3, §6).
 
 - Only the operator writes; every refusal is one line and leaves the data
-  folder byte-identical (docs/testing.md #9), wrong shapes included (#8).
+  folder byte-identical (the test suite #9), wrong shapes included (#8).
 - Two processes posting conflicting rows end in a valid state that the
   file order explains.
 """
@@ -10,9 +10,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import subprocess
-import sys
 import time
 from pathlib import Path
 
@@ -21,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from backend import membership_fold as mf
 from backend.server import create_app
-from tests.conftest import make_chat
+from tests.conftest import make_chat, race_pair
 
 AGENT = "cc-aaaa1111"
 HELPER = "cc-help0001"
@@ -88,12 +85,34 @@ def test_join_then_leave_and_the_level(op: TestClient, root: Path) -> None:
     assert op.get("/api/doctor").status_code == 200
 
 
+def test_operator_changes_home_preserving_origin_and_data(op: TestClient, root: Path) -> None:
+    url = f"/api/agents/{AGENT}/membership"
+    assert op.post(url, json={"op": "join", "project": "BETA"}).status_code == 200
+    before = tree(root)
+    for target in ("BETA", "ALPHA"):
+        reply = op.post(url, json={"op": "home", "project": target})
+        assert reply.status_code == 200, reply.text
+        got = op.get(url).json()
+        assert got["home"] == target and got["origin"] == "ALPHA"
+        assert got["members"] == ["ALPHA", "BETA"] and got["level"] == 2
+    after = tree(root)
+    assert after.pop(mf.LEDGER) != before.pop(mf.LEDGER)
+    assert before == after
+    rows, cut = mf.read(root / mf.LEDGER)
+    assert [(r["op"], r["project"]) for r in rows] == [
+        ("join", "BETA"), ("home", "BETA"), ("home", "ALPHA")]
+    assert cut == 0
+
+
 REFUSALS = [
+    ({"op": "home", "project": "ALPHA"}, 409, "already"),
+    ({"op": "home", "project": "NOPE"}, 404, "no project"),
+    ({"op": "home", "project": "BETA", "actor": "cc-other999"}, 422, "operator"),
     # (body, status, words in the refusal)
     ({"op": "join", "project": "BETA", "actor": "cc-other999"}, 422, "operator"),
     ({"op": "join", "project": "BETA", "agent_id": "cc-other999"}, 422, "operator"),
     ({"op": "join", "project": "NOPE"}, 404, "no project «NOPE»"),
-    ({"op": "home", "project": "BETA"}, 409, "steps 3 and 8"),
+    ({"op": "home", "project": "BETA"}, 409, "is not in BETA"),
     ({"op": "leave", "project": "ALPHA"}, 409, "the origin is left after the home moves"),
     ({"op": "leave", "project": "BETA"}, 409, "is not in BETA"),
     ({"op": "join", "project": "ALPHA"}, 409, "is in ALPHA already"),
@@ -175,47 +194,45 @@ def test_the_ledger_is_a_ledger_view_in_the_chats_area(op: TestClient, root: Pat
 
 
 def test_an_unreadable_ledger_refuses_the_write(op: TestClient, root: Path) -> None:
-    """P17: a ledger that cannot be read is not an empty one."""
+    """P17: damaged bytes are a conflict and must survive the refused write."""
     (root / mf.LEDGER).write_bytes(b"id,at\n\xff\xfe bad\n")
     before = tree(root)
     r = op.post(f"/api/agents/{AGENT}/membership", json={"op": "join", "project": "BETA"})
-    assert r.status_code == 503 and "cannot be read" in r.json()["detail"], r.text
+    assert r.status_code == 409, r.text
+    detail = r.json()["detail"]
+    assert mf.LEDGER in detail and "invalid UTF-8" in detail and "Nothing was written" in detail
     assert tree(root) == before
     # The lists go on showing what they showed, and say why.
     assert op.get("/api/sessions", params={"project": "ALPHA"}).status_code == 200
+
+
+def test_a_membership_ledger_io_failure_remains_a_503(op: TestClient, root: Path, monkeypatch) -> None:
+    from backend import csvio
+
+    def unavailable(*_args, **_kwargs):
+        raise OSError("ledger unavailable")
+
+    before = tree(root)
+    monkeypatch.setattr(csvio, "_read_for_write", unavailable)
+    response = op.post(f"/api/agents/{AGENT}/membership", json={"op": "join", "project": "BETA"})
+    assert response.status_code == 503 and "cannot be read" in response.json()["detail"]
+    assert tree(root) == before
 
 
 # ---------------------------------------------------------------------------
 # Two processes, conflicting rows (note §6): 50 runs each pair.
 # ---------------------------------------------------------------------------
 
-_RACER = r"""
-import sys, time
-sys.path.insert(0, sys.argv[1])
+_RACER = """
 from backend import memberships
-root, agent, op, project, value, start = sys.argv[2:8]
-while time.time() < float(start):
-    pass
-try:
-    memberships.write(root, agent, op, project, value)
-    print("ok")
-except memberships.Refused as r:
-    print("refused:" + r.detail)
+
+def write(root, agent, op, project, value):
+    try:
+        memberships.write(root, agent, op, project, value)
+        return "ok"
+    except memberships.Refused as r:
+        return "refused:" + r.detail
 """
-
-
-def _race(root: Path, a: tuple[str, str, str], b: tuple[str, str, str]) -> tuple[str, str]:
-    backend_dir = str(Path(__file__).resolve().parents[1])
-    start = str(time.time() + 0.4)
-    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
-    procs = [subprocess.Popen([sys.executable, "-c", _RACER, backend_dir, str(root), AGENT, *x, start],
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env) for x in (a, b)]
-    outs = []
-    for p in procs:
-        out, err = p.communicate(timeout=60)
-        assert p.returncode == 0, err
-        outs.append(out.strip())
-    return outs[0], outs[1]
 
 
 def _state(root: Path) -> tuple[list[dict], mf.Membership]:
@@ -229,32 +246,35 @@ def _state(root: Path) -> tuple[list[dict], mf.Membership]:
 def test_join_against_the_deletes_leave_in_two_processes(root: Path) -> None:
     led = root / mf.LEDGER
     seen: dict[str, int] = {}
-    for _ in range(50):
-        led.unlink(missing_ok=True)
-        j, lv = _race(root, ("join", "BETA", ""), ("leave", "BETA", mf.DELETED))
-        seen[lv.split(":")[0]] = seen.get(lv.split(":")[0], 0) + 1
-        rows, m = _state(root)
-        ops = [r["op"] for r in rows]
-        assert j == "ok"
-        if lv == "ok":
-            # The join came first in the file, then the leave.
-            assert ops == ["join", "leave"] and m.members(AGENT) == ["ALPHA"]
-        else:
-            assert lv.startswith("refused:") and "is not in BETA" in lv
-            assert ops == ["join"] and m.members(AGENT) == ["ALPHA", "BETA"]
+    with race_pair(_RACER) as race:
+        for _ in range(50):
+            led.unlink(missing_ok=True)
+            j, lv = race((str(root), AGENT, "join", "BETA", ""),
+                         (str(root), AGENT, "leave", "BETA", mf.DELETED))
+            seen[lv.split(":")[0]] = seen.get(lv.split(":")[0], 0) + 1
+            rows, m = _state(root)
+            ops = [r["op"] for r in rows]
+            assert j == "ok"
+            if lv == "ok":
+                # The join came first in the file, then the leave.
+                assert ops == ["join", "leave"] and m.members(AGENT) == ["ALPHA"]
+            else:
+                assert lv.startswith("refused:") and "is not in BETA" in lv
+                assert ops == ["join"] and m.members(AGENT) == ["ALPHA", "BETA"]
     print("join vs leave, the leave's outcomes:", seen)
 
 
 def test_level_three_against_level_one_in_two_processes(root: Path) -> None:
     led = root / mf.LEDGER
     seen: dict[str, int] = {}
-    for _ in range(50):
-        led.unlink(missing_ok=True)
-        a, b = _race(root, ("level", "", "3"), ("level", "", "1"))
-        rows, m = _state(root)
-        seen[rows[-1]["value"]] = seen.get(rows[-1]["value"], 0) + 1
-        assert a == "ok" and b == "ok"  # from 2, both are changes
-        assert len(rows) == 2 and m.level(AGENT) == int(rows[-1]["value"])
+    with race_pair(_RACER) as race:
+        for _ in range(50):
+            led.unlink(missing_ok=True)
+            a, b = race((str(root), AGENT, "level", "", "3"), (str(root), AGENT, "level", "", "1"))
+            rows, m = _state(root)
+            seen[rows[-1]["value"]] = seen.get(rows[-1]["value"], 0) + 1
+            assert a == "ok" and b == "ok"  # from 2, both are changes
+            assert len(rows) == 2 and m.level(AGENT) == int(rows[-1]["value"])
     print("level 3 vs level 1, the last in the file:", seen)
 
 
@@ -271,12 +291,12 @@ def test_doctor_reports_the_rows_the_fold_skipped(op: TestClient, root: Path) ->
 
 
 def test_append_checked_writes_only_when_the_check_passes(tmp_path: Path) -> None:
-    from backend.csvio import append_checked, read_rows
+    from backend.csvio import DamagedFile, append_checked, read_rows
     f = tmp_path / "x.csv"
     assert append_checked(f, ("id", "v"), {"id": "1", "v": "a"}, lambda rows: None) is None
     assert append_checked(f, ("id", "v"), {"id": "2", "v": "b"}, lambda rows: f"have {len(rows)}") == "have 1"
     assert [r["id"] for r in read_rows(f)] == ["1"]
     f.write_bytes(b"id,v\n\xff\xfe\n")
-    with pytest.raises(UnicodeDecodeError):
-        append_checked(f, ("id", "v"), {"id": "3", "v": "c"}, lambda rows: None)
+    with pytest.raises(DamagedFile, match=r"x\.csv.*invalid UTF-8.*Nothing was written"):
+        append_checked(f, ("id", "v"), {"id": "3", "v": "c"}, lambda rows: pytest.fail("damaged rows reached the check"))
     assert f.read_bytes() == b"id,v\n\xff\xfe\n"

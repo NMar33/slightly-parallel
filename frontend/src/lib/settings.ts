@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useRef } from 'react'
+import { refreshChangedNotes } from './notesRevision'
 import { getJson, postJson } from './getJson'
 
 export interface SettingSpec {
@@ -93,8 +94,12 @@ export function useFreshness(fallbackMs: number): void {
   const seconds = useIntSetting('ui.poll_seconds', fallbackMs / 1000)
   const health = useQuery({
     queryKey: FRESHNESS_QUERY_KEY,
-    queryFn: ({ signal }) =>
-      getJson<{ fs_mtime: number | string; stamps?: Record<string, number> }>('/api/health', signal),
+    queryFn: async ({ signal }) => {
+      const started = Date.now()
+      const health = await getJson<{ fs_mtime: number | string; stamps?: Record<string, number>; notes_revision?: string }>('/api/health', signal)
+      refreshChangedNotes(queryClient, health.notes_revision, started)
+      return health
+    },
     refetchInterval: Math.max(1, seconds) * 1000,
     refetchIntervalInBackground: false,
     staleTime: 0,
@@ -113,12 +118,13 @@ export function useFreshness(fallbackMs: number): void {
     void queryClient.invalidateQueries({
       predicate: (q) => {
         if (q.queryKey[0] === FRESHNESS_QUERY_KEY[0]) return false
+        if (health.data?.notes_revision && q.queryKey[0] === 'notes') return false
         if (all) return true
         const areas = areasOf(q.queryKey)
         return areas === null || areas.some((a) => moved.has(a))
       },
     })
-  }, [queryClient, stamp, stamps])
+  }, [queryClient, stamp, stamps, health.data?.notes_revision])
 }
 
 const FRESHNESS_QUERY_KEY = ['freshness'] as const

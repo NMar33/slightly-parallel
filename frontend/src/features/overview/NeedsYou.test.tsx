@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -28,5 +28,28 @@ describe('NeedsYou', () => {
     rerender(view([]))
     rerender(view([row]))
     expect(screen.getByText('Ship the thing')).toBeInTheDocument()
+  })
+})
+
+it('asks for a reason before sending a task back from Needs you', async () => {
+  const fetcher = vi.fn(async (_url: string, _init?: RequestInit) => new Response(
+    JSON.stringify({ task: { id: 'tk_return', status: 'doing' } }), { status: 200 },
+  ))
+  vi.stubGlobal('fetch', fetcher)
+  const qc = new QueryClient()
+  const row = { id: 'tk_return', title: 'Ready for review', project: 'p', status: 'doing', agent_done_by: 'cc-a' }
+  render(<QueryClientProvider client={qc}><MemoryRouter><NeedsYou data={data([row])} /></MemoryRouter></QueryClientProvider>)
+  fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Send back' }))
+  expect(fetcher).not.toHaveBeenCalled()
+  fireEvent.change(dialog.getByLabelText('Reason for sending back'), { target: { value: 'Cover the empty case' } })
+  fireEvent.change(dialog.getByLabelText('Comment for the agent (optional)'), { target: { value: 'Add a test' } })
+  fireEvent.click(dialog.getByRole('button', { name: 'Send back' }))
+  await waitFor(() => expect(screen.queryByText('Ready for review')).toBeNull())
+  expect(fetcher).toHaveBeenCalledTimes(1)
+  const [url, init] = fetcher.mock.calls[0]!
+  expect(url).toBe('/api/tasks/tk_return/send-back')
+  expect(JSON.parse(String(init?.body))).toMatchObject({
+    report: { by: 'cc-a', at: '', note: '' }, reason: 'Cover the empty case', comment: 'Add a test',
   })
 })

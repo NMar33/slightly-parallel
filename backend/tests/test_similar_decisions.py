@@ -18,6 +18,7 @@ from backend.server import create_app
 def client(tmp_path: Path):
     root = tmp_path / "data"
     (root / "projects" / "alpha").mkdir(parents=True)
+    (root / "projects" / "beta").mkdir(parents=True)
     with TestClient(create_app(data_root=root, watch=False)) as c:
         yield c
 
@@ -96,12 +97,22 @@ def test_task_done_without_proposals_reads_as_before(translator, args) -> None:
     assert translator.api.calls == [("GET", "/api/done-tags?agent_id=cc-x", None)]
 
 
-def test_task_done_with_proposals_posts_them_as_sent(translator) -> None:
-    sent = [{"title": "Set up DNS", "line": "www has none"}]
+@pytest.mark.parametrize("sent", [
+    [{"title": "Set up DNS", "line": "www has none"}],
+    ["Set up DNS"],
+    '["Set up DNS"]',
+    "[1]",  # The server validates the contents of encoded lists.
+])
+def test_task_done_with_proposals_posts_them_as_sent(translator, sent) -> None:
     translator.call("task_done", {"proposals": sent})
     assert translator.api.calls == [("POST", "/api/done-tags", {"agent_id": "cc-x", "proposals": sent})]
-    translator.call("task_done", {"proposals": "[1]"})      # the server judges the shape
-    assert translator.api.calls[-1][2]["proposals"] == "[1]"
+
+
+@pytest.mark.parametrize("sent", [1, [1], [{"title": 1}]])
+def test_task_done_refuses_invalid_structured_proposals_before_request(translator, sent) -> None:
+    with pytest.raises(mcp.ApiError, match="proposals"):
+        translator.call("task_done", {"proposals": sent})
+    assert translator.api.calls == []
 
 
 def test_next_tasks_posts_the_numbers(translator) -> None:

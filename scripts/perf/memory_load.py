@@ -10,7 +10,6 @@ data root go to the server, so two settings can be compared:
     python3 scripts/perf/memory_load.py ~/sp-data
     python3 scripts/perf/memory_load.py ~/sp-data MALLOC_ARENA_MAX=2
 
-docs/performance.md keeps what was measured with it and what came of it.
 """
 
 from __future__ import annotations

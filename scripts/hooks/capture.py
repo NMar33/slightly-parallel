@@ -24,12 +24,11 @@ import functools
 import hashlib
 import json
 import os
-import subprocess
 import re
 import tempfile
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -50,6 +49,70 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
         _stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
     except (AttributeError, ValueError, OSError):
         pass
+
+
+def timed_hook(main, tool: str):
+    """Write a small private spool record only while the server's opt-in marker is set."""
+    root = Path(__file__).resolve().parents[2]
+    configured = os.environ.get("SP_LOG_DIR")
+    if configured:
+        directory = Path(configured).expanduser()
+    elif os.environ.get("SP_SANDBOX") == "1":
+        directory = root / ".sp" / "sandbox"
+    else:
+        old = root / ".merkhet"
+        directory = old if old.is_dir() and not (root / ".sp").exists() else root / ".sp"
+    ultra = directory / "ultralog"
+    if not (ultra / "enabled").is_file():
+        return main()
+    import subprocess
+
+    events: list[dict] = []
+    start = time.perf_counter()
+    run = subprocess.run
+
+    def observe(kind: str, **fields) -> None:
+        events.append({"ts": time.time(), "kind": kind, "tool": tool, **fields})
+
+    def run_measured(args, *pos, **kw):
+        called = time.perf_counter()
+        executable = Path(args[0]).name if isinstance(args, (list, tuple)) and args else "(shell)"
+        status = None
+        try:
+            result = run(args, *pos, **kw)
+            status = result.returncode
+            return result
+        finally:
+            observe("subprocess", executable=executable, status=status, phase="exit",
+                    ms=round((time.perf_counter() - called) * 1000, 3))
+
+    subprocess.run = run_measured
+    vars(shared)["hook_telemetry"] = observe
+    raised = True
+    try:
+        result = main()
+        raised = False
+        return result
+    finally:
+        subprocess.run = run
+        vars(shared)["hook_telemetry"] = None
+        observe("hook", exit_exception=raised, ms=round((time.perf_counter() - start) * 1000, 3))
+        spool = ultra / "hook-spool"
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=spool, delete=False) as out:
+                temporary = Path(out.name)
+                json.dump(events, out)
+                out.flush()
+                os.fsync(out.fileno())
+            temporary.replace(temporary.with_suffix(".json"))
+        except OSError as exc:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            print(f"[slightly-parallel] ultra-log hook timing could not be written: {exc}", file=sys.stderr)
 
 
 def record_failure(data_root: str | Path, project: str, agent: str, tool: str, error: str) -> None:
@@ -90,6 +153,7 @@ def _backend_module(name: str):
 shared = _backend_module("hookshared")
 # Messages between agents (tk_c1caab80): the ledger the server writes too.
 msgs = _backend_module("msgledger")
+pings = _backend_module("pingstate")
 # os.replace, patient on Windows, where a file open elsewhere refuses a moment.
 _replace = shared.replace_file
 # Where a chat's folder lives (backend/backend/chatstore.py). If it does not
@@ -201,10 +265,14 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     "help": ("sp-help", "answering with its list, as it is"),
     # The operator's verdict: the server moves the task (backend donelib.py).
     "done": ("finish-a-task", "MCP tool task_done"),
+    "sudo": ("", "read the server’s approval result"),
+    "due": ("", "set the scheduling fields asked for by the operator"),
     # The operator's think mark: the server sets it and refuses an agent's
     # moves on the task (backend thinklib.py); format_signals says which tasks.
     "think": ("", "nothing to write: the server marks the task the operator thinks through himself"),
     "think-off": ("", "nothing to write: the server removes the operator's think mark"),
+    "easy": ("take-easy-work", "easy_tasks {}"),
+    "easy-off": ("", "ask the operator which task to clear, in one line"),
     "problem solved": ("", "MCP tool update_entry, lens problem, changes {status: \"resolved\"}"),
     # Archiving entries made by mistake: the operator asks, chooses by number
     # and confirms; the server checks both in the chat (backend undolib.py).
@@ -217,7 +285,7 @@ _COMMANDS: dict[str, tuple[str, str]] = {
                  "the server saves this message as the first note"),
     "core-note": ("keep-a-core", "MCP tool cores, choose the matching core, then core_note with this message as text "
                   "and your one-line comment; if two match, ask the operator to choose by number first"),
-    "core": ("keep-a-core", "MCP tool core_attach: this message, and this chat's task when it has one, to the matching "
+    "core": ("keep-a-core", "MCP tool core_attach {id, message, task_id?}: attach <agent_id>#<turn> and this chat's task to the matching "
              "core; if two match, ask the operator to choose by number first"),
     "core-off": ("keep-a-core", "MCP tool cores, choose the matching core, ask the operator to confirm its number, "
                  "then core_off"),
@@ -227,6 +295,7 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     # Claude Code a message of only these never reaches the model.
     **{k: ("", "nothing to do: the hook answered") for k in (
         "usage", "usage-on", "usage-off", "usage-warnings-on", "usage-warnings-off")},
+    "ping": ("", "nothing to write: the hook updates keep-alive for the named agent"),
     # The API prices the Usage page counts dollars with: a helper reads the providers' pages.
     "usage-price": ("update-usage-prices", "say in one line which pages you are going to, then a helper agent (Claude "
                     "Code: on opus; with no helpers, you) calls MCP tool usage_prices_material, then usage_prices_write"),
@@ -405,39 +474,89 @@ def ledger_stats(data_root: Path) -> list | str | None:
     return [st.st_size, st.st_mtime_ns, st.st_ino]
 
 
+_LEGACY_WHERE_TOLD_LIMIT = 100
+
+
+def _task_append_offset(previous: object, current: os.stat_result) -> int | None:
+    """The saved boundary of a ledger that appears to have grown by appending.
+
+    Product edits replace the file atomically. An external in-place truncate
+    and regrow can look like an append in the legacy stat and re-announce old ids.
+    """
+    if not isinstance(previous, list) or len(previous) != 3:
+        return None
+    size, modified, inode = previous
+    if (type(size) is int and type(modified) is int and current.st_ino != 0
+            and inode == current.st_ino and 0 < size < current.st_size
+            and modified <= current.st_mtime_ns):
+        return size
+    return None
+
+
 def _tasks_made(data_root: Path, agent: str, meta: dict) -> list[dict[str, str]]:
-    """The tasks this chat made that it was not told the place of yet:
-    «tk_… → project · lane» on the next turn (note nt_258a7ed7 §6). tasks.csv
-    is read only when its stat moved; the first look marks what is there
-    as told."""
+    """Announce each task this chat makes once, with its project and lane."""
+    path = data_root / "tasks.csv"
     try:
-        st = os.stat(data_root / "tasks.csv")
-        sig = [st.st_size, st.st_mtime_ns, st.st_ino]
-    except OSError:
+        st = path.stat()
+    except FileNotFoundError:
         meta.setdefault("where_told", [])    # no tasks yet: the first look is done
         return []
-    if meta.get("tasks_seen") == sig:
+    except OSError:
         return []
+    sig = [st.st_size, st.st_mtime_ns, st.st_ino]
     first = "where_told" not in meta
-    told = [t for t in meta.get("where_told") or [] if isinstance(t, str)]
-    mine = [r for r in _read_csv(data_root / "tasks.csv") if (r.get("agent_id") or "") == agent]
-    new = [r for r in mine if r.get("id") and r["id"] not in told]
+    told = meta.get("where_told") or []
+    # The old hook discarded ids and could rotate them out in any order.
+    # For a capped chat, baseline old rows while preserving any complete
+    # records appended after the last observation of the same ledger.
+    legacy = not meta.get("where_told_complete") and len(told) == _LEGACY_WHERE_TOLD_LIMIT
+    if not legacy and meta.get("tasks_seen") == sig:
+        return []
+
+    seen = dict.fromkeys(task_id for task_id in told if isinstance(task_id, str))
+    new = []
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as fh:
+            append_at = _task_append_offset(meta.get("tasks_seen"), os.fstat(fh.fileno())) if legacy else None
+            def complete_lines():
+                # readline keeps tell available at each CSV record boundary.
+                for line in iter(fh.readline, ""):
+                    if not line.endswith(("\n", "\r")):
+                        raise csv.Error("task ledger has an unterminated line")
+                    yield line
+
+            rows = csv.DictReader(complete_lines(), strict=True)
+            pending = not legacy
+            if append_at is not None:
+                pending = rows.fieldnames is not None and fh.tell() == append_at
+            malformed_tail = False
+            for row in rows:
+                # A later valid row turns a short write into a broken record
+                # in the middle. Only a broken last row can still be finished.
+                malformed_tail = None in row or None in row.values()
+                task_id = row.get("id")
+                if not malformed_tail and row.get("agent_id") == agent and task_id and task_id not in seen:
+                    seen[task_id] = None
+                    if pending:
+                        new.append(row)
+                if append_at is not None and not pending:
+                    pending = fh.tell() == append_at
+            if malformed_tail:
+                return []
+    except (OSError, csv.Error, UnicodeError):
+        return []
+
     meta["tasks_seen"] = sig
-    meta["where_told"] = (told + [r["id"] for r in new])[-100:]
+    meta["where_told"] = list(seen)
+    meta["where_told_complete"] = True
     if first:
         return []
     return [{"id": r["id"], "project": r.get("project") or "", "lane": (r.get("lane") or "").strip()} for r in new]
 
 
-def _board_lanes(data_root: Path, project: str) -> list[str]:
-    lanes: dict[str, str] = {}
-    for r in _read_csv(data_root / "tasks.csv"):
-        if r.get("project") != project or (r.get("archived_at") or "").strip():
-            continue
-        name = (r.get("lane") or r.get("assignee") or "").strip()
-        if name:
-            lanes.setdefault(name.lower(), name)
-    return sorted(lanes.values(), key=str.lower)
+def _board_lanes(data_root: Path, project: str) -> dict[str, str]:
+    return shared.board_lanes(_read_csv(data_root / "tasks.csv"), project,
+                              shared.saved_board_lanes(data_root, project))
 
 
 def task_where(data_root: Path, project: str, agent: str, user_text: str,
@@ -560,7 +679,7 @@ def _load_settings(data_root: Path) -> dict:
     values = dict(_SETTING_DEFAULTS)
     try:
         stored = json.loads(
-            (data_root / "settings.json").read_text(encoding="utf-8")
+            (data_root / "settings.json").read_text(encoding="utf-8-sig")
         ).get("agent", {})
     except (OSError, json.JSONDecodeError, AttributeError):
         return values
@@ -581,7 +700,7 @@ def _usage_setting(data_root: Path, key: str):
     """A setting of the ``usage`` section (``_USAGE_SETTING_DEFAULTS``)."""
     default = _USAGE_SETTING_DEFAULTS[key]
     try:
-        stored = json.loads((data_root / "settings.json").read_text(encoding="utf-8")).get("usage", {})
+        stored = json.loads((data_root / "settings.json").read_text(encoding="utf-8-sig")).get("usage", {})
         v = stored.get(key, default)
     except (OSError, json.JSONDecodeError, AttributeError):
         return default
@@ -606,6 +725,70 @@ def _atomic_write_json(path: Path, obj: dict) -> None:
 
 #: A compaction this soon after carried messages were given back is the one they answered.
 _CARRY_GRACE_S = 60.0
+_CODEX_STOP_PAIR_S = 120.0
+
+
+def _codex_turn_pair(user: str, answer: str) -> str:
+    """The two adapters hand us the same exchange on older Codex builds."""
+    text = json.dumps([user.rstrip(), answer.strip()], ensure_ascii=True)
+    return hashlib.sha256(text.encode("ascii")).hexdigest()
+
+
+def _remember_codex_turn(meta: dict, turn_id: str) -> None:
+    ids = meta.get("codex_turn_ids") or []
+    if turn_id not in ids:
+        meta["codex_turn_ids"] = [*ids, turn_id][-shared.TURN_HISTORY:]
+
+
+def _pending_codex_answer(meta: dict, transcript: str, *, completed: bool) -> tuple[str, str]:
+    """Match a native final answer to the exact pending prompt, even across steering."""
+    thread = meta.get("pending_session_ref")
+    history = meta.get("turns") or []
+    if not thread or not history or history[-1][0] != meta.get("pending_turn"):
+        return "", ""
+    # History rounds to milliseconds. A rollout truncated to milliseconds can
+    # show the very same instant one millisecond earlier.
+    earliest_ms = round(history[-1][1] * 1000) - 1
+    run = answer = ""
+    try:
+        with open(transcript, "rb") as stream:
+            previous = meta.get("pending_codex_pos") or {}
+            if previous.get("path") == transcript:
+                stream.seek(previous["pos"])
+            for line in stream:
+                if b'"event_msg"' not in line:
+                    continue
+                row = json.loads(line)
+                if row.get("type") != "event_msg":
+                    continue
+                event = row["payload"]
+                kind = event.get("type")
+                if kind in ("task_started", "turn_aborted"):
+                    run = answer = ""
+                elif kind == "task_complete":
+                    if completed and answer and run == event.get("turn_id"):
+                        return run, answer
+                elif kind == "item_completed":
+                    item = event["item"]
+                    if item.get("type") == "UserMessage":
+                        run = answer = ""
+                        content = item.get("content") or []
+                        if (event.get("thread_id") == thread and len(content) == 1
+                                and content[0].get("text", "").rstrip() == meta.get("pending_user_text")
+                                and round((shared.epoch_of(row.get("timestamp")) or 0) * 1000) >= earliest_ms):
+                            run = event.get("turn_id") or ""
+                    elif (item.get("type") == "AgentMessage" and item.get("phase") == "final_answer"
+                          and event.get("thread_id") == thread and run == event.get("turn_id")):
+                        answer = "".join(part.get("text", "") for part in item.get("content", [])).strip()
+    except (OSError, ValueError, TypeError, AttributeError, KeyError):
+        return "", ""
+    return (run, answer) if answer and not completed else ("", "")
+
+
+def _recent_codex_stops(meta: dict, now: float) -> list[dict]:
+    return [stop for stop in (meta.get("codex_stop_pairs") or [])
+            if isinstance(stop, dict) and isinstance(stop.get("at"), (int, float))
+            and 0 <= now - stop["at"] <= _CODEX_STOP_PAIR_S]
 
 
 def _limits():
@@ -650,7 +833,16 @@ def where_notice(where: dict) -> str:
     told = (f"→ {where.get('project')}" + (f" · lane {where['lane']}" if where.get("lane") else "")
             + " (the braces set the project and the lane; "
             + _backend_module("mcp_args").send_project(str(where.get("project") or "")) + ").")
-    if where.get("ask"):
+    if lane := where.get("promote_lane"):
+        told += f" Writing the card moves lane „{lane}“ from agents to the board."
+    if choice := where.get("lane_choice"):
+        told += " Write it now, with no lane."
+        if question := where.get("project_ask"):
+            told += f" Once it is filed, first ask the operator in one line: {question} Then tell the operator: "
+        else:
+            told += " Once it is filed, tell the operator: "
+        told += shared.lane_choice_notice(choice)
+    elif where.get("ask"):
         # A lane the braces leave unclear: the card is written now, in the
         # default lane, and the operator is asked after (tk_970d6b2d).
         told += (" The lane is unclear, so the card goes to the default lane: write it now, with no lane, "
@@ -676,6 +868,24 @@ class TurnCapture:
         # Set by record_usage: the usage of the last call was not kept (the
         # caller then keeps its read positions, so the next one reads again).
         self.usage_failed = False
+
+    def role_context(self, session_id: str) -> str:
+        """Read the current assignment for this event's project and chat."""
+        # This hook runs with system Python. The role reader and its
+        # dependencies use only the standard library.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "backend"))
+        try:
+            from backend.agent_roles import current_role
+            role = current_role(self.data_root, self.agent_name, self.project, session_id)
+        finally:
+            sys.path.pop(0)
+        if not role or not session_id or self._load_meta().get("session_ref") != session_id:
+            return ""
+        return "\n".join([
+            f"[slightly-parallel] Ваша роль — {role['name']}. {role['purpose']}",
+            *role["duties"], *role["boundaries"], role["contacts"], role["engine"],
+            role["origin"], role["start"], *role["rules"],
+        ])
 
     def _membership_turn(self, meta: dict, commands: list[str]) -> str | None:
         """Note nt_258a7ed7 §5: one stat of the ledger per turn against
@@ -799,10 +1009,88 @@ class TurnCapture:
                 )
             fh.write(text)
 
+    def _append_prompt(self, turn: int, started: str, user: str, ordered: bool, session_ref: str) -> None:
+        header = f"\n## Turn {turn} · {started}\n"
+        text = shared.turn_session_marker(session_ref) + f"**User**: {escape_content(user.rstrip())}\n"
+        if not ordered:
+            self._append(header + text)
+            return
+        order_file = self.data_root / ".easy-capture-order"
+        # Keep allocation and the append in one lock so close captures in
+        # separate chats have a single order, even if their clock repeats.
+        with ExitStack() as stack:
+            marker = ""
+            try:
+                if not stack.enter_context(shared.locked(order_file)):
+                    raise TimeoutError("could not lock the command capture sequence")
+                try:
+                    previous = int(json.loads(order_file.read_text(encoding="utf-8"))["order"])
+                except FileNotFoundError:
+                    previous = 0
+                sequence = max(time.time_ns(), previous + 1)
+                _atomic_write_json(order_file, {"order": sequence})
+                marker = f"<!-- {shared.EASY_ORDER_MARKER}={sequence} -->\n"
+            except (OSError, ValueError, TypeError, KeyError) as exc:
+                self._lost("Command capture sequence not recorded", exc)
+            self._append(header + marker + text)
+
+    def _ping_commands(self, said: str) -> list[str]:
+        results = []
+        for hit in pings.COMMAND_RE.finditer(said):
+            agent, off = hit.groups()
+            if agent is None and pings.TARGET_TAIL_RE.match(said, hit.end()):
+                results.append("name an agent id after #ping")
+                continue
+            if agent and agent.lower() == "off" and not off:
+                agent, off = None, agent
+            if agent and (chatstore is None or not any(chatstore.folders_of(self.data_root, agent, has="meta.json"))):
+                results.append(f"no captured chat with agent id {agent}")
+                continue
+            target = agent or self.agent_name
+            label = target if agent else f"{target} (this chat)"
+            requested = not bool(off) if agent or off else None
+            try:
+                enabled = pings.enroll(self.data_root, target, enabled=requested)
+            except (OSError, ValueError) as exc:
+                self._lost("keep-alive enrollment not saved", exc)
+                results.append(f"keep-alive could not be saved for {label}")
+                continue
+            if agent:
+                results.append(f"keep-alive {'enabled' if enabled else 'disabled'} for {label}")
+            elif enabled:
+                minutes, quiet = pings.settings(self.data_root)
+                notice = (f"keep-alive on for {label}: a ping every {minutes} min while it's idle. "
+                          "Type #ping again to turn it off")
+                if quiet and quiet[:5] != quiet[-5:]:
+                    notice += f". Quiet hours: {quiet} local time"
+                results.append(notice)
+            else:
+                results.append(f"keep-alive off for {label}. Type #ping to turn it on again")
+        return results
+
+    def _open_ping(self, meta: dict, text: str, session_ref: str) -> dict:
+        turn = int(meta.get("message_count", 0)) + 1
+        started = now_iso()
+        self._append(f"\n## Turn {turn} · {started}{pings.HEADER_SUFFIX}\n**User**: {text}\n")
+        meta.update(message_count=turn, pending_turn=turn, pending_ping=True,
+                    pending_started=started, pending_user_text=text, pending_session_ref=session_ref)
+        self._note_turn(meta, turn, shared.now_epoch())
+        _atomic_write_json(self.meta_path, meta)
+        return {"turn_number": turn, "ping": True}
+
     # -- public API ---------------------------------------------------------
 
+    def outgoing_wait_notices(self) -> list[str]:
+        try:
+            return [msgs.wait_notice(row) for row in msgs.claim_wait_notices(self.data_root, self.agent_name)]
+        except Exception as exc:  # noqa: BLE001 — a notice must not interrupt capture
+            self._lost("outgoing waiting messages not reported", exc)
+            return []
+
     @_with_meta_lock
-    def open_turn(self, user_text: str, *, quiet: bool = False, deliver: bool = False) -> dict:
+    def open_turn(self, user_text: str, *, quiet: bool = False, deliver: bool = False,
+                  session_ref: str = "", snapshot_work: bool = True,
+                  codex_notify: tuple[str, str, str | None] | None = None) -> dict:
         """Record the user's message; the answer arrives via complete_turn.
 
         Returns the signals dict so context-capable adapters can surface it.
@@ -812,6 +1100,9 @@ class TurnCapture:
         ``deliver``: the adapter shows the notice to the model on this
         prompt (Claude Code's and Codex's hooks), so the messages other
         agents sent this chat that are still waiting are handed over in it.
+        session_ref is the originating session from this capture event.
+        End-of-turn adapters disable snapshot_work because they did not see
+        the start of the turn.
         """
         # A lone surrogate (half of an emoji pasted from a terminal) is no
         # UTF-8: meta.json and chat.md both refused it, and the turn was lost.
@@ -820,11 +1111,22 @@ class TurnCapture:
         # The same message delivered twice while the previous turn is still
         # unanswered (interrupt + resend, or a retried hook event) is one
         # turn, not two — answered before any ledger is read for it.
-        text_key = user_text.strip()
+        # Leading whitespace distinguishes an indented quotation from a
+        # terminal notice. Ordinary prompts ignore trailing whitespace, as the
+        # chat log does. A keep-alive hook retry must match the whole prompt.
+        text_key = user_text.rstrip()
+        session_ref = session_ref.strip().encode("utf-8", "replace").decode("utf-8")
+        if codex_notify is not None and self._codex_notify_seen(meta, text_key, *codex_notify):
+            return {"codex_duplicate": True}
+        pending_key = user_text if meta.get("pending_ping") else text_key
         if (
             meta.get("pending_turn") is not None
-            and meta.get("pending_user_text") == text_key
+            and meta.get("pending_user_text") == pending_key
+            and (meta.get("pending_session_ref", "") == session_ref
+                 or (codex_notify is not None and not meta.get("pending_session_ref")))
         ):
+            if meta.get("pending_ping"):
+                return {"turn_number": int(meta["pending_turn"]), "ping": True}
             return {
                 "turn_number": int(meta["pending_turn"]),
                 "standup_due": False,
@@ -838,6 +1140,20 @@ class TurnCapture:
         # A #usage answered while the turn before was still open is written
         # now, after it (answer_usage).
         self._flush_deferred(meta)
+        terminal = os.environ.get("SP_TERMINAL", "")
+        if (terminal and terminal == meta.get("terminal") and not quiet
+                and not meta.get("helper") and meta.get("pending_turn") is None):
+            try:
+                ping = pings.take(self.data_root, self.agent_name, terminal, user_text)
+            except (OSError, ValueError) as exc:
+                self._lost("keep-alive marker not read", exc)
+            else:
+                if ping:
+                    signals = self._open_ping(meta, user_text, session_ref)
+                    if deliver:
+                        signals["outgoing_wait_notices"] = self.outgoing_wait_notices()
+                    return signals
+        meta.pop("pending_ping", None)
         # A message another agent sent, typed into this chat's terminal by
         # the server: a prompt that opens with a marker the ledger knows (for
         # this chat, from that sender, not taken before). Its turn is the
@@ -866,6 +1182,16 @@ class TurnCapture:
                 self._lost("message marker not read", exc)
             if message_stray is not None:
                 user_text = msgs.wrap_stray(message_stray, user_text)
+        late_notice = None
+        if message_in and message_in.get("already_notified"):
+            late_notice = message_in["id"]
+        elif not quiet and message_in is None and message_stray is None:
+            try:
+                user_text, late_notice = msgs.strip_late_notice(
+                    self.data_root, self.agent_name, user_text, int(meta.get("message_count", 0)) + 1,
+                )
+            except Exception as exc:  # noqa: BLE001 — keep the operator's prompt
+                self._lost("late message marker not read", exc)
         settings = _load_settings(self.data_root)
         # A helper chat (a codex exec, a claude -p another chat started): its
         # messages are recorded, and nothing in them acts — no command, no
@@ -918,19 +1244,17 @@ class TurnCapture:
         )
 
         started = now_iso()
-        self._append(
-            f"\n## Turn {turn} · {started}\n"
-            f"**User**: {escape_content(user_text.rstrip())}\n"
-        )
+        said = "" if helper else shared.command_text(user_text or "")
+        easy = shared.easy_targets(said) if "#easy" in said.lower() else {}
+        think = shared.think_targets(said) if "#think" in said.lower() else {}
+        ordered = any(easy.values()) or any(think.values())
+        self._append_prompt(turn, started, user_text, ordered, session_ref if not helper else "")
 
         # A task id in a text nobody typed (a helper's brief, a notification)
         # is not the task the operator's next #evidence means.
         named = _TASK_ID_RE.findall(user_text or "")
         if named and not helper:
             meta["last_task"] = named[-1]
-        # The message as the commands read it: a ###command silences the
-        # other tags (hookshared.command_text, the server reads the same).
-        said = "" if helper else shared.command_text(user_text or "")
         evidence_for = None
         if _EVIDENCE_RE.search(said):
             tid = named[0] if named else str(meta.get("last_task") or "")
@@ -941,6 +1265,8 @@ class TurnCapture:
         unsigned_sure = False if quiet or helper else bool(meta.pop("unsigned_sure", False))
         # #usage-on / #usage-off: this chat shows each reply's tokens, or not.
         commands = list(dict.fromkeys(" ".join(m.group(1).lower().split()) for m in _COMMAND_RE.finditer(said)))
+        if "sudo" in commands and not shared.standalone_operator_tag(user_text or "", "#sudo"):
+            commands.remove("sudo")
         usage_cmds = [c for c in commands if c in _USAGE_COMMANDS]
         _apply_usage(meta, usage_cmds)
         # The identity line goes to the model once, on the first turn it
@@ -956,10 +1282,24 @@ class TurnCapture:
             # here on are recorded live and act like any other; the imported
             # ones before stay read only (db.py, by turn).
             meta["live_from"] = turn
+        if quiet:
+            meta.setdefault("last_answer_at", meta.get("last_active") or "")
+            meta["pending_quiet"] = True
+        else:
+            meta.pop("pending_quiet", None)
         meta["last_active"] = now_iso()
         meta["pending_turn"] = turn
+        meta.pop("pending_codex_pos", None)
+        if meta.get("tool") == "codex" and meta.get("transcript_pos"):
+            meta["pending_codex_pos"] = meta["transcript_pos"]
         meta["pending_user_text"] = text_key
+        meta["pending_session_ref"] = session_ref
         meta["pending_started"] = started
+        meta.pop("pending_dirty", None)
+        if snapshot_work and not (quiet or helper):
+            before = _dirty_baseline(str(meta.get("cwd") or ""))
+            if before is not None:
+                meta["pending_dirty"] = before
         # When each turn began (epoch, UTC): the tokens of an interrupted turn,
         # read at a later Stop, go to the turn whose window holds them, and
         # never to one the hook answered itself (quiet).
@@ -1004,6 +1344,7 @@ class TurnCapture:
         where_sig = self._task_where(said) if task_cmd else None
         return {
             "turn_number": turn,
+            "outgoing_wait_notices": self.outgoing_wait_notices() if deliver and not quiet else [],
             "standup_due": standup_due,
             "decision_hint": hint.group(0) if hint else None,
             "contract_refresh_due": refresh_due,
@@ -1012,9 +1353,14 @@ class TurnCapture:
             "evidence_for": evidence_for,
             "unsigned_commits": {"commits": unsigned, "sure": unsigned_sure} if unsigned else None,
             "commands": commands,
+            "ping_commands": self._ping_commands(said) if "ping" in commands and not quiet else [],
             "done_lookup": (str(self.data_root.resolve()), self.agent_name) if "done" in commands else None,
+            "sudo_lookup": (
+                str(self.data_root.resolve()), self.agent_name, self.project, session_ref,
+            ) if "sudo" in commands else None,
             # #think / #think-off: the tasks the server marks, by the server's rule.
-            "think": shared.think_targets(said) if {"think", "think-off"} & set(commands) else None,
+            "think": think if {"think", "think-off"} & set(commands) else None,
+            "easy": easy or None,
             # The card a #think message makes, as the server picks it; none
             # when its braces are refused.
             "think_card": _think_card(said, where_sig) if "think" in commands else None,
@@ -1052,7 +1398,9 @@ class TurnCapture:
             if tell_identity else None,
             # This prompt is a message from another agent (its marker).
             "message_in": {"id": message_in["id"], "from": message_in["from_agent"],
-                           "reply_to": message_in.get("reply_to") or ""} if message_in else None,
+                           "reply_to": message_in.get("reply_to") or ""}
+            if message_in and not message_in.get("already_notified") else None,
+            "message_late": late_notice,
             # This prompt is a message for another chat, typed here by mistake.
             "message_stray": {"id": message_stray["id"], "from": message_stray["from_agent"],
                               "to": message_stray["to_agent"]} if message_stray else None,
@@ -1060,12 +1408,32 @@ class TurnCapture:
             "messages": [{"id": m["id"], "from_agent": m["from_agent"]} for m in waiting],
         }
 
+    def _codex_notify_seen(self, meta: dict, user_text: str, turn_id: str, answer: str, started: str | None) -> bool:
+        """Check under the prompt lock, before recording text or spending tags."""
+        if turn_id and turn_id in (meta.get("codex_turn_ids") or []):
+            return True
+        stops = _recent_codex_stops(meta, shared.now_epoch())
+        pair, start = _codex_turn_pair(user_text, answer), _epoch(started)
+        for index, stop in enumerate(stops):
+            if stop.get("pair") != pair or start > stop["at"]:
+                continue
+            # A notify may arrive after another Stop. Consume only its own
+            # matching exchange, and recognize subsequent retries by ID.
+            del stops[index]
+            meta["codex_stop_pairs"] = stops
+            if turn_id:
+                _remember_codex_turn(meta, turn_id)
+            _atomic_write_json(self.meta_path, meta)
+            return True
+        return False
+
     def complete_turn(self, agent_text: str, *, close_if_missing: bool = False,
                       transcript: str | None = None, times: dict | None = None,
                       points: list | None = None, touched: list[str] | None = None,
                       committed: bool | None = None, commit_calls: list | None = None,
-                      turn_started: str | None = None, continuation: bool = False) -> None:
-        """Attach the assistant's final answer to the pending turn.
+                      turn_started: str | None = None, continuation: bool = False,
+                      codex_turn_id: str | None = None, recover_session: str = "") -> bool:
+        """Attach the final answer and return whether it belonged to a ping.
 
         Without a pending turn (the prompt event was skipped or lost) the
         answer is dropped — a phantom user-less turn is worse than a gap.
@@ -1092,20 +1460,26 @@ class TurnCapture:
         the turn really began, from a tool that reports the turn only at its
         end (Codex): its stamp then carries the true window.
         """
-        closed = self._close_turn(agent_text, close_if_missing=close_if_missing, continuation=continuation)
+        closed = self._close_turn(agent_text, close_if_missing=close_if_missing,
+                                  continuation=continuation, codex_turn_id=codex_turn_id,
+                                  transcript=transcript, recover_session=recover_session)
         if closed is None:
-            return
+            return False
         # The stamps read a transcript and ask git — seconds, on a long chat
         # in a large repository. Outside the meta lock: the dashboard's
         # rename waits on it, and gives up after five seconds.
-        turn, started, ended, cwd = closed
+        turn, started, ended, cwd, ping, before = closed
+        if ping:
+            self._stamp_time(turn, started, ended, ping=True)
+            return True
         self._stamp_time(turn, started, ended, transcript, times, points)
-        commits = self._stamp_work(turn, cwd, touched, started, commit_calls, turn_started)
+        commits = self._stamp_work(turn, cwd, touched, started, commit_calls, turn_started, before)
         # A tool that tells (Claude Code) said whether this turn ran a git
         # commit; without that word every new commit is checked, and the
         # notice says "if you made it".
         if commits and committed is not False:
             self._note_unsigned(cwd, commits, sure=committed is True)
+        return False
 
     def _note_unsigned(self, cwd: str, commits: list[str], *, sure: bool) -> None:
         """The turn's commits that say no task (no ``Task:`` line) and no
@@ -1141,27 +1515,61 @@ class TurnCapture:
 
     @_with_meta_lock
     def _close_turn(self, agent_text: str, *, close_if_missing: bool,
-                    continuation: bool = False) -> tuple[int, str | None, str, str] | None:
+                    continuation: bool = False, codex_turn_id: str | None = None,
+                    transcript: str | None = None, recover_session: str = ""
+                    ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         """The answer into chat.md and the turn out of meta.json, under the
         lock. Answers what the stamps need, or None when nothing closed."""
+        meta = self._load_meta()
+        known = meta.get("codex_turn_ids") or []
+        if recover_session:
+            last_stop = meta.get("last_stop") or {}
+            if (not transcript or not known or not last_stop.get("found_text")
+                    or meta.get("pending_session_ref") != recover_session
+                    or (meta.get("transcript_pos") or {}).get("path") != transcript
+                    or last_stop.get("at", "") < meta.get("pending_started", "")):
+                return None
+            codex_turn_id, agent_text = _pending_codex_answer(meta, transcript, completed=True)
+            if not codex_turn_id or codex_turn_id not in known:
+                return None
+        elif codex_turn_id and codex_turn_id in known:
+            if (not transcript or not agent_text.strip() or
+                    _pending_codex_answer(meta, transcript, completed=False) != (codex_turn_id, agent_text.strip())):
+                return None
         if not agent_text.strip():
             if not close_if_missing:
                 return None
             agent_text = REPLY_MISSING
-        meta = self._load_meta()
         turn = meta.pop("pending_turn", None)
         if turn is None:
             return self._continue_turn(agent_text, meta) if continuation and agent_text != REPLY_MISSING else None
-        meta.pop("pending_user_text", None)
+        user_text = str(meta.pop("pending_user_text", None) or "")
+        meta.pop("pending_session_ref", None)
+        meta.pop("pending_codex_pos", None)
         started = meta.pop("pending_started", None)
+        before = meta.pop("pending_dirty", None)
+        ping = bool(meta.pop("pending_ping", False))
+        quiet = bool(meta.pop("pending_quiet", False))
         self._append(f"**Agent**: {escape_content(agent_text.rstrip())}\n")
+        if codex_turn_id:
+            _remember_codex_turn(meta, codex_turn_id)
+        elif codex_turn_id == "" and agent_text != REPLY_MISSING:
+            now = shared.now_epoch()
+            stops = _recent_codex_stops(meta, now)
+            stops.append({"pair": _codex_turn_pair(user_text, agent_text), "at": now})
+            meta["codex_stop_pairs"] = stops[-shared.TURN_HISTORY:]
         self._flush_deferred(meta)
         ended = now_iso()
-        meta["last_active"] = ended
+        if not quiet:
+            meta["last_answer_at"] = ended
+        if ping:
+            meta["last_ping_turn"] = turn
+        else:
+            meta["last_active"] = ended
         _atomic_write_json(self.meta_path, meta)
-        return int(turn), started, ended, str(meta.get("cwd") or "")
+        return int(turn), started, ended, str(meta.get("cwd") or ""), ping, before
 
-    def _continue_turn(self, agent_text: str, meta: dict) -> tuple[int, str | None, str, str] | None:
+    def _continue_turn(self, agent_text: str, meta: dict) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         """The reply after the tool woke the agent (no prompt, no pending
         turn): appended to the last turn's answer in chat.md, once per text
         (a Stop that comes again for the same reply adds nothing)."""
@@ -1171,43 +1579,38 @@ class TurnCapture:
         fp = hashlib.sha256(agent_text.strip().encode("utf-8", "replace")).hexdigest()[:16]
         if meta.get("continued_fp") == fp:
             return None
-        started = str(meta.get("last_active") or "") or None
+        ping = turn == meta.get("last_ping_turn")
+        started = str(meta.get("last_answer_at") or meta.get("last_active") or "") or None
         self._append(f"\n{escape_content(agent_text.rstrip())}\n")
         ended = now_iso()
         meta["continued_fp"] = fp
-        meta["last_active"] = ended
+        meta["last_answer_at"] = ended
+        if not ping:
+            meta["last_active"] = ended
         _atomic_write_json(self.meta_path, meta)
-        return turn, started, ended, str(meta.get("cwd") or "")
+        return turn, started, ended, str(meta.get("cwd") or ""), ping, None
 
-    @_with_meta_lock
     def record_skills(self, uses: list[dict]) -> None:
         """Append the skills that ran in the pending turn to ``skills.jsonl``."""
         if not uses:
             return
-        meta = self._load_meta()
+        # Snapshot the turn under the meta lock. Waiting for the skill log
+        # must leave meta available to other writers.
+        with self._meta_lock():
+            meta = self._load_meta()
         turn = int(meta.get("pending_turn") or meta.get("message_count") or 0)
+        if meta.get("pending_ping") or turn == meta.get("last_ping_turn"):
+            return
         path = self.folder / "skills.jsonl"
-        # A retried Stop event hands us the same transcript again; a use is
-        # one (time, skill) pair however many times the tool reports it. A
-        # repeat is of the latest uses, so the end of the file is enough.
-        known: set[tuple[str, str]] = set()
-        for line in shared.tail_lines(path):
-            try:
-                rec = json.loads(line)
-                known.add((str(rec.get("at") or ""), str(rec.get("skill") or "")))
-            except (ValueError, AttributeError):
-                continue
+        # A retried Stop usually repeats recent uses. Backfill can move an
+        # older use beyond the tail, so misses are checked under the same lock.
         try:
             self.folder.mkdir(parents=True, exist_ok=True)
-            with open(path, "a", encoding="utf-8") as fh:
-                for u in uses:
-                    at = str(u.get("at") or now_iso())
-                    if (at, str(u["skill"])) in known:
-                        continue
-                    known.add((at, str(u["skill"])))
-                    fh.write(json.dumps({
-                        "turn": turn, "at": at, "skill": u["skill"], "how": u.get("how") or "auto",
-                    }) + "\n")
+            shared.append_skill_uses(path, (
+                {"turn": turn, "at": str(use.get("at") or now_iso()), "skill": use["skill"],
+                 "how": use.get("how") or "auto"}
+                for use in uses
+            ), timeout_s=shared.HOOK_LOCK_TIMEOUT_S)
         except OSError as exc:
             self._lost("skill uses not kept", exc)
 
@@ -1215,13 +1618,15 @@ class TurnCapture:
 
     def _stamp_time(self, turn: int, started: str | None, ended: str,
                     transcript: str | None = None, times: dict | None = None,
-                    points: list | None = None) -> None:
+                    points: list | None = None, *, ping: bool = False) -> None:
         """Append the turn's start and end to ``turns.jsonl`` — and, given the
         transcript, what the backend's turntimes.measure reads from it: the
         busy stretches of the agent and its helpers since the previous
         answer, the helpers' own seconds, the agent's working seconds in the
         turn. Never raises; a failed measure leaves the start and end."""
         line: dict = {"turn": turn, "start": started or "", "end": ended, "source": "hook"}
+        if ping:
+            line["ping"] = True
         if (transcript or times) and started:
             try:
                 tt = _turntimes()
@@ -1248,7 +1653,7 @@ class TurnCapture:
 
     def _stamp_work(self, turn: int, cwd: str, touched: list[str] | None = None,
                     started: str | None = None, commit_calls: list | None = None,
-                    turn_started: str | None = None) -> list[str]:
+                    turn_started: str | None = None, before: dict | None = None) -> list[str]:
         """Append one line to ``work.jsonl``: HEAD, the commits since the
         previous stamp, the uncommitted change in the working tree, and the
         files the turn's tools touched. Without git the line still goes in
@@ -1266,7 +1671,7 @@ class TurnCapture:
         try:
             first = not self._last_stamp_head()
             stamp = work_stamp(cwd, self._last_stamp_head() or str(self._load_meta().get("base_head") or ""),
-                               since=(started or "") if first else "")
+                               since=(started or "") if first else "", before=before)
         except Exception as exc:  # noqa: BLE001 — capture must never break the tool
             self._lost("git stamp failed", exc)
             stamp = None
@@ -1310,7 +1715,8 @@ class TurnCapture:
 
     @_with_meta_lock
     def note_origin(self, tool: str = "", session_id: str = "", cwd: str = "",
-                    helper_kind: str = "", helper_of: str = "", helper_of_by: str = "") -> None:
+                    helper_kind: str = "", helper_of: str = "", helper_of_by: str = "",
+                    *, prompt_hook: bool = False, session_start: bool = False) -> None:
         """Record where this agent runs: the tool, its full session id and
         the working directory — enough to print a resume command later.
         Written once (or when a value changes); never breaks the session.
@@ -1325,6 +1731,8 @@ class TurnCapture:
         a parent found later fills an empty ``helper_of``."""
         updates = {}
         meta = self._load_meta()
+        if prompt_hook and not meta.get("prompt_hook"):
+            updates["prompt_hook"] = True
         if helper_kind:
             parent = shared.helper_of_clean(self.agent_name, helper_of)
             if not meta.get("helper"):
@@ -1349,8 +1757,13 @@ class TurnCapture:
         # under Codex's shared daemon: it keeps the SP_TERMINAL of the terminal
         # it was started from, for every Codex chat (tk_49aa81aa).
         terminal = os.environ.get("SP_TERMINAL", "")
-        if terminal and tool == "codex" and shared.codex_daemon_above():
-            terminal = ""
+        if terminal and tool == "codex":
+            if helper_kind or meta.get("helper") or shared.codex_daemon_above():
+                terminal = ""
+            elif session_id and (session_start or meta.get("codex_tab") != terminal):
+                # Legacy terminal fields may have come from the shared daemon.
+                updates["codex_tab"] = terminal
+                updates["codex_tab_at"] = shared.now_dt().isoformat(timespec="microseconds")
         for key, val in (("tool", tool), ("session_ref", session_id), ("cwd", cwd),
                          ("terminal", terminal)):
             v = str(val or "").strip()
@@ -1477,7 +1890,7 @@ class TurnCapture:
 
     def full_turn(self, user_text: str, agent_text: str, *, turn_started: str | None = None,
                   commit_calls: list | None = None, quiet: bool = False,
-                  usage: list[dict] | None = None) -> dict:
+                  usage: list[dict] | None = None, session_ref: str = "", codex_notify_id: str | None = None) -> dict:
         """One-shot capture for end-of-turn-only tools (e.g. Codex notify).
 
         The turn is closed even when the reply came empty (marked as a gap):
@@ -1485,11 +1898,15 @@ class TurnCapture:
         the same message again ("continue") was taken for this one.
         ``usage``: the turn's usage lines (record_usage), kept before the
         turn closes. ``quiet``: see open_turn."""
-        signals = self.open_turn(user_text, quiet=quiet)
+        notify = (codex_notify_id, agent_text, turn_started) if codex_notify_id is not None else None
+        signals = self.open_turn(user_text, quiet=quiet, session_ref=session_ref, snapshot_work=False, codex_notify=notify)
+        if signals.get("codex_duplicate"):
+            return signals
         if usage:
             # Opened at its end: every line given is this turn's.
             self.record_usage(usage, this_turn=True)
-        self.complete_turn(agent_text, close_if_missing=True, turn_started=turn_started, commit_calls=commit_calls)
+        self.complete_turn(agent_text, close_if_missing=True, turn_started=turn_started, commit_calls=commit_calls,
+                           codex_turn_id=codex_notify_id or None)
         return signals
 
     # -- usage: tokens per API message (usage.jsonl), shown on demand --------
@@ -1528,13 +1945,14 @@ class TurnCapture:
             if not isinstance(d, dict):
                 continue
             n = int(meta.get("message_count") or 0) + 1
-            self._append(f"\n## Turn {n} · {d.get('at') or now_iso()}\n"
+            session = shared.turn_session_marker(str(d.get("session_ref") or ""))
+            self._append(f"\n## Turn {n} · {d.get('at') or now_iso()}\n{session}"
                          f"**User**: {escape_content(str(d.get('user') or '').rstrip())}\n"
                          f"**Agent**: {escape_content(str(d.get('answer') or REPLY_MISSING).rstrip())}\n")
             meta["message_count"] = n
             self._note_turn(meta, n, float(d.get("t") or shared.now_epoch()), quiet=True)
 
-    def answer_usage(self, user_text: str) -> str:
+    def answer_usage(self, user_text: str, *, session_ref: str = "") -> str:
         """A message of only #usage commands, answered by the hook: the turn
         is recorded with the answer as the reply, and nothing else is told.
         While a turn is still open (interrupted, or the agent still working)
@@ -1542,11 +1960,11 @@ class TurnCapture:
         commands = usage_only(user_text)
         tool = self._defer_usage(commands)
         if tool is None:
-            answer = str(self.open_turn(user_text, quiet=True).get("usage_answer") or "")
+            answer = str(self.open_turn(user_text, quiet=True, session_ref=session_ref).get("usage_answer") or "")
             self.complete_turn(answer, close_if_missing=True)
             return answer
         answer = self.usage_answer(commands, tool)
-        self._keep_deferred(user_text, answer)
+        self._keep_deferred(user_text, answer, session_ref.strip())
         return answer
 
     @_with_meta_lock
@@ -1563,10 +1981,11 @@ class TurnCapture:
         return str(meta.get("tool") or "")
 
     @_with_meta_lock
-    def _keep_deferred(self, user_text: str, answer: str) -> None:
+    def _keep_deferred(self, user_text: str, answer: str, session_ref: str) -> None:
         meta = self._load_meta()
         kept = [d for d in meta.get("usage_deferred") or [] if isinstance(d, dict)]
-        kept.append({"user": user_text, "answer": answer, "at": now_iso(), "t": round(shared.now_epoch(), 3)})
+        kept.append({"user": user_text, "answer": answer, "at": now_iso(),
+                     "t": round(shared.now_epoch(), 3), "session_ref": session_ref})
         meta["usage_deferred"] = kept[-10:]
         if meta.get("pending_turn") is None:
             self._flush_deferred(meta)     # the turn closed meanwhile
@@ -1805,16 +2224,8 @@ class TurnCapture:
         lib = _usagelib()
         if lib is not None:
             try:
-                turns = lib.chat_turns(self.data_root, self.project, self.agent_name)
-                tu = turns.get(turn) if isinstance(turns, dict) else None
-                if not tu:
-                    return ""
-                # The server's own line, with its event words (it compares
-                # the limit with the last turn that had a reading).
-                if tu.get("line"):
-                    return str(tu["line"])
-                earlier = [k for k in turns if isinstance(k, int) and k < turn]
-                return str(lib.turn_line(tu, turns[max(earlier)] if earlier else None) or "")
+                tu, _ = lib.hook_turn(self.folder, self.data_root, turn, with_line=True)
+                return str(tu["line"]) if tu is not None else ""
             except Exception as exc:  # noqa: BLE001 — fall back to the plain sum
                 self._lost("usage line not built", exc)
         last: dict[str, dict] = {}
@@ -1859,14 +2270,7 @@ def _turntimes():
 
 
 def _git(cwd: str, *args: str) -> str | None:
-    try:
-        proc = subprocess.run(
-            ["git", *shared.GIT_PLAIN_PATHS, *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=_GIT_TIMEOUT, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return proc.stdout if proc.returncode == 0 else None
+    return shared.git_read(cwd, *args, timeout=_GIT_TIMEOUT)
 
 
 def _epoch(iso: str | None) -> float:
@@ -1940,7 +2344,52 @@ def _relative_to(cwd: str, paths: list[str]) -> list[str]:
     return out
 
 
-def work_stamp(cwd: str, prev_head: str = "", since: str = "") -> dict | None:
+def _dirty_file_state(root: str, path: str) -> list[int] | None:
+    try:
+        stat = os.lstat(os.path.join(root, path))
+    except FileNotFoundError:
+        return []  # tracked deletion
+    except OSError:
+        return None
+    return [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _dirty_baseline(cwd: str) -> dict | None:
+    """Bounded read of the paths already dirty when an interactive turn starts."""
+    if not cwd or not os.path.isdir(cwd):
+        return None
+    top = _git(cwd, "rev-parse", "--show-toplevel")
+    if not top:
+        return None
+    root = top.strip()
+    status = _git(root, "status", "--porcelain=v1",
+                  "--no-renames", "--untracked-files=all", "-z")
+    if status is None:
+        return None
+    entries = [entry[3:] for entry in status.split("\0") if len(entry) > 3]
+    return {"root": root, "complete": len(entries) <= _UNTRACKED_MAX_FILES,
+            "paths": {path: _dirty_file_state(root, path) for path in entries[:_UNTRACKED_MAX_FILES]}}
+
+
+def _dirty_changes(root: str, before: dict | None, files: list[dict]) -> list[str]:
+    if not isinstance(before, dict) or before.get("root") != root or not isinstance(before.get("paths"), dict):
+        return []
+    earlier = before["paths"]
+    changes = []
+    for file in files:
+        path = file["path"]
+        current = _dirty_file_state(root, path)
+        if current is None:
+            continue
+        if path in earlier:
+            if earlier[path] is not None and current != earlier[path]:
+                changes.append(path)
+        elif before.get("complete"):
+            changes.append(path)
+    return changes
+
+
+def work_stamp(cwd: str, prev_head: str = "", since: str = "", *, before: dict | None = None) -> dict | None:
     """What the working tree at ``cwd`` looks like right now, for one turn.
 
     ``head`` — the commit HEAD points at. ``commits`` — the shas reachable
@@ -1986,8 +2435,8 @@ def work_stamp(cwd: str, prev_head: str = "", since: str = "") -> dict | None:
             if sha and sha not in commits:
                 commits.append(sha)
 
-    numstat = _git(root, "diff", "--numstat", "HEAD")
-    others = _git(root, "ls-files", "--others", "--exclude-standard")
+    numstat = _git(root, "diff-index", "-M", "--numstat", "HEAD", "--")
+    others = _git(root, "ls-files", "-z", "--others", "--exclude-standard")
     if numstat is None or others is None:
         return {"head": head, "commits": commits, "dirty": None}
 
@@ -2000,9 +2449,9 @@ def work_stamp(cwd: str, prev_head: str = "", since: str = "") -> dict | None:
         files.append({"path": shared.numstat_path(path), "add": int(a) if a.isdigit() else 0,
                       "del": int(d) if d.isdigit() else 0})
     looked, budget, capped = 0, _UNTRACKED_MAX_TOTAL, False
-    for path in others.splitlines():
-        path = path.strip()
-        if not path:
+    setup = _backend_module("setup_work")
+    for path in others.split("\0"):
+        if not path or setup.is_setup_artifact(Path(root), path):
             continue
         add = 0
         if looked >= _UNTRACKED_MAX_FILES or budget <= 0:
@@ -2028,7 +2477,10 @@ def work_stamp(cwd: str, prev_head: str = "", since: str = "") -> dict | None:
     }
     if capped:
         dirty["capped"] = True
-    return {"head": head, "commits": commits, "dirty": dirty}
+    stamp: dict = {"head": head, "commits": commits, "dirty": dirty}
+    if before is not None:
+        stamp["dirty_changed"] = _dirty_changes(root, before, dirty["paths"])
+    return stamp
 
 
 _yymm_dd = shared.yymm_dd
@@ -2066,14 +2518,15 @@ def _standup_owed(data_root: Path, project: str) -> dict | None:
             text = chat.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        found = len(stamp.findall(text))
+        found = 0
+        # The day's size, for the operator's choice of whole or clipped messages.
+        for part in re.split(r"(?m)^(?=## Turn )", text):
+            if stamp.match(part) and not part.partition("\n")[0].endswith(pings.HEADER_SUFFIX):
+                found += 1
+                chars += len(part)
         if found:
             messages += found
             chats += 1
-            # The day's size, for the operator's choice of whole or clipped messages.
-            for part in re.split(r"(?m)^(?=## Turn )", text):
-                if stamp.match(part):
-                    chars += len(part)
     if not messages:
         return None
     for row in _read_csv(data_root / "standups.csv"):
@@ -2099,7 +2552,7 @@ def _standup_owed(data_root: Path, project: str) -> dict | None:
     if float(state.get("postponed_until") or 0) > time.time():
         return None
     try:
-        settings = json.loads((data_root / "settings.json").read_text(encoding="utf-8"))
+        settings = json.loads((data_root / "settings.json").read_text(encoding="utf-8-sig"))
         prefs = settings.get("standup") or {}
         map_model = str((settings.get("map") or {}).get("model") or "opus")
     except (OSError, ValueError, AttributeError):
@@ -2125,7 +2578,7 @@ def _helper_models(data_root: Path) -> dict[str, dict[str, str]]:
     """The model Settings give each helper, per tool (Settings › Agents):
     {"standup": {"claude": "opus", "codex": "chat", …}, "map": {…}}."""
     try:
-        settings = json.loads((Path(data_root) / "settings.json").read_text(encoding="utf-8"))
+        settings = json.loads((Path(data_root) / "settings.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         settings = {}
     out: dict[str, dict[str, str]] = {}
@@ -2216,14 +2669,28 @@ def _sender(who: str) -> str:
 
 
 def _read_done_outcome(root: str, agent: str, turn: int) -> dict:
+    return _read_capture_outcome("/api/done-tags/capture", root, agent, turn)
+
+
+def _capture_outcome_url(route: str, root: str, agent: str, turn: int, *,
+                         project: str = "", session_id: str = "") -> str:
     from urllib.parse import urlencode
+
+    params: dict[str, str | int] = {"agent_id": agent, "capture_root": root, "capture_turn": turn}
+    if project and session_id:
+        params.update(project=project, session_id=session_id)
+    return f"{server_url()}{route}?{urlencode(params)}"
+
+
+def _read_capture_outcome(route: str, root: str, agent: str, turn: int, *,
+                          project: str = "", session_id: str = "") -> dict:
     from urllib.request import ProxyHandler, build_opener
 
-    query = urlencode({"agent_id": agent, "capture_root": root, "capture_turn": turn})
+    url = _capture_outcome_url(route, root, agent, turn, project=project, session_id=session_id)
     try:
         # The hook is also usable offline and during a server restart.
         with build_opener(ProxyHandler({})).open(
-            f"{server_url()}/api/done-tags/capture?{query}", timeout=DONE_LOOKUP_TIMEOUT_S,
+            url, timeout=DONE_LOOKUP_TIMEOUT_S,
         ) as response:
             outcome = json.load(response)
     except (OSError, ValueError):
@@ -2231,6 +2698,78 @@ def _read_done_outcome(root: str, agent: str, turn: int) -> dict:
     if isinstance(outcome, dict) and outcome.get("turn") == turn and not outcome.get("pending"):
         return outcome
     return {}
+
+
+def _sudo_notice(signals: dict) -> str:
+    lookup = signals.get("sudo_lookup")
+    if not lookup or not lookup[3]:
+        return "[slightly-parallel] #sudo — The capture could not verify this session. Approve from a verified chat."
+    root, agent, project, session = lookup
+    turn = signals["turn_number"]
+    route = "/api/sudo/capture"
+    result = _read_capture_outcome(route, root, agent, turn, project=project, session_id=session)
+    if result.get("state") == "applied":
+        answer = f"The operator's approval applied proposal {result['id']}."
+        for field in result.get("fields", []):
+            answer += f"\n- {field['task']} · {field['field']} = {field['value']!r}"
+    elif result.get("state") == "stale":
+        lines = [
+            f"- {row['task']} · {row['field']} · "
+            + (row.get("reason") or f"expected {row.get('expected')!r}, found {row.get('actual')!r}")
+            for row in result["stale"]
+        ]
+        answer = f"Proposal {result['id']} changed before approval. The server applied no edits.\n" + "\n".join(lines)
+    elif result.get("state") == "refused":
+        answer = "Approval refused. " + result["reason"]
+    else:
+        url = _capture_outcome_url(route, root, agent, turn, project=project, session_id=session)
+        answer = (f"Approval result pending confirmation for turn {turn}. "
+                  f"Check this captured approval before proposing again: {url}")
+    return "[slightly-parallel] #sudo — " + answer
+
+
+def terminal_types(root: str, agent: str, meta_path: Path) -> bool:
+    """Does Slightly Parallel's server type this chat's waiting messages into
+    the terminal it runs in? Asked by Claude Code's Stop hook before it blocks
+    a Stop for a message (tk_40450bfa): a block shows as "Stop hook reported a
+    problem", the typed prompt does not. True only when the hook itself runs
+    in an SP terminal (SP_TERMINAL), the chat's meta names that terminal (the
+    one the server types into), and the server of this data root says it
+    types there (GET /api/messages/terminal, msgdeliver.stop_leaves: the same
+    check that picks "terminal"). Anything else, an unreachable server
+    included, is False: the Stop blocks as before."""
+    from http.client import HTTPException
+    from secrets import token_hex
+    from urllib.parse import urlencode
+    from urllib.request import ProxyHandler, Request, build_opener
+
+    here = os.environ.get("SP_TERMINAL", "").strip()
+    if not here:
+        return False
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(meta, dict) or str(meta.get("terminal") or "") != here:
+        return False
+    try:
+        key = meta_path.parent / msgs.STOP_TOKEN_FILE
+        try:
+            token = json.loads(key.read_text(encoding="utf-8"))["token"]
+        except FileNotFoundError:
+            token = token_hex(32)
+            _atomic_write_json(key, {"token": token})
+        if not isinstance(token, str):
+            return False
+        params = urlencode({"agent_id": agent, "terminal": here})
+        request = Request(f"{server_url()}/api/messages/terminal?{params}",
+                          headers={msgs.STOP_PROOF_HEADER: msgs.stop_proof(root, token)})
+        with build_opener(ProxyHandler({})).open(request, timeout=DONE_LOOKUP_TIMEOUT_S) as response:
+            got = json.load(response)
+    except (OSError, ValueError, TypeError, KeyError, HTTPException):
+        return False
+    # Older servers return a broader verdict without checking the proof.
+    return isinstance(got, dict) and len(got) == 1 and got.get("types") is True
 
 
 def _done_outcome_notice(outcome: dict) -> str:
@@ -2324,11 +2863,21 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
             continue
         if name == "carry-brief" and signals.get("briefs_owed"):
             continue  # the briefs owed, below, name this message
+        if name == "ping":
+            notes.extend(f"[slightly-parallel] #ping — {line}." for line in signals.get("ping_commands") or [])
+            continue
         if name in ("think", "think-off"):
             card = signals.get("think_card") or {}
             notes.append(_think_notice(name, (signals.get("think") or {}).get(name) or [],
                                        bool(card.get("creates")), bool(card.get("doing")),
                                        bool(card.get("refused"))))
+            continue
+        if name in ("easy", "easy-off") and (named := (signals.get("easy") or {}).get(name)):
+            action = "sets the Easy mark on" if name == "easy" else "clears the Easy mark and claim on"
+            notes.append(f"[slightly-parallel] #{name} — the server {action} {', '.join(named)}.")
+            continue
+        if name == "sudo":
+            notes.append(_sudo_notice(signals))
             continue
         if name == "map":
             on, other = offer("map", signals.get("map_model") or "opus")
@@ -2346,6 +2895,15 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
                 f"\"Write the standup now with {on}{', or ' + other if other else ''}, or later?\" "
                 "Then stop and wait for the answer. Do not call standup_material and do not start a helper "
                 f"before it. Then: the skill {skill} holds the steps (from its step 2), on the model the user named."
+            )
+            continue
+        if name == "due":
+            notes.append(
+                "[slightly-parallel] #due — the operator grants one scheduling write for the tasks named "
+                "or created in this message. Create any #now or #task card first. "
+                f"Use MCP tool task_due {{turn: {signals['turn_number']}, changes}}. "
+                "Set due_date, resurface_on or resurface_every_days from the operator's words "
+                "and report the saved values in your reply."
             )
             continue
         notes.append(
@@ -2385,6 +2943,9 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
             f"{w.get('turn')}; give it a title now (≤ 80 characters, what it is about, in the operator's "
             f"language) with task_update {{id: \"{w.get('task_id')}\", title}}. Its title for now: "
             f"\"{w.get('provisional') or ''}\". The skill write-a-task holds the rule.")
+    notes.extend(signals.get("outgoing_wait_notices") or [])
+    if late := signals.get("message_late"):
+        notes.append(f"[slightly-parallel] message {late} was already delivered. Ignore this late terminal notice.")
     got = signals.get("message_in")
     if got:
         notes.append(

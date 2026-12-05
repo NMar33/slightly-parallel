@@ -1,4 +1,4 @@
-"""Publish — what shipped, worth telling (docs/publish.md).
+"""Publish — what shipped, worth telling (the Publish API).
 
 A card starts from a message the operator tagged ``#publish``: the kept kind
 ``publish`` (keeplib: the message as typed, the text's versions). The tag is
@@ -38,7 +38,7 @@ from typing import Any
 from . import corelib, keeplib, limits, memberships
 from .actors import is_agent
 from .answers import mint_id
-from .csvio import append_if_absent, append_row, as_int, read_rows, rewrite_rows
+from .csvio import RowUndo, append_if_absent, append_row, as_int, read_rows, rewrite_rows, write_version_row
 from .date_utils import iso_moment, now_iso
 from .db import ViewStore
 from .docs_md import read_detail, resolve_under
@@ -431,17 +431,43 @@ def _log_write(store: ViewStore, card_id: str, part: str, v: Version, actor: str
         "at": _iso(v.at), "actor": actor, "note": v.note})
 
 
+def _whole_log_row(row: dict[str, str]) -> bool:
+    return all(str(row.get(k) or "").strip() for k in ("id", "card_id", "part", "n", "at", "actor"))
+
+
+def _log_text(store: ViewStore, card_id: str, v: Version, actor: str) -> RowUndo | None:
+    """The text version's line in the write log, as _log_write writes it,
+    and how to take that line back alone (interpret's commit, tk_109ea48c);
+    None when the line is there already (a retry completing a write)."""
+    return write_version_row(store.data_root / WRITES_FILE, PUBLISH_WRITE_COLUMNS, {
+        "id": f"{card_id}#text#{v.n}", "card_id": card_id, "part": "text", "n": str(v.n),
+        "at": _iso(v.at), "actor": actor, "note": v.note}, _whole_log_row)
+
+
 def _write_text(store: ViewStore, row: dict[str, Any], text: str, note: str, actor: str) -> bool:
-    """A new version of the card's text; False when it is the text already."""
-    if text == _card_text(store, row)[1]:
+    """A new version of the card's text; False when it is the text already.
+    The text of the last version sent again goes through interpret too: a
+    write the system refused partway is completed, a whole one writes
+    nothing (tk_109ea48c)."""
+    _message, current, versions = _card_text(store, row)
+    if text == current and not versions:
         return False
-    before = len(keeplib.read_versions(store, str(row["id"])))
+    cid = str(row["id"])
+
+    def log(v: Version) -> RowUndo | None:
+        return _log_text(store, cid, v, actor)
+    log.what = "the write log row"  # type: ignore[attr-defined]
+
+    def whole(v: Version) -> bool:
+        rid = f"{cid}#text#{v.n}"
+        return any(r.get("id") == rid and _whole_log_row(r) for r in _rows(store, WRITES_FILE))
+
     try:
         after = keeplib.interpret(store, "publish", dict(row), text, note, by_agent=is_agent(actor),
-                                  on_version=lambda v: _log_write(store, str(row["id"]), "text", v, actor))
+                                  on_version=log, whole=whole)
     except ValueError as exc:
         raise PublishRefused(str(exc)) from None
-    return len(after) > before
+    return len(after) > len(versions)
 
 
 def _write_context(store: ViewStore, card_id: str, text: str, note: str, actor: str) -> bool:
@@ -899,8 +925,7 @@ def write(store: ViewStore, any_id: str, body: dict, actor: str) -> dict[str, An
 
 
 def attach(store: ViewStore, card_id: str, body: dict, actor: str) -> dict[str, Any]:
-    """The older door (MCP publish_attach, the page's drop and paste):
-    images and links, and now anything ``write`` takes besides text."""
+    """Attach images, links and other attachments from the operator page."""
     if not isinstance(body, dict):
         raise PublishRefused("send the body as a JSON object")
     keys = ("images", "links", "files", "tasks", "notes", "commits")

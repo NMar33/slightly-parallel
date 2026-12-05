@@ -14,6 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from .file_safety import given_path
 from . import frontmatter, gitwork, sessions
 from .db import ViewStore
 from .date_utils import iso_of
@@ -133,8 +134,8 @@ def _repo(store: ViewStore, project: str, agent_id: str) -> Path | None:
         key=lambda a: str(a.get("last_active") or ""), reverse=True,
     )
     for a in agents[:20]:
-        path = Path(a.get("_chat_path") or "")
-        if path.exists():
+        path = given_path(a.get("_chat_path"))
+        if path is not None and path.exists():
             repo = gitwork.repo_for_chat(path)
             if repo is not None:
                 return repo
@@ -142,7 +143,7 @@ def _repo(store: ViewStore, project: str, agent_id: str) -> Path | None:
 
 
 def _uncommitted(repo: Path) -> list[dict[str, Any]]:
-    raw = gitwork.git(repo, "diff", "--numstat", "HEAD") or ""
+    raw = gitwork.git(repo, "diff-index", "-M", "--numstat", "HEAD", "--") or ""
     out = []
     for line in raw.splitlines():
         cols = line.split("\t")

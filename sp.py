@@ -36,6 +36,7 @@ the hot-reload start.
 
 from __future__ import annotations
 
+import errno
 import os
 import runpy
 import shutil
@@ -44,19 +45,14 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
+from contextlib import ExitStack
+from functools import cache
 from pathlib import Path
 from typing import NoReturn
 
 ROOT = Path(__file__).resolve().parent
-
-_address = runpy.run_path(str(ROOT / "backend" / "backend" / "server_address.py"))
-DEFAULT_HOST = _address["DEFAULT_HOST"]
-server_port = _address["server_port"]
-_data_root = runpy.run_path(str(ROOT / "backend" / "backend" / "data_root.py"))
-_home_data_root = _data_root["home_data_root"]
-named_data_root = _data_root["named_data_root"]
-read_launcher_env = _data_root["read_launcher_env"]
 
 # UTF-8 out, here and in every process this starts. Under `sp up` the output
 # goes to server.log, and Windows would write it in the locale's code page:
@@ -87,6 +83,42 @@ def say(msg: str) -> None:
 def fail(msg: str) -> NoReturn:
     print(f"[sp] ERROR: {msg}", file=sys.stderr, flush=True)
     sys.exit(1)
+
+
+def python_hint() -> str:
+    """How to get a supported Python on this system, in one clause. The
+    launcher picks it up by itself afterwards (sp.sh, sp.cmd look for
+    python3.14 … python3.11 first)."""
+    if WINDOWS:
+        return "install Python 3.12 from https://www.python.org/downloads/windows/ and start again"
+    if sys.platform == "darwin":
+        return ("install it with brew install python@3.12, or from https://www.python.org/downloads/macos/, "
+                "and start again")
+    try:
+        release = Path("/etc/os-release").read_text(encoding="utf-8").lower()
+    except OSError:
+        release = ""
+    if "ubuntu" in release or "debian" in release:
+        # Ubuntu 22.04 ships 3.10: python3.12 comes from the deadsnakes PPA there.
+        return ("install it with sudo apt install python3.12 python3.12-venv (on Ubuntu 22.04 first: "
+                "sudo add-apt-repository ppa:deadsnakes/ppa), and start again")
+    if "fedora" in release or "rhel" in release:
+        return "install it with sudo dnf install python3.12, and start again"
+    return "install Python 3.12 (https://www.python.org/downloads/) and start again"
+
+
+# The backend modules may use features unavailable in an older interpreter.
+if sys.version_info < (3, 11):  # noqa: UP036 — this file runs before enforcing the minimum
+    fail(f"Python 3.11+ is needed, this is {sys.version.split()[0]} — {python_hint()}")
+
+_address = runpy.run_path(str(ROOT / "backend" / "backend" / "server_address.py"))
+DEFAULT_HOST = _address["DEFAULT_HOST"]
+server_port = _address["server_port"]
+url_host = _address["url_host"]
+_data_root = runpy.run_path(str(ROOT / "backend" / "backend" / "data_root.py"))
+_home_data_root = _data_root["home_data_root"]
+named_data_root = _data_root["named_data_root"]
+read_launcher_env = _data_root["read_launcher_env"]
 
 
 # --------------------------------------------------------------------- .env
@@ -130,7 +162,7 @@ def settings() -> dict[str, str]:
 def base_url() -> str:
     e = settings()
     port = server_port(e)
-    return f"http://{e.get('HOST') or DEFAULT_HOST}:{port}"
+    return f"http://{url_host(e.get('HOST') or DEFAULT_HOST)}:{port}"
 
 
 def app_url() -> str:
@@ -347,34 +379,52 @@ def running() -> bool:
 # --------------------------------------------------------------------- run
 
 
+def _connect_host(host: str) -> str:
+    """Use the matching loopback address when the server binds all interfaces."""
+    return {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+
+
 def port_free(host: str, port: int) -> bool:
-    """Nothing listens on `port`. Two checks, as each alone misses a case:
-    a bind (with SO_REUSEADDR on Linux and macOS, so a port just released
-    counts as free; on Windows that option lets a bind on a busy port
-    succeed, so there it is SO_EXCLUSIVEADDRUSE), and a connect, which
-    finds a listener on 0.0.0.0 that macOS lets a 127.0.0.1 bind share."""
+    """Check each address asyncio will bind, with a connect probe for
+    listeners a bind can miss on macOS."""
     import socket
-    target = "127.0.0.1" if host in ("", "0.0.0.0") else host
-    family = socket.AF_INET6 if ":" in target else socket.AF_INET
-    with socket.socket(family, socket.SOCK_STREAM) as c:
-        c.settimeout(0.5)
+
+    try:
+        addresses = set(socket.getaddrinfo(host or None, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE))
+    except OSError:
+        return False
+    available = False
+    for family, kind, protocol, _, addr in addresses:
         try:
-            if c.connect_ex((target, port)) == 0:
+            listener = socket.socket(family, kind, protocol)
+        except OSError:
+            continue  # asyncio also skips families it cannot create
+        with listener:
+            if family == socket.AF_INET6:
+                # asyncio binds IPv6-only even where a wildcard socket would
+                # otherwise claim the matching IPv4 port as well.
+                listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+            if WINDOWS:
+                exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
+                if exclusive is not None:
+                    listener.setsockopt(socket.SOL_SOCKET, exclusive, 1)
+            else:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            try:
+                listener.bind(addr)
+            except OSError as exc:
+                if exc.errno == errno.EADDRNOTAVAIL:
+                    continue  # address family unavailable, like asyncio
                 return False
-        except OSError:
-            pass
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        if WINDOWS:
-            exclusive = getattr(socket, "SO_EXCLUSIVEADDRUSE", None)
-            if exclusive is not None:
-                s.setsockopt(socket.SOL_SOCKET, exclusive, 1)
-        else:
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        try:
-            s.bind((host, port))
-        except OSError:
-            return False
-    return True
+            with socket.socket(family, kind, protocol) as client:
+                client.settimeout(0.5)
+                try:
+                    if client.connect_ex((_connect_host(str(addr[0])), *addr[1:])) == 0:
+                        return False
+                except OSError:
+                    pass
+            available = True
+    return available
 
 
 def prebuilt_ui() -> bool:
@@ -405,33 +455,7 @@ def builds_ui(dev: bool) -> bool:
     return (settings().get("SP_REBUILD_UI") or "").lower() in ("1", "true", "yes", "on")
 
 
-def python_hint() -> str:
-    """How to get a supported Python on this system, in one clause. The
-    launcher picks it up by itself afterwards (sp.sh, sp.cmd look for
-    python3.14 … python3.11 first)."""
-    if WINDOWS:
-        return "install Python 3.12 from https://www.python.org/downloads/windows/ and start again"
-    if sys.platform == "darwin":
-        return ("install it with brew install python@3.12, or from https://www.python.org/downloads/macos/, "
-                "and start again")
-    try:
-        release = Path("/etc/os-release").read_text(encoding="utf-8").lower()
-    except OSError:
-        release = ""
-    if "ubuntu" in release or "debian" in release:
-        # Ubuntu 22.04 ships 3.10: python3.12 comes from the deadsnakes PPA there.
-        return ("install it with sudo apt install python3.12 python3.12-venv (on Ubuntu 22.04 first: "
-                "sudo add-apt-repository ppa:deadsnakes/ppa), and start again")
-    if "fedora" in release or "rhel" in release:
-        return "install it with sudo dnf install python3.12, and start again"
-    return "install Python 3.12 (https://www.python.org/downloads/) and start again"
-
-
-def preflight(dev: bool) -> None:
-    """What a first start needs, checked before minutes are spent installing:
-    each miss is one line that says what to do."""
-    if sys.version_info < (3, 11):
-        fail(f"Python 3.11+ is needed, this is {sys.version.split()[0]} — {python_hint()}")
+def check_python_prerequisites() -> None:
     import tarfile
     if not hasattr(tarfile, "data_filter"):
         # Restoring a backup unpacks it with tarfile's safety filter, which
@@ -442,6 +466,11 @@ def preflight(dev: bool) -> None:
         # `python -m venv` needs ensurepip to give the environment its pip.
         if not importlib.util.find_spec("ensurepip") or not importlib.util.find_spec("venv"):
             fail("Python's venv module is missing — on Debian or Ubuntu: sudo apt install python3-venv")
+
+
+def preflight(dev: bool) -> None:
+    """Check the first-start requirements before spending time installing."""
+    check_python_prerequisites()
     if builds_ui(dev):
         # Node builds the UI; with the release's build in place it is optional.
         npm()
@@ -580,7 +609,7 @@ def prepare(ui: bool = True) -> dict[str, str]:
     env["DATA_ROOT"] = data
     # Two malloc arenas, not one per thread: the server's freed memory stayed
     # with each of its ~40 threads. 357 → 294 MB under load, no slower
-    # (docs/performance.md). glibc only; macOS and Windows ignore it.
+    # (docs/running.md). glibc only; macOS and Windows ignore it.
     env.setdefault("MALLOC_ARENA_MAX", "2")
     env["HOST"] = env.get("HOST") or DEFAULT_HOST
     env["PORT"] = server_port(env, prefer_port=True)
@@ -590,27 +619,33 @@ def prepare(ui: bool = True) -> dict[str, str]:
 def cmd_run(args: list[str]) -> None:
     prod = bool(args) and args[0] in ("--prod", "prod")
     preflight(dev=not prod)
+    record_launcher_python()
     build = builds_ui(dev=not prod)
     env = prepare(ui=build)
     backend = [str(venv_python()), "-m", "backend.server"]
     if prod:
         if build:
             print("[run] building frontend ...", flush=True)
-            subprocess.run([npm(), "run", "build"], cwd=ROOT / "frontend", check=True, env=env)
+            command = [npm(), "run", "build"]
+            if not env.get("VERIFY_HUB_SLOT") and env.get("GITHUB_ACTIONS") != "true":
+                command = [sys.executable, str(ROOT / "scripts" / "verify.py"), "queue", "--", *command]
+            subprocess.run(command, cwd=ROOT / "frontend", check=True, env=env)
         else:
             print("[run] UI: the build in frontend/dist (SP_REBUILD_UI=1 in .env rebuilds it; needs Node 20+)", flush=True)
-        print(f"[run] launching Slightly Parallel on http://{env['HOST']}:{env['PORT']}", flush=True)
+        print(f"[run] launching Slightly Parallel on http://{url_host(env['HOST'])}:{env['PORT']}", flush=True)
         procs = [spawn(backend, cwd=ROOT / "backend", env=env)]
     else:
         print(f"[run] dev — backend on :{env['PORT']}, Vite on :{env.get('VITE_PORT') or 5173}", flush=True)
         # The backend sends a page request on to the hot-reload UI: its own
         # copy, frontend/dist, is whatever was built last, and two different
         # UIs on two ports read as two servers.
+        backend_url = f"http://{url_host(env['HOST'])}:{env['PORT']}"
+        proxy_url = f"http://{url_host(_connect_host(env['HOST']))}:{env['PORT']}"
         procs = [
             spawn(backend, cwd=ROOT / "backend", env={**env, "SP_UI_DEV": app_url()}),
-            spawn([npm(), "run", "dev"], cwd=ROOT / "frontend", env=env),
+            spawn([npm(), "run", "dev"], cwd=ROOT / "frontend", env={"SP_API": proxy_url, **env}),
         ]
-        print(f"\n  Backend:  http://{env['HOST']}:{env['PORT']}      (docs: /docs, health: /api/health)")
+        print(f"\n  Backend:  {backend_url}      (docs: /docs, health: /api/health)")
         print(f"  App:      {app_url()}   (dev server with hot reload)\n", flush=True)
 
     CHILDREN.write_text("\n".join(stamp(p.pid) for p in procs), encoding="utf-8")
@@ -693,8 +728,29 @@ def run_options(log) -> dict:
     return kw
 
 
+@cache
+def _state_lock():
+    """The capture lock is standard-library-only and works before the venv exists."""
+    source = Path(__file__).resolve().parent / "backend" / "backend" / "hookshared.py"
+    return runpy.run_path(str(source))["locked"]
+
+
 def cmd_supervise(args: list[str]) -> None:
-    mode = args[0] if args else "prod"
+    with ExitStack() as supervisor:
+        # The managed child waits for cmd_up to publish its PID before it
+        # starts the server. A direct start uses the same handoff lock.
+        with _state_lock()(STATE / "startup", timeout_s=None):
+            pid = supervisor_pid()
+            if pid and pid != os.getpid():
+                fail(f"already running (supervisor pid {pid}) — use restart")
+            if not supervisor.enter_context(_state_lock()(STATE / "supervisor", timeout_s=0)):
+                fail("another supervisor is already running — use restart")
+            if not pid:
+                PID_FILE.write_text(stamp(os.getpid()), encoding="utf-8")
+        _supervise(args[0] if args else "prod")
+
+
+def _supervise(mode: str) -> None:
     stop_children()
     delay = RESTART_MIN
     while True:
@@ -721,17 +777,35 @@ def cmd_supervise(args: list[str]) -> None:
         delay = next_delay(delay, ran_for)
 
 
-def cmd_up(args: list[str]) -> None:
-    mode = "dev" if args and args[0] in ("--dev", "dev") else "prod"
+def check_supervised_start() -> None:
     if running():
         fail(f"already running (supervisor pid {supervisor_pid()}) — use restart")
+    if STATE.exists():
+        with _state_lock()(STATE / "supervisor", timeout_s=0) as available:
+            if not available:
+                fail("another supervisor is already running — use restart")
     if health():
         fail(f"something already serves {base_url()} outside the supervisor — stop it first")
-    preflight(dev=mode == "dev")
-    MODE_FILE.write_text(mode)
-    LOG_FILE.write_text("")
-    pid = detached([sys.executable, str(Path(__file__).resolve()), "__supervise", mode], LOG_FILE)
-    PID_FILE.write_text(stamp(pid), encoding="utf-8")
+
+
+def cmd_up(args: list[str]) -> None:
+    mode = "dev" if args and args[0] in ("--dev", "dev") else "prod"
+    first_start = not STATE.exists()
+    if first_start:
+        check_supervised_start()
+        preflight(dev=mode == "dev")
+        STATE.mkdir(exist_ok=True)
+    with _state_lock()(STATE / "startup", timeout_s=0) as starting:
+        if not starting:
+            fail("already starting — wait for the other start to finish")
+        check_supervised_start()
+        if not first_start:
+            preflight(dev=mode == "dev")
+        record_launcher_python()
+        MODE_FILE.write_text(mode)
+        LOG_FILE.write_text("")
+        pid = detached([sys.executable, str(Path(__file__).resolve()), "__supervise", mode], LOG_FILE)
+        PID_FILE.write_text(stamp(pid), encoding="utf-8")
     say(f"supervised start (mode: {mode}, supervisor pid {pid})")
     say(f"log: {LOG_FILE.relative_to(ROOT)}")
     # A first start installs the backend's packages and the UI's, and a prod
@@ -769,6 +843,7 @@ def cmd_down(_: list[str] | None = None) -> None:
 
 
 def cmd_restart(_: list[str] | None = None) -> None:
+    check_python_prerequisites()
     mode = MODE_FILE.read_text().strip() if MODE_FILE.exists() else "prod"
     cmd_down()
     time.sleep(1)
@@ -951,7 +1026,9 @@ def cmd_report(_: list[str] | None = None) -> None:
 def cmd_open(_: list[str] | None = None) -> None:
     """The shortcut's command: start it when it is not up, then open it."""
     import webbrowser
-    if not health():
+    if health():
+        record_launcher_python()
+    else:
         cmd_up([])
     dev = running() and MODE_FILE.exists() and MODE_FILE.read_text().strip() == "dev"
     url = app_url() if dev else base_url()
@@ -965,7 +1042,7 @@ DESKTOP = ROOT / "desktop"
 
 def window_entry(python: str) -> str:
     """The menu entry (Linux): starts the server when it is down, then the window."""
-    exec_line = " ".join('"' + part.replace('"', '\\"') + '"' for part in (python, str(ROOT / "sp.py"), "window"))
+    exec_line = autostart_module().desktop_exec(python, ROOT / "sp.py", "window")
     return ("[Desktop Entry]\nType=Application\nName=Slightly Parallel Terminal\n"
             "Comment=The terminal of Slightly Parallel in a window of its own\n"
             f"Exec={exec_line}\nIcon=utilities-terminal\nTerminal=false\n"
@@ -1005,6 +1082,25 @@ def sandbox_usable(dist: Path) -> bool:
     return st.st_uid == 0 and bool(st.st_mode & 0o4000)
 
 
+def window_origin() -> str:
+    """Select Vite only when the backend redirects to our configured dev UI."""
+    class WithoutRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    backend, dev = base_url(), app_url()
+    try:
+        with urllib.request.build_opener(WithoutRedirect()).open(f"{backend}/term", timeout=2):
+            pass
+    except urllib.error.HTTPError as error:
+        with error:
+            if error.code == 307 and error.headers.get("Location") == f"{dev}/term":
+                return dev
+    except (OSError, ValueError):
+        pass
+    return backend
+
+
 def cmd_window(args: list[str]) -> None:
     """The terminal in a window of its own (desktop/, Electron)."""
     word = args[0] if args else ""
@@ -1012,6 +1108,7 @@ def cmd_window(args: list[str]) -> None:
         if WINDOWS or sys.platform == "darwin":
             fail("the menu entry is written for Linux so far; start the window with: sp window")
         entry = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "applications" / WINDOW_ENTRY
+        record_launcher_python()
         if word == "menu":
             entry.parent.mkdir(parents=True, exist_ok=True)
             entry.write_text(window_entry(sys.executable), encoding="utf-8")
@@ -1022,13 +1119,19 @@ def cmd_window(args: list[str]) -> None:
             say("window: removed from the applications menu" if gone else "window: it was not in the menu")
         return
     if not electron_bin().exists():
+        if not health():
+            # Admit the server startup before doing a potentially long install.
+            check_supervised_start()
+            preflight(dev=False)
         npm = shutil.which("npm")
         if not npm:
             fail("the window needs Node 20+ with npm to install Electron once (https://nodejs.org)")
         say("window: installing Electron into desktop/ (about 100 MB, once)…")
         if subprocess.run([npm, "install", "--no-audit", "--no-fund"], cwd=DESKTOP).returncode != 0:
             fail("npm install in desktop/ failed: run it there by hand to see why")
-    if not health():
+    if health():
+        record_launcher_python()
+    else:
         cmd_up([])
     import json
     import urllib.request
@@ -1048,23 +1151,26 @@ def cmd_window(args: list[str]) -> None:
         extra.append("--no-sandbox")
         say("window: this Linux does not let Chromium's sandbox start without an administrator; running without it.")
         say(f"        to switch it on: sudo chown root '{dist / 'chrome-sandbox'}' && sudo chmod 4755 '{dist / 'chrome-sandbox'}'")
-    pid = detached([str(electron_bin()), str(DESKTOP), *extra, f"--url={base_url()}", *args], STATE / "window.log")
+    pid = detached([str(electron_bin()), str(DESKTOP), *extra, f"--url={window_origin()}", *args], STATE / "window.log")
     say(f"window: started (pid {pid}); its log is {STATE / 'window.log'}")
 
 
 def _switch(kind: str, args: list[str], what_on: str) -> None:
     auto = autostart_module()
     word = args[0] if args else ("on" if kind == "shortcut" else "status")
-    if word == "on":
-        for path in auto.enable(ROOT, kind, python=sys.executable):
-            say(f"{kind}: {path}")
-        say(what_on)
-    elif word == "off":
-        gone = auto.disable(ROOT, kind)
-        say(f"{kind} off" + (f" — removed {', '.join(gone)}" if gone else " — nothing was there"))
-    else:
-        st = auto.status(ROOT)[kind]
-        say(f"{kind}: {'on — ' + ', '.join(st['paths']) if st['on'] else 'off'}")
+    try:
+        if word == "on":
+            for path in auto.enable(ROOT, kind, python=sys.executable):
+                say(f"{kind}: {path}")
+            say(what_on)
+        elif word == "off":
+            gone = auto.disable(ROOT, kind)
+            say(f"{kind} off" + (f" — removed {', '.join(gone)}" if gone else " — nothing was there"))
+        else:
+            st = auto.status(ROOT)[kind]
+            say(f"{kind}: {'on — ' + ', '.join(st['paths']) if st['on'] else 'off'}")
+    except auto.RecordUnreadable as exc:
+        fail(str(exc))
 
 
 def cmd_autostart(args: list[str]) -> None:
@@ -1082,7 +1188,7 @@ COMMANDS = {
 }
 
 
-def main(argv: list[str]) -> None:
+def record_launcher_python() -> None:
     STATE.mkdir(exist_ok=True)
     # The interpreter this ran with: the server's Setup switches write it
     # into the autostart entry and the shortcut (backend/autostart.py).
@@ -1090,6 +1196,12 @@ def main(argv: list[str]) -> None:
         (STATE / "python").write_text(sys.executable, encoding="utf-8")
     except OSError:
         pass
+
+
+def main(argv: list[str]) -> None:
+    # Server-start commands record the interpreter only after admission.
+    if not argv or argv[0] not in ("run", "up", "restart", "open", "window"):
+        record_launcher_python()
     if not argv or argv[0] not in COMMANDS:
         print(__doc__.split("\n\n")[1])
         sys.exit(1)

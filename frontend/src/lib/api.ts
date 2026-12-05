@@ -171,6 +171,7 @@ export interface LensRow {
 interface LensListResponse {
   total: number
   rows: LensRow[]
+  gitPending?: boolean
 }
 
 /** What a turn changed — the commits that landed in its window. */
@@ -262,6 +263,7 @@ export const lensApi = {
     return {
       total: Number(raw.total ?? 0),
       rows: (raw[listKey] as LensRow[]) ?? [],
+      ...(raw.git_pending === true ? { gitPending: true } : {}),
     }
   },
 

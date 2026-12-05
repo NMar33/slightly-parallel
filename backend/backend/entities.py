@@ -116,6 +116,11 @@ def _e(
 # create endpoints use.
 # ---------------------------------------------------------------------------
 
+DONE_MOVE_COLUMN = "done_move"
+CREATE_FOLLOWUPS_COLUMN = "create_followups"
+DONE_MOVE_REOPENED = ":reopened"
+
+
 ENTITIES: dict[str, Entity] = {
     e.name: e
     for e in (
@@ -401,7 +406,7 @@ ENTITIES: dict[str, Entity] = {
             (
                 "id", "created_date", "created_time", "project", "agent_id",
                 "title", "status", "priority", "assignee", "due_date",
-                "lane", "tags", "position", "impact", "effort", "tokens",
+                "lane", "lane_kind", "lane_choice", "tags", "position", "impact", "effort", "tokens",
                 "novelty", "projects", "sprint_id", "archived_at",
                 "resurface_on", "resurface_to", "resurface_every_days",
                 "resurfaced_at", "remember", "today_on",
@@ -412,13 +417,24 @@ ENTITIES: dict[str, Entity] = {
                 # evidence prompt), and the report/move stamps the badges
                 # read. The operator's next status change clears the stamps.
                 "auto_manage", "evidence_required", "evidence_prompt",
-                "agent_done_at", "agent_done_by", "agent_done_note",
+                "agent_done_at", "agent_done_by", "agent_done_note", "handover_note_id", "handover_note_version",
                 "agent_moved_at",
+                # A short-lived record of accepted report payloads.
+                "report_receipts",
+                # Messages from returns already committed to this task that
+                # still need recording or confirmation in the message ledger.
+                "review_outbox",
                 # The operator's think mark (thinklib.py): when it was set
                 # and by whom. While it is on, an agent never starts,
                 # moves or finishes the task.
                 "think_at", "think_by",
+                "easy_at", "easy_by", "easy_taken_at", "easy_taken_by", "easy_seen_commands", "easy_last_capture",
+                "sudo_transaction",
+                # The last #done move and whether the task has since left done.
+                DONE_MOVE_COLUMN,
                 "md_ref",
+                # The history and title work owed by the accepted create.
+                CREATE_FOLLOWUPS_COLUMN,
             ),
             ints=("position",),
             # The id seed must include the title: without it, two tasks

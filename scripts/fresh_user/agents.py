@@ -13,8 +13,9 @@ import subprocess
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any
 
-from common import Space
+from common import Space, exclude_from_scan
 
 VERSION_TIMEOUT_S = 15
 OPENCODE_SDK_INSTALL_TIMEOUT_S = 60
@@ -98,8 +99,9 @@ class Tool:
             # finds them only by their full path.
             args = [shutil.which(args[0]) or args[0], *args[1:]]
             fed = self.stdin(message)
+            stdin: dict[str, Any] = {"input": fed} if fed is not None else {"stdin": subprocess.DEVNULL}
             p = subprocess.run(args, cwd=folder or space.sample, env={**env, **self.extra_env()},
-                               **({"input": fed} if fed is not None else {"stdin": subprocess.DEVNULL}),
+                               **stdin,
                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=seconds)
         except subprocess.TimeoutExpired:
             return Turn(False, "", error=f"no answer in {seconds} s")
@@ -268,10 +270,7 @@ class OpenCode(Tool):
                 shutil.copytree(sdk_seed / "node_modules", prefix / "node_modules", dirs_exist_ok=True)
                 for name in ("package.json", "package-lock.json"):
                     shutil.copy2(sdk_seed / name, prefix / name)
-        exclude = folder / ".git" / "info" / "exclude"
-        exclude.parent.mkdir(parents=True, exist_ok=True)
-        with exclude.open("a", encoding="utf-8") as ignored:
-            ignored.write("\n/.opencode/node_modules/\n/.opencode/package.json\n/.opencode/package-lock.json\n")
+        exclude_from_scan(folder, ".opencode/node_modules/", ".opencode/package.json", ".opencode/package-lock.json")
         env.update(XDG_CONFIG_HOME=str(config), XDG_DATA_HOME=str(space.home / ".local" / "share"),
                    XDG_CACHE_HOME=str(space.home / ".cache"), XDG_STATE_HOME=str(space.home / ".local" / "state"))
 

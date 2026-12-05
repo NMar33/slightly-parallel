@@ -53,6 +53,8 @@ def _write_seed(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
     (root / "vision_details").mkdir(exist_ok=True)
     (root / "projects").mkdir(exist_ok=True)
+    for code in ("alpha-labs", "beta-corp"):
+        (root / "projects" / code).mkdir(exist_ok=True)
 
     buf = io.StringIO()
     w = csv.writer(buf, quoting=csv.QUOTE_MINIMAL, lineterminator="\n")

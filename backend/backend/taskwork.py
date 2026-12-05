@@ -1,8 +1,8 @@
 """What the repository saw a task's turns do.
 
 A task is named in captured turns (``task_mentions``); those turns sit in
-sessions; and ``gitwork`` already attributes commits and uncommitted work to
-each turn. So "which files did this task touch" needs no new bookkeeping.
+sessions. Gitwork reads the commits, dirty paths and edit evidence captured
+for each turn.
 
 The span is the part worth getting right. A task is usually named once —
 the operator hands it over — and every turn after that is its work, until
@@ -24,12 +24,9 @@ This never replaces what the agent says. Evidence is the agent's account;
 this is the repository's. The two are shown side by side, and the difference
 is the part worth looking at.
 
-Each file says whether it was ``committed``. A commit belongs to the turn
-that made it, but the uncommitted working tree belongs to whoever dirtied
-it — and on a laptop running two sessions in one repository that is not
-always this task. So an uncommitted file is reported and never held against
-the agent: it is shown, and left out of what the agent is said to have
-missed.
+Each file says whether it was committed. An uncommitted file needs edit
+evidence from one of the task's turns. Competing claims stay outside the
+task's totals.
 """
 
 from __future__ import annotations
@@ -87,22 +84,20 @@ def _spans(rows: list[dict[str, Any]], task_id: str) -> dict[str, list[tuple[int
             str(r.get("task_id") or "")
         )
 
-    spans: dict[str, list[tuple[int, int]]] = {}
+    return _ranges_by_task(by_session).get(task_id, {})
+
+
+def _ranges_by_task(by_session):
+    spans = {}
     for sid, marks in by_session.items():
-        out: list[tuple[int, int]] = []
-        start: int | None = None
-        for turn in sorted(marks):
-            named = marks[turn]
-            if task_id in named:
-                if start is None:
-                    start = turn
-            elif start is not None:
-                out.append((start, turn - 1))
-                start = None
-        if start is not None:
-            out.append((start, LAST_TURN))
-        if out:
-            spans[sid] = out
+        active = {}
+        for turn, named in sorted(marks.items()):
+            for tid in active.keys() - named:
+                spans.setdefault(tid, {}).setdefault(sid, []).append((active.pop(tid), turn - 1))
+            for tid in named:
+                active.setdefault(tid, turn)
+        for tid, start in active.items():
+            spans.setdefault(tid, {}).setdefault(sid, []).append((start, LAST_TURN))
     return spans
 
 
@@ -111,25 +106,29 @@ def _with_done(store: ViewStore, task_id: str, spans: dict[str, list[tuple[int, 
     (donelib.py), and a span guessed from the mentions stops at the #done."""
     from . import donelib
 
-    for st in donelib.stretches_raw(store, task_id):
-        agent, lo, hi = st
+    for agent, lo, hi in donelib.stretches_raw(store, task_id):
+        bounds = []
         for s in store.query("SELECT id, turns_json FROM sessions WHERE agent_id = ?", (agent,)):
             try:
                 ns = [int(t.get("n") or 0) for t in json.loads(s.get("turns_json") or "[]")]
             except ValueError:
                 continue
-            if not ns:
-                continue
-            sid = str(s["id"])
-            ranges = [(a, hi if a <= hi < b else b) for a, b in spans.get(sid, [])]
-            if min(ns) <= hi and max(ns) >= lo:
-                ranges.append((lo, hi))
-            if ranges:
-                spans[sid] = ranges
+            if ns:
+                bounds.append((str(s["id"]), min(ns), max(ns)))
+        _apply_done(spans, lo, hi, bounds)
     return spans
 
 
-def task_work(store: ViewStore, task_id: str) -> dict[str, Any]:
+def _apply_done(spans, lo, hi, bounds):
+    for sid, first, last in bounds:
+        ranges = [(a, hi if a <= hi < b else b) for a, b in spans.get(sid, [])]
+        if first <= hi and last >= lo:
+            ranges.append((lo, hi))
+        if ranges:
+            spans[sid] = ranges
+
+
+def task_work(store: ViewStore, task_id: str, batch=None) -> dict[str, Any]:
     """``{files, commits, add, del, sessions, commit_list, signed, chat}`` —
     git's account of the task.
 
@@ -143,6 +142,7 @@ def task_work(store: ViewStore, task_id: str) -> dict[str, Any]:
                              "commit_list": [], "signed": 0, "chat": 0}
     per_path: dict[str, dict[str, Any]] = {}
     listed: dict[str, dict[str, Any]] = {}
+    owned_turns: dict[Path, set[tuple[Path, int]]] = {}
 
     def take(commit: dict[str, Any], how: str) -> None:
         sha = str(commit.get("sha") or "")[:7]
@@ -155,10 +155,10 @@ def task_work(store: ViewStore, task_id: str) -> dict[str, Any]:
             _add(per_path, str(f.get("path") or ""), int(f.get("add") or 0), int(f.get("del") or 0), committed=True)
 
     # The agent's word first: commits signed or linked for this task.
-    links = _links(store)
+    links = _links(store) if batch is None else batch.links
     mine_linked = {sha for sha, tasks in links.items() if task_id in tasks}
     others = {sha for sha, tasks in links.items() if task_id not in tasks}
-    for c in _repo_log(store, task_id):
+    for c in (_repo_log(store, task_id) if batch is None else batch.repo_log(task_id)):
         short = c.sha[:7]
         if task_id in c.tasks:
             take(c.as_dict(), "signed")
@@ -167,6 +167,227 @@ def task_work(store: ViewStore, task_id: str) -> dict[str, Any]:
         elif c.tasks:
             others.add(short)
 
+    if batch is None:
+        spans, session_rows = _work_sessions(store, task_id)
+    else:
+        spans, session_rows = batch.work_sessions(task_id), batch.sessions
+
+    for sid, ranges in spans.items():
+        row = session_rows.get(sid) or store.query_one("SELECT * FROM sessions WHERE id = ?", (sid,))
+        if row is None:
+            continue
+        try:
+            turns = json.loads(row.get("turns_json") or "[]") if batch is None else row["turns"]
+        except json.JSONDecodeError:
+            continue
+        chat = sessions.chat_path(store, str(row.get("agent_id") or ""))
+        if chat is None or not turns:
+            continue
+        repo = gitwork.repo_for_chat(chat)
+        if repo is None:
+            continue
+        owned = owned_turns.setdefault(repo, set())
+        for turn in turns:
+            n = as_int(turn.get("n"))
+            if any(lo <= n <= hi for lo, hi in ranges):
+                owned.add((chat, n))
+        try:
+            if batch is None:
+                work, _ = gitwork.session_work(chat, str(row.get("created_date") or ""),
+                                               str(row.get("end_time") or ""), turns)
+            else:
+                work = batch.session_work(sid, chat)
+        except Exception:  # noqa: BLE001 — git is best effort; evidence stands without it
+            continue
+        for turn, done in zip(turns, work):
+            n = as_int(turn.get("n"))
+            if done is None or not any(lo <= n <= hi for lo, hi in ranges):
+                continue
+            for commit in done.get("commits") or []:
+                sha = str(commit.get("sha") or "")[:7]
+                tasks = commit.get("tasks") or []
+                if tasks or sha in others:
+                    # Signed or linked: for this task it was taken above,
+                    # for another it is that task's, never this stretch's.
+                    continue
+                # Found by the chat: the chat's agent made it, unless the line says otherwise.
+                take({**commit, "agent": commit.get("agent") or str(row.get("agent_id") or "")}, "chat")
+    attributable, unattributed = _dirty_paths(store, owned_turns, batch)
+    for (_repo, path), item in attributable.items():
+        _add(per_path, path, item.add, item.deleted, committed=False)
+
+    if not listed and not per_path and not unattributed:
+        return {**empty, "sessions": len(spans)}
+    for rec in per_path.values():
+        dirty_add, dirty_del = rec.pop("_dirty")
+        rec["lines_add"] += dirty_add
+        rec["lines_del"] += dirty_del
+    files = sorted(
+        ({"path": p, **v} for p, v in per_path.items()),
+        key=lambda f: (-(f["lines_add"] + f["lines_del"]), f["path"]),
+    )[:MAX_FILES]
+    commit_list = sorted(listed.values(), key=lambda c: c["at"])
+    return {
+        "files": files,
+        **({"unattributed": [{"path": path} for path in sorted(unattributed)[:MAX_FILES]]} if unattributed else {}),
+        "commits": len(commit_list),
+        "add": sum(f["lines_add"] for f in files),
+        "del": sum(f["lines_del"] for f in files),
+        "sessions": len(spans),
+        "commit_list": commit_list,
+        "signed": sum(1 for c in commit_list if c["how"] in ("signed", "linked")),
+        "chat": sum(1 for c in commit_list if c["how"] == "chat"),
+    }
+
+
+def _dirty_paths(
+    store: ViewStore, owned: dict[Path, set[tuple[Path, int]]], batch=None,
+) -> tuple[dict[tuple[Path, str], gitwork.DirtyClaim], set[str]]:
+    """A tool edit outranks a tree observation that may have seen that edit."""
+    wanted: dict[Path, set[str]] = {}
+    claims: dict[tuple[Path, str], list[gitwork.DirtyClaim]] = {}
+    read: set[Path] = set()
+    for repo, turns in owned.items():
+        for chat in sorted({chat for chat, _turn in turns}):
+            read.add(chat)
+            source = gitwork.dirty_claims(chat, repo) if batch is None else batch.claims(chat, repo)
+            for path, entries in source.items():
+                claims.setdefault((repo, path), []).extend(entries)
+                if any((entry.chat, entry.turn) in turns for entry in entries):
+                    wanted.setdefault(repo, set()).add(path)
+    if not wanted:
+        return {}, set()
+    if batch is None:
+        for agent in store.agents():
+            cwd = agent.get("cwd")
+            chat = agent.get("_chat_path")
+            if not cwd or not chat or not Path(cwd).is_absolute() or Path(chat) in read:
+                continue
+            try:
+                folder = Path(cwd).resolve()
+            except (OSError, RuntimeError):
+                continue
+            if not any(folder.is_relative_to(repo) for repo in wanted):
+                continue
+            chat_path = Path(chat)
+            repo = gitwork.repo_for_chat(chat_path)
+            if repo is None or repo not in wanted:
+                continue
+            for path, entries in gitwork.dirty_claims(chat_path, repo, wanted[repo]).items():
+                claims.setdefault((repo, path), []).extend(entries)
+
+    else:
+        for repo, paths in wanted.items():
+            for path in paths:
+                claims[(repo, path)].extend(c for c in batch.competitors(repo).get(path, ()) if c.chat not in read)
+
+    mine, unknown = {}, set()
+    for (repo, path), entries in claims.items():
+        in_task = owned[repo]
+        own = [c for c in entries if (c.chat, c.turn) in in_task]
+        if not own:
+            continue
+        best = max(own, key=lambda c: (c.explicit, c.ended, c.order))
+        competing = [c for c in entries if (c.chat, c.turn) not in in_task and gitwork.same_uncommitted_work(best, c)]
+        if not best.explicit and any(c.explicit for c in competing):
+            continue
+        if any(c.explicit == best.explicit for c in competing):
+            unknown.add(path)
+        else:
+            mine[(repo, path)] = best
+    return mine, unknown
+
+
+def _filing_turns(row: dict[str, Any]) -> set[int]:
+    """The turns of a session where a task is named but not worked on: the
+    operator filed one (``#task``, ``#now-todo`` and the like — the work has
+    not started), or asked to undo a mistake (``#undo``: the agent lists
+    candidates by id). A task named there opens no stretch and closes none."""
+    try:
+        turns = json.loads(row.get("turns_json") or "[]")
+    except json.JSONDecodeError:
+        return set()
+    return _filing_numbers(turns)
+
+
+def _filing_numbers(turns):
+    out: set[int] = set()
+    for t in turns:
+        said = command_text(str(t.get("user") or ""))
+        command, _lane, column = sessions.task_command(said)
+        if command == "task" or (command == "now" and column != "doing") or _UNDO_RE.search(said):
+            out.add(int(t.get("n") or 0))
+    return out
+
+
+def _links(store: ViewStore) -> dict[str, set[str]]:
+    """sha (its first 7 hex, as every list here shows it) → the tasks an agent linked it to."""
+    out: dict[str, set[str]] = {}
+    for r in read_rows(store.data_root / LINKS_FILE):
+        sha = str(r.get("sha") or "").strip().lower()[:7]
+        if sha and r.get("task_id"):
+            out.setdefault(sha, set()).add(str(r["task_id"]))
+    return out
+
+
+def task_repos(store: ViewStore, task_id: str) -> list[Path]:
+    """Every repository a task's commits may be in (tk_d1d25a4d step 3,
+    note nt_258a7ed7 §3): its project's first, then those of the codes in its
+    ``projects``, of the projects it was moved from (its history's
+    ``project`` rows), and of the chats that named it (the git repository of
+    each chat's folder). Each once, by its resolved path."""
+    from .entitylib import project_codes
+    from .file_entries import project_repo
+    from .sessions import chat_path
+
+    row = store.query_one("SELECT project, projects FROM tasks_mutual WHERE id = ?", (task_id,))
+    if row is None:
+        return []
+    codes = [str(row.get("project") or ""), *project_codes(row.get("projects"))]
+    codes += [str(r.get("old_value") or "") for r in store.query(
+        "SELECT old_value FROM task_events_mutual WHERE task_id = ? AND field = 'project' ORDER BY timestamp",
+        (task_id,))]
+    repos: list[Path] = []
+    for code in dict.fromkeys(c for c in codes if c):
+        repo = project_repo(store, code)
+        if repo is not None:
+            repos.append(repo)
+    for r in store.query("SELECT DISTINCT agent_id FROM task_mentions WHERE task_id = ? ORDER BY agent_id", (task_id,)):
+        chat = chat_path(store, str(r.get("agent_id") or ""))
+        repo = gitwork.repo_for_chat(chat) if chat is not None else None
+        if repo is not None:
+            repos.append(repo)
+    out: dict[str, Path] = {}
+    for repo in repos:
+        try:
+            key = str(repo.resolve())
+        except OSError:
+            key = str(repo)
+        out.setdefault(key, repo)
+    return list(out.values())
+
+
+def task_repo_log(store: ViewStore, task_id: str, *, retry_once: bool = False) -> list[tuple[gitwork.Commit, Path]]:
+    """The commits of every repository of the task (task_repos), each read
+    once per HEAD, merged newest first; a commit in two of them (a clone)
+    once, with the first repository that has it."""
+    seen: dict[str, tuple[gitwork.Commit, Path]] = {}
+    for repo in task_repos(store, task_id):
+        try:
+            got = gitwork.commits(repo, retry_once=retry_once)
+        except Exception:  # noqa: BLE001 — git is best effort
+            continue
+        for c in got:
+            seen.setdefault(c.sha, (c, repo))
+    return sorted(seen.values(), key=lambda cr: cr[0].at, reverse=True)
+
+
+def _repo_log(store: ViewStore, task_id: str) -> list[gitwork.Commit]:
+    """The commits of the task's repositories (task_repo_log), newest first."""
+    return [c for c, _repo in task_repo_log(store, task_id, retry_once=True)]
+
+
+def _work_sessions(store: ViewStore, task_id: str):
     # The operator opens and closes a task's stretch: a message of theirs
     # that names the task, or the #now that started it. The next such
     # message naming another task closes it. An agent naming a task in its
@@ -233,144 +454,4 @@ def task_work(store: ViewStore, task_id: str) -> dict[str, Any]:
         sid: by_chat[str(row.get("agent_id") or "")] for sid, row in session_rows.items()
         if str(row.get("agent_id") or "") in by_chat and sid in named_in and held(row, by_chat[str(row.get("agent_id") or "")])})
 
-    for sid, ranges in spans.items():
-        row = session_rows.get(sid) or store.query_one("SELECT * FROM sessions WHERE id = ?", (sid,))
-        if row is None:
-            continue
-        try:
-            turns = json.loads(row.get("turns_json") or "[]")
-        except json.JSONDecodeError:
-            continue
-        chat = sessions.chat_path(store, str(row.get("agent_id") or ""))
-        if chat is None or not turns:
-            continue
-        try:
-            work, _ = gitwork.session_work(
-                chat, str(row.get("created_date") or ""),
-                str(row.get("end_time") or ""), turns,
-            )
-        except Exception:  # noqa: BLE001 — git is best effort; evidence stands without it
-            continue
-        for turn, done in zip(turns, work):
-            n = as_int(turn.get("n"))
-            if done is None or not any(lo <= n <= hi for lo, hi in ranges):
-                continue
-            for commit in done.get("commits") or []:
-                sha = str(commit.get("sha") or "")[:7]
-                tasks = commit.get("tasks") or []
-                if tasks or sha in others:
-                    # Signed or linked: for this task it was taken above,
-                    # for another it is that task's, never this stretch's.
-                    continue
-                # Found by the chat: the chat's agent made it, unless the line says otherwise.
-                take({**commit, "agent": commit.get("agent") or str(row.get("agent_id") or "")}, "chat")
-            for f in (done.get("uncommitted") or {}).get("paths") or []:
-                _add(per_path, str(f.get("path") or ""), int(f.get("add") or 0),
-                     int(f.get("del") or 0), committed=False)
-
-    if not listed and not per_path:
-        return {**empty, "sessions": len(spans)}
-    for rec in per_path.values():
-        dirty_add, dirty_del = rec.pop("_dirty")
-        rec["lines_add"] += dirty_add
-        rec["lines_del"] += dirty_del
-    files = sorted(
-        ({"path": p, **v} for p, v in per_path.items()),
-        key=lambda f: (-(f["lines_add"] + f["lines_del"]), f["path"]),
-    )[:MAX_FILES]
-    commit_list = sorted(listed.values(), key=lambda c: c["at"])
-    return {
-        "files": files,
-        "commits": len(commit_list),
-        "add": sum(f["lines_add"] for f in files),
-        "del": sum(f["lines_del"] for f in files),
-        "sessions": len(spans),
-        "commit_list": commit_list,
-        "signed": sum(1 for c in commit_list if c["how"] in ("signed", "linked")),
-        "chat": sum(1 for c in commit_list if c["how"] == "chat"),
-    }
-
-
-def _filing_turns(row: dict[str, Any]) -> set[int]:
-    """The turns of a session where a task is named but not worked on: the
-    operator filed one (``#task``, ``#now-todo`` and the like — the work has
-    not started), or asked to undo a mistake (``#undo``: the agent lists
-    candidates by id). A task named there opens no stretch and closes none."""
-    try:
-        turns = json.loads(row.get("turns_json") or "[]")
-    except json.JSONDecodeError:
-        return set()
-    out: set[int] = set()
-    for t in turns:
-        said = command_text(str(t.get("user") or ""))
-        command, _lane, column = sessions.task_command(said)
-        if command == "task" or (command == "now" and column != "doing") or _UNDO_RE.search(said):
-            out.add(int(t.get("n") or 0))
-    return out
-
-
-def _links(store: ViewStore) -> dict[str, set[str]]:
-    """sha (its first 7 hex, as every list here shows it) → the tasks an agent linked it to."""
-    out: dict[str, set[str]] = {}
-    for r in read_rows(store.data_root / LINKS_FILE):
-        sha = str(r.get("sha") or "").strip().lower()[:7]
-        if sha and r.get("task_id"):
-            out.setdefault(sha, set()).add(str(r["task_id"]))
-    return out
-
-
-def task_repos(store: ViewStore, task_id: str) -> list[Path]:
-    """Every repository a task's commits may be in (tk_d1d25a4d step 3,
-    note nt_258a7ed7 §3): its project's first, then those of the codes in its
-    ``projects``, of the projects it was moved from (its history's
-    ``project`` rows), and of the chats that named it (the git repository of
-    each chat's folder). Each once, by its resolved path."""
-    from .entitylib import project_codes
-    from .file_entries import project_repo
-    from .sessions import chat_path
-
-    row = store.query_one("SELECT project, projects FROM tasks_mutual WHERE id = ?", (task_id,))
-    if row is None:
-        return []
-    codes = [str(row.get("project") or ""), *project_codes(row.get("projects"))]
-    codes += [str(r.get("old_value") or "") for r in store.query(
-        "SELECT old_value FROM task_events_mutual WHERE task_id = ? AND field = 'project' ORDER BY timestamp",
-        (task_id,))]
-    repos: list[Path] = []
-    for code in dict.fromkeys(c for c in codes if c):
-        repo = project_repo(store, code)
-        if repo is not None:
-            repos.append(repo)
-    for r in store.query("SELECT DISTINCT agent_id FROM task_mentions WHERE task_id = ? ORDER BY agent_id", (task_id,)):
-        chat = chat_path(store, str(r.get("agent_id") or ""))
-        repo = gitwork.repo_for_chat(chat) if chat is not None else None
-        if repo is not None:
-            repos.append(repo)
-    out: dict[str, Path] = {}
-    for repo in repos:
-        try:
-            key = str(repo.resolve())
-        except OSError:
-            key = str(repo)
-        out.setdefault(key, repo)
-    return list(out.values())
-
-
-def task_repo_log(store: ViewStore, task_id: str) -> list[tuple[gitwork.Commit, Path]]:
-    """The commits of every repository of the task (task_repos), each read
-    once per HEAD, merged newest first; a commit in two of them (a clone)
-    once, with the first repository that has it."""
-    seen: dict[str, tuple[gitwork.Commit, Path]] = {}
-    for repo in task_repos(store, task_id):
-        try:
-            got = gitwork.commits(repo)
-        except Exception:  # noqa: BLE001 — git is best effort
-            continue
-        for c in got:
-            seen.setdefault(c.sha, (c, repo))
-    return sorted(seen.values(), key=lambda cr: cr[0].at, reverse=True)
-
-
-def _repo_log(store: ViewStore, task_id: str) -> list[gitwork.Commit]:
-    """The commits of the task's repositories (task_repo_log), newest first."""
-    return [c for c, _repo in task_repo_log(store, task_id)]
+    return spans, session_rows

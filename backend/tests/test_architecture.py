@@ -83,9 +83,11 @@ def _scan(client: TestClient, **over) -> dict:
 
 
 def _form(client: TestClient, status: int = 201, **over) -> dict:
+    if "trigger_id" not in over:
+        over["trigger_id"] = _scan(client, project=over.get("project", "alpha"))["metadata"]["id"]
     body = {
         "created_date": "2608-28", "created_time": "10:01", "project": "alpha",
-        "agent_id": "cc-a", "trigger_id": "",
+        "agent_id": "cc-a",
         "checked": [g for g in GROUPS if g != "does"],
         "changes": [{
             "op": "add", "type": "feature", "name": "rate-limited requests",
@@ -218,12 +220,15 @@ def test_state_screens_scans_and_folds_owes(client: TestClient) -> None:
           changes=[
               {"op": "remove", "type": "debt", "name": "no cap on keys"},
           ])
-    # a loose change, no scan behind it
-    _form(client, created_time="12:00", trigger_id="",
-          checked=[g for g in GROUPS if g != "holds"],
-          changes=[{"op": "change", "type": "tests", "name": "backend pytest",
-                    "path": ["tests"], "command": "pytest -q"}])
-
+    # Historical data: the feature previously accepted changes without a scan.
+    root = client.app.state.store.data_root
+    from backend.csvio import append_row
+    from backend.entities import ENTITIES
+    append_row(root / "architecture.csv", list(ENTITIES["architecture"].columns), {
+        "id": "ar_legacy", "project": "alpha", "op": "change", "type": "tests",
+        "name": "backend pytest", "created_date": "2608-28", "created_time": "12:00",
+    })
+    client.app.state.store.rebuild()
     state = client.get("/api/architecture/state", params={"project": "alpha"}).json()
     assert state["total_changes"] == 5
     by_id = {s["id"]: s for s in state["scans"]}
@@ -231,7 +236,8 @@ def test_state_screens_scans_and_folds_owes(client: TestClient) -> None:
     assert len(by_id[s1]["changes"]) == 3
     assert by_id[s1]["answered"] and by_id[s2]["answered"]
     assert "does" not in by_id[s1]["checked"] and "does" in by_id[s2]["checked"]
-    assert [c["name"] for c in state["loose"]] == ["backend pytest"]
+    assert [c["id"] for c in state["loose"]] == ["ar_legacy"]
+    assert all(c["id"] != "ar_legacy" for scan in state["scans"] for c in scan["changes"])
     # the debt was paid; the action still stands
     assert [o["name"] for o in state["owes"]] == ["restart the service"]
     types = {t["type"]: t["n"] for t in state["counts"]["types"]}
@@ -259,7 +265,8 @@ def test_state_is_empty_and_cheap_for_a_project_without_entries(client: TestClie
     assert again.status_code == 304
 
 
-def test_paths_are_not_checked_for_an_unregistered_project(client: TestClient) -> None:
+def test_paths_are_not_checked_for_an_unregistered_project(client: TestClient, root: Path) -> None:
+    (root / "projects" / "beta").mkdir()     # a project with no folder registered
     out = _form(client, project="beta", changes=[
         {"op": "add", "type": "feature", "name": "x", "path": ["anything/at/all.py"]}])
     assert out["posted"] == 2
@@ -296,3 +303,35 @@ def test_hook_architecture_due_once_per_scan_and_closed_by_any_row(root: Path) -
     _write_csv(root / "architecture.csv", ["id", "trigger_id"], [["ar_1", "sn_new"]])
     other = capture.TurnCapture(root, "alpha", "cc-other")
     assert other.open_turn("hi")["architecture_due"] is None
+
+
+def test_form_requires_a_scan(client):
+    result = _form(client, status=422, trigger_id=" ")
+    assert "scan" in result["detail"] and "trigger_id" in result["detail"]
+    assert client.get("/api/architecture").json()["architecture"] == []
+
+
+def test_scan_from_another_project_cannot_trigger_the_form(client, root):
+    (root / "projects" / "beta").mkdir()
+    sid = _scan(client, project="beta")["metadata"]["id"]
+    for trigger in (sid, "sn_unknown"):
+        result = _form(client, status=422, trigger_id=trigger)
+        assert trigger in result["detail"] and "alpha" in result["detail"]
+    assert client.get("/api/architecture").json()["architecture"] == []
+
+
+def test_keyed_form_replays_after_a_path_moves(root, repo):
+    def app():
+        return TestClient(create_app(data_root=root, watch=False, run_monitor=False))
+
+    with app() as client:
+        scan = _scan(client)["metadata"]["id"]
+        args = {"trigger_id": scan, "request_id": "file-change-retry"}
+        first = _form(client, **args)
+        assert first["posted"] == 2
+    (repo / "app/main.py").rename(repo / "app/renamed.py")
+    with app() as client:
+        replay = _form(client, status=200, **args)
+    assert replay["existing"] is True
+    assert replay["posted"] == 0 and replay["skipped"] == first["posted"]
+    assert replay["check_id"] == first["check_id"] and replay["ids"] == first["ids"]

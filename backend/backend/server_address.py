@@ -16,5 +16,11 @@ def server_port(env: Mapping[str, str], *, prefer_port: bool = False) -> str:
     return next((env[key] for key in PORT_ENVIRONMENT if env.get(key)), str(DEFAULT_PORT))
 
 
+def url_host(host: str) -> str:
+    """The host as it stands in a URL: an IPv6 address in brackets
+    (``::1`` -> ``[::1]``), once; any other host as it is."""
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
 def loopback_url(port: int | str = DEFAULT_PORT, *, host: str = DEFAULT_HOST) -> str:
-    return f"http://{host}:{port}"
+    return f"http://{url_host(host)}:{port}"

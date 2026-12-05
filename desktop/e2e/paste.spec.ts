@@ -179,23 +179,24 @@ test('a mouse selection writes to the clipboard only on explicit copy', async ({
       value: (text: string) => { state.copyWrites!.push(text); return write(text) },
     })
   })
-  const { start, end } = await page.locator('.aqua-screen .xterm-rows > div').evaluateAll((rows, labels) => {
-    const point = (label: string, col: number) => {
-      const row = rows.find((el) => el.textContent?.trim() === label)!
-      const host = row.closest<HTMLElement>('[data-cols]')!
-      const r = row.getBoundingClientRect()
-      return { x: r.left + (col + 0.2) * r.width / Number(host.dataset.cols), y: r.top + r.height / 2 }
-    }
-    return { start: point(labels[0], 0), end: point(labels[1], labels[1].length) }
-  }, [first, second] as const)
   const select = async () => {
     await toClipboard(app, 'original clipboard')
+    const { start, end } = await page.locator('.aqua-screen .xterm-rows > div').evaluateAll((rows, labels) => {
+      const point = (label: string, col: number) => {
+        const row = rows.find((el) => el.textContent?.trim() === label)!
+        const host = row.closest<HTMLElement>('[data-cols]')!
+        const r = row.getBoundingClientRect()
+        return { x: r.left + (col + 0.2) * r.width / Number(host.dataset.cols), y: r.top + r.height / 2 }
+      }
+      return { start: point(labels[0], 0), end: point(labels[1], labels[1].length) }
+    }, [first, second] as const)
     await page.mouse.move(start.x, start.y)
     await page.mouse.down()
     await page.mouse.move(end.x, end.y, { steps: 16 })
     expect(await clipboard()).toBe('original clipboard')
     await page.mouse.up()
     expect(await clipboard()).toBe('original clipboard')
+    return end
   }
   await select()
   await page.keyboard.press(MAC ? 'Meta+KeyC' : 'Control+Shift+KeyC')
@@ -205,7 +206,7 @@ test('a mouse selection writes to the clipboard only on explicit copy', async ({
   await expect.poll(async () => (await clipboard()).replace(/\n$/, '')).toBe(selected)
   const writes = await page.evaluate(() => (window as Window & { copyWrites?: string[] }).copyWrites ?? [])
   expect(writes.map((text) => text.replace(/\n$/, ''))).toEqual([selected])
-  await select()
+  const end = await select()
   await page.keyboard.down('Shift')
   await page.mouse.click(end.x, end.y, { button: 'right' })
   await page.keyboard.up('Shift')

@@ -19,19 +19,23 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import threading
 import time
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 import duckdb
 
+from . import request_profile
+from .file_safety import given_path
 from . import chatstore, membership_fold
 from .data_root import home_data_root, named_data_root
 from .entities import ENTITIES, LEDGERS, Entity
+from .hookshared import BOARD_LANES_FILE
 
 log = logging.getLogger("sp.db")
 
@@ -39,6 +43,13 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # A rebuild over this is named slow in the log (logbook.py has the request bar).
 SLOW_REBUILD_MS = 2000
+# A project move may update any of these alongside the task and its history.
+_TASK_LEDGERS = tuple(entry for entry in LEDGERS if entry[1] in {
+    "task_events.csv", "task_notes.csv", "task_evidence.csv", "story_requests.csv",
+    "story_images.csv", "milestone_tasks.csv", "task_topics.csv",
+})
+_TASK_SOURCES = {ENTITIES["task"].view: ENTITIES["task"].csv, **{view: csv for view, csv, _ in _TASK_LEDGERS}}
+
 
 
 #: The shipped test data: the end-to-end tests and the tools serve a copy of it.
@@ -304,6 +315,7 @@ FILE_SOURCES: tuple[str, ...] = (
     "marks.csv",        # the ★ (marklib.py)
     "done.csv",         # #done in a chat (donelib.py): statistics and analytics read it
     "now.csv",          # the #now cards the server wrote (nowlib.py): the task thread reads it
+    BOARD_LANES_FILE,   # operator lanes with or without cards
 )
 # Documents kept as numbered versions under a project (versioned.py).
 VERSIONED_KINDS: tuple[str, ...] = ("map",)
@@ -324,15 +336,57 @@ _TIME_BLOCKS_SQL = """CREATE OR REPLACE VIEW time_blocks AS
            duration_min AS agent_min, CAST(0 AS INTEGER) AS waiting_min
     FROM activity_mutual"""
 
+@dataclass(frozen=True)
+class _Publication:
+    revision: int
+    mtime: float
+    stamps: dict[str, float]
+    projects: list[ProjectFolder]
+    agents: list[dict[str, Any]] | None
+    errors: list[dict[str, str]]
+
+
+@dataclass
+class _PublishedRead:
+    cursor: duckdb.DuckDBPyConnection
+    metadata: _Publication
+    owners: int = 1
+
+
+class _ReadRequest:
+    def __init__(self, store: ViewStore):
+        self.store: ViewStore | None = store
+        self.lock = threading.Lock()
+        self.snapshot: _PublishedRead | None = None
+
+    def pinned(self, store: ViewStore) -> _PublishedRead:
+        if self.snapshot is None:
+            self.snapshot = store._pin_read()
+        return self.snapshot
+
+    def reset(self, *, end: bool = False) -> None:
+        with self.lock:
+            if end:
+                # Child tasks can inherit this ContextVar and outlive the
+                # request. Leave them neither a snapshot nor an old store.
+                self.store = None
+            if self.snapshot is not None:
+                self.snapshot.owners -= 1
+                if not self.snapshot.owners:
+                    self.snapshot.cursor.close()
+                self.snapshot = None
+
+
+_request_read: ContextVar[_ReadRequest | None] = ContextVar("view_read_request", default=None)
+
+
 class ViewStore:
     """Owns the DuckDB connection + a per-endpoint mtime hash.
 
-    Thread-safe. FastAPI is async but our queries are synchronous+fast; we
-    serialise access to the DuckDB connection with a re-entrant lock. A
-    rebuild never holds that lock while it works: it builds on a cursor of
-    its own, into staging tables, and swaps them in together at the end, so
-    a request waits for a swap, never for a parse — and sees every table of
-    one build, never a mix.
+    An HTTP request uses one DuckDB read transaction and the metadata of
+    that publication. SQL and row conversion run outside the shared lock.
+    A rebuild makes staging tables on its own cursor and publishes the
+    tables and their metadata together under the lock.
 
     A rebuild is incremental: a table is built again only when a file behind
     it changed (its time, size or inode — ``_file_sig``), and the tables
@@ -345,23 +399,20 @@ class ViewStore:
         self.data_root = Path(data_root) if data_root else default_data_root()
         self._lock = threading.RLock()
         self._con = self._connect()
+        self._con.execute("CREATE TABLE _sp_publication (revision BIGINT); INSERT INTO _sp_publication VALUES (0)")
+        # The reader factory never executes statements on its own connection.
+        self._reader = self._con.cursor()
+        self._published = _Publication(0, 0.0, {}, [], None, [])
+        self._publishing: _Publication | None = None
         # What each table was last built from, and the errors that build
         # recorded (kept, so a table not rebuilt still reports its damage).
         self._sigs: dict[str, tuple] = {}
         self._view_errors: dict[str, list[dict[str, str]]] = {}
-        # The derived rows the session tables were last written from.
-        self._derived_written: dict[str, list[tuple]] | None = None
-        self._view_mtime: float = 0.0
-        self._stamps: dict[str, float] = {}
-        self._projects: list[ProjectFolder] = []
-        self._agents_cache: list[dict[str, Any]] | None = None
         # What the last session derivation was built from — see _chats_signature.
         self._chats_sig: tuple | None = None
-        # What that derivation produced: the rows of every derived table,
-        # inserted on each build until a transcript moves (see _derive).
-        self._derived: dict[str, list[tuple]] | None = None
         # chat path → (its stat and settings, its sessions); see _derive.
         self._chat_cache: dict[str, tuple[tuple, list]] = {}
+        self.think_source_cache: dict[Path, tuple[tuple, list[dict[str, Any]]]] = {}
         # file path → the area its change is felt in; see _collect_stamps.
         self._area_memo: dict[str, str] = {}
         # The tables the build under way made (the ``__n`` copies the swap
@@ -371,20 +422,20 @@ class ViewStore:
         # The areas those tables belong to; a rebuilt table moves its area's
         # stamp even when no mtime grew (see _rebuild_inner).
         self._built_areas: set[str] = set()
+        self._rebuild_timings: request_profile.RebuildTimings | None = None
         # Per-version caches the chat pages keep (produced.posts,
         # task_mentions, marks): (view_mtime, value).
+        self._tab_relations: tuple[tuple, tuple] | None = None
+        self._terminal_recent_turns: tuple[tuple, dict[str, tuple[int, float]]] | None = None
         self._mentions_cache: tuple[float, dict[str, int]] | None = None
         self._marks_cache: tuple[float, dict[str, dict[str, int]]] | None = None
         self._posts_cache: tuple[float, dict[str, list[tuple[str, str, str]]]] | None = None
-        # Files that failed to load on the last rebuild — each one degraded
-        # to an empty view instead of an error. Surfaced by /api/health and
-        # /api/doctor so degradation is visible, never silent.
-        self.load_errors: list[dict[str, str]] = []
         # One build at a time, off the read lock — see rebuild().
         self._build_cv = threading.Condition()
         # Cached queries can continue during restore. Builds must close the
         # live source files first so Windows can rename their directories.
         self.source_files_lock = threading.Lock()
+        self.task_sources_lock = threading.Lock()
         self._building = False
         self._requested = 0
         self._completed = 0
@@ -506,8 +557,8 @@ class ViewStore:
                 # skills.jsonl and work.jsonl are appended by the hook after
                 # meta.json is written; each feeds a table of its own.
                 # usage.jsonl too: the chat viewer's turns carry it.
-                for name in ("meta.json", "skills.jsonl", "work.jsonl", "usage.jsonl"):
-                    for _p, _a, chat in chatstore.iter_chats(self.data_root, pf.code, has=name, sort=False):
+                for _p, _a, chat in chatstore.iter_chats(self.data_root, pf.code, sort=False):
+                    for name in ("meta.json", "skills.jsonl", "work.jsonl", "usage.jsonl"):
                         note(chat / name)
             # The architecture page: markdown versions under the project,
             # written by an MCP tool and by no CSV. Without them here, a new
@@ -572,6 +623,10 @@ class ViewStore:
         and a ``load_errors`` entry, and a catastrophic failure keeps the
         previous views serving. The dashboard degrades; it does not die.
         """
+        # A writer may have read the previous publication while validating
+        # its change. Its subsequent reads must pin the result of rebuild.
+        if (read := self._read_request()) is not None:
+            read.reset()
         with self._build_cv:
             self._requested += 1
             want = self._requested
@@ -605,11 +660,11 @@ class ViewStore:
             self._rebuild_inner()
         except Exception as exc:  # noqa: BLE001 — the store must survive anything
             log.exception("rebuild failed — keeping previous views")
-            with self._lock:
-                self.load_errors = [{
+            with request_profile.view_lock(self._lock):
+                self._published = replace(self._published, errors=[{
                     "file": str(self.data_root), "stage": "rebuild",
                     "error": f"{type(exc).__name__}: {exc}",
-                }]
+                }])
 
     @staticmethod
     def _file_sig(paths: Iterable[Path]) -> tuple:
@@ -648,84 +703,170 @@ class ViewStore:
             con.execute(f"CREATE OR REPLACE TABLE {name}__n AS {empty_sql}")
         con.execute(f"DROP VIEW IF EXISTS {v}")
 
+    def _commit_publication(
+        self, publication: _Publication, swaps: dict[str, str], *, aliases: bool = False,
+    ) -> None:
+        """Commit the catalog and its revision while holding the publication lock."""
+        self._con.execute("BEGIN TRANSACTION")
+        try:
+            for name, staged in swaps.items():
+                self._con.execute(f"DROP TABLE IF EXISTS {name}")
+                self._con.execute(f"ALTER TABLE {staged} RENAME TO {name}")
+            if aliases:
+                self._con.execute("CREATE OR REPLACE VIEW scans_mutual AS SELECT * FROM scans")
+                self._con.execute(_TIME_BLOCKS_SQL)
+            self._con.execute("UPDATE _sp_publication SET revision = ?", (publication.revision,))
+            # Readers can see COMMIT before it returns to Python.
+            self._publishing = publication
+            self._con.execute("COMMIT")
+            self._published = publication
+        except BaseException:
+            try:
+                self._con.execute("ROLLBACK")
+            except Exception:
+                log.exception("view swap: rollback failed")
+            raise
+        finally:
+            self._publishing = None
+
+    def _ledger_sql(self, path: Path, cols: tuple[str, ...]) -> tuple[str, str]:
+        empty = (
+            "SELECT " + ", ".join(f"CAST(NULL AS VARCHAR) AS {_q(c)}" for c in cols) + " WHERE FALSE"
+        )
+        present = set(_read_csv_header(path)) if path.exists() else set()
+        if not present:
+            return empty, empty
+        body = (
+            "SELECT " + ", ".join(_q(c) if c in present else f"CAST(NULL AS VARCHAR) AS {_q(c)}" for c in cols)
+            + " " + _from_clause(path)
+        )
+        return body, empty
+
+    def rebuild_tasks(self) -> None:
+        """Publish the durable task files without joining the transcript rebuild."""
+        if (read := self._read_request()) is not None:
+            read.reset()
+        ent = ENTITIES["task"]
+        sources = {name: self.data_root / csv for name, csv in _TASK_SOURCES.items()}
+        with self.task_sources_lock:
+            con = self._reader.cursor()
+            try:
+                while not self._publish_task_files(con, sources, ent):
+                    pass  # A concurrent file write moved the source while it was reading.
+            finally:
+                con.close()
+
+    def _publish_task_files(
+        self, con: duckdb.DuckDBPyConnection, sources: dict[str, Path], ent: Entity,
+    ) -> bool:
+        signatures = {name: self._file_sig((path,)) for name, path in sources.items()}
+        changed = {name for name, sig in signatures.items() if sig != self._sigs.get(name)}
+        staged = {name: f"{name}__task__n" for name in changed}
+        errors: dict[str, list[dict[str, str]]] = {name: [] for name in changed}
+        try:
+            if ent.view in changed:
+                path = sources[ent.view]
+                empty = _empty_entity_sql(ent)
+                sql = _entity_select(ent, path) if path.exists() else None
+                self._stage(con, f"{ent.view}__task", sql or empty, empty, path, errors[ent.view])
+            for name, _, cols in _TASK_LEDGERS:
+                if name in changed:
+                    path = sources[name]
+                    sql, empty = self._ledger_sql(path, cols)
+                    self._stage(con, f"{name}__task", sql, empty, path, errors[name])
+            with request_profile.view_lock(self._lock):
+                if any(self._file_sig((path,)) != signatures[name] for name, path in sources.items()):
+                    return False
+                old = self._published
+                # A document-only edit can also change the task answer.
+                stamp = max(time.time(), old.stamps.get("tasks", 0.0) + 1e-6)
+                replaced_files = {str(sources[name]) for name in changed}
+                publication = replace(
+                    old, revision=old.revision + 1, mtime=max(old.mtime + 1e-6, stamp),
+                    stamps={**old.stamps, "tasks": stamp},
+                    errors=[error for error in old.errors if error["file"] not in replaced_files]
+                    + [error for group in errors.values() for error in group],
+                )
+                self._commit_publication(publication, staged)
+                self._sigs.update({name: signatures[name] for name in changed})
+                self._view_errors.update(errors)
+                staged.clear()
+            return True
+        finally:
+            for name in staged.values():
+                con.execute(f"DROP TABLE IF EXISTS {name}")
+
     def _rebuild_inner(self) -> None:
         t0 = time.perf_counter()
         con = self._con.cursor()
         self._built = {}
         self._built_errors = {}
         try:
-            errors, projects, agents, derived, chats_sig, collected, stamps = self._build_views(con)
+            errors, projects, agents, chats_sig, collected, stamps = self._build_views(con)
         finally:
             con.close()
-        swaps = list(self._built)
 
-        with self._lock:
-            # The swap: every table this build made, at once — in one
-            # transaction, so a failure part way leaves the old tables and
-            # not some old, some new and one missing.
-            self._con.execute("BEGIN TRANSACTION")
-            try:
-                for name in swaps:
-                    self._con.execute(f"DROP TABLE IF EXISTS {name}")
-                    self._con.execute(f"ALTER TABLE {name}__n RENAME TO {name}")
-                self._con.execute("COMMIT")
-            except BaseException:
-                try:
-                    self._con.execute("ROLLBACK")
-                except Exception:
-                    log.exception("view swap: rollback failed")
-                raise
-            self._sigs.update({k: v for k, v in self._built.items() if v is not None})
-            self._view_errors.update(self._built_errors)
-            self._con.execute("CREATE OR REPLACE VIEW scans_mutual AS SELECT * FROM scans")
-            self._con.execute(_TIME_BLOCKS_SQL)
-            if derived is not None:
-                self._derived_written = derived
-            self._projects = projects
-            self._agents_cache = agents
-            self._derived = derived
-            rederived = chats_sig != self._chats_sig
+        with request_profile.view_lock(self._lock):
+            # An independent task publication can overtake transcript parsing.
+            # A staged task file is safe to install only if its signature is
+            # still the source's current signature.
+            swaps = dict.fromkeys(self._built)
+            for name, source in _TASK_SOURCES.items():
+                path = self.data_root / source
+                if name in swaps and name in self._sigs and self._built[name] != self._file_sig((path,)):
+                    del swaps[name]
+                if name not in swaps:
+                    # The planned errors can predate a task-only publication,
+                    # even when this rebuild staged no task table at all.
+                    current = self._view_errors.get(name, [])
+                    if [error for error in errors if error["file"] == str(path)] != current:
+                        errors = [error for error in errors if error["file"] != str(path)] + current
+            publication = self._next_publication(errors, projects, agents, chats_sig, collected, stamps)
+            # The rebuild request still completes and wakes its waiters. An
+            # unchanged catalog needs neither new aliases nor a new revision.
+            if not swaps and replace(publication, revision=self._published.revision) == self._published:
+                return
+            self._commit_publication(publication, {name: f"{name}__n" for name in swaps}, aliases=bool(swaps))
+            self._sigs.update({name: sig for name, sig in self._built.items() if sig is not None and name in swaps})
+            self._view_errors.update({name: self._built_errors[name] for name in swaps})
             self._chats_sig = chats_sig
-            self.load_errors = errors
-            # The stamp moves when a file did, and — never the same stamp
-            # twice for different tables — when the chats were re-derived
-            # with no mtime to show for it (a settings change). A rebuild
-            # that found nothing new keeps it: the browser reads the stamp
-            # to know whether to ask again, and every ETag hangs off it.
-            # A table rebuilt from a file whose mtime did not grow (a backup
-            # restored with its archived times, a file replaced by an older
-            # copy) moves the stamp too: the rows changed, and a stamp that
-            # stays would keep answering 304 over them.
-            rebuilt = self._built_areas
-            previous = self._view_mtime
-            fresh = collected or (0.0 if previous else time.time())
-            if fresh > previous:
-                self._view_mtime = fresh
-            elif rederived or rebuilt or not previous:
-                self._view_mtime = previous + 1e-6
-            stamp = self._view_mtime
-            # The same rule per area: a file moved, a table of the area was
-            # rebuilt, or the chats were re-derived without one.
-            for area, m in stamps.items():
-                was = self._stamps.get(area, 0.0)
-                if m > was:
-                    self._stamps[area] = m
-                elif area in rebuilt or (area == "chats" and rederived):
-                    self._stamps[area] = was + 1e-6
-                else:
-                    self._stamps.setdefault(area, was)
         if errors:
             log.warning("rebuild degraded: %d source(s) unreadable", len(errors))
         ms = int((time.perf_counter() - t0) * 1000)
         log.log(
             logging.WARNING if ms >= SLOW_REBUILD_MS else logging.INFO,
-            "views rebuilt: projects=%d tables=%d view_mtime=%.3f", len(projects), len(swaps), stamp,
+            "views rebuilt: projects=%d tables=%d view_mtime=%.3f", len(projects), len(swaps), publication.mtime,
             extra={"ms": ms, **({"why": "slow rebuild"} if ms >= SLOW_REBUILD_MS else {})},
         )
 
+    def _next_publication(
+        self, errors: list[dict[str, str]], projects: list[ProjectFolder],
+        agents: list[dict[str, Any]] | None, chats_sig: tuple | None,
+        collected: float, stamps: dict[str, float],
+    ) -> _Publication:
+        # Move an ETag when data changes without a greater file mtime
+        # (restores and settings changes), and keep it on a no-op rebuild.
+        old = self._published
+        rederived = chats_sig != self._chats_sig
+        rebuilt = self._built_areas
+        fresh = collected or (0.0 if old.mtime else time.time())
+        mtime = max(fresh, old.mtime)
+        if fresh <= old.mtime and (rederived or rebuilt or not old.mtime):
+            mtime += 1e-6
+        next_stamps = {}
+        for area, stamp in stamps.items():
+            previous = old.stamps.get(area, 0.0)
+            if stamp > previous:
+                next_stamps[area] = stamp
+            elif area in rebuilt or (area == "chats" and rederived):
+                next_stamps[area] = previous + 1e-6
+            else:
+                next_stamps[area] = previous
+        return _Publication(old.revision + 1, mtime, next_stamps, projects, agents, errors)
+
     def _build_views(self, con: duckdb.DuckDBPyConnection) -> tuple[
         list[dict[str, str]], list[ProjectFolder], list[dict[str, Any]] | None,
-        dict[str, list[tuple]] | None, tuple | None, float, dict[str, float],
+        tuple | None, float, dict[str, float],
     ]:
         """Every view and derived table on ``con``, which nobody reads yet."""
         errors: list[dict[str, str]] = []
@@ -808,21 +949,7 @@ class ViewStore:
             if self._sigs.get(view_name) == sig:
                 errors.extend(self._view_errors.get(view_name, []))
                 continue
-            empty_sql = (
-                "SELECT "
-                + ", ".join(f"CAST(NULL AS VARCHAR) AS {_q(c)}" for c in cols)
-                + " WHERE FALSE"
-            )
-            # Header-aware, like the entities: a column the schema grew
-            # after the file was written reads as NULL instead of
-            # sinking the whole view (and every row in it).
-            present = set(_read_csv_header(ledger_csv)) if ledger_csv.exists() else set()
-            full_sql = (
-                "SELECT " + ", ".join(
-                    _q(c) if c in present else f"CAST(NULL AS VARCHAR) AS {_q(c)}" for c in cols
-                )
-                + " " + _from_clause(ledger_csv)
-            ) if ledger_csv.exists() and present else empty_sql
+            full_sql, empty_sql = self._ledger_sql(ledger_csv, cols)
             view_errors = []
             self._stage(con, view_name, full_sql, empty_sql, ledger_csv, view_errors)
             errors.extend(view_errors)
@@ -848,35 +975,36 @@ class ViewStore:
         # milliseconds; the parse reads every chat log, so it runs on its
         # own signal and its rows are kept for the builds in between.
         chats_sig = self._chats_signature(projects)
-        with self._lock:
-            agents = self._agents_cache
-            derived = self._derived
-            old_sig = self._chats_sig
-        if chats_sig != old_sig or agents is None or derived is None:
+        agents = self._published.agents
+        old_sig = self._chats_sig
+        derived = None
+        if chats_sig != old_sig or agents is None or "sessions" not in self._sigs:
             try:
                 agents = self._load_agents(projects)
-                derived = self._derive(agents)
+                with request_profile.rebuild_stage(self, "derive"):
+                    derived = self._derive(agents)
             except Exception as exc:  # noqa: BLE001 — chat logs are foreign input
                 errors.append({"file": "chats", "stage": "sessions",
                                "error": f"{type(exc).__name__}: {exc}"})
                 log.exception("session derivation failed — keeping previous sessions")
                 chats_sig = old_sig
         # The session tables are written again only from new derived rows.
-        if derived is not self._derived_written or "sessions" not in self._sigs:
-            self._materialize_sessions(con, derived)
+        if derived is not None or "sessions" not in self._sigs:
+            with request_profile.rebuild_stage(self, "materialize"):
+                self._materialize_sessions(con, derived)
             for table in self._DERIVED_TABLES:
-                self._built[table], self._built_errors[table] = ("derived", id(derived)), []
+                self._built[table], self._built_errors[table] = ("derived", chats_sig), []
             self._built_areas.add("chats")
-        return errors, projects, agents, derived, chats_sig, collected, stamps
+        return errors, projects, agents, chats_sig, collected, stamps
 
     def _derive(self, agents: list[dict[str, Any]]) -> dict[str, list[tuple]]:
         """Everything the chat logs say, parsed once: the rows of every
         derived table, keyed by table. Pure Python and no connection, so it
-        runs off the lock; the result is inserted on every build until a
-        transcript moves."""
+        runs off the lock. A changed chat signature replaces the tables;
+        unchanged builds reuse the materialized tables."""
         from . import app_settings
         from . import turntimes
-        from .sessions import cluster as cluster_turns, derive_sessions
+        from .sessions import cluster as cluster_turns, derive_sessions, first_operator_turn
         from .skilllib import read_uses
 
         gap = int(app_settings.load(self.data_root).get("sessions.gap_minutes", 30))
@@ -891,22 +1019,15 @@ class ViewStore:
         # per chat. ``muted`` maps a chat to the first turn that acts.
         muted: dict[str, float] = {}
         for a in agents:
-            aid = str(a.get("agent_id") or "")
-            if a.get("helper") is True:
-                muted[aid] = math.inf
-            elif a.get("capture") == "import":
-                try:
-                    live = int(a.get("live_from") or 0)
-                except (TypeError, ValueError):
-                    live = 0
-                muted[aid] = live if live > 0 else math.inf
+            if first := first_operator_turn(a):
+                muted[str(a.get("agent_id") or "")] = first
 
         def acts(r: Any, k: dict[str, Any]) -> bool:
             return int(k.get("turn") or 0) >= muted.get(r.agent_id, 0)
         chats = []
         for a in agents:
-            chat_path = Path(a.get("_chat_path") or "")
-            if chat_path.exists():
+            chat_path = given_path(a.get("_chat_path"))
+            if chat_path is not None and chat_path.exists():
                 chats.append(
                     (str(a.get("project") or ""), str(a.get("agent_id") or ""), chat_path)
                 )
@@ -978,8 +1099,12 @@ class ViewStore:
             ],
             "think_tags": [
                 (k["kind"], k["project"], k["agent_id"], k["session_id"], k["turn"], k["at"],
-                 k["tasks"], k["creates"])
+                 k["tasks"], k["creates"], k["capture_order"])
                 for r in rows for k in r.think_tags if acts(r, k)
+            ],
+            "easy_tags": [
+                (k["agent_id"], k["session_id"], k["turn"], k["at"], k["marked"], k["tasks"], k["capture_order"])
+                for r in rows for k in r.easy_tags if acts(r, k)
             ],
             "skill_uses": [tuple(u) for u in read_uses(chats, rows)],
             "turn_prints": [
@@ -1011,6 +1136,7 @@ class ViewStore:
     #                 card when the agent answered without writing it.
     # think_tags    — turns tagged #think / #think-off; thinklib.py applies
     #                 the operator's think mark to the tasks they name.
+    # easy_tags     — turns that easychat.py uses to set or clear Easy marks.
     # skill_uses    — the skills that ran in each turn, from skills.jsonl
     #                 beside each chat; a use without a turn is placed in
     #                 its session by time.
@@ -1058,6 +1184,11 @@ class ViewStore:
         "think_tags": {
             "kind": "VARCHAR", "project": "VARCHAR", "agent_id": "VARCHAR", "session_id": "VARCHAR",
             "turn": "INTEGER", "at_ts": "VARCHAR", "tasks": "VARCHAR", "creates": "VARCHAR",
+            "capture_order": "BIGINT",
+        },
+        "easy_tags": {
+            "agent_id": "VARCHAR", "session_id": "VARCHAR", "turn": "INTEGER",
+            "at_ts": "VARCHAR", "marked": "BOOLEAN", "tasks": "VARCHAR", "capture_order": "BIGINT",
         },
         "skill_uses": {
             "project": "VARCHAR", "agent_id": "VARCHAR", "session_id": "VARCHAR",
@@ -1118,7 +1249,7 @@ class ViewStore:
             except OSError:
                 pass
 
-    def _load_agents(self, projects: Iterable[ProjectFolder]) -> list[dict[str, Any]]:
+    def _load_agents(self, projects: Iterable[ProjectFolder], *, agent: str = "") -> list[dict[str, Any]]:
         agents: list[dict[str, Any]] = []
         for pf in projects:
             if pf.chats_root is None:
@@ -1138,6 +1269,8 @@ class ViewStore:
                     continue
                 # Normalise + fill defaults so response models never explode.
                 obj.setdefault("agent_id", meta_path.parent.name)
+                if agent and str(obj["agent_id"] or "") != agent:
+                    continue
                 obj.setdefault("agent_name", obj["agent_id"])
                 obj.setdefault("chat_title", "")
                 obj.setdefault("tool", "")
@@ -1165,34 +1298,110 @@ class ViewStore:
     # Public read helpers
     # ------------------------------------------------------------------
 
+    @contextmanager
+    def read_request(self, *, share_snapshot: bool = False) -> Iterator[None]:
+        read = _ReadRequest(self)
+        parent = self._read_request() if share_snapshot else None
+        if parent is not None:
+            # Each scope ends independently. Serialize use of the shared cursor.
+            with parent.lock:
+                read.snapshot = parent.pinned(self)
+                read.snapshot.owners += 1
+                read.lock = parent.lock
+        token = _request_read.set(read)
+        try:
+            yield
+        finally:
+            _request_read.reset(token)
+            read.reset(end=True)
+
+    def _read_request(self) -> _ReadRequest | None:
+        read = _request_read.get()
+        return read if read is not None and read.store is self else None
+
+    def _pin_read(self) -> _PublishedRead:
+        while True:
+            before = self._published
+            cursor = self._reader.cursor()
+            keep = False
+            try:
+                cursor.execute("BEGIN TRANSACTION")
+                # The revision is a table read. It pins DuckDB's catalog
+                # even if a rebuild commits before the request's next query.
+                row = cursor.execute("SELECT revision FROM _sp_publication").fetchone()
+                if row is None:
+                    raise RuntimeError("missing ViewStore publication")
+                for publication in (before, self._publishing, self._published):
+                    if publication is not None and publication.revision == row[0]:
+                        keep = True
+                        return _PublishedRead(cursor, publication)
+                # More than one publication passed this reader. Retry with
+                # a fresh transaction rather than mixing catalog and metadata.
+            finally:
+                if not keep:
+                    cursor.close()
+
+    def _metadata(self) -> _Publication:
+        if (read := self._read_request()) is not None:
+            with request_profile.view_lock(read.lock):
+                if read.store is self:
+                    return read.pinned(self).metadata
+        return self._published
+
     @property
     def view_mtime(self) -> float:
-        return self._view_mtime
+        return self._metadata().mtime
 
     @property
     def stamps(self) -> dict[str, float]:
         """When each area last changed: chats, tasks, scans, rest."""
-        with self._lock:
-            return dict(self._stamps)
+        return self._metadata().stamps.copy()
 
     @property
     def projects(self) -> list[ProjectFolder]:
-        with self._lock:
-            return list(self._projects)
+        return list(self._metadata().projects)
 
     @property
     def scans_csv_path(self) -> Path:
         return self._scans_csv()
 
+    @property
+    def load_errors(self) -> list[dict[str, str]]:
+        return self._metadata().errors
+
+    def captured_agents(self, agent: str = "") -> list[dict[str, Any]]:
+        """Read chat metadata from disk independently of any staged rebuild."""
+        return self._load_agents(self._discover_projects(), agent=agent)
+
+    def agent_snapshot(self) -> list[dict[str, Any]]:
+        """Read-only reference to the last published agent list."""
+        return self._published.agents or []
+
     def agents(self) -> list[dict[str, Any]]:
-        with self._lock:
-            return list(self._agents_cache or [])
+        return list(self._metadata().agents or [])
+
+    @staticmethod
+    def _fetch(cursor: duckdb.DuckDBPyConnection, sql: str, params: tuple) -> tuple[list[str], list[tuple]]:
+        cur = cursor.execute(sql, params)
+        cols = [d[0] for d in cur.description] if cur.description else []
+        return cols, cur.fetchall()
+
+    def _read_rows(self, sql: str, params: tuple) -> tuple[list[str], list[tuple]]:
+        if (read := self._read_request()) is not None:
+            with request_profile.view_lock(read.lock):
+                if read.store is self:
+                    return self._fetch(read.pinned(self).cursor, sql, params)
+        cursor = self._reader.cursor()
+        try:
+            return self._fetch(cursor, sql, params)
+        finally:
+            cursor.close()
 
     def query(self, sql: str, params: tuple = ()) -> list[dict[str, Any]]:
-        with self._lock:
-            cur = self._con.execute(sql, params)
-            cols = [d[0] for d in cur.description] if cur.description else []
-            return [dict(zip(cols, row)) for row in cur.fetchall()]
+        cols, rows = self._read_rows(sql, params)
+        if (profile := request_profile.counts.get()) is not None:
+            profile.sql_rows += len(rows)
+        return [dict(zip(cols, row)) for row in rows]
 
     def query_one(self, sql: str, params: tuple = ()) -> dict[str, Any] | None:
         rows = self.query(sql, params)

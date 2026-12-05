@@ -22,21 +22,21 @@ from __future__ import annotations
 
 import json
 import threading
-import time
 from datetime import datetime
 from typing import Any
 
+from . import gitwork
 from . import donelib, taskwork
 from .db import ViewStore
 from .entities import is_done
+from .taskwork_batch import BoardWork
 
 ACTIVITY_DAYS = 91
 _cache: dict[str, tuple[Any, list[dict[str, Any]]]] = {}
-# A chat's turns and a task's git work outlive a rebuild: a new message
-# changes one chat, and only the tasks worked in it are counted again.
-_turns: dict[tuple[str, int], list[dict[str, Any]]] = {}
-_work: dict[tuple, dict[str, Any]] = {}
+# Only compact turn metadata survives a rebuild, keyed by the source content.
+_turns: dict[str, dict[tuple[str, str], list[dict[str, Any]]]] = {}
 _lock = threading.Lock()
+_root_locks: dict[str, Any] = {}
 
 
 def _iso(day: str, hm: str) -> str:
@@ -60,41 +60,43 @@ def task_rows(store: ViewStore) -> list[dict[str, Any]]:
     view = getattr(store, "view_mtime", None)
     stamp = (view, datetime.now().date().isoformat()) if view is not None else None
     with _lock:
+        root_lock = _root_locks.setdefault(key, threading.Lock())
+    with root_lock:
         hit = _cache.get(key)
         if hit and hit[0] == stamp and stamp is not None:
             return hit[1]
-        rows = _compute(store)
-        _cache[key] = (stamp, rows)
-        return rows
+        with gitwork.history_request() as history:
+            rows = _compute(store)
+            if history.complete:
+                _cache[key] = (stamp, rows)
+            return rows
 
 
 def _compute(store: ViewStore) -> list[dict[str, Any]]:
+    root = str(store.data_root)
+    cached_turns = _turns.setdefault(root, {})
     tasks = store.query(
-        "SELECT id, title, project, status, created_date, created_time, archived_at, tags, sprint_id, "
+        "SELECT id, title, project, projects, status, created_date, created_time, archived_at, tags, sprint_id, "
         "priority, assignee, impact, effort, agent_id, lane, due_date, remember FROM tasks_mutual")
-    named = {str(r["task_id"]) for r in store.query("SELECT DISTINCT task_id FROM task_mentions WHERE task_id LIKE 'tk_%'")}
-    sessions: dict[str, dict[str, Any]] = {}
-    for s in store.query("SELECT id, agent_id, created_date, chat_end_line, turns_json FROM sessions"):
-        key = (str(s["id"]), int(s.get("chat_end_line") or 0))
-        turns = _turns.get(key)
-        if turns is None:
+    metadata = store.query("SELECT id, agent_id, created_date, end_time, md5(turns_json) AS digest FROM sessions")
+    missing = [r["id"] for r in metadata if (r["id"], r["digest"]) not in cached_turns]
+    new_turns = {}
+    if missing:
+        for row in store.query("SELECT id, turns_json FROM sessions WHERE id IN (SELECT unnest(?))", (missing,)):
             try:
-                turns = json.loads(s.get("turns_json") or "[]")
+                turns = json.loads(row["turns_json"] or "[]")
             except ValueError:
                 turns = []
-            _turns[key] = turns
-        sessions[str(s["id"])] = {"agent": str(s["agent_id"] or ""), "day": str(s["created_date"] or ""),
-                                  "turns": turns, "end": key[1]}
-    # Every mention once, by session: a task's span needs the other tasks
-    # named in its chats (what closes it).
-    by_session: dict[str, list[dict[str, Any]]] = {}
-    task_sessions: dict[str, set[str]] = {}
-    for m in store.query("SELECT session_id, turn, task_id FROM task_mentions"):
-        by_session.setdefault(str(m["session_id"]), []).append(m)
-        task_sessions.setdefault(str(m["task_id"]), set()).add(str(m["session_id"]))
-    minute = int(time.time() // 60)
-    today_day = datetime.now().strftime("%y%m-%d")
-    fresh_work: dict[tuple, dict[str, Any]] = {}
+            filing = taskwork._filing_numbers(turns)
+            new_turns[row["id"]] = [{"n": t.get("n"), "at": t.get("at"), "filing": int(t.get("n") or 0) in filing}
+                                    for t in turns]
+    sessions = {}
+    for row in metadata:
+        sid, digest = row["id"], row["digest"]
+        turns = cached_turns.setdefault((sid, digest), new_turns.get(sid, []))
+        sessions[sid] = {**row, "agent": row["agent_id"], "day": row["created_date"], "turns": turns,
+                         "filing": {int(t["n"] or 0) for t in turns if t["filing"]}}
+    mentions = store.query("SELECT task_id, agent_id, session_id, turn, role, at_ts FROM task_mentions")
     events: dict[str, list[dict[str, Any]]] = {}
     for e in store.query(
             "SELECT task_id, timestamp, actor, field, old_value, new_value FROM task_events_mutual "
@@ -103,12 +105,14 @@ def _compute(store: ViewStore) -> list[dict[str, Any]]:
     # Chats a task was named in, and the days it was, for the activity strip.
     named_in: dict[str, set[str]] = {}
     days: dict[str, list[str]] = {}
-    for m in store.query("SELECT task_id, session_id, at_ts FROM task_mentions WHERE task_id LIKE 'tk_%'"):
+    for m in mentions:
         named_in.setdefault(str(m["task_id"]), set()).add(str(m["session_id"]))
         days.setdefault(str(m["task_id"]), []).append(str(m["at_ts"] or "")[:10])
     today = datetime.now().date()
-    closed_in_chat = {r["task_id"] for r in donelib.rows(store) if r.get("result") == "moved"}
-    exact = {r["task_id"] for r in donelib.rows(store) if r.get("result") in donelib.RESOLVED}
+    done_rows = donelib.rows(store)
+    closed_in_chat = {r["task_id"] for r in done_rows if r.get("result") == "moved"}
+    exact = {r["task_id"] for r in done_rows if r.get("result") in donelib.RESOLVED}
+    batch = BoardWork(store, tasks, sessions, mentions, events, done_rows)
 
     out: list[dict[str, Any]] = []
     for t in tasks:
@@ -137,9 +141,7 @@ def _compute(store: ViewStore) -> list[dict[str, Any]]:
             if 0 <= back < ACTIVITY_DAYS:
                 strip[ACTIVITY_DAYS - 1 - back] += 1
 
-        mentions = [m for sid in sorted(task_sessions.get(tid, ())) for m in by_session.get(sid, [])] \
-            if tid in named or tid in exact else []
-        spans = taskwork._with_done(store, tid, taskwork._spans(mentions, tid))
+        spans = batch.with_done(tid, batch.estimated.get(tid, {}).copy())
         messages = minutes = 0
         chats = 0
         agents: set[str] = set()
@@ -162,14 +164,11 @@ def _compute(store: ViewStore) -> list[dict[str, Any]]:
             if start and (not first or start < first):
                 first = start
         if spans:
-            # Git's account is the slow part: kept while the task's chats are
-            # unchanged; a chat of today is asked again once a minute.
-            wkey = (tid, tuple(sorted((sid, tuple(r), sessions.get(sid, {}).get("end", 0)) for sid, r in spans.items())),
-                    minute if any(sessions.get(sid, {}).get("day") == today_day for sid in spans) else 0)
-            work = _work.get(wkey) or taskwork.task_work(store, tid)
-            fresh_work[wkey] = work
+            detail = taskwork.task_work(store, tid, batch)
+            work = {"files": len(detail["files"]), "commits": detail["commits"],
+                    "add": detail["add"], "del": detail["del"]}
         else:
-            work = {"files": [], "commits": 0, "add": 0, "del": 0}
+            work = {"files": 0, "commits": 0, "add": 0, "del": 0}
 
         lead = _minutes(created, done_at) if created and done_at else None
         since = str(moves[-1]["timestamp"]) if moves else created
@@ -184,7 +183,7 @@ def _compute(store: ViewStore) -> list[dict[str, Any]]:
             "lead_hours": round(lead / 60, 2) if lead is not None and lead >= 0 else None,
             "work_hours": round(worked / 60, 2) if worked is not None and worked >= 0 else None,
             "messages": messages, "chats": chats, "minutes": minutes, "agents": sorted(agents),
-            "commits": work["commits"], "files": len(work["files"]), "add": work["add"], "del": work["del"],
+            "commits": work["commits"], "files": work["files"], "add": work["add"], "del": work["del"],
             # "#done" only when the last move to done was that #done: a task
             # reopened and closed again on the board was closed on the board.
             "closed": ("#done" if tid in closed_in_chat and any(
@@ -202,10 +201,8 @@ def _compute(store: ViewStore) -> list[dict[str, Any]]:
             "status_since": since, "moves": len(moves), "edits": edits,
             "named_in": len(named_in.get(tid, ())), "activity": strip,
         })
-    _work.clear()
-    _work.update(fresh_work)
-    live = {(sid, s["end"]) for sid, s in sessions.items()}
-    for k in [k for k in _turns if k not in live]:
-        del _turns[k]
+    live = {(sid, s["digest"]) for sid, s in sessions.items()}
+    for k in [k for k in cached_turns if k not in live]:
+        del cached_turns[k]
     out.sort(key=lambda r: (r["done_at"] or r["first"] or r["created"]), reverse=True)
     return out

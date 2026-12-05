@@ -74,6 +74,99 @@ def test_integrate_creates_agents_and_bridge(env) -> None:
     assert info["integrations"][0]["status"] == "fresh"
 
 
+def test_work_stamp_ignores_only_untracked_files_created_by_setup(env, tmp_path, monkeypatch) -> None:
+    import subprocess
+
+    from backend import gitwork
+    from backend.routers import setup as setup_router
+    from tests.conftest import git_env, git_repo
+    from tests.test_gitwork import _capture
+
+    client, data_root, project_dir = env
+    git_repo(project_dir)
+    excludes = tmp_path / "empty-git-excludes"
+    excludes.touch()
+    subprocess.run(["git", "config", "core.excludesFile", str(excludes)], cwd=project_dir, check=True)
+    subprocess.run(["git", "commit", "-qm", "Initial", "--allow-empty"],
+                   cwd=project_dir, check=True, env=git_env())
+    monkeypatch.setattr(setup_router, "CODEX_CONFIG_PATH", tmp_path / "codex-config.toml")
+    setup = _integrate(client, project_dir, write_codex_hooks=True, write_cursor_hooks=True, write_opencode_plugin=True)
+
+    editable = (".codex/rules.md", ".cursor/policy.md", ".opencode/plugin/own.js",
+                "docs/AGENTS.md", "src/new file.txt")
+    for name in editable:
+        path = project_dir / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("User work.\n", encoding="utf-8")
+
+    def status() -> bytes:
+        return subprocess.check_output(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+                                       cwd=project_dir)
+
+    before = status()
+    stamp = _capture.work_stamp(str(project_dir / "src"))
+    assert stamp is not None
+    assert {f["path"] for f in stamp["dirty"]["paths"]} == set(editable)
+    assert stamp["dirty"]["files"] == stamp["dirty"]["add"] == len(editable)
+    assert status() == before
+
+    # Existing chats already contain the full dirty tree in their stamps.
+    cap = _capture.TurnCapture(data_root, "my-app", "cc-1234")
+    cap.note_origin("claude-code", "full-session", str(project_dir / "src"))
+    paths = [Path(item["file"]) for item in setup["results"]]
+    generated = [path.relative_to(project_dir).as_posix() for path in paths if path.is_relative_to(project_dir)]
+    legacy = [{"path": name, "new": True, "add": 1, "del": 0} for name in (*generated, *editable)]
+    (cap.folder / "work.jsonl").write_text(json.dumps({
+        "turn": 1, "dirty": {"files": len(legacy), "add": len(legacy), "del": 0, "paths": legacy},
+    }) + "\n", encoding="utf-8")
+    work, _ = gitwork.session_work(cap.chat_path, "2609-01", "10:01", [{"n": 1, "at": "10:00"}])
+    assert work[0] is not None
+    assert work[0]["uncommitted"] == {
+        "files_n": len(editable), "add": len(editable), "del": 0,
+        "paths": [item for item in legacy if item["path"] in editable],
+    }
+
+    subprocess.run(["git", "add", "CLAUDE.md"], cwd=project_dir, check=True)
+    tracked = _capture.work_stamp(str(project_dir))
+    assert tracked is not None
+    assert {f["path"] for f in tracked["dirty"]["paths"]} == {*editable, "CLAUDE.md"}
+
+    def change_config(name, edit):
+        path = project_dir / name
+        obj = json.loads(path.read_text(encoding="utf-8"))
+        edit(obj)
+        path.write_text(json.dumps(obj), encoding="utf-8")
+
+    local_settings = project_dir / ".claude/settings.local.json"
+    setup_settings = local_settings.read_bytes()
+    change_config(".claude/settings.local.json", lambda obj: obj["statusLine"].update(command="echo own status"))
+    status_line = _capture.work_stamp(str(project_dir))
+    assert status_line is not None
+    assert ".claude/settings.local.json" in {f["path"] for f in status_line["dirty"]["paths"]}
+    local_settings.write_bytes(setup_settings)
+
+    change_config(".claude/settings.local.json", lambda obj: obj["hooks"]["Stop"][0]["hooks"].append(
+        {"type": "command", "command": "echo own work"}))
+    change_config(".mcp.json", lambda obj: obj["mcpServers"]["slightly-parallel"]["env"].update(EXTRA="owned"))
+    change_config("opencode.json", lambda obj: obj["permission"].update(edit="ask"))
+    change_config(".cursor/hooks.json", lambda obj: obj["hooks"]["stop"][0].update(command="echo own work"))
+    plugin = project_dir / ".opencode/plugin/slightly-parallel.js"
+    with plugin.open("a", encoding="utf-8") as stream:
+        stream.write("\nexport const own = 1;\n")
+    agents = project_dir / "AGENTS.md"
+    agents.write_text(agents.read_text(encoding="utf-8").replace(
+        END_MARK, "## Manual checklist\n\n- Keep the API stable.\n" + END_MARK), encoding="utf-8")
+    mixed = {".claude/settings.local.json", ".mcp.json", "opencode.json", ".cursor/hooks.json",
+             ".opencode/plugin/slightly-parallel.js", "AGENTS.md"}
+    current = _capture.work_stamp(str(project_dir))
+    assert current is not None
+    assert {f["path"] for f in current["dirty"]["paths"]} == {*editable, *mixed, "CLAUDE.md"}
+    work, _ = gitwork.session_work(cap.chat_path, "2609-01", "10:01", [{"n": 1, "at": "10:00"}])
+    assert work[0] is not None
+    assert {f["path"] for f in work[0]["uncommitted"]["paths"]} == {*editable, *mixed}
+
+
+
 def test_integrate_appends_without_touching_existing_content(env) -> None:
     client, _root, project_dir = env
     (project_dir / "AGENTS.md").write_text(
@@ -227,6 +320,22 @@ def test_codex_install_remove_and_foreign_guard(
     assert "osascript" in cfg.read_text(encoding="utf-8")
 
 
+def test_integrate_reports_legacy_codex_notify_alongside_project_hooks(env, tmp_path, monkeypatch):
+    from backend.routers import setup as setup_router
+
+    client, data_root, project_dir = env
+    cfg = tmp_path / "codex-config.toml"
+    monkeypatch.setattr(setup_router, "CODEX_CONFIG_PATH", cfg)
+    legacy = setup_router._codex_notify_line(data_root)
+    cfg.write_text(legacy + "\n", encoding="utf-8")
+    for dry_run in (True, False):
+        result = _integrate(client, project_dir, write_codex_hooks=True, dry_run=dry_run)
+        config = next(row for row in result["results"] if row["file"] == str(cfg))
+        assert config["notice"] == "Legacy Codex notify is still configured globally. Project hooks capture this folder when available."
+        assert legacy in cfg.read_text(encoding="utf-8")
+        assert (project_dir / ".codex" / "hooks.json").exists() != dry_run
+
+
 def test_adapter_verification_flags(env) -> None:
     client, data_root, _project_dir = env
     flags = client.get("/api/setup/info").json()["adapters"]
@@ -278,6 +387,108 @@ def test_disconnect_undoes_every_file_setup_wrote(env) -> None:
     assert not (project_dir / ".mcp.json").exists()
     info = client.get("/api/setup/info").json()
     assert all(i["project"] != "my-app" for i in info["integrations"])
+
+
+@pytest.mark.parametrize("before", [b"", b" \r\n\t", b"# User notes\r\nkeep this\nlast line",
+                                    b"@AGENTS.md\r\n", b"# User notes\n@AGENTS.md"])
+def test_disconnect_preserves_preexisting_claude_md(env, before: bytes) -> None:
+    client, _data, project_dir = env
+    path = project_dir / "CLAUDE.md"
+    path.write_bytes(before)
+    _integrate(client, project_dir)
+    if b"@AGENTS.md" in before:
+        assert path.read_bytes() == before
+    else:
+        assert b"@AGENTS.md" in path.read_bytes()
+    reply = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(project_dir)})
+    assert reply.status_code == 200, reply.text
+    assert path.is_file() and path.read_bytes() == before
+    assert reply.json()["claude_md"] == ("preserved" if b"@AGENTS.md" in before else "removed")
+
+
+def test_disconnect_removes_only_the_marked_claude_import(env) -> None:
+    client, _data, project_dir = env
+    path = project_dir / "CLAUDE.md"
+    before = b"# Existing notes\r\n"
+    path.write_bytes(before)
+    _integrate(client, project_dir)
+    user_import = b"\r\n@AGENTS.md"
+    path.write_bytes(path.read_bytes() + user_import)
+    reply = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(project_dir)})
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["claude_md"] == "preserved"
+    assert path.read_bytes() == before + user_import
+
+
+def test_disconnect_can_remove_claude_md_created_by_setup(env) -> None:
+    client, _data, project_dir = env
+    path = project_dir / "CLAUDE.md"
+    _integrate(client, project_dir)
+    assert path.is_file()
+    reply = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(project_dir)})
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["claude_md"] == "deleted"
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_disconnect_preserves_claude_bytes_when_it_links_to_agents(env, legacy: bool) -> None:
+    client, _data, project_dir = env
+    agents = project_dir / "AGENTS.md"
+    claude = project_dir / "CLAUDE.md"
+    before = b"# Existing notes\r\nkeep this\nlast line"
+    if legacy:
+        before += b"\n@AGENTS.md"
+    agents.write_bytes(before)
+    agents.chmod(0o640)
+    claude.symlink_to(agents.name)
+    mode = agents.stat().st_mode
+
+    setup = _integrate(client, project_dir)
+    bridge = next(row for row in setup["results"] if Path(row["file"]).name == "CLAUDE.md")
+    assert bridge["action"] == "unchanged"
+    assert claude.read_bytes().count(b"@AGENTS.md") == int(legacy)
+    _integrate(client, project_dir, notes="updated setup notes")
+    assert b"updated setup notes" in claude.read_bytes()
+    reply = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(project_dir)})
+    assert reply.status_code == 200, reply.text
+    assert reply.json()["claude_md"] == ("preserved" if legacy else "unchanged")
+    assert claude.is_symlink() and agents.stat().st_mode == mode
+    assert claude.read_bytes() == before
+
+
+def test_disconnect_preserves_shared_claude_bytes_with_global_rules(env) -> None:
+    client, data_root, project_dir = env
+    (data_root / "projects" / "my-app").mkdir(parents=True, exist_ok=True)
+    client.app.state.store.rebuild()
+    reply = client.post("/api/rules", json={"created_date": "2611-30", "created_time": "10:00",
+                                            "project": "my-app", "agent_id": "operator",
+                                            "rule_text": "Ask before installing anything"})
+    assert reply.is_success, reply.text
+    rule = reply.json().get("id") or reply.json()["metadata"]["id"]
+    assert client.post(f"/api/rules/{rule}/update", json={"auto": "yes", "actor": "operator"}).is_success
+
+    agents, claude = project_dir / "AGENTS.md", project_dir / "CLAUDE.md"
+    original = b"# Existing notes\r\nkeep this\nlast line"
+    agents.write_bytes(original)
+    claude.symlink_to(agents.name)
+    _integrate(client, project_dir)
+    assert b"<!-- sp:set all-rules -->" in claude.read_bytes()
+    assert client.get("/api/integrations/all-rules").json()["projects"][0]["status"] == "fresh"
+
+    shared_with_rules = claude.read_bytes()
+    saved_set = client.post("/api/sets", json={"name": "Manual set", "kind": "rule", "items": [rule]})
+    assert saved_set.is_success, saved_set.text
+    url = f"/api/sets/{saved_set.json()['id']}/integrate"
+    assert client.post(url, json={"project": "my-app"}).is_success
+    assert b"Manual set" in claude.read_bytes()
+    assert client.post(f"{url}/remove", json={"project": "my-app"}).is_success
+    assert claude.read_bytes() == shared_with_rules
+    assert client.post(url, json={"project": "my-app"}).is_success
+
+    reply = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(project_dir)})
+    assert reply.is_success, reply.text
+    assert claude.is_symlink() and claude.read_bytes() == original
 
 
 def test_disconnect_takes_out_the_sets_slightly_parallel_wrote(env) -> None:
@@ -512,7 +723,11 @@ def test_the_codex_mcp_block_never_makes_a_second_table(env) -> None:
     _integrate(client, project_dir, write_codex_hooks=True)
     assert cfg.read_text(encoding="utf-8") == quoted
     cfg.write_text("this is = = not toml", encoding="utf-8")
-    _integrate(client, project_dir, write_codex_hooks=True)
+    response = client.post("/api/setup/integrate", json={
+        "project_code": "my-app", "project_dir": str(project_dir), "write_codex_hooks": True,
+    })
+    assert response.status_code == 422
+    assert str(cfg) in response.json()["detail"]
     assert cfg.read_text(encoding="utf-8") == "this is = = not toml"
     cfg.unlink()
     _integrate(client, project_dir, write_codex_hooks=True)
@@ -579,3 +794,39 @@ def test_a_line_names_its_data_root_back_in_either_quotes(tmp_path: Path) -> Non
     assert _setup._hook_command("alpha", plain).count(f'"{_setup._arg(plain)}"') == 1
     for root in (plain, odd):
         assert _setup._data_root_of(_setup._statusline_base(root)) == _setup._arg(root)
+
+
+def test_existing_codex_and_claude_hooks_gain_role_events_without_changing_foreign_matchers(tmp_path):
+    from backend.integration_text import _upsert_hooks
+    from backend.routers.setup import ensure_statuslines
+
+    project = tmp_path / "code"
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "integrations.csv").write_text(f"project,path,statusline\na,{project},off\n", encoding="utf-8")
+    foreign = {"type": "command", "command": "echo mine"}
+    for folder, name in ((".codex", "hooks.json"), (".claude", "settings.local.json")):
+        path = project / folder / name
+        path.parent.mkdir(parents=True)
+        command = "python /repo/scripts/hooks/claude-code-capture.py"
+        settings = json.loads(_upsert_hooks("", command)[0])
+        settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"] = command + " --prompt"
+        settings["hooks"]["SessionStart"] = [
+            {"matcher": "startup", "hooks": [foreign]},
+            {"matcher": "compact", "hooks": [foreign, {"type": "command", "command": command + " --session"}, foreign]},
+            {"matcher": "clear", "hooks": [foreign]},
+        ]
+        path.write_text(json.dumps(settings), encoding="utf-8")
+    assert ensure_statuslines(root) == [str(project)]
+    for path in (project / ".codex/hooks.json", project / ".claude/settings.local.json"):
+        hooks = json.loads(path.read_text(encoding="utf-8"))["hooks"]
+        assert hooks["UserPromptSubmit"][0]["hooks"][0]["command"] == command + " --prompt"
+        matcher = "startup|compact|resume" if path.parent.name == ".codex" else "compact|resume"
+        assert hooks["SessionStart"] == [
+            {"matcher": "startup", "hooks": [foreign]},
+            {"matcher": "compact", "hooks": [foreign]},
+            {"matcher": matcher, "hooks": [{"type": "command", "command": command + " --session"}]},
+            {"matcher": "compact", "hooks": [foreign]},
+            {"matcher": "clear", "hooks": [foreign]},
+        ]
+    assert ensure_statuslines(root) == []

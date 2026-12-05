@@ -105,6 +105,10 @@ silenced, and the notice names only that one.
 | `#now-todo <text>` | Title the operator's message; the server files it, as written, in To do (also `-next`, `-backlog`, `-review`, `-parked`, `-done`, `-doing`); not started in this chat (section 4) |
 | `#think <tk_… or with #now / #task>` | Nothing to write — the server marks the task as the operator's to think through: never start, move or finish it; comment, note and ask instead (section 4) |
 | `#think-off <tk_…>` | Nothing to write — the server removes the think mark; with no task named, ask which |
+| `#easy <tk_…>` | The operator marks a task as clear enough for an agent to take on request. Without an id, list the available #easy tasks (section 4) |
+| `#easy-off <tk_…>` | The operator clears the mark and the claim on the named tasks (section 4) |
+| `#due <task or with #now / #task>` | Allow one scheduling update for the tasks this message names or creates (section 4) |
+| `#sudo` | The operator approves the full numbered task proposal in this chat (section 4) |
 | `#page` | Write the next version of the project's architecture page: architecture_material, then architecture_page (the skill keep-the-architecture-page) |
 | `#decision` | Log the decision just made (also offered on `decision_hint`) |
 | `#map` | Map the program: ask the operator first, then a helper agent calls map_material, then map_write (the skill map-the-program) |
@@ -127,7 +131,7 @@ silenced, and the notice names only that one.
 | `#done` | MCP tool task_done: say what moved and show doubtful IDs with their confirmation line, then your task_report line; next tasks only when the work is unfinished without them (the skill finish-a-task) |
 | `#entrypoint` | Nothing is made until the operator chooses the topic: entrypoint_ask {id, name}, show its `show` exactly as given; on their answer entrypoint_answer {number, name?}; then write the record (What, Where, How, State, Next), the ways in, one stop, shots of the ways that are up, the tasks' topic |
 | `#undo <what was the mistake>` | MCP tool undo_find, list the candidates by number, then undo_propose with the operator's numbers and show its confirm text (the skill undo-a-mistake) |
-| `#undo-yes` | The operator confirmed: MCP tool undo_apply. The server archives only on this reply right after your proposal |
+| `#undo-yes` | The operator confirmed: MCP tool undo_apply. The server archives or reverses the approved edits on this reply |
 | `#sp <what worries you>` | MCP tool checkup: say what works and what is a concern, in the fixed shape; with text, look into that too. Read freely; change nothing without the operator's yes (the skill sp-checkup) |
 | `#core-new <text>` | A new core of the program, the thing the text names: give it a short name, a type and the files you know; the server saves the message as its first note (MCP tool core_new; the skill keep-a-core) |
 | `#core-note <text>` | A note on a core: read `cores`, choose the matching core, add the message as typed with your one-line comment (core_note); if two match, ask the operator to choose by number first |
@@ -139,6 +143,7 @@ silenced, and the notice names only that one.
 | `#usage-warnings-on` | The hook answers: Claude Code shows the usage warnings under the replies of this chat again (Codex and OpenCode show none, and the hook says so). Add nothing |
 | `#usage-warnings-off` | The hook answers: Claude Code no longer shows the usage warnings in this chat; tokens are still recorded (Codex and OpenCode show none, and the hook says so). Add nothing |
 | `#usage-price` | Update the API prices the Usage page counts dollars with: say which pages you are going to, a helper agent reads them, then usage_prices_write (the skill update-usage-prices) |
+| `#ping <optional agent id and off>` | Toggle keep-alive for this chat, or enable it for the named agent. Add off to disable it. The hook names the target. |
 
 **Resolving `<id or text>`**: if it looks like an id (`sp_…`, `pb_…`), use it.
 Otherwise read the lens (`search`, or `GET /api/<lens>?project=…`), match
@@ -182,7 +187,10 @@ lens:
 Section 4 says what goes in each, per lens. `sp://schema` lists every
 lens with its names and columns. A name the lens does not have is refused,
 and the refusal lists the names it has. Do not send agent id, date or
-time: the tool stamps them. The project is this chat's home unless you name another of its projects: put `project` next to lens, never inside `fields`: `{"lens":"task","project":"<code>","fields":{…}}`.
+time: the tool stamps them. A project-scoped write defaults to the chat's
+home project. The chat must be a member of the project it writes to.
+In `write_entry`, put `project` next to lens, never inside `fields`.
+For example, `{"lens":"task","project":"<code>","fields":{…}}`.
 The answer's `where` says where the entry went.
 
 Two rules hold everywhere. The first field is one sentence: what happened,
@@ -255,14 +263,19 @@ Before you send it, read each sentence as the lead: is it clear with no chat his
 
 **Architecture** (`#architecture`). Keeps three things current, each only when out of date: the form for the last scan (`write_entry {lens: "architecture"}`, with the scan's id as `trigger_id`: eight groups, each checked or with its changes; written after every scan), the architecture page, and the map of the program. Call `architecture_status`: it says which are needed and why. The skill `update-the-architecture` holds the steps. `#page` and `#map` still do their one part.
 
-**Finishing a task — `task_report {id, summary}`.** Task status belongs to
+**Finishing a task — `task_report {id, summary, handover?}`.** Task status belongs to
 the operator: never change a task's `status` yourself (the two exceptions:
 a task the operator switched auto-manage on for, and dropping a card you
 made in the agent column with `done-archived`). When you believe a
 task is done, report it — `summary` is one line: what shipped. The server
 records your opinion (the operator sees a badge), moves the card to
 *review* only if the operator switched auto-manage on for that task, and
-answers with `evidence: true|false`. When evidence is wanted, the answer
+returns `handover_note_id` and `evidence: true|false`. A request to report
+on a task uses this same tool. In `handover`, use text fields `done`,
+`not_promised`, `evidence` and `questions` for the four parts of the
+report. The operator reads the note and the task's current evidence in
+Handovers. A revised report from the same agent updates the attached
+note, with its version history and comments. When evidence is wanted, the answer
 carries the operator's instructions verbatim — follow them with
 `task_evidence {id, items}`: each item is `{kind: "text", title, body}`
 (markdown) or `{kind: "image", title, data_base64, ext}` (a screenshot).
@@ -297,7 +310,7 @@ final in the pack's shape, then post the whole text with
 this version changed. Each post is the next version; the operator reads
 and compares them on the Storyboard. An unknown id is refused.
 
-**Agent task** (`#task <hint>`, `#now <text>`, `#now-todo <text>`). Only when the user writes one of them, with `write_entry {lens: "task"}`. `#task`: you write the task from the conversation, title and text, into the `agent` column for later. `#now`: the task this chat starts on, in `doing`; `#now-todo` (`-next`, `-backlog`, `-review`, `-parked`, `-done`) files it in that column, not started. A `#now` task's text is the operator's message as written, kept by the server: you send the title and tags only; a note of yours goes after it with `task_update {id, comment}`. `task_update` changes the title, text and day only of a task you created; on the operator's or another agent's, add a comment. `{lane}` after the tag names the board lane; the server sets it. `#think` marks a task as the operator's to think through: never start, move or finish it; comment and ask instead. Every commit you make for a task ends with `Task: tk_…` and `Agent: <your agent_id>`; a commit without it is linked with `task_commits`. The skill `write-a-task` holds the steps.
+**Agent task** (`#task <hint>`, `#now <text>`, `#now-todo <text>`). Only when the user writes one of them, with `write_entry {lens: "task"}`. `#task`: you write the task from the conversation, title and text, into the `agent` column for later. `#now`: the task this chat starts on, in `doing`; `#now-todo` (`-next`, `-backlog`, `-review`, `-parked`, `-done`) files it in that column, not started. A `#now` task's text is the operator's message as written, kept by the server: you send the title and tags only; a note of yours goes after it with `task_update {id, comment}`. `task_update` changes the title, text and day only of a task you created; on the operator's or another agent's, add a comment. `{lane}` after the tag names the board lane. Write the card immediately. A similar spelling leaves a choice on the card. An exact agent lane named by the operator moves onto the board. An agent can name a lane for its own card when the operator supplied none. `#think` marks a task as the operator's to think through: never start, move or finish it; comment and ask instead. Every commit you make for a task ends with `Task: tk_…` and `Agent: <your agent_id>`; a commit without it is linked with `task_commits`. The skill `write-a-task` holds the steps. With `#due`, call `task_due {turn, changes}` once in the granting turn, for cards that message names by ID or creates. Set only the requested due date, return date or repeat interval, then report the saved values.
 
 **Architecture page** (part of `#architecture`, and at the end of a `#scan`; `#page` still asks for it alone). One page per project: what it is, what it does now, what it is made of and what is owed, as claims with their evidence, for a team lead who was not in the chat. Call `architecture_material`: it returns the computed facts, the current page and the instructions. Write the next version with `architecture_page {text, note}`. The skill `keep-the-architecture-page` holds the steps.
 
@@ -372,7 +385,6 @@ or context is a version; `base` is the card's `rev` you read.
 card: write only what it asks for, on top of what is there. When the notice
 says this chat made a card in the last hour and the message is about the
 same thing, write into that card and fold the new one in with `merge`.
-`publish_attach` is the older name of the tool.
 
 **Marks on one message — `#pin`, `#carry`, `#carry-brief`, `#fork-later`.**
 Like `#important`, the tag is the whole act: the server marks the message
@@ -387,8 +399,8 @@ in that turn is `<agent_id>#<turn>/reply`.
   the capture hook gives it back to you whole, with your reply to it (the
   first 4,000 characters). Nothing to write.
 - `#carry-brief` — the message survives as a brief you write now:
-  `carry_brief {message, text}` (`message` as the notice names it; without
-  it, this chat's turn by `turn`). The brief is what the message says and
+  `carry_brief {message, text}` (`message` as the notice names it,
+  in the form `<agent_id>#<turn>` or `<agent_id>#<turn>/reply`). The brief is what the message says and
   the context needed to understand it after the chat is compacted: who
   asked, what for, what was decided — a few sentences, at most 4,000
   characters. When the operator marks a message this way by hand, the next
@@ -571,12 +583,15 @@ agent"): it says where things are and where the work stopped.
 
 ## 5. Reading
 
-Reading is open: the MCP readers and the HTTP `GET` routes both answer.
+Project reads through MCP and HTTP `GET` are open to any existing project.
+A project-scoped MCP reader defaults to the chat's home project.
+The scan, map and architecture material tools prepare a write and require
+membership in the target project.
 
 - `tasks {project?, status?}` — the board; `search {q}` — tasks,
   decisions and agents by text; `project {project}` — one project's bundle;
   `deck` — every running sprint block; `doctor` — the data-integrity report.
-- `sp://rules` — the active rules; `sp://schema` — every lens,
+- `sp://rules` — the active rules of the chat's home project; `sp://schema` — every lens,
   its fields and what is mutable; `sp://contract` — this file.
 - `GET /api/<entity>?project=<PROJECT>` — any ledger, filterable.
 - `GET /api/<entity>/{id}` — one entry with its text and fields.

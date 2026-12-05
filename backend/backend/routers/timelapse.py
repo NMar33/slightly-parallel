@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import itertools
 import json
-import subprocess
 from collections import Counter
 from datetime import datetime
 from pathlib import Path
@@ -24,7 +23,7 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 
 from .. import chatstore, memberships
 from ..db import ViewStore
-from ..gitwork import SAFE_GIT, git
+from ..gitwork import git
 from .deps import PROJECT_CODE_RE, etag_for, get_store, json_response, maybe_304, not_found
 
 router = APIRouter()
@@ -104,16 +103,10 @@ def _git_log(cwd: str, since: str, until: str) -> list[str] | None:
     """`git log --numstat`, or nothing at all. Never raises."""
     if not cwd or not (Path(cwd) / ".git").exists():
         return None
-    try:
-        out = subprocess.run(
-            ["git", *SAFE_GIT, "log", f"--since={since}", f"--until={until}",
-             "--numstat", "--date=format:%Y-%m-%dT%H:%M:%S",
-             "--pretty=format:C%H\t%ad"],
-            cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=GIT_LOG_TIMEOUT_S, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return out.stdout.splitlines() if out.returncode == 0 else None
+    out = git(Path(cwd), "log", f"--since={since}", f"--until={until}",
+              "--numstat", "--date=format:%Y-%m-%dT%H:%M:%S",
+              "--pretty=format:C%H\t%ad", timeout=GIT_LOG_TIMEOUT_S)
+    return out.splitlines() if out is not None else None
 
 
 # (folder, since, until, HEAD) → (detail, stats). The log of the whole span

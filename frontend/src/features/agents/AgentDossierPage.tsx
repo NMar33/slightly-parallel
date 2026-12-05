@@ -62,7 +62,7 @@ function Dossier({ d, sec, setSec }: { d: AgentPageData; sec: SectionId; setSec:
   const { open: openDrawer, drawer } = useDrawer()
   const { open: openTask, modal } = useTaskOpener(code)
   return (
-    <div className="flex flex-col gap-16 min-w-0">
+    <div className="agent-profile flex flex-col gap-16 min-w-0">
       <AgentDossier
         p={p}
         range={range}

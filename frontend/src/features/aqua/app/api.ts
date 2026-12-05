@@ -13,8 +13,10 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 
 import { getJson, postJson } from '../../../lib/getJson'
-import { useTerminals } from '../../../lib/terminal'
-import type { AquaSession, Group, Role } from './model'
+import { useTerminals, type TermSession } from '../../../lib/terminal'
+import { markNamed } from './tabs/facts'
+import { openWithTerminalLimit } from '../../../lib/terminalLimit'
+import type { AquaSession, Group, Role, TerminalCloseState } from './model'
 import { t } from '../../../i18n/scope/aqua'
 
 /** A route this server does not have: null, so the caller hides what needs it. */
@@ -32,6 +34,9 @@ export function useSessions() {
   return { sessions, loaded: !!q.data, canSleep }
 }
 
+export const readActionSessions = () =>
+  getJson<{ sessions: AquaSession[] }>('/api/terminal/sessions?fresh=true').then((d) => d.sessions ?? [])
+
 export function useGroups() {
   return useQuery({
     queryKey: ['terminal', 'groups'],
@@ -42,13 +47,42 @@ export function useGroups() {
 }
 
 export interface RestoreRow { id: string; label: string; project?: string }
-export interface RestoreResult { id: string; label: string; ok: boolean; error?: string }
+export interface RestoreResult {
+  id: string; label: string; ok: boolean; status?: 'restored' | 'waiting' | 'failed' | 'already_open'; error?: string
+}
 
-export function useRestoreNeeded() {
+export interface RestoreProgress { total: number; current: string; results: RestoreResult[] }
+const RESTORE_POLL_MS = 1_000
+
+export function useRestoreNeeded(running = false) {
   return useQuery({
     queryKey: ['terminal', 'restore'],
-    queryFn: ({ signal }) => getJson<{ needed: number; sessions: RestoreRow[] }>('/api/terminal/restore', signal).catch(absent),
+    queryFn: ({ signal }) => getJson<{ needed: number; sessions: RestoreRow[]; progress?: RestoreProgress | null }>('/api/terminal/restore', signal).catch(absent),
     staleTime: Infinity,
+    refetchInterval: (query) => running || query.state.data?.progress ? RESTORE_POLL_MS : false,
+    retry: false,
+  })
+}
+
+export interface ServiceStatus {
+  id: string
+  label: string
+  kind: 'codex' | 'server'
+  state: 'up' | 'down'
+  reason: string
+  terminal_fallback?: boolean
+  error?: string
+}
+
+const SERVICE_STATUS_POLL_MS = 15_000
+
+export function useServices(enabled: boolean) {
+  return useQuery({
+    queryKey: ['terminal', 'services'],
+    queryFn: ({ signal }) => getJson<{ services: ServiceStatus[] }>('/api/terminal/services', signal)
+      .then((data) => data.services, absent),
+    enabled,
+    refetchInterval: SERVICE_STATUS_POLL_MS,
     retry: false,
   })
 }
@@ -72,21 +106,65 @@ const failed = (what: string) => (e: unknown) => {
   return null
 }
 
+/** A failed write: its message, toasted unless the caller shows it itself. */
+const said = (quiet: boolean, what: string) => (e: unknown): string => {
+  if (!quiet) failed(what)(e)
+  return e instanceof Error ? e.message : String(e)
+}
+
 export function useAquaActions() {
   const qc = useQueryClient()
   const refresh = () => void qc.invalidateQueries({ queryKey: ['terminal'] })
   const sid = (id: string) => `/api/terminal/sessions/${encodeURIComponent(id)}`
   return {
     /** A new terminal, handed back (never shown in the app's drawer). */
-    open: async (req: { kind: 'shell' | 'resume' | 'start'; project?: string; cwd?: string; label?: string; command?: string; agent?: string; task_id?: string; role?: Role; group?: string }) => {
-      const d = await postJson<{ session: AquaSession }>('/api/terminal/sessions', { ...req, actor: 'operator' }).catch(failed(t('The terminal did not open')))
+    open: async (req: { kind: 'shell' | 'resume' | 'start'; project?: string; cwd?: string; label?: string; command?: string; agent?: string; task_id?: string; role?: Role; group?: string; expected_cwd?: string; resume_revision?: string }) => {
+      const d = await openWithTerminalLimit(req, () =>
+        postJson<{ session: AquaSession }>('/api/terminal/sessions', { ...req, actor: 'operator' }),
+      ).catch(failed(t('The terminal did not open')))
       refresh()
       return d?.session ?? null
     },
-    close: async (id: string) => { await postJson(`${sid(id)}/close`, { actor: 'operator' }).catch(failed(t('The terminal did not close'))); refresh() },
-    rename: async (id: string, label: string) => { await postJson(`${sid(id)}/rename`, { label, actor: 'operator' }).catch(failed(t('The terminal was not renamed'))); refresh() },
-    sleep: async (id: string) => { await postJson(`${sid(id)}/sleep`, { actor: 'operator' }).catch(failed(t('The chat did not go to sleep'))); refresh() },
-    wake: async (id: string) => { await postJson(`${sid(id)}/wake`, { actor: 'operator' }).catch(failed(t('The chat did not wake'))); refresh() },
+    /** Closes a terminal; the error, or null. `quiet`: no toast, the caller shows the error (the «Close unneeded» page). */
+    close: async (id: string, quiet = false, expected?: TerminalCloseState): Promise<string | null> => {
+      const error = await postJson(`${sid(id)}/close`, { actor: 'operator', expected }).then(() => null, said(quiet, t('The terminal did not close')))
+      refresh()
+      return error
+    },
+    rename: async (id: string, label: string) => {
+      const result = await postJson<{ session: { label: string } }>(`${sid(id)}/rename`, { label, actor: 'operator' })
+        .catch(failed(t('The terminal was not renamed')))
+      if (result) {
+        const key = ['terminal', 'sessions']
+        await qc.cancelQueries({ queryKey: key, exact: true })
+        qc.setQueryData<{ sessions: TermSession[] }>(key, (list) => list && ({
+          ...list, sessions: list.sessions.map((s) => s.id === id ? { ...s, label: result.session.label } : s),
+        }))
+        markNamed(id)
+      }
+      refresh()
+    },
+    /** Puts a chat to sleep; the error, or null. `quiet` as for close. */
+    sleep: async (id: string, quiet = false): Promise<string | null> => {
+      const error = await postJson(`${sid(id)}/sleep`, { actor: 'operator' }).then(() => null, said(quiet, t('The chat did not go to sleep')))
+      refresh()
+      return error
+    },
+    wake: async (id: string, expected?: { expected_agent: string; wake_revision: string; expected_cwd: string }, onFailure?: (reason: string) => void) => {
+      const result = await postJson<{ session: AquaSession }>(`${sid(id)}/wake`, { actor: 'operator', ...expected }).catch((error: unknown) => {
+        const reason = said(!!onFailure, t('The chat did not wake'))(error)
+        onFailure?.(reason)
+        return null
+      })
+      refresh()
+      return result?.session ?? null
+    },
+    resumeAgent: async (id: string, agent: string) => {
+      try {
+        return await postJson<{ status: 'restored' | 'waiting'; reason: string }>(
+          `${sid(id)}/resume-agent`, { actor: 'operator', agent })
+      } finally { refresh() }
+    },
     setGroup: async (id: string, group: string) => {
       const result = await postJson(`${sid(id)}/group`, { group, actor: 'operator' }).catch(failed(t('The chat did not move')))
       refresh()

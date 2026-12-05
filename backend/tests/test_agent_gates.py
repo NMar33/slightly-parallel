@@ -27,6 +27,9 @@ ROUTES = [
     ("/api/monitor/events/seen", {}, "Marking monitor events seen is the operator's"),
     ("/api/evidence-prompts", {"name": "n", "text": "t"}, "the evidence prompts is the operator's"),
     ("/api/evidence-prompts/ep_x/delete", {}, "the evidence prompts is the operator's"),
+    ("/api/tasks/lanes", {"op": "add", "project": "alpha", "lane": "ui"}, "choosing a board lane is the operator's"),
+    ("/api/tasks/lanes/promote", {"project": "alpha", "lane": "ui"}, "choosing a board lane is the operator's"),
+    ("/api/tasks/tk_x/lane-choice", {"lane": "ui"}, "choosing a board lane is the operator's"),
     ("/api/tasks/evidence/ev_x/delete", {}, "removing evidence is the operator's"),
     ("/api/skills", {"created_date": "2610-25", "created_time": "10:00", "project": "alpha", "l1": "x"},
      "skills come from #skill in a message or the Skills page"),
@@ -56,3 +59,33 @@ def test_the_terminal_gates_refuse_an_agent(client: TestClient, monkeypatch) -> 
         for who in ("agent_id", "actor"):
             r = client.post(route, json={"text": "x", "label": "x", who: AGENT})
             assert r.status_code == AGENT_REFUSED and f"{what} is the operator's" in r.json()["detail"], (route, who, r.text)
+
+
+def test_an_agent_archiving_a_kept_rule_is_refused_and_changes_no_file(client: TestClient) -> None:
+    """A real rule, kept from the operator's #rule message: an agent's archive
+    (the terminal card's own body, written as an agent) is refused and leaves
+    every file of the data root as it was; the operator's same write goes
+    through, so the refusal is the gate and not a missing rule."""
+    from pathlib import Path
+
+    from backend import keeplib
+    from tests.conftest import make_chat
+    from tests.refusals import changed, snapshot
+
+    root = Path(client.app.state.store.data_root)
+    make_chat(root, "ALPHA", "alpha-lead-2608-01", [("2026-09-01T10:00:00", "#rule Never deploy on your own.", "ok")])
+    client.app.state.store.rebuild()
+    rid = keeplib.keep_id("rule", "ALPHA", "alpha-lead-2608-01", 1)
+    assert client.get(f"/api/rules/{rid}").json()["metadata"]["status"] == "active"
+
+    before = snapshot(root)
+    for who in ("agent_id", "actor"):
+        r = client.post(f"/api/rules/{rid}/update", json={"status": "archived", who: AGENT})
+        assert 400 <= r.status_code < 500, (who, r.status_code, r.text)
+        assert r.status_code == AGENT_REFUSED and "a rule is the operator's own #rule message" in r.json()["detail"], r.text
+    assert changed(before, snapshot(root)) == []
+    assert client.get(f"/api/rules/{rid}").json()["metadata"]["status"] == "active"
+
+    r = client.post(f"/api/rules/{rid}/update", json={"status": "archived", "actor": "operator"})
+    assert r.status_code == 200, r.text
+    assert client.get(f"/api/rules/{rid}").json()["metadata"]["status"] == "archived"

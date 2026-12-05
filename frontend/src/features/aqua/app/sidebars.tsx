@@ -1,3 +1,4 @@
+import { PingMark } from './PingMark'
 /**
  * SP Aqua's two sidebars.
  *
@@ -46,7 +47,7 @@ export function LeftSidebar({ workspaces, ws, active, canSleep, onChat, onWs, on
     <div key={s.id} className="group flex items-center">
       <button type="button" data-nodrag className="aq-row h-[24px] pl-20 pr-6 min-w-0 flex-1" aria-current={s.id === active} onClick={() => onChat(s.id)}
         style={{ opacity: isAsleep(s) ? 0.65 : 1 }}>
-        <Dot s={s} /><span className="truncate flex-1">{s.label}</span>
+        <Dot s={s} /><span className="truncate flex-1">{s.label}</span><PingMark sessions={[s]} />
       </button>
       {canSleep && s.state !== 'ended' && (
         <button type="button" data-nodrag className="aq-btn icon shrink-0 opacity-0 group-hover:opacity-100 focus:opacity-100"
@@ -72,6 +73,7 @@ export function LeftSidebar({ workspaces, ws, active, canSleep, onChat, onWs, on
                   <Swatch w={w} />
                   <b className="truncate flex-1" style={{ color: 'var(--text-primary)' }}>{w.name}</b>
                   {w.kind === 'group' && <span className="aq-chip">{t('group')}</span>}
+                  <PingMark sessions={chats} count />
                   {waiting > 0 && <span className="w-[6px] h-[6px] rounded-full shrink-0" style={{ background: 'var(--status-amber)' }} aria-label={t('your turn')} />}
                   <span className="font-mono text-10 aq-ink3">{chats.length}</span>
                 </button>
@@ -376,7 +378,7 @@ function Branches({ agentId, workspaces, onChat, onResume, onFork }: {
   )
 }
 
-const STATS: Shown[] = ['working', 'waiting', 'idle', 'asleep', 'ended']
+const STATS: Shown[] = ['working', 'waiting', 'idle', 'asleep', 'ended', 'unknown']
 
 function Stats({ workspaces }: { workspaces: Workspace[] }) {
   const live = workspaces.filter((w) => w.sessions.length > 0)

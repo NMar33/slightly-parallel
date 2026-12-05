@@ -7,6 +7,7 @@
  * money anywhere.
  */
 
+import { persistPref } from '../../lib/uiPrefs'
 import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Gauge } from 'lucide-react'
@@ -17,6 +18,8 @@ import { Segmented } from '../../components/Segmented'
 import { StatTile, StatTiles } from '../../components/StatTile'
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/states'
 import { Button } from '../../components/primitives'
+import { SubscriptionPrices } from './SubscriptionPrices'
+import { ModelOutcomes } from './ModelOutcomes'
 import { LimitsAnalysis } from './LimitsAnalysis'
 import { TH } from '../../components/ui'
 import { useTaskOpener } from '../agents/parts'
@@ -81,6 +84,8 @@ export function UsagePage() {
           onRetry={() => void live.refetch()} hideDismiss />
       )}
       {limits ? <LimitsBlock limits={limits} now={now} codexPoll={codexPoll} onRefresh={() => refreshLimits().then((r) => { if (r.refreshed) setTimeout(() => void live.refetch(), POLLED_LIMITS_REFETCH_DELAY_MS) })} /> : null}
+      <SubscriptionPrices limits={limits} />
+      <ModelOutcomes project={project} range={range} />
       {q.isError && <ErrorBanner title={t('Could not load the usage.')} message={q.error instanceof Error ? q.error.message : String(q.error)} onRetry={() => void q.refetch()} hideDismiss />}
       {q.isLoading && <LoadingSkeleton variant="card" count={2} label={t('Loading the usage')} />}
       {q.data && (
@@ -305,8 +310,8 @@ function Body({ data, project, now }: { data: UsageSummary; project: string; now
   const tasks = useMemo(() => data.tasks.filter((tk) => matchesTask(tk, filter)), [data.tasks, filter])
   const [unit, setUnit] = useState<Unit>(() => remembered(UNIT_KEY, ['tokens', 'money'] as const, 'tokens'))
   const [slice, setSlice] = useState<Slice>(() => remembered(SLICE_KEY, ['tool', 'task', 'chat', 'cause'] as const, 'tool'))
-  const pickUnit = (v: Unit) => { setUnit(v); remember(UNIT_KEY, v) }
-  const pickSlice = (v: Slice) => { setSlice(v); remember(SLICE_KEY, v) }
+  const pickUnit = (v: Unit) => { setUnit(v); persistPref(UNIT_KEY, v) }
+  const pickSlice = (v: Slice) => { setSlice(v); persistPref(SLICE_KEY, v) }
 
   if (empty) {
     return (
@@ -377,6 +382,7 @@ const MIN_USUAL_DAYS = 3
 
 function Totals({ data, now }: { data: UsageSummary; now: Date }) {
   const tot = data.totals
+  const keepAlive = data.keep_alive
   const range = data.range
   const usual = data.usual && data.usual.days_used > 0 ? data.usual : null
   const versus = !!usual && usual.days_used >= MIN_USUAL_DAYS
@@ -395,6 +401,15 @@ function Totals({ data, now }: { data: UsageSummary; now: Date }) {
           sub={usual && usual.share != null ? t('usual {pct}', { pct: sharePct(usual.share) }) : undefined} />
         <StatTile label={t('turns')} value={tot.turns.toLocaleString(locale())} sub={tn(tot.chats, '{n} chat', '{n} chats')} />
       </StatTiles>
+      {!!keepAlive?.turns && (
+        <p className="flex flex-wrap items-baseline gap-x-8 gap-y-2 text-12 text-secondary">
+          <span className="font-medium text-primary">{t('Keep-alive')}</span>
+          <span>{tn(keepAlive.turns, '{n} turn', '{n} turns')}</span>
+          <span title={exactTokens(keepAlive.new + keepAlive.output)}>{formatTokens(keepAlive.new + keepAlive.output)} {t('new + output')}</span>
+          <span title={exactTokens(keepAlive.cache)}>{formatTokens(keepAlive.cache)} {t('cache')}</span>
+          {keepAlive.cost_usd != null && <span>{dollars(keepAlive.cost_usd)}</span>}
+        </p>
+      )}
     </section>
   )
 }
@@ -553,11 +568,6 @@ function remembered<T extends string>(key: string, known: readonly T[], fallback
     return known.includes(got as T) ? (got as T) : fallback
   } catch { return fallback }
 }
-
-function remember(key: string, value: string): void {
-  try { localStorage.setItem(key, value) } catch { /* the choice lasts this visit */ }
-}
-
 
 /** A row with no price at all draws dashes: not $0. */
 const noPrice = (u: UsageCounts) => (u.cost_usd ?? 0) === 0 && ((u.unpriced ?? 0) > 0 || u.cost == null)

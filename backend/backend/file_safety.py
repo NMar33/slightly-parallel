@@ -22,21 +22,20 @@ the moment Windows refuses a replace.
 from __future__ import annotations
 
 import copy
+import errno
 import json
 import logging
 import os
 import tempfile
-import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterator, Union
+from typing import Any, Callable, Iterator, TypeVar, Union
 
 # ``os.replace``, patient on Windows, and the one-try lock: the capture hook
 # replaces and locks files the same way, so the one copy is in hookshared.py.
-from .hookshared import fcntl, msvcrt, replace_file
-from .hookshared import try_lock as _try_lock
-from .hookshared import unlock as _unlock
+from . import hookshared, request_profile
+from .hookshared import lock_path, replace_file
 
 
 __all__ = [
@@ -55,8 +54,10 @@ __all__ = [
 PathLike = Union[str, os.PathLike]
 
 READ_RETRY_DELAY_S = 0.01
+WINDOWS_READ_MAX_ATTEMPTS = 20
 FILE_LOCK_TIMEOUT_S = 5.0
 FILE_LOCK_POLL_INTERVAL_S = 0.01
+_ReadResult = TypeVar("_ReadResult")
 
 
 class FileSafetyError(OSError):
@@ -81,6 +82,7 @@ def atomic_write(
     encoding: str = "utf-8",
     mode: int = 0o644,
     fsync: bool = True,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     """Atomically write ``content`` to ``path``.
 
@@ -90,7 +92,8 @@ def atomic_write(
     partial write.
 
     ``fsync=True`` guarantees durability on power-loss; disable for tests
-    that hammer the filesystem.
+    that hammer the filesystem. If supplied, ``before_replace`` may raise
+    to discard the staged file before any replace attempt.
     """
     p = Path(path)
     parent = p.parent
@@ -116,7 +119,10 @@ def atomic_write(
             if fsync and DURABLE:
                 os.fsync(f.fileno())
         os.chmod(tmp_path, mode)
-        replace_file(tmp_path, str(p))
+        if before_replace is None:
+            replace_file(tmp_path, str(p))
+        else:
+            replace_file(tmp_path, str(p), before_replace=before_replace)
     except BaseException:
         # cleanup the temp on any failure (including KeyboardInterrupt)
         try:
@@ -126,10 +132,11 @@ def atomic_write(
         raise
 
 
-def write_in_place(path: PathLike, text: str) -> None:
+def write_in_place(path: PathLike, text: str | bytes, *, before_replace: Callable[[], None] | None = None) -> None:
     """Write a file of the operator's (AGENTS.md, CLAUDE.md, a tool's
     settings) atomically and as it stands: through a symlink to the file it
-    names, and with the file's own permissions.
+    names, and with the file's own permissions. Pass bytes to keep line
+    endings exactly as provided.
 
     A plain ``atomic_write`` renames a new file over the path. Where
     CLAUDE.md is a link to AGENTS.md, that replaced the link with a copy,
@@ -141,6 +148,9 @@ def write_in_place(path: PathLike, text: str) -> None:
         mode = target.stat().st_mode & 0o7777
     except OSError:
         mode = 0o644
+    if isinstance(text, bytes):
+        atomic_write(target, text, mode=mode, before_replace=before_replace)
+        return
     # The file's own line ends: text read in Python came in with \n, and a
     # CRLF file written back as LF showed every line changed in git.
     try:
@@ -150,7 +160,7 @@ def write_in_place(path: PathLike, text: str) -> None:
         crlf = False
     if crlf:
         text = text.replace("\r\n", "\n").replace("\n", "\r\n")
-    atomic_write(target, text, mode=mode)
+    atomic_write(target, text, mode=mode, before_replace=before_replace)
 
 
 def atomic_write_json(
@@ -174,6 +184,23 @@ def atomic_write_json(
 # ---------------------------------------------------------------------------
 
 
+def read_with_windows_retry(read: Callable[[], _ReadResult]) -> _ReadResult:
+    """Retry a Windows sharing denial, sleeping at most 190 ms in total.
+
+    Python's Windows CRT may report a sharing violation as EACCES without
+    a native error code. A persistent access denial still reaches the caller.
+    """
+    if os.name == "nt":
+        for _ in range(WINDOWS_READ_MAX_ATTEMPTS - 1):
+            try:
+                return read()
+            except PermissionError as exc:
+                if exc.errno != errno.EACCES or getattr(exc, "winerror", None) not in (None, 32, 33):
+                    raise
+                time.sleep(READ_RETRY_DELAY_S)
+    return read()
+
+
 def safe_read_json(
     path: PathLike,
     *,
@@ -189,30 +216,29 @@ def safe_read_json(
     temp path if the temp path was mistaken for the final path (belt +
     suspenders; costs nothing when the file is well-formed).
 
-    ``retries`` is retry *count* — a value of 1 means "up to 2 total attempts".
+    ``retries`` is the retry count. Windows sharing failures have their own
+    budget and propagate when that budget is exhausted.
     """
+    assert retries >= 0
     p = Path(path)
-    last_exc: Exception | None = None
-    for attempt in range(retries + 1):
-        try:
-            with open(p, "rb") as f:
-                data = f.read()
-            if not data:
-                # empty file — likely mid-write; retry
-                raise json.JSONDecodeError("empty file", "", 0)
-            return json.loads(data.decode("utf-8"))
-        except FileNotFoundError as exc:
-            last_exc = exc
-        except PermissionError as exc:
-            # Windows refuses to open a file while another process replaces
-            # it, for a moment: the same window as the missing file above.
-            last_exc = exc
-        except json.JSONDecodeError as exc:
-            last_exc = exc
-        if attempt < retries:
-            time.sleep(retry_delay_s)
-    assert last_exc is not None  # for the type-checker
-    raise last_exc
+    remaining = iter(range(retries))
+
+    def read_json() -> Any:
+        while True:
+            try:
+                with open(p, "rb") as f:
+                    data = f.read()
+                if not data:
+                    raise json.JSONDecodeError("empty file", "", 0)
+                return json.loads(data.decode("utf-8-sig"))
+            except (FileNotFoundError, PermissionError, json.JSONDecodeError) as exc:
+                if isinstance(exc, PermissionError) and os.name == "nt":
+                    raise  # The outer retry owns the Windows sharing budget.
+                if next(remaining, None) is None:
+                    raise
+                time.sleep(retry_delay_s)
+
+    return read_with_windows_retry(read_json)
 
 
 # ---------------------------------------------------------------------------
@@ -227,16 +253,6 @@ def given_path(raw: Any) -> Path | None:
     server's checkout instead of at nothing."""
     text = str(raw or "").strip()
     return Path(text).expanduser() if text else None
-
-
-def lock_path(path: PathLike) -> Path:
-    """The lock beside a state file: ``boards.json`` → ``boards.json.lock``.
-
-    One spelling, so two writers of the same file never take two different
-    locks and both think they hold it.
-    """
-    p = Path(path)
-    return p.with_name(p.name + ".lock")
 
 
 def edit_json(path: PathLike, change: Any, *, default: Any = None) -> Any:
@@ -298,7 +314,7 @@ def _set_aside(p: Path) -> None:
     while kept.exists():            # two in one second: never one over the other
         n += 1
         kept = p.with_name(f"{stem}-{n}")
-    os.replace(p, kept)
+    replace_file(p, kept)
     logging.getLogger("sp.files").warning("%s did not read as JSON of its kind: kept as %s", p.name, kept.name)
 
 
@@ -330,7 +346,7 @@ def acquire_flock(
     Note: ``flock`` is advisory — code that ignores it can still corrupt.
     All Slightly Parallel writers (the capture hooks) must cooperate.
     """
-    if fcntl is None and msvcrt is None:  # pragma: no cover
+    if hookshared.fcntl is None and hookshared.msvcrt is None:  # pragma: no cover
         raise FileSafetyError("no file locking on this platform")
 
     p = Path(path)
@@ -340,23 +356,13 @@ def acquire_flock(
     if not p.exists():
         p.touch()
 
-    fh = open(p, mode, encoding="utf-8")
-    try:
-        deadline = time.monotonic() + timeout_s
-        # On Windows time.sleep waits indefinitely for a separate timer to
-        # signal. Contended terminal writes have stalled in that wait. Use
-        # a finite synchronization wait so the lock deadline can be checked.
-        wait = time.sleep if fcntl is not None else threading.Event().wait
-        while not _try_lock(fh):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise FileSafetyError(
-                    f"could not acquire flock on {p} within {timeout_s}s"
-                )
-            wait(min(poll_s, remaining))
-        if fcntl is None:  # pragma: no cover — the Windows lock moved the position
+    profile = request_profile.counts.get()
+    started = time.perf_counter() if profile is not None else 0
+    with hookshared.lock_file(p, mode=mode, timeout_s=timeout_s, poll_s=poll_s) as (fh, held):
+        if profile is not None:
+            profile.file_lock_wait_ms += (time.perf_counter() - started) * 1000
+        if not held:
+            raise FileSafetyError(f"could not acquire flock on {p} within {timeout_s}s")
+        if hookshared.fcntl is None:  # pragma: no cover — the Windows lock moved the position
             fh.seek(0, os.SEEK_END)
         yield fh
-    finally:
-        _unlock(fh)
-        fh.close()

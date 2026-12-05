@@ -2,7 +2,8 @@
  * The Notes page's note env: chips from the feed's titles, the operator's
  * marks from the server with each new one shown at once and sent, pictures
  * served by id, an earlier version read on demand, and Archive in a note's
- * head. The task window draws its notes inside the same env.
+ * head. The task window draws its notes inside the same env. One task
+ * opener serves every tk_ chip in it (../render/taskOpener).
  */
 
 import { useMemo, useState, type ReactNode } from 'react'
@@ -13,6 +14,7 @@ import { fail } from '../../../lib/getJson'
 import { t } from '../../../i18n/scope/notes'
 import { NoteEnvProvider, type Marks, type NoteComment, type NoteEnv } from '../render/env'
 import type { Note } from '../render/model'
+import { TaskOpenerProvider } from '../render/taskOpener'
 import { toNote, useNoteVersionText, useNoteWrites, type Feed, type WireNote } from './data'
 
 const IMAGE = /^ni_[0-9a-f]{10}$/
@@ -92,5 +94,5 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
     useVersion,
     HeadTools,
   }), [feed?.entities, marks, mark, comments])
-  return <NoteEnvProvider value={env}>{children}</NoteEnvProvider>
+  return <NoteEnvProvider value={env}><TaskOpenerProvider>{children}</TaskOpenerProvider></NoteEnvProvider>
 }

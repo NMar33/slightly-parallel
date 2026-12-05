@@ -94,7 +94,9 @@ class Folder:
 
 def read_text(path: Path, limit: int = READ_BYTES) -> str:
     try:
-        return path.read_text(encoding="utf-8", errors="replace")[:limit]
+        with path.open("rb", buffering=0) as source:
+            text = source.read(max(0, limit)).decode("utf-8", errors="replace")
+        return text.replace("\r\n", "\n").replace("\r", "\n")
     except OSError:
         return ""
 
@@ -132,7 +134,7 @@ def walk(root: Path, *, read_files: bool = False) -> Folder:
             out.newest.append((st.st_mtime, str(path.relative_to(root))))
             if name in MANIFESTS and depth <= MANIFEST_DEPTH:
                 out.manifests.append(path)
-            if read_files and suffix in TEXT_EXT and depth <= READ_DEPTH:
+            if read_files and depth <= READ_DEPTH and (suffix in TEXT_EXT or name.lower() == ".env"):
                 text = read_text(path)
                 for m in ENV_RE.finditer(text):
                     found = next(g for g in m.groups() if g)

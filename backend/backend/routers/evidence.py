@@ -24,18 +24,21 @@ and agent reads the same ones.
 from __future__ import annotations
 
 import hashlib
+import re
 import time
+from time import localtime
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
 
-from .. import evidence_items, gitwork, limits, story_images, taskwork
+from .. import evidence_items, gitwork, limits, story_images, taskretry, taskwork
 from ..csvio import append_if_absent, read_rows, rewrite_rows
 from ..db import ViewStore
 from ..docs_md import resolve_under
 from ..entities import COMMIT_LINK_COLUMNS, TASK_EVIDENCE_COLUMNS, TASK_EVIDENCE_KINDS, is_done
 from ..file_safety import edit_json, safe_read_json
+from ..refusals import Reasons
 from .deps import create_answer, get_store, identity_of, not_found, operator_only
 
 router = APIRouter()
@@ -242,6 +245,67 @@ def _task(store: ViewStore, task_id: str) -> dict:
     return row
 
 
+_HANDOVER_SECTIONS = (
+    ("done", "What was done"),
+    ("not_promised", "Not promised"),
+    ("evidence", "Evidence"),
+    ("questions", "Questions"),
+)
+
+
+def _handover_sections(body: dict, summary: str, why: Reasons) -> dict[str, str]:
+    raw = body.get("handover", {})
+    fields = dict(_HANDOVER_SECTIONS)
+    if not isinstance(raw, dict) or any(k not in fields or not isinstance(v, str) for k, v in raw.items()):
+        why.add("handover takes text in done, not_promised, evidence and questions", code="shape", field="handover")
+        return {}
+    if sum(len(v) for v in raw.values()) > 32_000:
+        why.add("handover is at most 32000 characters", code="length", field="handover")
+    return {key: str(raw.get(key) or (summary if key == "done" else "")).strip() for key in fields}
+
+
+def _write_handover(store: ViewStore, task: dict[str, str], agent: str, sections: dict[str, str], *,
+                    request_key: str = "") -> tuple[str, str]:
+    from .. import chatstore, notelib, writekeys
+    from ..actors import is_agent
+
+    project = str(task.get("project") or "")
+    if not is_agent(agent) or not chatstore.is_code(project) or not (store.data_root / "projects" / project).is_dir():
+        return "", ""
+    title = " ".join(str(task.get("title") or task["id"]).split())[:notelib.TITLE_MAX]
+    text = f"# {title}"
+    for key, heading in _HANDOVER_SECTIONS:
+        content = sections[key].replace("\r\n", "\n").replace("\r", "\n")
+        # The four section markers belong to the report format.
+        content = re.sub(r"(?m)^##(?=\s)", "###", content)
+        text += f"\n\n## {heading}\n\n{content}"
+    text = text.rstrip()
+    def same_report(row: dict[str, str]) -> bool:
+        return (not row.get("archived_at") and row.get("project") == project and row.get("task_id") == task["id"]
+                and row.get("agent_id") == agent and notelib.kind_of(row) == "report")
+
+    note_id = str(task.get("handover_note_id") or "")
+    old = notelib.row_of(store, note_id)
+    body = {"agent_id": agent, "project": project, "kind": "report", "task_id": task["id"], "text": text}
+    if request_key:
+        body["request_id"] = "task_report:" + writekeys.digest([task["id"], request_key])
+    if old and same_report(old):
+        if notelib.text_of(store, old) == text:
+            return note_id, str(len(notelib.versions_of(store, note_id)) or 1)
+        body["id"] = note_id
+    else:
+        # A first report can write its note before the tasks CSV replacement
+        # fails. Reuse that exact draft when the same report is retried.
+        for draft in reversed(notelib.all_rows(store)):
+            if same_report(draft) and notelib.text_of(store, draft) == text:
+                return draft["id"], str(len(notelib.versions_of(store, draft["id"])) or 1)
+    try:
+        written = notelib.write(store, body, report_for=task["id"])
+        return written["id"], str(written["version"])
+    except notelib.NoteRefused as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
 @router.post("/api/tasks/{task_id}/report", status_code=200)
 def task_report(
     task_id: str,
@@ -252,33 +316,46 @@ def task_report(
     with ``auto_manage`` the card moves to *review*; without it only the
     badge appears. The response says whether evidence is wanted and, when
     it is, carries the operator's instructions."""
-    from ..taskevents import append_events as _append_events  # shared history writer
+    from ..taskevents import append_history, events_for
     from .tasks_extra import after_status_change
     from ..entities import ENTITIES
 
-    agent_id = identity_of(body)
-    if body.get("summary") is not None and not isinstance(body.get("summary"), str):
-        raise HTTPException(status_code=422, detail="summary is one line of text")
-    summary = str(body.get("summary") or "").strip()
-    if not agent_id:
-        raise HTTPException(status_code=422, detail="agent_id is required")
-    if len(summary) > 500:
-        raise HTTPException(status_code=422, detail="summary is at most 500 characters")
-
+    # A missing task is the only reason; the others come together
+    # (tk_90c1ba5f): who reports, the think mark, then the summary. An
+    # archived task is refused in mutate, on the file under the lock: the
+    # view read here can be a moment behind an un-archive.
     task = _task(store, task_id)
+    agent_id = identity_of(body)
+    why = Reasons()
+    if not agent_id:
+        why.add("agent_id is required", code="identity", field="agent_id")
     # A report is the agent saying the task is done: not on a think task.
     from .. import thinklib
-    thinklib.refusal(store, task_id, agent_id, "reporting it done")
+    why.add_pair(thinklib.reason(store, task_id, agent_id, "reporting it done"), code="think")
+    if body.get("summary") is not None and not isinstance(body.get("summary"), str):
+        why.add("summary is one line of text", code="shape", field="summary")
+    summary = str(body.get("summary") or "").strip()
+    if len(summary) > 500:
+        why.add("summary is at most 500 characters", code="length", field="summary")
+    sections = _handover_sections(body, summary, why)
+    why.raise_if_any()
 
-    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    from .. import writekeys
+
     ent = ENTITIES["task"]
-    changes: list[tuple[str, str, str]] = [("agent_report", "", summary or "done")]
-    side_events: list = []
+    key = writekeys.key(body, agent_id)
+    payload = taskretry.fingerprint(agent_id, summary, *sections.values())
+    fingerprint = f"request:{key}" if key else payload
+    automatic = bool(key) and body.get(writekeys.AUTOMATIC) is True
+    receipt: taskretry.Receipt | None = None
+    history_key = fingerprint
+    replayed = False
     # Decided on the row as it is under the lock, not on the view read a
     # moment ago: the operator may have moved or archived the card since.
-    seen = {"auto": False, "old": "", "moves": False}
+    seen = {"auto": False, "old": "", "moves": False, "handover_note_id": ""}
 
     def mutate(rows: list[dict[str, str]]) -> bool:
+        nonlocal receipt, replayed, history_key
         target = next((r for r in rows if r.get("id") == task_id), None)
         if target is None:
             raise HTTPException(
@@ -292,11 +369,38 @@ def task_report(
             raise HTTPException(status_code=409, detail="the task is archived")
         auto = str(target.get("auto_manage") or "") == "yes"
         old_status = str(target.get("status") or "")
+        seen.update(auto=auto, old=old_status)
+        accepted_at = taskretry.now_ns()
+        receipts = taskretry.recent(target.get("report_receipts", ""), accepted_at, keep_prefix="request:")
+        receipt = receipts.get(fingerprint)
+        if receipt is not None:
+            saved_payload, _, saved_history = receipt.document_patch.partition(":")
+            if key and saved_payload != payload:
+                raise writekeys.conflict()
+            history_key = saved_history or fingerprint
+            replayed = True
+            seen["handover_note_id"] = receipt.result
+            return False
+        if automatic and (prior := receipts.get(payload)) is not None:
+            history_key = prior.document_patch.partition(":")[2] or payload
+            receipt = receipts[fingerprint] = prior._replace(document_patch=f"{payload}:{history_key}")
+            replayed = True
+            seen["handover_note_id"] = receipt.result
+            target["report_receipts"] = taskretry.dump(receipts)
+            return True
+
+        changes = [("agent_report", "", summary or "done")]
+        side_events: list[tuple[str, str, list[tuple[str, str, str]]]] = []
+        now = time.strftime("%Y-%m-%dT%H:%M:%S", localtime(accepted_at // 10**9))
         moves = auto and not is_done(old_status) and old_status.lower() != "review"
-        seen.update(auto=auto, old=old_status, moves=moves)
+        seen["moves"] = moves
         target["agent_done_at"] = now
         target["agent_done_by"] = agent_id
         target["agent_done_note"] = summary
+        note_id, version = _write_handover(store, target, agent_id, sections, request_key=key)
+        target["handover_note_id"] = note_id
+        target["handover_note_version"] = version
+        seen["handover_note_id"] = note_id
         if moves:
             target["status"] = "review"
             target["agent_moved_at"] = now
@@ -304,12 +408,17 @@ def task_report(
             changes.append(("agent_moved_at", "", now))
             # A card leaving its column advances its stack, whoever moved it.
             after_status_change(store, rows, target, old_status, changes, deferred=side_events)
+        history = [event for batch in side_events for event in events_for(*batch)]
+        history.extend(events_for(task_id, agent_id, changes))
+        receipt = receipts[fingerprint] = taskretry.Receipt(accepted_at, note_id, history, payload if key else "")
+        if automatic:
+            receipts[payload] = receipt._replace(document_patch=f"{payload}:{fingerprint}")
+        target["report_receipts"] = taskretry.dump(receipts)
         return True
 
     rewrite_rows(store.data_root / ent.csv, ent.columns, mutate)
-    for other_id, other_actor, other_changes in side_events:
-        _append_events(store, other_id, other_actor, other_changes)
-    _append_events(store, task_id, agent_id, changes)
+    if receipt is not None:
+        append_history(store, receipt.events, receipt=(history_key, receipt.at))
     store.rebuild()
     auto, old_status, moves = seen["auto"], seen["old"], seen["moves"]
 
@@ -318,6 +427,8 @@ def task_report(
     return {
         "task_id": task_id,
         "recorded": True,
+        **({"existing": True} if key and replayed else {}),
+        "handover_note_id": seen["handover_note_id"],
         "moved": moves,
         "status": "review" if moves else old_status,
         "auto_manage": auto,
@@ -337,6 +448,41 @@ def task_report(
 # ---------------------------------------------------------------------------
 
 
+def _checked_item(i: int, item: Any) -> tuple[str, str, str, str, bytes | None]:
+    """One evidence item ready to store, or an HTTPException naming its fault."""
+    if not isinstance(item, dict):
+        raise HTTPException(status_code=422, detail=f"item {i}: not an object")
+    kind = str(item.get("kind") or "").strip()
+    title = str(item.get("title") or "").strip()[:limits.MAX_TITLE]
+    if kind not in TASK_EVIDENCE_KINDS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"item {i}: kind must be one of {', '.join(TASK_EVIDENCE_KINDS)}",
+        )
+    if kind in ("files", "change"):
+        # What was touched and what was done: structured, in the words
+        # the file entry and the architecture form already use. Stored
+        # as JSON in the same column that holds a note or a file path.
+        try:
+            payload = (
+                evidence_items.clean_files(item) if kind == "files"
+                else evidence_items.clean_changes(item)
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=f"item {i}: {exc}")
+        return (kind, title, "", evidence_items.dump(payload), None)
+    if kind == "text":
+        text = str(item.get("body") or "").strip()
+        if not text:
+            raise HTTPException(status_code=422, detail=f"item {i}: text body is empty")
+        if len(text) > MAX_TEXT:
+            raise HTTPException(status_code=422, detail=f"item {i}: text is at most {MAX_TEXT} characters")
+        return (kind, title, "", text, None)
+    ext, raw = story_images.checked_image(item, f"item {i}")
+    digest = hashlib.sha256(raw).hexdigest()
+    return (kind, title, ext, digest, raw)
+
+
 @router.post("/api/tasks/{task_id}/evidence", status_code=201)
 def evidence_add(
     task_id: str,
@@ -344,6 +490,7 @@ def evidence_add(
     body: dict = Body(...),
     store: ViewStore = Depends(get_store),
 ) -> dict:
+    task = _task(store, task_id)
     agent_id = identity_of(body)
     items = body.get("items")
     if not agent_id:
@@ -352,48 +499,22 @@ def evidence_add(
         raise HTTPException(status_code=422, detail="items must be a non-empty list")
     if len(items) > MAX_ITEMS:
         raise HTTPException(status_code=422, detail=f"at most {MAX_ITEMS} items per post")
-
-    task = _task(store, task_id)
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
 
     # Every item is checked before anything is written: a bad second item
     # must not leave the first on disk, and a retry after a 422 must not
     # add it twice. The id is the content, so the same item posted again
-    # is the same row.
+    # is the same row. Every bad item is named, its first fault each.
     checked: list[tuple[str, str, str, str, bytes | None]] = []
+    why = Reasons()
     for i, item in enumerate(items):
-        if not isinstance(item, dict):
-            raise HTTPException(status_code=422, detail=f"item {i}: not an object")
-        kind = str(item.get("kind") or "").strip()
-        title = str(item.get("title") or "").strip()[:limits.MAX_TITLE]
-        if kind not in TASK_EVIDENCE_KINDS:
-            raise HTTPException(
-                status_code=422,
-                detail=f"item {i}: kind must be one of {', '.join(TASK_EVIDENCE_KINDS)}",
-            )
-        if kind in ("files", "change"):
-            # What was touched and what was done: structured, in the words
-            # the file entry and the architecture form already use. Stored
-            # as JSON in the same column that holds a note or a file path.
-            try:
-                payload = (
-                    evidence_items.clean_files(item) if kind == "files"
-                    else evidence_items.clean_changes(item)
-                )
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail=f"item {i}: {exc}")
-            checked.append((kind, title, "", evidence_items.dump(payload), None))
-        elif kind == "text":
-            text = str(item.get("body") or "").strip()
-            if not text:
-                raise HTTPException(status_code=422, detail=f"item {i}: text body is empty")
-            if len(text) > MAX_TEXT:
-                raise HTTPException(status_code=422, detail=f"item {i}: text is at most {MAX_TEXT} characters")
-            checked.append((kind, title, "", text, None))
-        else:
-            ext, raw = story_images.checked_image(item, f"item {i}")
-            digest = hashlib.sha256(raw).hexdigest()
-            checked.append((kind, title, ext, digest, raw))
+        try:
+            checked.append(_checked_item(i, item))
+        except HTTPException as exc:
+            why.add(str(exc.detail), code="item", field=f"items[{i}]")
+        except ValueError as exc:      # an image (story_images.checked_image)
+            why.add(str(exc), code="item", field=f"items[{i}]")
+    why.raise_if_any()
 
     known = {
         str(r.get("id") or "")
@@ -506,10 +627,14 @@ def task_commits(task_id: str, body: dict = Body(...), store: ViewStore = Depend
     raw = body.get("shas")
     if not isinstance(raw, list) or not raw:
         raise HTTPException(status_code=422, detail="shas is a list of commit hashes")
-    shas = [str(x).strip().lower() for x in raw]
+    # The same hash twice is one: one link, one reason.
+    shas = list(dict.fromkeys(str(x).strip().lower() for x in raw))
     bad = [x for x in shas if not re.fullmatch(r"[0-9a-f]{7,40}", x)]
     if bad:
+        # Refused before git is asked about anything.
         raise HTTPException(status_code=422, detail=f"not a commit hash: {', '.join(bad[:5])}")
+    # Every hash the repositories refuse, at once (tk_90c1ba5f).
+    why = Reasons()
     who = identity_of(body) or "operator"
     # The hashes name commits of the project's repository (the last 120 days,
     # gitwork.HORIZON_DAYS); an agent links only its own commits ("Only
@@ -518,6 +643,8 @@ def task_commits(task_id: str, body: dict = Body(...), store: ViewStore = Depend
     # of its other projects and of the projects it moved from, and those of
     # the chats that named it.
     log = taskwork.task_repo_log(store, task_id)
+    if not log and who != "operator":
+        raise HTTPException(status_code=422, detail="no readable commit history for the task's repositories")
     known = {c.sha: c for c, _repo in log}
     where = {c.sha: repo for c, repo in log}
     repos = taskwork.task_repos(store, task_id)
@@ -528,17 +655,21 @@ def task_commits(task_id: str, body: dict = Body(...), store: ViewStore = Depend
         for sha in shas:
             full = next((k for k in known if k.startswith(sha)), None)
             if full is None:
-                raise HTTPException(status_code=422, detail=(
-                    f"{sha[:7]} is not a commit of the task's repositories (the last {gitwork.HORIZON_DAYS} days)"))
+                why.add(f"{sha[:7]} is not a commit of the task's repositories (the last {gitwork.HORIZON_DAYS} days)",
+                        code="unknown_commit", field="shas")
+                continue
             c = known[full]
             if who != "operator" and c.agent and c.agent != who:
-                raise HTTPException(status_code=422, detail=f"{sha[:7]} was made by {c.agent}, not by this chat")
+                why.add(f"{sha[:7]} was made by {c.agent}, not by this chat", code="not_yours", field="shas")
+                continue
             if c.tasks and task_id not in c.tasks:
-                raise HTTPException(status_code=422, detail=(
-                    f"{sha[:7]} is signed for {', '.join(c.tasks)}: a commit counts for one task"))
+                why.add(f"{sha[:7]} is signed for {', '.join(c.tasks)}: a commit counts for one task",
+                        code="signed_elsewhere", field="shas")
+                continue
             found[sha] = full
             if own is None or where[full] != own:
                 elsewhere[full[:7]] = str(where[full])
+        why.raise_if_any()
         shas = [found[s] for s in shas]
     now = time.strftime("%Y-%m-%dT%H:%M:%S")
     added = []

@@ -28,8 +28,11 @@ are never touched.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -37,6 +40,8 @@ from typing import Any, Iterable, Iterator
 log = logging.getLogger("sp.turntimes")
 
 BACKFILL_TURN_LOCK_TIMEOUT_S = 2.0
+BACKFILL_CHECKPOINT = ".turntimes-backfill.json"
+_BACKFILL_VERSION = "turntimes/1"
 
 FILE = "turns.jsonl"
 #: The one number: the capture hook loads this file by path and reads it here.
@@ -53,14 +58,16 @@ def _parse(ts: Any) -> datetime | None:
     return d
 
 
-def _lines(path: Path) -> Iterator[dict[str, Any]]:
+def _lines(path: Path, *, strict: bool = False) -> Iterator[dict[str, Any]]:
     """Each JSON object of a JSON-lines file, read one line at a time. A
     Claude Code transcript runs to hundreds of MB: read whole and parsed into
     one list it took the server from 200 MB to 2.5 GB at every start, and
-    glibc kept most of it after (docs/performance.md)."""
+    glibc kept most of it after (docs/running.md)."""
     try:
         fh = open(path, encoding="utf-8", errors="replace")
     except OSError:
+        if strict:
+            raise
         return
     with fh:
         for line in fh:
@@ -89,6 +96,11 @@ def times(chat_dir: Path) -> dict[int, Timed]:
         if at is not None and isinstance(rec.get("turn"), int):
             out[rec["turn"]] = Timed(at)
     for rec in _lines(chat_dir / FILE):   # the hook's own stamp wins
+        if rec.get("ping"):
+            n = rec.get("turn")
+            if isinstance(n, int):
+                out.pop(n, None)
+            continue
         at = _parse(rec.get("end"))
         if at is None or not isinstance(rec.get("turn"), int):
             continue
@@ -150,7 +162,15 @@ def signature(chat_dir: Path) -> tuple:
 Interval = tuple[datetime, datetime]
 
 
-_points_cache: dict[str, tuple[tuple[int, int], list[datetime]]] = {}
+_FileVersion = tuple[int, int, int, int, int]
+
+
+def _file_version(path: Path) -> _FileVersion:
+    st = path.stat()
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+_points_cache: dict[str, tuple[_FileVersion, list[datetime]]] = {}
 # Kept by the number of times held, not of files: a chat had 174 helper
 # transcripts, each asked for on every turn, and a cache of fewer files than
 # that is emptied in a cycle. 500 000 times is about 30 MB; a 330 MB
@@ -160,24 +180,31 @@ POINTS_KEPT = 500_000
 FILES_KEPT = 2_000
 
 
-def points_of(transcript: Path) -> list[datetime]:
+def points_of(transcript: Path, *, strict: bool = False) -> list[datetime]:
     """The time of every message and tool result in a transcript (read once
     per file version: the backfill asks for the same helpers turn after turn)."""
     try:
-        st = transcript.stat()
+        version = _file_version(transcript)
     except OSError:
+        if strict:
+            raise
         return []
-    key, version = str(transcript), (st.st_mtime_ns, st.st_size)
+    key = str(transcript)
     hit = _points_cache.pop(key, None)
     if hit and hit[0] == version:
         _points_cache[key] = hit       # asked for again: kept longest
         return hit[1]
     out = []
-    for rec in _lines(transcript):
-        if rec.get("type") in _ACTIVITY:
-            at = _parse(rec.get("timestamp"))
-            if at is not None:
-                out.append(at)
+    try:
+        for rec in _lines(transcript, strict=True):
+            if rec.get("type") in _ACTIVITY:
+                at = _parse(rec.get("timestamp"))
+                if at is not None:
+                    out.append(at)
+    except OSError:
+        if strict:
+            raise
+        return []
     if len(out) > POINTS_KEPT // 4:
         return out          # one file this large is read again when asked, not kept
     _points_cache[key] = (version, out)
@@ -228,7 +255,7 @@ def clip(ivs: Iterable[Interval], lo: datetime, hi: datetime) -> list[Interval]:
 
 
 def measure(transcript: Path, start: datetime, end: datetime, since: datetime | None = None,
-            main: Iterable[datetime] | None = None) -> dict[str, Any]:
+            main: Iterable[datetime] | None = None, *, strict: bool = False) -> dict[str, Any]:
     """Busy stretches, helper seconds and the turn's own working seconds for
     the window from the previous answer (``since``) to this one's ``end``,
     read from a Claude Code or Codex session file and its helpers'.
@@ -242,9 +269,11 @@ def measure(transcript: Path, start: datetime, end: datetime, since: datetime | 
             if datetime.fromtimestamp(f.stat().st_mtime) < lo:
                 continue   # finished before this window: nothing of it here
         except OSError:
+            if strict:
+                raise
             continue
-        helpers.append(points_of(f))
-    return measure_points(points_of(transcript) if main is None else main, helpers, start, end, since)
+        helpers.append(points_of(f, strict=strict))
+    return measure_points(points_of(transcript, strict=strict) if main is None else main, helpers, start, end, since)
 
 
 def measure_points(main: Iterable[datetime], helpers: Iterable[Iterable[datetime]],
@@ -286,7 +315,8 @@ def _is_prompt(rec: dict[str, Any], noise: tuple[str, ...]) -> bool:
 
 
 def from_transcript(transcript: Path, starts: dict[int, datetime],
-                    every_start: Iterable[datetime] = ()) -> dict[int, tuple[datetime, int]]:
+                    every_start: Iterable[datetime] = (), *,
+                    strict: bool = False) -> dict[int, tuple[datetime, int]]:
     """turn → (end, working seconds), for the turns whose start is given.
     ``every_start``: all the chat's turn starts — a turn ends before the next."""
     # Imported here, not at the top: the hook loads this file by path, with
@@ -296,7 +326,7 @@ def from_transcript(transcript: Path, starts: dict[int, datetime],
     prompts: list[datetime] = []
     answers: list[datetime] = []
     points: list[datetime] = []
-    for rec in _lines(transcript):
+    for rec in _lines(transcript, strict=strict):
         at = _parse(rec.get("timestamp"))
         if at is None or rec.get("type") not in ("user", "assistant"):
             continue
@@ -346,71 +376,154 @@ def _current(folder: Path, transcript: Path) -> bool:
     return mine > theirs
 
 
-def backfill(data_root: Path, claude_dir: Path | None = None) -> int:
-    """Time every Claude Code turn the hook did not, from its transcript.
-    Rewrites a chat's turns.jsonl only when its answer changed; answers how
-    many turns were written."""
-    from . import chatstore
+def _backfill_inputs(folder: Path, transcript: Path) -> tuple[tuple[str, _FileVersion], ...]:
+    paths = [folder / "meta.json", folder / "chat.md", transcript, *helper_transcripts(transcript)]
+    return tuple((str(path), _file_version(path)) for path in paths)
+
+
+def _output_version(path: Path) -> _FileVersion | None:
+    try:
+        return _file_version(path)
+    except FileNotFoundError:
+        return None
+
+
+def _backfill_key(inputs: tuple, pending: Any) -> str:
+    # A transcript's timestamp is converted to the machine's local time.
+    # The transcript path already captures the selected session. Other
+    # metadata, including the usage marker, does not affect answer timing.
+    data = json.dumps((inputs[1:], pending, os.environ.get("TZ"), time.tzname))
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def _backfill_checkpoint(path: Path) -> dict[str, Any]:
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(saved, dict) or saved.get("version") != _BACKFILL_VERSION:
+        return {}
+    key, stamp = saved.get("inputs"), saved.get("checked_at")
+    if not isinstance(key, str) or not isinstance(stamp, str) or "output" not in saved:
+        return {}
+    try:
+        # This field is provenance, not a time to convert to the local zone.
+        at = datetime.fromisoformat(stamp)
+    except ValueError:
+        return {}
+    if at.tzinfo is None or at.replace(tzinfo=None) > datetime.now():
+        return {}
+    output = saved["output"]
+    if output is not None and (not isinstance(output, list) or len(output) != 5
+                               or any(type(value) is not int for value in output)):
+        return {}
+    return saved
+
+
+def _timing_rows(path: Path) -> list[dict[str, Any]]:
+    try:
+        return list(_lines(path, strict=True))
+    except FileNotFoundError:
+        return []
+
+
+def _backfill_chat(
+    folder: Path, transcript: Path, pending: Any, output: _FileVersion | None, *, inputs: tuple,
+) -> tuple[int, _FileVersion | None]:
     from .file_safety import acquire_flock, lock_path, replace_file
-    from .sessions import parse_turns
+    from .sessions import parse_chat
+
+    path = folder / FILE
+    lines = _timing_rows(path)
+    # A hook line from before busy stretches were measured is measured again.
+    hook = [r for r in lines if r.get("source") == "hook" and ("busy" in r or r.get("ping"))]
+    timed = {r.get("turn") for r in hook}
+    turns, line_count = parse_chat(folder / "chat.md")
+    if not line_count:
+        raise OSError("chat could not be read")
+    measured = timed | {r.get("turn") for r in lines if r.get("source") == "transcript" and "busy" in r}
+    starts = {t.number: t.at for t in turns if t.number not in timed and t.number != pending}
+    got = from_transcript(transcript, starts, (t.at for t in turns), strict=True) if starts else {}
+    # Each answer's window opens at the previous answer's end: helpers
+    # still working between turns land in the next one.
+    ended = {int(r["turn"]): _parse(r.get("end")) for r in hook if isinstance(r.get("turn"), int)}
+    ended.update({n: e for n, (e, _) in got.items()})
+    fresh = []
+    for n in sorted(got):
+        end = got[n][0]
+        since = ended.get(n - 1)
+        m = measure(transcript, starts[n], end, since if since and since < starts[n] else None, strict=True)
+        fresh.append({"turn": n, "start": starts[n].isoformat(),
+                      "end": end.replace(microsecond=0).isoformat(), **m, "source": "transcript"})
+    old = [r for r in lines if r.get("source") == "transcript" or (r.get("source") == "hook" and "busy" not in r and not r.get("ping"))]
+    if fresh == old:
+        return 0, output
+    # The old fast path kept historical rows shadowed by a hook stamp or a
+    # pending turn. Keep those bytes when the recalculated rows still agree.
+    if (all(t.number in measured or t.number == pending for t in turns) and _current(folder, transcript)
+            and fresh == [r for r in old if r.get("turn") not in timed and r.get("turn") != pending]):
+        return 0, output
+
+    # A hook may have timed a turn meanwhile. Reread its lines under the same
+    # lock it appends with, then capture the identity of the file we wrote.
+    with acquire_flock(lock_path(path), timeout_s=BACKFILL_TURN_LOCK_TIMEOUT_S):
+        now = [r for r in _timing_rows(path) if r.get("source") == "hook"]
+        hook = [r for r in now if "busy" in r or r.get("ping")]
+        fresh = [r for r in fresh if r["turn"] not in {h.get("turn") for h in hook}]
+        replaced = {r["turn"] for r in fresh}
+        kept = [r for r in now if "busy" not in r and not r.get("ping") and r.get("turn") not in replaced]
+        body = "".join(json.dumps(r) + "\n" for r in [*hook, *kept, *fresh])
+        tmp = folder / (FILE + ".tmp")
+        tmp.write_text(body, encoding="utf-8")
+        try:
+            if _backfill_inputs(folder, transcript) != inputs:
+                return 0, output
+            replace_file(tmp, path)
+            output = _file_version(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+    return len(fresh), output
+
+
+def backfill(data_root: Path, claude_dir: Path | None = None) -> int:
+    """Time Claude turns from their logs; remember checked inputs across starts."""
+    from . import chatstore
+    from .file_safety import atomic_write_json
 
     claude_dir = claude_dir or Path.home() / ".claude" / "projects"
     written = 0
     for _p, _a, folder in chatstore.iter_chats(data_root, has="chat.md", sort=False):
-        chat_md = folder / "chat.md"
+        meta_path = folder / "meta.json"
         try:
-            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            meta_version = _file_version(meta_path)
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if meta.get("tool", "claude-code") != "claude-code":
+        if not isinstance(meta, dict) or meta.get("tool", "claude-code") != "claude-code":
             continue
         transcript = _transcript_of(meta, claude_dir)
         if transcript is None:
             continue
-        lines = list(_lines(folder / FILE))
-        # A hook line from before busy stretches were measured is measured again.
-        hook = [r for r in lines if r.get("source") == "hook" and "busy" in r]
-        timed = {r.get("turn") for r in hook}
-        pending = meta.get("pending_turn")
-        turns = parse_turns(chat_md)
-        measured = timed | {r.get("turn") for r in lines if r.get("source") == "transcript" and "busy" in r}
-        if all(t.number in measured or t.number == pending for t in turns) and _current(folder, transcript):
-            continue   # every turn timed, and nothing has moved since
-        starts = {t.number: t.at for t in turns if t.number not in timed and t.number != pending}
-        got = from_transcript(transcript, starts, (t.at for t in turns)) if starts else {}
-        # Each answer's window opens at the previous answer's end: helpers
-        # still working between turns land in the next one.
-        ended = {int(r["turn"]): _parse(r.get("end")) for r in hook if isinstance(r.get("turn"), int)}
-        ended.update({n: e for n, (e, _) in got.items()})
-        fresh = []
-        for n in sorted(got):
-            end = got[n][0]
-            since = ended.get(n - 1)
-            m = measure(transcript, starts[n], end, since if since and since < starts[n] else None)
-            fresh.append({"turn": n, "start": starts[n].isoformat(),
-                          "end": end.replace(microsecond=0).isoformat(), **m, "source": "transcript"})
-        old = [r for r in lines if r.get("source") == "transcript" or (r.get("source") == "hook" and "busy" not in r)]
-        if fresh == old:
-            continue
-        # The hook may have timed a turn meanwhile: take its lines as they are
-        # now, under the lock its append takes, so none lands between the
-        # read and the replace.
+        checkpoint = folder / BACKFILL_CHECKPOINT
+        path = folder / FILE
         try:
-            with acquire_flock(lock_path(folder / FILE), timeout_s=BACKFILL_TURN_LOCK_TIMEOUT_S):
-                now = [r for r in _lines(folder / FILE) if r.get("source") == "hook"]
-                hook = [r for r in now if "busy" in r]
-                fresh = [r for r in fresh if r["turn"] not in {h.get("turn") for h in hook}]
-                # A hook line without busy stretches is measured again from
-                # the transcript; where the transcript has nothing for its
-                # turn, the hook's end is still the only one and is kept.
-                replaced = {r["turn"] for r in fresh}
-                kept = [r for r in now if "busy" not in r and r.get("turn") not in replaced]
-                body = "".join(json.dumps(r) + "\n" for r in [*hook, *kept, *fresh])
-                tmp = folder / (FILE + ".tmp")
-                tmp.write_text(body, encoding="utf-8")
-                replace_file(tmp, folder / FILE)
-        except OSError as exc:   # FileSafetyError too: the hook holds it, next start
+            inputs = _backfill_inputs(folder, transcript)
+            if inputs[0][1] != meta_version:
+                continue  # the session identity or pending turn may have changed
+            output = _output_version(path)
+            pending = meta.get("pending_turn")
+            key = _backfill_key(inputs, pending)
+            saved = _backfill_checkpoint(checkpoint)
+            if saved.get("inputs") == key and saved.get("output") == (list(output) if output else None):
+                continue
+            count, output = _backfill_chat(folder, transcript, pending, output, inputs=inputs)
+            written += count
+            # Cache only a completed check of exactly these inputs and output.
+            # A concurrent writer after this comparison invalidates the key
+            # on the next start. A failed lock or failed read never writes it.
+            if _backfill_inputs(folder, transcript) == inputs and _output_version(path) == output:
+                atomic_write_json(checkpoint, {"version": _BACKFILL_VERSION, "inputs": key, "output": output,
+                                               "checked_at": datetime.now().astimezone().isoformat()}, fsync=False)
+        except OSError as exc:
             log.info("turn times for %s: %s", folder, exc)
-            continue
-        written += len(fresh)
     return written

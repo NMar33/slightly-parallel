@@ -57,6 +57,24 @@ def test_accepts_exact_calls_in_order_and_rejects_extra_calls(policy):
     assert json.loads(plan.trace.read_text().splitlines()[2])["request"] == second
 
 
+@pytest.mark.parametrize("args", [
+    {"action": "test_and_commit"},
+    {"action": "edit", "path": "../calc.py"},
+])
+def test_calculator_fixture_refuses_calls_outside_the_exact_plan(policy, tmp_path, args):
+    from core_mcp import FIXTURE_TOOL
+
+    plan, guard, forwarded = policy
+    guard.fixture = tmp_path.resolve()
+    calculator = tmp_path / "calc.py"
+    calculator.write_text("initial calculator\n", encoding="utf-8")
+    plan.start("edit", [[FIXTURE_TOOL, {"action": "edit"}]])
+    assert guard.dispatch(request(FIXTURE_TOOL, args))["result"]["isError"]
+    assert guard.dispatch(request(FIXTURE_TOOL, {"action": "edit"}))["result"]["isError"]
+    assert calculator.read_text(encoding="utf-8") == "initial calculator\n"
+    assert not forwarded
+
+
 def test_plan_checks_entire_scan_arguments_after_the_trigger_is_known(policy):
     from core_mcp import file_fields, form_fields, requests_for_scan, scan_fields
 

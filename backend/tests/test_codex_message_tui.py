@@ -102,7 +102,11 @@ def test_sp_delivers_in_two_real_tuis(tmp_path, monkeypatch):
             'wire_api="responses",requires_openai_auth=false'
         )
         endpoint = f"unix://{sock}"
-        (home / "config.toml").write_text("check_for_update_on_startup = false\n")
+        # Plugin discovery can leave a Git clone writing into CODEX_HOME during
+        # teardown. Both TUIs and the daemon only need the local test provider.
+        (home / "config.toml").write_text(
+            "check_for_update_on_startup = false\n[features]\nplugins = false\n"
+        )
         log_path = tmp_path / "app-server.log"
         daemon = subprocess.Popen(
             [

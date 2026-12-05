@@ -95,7 +95,7 @@ def test_profile_joins_everything_the_agent_left_behind(client: TestClient, root
         assert r.status_code == 201, r.text
     r = client.post("/api/architecture", json={
         "created_date": "2608-20", "created_time": "11:00", "project": "alpha",
-        "agent_id": "cc-one",
+        "agent_id": "cc-one", "trigger_id": r.json()["metadata"]["id"],
         "checked": ["owes", "runs", "stores", "talks", "built with", "faces", "holds"],
         "changes": [{"op": "add", "type": "feature", "name": "Timeline links",
                      "path": ["frontend/src/x.tsx"], "surface": "timeline"}],

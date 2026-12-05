@@ -119,7 +119,8 @@ def main() -> int:
             # "is the hook installed?" while the contract promised identity.
             _write_breadcrumb(args.data_root, args.project, args.agent, args.session, args.cwd, args.tool or "cli")
         if args.phase == "open":
-            notice = format_signals(cap.open_turn(args.text, deliver=args.tool == "opencode"), args.tool)
+            signals = cap.open_turn(args.text, deliver=args.tool == "opencode", session_ref=args.session)
+            notice = format_signals(signals, args.tool)
             if notice:
                 print(notice)
         elif args.phase == "complete":
@@ -139,7 +140,7 @@ def main() -> int:
                               touched=[str(t) for t in touched] if isinstance(touched, list) else None,
                               commit_calls=getattr(args, "commit_calls", None))
         else:
-            cap.full_turn(args.text, args.agent_text)
+            cap.full_turn(args.text, args.agent_text, session_ref=args.session)
     except Exception as exc:  # noqa: BLE001 — capture must never break the host tool
         # Kept for the dashboard's warning, like the other adapters' failures.
         record_failure(args.data_root, args.project, args.agent, args.tool or "cli",
@@ -149,4 +150,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from capture import timed_hook
+
+    sys.exit(timed_hook(main, "capture-cli"))

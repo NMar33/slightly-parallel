@@ -64,7 +64,7 @@ export function ColumnsGrid(props: ColumnsGridProps) {
             key={col.key}
             onDropTask={(id) => handleDrop(id, col.key)}
             label={`${col.label} column`}
-            className={`bg-elevated rounded-input p-6 flex flex-col gap-3 min-h-[180px]`}
+            className={`dash-column bg-elevated rounded-input p-6 flex flex-col gap-3 min-h-[180px]`}
           >
             <div className={`flex items-baseline gap-6 pb-3 border-b-2 ${col.className === 'state-doing' ? 'border-b-brand' : col.className === 'state-done' ? 'border-b-status-green' : col.className === 'state-review' ? 'border-b-status-purple' : col.className === 'state-todo' ? 'border-b-status-amber' : 'border-border-default'}`}>
               <span className="text-11 uppercase tracking-wide font-mono text-primary font-bold">

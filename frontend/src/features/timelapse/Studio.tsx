@@ -13,6 +13,7 @@
  * instead.
  */
 
+import { persistPref, removePref } from '../../lib/uiPrefs'
 import { FilterPill } from '../../components/FilterPill'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
@@ -199,7 +200,7 @@ export default function Studio({
     r.onload = () => {
       const url = String(r.result ?? '')
       setLogoUrl(url)
-      try { localStorage.setItem(LOGO_KEY, url) } catch { /* private mode */ }
+      persistPref(LOGO_KEY, url)
     }
     r.readAsDataURL(file)
   }
@@ -352,7 +353,7 @@ export default function Studio({
             {logoUrl ? (
               <button
                 type="button"
-                onClick={() => { setLogoUrl(''); try { localStorage.removeItem(LOGO_KEY) } catch { /* ignore */ } }}
+                onClick={() => { setLogoUrl(''); removePref(LOGO_KEY) }}
                 className="text-11 text-tertiary hover:text-error"
               >
                 {t('remove')}

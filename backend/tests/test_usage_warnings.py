@@ -4,12 +4,17 @@ the Stop hook) and the facts log (facts.jsonl). Every log here is made up."""
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from queue import Queue
+from threading import Event
 
 import pytest
+from fastapi.testclient import TestClient
 
-from backend import usagewarn
+from backend import server, usagelib, usagewarn
+from tests.conftest import make_chat
 
 from .test_usage_hook import _asst, _hook_at, _transcript, _user
 
@@ -252,11 +257,141 @@ def test_a_failed_write_of_the_units_leaves_no_temp_file(root: Path, monkeypatch
     assert list((root / ".usage").iterdir()) == []
 
 
-def test_the_usage_page_writes_the_units(client) -> None:
-    assert client.get("/api/usage?project=all&range=today").status_code == 200
-    root = Path(client.app.state.store.data_root)
-    got = json.loads((root / ".usage" / "units.json").read_text(encoding="utf-8"))
-    assert set(got) >= {"at", "models", "fallback", "days"}
+@pytest.mark.parametrize("existing", [None, b'{"models":{"claude-test":27.0}}', b"damaged"])
+def test_the_usage_get_leaves_the_data_root_byte_identical(
+    client, data_root: Path, existing: bytes | None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The usage representation refreshes each minute, even with identical files.
+    monkeypatch.setattr(usagelib, "now", lambda: datetime(2026, 11, 10, 10, 0))
+    path = usagewarn.units_path(data_root)
+    if existing is not None:
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(existing)
+
+    def snapshot() -> dict[str, bytes | None]:
+        return {p.relative_to(data_root).as_posix(): p.read_bytes() if p.is_file() else None
+                for p in data_root.rglob("*")}
+
+    before = snapshot()
+    url = "/api/usage?project=all&range=today"
+    page = client.get(url)
+    assert page.status_code == 200
+    assert "units" in page.json()["analysis"]
+    assert snapshot() == before
+    assert client.get(url, headers={"If-None-Match": page.headers["ETag"]}).status_code == 304
+    assert snapshot() == before
+
+
+def _unit_reading(start: datetime, at_read: datetime, used: int) -> str:
+    return json.dumps({"at": at_read.isoformat(), "tool": "claude-code", "source": "statusline",
+                       "five_hour": {"used": used, "resets_at": (start + timedelta(hours=5)).isoformat()}}) + "\n"
+
+
+def _calibration_inputs(data_root: Path, price: int = 8) -> tuple[datetime, Path]:
+    from .test_usageanalysis import _rec
+
+    at = datetime(2026, 11, 10, 10, 0)
+    agent = "cc-unitstest"
+    make_chat(data_root, "ALPHA", agent, [(at.isoformat(), "work", "done")])
+    folder = data_root / "projects" / "ALPHA" / "chats" / agent
+    record = _rec(1, at + timedelta(minutes=5), id=f"cost-{price}", new=1_000_000, ttl="")
+    (folder / "usage.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
+    usage = usagewarn.units_path(data_root).parent
+    usage.mkdir(exist_ok=True)
+    (usage / "api-prices.jsonl").write_text(json.dumps({
+        "at": at.isoformat(), "models": {MODEL: {"input": price}},
+    }) + "\n", encoding="utf-8")
+    limits = usage / "limits.jsonl"
+    limits.write_text(_unit_reading(at, at, 10) + _unit_reading(at, at + timedelta(minutes=20), 20), encoding="utf-8")
+    return at, limits
+
+
+def test_running_server_refreshes_measured_units_before_any_get(data_root: Path, monkeypatch) -> None:
+    at, limits = _calibration_inputs(data_root)
+    monkeypatch.setenv("SP_NOW", (at + timedelta(hours=1)).isoformat())
+    monkeypatch.setattr(server, "USAGE_UNITS_INTERVAL_SECONDS", 0.05)
+    saved: Queue[Path] = Queue()
+    write_units = usagewarn.write_units
+
+    def observe(root, units):
+        changed = write_units(root, units)
+        if changed:
+            saved.put(root)
+        return changed
+
+    monkeypatch.setattr(usagewarn, "write_units", observe)
+    app = server.create_app(data_root=data_root, run_monitor=False)
+    with TestClient(app) as client:
+        assert saved.get(timeout=5) == data_root
+        assert usagewarn.read_units(data_root) == {"models": {MODEL: 1.25}, "fallback": 1.25}
+        with limits.open("a", encoding="utf-8") as stream:
+            stream.write(_unit_reading(at, at + timedelta(minutes=30), 30))
+        assert saved.get(timeout=5) == data_root
+        assert usagewarn.rate(usagewarn.read_units(data_root), MODEL) == 2.5
+        assert client.get("/api/usage?project=ALPHA&range=today").json()["analysis"]["units"]["fallback"] == 2.5
+
+        first_units = usagewarn.units_path(data_root).read_bytes()
+        other = data_root.with_name("other-usage-root")
+        other.mkdir()
+        app.state.swap_data_root(other)
+        with limits.open("a", encoding="utf-8") as stream:
+            stream.write(_unit_reading(at, at + timedelta(minutes=40), 40))
+        assert saved.get(timeout=5) == other
+        assert usagewarn.read_units(other) == {"models": {}, "fallback": None}
+        assert usagewarn.units_path(data_root).read_bytes() == first_units
+
+
+def test_calibration_uses_its_own_prices_during_an_old_root_summary(data_root: Path, monkeypatch) -> None:
+    import shutil
+
+    from backend import usageanalysis, usagelib
+    from backend.db import ViewStore
+
+    current = data_root.with_name("new-price-root")
+    shutil.copytree(data_root, current)
+    at, _ = _calibration_inputs(data_root, price=20)
+    _calibration_inputs(current, price=8)
+    old_store = ViewStore(data_root=data_root)
+    active_store = ViewStore(data_root=current)
+    old_store.rebuild()
+    active_store.rebuild()
+    ref = at + timedelta(hours=1)
+    monkeypatch.setenv("SP_NOW", ref.isoformat())
+    old_waiting, current_parsing, allow_old, old_price_selected = (Event() for _ in range(4))
+    select_prices = usagelib.use_prices
+    parse = usagelib._parse_usage
+
+    def select(root):
+        if root != data_root:
+            return select_prices(root)
+        old_waiting.set()
+        assert allow_old.wait(5)
+        book = select_prices(root)
+        old_price_selected.set()
+        return book
+
+    def parse_after_select(data, *args, **kwargs):
+        if b'"cost-8"' in data:
+            current_parsing.set()
+            assert old_price_selected.wait(5)
+        return parse(data, *args, **kwargs)
+
+    monkeypatch.setattr(usagelib, "use_prices", select)
+    monkeypatch.setattr(usagelib, "_parse_usage", parse_after_select)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        old = workers.submit(usagelib.summary, old_store, None, now=ref)
+        try:
+            assert old_waiting.wait(5)
+            refresh = workers.submit(usageanalysis.refresh_units, active_store)
+            assert current_parsing.wait(5)
+        finally:
+            allow_old.set()
+        assert old.result(timeout=5)["analysis"]["units"]["fallback"] == 0.5
+        assert refresh.result(timeout=5)
+
+    assert usagewarn.rate(usagewarn.read_units(current), MODEL) == 1.25
+    assert not usageanalysis.refresh_units(active_store)
+    assert usagewarn.rate(usagewarn.read_units(current), MODEL) == 1.25
 
 
 def test_the_break_and_percent_words() -> None:

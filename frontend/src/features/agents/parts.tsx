@@ -4,6 +4,7 @@
  * the same thing wherever it is printed.
  */
 
+import { DashboardAgentMention } from '../terminal/messageMenu/AgentTerminalMenu'
 import { StatTile } from '../../components/StatTile'
 import { useRef, useState, type ReactNode } from 'react'
 import { Link } from 'react-router-dom'
@@ -130,7 +131,8 @@ export function AgentIdentity({ p, size = 'md', linkTo = true }: { p: AgentProfi
   return (
     <div className="min-w-0 flex flex-col gap-2">
       <div className="flex items-center gap-6 min-w-0 flex-wrap">
-        {name}
+        <DashboardAgentMention agent={p.agent.agent_id} label={label} className={`${cls} text-primary truncate`} fallback={name}
+          extra={<Link role="menuitem" to={`/agent/${encodeURIComponent(p.agent.agent_id)}`} className="block rounded-input px-8 py-4 hover:bg-hover">{t('Open the chat in Slightly Parallel')}</Link>} />
         <ToolBadge tool={toolOfProfile(p)} />
         <GroupChip name={p.agent.agent_group} />
       </div>
@@ -205,7 +207,7 @@ export function DaySpark({
   const bw = Math.max(1.5, slot - 1)
   const peak = Math.max(1, max ?? Math.max(0, ...byDay.map((d) => d.turns)))
   return (
-    <svg width={width} height={height} aria-label={t('{length} active days', { length: byDay.length })} role="img" className="shrink-0">
+    <svg viewBox={`0 0 ${width} ${height}`} width={width} height={height} aria-label={t('{length} active days', { length: byDay.length })} role="img" className="shrink-0">
       <line x1={0} x2={width} y1={height - 0.5} y2={height - 0.5} stroke="var(--border-subtle)" />
       {byDay.map((d) => {
         const ms = safeParseMs(d.date)
@@ -236,7 +238,7 @@ export function HourStrip({ byHour, width = 168, height = 10 }: { byHour: number
   const cw = width / 24
   const busiest = byHour.indexOf(Math.max(...byHour))
   return (
-    <svg width={width} height={height} role="img" aria-label={byHour.some(Boolean) ? t('busiest hour {busiest}:00', { busiest }) : t('no turns')} className="shrink-0">
+    <svg viewBox={`0 0 ${width} ${height}`} width={width} height={height} role="img" aria-label={byHour.some(Boolean) ? t('busiest hour {busiest}:00', { busiest }) : t('no turns')} className="shrink-0">
       {byHour.map((n, h) => (
         <rect key={h} x={h * cw + 0.5} y={0} width={Math.max(1, cw - 1)} height={height} rx={1.5}
           fill={n ? 'var(--brand)' : 'var(--border-subtle)'} opacity={n ? 0.25 + 0.75 * (n / peak) : 0.6}>

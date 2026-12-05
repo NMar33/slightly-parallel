@@ -3,13 +3,17 @@ time on a task, and each project's mode."""
 
 from __future__ import annotations
 
+import ctypes
+import time
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import idle, timeauto
+from backend import app_settings, clocktime, idle, timeauto
+from backend.timelib import _patch
 from backend.server import create_app
 
 # Now, not a fixed hour: a timer started through the API takes the real clock.
@@ -25,6 +29,27 @@ def test_sandbox_timer_does_not_read_the_host_idle_clock(monkeypatch):
     assert idle.reading() == (3600.0, "host")
 
 
+@pytest.mark.parametrize(("current", "last"), [(2**31 + 5_000, 2**31 + 1_000), (1_000, 2**32 - 3_000)])
+def test_windows_idle_handles_signed_boundary_and_tick_wrap(monkeypatch, current: int, last: int) -> None:
+    class GetTickCount:
+        restype = ctypes.c_int
+
+        def __call__(self) -> int:
+            return self.restype(current).value
+
+    ticks = GetTickCount()
+
+    def get_last_input(pointer) -> int:
+        pointer._obj.dwTime = last
+        return 1
+
+    libraries = SimpleNamespace(kernel32=SimpleNamespace(GetTickCount=ticks),
+                                user32=SimpleNamespace(GetLastInputInfo=get_last_input))
+    monkeypatch.setattr(ctypes, "windll", libraries, raising=False)
+    assert idle._windows() == 4.0
+    assert ctypes.sizeof(ticks.restype) == 4 and ticks.restype(-1).value == 2**32 - 1
+
+
 def _when(stored: str) -> float:
     """A stored moment as Unix time; it carries its UTC offset (tk_3a363c87)."""
     got = datetime.fromisoformat(stored)
@@ -38,9 +63,13 @@ class Clock:
     def __init__(self) -> None:
         self.now = T0
         self.idle: float | None = 0.0
+        self.slept = 0.0   # seconds the machine was suspended, all told
 
     def __call__(self) -> float:
         return self.now
+
+    def suspended(self) -> float:
+        return self.slept
 
     def reading(self):
         return self.idle, "test"
@@ -56,7 +85,8 @@ def env(tmp_path: Path):
     (root / "projects" / "alpha").mkdir(parents=True)
     app = create_app(data_root=root, watch=False)
     clock = Clock()
-    app.state.timer = timeauto.AutoTimer(app.state.store, read_idle=clock.reading, clock=clock)
+    app.state.timer = timeauto.AutoTimer(app.state.store, read_idle=clock.reading, clock=clock,
+                                           read_suspended=clock.suspended)
     with TestClient(app) as c:
         yield c, app.state.timer, clock
 
@@ -69,8 +99,11 @@ def _row(c, entry: dict) -> dict:
     return c.get(f"/api/time-entries/{entry['id']}").json()["metadata"]
 
 
-def _at(clock: Clock, sec: float, timer, idle: float | None = 0.0) -> None:
+def _at(clock: Clock, sec: float, timer, idle: float | None = 0.0, asleep: float = 0.0) -> None:
+    """Tick at T0 + sec; `asleep` of the seconds since the last tick the
+    machine was suspended (the monotonic clock stood still)."""
     clock.now = T0 + sec
+    clock.slept += asleep
     clock.idle = idle
     timer.tick()
 
@@ -185,7 +218,8 @@ def test_a_restart_closes_the_span_where_it_was_last_seen(env) -> None:
         clock.now = T0 + s
         timer.beat("alpha", "", "page")
         _at(clock, s, timer)
-    fresh = timeauto.AutoTimer(timer.store, read_idle=clock.reading, clock=clock)
+    fresh = timeauto.AutoTimer(timer.store, read_idle=clock.reading, clock=clock,
+                               read_suspended=clock.suspended)
     fresh.recover()
     [row] = _entries(c)
     assert _when(row["ended_at"]) == T0 + 180 and row["duration_min"] == 3
@@ -263,3 +297,151 @@ def test_a_beat_from_an_unknown_source_is_refused_and_counts_nothing(env) -> Non
     assert got.status_code == 422
     _at(clock, 0, timer)
     assert c.get("/api/time/auto").json()["working"] == []
+
+
+# ------------------------------------------------------------------ the laptop slept
+#
+# Asleep, the server does not tick, and on wake the idle reading says
+# seconds: the gap since the last tick is the absence (tk_4b371500).
+
+
+def test_a_sleep_longer_than_away_pauses_back_to_the_last_tick_and_the_notice_follows(env) -> None:
+    c, timer, clock = env
+    entry = c.post("/api/time/start", json={"project": "alpha"}).json()
+    _at(clock, 60, timer, idle=2)
+    # Asleep 40 minutes; on wake the idle clock reads a few seconds.
+    _at(clock, 60 + 40 * 60, timer, idle=3, asleep=40 * 60 - 15)
+    [notice] = c.get("/api/time/auto").json()["away"]
+    assert notice["entry_id"] == entry["id"] and not notice["long"]
+    assert _when(notice["from"]) == T0 + 60
+    assert 39 * 60 <= notice["sec"] <= 40 * 60
+    row = _row(c, entry)
+    assert not row["paused_at"] and 39 * 60 <= int(row["paused_total_sec"]) <= 40 * 60
+
+
+def test_a_sleep_with_no_input_after_wake_stays_paused_from_the_last_tick(env) -> None:
+    c, timer, clock = env
+    entry = c.post("/api/time/start", json={"project": "alpha"}).json()
+    _at(clock, 60, timer, idle=2)
+    _at(clock, 60 + 40 * 60, timer, idle=90, asleep=40 * 60 - 15)   # woke, nobody at the keys yet
+    assert _when(_row(c, entry)["paused_at"]) == T0 + 60
+    assert c.get("/api/time/auto").json()["away"] == []
+
+
+def test_a_gap_below_away_changes_nothing(env) -> None:
+    c, timer, clock = env
+    entry = c.post("/api/time/start", json={"project": "alpha"}).json()
+    _at(clock, 60, timer, idle=2)
+    _at(clock, 60 + 9 * 60, timer, idle=3, asleep=9 * 60 - 15)
+    row = _row(c, entry)
+    assert not row["paused_at"] and int(row["paused_total_sec"] or 0) == 0
+    assert c.get("/api/time/auto").json()["away"] == []
+
+
+def test_ticks_after_a_sleep_pause_once(env) -> None:
+    c, timer, clock = env
+    entry = c.post("/api/time/start", json={"project": "alpha"}).json()
+    _at(clock, 60, timer, idle=2)
+    _at(clock, 60 + 40 * 60, timer, idle=90, asleep=40 * 60 - 15)
+    first = _row(c, entry)["paused_at"]
+    for s in (15, 30, 45):
+        _at(clock, 60 + 40 * 60 + s, timer, idle=90 + s)
+    assert _row(c, entry)["paused_at"] == first
+    _at(clock, 60 + 41 * 60, timer, idle=4)
+    _at(clock, 60 + 41 * 60 + 15, timer, idle=19)
+    [notice] = c.get("/api/time/auto").json()["away"]
+    row = _row(c, entry)
+    assert not row["paused_at"]
+    # Banked to the resume; the notice runs to the input that woke it.
+    assert notice["sec"] <= int(row["paused_total_sec"]) <= notice["sec"] + 4
+    assert _when(notice["from"]) == T0 + 60
+
+
+def test_a_timer_started_or_restarted_during_the_gap_is_not_touched(env) -> None:
+    c, timer, clock = env
+    kept = c.post("/api/time/start", json={"project": "alpha", "share_pct": 50}).json()
+    _at(clock, 60, timer, idle=2)
+    # During the gap: this one paused two minutes and resumed by hand, a new
+    # one started on another block.
+    _patch(timer.store, kept["id"], {"paused_at": clocktime.iso(clocktime.at(time.time() - 120))})
+    c.post(f"/api/time/{kept['id']}/resume")
+    fresh = c.post("/api/time/start", json={"project": "alpha", "share_pct": 50, "sprint_id": "sp_x"}).json()
+    before = {e["id"]: _row(c, e) for e in (kept, fresh)}
+    _at(clock, 60 + 40 * 60, timer, idle=3, asleep=40 * 60 - 15)
+    for e in (kept, fresh):
+        got = _row(c, e)
+        assert not got["paused_at"]
+        assert got["paused_total_sec"] == before[e["id"]]["paused_total_sec"]
+    assert c.get("/api/time/auto").json()["away"] == []
+
+
+def test_a_timer_stopped_during_the_gap_is_not_touched(env) -> None:
+    c, timer, clock = env
+    entry = c.post("/api/time/start", json={"project": "alpha"}).json()
+    _at(clock, 60, timer, idle=2)
+    stopped = c.post(f"/api/time/{entry['id']}/stop").json()
+    _at(clock, 60 + 40 * 60, timer, idle=3, asleep=40 * 60 - 15)
+    row = _row(c, entry)
+    assert row["ended_at"] == stopped["ended_at"] and not row["paused_at"]
+    assert c.get("/api/time/auto").json()["away"] == []
+
+
+def test_a_sleep_leaves_auto_spans_as_they_were(env) -> None:
+    c, timer, clock = env
+    c.post("/api/time/auto/mode", json={"project": "alpha", "mode": "auto"})
+    for s in range(0, 181, 20):
+        clock.now = T0 + s
+        timer.beat("alpha", "", "page")
+        _at(clock, s, timer)
+    _at(clock, 180 + 40 * 60, timer, idle=3, asleep=40 * 60 - 15)
+    [row] = _entries(c)
+    assert row["source"] == "auto" and _when(row["ended_at"]) == T0 + 180 and row["duration_min"] == 3
+    assert c.get("/api/time/auto").json()["away"] == []
+
+
+def test_a_second_sleep_right_after_a_resume_is_paused_too(env) -> None:
+    c, timer, clock = env
+    entry = c.post("/api/time/start", json={"project": "alpha"}).json()
+    _at(clock, 60, timer, idle=2)
+    _at(clock, 60 + 40 * 60, timer, idle=3, asleep=40 * 60 - 15)    # woke, resumed by itself
+    first = int(_row(c, entry)["paused_total_sec"])
+    assert 39 * 60 <= first <= 40 * 60
+    _at(clock, 60 + 80 * 60, timer, idle=3, asleep=40 * 60 - 15)    # lid closed again before the next tick
+    row = _row(c, entry)
+    assert not row["paused_at"]
+    assert int(row["paused_total_sec"]) >= first + 39 * 60
+
+
+def test_a_sleep_right_after_an_idle_resume_is_paused_too(env) -> None:
+    c, timer, clock = env
+    entry = c.post("/api/time/start", json={"project": "alpha"}).json()
+    _at(clock, 12 * 60, timer, idle=12 * 60 - 1)   # away by the idle clock
+    _at(clock, 24 * 60, timer, idle=5)             # back: resumed
+    first = int(_row(c, entry)["paused_total_sec"])
+    _at(clock, 24 * 60 + 40 * 60, timer, idle=3, asleep=40 * 60 - 15)   # asleep before the next tick
+    row = _row(c, entry)
+    assert not row["paused_at"]
+    assert int(row["paused_total_sec"]) >= first + 39 * 60
+
+
+def test_a_late_tick_while_typing_is_not_a_sleep(env) -> None:
+    # A stalled tick: wall and monotonic both 61 s on, Away at its minimum.
+    c, timer, clock = env
+    timer._cfg = lambda: {**app_settings.defaults(), "time.idle_minutes": 1}
+    entry = c.post("/api/time/start", json={"project": "alpha"}).json()
+    _at(clock, 30, timer, idle=1)
+    _at(clock, 30 + 61, timer, idle=1)
+    row = _row(c, entry)
+    assert not row["paused_at"] and int(row["paused_total_sec"] or 0) == 0
+    assert c.get("/api/time/auto").json()["away"] == []
+
+
+def test_a_clock_jump_is_not_a_sleep(env) -> None:
+    # The wall clock stepped 15 minutes on (NTP); 15 s really passed, awake.
+    c, timer, clock = env
+    entry = c.post("/api/time/start", json={"project": "alpha"}).json()
+    _at(clock, 60, timer, idle=2)
+    _at(clock, 60 + 15 * 60, timer, idle=3)
+    row = _row(c, entry)
+    assert not row["paused_at"] and int(row["paused_total_sec"] or 0) == 0
+    assert c.get("/api/time/auto").json()["away"] == []

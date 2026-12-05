@@ -46,8 +46,13 @@ def resolve_project(data_root: Path, cwd: str) -> str:
         return ""
     best_code, best_len = "", -1
     try:
-        with open(data_root / "integrations.csv", encoding="utf-8") as fh:
-            for row in csv.DictReader(fh):
+        # Read as backend csvio.read_rows does (it cannot be imported here):
+        # a BOM and spaced header cells name the same columns, else every
+        # event resolved to no project and was dropped.
+        with open(data_root / "integrations.csv", encoding="utf-8-sig", newline="") as fh:
+            rd = csv.DictReader(fh)
+            rd.fieldnames = [f.strip() for f in rd.fieldnames or []]
+            for row in rd:
                 raw = (row.get("path") or "").strip()
                 code = (row.get("project") or "").strip()
                 if not raw or not code:
@@ -64,8 +69,10 @@ def resolve_project(data_root: Path, cwd: str) -> str:
 
 def joined(value) -> str:
     if isinstance(value, list):
-        return "\n".join(str(v) for v in value if v).strip()
-    return str(value or "").strip()
+        text = "\n".join(str(v) for v in value if v)
+    else:
+        text = str(value or "")
+    return text if text.strip() else ""
 
 
 def main() -> int:
@@ -90,8 +97,8 @@ def main() -> int:
     # thread-id is the session; turn-id changes every turn. The agent is
     # the session, so one Codex conversation stays one chat.
     thread_id = str(event.get("thread-id") or event.get("thread_id") or "")
-    turn_id = str(event.get("turn-id") or event.get("turn_id") or "session")
-    session = thread_id or turn_id
+    turn_id = str(event.get("turn-id") or event.get("turn_id") or "")
+    session = thread_id or turn_id or "session"
     user_text = joined(
         event.get("input-messages") or event.get("input_messages")
     )
@@ -101,7 +108,7 @@ def main() -> int:
         # the name this adapter shipped with; never emitted by Codex
         or event.get("last-agent-message")
         or event.get("last_agent_message")
-    )
+    ).strip()
     try:
         cap = TurnCapture(data_root, project, f"codex-{shared.session_key('codex', session)}")
         # The turn arrives only at its end: its start and its commit calls
@@ -109,7 +116,11 @@ def main() -> int:
         rollout = shared.codex_rollout(thread_id)
         # A codex exec or a subagent is a helper (its first line says so):
         # marked before the turn is recorded, so nothing in it acts.
-        kind, parent_thread = shared.codex_helper_kind(shared.codex_session_meta(rollout)) if rollout else ("", "")
+        meta = shared.codex_session_meta(rollout) if rollout else None
+        kind, parent_thread = shared.codex_helper_kind(meta)
+        identity = (meta or {}).get("payload")
+        actual = str(identity.get("id") or "") if isinstance(identity, dict) else ""
+        session_ref = thread_id if actual and actual.lower() == thread_id.lower() else ""
         parent, by = "", ""
         if parent_thread:
             parent, by = f"codex-{shared.session_key('codex', parent_thread)}", "session"
@@ -118,12 +129,12 @@ def main() -> int:
             by = "env" if parent else ""
         cap.note_origin("codex", session, str(event.get("cwd") or ""),
                         helper_kind=kind, helper_of=parent, helper_of_by=by)
-        started, calls = shared.codex_last_turn(rollout, "" if turn_id == "session" else turn_id) if rollout else ("", None)
+        started, calls = shared.codex_last_turn(rollout, turn_id) if rollout else ("", None)
         # The turn's tokens and the plan limits Codex reported with them.
-        usage, limits = shared.codex_turn_usage(rollout, "" if turn_id == "session" else turn_id) if rollout else ([], None)
+        usage, limits = shared.codex_turn_usage(rollout, turn_id) if rollout else ([], None)
         shared.limits_append(data_root, limits)
         cap.full_turn(user_text, agent_text, turn_started=started or None,
-                      commit_calls=calls if rollout else None, usage=usage)
+                      commit_calls=calls if rollout else None, usage=usage, session_ref=session_ref, codex_notify_id=turn_id)
     except Exception as exc:  # noqa: BLE001 — capture must never break the host tool
         record_failure(data_root, project, f"codex-{shared.session_key('codex', session)}", "codex", f"{type(exc).__name__}: {exc}")
         return 0
@@ -131,4 +142,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from capture import timed_hook
+
+    sys.exit(timed_hook(main, "codex-notify"))

@@ -22,6 +22,11 @@ CODEX_LIMITS = ("Codex limits RPC rejects a signed-out account",
 
 
 def required_jobs(workflow: str) -> dict[str, tuple[str, ...]]:
+    if workflow == "terminal-bench.yml":
+        return {
+            "Bench (windows)": ("Benchmark output paths on one runner", "Raw output trials"),
+            "output-report": ("Require measured trials for the selected output paths",),
+        }
     if workflow == "agents.yml":
         return {
             "L0 CLI versions": ("Record the CLI package versions",),
@@ -52,6 +57,8 @@ def required_jobs(workflow: str) -> dict[str, tuple[str, ...]]:
             "Terminal window (ubuntu-latest)": (
                 "End to end, Linux: an X11 window under Xvfb (no GPU there)",
                 "End to end, Linux: no display at all (Chromium's headless Ozone, as on a laptop with SP_E2E_HEADLESS=1)",
+            ),
+            "Terminal window plain (ubuntu-latest)": (
                 "End to end, Linux, plain terminals (no tmux, what Windows has): restore skips, named",
             ),
             "Terminal window (macos-latest)": ("End to end, macOS",),
@@ -125,6 +132,13 @@ def problem(workflow: str, payload: dict, sha: str) -> str:
             if matches != ["success"]:
                 conclusion = matches[0] if matches else "missing"
                 return f"required step did not pass: {name} / {step} ({conclusion})"
+    if workflow == "terminal.yml":
+        linux_steps = {step: owner for owner, steps in required.items() if "ubuntu-latest" in owner for step in steps}
+        for job in jobs:
+            for row in job.get("steps", []):
+                owner = linux_steps.get(row["name"])
+                if owner and owner != job["name"] and row.get("conclusion") != "skipped":
+                    return f"Linux terminal step ran in an extra job: {row['name']} / {job['name']}"
     if len(jobs) != len(required):
         return f"{workflow}: expected {len(required)} jobs, got {len(jobs)}"
     for name, job in by_name.items():

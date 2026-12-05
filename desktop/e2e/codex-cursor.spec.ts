@@ -1,11 +1,13 @@
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
 import { createInterface } from 'node:readline'
+import { promisify } from 'node:util'
 import type { Page } from '@playwright/test'
 import { test, expect, PROJECT, WINDOWS, fullSize, lines, ready, typeLine } from './fixtures'
 
+const run = promisify(execFile)
 const python = path.resolve(__dirname, '../../backend/.venv/bin/python')
 const stub = path.resolve(__dirname, '../../scripts/ci/stub_responses.py')
 const quote = (value: string) => "'" + value.replaceAll("'", "'\\''") + "'"
@@ -48,6 +50,23 @@ test('a steady block cursor paints over a cell with a true-color background', as
     expect.objectContaining({ row: expect.stringContaining('RGB cursor'), className: expect.stringContaining('xterm-cursor-block') }),
   ]))
   await expect.poll(async () => (await drawnCursor(page)).some((c) => c.row?.includes('RGB cursor') && visibleBlock(c))).toBe(true)
+})
+
+test('real Codex in tmux owns its chat before the first prompt', async () => {
+  test.skip(WINDOWS || process.env.SP_E2E_REAL_CODEX !== '1', 'opt in with Codex CLI and tmux installed on Unix')
+  test.setTimeout(60_000)
+  const backend = path.resolve(__dirname, '../../backend')
+  const report = test.info().outputPath('codex-tmux.xml')
+  fs.mkdirSync(path.dirname(report), { recursive: true })
+  const options = { cwd: backend, timeout: 50_000 }
+  try {
+    await run(python, ['-m', 'pytest', '-o', 'addopts=', '-q', '--junitxml', report, 'tests/codex_tmux_probe.py'], options)
+    await run(python, ['../scripts/ci/check_skips.py', report, '--one-passed'], options)
+  } catch (error) {
+    if (!(error instanceof Error)) throw error
+    const { stdout, stderr } = error as Error & { stdout?: string; stderr?: string }
+    throw new Error([error.message, stdout, stderr].filter(Boolean).join('\n'), { cause: error })
+  }
 })
 
 test('real Codex shows the insertion cursor, receives input, and keeps focus after switching tabs', async ({ win, shell, server }) => {

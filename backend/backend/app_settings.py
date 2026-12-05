@@ -19,11 +19,16 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from . import msgledger, pingstate
 from .file_safety import edit_json, safe_read_json
 
 log = logging.getLogger("sp.settings")
 
 SETTINGS_FILENAME = "settings.json"
+DRAFT_IDLE_DEFAULT_SECONDS = 30
+TERMINAL_SESSION_LIMIT = "terminal.max_sessions"
+DEFAULT_TERMINAL_SESSIONS = 36
+MAX_TERMINAL_SESSIONS = 256
 RESOURCE_YELLOW = "terminal.resource_yellow"
 RESOURCE_RED = "terminal.resource_red"
 
@@ -46,7 +51,31 @@ class SettingSpec:
 
 
 SPECS: tuple[SettingSpec, ...] = (
+    SettingSpec(
+        key="ping.interval_minutes",
+        label="Keep-alive interval",
+        description="Minutes after an enrolled agent finishes its answer before a keep-alive is due.",
+        type="int", default=pingstate.DEFAULT_INTERVAL_MINUTES, group="Keep-alive", unit="min",
+        minimum=pingstate.INTERVAL_MINIMUM,
+    ),
+    SettingSpec(
+        key="ping.quiet_hours",
+        label="Keep-alive quiet hours",
+        description="Local time, HH:MM-HH:MM. Leave blank to send keep-alives around the clock.",
+        type="text", default=pingstate.QUIET_HOURS_DEFAULT, group="Keep-alive",
+    ),
     # ------------------------------------------------------------- agent ---
+    SettingSpec(
+        key="agent.message_wait_minutes", label="Waiting message notice",
+        description="After this wait, notify the sender and show the message on the Messages page. Draft holds appear on the page immediately.",
+        type="int", default=msgledger.WAIT_MINUTES_DEFAULT, group="Agent signals", unit="min",
+        minimum=1, maximum=msgledger.WAIT_MINUTES_MAX,
+    ),
+    SettingSpec(
+        key="agent.draft_idle_seconds", label="Draft idle time",
+        description="Seconds a verified terminal draft must stay unchanged before delivery can save and move it.",
+        type="int", default=DRAFT_IDLE_DEFAULT_SECONDS, group="Agent signals", unit="s", minimum=1,
+    ),
     SettingSpec(
         key="agent.contract_refresh_turns",
         label="Contract refresh interval",
@@ -202,6 +231,12 @@ SPECS: tuple[SettingSpec, ...] = (
         unit="tasks", minimum=1, maximum=100,
     ),
     # ------------------------------------------------------------- agents ---
+    SettingSpec(
+        key="agents.multi_agent_development",
+        label="Multi-agent development",
+        description="Assign a role to a chat so it receives instructions for its part of the work.",
+        type="bool", default=False, group="Agents",
+    ),
     SettingSpec(
         key="agents.mcp_only",
         label="Agents write through MCP only",
@@ -401,6 +436,12 @@ SPECS: tuple[SettingSpec, ...] = (
         type="bool", default=False, group="Terminal",
     ),
     SettingSpec(
+        key=TERMINAL_SESSION_LIMIT, label="Maximum open terminals",
+        description="How many running terminals can be open at once, including those without a view. Use 0 for unlimited.",
+        type="int", default=DEFAULT_TERMINAL_SESSIONS, group="Terminal",
+        unit="terminals", minimum=0, maximum=MAX_TERMINAL_SESSIONS,
+    ),
+    SettingSpec(
         key="terminal.launch", label="Resume and Start",
         description="run: the agent starts at once. type: the command is typed into the terminal and waits for Enter.",
         type="choice", default="run", group="Terminal", options=("run", "type"),
@@ -508,6 +549,15 @@ SPECS: tuple[SettingSpec, ...] = (
         ),
         type="choice", default="restore", group="Terminal", options=("restore", "ask", "main"),
     ),
+    SettingSpec(
+        key="desktop.dashboard_preload", label="Open Dashboard",
+        description=(
+            "When the terminal window loads its Dashboard. "
+            "auto: at launch with more than 4 GiB of free memory. "
+            "on_launch: at launch. on_click: when you first open Dashboard."
+        ),
+        type="choice", default="auto", group="Terminal", options=("auto", "on_launch", "on_click"),
+    ),
     # --------------------------------------------------------------- time ---
     # The smart timer (timeauto.py): what counts as away, and what a project
     # does when you start working on it with no timer running.
@@ -535,6 +585,16 @@ SPECS: tuple[SettingSpec, ...] = (
     # The system monitor (sysmon.py): what it samples, how often, how long
     # it keeps it, and what counts as unusual. Read by the sampler every
     # few seconds, so a change takes effect without a restart.
+    SettingSpec(
+        key="monitor.ultra_log", label="Ultra-log",
+        description="Keep detailed internal telemetry and DEBUG logs on this computer until you remove them.",
+        type="bool", default=False, group="System monitor",
+    ),
+    SettingSpec(
+        key="monitor.request_profile", label="Detailed request timing",
+        description="Log server latency, response bytes, row counts and recent agent activity for each request.",
+        type="bool", default=False, group="System monitor",
+    ),
     SettingSpec(
         key="monitor.enabled", label="System monitor",
         description="Sample CPU, memory, disk and network in the background, and keep a record of anything unusual. Off: nothing is sampled and the top bar shows nothing.",
@@ -666,6 +726,10 @@ def coerce(key: str, value: Any) -> Any:
     spec = _SPEC_BY_KEY.get(key)
     if spec is None:
         raise ValueError(f"unknown setting: {key}")
+    if key == "ping.interval_minutes":
+        return pingstate.interval_minutes(value)
+    if key == "ping.quiet_hours":
+        return pingstate.quiet_hours(value)
     if spec.type == "bool":
         if isinstance(value, bool):
             return value
@@ -683,6 +747,8 @@ def coerce(key: str, value: Any) -> Any:
             return value.strip()
         raise ValueError(f"{key} must be one line of text, at most 200 characters")
     # int
+    if key == TERMINAL_SESSION_LIMIT and type(value) is not int:
+        raise ValueError(f"{key} must be an integer")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ValueError(f"{key} must be a number")
     v = int(value)
@@ -693,7 +759,7 @@ def coerce(key: str, value: Any) -> Any:
     return v
 
 
-def _merged(stored_raw: Any) -> dict[str, Any]:
+def _merged(stored_raw: Any, *, validate_resource_order: bool = False) -> dict[str, Any]:
     """Defaults with the stored document laid over them, key by key.
 
     An unknown key is tolerated (an older or newer version wrote it) and a
@@ -711,6 +777,8 @@ def _merged(stored_raw: Any) -> dict[str, Any]:
         except ValueError as exc:
             log.warning("settings.json: %s — using default", exc)
     if values[RESOURCE_YELLOW] >= values[RESOURCE_RED]:
+        if validate_resource_order:
+            raise ValueError("The yellow resource threshold must be below the red threshold.")
         log.warning("settings.json: yellow resource threshold must be below red — using defaults")
         for key in (RESOURCE_YELLOW, RESOURCE_RED):
             values[key] = _SPEC_BY_KEY[key].default
@@ -731,22 +799,22 @@ def load(data_root: Path) -> dict[str, Any]:
 
 
 def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
-    """Apply validated updates on top of current values; persist; return all.
+    """Persist only the validated keys in the patch and return effective values.
 
     Read and write under one lock (file_safety.edit_json): two Settings
     saves at once each read the file and the second used to write back the
     first one's key at its old value.
     """
+    patch = _nest({key: coerce(key, value) for key, value in updates.items()})
+    validate_resource_order = RESOURCE_YELLOW in updates or RESOURCE_RED in updates
     saved: list[dict[str, Any]] = []
 
     def change(stored_raw: dict) -> dict:
-        values = _merged(stored_raw)
-        for key, value in updates.items():
-            values[key] = coerce(key, value)  # raises on invalid input
-        if values[RESOURCE_YELLOW] >= values[RESOURCE_RED]:
-            raise ValueError("The yellow resource threshold must be below the red threshold.")
-        saved.append(values)
-        return _nest(values)
+        for section, fields in patch.items():
+            current = stored_raw.get(section)
+            stored_raw[section] = {**(current if isinstance(current, dict) else {}), **fields}
+        saved.append(_merged(stored_raw, validate_resource_order=validate_resource_order))
+        return stored_raw
 
     edit_json(data_root / SETTINGS_FILENAME, change)
     return saved[0]

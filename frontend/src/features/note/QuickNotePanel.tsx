@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react'
 import { ChevronLeft, ChevronRight, Maximize2, Minimize2 } from 'lucide-react'
 
 import { Button, IconButton } from '../../components/primitives'
@@ -222,6 +222,21 @@ export default function QuickNotePanel({ within, onText, onClose }: {
     return () => window.removeEventListener('resize', onResize)
   }, [pos])
 
+  // Under the top bar: 56px under a bar of the usual 48px, lower when a busy
+  // bar wraps to a second row (it would cover its own button otherwise).
+  const [top, setTop] = useState(56)
+  useLayoutEffect(() => {
+    const bar = within.current?.closest('header') ?? within.current
+    if (!bar) return
+    const place = () => setTop(Math.max(56, Math.round(bar.getBoundingClientRect().bottom) + 8))
+    place()
+    // The bar wraps or unwraps with the window and with what it shows.
+    const watch = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(place)
+    watch?.observe(bar)
+    window.addEventListener('resize', place)
+    return () => { watch?.disconnect(); window.removeEventListener('resize', place) }
+  }, [within])
+
   return (
     <>
     {centered && <div className="fixed inset-0 z-40 bg-scrim" aria-hidden />}
@@ -237,7 +252,7 @@ export default function QuickNotePanel({ within, onText, onClose }: {
           ? { left: pos.x, top: pos.y, width: centered ? 680 : 420 }
           : centered
             ? { left: '50%', top: '50%', transform: 'translate(-50%, -50%)' }
-            : { right: 16, top: 56 }
+            : { right: 16, top }
       }
     >
       <div

@@ -6,15 +6,18 @@
  * Terminal. A plain click on "+" opens a plain terminal at once: the
  * operator's shell in the project's folder, as any terminal does
  * (tk_e7649e7c). Ctrl+click on "+", a click on "⌄" or alt+N opens the
- * list: a chat with each agent this computer has, a dev server, a branch
- * of the current chat, resume, a chat from a board task. Rows carry a line
+ * list: a new chat (a tab that offers each agent this computer has), a dev
+ * server, a branch of the current chat, resume (a tab listing every chat of
+ * the project), a chat from a board task (tk_9eaeace2), and «Close
+ * unneeded…» (a tab listing the window's terminals, the most unneeded
+ * first, to close several at once: tk_62ac0568). Rows carry a line
  * of hint and a key; keys 1–9 pick, Esc closes; sub-choices open in place.
  * The left sidebar draws the same split as «New terminal ⌄» (look "side").
  */
 
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { Bot, ChevronDown, ClipboardList, FolderGit2, GitBranch, Moon, Plus, Server, Terminal } from 'lucide-react'
+import { Bot, ChevronDown, ClipboardList, FolderGit2, GitBranch, History, ListX, Plus, Server, Terminal } from 'lucide-react'
 
 import { getJson } from '../../../../lib/getJson'
 import { t } from '../../../../i18n/scope/aqua'
@@ -34,22 +37,37 @@ export function agentOf(tool: string | undefined, program: string | undefined, c
 }
 
 export interface PlusActions {
-  /** A new chat with this agent in the project. */
-  agent: (a: AgentCmd) => void
+  /** The «New chat» tab: a choice of the agent to start. */
+  newChat: () => void
   shell: () => void
   server: () => void
   /** Branch the current chat; absent when it cannot be branched. */
   branch?: () => void
-  wake: (sid: string) => void
-  resume: (agentId: string) => void
+  /** The «Agents» tab: every chat of the project, to go to or resume. */
+  agents: () => void
   task: (taskId: string) => void
+  /** The «Close unneeded» tab: the window's terminals, the most unneeded first. */
+  tidy: () => void
+}
+
+/** The agents this computer has; read before the list opens, so its rows and their keys do not move under the operator. */
+export function useInstalledAgents() {
+  return useQuery({
+    queryKey: ['terminal', 'agents-installed'],
+    queryFn: ({ signal }) => getJson<{ agents: Record<AgentCmd, boolean> }>('/api/terminal/agents', signal).then((d) => d.agents),
+    staleTime: 5 * 60_000, retry: false,
+  })
+}
+
+/** The agents to offer: the installed ones, or the given one while those are not known yet. */
+export function offeredAgents(installed: Record<AgentCmd, boolean> | null, fallback: AgentCmd): AgentCmd[] {
+  return (Object.keys(AGENT_NAME) as AgentCmd[]).filter((a) => (installed ? installed[a] : a === fallback))
 }
 
 interface Sub { id: string; label: string; run: () => void }
 interface Item { id: string; icon: ReactNode; label: string; hint: string; soon?: boolean; sub?: Sub[]; run?: () => void }
 
 interface TaskRow { id: string; title?: string; status?: string }
-interface Resumable { agent_id: string; name: string; tool: string }
 
 const DONE = new Set(['done', 'done-archived', 'cancelled', 'canceled', 'archived'])
 
@@ -58,31 +76,28 @@ export function plusItems(o: {
   /** The agent to offer while the installed ones are not known yet. */
   agent: AgentCmd; project: string; path: string; chatTitle: string
   installed: Record<AgentCmd, boolean> | null
-  asleep: Array<{ id: string; title: string }>
-  resumable: Resumable[]
   tasks: TaskRow[]
   act: PlusActions
 }): Item[] {
   const { act } = o
   const where = o.path || o.project
-  const agents = (Object.keys(AGENT_NAME) as AgentCmd[]).filter((a) => (o.installed ? o.installed[a] : a === o.agent))
+  const agents = offeredAgents(o.installed, o.agent)
   const open = o.tasks.filter((x) => !DONE.has(String(x.status ?? '').toLowerCase())).slice(0, 30)
   return [
     { id: 'shell', icon: <Terminal size={14} />, label: t('Plain terminal'), hint: `${t('A shell in')} ${where}, ${t('no agent')}. ${t('A plain click on + does the same.')}`, run: act.shell },
-    ...agents.map((a): Item => ({ id: `agent:${a}`, icon: <Bot size={14} />, label: `${t('New chat')}: ${AGENT_NAME[a]}`, hint: t('A new {agent} chat in {where}', { agent: AGENT_NAME[a], where }), run: () => act.agent(a) })),
+    { id: 'agent', icon: <Bot size={14} />, label: t('New chat…'),
+      hint: t('A tab to choose what starts in {where}: {agents}', { where, agents: agents.map((a) => AGENT_NAME[a]).join(', ') }), run: act.newChat },
     { id: 'server', icon: <Server size={14} />, label: t('Dev server'), hint: t('A terminal for the project\'s server: it sits after the chats and keeps running while they sleep'), run: act.server },
     { id: 'branch', icon: <GitBranch size={14} />, label: t('Branch the current chat'),
       hint: act.branch ? `${t('A new chat that starts with the conversation of')} ${o.chatTitle}; ${t('this one goes on')}` : t('Only a Claude Code or Codex chat that Slightly Parallel recorded can be branched'),
       run: act.branch },
-    { id: 'resume', icon: <Moon size={14} />, label: t('Resume a sleeping chat'),
-      hint: o.asleep.length || o.resumable.length ? t('A sleeping chat or a closed tab of this project, by its session id') : t('No sleeping chats in this project'),
-      sub: [
-        ...o.asleep.map((s) => ({ id: `s:${s.id}`, label: `${s.title} · ${t('asleep')}`, run: () => act.wake(s.id) })),
-        ...o.resumable.map((c) => ({ id: `r:${c.agent_id}`, label: `${c.name} · ${t('closed tab')}`, run: () => act.resume(c.agent_id) })),
-      ] },
+    { id: 'resume', icon: <History size={14} />, label: t('Resume…'),
+      hint: t('A tab with every chat of this project: go to the running ones, resume the others'), run: act.agents },
     { id: 'task', icon: <ClipboardList size={14} />, label: t('New chat from a board task'), hint: t('The task\'s text is the first message; the chat starts with the agent of Settings › Terminal'),
       sub: open.map((x) => ({ id: x.id, label: `${x.id} · ${x.title ?? ''}`, run: () => act.task(x.id) })) },
     { id: 'worktree', icon: <FolderGit2 size={14} />, label: t('New chat in its own worktree'), soon: true, hint: t('Two agents in one folder edit the same files; a worktree gives the new one its own copy and branch') },
+    { id: 'tidy', icon: <ListX size={14} />, label: t('Close unneeded…'),
+      hint: t('A tab with this window\'s terminals, empty shells and ended ones first: close or put to sleep several at once'), run: act.tidy },
   ]
 }
 
@@ -91,11 +106,10 @@ export type PlusProps = {
   project: string
   path: string
   chatTitle: string
-  asleep: Array<{ id: string; title: string }>
   act: PlusActions
 }
 
-export function PlusButton({ agent, project, path, chatTitle, asleep, act, open: openProp, setOpen: setOpenProp, look = 'strip' }: PlusProps & {
+export function PlusButton({ agent, project, path, chatTitle, act, open: openProp, setOpen: setOpenProp, look = 'strip' }: PlusProps & {
   /** Held by the window (alt+N opens the strip's list); left out, the button holds its own. */
   open?: boolean
   setOpen?: (v: boolean) => void
@@ -109,17 +123,7 @@ export function PlusButton({ agent, project, path, chatTitle, asleep, act, open:
   const box = useRef<HTMLSpanElement>(null)
   const list = useRef<HTMLDivElement>(null)
   const [at, setAt] = useState({ x: 8, y: 66 })
-  const installed = useQuery({
-    queryKey: ['terminal', 'agents-installed'],
-    queryFn: ({ signal }) => getJson<{ agents: Record<AgentCmd, boolean> }>('/api/terminal/agents', signal).then((d) => d.agents),
-    // Read before the list opens, so its rows and their keys do not move under the operator.
-    staleTime: 5 * 60_000, retry: false,
-  })
-  const resumable = useQuery({
-    queryKey: ['terminal', 'resumable', project],
-    queryFn: ({ signal }) => getJson<{ chats: Resumable[] }>(`/api/terminal/resumable?project=${encodeURIComponent(project)}`, signal).then((d) => d.chats ?? []),
-    staleTime: 10_000, retry: false, enabled: open && !!project,
-  })
+  const installed = useInstalledAgents()
   const tasks = useQuery({
     queryKey: ['terminal', 'plus-tasks', project],
     queryFn: ({ signal }) => getJson<{ tasks?: TaskRow[] }>(`/api/tasks?project=${encodeURIComponent(project)}`, signal).then((d) => d.tasks ?? []),
@@ -128,12 +132,11 @@ export function PlusButton({ agent, project, path, chatTitle, asleep, act, open:
   const close = () => { setOpen(false); setSub(null) }
   const wrap = (f: () => void) => () => { close(); f() }
   const items = plusItems({
-    agent, project, path, chatTitle, installed: installed.data ?? null, asleep,
-    resumable: resumable.data ?? [], tasks: tasks.data ?? [],
+    agent, project, path, chatTitle, installed: installed.data ?? null, tasks: tasks.data ?? [],
     act: {
-      agent: (a) => wrap(() => act.agent(a))(), shell: wrap(act.shell), server: wrap(act.server),
+      newChat: wrap(act.newChat), shell: wrap(act.shell), server: wrap(act.server),
       branch: act.branch ? wrap(act.branch) : undefined,
-      wake: (id) => wrap(() => act.wake(id))(), resume: (id) => wrap(() => act.resume(id))(), task: (id) => wrap(() => act.task(id))(),
+      agents: wrap(act.agents), task: (id) => wrap(() => act.task(id))(), tidy: wrap(act.tidy),
     },
   })
   const choose = (it: Item) => {
@@ -210,7 +213,7 @@ export function PlusButton({ agent, project, path, chatTitle, asleep, act, open:
           style={{ left: at.x, top: at.y, background: 'var(--bg-base)', border: '1px solid var(--border-default)', boxShadow: 'var(--shadow-md)' }}>
           {items.map((it, i) => (
             <div key={it.id}>
-              {(it.id === 'task' || (it.id.startsWith('agent:') && i > 0 && !items[i - 1]!.id.startsWith('agent:'))) && <div className="mx-8 my-4" style={{ borderTop: '1px solid var(--aq-line)' }} />}
+              {(it.id === 'task' || it.id === 'tidy' || (it.id === 'agent' && i > 0)) && <div className="mx-8 my-4" style={{ borderTop: '1px solid var(--aq-line)' }} />}
               <button type="button" role="menuitem" data-item={it.id} className="aq-row w-full px-8 py-4 text-12 items-start text-left disabled:opacity-50" aria-expanded={it.sub ? sub === it.id : undefined}
                 disabled={it.soon || (!it.run && !it.sub?.length)} onClick={() => choose(it)}>
                 <span className="mt-[1px] shrink-0 aq-ink3">{it.icon}</span>

@@ -145,7 +145,7 @@ def _chats_stamp(root: Path) -> float:
     return latest
 
 
-def build(store: ViewStore) -> Index:
+def build(store: ViewStore, stamp: tuple[float, float]) -> Index:
     """Every searchable thing, once. Cheap enough to hold in memory."""
     rows: list[Row] = []
 
@@ -205,7 +205,7 @@ def build(store: ViewStore) -> Index:
             continue
         for r in current["map"].get("rows") or []:
             add("part", f"{project}:{r.get('kind')}:{r.get('name')}", str(r.get("name") or ""),
-                project, str(current.get("at") or "")[:10].replace("-", "")[2:6] or "",
+                project, _day(str(current.get("at") or "")),
                 str(r.get("kind") or ""), str(r.get("what") or ""), str(r.get("where") or ""),
                 str(r.get("note") or ""),
                 meta={"map_kind": str(r.get("kind") or ""), "where_path": str(r.get("where") or "")})
@@ -246,8 +246,7 @@ def build(store: ViewStore) -> Index:
     in_rows: Counter[str] = Counter()
     for r in rows:
         in_rows.update(set(_words(r.raw)))
-    return Index(rows=rows, built_at=time.time(),
-                 stamp=(store.view_mtime, _chats_stamp(store.data_root)),
+    return Index(rows=rows, built_at=time.time(), stamp=stamp,
                  shape=_shape(rows), word_rows=dict(in_rows))
 
 
@@ -269,10 +268,11 @@ def index(store: ViewStore) -> Index:
     # One build at a time: the page asks for the list and the overview
     # together, and each used to read every document and turn for itself.
     with _build_lock:
+        stamp = (store.view_mtime, _chats_stamp(store.data_root))
         hit = _cache.get(key)
         if hit is not None and (hit.stamp == stamp or time.time() - hit.built_at < MIN_AGE):
             return hit
-        hit = build(store)
+        hit = build(store, stamp)
         _cache[key] = hit
         return hit
 

@@ -13,20 +13,36 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from release_jobs import required_jobs
+
 # Counts per Linux, macOS and Windows. A missing OS fails even if an extra job
 # on another OS keeps the workflow's total unchanged.
 WORKFLOWS = {
     "ci.yml": (21, 10, 9),
-    "terminal.yml": (1, 1, 1),
+    "terminal.yml": (2, 1, 1),
     "weekly.yml": (4, 4, 4),
     "agents.yml": (7, 3, 3),
     "machine.yml": (4, 1, 1),
     "user-profiles.yml": (1, 1, 2),
     "terminal-bench.yml": (1, 1, 1),
+    "dashboard-ab.yml": (1, 0, 0),
+}
+MACOS_MATRIX_JOBS = {
+    "ci.yml": {
+        "backend-macos": "Backend (",
+        "real-cli-macos": "Real Claude Code ",
+        "interactive-cli-macos": "Interactive agent (",
+        "codex-macos": "Real Codex (",
+        "launcher-macos": "Launcher (",
+        "fresh-user-macos": "Fresh user (",
+        "e2e-macos": "End to end (Playwright, macOS)",
+    },
+    "terminal.yml": {"window-macos": "Terminal window ("},
 }
 START_STEP = "Pipeline probe starts"
 NATIVE_STEP = "Pipeline probe rejects a failed native command"
 POWERSHELL_STEP = "Pipeline probe rejects a failed PowerShell command"
+PREREQUISITE_STEP = "Pipeline probe prerequisites passed"
 NATIVE = "SP_PIPELINE_NATIVE_FAILURE"
 POWERSHELL = "SP_PIPELINE_POWERSHELL_FAILURE"
 UNREACHABLE = "SP_PIPELINE_UNREACHABLE"
@@ -73,28 +89,76 @@ def runner_os(job: dict) -> str:
     return systems.pop()
 
 
-def check_jobs(workflow: str, payload: dict, sha: str, run_id: int) -> list[dict]:
+def check_skipped_macos(workflow: str, skipped: list[dict]) -> None:
+    names = {job["name"] for job in skipped}
+    macos_jobs = {name for name in required_jobs(workflow) if "macos" in name.casefold()}
+    # The API can report a skipped matrix at its job ID before expansion.
+    # If it reports the expanded rows, require every expected variant.
+    for job_id, prefix in MACOS_MATRIX_JOBS[workflow].items():
+        expanded = {name for name in macos_jobs if name.startswith(prefix)}
+        require(bool(expanded), f"{workflow}: no required job matches {prefix}")
+        if job_id in names:
+            names.remove(job_id)
+        else:
+            require(expanded <= names, f"{workflow}: missing skipped macOS jobs {sorted(expanded - names)}")
+            names.difference_update(expanded)
+    require(not names, f"{workflow}: unexpected skipped jobs {sorted(names)}")
+    for job in skipped:
+        require(job.get("status") == "completed"
+                and all(step.get("conclusion") == "skipped" for step in job["steps"]),
+                f"{workflow} / {job['name']}: expected macOS to be skipped without running")
+
+
+def check_jobs(workflow: str, payload: dict, sha: str, run_id: int, *, macos_phase: bool | None = None) -> list[dict]:
     jobs = payload["jobs"]
     expected_os = WORKFLOWS[workflow]
+    if macos_phase is False:
+        expected_os = (expected_os[0], 0, expected_os[2])
     expected_count = sum(expected_os)
+    require(payload["total_count"] == len(jobs), f"{workflow}: incomplete job list")
     require(
-        payload["total_count"] == len(jobs) == expected_count,
-        f"{workflow}: expected {expected_count} jobs, found {len(jobs)} of {payload['total_count']}",
-    )
-    require(
-        len({job["id"] for job in jobs}) == len({job["name"] for job in jobs}) == expected_count,
+        len({job["id"] for job in jobs}) == len({job["name"] for job in jobs}) == len(jobs),
         f"{workflow}: duplicate job IDs or names",
     )
+    for job in jobs:
+        require(job.get("head_sha") == sha and job.get("run_id") == run_id,
+                f"{workflow} / {job['name']}: wrong run or SHA")
+    if workflow == "dashboard-ab.yml":
+        profiles = [job for job in jobs if job["name"] == "profile"]
+        require(len(profiles) == 1 and profiles[0].get("status") == "completed"
+                and profiles[0].get("conclusion") == "skipped"
+                and all(step.get("conclusion") == "skipped" for step in profiles[0]["steps"]),
+                "dashboard-ab.yml: profile must be skipped during a probe")
+        jobs = [job for job in jobs if job["name"] != "profile"]
+    if macos_phase is False:
+        skipped = [job for job in jobs if job.get("conclusion") == "skipped"]
+        check_skipped_macos(workflow, skipped)
+        jobs = [job for job in jobs if job.get("conclusion") != "skipped"]
+    require(
+        len(jobs) == expected_count,
+        f"{workflow}: expected {expected_count} jobs, found {len(jobs)} of {payload['total_count']}",
+    )
     systems = Counter()
+    failed = []
     for job in jobs:
         name = f"{workflow} / {job['name']}"
-        require(job.get("head_sha") == sha and job.get("run_id") == run_id, f"{name}: wrong run or SHA")
+        system = runner_os(job)
+        systems[system] += 1
+        if macos_phase is True and system != "macos":
+            require(job.get("status") == "completed" and job.get("conclusion") == "success",
+                    f"{name}: prerequisite probe did not succeed")
+            successful = [step["name"] for step in job["steps"]
+                          if step.get("conclusion") == "success" and step["name"] not in SYSTEM_STEP]
+            require(successful == [PREREQUISITE_STEP] and all(
+                step.get("status") == "completed" and step.get("conclusion") in {"success", "skipped"}
+                for step in job["steps"]
+            ), f"{name}: missing prerequisite proof or regular steps ran")
+            continue
         require(
             job.get("status") == "completed" and job.get("conclusion") == "failure",
             f"{name}: expected job failure, got {job.get('status')}/{job.get('conclusion')}",
         )
-        system = runner_os(job)
-        systems[system] += 1
+        failed.append(job)
         expected = [(START_STEP, "success"), (NATIVE_STEP, "failure")]
         if system == "windows":
             expected.append((POWERSHELL_STEP, "failure"))
@@ -119,7 +183,7 @@ def check_jobs(workflow: str, payload: dict, sha: str, run_id: int) -> list[dict
             require(conclusion == "skipped", f"{name}: regular step ran ({step_name})")
     actual_os = tuple(systems[system] for system in ("linux", "macos", "windows"))
     require(actual_os == expected_os, f"{workflow}: expected Linux, macOS, Windows counts {expected_os}, got {actual_os}")
-    return jobs
+    return failed
 
 
 def check_log(job: dict, log: str) -> None:
@@ -200,23 +264,34 @@ def workflow_run(api: GitHub, probe: Probe, workflow: str) -> dict | None:
 
 
 def verify(api: GitHub, probe: Probe) -> None:
+    attempts = {
+        (workflow, macos_phase): Probe(probe.branch, probe.sha, probe.id + "-macos") if macos_phase else probe
+        for workflow in WORKFLOWS
+        for macos_phase in ((False, True) if workflow in MACOS_MATRIX_JOBS else (None,))
+    }
     run_ids = {}
     # Resolve all existing runs before making a dispatch, so a repeated controller
     # invocation does not partly start a new matrix with the same probe ID.
-    for workflow in WORKFLOWS:
-        existing = workflow_run(api, probe, workflow)
-        require(existing is None, f"{workflow}: probe {probe.id} already dispatched, use a fresh workflow run")
-    for workflow in WORKFLOWS:
+    for (workflow, _), attempt in attempts.items():
+        existing = workflow_run(api, attempt, workflow)
+        require(existing is None, f"{workflow}: probe {attempt.id} already dispatched, use a fresh workflow run")
+    for (workflow, macos_phase), attempt in attempts.items():
+        inputs = {"expect_failure": True, "probe_id": attempt.id}
+        if macos_phase:
+            inputs["probe_macos"] = True
+        if workflow == "dashboard-ab.yml":
+            inputs["candidate_ref"] = attempt.branch
         result = api.json(
             f"workflows/{workflow}/dispatches",
-            {"ref": probe.branch, "inputs": {"expect_failure": True, "probe_id": probe.id}},
+            {"ref": attempt.branch, "inputs": inputs},
         )
-        run_ids[workflow] = result.get("workflow_run_id")
+        run_ids[workflow, macos_phase] = result.get("workflow_run_id")
     while run_ids:
-        for workflow, dispatched_id in list(run_ids.items()):
+        for (workflow, macos_phase), dispatched_id in list(run_ids.items()):
             # An ID comes back before the run's metadata is indexed. Wait for
             # the exact title and SHA in the workflow's own listing.
-            run = workflow_run(api, probe, workflow)
+            attempt = attempts[workflow, macos_phase]
+            run = workflow_run(api, attempt, workflow)
             if run is None or run.get("status") != "completed":
                 continue
             run_id = run["id"]
@@ -228,13 +303,14 @@ def verify(api: GitHub, probe: Probe) -> None:
                 dispatched_id is None or dispatched_id == run_id,
                 f"{workflow}: listed probe run {run_id} does not match dispatch {dispatched_id}",
             )
-            jobs = check_jobs(workflow, api.json(f"runs/{run_id}/attempts/1/jobs?per_page=100"), probe.sha, run_id)
+            jobs = check_jobs(workflow, api.json(f"runs/{run_id}/attempts/1/jobs?per_page=100"),
+                              attempt.sha, run_id, macos_phase=macos_phase)
             for job in jobs:
                 log = api.request(f"jobs/{job['id']}/logs")
                 require(bool(log), f"{workflow} / {job['name']}: GitHub did not return job logs")
                 check_log(job, log.decode("utf-8", errors="replace"))
             print(f"{workflow}: {len(jobs)} failures proved (run {run_id})", flush=True)
-            del run_ids[workflow]
+            del run_ids[workflow, macos_phase]
         if run_ids:
             api.wait(RUN_POLL_DELAY_S)
 

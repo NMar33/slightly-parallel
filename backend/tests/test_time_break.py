@@ -168,3 +168,103 @@ def test_a_wrong_body_is_refused_and_writes_nothing(env, body) -> None:
     assert c.post("/api/time/auto/break", json=body).status_code == 422
     assert not (root / "timer" / "break.json").exists()
     assert c.get("/api/time/auto/break").json()["on"] is False
+
+
+# ---------------------------------------------------------------------------
+# An unreadable break.json is never written over (tk_05ac7a53)
+# ---------------------------------------------------------------------------
+
+_KEPT = {"on": None, "log": [{"from": "2026-11-30T09:00:00", "to": "2026-11-30T09:10:00", "sec": 600,
+                             "project": "", "note": "kept", "resumed": []}]}
+
+
+def _break_file(root: Path) -> Path:
+    path = root / "timer" / "break.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def _deny_break_reads(monkeypatch, exc: Exception, times: int | None = None) -> list[int]:
+    """Reading break.json raises `exc` (`times` reads, or always); other files read as usual."""
+    real = Path.read_text
+    seen = [0]
+
+    def read_text(self, *a, **k):
+        if self.name == "break.json" and (times is None or seen[0] < times):
+            seen[0] += 1
+            raise exc
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    return seen
+
+
+@pytest.mark.parametrize("on", [True, False])
+def test_a_malformed_break_file_is_never_written_over(env, monkeypatch, on) -> None:
+    c, timer, clock, root = env
+    monkeypatch.setattr(timeauto, "TIMER_FILE_READ_RETRY_DELAY_S", 0)
+    path = _break_file(root)
+    path.write_bytes(b'{"on": null, "log": [{"from": "2026-11-30T09:0')
+    before = path.read_bytes()
+    assert c.get("/api/time/auto/break").status_code == 200
+    r = c.post("/api/time/auto/break", json={"on": on, "note": "x"})
+    assert r.status_code == 409, r.text
+    assert "break.json" in r.json()["detail"]
+    assert path.read_bytes() == before
+    r = c.post("/api/time/auto/break", json={"on": not on})
+    assert r.status_code == 409
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("exc", [PermissionError(13, "sharing violation"), OSError(5, "I/O error")])
+def test_a_break_file_that_cannot_be_opened_is_never_written_over(env, monkeypatch, exc) -> None:
+    c, timer, clock, root = env
+    monkeypatch.setattr(timeauto, "TIMER_FILE_READ_RETRY_DELAY_S", 0)
+    path = _break_file(root)
+    path.write_text(json.dumps(_KEPT), encoding="utf-8")
+    before = path.read_bytes()
+    _deny_break_reads(monkeypatch, exc)
+    assert c.get("/api/time/auto/break").json()["on"] is False
+    for on in (True, False, True):
+        assert c.post("/api/time/auto/break", json={"on": on}).status_code == 409
+        assert path.read_bytes() == before
+
+
+def test_a_break_file_unreadable_for_a_moment_is_read_again_before_a_write(env, monkeypatch) -> None:
+    c, timer, clock, root = env
+    monkeypatch.setattr(timeauto, "TIMER_FILE_READ_RETRY_DELAY_S", 0)
+    path = _break_file(root)
+    path.write_text(json.dumps(_KEPT), encoding="utf-8")
+    _deny_break_reads(monkeypatch, PermissionError(13, "sharing violation"), times=timeauto.READ_TRIES)
+    assert c.get("/api/time/auto/break").json()["on"] is False   # the lock is held: the default
+    assert c.post("/api/time/auto/break", json={"on": True}).json()["on"] is True   # the lock is gone
+    kept = json.loads(path.read_text(encoding="utf-8"))
+    assert kept["log"] == _KEPT["log"] and kept["on"]
+
+
+def _hashes(root: Path) -> dict[str, str]:
+    import hashlib
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh-timer", "cached-state"])
+@pytest.mark.parametrize("on", [True, False], ids=["start", "finish"])
+def test_a_change_with_no_read_first_refuses_before_touching_anything(env, monkeypatch, on, fresh) -> None:
+    """No GET first: the first access to the break state is the start or
+    finish itself, on a new AutoTimer (a restart) or on one that read the
+    file fine before it went bad. Nothing in the data root changes."""
+    c, timer, clock, root = env
+    monkeypatch.setattr(timeauto, "TIMER_FILE_READ_RETRY_DELAY_S", 0)
+    c.post("/api/time/auto/mode", json={"project": "alpha", "mode": "auto"})
+    c.post("/api/time/start", json={"project": "beta"})
+    _work(c, timer, clock, "alpha", 0, 300)
+    assert _open_auto(c)
+    path = _break_file(root)
+    path.write_bytes(b'{"on": {"since": "2026-11-30T09:00:00", "project": "", "paused": {}, "clo')
+    if fresh:
+        c.app.state.timer = timeauto.AutoTimer(timer.store, read_idle=clock.reading, clock=clock)
+    before = _hashes(root)
+    r = c.post("/api/time/auto/break", json={"on": on})
+    assert r.status_code == 409, r.text
+    assert _hashes(root) == before

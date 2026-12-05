@@ -78,12 +78,17 @@ def written(store: ViewStore, project: str, day: str) -> str:
     for r in rows:
         if str(r.get("for_date") or "") == day:
             return str(r["id"])
-    # An older standup names no day. It was asked for on a new day, about the
-    # day before, so it covers the day before it was written.
     for r in rows:
-        if not str(r.get("for_date") or "") and day_before(str(r.get("created_date") or "")) == day:
+        if not str(r.get("for_date") or "") and covered_day(r) == day:
             return str(r["id"])
     return ""
+
+
+def covered_day(row: dict[str, Any]) -> str:
+    """The day a standup row covers: its ``for_date``. An older standup names
+    no day. It was asked for on a new day, about the day before, so it covers
+    the day before it was written. '' when neither is a day."""
+    return str(row.get("for_date") or "") or day_before(str(row.get("created_date") or ""))
 
 
 
@@ -253,13 +258,13 @@ def day_record(store: ViewStore, project: str, day: str, tasks_changed: list[dic
 def previous(store: ViewStore, project: str, day: str) -> dict[str, Any] | None:
     """The standup before this day, for continuity: the story picks up
     where it left off ("the rename started on Tuesday is done")."""
-    rows = store.query(
-        "SELECT * FROM standups_mutual WHERE project = ? AND COALESCE(NULLIF(for_date, ''), created_date) < ? "
-        "ORDER BY COALESCE(NULLIF(for_date, ''), created_date) DESC LIMIT 1", (project, day))
-    if not rows:
+    rows = store.query("SELECT for_date, created_date, l1 FROM standups_mutual WHERE project = ?", (project,))
+    dated = [(covered_day(r), r) for r in rows]
+    earlier = [(d, r) for d, r in dated if d and d < day]
+    if not earlier:
         return None
-    r = rows[0]
-    return {"date": str(r.get("for_date") or r.get("created_date") or ""), "summary": str(r.get("l1") or "")}
+    d, r = max(earlier, key=lambda pair: pair[0])
+    return {"date": d, "summary": str(r.get("l1") or "")}
 
 
 def instructions(repo_root: Path) -> str:

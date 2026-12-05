@@ -8,11 +8,18 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import pytest
+from fastapi.testclient import TestClient
+
 from backend import usageanalysis, usagelib
 
 
 def _reading(at: datetime, used: float, resets: datetime, account: str = "aaaaaaaaaaaa") -> dict[str, Any]:
     return {"at": at.isoformat(), "account": account, "five_hour": {"used": used, "resets_at": resets.isoformat()}}
+
+
+def _held(row: dict[str, Any]) -> dict[str, Any]:
+    return {"five_hour": row["five_hour"], "read_at": row["at"]}
 
 
 def _slots(start: datetime, minutes: int, model: str, usd_per_slot: float) -> dict[tuple[str, str], int]:
@@ -52,12 +59,40 @@ def test_the_pace_says_when_the_window_runs_out() -> None:
     resets = datetime(2026, 11, 10, 15, 0)
     series = [_reading(now - timedelta(minutes=60), 40, resets), _reading(now - timedelta(minutes=30), 55, resets),
               _reading(now, 70, resets)]
-    w = usageanalysis.window_now(series, {}, now)
+    w = usageanalysis.window_now(series, {}, now, reading=_held(series[-1]))
     assert w is not None and w["pace_per_hour"] == 30.0 and w["runs_out_at"] == "2026-11-10T13:00:00" and not w["lasts"]
     slow = [_reading(now - timedelta(minutes=60), 10, resets), _reading(now, 12, resets)]
-    w = usageanalysis.window_now(slow, {}, now)
+    w = usageanalysis.window_now(slow, {}, now, reading=_held(slow[-1]))
     assert w is not None and w["lasts"] and w["runs_out_at"] is None
-    assert usageanalysis.window_now(slow, {}, resets + timedelta(minutes=1)) is None
+    assert usageanalysis.window_now(slow, {}, resets + timedelta(minutes=1), reading=_held(slow[-1])) is None
+
+
+@pytest.mark.parametrize("new_account", ["first", "second"])
+def test_the_overview_uses_the_held_window_after_an_idle_heartbeat(client: TestClient, data_root: Path,
+                                                                  monkeypatch, new_account: str) -> None:
+    start = datetime(2026, 11, 10, 10)
+    ref = start + timedelta(hours=1)
+    old_end = start + timedelta(hours=6)
+    new_end = start + timedelta(hours=5, minutes=30)
+    fresh = start + timedelta(minutes=30)
+    old = {**_reading(start, 80, old_end, "first"), "tool": "claude-code", "session": "idle"}
+    rows = [
+        old,
+        {**_reading(start + timedelta(minutes=20), 90, old_end, "first"), "tool": "claude-code", "session": "live"},
+        {**_reading(fresh, 0, new_end, new_account), "tool": "claude-code", "session": "live"},
+        {**old, "at": (start + timedelta(minutes=45)).isoformat(), "repeat": True},
+    ]
+    path = data_root / ".usage" / usagelib.LIMITS_FILE
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    monkeypatch.setenv("SP_NOW", ref.isoformat())
+    card = client.get("/api/usage/limits").json()["limits"]["claude-code"]
+    overview = client.get("/api/usage").json()
+    held = card["five_hour"]
+    assert (held["used"], held["resets_at"], card["read_at"]) == (0, new_end.isoformat(), fresh.isoformat())
+    assert overview["limits"]["claude-code"] == card
+    window = overview["analysis"]["window_now"]
+    assert (window["used"], window["resets_at"], window["read_at"]) == (held["used"], held["resets_at"], card["read_at"])
 
 
 def _rec(i: int, at: datetime, **kw: Any) -> dict[str, Any]:
@@ -214,11 +249,11 @@ def test_the_pace_falls_while_the_operator_is_idle() -> None:
     resets = datetime(2026, 11, 10, 15, 0)
     series = [_reading(busy - timedelta(minutes=60), 40, resets), _reading(busy - timedelta(minutes=30), 55, resets),
               _reading(busy, 70, resets), _reading(busy + timedelta(minutes=40), 70, resets)]
-    w = usageanalysis.window_now(series, {}, busy + timedelta(minutes=30))
+    w = usageanalysis.window_now(series, {}, busy + timedelta(minutes=30), reading=_held(series[2]))
     assert w is not None and w["pace_per_hour"] == 15.0 and w["runs_out_at"] == "2026-11-10T13:30:00"
-    w = usageanalysis.window_now(series, {}, busy + timedelta(minutes=90))
+    w = usageanalysis.window_now(series, {}, busy + timedelta(minutes=90), reading=_held(series[-1]))
     assert w is not None and w["pace_per_hour"] == 0.0 and w["lasts"] and w["runs_out_at"] is None
     assert w["read_at"] == "2026-11-10T11:40:00"
     # No reading at all for 90 minutes: the same.
-    w = usageanalysis.window_now(series[:3], {}, busy + timedelta(minutes=90))
+    w = usageanalysis.window_now(series[:3], {}, busy + timedelta(minutes=90), reading=_held(series[2]))
     assert w is not None and w["pace_per_hour"] == 0.0 and w["lasts"]

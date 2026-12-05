@@ -206,10 +206,10 @@ def test_search_index_is_built_once_for_readers_at_once(client: TestClient, monk
     builds: list[int] = []
     real = searchlib.build
 
-    def slow(s):
+    def slow(s, stamp):
         builds.append(1)
         _time.sleep(0.2)
-        return real(s)
+        return real(s, stamp)
 
     monkeypatch.setattr(searchlib, "build", slow)
     threads = [threading.Thread(target=searchlib.index, args=(store,)) for _ in range(4)]
@@ -561,10 +561,10 @@ def test_all_rules_sync_keeps_a_set_recorded_meanwhile(client: TestClient, tmp_p
     monkeypatch.setattr(integrate, "compose", lambda s, x: "the block")
     real = integrate.upsert
 
-    def meanwhile(text, block, set_id):
+    def meanwhile(text, block, set_id, *, shared=False):
         integrate._edit_ledger(store, lambda rows: rows.append(
             {"set_id": "st_other", "project": "alpha", "path": str(folder), "written_at": "x"}))
-        return real(text, block, set_id)
+        return real(text, block, set_id, shared=shared)
 
     monkeypatch.setattr(integrate, "upsert", meanwhile)
     integrate.sync_all_rules(store)
@@ -608,12 +608,13 @@ def test_terminal_input_is_written_off_the_event_loop(tmp_path: Path, monkeypatc
     (root / "integrations.csv").write_text(f"project,path\nalpha,{work}\n", encoding="utf-8")
     seen: list[bool] = []
 
-    def write(self, data: bytes) -> None:
+    def write(self, data: bytes) -> termlib.InputWrite:
         try:
             asyncio.get_running_loop()
             seen.append(False)
         except RuntimeError:
             seen.append(True)
+        return "written"
 
     monkeypatch.setattr(terminal.PtySession, "write", write)
     try:
@@ -683,15 +684,16 @@ def test_operator_files_keep_their_links_and_mode(client: TestClient, tmp_path: 
 
     from backend import project_admin
     from backend.file_safety import write_in_place
+    from backend.integration_text import BRIDGE_LINE, BRIDGE_MARK
 
     folder = tmp_path / "proj"
     folder.mkdir()
     agents = folder / "AGENTS.md"
-    agents.write_text("# Notes\n\nbridge line\n", encoding="utf-8")
+    agents.write_text(f"# Notes\n\n{BRIDGE_MARK}\n{BRIDGE_LINE}\n", encoding="utf-8")
     (folder / "CLAUDE.md").symlink_to("AGENTS.md")
-    project_admin.strip_file(folder / "CLAUDE.md", lambda t: project_admin.remove_bridge(t, "bridge line"))
+    project_admin.strip_claude_bridge(folder / "CLAUDE.md")
     assert (folder / "CLAUDE.md").is_symlink()
-    assert "bridge line" not in agents.read_text(encoding="utf-8")
+    assert agents.read_text(encoding="utf-8") == "# Notes\n\n"
     # The all-rules block is written into a project whose AGENTS.md is a link.
     from backend.routers import integrate
 
@@ -744,6 +746,7 @@ def test_setup_registers_a_folder_once(tmp_path: Path, monkeypatch) -> None:
 def test_two_maps_written_at_once_take_two_numbers(client: TestClient, monkeypatch) -> None:
     import copy
     import threading
+    from concurrent.futures import ThreadPoolExecutor
 
     from backend import repomap
     from tests.test_repomap import MAP
@@ -752,8 +755,8 @@ def test_two_maps_written_at_once_take_two_numbers(client: TestClient, monkeypat
     gate = threading.Barrier(2, timeout=1)
     real = repomap.versions
 
-    def both_look(s, p):
-        got = real(s, p)
+    def both_look(s, p, *, include_requests=False):
+        got = real(s, p, include_requests=include_requests)
         try:
             gate.wait()
         except threading.BrokenBarrierError:
@@ -763,13 +766,12 @@ def test_two_maps_written_at_once_take_two_numbers(client: TestClient, monkeypat
     monkeypatch.setattr(repomap, "versions", both_look)
     maps = [copy.deepcopy(MAP), copy.deepcopy(MAP)]
     maps[1]["notes"]["shape"] = "Another shape."
-    threads = [threading.Thread(target=repomap.write, args=(store, "alpha", "cc-m", m)) for m in maps]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
+    with ThreadPoolExecutor(2) as pool:
+        writes = [pool.submit(repomap.write, store, "alpha", "cc-m", m) for m in maps]
+        assert {write.result()["n"] for write in writes} == {1, 2}
     names = sorted(p.name for p in (store.data_root / "projects" / "alpha" / "map").glob("v*.json"))
     assert names == ["v001.json", "v002.json"]
+    assert {v["_map"]["notes"]["shape"] for v in real(store, "alpha")} == {m["notes"]["shape"] for m in maps}
 
 
 def test_versions_are_read_in_number_order(client: TestClient) -> None:

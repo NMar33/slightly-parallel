@@ -49,6 +49,19 @@ def test_link_both_directions_resolved_and_idempotent(client: TestClient) -> Non
     assert any(e["field"] == "link" and e["new_value"] == f"blocks ← {a}" for e in ev_b)
 
 
+def test_link_resolves_the_blockers_archive_mark(client: TestClient) -> None:
+    source = _task(client, "Blocker")
+    target = _task(client, "Blocked", t="10:01")
+    assert client.post(f"/api/tasks/{source}/link", json={"to": target, "kind": "blocks"}).status_code == 201
+    assert client.post(f"/api/tasks/{source}/archive").status_code == 200
+    for path in (f"/api/tasks/{target}/links", "/api/tasks/links?project=alpha"):
+        blocker = client.get(path).json()["links"][0]["from"]
+        assert blocker["status"] == "todo"
+        assert blocker["archived_at"]
+    assert client.post(f"/api/tasks/{source}/restore").status_code == 200
+    assert not client.get(f"/api/tasks/{target}/links").json()["links"][0]["from"]["archived_at"]
+
+
 def test_relates_is_stored_once_and_unlink_works(client: TestClient) -> None:
     a = _task(client, "A")
     b = _task(client, "B", t="10:02")

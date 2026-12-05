@@ -83,9 +83,10 @@ def test_nothing_spills_to_disk(c) -> None:
     assert t == "" and m.startswith("0")
 
 
-def test_the_copy_is_made_again_when_chats_or_tasks_change_not_on_any_write(client) -> None:
+def test_the_copy_is_made_again_when_chats_or_tasks_change_not_on_any_write(client, data_root: Path) -> None:
     """A decision or a setting written used to throw the whole copy away (it
     was keyed on every view change); a task written still renews it."""
+    (data_root / "projects" / "alpha").mkdir(exist_ok=True)   # a create names a project that exists
     from backend import analytics
     store = client.app.state.store
     analytics.schema(store)

@@ -18,7 +18,7 @@ from backend.server import create_app
 @pytest.fixture()
 def client(tmp_path: Path) -> TestClient:
     root = tmp_path / "data"
-    root.mkdir()
+    (root / "projects" / "alpha").mkdir(parents=True)   # creates name a project that exists
     app = create_app(data_root=root, watch=False)
     with TestClient(app) as c:
         yield c

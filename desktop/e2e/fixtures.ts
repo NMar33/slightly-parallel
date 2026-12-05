@@ -1,3 +1,4 @@
+import { applyDisplay, hostedCI, localDisplay } from './display.cjs'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -28,9 +29,9 @@ export const PROJECT = 'alpha-labs'
 export const LW = 236
 export const RW = 340
 
-export const HEADLESS = process.platform === 'linux' && process.env.SP_E2E_HEADLESS === '1'
+export const HEADLESS = process.platform === 'linux' && (localDisplay(process.env)?.mode === 'headless' || process.env.SP_E2E_HEADLESS === '1')
 /** The hidden display's name (global-setup.ts), '' on the real screen. */
-export const HIDDEN = process.env.SP_E2E_WAYLAND ?? ''
+export const HIDDEN = hostedCI(process.env) ? process.env.SP_E2E_WAYLAND ?? '' : ''
 
 /** The terminal runs on every system the window does: a Unix pty and /bin/sh
  *  on macOS and Linux; on Windows a ConPTY (pywinpty) and PowerShell, plain
@@ -55,6 +56,7 @@ export const printFile = (file: string) =>
   WINDOWS ? `[Console]::Out.Write([IO.File]::ReadAllText('${file.replace(/'/g, "''")}'))` : `cat '${file}'`
 
 export function launchArgs(userData: string): string[] {
+  const display = localDisplay(process.env)
   return [
     DESKTOP,
     // Ubuntu 24.04 lets no unprivileged process start Chromium's sandbox
@@ -65,7 +67,7 @@ export function launchArgs(userData: string): string[] {
     // Linux, SP_E2E_HEADLESS=1: no window on the screen (Chromium's headless
     // Ozone platform, software drawing). The windows of a visible run take
     // the focus, and keys typed at the desktop meanwhile land in them.
-    ...(HEADLESS ? ['--ozone-platform=headless'] : []),
+    ...(display && display.mode !== 'native' ? [`--ozone-platform=${display.mode}`] : HEADLESS ? ['--ozone-platform=headless'] : []),
     // The hidden GNOME display of global-setup.ts, when there is one.
     ...(HIDDEN ? ['--ozone-platform=wayland'] : []),
   ]
@@ -74,6 +76,7 @@ export function launchArgs(userData: string): string[] {
 /** The environment a window starts in: the hidden display's, when there is one. */
 export function launchEnv(): Record<string, string> {
   const env = { ...process.env } as Record<string, string>
+  applyDisplay(env, localDisplay(process.env))
   if (HIDDEN) Object.assign(env, { WAYLAND_DISPLAY: HIDDEN, DISPLAY: '', XDG_SESSION_TYPE: 'wayland' })
   return env
 }
@@ -81,6 +84,25 @@ export function launchEnv(): Record<string, string> {
 type Server = { url: string; api: APIRequestContext; dir: string }
 type Shell = { id: string; label: string; backend: string }
 type Win = { app: ElectronApplication; page: Page; userData: string }
+
+/** Electron also advertises the dashboard view as a Playwright page. */
+export async function mainTerminalPage(app: ElectronApplication) {
+  let terminal: Page | undefined
+  await expect.poll(() => {
+    terminal = app.context().pages().find((page) => /^https?:\/\/[^/]+\/term(?:[?#]|$)/.test(page.url()))
+    return !!terminal
+  }).toBe(true)
+  return terminal!
+}
+
+export async function dashboardPage(app: ElectronApplication, terminal: Page) {
+  let dashboard: Page | undefined
+  await expect.poll(() => {
+    dashboard = app.context().pages().find((page) => page !== terminal && page.url() !== 'about:blank')
+    return !!dashboard
+  }).toBe(true)
+  return dashboard!
+}
 
 async function withWindow(use: (w: Win) => Promise<void>) {
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-desktop-e2e-profile-'))
@@ -92,7 +114,7 @@ async function withWindow(use: (w: Win) => Promise<void>) {
   context.on('page', watchErrors)
   try {
     await catchLinksOut(app)
-    const page = await app.firstWindow()
+    const page = await mainTerminalPage(app)
     await page.waitForLoadState('domcontentloaded')
     await use({ app, page, userData })
     expect(pageErrors, 'uncaught errors in Electron renderers').toEqual([])

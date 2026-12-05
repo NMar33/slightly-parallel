@@ -160,10 +160,11 @@ def git_fill(
     repo: Path, paths: list[dict[str, Any]], commit_from: str, commit_to: str | None,
 ) -> dict[str, Any]:
     """Fill missing ``lines_add``/``lines_del``/``action`` from git; return
-    ``{filled: n, l4: str}`` (l4 = ``git diff --stat`` over the range)."""
+    ``{filled: n, l4: str}`` (l4 is the diff stat over the range)."""
     rng = [commit_from, commit_to] if commit_to else [commit_from]
-    numstat = git(repo, "diff", "--numstat", *rng)
-    status = git(repo, "diff", "--name-status", *rng)
+    cmd = ("diff-tree", "-r", "--no-commit-id") if commit_to else ("diff-index",)
+    numstat = git(repo, *cmd, "-M", "--numstat", *rng, "--")
+    status = git(repo, *cmd, "-M", "--name-status", *rng, "--")
     # A repo with no commits has no diff base at all (even the empty tree is
     # "bad object" there): every listed file that exists is new. A diff that
     # failed in a repo that has commits is not that: every file was called
@@ -217,7 +218,7 @@ def git_fill(
             filled += 1
 
     only = [r["path"] for r in paths]
-    stat = git(repo, "diff", "--stat", *rng, "--", *only) if only and not no_base else ""
+    stat = git(repo, *cmd, "-M", "--stat", *rng, "--", *only) if only and not no_base else ""
     l4 = "\n".join((stat or "").rstrip().splitlines()[:_L4_MAX_LINES])
     return {"filled": filled, "l4": l4}
 

@@ -16,10 +16,10 @@ import {
 } from './boardData'
 import { LABEL } from '../../promptlib/taskstyle'
 import {
-  ChangeItem, FilesItem, ItemCard, MissingFiles, summarise,
+  ChangeItem, FilesItem, ItemCard, MissingFiles, UnattributedFiles, summarise,
   type EvidenceItem, type WorkFile,
 } from './evidenceItems'
-import { t } from '../../../i18n/scope/project'
+import { t, tn } from '../../../i18n/scope/project'
 
 /**
  * Evidence — what the agent showed for this task, and the instructions
@@ -44,7 +44,7 @@ type EvidenceAnswer = {
   task_id: string
   evidence: EvidenceItem[]
   /** Git's account of the task's work (taskwork.task_work). */
-  work: { files: WorkFile[]; commits: number; add: number; del: number; sessions: number } | null
+  work: { files: WorkFile[]; unattributed?: Array<{ path: string }>; commits: number; add: number; del: number; sessions: number } | null
   /** Committed files with large changes that no item claims. */
   missing: WorkFile[]
 }
@@ -71,6 +71,7 @@ export function EvidencePanel({
     : evidence.isError ? [] : null
   /** Files the task's turns touched that no evidence claims. */
   const missing: WorkFile[] = Array.isArray(evidence.data?.missing) ? evidence.data.missing : []
+  const unattributed = evidence.data?.work?.unattributed ?? []
   /** What is about to be destroyed, asked inline (components/Confirm). */
   const [asking, setAsking] = useState<{ text: string; action: string; run: () => Promise<void> } | null>(null)
   const [busy, setBusy] = useState(false)
@@ -126,8 +127,8 @@ export function EvidencePanel({
   const savePrompt = async (asNew: boolean) => {
     setErr(null)
     const name = asNew ? saveName.trim() : active?.name ?? ''
-    if (!name || !text.trim()) { setErr('A prompt needs a name and a text'); return }
-    if (!asNew && activeId === 'default') { setErr('The built-in prompt cannot be changed. Save under a new name.'); return }
+    if (!name || !text.trim()) { setErr(t('A prompt needs a name and a text')); return }
+    if (!asNew && activeId === 'default') { setErr(t('The built-in prompt cannot be changed. Save under a new name.')); return }
     let d: PromptStore & { saved?: string }
     try {
       d = await postJson('/api/evidence-prompts', asNew ? { name, text: text.trim() } : { id: activeId, name, text: text.trim() })
@@ -212,7 +213,7 @@ export function EvidencePanel({
   return (
     <details
       className="border-t border-border-subtle pt-8"
-      open={n > 0}
+      open={n > 0 || unattributed.length > 0}
       onToggle={(e) => { if ((e.target as HTMLDetailsElement).open) setPromptsWanted(true) }}
     >
       <summary className={`${LABEL} cursor-pointer hover:text-brand`}>
@@ -222,12 +223,13 @@ export function EvidencePanel({
             ? t('The evidence could not be read.')
             : n === 0
             ? t('Nothing posted by an agent yet.')
-            : `${n} item${n === 1 ? '' : 's'} from ${[...new Set((items ?? []).map((i) => nameOf(i.agent_id)))].join(', ')}`}
+            : tn(n, '{n} item from {names}', '{n} items from {names}', { names: [...new Set((items ?? []).map((i) => nameOf(i.agent_id)))].join(', ') })}
         </span>
       </summary>
 
       <div className="mt-6 flex flex-col gap-10">
         {!shot && confirmRow}
+        <UnattributedFiles files={unattributed} />
         {/* ---- the proof ------------------------------------------------ */}
         {texts.length > 0 && (
           <div className="flex flex-col gap-6">
@@ -248,7 +250,7 @@ export function EvidencePanel({
                   <img src={it.url} alt={it.title || t('evidence')} className="block max-h-[140px] w-auto" />
                 </button>
                 <figcaption className="text-10 font-mono text-tertiary truncate">
-                  {it.title || 'screenshot'} · <span title={it.agent_id}>{nameOf(it.agent_id)}</span>
+                  {it.title || t('screenshot')} · <span title={it.agent_id}>{nameOf(it.agent_id)}</span>
                 </figcaption>
               </figure>
             ))}
@@ -300,7 +302,7 @@ export function EvidencePanel({
                     <span className="truncate">{p.name}</span>
                   </button>
                   {p.id !== 'default' && p.id === activeId && (
-                    <Button variant="danger-text" size="bare" onClick={() => void removePrompt(p)} title={`Delete “${p.name}”`} className="ml-2">
+                    <Button variant="danger-text" size="bare" onClick={() => void removePrompt(p)} title={t('Delete “{name}”', { name: p.name })} className="ml-2">
                       <Trash2 size={10} aria-hidden />
                     </Button>
                   )}
@@ -413,7 +415,7 @@ function Lightbox({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex items-baseline gap-8 flex-wrap justify-center max-w-full">
-          <span className="text-12 text-primary">{shot.title || 'screenshot'}</span>
+          <span className="text-12 text-primary">{shot.title || t('screenshot')}</span>
           <span className="text-10 font-mono text-tertiary">
             <span title={shot.agent_id}>{nameOf(shot.agent_id)}</span> · {formatStamp(shot.created_at)}
           </span>

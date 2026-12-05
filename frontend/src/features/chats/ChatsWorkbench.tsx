@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Clock, ExternalLink, Focus } from 'lucide-react'
 import { Link } from 'react-router-dom'
 
@@ -18,7 +18,7 @@ import { persistPref, readPref } from '../../lib/uiPrefs'
 import { DayBookTitle } from '../daybook/DayBookTitle'
 import { MonthBand } from '../daybook/MonthBand'
 import { useDayBook } from '../daybook/useDayBook'
-import { monthOfDay, projectsByNewest } from '../daybook/data'
+import { monthOfDay, monthQuery, projectsByNewest } from '../daybook/data'
 import { PageGuide } from '../visions/parts'
 import { CHATS_GUIDE } from '../visions/guides'
 import { AgentPanel, type AgentLine } from './AgentPanel'
@@ -53,6 +53,7 @@ import { letter, isTypingTarget } from '../../lib/typing'
 
 type Scope = 'one' | 'all'
 const SCOPE_KEY = 'sp-sessions-scope'
+const GIT_POLL_INTERVAL_MS = 2000
 
 export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fixedPrompt }: {
   /** A cut the page applies to the list, from whatever stands beside the calendar. */
@@ -101,9 +102,11 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
     () => ({ prompt: promptId || undefined, q: q || undefined }),
     [promptId, q],
   )
+  const queryClient = useQueryClient()
   const list = useQuery({
     queryKey: qk.lensList('sessions', params),
     queryFn: ({ signal }) => lensApi.list('sessions', 'sessions', params, signal),
+    refetchInterval: ({ state }) => state.status !== 'error' && state.data?.gitPending ? GIT_POLL_INTERVAL_MS : false,
   })
 
   const everything = useMemo(() => (list.data?.rows ?? []).map(toSession), [list.data])
@@ -112,9 +115,21 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
     [everything],
   )
   const { project, month, showMonth, active, days, keys } = useDayBook(fixedProject ? [fixedProject] : known)
-
   // A chat shows in every project that lists it (its members too).
   const ofProject = useMemo(() => everything.filter((s) => listedIn(s, project)), [everything, project])
+  const pendingCalendars = useRef(new Set<string>())
+  useEffect(() => {
+    if (!list.data || !project) return
+    const ownChats = everything.filter((row) => row.project === project)
+    const pending = ownChats.length > 0
+      ? ownChats.some((row) => row.git == null)
+      : list.data.gitPending === true
+    if (pending) {
+      pendingCalendars.current.add(project)
+    } else if (pendingCalendars.current.delete(project)) {
+      void queryClient.invalidateQueries({ queryKey: monthQuery(project, month).queryKey.slice(0, 2) })
+    }
+  }, [everything, list.data, month, project, queryClient])
   const agents = useMemo(() => agentLines(ofProject), [ofProject])
   const star = useMarks()
   const toggleStar = useMarkToggle()
@@ -261,7 +276,7 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
             <span>{totals.turns} {t('turns')}</span>
             <span>{fmtMinutes(totals.minutes)}</span>
             <span>{totals.agents} {t('agents')}</span>
-            <span>{totals.commits} {t('commits')}</span>
+            {totals.commits > 0 && <span>{totals.commits} {t('commits')}</span>}
           </>}
         />
 

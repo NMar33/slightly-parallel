@@ -219,7 +219,7 @@ Rules for every recipe:
 ## memory.high
 
 - **Applies:** the server holds 1 GB or more now.
-- **Confirm:** Monitor, the Slightly Parallel memory chart over 24 h; `python sp.py report`, the memory lines; `docs/performance.md`.
+- **Confirm:** Monitor, the Slightly Parallel memory chart over 24 h; `python sp.py report`, the memory lines; `docs/running.md`.
 - **Who:** agent after a yes for `python sp.py restart`; the cause is for a developer.
 - **Steps:** report the numbers and when it grew. A restart frees it for now: ask first. Attach `python sp.py report` for the cause; the skill `audit-memory-and-latency` has the method.
 - **Verify:** after a restart, memory is back to a few hundred MB; watch whether it grows again.

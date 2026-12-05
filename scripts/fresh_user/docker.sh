@@ -12,16 +12,39 @@
 # have: git and Python's venv module (plus tmux, for the terminal stage).
 set -euo pipefail
 REPO="$(cd "$(dirname "$0")/../.." && pwd)"
+if [[ -z ${VERIFY_HUB_SLOT:-} && ${GITHUB_ACTIONS:-} != true ]]; then
+  exec python3 "$REPO/scripts/verify.py" queue -- bash "$0" "$@"
+fi
+run_container() { python3 "$REPO/scripts/fresh_user_docker_run.py" "$@"; }
+
 VERSION="$(node -e "console.log(require('$REPO/frontend/node_modules/@playwright/test/package.json').version)")"
 IMAGE="mcr.microsoft.com/playwright:v${VERSION}-noble"
 ARGS="${*:---no-agent}"
 mkdir -p "$REPO/.sp/fresh-user-docker"
 
 # Two machines that lack something: the first start must say what, in one line.
-lacking() {  # image, the words the launcher must say
-  local out
-  out="$(docker run --rm -v "$REPO":/src:ro "$1" bash -c 'mkdir -p /m/backend /m/frontend && cp /src/sp.py /src/run.sh /m/ && cd /m && ./run.sh --prod' 2>&1 || true)"
-  if grep -q "$2" <<<"$out" && ! grep -q Traceback <<<"$out"; then echo "  [ok  ] $3"; else echo "  [FAIL] $3 — $(tail -2 <<<"$out")"; FAILED=1; fi
+lacking() {  # image, expected refusal, test description
+  local out status=0
+  out="$(run_container --rm -v "$REPO":/src:ro "$1" bash -c '
+    set -e
+    mkdir -p /m/backend/backend /m/frontend
+    cp /src/sp.py /src/run.sh /m/
+    cp /src/backend/backend/{server_address.py,server_defaults.json,data_root.py} /m/backend/backend/
+    cd /m
+    status=0
+    ./run.sh --prod || status=$?
+    if [[ -e .sp ]]; then
+      echo "launcher created state on refusal" >&2
+      exit 2
+    fi
+    exit "$status"
+  ' 2>&1)" || status=$?
+  if [[ $status == 1 ]] && grep -Fq -- "$2" <<<"$out" && ! grep -Fq Traceback <<<"$out"; then
+    echo "  [ok  ] $3"
+  else
+    echo "  [FAIL] $3 — $(tail -2 <<<"$out")"
+    FAILED=1
+  fi
 }
 FAILED=0
 echo "machines that lack something"
@@ -29,7 +52,7 @@ lacking "$IMAGE" "sudo apt install python3-venv" "no venv module: the start says
 lacking "python:3.9-slim" "Python 3.11+ is needed" "Python 3.9: the start says which Python it needs"
 [ "$FAILED" = 0 ] || exit 1
 echo
-docker run --rm --ipc=host \
+run_container --rm --ipc=host \
   -v "$REPO":/src:ro \
   -v "$REPO/.sp/fresh-user-docker":/out \
   "$IMAGE" bash -c '

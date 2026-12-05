@@ -75,37 +75,49 @@ def test_a_rebuild_asked_during_a_build_is_one_more_build_and_returns_after_it(t
         return real(con)
 
     monkeypatch.setattr(store, "_build_views", counting)
-    first = threading.Thread(target=store.rebuild)
-    first.start()
-    assert building.wait(10), "the first build never started"
-    # Three callers land while the first build runs: a hook write, a scan,
-    # a task update. They get one build between them, and each returns
-    # only once that build — started after their call — is in.
+    first = threading.Thread(target=store.rebuild, daemon=True)
+    # Three callers land while the first build runs. Their wait starts
+    # after the store has counted each request.
+    waiting = threading.Event()
+    waiters: set[int] = set()
+    wait = store._build_cv.wait
+
+    def observe_wait(timeout=None):
+        waiters.add(threading.get_ident())
+        if len(waiters) == 3:
+            waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(store._build_cv, "wait", observe_wait)
     returned: list[float] = []
 
     def ask():
         store.rebuild()
         returned.append(time.perf_counter())
 
-    with store._build_cv:
-        before = store._requested
-    askers = [threading.Thread(target=ask) for _ in range(3)]
-    for t in askers:
-        t.start()
-    # The askers have reached the store (each counted its request) while the
-    # first build holds: a condition, not a sleep that a slow machine outruns.
-    deadline = time.monotonic() + 20
-    while time.monotonic() < deadline:
-        with store._build_cv:
-            if store._requested == before + 3:
-                break
-        time.sleep(0.01)
-    with store._build_cv:
-        assert store._requested == before + 3, f"the askers never reached the store ({store._requested - before} of 3)"
-    gate.set()
-    first.join()
-    for t in askers:
-        t.join()
+    askers = [threading.Thread(target=ask, daemon=True) for _ in range(3)]
+    threads = [first, *askers]
+    first.start()
+    try:
+        assert building.wait(10), "the first build never started"
+        for t in askers:
+            t.start()
+        assert waiting.wait(10), "the three callers did not reach the store's wait"
+    finally:
+        gate.set()
+        deadline = time.monotonic() + 10
+        for t in threads:
+            if t.ident is not None:
+                t.join(max(0, deadline - time.monotonic()))
+        stalled = [t for t in threads if t.is_alive()]
+        # Clean up callers if completion was recorded without a notification.
+        # Keep the liveness failure even when this last wake lets them exit.
+        if stalled and store._build_cv.acquire(blocking=False):
+            try:
+                store._build_cv.notify_all()
+            finally:
+                store._build_cv.release()
+    assert not stalled, "the rebuild did not return to all callers"
     assert len(builds) == 2, f"expected the first build and one more, got {len(builds)}"
     assert all(r > builds[1] for r in returned), "a caller returned before its build started"
 

@@ -1,10 +1,8 @@
 import fs from 'node:fs'
-import { createServer } from 'node:http'
-import type { AddressInfo } from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import { _electron, type APIRequestContext, type ElectronApplication, type Page } from '@playwright/test'
-import { test, expect, ELECTRON, HEADLESS, HIDDEN, PROJECT, catchLinksOut, launchArgs, launchEnv, ready, sessionTab } from './fixtures'
+import { test, expect, DESKTOP, ELECTRON, HEADLESS, HIDDEN, PROJECT, catchLinksOut, launchArgs, launchEnv, mainTerminalPage, ready, sessionTab } from './fixtures'
 
 /**
  * Windows after a restart (tk_f5b4a9d3): the windows besides the main one,
@@ -36,11 +34,12 @@ const savedIn = (dir: string): Saved[] => {
   try { return (JSON.parse(fs.readFileSync(path.join(dir, 'windows.json'), 'utf-8')) as { windows: Saved[] }).windows } catch { return [] }
 }
 
-async function start(userData: string, origin?: string): Promise<{ app: ElectronApplication; page: Page }> {
-  const args = launchArgs(userData).map((arg) => origin && arg.startsWith('--url=') ? `--url=${origin}` : arg)
+async function start(userData: string, entry = DESKTOP): Promise<{ app: ElectronApplication; page: Page }> {
+  const args = launchArgs(userData)
+  args[0] = entry
   const app = await _electron.launch({ executablePath: ELECTRON, args, env: launchEnv(), timeout: 30_000 })
   await catchLinksOut(app)
-  const page = await app.firstWindow()
+  const page = await mainTerminalPage(app)
   await page.waitForLoadState('domcontentloaded')
   return { app, page }
 }
@@ -80,7 +79,7 @@ test.describe('windows after a restart', () => {
     fs.rmSync(userData, { recursive: true, force: true })
     await onStart(server.api, 'restore')
   })
-  const launch = async (origin?: string) => { const s = await start(userData, origin); open.push(s.app); return s }
+  const launch = async (entry?: string) => { const s = await start(userData, entry); open.push(s.app); return s }
   const quit = async (app: ElectronApplication) => { await app.close(); open.splice(open.indexOf(app), 1) }
 
   test('a detached chat and workspace come back after a quit with their addresses and sizes; one closed by hand does not', async ({ server, shell }) => {
@@ -179,41 +178,42 @@ test.describe('windows after a restart', () => {
     expect(savedIn(userData).map((w) => w.url)).toEqual([chatUrl])
   })
 
-  test('closing during startup preserves previous windows and a newly detached window', async () => {
-    let requestWaiting = false
-    let holdSettings = true
-    const local = createServer((req, res) => {
-      if (req.url === '/api/settings') {
-        if (holdSettings) { requestWaiting = true; return }
-        res.writeHead(200, { 'content-type': 'application/json' }).end('{}')
-        return
-      }
-      res.writeHead(200, { 'content-type': 'text/html' }).end('<title>Restore test</title>')
-    })
-    await new Promise<void>((resolve) => local.listen(0, '127.0.0.1', resolve))
-    try {
-      const origin = `http://127.0.0.1:${(local.address() as AddressInfo).port}`
-      const previous = [`${origin}/term?detached=old`, `${origin}/term?ws=old`]
-      const fresh = `${origin}/term?detached=new`
-      fs.writeFileSync(path.join(userData, 'windows.json'), JSON.stringify({ version: 1,
-        windows: previous.map((url) => ({ url, width: 700, height: 500 })) }))
-      const { app, page } = await launch(origin)
-      await expect.poll(() => requestWaiting).toBe(true)
-      await page.evaluate((url) => (window as unknown as { spWindow: { postMessage: (m: unknown) => void } }).spWindow.postMessage({ op: 'detach', url }), fresh)
-      await pageAt(app, fresh)
-      const expected = [...previous, fresh].sort()
-      await expect.poll(() => savedIn(userData).map((w) => w.url).sort()).toEqual(expected)
-      await quit(app)
-      expect(savedIn(userData).map((w) => w.url).sort()).toEqual(expected)
+  test('closing during startup preserves previous windows and a newly detached window', async ({ server }, testInfo) => {
+    await onStart(server.api, 'restore')
+    const previous = [`${server.url}/term?detached=old`, `${server.url}/term?ws=old`]
+    const fresh = `${server.url}/term?detached=new`
+    const file = path.join(userData, 'windows.json')
+    fs.writeFileSync(file, JSON.stringify({ version: 1,
+      windows: previous.map((url) => ({ url, width: 700, height: 500 })) }))
 
-      holdSettings = false
-      const again = await launch(origin)
-      expect(await decided(again.app)).toEqual({ choice: 'restore', saved: 3, opened: 3, asked: 0 })
-      for (const url of [...previous, fresh]) await pageAt(again.app, url)
-    } finally {
-      local.closeAllConnections()
-      local.close()
-    }
+    // Hold the main process's settings read at its call site. A slow network
+    // service can hit the startup timeout before an HTTP fixture even sees it.
+    const entry = path.join(userData, 'hold-settings.cjs')
+    fs.writeFileSync(entry, `
+      const { net } = require('electron')
+      const fetch = net.fetch.bind(net)
+      net.fetch = (url, options) => {
+        if (url !== ${JSON.stringify(server.url + '/api/settings')}) return fetch(url, options)
+        globalThis.settingsHeld = true
+        return new Promise(() => {})
+      }
+      require(${JSON.stringify(path.join(DESKTOP, 'main.js'))})
+    `)
+    const { app, page } = await launch(entry)
+    expect(await app.evaluate(() => Reflect.get(globalThis, 'settingsHeld'))).toBe(true)
+    await page.evaluate((url) => (window as unknown as { spWindow: { postMessage: (m: unknown) => void } }).spWindow.postMessage({ op: 'detach', url }), fresh)
+    await pageAt(app, fresh)
+    const expected = [...previous, fresh].sort()
+    const beforeClose = testInfo.outputPath('windows-before-close.json')
+    fs.copyFileSync(file, beforeClose)
+    expect(savedIn(userData).map((w) => w.url).sort()).toEqual(expected)
+    await quit(app)
+    fs.copyFileSync(file, testInfo.outputPath('windows-after-close.json'))
+    expect(savedIn(userData).map((w) => w.url).sort()).toEqual(expected)
+
+    const again = await launch()
+    expect(await decided(again.app)).toEqual({ choice: 'restore', saved: 3, opened: 3, asked: 0 })
+    for (const url of [...previous, fresh]) await pageAt(again.app, url)
   })
 
   test('«only the main window»: none come back, and the set is let go', async ({ server, shell }) => {
@@ -266,4 +266,53 @@ test.describe('windows after a restart', () => {
     await expect.poll(() => savedIn(userData)).toEqual([])
     expect((await shown(no.app)).length).toBe(1)
   })
+
+  test('the restore offer is available while the terminal status request is pending', async ({ server, shell }) => {
+    const chatUrl = `${server.url}/term?detached=${shell.id}`
+    fs.writeFileSync(path.join(userData, 'windows.json'), JSON.stringify({
+      version: 1, windows: [{ url: chatUrl, width: 700, height: 500 }],
+    }))
+    await onStart(server.api, 'ask')
+    const { app, page } = await launch()
+    expect(await decided(app)).toEqual({ choice: 'ask', saved: 1, opened: 0, asked: 1 })
+
+    let release = () => {}
+    const held = new Promise<void>((resolve) => { release = resolve })
+    await page.route('**/api/terminal/state', async (route) => { await held; await route.continue() })
+    const status = page.waitForRequest('**/api/terminal/state')
+    try {
+      await page.reload({ waitUntil: 'domcontentloaded' })
+      await status
+      await expect(page.getByRole('alertdialog', { name: 'Windows of last time' })).toBeVisible()
+    } finally {
+      release()
+    }
+  })
+
+
+  test('ask survives one failed startup settings fetch', async ({ server, shell }) => {
+    const chatUrl = `${server.url}/term?detached=${shell.id}`
+    fs.writeFileSync(path.join(userData, 'windows.json'), JSON.stringify({
+      version: 1, windows: [{ url: chatUrl, width: 700, height: 500 }],
+    }))
+    await onStart(server.api, 'ask')
+    const entry = path.join(userData, 'one-settings-failure.cjs')
+    fs.writeFileSync(entry, `
+      const { net } = require('electron')
+      const fetch = net.fetch.bind(net)
+      let failed = false
+      net.fetch = (url, options) => {
+        if (!failed && url === ${JSON.stringify(server.url + '/api/settings')}) {
+          failed = true
+          return Promise.reject(new Error('Temporary startup settings failure'))
+        }
+        return fetch(url, options)
+      }
+      require(${JSON.stringify(path.join(DESKTOP, 'main.js'))})
+    `)
+    const { app, page } = await launch(entry)
+    expect(await decided(app)).toEqual({ choice: 'ask', saved: 1, opened: 0, asked: 1 })
+    await expect(page.getByRole('alertdialog', { name: 'Windows of last time' })).toBeVisible()
+  })
+
 })

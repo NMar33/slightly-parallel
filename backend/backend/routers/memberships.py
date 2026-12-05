@@ -1,8 +1,8 @@
 """An agent's projects: read them, and the operator's join, leave and task
 level (tk_d1d25a4d step 2; note nt_9de63b9e §3, spec nt_27a4fff5).
 
-Only the operator writes here. The home stays at the origin until routing
-and accounting follow it (steps 3 and 8); the rows the project delete and
+Only the operator writes here. Changing home keeps the chat folder in place.
+The rows the project delete and
 the one-chat move write are theirs alone, by value and by op. Every refusal
 is one line and writes nothing; every answer carries the operator summary.
 """
@@ -10,6 +10,7 @@ is one line and writes nothing; every answer carries the operator summary.
 from __future__ import annotations
 
 import csv
+import errno
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException
@@ -57,7 +58,7 @@ def membership_write(
     store: ViewStore = Depends(get_store),
 ) -> dict:
     """``{op, project?, value?}``: ``join`` / ``leave`` a project, or set the
-    task ``level`` (value 1–3). ``home`` is refused until steps 3 and 8."""
+    task ``level`` (value 1–3) or the ``home`` member project."""
     if not isinstance(body, dict):
         raise HTTPException(status_code=422, detail=f"the body is one object {{op, project?, value?}}, not a {type(body).__name__}")
     operator_only(body, "Changing an agent's projects", "ask the operator")
@@ -81,8 +82,6 @@ def membership_write(
     agent = _agent(store, agent_id)
     if agent.get("helper") is True:
         raise HTTPException(status_code=409, detail=f"{agent_id} is a helper chat: it goes where its parent goes (step 5)")
-    if op == "home":
-        raise HTTPException(status_code=409, detail=memberships.HOME_WAITS)
     if op == "level" and value not in ("1", "2", "3"):
         raise HTTPException(status_code=422, detail="level is 1, 2 or 3")
     try:
@@ -92,6 +91,8 @@ def membership_write(
     except FileSafetyError:
         raise HTTPException(status_code=503, detail=BUSY) from None
     except (OSError, UnicodeDecodeError, csv.Error) as exc:
+        if isinstance(exc, OSError) and exc.errno in (errno.EROFS, errno.ENOSPC, getattr(errno, "EDQUOT", -1)):
+            raise  # the server names the storage fault and how to recover
         # P17: a ledger that cannot be read refuses the write.
         raise HTTPException(status_code=503, detail=memberships.UNREADABLE.format(type(exc).__name__)) from None
     store.rebuild()

@@ -12,6 +12,10 @@ on:
         description: Inject and check a failure in every job without running normal steps
         type: boolean
         default: false
+      probe_macos:
+        description: Prove macOS failure after successful Linux and Windows probe prerequisites
+        type: boolean
+        default: false
       probe_id:
         description: ID of the pipeline self-test dispatching this run
         type: string
@@ -41,7 +45,7 @@ jobs:
       # tested; one failing does not hide the others.
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         python: ["3.12"]
         # The oldest Python the launcher accepts, and the newest ones it
         # prefers when they are installed (sp.py OLDEST_PYTHON..NEWEST_PYTHON).
@@ -56,19 +60,19 @@ jobs:
       run:
         shell: bash
         working-directory: backend
-    steps:
+    steps: &backend_steps
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -76,6 +80,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
       - name: Git identity (tests make commits in temporary repositories)
@@ -86,7 +94,11 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
           cache: pip
-          cache-dependency-path: backend/requirements-dev.txt
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
       - name: Install dependencies (the pinned versions users get, plus the test tools)
         if: ${{ !inputs.expect_failure }}
         run: pip install -r requirements.lock -r requirements-dev.txt
@@ -108,10 +120,22 @@ jobs:
       # weekly workflow (weekly.yml).
       - name: "Run tests (-rs: a skipped test is named, never silent)"
         if: ${{ !inputs.expect_failure }}
-        run: python -m pytest -q -rs --junitxml=pytest.xml tests ${{ !(runner.os == 'Linux' && matrix.python == '3.12') && '-m "not heavy"' || '' }}
+        run: python -m pytest -q -rs --durations=25 --junitxml=pytest.xml tests ${{ !(runner.os == 'Linux' && matrix.python == '3.12') && '-m "not heavy"' || '' }}
       - name: "Only the skips expected on this system (scripts/ci/check_skips.py: a new skip fails, named)"
         if: ${{ !inputs.expect_failure }}
         run: python ../scripts/ci/check_skips.py pytest.xml --minimum 2700
+      - name: Terminal response budgets (50 tabs and 300 chats, serial)
+        if: ${{ !inputs.expect_failure && matrix.python == '3.12' }}
+        run: python -m pytest -q -s -o addopts="" tests/perf_terminal_reads.py
+      - name: Upload backend JUnit report
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-junit-${{ matrix.os }}-py${{ matrix.python }}-attempt-${{ github.run_attempt }}
+          path: backend/pytest.xml
+          retention-days: 7
+          if-no-files-found: ignore
       - name: "macOS: a server started at login finds Codex in /opt/homebrew/bin (a short PATH)"
         if: ${{ !inputs.expect_failure && (runner.os == 'macOS') }}
         run: env -i HOME="$HOME" PATH=/usr/bin:/bin "$(python -c 'import sys; print(sys.executable)')" ../scripts/ci/codex_path_check.py
@@ -127,6 +151,7 @@ jobs:
     # same on every system, and macOS and Windows already run the suite.
     name: Backend (TZ=${{ matrix.tz }})
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -137,17 +162,17 @@ jobs:
         working-directory: backend
     steps:
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -155,6 +180,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
       - name: Git identity (tests make commits in temporary repositories)
@@ -165,7 +194,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/requirements-dev.txt
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
       - name: Install dependencies
         if: ${{ !inputs.expect_failure }}
         run: pip install -r requirements.lock -r requirements-dev.txt
@@ -192,6 +225,7 @@ jobs:
     # card (conftest.KNOWN_UNDER_CLOCK).
     name: Backend (clock at ${{ matrix.at }})
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -202,17 +236,17 @@ jobs:
         working-directory: backend
     steps:
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -220,6 +254,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
       - name: Git identity (tests make commits in temporary repositories)
@@ -230,7 +268,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/requirements-dev.txt
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
       - name: Install dependencies
         if: ${{ !inputs.expect_failure }}
         run: pip install -r requirements.lock -r requirements-dev.txt
@@ -280,24 +322,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     defaults:
       run:
         shell: bash
         working-directory: backend
-    steps:
+    steps: &real_cli_steps
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -305,6 +347,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
         with:
@@ -317,7 +363,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/requirements-dev.txt
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
       - uses: actions/setup-node@v7
         if: ${{ !inputs.expect_failure }}
         with:
@@ -353,32 +403,29 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         cli: [claude-code, codex, opencode]
         drive_trust: [false]
         include:
           - os: ubuntu-latest
             cli: claude-code
             drive_trust: true
-          - os: macos-latest
-            cli: claude-code
-            drive_trust: true
           - os: windows-latest
             cli: claude-code
             drive_trust: true
-    steps:
+    steps: &interactive_cli_steps
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -386,6 +433,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
         with:
@@ -396,7 +447,9 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: |
+            backend/requirements.lock
             backend/requirements-dev.txt
+            backend/requirements.txt
             scripts/fresh_user/requirements-pty.txt
       - uses: actions/setup-node@v7
         if: ${{ !inputs.expect_failure }}
@@ -435,7 +488,7 @@ jobs:
           python -m pytest -q -s -rs -o addopts='' --junitxml=interactive.xml "tests/test_interactive_agents.py::test_interactive_cli_captures_turns_and_board_commands[$CLI]"
           python ../scripts/ci/check_skips.py interactive.xml --one-passed
       - name: Check core Python, pytest and Git identity
-        if: ${{ !inputs.expect_failure && (matrix.cli == 'codex') }}
+        if: ${{ !inputs.expect_failure && !matrix.drive_trust }}
         timeout-minutes: 2
         env:
           GIT_AUTHOR_NAME: Fresh User
@@ -443,15 +496,17 @@ jobs:
           GIT_COMMITTER_NAME: Fresh User
           GIT_COMMITTER_EMAIL: fresh@example.com
         run: python scripts/ci/prepare_core_toolchain.py --check-only
-      - name: Run full Codex core through the guarded MCP on a local stub
-        if: ${{ !inputs.expect_failure && (matrix.cli == 'codex') }}
+      - name: Run the full CLI core through the guarded MCP on a local stub
+        if: ${{ !inputs.expect_failure && !matrix.drive_trust }}
         working-directory: backend
+        shell: bash
         timeout-minutes: 6
         env:
+          CLI: ${{ matrix.cli }}
           SP_REAL_INTERACTIVE: "1"
           SP_INTERACTIVE_ARTIFACTS: ${{ runner.temp }}/sp-interactive-stub
         run: |
-          python -m pytest -q -s -rs -o addopts='' --junitxml=core.xml tests/test_interactive_agents.py::test_codex_runs_full_core_against_the_local_model
+          python -m pytest -q -s -rs -o addopts='' --junitxml=core.xml "tests/test_interactive_agents.py::test_cli_runs_full_core_against_the_local_model[$CLI]"
           python ../scripts/ci/check_skips.py core.xml --one-passed
       - name: Save the headless OpenCode reply before the process exits
         if: ${{ !inputs.expect_failure && (matrix.cli == 'opencode') }}
@@ -477,19 +532,20 @@ jobs:
     # advisory published today turns this red, not the tests.
     name: Dependency audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -497,6 +553,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
       - uses: actions/setup-python@v7
@@ -525,22 +585,22 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     env:
       PYTHONIOENCODING: utf-8
-    steps:
+    steps: &codex_steps
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -548,6 +608,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
         with:
@@ -584,6 +648,7 @@ jobs:
     if: ${{ !inputs.interactive_only }}
     name: Frontend (Node ${{ matrix.node }})
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -595,17 +660,17 @@ jobs:
         working-directory: frontend
     steps:
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -613,6 +678,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
         with:
@@ -659,19 +728,20 @@ jobs:
     if: ${{ !inputs.interactive_only }}
     name: End to end (Playwright)
     runs-on: ubuntu-latest
+    timeout-minutes: 40
     steps:
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -679,6 +749,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
       - uses: actions/setup-python@v7
@@ -686,7 +760,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/requirements-dev.txt
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
       - uses: actions/setup-node@v7
         if: ${{ !inputs.expect_failure }}
         with:
@@ -720,6 +798,7 @@ jobs:
           if-no-files-found: ignore
 
   e2e-macos:
+    needs: &linux_windows [backend, zones, clock, real-cli, interactive-cli, audit, codex, frontend, e2e, launcher, fresh-user]
     if: ${{ !inputs.interactive_only }}
     # The same browser tests on macOS: the shortcuts there take the Command
     # key (metaKey, 24 branches in the frontend), and the flows press
@@ -730,17 +809,17 @@ jobs:
     timeout-minutes: 40
     steps:
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -748,6 +827,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
       - uses: actions/setup-python@v7
@@ -755,7 +838,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/requirements-dev.txt
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
       - uses: actions/setup-node@v7
         if: ${{ !inputs.expect_failure }}
         with:
@@ -798,23 +885,24 @@ jobs:
     # nothing left on the port.
     name: Launcher (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
+        os: [ubuntu-latest, windows-latest]
+    steps: &launcher_steps
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -822,6 +910,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
       - uses: actions/setup-python@v7
@@ -921,20 +1013,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    steps:
+        os: [ubuntu-latest, windows-latest]
+    steps: &fresh_user_steps
       - name: Pipeline probe starts
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: echo SP_PIPELINE_PROBE_STARTED
       - name: Pipeline probe rejects a failed native command
-        if: inputs.expect_failure
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
         working-directory: .
         run: |
           bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
           echo SP_PIPELINE_UNREACHABLE
       - name: Pipeline probe rejects a failed PowerShell command
-        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
         shell: pwsh
         working-directory: .
         run: |
@@ -942,6 +1034,10 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
           Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
       - uses: actions/checkout@v7
         if: ${{ !inputs.expect_failure }}
         with:
@@ -995,3 +1091,110 @@ jobs:
           name: fresh-user-${{ matrix.os }}
           path: .sp/fresh-user/
           include-hidden-files: true
+
+  backend-macos:
+    needs: *linux_windows
+    if: ${{ !inputs.interactive_only }}
+    name: Backend (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    # The suite takes about 10 minutes; a hung test ends the job here, not at
+    # GitHub's 6 hours (pytest's faulthandler_timeout prints its stack first).
+    timeout-minutes: 45
+    strategy:
+      # Slightly Parallel runs on a laptop — Linux, macOS or Windows. Every system is
+      # tested; one failing does not hide the others.
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+        python: ["3.12"]
+    defaults:
+      run:
+        shell: bash
+        working-directory: backend
+    steps: *backend_steps
+
+  real-cli-macos:
+    needs: *linux_windows
+    if: ${{ !inputs.interactive_only }}
+    # The real Claude Code CLI, pinned, against a local stub of the Messages
+    # API (tests/test_real_cli.py): hook events, payloads, the MCP server and
+    # the page, end to end, without tokens. The newest runs weekly.
+    name: Real Claude Code 2.1.312 and Codex 0.167.0 against stub models (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+    defaults:
+      run:
+        shell: bash
+        working-directory: backend
+    steps: *real_cli_steps
+
+  interactive-cli-macos:
+    needs: *linux_windows
+    # The interactive-only dispatch intentionally skips every other prerequisite.
+    if: ${{ !cancelled() && needs.interactive-cli.result == 'success' && (inputs.interactive_only || success()) }}
+    name: Interactive agent (${{ matrix.cli }}, ${{ matrix.os }}${{ matrix.drive_trust && ', trust dialog' || '' }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+        cli: [claude-code, codex, opencode]
+        drive_trust: [false]
+        include:
+          - os: macos-latest
+            cli: claude-code
+            drive_trust: true
+    steps: *interactive_cli_steps
+
+  codex-macos:
+    needs: *linux_windows
+    if: ${{ !inputs.interactive_only }}
+    # The real Codex program, not the tests' stand-in: does the plan limits' read
+    # start and end on each system. It spends no tokens (scripts/ci/check_codex_limits.py).
+    name: Real Codex (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+    env:
+      PYTHONIOENCODING: utf-8
+    steps: *codex_steps
+
+  launcher-macos:
+    needs: *linux_windows
+    if: ${{ !inputs.interactive_only }}
+    # sp.py starts, supervises and stops Slightly Parallel the same way everywhere:
+    # up (makes the backend environment, builds the UI), healthy, down, and
+    # nothing left on the port.
+    name: Launcher (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+    steps: *launcher_steps
+
+  fresh-user-macos:
+    needs: *linux_windows
+    if: ${{ !inputs.interactive_only }}
+    # A new user's path, with no agent: clone, first start, every page,
+    # Setup in a browser, the hook and the MCP server, the terminal,
+    # Disconnect, restart, the background run and the dev start
+    # are covered by this job. The stages with a real agent are run
+    # by hand: they need a login and cost tokens.
+    name: Fresh user (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+    steps: *fresh_user_steps

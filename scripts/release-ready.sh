@@ -8,9 +8,9 @@
 # Green means the last run of each gating workflow for the branch's head
 # commit finished with success on its first attempt: CI, Terminal window,
 # Weekly, Agents, full Machine, User profiles and the recent Pipeline self-test,
-# with their required jobs and steps. A run for
-# an earlier commit, or one that passed only when re-run, does not count. The
-# terminal bench (terminal-bench.yml) measures and never gates.
+# with their required jobs and steps. A run for an earlier commit, or one that
+# passed only when re-run, does not count for those checks. The Windows
+# Get-Content terminal benchmark must also show complete output for this SHA.
 # On green it prints the merge and tag commands; it runs none of them.
 set -euo pipefail
 branch=${1:-ci-windows}
@@ -90,6 +90,33 @@ for i in "${!workflows[@]}"; do
   fi
   echo "${labels[i]} run ${ids[i]} passed the required checks on the first attempt."
 done
+
+check_terminal_bench() (
+  local workflow=terminal-bench.yml bench_id scratch
+  bench_id=$(gh run list --repo "$repo" --workflow "$workflow" --branch "$branch" \
+    --event workflow_dispatch --limit 40 --json databaseId,status,conclusion,displayTitle,headSha,event \
+    | python3 "$here/scripts/ci/release_bench.py" select "$sha") || return 1
+  if ! gh api "repos/$repo/actions/runs/$bench_id/jobs?per_page=100" \
+    | python3 "$here/scripts/ci/release_jobs.py" "$workflow" "$sha"; then
+    echo "run $bench_id did not prove the required jobs" >&2
+    return 1
+  fi
+  scratch=$(mktemp -d) || return 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  if ! gh run download "$bench_id" --repo "$repo" --name output-trials-windows --dir "$scratch" \
+    || ! python3 "$here/scripts/ci/release_bench.py" trials "$scratch/output-trials.json"; then
+    echo "run $bench_id did not prove the required output paths" >&2
+    return 1
+  fi
+  echo "$bench_id"
+)
+
+if ! bench=$(check_terminal_bench 2>&1); then
+  echo "Terminal bench for ${sha:0:7}: ${bench//$'\n'/ }; gh workflow run terminal-bench.yml --repo $repo --ref $branch -f output_ladder=true -f output_content=true" >&2
+  exit 1
+fi
+echo "Terminal bench run ${bench##*$'\n'} passed the Windows Get-Content checks."
+echo "Compare the visible Get-Content median with the last release as a manual check. More than 20% slower blocks release."
 
 echo "$branch ${sha:0:7}: ready to release."
 cat <<EOF

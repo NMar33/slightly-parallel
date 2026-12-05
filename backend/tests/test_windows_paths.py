@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import time
 import tomllib
@@ -26,20 +27,40 @@ class FakeMsvcrt:
         self.calls.append((mode, nbytes))
         if mode == self.LK_NBLCK:
             if self.held:
-                raise OSError("locked")
+                raise OSError(errno.EACCES, "locked")
             self.held.add(fd)
         else:
             self.held.discard(fd)
 
 
+def test_state_lock_names_match_and_contend_on_the_same_sidecar(tmp_path: Path) -> None:
+    """The common sidecar applies once all writers using the legacy name have stopped."""
+    from backend import hookshared, msgledger, pingstate
+
+    pingstate.enroll(tmp_path, "cc-lock", enabled=True)
+    ping = pingstate.state_path(tmp_path, "cc-lock")
+    settings = tmp_path / "settings.json"
+    capture = tmp_path / "meta.json"
+    with file_safety.acquire_flock(file_safety.lock_path(settings)), hookshared.locked(capture) as held:
+        assert held
+    with msgledger.editing(tmp_path):
+        pass
+    with hookshared.locked(ping) as held:
+        assert held
+        with pytest.raises(TimeoutError, match="keep-alive state is busy"):
+            with pingstate.edit(ping, timeout=0):
+                pass
+
+    assert set(tmp_path.rglob("*.lock")) == {
+        file_safety.lock_path(path) for path in (settings, capture, msgledger.ledger_path(tmp_path), ping)
+    }
+
+
 def test_the_lock_uses_msvcrt_where_there_is_no_fcntl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeMsvcrt()
-    # The one-try lock lives in hookshared (the hook shares it); acquire_flock
-    # also asks file_safety's own names which platform it is on.
     from backend import hookshared
-    for mod in (file_safety, hookshared):
-        monkeypatch.setattr(mod, "fcntl", None)
-        monkeypatch.setattr(mod, "msvcrt", fake)
+    monkeypatch.setattr(hookshared, "fcntl", None)
+    monkeypatch.setattr(hookshared, "msvcrt", fake)
     p = tmp_path / "x.lock"
     with file_safety.acquire_flock(p) as fh:
         fh.write("a")
@@ -50,20 +71,30 @@ def test_the_lock_uses_msvcrt_where_there_is_no_fcntl(tmp_path: Path, monkeypatc
     assert p.read_text() == "a"
 
 
-def test_windows_file_lock_retries_with_a_bounded_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("consumer", ["server", "hook", "messages", "ping"])
+def test_windows_file_lock_retries_with_a_bounded_wait(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                       consumer: str) -> None:
+    from backend import hookshared, msgledger, pingstate
+
     # A retry must still visit its deadline if the Windows sleep timer never wakes.
-    monkeypatch.setattr(file_safety, "fcntl", None)
-    monkeypatch.setattr(file_safety, "msvcrt", FakeMsvcrt())
+    monkeypatch.setattr(hookshared, "fcntl", None)
+    monkeypatch.setattr(hookshared, "msvcrt", FakeMsvcrt())
     attempts = iter([False, True])
-    monkeypatch.setattr(file_safety, "_try_lock", lambda _fh: next(attempts))
+    monkeypatch.setattr(hookshared, "try_lock", lambda _fh: next(attempts))
 
     def waitable_timer_never_wakes(_seconds: float) -> None:
         pytest.fail("Windows file-lock retry entered the unbounded sleep timer")
 
-    monkeypatch.setattr(file_safety, "time", SimpleNamespace(
+    monkeypatch.setattr(hookshared, "time", SimpleNamespace(
         monotonic=time.monotonic, sleep=waitable_timer_never_wakes,
     ))
-    with file_safety.acquire_flock(tmp_path / "terminal-sessions.json.lock"):
+    locks = {
+        "server": lambda: file_safety.acquire_flock(tmp_path / "terminal-sessions.json.lock"),
+        "hook": lambda: hookshared.locked(tmp_path / "chat.md"),
+        "messages": lambda: msgledger.editing(tmp_path),
+        "ping": lambda: pingstate.edit(tmp_path / "cc-lock.json"),
+    }
+    with locks[consumer]():
         assert list(attempts) == []
 
 

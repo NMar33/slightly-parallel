@@ -21,32 +21,33 @@ import os
 import re
 from typing import Any
 import string
-import subprocess
 import threading
+import tomllib
 from pathlib import Path
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from .. import example
+from .. import example, ultralog
 from ..config import Settings
 from ..csvio import append_if_absent, read_rows, rewrite_rows
 from ..memberships import LedgerUnreadable
 from ..project_admin import (
-    DeleteRefused, ProjectHeld, delete_project_data, known_projects, remove_block, remove_bridge, strip_file,
+    DeleteRefused, ProjectHeld, delete_project_data, known_projects, remove_block, strip_claude_bridge, strip_file,
 )
 from ..date_utils import today_yymm_dd
 from ..db import ViewStore
-from ..file_safety import FileSafetyError, atomic_write_json, write_in_place
+from ..file_safety import FileSafetyError, atomic_write_json, read_with_windows_retry, write_in_place
+from ..server_address import loopback_url
 from ..hookshared import (
-    codex_home, is_sp_statusline, read_statusline_then, statusline_key, statusline_then_path,
+    codex_home, git_read, is_sp_statusline, read_statusline_then, statusline_key, statusline_then_path,
 )
 from ..integration_text import (
-    BEGIN_MARK, BRIDGE_LINE, CLAUDE_EVENTS, END_MARK, MCP_SERVER, _CODEX_MCP_RE, _TOML_TABLE_RE, _drop_json_key,
+    BEGIN_MARK, BRIDGE_LINE, CLAUDE_EVENTS, CODEX_EVENTS, END_MARK, MCP_SERVER, _CODEX_MCP_RE, _TOML_TABLE_RE, _drop_json_key,
     _insert_top_level, _marks_in, _ours, _remove_cursor_hooks,
     _remove_hooks, _upsert_block, _upsert_bridge, _upsert_codex_mcp, _upsert_cursor_hooks,
     _upsert_hooks, _upsert_json_key, _remove_statusline, _upsert_statusline, our_hook_command,
-    statusline_key_of,
+    remove_bridge, remove_shared_agents, shared_instructions, statusline_key_of, upsert_shared_agents,
 )
 from .deps import get_store, windows_reserved
 # What Setup left in a project folder, read by this page and by #sp alike
@@ -334,7 +335,8 @@ def ensure_statuslines(data_root: Path) -> list[str]:
     again: our status line beside the hooks (Claude Code gives those limits
     only to the status line — docs: statusline, rate_limits), moved to the
     side file when an older Setup wrote the wrapped command into the line;
-    and the SessionEnd, StopFailure and SessionStart (compact) hooks. A folder whose status line was
+    and the SessionEnd, StopFailure and SessionStart hooks. Installed Codex hooks
+    also gain SessionStart for resume and compaction. A folder whose status line was
     turned off in Setup (integrations.csv ``statusline`` "off") gets none.
     Run once at the server's start, under the lock Setup's edits take;
     idempotent; a folder it cannot read or write is skipped and logged,
@@ -350,16 +352,32 @@ def ensure_statuslines(data_root: Path) -> list[str]:
             return changed
         for r in rows:
             raw = str(r.get("path") or "").strip()
-            if not raw or not _hooks_installed(raw):
+            if not raw:
                 continue
             project_dir = Path(raw)
+            codex = project_dir / ".codex" / "hooks.json"
+            if codex.is_file():
+                try:
+                    existing = codex.read_text(encoding="utf-8")
+                    command = our_hook_command(existing)
+                    if command:
+                        updated, action = _upsert_hooks(existing, command, label=str(codex), events=("SessionStart",), preserve_commands=True)
+                        if action == "updated":
+                            write_in_place(codex, updated)
+                            changed.append(raw)
+                except (OSError, ValueError) as exc:
+                    log.warning("Codex hooks not updated in %s: %s", raw, exc)
+            if not _hooks_installed(raw):
+                continue
             hooks_path = project_dir / ".claude" / "settings.local.json"
             try:
                 existing = hooks_path.read_text(encoding="utf-8")
                 new_text, action = existing, "unchanged"
                 ours = our_hook_command(existing)
                 if ours:
-                    new_text, action = _upsert_hooks(existing, ours, events=CLAUDE_EVENTS)
+                    # Preserve existing per-event commands. Older installs can
+                    # also lack the three events from previous upgrades.
+                    new_text, action = _upsert_hooks(existing, ours, events=CLAUDE_EVENTS, preserve_commands=True)
                 side = None
                 if str(r.get("statusline") or "").strip() != "off":
                     new_text, sl_action, side = _statusline_plan(new_text, project_dir, data_root)
@@ -368,7 +386,8 @@ def ensure_statuslines(data_root: Path) -> list[str]:
                     _write_side(side)
                     if new_text != existing:
                         write_in_place(hooks_path, new_text)
-                    changed.append(raw)
+                    if raw not in changed:
+                        changed.append(raw)
                     log.info("hooks and status line brought up to date in %s", raw)
             except (OSError, ValueError, UnicodeDecodeError) as exc:
                 log.warning("status line not added in %s: %s", raw, exc)
@@ -432,7 +451,7 @@ def _api_url(request: Request) -> str:
     through the Vite proxy and base_url would name the dev server's port.
     """
     settings: Settings = request.app.state.settings
-    return f"http://{settings.host}:{settings.port}"
+    return loopback_url(settings.port, host=settings.host)
 
 
 def tools_installed(home: Path | None = None) -> dict[str, bool]:
@@ -457,14 +476,7 @@ def _is_git_repo(path_raw: str) -> bool:
     p = Path(path_raw)
     if not p.is_dir():
         return False
-    try:
-        proc = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"], cwd=str(p),
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=GIT_REPO_PROBE_TIMEOUT_S, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    return proc.returncode == 0
+    return git_read(p, "rev-parse", "--is-inside-work-tree", timeout=GIT_REPO_PROBE_TIMEOUT_S) is not None
 
 
 @router.get("/api/setup/info")
@@ -616,6 +628,9 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     write_codex = bool(body.get("write_codex_hooks", False))
     write_cursor = bool(body.get("write_cursor_hooks", False))
     write_mcp = bool(body.get("write_mcp", True))
+    # A damaged global config blocks Codex re-wiring before project files
+    # are changed. Check the same bytes again just before replacing it.
+    codex_config = _read_codex_config() if write_codex else None
     # One line of the file agents read: no line breaks (a break would start
     # a new instruction of its own), and no essay.
     notes = " ".join(str(body.get("notes") or "").split())[:NOTES_MAX]
@@ -627,29 +642,40 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     )
 
     results: list[dict] = []
+    agents_path, claude_path = project_dir / "AGENTS.md", project_dir / "CLAUDE.md"
+    shared = shared_instructions(agents_path)
 
     if write_agents:
-        agents_path = project_dir / "AGENTS.md"
         try:
-            existing = agents_path.read_text(encoding="utf-8") if agents_path.exists() else ""
+            existing = ((agents_path.read_bytes().decode() if shared else agents_path.read_text(encoding="utf-8"))
+                        if agents_path.exists() else "")
         except (OSError, UnicodeDecodeError) as exc:
             raise HTTPException(status_code=422, detail=f"cannot read {agents_path}: {exc}")
-        new_text, action = _upsert_block(existing, block)
+        if shared:
+            new_text, action = upsert_shared_agents(existing, block)
+        else:
+            new_text, action = _upsert_block(existing, block)
         if not dry_run and action != "unchanged":
-            write_in_place(agents_path, new_text)
+            write_in_place(agents_path, new_text.encode() if shared else new_text)
         results.append(
             {"file": str(agents_path), "action": action, "content": block}
         )
 
-    if write_bridge:
-        claude_path = project_dir / "CLAUDE.md"
+    if write_bridge and shared:
+        # Claude already reads AGENTS.md through the link. A bridge would import itself.
+        results.append({"file": str(claude_path), "action": "unchanged", "content": ""})
+    elif write_bridge:
+        created = False
         try:
-            existing = claude_path.read_text(encoding="utf-8") if claude_path.exists() else ""
+            existing = claude_path.read_bytes().decode()
+        except FileNotFoundError:
+            existing = ""
+            created = not claude_path.is_symlink()
         except (OSError, UnicodeDecodeError) as exc:
             raise HTTPException(status_code=422, detail=f"cannot read {claude_path}: {exc}")
-        new_text, action = _upsert_bridge(existing)
+        new_text, action = _upsert_bridge(existing, created=created)
         if not dry_run and action != "unchanged":
-            write_in_place(claude_path, new_text)
+            write_in_place(claude_path, new_text.encode())
         results.append(
             {"file": str(claude_path), "action": action, "content": BRIDGE_LINE}
         )
@@ -696,7 +722,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         )
 
     if write_codex:
-        # Codex hooks: per project, the same two events in the same shape.
+        # Codex hooks: per project, including role delivery on SessionStart.
         codex_path = project_dir / ".codex" / "hooks.json"
         try:
             existing = (
@@ -707,7 +733,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         command = _hook_command(
             project_code, request.app.state.settings.data_root, tool="codex"
         )
-        new_text, action = _upsert_hooks(existing, command, label=".codex/hooks.json")
+        new_text, action = _upsert_hooks(existing, command, label=".codex/hooks.json", events=CODEX_EVENTS)
         if not dry_run and action != "unchanged":
             codex_path.parent.mkdir(parents=True, exist_ok=True)
             write_in_place(codex_path, new_text)
@@ -717,16 +743,17 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         # Codex lists its MCP servers in ~/.codex/config.toml only, one block
         # for every project. Without it a Codex agent reads the contract and
         # can write nothing it asks for.
-        try:
-            config = CODEX_CONFIG_PATH.read_text(encoding="utf-8") if CODEX_CONFIG_PATH.exists() else ""
-        except (OSError, UnicodeDecodeError) as exc:
-            raise HTTPException(status_code=422, detail=f"cannot read {CODEX_CONFIG_PATH}: {exc}")
+        assert codex_config is not None
+        original, config = codex_config
         block = codex_mcp_block(_api_url(request))
         new_config, mcp_action = _upsert_codex_mcp(config, block)
         if not dry_run and mcp_action not in ("unchanged", "kept"):
-            CODEX_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-            write_in_place(CODEX_CONFIG_PATH, new_config)
-        results.append({"file": str(CODEX_CONFIG_PATH), "action": mcp_action, "content": block})
+            _write_codex_config(original, new_config)
+        result = {"file": str(CODEX_CONFIG_PATH), "action": mcp_action, "content": block}
+        notify = _NOTIFY_RE.search(config)
+        if notify and "codex-capture.py" in notify.group(0):
+            result["notice"] = "Legacy Codex notify is still configured globally. Project hooks capture this folder when available."
+        results.append(result)
 
     if write_cursor:
         # Cursor hooks: per project, three events in Cursor's own shape.
@@ -819,6 +846,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
                         r["statusline"] = statusline
                 return True
             rewrite_rows(store.data_root / "integrations.csv", _INTEGRATIONS_COLUMNS, mark)
+        ultralog.refresh_git_projects(store.data_root)
         store.rebuild()
         # A project set up now gets the rules for all agents like every other.
         from .integrate import sync_all_rules
@@ -844,6 +872,26 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         "project_dir": str(project_dir),
         "results": results,
     }
+
+
+def _disconnect_shared_instructions(path: Path) -> tuple[str, str, str]:
+    from .integrate import remove_all_sets
+
+    try:
+        original = path.read_bytes().decode()
+    except FileNotFoundError:
+        return "absent", "absent", "absent"
+    except (OSError, UnicodeDecodeError):
+        return "unreadable", "unreadable", "unreadable"
+    text, bridge = remove_bridge(original)
+    text, sets = remove_all_sets(text, preserve_surroundings=True)
+    text, agents = remove_shared_agents(text)
+    try:
+        if text != original:
+            write_in_place(path, text.encode())
+    except OSError:
+        return "unwritable", "unwritable", "unwritable"
+    return agents, sets, "removed" if bridge == "deleted" else bridge
 
 
 @router.post("/api/setup/forget")
@@ -880,6 +928,7 @@ def _forget(body: dict, store: ViewStore) -> dict:
         return True
 
     rewrite_rows(csv_path, _INTEGRATIONS_COLUMNS, mutate)
+    ultralog.refresh_git_projects(store.data_root)
 
     # Uninstall the OpenCode plugin if we wrote it.
     plugin_path = Path(path) / ".opencode" / "plugin" / _OPENCODE_PLUGIN
@@ -938,17 +987,17 @@ def _forget(body: dict, store: ViewStore) -> dict:
         except (OSError, UnicodeDecodeError):
             mcp_action = "unreadable"
 
-    agents_action = strip_file(
-        Path(path) / "AGENTS.md", lambda t: remove_block(t, *(_marks_in(t) or (BEGIN_MARK, END_MARK)))
-    )
-    # The sets Integrate wrote, "Rules for all agents" among them, leave with
-    # the project; no later sync reaches a folder that is not set up.
+    # Both paths may be names for the same instructions file.
     from .integrate import forget_project, remove_all_sets
-    sets_action = strip_file(Path(path) / "AGENTS.md", remove_all_sets)
+    agents_path, claude_path = Path(path) / "AGENTS.md", Path(path) / "CLAUDE.md"
+    if shared_instructions(agents_path):
+        agents_action, sets_action, bridge_action = _disconnect_shared_instructions(agents_path)
+    else:
+        agents_action = strip_file(agents_path, lambda t: remove_block(t, *(_marks_in(t) or (BEGIN_MARK, END_MARK))))
+        sets_action = strip_file(agents_path, remove_all_sets)
+        bridge_action = strip_claude_bridge(claude_path)
+    # Drop the record of written sets so later sync leaves this folder alone.
     forget_project(store, project_code)
-    bridge_action = strip_file(
-        Path(path) / "CLAUDE.md", lambda t: remove_bridge(t, BRIDGE_LINE)
-    )
 
     return {
         "forgotten": project_code,
@@ -1194,16 +1243,22 @@ def _drop_opencode_folder(text: str) -> tuple[str, str]:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n", "updated"
 
 
+def _toml_basic_string(value: str) -> str:
+    # Keep Unicode intact because TOML rejects JSON's UTF-16 surrogate pairs.
+    # TOML also requires escaping DEL, which the JSON encoder leaves literal.
+    return json.dumps(value, ensure_ascii=False).replace("\x7f", r"\u007f")
+
+
 def codex_mcp_block(api_url: str) -> str:
     e = mcp_server_entry(api_url)
-    args = ", ".join(json.dumps(a) for a in e["args"])
+    args = ", ".join(_toml_basic_string(a) for a in e["args"])
     # Every variable the other tools get (PYTHONUTF8 among them: without it a
     # non-Latin title ends the server on Windows), with this server's address.
     env = {**e["env"], "SP_API": api_url}
-    pairs = ", ".join(f"{k} = {json.dumps(v)}" for k, v in env.items())
+    pairs = ", ".join(f"{k} = {_toml_basic_string(v)}" for k, v in env.items())
     return (
         f"[mcp_servers.{MCP_SERVER}]\n"
-        f"command = {json.dumps(e['command'])}\n"
+        f"command = {_toml_basic_string(e['command'])}\n"
         f"args = [{args}]\n"
         f"env = {{ {pairs} }}\n"
     )
@@ -1213,20 +1268,47 @@ _NOTIFY_RE = re.compile(r"^notify\s*=.*$", re.MULTILINE)
 
 
 def _codex_notify_line(data_root: Path) -> str:
-    # json.dumps quotes each part as TOML reads it: a Windows path's
-    # backslashes would otherwise be escapes.
     program = "python3" if not _windows() else str(_venv_python()) if _venv_python().exists() else "python"
-    return "notify = [" + ", ".join(json.dumps(x) for x in (program, str(_CODEX_SCRIPT), "--data-root", str(data_root))) + "]"
+    args = (program, str(_CODEX_SCRIPT), "--data-root", str(data_root))
+    return "notify = [" + ", ".join(_toml_basic_string(arg) for arg in args) + "]"
+
+
+def _read_codex_config() -> tuple[bytes | None, str]:
+    path = CODEX_CONFIG_PATH
+    try:
+        raw = read_with_windows_retry(path.read_bytes)
+    except FileNotFoundError as exc:
+        if path.is_symlink():
+            raise HTTPException(status_code=422, detail=f"cannot read {path}: {exc}") from exc
+        return None, ""
+    except OSError as exc:
+        raise HTTPException(status_code=422, detail=f"cannot read {path}: {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+        tomllib.loads(text)
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise HTTPException(status_code=422, detail=f"cannot read {path} as TOML: {exc}") from exc
+    return raw, text.replace("\r\n", "\n")
+
+
+def _write_codex_config(original: bytes | None, text: str) -> None:
+    def still_current() -> None:
+        current, _ = _read_codex_config()
+        if current != original:
+            raise HTTPException(status_code=409, detail=f"{CODEX_CONFIG_PATH} changed while Setup was preparing the update")
+
+    try:
+        write_in_place(CODEX_CONFIG_PATH, text, before_replace=still_current)
+    except OSError as exc:
+        raise HTTPException(status_code=422, detail=f"cannot write {CODEX_CONFIG_PATH}: {exc}") from exc
 
 
 def codex_status() -> dict:
-    """installed | foreign | absent — the state of notify in config.toml."""
+    """installed | foreign | absent | unreadable — the status of config.toml."""
     try:
-        text = CODEX_CONFIG_PATH.read_text(encoding="utf-8")
-    except OSError:
-        return {"state": "absent", "config": str(CODEX_CONFIG_PATH)}
-    except UnicodeDecodeError:
-        return {"state": "foreign", "config": str(CODEX_CONFIG_PATH)}   # a file Codex itself could not read
+        _, text = _read_codex_config()
+    except HTTPException as exc:
+        return {"state": "unreadable", "config": str(CODEX_CONFIG_PATH), "error": exc.detail}
     m = _NOTIFY_RE.search(text)
     if not m:
         return {"state": "absent", "config": str(CODEX_CONFIG_PATH)}
@@ -1247,20 +1329,15 @@ def setup_codex(
     resolves the project from the event's working directory). A foreign
     notify value is never overwritten.
     """
+    with _FOLDER_LOCK:
+        return _setup_codex(request, body)
+
+
+def _setup_codex(request: Request, body: dict) -> dict:
     action = str(body.get("action") or "install")
     dry_run = bool(body.get("dry_run", False))
     line = _codex_notify_line(request.app.state.settings.data_root)
-
-    try:
-        text = (
-            CODEX_CONFIG_PATH.read_text(encoding="utf-8")
-            if CODEX_CONFIG_PATH.exists()
-            else ""
-        )
-    except (OSError, UnicodeDecodeError) as exc:
-        raise HTTPException(
-            status_code=422, detail=f"cannot read {CODEX_CONFIG_PATH}: {exc}"
-        )
+    original, text = _read_codex_config()
 
     m = _NOTIFY_RE.search(text)
     if action == "install":
@@ -1304,8 +1381,7 @@ def setup_codex(
         raise HTTPException(status_code=422, detail="action must be install or remove")
 
     if not dry_run and file_action != "unchanged":
-        CODEX_CONFIG_PATH.parent.mkdir(parents=True, exist_ok=True)
-        write_in_place(CODEX_CONFIG_PATH, new_text)
+        _write_codex_config(original, new_text)
 
     return {
         "action": action,

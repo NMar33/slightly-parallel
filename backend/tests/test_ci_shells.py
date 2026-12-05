@@ -24,6 +24,21 @@ def test_every_windows_workflow_guards_native_failures(monkeypatch):
     assert check(ROOT / ".github" / "workflows") == []
 
 
+def test_workflow_check_requires_a_positive_job_timeout(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts" / "ci"))
+    from check_windows_shells import check
+
+    (tmp_path / "ci.yml").write_text(
+        "jobs:\n  missing: {}\n  zero: {timeout-minutes: 0}\n"
+        "  bounded: {timeout-minutes: 15}\n  reusable: {uses: owner/repo/.github/workflows/ci.yml@v1}\n",
+        encoding="utf-8",
+    )
+    assert check(tmp_path) == [
+        "ci.yml: missing: set a positive timeout-minutes",
+        "ci.yml: zero: set a positive timeout-minutes",
+    ]
+
+
 @pytest.mark.parametrize(("shell", "script", "unsafe"), [
     ("", "python -m pytest\npython validate.py", True),
     ("pwsh", "$ErrorActionPreference = 'Stop'\npython -m pytest\npython validate.py", True),
@@ -69,6 +84,7 @@ def test_pwsh_is_guarded_on_every_runner(issues, source, runner):
     "$PSDefaultParameterValues['*:ErrorAction'] = 'SilentlyContinue'",
     "Write-Error 'bad' -ErrorAction SilentlyContinue",
     "python -m pytest || exit 0",
+    "python -m pytest || Write-Host 'tests failed'",
     "exit 0\npython -m pytest",
 ])
 def test_pwsh_cannot_undo_the_guard(issues, script):
@@ -81,11 +97,14 @@ def test_pwsh_cannot_undo_the_guard(issues, script):
     ("set +e\npython -m pytest\npython validate.py", True),
     ("set +o pipefail; python -m pytest | tee pytest.log", True),
     ("python -m pytest || true\npython validate.py", True),
+    ("python -m pytest || echo failed", True),
     ("python -m pytest || :\npython validate.py", True),
     ("python -m pytest || :; python validate.py", True),
     ("! command -v node\npython validate.py", True),
     ("exit 0\npython -m pytest", True),
-    ("if ! command -v node; then python validate.py; fi", False),
+    ("if ! python -m pytest; then echo failed; fi", True),
+    ("if command -v node; then :; elif ! python -m pytest; then echo failed; fi", True),
+    ("python prepare.py && ! python -m pytest", True),
     ("if command -v node; then echo 'unexpected node'; exit 1; fi", False),
     ("python -m pytest && python validate.py", False),
     ("set +x\npython -m pytest", False),
@@ -118,6 +137,46 @@ def test_only_the_named_benchmark_job_can_continue_on_error(issues):
     del step["continue-on-error"]
     job["continue-on-error"] = True  # The native failure probe must still fail this job.
     assert issues({"jobs": {"bench": job}}, workflow_name="terminal-bench.yml")
+
+
+def test_only_the_named_backend_junit_upload_can_continue_on_error(issues):
+    upload = {
+        "name": "Upload backend JUnit report",
+        "uses": "actions/upload-artifact@v7",
+        "continue-on-error": True,
+        "with": {
+            "name": "backend-junit-${{ matrix.os }}-py${{ matrix.python }}-attempt-${{ github.run_attempt }}",
+            "path": "backend/pytest.xml",
+            "retention-days": 7,
+            "if-no-files-found": "ignore",
+        },
+    }
+    backend = {"steps": [upload]}
+    assert issues({"jobs": {"backend": backend}}, workflow_name="ci.yml") == []
+    assert issues({"jobs": {"backend": backend}}, workflow_name="weekly.yml")
+    assert issues({"jobs": {"other": backend}}, workflow_name="ci.yml")
+
+    for other_step in (
+        dict(upload),
+        dict(upload, name="Upload required evidence"),
+        dict(upload, uses="actions/checkout@v7"),
+        dict(upload, run="python -m pytest", shell="bash"),
+        dict(upload, **{"continue-on-error": "${{ matrix.optional }}"}),
+    ):
+        assert len(issues({"jobs": {"backend": {"steps": [upload, other_step]}}}, workflow_name="ci.yml")) == 1
+
+    for changed_input in (
+        {"name": "required-evidence"},
+        {"path": "backend/required.xml"},
+        {"retention-days": 30},
+        {"if-no-files-found": "error"},
+        {"overwrite": True},
+    ):
+        changed_upload = dict(upload, **{"with": {**upload["with"], **changed_input}})
+        assert issues({"jobs": {"backend": {"steps": [changed_upload]}}}, workflow_name="ci.yml")
+
+    backend["continue-on-error"] = True
+    assert len(issues({"jobs": {"backend": backend}}, workflow_name="ci.yml")) == 1
 
 
 @pytest.mark.parametrize("runner", [

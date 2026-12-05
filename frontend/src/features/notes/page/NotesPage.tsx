@@ -11,7 +11,7 @@
  * Reading | Tiles, flips to the notes as tiles shelved by what you do and
  * back to the same section. The address keeps it all
  * (`&by=task&hide=…&view=tiles&note=…&at=…`). Archived notes open with
- * `?archived=1`. The design round's variants stay at /notes/design?v=….
+ * `?archived=1`.
  */
 
 import { useEffect } from 'react'

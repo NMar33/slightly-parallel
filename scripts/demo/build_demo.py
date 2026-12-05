@@ -16,7 +16,7 @@ Serve it (never on the operator's own port):
     SP_SANDBOX=1 SP_DATA_ROOT=<target>/data SHELL=/bin/sh \\
       backend/.venv/bin/python -m uvicorn backend.server:app --app-dir backend --port 8126
 
-See scripts/demo/README.md.
+See the demo builder help.
 """
 
 from __future__ import annotations

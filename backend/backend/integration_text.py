@@ -5,18 +5,23 @@ and writing the files stays with the router (routers/setup.py)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
+from itertools import groupby
+from pathlib import Path
 
 # One rule for "a status line of ours", with statusline.py (hookshared).
 from .hookshared import STATUSLINE_SCRIPT, is_sp_statusline  # noqa: F401 — re-exported
+from .setup_work import BRIDGE_CREATED_MARK, BRIDGE_LINE as BRIDGE_LINE
 
 # A file of the wrong shape is refused with ValueError and its sentence; the
 # server answers it as 422 with that sentence (server.py _bad_value).
 BEGIN_MARK = "<!-- slightly-parallel:begin -->"
 END_MARK = "<!-- slightly-parallel:end -->"
-BRIDGE_LINE = "@AGENTS.md"
+BRIDGE_MARK = "<!-- slightly-parallel: Setup added the next line; Disconnect removes it -->"
+_BRIDGE_SEPARATOR = re.compile(r"<!-- slightly-parallel: Setup added the next line after ([0-9a-f]{64}) -->")
 MCP_SERVER = "slightly-parallel"
 
 
@@ -37,9 +42,10 @@ CAPTURE_EVENTS = ("UserPromptSubmit", "Stop")
 #: https://code.claude.com/docs/en/hooks, SessionEnd and StopFailure); and
 #: SessionStart after a compaction, whose output joins the context: the
 #: chat's #carry and #carry-brief messages are given back there.
+CODEX_EVENTS = (*CAPTURE_EVENTS, "SessionStart")
 CLAUDE_EVENTS = (*CAPTURE_EVENTS, "SessionEnd", "StopFailure", "SessionStart")
-#: The events our entry fires on only for one source (the hook's matcher).
-HOOK_MATCHERS: dict[str, str] = {"SessionStart": "compact"}
+#: Deliver context only after resume or compaction.
+HOOK_MATCHERS: dict[str, str] = {"SessionStart": "compact|resume"}
 
 
 def _hook_commands(entry) -> list[str]:
@@ -54,10 +60,10 @@ def _hook_commands(entry) -> list[str]:
     return out
 
 
-def _hook_entry(command: str, event: str = "") -> dict:
+def _hook_entry(command: str, matcher: str = "") -> dict:
     entry: dict = {"hooks": [{"type": "command", "command": command}]}
-    if event in HOOK_MATCHERS:
-        entry = {"matcher": HOOK_MATCHERS[event], **entry}
+    if matcher:
+        entry = {"matcher": matcher, **entry}
     return entry
 
 
@@ -77,13 +83,13 @@ def _is_sp_hook(entry: dict) -> bool:
 
 def _upsert_hooks(
     existing_text: str, command: str, label: str = ".claude/settings.local.json",
-    events: tuple[str, ...] = CAPTURE_EVENTS,
+    events: tuple[str, ...] = CAPTURE_EVENTS, *, preserve_commands: bool = False,
 ) -> tuple[str, str]:
     """Merge our hook entries (one per event of ``events``) into settings
     JSON, preserving the rest.
 
     The same shape serves Claude Code (``.claude/settings.local.json``,
-    CLAUDE_EVENTS) and Codex (``.codex/hooks.json``, CAPTURE_EVENTS):
+    CLAUDE_EVENTS) and Codex (``.codex/hooks.json``, CODEX_EVENTS):
     ``hooks.<Event>[].hooks[].command``.
     """
     existing_text = existing_text.lstrip("\ufeff")   # an editor's byte-order mark
@@ -100,6 +106,9 @@ def _upsert_hooks(
     hooks = settings["hooks"]
     if not isinstance(hooks, dict):
         raise ValueError(f"{label}: `hooks` is not an object")
+    matchers = dict(HOOK_MATCHERS)
+    if Path(label).parent.name == ".codex":
+        matchers["SessionStart"] = "startup|compact|resume"
     changed = False
     for event in events:
         if hooks.get(event) is None:
@@ -110,13 +119,24 @@ def _upsert_hooks(
         ours = [e for e in entries if isinstance(e, dict) and _is_sp_hook(e)]
         if ours:
             for e in ours:
+                if event in matchers and e.get("matcher") != matchers[event]:
+                    # Split in place, keeping every handler in execution order.
+                    at = entries.index(e)
+                    groups = []
+                    for owned, handlers in groupby(e["hooks"], key=lambda h: _is_sp_hook({"hooks": [h]})):
+                        group = {**e, "hooks": list(handlers)}
+                        if owned:
+                            group["matcher"] = matchers[event]
+                        groups.append(group)
+                    entries[at:at + 1] = groups
+                    changed = True
                 for h in e["hooks"]:
                     if isinstance(h, dict) and "claude-code-capture.py" in str(h.get("command", "")):
-                        if h.get("command") != command:
+                        if not preserve_commands and h.get("command") != command:
                             h["command"] = command
                             changed = True
         else:
-            entries.append(_hook_entry(command, event))
+            entries.append(_hook_entry(command, matchers.get(event, "")))
             changed = True
     new_text = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
     if not existing_text.strip():
@@ -283,14 +303,111 @@ def _upsert_block(existing: str, block: str) -> tuple[str, str]:
     return existing + sep + block + "\n", "appended"
 
 
-def _upsert_bridge(existing: str) -> tuple[str, str]:
-    """Ensure the @AGENTS.md line exists in CLAUDE.md content."""
+_SHARED_BLOCK = re.compile(r"<!-- slightly-parallel: shared instructions block(?: after ([0-9a-f]{64}))? -->")
+
+
+def shared_instructions(path: Path) -> bool:
+    """Whether Claude reads this AGENTS.md through its own filename."""
+    try:
+        return path.resolve() == path.with_name("CLAUDE.md").resolve()
+    except (OSError, RuntimeError):
+        return False
+
+
+def upsert_shared_block(existing: str, current: str | None, block: str, end: str) -> tuple[str, str]:
+    """Write a fenced block and record the line endings that it adds."""
+    source = existing if current is None else current
+    newline = "\r\n" if "\r\n" in source else "\n"
+    prefix = ""
+    if current is None:
+        fingerprint = ""
+        if existing and not existing.endswith(("\n", "\r")):
+            prefix = newline
+            fingerprint = " after " + hashlib.sha256(existing.encode()).hexdigest()
+        marker = f"<!-- slightly-parallel: shared instructions block{fingerprint} -->"
+    else:
+        found = _SHARED_BLOCK.search(current)
+        marker = found[0] if found else ""
+    if marker:
+        block = block.replace(end, marker + "\n" + end, 1)
+    block = newline.join(block.split("\n"))
+    if current is None:
+        return existing + prefix + block + newline, "appended" if existing else "created"
+    new = existing.replace(current, block, 1)
+    return new, "unchanged" if new == existing else "updated"
+
+
+def shared_block_content(block: str) -> str:
+    """The rendered instructions without the boundary record."""
+    return "".join(line for line in block.splitlines(keepends=True)
+                   if not _SHARED_BLOCK.fullmatch(line.rstrip("\r\n")))
+
+
+def remove_shared_block(before: str, block: str, after: str) -> str:
+    """Remove only the block and the separators it added."""
+    if marker := _SHARED_BLOCK.search(block):
+        after = after[2:] if after.startswith("\r\n") else after.removeprefix("\n")
+        if marker[1] and not after:
+            candidate = before.removesuffix("\n").removesuffix("\r")
+            if hashlib.sha256(candidate.encode()).hexdigest() == marker[1]:
+                before = candidate
+    return before + after
+
+
+def upsert_shared_agents(existing: str, block: str) -> tuple[str, str]:
+    _, start, rest = existing.partition(BEGIN_MARK)
+    body, end, _ = rest.partition(END_MARK)
+    current = start + body + end if start and end else None
+    return upsert_shared_block(existing, current, block, END_MARK)
+
+
+def remove_shared_agents(text: str) -> tuple[str, str]:
+    before, start, rest = text.partition(BEGIN_MARK)
+    block, end, after = rest.partition(END_MARK)
+    if not start or not end:
+        return text, "unchanged"
+    return remove_shared_block(before, block, after), "removed"
+
+
+def _upsert_bridge(existing: str, *, created: bool = False) -> tuple[str, str]:
+    """Mark only Setup's own import, including whether Setup created its file."""
     if any(line.strip() == BRIDGE_LINE for line in existing.splitlines()):
         return existing, "unchanged"
-    if not existing.strip():
-        return BRIDGE_LINE + "\n", "created"
-    sep = "" if existing.endswith("\n") else "\n"
-    return existing + sep + BRIDGE_LINE + "\n", "appended"
+    newline = "\r\n" if "\r\n" in existing else "\n"
+    mark = BRIDGE_CREATED_MARK if created else BRIDGE_MARK
+    separator = ""
+    if existing and not existing.endswith(("\n", "\r")):
+        digest = hashlib.sha256(existing.encode()).hexdigest()
+        mark = f"<!-- slightly-parallel: Setup added the next line after {digest} -->"
+        separator = newline
+    return existing + separator + newline.join((mark, BRIDGE_LINE, "")), "created" if created else "appended"
+
+
+def remove_bridge(existing: str) -> tuple[str, str]:
+    """Remove a single exact import block whose ownership Setup recorded."""
+    lines = existing.splitlines(keepends=True)
+    matches = []
+    for i, line in enumerate(lines[:-1]):
+        mark = line.rstrip("\r\n")
+        digest = _BRIDGE_SEPARATOR.fullmatch(mark)
+        if (mark in (BRIDGE_MARK, BRIDGE_CREATED_MARK) or digest) and lines[i + 1].rstrip("\r\n") == BRIDGE_LINE:
+            matches.append((i, mark, digest))
+    if len(matches) != 1:
+        remains = any(line.strip() == BRIDGE_LINE for line in lines)
+        return existing, "preserved" if remains else "unchanged"
+
+    i, mark, digest = matches[0]
+    before, after = "".join(lines[:i]), "".join(lines[i + 2:])
+    if digest and not after:
+        # Undo our extra newline only if the user's original text is intact.
+        candidate = before.removesuffix("\n").removesuffix("\r")
+        if hashlib.sha256(candidate.encode()).hexdigest() == digest[1]:
+            before = candidate
+    new = before + after
+    if not new and mark == BRIDGE_CREATED_MARK:
+        return new, "deleted"
+    remains = any(line.strip() == BRIDGE_LINE for line in new.splitlines())
+    return new, "preserved" if remains else "removed"
 
 
 def _upsert_json_key(existing_text: str, top: str, name: str, entry: dict) -> tuple[str, str]:

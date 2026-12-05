@@ -12,7 +12,6 @@ a test can say what Codex sent. Checked with Codex 0.163.
 from __future__ import annotations
 
 import json
-import re
 import sys
 from http.server import ThreadingHTTPServer
 from uuid import uuid4
@@ -79,9 +78,7 @@ class Handler(LoggedStubHandler):
                 tools[name] = ("", name)
         selected = (self.core(req.get("input") or [], list(tools)) if self.core else
                     stub_agent_turn.choose(req.get("input") or [], list(tools)) if self.interactive else None)
-        reply = stub_agent_turn.REPLY if self.interactive else REPLY
-        if self.core and (marker := re.search(r"sp-reply-[0-9a-f]{12}", json.dumps(req.get("input")))):
-            reply = marker[0] if not selected and self.core.policy_name() == "hello" else reply
+        reply = self.core.reply(req.get("input") or []) if self.core else stub_agent_turn.REPLY if self.interactive else REPLY
         tool = (*tools[selected[0]], selected[1]) if selected else None
         self._note({"method": "POST", "path": self.path, "model": req.get("model"), "reasoning": req.get("reasoning"),
                     "tools": list(tools), "called_tool": selected[0] if selected else None})

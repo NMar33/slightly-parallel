@@ -5,10 +5,12 @@ tmux). The hook that reads the marker: test_agent_message_hook.py."""
 from __future__ import annotations
 
 import csv
+import errno
 import json
 import shlex
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -80,8 +82,135 @@ def test_a_message_is_kept_and_the_inbox_marks_it_read(root: Path) -> None:
     assert {m["id"] for m in again["recent"]} == {a["id"], b["id"]}
     rows = msgledger.read_rows(root)
     assert all(r["delivered_via"] == "inbox" and r["read_at"] for r in rows)
-    # Another chat's inbox holds none of them.
-    assert msgledger.inbox(root, COORD) == {"unread": [], "recent": [], "in_flight": []}
+    # The sender can see the messages it sent, but not as received messages.
+    own = msgledger.inbox(root, COORD)
+    assert own["unread"] == own["recent"] == own["in_flight"] == []
+    assert [m["id"] for m in own["sent"]] == [b["id"], a["id"]]
+
+
+@pytest.mark.parametrize("recipient", [WORKER, CODEX])
+def test_waiting_message_alert_age_and_delivery(client, root, monkeypatch, recipient):
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:00:00")
+    row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=recipient, text="private body")
+    for minute, expected in [(4, 0), (5, 0), (6, 1)]:
+        monkeypatch.setenv("SP_NOW", f"2026-11-28T10:{minute:02d}:00")
+        response = client.get("/api/messages/waiting")
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["total"] == expected
+        assert "private body" not in response.text
+        if expected:
+            assert [r["id"] for r in result["messages"]] == [row["id"]]
+
+    assert msgledger.claim_wait_notices(root, recipient) == []
+    first = msgledger.claim_wait_notices(root, COORD)
+    assert [r["id"] for r in first] == [row["id"]]
+    assert msgledger.claim_wait_notices(root, COORD) == []
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:35:59")
+    assert msgledger.claim_wait_notices(root, COORD) == []
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:36:00")
+    assert [r["id"] for r in msgledger.claim_wait_notices(root, COORD)] == [row["id"]]
+    monkeypatch.setenv("SP_NOW", "2026-11-28T12:00:00")
+    assert msgledger.claim_wait_notices(root, COORD) == []
+    msgledger.inbox(root, recipient)
+    assert client.get("/api/messages/waiting").json() == {"total": 0, "messages": []}
+    assert msgledger.claim_wait_notices(root, COORD) == []
+
+
+def test_draft_wait_is_visible_immediately_but_the_hook_threshold_still_applies(client, root, monkeypatch):
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:00:00")
+    frame = next(row for row in _CLAUDE_COMPOSERS if row["name"] == "multiline-draft")
+    assert msgdeliver._input_state(frame["screen"], "claude-code", cursor_column=frame["cursor_column"]) is False
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda *_: (False, msgdeliver.WHY_INPUT))
+    sent = _send(client, COORD, WORKER, "a private message")
+    assert sent.status_code == 201, sent.text
+    message_id = sent.json()["message"]["id"]
+    result = client.get("/api/messages/waiting").json()
+    assert result["total"] == 1
+    assert result["messages"] == [{
+        "id": message_id, "from_agent": COORD, "to_agent": WORKER,
+        "sent_at": sent.json()["message"]["sent_at"], "reason": "draft", "age_seconds": 0,
+    }]
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:02:00")
+    [still_waiting] = client.get("/api/messages/waiting").json()["messages"]
+    assert still_waiting["age_seconds"] == 120
+    assert msgledger.claim_wait_notices(root, COORD) == []
+    msgledger.inbox(root, WORKER)
+    assert client.get("/api/messages/waiting").json() == {"total": 0, "messages": []}
+
+
+@pytest.mark.parametrize(("state", "reason", "expected"), [
+    ({"terminal_state": "uncertain"}, "draft", "confirm"),
+    ({"codex_thread": "unconfirmed"}, "codex", "confirm"),
+    ({"codex_checked": "2026-11-28T10:02:00"}, "codex", "inbox"),
+    ({"strayed": "confirmed on another terminal"}, "copy", "inbox"),
+    ({}, "", "pending"),
+    *[({}, code, code) for code in msgledger.WAIT_REASONS],
+])
+def test_the_waiting_summary_uses_only_safe_reason_codes(root, monkeypatch, state, reason, expected):
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:00:00")
+    row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="message")
+    with msgledger.editing(root) as rows:
+        rows[0].update(state)
+    msgledger.remember_waiting(root, {row["id"]: reason})
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:06:00")
+    [overdue] = msgledger.waiting_messages(root)
+    assert overdue["reason"] == expected
+    assert msgledger.WAIT_REASONS[expected][0] in msgledger.wait_notice(overdue)
+
+
+def test_an_expired_draft_wait_points_to_the_recipient_inbox(root, monkeypatch):
+    monkeypatch.setenv("SP_NOW", "2026-11-27T10:00:00")
+    row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="message")
+    msgledger.remember_waiting(root, {row["id"]: "draft"})
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:00:01")
+    assert not msgledger.waiting(root)
+    [overdue] = msgledger.waiting_messages(root)
+    assert overdue["reason"] == "inbox"
+    assert msgledger.claim_wait_notices(root, COORD) == [overdue]
+
+
+@pytest.mark.parametrize(("agent", "why", "code"), [
+    (WORKER, msgdeliver.WHY_INPUT, "draft"),
+    (WORKER, msgdeliver.WHY_UNREADABLE_INPUT, "unreadable"),
+    (WORKER, msgdeliver.WHY_COPY_MODE, "copy"),
+    (WORKER, "terminal input is busy", "busy"),
+    (WORKER, msgdeliver.WHY_FOREIGN, "unsafe"),
+    (WORKER, "the chat has no live terminal in Slightly Parallel", "terminal"),
+    (CODEX, "local Unix socket unavailable", "codex_offline"),
+    (CODEX, "FileNotFoundError: /private/path", "codex"),
+    (CODEX, f"[Errno {errno.ECONNREFUSED}] refused", "codex"),
+    (CODEX, "thread absent or ambiguous", "codex_thread"),
+    (CODEX, "awaiting confirmation of the earlier send", "confirm"),
+    (CODEX, "unexpected private error", "codex"),
+])
+def test_transport_waits_explain_known_reasons_without_raw_details(agent, why, code):
+    assert msgdeliver.waiting_reason(agent, why) == code
+
+
+@pytest.mark.parametrize("way", msgledger.VIAS)
+def test_every_delivery_way_removes_waiting_even_if_an_attempt_finishes_late(root, monkeypatch, way):
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:00:00")
+    row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="message")
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:06:00")
+    assert msgledger.waiting_messages(root)
+    with msgledger.editing(root) as rows:
+        rows[0]["delivered_via"] = way
+    msgledger.remember_waiting(root, {row["id"]: "draft"})
+    assert msgledger.waiting_messages(root) == []
+    assert msgledger.claim_wait_notices(root, COORD) == []
+
+
+def test_only_one_hook_claims_the_notice_at_the_configured_threshold(root, monkeypatch):
+    (root / "settings.json").write_text('{"agent":{"message_wait_minutes":12}}', encoding="utf-8")
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:00:00")
+    row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=CODEX, text="message")
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:12:00")
+    assert msgledger.claim_wait_notices(root, COORD) == []
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:12:01")
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        notices = list(pool.map(lambda _: msgledger.claim_wait_notices(root, COORD), range(4)))
+    assert [notice["id"] for claimed in notices for notice in claimed] == [row["id"]]
 
 
 def test_text_with_commas_quotes_and_lines_survives_the_ledger(root: Path) -> None:
@@ -98,6 +227,34 @@ def test_a_ledger_that_cannot_be_read_is_not_written_over(root: Path) -> None:
     with pytest.raises(csv.Error):
         msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="x")
     assert path.read_text(encoding="utf-8") == damaged
+
+
+@pytest.mark.parametrize("fault", ["encoding", "broken-quote", "io"])
+@pytest.mark.parametrize("reply", [False, True])
+def test_send_classifies_message_ledger_read_failures(client, root, monkeypatch, fault, reply):
+    row = msgledger.add(root, project="alpha", from_agent=WORKER, to_agent=COORD, text="earlier")
+    path = msgledger.ledger_path(root)
+    if fault == "encoding":
+        path.write_bytes(path.read_bytes() + b"\xff\n")
+    elif fault == "broken-quote":
+        path.write_bytes(path.read_bytes() + b'"not closed')
+    else:
+        def read_fault(target, *args, **kwargs):
+            if target == path:
+                raise OSError(errno.EIO, "injected read error")
+            return open(target, *args, **kwargs)
+
+        monkeypatch.setattr(msgledger, "open", read_fault, raising=False)
+    before = path.read_bytes()
+
+    response = _send(client, COORD, WORKER, "new message", **({"reply_to": row["id"]} if reply else {}))
+
+    assert response.status_code == (503 if fault == "io" else 409), response.text
+    detail = response.json()["detail"]
+    assert path.name in detail
+    assert {"encoding": "invalid UTF-8", "broken-quote": "cannot be parsed", "io": "cannot be read"}[fault] in detail
+    assert "codec" not in detail and "injected" not in detail
+    assert path.read_bytes() == before
 
 
 def test_control_characters_never_reach_a_terminal(client: TestClient, root: Path) -> None:
@@ -171,6 +328,112 @@ class _Api(mcp.Api):
         return r.json()
 
 
+def test_the_sender_can_find_its_message_after_the_answer_is_lost(client, root, monkeypatch):
+    class LostAnswer(_Api):
+        def _call(self, method, path, body=None):
+            result = super()._call(method, path, body)
+            if method == "POST" and path == "/api/messages":
+                raise self._transport_error(method, ConnectionResetError("lost answer"))
+            return result
+
+    tr = mcp.Translator(LostAnswer(client), cwd=str(root))
+    monkeypatch.setattr(tr, "identity", lambda: {"project": "alpha", "agent_id": COORD})
+    msgledger.add(root, project="alpha", from_agent=CODEX, to_agent=WORKER, text="someone else's send")
+    with pytest.raises(mcp.ApiError) as failure:
+        tr.call("message", {"to": WORKER, "text": "check before retrying"})
+
+    assert "messages" in str(failure.value) and "sent" in str(failure.value)
+    [sent] = tr.call("messages", {"recent": 1})["sent"]
+    assert (sent["to_agent"], sent["text"]) == (WORKER, "check before retrying")
+    assert tr.call("messages", {"recent": 0})["sent"] == []
+    assert [r["id"] for r in msgledger.read_rows(root) if r["from_agent"] == COORD] == [sent["id"]]
+
+
+def test_invalid_inbox_query_has_a_readable_reason_and_a_documented_bound(client, root):
+    endpoint = "/api/messages/inbox"
+    reply = client.post(endpoint + "?recent=500", json={"agent_id": COORD},
+                        headers={mcp.VIA_HEADER: mcp.VIA_VALUE})
+    assert reply.status_code == 422
+    data = reply.json()
+    assert isinstance(data["detail"], str) and "recent" in data["detail"] and "100" in data["detail"]
+    assert [reason["field"] for reason in data["reasons"]] == ["recent"]
+
+    translator = mcp.Translator(_Api(client), cwd=str(root))
+    tools = {tool["name"]: tool["inputSchema"]["properties"] for tool in translator.tool_defs()}
+    routes = client.get("/openapi.json").json()["paths"]
+    for tool, prop, method, route in (
+        ("messages", "recent", "post", endpoint),
+        ("deck", "days", "get", "/api/sprints/deck"),
+    ):
+        [query] = [param["schema"] for param in routes[route][method]["parameters"] if param["name"] == prop]
+        assert tools[tool][prop]["minimum"] == query["minimum"]
+        assert tools[tool][prop]["maximum"] == query["maximum"]
+
+
+def test_route_and_mcp_gate_refusals_carry_the_same_detail_and_reasons(client, monkeypatch):
+    headers = {mcp.VIA_HEADER: mcp.VIA_VALUE}
+    rejected = client.post("/api/messages", json={"agent_id": COORD}, headers=headers)
+    assert rejected.status_code == 422
+    monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: True)
+    blocked = client.post("/api/not-an-agent-write", json={"agent_id": COORD}, headers=headers)
+    assert blocked.status_code == 403
+    for response in (rejected, blocked):
+        body = response.json()
+        assert isinstance(body["detail"], str)
+        assert [reason["reason"] for reason in body["reasons"]] == [body["detail"]]
+
+
+def test_a_busy_message_send_can_be_retried_once(client, root, monkeypatch) -> None:
+    monkeypatch.setattr(msgledger, "MESSAGE_LEDGER_LOCK_TIMEOUT_S", 0)
+    tr = mcp.Translator(_Api(client), cwd=str(root))
+    monkeypatch.setattr(tr, "identity", lambda: {"project": "alpha", "agent_id": COORD})
+    call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": "message", "arguments": {"to": WORKER, "text": "hello"},
+    }}
+
+    with msgledger.editing(root):
+        response = _send(client, COORD, WORKER, "hello")
+        assert response.status_code == 503, response.text
+        assert response.headers["Retry-After"] == "1"
+        reply = mcp.handle(tr, call)
+        assert reply["result"]["isError"] is True
+        hint = reply["result"]["content"][0]["text"]
+        assert hint == "503: the message ledger is busy. Retry in 1 second."
+        assert msgledger.read_rows(root) == []
+
+    sent = _send(client, COORD, WORKER, "hello")
+    assert sent.status_code == 201, sent.text
+    assert [row["id"] for row in msgledger.read_rows(root)] == [sent.json()["message"]["id"]]
+
+
+def test_a_busy_inbox_leaves_the_message_unread(client, root, monkeypatch) -> None:
+    queued = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="hello")
+    monkeypatch.setattr(msgledger, "MESSAGE_LEDGER_LOCK_TIMEOUT_S", 0)
+    api = _Api(client)
+    with msgledger.editing(root):
+        with pytest.raises(mcp.ApiError, match="503.*message ledger is busy"):
+            api.post("/api/messages/inbox", {"agent_id": WORKER})
+        assert not msgledger.read_rows(root)[0]["read_at"]
+
+    got = api.post("/api/messages/inbox", {"agent_id": WORKER})
+    assert [row["id"] for row in got["unread"]] == [queued["id"]]
+
+
+def test_a_busy_delivery_keeps_the_successful_send(client, root, monkeypatch) -> None:
+    monkeypatch.setattr(msgledger, "MESSAGE_LEDGER_LOCK_TIMEOUT_S", 0)
+
+    def deliver(data_root, message_id):
+        assert msgledger.find(data_root, message_id) is not None
+        with msgledger.editing(data_root):
+            return msgledger.claim_codex(data_root, message_id, "some-thread"), ""
+
+    monkeypatch.setattr(msgdeliver, "try_delivery", deliver)
+    sent = _send(client, COORD, WORKER, "hello")
+    assert sent.status_code == 201, sent.text
+    assert "the message ledger is busy" in sent.json()["waiting"]
+    assert [row["id"] for row in msgledger.read_rows(root)] == [sent.json()["message"]["id"]]
+
+
 def test_the_mcp_tools_stamp_the_agent_and_cannot_send_as_the_operator(root: Path, monkeypatch) -> None:
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: True)
     with TestClient(create_app(data_root=root, watch=False, run_monitor=False)) as c:
@@ -229,7 +492,7 @@ def _cc(row: str, under: str = RULE, top: str = RULE) -> str:
     ("Do you want to proceed?\n❯ 1. Yes\n  2. No\n", "claude-code", False),
     ("Do you want to proceed?\n" + RULE + "\n❯ 1. Yes\n" + RULE + "\n", "claude-code", False),
     ("$ ls\n$ \n", "claude-code", False),
-    ("\x1b[1;2m› \x1b[0mearlier message\n\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  model · ~/x\n",
+    ("\x1b[1;2m› \x1b[0mearlier message\n\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m\n\n  \x1b[2mmodel · ~/x\x1b[0m\n",
      "codex", True),
     ("\x1b[1m›\x1b[0m #now half typed\n\n  model · ~/x\n", "codex", False),
     ("\x1b[1m›\x1b[0m \n  a second line\n", "codex", False),
@@ -237,6 +500,86 @@ def _cc(row: str, under: str = RULE, top: str = RULE) -> str:
 ])
 def test_input_line(screen: str, tool: str, empty: bool) -> None:
     assert msgdeliver.input_empty(screen, tool) is empty
+
+
+@pytest.mark.parametrize("width, draft, empty", [
+    (102, " " * 98, True),
+    (63, " " * 59, True),
+    (102, "\u00a0 ", True),
+    (102, "\x1b[2m   \x1b[0m", True),
+    (102, "  \n   ", True),
+    (102, '  \x1b[2mTry "fix the tests"\x1b[0m ', True),
+    (102, "abc", False),
+    (102, " x", False),
+    (102, " " * 90 + "\x1b[0mx", False),
+    (102, " \n   x", False),
+    (102, " \n───x", False),
+    (102, " \n───", False),
+    (102, " \n" + "─" * 102, False),
+], ids=["102-column-erase-tail", "63-column-erase-tail", "nbsp", "faint-spaces", "blank-continuation",
+        "faint-placeholder", "ordinary-draft", "leading-space", "after-erase-length-spaces", "continuation",
+        "rule-like-draft", "short-rule-draft", "full-rule-draft"])
+def test_claude_input_ignores_padding_but_not_ordinary_text(width, draft, empty) -> None:
+    border = "\x1b[38;5;244m" + "─" * width + "\x1b[39m"
+    assert msgdeliver.input_empty(_cc(draft, top=border, under=border), "claude-code") is empty
+
+
+@pytest.mark.parametrize("screen", [
+    _cc("ordinary draft\n" + RULE + "\n❯\u00a0"),
+    _cc("").replace("\n\x1b[39m❯", "\n  \x1b[39m❯"),
+    _cc("\x1b[2munknown text\x1b[0m"),
+    _cc(" \x1b[2munknown text\x1b[0m "),
+    _cc('Try "fix the tests"'),
+], ids=["two-candidates", "indented", "unknown-faint", "padded-unknown-faint", "ordinary-placeholder-text"])
+def test_claude_input_requires_a_single_recognized_composer(screen: str) -> None:
+    assert not msgdeliver.input_empty(screen, "claude-code")
+
+
+# The frames were captured with tmux capture-pane -pe from Claude Code 2.1.333.
+# The contextual suggestion uses generic words in place of the live text.
+_CLAUDE_COMPOSERS = json.loads(
+    (Path(__file__).parent / "fixtures" / "claude_composers.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("fixture", _CLAUDE_COMPOSERS, ids=lambda row: row["name"])
+def test_claude_composers_captured_in_tmux(fixture):
+    screen, column = fixture["screen"], fixture["cursor_column"]
+    assert msgdeliver._input_state(screen, "claude-code", cursor_column=column) is fixture["empty"]
+    if fixture["empty"]:
+        assert msgdeliver._input_state(
+            screen, "claude-code", cursor_row=fixture["cursor_row"], cursor_column=column,
+        ) is True
+
+
+def test_claude_contextual_suggestion_needs_cursor_at_input_start():
+    screen = next(row["screen"] for row in _CLAUDE_COMPOSERS if row["name"] == "contextual-suggestion")
+    assert msgdeliver._input_state(screen, "claude-code", cursor_column=3) is False
+
+
+# Real colored Codex panes at 63 and 80 columns, with local labels anonymized.
+_CODEX_WRAPPED_COMPOSERS = json.loads(
+    (Path(__file__).parent / "fixtures" / "codex_composers.json").read_text(encoding="utf-8")
+)
+
+
+@pytest.mark.parametrize("fixture", _CODEX_WRAPPED_COMPOSERS, ids=lambda row: row["name"])
+def test_codex_wrapped_status_preserves_empty_composer_proof(fixture):
+    screen, column = fixture["screen"], fixture["column"]
+    assert msgdeliver._input_state(screen, "codex", cursor_row=0, cursor_column=column) is True
+    assert msgdeliver._input_state(screen, "codex", cursor_row=0, cursor_column=column + 1) is False
+    for replacement in ("› \n  a multiline draft", "› Ask Codex to do anything"):
+        draft = replacement + "\n" + screen.split("\n", 1)[1]
+        assert msgdeliver._input_state(draft, "codex", cursor_column=column) is False
+
+
+@pytest.mark.parametrize("screen", [
+    "›    \n\n  \x1b[2mmodel · ~/x\x1b[0m\n",
+    "› \n    \n  \x1b[2mmodel · ~/x\x1b[0m\n",
+    "› \n    \n",
+], ids=["first-line", "continuation", "last-line"])
+def test_codex_whitespace_drafts_are_not_ready_even_without_recent_typing(screen) -> None:
+    assert not msgdeliver.input_empty(screen, "codex")
 
 
 def test_without_a_live_terminal_the_message_waits(root: Path) -> None:
@@ -327,12 +670,16 @@ def test_typed_into_the_live_terminal_once_with_its_marker(term) -> None:
 @needs_tmux
 def test_not_typed_over_the_operators_half_typed_line(term) -> None:
     c, root, work = term
-    _, log = _fake_agent(c, root, work, WORKER, typed="half typed")
+    sid, log = _fake_agent(c, root, work, WORKER, typed="half typed")
+    before = termlib.capture(root, sid)["text"]
     r = _send(c, COORD, WORKER, "wait for the line")
     assert r.status_code == 201 and not r.json()["typed"] and r.json()["delivered_via"] == ""
     assert "input line" in r.json()["waiting"]
+    [waiting] = c.get("/api/messages/waiting").json()["messages"]
+    assert waiting["id"] == r.json()["message"]["id"] and waiting["reason"] == "draft"
     assert msgdeliver.retry_waiting(root) == 0
     assert not log.exists()
+    assert termlib.capture(root, sid)["text"] == before
     # The operator clears the line: the next round types it, once.
     Path(str(log) + ".clear").write_text("", encoding="utf-8")
     deadline = time.time() + 5
@@ -344,6 +691,7 @@ def test_not_typed_over_the_operators_half_typed_line(term) -> None:
     lines = _logged(log, 1)
     assert lines == [msgledger.wake_text(r.json()["message"])]
     assert msgdeliver.retry_waiting(root) == 0
+    assert c.get("/api/messages/waiting").json()["total"] == 0
 
 
 @needs_tmux

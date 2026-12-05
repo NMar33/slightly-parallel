@@ -134,6 +134,16 @@ def measure() -> dict[str, dict[str, int]]:
     return out
 
 
+def comparison_base(requested: str) -> str:
+    base = requested if requested.strip("0") else "HEAD^"
+    if base == "HEAD^" and len(git("rev-list", "--parents", "-n1", "HEAD").split()) == 1:
+        if git("rev-parse", "--is-shallow-repository").strip() != "false":
+            raise ValueError("full history is required to identify a root commit")
+        git("fetch", "--no-tags", "origin", "refs/heads/main")
+        return git("rev-parse", "--verify", "FETCH_HEAD^{commit}").strip()
+    return base
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--record", action="store_true", help="record the current per-area counts")
@@ -141,16 +151,23 @@ def main() -> int:
     args = parser.parse_args()
     current = measure()
     path = ROOT / BASELINE
+    document = json.loads(path.read_text(encoding="utf-8"))
+    public = bool(git("ls-files", "--", "frontend/dist/index.html").strip())
     if args.record:
-        path.write_text(json.dumps({"_version": DETECTOR_VERSION, **current}, indent=2) + "\n", encoding="utf-8")
-    budget = json.loads(path.read_text(encoding="utf-8"))
+        if public:
+            document["_public"] = current
+        else:
+            document.update(current)
+        document["_version"] = DETECTOR_VERSION
+        path.write_text(json.dumps(document, indent=2) + "\n", encoding="utf-8")
+    budget = document["_public"] if public else document
     print(json.dumps(current, indent=2))
-    base = args.base if args.base.strip("0") else "HEAD^"
-    old_entry = git("ls-tree", base, "--", BASELINE.as_posix())
-    previous = json.loads(git("show", f"{base}:{BASELINE.as_posix()}")) if old_entry else budget
-    previous_version = previous.get("_version", 1)
+    base = comparison_base(args.base)
+    previous_doc = json.loads(git("show", f"{base}:{BASELINE.as_posix()}"))
+    previous = previous_doc.get("_public", previous_doc) if public else previous_doc
+    previous_version = previous_doc.get("_version", 1)
     errors = []
-    if budget.get("_version", 1) != DETECTOR_VERSION or not DETECTOR_VERSION - 1 <= previous_version <= DETECTOR_VERSION:
+    if document.get("_version", 1) != DETECTOR_VERSION or not DETECTOR_VERSION - 1 <= previous_version <= DETECTOR_VERSION:
         errors.append(f"invalid budget version: previous {previous_version}, expected {DETECTOR_VERSION}")
     for area in AREAS:
         for metric, actual in current[area].items():

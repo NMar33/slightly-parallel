@@ -14,16 +14,23 @@ import { useEffect, useSyncExternalStore } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 
+import { refreshChangedNotes } from './notesRevision'
 import { askToTrack } from './timer'
 import { getJson, postJson } from './getJson'
 import { persistPref, readPref } from './uiPrefs'
 import { SETTINGS_QUERY_KEY, saveSettings } from './settings'
 import { t } from '../i18n/scope/shell'
 import { isTypingTarget } from './typing'
+import { openWithTerminalLimit, terminalLimitPending } from './terminalLimit'
 
-export type TermState = 'shell' | 'working' | 'waiting' | 'running' | 'ended'
+export type TermState = 'shell' | 'working' | 'waiting' | 'running' | 'ended' | 'unknown'
 
 export interface TermSession {
+  starting?: boolean
+  startup_question?: 'update' | 'trust' | 'login'
+  restore_status?: 'restored' | 'waiting' | 'failed' | ''
+  restore_reason?: string
+  restore_screen?: boolean
   id: string
   kind: 'shell' | 'resume' | 'start'
   label: string
@@ -70,10 +77,13 @@ interface TermStatus {
 export const PYWINPTY = 'backend\\.venv\\Scripts\\python -m pip install pywinpty==3.1.0'
 
 export const STATE_WORD: Record<TermState, string> = {
-  shell: t('a prompt'), working: t('working'), waiting: t('your turn'), running: t('running'), ended: t('ended'),
+  shell: t('a prompt'), working: t('working'), waiting: t('your turn'), running: t('running'), ended: t('ended'), unknown: t('state unknown'),
 }
+
+export const terminalStateWord = (state: TermState, starting?: boolean) =>
+  state === 'unknown' && starting ? t('starting…') : STATE_WORD[state]
 export const STATE_COLOR: Record<TermState, string> = {
-  shell: 'var(--text-tertiary)', working: 'var(--brand)', waiting: 'var(--status-amber)', running: 'var(--m-cpu)', ended: 'var(--border-strong)',
+  shell: 'var(--text-tertiary)', working: 'var(--brand)', waiting: 'var(--status-amber)', running: 'var(--m-cpu)', ended: 'var(--border-strong)', unknown: 'var(--text-tertiary)',
 }
 
 /* ------------------------------------------------------------------ store */
@@ -130,7 +140,7 @@ export function useTerminalStatus() {
 const TERMINALS_LIVE_MS = 2000
 const TERMINALS_WATCH_MS = 5000
 
-interface TerminalList { sessions: TermSession[]; counts: Record<TermState, number> }
+interface TerminalList { notes_revision?: string; sessions: TermSession[]; counts: Record<TermState, number> }
 
 /**
  * The terminal list. Without `live` it only reads what the watch keeps
@@ -138,10 +148,16 @@ interface TerminalList { sessions: TermSession[]; counts: Record<TermState, numb
  * while this is mounted.
  */
 export function useTerminals(live = false) {
+  const client = useQueryClient()
   const st = useTerminalStatus()
   return useQuery({
     queryKey: [...TERM_KEY, 'sessions'],
-    queryFn: ({ signal }) => getJson<TerminalList>('/api/terminal/sessions', signal),
+    queryFn: async ({ signal }) => {
+      const started = Date.now()
+      const list = await getJson<TerminalList>('/api/terminal/sessions', signal)
+      if (live) refreshChangedNotes(client, list.notes_revision, started)
+      return list
+    },
     enabled: !!st.data,
     refetchInterval: live && st.data?.enabled ? TERMINALS_LIVE_MS : false,
     refetchIntervalInBackground: false,
@@ -190,15 +206,20 @@ export function useTerminalActions() {
   const open = useMutation({
     // The agent goes as `agent`: an `agent_id` in a body reads as the agent writing.
     mutationFn: ({ quiet: _q, agent_id, ...req }: OpenRequest & { quiet?: boolean }) =>
-      postJson<{ session: TermSession; existing: boolean }>('/api/terminal/sessions', { ...req, agent: agent_id, actor: 'operator' }),
+      openWithTerminalLimit(req, () =>
+        postJson<{ session: TermSession; existing: boolean }>('/api/terminal/sessions', { ...req, agent: agent_id, actor: 'operator' }),
+      ),
     // `quiet`: the caller shows the terminal itself (focus mode's split).
     onSuccess: (d, v) => {
+      if (!d) return
       if (!v.quiet) showTerminal(d.session.id)
       refresh()
       // Starting an agent or resuming one is starting work: the timer may ask.
       if (!d.existing) askToTrack({ project: d.session.project, taskId: d.session.task_id, title: d.session.label })
     },
-    onError: (e: Error) => toast.error(t('Could not open the terminal: {error}', { error: e.message })),
+    onError: (e: Error) => {
+      toast.error(t('Could not open the terminal: {error}', { error: e.message }))
+    },
   })
   // Read through the hook: before it loads, an open waits on the drawer's switch
   // instead of going to the server and coming back refused.
@@ -214,7 +235,7 @@ export function useTerminalActions() {
     openAsync: async (req: OpenRequest): Promise<TermSession | null> => {
       try {
         const d = await open.mutateAsync({ ...req, quiet: true })
-        return d.session
+        return d?.session ?? null
       } catch {
         return null
       }
@@ -266,7 +287,7 @@ export function useTerminalActions() {
 export function useDockShortcut() {
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== '`' || e.altKey || e.metaKey) return
+      if (terminalLimitPending() || e.key !== '`' || e.altKey || e.metaKey) return
       const typing = isTypingTarget(e)
       // Inside a terminal ` is a character; Ctrl+` still toggles.
       if (typing && !e.ctrlKey) return

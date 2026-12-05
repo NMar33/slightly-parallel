@@ -1,4 +1,6 @@
 {
+  "Keep-alive": "Поддержание контекста",
+  "Off": "Выкл.",
   "Language": "Язык",
   "The page reloads in the language you pick.": "Страница перезагрузится на выбранном языке.",
   "{n} task": {

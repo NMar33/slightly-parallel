@@ -60,6 +60,7 @@ def _write_seed(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
     (root / "standup_details").mkdir(exist_ok=True)
     (root / "projects").mkdir(exist_ok=True)  # ViewStore expects it
+    (root / "projects" / "WT").mkdir(exist_ok=True)  # creates name a project that exists
 
     # CSV
     buf = io.StringIO()
@@ -280,38 +281,21 @@ def test_standups_post_appends_and_visible(
     assert r3.json()["l4"] == payload["l4"]
 
 
-def test_standups_post_cross_project_nick_authored(
+def test_standups_post_cross_project_is_refused(
     standups_client: TestClient, standups_data_root: Path,
 ) -> None:
-    """project=_all + agent_id omitted → operator-authored cross-project standup."""
+    """project=_all names no project folder: a create there is refused
+    (tk_103fef81); the old `_all` rows are still read."""
     payload = {
         "created_date": "2608-08",
         "created_time": "20:00",
         "project": "_all",
-        # agent_id intentionally omitted
         "l1": "Cross-project weekly: two shipping, one blocked.",
-        "goals_open_n": 5,
-        "goals_closed_n": 3,
-        "blockers_n": 1,
-        "hours_today": 1.5,
-        "l2": "WT + LedgerKit on track; quizforge waiting on the operator.",
-        "l3": ["WT · g_a1 · 85%", "LedgerKit · g_s1 · 70%"],
-        "l4": "Goal focus: unblock quizforge\nTime budget: 2h\nBlockers to unblock: operator call",
     }
     r = standups_client.post("/api/standups", json=payload)
-    assert r.status_code == 201
-    body = r.json()
-    sid = body["metadata"]["id"]
-    assert body["metadata"]["project"] == "_all"
-    assert body["metadata"]["agent_id"] is None
-    # Filename slug for `_all` folds к `all` (matches server._slug_project).
-    assert "__all__" in body["metadata"]["md_ref"]
-
-    # Round-trip via list
-    r2 = standups_client.get("/api/standups?project=_all")
-    assert r2.status_code == 200
-    ids = [s["id"] for s in r2.json()["standups"]]
-    assert sid in ids
+    assert r.status_code == 422, r.text
+    assert r.json()["detail"] == "_all is not a project; write the standup to a project"
+    assert standups_client.get("/api/standups?project=_all").json()["total"] == 1
 
 
 def test_standups_post_id_is_deterministic(standups_client: TestClient) -> None:
@@ -328,3 +312,38 @@ def test_standups_post_id_is_deterministic(standups_client: TestClient) -> None:
     assert r1.status_code == 201
     assert r2.status_code == 200      # a repeat writes nothing new
     assert r1.json()["metadata"]["id"] == r2.json()["metadata"]["id"]
+
+
+@pytest.mark.parametrize("has_detail", [True, False])
+def test_standup_replays_a_legacy_covered_day_without_rewriting(standups_client, standups_data_root, has_detail):
+    seed = STANDUP_ROWS[0]
+    csv_path = standups_data_root / "standups.csv"
+    doc = standups_data_root / seed[-1]
+    if not has_detail:
+        csv_path.write_text(csv_path.read_text(encoding="utf-8").replace(seed[-1], "", 1), encoding="utf-8")
+    before = csv_path.read_bytes(), doc.read_bytes()
+    payload = {
+        "created_date": "2608-07", "created_time": "00:10", "project": "WT",
+        "agent_id": "bw-new-sub", "for_date": "2608-05", "summary": seed[5],
+    }
+    replay = standups_client.post("/api/standups", json=payload)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["existing"] is True
+    assert replay.json()["metadata"]["id"] == seed[0]
+
+    for change in ({"summary": "Different report"}, {"story": "New text for an already covered day"}):
+        changed = standups_client.post("/api/standups", json={**payload, **change})
+        assert changed.status_code == 409, changed.text
+        assert seed[0] in changed.text and "update_entry" in changed.text
+    assert (csv_path.read_bytes(), doc.read_bytes()) == before
+
+
+def test_standup_same_text_in_different_covered_days_is_two_entries(standups_client):
+    payload = {
+        "created_date": "2608-09", "created_time": "08:00", "project": "WT",
+        "agent_id": "bw-new-sub", "summary": "Same report, different day",
+    }
+    first = standups_client.post("/api/standups", json={**payload, "for_date": "2608-07"})
+    other = standups_client.post("/api/standups", json={**payload, "for_date": "2608-08"})
+    assert first.status_code == other.status_code == 201, (first.text, other.text)
+    assert first.json()["metadata"]["id"] != other.json()["metadata"]["id"]

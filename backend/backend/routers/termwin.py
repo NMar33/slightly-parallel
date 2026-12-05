@@ -17,6 +17,9 @@ terminal list does not carry, read here in one call for the whole strip:
   six clock hours (rhythm.py; the tab's six dots, tk_d2e11125).
 * the agents this computer has (the "+" menu offers only those), the chats
   of a project that can be resumed, and the command that branches a chat.
+* the «Agents» page (tk_9eaeace2): every chat of a project with its turn
+  times, and the first and last messages of one (agentlist.py). Operator
+  pages only, like the terminal's other private reads.
 
 Reads only. Nothing here starts a terminal: the window opens one through
 ``POST /api/terminal/sessions`` as it always did.
@@ -30,14 +33,15 @@ import socket
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import JSONResponse
 
-from .. import memberships, rhythm, termlib, usagelib
+from .. import agentlist, memberships, request_profile, rhythm, sessions, terminal_limit, termlib, usagelib
 from ..db import ViewStore
 from ..entities import DONE_STATUSES
 from ..sessions import is_helper
 from .deps import get_store, not_found, rows_or_empty
-from .terminal import _guard
+from .terminal import _guard, _private_read
 
 router = APIRouter()
 
@@ -46,16 +50,29 @@ RESUMABLE_MAX = 12
 _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
 
 
-def pane_titles(data_root: Path) -> dict[str, str]:
+def pane_titles(
+    data_root: Path, tui_agents: dict[str, str] | None = None, display: terminal_limit.DisplayProcesses | None = None,
+) -> dict[str, str]:
     """terminal id → the title its program set (tmux's pane_title); none for
     a pane whose title is still the computer's name (nothing set one)."""
     if termlib.tmux_path() is None:
         return {}
-    got = termlib.tmux_read(data_root, "list-panes", "-a", "-F", "#{session_name}\t#{pane_title}")
+    layout = "#{session_name}\t#{pane_title}"
+    if tui_agents is not None:
+        layout = "#{session_name}\t#{window_active}\t#{pane_active}\t#{pane_current_command}\t#{pane_dead}\t#{pane_pid}\t#{pane_title}"
+    got = termlib.tmux_read(data_root, "list-panes", "-a", "-F", layout)
     host = {socket.gethostname(), socket.gethostname().split(".")[0]}
     out: dict[str, str] = {}
     for line in got.stdout.splitlines():
-        name, _, title = line.partition("\t")
+        fields = line.split("\t", 6)
+        if tui_agents is not None and len(fields) == 7:
+            name, window_active, pane_active, fg, dead, pid, title = fields
+            if name.startswith(termlib.PREFIX) and window_active == pane_active == "1":
+                agent = termlib._codex_tui_agent({"fg": fg, "dead": dead == "1", "pid": pid}, display)
+                if agent:
+                    tui_agents[name[len(termlib.PREFIX):]] = agent
+        else:
+            name, _, title = line.partition("\t")
         title = title.strip()
         if not name.startswith(termlib.PREFIX) or not title or title in host:
             continue
@@ -71,75 +88,129 @@ def _name_of(a: dict[str, Any]) -> str:
     return str(a.get("chat_title") or "")
 
 
-def chat_facts(store: ViewStore, agent_ids: list[str]) -> dict[str, dict[str, Any]]:
-    """Per agent: name, tool, tasks closed and all, branches, context used, rhythm."""
-    ids = [a for a in dict.fromkeys(agent_ids) if a]
-    if not ids:
-        return {}
+def _tab_relations(store: ViewStore, targets: dict[str, tuple[str, str]], ids: list[str]) -> tuple:
+    # Only the facts from the materialized view belong in this cache.
+    cache_key = (store.view_mtime, tuple(targets.items()))
+    cached = store._tab_relations
+    if cached and cached[0] == cache_key:
+        return cached[1]
     agents = store.agents()
-    by_id = {str(a.get("agent_id") or ""): a for a in agents}
+    wanted = set(ids)
+    by_id: dict[str, list[dict[str, Any]]] = {}
+    for a in agents:
+        aid = str(a.get("agent_id") or "")
+        if aid in wanted:
+            by_id.setdefault(aid, []).append(a)
+    shared = {aid for aid, chats in by_id.items() if len(chats) > 1}
+
+    def scope(aid: str, project: str) -> tuple[str, str]:
+        return aid, project if aid in shared else ""
+
+    selected: dict[str, dict[str, Any]] = {}
+    for sid, (aid, project) in targets.items():
+        chats = by_id.get(aid, [])
+        if aid in shared:
+            chats = [a for a in chats if project and a.get("project") == project]
+            if len(chats) > 1:
+                chats = [a for a in chats if a.get("terminal") == sid]
+        if len(chats) == 1:
+            selected[sid] = chats[0]
     ph = ",".join("?" * len(ids))
-    tasks: dict[str, dict[str, str]] = {}
+    tasks: dict[tuple[str, str], dict[str, str]] = {}
     for r in rows_or_empty(
         store,
-        "SELECT DISTINCT m.agent_id AS aid, m.task_id AS tid, COALESCE(t.status, '') AS status "
+        "SELECT DISTINCT m.agent_id AS aid, m.project, m.task_id AS tid, COALESCE(t.status, '') AS status "
         f"FROM task_mentions m JOIN tasks_mutual t ON t.id = m.task_id WHERE m.agent_id IN ({ph})",
         tuple(ids),
     ):
-        tasks.setdefault(str(r["aid"]), {})[str(r["tid"])] = str(r["status"] or "")
-    branched: dict[str, set[str]] = {}
+        key = scope(str(r["aid"]), str(r["project"] or ""))
+        tasks.setdefault(key, {})[str(r["tid"])] = str(r["status"] or "")
+    branched: dict[tuple[str, str], set[str]] = {}
     for r in rows_or_empty(
-        store, f"SELECT from_id, to_id FROM agent_links_mutual WHERE kind = 'branch' AND from_id IN ({ph})", tuple(ids),
+        store, f"SELECT from_id, to_id, project FROM agent_links_mutual WHERE kind = 'branch' AND from_id IN ({ph})", tuple(ids),
     ):
-        branched.setdefault(str(r["from_id"]), set()).add(str(r["to_id"]))
-    wanted = set(ids)
+        key = scope(str(r["from_id"]), str(r["project"] or ""))
+        branched.setdefault(key, set()).add(str(r["to_id"]))
     for a in agents:
         parent = str(a.get("parent_agent_id") or "")
         if parent in wanted and not is_helper(a):
-            branched.setdefault(parent, set()).add(str(a.get("agent_id") or ""))
-    now = usagelib.now()
-    since = rhythm.periods(now)[0]
-    closed = rhythm.closed_at(store, {t for mine in tasks.values() for t in mine}, since)
+            key = scope(parent, str(a.get("project") or ""))
+            branched.setdefault(key, set()).add(str(a.get("agent_id") or ""))
+    scoped_tasks = {
+        sid: scope(targets[sid][0], str(a.get("project") or "")) for sid, a in selected.items()
+    }
+    result = selected, scoped_tasks, tasks, branched
+    store._tab_relations = cache_key, result
+    return result
+
+
+def chat_facts(
+    store: ViewStore, targets: dict[str, tuple[str, str]], history: rhythm.TabRhythm,
+) -> dict[str, dict[str, Any]]:
+    """Per tab: name, tool, tasks closed and all, branches, context used, rhythm."""
+    ids = list(dict.fromkeys(aid for aid, _ in targets.values() if aid))
+    if not ids:
+        return {}
+    selected, scoped_tasks, tasks, branched = _tab_relations(store, targets, ids)
+    cached_rhythm = history.for_tabs(store, {
+        sid: (a, set(tasks.get(scoped_tasks[sid], {}))) for sid, a in selected.items()
+    })
     out: dict[str, dict[str, Any]] = {}
-    for aid in ids:
-        a = by_id.get(aid)
-        if a is None:
-            continue
+    for sid, a in selected.items():
+        key = scoped_tasks[sid]
+        aid = key[0]
         tool = str(a.get("tool") or "")
-        mine = tasks.get(aid, {})
+        mine = tasks.get(key, {})
         state = usagelib.session_state(store.data_root, tool, str(a.get("session_ref") or ""))
         ctx = state.get("context") if isinstance(state.get("context"), dict) else {}
         used = ctx.get("used_pct")
-        out[aid] = {
+        out[sid] = {
             "name": _name_of(a),
             "tool": tool,
             "tasks_done": sum(1 for s in mine.values() if s.strip().lower() in DONE_STATUSES),
             "tasks_all": len(mine),
-            "branches": len(branched.get(aid, set()) - {aid}),
+            "branches": len(branched.get(key, set()) - {aid}),
             # Claude Code's status line: the share of the window in use. None: not known.
             "ctx_pct": float(used) if isinstance(used, (int, float)) and not isinstance(used, bool) else None,
             "ctx_size": int(ctx["size"]) if isinstance(ctx.get("size"), (int, float)) and not isinstance(ctx.get("size"), bool) else None,
             "ctx_at": str(state.get("at") or ""),
-            "rhythm": rhythm.rhythm(a, set(mine), closed, now),
         }
+        if sid in cached_rhythm:
+            out[sid]["rhythm"] = cached_rhythm[sid]
     return out
 
 
-@router.get("/api/terminal/tabs")
-def terminal_tabs(request: Request, store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+@router.get("/api/terminal/tabs", response_model=dict[str, Any])
+def terminal_tabs(request: Request, store: ViewStore = Depends(get_store)) -> JSONResponse:
     """``{tabs: {sid: {title, agent_id, chat}}}`` for every terminal: the title
     its program set (tmux only), the chat linked to it and that chat's facts."""
     _guard(request)
-    root = request.app.state.settings.data_root
+    root = store.data_root
+    profile = request_profile.counts.get()
+    if profile is not None:
+        profile.observe_terminal_display()
     rows = termlib.rows(root)
     links = termlib.agent_links(root) if rows else {}
-    titles = pane_titles(root) if any(r.get("backend") == "tmux" for r in rows) else {}
-    aid_of = {str(r.get("id")): str((links.get(str(r.get("id"))) or {}).get("agent_id") or r.get("agent_id") or "") for r in rows}
-    facts = chat_facts(store, list(aid_of.values()))
-    return {"tabs": {
-        sid: {"title": titles.get(sid, ""), "agent_id": aid, "chat": facts.get(aid)}
-        for sid, aid in aid_of.items()
-    }}
+    observed: dict[str, str] = {}
+    display = terminal_limit.DisplayProcesses()
+    titles = pane_titles(root, observed, display) if any(r.get("backend") == "tmux" for r in rows) else {}
+    if any(r.get("backend") != "tmux" and not r.get("asleep") for r in rows):
+        observed.update(request.app.state.terminal_hub.plain_tab_agents(display))
+    targets = {}
+    for r in rows:
+        sid = str(r.get("id"))
+        link = links.get(sid, {})
+        linked = link.get("agent_id")
+        aid = observed.get(sid) or linked or r.get("agent_id") or (r.get("wake_agent_id") if r.get("asleep") else "")
+        project = (link.get("project") if aid == linked else "") or r.get("project")
+        targets[sid] = (str(aid or ""), str(project or ""))
+    facts = chat_facts(store, targets, request.app.state.tab_rhythm)
+    if profile is not None:
+        profile.response_rows = len(targets)
+    return JSONResponse({"tabs": {
+        sid: {"title": titles.get(sid, ""), "agent_id": aid, "chat": facts.get(sid)}
+        for sid, (aid, _) in targets.items()
+    }})
 
 
 @router.get("/api/terminal/agents")
@@ -157,13 +228,15 @@ def terminal_resumable(request: Request, project: str = Query(...), store: ViewS
     and session are known) and that no open terminal holds now."""
     _guard(request)
     root = request.app.state.settings.data_root
-    held = {str(v.get("agent_id") or "") for v in termlib.agent_links(root).values()}
-    held |= {str(r.get("agent_id") or "") for r in termlib.rows(root)}
+    rows = [r for r in request.app.state.terminal_hub.listing(root, fresh_links=True)
+            if termlib.role_of(r) != "server"]
+    held = {r["agent_id"] for r in rows}
+    live = {r["agent_id"] for r in rows if r["state"] not in ("ended", "shell")}
     out = []
     listed = memberships.listing(store, project)
     for a in store.agents():
         aid = str(a.get("agent_id") or "")
-        if not listed.has(a.get("project"), aid) or is_helper(a) or aid in held:
+        if not listed.has(a.get("project"), aid) or is_helper(a) or aid in (live if a.get("tool") == "codex" else held):
             continue
         if not termlib.resume_command(str(a.get("tool") or ""), str(a.get("session_ref") or "")):
             continue
@@ -171,6 +244,27 @@ def terminal_resumable(request: Request, project: str = Query(...), store: ViewS
                     "last_active": str(a.get("last_active") or a.get("created_date") or "")})
     out.sort(key=lambda x: x["last_active"], reverse=True)
     return {"chats": out[:RESUMABLE_MAX]}
+
+
+@router.get("/api/terminal/project-agents")
+def terminal_project_agents(request: Request, response: Response, project: str = Query(...),
+                            store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+    """``{agents: [...]}``: every chat of the project for the window's
+    «Agents» page — name, tool, resumable, last activity, the operator's
+    turn times of the last two weeks (agentlist.project_agents)."""
+    _private_read(request, response, "the project's chats")
+    return {"agents": agentlist.project_agents(store, project), "days": agentlist.TIMES_DAYS}
+
+
+@router.get("/api/terminal/project-agents/{agent_id}/preview")
+def terminal_agent_preview(agent_id: str, request: Request, response: Response,
+                           store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+    """``{first, last, more}``: the first and last messages of one chat,
+    read from the ends of its chat.md only."""
+    _private_read(request, response, "a chat's messages")
+    if not any(str(a.get("agent_id") or "") == agent_id for a in store.agents()):
+        raise not_found("agent", agent_id)
+    return agentlist.preview(sessions.chat_path(store, agent_id))
 
 
 def branch_command(tool: str, session_ref: str, cwd: str, family: str | None = None) -> str:

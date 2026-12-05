@@ -336,6 +336,29 @@ def test_search_looks_in_every_kind_and_in_the_text(client: TestClient, data_roo
     assert client.get("/api/search?q=").json()["hits"] == []
 
 
+def test_search_rebuilds_after_a_task_is_written_during_indexing(client: TestClient, monkeypatch) -> None:
+    from backend import marklib, searchlib
+    from tests.conftest import make_task
+
+    store = client.app.state.store
+    active = marklib.active
+    task_id = ""
+
+    def add_task_after_index_reads_tasks(store):
+        nonlocal task_id
+        monkeypatch.setattr(marklib, "active", active)
+        task_id = make_task(client, "Zebracorn task")
+        return active(store)
+
+    monkeypatch.setattr(marklib, "active", add_task_after_index_reads_tasks)
+    first = searchlib.index(store)
+    assert task_id and all(row.id != task_id for row in first.rows)
+
+    monkeypatch.setattr(searchlib, "MIN_AGE", 0)
+    found = client.get("/api/search?q=zebracorn").json()["hits"]
+    assert [row["id"] for row in found] == [task_id]
+
+
 def test_the_search_overview_counts_the_index_once_and_one_word_on_request(client: TestClient) -> None:
     """A search page with no query shows what is in there; the numbers come
     from the index, counted when it was built (searchlib.overview)."""

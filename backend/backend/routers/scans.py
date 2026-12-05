@@ -13,7 +13,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 from pydantic import ValidationError
 
-from .. import entry_fields, scanlib
+from .. import entry_fields, scanlib, writekeys
 
 from ..csvio import append_if_absent, rewrite_rows
 from ..db import ViewStore
@@ -343,7 +343,12 @@ def scans_create(
         body = ScanCreate(**entry_fields.to_slots("scan", dict(raw)))
     except ValidationError as exc:
         raise HTTPException(status_code=422, detail=_scan_errors(exc))
+    request_key = writekeys.key(raw, body.agent_id)
     sid = _mint_scan_id(body)
+    if request_key:
+        payload = writekeys.digest(body.model_dump(exclude={"created_date", "created_time", "agent_id"}))
+        candidate = sid if raw.get(writekeys.AUTOMATIC) is True else "sn_" + request_key[:8]
+        sid = writekeys.reserve(store.data_root, "scan", request_key, payload, candidate)
     existing = store.query_one("SELECT * FROM scans WHERE id = ?", (sid,))
     if existing is not None:
         return _repeat(store, existing, response)
@@ -357,8 +362,9 @@ def scans_create(
     md_ref = f"snapshots/{date_part}-{hhmm}__{proj_slug}__{agent_part}__{sid}.md"
 
     md_path = store.data_root / md_ref
-    md_path.parent.mkdir(parents=True, exist_ok=True)
-    atomic_write(md_path, _build_scan_md(body, sid))
+
+    def write_snapshot() -> None:
+        atomic_write(md_path, _build_scan_md(body, sid))
 
     row = {
         "id": sid,
@@ -376,7 +382,7 @@ def scans_create(
     }
     # Looked for again and written in one locked step: identical posts at
     # once all passed the look above and wrote one row each, same id.
-    raced = append_if_absent(store.scans_csv_path, _SCAN_COLUMNS, row)
+    raced = append_if_absent(store.scans_csv_path, _SCAN_COLUMNS, row, before_append=write_snapshot)
     if raced is not None:
         store.rebuild()  # the view, not the file's strings, answers
         return _repeat(store, store.query_one("SELECT * FROM scans WHERE id = ?", (sid,)) or raced, response)

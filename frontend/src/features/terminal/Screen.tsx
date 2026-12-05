@@ -37,6 +37,8 @@ import { useTermScheme } from './useScheme'
 import { letter } from '../../lib/typing'
 import { IS_MAC, pasteKey, pasteKeyName } from './pasteKeys'
 import { attachSmoothLayer, disposeTerminal, type SmoothLayer } from './scrollLayer'
+import { Utf8Tail } from './utf8Tail'
+import { keepAltScreenFit } from './altScreenFit'
 import { keepSelectionLocal } from './explicitClipboard'
 import { buildReader, fetchRows, FIRST_ROWS, placeAt, plainRows, readerKeeps, topOf, type FoldOpts, type HistoryRows, type Reader } from './reader'
 import { joinedRows, tmuxRows } from './fold'
@@ -46,12 +48,15 @@ import { startTermLog, termLog, type Attached } from './telemetry'
 import { InputMarker } from './operatorInput'
 import { enableTextSelection, hasTextSelectionAnchor, transferTextSelection } from './textSelection'
 import { useProgramClipboard } from './programClipboard'
+import { terminalSnapshot } from './diagnostics'
 
 const SELECTION_FLASH_DURATION_MS = 350
 const MOUSE_MODE_POLL_INTERVAL_MS = 200
 const COPY_MODE_POLL_INTERVAL_MS = 400
 const COPY_MODE_INITIAL_POLL_DELAY_MS = 120
 const SCROLLBACK_FRESH_LINES_POLL_MS = 1000
+const INPUT_PAUSE_NOTICE_MS = 1000
+const INPUT_RESTART_HINT_MS = 1500
 
 /** tmux: the history is taken ahead once the terminal has rested this long (no output) under the pointer, at most once per AHEAD_EVERY_MS. */
 const AHEAD_REST_MS = 700
@@ -191,6 +196,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
   const fitRef = useRef<() => void>(() => {})
   const api = useRef<{ fit: () => void; focus: () => void; size: (n: number) => void } | null>(null)
   const termRef = useRef<Terminal | null>(null)
+  const readySocket = useRef<WebSocket | null>(null)
   const searchRef = useRef<SearchAddon | null>(null)
   const qc = useQueryClient()
   // The colour scheme (Settings › Terminal › Colour scheme): set live on the
@@ -224,6 +230,18 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
   const layerRef = useRef<SmoothLayer | null>(null)
   /** tmux mode, scrolled up: the history in a reader over the live xterm (reader.ts). */
   const readerRef = useRef<Reader | null>(null)
+  const captureDiagnostics = useCallback(async () => {
+    const live = termRef.current
+    if (!live) return
+    try {
+      const body = terminalSnapshot(live, layerRef.current, readerRef.current, smoothRef.current)
+      const { path, owner_only: ownerOnly } = await postJson<{ path: string; owner_only: boolean }>(`/api/terminal/sessions/${encodeURIComponent(sid)}/diagnostics`, body)
+      if (ownerOnly === false) toast.warning(tr('Terminal diagnostics saved to {path}. On Windows the file inherits the folder’s permissions.', { path }))
+      else toast.success(tr('Terminal diagnostics saved to {path}', { path }))
+    } catch (e) {
+      toast.error(tr('Terminal diagnostics could not be saved: {error}', { error: (e as Error).message }))
+    }
+  }, [sid])
   const [reading, setReading] = useState(false)
   const openReaderRef = useRef<(px: number, first?: WheelEvent, rows?: number) => void>(() => {})
   const closeReaderRef = useRef<() => void>(() => {})
@@ -255,6 +273,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
   const [cellH, setCellH] = useState(0)
   /** Why the terminal could not start (xterm failed to load), or ''. */
   const [broken, setBroken] = useState('')
+  const [inputNotice, setInputNotice] = useState<'paused' | 'restart' | null>(null)
   const rangeRef = useRef(range); rangeRef.current = range
   const findRef = useRef(find); findRef.current = find
   const menuRef = useRef(menu); menuRef.current = menu
@@ -568,13 +587,21 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
   }
 
   const paste = useCallback(async () => {
+    const term = termRef.current
+    const socket = readySocket.current
+    if (!term || socket?.readyState !== WebSocket.OPEN) {
+      setInputNotice((notice) => notice ?? 'paused')
+      return
+    }
     try {
       const text = await navigator.clipboard.readText()
-      if (text) termRef.current?.paste(text)
+      // A clipboard permission prompt can outlive this socket or terminal.
+      if (readySocket.current !== socket || termRef.current !== term || socket.readyState !== WebSocket.OPEN) return
+      if (text) term.paste(text)
     } catch {
       toast.error(tr('The browser blocked the clipboard. Press {key} instead.', { key: pasteKeyName(IS_MAC) }))
     }
-    termRef.current?.focus()
+    if (termRef.current === term) term.focus()
   }, [])
 
   /* --------------------------------------------------------------- xterm */
@@ -587,6 +614,8 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
     let ws: WebSocket | null = null
     let ro: ResizeObserver | null = null
     let retry: ReturnType<typeof setTimeout> | null = null
+    let pauseNotice: ReturnType<typeof setTimeout> | undefined
+    let restartHint: ReturnType<typeof setTimeout> | undefined
     let tries = 0
     let authFails = 0
     let onWheel: ((e: WheelEvent) => void) | null = null
@@ -594,6 +623,30 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
     /** The terminal log's view of this screen (telemetry.ts): kinds, sizes, times. */
     let logged: Attached | null = null
 
+    const pauseInput = () => {
+      readySocket.current = null
+      clearTimeout(restartHint)
+      // A quickly confirmed attachment should never show the notice.
+      pauseNotice ??= setTimeout(() => {
+        setInputNotice('paused')
+        pauseNotice = undefined
+      }, INPUT_PAUSE_NOTICE_MS)
+    }
+    const confirmInput = (socket: WebSocket) => {
+      if (readySocket.current === socket) return
+      readySocket.current = socket
+      clearTimeout(pauseNotice)
+      pauseNotice = undefined
+      clearTimeout(restartHint)
+      setInputNotice(null)
+    }
+
+    const onDiagnosticsKey = (e: KeyboardEvent) => {
+      if (IS_MAC || e.code !== 'KeyD' || !e.ctrlKey || !e.altKey || !e.shiftKey || e.metaKey) return false
+      e.preventDefault()
+      if (!e.repeat) void captureDiagnostics()
+      return true
+    }
     const init = async () => {
       const [{ Terminal: XTerminal }, { FitAddon }, { WebLinksAddon }, { SearchAddon: Search }] = await Promise.all([
         import('xterm'), import('xterm-addon-fit'), import('xterm-addon-web-links'), import('xterm-addon-search'),
@@ -692,7 +745,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
         // where xterm sent one per event (a notch of six rows was one line).
         if (e.shiftKey) return
         const n = acc.add(px, rowH() * (f.in_mode ? 5 : 1))
-        if (!n || ws?.readyState !== WebSocket.OPEN) return
+        if (!n || readySocket.current !== ws || ws?.readyState !== WebSocket.OPEN) return
         const sc = (el.querySelector('.xterm-screen') as HTMLElement).getBoundingClientRect()
         const col = Math.floor(((e.clientX - sc.left) / sc.width) * t.cols) + 1
         const row = Math.floor(((e.clientY - sc.top) / sc.height) * t.rows) + 1
@@ -925,6 +978,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
         })
         r.term.attachCustomKeyEventHandler((e) => {
           if (e.type !== 'keydown') return true
+          if (onDiagnosticsKey(e)) return false
           const what = readerKeeps(e, IS_MAC, r.term.hasSelection())
           if (what === 'keep') {
             const mod = IS_MAC ? e.metaKey : e.ctrlKey
@@ -1101,7 +1155,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       refoldRef.current = refold
       offFolds = onFolds((s, origin) => { if (s === sid && origin !== foldOrigin) void refold() })
       // The live terminal resized: the reader's rows no longer match it.
-      t.onResize(() => { closeReader(); dropAhead() })
+      t.onResize(() => { keepAltScreenFit(t); closeReader(); dropAhead() })
       el.addEventListener('wheel', onWheel, { capture: true, passive: false })
       // A path the terminal printed (src/app.ts:42) opens in the editor at
       // that line; the server resolves it where the shell stands now.
@@ -1133,13 +1187,21 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
         t.onWriteParsed(look)
       }
       t.parser.registerOscHandler(52, receiveProgramCopy)
+      const screenStyle = el.querySelector<HTMLElement>('.xterm-screen')!.style
+      let lastFittedGeometry = ''
       const doFit = () => {
         if (!el.offsetWidth || !el.offsetHeight) return
         try { fit.fit() } catch { /* not laid out yet */ }
         // The size xterm drew, for the window's tests (the pty must get the same).
         el.dataset.cols = String(t.cols)
         el.dataset.rows = String(t.rows)
-        layerRef.current?.resync()
+        // Refocusing the same normal grid keeps its fractional scroll offset.
+        // The DOM renderer sets the canvas size from the grid and cell size.
+        const geometry = `${t.cols}x${t.rows}:${screenStyle.width}x${screenStyle.height}`
+        if (geometry !== lastFittedGeometry || t.buffer.active.type !== 'normal') {
+          lastFittedGeometry = geometry
+          layerRef.current?.resync()
+        }
         if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'resize', cols: t.cols, rows: t.rows }))
       }
       fitRef.current = doFit
@@ -1161,6 +1223,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
 
       t.attachCustomKeyEventHandler((e) => {
         if (e.type !== 'keydown') return true
+        if (onDiagnosticsKey(e)) return false
         // Esc leaves the gutter or the find box before it reaches the shell.
         if (e.key === 'Escape' && (rangeRef.current || findRef.current || menuRef.current)) {
           setRange(false); setDot(null); setFind(false); setMenu(null)
@@ -1200,10 +1263,14 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       t.onKey(() => marker.key())
       t.onData((data) => {
         const typed = marker.typed(data)
+        if (readySocket.current !== ws || ws?.readyState !== WebSocket.OPEN) {
+          if (typed) setInputNotice((notice) => notice ?? 'paused')
+          return
+        }
+        ws.send(JSON.stringify({ type: 'input', data, typed }))
         // Typed into the live terminal: the reader steps aside, and what the pane shows is asked again.
         if (typed && readerRef.current) closeReaderRef.current()
         if (typed) typedHere()
-        if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'input', data, typed }))
         if (typed) onInputRef.current?.(data)
         if (data.includes('\r')) {
           const b = t.buffer.active
@@ -1213,18 +1280,39 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
 
       const connect = () => {
         if (disposed) return
+        pauseInput()
         const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-        const url = `${proto}//${window.location.host}/ws/terminal/${encodeURIComponent(sid)}?token=${encodeURIComponent(token)}&cols=${t.cols}&rows=${t.rows}&project=${encodeURIComponent(project)}`
+        const url = `${proto}//${window.location.host}/ws/terminal/${encodeURIComponent(sid)}?token=${encodeURIComponent(token)}&cols=${t.cols}&rows=${t.rows}&project=${encodeURIComponent(project)}&input_ready=1`
         const s = new WebSocket(url)
         ws = s
         logged?.socket(s)
         s.binaryType = 'arraybuffer'
-        s.onopen = () => { tries = 0; doFit() }
-        // The server opens every socket and refuses after (4401 and the rest):
-        // only the terminal's first output says the token was taken.
-        s.onmessage = (ev) => { authFails = 0; t.write(ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : String(ev.data)); restAhead() }
+        s.onopen = () => {
+          if (disposed || ws !== s) return
+          tries = 0
+          doFit()
+          restartHint = setTimeout(() => setInputNotice('restart'), INPUT_RESTART_HINT_MS)
+        }
+        // Whole characters only: a frame can end inside one (utf8Tail.ts).
+        const tail = new Utf8Tail()
+        s.onmessage = (ev) => {
+          if (disposed || ws !== s || s.readyState !== WebSocket.OPEN) return
+          authFails = 0
+          if (ev.data === '{"type":"terminal-ready"}') {
+            confirmInput(s)
+            return
+          }
+          if (ev.data instanceof ArrayBuffer) {
+            // An older server only proves attachment by sending PTY output.
+            if (ev.data.byteLength) confirmInput(s)
+            const bytes = tail.take(new Uint8Array(ev.data))
+            if (bytes.length) t.write(bytes)
+          } else t.write(String(ev.data))
+          restAhead()
+        }
         s.onclose = (ev) => {
-          if (disposed) return
+          if (disposed || ws !== s) return
+          pauseInput()
           if (ev.code === ENDED) { t.write(`\r\n\x1b[90m${tr('— the terminal ended —')}\x1b[0m\r\n`); onEndedRef.current?.(); return }
           // A restart made a new token: fetch it. A new token remounts this
           // screen; the same one (fetched before a second restart, or a failed
@@ -1241,17 +1329,20 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
           if (REFUSED.has(ev.code)) { t.write(`\r\n\x1b[90m${tr('— refused: {why} —', { why: ev.reason || ev.code })}\x1b[0m\r\n`); return }
           // Anything else: come back; tmux kept the terminal.
           tries += 1
-          if (tries === 1) t.write(`\r\n\x1b[90m${tr('— reconnecting —')}\x1b[0m`)
           retry = setTimeout(connect, Math.min(8000, 400 * 2 ** Math.min(tries, 5)))
         }
       }
       connect()
     }
     setBroken('')
+    setInputNotice(null)
     init().catch((e: unknown) => { if (!disposed) setBroken(e instanceof Error ? e.message : String(e)) })
     return () => {
       disposed = true
+      readySocket.current = null
       if (retry) clearTimeout(retry)
+      clearTimeout(pauseNotice)
+      clearTimeout(restartHint)
       ro?.disconnect()
       if (onWheel) el.removeEventListener('wheel', onWheel, { capture: true })
       offFolds?.()
@@ -1275,7 +1366,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
     // when it is made (size changes go through api.size below), the callbacks
     // through refs. A new sid, token or project makes a new terminal.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sid, token, project])
+  }, [sid, token, project, captureDiagnostics])
 
   useEffect(() => { api.current?.size(fontSize) }, [fontSize])
   useEffect(() => {
@@ -1306,7 +1397,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
   const flashLo = flash ? rowOf(flash.a, pos) : null
   const flashHi = flash ? rowOf(flash.b, pos) : null
 
-  const menuItem = 'w-full text-left px-10 h-[26px] text-12 text-[var(--term-soft)] hover:bg-white/10 hover:text-[var(--term-text)] inline-flex items-center gap-8 disabled:opacity-40'
+  const menuItem = 'w-full text-left px-10 min-h-[26px] py-2 text-12 text-[var(--term-soft)] hover:bg-white/10 hover:text-[var(--term-text)] inline-flex items-center gap-8 disabled:opacity-40'
   // Shift+right-click opens Screen's own menu. Keep both mouse reports away
   // from the pane, including on macOS where xterm does not reserve Shift.
   const takesMouse = (event: MouseEvent) => (event.button === 2 && event.shiftKey) || hooksRef.current?.mouse?.(event)
@@ -1336,6 +1427,13 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       {broken && (
         <p role="alert" className="absolute inset-x-0 top-0 px-12 py-8 text-12 font-mono text-error">
           {tr('The terminal could not start: {error}', { error: broken })}
+        </p>
+      )}
+
+      {visible && inputNotice && !broken && (
+        <p role="status" className="pointer-events-none absolute inset-x-0 top-0 z-10 bg-surface px-12 py-8 text-12 font-mono text-primary">
+          {tr('Connection lost. Input is stopped.')}
+          {inputNotice === 'restart' && <> {tr('If input stays stopped, restart SP.')}</>}
         </p>
       )}
 
@@ -1414,11 +1512,11 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       {visible && menu && (
         <>
           <button type="button" aria-label={tr('Close the menu')} className="fixed inset-0 z-10 cursor-default" onClick={() => setMenu(null)} onContextMenu={(e) => { e.preventDefault(); setMenu(null) }} />
-          <div role="menu" className="absolute z-20 w-[220px] overflow-y-auto py-4 rounded-input border border-white/15 shadow-lg"
+          <div role="menu" className="absolute z-20 w-[300px] max-w-full overflow-y-auto py-4 rounded-input border border-white/15 shadow-lg"
             style={{
               background: 'var(--term-bar)',
-              left: Math.max(0, Math.min(menu.x, (box.current?.clientWidth ?? 300) - 230)),
-              top: Math.max(0, Math.min(menu.y, (box.current?.clientHeight ?? 200) - 224)),
+              left: Math.max(0, Math.min(menu.x, (box.current?.clientWidth ?? 300) - 310)),
+              top: Math.max(0, Math.min(menu.y, (box.current?.clientHeight ?? 200) - 255)),
               maxHeight: box.current?.clientHeight ?? 200,
             }}>
             <button type="button" role="menuitem" className={menuItem} disabled={!selection() && backend !== 'tmux'}
@@ -1437,6 +1535,10 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
             <div className="h-1 my-3 bg-white/10" />
             <button type="button" role="menuitem" className={menuItem} onClick={() => { toggleFind(); setMenu(null) }}>
               {tr('Find')} <span className="ml-auto text-10 text-[var(--term-muted)]">Ctrl+Shift+F</span>
+            </button>
+            <button type="button" role="menuitem" className={menuItem} onClick={() => { void captureDiagnostics(); setMenu(null) }}>
+              <span>{tr('Capture terminal state (diagnostics)')}</span>
+              {!IS_MAC && <span className="ml-auto whitespace-nowrap text-10 text-[var(--term-muted)]">Ctrl+Alt+Shift+D</span>}
             </button>
           </div>
         </>

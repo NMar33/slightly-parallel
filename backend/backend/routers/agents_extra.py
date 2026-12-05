@@ -25,7 +25,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
-from .. import memberships
+from .. import memberships, pingstatus, usagelib
 from ..csvio import append_if_absent, read_rows
 from ..db import ViewStore
 from ..entities import (
@@ -35,10 +35,11 @@ from ..entities import (
     AGENT_LINK_KINDS,
     AGENT_LINK_STYLES,
 )
-from ..file_safety import acquire_flock, atomic_write_json
+from ..file_safety import acquire_flock, atomic_write_json, given_path
 from .deps import (
+    agent_meta_path,
     not_found,
-    clean_agent, create_answer, etag_for, get_store, json_response, maybe_304,
+    clean_agent, create_answer, etag_for, get_read_store, get_store, json_response, maybe_304,
     operator_only, rewrite_one, rows_or_empty, to_int,
 )
 
@@ -119,19 +120,18 @@ def _first_prompt(text: str) -> tuple[str, str]:
     return started, ""
 
 
-def helper_row(a: dict[str, Any]) -> dict[str, Any]:
+def helper_row(a: dict[str, Any], book: dict[str, Any]) -> dict[str, Any]:
     """One helper chat as its parent's page lists it: when, the tool, the
     first line of its prompt, its messages, and its tokens (new input and
     output, helpers included) and cost (dollars at API prices) when its
     usage was recorded."""
-    from .. import usagelib
     from .deps import parsed_file
-    chat = Path(str(a.get("_chat_path") or ""))
-    started, first = parsed_file(chat if chat.name else None, "first-prompt", _first_prompt, ("", ""))
+    chat = given_path(a.get("_chat_path"))
+    started, first = parsed_file(chat if chat is not None and chat.name else None, "first-prompt", _first_prompt, ("", ""))
     tokens = cost = 0
     priced = False
     try:
-        cu = usagelib.chat_usage(chat.parent / usagelib.USAGE_FILE) if chat.name else None
+        cu = usagelib.chat_usage(chat.parent / usagelib.USAGE_FILE, book=book) if chat is not None and chat.name else None
     except Exception:  # noqa: BLE001 — a usage file that cannot be read shows no tokens
         cu = None
     for t in (cu or {}).get("turns", {}).values():
@@ -167,7 +167,7 @@ def _helpers_by_parent(agents: list[dict[str, Any]]) -> dict[str, list[dict[str,
 
 
 def orphan_helpers(agents: list[dict[str, Any]], project: str,
-                   listed: "memberships.Listing | None" = None) -> list[dict[str, Any]]:
+                   listed: "memberships.Listing | None" = None, *, book: dict[str, Any]) -> list[dict[str, Any]]:
     """The project's helper chats whose parent is not known, or is no chat
     that was recorded: the board folds them into one group. ``listed``: the
     project's listing (its members too); without it, the chats filed there."""
@@ -178,7 +178,7 @@ def orphan_helpers(agents: list[dict[str, Any]], project: str,
             and (str(a.get("helper_of") or "") in ("", str(a.get("agent_id") or ""))
                  or str(a.get("helper_of") or "") not in known)]
     rows.sort(key=lambda x: str(x.get("last_active") or ""), reverse=True)
-    return [helper_row(a) for a in rows]
+    return [helper_row(a, book) for a in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -267,6 +267,7 @@ def build_profile(
     store: ViewStore, raw: dict[str, Any],
     pre: dict[str, dict[str, list[dict]]] | None = None,
     helpers_of: dict[str, list[dict[str, Any]]] | None = None,
+    *, book: dict[str, Any],
 ) -> dict[str, Any]:
     """One agent's profile. ``pre`` is ``profile_rows`` for a whole roster,
     read once by the caller; without it this agent's rows are read here.
@@ -328,7 +329,7 @@ def build_profile(
         "children": [_brief(c) for c in children],
         "group": {"name": group, "members": members},
         # The runs this chat started (a codex exec, a claude -p, …), each a chat of its own.
-        "helpers": sorted((helper_row(h) for h in mine_helpers), key=lambda h: (h["started"], h["agent_id"])),
+        "helpers": sorted((helper_row(h, book) for h in mine_helpers), key=lambda h: (h["started"], h["agent_id"])),
     }
 
 
@@ -414,7 +415,8 @@ def agents_profiles(
     the roster: each is in its parent's ``helpers``, and those whose parent
     is not known (or was not recorded) are in ``orphans``."""
     from ..sessions import is_helper
-    etag = etag_for(f"agents:profiles:{project}", store)
+    book = usagelib.use_prices(store.data_root)
+    etag = etag_for(f"agents:profiles:{project}:{store.data_root}:{book['stamp']}:{bool(book.get('unreadable'))}", store)
     if (r := maybe_304(request, etag)) is not None:
         return r
     agents = store.agents()
@@ -423,10 +425,10 @@ def agents_profiles(
     # One read of each table for the whole roster, not one per agent.
     pre = profile_rows(store, [str(a.get("agent_id") or "") for a in roster])
     helpers_of = _helpers_by_parent(agents)
-    rows = [build_profile(store, a, pre, helpers_of) for a in roster]
+    rows = [build_profile(store, a, pre, helpers_of, book=book) for a in roster]
     rows.sort(key=lambda p: (p["agent"].get("created_date") or "", p["agent"].get("agent_id") or ""))
     return json_response({"total": len(rows), "profiles": rows,
-                          "orphans": orphan_helpers(agents, project, listed)}, etag)
+                          "orphans": orphan_helpers(agents, project, listed, book=book)}, etag)
 
 
 @router.get("/api/agents/links")
@@ -595,16 +597,22 @@ def agent_link_delete(
 # ---------------------------------------------------------------------------
 
 
+@router.get("/api/agents/ping-status")
+def agent_ping_status(store: ViewStore = Depends(get_read_store)) -> dict[str, dict[str, str | None]]:
+    return pingstatus.statuses(store.data_root)
+
+
 @router.get("/api/agents/{agent_id}/profile")
 def agent_profile(
     agent_id: str,
     request: Request,
     store: ViewStore = Depends(get_store),
 ) -> Response:
-    etag = etag_for(f"agents:profile:{agent_id}", store)
+    book = usagelib.use_prices(store.data_root)
+    etag = etag_for(f"agents:profile:{agent_id}:{store.data_root}:{book['stamp']}:{bool(book.get('unreadable'))}", store)
     if (r := maybe_304(request, etag)) is not None:
         return r
-    return json_response(build_profile(store, _raw_agent(store, agent_id)), etag)
+    return json_response(build_profile(store, _raw_agent(store, agent_id), book=book), etag)
 
 
 @router.post("/api/agents/{agent_id}/group")
@@ -622,7 +630,7 @@ def agent_set_group(
     if len(group) > 80:
         raise HTTPException(status_code=422, detail="group must be at most 80 characters")
     raw = _raw_agent(store, agent_id)
-    meta_path = Path(raw.get("_chat_path", "")).parent / "meta.json"
+    meta_path = agent_meta_path(raw)
     # Same sidecar lock as the capture hook (see routers/core.py rename).
     with acquire_flock(meta_path.with_name("meta.json.lock")):
         try:

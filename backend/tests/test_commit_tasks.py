@@ -367,3 +367,112 @@ def test_a_cherry_pick_is_dated_by_when_it_was_made(data_root: Path) -> None:
                             [[iso(now - timedelta(seconds=1)), iso(now + timedelta(seconds=1))]]),
               gitwork.Claim("cc-b", iso(now - timedelta(minutes=5)), iso(now + timedelta(minutes=1)), [], [])]
     assert gitwork.maker_of(c, claims) == "cc-a"
+
+
+
+def test_task_work_counts_only_files_edited_during_its_chat_turn(client: TestClient, data_root: Path) -> None:
+    from tests.test_gitwork import _capture
+
+    repo = _project(client, data_root)
+    task = _task(client, "Edit in a project subdirectory")
+    _commit(repo, "shell.py", "Before the turn", datetime.now() - timedelta(minutes=5), data_root.parent)
+    (repo / "drafts").mkdir()
+    (repo / "drafts/edit.py").write_text("Operator draft.\n", encoding="utf-8")
+    (repo / "local.txt").write_text("An existing file.\n", encoding="utf-8")
+    src = repo / "src"
+    src.mkdir()
+
+    cap = _capture.TurnCapture(data_root, "ALPHA", "cc-worker")
+    cap.note_origin("claude-code", "session-worker", str(src))
+    cap.open_turn(f"Work on {task}", session_ref="session-worker")
+    (src / "edit.py").write_text("Explicit Edit.\n", encoding="utf-8")
+    (repo / "shell.py").write_text("Changed through a shell after opening.\n", encoding="utf-8")
+    (repo / "new.txt").write_text("Created through a shell.\n", encoding="utf-8")
+    cap.complete_turn("Done.", touched=[str(src / "edit.py")])
+
+    # A wake adds another work stamp for the same turn. It supplies no
+    # edit evidence. The operator has since changed one of the same paths.
+    (src / "edit.py").write_text("Operator's later edit.\n" * 15, encoding="utf-8")
+    cap.complete_turn("Received the message.", continuation=True)
+
+    client.app.state.store.rebuild()
+    work = client.get(f"/api/tasks/{task}/work").json()["work"]
+    edits = {f["path"]: f["lines_add"] for f in work["files"] if not f["committed"]}
+    assert set(edits) == {"src/edit.py", "shell.py", "new.txt"}
+    assert edits["src/edit.py"] == 1
+
+    subprocess.run(["git", "add", "new.txt"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", f"Commit the shell edit\n\nTask: {task}"],
+                   cwd=repo, check=True, env=git_env())
+    cap.complete_turn("Commit kept.", continuation=True)
+    client.app.state.store.rebuild()
+    work = client.get(f"/api/tasks/{task}/work").json()["work"]
+    changed = next(f for f in work["files"] if f["path"] == "new.txt")
+    assert changed["committed"] is True and changed["lines_add"] == 1
+
+    (repo / "new.txt").write_text("Operator edit after the commit.\n" * 8, encoding="utf-8")
+    cap.complete_turn("Received another message.", continuation=True)
+    client.app.state.store.rebuild()
+    work = client.get(f"/api/tasks/{task}/work").json()["work"]
+    changed = next(f for f in work["files"] if f["path"] == "new.txt")
+    assert changed["committed"] is True and changed["lines_add"] == 1
+
+
+def test_task_work_keeps_explicit_edit_evidence_from_older_capture(client: TestClient, data_root: Path) -> None:
+    repo = _project(client, data_root)
+    task = _task(client, "Use older capture")
+    start = datetime.now() - timedelta(minutes=5)
+    _commit(repo, "base.py", "Before the turn", start - timedelta(minutes=5), data_root.parent)
+    subdir = repo / "project"
+    subdir.mkdir()
+    stamp = {
+        "turn": 1, "at": (start + timedelta(seconds=3)).isoformat(timespec="seconds"),
+        "touched": ["edit.py"],
+        "dirty": {"files": 3, "add": 3, "del": 0, "paths": [
+            {"path": "edit.py", "add": 1, "del": 0, "new": True},
+            {"path": "draft/edit.py", "add": 1, "del": 0, "new": True},
+            {"path": "project/edit.py", "add": 1, "del": 0, "new": True},
+        ]},
+    }
+    later = {
+        "turn": 2, "at": (start + timedelta(minutes=2)).isoformat(timespec="seconds"),
+        "touched": [],
+        "dirty": {"files": 1, "add": 800, "del": 0, "paths": [
+            {"path": "project/edit.py", "add": 800, "del": 0, "new": True},
+        ]},
+    }
+    _chat(data_root, "cc-worker", subdir, [
+        (start, f"Work on {task}"), (start + timedelta(minutes=1), "Review the edit."),
+    ], [stamp, later])
+
+    client.app.state.store.rebuild()
+    work = client.get(f"/api/tasks/{task}/work").json()["work"]
+    assert work["files"] == [{"path": "project/edit.py", "lines_add": 1, "lines_del": 0, "committed": False}]
+
+
+def test_task_work_lists_competing_edits_separately(client: TestClient, data_root: Path) -> None:
+    from tests.test_gitwork import _capture
+
+    repo = _project(client, data_root)
+    first, second = _task(client, "First task"), _task(client, "Concurrent task")
+    _commit(repo, "base.py", "Before the turns", datetime.now() - timedelta(minutes=5), data_root.parent)
+
+    def start(agent, task):
+        cap = _capture.TurnCapture(data_root, "ALPHA", agent)
+        cap.note_origin("claude-code", agent, str(repo))
+        cap.open_turn(f"Work on {task}", session_ref=agent)
+        return cap
+
+    a, b = start("cc-worker1", first), start("cc-worker2", second)
+    (repo / "shared.py").write_text("Both agents edited this file.\n", encoding="utf-8")
+    (repo / "only-a.py").write_text("The first agent edited this file.\n", encoding="utf-8")
+    a.complete_turn("Done.", touched=[str(repo / "shared.py"), str(repo / "only-a.py")])
+    b.complete_turn("Done.", touched=[str(repo / "shared.py")])
+
+    client.app.state.store.rebuild()
+    first_work = client.get(f"/api/tasks/{first}/work").json()["work"]
+    second_work = client.get(f"/api/tasks/{second}/work").json()["work"]
+    assert {f["path"] for f in first_work["files"]} == {"only-a.py"}
+    assert second_work["files"] == []
+    assert [row["path"] for row in first_work["unattributed"]] == ["shared.py"]
+    assert [row["path"] for row in second_work["unattributed"]] == ["shared.py"]

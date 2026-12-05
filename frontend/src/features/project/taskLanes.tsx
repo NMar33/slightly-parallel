@@ -22,7 +22,7 @@ type LaneProps = {
 }
 
 /** The lane's columns: title · lane · status now. */
-export const LANE_COLS = '220px 1fr 72px'
+export const LANE_COLS = 'min(38%, 220px) minmax(0,1fr) 72px'
 
 const HOUR = 3600e3
 /** Cell size per window: 24 hours, 28 quarter-days, 30 days. */

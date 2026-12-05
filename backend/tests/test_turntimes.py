@@ -181,7 +181,7 @@ def test_a_helpers_report_in_the_chat_keeps_nothing(tmp_path: Path) -> None:
 
 def test_a_transcript_is_read_one_line_at_a_time_and_its_times_kept_by_use(tmp_path, monkeypatch) -> None:
     """A 330 MB transcript read whole took the server to 2.5 GB at start
-    (docs/performance.md); lines are read one at a time, and the files asked
+    (docs/running.md); lines are read one at a time, and the files asked
     for last keep their times, up to a number of times held."""
     from backend import turntimes as tt
     files = []
@@ -224,3 +224,159 @@ def test_two_hook_stamps_for_one_turn_add_up(tmp_path: Path) -> None:
     got = turntimes.times(folder)[1]
     assert got.end.isoformat() == "2026-11-04T18:40:00"
     assert len(got.busy or []) == 2 and got.active_sec == 800 and got.helper_sec == 1000
+
+
+def test_unchanged_backfill_does_not_parse_chat_again(tmp_path, monkeypatch):
+    from backend import sessions
+
+    folder = _chat(tmp_path, meta={"tool": "claude-code", "session_ref": "sess-1"})
+    claude = _transcript(tmp_path)
+    root = tmp_path / "data"
+    assert turntimes.backfill(root, claude_dir=claude) == 2
+    output = folder / "turns.jsonl"
+    original = output.read_bytes()
+    monkeypatch.setattr(turntimes, "_points_cache", {})
+
+    reads = []
+    parse = sessions.parse_chat
+
+    def tracked(path, **kwargs):
+        reads.append(path)
+        return parse(path, **kwargs)
+
+    monkeypatch.setattr(sessions, "parse_chat", tracked)
+    assert turntimes.backfill(root, claude_dir=claude) == 0
+    # Usage backfill may update meta.json after turn timings were checked.
+    meta = folder / "meta.json"
+    contents = json.loads(meta.read_text(encoding="utf-8"))
+    meta.write_text(json.dumps({**contents, "usage_backfill": {"result": "done"}}), encoding="utf-8")
+    assert turntimes.backfill(root, claude_dir=claude) == 0
+    assert output.read_bytes() == original
+    assert reads == []
+
+
+def test_backfill_checkpoint_rechecks_damaged_state_and_recovers_missing_output(tmp_path, monkeypatch):
+    from backend import sessions
+
+    folder = _chat(tmp_path, meta={"tool": "claude-code", "session_ref": "sess-1"})
+    claude = _transcript(tmp_path)
+    root = tmp_path / "data"
+    output = folder / "turns.jsonl"
+    checkpoint = folder / turntimes.BACKFILL_CHECKPOINT
+    assert turntimes.backfill(root, claude_dir=claude) == 2
+    original = output.read_bytes()
+    reads = []
+    parse = sessions.parse_chat
+
+    def tracked(path, **kwargs):
+        reads.append(path)
+        return parse(path, **kwargs)
+
+    monkeypatch.setattr(sessions, "parse_chat", tracked)
+    checkpoint.write_text("{truncated", encoding="utf-8")
+    assert turntimes.backfill(root, claude_dir=claude) == 0
+    assert reads == [folder / "chat.md"]
+    assert output.read_bytes() == original
+    assert turntimes.backfill(root, claude_dir=claude) == 0
+    assert reads == [folder / "chat.md"]
+
+    output.unlink()
+    assert turntimes.backfill(root, claude_dir=claude) == 2
+    assert output.read_bytes() == original
+    assert reads == [folder / "chat.md"] * 2
+
+
+def test_backfill_checkpoint_rechecks_changed_session_and_new_helper(tmp_path):
+    import os
+    from datetime import datetime
+
+    folder = _chat(tmp_path, meta={"tool": "claude-code", "session_ref": "sess-1"})
+    claude = _transcript(tmp_path)
+    root = tmp_path / "data"
+    assert turntimes.backfill(root, claude_dir=claude) == 2
+    transcript = claude / "-work" / "sess-1.jsonl"
+    output = folder / "turns.jsonl"
+    helper = transcript.with_suffix("") / "subagents" / "agent-new.jsonl"
+    helper.parent.mkdir(parents=True)
+
+    def activity(at):
+        stamp = datetime.fromisoformat(f"2026-09-29T{at}").astimezone().isoformat()
+        return json.dumps(_rec("assistant", stamp, "new activity")) + "\n"
+
+    helper.write_text(activity("10:21:00") + activity("10:22:00"), encoding="utf-8")
+    newer = output.stat().st_mtime_ns + 1_000_000
+    os.utime(helper, ns=(newer, newer))
+    assert turntimes.backfill(root, claude_dir=claude) == 2
+    assert turntimes.times(folder)[2].helper_sec == 60
+    with transcript.open("a", encoding="utf-8") as file:
+        file.write(activity("10:27:00"))
+    newer = output.stat().st_mtime_ns + 1_000_000
+    os.utime(transcript, ns=(newer, newer))
+    assert turntimes.backfill(root, claude_dir=claude) == 2
+    assert turntimes.times(folder)[2].end.strftime("%H:%M") == "10:27"
+
+
+def test_backfill_does_not_checkpoint_a_chat_that_moved_during_read(tmp_path, monkeypatch):
+    from backend import sessions
+
+    folder = _chat(tmp_path, meta={"tool": "claude-code", "session_ref": "sess-1"})
+    claude = _transcript(tmp_path)
+    root = tmp_path / "data"
+    parse = sessions.parse_chat
+
+    def moved(path, **kwargs):
+        got = parse(path, **kwargs)
+        path.write_text(CHAT.replace("T10:00:00", "T10:00:01"), encoding="utf-8")
+        return got
+
+    output = folder / "turns.jsonl"
+    checkpoint = folder / turntimes.BACKFILL_CHECKPOINT
+    with monkeypatch.context() as patch:
+        patch.setattr(sessions, "parse_chat", moved)
+        assert turntimes.backfill(root, claude_dir=claude) == 0
+    assert not checkpoint.exists()
+    assert not output.exists()
+    assert turntimes.backfill(root, claude_dir=claude) == 2
+    assert checkpoint.exists()
+    row = json.loads(output.read_text(encoding="utf-8").splitlines()[0])
+    assert row["start"] == "2026-09-29T10:00:01"
+
+
+def test_same_size_chat_replacement_with_old_mtime_retimes(tmp_path):
+    import os
+
+    folder = _chat(tmp_path, meta={"tool": "claude-code", "session_ref": "sess-1"})
+    claude = _transcript(tmp_path)
+    root = tmp_path / "data"
+    assert turntimes.backfill(root, claude_dir=claude) == 2
+    chat = folder / "chat.md"
+    before = chat.stat()
+    replacement = chat.with_suffix(".tmp")
+    replacement.write_text(CHAT.replace("T10:00:00", "T10:00:01"), encoding="utf-8")
+    os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+    replacement.replace(chat)
+    assert turntimes.backfill(root, claude_dir=claude) == 2
+    row = json.loads((folder / "turns.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert row["start"] == "2026-09-29T10:00:01"
+
+
+def test_backfill_checkpoint_rejects_future_timestamp_and_incomplete_shape(tmp_path):
+    folder = _chat(tmp_path, meta={"tool": "claude-code", "session_ref": "sess-1"})
+    claude = _transcript(tmp_path)
+    root = tmp_path / "data"
+    output = folder / "turns.jsonl"
+    checkpoint = folder / turntimes.BACKFILL_CHECKPOINT
+    assert turntimes.backfill(root, claude_dir=claude) == 2
+    original = output.read_bytes()
+    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    checkpoint.write_text(json.dumps({**saved, "checked_at": "9999-12-31T23:59:59-12:00"}), encoding="utf-8")
+    assert turntimes.backfill(root, claude_dir=claude) == 0
+    assert output.read_bytes() == original
+    assert json.loads(checkpoint.read_text(encoding="utf-8"))["checked_at"] != "9999-12-31T23:59:59-12:00"
+
+    saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+    del saved["output"]
+    checkpoint.write_text(json.dumps(saved), encoding="utf-8")
+    output.unlink()
+    assert turntimes.backfill(root, claude_dir=claude) == 2
+    assert output.read_bytes() == original

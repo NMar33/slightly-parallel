@@ -68,7 +68,7 @@ def _base(lens: dict, n: int) -> dict[str, Any]:
     if lens["name"] == "task":
         out.update(tags="ag_bug", status="agent")
     if lens["name"] == "architecture":
-        out["checked"] = list(_ARCH_ALL)
+        out.update(checked=list(_ARCH_ALL), trigger_id="sn_demo01")
     return out
 
 

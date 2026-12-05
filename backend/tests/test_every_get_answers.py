@@ -7,7 +7,7 @@ data root: a path id is filled with a real id where one exists, and with a
 nonsense one where not. A 404 or a 422 is an answer; a 500 is a bug.
 
 The same walk is a read: it must leave the data root as it found it (P10,
-P17 in docs/audit/patterns.md). Every file is hashed after the app has
+P17 in the route regression checks). Every file is hashed after the app has
 started and again after the walk; a file changed, added or removed outside
 WRITTEN_BY_READS fails, with the route that did it.
 """
@@ -22,13 +22,22 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
+from backend import csvio
+from backend.entities import ENTITIES
 from backend.server import create_app
 
 FIXTURES = Path(__file__).resolve().parents[2] / "fixtures"
 PARAM = re.compile(r"{(\w+)(?::\w+)?}")
 
 
-# Files a GET may write, each for a reason someone chose. A new one is a
+# Known P10 exceptions involving new input: /api/pins, /api/carries,
+# /api/forks, /api/marks, the task and kept-entry lens lists, /api/prompt-library,
+# /api/publishing and its card detail, /api/entrypoints/desk and its command
+# read. They adopt recorded but unfiled tags. This walk has no newly captured
+# tags and does not exempt tasks.csv or an adoption ledger from byte checks.
+# See the read-only route checks for their call sites.
+#
+# Files the fixture's GETs may write, each for a reason someone chose. A new one is a
 # finding: a read that writes (P10) or a failed read written back (P17).
 WRITTEN_BY_READS = {
     # P10, accepted: the task list adopts #now and #done cards and keeps
@@ -36,9 +45,7 @@ WRITTEN_BY_READS = {
     "now.json": "the #now adoption's state",
     "done.json": "the #done adoption's state",
     "think.json": "the #think adoption's state (thinklib)",
-    # Kept by the Usage page for the Stop hook and for the next visit
-    # (docs/logging.md).
-    ".usage/units.json": "what one dollar takes of the limit, read by the hook",
+    # Kept by Usage insights for the next visit (the chat capture format).
     ".usage/insights.json": "today's feed of insights",
 }
 
@@ -83,7 +90,8 @@ def _ids_in(payload) -> str | None:
 def _walk(root: Path, allowed: dict[str, str]) -> tuple[list[str], list[str], int, int]:
     """Call every GET route on the data root: (server errors, files a call
     changed outside ``allowed``, routes called, detail routes that found a
-    real id)."""
+    real id). We substitute one value per path parameter. A detail route
+    with no matching fixture may only exercise its 404 branch."""
     project = sorted(p.name for p in (root / "projects").iterdir() if p.is_dir())[0]
     known = {
         "code": project, "project": project,
@@ -132,7 +140,14 @@ def _walk(root: Path, allowed: dict[str, str]) -> tuple[list[str], list[str], in
 def test_every_get_route_answers_without_a_server_error_and_writes_nothing(tmp_path: Path) -> None:
     root = tmp_path / "data"
     shutil.copytree(FIXTURES, root)
+    tasks = root / "tasks.csv"
+    csvio.append_row(tasks, ENTITIES["task"].columns, {
+        "id": "tk_due_get", "project": "alpha-labs", "title": "Due during a GET",
+        "status": "done", "resurface_on": "2000-01-01", "resurface_to": "todo",
+    })
+    before = tasks.read_bytes()
     failures, wrote, called, with_ids = _walk(root, WRITTEN_BY_READS)
+    assert tasks.read_bytes() == before, "a GET triggered task resurfacing"
     assert not failures, "\n".join(failures)
     assert not wrote, "\n".join(wrote)
     assert called >= 150, f"only {called} routes were called"
@@ -156,10 +171,7 @@ def test_a_read_never_writes_over_a_file_it_could_not_read(tmp_path: Path) -> No
     for f in spoilt:
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(CORRUPT)
-    # units.json holds nothing of its own: the page works it out again from
-    # the usage logs on each build, so writing it whole over a bad copy
-    # repairs it. Every other file here holds state a write back would lose.
-    names = {f.relative_to(root).as_posix() for f in spoilt} - {".usage/units.json"}
+    names = {f.relative_to(root).as_posix() for f in spoilt}
     # Every other file a read writes may still change; these may not.
     failures, wrote, _called, _ids = _walk(root, {k: v for k, v in WRITTEN_BY_READS.items() if k not in names})
     assert not failures, "\n".join(failures)

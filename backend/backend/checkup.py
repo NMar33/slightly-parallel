@@ -61,14 +61,16 @@ def recipes() -> dict[str, str]:
     return out
 
 
-def _folders(store: ViewStore) -> dict[str, str]:
+def _folders(store: ViewStore) -> list[tuple[str, str]]:
+    """Every registered row as (project, folder), in file order: a project
+    in two folders is two rows."""
     from . import capturewatch
     from .csvio import read_rows
-    out: dict[str, str] = {}
+    out: list[tuple[str, str]] = []
     for row in read_rows(store.data_root / "integrations.csv"):
         code, path = str(row.get("project") or ""), str(row.get("path") or "")
         if code and path:
-            out[code] = capturewatch._norm(path)
+            out.append((code, capturewatch._norm(path)))
     return out
 
 
@@ -84,12 +86,13 @@ def folder(store: ViewStore, cwd: str) -> tuple[dict[str, Any], str, str]:
         return finding("folder:none_given", "setup", UNKNOWN, "No folder given", "the caller sent no working folder",
                        "call it from the project's folder"), "", ""
     folders = _folders(store)
-    code = capturewatch._owner(cwd, folders)
-    if not code:
+    i = capturewatch._owner(cwd, [(n, path) for n, (_, path) in enumerate(folders)])
+    if i < 0:
         return finding("folder:not_integrated", "setup", CONCERN, "This folder is not connected to Slightly Parallel",
                        f"{len(folders)} folders are, this one is not",
                        "open Setup and integrate it: the chats here are not recorded"), "", ""
-    return finding("folder", "setup", OK, f"Folder belongs to project {code}"), code, folders[code]
+    code, path = folders[i]
+    return finding("folder", "setup", OK, f"Folder belongs to project {code}"), code, path
 
 
 #: How a chat was found that counts as knowing it: by its own tool process
@@ -100,7 +103,7 @@ SURE = ("process", "thread", "given")
 
 def this_chat(store: ViewStore, agent_id: str, now: float, identity: str = "given") -> dict[str, Any]:
     """This chat is being recorded (the hook writes each message first)."""
-    from .sessions import chat_path, parse_turns
+    from .sessions import chat_path, parse_chat
     if not agent_id:
         return finding("chat:identity_unknown", "capture", UNKNOWN, "This chat's identity is not known",
                        "no chat was found for the caller", "run #sp in the chat itself, through the MCP tool")
@@ -115,7 +118,7 @@ def this_chat(store: ViewStore, agent_id: str, now: float, identity: str = "give
                        f"no chat folder for {agent_id}",
                        "check the hook in this folder (Setup › Re-integrate), then send a message")
     try:
-        turns = parse_turns(path)
+        turns, _ = parse_chat(path, include_pings=True)
     except OSError as exc:
         return finding("chat:unreadable", "capture", CONCERN, "This chat's record cannot be read", str(exc))
     if not turns:
@@ -260,7 +263,7 @@ def backup(store: ViewStore, now: float) -> dict[str, Any]:
 
 def server(now: float) -> list[dict[str, Any]]:
     """The server's memory and its recent errors and slow requests."""
-    from . import logbook
+    from . import logbook, ultralog
     m = logbook.process_memory()
     up_h = (now - logbook.STARTED_AT) / 3600
     mem = f"{m['rss_mb']:.0f} MB now, peak {m['peak_mb']:.0f} MB, up {up_h:.1f} h"
@@ -270,7 +273,12 @@ def server(now: float) -> list[dict[str, Any]]:
                    "The server holds a lot of memory" if m["rss_mb"] >= MEMORY_CONCERN_MB
                    else "The server's memory went high once" if m["peak_mb"] >= MEMORY_CONCERN_MB
                    else "Server memory is normal", mem,
-                   "python sp.py report, and docs/monitoring.md" if m["peak_mb"] >= MEMORY_CONCERN_MB else "")]
+                   "python sp.py report, and the Monitor page" if m["peak_mb"] >= MEMORY_CONCERN_MB else "")]
+    ultra = ultralog.status()
+    if ultra["enabled"] or ultra["error"]:
+        out.append(finding("ultralog", "server", CONCERN if ultra["error"] else OK,
+                           "Ultra-log could not write" if ultra["error"] else "Ultra-log is recording",
+                           ultralog.describe(ultra)))
     s = logbook.stats()
     req = s.get("requests") or {}
     errs, slow, n = int(s.get("errors_n") or 0), int(req.get("slow_n") or 0), int(req.get("n") or 0)

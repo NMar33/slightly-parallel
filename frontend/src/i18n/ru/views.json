@@ -1,4 +1,5 @@
 {
+  "Open the chat in Slightly Parallel": "Открыть чат в Slightly Parallel",
   "choosing colours": "подбор цветов",
   "encoding": "кодирование",
   "article, README, slide": "статья, README, слайд",
@@ -1114,6 +1115,10 @@
   "home": "дом",
   "Leave {project}": "Выйти из {project}",
   "leave": "выйти",
+  "Make {project} home": "Сделать {project} домом",
+  "make home": "сделать домом",
+  "Make home": "Сделать домом",
+  "Make {project} this agent's home? The chat folder stays where it is.": "Сделать {project} домом этого агента? Папка чатов останется на месте.",
   "join": "добавить",
   "Join a project": "Добавить в проект",
   "join a project…": "добавить в проект…",

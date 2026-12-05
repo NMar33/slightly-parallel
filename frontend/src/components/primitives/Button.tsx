@@ -66,6 +66,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
 ) {
   return (
     <button
+      data-ui-button={size}
       ref={ref}
       type={type}
       disabled={disabled || loading}

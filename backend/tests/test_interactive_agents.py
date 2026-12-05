@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
 from contextlib import ExitStack
@@ -256,13 +257,15 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, monkeypatch, tmp
                         shutil.copy2(path, folder / path.name)
 
 
-def test_codex_runs_full_core_against_the_local_model(monkeypatch, tmp_path):
+@pytest.mark.parametrize("cli", ["claude-code", "codex", "opencode"])
+def test_cli_runs_full_core_against_the_local_model(cli, monkeypatch, tmp_path):
     for folder in (REPO / "scripts" / "ci", REPO / "scripts" / "fresh_user"):
         monkeypatch.syspath_prepend(str(folder))
+    import stub_model
     import stub_responses
     from agents import tools
     from common import Report, Space, free_port, get, http, wait_for
-    from core_mcp import Plan
+    from core_mcp import FIXTURE_TOOL, Plan
     from interactive import smoke
     from stages import make_sample
 
@@ -273,6 +276,7 @@ def test_codex_runs_full_core_against_the_local_model(monkeypatch, tmp_path):
         space.clone.mkdir()
         shutil.copy2(REPO / "SLIGHTLY-PARALLEL.md", space.clone / "SLIGHTLY-PARALLEL.md")
     make_sample(space)
+    tool = tools()[cli]
     config = space.home / ".codex" / "config.toml"
     monkeypatch.setattr(setup, "CODEX_CONFIG_PATH", config)
     monkeypatch.setattr(setup, "_MCP_PYTHON", Path(sys.executable))
@@ -294,30 +298,38 @@ def test_codex_runs_full_core_against_the_local_model(monkeypatch, tmp_path):
         stack.callback(stop)
         assert wait_for(space, "/api/health", 15)
         http(space.url + "/api/setup/integrate", {"project_code": "calc", "project_dir": str(space.sample),
-                                                 "write_codex_hooks": True, "write_claude_hooks": False})
+                                                 tool.integrate_flag: True, "write_claude_hooks": cli == "claude-code",
+                                                 "write_claude_statusline": False})
         policy = Plan(space.root)
         model = CoreModel(policy, lambda rule: get(space, f"/api/rules?project={rule['project']}")["rules"],
                           workspace_shell=space.sample if os.name == "nt" else None)
-        port = _serve(stack, stub_responses.serve(0, str(tmp_path / "stub-core.jsonl"), interactive=True, core=model))
+        provider = stub_responses if cli == "codex" else stub_model
+        port = _serve(stack, provider.serve(0, str(tmp_path / "stub-core.jsonl"), interactive=True, core=model))
         report = Report()
-        result = smoke(space, report, "calc", space.sample, tools()["codex"], "stub-model", space.home,
+        result = smoke(space, report, "calc", space.sample, tool, "stub-model", space.home,
                        40, core=True, offline_provider=f"http://127.0.0.1:{port}/v1")
         if output := os.environ.get("SP_INTERACTIVE_ARTIFACTS"):
             from common import redact_diagnostics
 
-            target = Path(output) / "codex-core"
+            target = Path(output) / f"{cli}-core"
             target.mkdir(parents=True, exist_ok=True)
-            for log in (*space.root.glob("terminal-codex-*.log"), policy.trace):
+            for log in (*space.root.glob(f"terminal-{cli}-*.log"), policy.trace):
                 if log.is_file():
                     (target / log.name).write_text(redact_diagnostics(log.read_text(encoding="utf-8", errors="replace")),
                                                    encoding="utf-8")
         assert result and not report.failed(), [(c.name, c.detail) for c in report.failed()]
         messages = [json.loads(line) for line in policy.trace.read_text(encoding="utf-8").splitlines()]
+        fixture = [] if cli == "codex" else [FIXTURE_TOOL]
         assert [row["request"]["params"]["name"] for row in messages] == [
-            "write_entry", "write_entry", "interpret", "scan_material", "write_entry",
+            "write_entry", *fixture, "write_entry", "interpret", *fixture, "scan_material", "write_entry",
             "write_entry", "write_entry", "checkup", "task_done", "task_report",
         ]
         assert all(row["result"] == "accepted" for row in messages)
+        commit = subprocess.run(
+            ["git", "log", "-1", "--format=%B"], cwd=space.sample, env=space.env(),
+            check=True, capture_output=True, text=True, encoding="utf-8",
+        ).stdout.splitlines()
+        assert f"Task: {result.task}" in commit and f"Agent: {result.agent}" in commit
         task = messages[0]["request"]["params"]["arguments"]
         assert task["lens"] == "task"
         assert set(task["fields"]) == {"title", "description", "status", "tags"}

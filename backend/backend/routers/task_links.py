@@ -31,7 +31,7 @@ def _task_brief(store: ViewStore, ids: set[str]) -> dict[str, dict]:
         return {}
     ph = ",".join("?" * len(ids))
     rows = store.query(
-        f"SELECT id, title, status, project, projects FROM tasks_mutual WHERE id IN ({ph})",
+        f"SELECT id, title, status, project, projects, archived_at FROM tasks_mutual WHERE id IN ({ph})",
         tuple(ids),
     )
     return {r["id"]: r for r in rows}
@@ -44,8 +44,8 @@ def _resolve(store: ViewStore, links: list[dict]) -> list[dict]:
     for l in links:
         out.append({
             **l,
-            "from": brief.get(l["from_id"], {"id": l["from_id"], "title": "", "status": ""}),
-            "to": brief.get(l["to_id"], {"id": l["to_id"], "title": "", "status": ""}),
+            "from": brief.get(l["from_id"], {"id": l["from_id"], "title": "", "status": "", "missing": True}),
+            "to": brief.get(l["to_id"], {"id": l["to_id"], "title": "", "status": "", "missing": True}),
         })
     return out
 

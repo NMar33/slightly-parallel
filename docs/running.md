@@ -64,8 +64,7 @@ each system its own way:
 | Windows | `Slightly Parallel.cmd` in the Startup folder | `Slightly Parallel.lnk` on the desktop and in the Start menu |
 
 At login the server starts in production mode with the built UI, so Node
-is not needed. What was written is listed in `.sp/autostart.json`. Memory
-and load: [performance.md](performance.md).
+is not needed. What was written is listed in `.sp/autostart.json`.
 
 Configuration, the ports and the network: [configuration.md](configuration.md).
 
@@ -85,4 +84,4 @@ The server writes its memory into the log every 5 minutes (`sp.memory`), and a
 warning when it passes 1 GB or grew by 300 MB since the last line. Test servers
 (`SP_SANDBOX=1`) log into `.sp/sandbox/`, not beside the real one.
 
-What is recorded, where, for how long, and where to look: `docs/monitoring.md`.
+What is recorded, where, for how long, and where to look: the Monitor page.

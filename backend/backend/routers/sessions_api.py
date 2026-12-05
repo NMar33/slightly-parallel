@@ -15,7 +15,8 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
-from .. import gitwork, memberships, produced, sessions
+from ..file_safety import given_path
+from .. import gitwork, memberships, produced, request_profile, sessions, usagelib
 from ..db import ViewStore
 from .deps import attach_agent, etag_for, get_store, json_response, maybe_304, not_found
 
@@ -56,7 +57,7 @@ def sessions_list(
     already exist.
     """
     etag = etag_for(f"sessions:{project}:{agent_id}:{from_}:{to}:{limit}:{prompt}:{q}:{helpers}", store)
-    if (r := maybe_304(request, etag)) is not None:
+    if (r := maybe_304(request, etag, git_store=store)) is not None:
         return r
     clauses: list[str] = ["1=1"]
     params: list[Any] = []
@@ -67,7 +68,7 @@ def sessions_list(
         for send in promptlib.sends(store, versions):
             turns_by_session.setdefault(str(send["session_id"]), []).append(int(send["turn"]))
         if not turns_by_session:
-            return json_response({"total": 0, "sessions": []}, etag)
+            return json_response({"total": 0, "sessions": []}, etag, git_store=store)
         clauses.append(f"id IN ({','.join('?' * len(turns_by_session))})")
         params.extend(turns_by_session)
     if project:
@@ -135,7 +136,10 @@ def sessions_list(
     _attach_produced(store, rows)
     attach_agent(store, rows)
     rows = memberships.with_projects(store, rows)
-    return json_response({"total": len(rows), "sessions": rows}, etag)
+    payload = {"total": len(rows), "sessions": rows}
+    if gitwork.history_warming():
+        payload["git_pending"] = True
+    return json_response(payload, etag, git_store=store)
 
 
 # The chat viewer's turns: what each changed, and the tokens it used.
@@ -143,7 +147,7 @@ _turns_with_work = sessions.turns_with_usage
 
 
 @router.get("/api/sessions/turns")
-def sessions_turns(
+async def sessions_turns(
     request: Request, ids: str = Query(""), store: ViewStore = Depends(get_store),
 ) -> Response:
     """The turns of many sessions in one round trip — ``ids=a,b,c``, up to 500.
@@ -153,17 +157,22 @@ def sessions_turns(
     chat's usage is read once per request; the ETag follows the store and
     the files the usage reads beside it (the limits, the status line).
     """
+    return await request_profile.timed_worker(_sessions_turns, request, ids, store)
+
+
+def _sessions_turns(request: Request, ids: str, store: ViewStore) -> Response:
     wanted = [x.strip() for x in ids.split(",") if x.strip()][:500]
     if not wanted:
         return json_response({"turns": {}}, etag_for("sessions-turns:", store))
     ph = ",".join("?" * len(wanted))
     rows = store.query(f"SELECT * FROM sessions WHERE id IN ({ph})", tuple(wanted))
-    sig = sessions.usage_signature(store, {str(r.get("agent_id") or "") for r in rows})
+    book = usagelib.use_prices(store.data_root)
+    sig = sessions.usage_signature(store, {str(r.get("agent_id") or "") for r in rows}, price_stamp=book["stamp"])
     etag = etag_for(f"sessions-turns:{','.join(wanted)}:{sig}", store)
-    if (r := maybe_304(request, etag)) is not None:
+    if (r := maybe_304(request, etag, git_store=store)) is not None:
         return r
     memo: dict[str, dict[int, dict[str, Any]]] = {}
-    return json_response({"turns": {str(r["id"]): _turns_with_work(store, r, memo) for r in rows}}, etag)
+    return json_response({"turns": {str(r["id"]): _turns_with_work(store, r, memo, book=book) for r in rows}}, etag, git_store=store)
 
 
 @router.get("/api/sessions/{session_id}/diff")
@@ -225,7 +234,7 @@ def _attach_produced(store: ViewStore, rows: list[dict[str, Any]]) -> None:
     _attach_git(store, rows)
 
 
-_git_rows: dict[tuple[str, str], dict[str, int]] = {}
+_git_rows: dict[tuple[Path, str, str, int], dict[str, int]] = {}
 
 
 # The chat of an agent and its turns are read in sessions.py; the routes
@@ -234,7 +243,7 @@ _chat_paths = sessions.chat_paths
 _chat_path = sessions.chat_path
 
 
-def git_for_sessions(store: ViewStore, ids: list[str]) -> dict[str, dict[str, int]]:
+def git_for_sessions(store: ViewStore, ids: list[str]) -> dict[str, dict[str, int] | None]:
     """Per-session git totals for the given ids — the same cache the list uses."""
     if not ids:
         return {}
@@ -244,7 +253,7 @@ def git_for_sessions(store: ViewStore, ids: list[str]) -> dict[str, dict[str, in
         tuple(ids),
     )
     _attach_git(store, rows)
-    return {str(r["id"]): r["git"] for r in rows}
+    return {str(r["id"]): r.get("git") for r in rows}
 
 
 def _attach_git(store: ViewStore, rows: list[dict[str, Any]]) -> None:
@@ -255,19 +264,28 @@ def _attach_git(store: ViewStore, rows: list[dict[str, Any]]) -> None:
     load repeats no git work unless something was committed.
     """
     paths = _chat_paths(store)
-    heads: dict[str, str] = {}
+    heads: dict[Path, str] = {}
+    histories: dict[Path, tuple[list[gitwork.Commit], bool]] = {}
     for row in rows:
         chat = paths.get(str(row.get("agent_id") or ""))
         row["git"] = {"commits": 0, "files": 0, "add": 0, "del": 0}
         if chat is None:
             continue
-        repo = gitwork.repo_for_chat(chat)
+        repo, discovered = gitwork.chat_repository(chat)
+        if not discovered:
+            row.pop("git")
+            continue
         if repo is None:
             continue
-        key = str(repo)
-        if key not in heads:
-            heads[key] = gitwork.head(repo)
-        cache_key = (str(row["id"]), heads[key])
+        if repo not in heads:
+            heads[repo] = gitwork.history_head(repo)
+        if repo not in histories:
+            histories[repo] = gitwork.commit_history(repo, sha=heads[repo])
+        commits, confirmed = histories[repo]
+        if not confirmed:
+            row.pop("git")
+            continue
+        cache_key = (repo, str(row["id"]), heads[repo], len(commits))
         hit = _git_rows.get(cache_key)
         if hit is not None:
             row["git"] = dict(hit)
@@ -278,7 +296,7 @@ def _attach_git(store: ViewStore, rows: list[dict[str, Any]]) -> None:
         )
         if not stamps or stamps[0] is None:
             continue
-        per = gitwork.attribute(gitwork.commits(repo), stamps, stamps[-1])
+        per = gitwork.attribute(commits, stamps, stamps[-1])
         cs = [c for group in per for c in group]
         row["git"] = {
             "commits": len(cs),
@@ -302,14 +320,15 @@ def sessions_detail(
     )
     # The turns carry usage, which also reads the limits and the status
     # line beside the store: the tag follows them too.
-    sig = sessions.usage_signature(store, [str(row.get("agent_id") or "")]) if row is not None else ""
-    etag = etag_for(f"sessions:{session_id}:{sig}", store)
-    if (r := maybe_304(request, etag)) is not None:
-        return r
     if row is None:
         raise not_found("session", session_id)
+    book = usagelib.use_prices(store.data_root)
+    sig = sessions.usage_signature(store, [str(row.get("agent_id") or "")], price_stamp=book["stamp"])
+    etag = etag_for(f"sessions:{session_id}:{sig}", store)
+    if (r := maybe_304(request, etag, git_store=store)) is not None:
+        return r
 
-    turns = _turns_with_work(store, row)
+    turns = _turns_with_work(store, row, book=book)
     summaries = [
         t.get("agent") or t.get("user")
         for t in turns
@@ -334,7 +353,7 @@ def sessions_detail(
     return json_response(
         {"metadata": metadata, "l2": l2, "l3": summaries, "l4": l4,
          "turns": turns},
-        etag,
+        etag, git_store=store,
     )
 
 
@@ -347,8 +366,8 @@ def _chat_excerpt(
     )
     if agent is None or start < 1 or end < start:
         return ""
-    chat_path = Path(agent.get("_chat_path") or "")
-    if not chat_path.exists():
+    chat_path = given_path(agent.get("_chat_path"))
+    if chat_path is None or not chat_path.exists():
         return ""
     # Only the session's own lines are read. A line ends at "\n" and nowhere
     # else — the rule the line numbers were counted by (sessions.py);
@@ -358,4 +377,4 @@ def _chat_excerpt(
             lines = [ln.rstrip("\n") for ln in islice(fh, start - 1, end)]
     except OSError:
         return ""
-    return "\n".join(lines).strip()
+    return "\n".join(sessions.work_chat_lines(lines)).strip()

@@ -10,8 +10,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -159,6 +161,47 @@ def test_think_and_think_off_on_one_id_the_later_tag_wins(env, order, on) -> Non
     assert bool(_row(c, t1)["think_at"]) is on
 
 
+@pytest.mark.parametrize("first_on", [True, False])
+def test_same_second_think_commands_follow_capture_order(env, monkeypatch, first_on):
+    c, root, (task, easy_task, _) = env
+    capture = _hook()
+    monkeypatch.setattr(capture, "now_iso", lambda: "2026-11-20T12:00:00")
+    clock = Mock(wraps=time)
+    clock.time_ns.side_effect = (1000, 999)
+    monkeypatch.setattr(capture, "time", clock)
+
+    early, late = ("think", "think-off") if first_on else ("think-off", "think")
+    capture.TurnCapture(root, "alpha", "cc-thinkzzz").open_turn(f"#{early} {task} and #easy {easy_task}")
+    capture.TurnCapture(root, "alpha", "cc-thinkaaa").open_turn(f"#{late} {task}")
+    store = c.app.state.store
+    store.rebuild()
+
+    assert thinklib.pending_marks(store) == {task: not first_on}
+    applied = thinklib.adopt(store)
+    assert [(row["kind"], row["agent_id"]) for row in applied] == [
+        (early, "cc-thinkzzz"), (late, "cc-thinkaaa"),
+    ]
+    assert bool(_row(c, task)["think_at"]) is not first_on
+    tags = store.query("SELECT capture_order FROM think_tags ORDER BY capture_order")
+    assert [tag["capture_order"] for tag in tags] == [1000, 1001]
+    assert store.query_one("SELECT capture_order FROM easy_tags") == {"capture_order": 1000}
+    assert not thinklib.adopt(store)
+
+
+def test_older_same_second_think_logs_keep_the_agent_order(env, monkeypatch):
+    c, root, (task, _, _) = env
+    monkeypatch.setattr(sys.modules[__name__], "_at", lambda _: "2026-11-20T12:00:00")
+    _chat(root, [f"#think-off {task}"], agent="cc-thinkzzz")
+    _chat(root, [f"#think {task}"], agent="cc-thinkaaa")
+    store = c.app.state.store
+    store.rebuild()
+
+    assert thinklib.pending_marks(store) == {task: False}
+    applied = thinklib.adopt(store)
+    assert [row["agent_id"] for row in applied] == ["cc-thinkaaa", "cc-thinkzzz"]
+    assert not _row(c, task)["think_at"]
+
+
 def test_three_hashes_on_another_tag_silence_think(env) -> None:
     c, root, (t1, _t2, _t3) = env
     _chat(root, [f"###pin this, and #think {t1}"])
@@ -259,7 +302,13 @@ def test_an_agent_status_change_is_refused(env, status) -> None:
     _mark(c, t1)
     r = c.post(f"/api/tasks/{t1}/update", json={"status": status, "agent_id": AGENT})
     assert r.status_code == 422 and "«think»" in r.json()["detail"], r.text
-    assert "\n" not in r.json()["detail"]
+    lines = r.json()["detail"].split("\n")
+    # Past review the card is the operator's even with auto on (tk_98ca4c69):
+    # that reason is said too, after the mark's.
+    if status in ("review-later", "done", "done-archived"):
+        assert len(lines) == 2 and lines[1].startswith("done is the operator's"), lines
+    else:
+        assert len(lines) == 1, lines
     assert _row(c, t1)["status"] == "todo"
 
 

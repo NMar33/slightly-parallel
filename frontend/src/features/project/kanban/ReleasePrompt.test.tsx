@@ -58,13 +58,18 @@ describe('the release window', () => {
   })
 
   it('refuses an empty brief without a request', async () => {
-    render(<ReleasePromptModal task={task} onClose={() => {}} />)
-    const brief = await screen.findByLabelText('what to do') as HTMLTextAreaElement
-    await waitFor(() => expect(brief.value).toBe('Write it up'))
-    fireEvent.change(brief, { target: { value: '   ' } })
-    fireEvent.click(screen.getByRole('button', { name: /Copy prompt/ }))
-    await new Promise((r) => setTimeout(r, 20))
-    expect(posted).toHaveLength(0)
+    const refusal = vi.spyOn(toast, 'error')
+    try {
+      render(<ReleasePromptModal task={task} onClose={() => {}} />)
+      const brief = await screen.findByLabelText('what to do') as HTMLTextAreaElement
+      await waitFor(() => expect(brief.value).toBe('Write it up'))
+      fireEvent.change(brief, { target: { value: '   ' } })
+      fireEvent.click(screen.getByRole('button', { name: /Copy prompt/ }))
+      await waitFor(() => expect(refusal).toHaveBeenCalledWith('The brief is empty. Write what the agent should do.'))
+      expect(posted).toHaveLength(0)
+    } finally {
+      refusal.mockRestore()
+    }
   })
 
   it('warns when the browser blocks the clipboard: the request is recorded, the prompt is not copied', async () => {

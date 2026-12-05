@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -72,8 +74,217 @@ def test_opencode_run_is_named_by_its_argv() -> None:
     fx = json.loads((FIX / "opencode-run.json").read_text(encoding="utf-8"))
     assert fx["argv"][2] == "run"
     src = (HOOKS / "slightly-parallel-opencode.js").read_text(encoding="utf-8")
-    assert "process.argv[2] === 'run'" in src and "'opencode-run'" in src
+    assert "opencodeRuns(process.argv.slice(2))" in src and "'opencode-run'" in src
     assert "opencode-run" in hookshared.HELPER_KINDS
+
+
+# The plugin, loaded by node in a process whose argv is the one OpenCode's
+# binary has ([runtime, script, …the operator's words]); one message typed in
+# a top-level session (no parent). Prints the JSON the plugin sends capture-cli.
+_OPENCODE_ARGV_DRIVER = r"""
+import { pathToFileURL } from 'node:url'
+const [plugin, words] = process.argv.slice(2)
+process.argv = ['bun', '/$bunfs/root/src/index.js', ...JSON.parse(words)]
+const sent = []
+const $ = (strings, ...values) => ({ quiet: async () => {
+  sent.push(JSON.parse(await values[values.length - 1].text()))
+  return { text: () => '' }
+} })
+const client = { session: {
+  get: async ({ path }) => ({ data: { id: path.id } }),
+  messages: async () => ({ data: [] }),
+  children: async () => ({ data: [] }),
+} }
+const { SlightlyParallelCapture } = await import(pathToFileURL(plugin).href)
+const hooks = await SlightlyParallelCapture({ client, directory: '/tmp/x', $ })
+await hooks['chat.message']({ sessionID: 'ses_e38248c5effeQzUy1aOldkFUcq' },
+  { message: { id: 'msg_1' }, parts: [{ id: 'prt_1', type: 'text', text: 'hello #now' }] })
+console.log(JSON.stringify(sent[0]))
+process.exit(0)
+"""
+
+
+def _opencode_sends(tmp_path: Path, words: list[str]) -> dict:
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not installed")
+    plugin = tmp_path / "plugin.mjs"
+    plugin.write_text((HOOKS / "slightly-parallel-opencode.js").read_text(encoding="utf-8"), encoding="utf-8")
+    driver = tmp_path / "argv.mjs"
+    driver.write_text(_OPENCODE_ARGV_DRIVER, encoding="utf-8")
+    proc = subprocess.run([node, str(driver), str(plugin), json.dumps(words)],
+                          capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+# Every case below was checked with `opencode <words> --help` on OpenCode
+# 1.19.3: it prints run's help when OpenCode reads `run` as the command, the
+# top-level help (or opens the TUI) when it does not.
+
+@pytest.mark.parametrize("words", [
+    [],                                              # opencode
+    ["."],                                           # opencode .
+    ["/work/app"],                                   # opencode /work/app
+    ["--model", "anthropic/claude-sonnet-4"],        # opencode --model x
+    ["-m", "openai/gpt-5", "."],
+    ["--continue"],
+    ["--session", "ses_e38248c5effeQzUy1aOldkFUcq"],
+    ["--prompt", "Work on the task. run it."],
+    # OpenCode opens the TUI for each below: `run` is a flag's value or a folder.
+    ["--session", "run"],                            # --session takes `run`
+    ["--log-level", "run"],
+    ["-c", "-m", "run"],
+    ["--model=run", "."],
+    ["-mrun"],
+    ["-mrun", "run"],                                # -m -r -u -n: n takes `run`
+    ["--log-level", "DEBUG", "--prompt", "run the tests"],
+    ["--", "run"],                                   # after --: the folder ./run
+    ["--print-logs", "--", "run", "x"],
+    ["--pure", "--", "run"],
+    ["-c", "--", "run"],
+    ["--xyz", "run"],                                # an unknown flag takes `run`
+    ["--xyz", "foo", "bar", "run"],
+    ["-x", "run"],
+    ["--no-", "run"],
+    ["-", "run"],
+    ["-c", "run"],                                   # -c/--continue takes `run` before run
+    ["--continue", "run"],
+    ["--fork", "run"],
+    ["--auto", "run"],
+    ["--mini", "run"],
+    ["--mdns", "run"],
+    ["-c", "-c", "run"],
+    ["-cm", "run"],
+    ["-vc", "run"],
+    ["--cors", "a", "b", "run"],                     # --cors (an array) takes every word up to a flag
+    ["--cors=a", "b", "run"],                        # b is the folder
+    ["--print-logs", "x", "run"],                    # x is the folder
+    ["--no-replay", "x", "run"],
+    ["--port", "-1", "x", "run"],
+    ["--pure", "-1", "x", "run"],
+    ["--model", "-x", "run"],                        # -x is a flag, not --model's value; it takes `run`
+    ["--port", "-x", "run"],
+    ["--model", "-", "run"],
+    ["--model", "--", "run"],
+    ["--model", "-1e5", "run"],
+    ["--port", "--1", "run"],
+    ["-m=", "run"],                                  # -m with an attached punctuation mark:
+    ["-s=", "run"],                                  # OpenCode opens the TUI (critic-a, round 2)
+    ["-m.", "run"],
+    ["-m@", "run"],
+    ["-mé", "run"],                                  # a Unicode attached value
+    ["-m ", "run"],                                  # a whitespace attached value
+    ["-m ", "run"],
+    ["-m\t", "run"],
+    ["", "run"],                                     # a bare odd word is a folder
+    [" ", "run"],
+    [" ", "run"],
+    ["Run"],
+    ["run "],
+    [" run"],
+])
+def test_an_interactive_opencode_chat_is_never_a_helper(tmp_path: Path, words: list[str]) -> None:
+    sent = _opencode_sends(tmp_path, words)
+    assert sent["text"] == "hello #now"
+    assert "helper" not in sent and "helper_of" not in sent, (words, sent)
+
+
+def test_the_tui_sps_terminal_starts_is_never_a_helper(tmp_path: Path) -> None:
+    """The commands SP's terminal types for OpenCode (resume a chat, start
+    on a task) open the TUI: the plugin in it marks nothing."""
+    from backend import termlib
+    resume = shlex.split(termlib.resume_command("opencode", "ses_e38248c5effeQzUy1aOldkFUcq"))
+    start = shlex.split(termlib.start_command("opencode", {"id": "tk_12345678", "title": "run it"}, family="bash"))
+    for argv in (resume, start):
+        assert argv[0] == "opencode" and argv[1] != "run", argv
+        sent = _opencode_sends(tmp_path, argv[1:])
+        assert "helper" not in sent and "helper_of" not in sent, (argv, sent)
+
+
+@pytest.mark.parametrize("words", [
+    ["run", "hello there"],                                        # opencode run "…"
+    ["run", "--variant", "high", "hello there"],                   # the recorded fixture
+    ["run", "--model", "anthropic/claude-sonnet-4", "hello there"],
+    ["run", "hello there", "--format", "json"],
+    ["run", "--", "hello there"],                                  # -- after run is run's own
+    # OpenCode runs each below; every word before `run` is a known flag.
+    ["--print-logs", "run", "hello there"],
+    ["--pure", "run"],
+    ["--print-logs", "run"],
+    ["--pure", "--print-logs", "run", "hi"],
+    ["-v", "run"],
+    ["--no-replay", "run"],
+    ["--log-level", "DEBUG", "run", "--model", "x/y", "hello there"],
+    ["--log-level=DEBUG", "run", "hello there"],                   # --flag=value is one word
+    ["--model=", "run"],
+    ["--agent=a", "run"],
+    ["--cors=a", "run"],                                           # --cors only in its = form
+    ["--cors=a", "--pure", "run"],
+    ["-m", "x/y", "--port", "0", "--hostname", "h", "run", "hi"],
+    ["--agent", "a", "run"],
+    ["-s", "x", "run"],
+    ["--prompt", "p", "run"],
+    ["--replay-limit", "5", "run"],
+    ["--mdns-domain", "d", "run"],
+    ["--port", "0", "run"],
+    ["--hostname", "h", "run"],
+    ["--port", "-1", "run"],                                       # a negative number is a value
+    ["--port", "1.5", "run"],
+    ["--port", "-1.5", "run"],
+    ["--model", "-1", "run"],
+    ["--port", "-0", "run"],
+    ["--model", "", "run"],                                        # an odd value in its own word:
+    ["--model", " ", "run"],                                       # OpenCode still runs
+    ["--model", "\t", "run"],
+    ["--model", " ", "run"],
+    ["--model", "é", "run"],
+    ["--model", "\U0001f600", "run"],
+    ["--model", "a b", "run"],
+    ["--model", "−1", "run"],                                 # a Unicode minus is no flag
+    ["--port", "", "run"],
+    ["-s", " ", "run"],
+    ["--model= ", "run"],
+    ["--model=é", "run"],
+    ["--model==", "run"],
+    ["-v", "--print-logs", "-m", "x", "--session", "s", "run", "hi"],
+])
+def test_opencode_run_is_a_helper_with_known_flags_before_and_any_after(tmp_path: Path, words: list[str]) -> None:
+    sent = _opencode_sends(tmp_path, words)
+    assert sent["helper"] == "opencode-run", (words, sent)
+
+
+@pytest.mark.parametrize("words", [
+    # OpenCode runs each, but a word before `run` is outside the known
+    # prefix: no helper, as on base (argv[2] is not `run`). Conservative misses.
+    ["--xyz", "foo", "run", "hello there"],                        # an unknown flag
+    ["--xyz=1", "run", "hello there"],
+    ["-x", "foo", "run"],
+    ["--no-xyz", "run"],
+    ["--no-replay=false", "run"],
+    ["-c", "x", "run"],                                            # -c takes a value before run
+    ["--continue", "x", "run"],
+    ["--fork", "x", "run"],
+    ["-c", "-m", "x", "run"],
+    ["-cm", "x/y", "run", "hi"],                                   # a short-flag group
+    ["-cv", "run"],
+    ["-hv", "run"],
+    ["-mx/y", "run", "hello there"],                               # -m -x=/y to OpenCode
+    ["--cors", "a.com", "--mdns-domain", "d", "run", "hi"],        # a bare --cors
+    ["--cors", "-1", "run"],
+    ["-m", "--pure", "run"],                                       # a value flag before a flag
+    ["--model", "--pure", "run"],
+    ["-m12", "run"],                                               # a short flag with its value attached
+    ["-m-1", "run"],
+    ["-s12", "run"],
+    ["-m=x", "run"],
+    ["-m/x", "run"],
+    ["-m—x", "run"],
+    ["-m\U0001f600", "run"],
+])
+def test_an_opencode_run_spelled_outside_the_known_prefix_is_left_as_on_base(tmp_path: Path, words: list[str]) -> None:
+    sent = _opencode_sends(tmp_path, words)
+    assert "helper" not in sent, (words, sent)
 
 
 # ---------------------------------------------------------------------------
@@ -553,3 +764,75 @@ def test_the_board_lists_operator_chats_and_folds_helpers(tmp_path: Path) -> Non
         # The standup's material: the day's operator chats only.
         mat = client.get("/api/standups/material?project=app&date=2611-01").json()
         assert {c["agent_id"] for c in mat["chats"]} == {"cc-aaaa1111"}
+
+
+def test_helper_backfill_leaves_parent_windows_unread_when_no_parent_needs_guessing(tmp_path, monkeypatch):
+    from backend import helperbackfill
+
+    root = tmp_path / "data"
+    folder = _chat(root, "app", "cc-aaaa1111", "claude-code", "aaaa1111-0", [
+        ("2026-11-01T10:00:00", "plan"),
+    ])
+    first = helperbackfill.backfill(root, claude_root=tmp_path / "claude", codex_dir=tmp_path / "codex")
+    assert first == {"no log": 1}
+    before = (folder / "meta.json").read_bytes()
+    reads = []
+    windows = helperbackfill._windows
+
+    def tracked(path):
+        reads.append(path)
+        return windows(path)
+
+    monkeypatch.setattr(helperbackfill, "_windows", tracked)
+    assert helperbackfill.backfill(root, claude_root=tmp_path / "claude", codex_dir=tmp_path / "codex") == {}
+    assert (folder / "meta.json").read_bytes() == before
+    assert reads == []
+
+
+def test_profile_and_roster_price_helpers_with_the_selected_root(tmp_path):
+    from fastapi.testclient import TestClient
+    from backend import usagelib
+    from backend.server import create_app
+
+    roots = [tmp_path / "one", tmp_path / "two"]
+    for root, rate in zip(roots, (1, 10)):
+        _fleet(root)
+        usage = root / "projects/app/chats/codex-00000001/usage.jsonl"
+        (root / "projects/app/chats/codex-00000002/usage.jsonl").write_bytes(usage.read_bytes())
+        ledger = root / usagelib.USAGE_DIR / usagelib.PRICES_FILE
+        ledger.parent.mkdir(exist_ok=True)
+        ledger.write_text(json.dumps({"at": "2025-01-01", "models": {
+            "gpt-5.5": {"input": rate, "read": rate, "output": rate}}}) + "\n")
+
+    for root, other, expected in [(roots[0], roots[1], 0.0017), (roots[1], roots[0], 0.017),
+                                  (roots[0], roots[1], 0.0017)]:
+        with TestClient(create_app(data_root=root, watch=False)) as client:
+            usagelib.use_prices(other)
+            profile = client.get("/api/agents/cc-aaaa1111/profile").json()
+            assert profile["helpers"][0]["cost_usd"] == expected
+            usagelib.use_prices(other)
+            roster = client.get("/api/agents/profiles?project=app").json()
+            assert roster["profiles"][0]["helpers"][0]["cost_usd"] == expected
+            orphan = next(h for h in roster["orphans"] if h["agent_id"] == "codex-00000002")
+            assert orphan["cost_usd"] == expected
+
+
+def test_profile_price_change_invalidates_the_cached_card(tmp_path):
+    from fastapi.testclient import TestClient
+    from backend import usagelib
+    from backend.server import create_app
+
+    _fleet(tmp_path)
+    ledger = tmp_path / usagelib.USAGE_DIR / usagelib.PRICES_FILE
+    ledger.parent.mkdir(exist_ok=True)
+    with TestClient(create_app(data_root=tmp_path, watch=False)) as client:
+        for url in ("/api/agents/cc-aaaa1111/profile", "/api/agents/profiles?project=app"):
+            before = client.get(url)
+            previous = ledger.read_bytes() if ledger.exists() else b""
+            rate = 10 if previous else 1
+            record = {"at": "2025-01-01", "models": {"gpt-5.5": {"input": rate, "read": rate, "output": rate}}}
+            ledger.write_bytes(previous + json.dumps(record).encode() + b"\n")
+            after = client.get(url, headers={"If-None-Match": before.headers["etag"]})
+            assert after.status_code == 200
+            profile = after.json() if url.endswith("/profile") else after.json()["profiles"][0]
+            assert profile["helpers"][0]["cost_usd"] == round(0.0017 * rate, 4)

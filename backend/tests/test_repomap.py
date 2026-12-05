@@ -3,10 +3,13 @@ the template and the folder, kept in versions."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
-from backend import repomap
+from backend import folderwalk, repomap
 from backend.csvio import append_row
 
 MAP = {
@@ -49,6 +52,39 @@ def test_the_detectors_read_the_repository_with_no_model(client: TestClient, tmp
     assert f["manifests"][0]["declares"]["dependencies"] == ["pillow"] and f["test_folders"] == ["tests"]
 
 
+def test_read_text_limits_the_file_read_to_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / "dump.json"
+    path.write_bytes("é\r\n".encode() + b"x" * 1_000_000)
+    original_open = Path.open
+    reads = []
+
+    @contextmanager
+    def observe_open(self, *args, **kwargs):
+        with original_open(self, *args, **kwargs) as stream:
+            class ObservedRead:
+                def read(self, size=-1):
+                    value = stream.read(size)
+                    reads.append((size, stream.tell()))
+                    return value
+
+            yield ObservedRead()
+
+    with monkeypatch.context() as capture:
+        capture.setattr(Path, "open", observe_open)
+        text = folderwalk.read_text(path, limit=4)
+
+    assert reads == [(4, 4)]
+    assert text == "é\n"
+
+
+def test_walk_reads_dotenv_by_name(tmp_path: Path) -> None:
+    (tmp_path / ".env").write_text("SERVER_URL=http://localhost:8765/${APP_DOTENV_NAME}\n", encoding="utf-8")
+
+    facts = folderwalk.walk(tmp_path, read_files=True)
+    assert facts.env_vars == {"APP_DOTENV_NAME": 1}
+    assert facts.ports == {"8765": 1}
+
+
 def test_a_map_is_checked_against_the_vocabulary_the_template_and_the_folder(client: TestClient, tmp_path) -> None:
     store, repo = _project(client, tmp_path)
     post = lambda m, note="": client.post("/api/map", json={"project": "ALPHA", "agent_id": "cc-m", "map": m, "note": note})
@@ -88,3 +124,18 @@ def test_a_map_is_checked_against_the_vocabulary_the_template_and_the_folder(cli
     from backend import daynumbers
     today = datetime.now().strftime("%y%m-%d")
     assert daynumbers.day(store, "ALPHA", today)["map_versions"] == [1, 2]
+
+
+def test_search_dates_the_map_parts_as_a_day(client: TestClient, tmp_path) -> None:
+    import re
+
+    from backend import searchlib
+
+    store, _repo = _project(client, tmp_path)
+    assert client.post("/api/map", json={"project": "ALPHA", "agent_id": "cc-m", "map": MAP}).status_code == 201
+    at = repomap.current(store, "ALPHA")["at"]
+    parts = [r for r in searchlib.index(store).rows if r.kind == "part"]
+    assert len(parts) == len(MAP["rows"])
+    # YYMM-DD, the shape every other row carries — the map version's own day.
+    assert {r.date for r in parts} == {at[2:4] + at[5:7] + "-" + at[8:10]}
+    assert all(re.fullmatch(r"\d{4}-\d{2}", r.date) for r in parts)

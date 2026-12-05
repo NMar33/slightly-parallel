@@ -177,7 +177,7 @@ export default function CalendarMonthPage({ projectCode, embedded, views, onView
       {cal.isError && <ErrorBanner title={t('Could not read the calendar')} hideDismiss />}
 
       {data && (
-        <div className="flex gap-12 min-w-0 items-start">
+        <div className="dash-month-layout flex gap-12 min-w-0 items-start">
           {railOpen && !sel && (
             <aside className="w-[180px] shrink-0 flex flex-col gap-4 rounded-card border border-border-subtle bg-surface p-8 max-h-[calc(100vh-220px)] overflow-y-auto" aria-label={t('Undated tasks')}>
               <div className="flex items-baseline gap-6"><span className={LABEL}>{t('undated')}</span><span className="text-10 font-mono text-tertiary tabular">{undated.length}</span></div>

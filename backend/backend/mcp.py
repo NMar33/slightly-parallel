@@ -20,21 +20,25 @@ which is exactly what /api/whoami needs.
 from __future__ import annotations
 
 import base64
+import hashlib
+import http.client
 import json
 import os
 import pathlib
 import re
+import secrets
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 from . import __version__, mcp_args
 # This process's parents: the capture hook reads them the same way, and the
 # two find each other by the tool process they share (hookshared.py).
-from .hookshared import ancestors
+from .hookshared import ancestors, parse_target
 from .server_address import loopback_url
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -78,19 +82,24 @@ def codex_thread(params: Any) -> str:
 # Every tool, in one line each. The one list: the server's refusal, the
 # schema (`tools`), the Info page and the docs all read this, and a test
 # holds it equal to what tool_defs() really serves.
+OPTIONAL_TOOLS = {"my_role": "Read this chat’s current role."}
 TOOLS: dict[str, str] = {
     "write_entry": "Create an entry: what it holds and its lens's columns, by name.",
     "update_entry": "Change an entry's lifecycle fields or its text.",
     "tasks": "The open board of a project.",
+    "easy_tasks": "List a project’s available #easy tasks.",
+    "easy_take": "Claim an available #easy task for this chat.",
+    "propose_changes": "Put one batch of task changes before the operator for #sudo approval.",
+    "task_due": "Use the current operator message’s #due grant for one batch of scheduling changes.",
     "task_update": "Edit a task. Status is the operator's.",
     "task_report": "Say a task is done, in your opinion.",
     "task_commits": "Link commits that have no Task: line to the task they were made for.",
     "task_move": "Move a task to another of this chat's projects, keeping its id (task level 3).",
     "task_done": "After #done: what the operator's #done moved, and each task's stretch of the chat; with proposals, offers next tasks.",
     "next_tasks": "After the operator answered the next tasks offered at #done: make the ones they chose by number.",
-    "undo_find": "After #undo: the operator's request and the entries it could mean, numbered.",
+    "undo_find": "After #undo: the numbered reverse proposal or candidates for the operator to archive.",
     "undo_propose": "Send the entries the operator chose to archive; answers the confirmation to show.",
-    "undo_apply": "After #undo-yes: archive the confirmed entries. Refused without the operator's #undo-yes.",
+    "undo_apply": "After #undo-yes: apply the confirmed reverse proposal or archive the confirmed entries.",
     "undo_restore": "Bring back one entry archived with #undo.",
     "task_evidence_ask": "After #evidence: the operator's instructions for this task.",
     "task_evidence": "Attach evidence to a task.",
@@ -104,7 +113,6 @@ TOOLS: dict[str, str] = {
     "pins": "The messages the operator pinned (or carried, or kept to fork later), each whole: this chat's or the project's.",
     "carry_brief": "After #carry-brief: the brief of the message, given back after a compaction instead of it.",
     "publish_write": "After the operator's #publish: write the card — text if asked, context, and what belongs to it (tasks, commits, files, images, links, notes).",
-    "publish_attach": "The older name of publish_write, for attachments only; it forwards there.",
     "entrypoints": "The project's entry points: the topics the operator comes back to, with their ways in.",
     "entrypoint_stop": "One line of where a topic stopped: at #done for a task of the topic.",
     "entrypoint_way": "Add a way in to a topic (a page, a site, an app, a file …), or change one an agent wrote.",
@@ -141,9 +149,32 @@ TOOLS: dict[str, str] = {
 }
 
 
-# The server is on this computer: an HTTP_PROXY in the agent's environment
-# sent the calls to the proxy, which cannot reach 127.0.0.1 here.
-_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+class _ConnectFailure(OSError):
+    """The request could not start sending because the connection failed."""
+
+
+class _DirectHandler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
+    def do_open(self, http_class, req, **http_conn_args):
+        # urllib wraps request() errors but raises getresponse() errors directly.
+        # Mark the connection phase itself so either kind of error can be classified.
+        def connection(host, **kwargs):
+            conn = http_class(host, **kwargs)
+            connect = conn.connect
+
+            def guarded_connect():
+                try:
+                    connect()
+                except OSError as exc:
+                    raise _ConnectFailure(str(exc)) from exc
+
+            conn.connect = guarded_connect
+            return conn
+
+        return super().do_open(connection, req, **http_conn_args)
+
+
+# A proxy from the environment cannot reach the server on this machine.
+_DIRECT = urllib.request.build_opener(urllib.request.ProxyHandler({}), _DirectHandler())
 
 API_REQUEST_TIMEOUT_S = 30
 
@@ -152,11 +183,52 @@ class ApiError(RuntimeError):
     """An HTTP call that failed, carrying the server's own explanation."""
 
 
+class UncertainWrite(ApiError):
+    """The server did not answer a write that may already have landed."""
+
+
+def _numbered(reasons: Any) -> str:
+    """Two reasons or more as numbered lines (refusals.py): the agent fixes
+    them all before it sends again. One reason, or a server that sends none:
+    "" — the ``detail`` reads as it always has."""
+    if not isinstance(reasons, list) or len(reasons) < 2:
+        return ""
+    lines = []
+    for n, r in enumerate(reasons, 1):
+        if not isinstance(r, dict):
+            return ""
+        reason, instead = str(r.get("reason") or ""), str(r.get("instead") or "")
+        lines.append(f"{n}. {reason} — {instead}" if instead else f"{n}. {reason}")
+    return f"{len(lines)} reasons, fix them all before sending again:\n" + "\n".join(lines)
+
+
+def _refusal(lines: list[str]) -> ApiError:
+    """The translator's own refusal, every reason in it: one line as it
+    always read, two or more numbered as the server's (``_numbered``)."""
+    return ApiError(lines[0] if len(lines) == 1 else _numbered([{"reason": line} for line in lines]))
+
+
+def _refuse_all(lines: list[str]) -> None:
+    """Raise ``_refusal`` when there is any line."""
+    if lines:
+        raise _refusal(lines)
+
+
 class Api:
     """The thinnest possible client for the one write authority."""
 
     def __init__(self, base: str):
         self.base = base.rstrip("/")
+
+    def _transport_error(self, method: str, exc: Exception) -> ApiError:
+        reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+        if isinstance(reason, _ConnectFailure) or not isinstance(reason, BaseException):
+            return ApiError(f"cannot reach the Slightly Parallel server at {self.base} — is it running? ({reason})")
+        message = (f"No answer in {API_REQUEST_TIMEOUT_S} s." if isinstance(reason, TimeoutError)
+                   else f"No answer from the Slightly Parallel server at {self.base}.")
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            return UncertainWrite(message + " The write may have happened. Check before retrying.")
+        return ApiError(message)
 
     def _call(self, method: str, path: str, body: dict | None = None) -> Any:
         url = self.base + path
@@ -172,22 +244,23 @@ class Api:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             try:
-                detail = json.loads(exc.read().decode("utf-8")).get("detail", "")
+                answer = json.loads(exc.read().decode("utf-8"))
+                detail = answer.get("detail", "")
+                reasons = answer.get("reasons")
+            except (OSError, http.client.HTTPException) as transport:
+                raise self._transport_error(method, transport) from None
             except Exception:  # noqa: BLE001 — the body is best-effort
-                detail = ""
-            raise ApiError(f"{exc.code}: {detail or exc.reason}") from None
-        except (urllib.error.URLError, TimeoutError) as exc:
-            raise ApiError(
-                f"cannot reach the Slightly Parallel server at {self.base} — is it running? ({exc})"
-            ) from None
+                detail, reasons = "", None
+            raise ApiError(f"{exc.code}: {_numbered(reasons) or detail or exc.reason}") from None
+        except (OSError, http.client.HTTPException) as exc:
+            raise self._transport_error(method, exc) from None
         try:
             return json.loads(raw.decode("utf-8"))
         except ValueError:
-            # Something answers on the port and it is not Slightly Parallel (or not yet):
-            # a failed call like any other, which ensure() waits out.
-            raise ApiError(
-                f"{self.base}{path} did not answer in JSON — is it the Slightly Parallel server?"
-            ) from None
+            message = f"{self.base}{path} did not answer in JSON — is it the Slightly Parallel server?"
+            if method in ("POST", "PUT", "PATCH", "DELETE"):
+                raise UncertainWrite(message + " The write may have happened.") from None
+            raise ApiError(message) from None
 
     def get(self, path: str) -> Any:
         return self._call("GET", path)
@@ -204,15 +277,23 @@ def _list(args: dict, key: str) -> list[str]:
         return []
     if isinstance(raw, str):
         return [raw]
-    if not isinstance(raw, list):
+    if not isinstance(raw, list) or any(not isinstance(item, str) for item in raw):
         raise ApiError(f"{key} is a list of strings")
-    return [str(x) for x in raw]
+    return raw
+
+
+def _text(args: dict, key: str, *, required: bool = False, default: str = "") -> str:
+    """Read text after the tool schema has checked the argument's type."""
+    value = args.get(key) or default
+    if not value and required:
+        raise ApiError(f"{key} is required")
+    return value
 
 
 def _id(args: dict) -> str:
     """The entry a tool names, safe inside a path: an id with a slash or a
     question mark in it must not become another endpoint."""
-    raw = str(args.get("id") or "").strip()
+    raw = _text(args, "id").strip()
     if not raw:
         raise ApiError("id is required")
     return urllib.parse.quote(raw, safe="")
@@ -226,117 +307,182 @@ REPEAT_WHERE = " The answer's `where` says where it went: repeat it in your repl
 
 
 #: The ``project`` argument of the tools that read one project.
-PROJECT_READ = "a project code; leave it out for this chat's project"
+PROJECT_READ = "a project code; leave it out for this chat's home"
 #: Each project tool's ``project``, where it says more than PROJECT_READ.
 _PROJECT_ARG_OF = {
+    "task_move": "required destination project code",
     **dict.fromkeys(("write_entry", "core_new", "note_write", "map_write", "architecture_page",
                      "scan_material", "map_material", "architecture_material"), PROJECT_ARG),
     "usage": "a project code, or all",
 }
 
 
-def _with_project(defs: list[dict]) -> list[dict]:
+def _with_common_arguments(defs: list[dict]) -> list[dict]:
     """The tools of mcp_args.PROJECT_TOOLS get their top-level ``project``
-    from the table, and say where it goes; no other tool has one."""
+    from the table. A write that supports a durable retry ID exposes it here."""
     for tool in defs:
         props = tool["inputSchema"].setdefault("properties", {})
         props.pop("project", None)
         if tool["name"] in mcp_args.PROJECT_TOOLS:
             props["project"] = {"type": "string", "description": (
                 _PROJECT_ARG_OF.get(tool["name"], PROJECT_READ) + "; " + mcp_args.PROJECT_TOP)}
+        if tool["name"] in mcp_args.WRITE_KEY_TOOLS:
+            props["request_id"] = {"type": "string", "minLength": 1, "maxLength": mcp_args.REQUEST_ID_MAX, "description": (
+                "Use a new ID for each intended write. Keep the same ID when retrying that write.")}
     return defs
 
 
-def _read_project(args: dict) -> str:
-    """The ``project`` a reading tool names, or "" for this chat's own."""
-    raw = args.get("project")
-    if raw is None or raw == "":
+def _write_key(args: dict) -> dict:
+    return {"request_id": args["request_id"]} if "request_id" in args else {}
+
+
+def _project_arg(args: dict) -> str:
+    """The explicit project code, or an empty string when omitted."""
+    project = args.get("project")
+    if project is None:
         return ""
-    if not isinstance(raw, str):
+    if not isinstance(project, str):
         raise ApiError("project is one project code, as text")
-    return raw.strip()
+    return project.strip()
 
 
-def _target(args: dict, who: dict) -> str:
-    """The project a create goes to: the one named, else the chat's home.
-    The server checks that it is one of the chat's projects."""
-    raw = args.get("project")
-    if raw is None or raw == "":
-        return str(who.get("home") or who.get("project") or "")
-    if not isinstance(raw, str):
-        raise ApiError("project is one project code, as text")
-    return raw.strip()
+def _message_ref(raw: Any) -> tuple[str, str]:
+    target = raw.strip() if isinstance(raw, str) else ""
+    parsed = parse_target(target)
+    if parsed is None:
+        raise ApiError("message is <agent_id>#<turn> or <agent_id>#<turn>/reply")
+    return target, parsed[0]
 
 
-def _only_its_arguments(name: str, args: dict) -> None:
-    """A top-level argument the tool does not take is refused in one line
-    with the ones it takes (mcp_args.TOOL_ARGS), never dropped: a project
-    sent to a tool that has none was read as this chat's project."""
+def _argument_problems(name: str, args: dict) -> list[str]:
+    """A top-level argument the tool does not take is refused with the ones
+    it takes (mcp_args.TOOL_ARGS), never dropped: a project sent to a tool
+    that has none was read as this chat's project. Stamped names, the other
+    arguments and identity inside the objects each give a line, all at once
+    (tk_90c1ba5f)."""
+    if name == "publish_attach":
+        return ["use publish_write {id, images?, links?}"]
     if name not in mcp_args.TOOL_ARGS:
-        return  # the unknown tool's own refusal says so
+        return []  # the unknown tool's own refusal says so
+    out: list[str] = []
     takes = mcp_args.accepts(name)
     # A null is no value: some clients echo every optional key as null.
     extra = sorted(k for k in args if k not in takes and args[k] is not None)
-    if not extra:
-        _nested_identity(name, args)
-        return
     stamped = [k for k in extra if k in mcp_args.STAMPED]
     if stamped:
-        raise ApiError(mcp_args.stamped_refusal(stamped))
+        out.append(mcp_args.stamped_refusal(stamped))
+    rest = [k for k in extra if k not in mcp_args.STAMPED]
+    for key in rest[:]:
+        shape = mcp_args.LEGACY_ARGUMENTS.get((name, key))
+        if shape:
+            out.append(f"{name} takes no argument {key} — use {shape}")
+            rest.remove(key)
     listed = ", ".join(sorted(takes)) or "nothing"
-    if name == "project" and extra == ["code"]:
+    if name == "project" and rest == ["code"]:
         # Its old name for the same value (tk_0b8a32d2): one name everywhere.
-        raise ApiError(f'project takes the code as project, not code: {{"project":"{args["code"]}"}}')
-    if extra == ["project"]:
-        raise ApiError(f"{name} takes no project: it works in this chat's project; it takes: {listed}")
-    raise ApiError(f"{name} takes no argument {', '.join(extra)} — it takes: {listed}")
+        out.append(f'project takes the code as project, not code: {{"project":"{args["code"]}"}}')
+    elif rest == ["project"]:
+        out.append(f"{name} takes no project: it works in this chat's home; it takes: {listed}")
+    elif rest:
+        out.append(f"{name} takes no argument {', '.join(rest)} — it takes: {listed}")
+    return out + _nested_identity(name, {k: v for k, v in args.items() if k not in extra})
 
 
-def _nested_identity(name: str, args: dict) -> None:
+_JSON_TYPES = {str: "string", list: "array", dict: "object", bool: "boolean",
+               int: "integer", float: "number", type(None): "null"}
+_TYPE_LABELS = {"string": "text", "array": "a list", "object": "an object",
+                "boolean": "a boolean", "integer": "an integer", "number": "a number", "null": "null"}
+_SINGLE_ITEM_LISTS = frozenset({
+    ("undo_propose", "ids"), ("core_new", "anchors"), ("task_commits", "shas"), ("usage_prices_write", "sources"),
+})
+
+
+def _shape_problems(field: str, value: Any, schema: dict) -> list[str]:
+    expected = schema.get("type")
+    if not expected:
+        return []
+    allowed = [expected] if isinstance(expected, str) else expected
+    actual = _JSON_TYPES.get(type(value), type(value).__name__)
+    if actual not in allowed and not (actual == "integer" and "number" in allowed):
+        label = ("one project code, as text" if field == "project"
+                 else " or ".join(_TYPE_LABELS[kind] for kind in allowed))
+        return [f"{field} is {label}, not {_TYPE_LABELS.get(actual, actual)}"]
+    if actual == "array" and (items := schema.get("items")):
+        return [problem for i, item in enumerate(value) for problem in _shape_problems(f"{field}[{i}]", item, items)]
+    if actual == "object":
+        required = schema.get("required", ())
+        properties = schema.get("properties", {})
+        return [problem for key, item in value.items() if key in properties and (item is not None or key in required)
+                for problem in _shape_problems(f"{field}.{key}" if field else key, item, properties[key])]
+    return []
+
+
+def _argument_schema(tool: dict) -> dict:
+    """Use the advertised schema with the translator's existing input shortcuts."""
+    name, schema = tool["name"], tool["inputSchema"]
+    properties = dict(schema.get("properties", {}))
+    for field, spec in properties.items():
+        if (name, field) in _SINGLE_ITEM_LISTS:
+            properties[field] = {**spec, "type": ["array", "string"]}
+        if (name, field) == ("publish_write", "files"):
+            properties[field] = {**spec, "items": {**spec["items"], "type": ["object", "string"]}}
+        if (name, field) == ("task_done", "proposals"):
+            # The server parses encoded lists and accepts title-only items.
+            properties[field] = {
+                **spec, "type": ["array", "string"],
+                "items": {**spec["items"], "type": ["object", "string"]},
+            }
+    return {**schema, "properties": properties}
+
+
+def _nested_identity(name: str, args: dict) -> list[str]:
     """Identity inside an object a tool carries (an evidence item, a map row,
     a way in, an image …) is refused by name, as at the top level: it was
     dropped there without a word (tk_0b8a32d2). ``fields`` and ``changes``
     have their own refusals (_not_stamped, _one_project). The one reading
-    is mcp_args.nested_identity; the server's gate asks it too."""
+    is mcp_args.nested_identities; the server's gate asks it too. Every hit
+    is a line."""
     skip = ("fields", "changes") if name in ("write_entry", "update_entry") else ()
-    hit = mcp_args.nested_identity(args, skip)
-    if hit is None:
-        return
-    key, where = hit
-    if key != "project":
-        raise ApiError(f"{mcp_args.stamped_refusal([key])} (inside {where})")
-    if name in mcp_args.PROJECT_TOOLS:
-        raise ApiError(f"put project next to the other arguments, not inside {where}")
-    raise ApiError(f"{name} takes no project, inside {where} either")
+    out: list[str] = []
+    for where, keys in mcp_args.nested_by_object(args, skip, allow_change_from=name == "propose_changes"):
+        stamped = [k for k in keys if k != "project"]
+        if stamped:
+            out.append(f"{mcp_args.stamped_refusal(stamped)} (inside {where})")
+        if "project" not in keys:
+            continue
+        if name in mcp_args.PROJECT_TOOLS:
+            out.append(f"put project next to the other arguments, not inside {where}")
+        else:
+            out.append(f"{name} takes no project, inside {where} either")
+    return out
 
 
-def _not_stamped(given: dict) -> None:
+def _not_stamped(given: dict) -> list[str]:
     """Identity inside ``fields`` or ``changes`` is refused: it was written
-    over in silence (tk_0b8a32d2)."""
+    over in silence (tk_0b8a32d2). The line, or none."""
     stamped = sorted(k for k in given if k in mcp_args.STAMPED)
-    if stamped:
-        raise ApiError(mcp_args.stamped_refusal(stamped))
+    return [mcp_args.stamped_refusal(stamped)] if stamped else []
 
 
-def _one_project(lens: str, args: dict) -> dict:
-    """write_entry's ``fields`` without a project: the project has one place,
-    next to ``lens`` (tk_0b8a32d2). A project only inside ``fields`` is refused
-    with that shape, two different ones with both; the same one twice is
-    taken once. The stamp used to write over a ``fields.project`` without a
-    word, so the entry landed in a project the call did not name."""
+def _one_project(lens: str, args: dict) -> tuple[dict, list[str]]:
+    """write_entry's ``fields`` without a project, and the refusals: the
+    project has one place, next to ``lens`` (tk_0b8a32d2). A project only
+    inside ``fields`` is refused with that shape, two different ones with
+    both; the same one twice is taken once. The stamp used to write over a
+    ``fields.project`` without a word, so the entry landed in a project the
+    call did not name."""
     fields = dict(args.get("fields") or {})
-    _not_stamped(fields)
+    out = _not_stamped(fields)
     inner = fields.pop("project", None)
     if inner is None or inner == "":
-        return fields
+        return fields, out
     top = args.get("project")
     if top is None or top == "":
-        raise ApiError("put project next to lens, not inside fields: "
-                       + mcp_args.project_shape(lens, str(inner)))
-    if not isinstance(inner, str) or not isinstance(top, str) or inner.strip() != top.strip():
-        raise ApiError(f"project is given twice and differs: {top!r} next to lens, {inner!r} inside fields; "
-                       "send it once, next to lens: " + mcp_args.project_shape(lens, str(top)))
-    return fields
+        out.append("put project next to lens, not inside fields: " + mcp_args.project_shape(lens, str(inner)))
+    elif not isinstance(inner, str) or not isinstance(top, str) or inner.strip() != top.strip():
+        out.append(f"project is given twice and differs: {top!r} next to lens, {inner!r} inside fields; "
+                   "send it once, next to lens: " + mcp_args.project_shape(lens, str(top)))
+    return fields, out
 
 
 def where_of(result: Any, project: str) -> str:
@@ -361,6 +507,8 @@ def _with_where(result: Any, project: str) -> Any:
 class Translator:
     """Tools, resources and prompts over a fetched contract + identity."""
 
+    _argument_schemas: dict[str, dict] | None = None
+
     def __init__(self, api: Api, cwd: str):
         self.api = api
         self.cwd = cwd
@@ -371,6 +519,7 @@ class Translator:
         # of the call being answered (codex_thread): set per request by handle().
         self.client = ""
         self.thread = ""
+        self._uncertain_writes: dict[tuple[str, str, str, str], tuple[str, dict[str, Any]]] = {}
         try:
             self._load_schema()
         except ApiError:
@@ -428,19 +577,79 @@ class Translator:
         pids = ",".join(str(p) for p in ancestors())
         return self.api.get(f"/api/whoami?cwd={q}" + (f"&pids={pids}" if pids else ""))
 
-    def _stamp(self, args: dict | None = None) -> dict:
+    def _approval_identity(self) -> dict[str, str]:
+        who = self.identity()
+        identity = {"agent_id": str(who["agent_id"])}
+        if who.get("identity_source") in ("process", "thread") and who.get("project") and who.get("session_id"):
+            identity.update(chat_project=str(who["project"]), session_id=str(who["session_id"]))
+        return identity
+
+    def _target(self, args: dict, who: dict | None = None) -> str:
+        """Use the named project or the chat's membership home."""
+        project = _project_arg(args)
+        if project:
+            return project
+        if who is None:
+            who = self.identity()
+        return str(who.get("home") or who.get("project") or "")
+
+    def _stamp(self, args: dict | None = None, *, who: dict | None = None) -> dict:
         """agent_id / project / date / time — stamped, never asked of the
         model: whatever it sends under these names is written over. The
         project is the tool's own ``project`` argument, else the home."""
         import time as _time
-        who = self.identity()
+        if who is None:
+            who = self.identity()
         now = _time.localtime()
         return {
-            "project": _target(args or {}, who),
+            "project": self._target(args or {}, who),
             "agent_id": who["agent_id"],
             "created_date": f"{now.tm_year % 100:02d}{now.tm_mon:02d}-{now.tm_mday:02d}",
             "created_time": f"{now.tm_hour:02d}:{now.tm_min:02d}",
         }
+
+    def _post_intent(self, path: str, body: dict, who: dict, *, legacy_key: bool = False,
+                     preserve_legacy: bool = False) -> Any:
+        supplied = body.get("request_id")
+        if "request_id" in body and not mcp_args.valid_request_id(supplied):
+            raise ApiError(mcp_args.REQUEST_ID_RULE)
+        capabilities = self.schema or {}
+        if not capabilities.get("retry_write_keys"):
+            if supplied and not legacy_key:
+                raise ApiError("This server does not support request_id for this write.")
+            return self.api.post(path, body)
+        automatic = supplied is None
+        if automatic and not capabilities.get("automatic_retry_keys"):
+            return self.api.post(path, body)
+
+        # Shared-parent and folder matches are guesses, so two callers can
+        # look the same. Only remember a blind retry for an identified chat.
+        agent, session = str(who.get("agent_id") or ""), str(who.get("session_id") or "")
+        memo = None
+        if agent and session and who.get("identity_source") in ("process", "thread"):
+            content = {k: v for k, v in body.items() if k not in ("request_id", "created_date", "created_time")}
+            digest = hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
+            memo = (agent, session, path, digest)
+        prior = self._uncertain_writes.get(memo) if memo is not None else None
+        matched = prior if prior is not None and (not supplied or supplied == prior[0]) else None
+        key = supplied or (matched[0] if matched else secrets.token_hex(16))
+        stamps = {k: body[k] for k in ("created_date", "created_time") if k in body}
+        if matched:
+            stamps = matched[1]
+        posted = {**body, **stamps, "request_id": key}
+        if automatic and preserve_legacy:
+            posted[mcp_args.AUTOMATIC_REQUEST] = True
+        try:
+            answer = self.api.post(path, posted)
+        except UncertainWrite as exc:
+            if memo is not None and (prior is None or matched is not None):
+                self._uncertain_writes[memo] = key, stamps
+            raise UncertainWrite(f"{exc} Keep request_id {key!r} when retrying this write.") from None
+        # A later refusal or failed connection cannot establish what happened
+        # to the first request. Retire a remembered key when it answers.
+        if memo is not None and matched is not None:
+            self._uncertain_writes.pop(memo, None)
+        return answer
 
     def _material_query(self, who: dict, project: str) -> str:
         """The query of a scan's, map's or architecture page's material: the
@@ -451,20 +660,26 @@ class Translator:
     # -- client-side gate: the typo dies before a request exists -----------
 
     def _check_vocab(self, lens: str, payload: dict) -> None:
+        _refuse_all(self._vocab_problems(lens, payload))
+
+    def _vocab_problems(self, lens: str, payload: dict) -> list[str]:
+        """Every field outside its vocabulary, one line each."""
+        out: list[str] = []
         for field, allowed in self.vocab.get(lens, {}).items():
             v = payload.get(field)
             if isinstance(v, (list, dict, bool)):
                 # str(["agent"]) is "['agent']": refused with a list that
                 # names "agent" as allowed. Say the shape instead.
-                raise ApiError(
+                out.append(
                     f"{lens}.{field} is one text value, not {type(v).__name__} — "
                     f"use one of: {', '.join(allowed)}"
                 )
-            if v not in (None, "") and str(v) not in allowed:
-                raise ApiError(
+            elif v not in (None, "") and str(v) not in allowed:
+                out.append(
                     f"{lens}.{field} {v!r} is not a known value — "
                     f"use one of: {', '.join(allowed)}"
                 )
+        return out
 
     # The lenses an agent writes most, each with the names it holds.
     _DIGEST_LENSES = ("scan", "file", "decision", "problem", "standup", "task")
@@ -479,17 +694,22 @@ class Translator:
 
     def _check_names(self, lens: str, spec: dict, payload: dict) -> None:
         """A field the lens does not have dies here, with the ones it has."""
+        _refuse_all(self._name_problems(lens, spec, payload))
+
+    def _name_problems(self, lens: str, spec: dict, payload: dict) -> list[str]:
         known = set(spec.get("fields") or {}) | {"project", "agent_id", "created_date",
                                                  "created_time", "paths", "changes", "checked"}
-        unknown = sorted(k for k in payload if k not in known)
+        # A stamped name has its own refusal (_not_stamped), not this one.
+        unknown = sorted(k for k in payload if k not in known and k not in mcp_args.STAMPED)
         if unknown and self._refresh(lens):
-            return self._check_names(lens, self.lenses.get(lens) or spec, payload)
-        if unknown:
-            raise ApiError(
-                f"{lens} has no field {', '.join(unknown)} — it holds: "
-                f"{', '.join(spec.get('text_fields') or [])}; columns: "
-                f"{', '.join(sorted(k for k in (spec.get('fields') or {}) if k not in (spec.get('text_fields') or [])))}"
-            )
+            return self._name_problems(lens, self.lenses.get(lens) or spec, payload)
+        if not unknown:
+            return []
+        return [
+            f"{lens} has no field {', '.join(unknown)} — it holds: "
+            f"{', '.join(spec.get('text_fields') or [])}; columns: "
+            f"{', '.join(sorted(k for k in (spec.get('fields') or {}) if k not in (spec.get('text_fields') or [])))}"
+        ]
 
     @staticmethod
     def _by_name(result: Any) -> Any:
@@ -502,6 +722,9 @@ class Translator:
 
     def tool_defs(self) -> list[dict]:
         self.ensure()
+        return self._tool_definitions()
+
+    def _tool_definitions(self) -> list[dict]:
         arch = (self.schema or {}).get("architecture") or {}
         ARCH_TYPES = [t for types in (arch.get("groups") or {}).values() for t in types]
         ARCH_OPS = arch.get("ops") or ["add", "change", "remove"]
@@ -510,17 +733,17 @@ class Translator:
         # picker never offers a lens the server refuses.
         lens_names = sorted(n for n, l in self.lenses.items() if l.get("agent_write", True))
         mutable = sorted(n for n, l in self.lenses.items()
-                         if l["mutable"] and l.get("agent_update", l.get("agent_write", True)))
+                         if l.get("mutable") and l.get("agent_update", l.get("agent_write", True)))
         task_status = self.vocab.get("task", {}).get("status", [])
         evidence_max = ((self.schema or {}).get("limits") or {}).get("evidence_items", 8)
-        return _with_project([
+        tools = _with_common_arguments([
             {"name": "write_entry",
              "description": (
                  "Create one Slightly Parallel entry. Put everything in `fields`, by name: "
                  "what the entry holds and the columns of its lens. Identity "
                  "(agent id, date, time) is stamped from this session; "
                  "do not send it. An unknown field is refused by name. The same "
-                 "entry written twice is one entry. " + mcp_args.PROJECT_PLACE + " What each lens holds: "
+                 "request_id identifies a retry of the same write. " + mcp_args.PROJECT_PLACE + " What each lens holds: "
                  + self._lens_digest() + " The rest: sp://schema." + REPEAT_WHERE),
              "inputSchema": {
                  "type": "object",
@@ -576,18 +799,56 @@ class Translator:
                  },
                  "required": ["id", "request_id", "body"],
              }},
+            {"name": "easy_tasks",
+             "description": (
+                 "List unfinished, unclaimed #easy tasks. A task marked #think stays with the operator. "
+                 "Use the list to answer what work can proceed without the operator."),
+             "inputSchema": {"type": "object", "properties": {}}},
+            {"name": "propose_changes",
+             "description": (
+                 "Propose one batch of operator task edits. Show the operator the numbered proposal. "
+                 "Only their next message in this chat can approve it with #sudo. "
+                 "This tool never applies the proposed edits."),
+             "inputSchema": {"type": "object", "properties": {
+                 "changes": {"type": "array", "minItems": 1, "items": {
+                     "type": "object", "additionalProperties": False,
+                     "properties": {
+                         "task": {"type": "string", "description": "Task ID"},
+                         "field": {"type": "string", "enum": [
+                             "projects", "status", "lane", "assignee", "priority", "due_date", "resurface_on",
+                             "resurface_to", "resurface_every_days", "today_on", "sprint_id", "archive",
+                         ]},
+                         "from": {"type": ["string", "boolean"]},
+                         "to": {"type": ["string", "boolean"]},
+                         "reason": {"type": "string"},
+                     }, "required": ["task", "field", "from", "to", "reason"],
+                 }},
+             }, "required": ["changes"]}},
+            {"name": "easy_take",
+             "description": (
+                 "Claim an available #easy task for this chat after the operator asks for it, "
+                 "including under a standing instruction to take easy work. If another chat claimed it, "
+                 "the refusal names that chat. Retrying your own claim returns the same claim."),
+             "inputSchema": {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}},
             {"name": "task_report",
              "description": (
                  "Report a task done, in your opinion. Never moves it to done: "
                  "with auto-manage it lands in review for the operator's "
                  "verdict; otherwise only a badge appears. The response says "
-                 "whether evidence is wanted and carries the instructions."),
+                 "whether evidence is wanted and carries the instructions. The report becomes a task note "
+                 "in Handovers. Use handover to describe the outcome, its limits, evidence and questions."),
              "inputSchema": {
                  "type": "object",
                  "properties": {
                      "id": {"type": "string"},
                      "summary": {"type": "string",
                                  "description": "one line: what shipped"},
+                     "handover": {"type": "object", "properties": {
+                         "done": {"type": "string", "description": "What shipped and how it works"},
+                         "not_promised": {"type": "string", "description": "Work outside this handover"},
+                         "evidence": {"type": "string", "description": "Proof such as test results and commit references"},
+                         "questions": {"type": "string", "description": "Questions for the operator"},
+                     }, "additionalProperties": False},
                  },
                  "required": ["id", "summary"],
              }},
@@ -616,9 +877,8 @@ class Translator:
                  "type": "object",
                  "properties": {
                      "id": {"type": "string", "description": "the task"},
-                     "to": {"type": "string", "description": "the project code it moves to"},
                  },
-                 "required": ["id", "to"],
+                 "required": ["id", "project"],
              }},
             {"name": "task_done",
              "description": (
@@ -700,12 +960,12 @@ class Translator:
                  "message — what it says and the context needed to understand it once the chat is "
                  "compacted (who asked, what for, what was decided), a few sentences, at most 4000 "
                  "characters. After the next compaction it is given back to you instead of the message. "
-                 "`message` is <agent_id>#<turn> (or …/reply) as the notice names it; or `turn`, a turn "
-                 "of this chat. Only a message of this chat: another chat's, a branch's parent included, "
+                 "`message` is <agent_id>#<turn> (or …/reply), as the notice names it. "
+                 "Only a message of this chat: another chat's, a branch's parent included, "
                  "is refused. Writing it again replaces it."),
              "inputSchema": {"type": "object", "properties": {
-                 "message": {"type": "string"}, "turn": {"type": "integer"}, "text": {"type": "string"}},
-                 "required": ["text"]}},
+                 "message": {"type": "string"}, "text": {"type": "string"}},
+                 "required": ["message", "text"]}},
             {"name": "core_new",
              "description": (
                  "After the operator's #core-new: a new core. `name` is short (at most 60 "
@@ -744,11 +1004,11 @@ class Translator:
             {"name": "core_attach",
              "description": (
                  "After #core in a message: attach that message to the matching core "
-                 "(`turn`: the message's turn number), and this chat's task when it has one "
+                 "(`message`: <agent_id>#<turn> or <agent_id>#<turn>/reply in this chat), and this chat's task when it has one "
                  "(`task_id`). A thing attached twice is attached once."),
              "inputSchema": {
                  "type": "object",
-                 "properties": {"id": {"type": "string"}, "turn": {"type": "integer"},
+                 "properties": {"id": {"type": "string"}, "message": {"type": "string"},
                                 "task_id": {"type": "string"}, "note": {"type": "string"}},
                  "required": ["id"],
              }},
@@ -893,28 +1153,6 @@ class Translator:
                          "properties": {"title": {"type": "string"}, "url": {"type": "string"}},
                          "required": ["url"]}},
                      "merge": {"type": "string", "description": "pu_… of a card this chat made about the same thing, folded into this one"},
-                 },
-                 "required": ["id"]}},
-            {"name": "publish_attach",
-             "description": (
-                 "The older name of publish_write, kept for chats that know it: attaches images "
-                 "(`path` on this machine, or `data_base64`), links, files, tasks, notes and commits to "
-                 "the card. Prefer publish_write, which also writes the card's text and context."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string"},
-                     "images": {"type": "array", "items": {
-                         "type": "object",
-                         "properties": {"title": {"type": "string"},
-                                        "path": {"type": "string", "description": "the image file on this machine; read by the tool"},
-                                        "ext": {"type": "string", "enum": ["png", "jpg", "jpeg", "webp", "gif"]},
-                                        "data_base64": {"type": "string"}},
-                         "required": []}},
-                     "links": {"type": "array", "items": {
-                         "type": "object",
-                         "properties": {"title": {"type": "string"}, "url": {"type": "string"}},
-                         "required": ["url"]}},
                  },
                  "required": ["id"]}},
             {"name": "entrypoints",
@@ -1073,6 +1311,29 @@ class Translator:
                  },
                  "required": ["id", "items"],
              }},
+            {"name": "task_due",
+             "description": (
+                 "The operator's #due in this turn grants one scheduling write. Only the tasks "
+                 "named or created by that message may be changed. Read dates and recurrence from "
+                 "the message, then report the values returned by this tool."),
+             "inputSchema": {
+                 "type": "object",
+                 "properties": {
+                     "turn": {"type": "integer", "minimum": 1, "description": "The turn from the #due notice"},
+                     "changes": {"type": "array", "minItems": 1, "items": {
+                         "type": "object", "additionalProperties": False,
+                         "properties": {
+                             "id": {"type": "string"},
+                             "due_date": {"type": "string", "description": "YYYY-MM-DD, or empty to clear"},
+                             "resurface_on": {"type": "string", "description": "YYYY-MM-DD, or empty to clear"},
+                             "resurface_every_days": {"description": "Days between returns, or empty to clear",
+                                                      "anyOf": [{"type": "integer", "minimum": 1}, {"const": ""}]},
+                         },
+                         "required": ["id"], "minProperties": 2,
+                     }},
+                 },
+                 "required": ["turn", "changes"],
+             }},
             {"name": "task_update",
              "description": (
                  "Edit one task; every change lands in its history log. "
@@ -1084,7 +1345,8 @@ class Translator:
                  "and the operator's switches are refused by name. Title, "
                  "description and today_on: only on a task you created; on "
                  "the operator's or another agent's task they are refused — "
-                 "add a comment instead (open on any task). A task the "
+                 "add a comment instead (open on any task). "
+                 "Keep the same request_id when retrying a comment. A task the "
                  "operator made from a message of your chat (the #task-title "
                  "notice names it): you set its title once, ≤ 80 characters."),
              "inputSchema": {
@@ -1101,7 +1363,9 @@ class Translator:
                                                     "(not on a #now card: its text is the operator's message)"},
                      "comment": {"type": "string",
                                  "description": "a note of yours, added after the task's text under "
-                                                "'--- comment from agent:'; each call adds one"},
+                                                "'--- comment from agent:'"},
+                     "request_id": {"type": "string", "minLength": 1, "maxLength": 128,
+                                    "description": "use a new ID for each new comment"},
                  },
                  "required": ["id"],
              }},
@@ -1180,7 +1444,8 @@ class Translator:
             {"name": "deck",
              "description": "Every running sprint block across all projects: clocks, tasks, timers.",
              "inputSchema": {"type": "object", "properties": {
-                 "days": {"type": "integer", "description": "include a per-day series this long"}}}},
+                 "days": {"type": "integer", "minimum": 0, "maximum": mcp_args.SPRINT_DECK_DAYS_LIMIT,
+                          "description": "include a per-day series this long"}}}},
             {"name": "search",
              "description": "Find tasks, decisions and agents by text.",
              "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}},
@@ -1202,7 +1467,7 @@ class Translator:
                  "The tokens this chat used, the plan limits and the project's day. `block` is the text "
                  "#usage prints: give it as it is, in a code block, and add nothing but one line when "
                  "something stands out (a cache rebuild, a limit over 80%). `summary` holds the numbers "
-                 "of the Usage page for `project` (this chat's project, or all) over `range` (today, "
+                 "of the Usage page for `project` (this chat's home, or all) over `range` (today, "
                  "7d or 30d). Reads only."),
              "inputSchema": {"type": "object", "properties": {
                  "range": {"type": "string", "enum": ["today", "7d", "30d"]}}}},
@@ -1280,344 +1545,407 @@ class Translator:
                  "This chat's messages from other agents (and the operator's page): `unread` first — reading "
                  "marks them read — then `recent`, the newest read ones. Each has id, from_agent, text, sent_at, "
                  "reply_to, delivered_via (codex, terminal, stop, hook, inbox). `in_flight` names messages awaiting "
-                 "confirmation from their transport. Answer one with "
+                 "confirmation from their transport. Check `sent` for this chat's newest outgoing messages. Answer one with "
                  "message {to: from_agent, text, reply_to: id}."),
              "inputSchema": {"type": "object", "properties": {
-                 "recent": {"type": "integer", "description": "how many read messages to show after the unread (default 10)"}}}},
+                 "recent": {"type": "integer", "minimum": 0, "maximum": mcp_args.MESSAGES_RECENT_LIMIT,
+                            "description": "how many read and sent messages to show per list (default 10)"}}}},
         ])
 
-    def call(self, name: str, args: dict) -> Any:
-        self.ensure()
-        _only_its_arguments(name, args)
-        if name == "interpret":
-            lens = str(args.get("lens") or "")
-            base = {"vision": "visions", "rule": "rules", "problem": "problems", "entrypoint": "entrypoints"}.get(lens)
-            if base is None:
-                raise ApiError("lens must be vision, rule, problem or entrypoint")
-            return self.api.post(
-                f"/api/{base}/{_id(args)}/interpretation",
-                {"agent_id": self.identity()["agent_id"],
-                 "text": str(args.get("text") or ""), "note": str(args.get("note") or "")},
-            )
-        if name == "artifact_write":
-            return self.api.post(
-                f"/api/artifacts/{_id(args)}/write",
-                {"agent_id": self.identity()["agent_id"],
-                 "name": str(args.get("name") or ""), "kind": str(args.get("kind") or ""),
-                 "description": str(args.get("description") or "")},
-            )
-        if name == "doc_version":
-            return self.api.post(
-                f"/api/docs/{_id(args)}/versions",
-                {"agent_id": self.identity()["agent_id"],
-                 "body": str(args.get("body") or ""), "note": str(args.get("note") or "")},
-            )
-        if name == "skill_draft":
-            body: dict[str, Any] = {
-                "agent_id": self.identity()["agent_id"],
-                "skill_md": str(args.get("skill_md") or ""),
-                "note": str(args.get("note") or ""),
-            }
-            if "files" in args and args.get("files") is not None:
-                body["files"] = args["files"]
-            return self.api.post(f"/api/skills/{_id(args)}/draft", body)
-        if name == "write_entry":
-            lens = str(args.get("lens") or "")
-            spec = self.lenses.get(lens)
-            if spec is None:
-                allowed = sorted(n for n, l in self.lenses.items() if l.get("agent_write", True))
-                raise ApiError(f"unknown lens {lens!r} — one of: {', '.join(allowed)}")
-            if args.get("fields") is not None and not isinstance(args.get("fields"), dict):
-                raise ApiError("fields is an object: the entry's fields by name")
-            fields = _one_project(lens, args)
-            # Identity last, over anything of the same name in `fields`.
-            payload = {**fields, **self._stamp(args)}
-            # Fields by name only: the numbered storage slots (l1…l4) are not
-            # a way in. A name the lens lacks is refused, never routed around.
-            self._check_names(lens, spec, payload)
-            self._check_vocab(lens, payload)
-            return _with_where(self.api.post(f"/api/{spec['base']}", payload), payload["project"])
-        if name == "update_entry":
-            lens = str(args.get("lens") or "")
-            spec = self.lenses.get(lens)
-            if spec is None:
-                raise ApiError(f"unknown lens {lens!r}")
-            changes = dict(args.get("changes") or {})
-            _not_stamped(changes)
+        if any(tool["name"] == "my_role" for tool in (self.schema or {}).get("tools", [])):
+            tools.append({"name": "my_role", "description": "Read the current role assigned to this chat.",
+                          "inputSchema": {"type": "object", "properties": {}}})
+        return tools
 
-            def _unknown(spec: dict) -> list[str]:
-                texts = spec.get("text_fields") or []
-                open_texts = texts if spec.get("headline_mutable") else texts[1:]
-                return [k for k in changes
-                        if k not in spec["mutable"] and k not in open_texts]
+    def _type_problems(self, name: str, args: dict) -> list[str]:
+        if self._argument_schemas is None:
+            self._argument_schemas = {tool["name"]: _argument_schema(tool) for tool in self._tool_definitions()}
+        return _shape_problems("", args, self._argument_schemas.get(name, {}))
+
+    def call(self, name: str, args: dict) -> Any:
+        problems = _argument_problems(name, args)
+        shapes = self._type_problems(name, args)
+        entry = self._ENTRY_HANDLERS.get(name)
+        # Entry tools combine argument and field refusals after reading the schema.
+        if shapes or entry is None:
+            _refuse_all(problems + shapes)
+        if entry is not None:
+            self.ensure()
+            return entry(self, args, problems)
+
+        handler = self._TOOL_HANDLERS.get(name)
+        if handler is None:
+            raise ApiError(f"unknown tool: {name}")
+        self.ensure()
+        return handler(self, name, args)
+
+    def _call_interpret(self, _name: str, args: dict) -> Any:
+        lens = _text(args, "lens")
+        base = {"vision": "visions", "rule": "rules", "problem": "problems", "entrypoint": "entrypoints"}.get(lens)
+        if base is None:
+            raise ApiError("lens must be vision, rule, problem or entrypoint")
+        return self.api.post(
+            f"/api/{base}/{_id(args)}/interpretation",
+            {"agent_id": self.identity()["agent_id"],
+             "text": _text(args, "text"), "note": _text(args, "note")},
+        )
+
+    def _call_artifact_write(self, _name: str, args: dict) -> Any:
+        return self.api.post(
+            f"/api/artifacts/{_id(args)}/write",
+            {"agent_id": self.identity()["agent_id"],
+             "name": _text(args, "name"), "kind": _text(args, "kind"),
+             "description": _text(args, "description")},
+        )
+
+    def _call_doc_version(self, _name: str, args: dict) -> Any:
+        return self.api.post(
+            f"/api/docs/{_id(args)}/versions",
+            {"agent_id": self.identity()["agent_id"],
+             "body": _text(args, "body"), "note": _text(args, "note")},
+        )
+
+    def _call_skill_draft(self, _name: str, args: dict) -> Any:
+        body: dict[str, Any] = {
+            "agent_id": self.identity()["agent_id"],
+            "skill_md": _text(args, "skill_md"),
+            "note": _text(args, "note"),
+        }
+        if "files" in args and args.get("files") is not None:
+            body["files"] = args["files"]
+        return self.api.post(f"/api/skills/{_id(args)}/draft", body)
+
+    def _call_write_entry(self, args: dict, problems: list[str]) -> Any:
+        lens = _text(args, "lens")
+        spec = self.lenses.get(lens)
+        if spec is None:
+            allowed = sorted(n for n, l in self.lenses.items() if l.get("agent_write", True))
+            # Everything else depends on the lens: the arguments' own
+            # faults are said first, else the lens.
+            raise _refusal(problems or [f"unknown lens {lens!r} — one of: {', '.join(allowed)}"])
+        fields, placed = _one_project(lens, args)
+        # Fields by name only: the numbered storage slots (l1…l4) are not
+        # a way in. A name the lens lacks is refused, never routed around.
+        # Every fault at once (tk_90c1ba5f): the arguments, the project's
+        # place, a name the lens lacks and a value outside its vocabulary;
+        # all before the stamp is read (the stamped names pass the names).
+        _refuse_all(problems + placed + self._name_problems(lens, spec, fields)
+                    + self._vocab_problems(lens, fields))
+        # Identity last, over anything of the same name in `fields`.
+        who = self.identity()
+        payload = {**fields, **self._stamp(args, who=who), **_write_key(args)}
+        reply = self._post_intent(f"/api/{spec['base']}", payload, who, preserve_legacy=True)
+        return _with_where(reply, payload["project"])
+
+    def _call_update_entry(self, args: dict, problems: list[str]) -> Any:
+        lens = _text(args, "lens")
+        spec = self.lenses.get(lens)
+        if spec is None:
+            raise _refusal(problems or [f"unknown lens {lens!r}"])
+        changes = dict(args.get("changes") or {})
+        problems += _not_stamped(changes)
+
+        def _unknown(spec: dict) -> list[str]:
+            texts = spec.get("text_fields") or []
+            open_texts = texts if spec.get("headline_mutable") else texts[1:]
+            return [k for k in changes
+                    if k not in spec["mutable"] and k not in open_texts and k not in mcp_args.STAMPED]
+        unknown = _unknown(spec)
+        if unknown and self._refresh(lens):
+            spec = self.lenses.get(lens) or spec
             unknown = _unknown(spec)
-            if unknown and self._refresh(lens):
-                spec = self.lenses.get(lens) or spec
-                unknown = _unknown(spec)
-            if unknown:
-                first = (spec.get("text_fields") or [""])[0]
-                raise ApiError(
-                    f"{lens} cannot change {', '.join(unknown)} — it takes "
-                    f"{', '.join((spec.get('text_fields') or [])[1:] + spec['mutable']) or 'nothing'}. "
-                    f"The first field ({first or 'the headline'}) is fixed once written: "
-                    "write a new entry instead."
-                )
-            self._check_vocab(lens, changes)
-            # Identity last, as every other write: without it the server read
-            # the change as the operator's, and an agent could end a sprint or
-            # retire a skill — the operator-only gates look at who writes.
-            return self.api.post(f"/api/{spec['base']}/{_id(args)}/update",
-                                 {**changes, "agent_id": self.identity()["agent_id"]})
-        if name == "tasks":
-            project = _read_project(args) or self.identity()["project"]
-            q = f"/api/tasks?project={urllib.parse.quote(str(project))}"
-            if args.get("status"):
-                q += f"&status={urllib.parse.quote(str(args['status']))}"
-            return self.api.get(q)
-        if name == "task_done":
-            who = self.identity()
-            raw = args.get("proposals")
-            if raw is None or raw == "" or raw == []:
-                # Without proposals: the answer it always was.
-                return self.api.get(f"/api/done-tags?agent_id={urllib.parse.quote(str(who['agent_id']))}")
-            return self.api.post("/api/done-tags", {"agent_id": who["agent_id"], "proposals": raw})
-        if name == "next_tasks":
-            return self.api.post("/api/next-tasks/make",
-                                 {"agent_id": self.identity()["agent_id"], "numbers": args.get("numbers")})
-        if name in ("undo_find", "undo_propose", "undo_apply", "undo_restore"):
-            who = self.identity()["agent_id"]
-            if name == "undo_find":
-                return self.api.get(f"/api/undo/candidates?agent_id={urllib.parse.quote(str(who))}")
-            if name == "undo_propose":
-                return self.api.post("/api/undo/propose", {"agent_id": who, "ids": _list(args, "ids")})
-            if name == "undo_apply":
-                return self.api.post("/api/undo/apply", {"agent_id": who})
-            return self.api.post("/api/undo/restore", {"agent_id": who, "id": _id(args)})
-        if name == "architecture_status":
-            return self.api.get(
-                f"/api/architecture/status?project={urllib.parse.quote(str(self.identity()['project']))}")
-        if name in ("architecture_material", "architecture_page"):
-            who = self.identity()
-            target = _target(args, who)
-            if name == "architecture_material":
-                return self.api.get("/api/architecture/page/material?" + self._material_query(who, target))
-            return _with_where(self.api.post("/api/architecture/page", {
-                "project": target, "agent_id": who["agent_id"],
-                "text": args.get("text") or "", "note": args.get("note") or ""}), target)
-        if name in ("map_material", "map_write"):
-            who = self.identity()
-            target = _target(args, who)
-            if name == "map_material":
-                return self.api.get("/api/map/material?" + self._material_query(who, target))
-            return _with_where(self.api.post("/api/map", {
-                "project": target, "agent_id": who["agent_id"],
-                "map": args.get("map") or {}, "note": args.get("note") or ""}), target)
-        if name == "scan_material":
-            who = self.identity()
-            return self.api.get("/api/scans/material?" + self._material_query(who, _target(args, who)))
-        if name in ("standup_material", "standup_postpone"):
-            who = self.identity()
-            # A standup is the home's only: no `project` argument (note §2).
-            who = {**who, "project": str(who.get("home") or who["project"])}
-            project = urllib.parse.quote(str(who["project"]))
-            date = str(args.get("date") or "")
-            if name == "standup_postpone":
-                return self.api.post("/api/standups/postpone",
-                                     {"project": who["project"], "date": date,
-                                      "hours": args.get("hours") or 4})
-            if args.get("claim"):
-                got = self.api.post("/api/standups/claim",
-                                    {"project": who["project"], "date": date,
-                                     "agent_id": who["agent_id"]})
-                if not got.get("claimed"):
-                    return got  # written already, or another agent is writing it
-            clip = "&clip=true" if args.get("clip") else ""
-            return self.api.get(f"/api/standups/material?project={project}&date={urllib.parse.quote(date)}{clip}")
-        if name == "task_evidence_ask":
-            return self.api.get(f"/api/tasks/{_id(args)}/evidence/ask")
-        if name == "task_work":
-            return self.api.get(f"/api/tasks/{_id(args)}/work")
-        if name == "task_evidence":
-            return self.api.post(
-                f"/api/tasks/{_id(args)}/evidence",
-                {"agent_id": self.identity()["agent_id"],
-                 "items": args.get("items") or []},
+        if unknown:
+            first = (spec.get("text_fields") or [""])[0]
+            problems.append(
+                f"{lens} cannot change {', '.join(unknown)} — it takes "
+                f"{', '.join((spec.get('text_fields') or [])[1:] + spec['mutable']) or 'nothing'}. "
+                f"The first field ({first or 'the headline'}) is fixed once written: "
+                "write a new entry instead."
             )
-        if name in ("publish_write", "publish_attach"):
-            return self._publish(name, args)
-        if name in ("entrypoints", "entrypoint_stop", "entrypoint_way", "entrypoint_shot", "entrypoint_offer",
-                    "entrypoint_ask", "entrypoint_answer", "task_topic"):
-            return self._entrypoint(name, args)
-        if name in ("note_write", "note_image", "notes"):
-            return self._note(name, args)
-        if name == "task_story":
-            return self.api.post(
-                f"/api/tasks/{_id(args)}/story",
-                {"agent_id": self.identity()["agent_id"],
-                 "request_id": str(args.get("request_id") or ""),
-                 "body": str(args.get("body") or ""),
-                 "images": args.get("images") or []},
-            )
-        if name == "pins":
-            kind = str(args.get("kind") or "pin")
-            path = {"pin": "pins", "carry": "carries", "fork": "forks"}.get(kind)
-            if path is None:
-                raise ApiError("kind is pin, carry or fork")
-            scope = str(args.get("scope") or "chat")
-            if scope not in ("chat", "project"):
-                raise ApiError("scope is chat or project")
+        # Every fault at once (tk_90c1ba5f).
+        _refuse_all(problems + self._vocab_problems(lens, changes))
+        # Identity last, as every other write: without it the server read
+        # the change as the operator's, and an agent could end a sprint or
+        # retire a skill — the operator-only gates look at who writes.
+        return self.api.post(f"/api/{spec['base']}/{_id(args)}/update",
+                             {**changes, "agent_id": self.identity()["agent_id"]})
+
+    def _call_tasks(self, _name: str, args: dict) -> Any:
+        project = self._target(args)
+        q = f"/api/tasks?project={urllib.parse.quote(project)}"
+        if args.get("status"):
+            q += f"&status={urllib.parse.quote(args['status'])}"
+        return self.api.get(q)
+
+    def _call_task_done(self, _name: str, args: dict) -> Any:
+        who = self.identity()
+        raw = args.get("proposals")
+        if raw is None or raw == "" or raw == []:
+            # Without proposals: the answer it always was.
+            return self.api.get(f"/api/done-tags?agent_id={urllib.parse.quote(str(who['agent_id']))}")
+        return self.api.post("/api/done-tags", {"agent_id": who["agent_id"], "proposals": raw})
+
+    def _call_next_tasks(self, _name: str, args: dict) -> Any:
+        return self.api.post("/api/next-tasks/make",
+                             {"agent_id": self.identity()["agent_id"], "numbers": args.get("numbers")})
+
+    def _call_undo(self, name: str, args: dict) -> Any:
+        stamp = self._approval_identity()
+        if name == "undo_find":
+            return self.api.get(f"/api/undo/candidates?{urllib.parse.urlencode(stamp)}")
+        if name == "undo_propose":
+            return self.api.post("/api/undo/propose", {**stamp, "ids": _list(args, "ids")})
+        if name == "undo_apply":
+            return self.api.post("/api/undo/apply", stamp)
+        return self.api.post("/api/undo/restore", {"agent_id": stamp["agent_id"], "id": _id(args)})
+
+    def _call_architecture_status(self, _name: str, args: dict) -> Any:
+        return self.api.get(
+            f"/api/architecture/status?project={urllib.parse.quote(self._target(args))}")
+
+    def _call_architecture_material(self, name: str, args: dict) -> Any:
+        who = self.identity()
+        target = self._target(args, who)
+        if name == "architecture_material":
+            return self.api.get("/api/architecture/page/material?" + self._material_query(who, target))
+        return _with_where(self.api.post("/api/architecture/page", {
+            "project": target, "agent_id": who["agent_id"],
+            "text": args.get("text") or "", "note": args.get("note") or ""}), target)
+
+    def _call_map_material(self, name: str, args: dict) -> Any:
+        who = self.identity()
+        target = self._target(args, who)
+        if name == "map_material":
+            return self.api.get("/api/map/material?" + self._material_query(who, target))
+        return _with_where(self._post_intent("/api/map", {
+            "project": target, "agent_id": who["agent_id"],
+            "map": args.get("map") or {}, "note": args.get("note") or "", **_write_key(args)}, who), target)
+
+    def _call_scan_material(self, _name: str, args: dict) -> Any:
+        who = self.identity()
+        return self.api.get("/api/scans/material?" + self._material_query(who, self._target(args, who)))
+
+    def _call_standup_material(self, name: str, args: dict) -> Any:
+        who = self.identity()
+        # A standup is the home's only: no `project` argument (note §2).
+        project = self._target(args, who)
+        date = _text(args, "date")
+        if name == "standup_postpone":
+            return self.api.post("/api/standups/postpone",
+                                 {"project": project, "date": date,
+                                  "hours": 4 if args.get("hours") is None else args["hours"]})
+        if args.get("claim"):
+            got = self.api.post("/api/standups/claim",
+                                {"project": project, "date": date,
+                                 "agent_id": who["agent_id"]})
+            if not got.get("claimed"):
+                return got  # written already, or another agent is writing it
+        query = {"project": project, "date": date}
+        if args.get("clip"):
+            query["clip"] = "true"
+        return self.api.get("/api/standups/material?" + urllib.parse.urlencode(query))
+
+    def _call_task_evidence(self, _name: str, args: dict) -> Any:
+        return self.api.post(
+            f"/api/tasks/{_id(args)}/evidence",
+            {"agent_id": self.identity()["agent_id"],
+             "items": args.get("items") or []},
+        )
+
+    def _call_task_story(self, _name: str, args: dict) -> Any:
+        return self.api.post(
+            f"/api/tasks/{_id(args)}/story",
+            {"agent_id": self.identity()["agent_id"],
+             "request_id": _text(args, "request_id"),
+             "body": _text(args, "body"),
+             "images": args.get("images") or []},
+        )
+
+    def _call_pins(self, _name: str, args: dict) -> Any:
+        kind = _text(args, "kind", default="pin")
+        path = {"pin": "pins", "carry": "carries", "fork": "forks"}.get(kind)
+        if path is None:
+            raise ApiError("kind is pin, carry or fork")
+        scope = _text(args, "scope", default="chat")
+        if scope not in ("chat", "project"):
+            raise ApiError("scope is chat or project")
+        who = self.identity()
+        query = {"full": "true", "q": _text(args, "q"),
+                 "project": self._target(args, who)}
+        if scope == "chat":
+            query["agent_id"] = who["agent_id"]
+        got = self.api.get(f"/api/{path}?{urllib.parse.urlencode(query)}")
+        keep = ("target", "kind", "turn", "side", "at", "marked_at", "source", "text", "reply",
+                "brief", "brief_at", "state", "command", "given_at", "left_out_at", "agent_id", "project")
+        return {"total": got.get("total", 0),
+                "items": [{k: i[k] for k in keep if i.get(k) not in (None, "")} for i in got.get("items") or []]}
+
+    def _call_message(self, _name: str, args: dict) -> Any:
+        who = self.identity()
+        body = {"agent_id": who["agent_id"], "to": _text(args, "to"),
+                "text": _text(args, "text"), **_write_key(args)}
+        if args.get("reply_to"):
+            body["reply_to"] = args["reply_to"]
+        try:
+            return self._post_intent("/api/messages", body, who)
+        except UncertainWrite as exc:
+            raise UncertainWrite(f"{exc} Call messages and look for this send in sent.") from None
+
+    def _call_my_role(self, _name: str, _args: dict) -> Any:
+        who = self.identity()
+        return self.api.post("/api/roles/current", {"agent_id": who["agent_id"], "project": self._target({}, who),
+                                                   "session_id": who.get("session_id")})
+
+    def _call_messages(self, _name: str, args: dict) -> Any:
+        recent = args.get("recent")
+        q = f"?recent={recent}" if recent is not None else ""
+        return self.api.post(f"/api/messages/inbox{q}", {"agent_id": self.identity()["agent_id"]})
+
+    def _call_carry_brief(self, _name: str, args: dict) -> Any:
+        who = self.identity()
+        target, _ = _message_ref(args.get("message"))
+        return self.api.post("/api/carries/brief", {
+            "agent_id": who["agent_id"], "target": target, "text": _text(args, "text")})
+
+    def _call_cores(self, _name: str, args: dict) -> Any:
+        code = self._target(args)
+        return self.api.get(f"/api/cores?project={urllib.parse.quote(code)}")
+
+    def _call_core_new(self, _name: str, args: dict) -> Any:
+        who = self.identity()
+        target = self._target(args, who)
+        return _with_where(self.api.post("/api/cores", {
+            "project": target, "agent_id": who["agent_id"],
+            "name": _text(args, "name"), "type": _text(args, "type"),
+            "reason": _text(args, "reason"), "text": _text(args, "text"),
+            "comment": _text(args, "comment"),
+            "anchors": [a for a in _list(args, "anchors") if a.strip()],
+            "task_id": _text(args, "task_id"),
+        }), target)
+
+    def _call_core_note(self, _name: str, args: dict) -> Any:
+        return self.api.post(f"/api/cores/{_id(args)}/notes", {
+            "agent_id": self.identity()["agent_id"],
+            "text": _text(args, "text"), "comment": _text(args, "comment"),
+            "kind": _text(args, "kind", default="note"), "task_id": _text(args, "task_id"),
+        })
+
+    def _call_core_attach(self, _name: str, args: dict) -> Any:
+        who = self.identity()
+        out: dict[str, Any] = {"attached": []}
+        if args.get("message") is not None:
+            target, author = _message_ref(args["message"])
+            if author != who["agent_id"]:
+                raise ApiError("core_attach needs a message of this chat")
+            out["attached"].append(self.api.post(f"/api/cores/{_id(args)}/links", {
+                "agent_id": who["agent_id"], "kind": "message",
+                "target": target, "note": _text(args, "note")}))
+        if args.get("task_id"):
+            out["attached"].append(self.api.post(f"/api/cores/{_id(args)}/links", {
+                "agent_id": who["agent_id"], "kind": "task", "target": args["task_id"],
+                "note": _text(args, "note")}))
+        if not out["attached"]:
+            raise ApiError("core_attach needs message, task_id, or both")
+        return out
+
+    def _call_task_move(self, _name: str, args: dict) -> Any:
+        project = _project_arg(args)
+        if not project:
+            raise ApiError("task_move needs a destination: task_move {id, project}")
+        return self.api.post(f"/api/tasks/{_id(args)}/move",
+                             {"agent_id": self.identity()["agent_id"], "to": project})
+
+    def _call_task_commits(self, _name: str, args: dict) -> Any:
+        return self.api.post(
+            f"/api/tasks/{_id(args)}/commits",
+            {"agent_id": self.identity()["agent_id"], "shas": _list(args, "shas")},
+        )
+
+    def _call_easy_tasks(self, _name: str, args: dict) -> Any:
+        query = urllib.parse.urlencode({"project": self._target(args)})
+        return self.api.get(f"/api/tasks/easy?{query}")
+
+    def _call_propose_changes(self, _name: str, args: dict) -> Any:
+        stamp = self._approval_identity()
+        if "session_id" not in stamp:
+            raise ApiError("propose_changes needs the full identity of this captured chat")
+        return self.api.post("/api/sudo/proposals", {**stamp, "changes": args.get("changes")})
+
+    def _call_task_due(self, _name: str, args: dict) -> Any:
+        stamp = self._approval_identity()
+        if "session_id" not in stamp:
+            raise ApiError("task_due needs the full identity of this captured chat")
+        return self.api.post("/api/tasks/due", {**stamp, "turn": args.get("turn"), "changes": args.get("changes")})
+
+    def _call_task_report(self, _name: str, args: dict) -> Any:
+        who = self.identity()
+        return self._post_intent(
+            f"/api/tasks/{_id(args)}/report",
+            {"agent_id": who["agent_id"],
+             "summary": _text(args, "summary"), **_write_key(args),
+             **({"handover": args["handover"]} if "handover" in args else {})},
+            who, preserve_legacy=True,
+        )
+
+    def _call_task_update(self, _name: str, args: dict) -> Any:
+        body = {k: v for k, v in args.items() if k != "id" and v is not None}
+        self._check_vocab("task", body)
+        who = self.identity()
+        body["actor"] = who["agent_id"]
+        path = f"/api/tasks/{_id(args)}/update"
+        if body.get("comment"):
+            return self._post_intent(path, body, who, legacy_key=True, preserve_legacy=True)
+        return self.api.post(path, body)
+
+    def _call_deck(self, _name: str, args: dict) -> Any:
+        days = int(args.get("days") or 0)
+        return self.api.get(f"/api/sprints/deck{f'?days={days}' if days else ''}")
+
+    def _call_project(self, _name: str, args: dict) -> Any:
+        code = self._target(args)
+        return self.api.get(f"/api/project/{urllib.parse.quote(code)}")
+
+    def _call_checkup(self, _name: str, _args: dict) -> Any:
+        try:
             who = self.identity()
-            query = {"full": "true", "q": str(args.get("q") or ""),
-                     "project": _read_project(args) or str(who["project"])}
-            if scope == "chat":
-                query["agent_id"] = who["agent_id"]
-            got = self.api.get(f"/api/{path}?{urllib.parse.urlencode(query)}")
-            keep = ("target", "kind", "turn", "side", "at", "marked_at", "source", "text", "reply",
-                    "brief", "brief_at", "state", "command", "given_at", "left_out_at", "agent_id", "project")
-            return {"total": got.get("total", 0),
-                    "items": [{k: i[k] for k in keep if i.get(k) not in (None, "")} for i in got.get("items") or []]}
-        if name == "message":
-            body = {"agent_id": self.identity()["agent_id"], "to": str(args.get("to") or ""),
-                    "text": str(args.get("text") or "")}
-            if args.get("reply_to"):
-                body["reply_to"] = str(args["reply_to"])
-            return self.api.post("/api/messages", body)
-        if name == "messages":
-            recent = args.get("recent")
-            q = f"?recent={int(recent)}" if isinstance(recent, int) and not isinstance(recent, bool) else ""
-            return self.api.post(f"/api/messages/inbox{q}", {"agent_id": self.identity()["agent_id"]})
-        if name == "carry_brief":
+        except ApiError:
+            who = {}
+        # How the chat was found goes along: a guess is not this chat.
+        q = urllib.parse.urlencode({"cwd": self.cwd, "agent_id": str(who.get("agent_id") or ""),
+                                    "identity": str(who.get("identity_source") or "")})
+        return self.api.get(f"/api/checkup?{q}")
+
+    def _call_usage_prices_write(self, _name: str, args: dict) -> Any:
+        who = self.identity()
+        return self.api.post("/api/usage/prices", {
+            "agent_id": who["agent_id"], "models": args.get("models", {}),
+            "sources": _list(args, "sources"), "note": args.get("note") or ""})
+
+    def _call_usage(self, _name: str, args: dict) -> Any:
+        rng = _text(args, "range", default="today")
+        if rng not in ("today", "7d", "30d"):
+            raise ApiError("range must be today, 7d or 30d")
+        # A chat the hook never saw has no block of its own: the summary
+        # still answers (for the project asked, else all).
+        try:
             who = self.identity()
-            target = str(args.get("message") or "").strip()
-            by_turn = f"{who['agent_id']}#{int(args['turn'])}" if args.get("turn") is not None else ""
-            if target and by_turn and target != by_turn:
-                # Both name the message: one used to win in silence (tk_0b8a32d2).
-                raise ApiError(f"the message is given twice and differs: message {target!r}, turn "
-                               f"{args['turn']} ({by_turn}); send one of them")
-            if not target:
-                if not by_turn:
-                    raise ApiError("carry_brief needs the message (<agent_id>#<turn>) or this chat's turn")
-                target = by_turn
-            return self.api.post("/api/carries/brief", {
-                "agent_id": who["agent_id"], "target": target, "text": str(args.get("text") or "")})
-        if name == "cores":
-            code = _read_project(args) or self.identity()["project"]
-            return self.api.get(f"/api/cores?project={urllib.parse.quote(str(code))}")
-        if name == "core_new":
-            who = self.identity()
-            target = _target(args, who)
-            return _with_where(self.api.post("/api/cores", {
-                "project": target, "agent_id": who["agent_id"],
-                "name": str(args.get("name") or ""), "type": str(args.get("type") or ""),
-                "reason": str(args.get("reason") or ""), "text": str(args.get("text") or ""),
-                "comment": str(args.get("comment") or ""),
-                "anchors": [a for a in _list(args, "anchors") if a.strip()],
-                "task_id": str(args.get("task_id") or ""),
-            }), target)
-        if name == "core_note":
-            return self.api.post(f"/api/cores/{_id(args)}/notes", {
-                "agent_id": self.identity()["agent_id"],
-                "text": str(args.get("text") or ""), "comment": str(args.get("comment") or ""),
-                "kind": str(args.get("kind") or "note"), "task_id": str(args.get("task_id") or ""),
-            })
-        if name == "core_attach":
-            who = self.identity()
-            out: dict[str, Any] = {"attached": []}
-            if args.get("turn") is not None:
-                out["attached"].append(self.api.post(f"/api/cores/{_id(args)}/links", {
-                    "agent_id": who["agent_id"], "kind": "message",
-                    "target": f"{who['agent_id']}#{int(args['turn'])}", "note": str(args.get("note") or "")}))
-            if args.get("task_id"):
-                out["attached"].append(self.api.post(f"/api/cores/{_id(args)}/links", {
-                    "agent_id": who["agent_id"], "kind": "task", "target": str(args["task_id"]),
-                    "note": str(args.get("note") or "")}))
-            if not out["attached"]:
-                raise ApiError("core_attach needs the message's turn, a task_id, or both")
-            return out
-        if name == "core_off":
-            return self.api.post(f"/api/cores/{_id(args)}/off", {"agent_id": self.identity()["agent_id"]})
-        if name == "task_move":
-            return self.api.post(f"/api/tasks/{_id(args)}/move",
-                                 {"agent_id": self.identity()["agent_id"], "to": str(args.get("to") or "")})
-        if name == "task_commits":
-            return self.api.post(
-                f"/api/tasks/{_id(args)}/commits",
-                {"agent_id": self.identity()["agent_id"], "shas": _list(args, "shas")},
-            )
-        if name == "task_report":
-            return self.api.post(
-                f"/api/tasks/{_id(args)}/report",
-                {"agent_id": self.identity()["agent_id"],
-                 "summary": str(args.get("summary") or "")},
-            )
-        if name == "task_update":
-            body = {k: v for k, v in args.items() if k != "id" and v is not None}
-            self._check_vocab("task", body)
-            body["actor"] = self.identity()["agent_id"]
-            return self.api.post(f"/api/tasks/{_id(args)}/update", body)
-        if name == "deck":
-            days = int(args.get("days") or 0)
-            return self.api.get(f"/api/sprints/deck{f'?days={days}' if days else ''}")
-        if name == "search":
-            return self.api.get(f"/api/search?q={urllib.parse.quote(str(args.get('q') or ''))}")
-        if name == "project":
-            code = _read_project(args) or self.identity()["project"]
-            return self.api.get(f"/api/project/{urllib.parse.quote(str(code))}")
-        if name == "doctor":
-            return self.api.get("/api/doctor")
-        if name == "checkup":
-            # A chat the hook never saw has no identity: the checkup says so
-            # itself, rather than this call failing before it can.
+        except ApiError:
+            who = {}
+        block = ""
+        if who.get("agent_id"):
             try:
-                who = self.identity()
+                chat = self.api.get(f"/api/usage/chat/{urllib.parse.quote(str(who['agent_id']))}?block=true")
+                block = str(chat.get("block") or "")
             except ApiError:
-                who = {}
-            # How the chat was found goes along: a guess is not this chat.
-            q = urllib.parse.urlencode({"cwd": self.cwd, "agent_id": str(who.get("agent_id") or ""),
-                                        "identity": str(who.get("identity_source") or "")})
-            return self.api.get(f"/api/checkup?{q}")
-        if name == "usage_prices_material":
-            return self.api.get("/api/usage/prices/material")
-        if name == "usage_prices_write":
-            who = self.identity()
-            return self.api.post("/api/usage/prices", {
-                "agent_id": who["agent_id"], "models": args.get("models") if isinstance(args.get("models"), dict) else {},
-                "sources": _list(args, "sources"), "note": args.get("note") or ""})
-        if name == "usage":
-            rng = str(args.get("range") or "today")
-            if rng not in ("today", "7d", "30d"):
-                raise ApiError("range must be today, 7d or 30d")
-            # A chat the hook never saw has no block of its own: the summary
-            # still answers (for the project asked, else all).
-            try:
-                who = self.identity()
-            except ApiError:
-                who = {}
-            block = ""
-            if who.get("agent_id"):
-                try:
-                    chat = self.api.get(f"/api/usage/chat/{urllib.parse.quote(str(who['agent_id']))}?block=true")
-                    block = str(chat.get("block") or "")
-                except ApiError:
-                    block = ""
-            q = urllib.parse.urlencode({"project": _read_project(args) or str(who.get("project") or "all"),
-                                        "range": rng})
-            return {"block": block, "summary": self.api.get(f"/api/usage?{q}")}
-        raise ApiError(f"unknown tool: {name}")
+                block = ""
+        q = urllib.parse.urlencode({"project": self._target(args, who) or "all",
+                                    "range": rng})
+        return {"block": block, "summary": self.api.get(f"/api/usage?{q}")}
 
     # -- resources ---------------------------------------------------------
 
     def _note(self, name: str, args: dict) -> Any:
         """The notes tools. A picture is read here, on the agent's machine."""
-        def text(key: str, required: bool = False) -> str:
-            v = args.get(key)
-            if v is None or v == "":
-                if required:
-                    raise ApiError(f"{key} is required")
-                return ""
-            if not isinstance(v, str):
-                raise ApiError(f"{key} is text, not {'a list' if isinstance(v, list) else type(v).__name__}")
-            return v
 
         def picture(path: str, i: str) -> str:
             p = pathlib.Path(path).expanduser()
@@ -1628,18 +1956,16 @@ class Translator:
             return base64.b64encode(p.read_bytes()).decode("ascii")
 
         if name == "notes":
-            if text("id"):
+            if _text(args, "id"):
                 return self.api.get(f"/api/notes/{_id(args)}/agent")
-            project = _read_project(args) or self.identity()["project"]
-            q = urllib.parse.urlencode({"project": project, "task": text("task_id")})
+            project = self._target(args)
+            q = urllib.parse.urlencode({"project": project, "task": _text(args, "task_id")})
             return self.api.get(f"/api/notes/list?{q}")
         if name == "note_image":
             return self.api.post(f"/api/notes/{_id(args)}/images", {
-                "agent_id": self.identity()["agent_id"], "caption": text("caption"),
-                "data_base64": picture(text("path", True), "")})
+                "agent_id": self.identity()["agent_id"], "caption": _text(args, "caption"),
+                "data_base64": picture(_text(args, "path", required=True), "")})
         raw = args.get("images") or []
-        if not isinstance(raw, list):
-            raise ApiError("images is a list of {path, caption}")
         images = []
         for i, item in enumerate(raw, start=1):
             if not isinstance(item, dict) or not isinstance(item.get("path"), str) or not item["path"]:
@@ -1649,22 +1975,22 @@ class Translator:
             images.append({"name": item["path"], "caption": item.get("caption") or pathlib.Path(item["path"]).stem,
                            "data_base64": picture(item["path"], f"image {i}: ")})
         base = args.get("base")
-        if base is not None and (isinstance(base, bool) or not isinstance(base, int)):
-            raise ApiError("base is the version number you read, a number")
         who = self.identity()
-        target = _target(args, who)
+        target = self._target(args, who)
         body: dict[str, Any] = {"agent_id": who["agent_id"], "project": target,
-                                "text": text("text", True), "kind": text("kind", True), "title": text("title"),
-                                "id": text("id"), "images": images}
+                                "text": _text(args, "text", required=True), "kind": _text(args, "kind", required=True), "title": _text(args, "title"),
+                                "id": _text(args, "id"), "images": images, **_write_key(args)}
         for key in ("task_id", "entrypoint_id", "replaces"):
             if key in args:
-                body[key] = text(key)
+                body[key] = _text(args, key)
         if base is not None:
             body["base"] = base
-        return _with_where(self.api.post("/api/notes/write", body), target)
+        result = _with_where(self._post_intent("/api/notes/write", body, who), target)
+        result["reply_instruction"] = f"Include note ID {result['id']} in your reply to the operator."
+        return result
 
-    def _publish(self, name: str, args: dict) -> Any:
-        """publish_write, and publish_attach forwarding to it. A file or an
+    def _publish(self, args: dict) -> Any:
+        """Write to the Publish card. A file or an
         image given by `path` is read here, on the agent's machine: base64
         through a tool call is tens of thousands of characters."""
         def read(path: Any, label: str, most: int) -> tuple[pathlib.Path, str]:
@@ -1681,8 +2007,6 @@ class Translator:
             v = args.get(key)
             if v in (None, ""):
                 return []
-            if not isinstance(v, list):
-                raise ApiError(f"{key} is a list")
             return v
 
         images = []
@@ -1710,13 +2034,9 @@ class Translator:
             v = args.get(key)
             if v is None:
                 continue
-            if not isinstance(v, str):
-                raise ApiError(f"{key} is text, not {'a list' if isinstance(v, list) else type(v).__name__}")
             body[key] = v
         base = args.get("base")
         if base is not None:
-            if isinstance(base, bool) or not isinstance(base, int):
-                raise ApiError("base is the card's rev you read, a number")
             body["base"] = base
         for key in ("tasks", "notes", "commits", "links"):
             if items(key):
@@ -1730,57 +2050,120 @@ class Translator:
     def _entrypoint(self, name: str, args: dict) -> Any:
         """The entry point tools. Text arguments are text: a list or an
         object where a sentence is meant is refused here, before a request."""
-        def text(key: str, required: bool = False) -> str:
-            v = args.get(key)
-            if v is None or v == "":
-                if required:
-                    raise ApiError(f"{key} is required")
-                return ""
-            if not isinstance(v, str):
-                raise ApiError(f"{key} is text, not {'a list' if isinstance(v, list) else type(v).__name__}")
-            return v
         who = self.identity()
         if name == "entrypoint_ask":
             return self.api.post("/api/entrypoints/ask",
-                                 {"agent_id": who["agent_id"], "id": text("id", True), "name": text("name")})
+                                 {"agent_id": who["agent_id"], "id": _text(args, "id", required=True), "name": _text(args, "name")})
         if name == "entrypoint_answer":
             return self.api.post("/api/entrypoints/answer", {
-                "agent_id": who["agent_id"], "number": args.get("number"), "name": text("name"),
-                "id": text("id")})
+                "agent_id": who["agent_id"], "number": args.get("number"), "name": _text(args, "name"),
+                "id": _text(args, "id")})
         if name == "entrypoints":
-            if text("id"):
+            if _text(args, "id"):
                 return self.api.get(f"/api/entrypoints/{_id(args)}/command")
-            project = _read_project(args) or str(who.get("home") or who["project"])
-            got = self.api.get(f"/api/entrypoints/desk?project={urllib.parse.quote(str(project))}")
+            project = self._target(args, who)
+            got = self.api.get(f"/api/entrypoints/desk?project={urllib.parse.quote(project)}")
+            # The desk keeps archived topics for the operator's page (folded);
+            # an agent is never offered one (tk_0c913443).
             return {"topics": [{k: t.get(k) for k in ("id", "name", "title", "state", "what", "ways", "stops", "open_tasks")}
-                               for t in got.get("topics") or []]}
+                               for t in got.get("topics") or [] if not str(t.get("archived_at") or "").strip()]}
         if name == "entrypoint_offer":
-            words = " — ".join(x for x in (text("name", True), text("why")) if x)
-            q = urllib.parse.urlencode({"project": who["project"], "text": words})
+            project = self._target(args, who)
+            words = " — ".join(x for x in (_text(args, "name", required=True), _text(args, "why")) if x)
+            q = urllib.parse.urlencode({"project": project, "text": words})
             return self.api.get(f"/api/entrypoints/similar?{q}")
         if name == "task_topic":
             return self.api.post(f"/api/tasks/{_id(args)}/topic",
-                                 {"agent_id": who["agent_id"], "entrypoint_id": text("topic")})
+                                 {"agent_id": who["agent_id"], "entrypoint_id": _text(args, "topic")})
         if name == "entrypoint_stop":
             return self.api.post(f"/api/entrypoints/{_id(args)}/stops",
-                                 {"agent_id": who["agent_id"], "text": text("text", True), "task_id": text("task_id")})
+                                 {"agent_id": who["agent_id"], "text": _text(args, "text", required=True), "task_id": _text(args, "task_id")})
         if name == "entrypoint_way":
             way = args.get("way")
             if not isinstance(way, dict):
                 raise ApiError("way is an object: {name, kind, url?, path?, command?, folder?, port?, note?}")
             body: dict[str, Any] = {"agent_id": who["agent_id"], "way": way}
-            if text("way_id"):
-                body["id"] = text("way_id")
+            if _text(args, "way_id"):
+                body["id"] = _text(args, "way_id")
             return self.api.post(f"/api/entrypoints/{_id(args)}/ways", body)
         # entrypoint_shot: the image is read here, on the agent's machine.
-        p = pathlib.Path(text("path", True)).expanduser()
+        p = pathlib.Path(_text(args, "path", required=True)).expanduser()
         if not p.is_file():
             raise ApiError(f"{p} is not a file")
         if p.stat().st_size > 12 * 1024 * 1024:
             raise ApiError(f"{p.name} is over 12MB")
         return self.api.post(f"/api/entrypoints/{_id(args)}/shots", {
-            "agent_id": who["agent_id"], "way_id": text("way_id", True), "caption": text("caption") or p.stem,
-            "replaces": text("replaces"), "data_base64": base64.b64encode(p.read_bytes()).decode("ascii")})
+            "agent_id": who["agent_id"], "way_id": _text(args, "way_id", required=True), "caption": _text(args, "caption") or p.stem,
+            "replaces": _text(args, "replaces"), "data_base64": base64.b64encode(p.read_bytes()).decode("ascii")})
+
+    _ENTRY_HANDLERS: ClassVar[dict[str, Callable[[Translator, dict, list[str]], Any]]] = {
+        "write_entry": _call_write_entry,
+        "update_entry": _call_update_entry,
+    }
+
+    _TOOL_HANDLERS: ClassVar[dict[str, Callable[[Translator, str, dict], Any]]] = {
+        "interpret": _call_interpret,
+        "artifact_write": _call_artifact_write,
+        "doc_version": _call_doc_version,
+        "skill_draft": _call_skill_draft,
+        "tasks": _call_tasks,
+        "task_done": _call_task_done,
+        "next_tasks": _call_next_tasks,
+        "undo_find": _call_undo,
+        "undo_propose": _call_undo,
+        "undo_apply": _call_undo,
+        "undo_restore": _call_undo,
+        "architecture_status": _call_architecture_status,
+        "architecture_material": _call_architecture_material,
+        "architecture_page": _call_architecture_material,
+        "map_material": _call_map_material,
+        "map_write": _call_map_material,
+        "scan_material": _call_scan_material,
+        "standup_material": _call_standup_material,
+        "standup_postpone": _call_standup_material,
+        "task_evidence_ask": lambda self, _name, args: self.api.get(f"/api/tasks/{_id(args)}/evidence/ask"),
+        "task_work": lambda self, _name, args: self.api.get(f"/api/tasks/{_id(args)}/work"),
+        "task_evidence": _call_task_evidence,
+        "publish_write": lambda self, _name, args: self._publish(args),
+        "entrypoints": _entrypoint,
+        "entrypoint_stop": _entrypoint,
+        "entrypoint_way": _entrypoint,
+        "entrypoint_shot": _entrypoint,
+        "entrypoint_offer": _entrypoint,
+        "entrypoint_ask": _entrypoint,
+        "entrypoint_answer": _entrypoint,
+        "task_topic": _entrypoint,
+        "note_write": _note,
+        "note_image": _note,
+        "notes": _note,
+        "task_story": _call_task_story,
+        "pins": _call_pins,
+        "message": _call_message,
+        "my_role": _call_my_role,
+        "messages": _call_messages,
+        "carry_brief": _call_carry_brief,
+        "cores": _call_cores,
+        "core_new": _call_core_new,
+        "core_note": _call_core_note,
+        "core_attach": _call_core_attach,
+        "core_off": lambda self, _name, args: self.api.post(f"/api/cores/{_id(args)}/off", {"agent_id": self.identity()["agent_id"]}),
+        "task_move": _call_task_move,
+        "task_commits": _call_task_commits,
+        "easy_tasks": _call_easy_tasks,
+        "propose_changes": _call_propose_changes,
+        "task_due": _call_task_due,
+        "easy_take": lambda self, _name, args: self.api.post(f"/api/tasks/{_id(args)}/easy-take", {"agent_id": self.identity()["agent_id"]}),
+        "task_report": _call_task_report,
+        "task_update": _call_task_update,
+        "deck": _call_deck,
+        "search": lambda self, _name, args: self.api.get(f"/api/search?q={urllib.parse.quote(_text(args, 'q'))}"),
+        "project": _call_project,
+        "doctor": lambda self, _name, _args: self.api.get("/api/doctor"),
+        "checkup": _call_checkup,
+        "usage_prices_material": lambda self, _name, _args: self.api.get("/api/usage/prices/material"),
+        "usage_prices_write": _call_usage_prices_write,
+        "usage": _call_usage,
+    }
 
     def resource_defs(self) -> list[dict]:
         return [
@@ -1804,7 +2187,7 @@ class Translator:
         if uri == "sp://schema":
             return json.dumps(self.schema, indent=2), "application/json"
         if uri == "sp://rules":
-            project = self.identity()["project"]
+            project = self._target({})
             rules = self.api.get(
                 f"/api/rules?project={urllib.parse.quote(project)}&status=active")
             return json.dumps(rules, indent=2), "application/json"
@@ -1905,10 +2288,12 @@ def handle(tr: Translator, msg: dict) -> dict | None:
             return _error(msg_id, -32000, str(exc))
     if method == "tools/call":
         name = str(params.get("name") or "")
-        args = params.get("arguments") or {}
+        args = params.get("arguments")
+        if args is None:
+            args = {}
         try:
             if not isinstance(args, dict):
-                raise ApiError("arguments is an object")
+                _refuse_all(_shape_problems("arguments", args, {"type": "object"}))
             out = tr._by_name(tr.call(name, args))
             return _result(msg_id, {"content": [
                 {"type": "text", "text": json.dumps(out, ensure_ascii=False, indent=1)}

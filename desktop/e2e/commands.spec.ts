@@ -123,16 +123,16 @@ test.describe('commands in a reply', () => {
     await typeLine(page, `cat '${file}'`)
     await expectLine(page, '✻ Worked for 3s')
 
-    // The window learns the terminal's chat on its next read of the terminals: until then a right click is the screen's.
-    let p = await pointOf(page, CMD)
-    // (Its turn's number: 1, or more when the test runs again on the same server.)
+    // Learning the linked chat can move the terminal between attempts.
     const menu = page.getByRole('menu', { name: /^Agent's reply · \d+$/ })
+    const copyCommand = menu.getByRole('menuitem', { name: 'Copy the command', exact: true })
     await expect.poll(async () => {
+      const p = await pointOf(page, CMD)
       await page.mouse.click(p.x, p.y, { button: 'right' })
-      if (await menu.waitFor({ state: 'visible', timeout: 2000 }).then(() => true, () => false)) return true
+      if (await copyCommand.waitFor({ state: 'visible', timeout: 2000 }).then(() => true, () => false)) return true
       await page.keyboard.press('Escape')
       return false
-    }, { timeout: 20_000, intervals: [500], message: 'the list for the reply' }).toBe(true)
+    }, { timeout: 20_000, intervals: [500], message: 'the command menu on its row' }).toBe(true)
     // The command's items first, above the message's.
     await expect(menu.getByRole('menuitem').first()).toHaveText('Copy the command')
     await expect(menu.getByRole('menuitem').nth(1)).toHaveText('Copy for Claude Code')
@@ -145,7 +145,7 @@ test.describe('commands in a reply', () => {
     await expect.poll(() => clipboard(app)).toBe(CMD)
 
     // The window's bottom line ("copied") may move the screen: where the command is now.
-    p = await pointOf(page, CMD)
+    let p = await pointOf(page, CMD)
     await page.mouse.click(p.x, p.y, { button: 'right' })
     await menu.getByRole('menuitem', { name: 'Copy for Claude Code' }).click()
     await expect.poll(() => clipboard(app)).toBe(`! ${CMD}`)
@@ -171,8 +171,9 @@ test.describe('commands in a reply', () => {
     await expect.poll(() => clipboard(app)).toBe(CMD)
     await expect(icon).toContainText('Copied')
     await expect(page.getByRole('status').filter({ hasText: 'Command copied' })).toBeVisible()
-    // Away from the command: no icon.
-    await page.mouse.move(away.x, away.y)
+    // The copy notification can move the terminal. Find the other row again.
+    const afterCopy = await pointOf(page, 'Поставь так')
+    await page.mouse.move(afterCopy.x, afterCopy.y)
     await expect(icon).toHaveCount(0)
 
     // 2. The two-line block: copied whole; not offered for pasting into sh (its lines would run at once).
@@ -223,7 +224,8 @@ test.describe('commands in a reply', () => {
     const o = await pointOf(page, 'not a command here', true)
     await page.mouse.move(o.x, o.y)
     await expect(icon).toHaveCount(0)
-    await page.mouse.click(p.x, p.y, { button: 'right' })
+    const command = await pointOf(page, 'ls -la /tmp', true)
+    await page.mouse.click(command.x, command.y, { button: 'right' })
     const menu = page.getByRole('menu', { name: 'Command' })
     await expect(menu.getByRole('menuitem')).toHaveText(['Copy the command', 'Copy for Claude Code', 'Paste into the terminal', 'Terminal menu…'])
     await menu.getByRole('menuitem', { name: 'Copy for Claude Code' }).click()

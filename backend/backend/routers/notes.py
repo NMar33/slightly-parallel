@@ -40,11 +40,13 @@ def _refused(exc: N.NoteRefused) -> HTTPException:
 
 @router.get("/api/notes/feed")
 def notes_feed(request: Request, project: str = Query(""), task: str = Query(""), archived: bool = Query(False),
-               store: ViewStore = Depends(get_store)) -> Response:
-    etag = etag_for(f"notes-feed:{project}:{task}:{int(archived)}:{N.feed_stamp(store)}", store)
+               review_candidates: bool = Query(False), store: ViewStore = Depends(get_store)) -> Response:
+    revision = N.feed_stamp(store)
+    etag = etag_for(f"notes-feed:{project}:{task}:{int(archived)}:{int(review_candidates)}:{revision}", store)
     if (r := maybe_304(request, etag)) is not None:
         return r
-    return json_response(N.feed(store, project=project.strip(), task=task.strip(), archived=archived), etag)
+    feed = N.feed(store, project=project.strip(), task=task.strip(), archived=archived, review_candidates=review_candidates)
+    return json_response({**feed, "notes_revision": revision}, etag)
 
 
 @router.get("/api/notes/list")
@@ -64,7 +66,9 @@ def note_image_file(image_id: str, store: ViewStore = Depends(get_store)) -> Fil
 @router.get("/api/notes/{note_id}/full")
 def note_full(note_id: str, v: int | None = Query(None), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
     try:
-        return N.one(store, note_id, v)
+        revision = N.feed_stamp(store) if v is None else None
+        note = N.one(store, note_id, v)
+        return {**note, "notes_revision": revision} if v is None else note
     except LookupError:
         raise not_found("note", note_id if v is None else f"{note_id} v{v}") from None
 

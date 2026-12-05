@@ -33,10 +33,16 @@ ARGS: dict[str, dict[str, Any]] = {
     "map_write": {"map": {"template": "tool", "rows": []}, "note": "x"},
     "architecture_page": {"text": "x", "note": "x"},
     "task_update": {"id": "tk_none", "title": "x"},
+    "easy_take": {"id": "tk_none"},
+    "propose_changes": {"changes": [
+        {"task": "tk_none", "field": "status", "from": "todo", "to": "done", "reason": "Fixture"},
+    ]},
+    "task_due": {"turn": 1, "changes": [{"id": "tk_12345678", "due_date": "2026-12-22"}]},
+    "task_move": {"id": "tk_none", "project": "beta"},
     "task_commits": {"id": "tk_none", "shas": ["abc1234"]},
     "core_new": {"name": "x", "type": "feature", "text": "x"},
-    "core_attach": {"id": "cr_none", "turn": 1},
-    "publish_attach": {"id": "pu_none", "links": [{"title": "x", "url": "https://example.org"}]},
+    "core_attach": {"id": "cr_none", "message": f"{AGENT}#1"},
+    "publish_write": {"id": "pu_none", "links": [{"title": "x", "url": "https://example.org"}]},
     "entrypoint_stop": {"id": "ep_none", "text": "stopped at the voice"},
     "entrypoint_way": {"id": "ep_none", "way": {"name": "x", "kind": "site", "url": "https://example.org"}},
     "entrypoint_shot": {"id": "ep_none", "way_id": "ew_none", "path": __file__},
@@ -44,7 +50,7 @@ ARGS: dict[str, dict[str, Any]] = {
     "entrypoint_ask": {"id": "ep_none", "name": "the install film"},
     "entrypoint_answer": {"number": 1},
     "task_topic": {"id": "tk_none", "topic": "ep_none"},
-    "carry_brief": {"turn": 1, "text": "x"},
+    "carry_brief": {"message": f"{AGENT}#1", "text": "x"},
     "note_write": {"text": "# A note", "kind": "context"},
     "note_image": {"id": "nt_none", "path": __file__},
     "message": {"to": "cc-none000", "text": "x"},
@@ -76,7 +82,8 @@ class _GatedApi(mcp.Api):
 def translator(data_root: Path, monkeypatch):
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: True)
     monkeypatch.setattr(mcp.Translator, "identity",
-                        lambda self: {"project": "alpha", "agent_id": AGENT})
+                        lambda self: {"project": "alpha", "agent_id": AGENT,
+                                      "session_id": "session-alpha", "identity_source": "process"})
     with TestClient(create_app(data_root=data_root, watch=False, run_monitor=False)) as c:
         yield mcp.Translator(_GatedApi(c), cwd=str(data_root))
 

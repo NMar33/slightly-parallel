@@ -1,6 +1,6 @@
 """The parts add up to the whole (scripts/check_consistency.py), on the demo
 data and on the golden usage root, and the folder checked is never written.
-By hand, the same script runs on the operator's folder (docs/testing.md case 4:
+By hand, the same script runs on the operator's folder (the test suite case 4:
 the split's parts once came to 443% of a total of 402% on real data)."""
 
 from __future__ import annotations
@@ -51,3 +51,28 @@ def test_a_total_that_is_not_the_sum_of_its_chats_fails(monkeypatch) -> None:
     monkeypatch.setenv("SP_NOW", "2026-11-01T14:48:00")
     failed = cc.check(REPO / "testdata/usage/root", out=lambda s: None)
     assert any("new_output" in f for f in failed), failed
+
+
+def test_the_board_check_reads_tasks_csv_as_the_backend_does(tmp_path, monkeypatch) -> None:
+    # A BOM and spaced header names: csvio.read_rows strips both, so the
+    # check must too, or every r.get("project") reads "" and nothing is compared.
+    import shutil
+
+    from fastapi.testclient import TestClient
+    src = tmp_path / "data"
+    shutil.copytree(REPO / "fixtures", src)
+    text = (src / "tasks.csv").read_text(encoding="utf-8")
+    head, rest = text.split("\n", 1)
+    head = ", ".join(head.split(","))
+    (src / "tasks.csv").write_text("﻿" + head + "\n" + rest, encoding="utf-8")
+    asked: list[str] = []
+    real_get = TestClient.get
+
+    def get(self, url, *a, **k):
+        asked.append(str(url))
+        return real_get(self, url, *a, **k)
+    monkeypatch.setattr(TestClient, "get", get)
+    lines: list[str] = []
+    failed = cc.check(src, out=lines.append)
+    assert not failed, "\n".join(lines)
+    assert any(u.startswith("/api/tasks?project=") for u in asked), asked

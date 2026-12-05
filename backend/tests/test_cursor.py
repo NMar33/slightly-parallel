@@ -125,6 +125,16 @@ def test_a_reply_with_no_turn_behind_it_is_dropped(root: Path, project_dir: Path
     assert not (root / "projects" / "my-app" / "chats" / _AGENT / "chat.md").exists()
 
 
+def test_project_is_resolved_from_an_integrations_csv_with_a_bom(root: Path, tmp_path: Path) -> None:
+    inner = tmp_path / "code" / "my-app"
+    inner.mkdir(parents=True)
+    (root / "integrations.csv").write_text(
+        f"\ufeffproject,path,created_date\nmy-app,{inner},2610-14\n", encoding="utf-8")
+    _run(root, json.dumps(_event("beforeSubmitPrompt", inner / "src")))
+    _run(root, json.dumps(_event("afterAgentResponse", inner / "src")))
+    assert (root / "projects" / "my-app" / "chats" / _AGENT / "chat.md").exists()
+
+
 def test_project_is_resolved_from_the_workspace_roots_without_a_project_flag(root: Path, tmp_path: Path) -> None:
     outer = tmp_path / "code"
     inner = outer / "my-app"

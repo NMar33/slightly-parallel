@@ -249,7 +249,7 @@ def test_untracked_files_are_counted_up_to_a_cap(repo: Path, monkeypatch) -> Non
 def test_a_git_that_did_not_answer_is_unknown_not_clean(repo: Path, monkeypatch) -> None:
     (repo / "a.txt").write_text("a\nb\n", encoding="utf-8")
     real = capture._git
-    monkeypatch.setattr(capture, "_git", lambda cwd, *args: None if args[0] == "diff" else real(cwd, *args))
+    monkeypatch.setattr(capture, "_git", lambda cwd, *args: None if args[0] == "diff-index" else real(cwd, *args))
     stamp = capture.work_stamp(str(repo))
     assert stamp["head"] and stamp["dirty"] is None
 

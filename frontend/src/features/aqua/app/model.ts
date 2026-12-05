@@ -21,7 +21,17 @@ export interface AquaSession extends Omit<TermSession, 'state'> {
   /** A custom workspace or tab group id. */
   group?: string
   asleep?: boolean
+  remembered_agent?: string
+  wake?: string
+  observed_cwd?: string
+  wake_revision?: string
+  wake_cwd?: string
+  wake_cwd_has_controls?: boolean
+  /** At its prompt, the shell's process has no child (termlib.shell_idle). */
+  idle_shell?: boolean
 }
+
+export type TerminalCloseState = Required<Pick<AquaSession, 'state' | 'program' | 'agent_id' | 'idle_shell'>>
 
 export interface Group { id: string; name: string; color: number; project?: string }
 
@@ -38,7 +48,7 @@ export interface Workspace {
 }
 
 /** What a dot shows. */
-export type Shown = 'working' | 'waiting' | 'asleep' | 'ended' | 'idle'
+export type Shown = 'working' | 'waiting' | 'asleep' | 'ended' | 'idle' | 'unknown' | 'starting'
 
 export const roleOf = (s: AquaSession): Role =>
   s.role ?? (s.kind === 'shell' && !s.agent_id && !s.command ? 'shell' : 'chat')
@@ -48,6 +58,7 @@ export const isAsleep = (s: AquaSession) => !!s.asleep || s.state === 'asleep'
 export function shownOf(s: AquaSession): Shown {
   if (isAsleep(s)) return 'asleep'
   if (s.state === 'ended') return 'ended'
+  if (s.state === 'unknown') return s.starting ? 'starting' : 'unknown'
   if (s.state === 'waiting') return 'waiting'
   if (s.state === 'working' || s.state === 'running') return 'working'
   return 'idle'

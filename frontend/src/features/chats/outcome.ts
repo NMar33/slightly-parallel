@@ -40,7 +40,7 @@ const made = (s: Row, key: string) => (s.produced[key] ?? 0) > 0
 const marked = (s: Row, key: string) => (s.marks[key] ?? 0) > 0
 
 export const CHIPS: Chip[] = [
-  { id: 'commits', band: 'out', label: t('commits'), test: (s) => s.git.commits > 0 },
+  { id: 'commits', band: 'out', label: t('commits'), test: (s) => (s.git?.commits ?? 0) > 0 },
   { id: 'task', band: 'out', label: t('a task'), test: (s) => s.tasks > 0 },
   { id: 'scan', band: 'out', label: t('a scan'), test: (s) => made(s, 'scans') },
   { id: 'file', band: 'out', label: t('a file entry'), test: (s) => made(s, 'files') },

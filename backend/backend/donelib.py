@@ -14,7 +14,8 @@ holds the message):
   archived is not moved.
 - **the stretch** — the messages that were the task's work: from the turn
   after the previous ``#done`` of this chat (or the turn after another task
-  was last named before this one, or the chat's first turn) up to and
+  was last named before this one, or the chat's first turn; a task started
+  by ``#now`` in that window, from its ``#now`` turn) up to and
   including the ``#done`` message. ``#done`` belongs to the task it closes.
   taskwork.py counts the task's files and commits over it.
 
@@ -31,22 +32,29 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import threading
-from typing import Any
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
 
 from . import nowlib
 from .csvio import as_int, read_rows, rewrite_rows
 from .db import ViewStore
-from .entities import ENTITIES, is_done
-from .date_utils import now_iso
+from .entities import DONE_MOVE_COLUMN, DONE_MOVE_REOPENED, ENTITIES, is_done
+from .date_utils import as_local, now_iso
+from .file_safety import atomic_write_json
+from .taskevents import append_prepared_history
 
 DONE_CSV = "done.csv"
 STATE = "done.json"
+#: The moves a #done made whose ledger rows are not written yet (tk_4541b6c1).
+PENDING = "done_pending.json"
 DONE_COLUMNS: tuple[str, ...] = (
     "id", "task_id", "project", "agent_id", "session_id", "turn", "start_turn",
     "at", "applied_at", "result", "from_status", "excerpt",
 )
-# result: moved · already (done before) · archived · unnamed (no task named)
+# result: moved · already (done before) · archived · missing · unnamed (no task named)
 RESOLVED = ("moved", "already", "archived")
 DOUBT_REASONS = {
     "doubt_mentioned": "mentioned",
@@ -96,6 +104,17 @@ def _adopt_locked(store: ViewStore) -> list[dict[str, str]]:
     tags = [t for t in tags if (str(t["agent_id"] or ""), as_int(t["turn"])) not in settled]
     if not tags:
         return []
+    # A #done whose writes failed midway: its decisions, kept before the
+    # board was written, are applied as they were and never made again.
+    journal = _pending(store.data_root)
+    kept_rows = {rid: r for rid, r in journal["rows"].items() if rid not in known}
+    plans = {rid: p for rid, p in journal["plans"].items() if rid in kept_rows}
+    kept: dict[tuple[str, int], list[dict[str, Any]]] = {}
+    for r in kept_rows.values():
+        kept.setdefault((str(r.get("agent_id") or ""), as_int(r.get("turn"))), []).append(r)
+    finishing: list[str] = []
+    moving: dict[str, dict[str, str]] = {}
+    seen: dict[str, Any] = {}
     # A settled #done ends the window for the next bare command.
     bounds: dict[str, list[int]] = {}
     for r in ledger:
@@ -136,6 +155,7 @@ def _adopt_locked(store: ViewStore) -> list[dict[str, str]]:
         if r.get("column") == "doing" and r.get("task_id") in tasks:
             mentions.setdefault(r.get("agent_id") or "", []).append(
                 (as_int(r.get("turn")), str(r["task_id"]), "user"))
+    origin = _now_turns(store)
     for ms in mentions.values():
         ms.sort(key=lambda m: m[0])
 
@@ -143,6 +163,37 @@ def _adopt_locked(store: ViewStore) -> list[dict[str, str]]:
     moves: list[tuple[str, str, int]] = []
     for tag in tags:
         agent, turn = str(tag["agent_id"] or ""), as_int(tag["turn"])
+        if (agent, turn) in kept:
+            for kept_row in kept[(agent, turn)]:
+                row = {k: str(v) for k, v in kept_row.items()}
+                rid, tid = row["id"], row["task_id"]
+                known.add(rid)
+                added.append(row)
+                if row["result"] != "moved":
+                    continue
+                task = _board(store, seen).get(tid)
+                if task is None:
+                    row["result"] = "missing"
+                    plans.pop(rid, None)
+                    continue
+                if rid in plans and _landed(store, rid, plans[rid], seen):
+                    # The board took the move: it is finished, never made
+                    # again — a task the operator reopened since stays open.
+                    finishing.append(rid)
+                    row["applied_at"] = str(plans[rid].get("at") or row["applied_at"])
+                else:
+                    plans.pop(rid, None)
+                    now = str(task.get("status") or "")
+                    if is_done(now):
+                        # The board did not take it, and the operator closed
+                        # it by hand since: theirs, not a #done move.
+                        row["result"], row["from_status"] = "already", now
+                        continue
+                    moves.append((tid, row["from_status"], turn))
+                    moving[tid] = row
+                    tasks[tid] = {**(tasks.get(tid) or task), "status": "done"}
+            bounds.setdefault(agent, []).append(turn)
+            continue
         prev = max((b for b in bounds.get(agent, []) if b < turn), default=0)
         project = tag["project"]
         direct = [x for x in str(tag["direct_tasks"] or "").split(",") if x]
@@ -186,20 +237,42 @@ def _adopt_locked(store: ViewStore) -> list[dict[str, str]]:
             status = str(t.get("status") or "")
             result = ("archived" if str(t.get("archived_at") or "") or status.lower() == "done-archived"
                       else "already" if is_done(status) else "moved")
-            row = _row(rid, tid, tag, turn, result, status, start_turn=max(prev, other) + 1)
+            start_turn = max(prev, other) + 1
+            # A task started by #now in this window: its work begins at that
+            # turn, when the card's history holds it exactly (tk_a5dc8b0c).
+            now_turn = origin.get((agent, tid), 0)
+            if prev < now_turn <= turn:
+                start_turn = now_turn
+            row = _row(rid, tid, tag, turn, result, status, start_turn=start_turn)
             known.add(rid)
             added.append(row)
             if result == "moved":
                 moves.append((tid, status, turn))
+                moving[tid] = row
                 tasks[tid] = {**t, "status": "done"}
         for tid, reason in doubtful.items():
             added.append(_row(_id(agent, turn, tid), tid, tag, turn, reason, ""))
         bounds.setdefault(agent, []).append(turn)
-    # The tasks move first and the ledger is written after: a move that
-    # fails (a locked file) leaves no row saying it happened, and the tag is
-    # tried again at the next read.
+    # The tasks move first, their history follows and the ledger is written
+    # last: a write that fails leaves no row, and the tag is tried again at
+    # the next read. Each step checks its own mark (tk_4541b6c1): every
+    # decision of this read, and the plan of each move, is kept before the
+    # board is written (done_pending.json), so a retry applies the same
+    # decisions; the move writes its exact mark into the board row.
+    # History events carry IDs made from the plan, so each is written once.
+    journal_rows = {r["id"]: r for r in added}
+    wrote = False
+    if moving or finishing:
+        _keep_pending(store.data_root, journal_rows, plans)
+        wrote = True
     if moves:
-        _move(store, moves, {r["task_id"]: r for r in added if r["result"] == "moved"})
+        _move(store, moves, moving, plans, lambda: _keep_pending(store.data_root, journal_rows, plans))
+        for r in moving.values():
+            if r["id"] in plans:
+                r["applied_at"] = str(plans[r["id"]].get("at") or r["applied_at"])
+    owed = {rid: plans[rid] for rid in [*finishing, *(r["id"] for r in moving.values())] if rid in plans}
+    if owed:
+        _history(store, owed)
     if added:
         def record(ledger: list[dict[str, str]]) -> bool:
             recorded = {row["id"] for row in ledger}
@@ -209,7 +282,107 @@ def _adopt_locked(store: ViewStore) -> list[dict[str, str]]:
 
         rewrite_rows(path, DONE_COLUMNS, record)
         store.rebuild()
+    if wrote or journal["rows"]:
+        # The rows are in: the decisions are done. A journal left by a
+        # failure here is dropped at the next #done (its rows are in the ledger).
+        try:
+            _keep_pending(store.data_root, {}, {})
+        except OSError:
+            pass
     return added
+
+
+def _pending(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
+    """The decisions (ledger rows) and move plans of a #done whose writes
+    did not all land: ``{"rows": {rid: row}, "plans": {rid: plan}}``."""
+    empty: dict[str, dict[str, dict[str, Any]]] = {"rows": {}, "plans": {}}
+    try:
+        got = json.loads((root / PENDING).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(got, dict) or not isinstance(got.get("rows"), dict):
+        return empty
+    plans = got.get("plans") if isinstance(got.get("plans"), dict) else {}
+    return {"rows": {str(k): v for k, v in got["rows"].items() if isinstance(v, dict)},
+            "plans": {str(k): v for k, v in plans.items() if isinstance(v, dict)}}
+
+
+def _keep_pending(root: Path, rows: dict[str, dict[str, str]], plans: dict[str, dict[str, Any]]) -> None:
+    path = root / PENDING
+    if rows:
+        atomic_write_json(path, {"rows": rows, "plans": plans}, indent=0)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def _plan_events(rid: str, plan: dict[str, Any]) -> list[list[str]]:
+    """The history rows of a planned move, each with an id made from the plan."""
+    entries = [(str(plan.get("task") or ""), "operator", plan.get("changes") or [])]
+    entries += [(str(e[0]), str(e[1]), e[2]) for e in plan.get("side") or []]
+    out: list[list[str]] = []
+    for k, (task, actor, changes) in enumerate(entries):
+        for i, (field, old, new) in enumerate(changes):
+            seed = f"{rid}|{k}|{i}|{task}|{field}|{new}".encode()
+            eid = "ev_" + hashlib.sha256(seed).hexdigest()[:10]
+            out.append([eid, task, str(plan.get("at") or now_iso()), actor, field, str(old), str(new)])
+    return out
+
+
+def _status_events(rows: list[dict[str, str]], tid: str) -> list[dict[str, str]]:
+    return [e for e in rows if e.get("task_id") == tid and e.get("field") == "status"]
+
+
+def _landed(store: ViewStore, rid: str, plan: dict[str, Any], seen: dict[str, Any]) -> bool:
+    """A new plan lands only if the exact mark made it onto the task row."""
+    tid = str(plan.get("task") or "")
+    task = _board(store, seen).get(tid) or {}
+    if "mark" in plan:
+        mark = plan["mark"]
+        return isinstance(mark, str) and bool(mark) and task.get(DONE_MOVE_COLUMN) in (mark, mark + DONE_MOVE_REOPENED)
+
+    # Pre-upgrade journals have no board mark. Preserve their recovery
+    # rule, using the original plan's history position and derived IDs.
+    if "events" not in seen:
+        seen["events"] = read_rows(store.data_root / "task_events.csv")
+    ids = {e[0] for e in _plan_events(rid, plan)}
+    if any(e.get("event_id") in ids for e in seen["events"] if e.get("task_id") == tid):
+        return True
+    after = _status_events(seen["events"], tid)[as_int(plan.get("events")):]
+    if after:
+        return is_done(after[0].get("old_value"))
+    return is_done(task.get("status"))
+
+
+def _board(store: ViewStore, seen: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """The board as the file holds it now, read once."""
+    if "board" not in seen:
+        seen["board"] = {r.get("id") or "": r for r in read_rows(store.data_root / ENTITIES["task"].csv)}
+    return seen["board"]
+
+
+def _history(store: ViewStore, plans: dict[str, dict[str, Any]]) -> None:
+    """The history of each planned move, every event once: its id is made
+    from the plan, and an event already in the file is not written again.
+    Stamped with the moment of the move, so a reopening after it reads as
+    after it."""
+    append_prepared_history(store, (event for rid, plan in plans.items() for event in _plan_events(rid, plan)))
+
+
+_NOW_TURN_RE = re.compile(r"with #now \(([^\s#();]+)#(\d+)[;)]")
+
+
+def _now_turns(store: ViewStore) -> dict[tuple[str, str], int]:
+    """(agent, task) → the exact turn of the #now that started the task, from
+    the card's ``started`` event (``with #now (agent#turn; …``), written by
+    the agent's create (tasklib) and by the server's card (nowlib). A card
+    written before the turn was recorded has none: never estimated from the
+    event's time, which can fall in a later turn."""
+    out: dict[tuple[str, str], int] = {}
+    for r in store.query("SELECT task_id, new_value FROM task_events_mutual WHERE field = 'started'"):
+        m = _NOW_TURN_RE.search(str(r["new_value"] or ""))
+        if m:
+            out.setdefault((m.group(1), str(r["task_id"])), int(m.group(2)))
+    return out
 
 
 def _iso_minute(day: str, hm: str) -> str:
@@ -229,25 +402,36 @@ def _row(rid: str, tid: str, tag: dict, turn: int, result: str, status: str, sta
     }
 
 
-def _move(store: ViewStore, moves: list[tuple[str, str, int]], by_task: dict[str, dict[str, str]]) -> None:
-    """Every task to done, each change in its history as the operator's."""
+def _move(store: ViewStore, moves: list[tuple[str, str, int]], by_task: dict[str, dict[str, str]],
+          plans: dict[str, dict[str, Any]], keep: Callable[[], None] | None = None) -> None:
+    """Every task to done. The plan of each move (its history as the
+    operator's, the stack and repeat events it sets off) is put in
+    ``plans`` and kept (``keep``) before the board is written; _history
+    writes it."""
     from .tasklib import after_status_change
-    from .taskevents import append_events as _append_events
 
     ent = ENTITIES["task"]
     ids = {tid for tid, _, _ in moves}
-    history: dict[str, list[tuple[str, str, str]]] = {}
 
     def mutate(rs: list[dict[str, str]]) -> bool:
-        changed = False
+        changed = settled = False
+        unseen = ids.copy()
         for r in rs:
             tid = r.get("id") or ""
-            if tid not in ids:
+            if tid not in unseen:
                 continue
+            unseen.remove(tid)
             old = r.get("status") or ""
+            row = by_task[tid]
+            rid = row["id"]
             if is_done(old):
+                # The task may have closed since the retry read the board.
+                # Keep that decision before the report, even without a rewrite.
+                row["result"], row["from_status"] = "already", old
+                plans.pop(rid, None)
+                settled = True
                 continue
-            where = f"{by_task[tid]['agent_id']}#{by_task[tid]['turn']}"
+            where = f"{row['agent_id']}#{row['turn']}"
             ch = [("status", old, "done"), ("done_in_chat", "", where)]
             r["status"] = "done"
             # The operator's verdict clears a pending agent report, as a move on the board does.
@@ -264,17 +448,24 @@ def _move(store: ViewStore, moves: list[tuple[str, str, int]], by_task: dict[str
             # Their events wait for the rewrite to land: a refused rewrite
             # (a damaged file, a Windows replace that gave up) must not
             # leave history lines for moves that never happened.
+            before = len(side_events)
             after_status_change(store, rs, r, old, ch, deferred=side_events)
-            history[tid] = ch
+            r[DONE_MOVE_COLUMN] = rid
+            plans[rid] = {"task": tid, "from": old, "at": now_iso(), "changes": ch,
+                          "side": side_events[before:], "mark": rid}
             changed = True
+        for tid in unseen:
+            row = by_task[tid]
+            row["result"] = "missing"
+            plans.pop(row["id"], None)
+        if (changed or settled or unseen) and keep is not None:
+            # Kept before the board is replaced: a move that lands is never
+            # without its plan.
+            keep()
         return changed
 
     side_events: list[tuple[str, str, list[tuple[str, str, str]]]] = []
     rewrite_rows(store.data_root / ent.csv, ent.columns, mutate)
-    for tid, ch in history.items():
-        _append_events(store, tid, "operator", ch)
-    for other_id, other_actor, other_changes in side_events:
-        _append_events(store, other_id, other_actor, other_changes)
 
 
 # ---------------------------------------------------------------------------
@@ -324,13 +515,53 @@ def stretches(store: ViewStore, task_id: str) -> list[dict[str, Any]]:
     return out
 
 
+# Every way a moment reaches here: ISO with or without seconds, a fraction
+# or a zone, a T or a space, a one-digit hour, the YYMM-DD day form.
+_MOMENT_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}|\d{4}-\d{2})[T ](\d{1,2}):(\d{2})(?::(\d{2})(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})?$")
+
+
+def _moment(value: object) -> datetime | None:
+    """A ledger's or an event's time as naive local time; None when unreadable."""
+    m = _MOMENT_RE.match(str(value or "").strip())
+    if m is None:
+        return None
+    day, hour, minute, sec, frac, zone = m.groups()
+    if len(day) == 7:
+        day = f"20{day[:2]}-{day[2:4]}-{day[5:7]}"
+    return as_local(f"{day}T{int(hour):02d}:{minute}:{sec or '00'}{frac or ''}{zone or ''}")
+
+
 def reopened(store: ViewStore, task_id: str) -> bool:
-    """Moved out of done after a #done closed it."""
-    closed = [r.get("applied_at") or "" for r in rows(store) if r.get("task_id") == task_id and r.get("result") == "moved"]
+    """Whether a task left done after its latest #done close.
+
+    A marked move records a later reopening on the board itself.
+    A historical close without a mark uses its timestamp and event order.
+    """
+    closed = [(m, r.get("id") or "") for r in rows(store)
+              if r.get("task_id") == task_id and r.get("result") == "moved"
+              if (m := _moment(r.get("applied_at"))) is not None]
     if not closed:
         return False
-    last = max(closed)
-    return any(
-        not is_done(e.get("new_value")) for e in store.query(
-            "SELECT timestamp, new_value FROM task_events_mutual WHERE task_id = ? AND field = 'status' "
-            "AND timestamp >= ?", (task_id, last)))
+    # A #done moved it and the board does not hold it done: it left done,
+    # whatever order its history lines were written in (a retry writes the
+    # move's own late).
+    board = store.query_one(f"SELECT status, {DONE_MOVE_COLUMN} FROM tasks_mutual WHERE id = ?", (task_id,))
+    if board is not None and not is_done(board.get("status")):
+        return True
+    mark = str((board or {}).get(DONE_MOVE_COLUMN) or "")
+    rid = mark.removesuffix(DONE_MOVE_REOPENED)
+    if rid and any(rid == moved_id for _, moved_id in closed):
+        return mark.endswith(DONE_MOVE_REOPENED)
+    last, _ = max(closed)
+    events = [(at, e) for e in store.query(
+        "SELECT timestamp, old_value, new_value FROM task_events_mutual WHERE task_id = ? AND field = 'status' "
+        "ORDER BY rowid", (task_id,)) if (at := _moment(e.get("timestamp"))) is not None]
+    # In time order; within one second, in the order they were written (a
+    # retry writes a move's history late, stamped with the move's moment).
+    events.sort(key=lambda ev: ev[0])
+    # The close itself: the first move to done at or after its moment. A
+    # reopening counts after it; without it, any from its moment on.
+    start = next((i for i, (at, e) in enumerate(events) if at >= last and is_done(e.get("new_value"))), None)
+    later = events[start + 1:] if start is not None else [(at, e) for at, e in events if at >= last]
+    return any(at >= last and is_done(e.get("old_value")) and not is_done(e.get("new_value")) for at, e in later)

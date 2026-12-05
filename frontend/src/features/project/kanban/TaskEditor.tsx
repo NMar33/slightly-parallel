@@ -1,15 +1,18 @@
 import { ProjectFolder } from '../../../lib/paths'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
-import { BOARD_KEY } from './boardData'
+import { BOARD_KEY, BOARD_TASKS_KEY } from './boardData'
 import { askToTrack, useWork } from '../../../lib/timer'
 import { toast } from '../../../components/primitives'
 import { Confirm } from '../../../components/Confirm'
+import { SendBack, UnsentReturnMessages, reviewKey } from './SendBack'
 import { Modal } from '../../../components/Modal'
 import { DoneInChat } from './DoneInChat'
 import { EvidencePanel } from './EvidencePanel'
+import { EasyTaskControls } from './EasyTaskControls'
 import { OPERATOR_ACTOR, nowStamp } from '../types'
-import { getJson, postJson } from '../../../lib/getJson'
+import { ApiError, fail, getJson, postJson } from '../../../lib/getJson'
+import { projectCodes } from '../../../lib/projectCodes'
 import type { TaskAnswer } from '../../tasks/data'
 import { type Turn, replaceLast } from '../../tasks/turns'
 import {
@@ -18,6 +21,7 @@ import {
   readModalPrefs,
   readPinnedSprint,
   storeModalPrefs,
+  taskLaneName, hasPendingHandover, normalizeStatus,
 } from './model'
 import { stepClash } from './parts'
 import type { ModalPrefs, TaskRow } from './model'
@@ -26,7 +30,8 @@ import { EditorHeader, WindowPrefs } from './editor/Header'
 import { AgentDoneLine, StatusRow } from './editor/StatusRow'
 import { TitleField } from './editor/Title'
 import { DescriptionField } from './editor/Description'
-import { MetaFields, ProjectTicks, ValueAxes } from './editor/Fields'
+import { MetaFields, ValueAxes } from './editor/Fields'
+import { TaskProjects } from './editor/Projects'
 import { ResurfaceRow } from './editor/Resurface'
 import { ThenSteps } from './editor/ThenSteps'
 import { SprintPicker, useSprintChoice } from './editor/Sprint'
@@ -37,8 +42,9 @@ import { TaskLinks } from './editor/Links'
 import { TaskStory } from './editor/Story'
 import { TaskNotesSection } from '../../notes/page/TaskNotesSection'
 import { TaskEventsTimeline, TaskMentions } from './editor/History'
-import type { Asking } from './editor/types'
 import { t, tn } from '../../../i18n/scope/project'
+
+type TaskLifecycleAction = 'archive' | 'restore' | 'delete'
 
 /*
  * The task window — add a task or edit one: the fields, the description,
@@ -49,7 +55,7 @@ import { t, tn } from '../../../i18n/scope/project'
  */
 
 export function TaskAddModal({
-  projectCode, boardProjects, initialStatus, initialAssignee, initialSprint, initialDue, initialTitle, initialDescription, initialCores, existingTask, onClose, onSaved, onOpenOther, onLinksChanged, onRelease,
+  projectCode, boardProjects, initialStatus, initialAssignee, initialSprint, initialDue, initialTitle, initialDescription, initialCores, existingTask: givenTask, onClose, onSaved, onOpenOther, onLinksChanged, onRelease,
 }: {
   projectCode: string
   /** A core's page asked for a task: it belongs to that core. */
@@ -66,7 +72,7 @@ export function TaskAddModal({
   onOpenOther?: (id: string) => void
   /** A link was added or removed in the Links section — the board redraws. */
   onLinksChanged?: () => void
-  /** The board's member projects; more than one → project ticks appear. */
+  /** The projects a new task on this board starts in. */
   boardProjects?: string[]
   initialStatus: string
   /** Swim-lane cell "+": the lane the new task starts in ('' = unassigned). */
@@ -79,6 +85,8 @@ export function TaskAddModal({
   /** The host owns the release window: it opens in place of this one. */
   onRelease?: (task: TaskRow) => void
 }) {
+  const [returnedTask, setReturnedTask] = useState<{ task: TaskRow; prior: string } | null>(null)
+  const existingTask = returnedTask && givenTask && returnedTask.prior === reviewKey(givenTask) ? returnedTask.task : givenTask
   const isEdit = !!existingTask
   const titleRef = useRef<HTMLInputElement>(null)
   const [title, setTitle] = useState(existingTask?.title ?? initialTitle ?? '')
@@ -97,25 +105,19 @@ export function TaskAddModal({
   const [effort, setEffort] = useState(existingTask?.effort ?? '')
   const [tokens, setTokens] = useState(existingTask?.tokens ?? '')
   const [novelty, setNovelty] = useState(existingTask?.novelty ?? '')
-  // Membership: existing task → its list; new task on a combined board → all
-  // member projects ticked (the first ticked is the home project).
-  const members = boardProjects && boardProjects.length > 0 ? boardProjects : [projectCode]
-  const [projects, setProjects] = useState<string[]>(() => {
-    if (existingTask) {
-      const own = String(existingTask.projects || existingTask.project || '').split(',').map((x) => x.trim()).filter(Boolean)
-      return own.length ? own : [String(existingTask.project || projectCode)]
-    }
-    return members
-  })
-  const toggleProject = (code: string) =>
-    setProjects((cur) => (cur.includes(code) ? (cur.length > 1 ? cur.filter((c) => c !== code) : cur) : [...cur, code]))
-  const homeProject = existingTask?.project || projects[0] || projectCode
+  const [projects, setProjects] = useState(() => existingTask
+    ? projectCodes([existingTask.project || projectCode, existingTask.projects || ''])
+    : boardProjects?.length ? projectCodes(boardProjects) : [projectCode])
+  const [projectError, setProjectError] = useState('')
+  const homeProject = projects[0] || projectCode
+  const savedProjects = useRef({ project: homeProject, projects: projects.join(',') })
+  const workProject = isEdit ? savedProjects.current.project : homeProject
   // An open task is what you are working on; opening one with no timer
   // running may ask whether to track it (the smart timer).
-  useWork('task', existingTask ? { project: homeProject, taskId: existingTask.id } : null)
+  useWork('task', existingTask ? { project: workProject, taskId: existingTask.id } : null)
   useEffect(() => {
-    if (existingTask) askToTrack({ project: homeProject, taskId: existingTask.id, title: existingTask.title ?? '' })
-    // Asked once per task opened; a project tick or a refetched row is not a new ask.
+    if (existingTask) askToTrack({ project: workProject, taskId: existingTask.id, title: existingTask.title ?? '' })
+    // Asked once per task opened, even when the project or the row changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [existingTask?.id])
   // The steps typed after the first one: a stack, created in one go and
@@ -132,6 +134,15 @@ export function TaskAddModal({
   const [remember, setRemember] = useState(existingTask?.remember === 'yes')
   // The operator's «think» mark: the badge's × removes it at once, as on the card.
   const qc = useQueryClient()
+  const recordSavedProjects = (id: string, membership: typeof savedProjects.current) => {
+    savedProjects.current = membership
+    // A board read started before the save could put the old membership
+    // back. Cancel it before making the saved values available on reopen.
+    const boards = { queryKey: BOARD_TASKS_KEY }
+    void qc.cancelQueries(boards)
+    qc.setQueriesData<TaskRow[]>(boards, (rows) => rows?.map((row) =>
+      row.id === id ? { ...row, ...membership } : row))
+  }
   const [thinkAt, setThinkAt] = useState(existingTask?.think_at ?? '')
   const thinkOff = async () => {
     if (!existingTask) return
@@ -154,7 +165,7 @@ export function TaskAddModal({
   const milestoneProject = Array.from(new Set([existingTask?.project || projects[0] || projectCode, ...projects, ...(boardProjects ?? [])].filter(Boolean))).join(',')
   const { milestones, milestoneId, setMilestoneId, syncMilestone } = useMilestone(milestoneProject, existingTask)
   const { coreOptions, cores, setCores, syncCores } = useTaskCoreField(existingTask?.project || projects[0] || projectCode, existingTask, initialCores)
-  const [assignee, setAssignee] = useState(existingTask?.assignee ?? initialAssignee ?? '')
+  const [assignee, setAssignee] = useState(existingTask ? taskLaneName(existingTask) : initialAssignee ?? '')
   const [dueDate, setDueDate] = useState(existingTask?.due_date ?? initialDue ?? '')
   const [tags, setTags] = useState(existingTask?.tags ?? '')
   const [body, setBody] = useState(isEdit ? '' : (initialDescription ?? ''))
@@ -168,6 +179,10 @@ export function TaskAddModal({
   const [srcTurns, setSrcTurns] = useState<Turn[]>([])
   const [newTurn, setNewTurn] = useState(false)
   const [saving, setSaving] = useState(false)
+  const saveInFlight = useRef(false)
+  // A lifecycle action can fail after saving the task. A retry compares
+  // against the acknowledged edits, even if the opening row is still old.
+  const savedFields = useRef<Record<string, string>>({})
   // New task: title and description autosave locally until saved, so a
   // closed popup or a reload does not lose a long description.
   const taskDraftKey = `sp-task-draft:${projectCode}`
@@ -189,7 +204,7 @@ export function TaskAddModal({
 
   const [prefs, setPrefs] = useState<ModalPrefs>(readModalPrefs)
   // One asking row for the window: what would be lost, and the act.
-  const [asking, setAsking] = useState<Asking | null>(null)
+  const [askingDelete, setAskingDelete] = useState(false)
   const [tuning, setTuning] = useState(false)
   const applyPrefs = (next: ModalPrefs) => {
     setPrefs(next)
@@ -245,18 +260,24 @@ export function TaskAddModal({
   /** How many tasks this window has written in a row — the next one lands
    *  after the last, so a chain keeps the order it was typed in. */
   const [chainSeq, setChainSeq] = useState(0)
-  const save = async (chain = false) => {
+  const save = async (chain = false, action?: TaskLifecycleAction) => {
     // Steps created behind the head in this save; they join the milestone too.
     const stepIds: string[] = []
-    if (!canSave) return
+    if (saveInFlight.current || (!action && !canSave)) return
+    if (action && !title.trim() && title !== (existingTask?.title ?? '')) {
+      setErr(t('Enter a title'))
+      return
+    }
     // Two steps with one title would fold into one task on the server.
     const clash = stepClash(title, isEdit ? [] : thenSteps)
     if (clash) {
       setErr(t('Two steps are named “{name}”. They would become one task. Change one.', { name: clash }))
       return
     }
+    saveInFlight.current = true
     setSaving(true)
     setErr(null)
+    setProjectError('')
     try {
       // What the server answered for the task itself: its row, and whether
       // it folded into a task that already existed.
@@ -289,7 +310,7 @@ export function TaskAddModal({
           novelty,
           assignee: assignee.trim(),
           due_date: dueDate.trim(),
-          lane: assignee.trim() || 'unassigned',
+          lane: assignee.trim(),
           tags: tags.trim(),
           sprint_id: sprintId,
           auto_manage: autoManage ? 'yes' : '',
@@ -301,23 +322,58 @@ export function TaskAddModal({
           remember: remember ? 'yes' : '',
           projects: projects.join(','),
         }
+        if (homeProject !== workProject) {
+          try {
+            const moved = await postJson<{ to: string; projects: string }>(`/api/tasks/${encodeURIComponent(existingTask.id)}/move`, {
+              to: homeProject, projects: full.projects, projects_from: savedProjects.current, actor: OPERATOR_ACTOR,
+            })
+            recordSavedProjects(existingTask.id, { project: moved.to, projects: moved.projects })
+            void qc.invalidateQueries({ queryKey: BOARD_KEY })
+          } catch (e) {
+            setProjectError((e as Error).message)
+            return
+          }
+        }
         const was = (k: string) => {
           const v = (existingTask as unknown as Record<string, unknown>)[k]
-          if (k === 'lane') return String(existingTask.lane || existingTask.assignee || '') || 'unassigned'
-          if (k === 'projects') return String(existingTask.projects || existingTask.project || '')
+          if (k === 'projects') return savedProjects.current.projects
+          if (k in savedFields.current) return savedFields.current[k]
+          if (k === 'lane') return taskLaneName(existingTask)
           if (k === 'resurface_to') return String(v || 'todo')
           return v === null || v === undefined ? '' : String(v)
         }
         const changed = Object.fromEntries(Object.entries(full).filter(([k, v]) => v !== was(k)))
-        await postJson(`/api/tasks/${encodeURIComponent(existingTask.id)}/update`, {
-          ...changed,
-          ...textPayload,
-          actor: OPERATOR_ACTOR,
-        })
+        if ((!action && homeProject === workProject) || Object.keys(changed).length || Object.keys(textPayload).length) {
+          const projectsChanged = 'projects' in changed
+          try {
+            const saved = await postJson<{ task?: TaskRow }>(`/api/tasks/${encodeURIComponent(existingTask.id)}/update`, {
+              ...changed,
+              ...textPayload,
+              ...(projectsChanged ? { projects_from: savedProjects.current } : {}),
+              actor: OPERATOR_ACTOR,
+            })
+            savedFields.current = { ...savedFields.current, ...changed }
+            if (Object.keys(textPayload).length) {
+              setLoadedText(kept)
+              setSrcTurns(replaceLast(srcTurns, kept))
+            }
+            if (projectsChanged) recordSavedProjects(existingTask.id, {
+              project: saved?.task?.project ?? homeProject,
+              projects: saved?.task?.projects ?? full.projects,
+            })
+          } catch (error) {
+            if (!projectsChanged || !(error instanceof ApiError) || error.status !== 409) throw error
+            setProjectError(error.message)
+            return
+          }
+        }
         if (newTurn && body.trim()) {
-          await postJson(`/api/tasks/${encodeURIComponent(existingTask.id)}/turn`, {
+          const savedTurn = await postJson<{ turns: Turn[] }>(`/api/tasks/${encodeURIComponent(existingTask.id)}/turn`, {
             text: body.trim(), actor: OPERATOR_ACTOR,
           })
+          setSrcTurns(savedTurn.turns)
+          setLoadedText(body.trim())
+          setNewTurn(false)
         }
         made = { id: existingTask.id }
       } else {
@@ -345,7 +401,7 @@ export function TaskAddModal({
           remember: remember ? 'yes' : '',
           assignee: assignee.trim(),
           due_date: dueDate.trim(),
-          lane: assignee.trim() || 'unassigned',
+          lane: assignee.trim(),
           tags: tags.trim(),
           position: String(999 + chainSeq),
           stack_id: chainStack,
@@ -357,7 +413,6 @@ export function TaskAddModal({
         if (existing && madeId) {
           // The same task was already on the board: nothing new was written.
           toast.error(t('This task already exists'), { description: t('It is open now.') })
-          setSaving(false)
           onSaved({ id: madeId, existing: true })
           if (onOpenOther) onOpenOther(madeId)
           return
@@ -374,7 +429,7 @@ export function TaskAddModal({
               project: homeProject, projects: projects.join(','), agent_id: OPERATOR_ACTOR,
               created_date: dateStr, created_time: timeStr, title: step, status,
               priority, impact, effort, tokens, novelty, sprint_id: sprintId,
-              assignee: assignee.trim(), lane: assignee.trim() || 'unassigned',
+              assignee: assignee.trim(), lane: assignee.trim(),
               tags: tags.trim(), stack_id: madeId, position: String(1000 + i),
             }).catch(() => null)
             const sid = String(sr?.metadata?.id ?? '')
@@ -407,26 +462,39 @@ export function TaskAddModal({
         setThenSteps([])
         await syncMilestone([id, ...stepIds])
         await syncCores([id, ...stepIds])
-        setSaving(false)
         onSaved({ keepOpen: true, id })
         titleRef.current?.focus()
         return
       }
-      await syncMilestone([id, ...stepIds])
-      await syncCores([id, ...stepIds])
-      onSaved({ id })
+      const milestoneSaved = await syncMilestone([id, ...stepIds])
+      const coresSaved = await syncCores([id, ...stepIds])
+      if (action) {
+        if (!milestoneSaved || !coresSaved) return
+        try {
+          await postJson(`/api/tasks/${encodeURIComponent(id)}/${action}`, action === 'delete' ? {} : { actor: OPERATOR_ACTOR })
+        } catch (e) {
+          fail(e)
+          return
+        }
+        onSaved()
+      } else {
+        onSaved({ id })
+      }
     } catch (e) {
       setErr(String((e as Error)?.message ?? e))
+    } finally {
+      saveInFlight.current = false
       setSaving(false)
     }
   }
+  const close = () => { if (!saveInFlight.current) onClose() }
 
   return (
-    <Modal tone="window" labelledBy="task-modal-title" onClose={onClose}
+    <Modal tone="window" labelledBy="task-modal-title" onClose={close}
       width="w-full" maxWidth={MODAL_WIDTH_PX[prefs.width]} padding="p-14" className="flex flex-col gap-10">
         <EditorHeader isEdit={isEdit} existingTask={existingTask} onRelease={onRelease}
           thinkAt={thinkAt} onThinkOff={() => void thinkOff()}
-          tuning={tuning} setTuning={setTuning} onClose={onClose} />
+          tuning={tuning} setTuning={setTuning} onClose={close} />
 
         {tuning && <WindowPrefs prefs={prefs} applyPrefs={applyPrefs} />}
 
@@ -434,19 +502,39 @@ export function TaskAddModal({
         <StatusRow status={status} setStatus={setStatus}
           autoManage={autoManage} setAutoManage={setAutoManage}
           evidenceRequired={evidenceRequired} setEvidenceRequired={setEvidenceRequired} />
-        {isEdit && existingTask?.agent_done_by ? <AgentDoneLine task={existingTask} /> : null}
+        {existingTask && <EasyTaskControls key={existingTask.id} task={existingTask} />}
+        {existingTask && (hasPendingHandover(existingTask)
+          || (!existingTask.archived_at && normalizeStatus(existingTask.status) === 'review')) && (
+          <div className="flex items-center gap-10 flex-wrap">
+            {hasPendingHandover(existingTask) && <AgentDoneLine task={existingTask} />}
+            <SendBack task={existingTask} onReturned={(task, returned) => {
+              setReturnedTask({ task, prior: reviewKey(returned) })
+              delete savedFields.current.status
+              setStatus(task.status ?? 'doing')
+              onSaved({ keepOpen: true, id: task.id })
+              void qc.invalidateQueries({ queryKey: ['lens'] })
+            }} />
+          </div>
+        )}
+
+        {existingTask && <UnsentReturnMessages task={existingTask} onSent={(task) => {
+          if (givenTask) setReturnedTask({ task, prior: reviewKey(givenTask) })
+          void qc.invalidateQueries({ queryKey: BOARD_KEY })
+        }} />}
 
         {isEdit && existingTask && <DoneInChat taskId={existingTask.id} />}
 
         {/* Title */}
-        <TitleField titleRef={titleRef} title={title} setTitle={setTitle}
+        <TitleField titleRef={titleRef} title={title} setTitle={setTitle} readOnly={saving}
           onSave={(chain) => void save(chain)}
           showDraft={useBoardDraft && !!(draftRestored || title.trim() || body.trim())}
           draftRestored={draftRestored}
           onDiscardDraft={() => { clearDraft(taskDraftKey); setTitle(''); setBody(''); setDraftRestored(false) }} />
 
         {/* Body */}
+        <div className="dash-editor-fields">
         <DescriptionField body={body} setBody={setBody} isEdit={isEdit} taskId={existingTask?.id}
+          readOnly={!bodyLoaded || saving} loading={!bodyLoaded && !readErr}
           newTurn={newTurn} srcTurns={srcTurns} priorTurns={priorTurns} turnNumber={turnNumber}
           startNextTurn={startNextTurn} cancelNextTurn={cancelNextTurn}
           minHeight={MODAL_DESC_PX[prefs.desc]} />
@@ -456,10 +544,11 @@ export function TaskAddModal({
           dueDate={dueDate} setDueDate={setDueDate} coreOptions={coreOptions} cores={cores} setCores={setCores} milestones={milestones} milestoneId={milestoneId}
           setMilestoneId={setMilestoneId} tags={tags} setTags={setTags} />
 
-        {/* Projects — only when the board spans several; home = the first tick */}
-        {members.length > 1 && (
-          <ProjectTicks members={members} projects={projects} homeProject={homeProject} toggleProject={toggleProject} />
-        )}
+        </div>
+
+        <TaskProjects projects={projects} error={projectError} saving={saving}
+          onChange={(next) => { setProjects(next); setProjectError('') }} />
+
 
         {/* Bring it back: the comeback date, where to, and repeat — and the star */}
         <ResurfaceRow remember={remember} setRemember={setRemember}
@@ -505,13 +594,15 @@ export function TaskAddModal({
           </>
         )}
 
-        {asking && (
-          <Confirm text={asking.text} action={asking.action}
-            onYes={() => { asking.run(); setAsking(null) }} onNo={() => setAsking(null)} />
+        {askingDelete && existingTask && (
+          <Confirm text={t('Delete “{title}”. It moves to the .trash folder with its history, links and notes.', { title: title || existingTask.id })}
+            action={t('Delete')} busy={saving}
+            onYes={() => { setAskingDelete(false); void save(false, 'delete') }} onNo={() => setAskingDelete(false)} />
         )}
 
-        <EditorFooter isEdit={isEdit} existingTask={existingTask} setAsking={setAsking} onSaved={() => onSaved()}
-          homeProject={homeProject} projects={projects} onClose={onClose} save={save}
+        <EditorFooter isEdit={isEdit} existingTask={existingTask} askDelete={() => setAskingDelete(true)}
+          onArchiveToggle={() => void save(false, existingTask?.archived_at ? 'restore' : 'archive')}
+          onClose={close} save={save}
           canSave={canSave} saving={saving} chain={prefs.chain} />
     </Modal>
   )

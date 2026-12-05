@@ -11,7 +11,7 @@ import type { ReactNode } from 'react'
 import { LABEL } from '../../../components/ui'
 import { t, tn } from '../../../i18n/scope/notes'
 import { IdChip } from './blocks'
-import { useNoteEnv } from './env'
+import { needsYou, useNoteEnv } from './env'
 import { allBlocks, type Block, type Note } from './model'
 import { agoOf, KindMark, OpenWords, ProjectMark, useOpen } from './parts'
 
@@ -40,7 +40,7 @@ export function NoteTile({ note, onOpen, current = false, extra, hideTask = fals
   const env = useNoteEnv()
   const replaced = note.replacedBy
   return (
-    <div data-testid="note-tile" data-note={note.id}
+    <div data-testid="note-tile" data-note={note.id} data-waiting={(!replaced && needsYou(open)) || undefined} data-reading={current || undefined}
       className={`rounded-input bg-elevated p-10 flex flex-col gap-8 min-w-0 has-[button:focus-visible]:ring-2 has-[button:focus-visible]:ring-brand ${current ? 'ring-2 ring-brand bg-brand-glow/30' : ''} ${replaced ? 'opacity-70' : ''}`}>
       {/* The tile draws the focus (its ring), not the button inside it. */}
       <button type="button" onClick={onOpen} aria-label={t('Read: {title}', { title: note.title })} className="flex flex-col gap-8 text-left min-w-0" style={{ outline: 'none' }}>

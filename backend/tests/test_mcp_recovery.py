@@ -4,8 +4,10 @@ agent write passes here; test_mcp.py covers the server answering well."""
 
 from __future__ import annotations
 
+import http.client
 import http.server
 import json
+import re
 import threading
 import time
 from typing import Any
@@ -53,10 +55,39 @@ def test_something_else_on_the_port_is_named_not_a_crash(other_server) -> None:
         mcp.Api(other_server).get("/plain")
 
 
-def test_no_server_is_named_with_its_address() -> None:
+@pytest.mark.parametrize("method", ["POST", "GET"])
+def test_no_server_is_named_with_its_address(method) -> None:
     base = f"http://127.0.0.1:{free_port()}"
-    with pytest.raises(mcp.ApiError, match="cannot reach the Slightly Parallel server at " + base):
-        mcp.Api(base).get("/api/schema")
+    with pytest.raises(mcp.ApiError, match="cannot reach the Slightly Parallel server at " + base) as error:
+        mcp.Api(base)._call(method, "/api/schema")
+    assert "may have happened" not in str(error.value)
+
+
+@pytest.mark.parametrize("failure", [
+    http.client.RemoteDisconnected("closed"),
+    ConnectionResetError("reset"),
+    http.client.BadStatusLine("not HTTP"),
+    http.client.IncompleteRead(b'{"part":'),
+    TimeoutError("timed out"),
+])
+def test_post_reports_that_a_transport_failure_can_follow_a_write(monkeypatch, failure) -> None:
+    def interrupted(request, *, timeout):
+        assert request.data == b'{"summary": "done"}'
+        raise failure
+
+    monkeypatch.setattr(mcp._DIRECT, "open", interrupted)
+    with pytest.raises(mcp.ApiError, match=r"^No answer .*The write may have happened\. Check before retrying\."):
+        mcp.Api("http://127.0.0.1:8123").post("/api/tasks/example/report", {"summary": "done"})
+
+
+def test_connect_timeout_does_not_say_the_post_might_have_happened(monkeypatch):
+    def timed_out(*_args, **_kwargs):
+        raise TimeoutError("connect timed out")
+
+    monkeypatch.setattr(http.client.HTTPConnection, "connect", timed_out)
+    with pytest.raises(mcp.ApiError, match=r"^cannot reach .*connect timed out") as error:
+        mcp.Api("http://127.0.0.1:8123").post("/api/tasks/example/report", {"summary": "done"})
+    assert "may have happened" not in str(error.value)
 
 
 SCHEMA = {"lenses": [{"name": "decision", "base": "decisions", "fields": ["decision", "why"],
@@ -92,6 +123,65 @@ def test_a_server_that_stays_down_is_said_after_the_wait(monkeypatch) -> None:
     tr = mcp.Translator(_Restarting(down=10**6), cwd="/x")
     with pytest.raises(mcp.ApiError, match="cannot reach"):
         tr.ensure()
+
+
+@pytest.mark.parametrize(("tool", "args", "hint"), [
+    ("task_move", {"id": "tk_a", "to": "BETA"}, "task_move takes no argument to — use task_move {id, project}"),
+    ("core_attach", {"id": "cr_a", "turn": 5},
+     "core_attach takes no argument turn — use core_attach {id, message?, task_id?, note?}"),
+    ("carry_brief", {"turn": 5, "text": "brief"},
+     "carry_brief takes no argument turn — use carry_brief {message, text}"),
+    ("publish_attach", {"id": "pu_a", "links": []}, "use publish_write {id, images?, links?}"),
+])
+def test_a_cold_call_refuses_the_old_argument_without_a_schema_request(monkeypatch, tool, args, hint) -> None:
+    monkeypatch.setattr(mcp, "SCHEMA_RETRY_S", 0.0)
+    api = _Restarting(down=10**6)
+    tr = mcp.Translator(api, cwd="/x")
+    assert tr.schema is None
+    calls = api.calls
+
+    with pytest.raises(mcp.ApiError, match=re.escape(hint)):
+        tr.call(tool, args)
+
+    assert api.calls == calls
+
+
+@pytest.mark.parametrize(("tool", "args", "hint"), [
+    ("message", {"to": "cc-example0", "text": ["hello"]}, "text is text, not a list"),
+    ("entrypoint_stop", {"id": "ep_x", "text": ["hello"]}, "text is text, not a list"),
+    ("usage_prices_write", {"models": []}, "models is an object, not a list"),
+    ("messages", {"recent": True}, "recent is an integer, not a boolean"),
+    ("update_entry", {"lens": "decision", "id": "dc_x", "changes": []},
+     "changes is an object, not a list"),
+    ("task_commits", {"id": "tk_x", "shas": [123]}, "shas[0] is text, not an integer"),
+    ("entrypoint_way", {"id": "ep_x", "way": {"name": ["entry"], "kind": "page"}},
+     "way.name is text, not a list"),
+    ("task_report", {"id": "tk_x", "summary": "done", "handover": {"done": [1]}},
+     "handover.done is text, not a list"),
+    ("note_write", {"text": "# Note", "kind": "plan", "images": [{"path": 42}]},
+     "images[0].path is text, not an integer"),
+])
+def test_bad_argument_shapes_are_refused_before_a_schema_or_identity_request(monkeypatch, tool, args, hint):
+    monkeypatch.setattr(mcp, "SCHEMA_RETRY_S", 0.0)
+    api = _Restarting(down=10**6)
+    translator = mcp.Translator(api, cwd="/absent")
+    calls = api.calls
+
+    with pytest.raises(mcp.ApiError, match=re.escape(hint)):
+        translator.call(tool, args)
+
+    assert api.calls == calls
+
+
+def test_empty_argument_list_is_not_treated_as_an_empty_object():
+    api = _Restarting(down=0)
+    translator = mcp.Translator(api, cwd="/absent")
+    calls = api.calls
+    reply = mcp.handle(translator, {"jsonrpc": "2.0", "method": "tools/call", "id": 1,
+                                   "params": {"name": "doctor", "arguments": []}})
+    assert reply["result"]["isError"] is True
+    assert reply["result"]["content"][0]["text"] == "arguments is an object, not a list"
+    assert api.calls == calls
 
 
 def test_new_fields_after_a_restart_are_read_once_a_minute() -> None:

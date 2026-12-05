@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AquaSession } from '../model'
 import { factsOf, markNamed, noteOscTitle, tabTitle, type TabInfo } from './facts'
 import { STRIP_DEFAULT, dotsOf, parseStrip, partValue, setStrip, shownSlots, useStripSettings } from './strip'
-import { agentOf, plusItems, type PlusActions } from './Plus'
+import { agentOf, offeredAgents, plusItems, type PlusActions } from './Plus'
 
 const row = (p: Partial<AquaSession> = {}): AquaSession => ({
   id: 't1', kind: 'shell', label: 'claude', project: 'harbor', cwd: '/h', command: 'claude', agent_id: '', task_id: '',
@@ -77,8 +77,8 @@ describe('the status strip', () => {
 })
 
 describe('the "+" list', () => {
-  const act: PlusActions = { agent: vi.fn(), shell: vi.fn(), server: vi.fn(), wake: vi.fn(), resume: vi.fn(), task: vi.fn() }
-  const base = { agent: 'claude' as const, project: 'harbor', path: '/h', chatTitle: 'hbr', installed: { claude: true, codex: false, opencode: true }, asleep: [], resumable: [], tasks: [], act }
+  const act: PlusActions = { newChat: vi.fn(), shell: vi.fn(), server: vi.fn(), agents: vi.fn(), task: vi.fn(), tidy: vi.fn() }
+  const base = { agent: 'claude' as const, project: 'harbor', path: '/h', chatTitle: 'hbr', installed: { claude: true, codex: false, opencode: true }, tasks: [], act }
 
   it('the agent of a chat: its tool, else the program, else the command, else the default', () => {
     expect(agentOf('codex', 'claude', '', 'claude')).toBe('codex')
@@ -88,29 +88,38 @@ describe('the "+" list', () => {
     expect(agentOf(undefined, 'bash', '', 'claude')).toBe('claude')
   })
 
-  it('a plain terminal first, then a chat with each installed agent; open tasks only, the worktree as «soon», branching only when it can (tk_e7649e7c)', () => {
-    const items = plusItems({ ...base, tasks: [{ id: 'tk_1', title: 'a', status: 'todo' }, { id: 'tk_2', title: 'b', status: 'done' }],
-      asleep: [{ id: 's1', title: 'sleepy' }], resumable: [{ agent_id: 'cc-x', name: 'old', tool: 'claude-code' }] })
-    expect(items.map((x) => x.id)).toEqual(['shell', 'agent:claude', 'agent:opencode', 'server', 'branch', 'resume', 'task', 'worktree'])
+  it('a plain terminal first, then one «New chat…» row and one «Resume…» row that open tabs; open tasks only, the worktree as «soon», branching only when it can (tk_e7649e7c, tk_9eaeace2)', () => {
+    const items = plusItems({ ...base, tasks: [{ id: 'tk_1', title: 'a', status: 'todo' }, { id: 'tk_2', title: 'b', status: 'done' }] })
+    expect(items.map((x) => x.id)).toEqual(['shell', 'agent', 'server', 'branch', 'resume', 'task', 'worktree', 'tidy'])
     expect(items[0]!.hint).toContain('/h')
     expect(items[0]!.hint).toContain('A plain click on + does the same.')
-    expect(items[1]!.label).toBe('New chat: Claude Code')
-    expect(items[2]!.label).toBe('New chat: OpenCode')
-    expect(items[4]!.run).toBeUndefined()
-    expect(items[5]!.sub!.map((x) => x.id)).toEqual(['s:s1', 'r:cc-x'])
-    expect(items[6]!.sub!.map((x) => x.id)).toEqual(['tk_1'])
-    expect(items[7]!.soon).toBe(true)
+    expect(items[1]!.label).toBe('New chat…')
+    // The hint names the installed agents the tab will offer.
+    expect(items[1]!.hint).toContain('Claude Code, OpenCode')
+    expect(items[1]!.sub).toBeUndefined()
+    expect(items[3]!.run).toBeUndefined()
+    expect(items[4]!.label).toBe('Resume…')
+    expect(items[4]!.sub).toBeUndefined()
+    expect(items[5]!.sub!.map((x) => x.id)).toEqual(['tk_1'])
+    expect(items[6]!.soon).toBe(true)
     items[0]!.run!()
     expect(act.shell).toHaveBeenCalled()
-    items[2]!.run!()
-    expect(act.agent).toHaveBeenCalledWith('opencode')
-    items[5]!.sub![0]!.run(); items[5]!.sub![1]!.run(); items[6]!.sub![0]!.run()
-    expect(act.wake).toHaveBeenCalledWith('s1'); expect(act.resume).toHaveBeenCalledWith('cc-x'); expect(act.task).toHaveBeenCalledWith('tk_1')
+    items[1]!.run!()
+    expect(act.newChat).toHaveBeenCalled()
+    items[4]!.run!()
+    expect(act.agents).toHaveBeenCalled()
+    items[5]!.sub![0]!.run()
+    expect(act.task).toHaveBeenCalledWith('tk_1')
+    // «Close unneeded…» last: a tab, not a sub-list (tk_62ac0568).
+    expect(items[7]!.label).toBe('Close unneeded…')
+    expect(items[7]!.sub).toBeUndefined()
+    items[7]!.run!()
+    expect(act.tidy).toHaveBeenCalled()
   })
 
   it('while the installed agents are not known it offers the given one only', () => {
-    const items = plusItems({ ...base, agent: 'codex', installed: null })
-    expect(items.filter((x) => x.id.startsWith('agent:')).map((x) => x.id)).toEqual(['agent:codex'])
-
+    expect(offeredAgents(null, 'codex')).toEqual(['codex'])
+    expect(offeredAgents({ claude: true, codex: false, opencode: true }, 'codex')).toEqual(['claude', 'opencode'])
+    expect(plusItems({ ...base, agent: 'codex', installed: null })[1]!.hint).toContain(': Codex')
   })
 })

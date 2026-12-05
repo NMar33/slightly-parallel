@@ -5,6 +5,7 @@
  * with agents and the projects. Colour only for state and the one accent;
  * numbers large and tabular; every line links to where it is acted on.
  */
+import { persistJsonPref } from '../../lib/uiPrefs'
 import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { Link, NavLink } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
@@ -17,6 +18,9 @@ import { OVERVIEW_GUIDE } from '../visions/guides'
 import { PageGuide } from '../visions/parts'
 import { OPERATOR_ACTOR, nowStamp } from '../project/types'
 import { ProjectDot } from '../../components/ProjectDot'
+import { acceptReview, reportStamp } from '../project/kanban/reviewActions'
+import { SendBack, reviewKey, type ReviewTask } from '../project/kanban/SendBack'
+import { normalizeStatus } from '../project/kanban/model'
 import { ago, hMin, hm } from '../../utils/format'
 import { dayHeading, isoDay } from '../../utils/dateUtils'
 import { locale } from '../../i18n'
@@ -91,7 +95,7 @@ function DeltaChip({ value, usual, against }: { value: number; usual: number; ag
 /* --------------------------------------------------------- waiting */
 
 /** What waits on the operator: open problems (the urgent first) and tasks in review. */
-export interface Waiting { key: string; kind: 'problem' | 'review'; text: string; project: string; to: string; tone: 'red' | 'amber'; why: string }
+export interface Waiting { key: string; kind: 'problem' | 'review'; text: string; project: string; to: string; tone: 'red' | 'amber'; why: string; task?: ReviewTask }
 
 /** What waits for the operator: open high problems, then tasks in review. */
 export function waitingOn(data: OverviewData): Waiting[] {
@@ -105,11 +109,15 @@ export function waitingOn(data: OverviewData): Waiting[] {
     })
   }
   for (const r of data.review) {
-    if (String(r.archived_at ?? '')) continue
+    const status = normalizeStatus(r.status)
+    if (String(r.archived_at ?? '') || status === 'done' || status === 'done-archived') continue
     out.push({
       key: `r-${r.id}`, kind: 'review', text: String(r.title ?? r.id), project: String(r.project ?? ''),
       to: `/project/${encodeURIComponent(String(r.project ?? ''))}#tasks&task=${encodeURIComponent(String(r.id))}`,
-      tone: 'amber', why: t('review'),
+      tone: 'amber', why: status === 'review' ? t('in review') : t('handover pending'),
+      task: { id: String(r.id), status: String(r.status ?? ''), agent_done_by: String(r.agent_done_by ?? ''),
+        agent_done_at: String(r.agent_done_at ?? ''), agent_done_note: String(r.agent_done_note ?? ''),
+        handover_note_id: String(r.handover_note_id ?? ''), handover_note_version: String(r.handover_note_version ?? '') },
     })
   }
   return out.sort((a, b) => (a.tone === b.tone ? 0 : a.tone === 'red' ? -1 : 1))
@@ -158,7 +166,7 @@ function Composer({ data, year }: { data: OverviewData; year: Year }) {
       const { dateStr, timeStr } = nowStamp()
       const answer = await postJson<{ metadata?: { id?: string } }>('/api/tasks', {
         project: chosen, projects: chosen, agent_id: OPERATOR_ACTOR, created_date: dateStr, created_time: timeStr,
-        title, status: 'doing', priority: 'med', assignee: '', lane: 'unassigned', actor: OPERATOR_ACTOR,
+        title, status: 'doing', priority: 'med', assignee: '', lane: '', actor: OPERATOR_ACTOR,
       })
       const id = answer.metadata?.id
       if (!id) throw new Error(t('the task was not created'))
@@ -506,13 +514,18 @@ function NowSection({ live, last }: ReturnType<typeof useLive>) {
 
 /* ---------------------------------------------------------- needs you */
 
+function waitingKey({ key, task }: Waiting): string {
+  return task ? reviewKey(task) : key
+}
+
 export function NeedsYou({ data }: { data: OverviewData }) {
   const qc = useQueryClient()
   const [gone, setGone] = useState<Set<string>>(new Set())
+  const [expanded, setExpanded] = useState(false)
   const waiting = waitingOn(data)
   // An answered task leaves the list for good once the server's list no
   // longer holds it: forget it then, so `gone` does not grow all day.
-  const listed = waiting.map((w) => w.key).join('\n')
+  const listed = waiting.map(waitingKey).join('\n')
   useEffect(() => {
     const keys = new Set(listed.split('\n'))
     setGone((g) => {
@@ -520,19 +533,24 @@ export function NeedsYou({ data }: { data: OverviewData }) {
       return kept.length === g.size ? g : new Set(kept)
     })
   }, [listed])
-  const all = waiting.filter((w) => !gone.has(w.key))
+  const all = waiting.filter((w) => !gone.has(waitingKey(w)))
   const items = all.filter((w) => w.kind === 'review' || w.tone === 'red')
   const others = all.length - items.length
-  const decide = async (w: Waiting, status: 'done' | 'doing') => {
-    const id = w.key.slice(2)
-    setGone((g) => new Set(g).add(w.key))
+  const forget = (returned: ReviewTask) => {
+    setGone((g) => new Set(g).add(reviewKey(returned)))
+    void qc.invalidateQueries({ queryKey: ['lens'] })
+  }
+  const accept = async (w: Waiting) => {
+    if (!w.task) return
+    const { id, status = '' } = w.task
+    setGone((g) => new Set(g).add(waitingKey(w)))
     try {
-      await postJson(`/api/tasks/${encodeURIComponent(id)}/update`, { status, actor: OPERATOR_ACTOR })
-      toast.success(status === 'done' ? t('Accepted: {title}', { title: w.text }) : t('Sent back: {title}', { title: w.text }))
+      await acceptReview(id, { status, report: reportStamp(w.task) })
+      toast.success(t('Accepted: {title}', { title: w.text }))
       // The review list is a lens query; the board and the counts follow the server's freshness stamp.
       void qc.invalidateQueries({ queryKey: ['lens'] })
     } catch (err) {
-      setGone((g) => { const n = new Set(g); n.delete(w.key); return n })
+      setGone((g) => { const n = new Set(g); n.delete(waitingKey(w)); return n })
       toast.error(err instanceof Error ? err.message : String(err))
     }
   }
@@ -543,20 +561,21 @@ export function NeedsYou({ data }: { data: OverviewData }) {
         <div className="rounded-card border border-dashed border-border-default px-16 py-14 text-13 text-secondary">{t('Nothing waits for you.')}</div>
       ) : (
         <ul className="flex flex-col rounded-card border border-border-subtle bg-surface divide-y divide-[var(--border-subtle)]">
-          {items.slice(0, 6).map((w) => (
+          {(expanded ? items : items.slice(0, 6)).map((w) => (
             <li key={w.key} className="group flex items-center gap-12 px-14 py-10 hover:bg-hover transition-colors">
               <span className={`w-[3px] self-stretch rounded-pill ${w.tone === 'red' ? 'bg-status-red' : w.kind === 'review' ? 'bg-status-info' : 'bg-status-amber'}`} aria-hidden />
               <NavLink to={w.to} className="flex-1 min-w-0 flex flex-col gap-2 no-underline">
                 <span className="text-14 text-primary truncate group-hover:text-brand transition-colors" title={w.text}>{w.text}</span>
                 <span className="flex items-center gap-6 text-12 text-tertiary">
-                  <span className={w.tone === 'red' ? 'text-[var(--status-red-ink)]' : ''}>{w.kind === 'review' ? t('in review') : t('problem · {sev}', { sev: w.why })}</span>
+                  <span className={w.tone === 'red' ? 'text-[var(--status-red-ink)]' : ''}>{w.kind === 'review' ? w.why : t('problem · {sev}', { sev: w.why })}</span>
                   {w.project && <><span>·</span><ProjectDot code={w.project} size={6} /><span className="font-mono">{w.project}</span></>}
                 </span>
               </NavLink>
               {w.kind === 'review' && (
                 <span className="flex items-center gap-6 shrink-0 opacity-70 group-hover:opacity-100 transition-opacity">
-                  <button type="button" onClick={() => void decide(w, 'doing')} className="h-[28px] px-10 rounded-[7px] border border-border-default text-12 text-secondary hover:text-primary hover:border-border-strong">{t('Send back')}</button>
-                  <button type="button" onClick={() => void decide(w, 'done')} className="h-[28px] px-10 rounded-[7px] bg-brand text-on-brand text-12 font-medium hover:bg-brand-hover">{t('Accept')}</button>
+                  {w.task && <SendBack task={w.task} onReturned={(_, returned) => forget(returned)}
+                    className="h-[28px] px-10 rounded-[7px] border border-border-default text-12 text-secondary hover:text-primary hover:border-border-strong" />}
+                  <button type="button" onClick={() => void accept(w)} className="h-[28px] px-10 rounded-[7px] bg-brand text-on-brand text-12 font-medium hover:bg-brand-hover">{t('Accept')}</button>
                 </span>
               )}
             </li>
@@ -564,7 +583,9 @@ export function NeedsYou({ data }: { data: OverviewData }) {
         </ul>
       )}
       <span className="flex gap-16 text-12 text-tertiary">
-        {items.length > 6 && <Link to="/kanban" className="hover:text-brand no-underline">{t('{n} more', { n: items.length - 6 })} →</Link>}
+        {!expanded && items.length > 6 && <button type="button" onClick={() => setExpanded(true)} className="hover:text-brand">
+          {t('{n} more', { n: items.length - 6 })}
+        </button>}
         {others > 0 && <Link to="/problems" className="hover:text-brand no-underline">{tn(others, '{n} other open problem', '{n} other open problems')} →</Link>}
       </span>
     </section>
@@ -597,7 +618,7 @@ function loadHeat(): Heat {
 }
 
 function saveHeat(heat: Heat) {
-  try { localStorage.setItem(HEAT_KEY, JSON.stringify(heat)) } catch { /* private window: the choice lives for this visit */ }
+  persistJsonPref(HEAT_KEY, heat)
 }
 
 function nextLayer(l: Layer): Layer {
@@ -832,7 +853,7 @@ export function Home({ data }: { data: OverviewData }) {
   const year = useYear()
   const now = useLive(data, year)
   return (
-    <div className="flex flex-col gap-24 max-w-[1180px] w-full">
+    <div className="dash-overview flex flex-col gap-24 max-w-[1180px] w-full">
       <style>{MOTION}</style>
       <Greeting data={data} live={now.live.length} />
       <Composer data={data} year={year} />

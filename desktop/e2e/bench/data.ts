@@ -10,7 +10,7 @@
  * also runs it inside the page, by its source text, to write straight into
  * the page's terminal.
  */
-export function makeData(bytes: number, eol: string): string {
+export function makeData(bytes: number, eol: string, numberRecords = false): string {
   let s = 0x5eed1234
   const rnd = () => {
     s = (s + 0x6d2b79f5) | 0
@@ -38,6 +38,7 @@ export function makeData(bytes: number, eol: string): string {
       case 4: l = `${E}38;5;${16 + n(216)}m${words(8, 14)}${E}0m`; break
       default: l = `[${pad(i, 7)}] ${words(3, 14)} — ${rnd().toFixed(6)}`
     }
+    if (numberRecords) l = `[SP:${pad(i, 8)}] ${l}`
     out.push(l)
     // Bytes, not characters: ✓ and — are three bytes each in UTF-8.
     size += l.length + eol.length + (i % 6 === 0 || i % 6 === 5 ? 2 : 0)

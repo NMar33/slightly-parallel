@@ -70,7 +70,7 @@ export function Markdown({ text }: { text: string }) {
               )
             }
             return (
-              <code className="text-12 font-mono text-secondary bg-elevated rounded-[4px] px-4 py-1">
+              <code className="[overflow-wrap:anywhere] text-12 font-mono text-secondary bg-elevated rounded-[4px] px-4 py-1">
                 {children}
               </code>
             )

@@ -4,6 +4,8 @@ import path from 'node:path'
 import { defineConfig } from '@playwright/test'
 import { cleanEnv } from '../../frontend/tests/e2e/cleanEnv'
 import { buildIfStale } from '../../frontend/tests/e2e/buildDist'
+import { guard } from '../../scripts/test-hub-guard.cjs'
+guard('playwright')
 
 /**
  * The terminal window's end-to-end suite: the real Electron window of

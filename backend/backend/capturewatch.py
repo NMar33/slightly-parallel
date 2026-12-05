@@ -31,25 +31,22 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from . import chatstore
 from .csvio import read_rows
 from .db import ViewStore
-from .hookshared import NO_PROMPT, NOT_OPERATOR, TRANSCRIPT_NOISE, codex_home, prompt_record, session_key, tool_wrote
+from .hookshared import codex_home, is_claude_transcript_prompt, prompt_record, session_key, tool_wrote
 
 ERRORS = Path(".capture") / "errors.jsonl"
 IGNORED = Path(".capture") / "ignored.json"
 WEEK_SECONDS = 7 * 86400       # how far back a session never recorded is looked for
 ACTIVE_SECONDS = 3600          # a session untouched this long is not judged
 GRACE_SECONDS = 120            # a prompt this much newer than the capture is a missed turn
-# What the hook does not capture (a helper's report handed back into the
-# chat included: without it here, every such report was "a turn that was
-# not recorded"), and the tool's own bookkeeping in its transcript.
-_SYSTEM = tuple(dict.fromkeys(NOT_OPERATOR + TRANSCRIPT_NOISE + NO_PROMPT))
 _cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
 
@@ -104,7 +101,7 @@ def last_prompt(transcript: Path, tail_bytes: int = 400_000) -> float | None:
             text = " ".join(str(c.get("text") or "") for c in content if isinstance(c, dict))
         else:
             text = str(content or "")
-        if not text.strip() or text.lstrip().startswith(_SYSTEM):
+        if not is_claude_transcript_prompt(rec, text):
             continue
         return _utc(str(rec.get("timestamp") or ""))
     return None
@@ -194,23 +191,63 @@ def _codex_prompt(rollout: Path, tail_bytes: int = 400_000) -> float | None:
     return None
 
 
-def codex_sessions(root: Path, since: float) -> list[dict[str, Any]]:
-    """Codex sessions touched since ``since``: id, folder, last prompt."""
-    out: list[dict[str, Any]] = []
-    for rollout in sorted(root.glob("*/*/*/rollout-*.jsonl")):
+_codex_rollout_lock = threading.Lock()
+_codex_rollout_cache: tuple[Path | None, dict[Path, tuple[tuple[int, ...], tuple[str, str] | None]]] = (None, {})
+
+
+def _recent_rollouts(root: Path, since: float) -> Iterator[tuple[Path, os.stat_result]]:
+    # Codex appends resumes to the original date folder. Check mtime before
+    # constructing a path or opening a rollout, including under old dates.
+    for day in root.glob("*/*/*"):
         try:
-            if rollout.stat().st_mtime < since:
+            with os.scandir(day) as entries:
+                for entry in entries:
+                    if not entry.name.startswith("rollout-") or not entry.name.endswith(".jsonl"):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if st.st_mtime >= since:
+                        yield day / entry.name, st
+        except OSError:
+            continue
+
+
+def _codex_rollout_header(rollout: Path) -> tuple[str, str] | None:
+    try:
+        with open(rollout, encoding="utf-8", errors="replace") as fh:
+            first = json.loads(fh.readline() or "{}")
+    except ValueError:
+        return None
+    pl = first.get("payload") if isinstance(first, dict) else None
+    if (not isinstance(pl, dict) or not pl.get("id") or not pl.get("cwd")
+            or pl.get("thread_source", "user") != "user"):
+        return None
+    return str(pl["id"]), str(pl["cwd"])
+
+
+def codex_sessions(root: Path, since: float) -> list[dict[str, Any]]:
+    """Codex sessions touched since ``since``, including resumed old rollouts."""
+    global _codex_rollout_cache
+    out = []
+    with _codex_rollout_lock:
+        cached_root, cache = _codex_rollout_cache
+        if cached_root != root:
+            cache = {}
+        next_cache = {}
+        for rollout, st in sorted(_recent_rollouts(root, since)):
+            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            cached = cache.get(rollout)
+            try:
+                header = cached[1] if cached is not None and cached[0] == stamp else _codex_rollout_header(rollout)
+            except OSError:
                 continue
-            with open(rollout, encoding="utf-8", errors="replace") as fh:
-                first = json.loads(fh.readline() or "{}")
-        except (OSError, ValueError):
-            continue
-        pl = first.get("payload") if isinstance(first, dict) else None
-        if not isinstance(pl, dict) or not pl.get("id") or not pl.get("cwd"):
-            continue
-        if pl.get("thread_source", "user") != "user":
-            continue  # a helper thread Codex started, not the person's chat
-        out.append({"session": str(pl["id"]), "cwd": str(pl["cwd"]), "rollout": rollout})
+            next_cache[rollout] = (stamp, header)
+            if header is not None:
+                session, cwd = header
+                out.append({"session": session, "cwd": cwd, "rollout": rollout})
+        _codex_rollout_cache = (root, next_cache)
     return out
 
 
@@ -222,13 +259,15 @@ def _norm(path: str) -> str:
         return os.path.normcase(path.rstrip("/\\"))
 
 
-def _owner(cwd: str, folders: dict[str, str]) -> str:
-    """The project whose folder holds cwd, the longest folder winning — as the hook decides."""
+def _owner(cwd: str, folders: list[tuple[int, str]]) -> int:
+    """The registered row (its index) whose folder holds cwd, the longest
+    folder winning and the first on a tie — as the hook decides; -1 if none.
+    Every row counts, so a project in two folders owns the sessions of both."""
     c = _norm(cwd)
-    best, size = "", -1
-    for code, folder in folders.items():
+    best, size = -1, -1
+    for i, folder in folders:
         if (c == folder or c.startswith(folder.rstrip(os.sep) + os.sep)) and len(folder) > size:
-            best, size = code, len(folder)
+            best, size = i, len(folder)
     return best
 
 
@@ -253,9 +292,10 @@ def unrecorded(store: ViewStore, claude_root: Path, codex_root: Path, now: float
     since = now - WEEK_SECONDS
     codex = codex_sessions(codex_root, since) if codex_root.is_dir() else []
     rows_ = [r for r in read_rows(store.data_root / "integrations.csv") if r.get("project") and r.get("path")]
-    folders = {str(r["project"]): _norm(str(r["path"])) for r in rows_}
+    folders = [(i, _norm(str(r["path"]))) for i, r in enumerate(rows_)]
+    owners = [_owner(c["cwd"], folders) for c in codex]
     out: list[dict[str, Any]] = []
-    for row in rows_:
+    for i, row in enumerate(rows_):
         code, path = str(row.get("project") or ""), str(row.get("path") or "").rstrip("/\\")
         base = max(since, _since(str(row.get("created_date") or "")))
         wired = {tool: _wired_at(path, tool) for tool in _WIRED}
@@ -272,8 +312,8 @@ def unrecorded(store: ViewStore, claude_root: Path, codex_root: Path, now: float
             if at is not None and at >= base:
                 out.append({"project": code, "tool": "claude", "session": transcript.stem, "file": transcript,
                             "cwd": path, "last_at": at, "wired": wired["claude"] > 0, "after_wiring": at >= wired["claude"] > 0})
-        for c in codex:
-            if _owner(c["cwd"], folders) != code:
+        for c, owner in zip(codex, owners):
+            if owner != i:
                 continue
             # Recorded under its name now, or under the first 8 characters of
             # its id as it was before 17 October 2026.

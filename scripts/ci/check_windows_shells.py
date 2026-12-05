@@ -11,8 +11,17 @@ import yaml
 
 ACTION_EXPRESSION = re.compile(r"\$\{\{[^}\n]*\}\}")
 BENCHMARK_EXCEPTION = "${{ !inputs.expect_failure }}"
-MASKED_FAILURE = re.compile(r"\|\|\s*(?:true\b|:(?=[\s;}]|$))|(?:^|[;{]|\|\|)\s*exit\s+0\b", re.I)
-BASH_OVERRIDE = re.compile(r"(?:^|[;{])\s*(?:!\s|set\s+\+(?:[a-z]*e[a-z]*\b|o\s+(?:errexit|pipefail)\b))")
+BACKEND_JUNIT_INPUTS = {
+    "name": "backend-junit-${{ matrix.os }}-py${{ matrix.python }}-attempt-${{ github.run_attempt }}",
+    "path": "backend/pytest.xml",
+    "retention-days": 7,
+    "if-no-files-found": "ignore",
+}
+MASKED_FAILURE = re.compile(r"\|\||(?:^|[;{])\s*exit\s+0\b", re.I)
+BASH_OVERRIDE = re.compile(
+    r"(?:^|[;{(&|]|\b(?:if|elif|then|else|do|while|until)\s+)\s*!\s"
+    r"|(?:^|[;{])\s*set\s+\+(?:[a-z]*e[a-z]*\b|o\s+(?:errexit|pipefail)\b)"
+)
 PWSH_PREFERENCE = r"(?:ErrorActionPreference|PSNativeCommandUseErrorActionPreference)"
 PWSH_OVERRIDE = re.compile(
     rf"\$\{{?(?:(?:global|local|script|private|variable):)*{PWSH_PREFERENCE}\}}?\s*(?:[-+*/%]?=|\+\+|--)"
@@ -36,9 +45,23 @@ def unsafe_steps(workflow: dict, *, workflow_name: str = "") -> list[str]:
             problems.append(f"{name}: review local reusable workflows before using them")
         # Job run defaults replace the workflow run defaults as a group.
         job_run = job.get("defaults", {}).get("run", workflow_run)
+        junit_upload_seen = False
         for index, step in enumerate(job.get("steps", []), 1):
             label = f"{name} / {step.get('name', index)}"
-            if step.get("continue-on-error", False) is not False:
+            continue_on_error = step.get("continue-on-error", False)
+            optional_junit_upload = (
+                workflow_name == "ci.yml"
+                and name in {"backend", "backend-macos"}
+                and step.get("name") == "Upload backend JUnit report"
+                and step.get("uses") == "actions/upload-artifact@v7"
+                and step.get("with") == BACKEND_JUNIT_INPUTS
+                and not junit_upload_seen
+                and "run" not in step
+                and continue_on_error is True
+            )
+            if optional_junit_upload:
+                junit_upload_seen = True
+            elif continue_on_error is not False:
                 problems.append(f"{label}: continue-on-error can hide a required step failure")
             if step.get("uses", "").startswith("./"):
                 problems.append(f"{label}: review local actions before using them")
@@ -69,13 +92,21 @@ def unsafe_steps(workflow: dict, *, workflow_name: str = "") -> list[str]:
 
 
 def check(directory: Path) -> list[str]:
-    return [f"{path.name}: {problem}"
-            for path in sorted(directory.iterdir()) if path.suffix in {".yml", ".yaml"}
-            for problem in unsafe_steps(yaml.safe_load(path.read_text(encoding="utf-8")), workflow_name=path.name)]
+    issues = []
+    for path in sorted(directory.iterdir()):
+        if path.suffix not in {".yml", ".yaml"}:
+            continue
+        workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
+        for name, job in workflow.get("jobs", {}).items():
+            timeout = job.get("timeout-minutes")
+            if "uses" not in job and (type(timeout) is not int or timeout <= 0):
+                issues.append(f"{path.name}: {name}: set a positive timeout-minutes")
+        issues.extend(f"{path.name}: {problem}" for problem in unsafe_steps(workflow, workflow_name=path.name))
+    return issues
 
 
 if __name__ == "__main__":
     issues = check(Path(sys.argv[1]))
     if issues:
         sys.exit("\n".join(issues))
-    print("Workflow steps preserve native command failures.")
+    print("Workflow jobs have time limits and steps preserve native command failures.")

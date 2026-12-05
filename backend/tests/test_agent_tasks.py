@@ -140,22 +140,18 @@ def test_a_lane_the_board_does_not_have_is_a_new_lane(tmp_path: Path) -> None:
     c.__exit__(None, None, None)
 
 
-def test_a_lane_the_agent_names_itself_is_never_new(tmp_path: Path) -> None:
-    # The operator's decision (vision vs_5dd903f1, tk_79e9f2cd): a new lane
-    # is the operator's to make. The operator's braces still make one at
-    # once; an agent naming a lane of its own that the board lacks is refused,
-    # one the board has is dropped as before (the lane is the operator's).
+def test_an_agent_can_create_its_own_lane_or_use_a_board_lane(tmp_path: Path) -> None:
     root = tmp_path / "data"
     c = _board(root, "look into the form, it accepts an empty trigger_id")
     r = c.post("/api/tasks", json={"created_date": "2609-01", "created_time": "21:10", "project": "alpha",
                                    "agent_id": "cc-a", "title": "x", "tags": "ag_bug", "lane": "brand-new"})
-    assert r.status_code == 422, r.text
-    assert "'brand-new' is not on the board" in r.text and "Bugs, Kanban Board" in r.text
-    assert "a new lane is the operator's to make" in r.text
+    assert r.status_code == 201, r.text
+    assert r.json()["metadata"]["lane_kind"] == "agent"
     r = c.post("/api/tasks", json={"created_date": "2609-01", "created_time": "21:11", "project": "alpha",
                                    "agent_id": "cc-a", "title": "y", "tags": "ag_bug", "lane": "Bugs"})
     assert r.status_code == 201, r.text
-    assert not r.json()["metadata"].get("lane") and "lane" in r.json().get("ignored", [])
+    assert r.json()["metadata"]["lane"] == "Bugs"
+    assert not r.json()["metadata"].get("lane_kind")
     c.__exit__(None, None, None)
     # The operator's own braces with a new lane: the card is made in it.
     c = _board(tmp_path / "data2", "#task {ux} the form accepts an empty trigger_id")
@@ -165,18 +161,18 @@ def test_a_lane_the_agent_names_itself_is_never_new(tmp_path: Path) -> None:
     c.__exit__(None, None, None)
 
 
-def test_a_near_miss_of_a_lane_the_board_has_is_made_and_asked_after(tmp_path: Path) -> None:
-    # {bug} for the board's Bugs is a typo, not a new lane (the critic of c1):
-    # the card is made in the default lane all the same, and the answer says
-    # what to ask the operator (tk_970d6b2d: a refusal lost the card).
+def test_a_near_miss_of_a_board_lane_leaves_a_choice_on_the_card(tmp_path: Path) -> None:
+    # The card is made in the default lane. Its chip offers the new spelling
+    # and the existing board lane.
     root = tmp_path / "data"
     c = _board(root, "#task {bug} the form accepts an empty trigger_id")
     r = c.post("/api/tasks", json={"created_date": "2609-01", "created_time": "21:10", "project": "alpha",
                                    "agent_id": "cc-a", "title": "x", "tags": "ag_bug"})
     assert r.status_code == 201, r.text
     assert not r.json()["metadata"].get("lane")
-    assert r.json()["ask"] == ("ask the operator in one line: {bug} is not a lane of alpha's board — "
-                               "did you mean Bugs, or a new lane bug? (to name a new one: {lane:bug})")
+    assert r.json()["lane_notice"] == (
+        "Card created, lane not chosen: use its lane chip to create new „bug“ or pick one of: Bugs."
+    )
     c.__exit__(None, None, None)
 
 
@@ -197,6 +193,54 @@ def test_now_starts_the_task_in_doing_in_its_own_lane_today(tmp_path: Path) -> N
     started = [e for e in (events.get("events") if isinstance(events, dict) else events) if e.get("field") == "started"]
     assert started and "#now" in started[0]["new_value"] and "cc-a" in started[0]["new_value"]
     c.__exit__(None, None, None)
+
+
+@pytest.mark.parametrize("interrupted_write", ["empty", "complete_prefix", "torn_row", "padded_torn_row"])
+def test_retried_now_completes_the_missing_start_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupted_write: str,
+) -> None:
+    """Replay an unfinished create. After the #now receipt lands, a new
+    create in the same turn follows the ordinary agent-card gate.
+    """
+    from backend import taskevents
+    from backend.csvio import read_rows
+
+    root = tmp_path / "data"
+    _chat(root, "cc-a", "#now #think fix the login timeout")
+    append = taskevents.append_rows_raw
+    torn: list[str] = []
+    neighbour = ["ev_neighbour", "tk_other", "2026-09-01T21:00:00", "operator", "note", "", "Keep this"]
+
+    def fail_once(path, columns, rows, **kwargs):
+        monkeypatch.setattr(taskevents, "append_rows_raw", append)
+        if interrupted_write != "empty":
+            append(path, columns, rows[:1], **kwargs)
+        if interrupted_write in ("torn_row", "padded_torn_row"):
+            torn.extend(rows[-1][:3])
+            # A rewrite for another task can pad missing cells with empties.
+            incomplete = [*torn, "", "", "", ""] if interrupted_write == "padded_torn_row" else torn
+            append(path, columns, [incomplete, neighbour])
+        raise OSError("injected failure writing task history")
+
+    monkeypatch.setattr(taskevents, "append_rows_raw", fail_once)
+    with TestClient(create_app(data_root=root, watch=False), raise_server_exceptions=False) as c:
+        body = {"created_date": "2609-01", "created_time": "21:11", "project": "alpha",
+                "agent_id": "cc-a", "title": "Fix timeout", "tags": "ag_bug"}
+        assert c.post("/api/tasks", json=body).status_code == 500
+    # The retry can reach a fresh server after the connection dropped.
+    with TestClient(create_app(data_root=root, watch=False)) as c:
+        retry = c.post("/api/tasks", json=body)
+        assert retry.status_code == 200 and retry.json()["existing"] is True
+        task_id = retry.json()["metadata"]["id"]
+        events = c.get(f"/api/tasks/{task_id}/events").json()
+        history = events["events"] if isinstance(events, dict) else events
+        started = [event for event in history if event["field"] == "started"]
+        assert len(started) == 1 and "cc-a#2" in started[0]["new_value"]
+        assert sum(event["field"] == "think" for event in history) == 1
+    if torn:
+        rows = read_rows(root / "task_events.csv")
+        assert [[row[k] for k in ("event_id", "task_id", "timestamp")] for row in rows if row["field"] == "started"] == [torn]
+        assert [list(row.values()) for row in rows if row["task_id"] == "tk_other"] == [neighbour]
 
 
 def test_now_with_a_lane_and_the_lane_from_settings(tmp_path: Path) -> None:
@@ -243,12 +287,12 @@ def test_now_with_a_column_files_the_message_there(tmp_path: Path, command: str,
     c.__exit__(None, None, None)
 
 
-def test_without_a_command_the_card_is_an_agent_card_with_no_lane(tmp_path: Path) -> None:
+def test_without_a_command_the_agent_can_pick_an_existing_board_lane(tmp_path: Path) -> None:
     root = tmp_path / "data"
     c = _board(root, "a plain message, no command")
     out = _post(c, assignee="Bugs")
-    assert out["metadata"]["status"] == "agent" and str(out["metadata"].get("lane") or "") == ""
-    assert "assignee" in out["ignored"]
+    assert out["metadata"]["status"] == "agent" and out["metadata"]["lane"] == "Bugs"
+    assert not out["metadata"].get("lane_kind")
     c.__exit__(None, None, None)
 
 
@@ -378,7 +422,7 @@ def test_the_same_task_twice_is_one_task_answered_200(client: TestClient) -> Non
 # ---------------------------------------------------------- tags as agents send them
 # Claude Code sent ``"tags": ["ag_followup"]`` eight times in two paid runs
 # and was told ``unknown tag(s) ['ag_followup'] — 1–3 of: …, ag_followup, …``
-# (round 5, docs/testing.md case 5). A list of names is the same tags; any
+# (round 5, the test suite case 5). A list of names is the same tags; any
 # other shape is refused by its shape, and no refusal names a refused value
 # among the allowed ones.
 

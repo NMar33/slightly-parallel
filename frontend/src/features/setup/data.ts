@@ -44,7 +44,7 @@ export interface SetupInfo {
      *  member elsewhere, and its chat can move to one of `also_in`. */
     held?: HeldChat[]
   }>
-  codex: { state: 'installed' | 'foreign' | 'absent'; config: string }
+  codex: { state: 'installed' | 'foreign' | 'absent' | 'unreadable'; config: string; error?: string }
   /** Which tools this computer has (the command, or its settings folder). */
   tools_installed?: Record<ToolKey, boolean>
   /** Start at login and the shortcut (backend/autostart.py). */
@@ -78,7 +78,7 @@ export interface IntegrateResult {
   dry_run: boolean
   project_code: string
   project_dir: string
-  results: Array<{ file: string; action: string; content: string }>
+  results: Array<{ file: string; action: string; content: string; notice?: string }>
 }
 
 export const SETUP_INFO_KEY = ['setup', 'info'] as const

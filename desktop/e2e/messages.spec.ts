@@ -1,4 +1,5 @@
 import fs from 'node:fs'
+import { execFileSync } from 'node:child_process'
 import path from 'node:path'
 import type { APIRequestContext } from '@playwright/test'
 import { expect, expectLine, KEEP_PLAIN, lines, PROJECT, ready, ROOT, test, typeLine, WINDOWS } from './fixtures'
@@ -47,6 +48,17 @@ async function send(api: APIRequestContext, to: string, text: string): Promise<s
   return (await r.json()).message.id as string
 }
 
+function ageMessage(id: string) {
+  const backend = path.resolve(__dirname, '..', '..', 'backend')
+  execFileSync(path.join(backend, '.venv', 'bin', 'python'), ['-c', `
+import sys
+from datetime import timedelta
+from backend import hookshared, msgledger
+with msgledger.editing(sys.argv[1]) as rows:
+    next(r for r in rows if r['id'] == sys.argv[2])['sent_at'] = (hookshared.now_dt() - timedelta(minutes=6)).isoformat()
+`, path.join(ROOT, 'data'), id], { cwd: backend })
+}
+
 test.describe('messages between agents', () => {
   test.skip(WINDOWS || KEEP_PLAIN, 'a message is typed into a tmux terminal only')
 
@@ -78,7 +90,7 @@ test.describe('messages between agents', () => {
   })
 
   test('a message is not typed over a half-typed line, and goes in once the line is empty', async ({ server, shell, win }) => {
-    const { page } = win
+    const { app, page } = win
     await ready(page)
     const agent = `cc-e2eh${Date.now().toString(16).slice(-4)}`
     const log = path.join(server.dir, `${agent}.log`)
@@ -88,6 +100,19 @@ test.describe('messages between agents', () => {
     tieChat(agent, shell.id)
 
     const id = await send(server.api, agent, 'wait for the line')
+    ageMessage(id)
+    const marker = page.locator(`[data-tab="${shell.id}"]`).getByText('1 waiting', { exact: true })
+    await expect(marker).toBeVisible()
+    await expect(marker).toHaveAttribute('title', /Send or clear the draft/)
+    await page.getByRole('button', { name: 'Dashboard', exact: true }).click()
+    const dashboard = () => app.context().pages().find((candidate) => candidate !== page && candidate.url().startsWith(server.url))
+    await expect.poll(() => !!dashboard()).toBe(true)
+    const messages = dashboard()!.getByRole('navigation', { name: 'Views' }).getByRole('link', { name: 'Messages', exact: true })
+    await expect(messages).toHaveAttribute('aria-description', '1 waiting')
+    await messages.click()
+    await expect(dashboard()!.getByText(id, { exact: true })).toBeVisible()
+    await expect(dashboard()!.getByText('The input line is not empty. Send or clear the draft.')).toBeVisible()
+    await page.getByRole('button', { name: 'Terminal', exact: true }).click()
     // Two rounds of the server's loop with the link known: nothing typed.
     await page.waitForTimeout(8_000)
     expect(read(log)).toBe('')
@@ -98,6 +123,10 @@ test.describe('messages between agents', () => {
     fs.writeFileSync(`${log}.clear`, '')
     const want = notice(id)
     await expect.poll(() => read(log), { timeout: 15_000 }).toBe(`${want}\n`)
+    await expect(marker).toHaveCount(0)
+    await page.getByRole('button', { name: 'Dashboard', exact: true }).click()
+    await expect(messages).not.toHaveAttribute('aria-description', '1 waiting')
+    await expect(dashboard()!.getByText('No messages are waiting for delivery.')).toBeVisible()
     await page.waitForTimeout(4_000)
     expect(read(log)).toBe(`${want}\n`)
   })

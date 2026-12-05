@@ -23,7 +23,7 @@ export type Row = ProfileSession & {
   marks: Record<string, number>
   tasks: number
   matches: number
-  git: { commits: number; files: number; add: number; del: number }
+  git?: { commits: number; files: number; add: number; del: number }
   /** Who the chat is with, and where it ran — the name and the resume. */
   agent: MentionAgent | null
 }
@@ -46,7 +46,7 @@ export function toSession(r: LensRow): Row {
     marks: (r.marks as Record<string, number> | undefined) ?? {},
     tasks: Number(r.tasks ?? 0),
     matches: Number(r.matches ?? 0),
-    git: (r.git as Row['git'] | undefined) ?? { commits: 0, files: 0, add: 0, del: 0 },
+    git: r.git as Row['git'],
     agent: (r.agent as MentionAgent | null | undefined) ?? null,
   }
 }
@@ -73,7 +73,7 @@ function producedWord(kind: string, n: number): string {
 export function producedWords(s: Row): string[] {
   const out: string[] = []
   // Git first: it is the part nobody had to write down.
-  if (s.git.commits) out.push(`${tn(s.git.commits, '{n} commit', '{n} commits')} · ${tn(s.git.files, '{n} file', '{n} files')} · +${s.git.add} −${s.git.del}`)
+  if (s.git?.commits) out.push(`${tn(s.git.commits, '{n} commit', '{n} commits')} · ${tn(s.git.files, '{n} file', '{n} files')} · +${s.git.add} −${s.git.del}`)
   out.push(...Object.entries(s.produced).map(([k, n]) => producedWord(k, n)))
   if (s.tasks) out.push(tn(s.tasks, '{n} task', '{n} tasks'))
   return out

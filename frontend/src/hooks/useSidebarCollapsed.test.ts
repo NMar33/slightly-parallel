@@ -1,5 +1,5 @@
 import { act, renderHook } from '@testing-library/react'
-import { beforeEach, describe, expect, it } from 'vitest'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { SIDEBAR_PREF, useSidebarCollapsed } from './useSidebarCollapsed'
 
@@ -34,4 +34,27 @@ describe('useSidebarCollapsed', () => {
     act(() => press(document.body, ']'))
     expect(result.current[0]).toBe(true)
   })
+})
+
+it('uses the same shortcut and button state at 400px, without saving over the desktop choice', () => {
+  const media = Object.assign(new EventTarget(), { matches: true })
+  const query = vi.spyOn(window, 'matchMedia').mockImplementation(() =>
+    media as unknown as MediaQueryList)
+  localStorage.setItem(SIDEBAR_PREF, '0')
+  const { result } = renderHook(() => useSidebarCollapsed())
+  try {
+    expect(result.current[0]).toBe(true)
+    act(() => press(document.body))
+    expect(result.current[0]).toBe(false)
+    act(() => result.current[1]())
+    expect(result.current[0]).toBe(true)
+    expect(localStorage.getItem(SIDEBAR_PREF)).toBe('0')
+    act(() => { media.matches = false; media.dispatchEvent(new Event('change')) })
+    expect(result.current[0]).toBe(false)
+    act(() => result.current[1]())
+    expect(localStorage.getItem(SIDEBAR_PREF)).toBe('1')
+    act(() => press(document.body))
+    expect(result.current[0]).toBe(false)
+    expect(localStorage.getItem(SIDEBAR_PREF)).toBe('0')
+  } finally { query.mockRestore() }
 })

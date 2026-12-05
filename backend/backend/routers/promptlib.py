@@ -94,6 +94,8 @@ def _made(store: ViewStore, versions: list, metrics: dict[str, Any]) -> dict[str
     sessions = sorted({str(s["session_id"]) for s in promptlib.sends(store, versions)})
     totals = {"commits": 0, "files": 0, "add": 0, "del": 0, "tasks": len(metrics.get("tasks") or [])}
     for g in git_for_sessions(store, sessions).values():
+        if g is None:
+            return {"tasks": totals["tasks"]}
         for k in ("commits", "files", "add", "del"):
             totals[k] += int(g.get(k) or 0)
     return totals
@@ -114,7 +116,7 @@ def prompts_list(
     """
     added = adopt_when_changed(store, "prompts", promptlib.adopt)
     etag = etag_for(f"prompts:{project}:{status}:{q}:{len(added)}", store)
-    if not added and (r := maybe_304(request, etag)) is not None:
+    if not added and (r := maybe_304(request, etag, git_store=store)) is not None:
         return r
 
     where = []
@@ -165,7 +167,7 @@ def prompts_list(
                 "SELECT id FROM prompts_mutual WHERE status = ?", (s,)))
             for s in promptlib.STATUSES
         },
-    }, etag)
+    }, etag, git_store=store)
 
 
 @router.get("/api/prompt-library/marks")

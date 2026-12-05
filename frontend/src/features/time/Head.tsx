@@ -45,7 +45,7 @@ export function Head({ c }: { c: TimeCtx }) {
         ].map(([k, v, sub]) => <StatTile key={k} label={k} value={v} sub={sub} />)}
       </StatTiles>
 
-      <div className="grid gap-16 items-center" style={{ gridTemplateColumns: '220px 1fr' }}>
+      <div className="dash-time-charts grid gap-16 items-center" style={{ gridTemplateColumns: '220px 1fr' }}>
         <DayDial blocks={rings.length ? rings : [{ key: 'other', name: t('no time today') }]} todays={todays} opens={opens}
           nowMs={nowMs} weightedSec={weightedSec(todays, nowMs)} nameOf={(k) => rings.find((r) => r.key === k)?.name ?? k} ringOf={ringOf} />
         <ContributionGrid minutesOn={(k) => (totals[k] ?? 0) / 60} today={today} />

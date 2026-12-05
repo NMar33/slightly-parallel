@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 
@@ -41,7 +42,11 @@ def test_this_chat_is_recorded_when_its_last_message_is_recent(client: TestClien
     from backend import sessions
     at = datetime(2026, 10, 20, 12, 0)
     monkeypatch.setattr(sessions, "chat_path", lambda store, aid: tmp_path / "chat.md" if aid == "cc-here0001" else None)
-    monkeypatch.setattr(sessions, "parse_turns", lambda path: [sessions.Turn(number=1, at=at, line=1)])
+    (tmp_path / "chat.md").write_text(
+        "## Turn 1 · 2026-10-20T10:00:00\n**User**: first prompt\n**Agent**: first answer\n"
+        f"## Turn 2 · {at.isoformat()} · ping\n**User**: [SP ping]\n**Agent**: ok\n",
+        encoding="utf-8",
+    )
     store = client.app.state.store
     assert checkup.this_chat(store, "cc-here0001", now=at.timestamp() + 60)["status"] == "ok"
     assert checkup.this_chat(store, "cc-here0001", now=at.timestamp() + checkup.CAPTURE_GRACE_S + 60)["status"] == "concern"
@@ -64,7 +69,10 @@ def test_a_guessed_chat_is_unknown_not_a_concern(client: TestClient, monkeypatch
     from datetime import datetime
     from backend import sessions
     monkeypatch.setattr(sessions, "chat_path", lambda store, aid: tmp_path / "chat.md")
-    monkeypatch.setattr(sessions, "parse_turns", lambda path: [sessions.Turn(number=1, at=datetime(2026, 10, 18), line=1)])
+    (tmp_path / "chat.md").write_text(
+        "## Turn 1 · 2026-10-18T00:00:00\n**User**: first prompt\n**Agent**: first answer\n",
+        encoding="utf-8",
+    )
     store, now = client.app.state.store, datetime(2026, 10, 20).timestamp()
     for source in ("shared-parent", "folder", ""):
         got = checkup.this_chat(store, "cc-other001", now, source)
@@ -100,7 +108,8 @@ def test_the_commands_and_files_a_recipe_names_exist() -> None:
     sp = (repo / "sp.py").read_text(encoding="utf-8")
     for cmd in set(re.findall(r"python sp\.py ([a-z]+)", text)):
         assert f'"{cmd}": cmd_' in sp, f"sp.py has no {cmd}"
-    assert (repo / "docs" / "performance.md").is_file()
+    for doc in re.findall(r"`(docs/[^`]+\.md)`", text):
+        assert (repo / doc).is_file(), f"recipe links to missing {doc}"
 
 
 def test_a_recipe_is_served_by_its_reason(client: TestClient) -> None:
@@ -135,3 +144,27 @@ def test_an_mcp_call_that_does_not_say_how_it_found_the_chat_is_a_guess(client: 
     by = {f["id"]: f for f in client.get("/api/checkup", params={"agent_id": "cc-old00001"},
                                           headers={"x-sp-via": "mcp"}).json()["findings"]}
     assert by["chat"]["status"] == "unknown" and by["mcp"]["title"] == "MCP answers this caller"
+
+
+def test_the_folder_is_owned_by_the_same_rule_as_capture(tmp_path: Path) -> None:
+    """checkup.folder names the project by capturewatch's rule: the longest
+    registered folder holding cwd wins, and every row counts. The path comes back as
+    capturewatch._norm makes it (case folded on Windows)."""
+    from types import SimpleNamespace
+    from backend.capturewatch import _norm
+    from backend.csvio import append_row
+    outer, inner, other, second = (tmp_path / "work", tmp_path / "work" / "inner", tmp_path / "else", tmp_path / "two")
+    for p in (outer, inner, other, second):
+        (p / "sub").mkdir(parents=True)
+    rows = tmp_path / "integrations.csv"
+    for code, path in (("alpha", outer), ("beta", inner), ("alpha", second)):
+        append_row(rows, ("project", "path"), {"project": code, "path": str(path)})
+    store: Any = SimpleNamespace(data_root=tmp_path)
+    fold = lambda cwd: checkup.folder(store, str(cwd))  # noqa: E731
+    f, code, path = fold(inner / "sub")
+    assert (f["status"], code, path) == ("ok", "beta", _norm(str(inner))) and "beta" in f["title"]
+    assert fold(outer / "sub")[1:] == ("alpha", _norm(str(outer)))
+    assert fold(outer)[1:] == ("alpha", _norm(str(outer)))
+    assert fold(second / "sub")[1:] == ("alpha", _norm(str(second)))   # a project's second folder is its own too
+    f, code, path = fold(other)
+    assert (f["status"], code, path) == ("concern", "", "") and f["evidence"] == "3 folders are, this one is not"

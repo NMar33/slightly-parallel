@@ -4,6 +4,7 @@ import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { flushPrefs } from '../../lib/uiPrefs'
 import { PublishPage } from './PublishPage'
 import type { Card, Doc, PublishBoard } from './data'
 
@@ -45,7 +46,8 @@ function serve(posts: Post[]) {
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     const path = String(url)
     const json = (b: unknown) => new Response(JSON.stringify(b), { status: 200, headers: { 'content-type': 'application/json' } })
-    if (init?.method === 'POST') {
+    if (path === '/api/prefs' && init?.method === 'POST') return json({ prefs: {} })
+    if (path.startsWith('/api/publishing/') && init?.method === 'POST') {
       posts.push({ path, body: JSON.parse(String(init.body)) as Record<string, unknown> })
       return json({ item: { id: 'pi_9' }, existing: false, card: CARDS[0], doc: { ...DOCS[0], id: 'pd_new' } })
     }
@@ -57,7 +59,13 @@ function serve(posts: Post[]) {
 }
 
 beforeEach(() => { window.location.hash = '#project=alpha' })
-afterEach(() => { vi.unstubAllGlobals(); window.location.hash = ''; localStorage.clear() })
+afterEach(() => {
+  // Finish this test's debounced write while its fetch stub is installed.
+  flushPrefs()
+  vi.unstubAllGlobals()
+  window.location.hash = ''
+  localStorage.clear()
+})
 
 describe('PublishPage', () => {
   it('shows the cards with their original and the documents as tabs in creation order', async () => {
@@ -84,14 +92,15 @@ describe('PublishPage', () => {
     render(wrap(<PublishPage />))
     await waitFor(() => expect(screen.getByText('Capture reads stdin.')).toBeInTheDocument())
     fireEvent.keyDown(window, { key: '2' })
-    await waitFor(() => expect(posts).toHaveLength(1))
-    expect(posts[0]!.path).toBe('/api/publishing/docs/pd_post/items')
-    expect(posts[0]!.body).toMatchObject({ card_id: 'pu_new', actor: 'operator' })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/docs/pd_post/items', body: { card_id: 'pu_new', actor: 'operator' } },
+    ]))
     fireEvent.keyDown(window, { key: 'j' })
     fireEvent.keyDown(window, { key: '1' })
-    await waitFor(() => expect(posts).toHaveLength(2))
-    expect(posts[1]!.path).toBe('/api/publishing/docs/pd_rel/items')
-    expect(posts[1]!.body).toMatchObject({ card_id: 'pu_old' })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/docs/pd_post/items' },
+      { path: '/api/publishing/docs/pd_rel/items', body: { card_id: 'pu_old' } },
+    ]))
   })
 
   it('edits the card text with e and saves it with Enter', async () => {
@@ -104,9 +113,9 @@ describe('PublishPage', () => {
     const field = await screen.findByRole('textbox', { name: 'Card text' })
     fireEvent.change(field, { target: { value: 'Capture reads stdin, on every tool.' } })
     fireEvent.keyDown(field, { key: 'Enter' })
-    await waitFor(() => expect(posts).toHaveLength(1))
-    expect(posts[0]!.path).toBe('/api/publishing/cards/pu_old/text')
-    expect(posts[0]!.body).toMatchObject({ text: 'Capture reads stdin, on every tool.', actor: 'operator' })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/cards/pu_old/text', body: { text: 'Capture reads stdin, on every tool.', actor: 'operator' } },
+    ]))
   })
 
   it('shows the live diff and the counter while editing, and fills the box with the original', async () => {
@@ -122,8 +131,9 @@ describe('PublishPage', () => {
     fireEvent.click(screen.getByRole('button', { name: 'use the original' }))
     expect(field).toHaveValue('the board drops a card on a hidden column')
     fireEvent.click(screen.getByRole('button', { name: /Save/ }))
-    await waitFor(() => expect(posts).toHaveLength(1))
-    expect(posts[0]).toMatchObject({ path: '/api/publishing/cards/pu_new/text', body: { text: 'the board drops a card on a hidden column' } })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/cards/pu_new/text', body: { text: 'the board drops a card on a hidden column' } },
+    ]))
   })
 
   it('shows who attached each image, the links by host, the files, the tasks with a foreign project, and removes an image', async () => {
@@ -141,11 +151,12 @@ describe('PublishPage', () => {
     const remove = screen.getAllByRole('button', { name: 'Remove the image' })
     expect(remove).toHaveLength(1)
     fireEvent.click(remove[0]!)
-    await waitFor(() => expect(posts).toHaveLength(1))
-    expect(posts[0]!.path).toBe('/api/publishing/attachments/pa_1/remove')
+    await waitFor(() => expect(posts.map(({ path }) => path)).toEqual(['/api/publishing/attachments/pa_1/remove']))
     fireEvent.click(screen.getByRole('button', { name: 'Remove tk_bbbb2222' }))
-    await waitFor(() => expect(posts).toHaveLength(2))
-    expect(posts[1]!.path).toBe('/api/publishing/attachments/pa_t2/remove')
+    await waitFor(() => expect(posts.map(({ path }) => path)).toEqual([
+      '/api/publishing/attachments/pa_1/remove',
+      '/api/publishing/attachments/pa_t2/remove',
+    ]))
   })
 
   it('shows the context and the message another chat added, edits the context with x', async () => {
@@ -159,12 +170,15 @@ describe('PublishPage', () => {
     const field = await screen.findByRole('textbox', { name: 'Card context' })
     fireEvent.change(field, { target: { value: 'Every tool sends the first turn on stdin.' } })
     fireEvent.keyDown(field, { key: 'Enter' })
-    await waitFor(() => expect(posts).toHaveLength(1))
-    expect(posts[0]).toMatchObject({ path: '/api/publishing/cards/pu_old/write', body: { context: 'Every tool sends the first turn on stdin.', actor: 'operator' } })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/cards/pu_old/write', body: { context: 'Every tool sends the first turn on stdin.', actor: 'operator' } },
+    ]))
     // × on the added message takes it off the card.
     fireEvent.click(screen.getByRole('button', { name: 'Remove the message from the card' }))
-    await waitFor(() => expect(posts).toHaveLength(2))
-    expect(posts[1]!.path).toBe('/api/publishing/sources/pu_add1/remove')
+    await waitFor(() => expect(posts.map(({ path }) => path)).toEqual([
+      '/api/publishing/cards/pu_old/write',
+      '/api/publishing/sources/pu_add1/remove',
+    ]))
   })
 
   it('attaches a task by hand with a, and merges a card into another with m', async () => {
@@ -178,15 +192,18 @@ describe('PublishPage', () => {
     expect(screen.getByRole('button', { name: 'Attach' })).toBeDisabled()
     fireEvent.change(field, { target: { value: 'tk_cccc3333, tk_dddd4444' } })
     fireEvent.keyDown(field, { key: 'Enter' })
-    await waitFor(() => expect(posts).toHaveLength(1))
-    expect(posts[0]).toMatchObject({ path: '/api/publishing/cards/pu_new/attach', body: { tasks: ['tk_cccc3333', 'tk_dddd4444'], actor: 'operator' } })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/cards/pu_new/attach', body: { tasks: ['tk_cccc3333', 'tk_dddd4444'], actor: 'operator' } },
+    ]))
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
     fireEvent.keyDown(window, { key: 'm' })
     await screen.findByText('Merge into another card')
     expect(screen.getByRole('radio', { name: /pu_old/ })).toBeChecked()
     fireEvent.click(screen.getByRole('button', { name: 'Merge' }))
-    await waitFor(() => expect(posts).toHaveLength(2))
-    expect(posts[1]).toMatchObject({ path: '/api/publishing/cards/pu_new/merge', body: { into: 'pu_old', actor: 'operator' } })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/cards/pu_new/attach' },
+      { path: '/api/publishing/cards/pu_new/merge', body: { into: 'pu_old', actor: 'operator' } },
+    ]))
   })
 
   it('attaches an image file dropped on a card', async () => {
@@ -197,9 +214,9 @@ describe('PublishPage', () => {
     const card = document.querySelector('[data-card="pu_old"]')!
     const file = new File([new Uint8Array([137, 80, 78, 71])], 'board-shot.png', { type: 'image/png' })
     fireEvent.drop(card, { dataTransfer: { files: [file], types: ['Files'], getData: () => '' } })
-    await waitFor(() => expect(posts).toHaveLength(1))
-    expect(posts[0]!.path).toBe('/api/publishing/cards/pu_old/attach')
-    expect(posts[0]!.body).toMatchObject({ images: [{ title: 'board-shot', ext: 'png', data_base64: 'iVBORw==' }] })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/cards/pu_old/attach', body: { images: [{ title: 'board-shot', ext: 'png', data_base64: 'iVBORw==' }] } },
+    ]))
   })
 
   it('copies any other file dropped on a card onto it', async () => {
@@ -210,9 +227,9 @@ describe('PublishPage', () => {
     const card = document.querySelector('[data-card="pu_new"]')!
     const file = new File(['p95 180 ms'], 'report.txt', { type: 'text/plain' })
     fireEvent.drop(card, { dataTransfer: { files: [file], types: ['Files'], getData: () => '' } })
-    await waitFor(() => expect(posts).toHaveLength(1))
-    expect(posts[0]!.path).toBe('/api/publishing/cards/pu_new/attach')
-    expect(posts[0]!.body).toMatchObject({ files: [{ name: 'report.txt', title: 'report.txt', data_base64: btoa('p95 180 ms') }] })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/cards/pu_new/attach', body: { files: [{ name: 'report.txt', title: 'report.txt', data_base64: btoa('p95 180 ms') }] } },
+    ]))
     expect(posts[0]!.body.images).toBeUndefined()
   })
 
@@ -226,8 +243,9 @@ describe('PublishPage', () => {
     expect(screen.getByRole('button', { name: 'Show the cards ([)' })).toBeInTheDocument()
     fireEvent.keyDown(window, { key: 'j' })
     fireEvent.keyDown(window, { key: '1' })
-    await waitFor(() => expect(posts.some((p) => p.path === '/api/publishing/docs/pd_rel/items')).toBe(true))
-    expect(posts.find((p) => p.path === '/api/publishing/docs/pd_rel/items')!.body).toMatchObject({ card_id: 'pu_old' })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/docs/pd_rel/items', body: { card_id: 'pu_old' } },
+    ]))
     fireEvent.keyDown(window, { key: 'f' })
     expect(screen.getByText('Capture reads stdin.')).toBeInTheDocument()
   })
@@ -241,8 +259,9 @@ describe('PublishPage', () => {
     const box = await screen.findByPlaceholderText(/What shipped, worth telling/)
     fireEvent.change(box, { target: { value: 'Sprints: a board per week.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Make the card' }))
-    await waitFor(() => expect(posts.some((p) => p.path === '/api/publishing/cards')).toBe(true))
-    expect(posts.find((p) => p.path === '/api/publishing/cards')!.body).toMatchObject({ project: 'alpha', text: 'Sprints: a board per week.' })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/cards', body: { project: 'alpha', text: 'Sprints: a board per week.' } },
+    ]))
   })
 
   it('makes a document from the n key', async () => {
@@ -254,10 +273,8 @@ describe('PublishPage', () => {
     const name = await screen.findByPlaceholderText(/Name on the tab/)
     fireEvent.change(name, { target: { value: 'Video script' } })
     fireEvent.click(screen.getByRole('button', { name: 'Make the document' }))
-    // The page also saves its preferences (a POST to /api/prefs a moment
-    // later, which a slow machine sent first): the document's own POST is
-    // waited for by its path, and made once.
-    await waitFor(() => expect(posts.filter((p) => p.path === '/api/publishing/docs')).toHaveLength(1))
-    expect(posts.find((p) => p.path === '/api/publishing/docs')).toMatchObject({ body: { project: 'alpha', name: 'Video script' } })
+    await waitFor(() => expect(posts).toMatchObject([
+      { path: '/api/publishing/docs', body: { project: 'alpha', name: 'Video script' } },
+    ]))
   })
 })

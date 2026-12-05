@@ -1,3 +1,4 @@
+import { PingMark } from './PingMark'
 /**
  * The overview's two levels. Level 1, the current workspace: its chats as
  * still text tiles (each terminal's screen, read every few seconds and
@@ -61,7 +62,7 @@ export function WsLevel({ ws, current, on, cols, onChat, onWake, onSleepWs, onDe
             {[...sleeping, ...ended].map((s) => (
               <li key={s.id} className="flex items-center gap-6 h-[26px] pl-8 pr-2 rounded-[6px] text-12" style={{ background: 'var(--bg-surface)', border: '1px solid var(--border-default)' }}>
                 <Dot s={s} />
-                <button type="button" data-nodrag className="truncate max-w-[200px]" style={{ color: 'var(--text-secondary)' }} onClick={() => onChat(s.id)}>{s.label}</button>
+                <button type="button" data-nodrag className="truncate max-w-[200px]" style={{ color: 'var(--text-secondary)' }} onClick={() => onChat(s.id)}>{s.label}</button><PingMark sessions={[s]} />
                 {isAsleep(s) && <button type="button" data-nodrag className="aq-btn !h-[20px]" onClick={() => onWake(s.id)}><Sun size={11} />{t('Wake')}</button>}
               </li>
             ))}
@@ -116,6 +117,7 @@ export function AllLevel({ workspaces, current, cols, onWs, onChat, onIdle, onNe
                   <b className="text-13 truncate" style={{ color: 'var(--text-primary)' }}>{w.name}</b>
                 </button>
                 {w.kind === 'group' && <span className="aq-chip">{t('group')}</span>}
+                <PingMark sessions={chats} count />
                 {waiting > 0 && <span className="text-11 font-semibold" style={{ color: 'var(--status-amber)' }} title={t('your turn')}>● {waiting}</span>}
                 <span className="text-10 aq-ink3 ml-auto">
                   {asleep ? t('asleep') : [
@@ -131,7 +133,7 @@ export function AllLevel({ workspaces, current, cols, onWs, onChat, onIdle, onNe
                     <button type="button" data-nodrag onClick={() => onChat(s.id)}
                       className="w-full flex items-center gap-6 rounded-[6px] px-6 h-[24px] text-12 text-left"
                       style={{ background: s.id === current ? 'var(--brand-glow)' : 'var(--bg-surface)', boxShadow: shownOf(s) === 'waiting' ? 'inset 3px 0 0 var(--status-amber)' : undefined, opacity: isAsleep(s) ? 0.6 : 1 }}>
-                      <Dot s={s} /><span className="truncate flex-1" style={{ color: 'var(--text-primary)' }}>{s.label}</span>
+                      <Dot s={s} /><span className="truncate flex-1" style={{ color: 'var(--text-primary)' }}>{s.label}</span><PingMark sessions={[s]} />
                       {w.kind === 'group' && <span className="text-10 aq-ink3 shrink-0">{s.project}</span>}
                     </button>
                   </li>

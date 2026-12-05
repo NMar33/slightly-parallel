@@ -1,27 +1,23 @@
 /*
  * The task window's bottom row: delete and archive/restore (edit mode),
- * the project line, Cancel, Save and ▶ (save and start the next). Moved
+ * Cancel, Save and ▶ (save and start the next). Moved
  * out of TaskEditor.tsx; the window owns the save and the asking row.
  */
 
 import { useQuery } from '@tanstack/react-query'
 import { Layers } from 'lucide-react'
-import { OPERATOR_ACTOR } from '../../types'
-import { fail, getJson, postJson } from '../../../../lib/getJson'
+import { getJson } from '../../../../lib/getJson'
 import { hMin } from '../../../../utils/format'
 import type { ChainMode, TaskRow } from '../model'
-import type { Asking } from './types'
 import { t } from '../../../../i18n/scope/project'
 
 export function EditorFooter({
-  isEdit, existingTask, setAsking, onSaved, homeProject, projects, onClose, save, canSave, saving, chain,
+  isEdit, existingTask, askDelete, onArchiveToggle, onClose, save, canSave, saving, chain,
 }: {
   isEdit: boolean
   existingTask?: TaskRow | null
-  setAsking: (a: Asking) => void
-  onSaved: () => void
-  homeProject: string
-  projects: string[]
+  askDelete: () => void
+  onArchiveToggle: () => void
   onClose: () => void
   save: (chain?: boolean) => Promise<void>
   canSave: boolean
@@ -34,38 +30,21 @@ export function EditorFooter({
         <>
           <button
             type="button"
-            onClick={() => setAsking({
-              text: t('Delete “{title}”. It moves to the .trash folder with its history, links and notes.', { title: existingTask.title ?? existingTask.id }),
-              action: t('Delete'),
-              run: async () => {
-                try {
-                  await postJson(`/api/tasks/${encodeURIComponent(existingTask.id)}/delete`, {})
-                } catch (e) { fail(e); return }
-                onSaved()
-              },
-            })}
+            onClick={askDelete}
+            disabled={saving}
             className="px-8 py-6 rounded-input border border-transparent text-status-red/80 hover:text-status-red hover:border-status-red/40 font-mono text-11"
             title={t('Move to .trash. Move the folder back to restore it.')}
           >{t('delete')}</button>
           <button
             type="button"
-            onClick={async () => {
-              const verb = existingTask.archived_at ? 'restore' : 'archive'
-              try {
-                await postJson(`/api/tasks/${encodeURIComponent(existingTask.id)}/${verb}`, { actor: OPERATOR_ACTOR })
-              } catch (e) { fail(e); return }
-              onSaved()
-            }}
+            onClick={onArchiveToggle}
+            disabled={saving}
             className="px-8 py-6 rounded-input border border-transparent text-tertiary hover:text-primary hover:border-border-default font-mono text-11"
             title={existingTask.archived_at ? t('Bring it back to the board') : t('Hide from the board')}
           >{existingTask.archived_at ? t('restore') : t('archive')}</button>
         </>
       )}
-      <span className="text-11 text-tertiary font-mono">
-        {t('project ·')} <span className="text-secondary">{homeProject}</span>
-        {projects.length > 1 && <span> +{projects.length - 1}</span>}
-        {existingTask?.archived_at && <span className="text-status-amber"> {t('· archived')}</span>}
-      </span>
+      {existingTask?.archived_at && <span className="text-11 text-status-amber">{t('· archived')}</span>}
       {existingTask && <TaskTime taskId={existingTask.id} />}
       <span className="text-11 text-tertiary font-mono">
         {t('· ⌘/Ctrl+Enter to save')}
@@ -82,7 +61,7 @@ export function EditorFooter({
           disabled={!canSave}
           className={`px-14 py-6 font-mono text-12 font-semibold ${isEdit ? 'rounded-input' : 'rounded-l-input'} ${canSave ? 'bg-brand text-on-brand hover:bg-brand-hover' : 'bg-elevated text-tertiary cursor-not-allowed'}`}
         >
-          {saving ? 'Saving…' : t('Save')}
+          {saving ? t('Saving…') : t('Save')}
         </button>
         {!isEdit && (
           <button

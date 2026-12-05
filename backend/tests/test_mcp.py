@@ -128,6 +128,7 @@ def test_the_whole_conversation(mcp) -> None:
     from backend.mcp import TOOLS
     assert set(tools) == set(TOOLS)      # the one list is what is really served
     assert "doing" in tools["task_update"]["inputSchema"]["properties"]["status"]["enum"]
+    assert tools["task_update"]["inputSchema"]["properties"]["request_id"]["type"] == "string"
 
     # write_entry: identity stamped, entry lands, id minted
     made = client.request("tools/call", {"name": "write_entry", "arguments": {
@@ -182,6 +183,15 @@ def test_the_whole_conversation(mcp) -> None:
         "id": tid, "title": "board item, renamed",
     }})
     assert retitled["result"]["isError"] is False
+
+    # MCP's transport IDs change across calls. The supplied comment ID persists.
+    updated = {"id": tid, "comment": "checked login", "request_id": "checked-login-1"}
+    for key in ("checked-login-1", "checked-login-1", "checked-login-2"):
+        reply = client.request("tools/call", {"name": "task_update", "arguments": {**updated, "request_id": key}})
+        assert reply["result"]["isError"] is False, reply
+    with urlopen(f"{base}/api/tasks/{tid}", timeout=5) as res:
+        description = json.load(res)["description"]
+    assert description.count("checked login") == 2
 
     # update_entry refuses fields outside the lens's mutable set
     frozen = client.request("tools/call", {"name": "update_entry", "arguments": {
@@ -378,3 +388,21 @@ def test_a_vocabulary_value_sent_as_a_list_is_refused_by_its_shape(client) -> No
             tr._check_vocab("task", {"status": shape})
         assert "is one text value" in str(e.value) and "not a known value" not in str(e.value)
     tr._check_vocab("task", {"status": "agent"})
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_api_timeout_distinguishes_write_uncertainty_from_failed_reads(monkeypatch, wrapped):
+    from urllib.error import URLError
+    from backend import mcp
+
+    def open_request(request, *, timeout):
+        assert timeout == 30
+        failure = TimeoutError("timed out")
+        raise URLError(failure) if wrapped else failure
+
+    monkeypatch.setattr(mcp._DIRECT, "open", open_request)
+    api = mcp.Api("http://127.0.0.1:8123")
+    with pytest.raises(mcp.ApiError, match=r"No answer in 30 s.*write may have happened.*Check before retrying"):
+        api.post("/api/tasks/example/report", {"summary": "done"})
+    with pytest.raises(mcp.ApiError, match=r"^No answer in 30 s\.$"):
+        api.get("/api/tasks")

@@ -13,6 +13,7 @@ import json
 import math
 import os
 from pathlib import Path
+from typing import Any, NamedTuple, cast
 import re
 import shutil
 import signal
@@ -27,11 +28,28 @@ WINDOWS_QUEUE_POLL_S = 0.5
 TASKKILL_TIMEOUT_S = 5
 PROCESS_EXIT_TIMEOUT_S = 5
 QUEUE_TIMEOUT_S = 45 * 60
+MIN_AVAILABLE_MIB = 10240  # the operator, 5 Dec 2026: admit a run with more than 10 GiB free
 PYTEST_TRACE_TIMEOUT_S = 300
 
 REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "backend"))
+from backend import testhub
+
 WINDOWS = os.name == "nt"
-LOCK = Path(tempfile.gettempdir()) / "slightly-parallel-terminal-verify.lock"
+def machine_lock_path() -> Path:
+    if WINDOWS:
+        import ctypes
+        directory = ctypes.create_unicode_buffer(260)
+        # CSIDL_LOCAL_APPDATA belongs to the account, independent of TEMP/TMP.
+        if cast(Any, ctypes).windll.shell32.SHGetFolderPathW(None, 28, None, 0, directory):
+            raise OSError("Cannot resolve the account's local application data directory")
+        base = Path(directory.value)
+    else:
+        base = Path("/tmp")  # Preserve the existing Linux slot across all worktrees and TMPDIRs.
+    return base / "slightly-parallel-terminal-verify.lock"
+
+
+LOCK = machine_lock_path()
 FAST_TERMINAL = (
     ("scroll.spec.ts", "the first wheel frame moves while terminal output is streaming"),
     ("paste.spec.ts", "a mouse selection writes|typing after a mouse drag|Shift-click extends|Ctrl\\+Shift\\+V pastes|the context menu pastes"),
@@ -44,14 +62,14 @@ FAST_TERMINAL = (
     ("layout.spec.ts", "Alt|Ctrl\\+Shift"),
 )
 DEPENDENCY_DIRS = ("frontend/node_modules", "desktop/node_modules", "backend/.venv")
-FAST_PYTEST_WORKERS = min(12, getattr(os, "process_cpu_count", os.cpu_count)() or 1)
+FAST_PYTEST_WORKERS = min(4, getattr(os, "process_cpu_count", os.cpu_count)() or 1)
 TERMINAL_LOGIC = "src/features/terminal"
 Step = tuple[str, list[str], str, int]
 Wave = tuple[str, tuple[Step, ...]]
 
 
 @contextmanager
-def machine_queue(path: Path = LOCK):
+def machine_queue(path: Path = LOCK, deadline: float | None = None):
     """Hold an OS lock tied to this open file, even across PID reuse.
 
     The kernel releases it when the holder dies. Keep the lock file in place:
@@ -62,23 +80,48 @@ def machine_queue(path: Path = LOCK):
             lock.write(b"\0")
             lock.flush()
         lock.seek(0)
+        def pause():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for the machine test queue")
+            time.sleep(WINDOWS_QUEUE_POLL_S)
+
         if WINDOWS:
             import msvcrt
 
+            windows_locks = cast(Any, msvcrt)  # these functions exist on Windows
             while True:
                 lock.seek(0)
                 try:
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    windows_locks.locking(lock.fileno(), windows_locks.LK_NBLCK, 1)
                     break
                 except OSError as error:
                     if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
                         raise
-                    time.sleep(WINDOWS_QUEUE_POLL_S)
+                    pause()
         else:
             import fcntl
 
-            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
-        yield
+            if deadline is None:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            else:
+                # Register with the same kernel wait queue as older launchers.
+                # A polling lock attempt can lose every handoff to a later waiter.
+                def expired(_signum, _frame):
+                    raise TimeoutError("Timed out waiting for the machine test queue")
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for the machine test queue")
+                previous = signal.signal(signal.SIGALRM, expired)
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, remaining)
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                finally:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    signal.signal(signal.SIGALRM, previous)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Timed out waiting for the machine test queue")
+        yield lock.fileno()
 
 
 def free_port() -> int:
@@ -154,7 +197,7 @@ def run_step(command: list[str], cwd: Path, log: Path, env: dict[str, str], time
         child = subprocess.Popen(
             command, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT,
             start_new_session=not WINDOWS,
-            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0,
+            creationflags=cast(Any, subprocess).CREATE_NEW_PROCESS_GROUP if WINDOWS else 0,
         )
         deadline = time.monotonic() + timeout
         try:
@@ -349,25 +392,167 @@ def queued_env(command: list[str], timeout: float) -> dict[str, str]:
     return env
 
 
+def setting(name: str, default: int, minimum: int = 1) -> int:
+    value = int(os.environ.get("VERIFY_" + name, default))
+    if value < minimum:
+        raise ValueError(f"VERIFY_{name} must be at least {minimum}")
+    return value
+
+
+def available_mib() -> int:
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) // 1024
+    raise RuntimeError("Cannot read MemAvailable. The test hub cannot admit this run.")
+
+
+def wait_for_memory(deadline: float, entry: Path | None = None) -> bool:
+    threshold = setting("MIN_AVAILABLE_MIB", MIN_AVAILABLE_MIB)
+    announced = False
+    while True:
+        available = available_mib()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Memory admission timed out")
+        if available > threshold:
+            return announced
+        if not announced:
+            print(f"Waiting for memory: {available} MiB available, need more than {threshold} MiB", flush=True)
+            if entry is not None:
+                testhub.update(entry, status="waiting for memory")
+            announced = True
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+
+def scope_name() -> str:
+    key = hashlib.sha256(os.fsencode(LOCK.resolve())).hexdigest()[:16]
+    return f"sp-test-hub-{key}.scope"
+
+
+def local_linux() -> bool:
+    return sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS") != "true"
+
+
+class ResourceLimits(NamedTuple):
+    cpus: int
+    memory_mib: int
+    swap_mib: int
+    pids: int
+
+
+def resource_limits(available_cpus: int) -> ResourceLimits:
+    return ResourceLimits(min(setting("CPUS", 12), available_cpus), setting("MEMORY_MIB", 10240),
+                          setting("SWAP_MIB", 0, 0), setting("TASKS", 1024))
+
+
+def scoped_command(command: list[str], timeout: float) -> list[str]:
+    cores = sorted(os.sched_getaffinity(0))
+    limits = resource_limits(max(1, len(cores) - 1))
+    return ["systemd-run", "--user", "--scope", "--collect", "--quiet", "--unit", scope_name(),
+            "-p", f"MemoryMax={limits.memory_mib}M",
+            "-p", f"MemorySwapMax={limits.swap_mib}M",
+            "-p", f"CPUQuota={limits.cpus * 100}%", "-p", f"TasksMax={limits.pids}",
+            "-p", f"RuntimeMaxSec={math.ceil(timeout) + PROCESS_EXIT_TIMEOUT_S}",
+            "-p", "TimeoutStopSec=2s", "-p", "OOMPolicy=kill",
+            "--", sys.executable, str(Path(__file__).resolve()), "_scope_exec",
+            ",".join(map(str, cores[:limits.cpus])), *command]
+
+
+def scope_exec(cpus: str, command: list[str]) -> None:
+    """Check the actual controller files before executing any workload."""
+    relative = Path("/proc/self/cgroup").read_text().split("0::")[-1].strip()
+    group = Path("/sys/fs/cgroup") / relative.lstrip("/")
+    if group.name != os.environ["VERIFY_SCOPE_NAME"]:
+        raise RuntimeError("Test command did not enter its systemd scope")
+    cpuset = {int(cpu) for cpu in cpus.split(",")}
+    quota, period = (group / "cpu.max").read_text().split()
+    limits = resource_limits(len(cpuset))
+    maxima = {"memory.max": limits.memory_mib * 2**20, "memory.swap.max": limits.swap_mib * 2**20,
+              "pids.max": limits.pids}
+    for filename, maximum in maxima.items():
+        actual = (group / filename).read_text().strip()
+        if actual == "max" or int(actual) > maximum:
+            raise RuntimeError(f"Missing kernel limit {filename}")
+    if quota == "max" or int(quota) > len(cpuset) * int(period):
+        raise RuntimeError("Missing kernel CPU quota")
+    os.sched_setaffinity(0, cpuset)
+    try:
+        entry = os.environ.get("VERIFY_HUB_ENTRY")
+        deadline = float(os.environ["VERIFY_ADMIT_DEADLINE"])
+        while True:
+            if entry:
+                testhub.update(Path(entry), status="running", workload_pid=os.getpid(), unit=group.name)
+            if not wait_for_memory(deadline, Path(entry) if entry else None):
+                break
+    except TimeoutError as error:
+        print(error, file=sys.stderr)
+        raise SystemExit(124) from error
+    os.execvpe(command[0], command, os.environ)
+
+
+def stop_scope(unit: str | None = None) -> None:
+    # A killed launcher can leave an entire scope (even setsid children).
+    # Only the current lock holder may stop it. A missing unit is normal.
+    result = subprocess.run(["systemctl", "--user", "stop", unit or scope_name()],
+                            capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+    if result.returncode and "not loaded" not in result.stderr and "not found" not in result.stderr:
+        raise RuntimeError(result.stderr.strip())
+
+
+def guarded_run(lock: int, entry: Path, env: dict[str, str], launch: list[str], timeout: float) -> int:
+    # The guardian owns both the bootstrap child and a duplicate of the acquired flock.
+    read_fd, write_fd = os.pipe()
+    try:
+        env["VERIFY_DOCKER_RECEIPT"] = str(entry.with_suffix(".docker"))
+        guardian = subprocess.Popen(
+            [sys.executable, str(REPO / "scripts/docker_slot.py"), str(lock), str(read_fd), str(timeout), *launch],
+            env=env, pass_fds=(lock, read_fd), start_new_session=True,
+        )
+    except BaseException:
+        os.close(write_fd)
+        raise
+    finally:
+        os.close(read_fd)
+    try:
+        return guardian.wait()
+    finally:
+        os.close(write_fd)
+        guardian.wait()
+
+
 def queue_command(command: list[str], timeout: float = QUEUE_TIMEOUT_S) -> int:
     print("Waiting for the machine test queue", flush=True)
+    deadline = time.monotonic() + setting("WAIT_SECONDS", 2700)
+    scoped = local_linux()
     try:
-        with machine_queue(LOCK):
+        with testhub.live_entry(command) as entry, machine_queue(LOCK, deadline) as lock:
             executable = shutil.which(command[0]) or command[0]
-            child = subprocess.Popen(
-                [executable, *command[1:]], env=queued_env(command, timeout), start_new_session=not WINDOWS,
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if WINDOWS else 0,
-            )
+            launch = [executable, *command[1:]]
+            env = queued_env(command, timeout)
+            env["VERIFY_HUB_SLOT"] = str(os.getpid())
+            if scoped:
+                stop_scope()
+                wait_for_memory(deadline, entry)
+                env["VERIFY_HUB_ENTRY"] = str(entry)
+                env["VERIFY_ADMIT_DEADLINE"] = str(deadline)
+                env["VERIFY_SCOPE_NAME"] = scope_name()
+                launch = scoped_command(launch, timeout)
+            testhub.update(entry, status="starting" if scoped else "running")
+            if scoped:
+                return guarded_run(lock, entry, env, launch, timeout)
+            child = subprocess.Popen(launch, env=env, start_new_session=not WINDOWS,
+                                     creationflags=cast(Any, subprocess).CREATE_NEW_PROCESS_GROUP if WINDOWS else 0)
             try:
                 code = child.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
-                print(f"Queued command timed out after {timeout:g}s. Stopping its process group.",
-                      file=sys.stderr, flush=True)
+                print(f"Queued command timed out after {timeout:g}s.", file=sys.stderr, flush=True)
                 stop_process(child)
                 return 124
             except KeyboardInterrupt:
                 stop_process(child)
                 raise
+    except TimeoutError as error:
+        print(error, file=sys.stderr)
+        return 124
     except KeyboardInterrupt:
         return 130
     return code if code >= 0 else 128 - code
@@ -377,9 +562,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, epilog="To queue another command, use %(prog)s queue [--timeout SECONDS] -- COMMAND [ARG ...].",
     )
+    if sys.argv[1:2] == ["_scope_exec"]:
+        scope_exec(sys.argv[2], sys.argv[3:])
+    if sys.argv[1:2] == ["_profile"] and os.environ.get("VERIFY_HUB_SLOT"):
+        _, _, sha, directory, profile, jobs, queued_at = sys.argv
+        return verify(sha, Path(directory), profile, int(jobs), float(queued_at))
     if sys.argv[1:2] == ["queue"]:
         queue_parser = argparse.ArgumentParser(prog=f"{parser.prog} queue")
-        queue_parser.add_argument("--timeout", type=queue_timeout, default=QUEUE_TIMEOUT_S,
+        queue_parser.add_argument("--timeout", type=queue_timeout, default=setting("TIMEOUT_SECONDS", QUEUE_TIMEOUT_S),
                                   help="per-run deadline in seconds after acquiring the lock (default: 2700)")
         tail = sys.argv[2:]
         split = tail.index("--") if "--" in tail else len(tail)
@@ -398,8 +588,8 @@ def main() -> int:
     queued_at = time.monotonic()
     write_report(directory, {"run_id": directory.name, "family": "test", "sha": sha, "profile": args.profile, "status": "queued"})
     print(f"{sha} · waiting for the machine test queue · {directory}", flush=True)
-    with machine_queue():
-        return verify(sha, directory, args.profile, args.jobs, queued_at)
+    return queue_command([sys.executable, str(Path(__file__).resolve()), "_profile", sha, str(directory),
+                          args.profile, str(args.jobs), str(queued_at)], setting("TIMEOUT_SECONDS", QUEUE_TIMEOUT_S))
 
 
 if __name__ == "__main__":

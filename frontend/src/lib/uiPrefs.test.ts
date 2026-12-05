@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { adoptOldKeys, hydratePrefs, isSyncable, readPref } from './uiPrefs'
+import { adoptOldKeys, flushPrefs, hydratePrefs, isSyncable, readPref } from './uiPrefs'
 
 describe('isSyncable — what reaches the server', () => {
   it('syncs view preferences', () => {
@@ -14,7 +14,7 @@ describe('isSyncable — what reaches the server', () => {
       'sp-note-draft:tk_x', 'sp-note-edit:nt_x',
       'sp-task-draft:slightly-parallel', 'sp-doc-block-draft:dc_x',
       'pdr.sidebar', 'sp-term-health-day',
-      'sp-aqua-active', 'sp-aqua-workspace', 'sp-aqua-ws-tabs',
+      'sp-aqua-active', 'sp-aqua-workspace', 'sp-aqua-ws-tabs', 'sp-aqua-window-side',
     ]) expect(isSyncable(k), k).toBe(false)
   })
 })
@@ -119,4 +119,67 @@ describe('keys from before the rename', () => {
     expect(localStorage.getItem('sp-lang')).toBe('en')
     expect(localStorage.getItem('merkhet-theme')).toBe('dark')  // the old copy stays
   })
+})
+
+it('keeps expanded groups and the complete local logo when a stale server copy exists', async () => {
+  const local = { 'sp-aqua-collapsed-tab-groups': '[]', 'sp-timelapse-logo': 'data:image/png;base64,' + 'A'.repeat(9000) }
+  const stale = { 'sp-aqua-collapsed-tab-groups': '["g1"]', 'sp-timelapse-logo': local['sp-timelapse-logo'].slice(0, 8192) }
+  const posts: unknown[] = []
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') posts.push(JSON.parse(String(init.body)))
+    return Response.json({ prefs: stale })
+  }))
+  try {
+    localStorage.clear()
+    for (const [key, value] of Object.entries(local)) localStorage.setItem(key, value)
+    await hydratePrefs()
+    for (const [key, value] of Object.entries(local)) expect(localStorage.getItem(key)).toBe(value)
+    expect(posts).toEqual([{ values: { 'sp-aqua-collapsed-tab-groups': null, 'sp-timelapse-logo': null } }])
+  } finally { vi.unstubAllGlobals(); localStorage.clear() }
+})
+
+it('rescues an old local usage choice once and follows subsequent server changes', async () => {
+  const key = 'sp-usage-unit'
+  const server: Record<string, string> = { [key]: 'tokens' }
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') Object.assign(server, JSON.parse(String(init.body)).values)
+    return Response.json({ prefs: server })
+  }))
+  try {
+    localStorage.clear()
+    localStorage.setItem(key, 'money')
+    await hydratePrefs()
+    expect(server[key]).toBe('money')
+    expect(readPref(key)).toBe('money')
+    server[key] = 'tokens'
+    await hydratePrefs()
+    expect(readPref(key)).toBe('tokens')
+  } finally { vi.unstubAllGlobals(); localStorage.clear() }
+})
+
+it('deletes both server spellings of the old logo and keeps the authoritative shared usage choice', async () => {
+  const server: Record<string, string> = {
+    'merkhet-timelapse-logo': 'x'.repeat(8192), 'merkhet.timelapse.logo': 'old',
+    'sp-usage-unit': 'tokens', 'ui-prefs:migrated:sp-usage-unit': '1',
+  }
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      for (const [key, value] of Object.entries(JSON.parse(String(init.body)).values as Record<string, string | null>)) {
+        if (value === null) delete server[key]
+        else server[key] = value
+      }
+    }
+    return Response.json({ prefs: server })
+  }))
+  try {
+    localStorage.clear()
+    localStorage.setItem('merkhet-usage-unit', 'money')
+    await hydratePrefs()
+    flushPrefs()
+    expect(readPref('sp-timelapse-logo')).toBeNull()
+    expect(server['merkhet-timelapse-logo']).toBeUndefined()
+    expect(server['merkhet.timelapse.logo']).toBeUndefined()
+    expect(readPref('sp-usage-unit')).toBe('tokens')
+    expect(server['sp-usage-unit']).toBe('tokens')
+  } finally { vi.unstubAllGlobals(); localStorage.clear() }
 })

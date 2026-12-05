@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import zlib
+from collections.abc import Sequence
 from typing import Any
 
 from engine import CLOCK, Chat, Sim, hhmm, mock_screen, timedelta, yymmdd
@@ -203,7 +204,7 @@ class World:
     # -- the lenses agents write ---------------------------------------------
 
     def decision(self, when, project: str, agent_id: str, decision: str, why: str,
-                 alternatives: list[str] = (), weight: str = "normal", excerpt: str = "",
+                 alternatives: Sequence[str] = (), weight: str = "normal", excerpt: str = "",
                  tags: str = "", source: str = "") -> None:
         sim = self.sim
 

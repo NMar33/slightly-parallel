@@ -369,6 +369,32 @@
    ]
   }
  ],
+ "keep_alive": {
+  "new": 0,
+  "output": 0,
+  "cache": 0,
+  "cache_write": 0,
+  "thinking": 0,
+  "rebuilt": 0,
+  "rebuilds": 0,
+  "new_output": 0,
+  "share": null,
+  "turns": 0,
+  "helpers": {
+   "n": 0,
+   "new_output": 0,
+   "cache": 0
+  },
+  "cost": {
+   "new": 0.0,
+   "rebuilt": 0.0,
+   "warm": 0.0,
+   "output": 0.0,
+   "helpers": 0.0
+  },
+  "cost_usd": 0.0,
+  "unpriced": 0
+ },
  "analysis": {
   "mix": {
    "total_pct": 0.0,
@@ -430,7 +456,7 @@
   "window_now": {
    "used": 62.5,
    "resets_at": "2026-11-01T16:40:00",
-   "read_at": "2026-11-01T14:44:00",
+   "read_at": "2026-11-01T14:40:00",
    "pace_per_hour": 36.8,
    "runs_out_at": "2026-11-01T15:49:08",
    "lasts": false,

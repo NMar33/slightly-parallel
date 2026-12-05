@@ -42,21 +42,42 @@ _parse = clocktime.parse
 
 
 def _state(timer: Any) -> dict[str, Any]:
-    """The break state, read once per timer and kept on it."""
+    """The break state, read once per timer and kept on it.
+
+    A break.json that is there and cannot be read (held open by another
+    program on Windows, half written, damaged) reads as no break, so the
+    tick and the status still answer; the timer is marked ``_break_unread``
+    so nothing writes that default over the file (tk_05ac7a53)."""
     got = getattr(timer, "_break_state", None)
     if got is None:
         try:
             got = timer._read(FILE)
+            timer._break_unread = False
         except DamagedFile as exc:
             log.warning("%s", exc)
             got = {}
+            timer._break_unread = True
         got.setdefault("on", None)
         got.setdefault("log", [])
         timer._break_state = got
     return got
 
 
+def _state_to_change(timer: Any) -> dict[str, Any]:
+    """The break state for a change that will be written: always read from
+    the file again (the cache bypassed), and a file that is there and cannot
+    be read raises DamagedFile (409) before any span is closed or timer
+    paused, whether this timer had read it before or not."""
+    timer._break_state = None
+    st = _state(timer)
+    if getattr(timer, "_break_unread", False):
+        raise DamagedFile(f"the timer's {FILE} cannot be read; nothing was changed")
+    return st
+
+
 def _write(timer: Any) -> None:
+    if getattr(timer, "_break_unread", False):   # never the default over a file not read
+        raise DamagedFile(f"the timer's {FILE} cannot be read; nothing was changed")
     timer.folder.mkdir(parents=True, exist_ok=True)
     atomic_write(timer.folder / FILE, json.dumps(_state(timer), indent=1))
 
@@ -95,7 +116,7 @@ def start(timer: Any, project: str = "", note: str = "") -> dict[str, Any]:
     A break already under way is kept as it is."""
     from .timelib import _patch
     with timer._lock:
-        st = _state(timer)
+        st = _state_to_change(timer)
         if st.get("on"):
             return status(timer)
         now = clocktime.at(timer.clock())
@@ -123,7 +144,7 @@ def finish(timer: Any, note: str = "") -> dict[str, Any]:
     paused at its start), keep it in today's breaks with its note."""
     from .timelib import time_resume_row
     with timer._lock:
-        st = _state(timer)
+        st = _state_to_change(timer)
         on = st.get("on")
         if not on:
             return status(timer)

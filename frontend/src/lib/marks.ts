@@ -54,7 +54,7 @@ export function useMarks() {
   return { marks, loading: q.isLoading, has }
 }
 
-export function useMarkToggle() {
+export function useMarkToggle(onTaskSaved?: (id: string, on: boolean) => void) {
   const qc = useQueryClient()
   const m = useMutation({
     // The chat's agent goes as `chat_agent`: an `agent_id` in a body reads as
@@ -64,12 +64,16 @@ export function useMarkToggle() {
     onSuccess: (_d, v) => {
       void qc.invalidateQueries({ queryKey: MARKS_KEY })
       // A task's star is a task field: the board reads it too.
-      if (v.kind === 'task') { void qc.invalidateQueries({ queryKey: ['tasks'] }); void qc.invalidateQueries({ queryKey: ['lens', 'tasks'] }) }
+      if (v.kind === 'task') {
+        onTaskSaved?.(v.target, v.on)
+        void qc.invalidateQueries({ queryKey: ['tasks'] })
+        void qc.invalidateQueries({ queryKey: ['lens', 'tasks'] })
+      }
       // A message's star counts on its chat's row (the chats' ★ chip).
       if (v.kind === 'message') void qc.invalidateQueries({ queryKey: qk.lensList('sessions', {}).slice(0, 2) })
     },
     onError: (e: Error) => toast.error(t('Could not change the star: {error}', { error: e.message })),
   })
   return (on: boolean, kind: MarkKind, target: string, extra: Record<string, unknown> = {}) =>
-    m.mutate({ on, kind, target, ...extra })
+    m.mutateAsync({ on, kind, target, ...extra }).catch(() => undefined)
 }

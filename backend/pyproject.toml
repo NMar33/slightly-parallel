@@ -71,8 +71,20 @@ ignore = [
 # where the code has already narrowed a value through a helper or a guard
 # pyright does not follow (98 of 102 at the start were of that kind).
 [tool.pyright]
-include = ["backend", "../scripts/hooks", "../sp.py"]
+include = ["backend", "../scripts", "../sp.py"]
 extraPaths = ["../scripts/hooks"]
+# Scripts run directly and import siblings by name. Keep each script folder
+# separate so demo/common.py and fresh_user/common.py resolve independently.
+executionEnvironments = [
+  { root = "../scripts/ci", extraPaths = [".", "../scripts/fresh_user"] },
+  { root = "../scripts/perf", extraPaths = [".", "../scripts", ".."] },
+  { root = "../scripts/demo", extraPaths = ["."] },
+  { root = "../scripts/dev" },
+  { root = "../scripts/feature_map", extraPaths = ["."] },
+  { root = "../scripts/fresh_user", extraPaths = ["."] },
+  { root = "../scripts/tests", extraPaths = [".", "../scripts", "../scripts/hooks", "../scripts/perf"] },
+  { root = "../scripts", extraPaths = [".", "../scripts/hooks"] },
+]
 pythonVersion = "3.11"
 typeCheckingMode = "basic"
 reportOptionalMemberAccess = "none"

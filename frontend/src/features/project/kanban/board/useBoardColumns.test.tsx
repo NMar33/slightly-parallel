@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 
 import { useBoardColumns } from './useBoardColumns'
-import type { TaskRow } from '../model'
+import { laneKey, type TaskRow } from '../model'
 
 afterEach(() => { localStorage.clear(); vi.unstubAllGlobals() })
 
@@ -37,13 +37,43 @@ describe('useBoardColumns', () => {
 describe('a hidden fallback column', () => {
   it('leaves out the cards it would have held instead of crashing the board', () => {
     // Before: `map['unclassified']!.push` threw when Unclassified was unticked
-    // and a card had a status no visible column shows (review in the classic view).
+    // and a card had a status no visible column shows (backlog in the classic view).
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })))
     localStorage.setItem('sp-kanban-cols:b', JSON.stringify({ unclassified: true }))
     const qc = new QueryClient()
     const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
-    const tasks = [{ id: 'tk_1', title: 'x', status: 'review', project: 'b' } as unknown as TaskRow]
+    const tasks = [{ id: 'tk_1', title: 'x', status: 'backlog', project: 'b' } as unknown as TaskRow]
     const { result } = renderHook(() => useBoardColumns({ ...props('b'), tasks }), { wrapper })
     expect(Object.values(result.current.tasksByStatus).flat()).toHaveLength(0)
   })
+})
+
+
+it('indexes the combined board cells and counts by project and folded lane name', () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })))
+  const qc = new QueryClient()
+  const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+  const tasks: TaskRow[] = [
+    { id: 'a', status: 'todo', project: 'alpha', assignee: 'Audio' },
+    { id: 'b', status: 'todo', project: 'beta', assignee: 'audio', lane_kind: 'agent' },
+    { id: 'c', status: 'todo', project: 'beta', assignee: 'AUDIO', lane_kind: 'agent' },
+  ]
+  const { result } = renderHook(() => useBoardColumns({ ...props('combined'), tasks }), { wrapper })
+  const { cells, laneN } = result.current.byLaneCol
+  expect(cells.get(`${laneKey('alpha', 'audio')}\ntodo`)?.map((task) => task.id)).toEqual(['a'])
+  expect(cells.get(`${laneKey('beta', 'audio')}\ntodo`)?.map((task) => task.id)).toEqual(['b', 'c'])
+  expect(laneN.get(laneKey('beta', 'audio'))).toBe(2)
+})
+
+it('shows Review in the classic view without moving a non-auto handover', () => {
+  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })))
+  const qc = new QueryClient()
+  const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+  const tasks: TaskRow[] = [
+    { id: 'review-task', status: 'review', project: 'alpha' },
+    { id: 'non-auto', status: 'doing', project: 'alpha', agent_done_by: 'cc-a' },
+  ]
+  const { result } = renderHook(() => useBoardColumns({ ...props('alpha'), tasks }), { wrapper })
+  expect(result.current.tasksByStatus.review?.map((task) => task.id)).toEqual(['review-task'])
+  expect(result.current.tasksByStatus.doing?.map((task) => task.id)).toEqual(['non-auto'])
 })

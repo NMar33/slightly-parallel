@@ -8,6 +8,8 @@
  */
 
 import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useQuery } from '@tanstack/react-query'
+import { getJson } from '../../lib/getJson'
 import { Activity, Settings2 } from 'lucide-react'
 
 import { PageHeader } from '../../components/PageHeader'
@@ -28,6 +30,7 @@ import { ServerSection } from './ServerSection'
 import { TerminalSection } from './TerminalSection'
 import { t, tn } from '../../i18n/scope/system'
 
+const TEST_HUB_REFETCH_MS = 5000
 const RECENT_EVENT_LIMIT = 40
 
 const RANGE_WORDS: Record<Range, string> = {
@@ -69,6 +72,33 @@ function Header({ now, right, sub }: { now: MonitorNow | undefined; right?: Reac
       <PageGuide id="monitor" guide={MONITOR_GUIDE} examples={0} />
     </>
   )
+}
+
+interface HubRun {
+  owner: string
+  command: string
+  status: string
+  submitted: number
+  peak_bytes: number | null
+}
+
+function TestHub() {
+  const { data, isError } = useQuery({
+    queryKey: ['monitor-test-hub'],
+    queryFn: () => getJson<{ runs: HubRun[] }>('/api/monitor/test-hub'),
+    refetchInterval: TEST_HUB_REFETCH_MS,
+  })
+  const statuses: Record<string, string> = {
+    queued: t('Queued'), 'waiting for memory': t('Waiting for memory'), starting: t('Starting'), running: t('Running'),
+  }
+  return <section className="flex flex-col gap-8">
+    <h2 className="text-13 font-medium text-primary">{t('Local test queue')}</h2>
+    {isError ? <p>{t('Could not read the test queue.')}</p> : data?.runs.length === 0 && <p>{t('Queue empty')}</p>}
+    {data?.runs.map((run) => <p key={run.submitted + run.owner} className="text-12 text-secondary">
+      {statuses[run.status]} · {run.command} · {run.owner}
+      {run.peak_bytes != null && <> · {t('Peak memory')} {bytes(run.peak_bytes)}</>}
+    </p>)}
+  </section>
 }
 
 function Off() {
@@ -220,6 +250,7 @@ function Console() {
           <Cost now={now} />
         </>
       )}
+      <TestHub />
       <TerminalSection />
       <ServerSection />
       <Drawer open={settings} onClose={() => setSettings(false)} title={t('Monitor settings')}><MonitorSettings /></Drawer>

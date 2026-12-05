@@ -25,22 +25,26 @@ rather than interpretations (skilllib.py).
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 import threading
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
+from uuid import uuid4
 
-from .csvio import append_if_absent, read_rows, rewrite_rows
+from .csvio import LedgerWriteError, append_if_absent, read_rows, rewrite_rows
 from . import limits
 from .db import ViewStore
 from .docs_md import build_detail, read_detail, resolve_under, safe_ref_part
 from .entities import ENTITIES
-from .file_safety import acquire_flock, atomic_write, lock_path
+from .file_safety import acquire_flock, atomic_write, lock_path, given_path, replace_file
 from .promptlib import Version, _stamp, parse_doc, render_doc
 from .sessions import Turn, parse_turns
 
 # The tags that are adopted, each into the entity of the same name.
 KINDS: tuple[str, ...] = ("vision", "rule", "problem", "entrypoint", "skill", "artifact", "publish")
+log = logging.getLogger("sp.keep")
 
 # What a kept row starts as beyond the shared columns. A rule is in force
 # from the moment the operator writes it; a problem is open until solved.
@@ -218,14 +222,25 @@ def read_versions(store: ViewStore, kid: str) -> list[Version]:
 def interpret(
     store: ViewStore, kind: str, row: dict[str, Any], text: str, note: str = "",
     *, by_agent: bool, now: datetime | None = None,
-    on_version: Callable[[Version], None] | None = None,
+    on_version: Callable[[Version], object] | None = None,
+    guard: Callable[[dict[str, str]], None] | None = None,
+    whole: Callable[[Version], bool] | None = None,
 ) -> list[Version]:
     """Write the interpretation: a new version, and the entry's L2.
 
     A write identical to the current one is not a version — the history
     answers "what changed", and a no-op entry in it is a lie. The message
     (L4) is never touched. ``on_version`` is called with a new version under
-    the same lock (an entry point keeps who wrote it).
+    the same lock (an entry point keeps who wrote it, a card logs the
+    write); returning a callable, it hands back how to take that row back.
+    ``guard`` sees the row under its table's lock before anything is
+    written; raising there writes nothing (an archived entry point,
+    tk_4bad3754). With a guard the whole commit runs under that lock.
+
+    The same text sent again after a write the system refused partway
+    completes it (tk_109ea48c): the shortcut answers only for a record that
+    is whole — the count, the detail's L2, and what ``whole`` says of
+    ``on_version``'s row (a torn author row is not whole).
     """
     body = (text or "").strip()
     if not body:
@@ -245,28 +260,165 @@ def interpret(
     # of them was lost.
     with acquire_flock(lock_path(path)):
         versions = read_versions(store, kid)
+        new = True
         if versions and versions[-1].text == body:
-            return versions
-        at = now or datetime.now()
-        versions.append(Version(
-            n=versions[-1].n + 1 if versions else 1,
-            at=f"{at.year % 100:02d}{at.month:02d}-{at.day:02d} {at:%H:%M}",
-            how="interpreted" if by_agent else "edited",
-            note=(note or "").strip()[:MAX_NOTE],
-            text=body,
-        ))
-        atomic_write(path, render_doc(f"---\nid: {kid}\nkind: {kind}\n---\n", versions))
+            if _committed(store, kind, row, kid, body, len(versions)) and (whole is None or whole(versions[-1])):
+                return versions
+            new = False             # left in part: the rest of it now
+        else:
+            at = now or datetime.now()
+            versions.append(Version(
+                n=versions[-1].n + 1 if versions else 1,
+                at=f"{at.year % 100:02d}{at.month:02d}-{at.day:02d} {at:%H:%M}",
+                how="interpreted" if by_agent else "edited",
+                note=(note or "").strip()[:MAX_NOTE],
+                text=body,
+            ))
+        _commit(store, kind, row, kid, body, path, doc, versions, on_version, guard, new=new)
+    return versions
+
+
+class PartialWrite(OSError):
+    """A write the system refused partway whose start could not be undone:
+    ``detail`` names what landed and how to finish it."""
+
+    def __init__(self, cause: OSError, kid: str, landed: list[str], recovery: list[str]) -> None:
+        super().__init__(cause.errno, cause.strerror)
+        outcome = f"was written in part ({', '.join(landed)} landed, the rest did not)" if landed else "was rolled back"
+        kept = f" Recovery copies kept beside the original files: {', '.join(recovery)}." if recovery else ""
+        self.detail = (f"The system refused the write ({cause.strerror or cause}): the interpretation of {kid} "
+                       f"{outcome}.{kept} Free the space or fix the folder, then send the same text again.")
+
+
+class _Restore:
+    """How to put back a file one record owns outright (its version file,
+    its detail document): a hard link to the old file (no new bytes, so it
+    works on a full disk), else its bytes; a file that was not there is
+    removed. Never for a ledger other records write to (csvio.RowUndo)."""
+
+    def __init__(self, path: Path) -> None:
+        self.path, self.link, self.old = path, None, None
+        self.existed = path.exists()
+        if self.existed:
+            link = path.with_name(f".{path.name}.{uuid4().hex}.keep")
+            try:
+                os.link(path, link)
+                self.link = link
+            except OSError:
+                self.old = path.read_bytes()
+
+    def undo(self) -> None:
+        if self.link is not None:
+            if self.path.exists() and os.path.samefile(self.link, self.path):
+                # The write never replaced it (a rename onto the same file is a no-op).
+                self.drop()
+            else:
+                replace_file(self.link, self.path)
+                self.link = None
+        elif self.old is not None:
+            atomic_write(self.path, self.old)
+        elif not self.existed:
+            self.path.unlink(missing_ok=True)
+
+    def drop(self) -> None:
+        link = self.link
+        if link is None:
+            return
+        try:
+            link.unlink(missing_ok=True)
+        except OSError as exc:
+            # The data already landed or did not move. Keep the copy and log
+            # its location without changing the outcome of the request.
+            log.warning("keep recovery copy was retained at %s (%s)", link, exc)
+        else:
+            self.link = None
+
+
+def _committed(store: ViewStore, kind: str, row: dict[str, Any], kid: str, body: str, n: int) -> bool:
+    """Whether the last version's write is whole: the row's count (from the
+    file) and the detail's L2 follow it. The count is written last, so a
+    row ``on_version`` keeps that did not land leaves it short too."""
+    current = next((r for r in read_rows(store.data_root / ENTITIES[kind].csv) if r.get("id") == kid), None)
+    if current is None or str(current.get("versions_n") or "").strip() != str(n):
+        return False
+    l2, _l3, _l4 = read_detail(store.data_root, str(row.get("md_ref") or ""))
+    return (l2 or "").strip() == body
+
+
+def _commit(store: ViewStore, kind: str, row: dict[str, Any], kid: str, body: str, path: Path,
+            doc: Path, versions: list[Version], on_version: Callable[[Version], object] | None,
+            guard: Callable[[dict[str, str]], None] | None, *, new: bool) -> None:
+    """One version's commit, for every keep lens, guarded or not: the
+    version file, the detail document, ``on_version``'s row, then the count
+    last. The table's lock covers the guard and writes up to the count.
+
+    A step the system refuses undoes the steps before it (tk_109ea48c): the
+    files this record owns go back as they were (_Restore); a row in a
+    ledger other records write to is taken back alone, under that ledger's
+    lock (csvio.RowUndo), so another record's write in between stays. Then
+    «nothing was written» is true; what cannot be undone is named
+    (PartialWrite), and the same text sent again completes it (``new``
+    False: the version file is there already)."""
+    ent = ENTITIES[kind]
+    undo: list[tuple[str, Callable[[], object]]] = []
+    kept: list[_Restore] = []
+    n = len(versions)
+    ledger_name = str(getattr(on_version, "what", "") or "the version's row")
+
+    def own(what: str, p: Path) -> None:
+        r = _Restore(p)
+        kept.append(r)
+        undo.append((what, r.undo))
+
+    def steps() -> None:
+        if new:
+            own("the version file", path)
+            atomic_write(path, render_doc(f"---\nid: {kid}\nkind: {kind}\n---\n", versions))
         # The document and the count follow under the same lock: written
         # after it, two writers at once left the older text in the document
         # and the count one short of the versions.
         _l2, l3, l4 = read_detail(store.data_root, str(row.get("md_ref") or ""))
         fields = {k: v for k, v in row.items() if k != "id" and v not in (None, "")}
-        fields["versions_n"] = len(versions)
+        fields["versions_n"] = n
+        own("the detail document", doc)
         atomic_write(doc, build_detail({**fields, "l2": body, "l3": l3, "l4": l4}, kid))
-        _set_fields(store, kind, kid, {"versions_n": len(versions)})
         if on_version is not None:
-            on_version(versions[-1])
-    return versions
+            back = on_version(versions[-1])
+            if callable(back):
+                undo.append((ledger_name, back))
+
+    def mutate(rows: list[dict[str, str]]) -> bool:
+        target = next((r for r in rows if r.get("id") == kid), None)
+        if target is None:
+            raise ValueError(f"{kid} is no longer there; nothing was written")
+        if guard is not None:
+            guard(target)
+        steps()
+        changed = guard is not None or target.get("versions_n") != str(n)
+        target["versions_n"] = str(n)
+        return changed
+
+    try:
+        rewrite_rows(store.data_root / ent.csv, ent.columns, mutate)
+    except BaseException as exc:
+        landed = []
+        if isinstance(exc, LedgerWriteError):
+            landed.append(f"the ledger header for {ledger_name}" if exc.schema_only else ledger_name)
+        for what, back in reversed(undo):
+            try:
+                back()
+            except LedgerWriteError as undo_error:
+                landed.append(f"the ledger header for {what}" if undo_error.schema_only else what)
+            except Exception:  # noqa: BLE001 — named in the answer instead
+                landed.append(what)
+        recovery = [r.link.name for r in kept if r.link is not None]
+        if (landed or recovery) and isinstance(exc, OSError):
+            raise PartialWrite(exc, kid, list(reversed(landed)), recovery) from exc
+        raise
+    else:
+        for r in kept:
+            r.drop()
+    store.rebuild()
 
 
 def _set_fields(store: ViewStore, kind: str, kid: str, fields: dict[str, Any], rebuild: bool = True) -> None:
@@ -296,8 +448,8 @@ def _set_fields(store: ViewStore, kind: str, kid: str, fields: dict[str, Any], r
 def _chat_path(store: ViewStore, agent_id: str) -> Path | None:
     for a in store.agents():
         if str(a.get("agent_id") or "") == agent_id:
-            path = Path(a.get("_chat_path") or "")
-            return path if path.exists() else None
+            path = given_path(a.get("_chat_path"))
+            return path if path is not None and path.exists() else None
     return None
 
 

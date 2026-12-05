@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { AppWindow } from 'lucide-react'
 import { t, tn } from '../../../i18n/scope/winrestore'
 import { post, restoreOffer } from './bridge'
+import '../design/aqua.css'
 
 /**
  * The main window's question at start (Settings › Terminal › On start: ask):

@@ -22,7 +22,7 @@ def _tools_from(client) -> dict:
 
 
 def test_the_table_names_every_tool_served() -> None:
-    assert set(mcp_args.TOOL_ARGS) == set(mcp.TOOLS)
+    assert set(mcp_args.TOOL_ARGS) == set(mcp.TOOLS) | set(mcp.OPTIONAL_TOOLS)
     assert mcp_args.PROJECT_TOOLS <= set(mcp_args.TOOL_ARGS)
 
 

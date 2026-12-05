@@ -3,14 +3,11 @@
 # keys come from the repository secrets), then run.py with Claude Code, Codex
 # and OpenCode. The runners are not blank — git, Node and Python are there —
 # so this checks the scripts and the run, not every install. It costs money
-# (real agents on three systems): by hand, or on a push to the ci-machine
-# branch (a dispatch needs the file on the default branch first).
+# (real agents on three systems). Dispatch it explicitly when authorised.
 name: Machine
 run-name: ${{ inputs.expect_failure && format('Pipeline probe {0} / Machine', inputs.probe_id) || (inputs.full && 'Machine (full)' || 'Machine (standard)') }}
 
 on:
-  push:
-    branches: [ci-machine]
   workflow_dispatch:
     inputs:
       expect_failure:

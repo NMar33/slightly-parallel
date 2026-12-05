@@ -1,9 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { fireEvent, render, renderHook, screen } from '@testing-library/react'
+import { fireEvent, render, renderHook, screen, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
 
 import { ThinkBadge } from './parts'
+import { EasyTaskControls } from './EasyTaskControls'
 import { TaskCard } from './board/Card'
 import { EditorHeader } from './editor/Header'
 import { useBoardColumns } from './board/useBoardColumns'
@@ -89,4 +90,43 @@ describe('the board filter', () => {
     const only = renderHook(() => useBoardColumns({ ...props, onlyThink: true }), { wrapper })
     expect(Object.values(only.result.current.tasksByStatus).flat().map((t) => t.id)).toEqual(['tk_think01'])
   })
+})
+
+
+describe('#easy on the task board', () => {
+  const easy = { ...plain, easy_at: '2026-11-29T10:00:00' }
+
+  it('shows the operator’s mark on the card', () => {
+    render(<TaskCard task={easy} onEdit={vi.fn()} />, { wrapper: wrap() })
+    expect(screen.getByText('#easy')).toBeTruthy()
+  })
+
+  it('filters the board by the #easy mark', () => {
+    const props = {
+      boardKey: 'easy', tasks: [marked, easy], todayTasks: [] as TaskRow[], today: '2026-11-29', statusSince: {},
+      sprintFilter: null, onlyRemembered: false, onlyToday: false, onlyEasy: true,
+    }
+    const visible = renderHook(() => useBoardColumns(props), { wrapper: wrap() })
+    expect(Object.values(visible.result.current.tasksByStatus).flat().map((t) => t.id)).toEqual([easy.id])
+  })
+})
+
+
+it('lets the operator release an easy claim and toggle the mark from the window', async () => {
+  const task = { ...plain, easy_at: '2026-11-29T10:00:00', easy_taken_by: 'cc-worker' }
+  const wrapper = wrap()
+  const requests: unknown[] = []
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, options: RequestInit) => {
+    const body = JSON.parse(String(options.body))
+    requests.push(body)
+    const row = { ...task, easy_taken_by: '', easy_at: body.marked === false ? '' : task.easy_at }
+    return new Response(JSON.stringify({ task: row }), { status: 200 })
+  }))
+  render(<EasyTaskControls task={task} />, { wrapper })
+  expect(screen.getByText('Taken by cc-worker')).toBeTruthy()
+  fireEvent.click(screen.getByRole('button', { name: 'Clear claim' }))
+  await waitFor(() => expect(screen.queryByText('Taken by cc-worker')).toBeNull())
+  fireEvent.click(screen.getByRole('button', { name: '#easy' }))
+  await waitFor(() => expect(screen.getByRole('button', { name: '#easy' }).getAttribute('aria-pressed')).toBe('false'))
+  expect(requests).toEqual([{ release: true, actor: 'operator' }, { marked: false, actor: 'operator' }])
 })

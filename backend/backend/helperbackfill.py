@@ -149,14 +149,16 @@ def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path |
                 continue
             kinds[folder] = bool(kind)
             found.append((folder, meta, result, kind, parent_thread))
-        # The chats that can be a parent: every one of the project that is no helper.
+        # Only an unmarked helper without a recorded parent needs the
+        # project's chat histories. In particular, a second start needs none.
         windows: dict[Path, list[tuple[datetime, datetime]]] = {}
-        for folder, is_helper in kinds.items():
-            if not is_helper:
-                try:
-                    windows[folder] = _windows(folder)
-                except Exception:  # noqa: BLE001
-                    continue
+        if any(kind and not parent_thread for _, _, _, kind, parent_thread in found):
+            for folder, is_helper in kinds.items():
+                if not is_helper:
+                    try:
+                        windows[folder] = _windows(folder)
+                    except Exception:  # noqa: BLE001
+                        continue
         for folder, meta, result, kind, parent_thread in found:
             helper: dict[str, Any] = {}
             if kind:

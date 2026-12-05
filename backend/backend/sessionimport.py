@@ -28,8 +28,8 @@ from . import capturewatch, chatstore
 from .db import ViewStore
 from .file_safety import atomic_write, atomic_write_json
 from .hookshared import (
-    HISTORY_SLACK_S, NO_PROMPT, NOT_OPERATOR, TRANSCRIPT_NOISE, assign_turns, claude_entrypoint, claude_helper_kind,
-    codex_helper_kind, codex_home, codex_session_meta, epoch_of, escape_content, helper_starts, is_compact, local_iso, prompt_record, session_key, usage_line_claude, usage_records_claude,
+    HISTORY_SLACK_S, assign_turns, claude_entrypoint, claude_helper_kind,
+    codex_helper_kind, codex_home, codex_session_meta, epoch_of, escape_content, helper_starts, is_claude_transcript_prompt, is_compact, local_iso, prompt_record, session_key, usage_line_claude, usage_records_claude,
     tool_wrote, usage_records_codex, yymm_dd,
 )
 
@@ -71,7 +71,7 @@ def _claude_prompt(rec: dict[str, Any]) -> str:
     summary are not the person; nor is a prompt the tool wrote itself (a
     scheduled task's, "the usage limit has reset", a message from another
     session: hookshared.tool_wrote, the rule the prompt hook reads), nor a
-    record the prompt hook never sees (NO_PROMPT). A message typed while the
+    record the prompt hook never sees. A message typed while the
     agent worked is a queued_command attachment, not a "user" record
     (hookshared.queued_prompt): it is read the same way, as the hook records
     it. A record a fork copied from the session it branched off
@@ -85,7 +85,7 @@ def _claude_prompt(rec: dict[str, Any]) -> str:
         return ""
     msg = rec.get("message") if isinstance(rec.get("message"), dict) else {}
     text = _text(msg.get("content"), ("text",)).strip()
-    return "" if not text or text.startswith(NOT_OPERATOR + TRANSCRIPT_NOISE + NO_PROMPT) else text
+    return text if is_claude_transcript_prompt(rec, text) else ""
 
 
 def _claude_walk(path: Path):

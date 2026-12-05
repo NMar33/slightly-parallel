@@ -1,4 +1,6 @@
 import { defineConfig, devices } from '@playwright/test'
+import { guard } from '../scripts/test-hub-guard.cjs'
+guard('playwright')
 
 /**
  * The browser side of the fresh-user test (scripts/fresh_user/run.py).

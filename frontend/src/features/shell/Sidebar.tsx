@@ -1,9 +1,11 @@
+import { useId, useLayoutEffect, useRef, useState } from 'react'
 import { getJson } from '../../lib/getJson'
+import { useWaitingMessages } from '../../lib/waitingMessages'
 import { listedIn } from '../../lib/projectCodes'
 import { Live } from '../../lib/clock'
 import { Link, NavLink } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { PanelLeftClose, PanelLeftOpen } from 'lucide-react'
+import { ArrowDown, ArrowDownUp, ArrowUp, Check, ChevronDown, ChevronsDownUp, ChevronsUpDown, PanelLeftClose, PanelLeftOpen } from 'lucide-react'
 import { BrandMark, BrandWordmark } from '../../components/Brand'
 import { AgentTree } from '../../components/AgentTree'
 import {
@@ -13,6 +15,7 @@ import {
 } from '../project/timeEntry'
 import { api, qk } from '../../lib/api'
 import { useStrSetting } from '../../lib/settings'
+import { readJsonPref, useKeyedPref } from '../../lib/uiPrefs'
 import { SIDEBAR_KEY } from '../../hooks/useSidebarCollapsed'
 import { SidebarNav } from '../sidebar/SidebarNav'
 import { ExampleBadge, SidebarExampleBar, SidebarExampleNote, useExample } from '../example/example'
@@ -26,6 +29,20 @@ import { ProjectDot } from '../../components/ProjectDot'
 /* The pages themselves live in features/sidebar/catalog.ts; which of them
    show, grouped how, is the operator's layout (features/sidebar/layout.ts). */
 
+const PROJECT_PREF = 'sp-sidebar-projects'
+const PROJECT_BUTTON = 'inline-flex shrink-0 items-center justify-center w-24 h-24 rounded-input text-tertiary hover:text-primary hover:bg-hover aria-disabled:opacity-40'
+
+function readProjectPreference(key: string) {
+  const saved = readJsonPref<{ order?: unknown; foldedByDefault?: unknown; exceptions?: unknown } | null>(key, null)
+  const codes = (value: unknown): string[] =>
+    Array.isArray(value) ? [...new Set(value.filter((item): item is string => typeof item === 'string'))] : []
+  return {
+    order: codes(saved?.order),
+    foldedByDefault: saved?.foldedByDefault === true,
+    exceptions: codes(saved?.exceptions),
+  }
+}
+
 export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle: () => void }) {
   const { data: snapshot } = useQuery({
     queryKey: qk.snapshot(),
@@ -33,6 +50,46 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
     // Sidebar is always mounted; the shared polling default keeps it live.
   })
   const { data: example } = useExample()
+  const { data: waiting } = useWaitingMessages()
+  const [preference, setPreference] = useKeyedPref(PROJECT_PREF, readProjectPreference)
+  const [arrange, setArrange] = useState(false)
+  const [announcement, setAnnouncement] = useState('')
+  const moveFocus = useRef<HTMLButtonElement | null>(null)
+  const agentPanelPrefix = useId()
+  const agentPanelId = (code: string) => `${agentPanelPrefix}-${encodeURIComponent(code)}`
+  const rank = new Map(preference.order.map((code, index) => [code, index]))
+  const projects = [...(snapshot?.projects ?? [])].sort((a, b) =>
+    (rank.get(a.code) ?? rank.size) - (rank.get(b.code) ?? rank.size))
+  const agents = snapshot?.agents ?? []
+  const projectsWithAgents = new Set(projects.filter(p => agents.some(a => listedIn(a, p.code))).map(p => p.code))
+  const folded = (code: string) => preference.foldedByDefault !== preference.exceptions.includes(code)
+  const anyExpanded = [...projectsWithAgents].some(code => !folded(code))
+  const arranging = arrange && projects.length > 1
+
+  useLayoutEffect(() => {
+    moveFocus.current?.focus({ preventScroll: true })
+    moveFocus.current = null
+  }, [preference.order])
+
+  function toggleProject(code: string) {
+    const exceptions = preference.exceptions.includes(code)
+      ? preference.exceptions.filter(project => project !== code)
+      : [...preference.exceptions, code]
+    setPreference({ ...preference, exceptions })
+  }
+
+  function moveProject(from: number, to: number, button: HTMLButtonElement) {
+    if (to < 0 || to >= projects.length) return
+    const order = projects.map(project => project.code)
+    const code = order[from]!
+    order.splice(from, 1)
+    order.splice(to, 0, code)
+    moveFocus.current = button
+    setPreference({ ...preference, order })
+    setAnnouncement(t('{project} moved to position {position} of {total}', {
+      project: code, position: to + 1, total: order.length,
+    }))
+  }
 
   return (
     <aside
@@ -82,13 +139,13 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
           scrolling the wrong one first. */}
       <div className="flex-1 min-h-0 overflow-y-auto">
       {/* Views */}
-      <SidebarNav collapsed={collapsed} />
+      <SidebarNav collapsed={collapsed} messagesWaiting={waiting?.total} />
 
       {/* Projects, as their dots: the colour is the identity the whole
           dashboard already uses, so a dot is enough to find one. */}
       {collapsed && (
-        <div className="p-8 flex flex-col gap-4 border-t border-border-subtle items-center" aria-label={t('Projects')}>
-          {(snapshot?.projects ?? []).map((p) => {
+        <nav className="p-8 flex flex-col gap-4 border-t border-border-subtle items-center" aria-label={t('Projects')}>
+          {projects.map((p) => {
             return (
               <NavLink
                 key={p.code}
@@ -103,79 +160,130 @@ export function Sidebar({ collapsed, onToggle }: { collapsed: boolean; onToggle:
               </NavLink>
             )
           })}
-        </div>
+        </nav>
       )}
 
       {/* Projects + agents tree */}
       {!collapsed && <div className="p-8 flex flex-col gap-4 border-t border-border-subtle">
-        <SectionLabel>
-          <span>{t('Projects')}</span>
-          {snapshot?.projects?.length ? (
-            <span className="text-11 tabular text-tertiary font-mono normal-case tracking-normal">
-              {snapshot.projects.length}
-            </span>
-          ) : null}
-        </SectionLabel>
-        {snapshot?.projects?.length ? (
-          <div className="flex flex-col gap-8">
-            {snapshot.projects.map((p) => {
-              const isExample = !!example?.present && example.project === p.code
-              return (
-                <div key={p.code} className="flex flex-col gap-4">
-                  {isExample && <SidebarExampleBar />}
-                  <NavLink
-                    to={`/project/${encodeURIComponent(p.code)}`}
-                    className={({ isActive }) =>
-                      `block px-8 py-8 rounded-input transition-colors duration-fast ease-out
-                       ${isActive ? 'bg-hover' : 'hover:bg-hover'}`
-                    }
-                  >
-                    <div className="flex items-center gap-8 min-w-0">
-                      <ProjectDot code={p.code} glow />
-                      <span className="truncate text-13 text-primary font-mono">
-                        {p.code}
-                      </span>
-                      {isExample && <ExampleBadge />}
-                      {p.open_tasks > 0 && (
-                        <span
-                          className="ml-auto text-11 tabular text-tertiary font-mono"
-                          aria-label={tn(p.open_tasks, '{n} open task', '{n} open tasks')}
+        <nav aria-label={t('Projects')} className="flex flex-col gap-4">
+          <SectionLabel>
+            <span>{t('Projects')}</span>
+            {projects.length > 0 && <div className="flex items-center gap-4">
+              <span className="text-11 tabular text-tertiary font-mono normal-case tracking-normal">{projects.length}</span>
+              {projectsWithAgents.size > 0 && (
+                <button
+                  type="button" className={PROJECT_BUTTON}
+                  aria-label={anyExpanded ? t('Collapse all project agents') : t('Expand all project agents')}
+                  title={anyExpanded ? t('Collapse all project agents') : t('Expand all project agents')}
+                  aria-controls={[...projectsWithAgents].map(agentPanelId).join(' ')} aria-expanded={anyExpanded}
+                  onClick={() => setPreference({ ...preference, foldedByDefault: anyExpanded, exceptions: [] })}
+                >
+                  {anyExpanded ? <ChevronsDownUp size={14} aria-hidden /> : <ChevronsUpDown size={14} aria-hidden />}
+                </button>
+              )}
+              {projects.length > 1 && (
+                <button
+                  type="button" className={`${PROJECT_BUTTON}${arranging ? ' bg-hover text-primary' : ''}`}
+                  aria-label={t('Reorder projects')} aria-pressed={arranging}
+                  title={arranging ? t('Done reordering projects') : t('Reorder projects')}
+                  onClick={() => { setArrange(!arranging); setAnnouncement('') }}
+                >
+                  {arranging ? <Check size={14} aria-hidden /> : <ArrowDownUp size={14} aria-hidden />}
+                </button>
+              )}
+            </div>}
+          </SectionLabel>
+          <div className="sr-only" role="status">{announcement}</div>
+          {projects.length ? (
+            <div className="flex flex-col gap-8">
+              {projects.map((p, index) => {
+                const isExample = !!example?.present && example.project === p.code
+                const isFolded = folded(p.code)
+                const hasAgents = projectsWithAgents.has(p.code)
+                const agentsId = agentPanelId(p.code)
+                const disclosureLabel = isFolded
+                  ? t('Expand agents in {project}', { project: p.code })
+                  : t('Collapse agents in {project}', { project: p.code })
+                return (
+                  <div key={p.code} className="flex flex-col gap-4">
+                    {isExample && <SidebarExampleBar />}
+                    <div className="flex items-start gap-4">
+                      <NavLink
+                        to={`/project/${encodeURIComponent(p.code)}`}
+                        className={({ isActive }) =>
+                          `block flex-1 min-w-0 px-8 py-8 rounded-input transition-colors duration-fast ease-out
+                           ${isActive ? 'bg-hover' : 'hover:bg-hover'}`
+                        }
+                      >
+                        <div className="flex items-center gap-8 min-w-0">
+                          <ProjectDot code={p.code} glow />
+                          <span className="truncate text-13 text-primary font-mono">
+                            {p.code}
+                          </span>
+                          {isExample && <ExampleBadge />}
+                          {p.open_tasks > 0 && (
+                            <span
+                              className="ml-auto text-11 tabular text-tertiary font-mono"
+                              aria-label={tn(p.open_tasks, '{n} open task', '{n} open tasks')}
+                            >
+                              {p.open_tasks}
+                            </span>
+                          )}
+                        </div>
+                        {p.l1_headline && (
+                          <div
+                            className="text-11 text-tertiary mt-4 pl-16 leading-snug"
+                            style={{
+                              display: '-webkit-box',
+                              WebkitLineClamp: 2,
+                              WebkitBoxOrient: 'vertical',
+                              overflow: 'hidden',
+                            }}
+                            title={p.l1_headline}
+                          >
+                            {p.l1_headline}
+                          </div>
+                        )}
+                      </NavLink>
+                      {arranging ? (
+                        <div className="flex pt-4">
+                          <button
+                            type="button" className={PROJECT_BUTTON} aria-disabled={index === 0}
+                            aria-label={t('Move {project} up', { project: p.code })}
+                            title={t('Move {project} up', { project: p.code })}
+                            onClick={e => moveProject(index, index - 1, e.currentTarget)}
+                          ><ArrowUp size={14} aria-hidden /></button>
+                          <button
+                            type="button" className={PROJECT_BUTTON} aria-disabled={index === projects.length - 1}
+                            aria-label={t('Move {project} down', { project: p.code })}
+                            title={t('Move {project} down', { project: p.code })}
+                            onClick={e => moveProject(index, index + 1, e.currentTarget)}
+                          ><ArrowDown size={14} aria-hidden /></button>
+                        </div>
+                      ) : hasAgents && (
+                        <button
+                          type="button" className={`${PROJECT_BUTTON} mt-4`}
+                          aria-label={disclosureLabel} title={disclosureLabel}
+                          aria-controls={agentsId} aria-expanded={!isFolded}
+                          onClick={() => toggleProject(p.code)}
                         >
-                          {p.open_tasks}
-                        </span>
+                          <ChevronDown size={14} aria-hidden className={isFolded ? '-rotate-90' : ''} />
+                        </button>
                       )}
                     </div>
-                    {p.l1_headline && (
-                      <div
-                        className="text-11 text-tertiary mt-4 pl-16 leading-snug"
-                        style={{
-                          display: '-webkit-box',
-                          WebkitLineClamp: 2,
-                          WebkitBoxOrient: 'vertical',
-                          overflow: 'hidden',
-                        }}
-                        title={p.l1_headline}
-                      >
-                        {p.l1_headline}
+                    {hasAgents && (
+                      <div id={agentsId} hidden={isFolded} className="pl-12">
+                        {!isFolded && <AgentTree agents={agents} activity={snapshot?.recent_activity ?? []} project={p.code} />}
                       </div>
                     )}
-                  </NavLink>
-                  {snapshot.agents?.some((a) => listedIn(a, p.code)) && (
-                    <div className="pl-12">
-                      <AgentTree
-                        agents={snapshot.agents}
-                        activity={snapshot.recent_activity ?? []}
-                        project={p.code}
-                      />
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        ) : example?.building ? null : (
-          <div className="px-8 py-12 text-12 text-tertiary">{t('No projects yet. Add one on the Setup page.')}</div>
-        )}
+                  </div>
+                )
+              })}
+            </div>
+          ) : example?.building ? null : (
+            <div className="px-8 py-12 text-12 text-tertiary">{t('No projects yet. Add one on the Setup page.')}</div>
+          )}
+        </nav>
         {example && <SidebarExampleNote state={example} />}
 
         {snapshot?.agents?.length ? (

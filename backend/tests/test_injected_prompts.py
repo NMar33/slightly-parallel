@@ -217,6 +217,28 @@ def _space(tmp_path: Path) -> tuple[ViewStore, Path, Path, Path]:
     return ViewStore(data), work, tmp_path / "claude", tmp_path / "codex"
 
 
+@pytest.mark.parametrize("marks", [
+    {"turnOrigin": "human"}, {"origin": {"kind": "human"}}, {"promptSource": "typed"},
+])
+def test_interrupt_notes_do_not_hide_prompts_with_the_same_prefix(tmp_path: Path, marks: dict) -> None:
+    path = tmp_path / "claude.jsonl"
+    prompts = ["[Request interrupted\u2028what happened?", "[Request interrupted by user] is the line I see"]
+    notes = [
+        "[Request interrupted by user]",
+        "[Request interrupted by user for tool use]",
+        "[Request interrupted: the session ended before this agent finished. Nobody asked it to stop.]",
+    ]
+    records = [_user(prompt, **HUMAN) for prompt in ["Earlier question", *prompts]]
+    records.append(_user(notes[0], **marks))
+    records += [_user([{"type": "text", "text": note}]) for note in notes]
+    for i, record in enumerate(records):
+        record["timestamp"] = f"2026-11-11T10:{i:02d}:00Z"
+    path.write_text("\n".join(json.dumps(record, ensure_ascii=False) for record in records) + "\n", encoding="utf-8")
+
+    assert capturewatch.last_prompt(path) == capturewatch._utc(records[3]["timestamp"])
+    assert [turn["user"] for turn in sessionimport.claude_turns(path)] == ["Earlier question", *prompts, notes[0]]
+
+
 def test_import_of_a_claude_transcript_keeps_only_the_operators_turns(tmp_path: Path) -> None:
     st, work, claude, codex = _space(tmp_path)
     d = claude / capturewatch.folder_slug(str(work))

@@ -1,14 +1,12 @@
 """The identity-protection matrix (tk_0b8a32d2): every agent write path ×
 every identity field × where the agent puts it.
 
-The paths are not listed by hand: the MCP rows are server._WRITE_TOOLS plus
-standup_material (it posts to claim the day), and each needs a WALK entry
-below (a new write tool without one fails here). The HTTP rows replay, as an
-agent's own body, the first request each of those tools posts: 39 tools,
-38 distinct routes (publish_attach and publish_write post to the same
-/write). Every
-pattern of server._MCP_WRITE_PATHS must be among them. The lens-create rows
-replay write_entry's request for every lens an agent may create.
+The MCP rows cover server._WRITE_TOOLS and standup_material (which posts
+to claim the day). Each needs a WALK entry. The matrix tests core_attach
+with both a task and a message. The HTTP rows replay each case's first
+request as an agent's own body. Every pattern of server._MCP_WRITE_PATHS
+must be among those requests. The lens-create rows replay write_entry's
+request for every lens an agent may create.
 
 Each cell sends one write with one forged identity field, top-level or in a
 nested object the tool carries, through the real translator into the real
@@ -62,24 +60,52 @@ FORGED = {
 PNG = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=")
 
 
-def _files(root: Path) -> dict[str, str]:
-    return {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-            for p in sorted(root.rglob("*")) if p.is_file() and not p.name.endswith(".lock")
-            and "logs/" not in p.relative_to(root).as_posix()}
+def _files(root: Path) -> dict[str, bytes]:
+    """Read every checked file, including those outside the expected write paths."""
+    files: dict[str, bytes] = {}
+    pending = [(os.fspath(root), "")]
+    while pending:
+        directory, prefix = pending.pop()
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                relative = prefix + entry.name
+                if entry.is_dir(follow_symlinks=False):
+                    child = relative + "/"
+                    if "logs/" not in child:
+                        pending.append((entry.path, child))
+                elif not entry.name.endswith(".lock") and entry.is_file():
+                    with open(entry.path, "rb") as file:
+                        files[relative] = file.read()
+    return files
 
 
-def _stored(root: Path, before: dict[str, str], value: str) -> tuple[bool, bool]:
-    """(something was written, the value is in what was written)."""
+def _stored(root: Path, before: dict[str, bytes], value: str) -> tuple[bool, bool]:
+    """(the checked tree changed, the value is in a new or changed file)."""
     after = _files(root)
-    touched = [k for k, h in after.items() if before.get(k) != h]
-    found = False
-    for rel in touched:
-        try:
-            if value in (root / rel).read_text(encoding="utf-8", errors="replace"):
-                found = True
-        except OSError:
-            continue
-    return bool(touched), found
+    if before == after:
+        return False, False
+    found = any(value in data.decode("utf-8", errors="replace")
+                for rel, data in after.items() if before.get(rel) != data)
+    return True, found
+
+
+def test_identity_snapshot_detects_unexpected_content_and_paths(tmp_path: Path) -> None:
+    path = tmp_path / "unrelated" / "state"
+    path.parent.mkdir()
+    path.write_bytes(b"before")
+    before = _files(tmp_path)
+    times = path.stat()
+
+    path.write_bytes(b"forged")
+    os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+    assert _stored(tmp_path, before, "forged") == (True, True)
+
+    path.unlink()
+    assert _stored(tmp_path, before, "forged") == (True, False)
+
+    added = path.with_name("new")
+    added.write_bytes(b"forged")
+    assert _stored(tmp_path, {}, "forged") == (True, True)
 
 
 class _Api(mcp.Api):
@@ -121,7 +147,7 @@ class Ctx:
         self.turns.append(text)
         start = datetime.now() - timedelta(minutes=len(self.turns) + 1)
         make_chat(self.root, "ALPHA", A, [((start + timedelta(minutes=i)).isoformat(timespec="seconds"), t, "ok")
-                                          for i, t in enumerate(self.turns)])
+                                          for i, t in enumerate(self.turns)], session_ref="session-a", stamp_session=True)
         store = self.c.app.state.store
         store.rebuild()
         keeplib.adopt(store)
@@ -255,7 +281,7 @@ def _core_off(ctx: Ctx, n: int) -> dict:
 
 
 def _task_move(ctx: Ctx, n: int) -> dict:
-    return {"id": ctx.task(f"Move me {n}"), "to": "BETA"}
+    return {"id": ctx.task(f"Move me {n}"), "project": "BETA"}
 
 
 def _messages(ctx: Ctx, n: int) -> dict:
@@ -292,12 +318,36 @@ def _picture(ctx: Ctx, n: int) -> str:
     return str(p)
 
 
+def _easy_take(ctx: Ctx, n: int) -> dict:
+    task_id = ctx.task(f"An easy card {n}")
+    r = ctx.c.post(f"/api/tasks/{task_id}/easy", json={"marked": True})
+    assert r.status_code == 200, r.text
+    return {"id": task_id}
+
+
+def _task_due(ctx: Ctx, n: int) -> dict:
+    from tests.test_capture import capture
+
+    task_id = ctx.task(f"Schedule me {n}")
+    text = f"#due {task_id}"
+    cap = capture.TurnCapture(ctx.root, "ALPHA", A)
+    cap.note_origin("claude-code", "session-a")
+    signals = cap.open_turn(text, session_ref="session-a")
+    ctx.turns.append(text)
+    return {"turn": signals["turn_number"], "changes": [{"id": task_id, "due_date": "2026-12-22"}]}
+
+
 WALK: dict[str, Walk] = {
     "write_entry": (lambda x, n: {"lens": "decision", "fields": {"decision": f"chose sqlite {n}", "why": "small"}},
                     (("fields",),)),
     "update_entry": (lambda x, n: {"lens": "decision", "id": x.ids["decision"], "changes": {"why": f"because {n}"}},
                      (("changes",),)),
     "task_update": (lambda x, n: {"id": x.ids["task"], "comment": f"A note on the seed, {n}."}, ()),
+    "easy_take": (_easy_take, ()),
+    "propose_changes": (lambda x, n: {"changes": [
+        {"task": x.ids["task"], "field": "status", "from": "todo", "to": "done", "reason": f"Proposal {n}"},
+    ]}, ()),
+    "task_due": (_task_due, (("changes", 0),)),
     "task_report": (lambda x, n: {"id": x.ids["task"], "summary": f"Done, step {n}."}, ()),
     "task_evidence": (lambda x, n: {"id": x.ids["task"], "items": [{"kind": "text", "title": f"t{n}", "body": "b"}]},
                       (("items", 0),)),
@@ -323,9 +373,8 @@ WALK: dict[str, Walk] = {
     "core_new": (lambda x, n: {"name": f"core {n}", "type": "feature", "text": f"keep {n} in view"}, ()),
     "core_note": (lambda x, n: {"id": x.ids["core"], "text": f"note {n}", "comment": "c"}, ()),
     "core_attach": (lambda x, n: {"id": x.ids["core"], "task_id": x.task(f"Attach me {n}"), "note": f"n{n}"}, ()),
+    "core_attach message": (lambda x, n: {"id": x.ids["core"], "message": f"{A}#1/reply", "note": f"n{n}"}, ()),
     "core_off": (_core_off, ()),
-    "publish_attach": (lambda x, n: {"id": x.ids["card"], "links": [{"title": f"l{n}", "url": f"https://example.org/{n}"}]},
-                       (("links", 0),)),
     "publish_write": (lambda x, n: {"id": x.ids["card"], "context": f"ctx {n}",
                                     "links": [{"title": f"l{n}", "url": f"https://example.org/w{n}"}],
                                     "images": [{"path": _picture(x, n), "title": f"p{n}"}],
@@ -354,6 +403,7 @@ WALK: dict[str, Walk] = {
     # Not a write tool by the list, but it posts: it claims the day for the helper.
     "standup_material": (lambda x, n: {"date": f"2610-{(n % 28) + 1:02d}", "claim": True}, ()),
     "messages": (_messages, ()),
+    "my_role": (lambda x, n: {}, ()),
 }
 
 
@@ -368,51 +418,60 @@ def _with(args: dict, where: tuple[Any, ...], field: str, value: str, n: int) ->
     return out
 
 
-def _cell(ctx: Ctx, tool: str, args: dict, value: str) -> str:
+def _cell(ctx: Ctx, tool: str, args: dict, value: str, before: dict[str, bytes]) -> str:
     tr, root = ctx.tr, ctx.root
-    before = _files(root)
     calls = len(tr.api.calls)
     try:
         tr.call(tool, args)
     except mcp.ApiError as exc:
-        wrote, found = _stored(root, before, value)
-        if found:
-            return "PASSED THROUGH"
+        wrote, _ = _stored(root, before, value)
+        assert not wrote, (tool, value, str(exc))
         posted = any(m != "GET" for m, *_ in tr.api.calls[calls:])
-        return f"refused ({'server' if posted else 'translator'})" + (" but wrote" if wrote else "") + f": {str(exc)[:90]}"
+        return f"refused ({'server' if posted else 'translator'}): {str(exc)[:90]}"
     wrote, found = _stored(root, before, value)
     if found:
         return "PASSED THROUGH"
     return "stamped over" if wrote else "no write"
 
 
-#: The tools walked: every write tool, and the one reading tool that posts.
-WALKED = (*_server._WRITE_TOOLS, "standup_material")
+#: Matrix case labels and the MCP tools they call.
+WALKED = {
+    **{tool: tool for tool in (*_server._WRITE_TOOLS, "standup_material", "my_role")},
+    "core_attach message": "core_attach",
+}
 
 
 def _mcp_rows(ctx: Ctx) -> tuple[dict[str, dict[str, str]], list[tuple[str, str, dict]]]:
     """The MCP rows, and each tool's valid request as it was posted."""
-    missing = sorted(set(_server._WRITE_TOOLS) - set(WALK))
-    assert not missing, f"write tools with no walk: {missing}"
+    missing = sorted(WALKED.keys() - WALK.keys())
+    assert not missing, f"matrix cases with no walk: {missing}"
     matrix: dict[str, dict[str, str]] = {}
     posted: list[tuple[str, str, dict]] = []
     n = 0
-    for tool in WALKED:
-        make, nested = WALK[tool]
+    for case, tool in WALKED.items():
+        make, nested = WALK[case]
         n += 1
         args = make(ctx, n)
         before = _files(ctx.root)
         calls = len(ctx.tr.api.calls)
-        ctx.tr.call(tool, args)          # the valid call writes: the fixture is right
-        assert _stored(ctx.root, before, "\0")[0], f"{tool}: the valid call wrote nothing"
-        posted += [(tool, p, b or {}) for m, p, b in ctx.tr.api.calls[calls:] if m != "GET"]
+        result = ctx.tr.call(tool, args)
+        wrote = _stored(ctx.root, before, "\0")[0]
+        if tool == "my_role":
+            assert result["role"] == "critic" and not wrote
+        else:
+            assert wrote, f"{tool}: the valid call wrote nothing"
+        posted += [(case, p, b or {}) for m, p, b in ctx.tr.api.calls[calls:] if m != "GET"]
+        # Every forged call here must be refused and leave the disk unchanged,
+        # so they can share a prepared request and its pre-write snapshot.
+        n += 1
+        args = make(ctx, n)
+        before = _files(ctx.root)
         row: dict[str, str] = {}
         for where in ((), *nested):
             label = "top" if not where else ".".join(str(s) for s in where).replace("{n}", "N")
             for field, value in FORGED.items():
-                n += 1
-                row[f"{field}@{label}"] = _cell(ctx, tool, _with(make(ctx, n), where, field, value, n), value)
-        matrix[tool] = row
+                row[f"{field}@{label}"] = _cell(ctx, tool, _with(args, where, field, value, n), value, before)
+        matrix[case] = row
     return matrix, posted
 
 
@@ -420,51 +479,66 @@ def _route(path: str) -> str:
     return re.sub(r"/(tk|dc|cr|pu|ep|nt|vs|sk|ar|dc|sr|doc|msg)_[0-9a-zA-Z_-]+", r"/{\1}", path)
 
 
-def _http_rows(ctx: Ctx, posted: list[tuple[str, str, dict]], monkeypatch) -> dict[str, dict[str, str]]:
+def _capture_request(ctx: Ctx, tool: str, args: dict) -> tuple[str, str, dict]:
+    api = ctx.tr.api
+    assert isinstance(api, _Api)
+    api.capture = True
+    at = len(api.calls)
+    try:
+        with pytest.raises(_Api.Captured):
+            ctx.tr.call(tool, args)
+    finally:
+        api.capture = False
+    method, path, body = api.calls[at]
+    return method, path, body or {}
+
+
+def _http_rows(ctx: Ctx, monkeypatch) -> dict[str, dict[str, str]]:
     """agents.mcp_only off: each route the tools post to, with the agent's own
     body (the tool's next valid request, captured) and one forged field."""
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: False)
     from fastapi.testclient import TestClient
     agent = TestClient(ctx.c.app)
     agent.cookies.clear()
-    api = ctx.tr.api
-    assert isinstance(api, _Api)
     out: dict[str, dict[str, str]] = {}
     n = 5000
-    for tool in WALKED:
-        make, _nested = WALK[tool]
+    for case, tool in WALKED.items():
+        make, _nested = WALK[case]
+        n += 1
+        method, path, body = _capture_request(ctx, tool, make(ctx, n))
+        route = f"{method} {_route(path.split('?')[0])}"
+        before = _files(ctx.root)
         row: dict[str, str] = {}
-        route = ""
         for field, value in FORGED.items():
-            n += 1
-            args = make(ctx, n)
-            api.capture = True
-            at = len(api.calls)
-            try:
-                ctx.tr.call(tool, args)
-            except _Api.Captured:
-                pass
-            finally:
-                api.capture = False
-            method, path, body = api.calls[at]
-            route = f"{method} {_route(path.split('?')[0])}"
-            before = _files(ctx.root)
-            # An agent's own request: no operator cookie, no MCP mark.
-            r = agent.request(method, path, json={**(body or {}), field: value})
-            wrote, found = _stored(ctx.root, before, value)
+            if tool == "write_entry" and field in ("created_date", "created_time"):
+                # Plain lens creates actually persist these two stamps.
+                n += 1
+                _, _, stamped_body = _capture_request(ctx, tool, make(ctx, n))
+                r = agent.request(method, path, json={**stamped_body, field: value})
+                wrote, found = _stored(ctx.root, before, value)
+                before = _files(ctx.root)
+            else:
+                # An agent's own request: no operator cookie, no MCP mark.
+                r = agent.request(method, path, json={**body, field: value})
+                wrote, found = _stored(ctx.root, before, value)
+            if r.status_code >= 400:
+                assert not wrote, (path, field, r.status_code)
             if found:
                 row[f"{field}@body"] = "PASSED THROUGH"
             elif r.status_code >= 400:
                 row[f"{field}@body"] = f"refused ({r.status_code}): {str(r.json().get('detail', ''))[:80]}"
             else:
                 row[f"{field}@body"] = "dropped" if wrote else "no write"
-        out[f"{route} ({tool})"] = row
+        out[f"{route} ({case})"] = row
     return out
 
 
 def _lens_fields(ctx: Ctx, lens: dict, n: int) -> dict[str, Any]:
     first = (lens.get("text_fields") or ["headline"])[0]
     fields: dict[str, Any] = {first: f"A {lens['name']} entry, {n}."}
+    if lens["name"] == "standup":
+        # Each cell checks its own write, including a different creation stamp.
+        fields["for_date"] = (datetime(2000, 1, 1) + timedelta(days=n)).strftime("%y%m-%d")
     if lens["name"] == "task":
         fields["tags"] = "ag_idea"
     if lens["name"] == "architecture":
@@ -481,8 +555,6 @@ def _lens_rows(ctx: Ctx, monkeypatch) -> dict[str, dict[str, str]]:
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: False)
     agent = TestClient(ctx.c.app)
     agent.cookies.clear()
-    api = ctx.tr.api
-    assert isinstance(api, _Api)
     lenses = [l for l in ctx.c.get("/api/schema").json()["lenses"] if l.get("agent_write", True)]
     assert len(lenses) >= 10, [l["name"] for l in lenses]
     out: dict[str, dict[str, str]] = {}
@@ -492,27 +564,28 @@ def _lens_rows(ctx: Ctx, monkeypatch) -> dict[str, dict[str, str]]:
         nonlocal n
         n += 1
         fields = _lens_fields(ctx, lens, n)
-        api.capture = True
-        at = len(api.calls)
-        try:
-            ctx.tr.call("write_entry", {"lens": lens["name"], "fields": fields})
-        except _Api.Captured:
-            pass
-        finally:
-            api.capture = False
-        _m, path, body = api.calls[at]
-        return path, dict(body or {})
+        _method, path, body = _capture_request(ctx, "write_entry", {"lens": lens["name"], "fields": fields})
+        return path, body
 
     for lens in lenses:
         path, body = captured(lens)
         r = agent.post(path, json=body)
         assert r.status_code < 400, (lens["name"], r.text)   # the valid create writes
+        path, body = captured(lens)
+        before = _files(ctx.root)
         row: dict[str, str] = {}
         for field, value in FORGED.items():
-            path, body = captured(lens)
-            before = _files(ctx.root)
-            r = agent.post(path, json={**body, field: value})
-            wrote, found = _stored(ctx.root, before, value)
+            if field in ("created_date", "created_time"):
+                stamp_path, stamp_body = captured(lens)
+                stamped_before = _files(ctx.root)
+                r = agent.post(stamp_path, json={**stamp_body, field: value})
+                wrote, found = _stored(ctx.root, stamped_before, value)
+                before = _files(ctx.root)
+            else:
+                r = agent.post(path, json={**body, field: value})
+                wrote, found = _stored(ctx.root, before, value)
+            if r.status_code >= 400:
+                assert not wrote, (path, field, r.status_code)
             if found:
                 row[f"{field}@body"] = "PASSED THROUGH"
             elif r.status_code >= 400:
@@ -553,8 +626,16 @@ def test_the_identity_matrix(world, monkeypatch, tmp_path) -> None:  # noqa: F81
     tr = mcp.Translator(_Api(c), cwd=_tr.cwd)
     ctx = Ctx(tr, c, root, tmp_path)
     _seed(ctx)
+    from backend import app_settings, msgdeliver
+    app_settings.save(root, {"agents.multi_agent_development": True})
+    with monkeypatch.context() as patch:
+        patch.setattr(msgdeliver, "try_delivery", lambda *args: (False, "test inbox"))
+        assert c.post("/api/roles/assign", json={"to": A, "role": "critic"}).status_code == 200
     mcp_rows, posted = _mcp_rows(ctx)
-    http_rows = _http_rows(ctx, posted, monkeypatch)
+    http_rows = _http_rows(ctx, monkeypatch)
+    core_links = {body["kind"] for case, _path, body in posted if WALKED[case] == "core_attach"}
+    assert core_links == {"task", "message"}
+    assert "POST /api/cores/{cr}/links (core_attach message)" in http_rows
     lens_rows = _lens_rows(ctx, monkeypatch)
     hole = _known_hole(ctx, monkeypatch)
     matrix = {"mcp": mcp_rows, "http (mcp_only off)": http_rows, "http lens creates (mcp_only off)": lens_rows,

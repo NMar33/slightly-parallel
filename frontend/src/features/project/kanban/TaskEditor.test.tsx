@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom/vitest'
@@ -11,9 +11,195 @@ function json(status: number, body: unknown) {
   return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } })
 }
 
+function renderEditor(task: TaskRow) {
+  const onSaved = vi.fn()
+  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter>
+    <TaskAddModal projectCode="p" initialStatus="todo" existingTask={task} onClose={() => {}} onSaved={onSaved} />
+  </MemoryRouter></QueryClientProvider>)
+  return onSaved
+}
+
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); localStorage.clear() })
 
 describe('TaskAddModal', () => {
+  it('keeps the description read-only until its initial read arrives', async () => {
+    const task = { id: 'tk_loading', title: 'Original title', status: 'todo', project: 'p' } as TaskRow
+    let finishRead!: (response: Response) => void
+    const pending = new Promise<Response>((resolve) => { finishRead = resolve })
+    vi.stubGlobal('fetch', vi.fn((url: string) => url === `/api/tasks/${task.id}` ? pending : Promise.resolve(json(200, {}))))
+    renderEditor(task)
+    const description = screen.getByLabelText('Description', { exact: false }) as HTMLTextAreaElement
+    expect(description.readOnly).toBe(true)
+    expect(description).toHaveAttribute('placeholder', 'Loading description…')
+    const title = screen.getByDisplayValue(task.title!)
+    fireEvent.change(title, { target: { value: 'Edited title' } })
+    await act(async () => finishRead(json(200, { turns: [{ n: 1, text: 'Stored description' }] })))
+    expect(description).toHaveValue('Stored description')
+    expect(description.readOnly).toBe(false)
+    expect(title).toHaveValue('Edited title')
+  })
+
+  it.each(['archive', 'restore', 'delete'] as const)('saves title and description before %s', async (action) => {
+    const task = { id: 'tk_lifecycle', title: 'Original', status: 'todo', project: 'p',
+      archived_at: action === 'restore' ? '2026-11-30T10:00:00' : '' } as TaskRow
+    const posts: Array<{ url: string; body: Record<string, unknown> }> = []
+    let finishSave!: (response: Response) => void
+    const pending = new Promise<Response>((resolve) => { finishSave = resolve })
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        posts.push({ url, body: JSON.parse(String(init.body)) })
+        if (url.endsWith('/update')) return pending
+      }
+      if (url === `/api/tasks/${task.id}`) return json(200, { turns: [{ n: 1, text: 'Original body' }] })
+      return json(200, {})
+    }))
+    const saved = renderEditor(task)
+    const description = await screen.findByDisplayValue('Original body')
+    fireEvent.change(screen.getByDisplayValue('Original'), { target: { value: 'Updated title' } })
+    fireEvent.change(description, { target: { value: 'Updated body' } })
+    fireEvent.click(screen.getByRole('button', { name: action }))
+    if (action === 'delete') {
+      fireEvent.change(description, { target: { value: 'Body edited after asking' } })
+      fireEvent.click(within(screen.getByRole('group', { name: 'Delete' })).getByRole('button', { name: 'Delete' }))
+    }
+    expect(posts).toEqual([{ url: `/api/tasks/${task.id}/update`, body: {
+      title: 'Updated title', description: action === 'delete' ? 'Body edited after asking' : 'Updated body', actor: 'operator',
+    } }])
+    expect(description).toHaveAttribute('readonly')
+    expect(saved).not.toHaveBeenCalled()
+    await act(async () => finishSave(json(200, {})))
+    await waitFor(() => expect(saved).toHaveBeenCalledTimes(1))
+    expect(posts.map((p) => p.url)).toEqual([`/api/tasks/${task.id}/update`, `/api/tasks/${task.id}/${action}`])
+  })
+
+  it('keeps edits after a failed save and archives only after a successful retry', async () => {
+    const task = { id: 'tk_retry', title: 'Original', status: 'todo', project: 'p' } as TaskRow
+    const posts: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        posts.push(url)
+        if (posts.length === 1) return json(503, { detail: 'Try again' })
+      }
+      if (url === `/api/tasks/${task.id}`) return json(200, { turns: [{ n: 1, text: 'Original body' }] })
+      return json(200, {})
+    }))
+    const saved = renderEditor(task)
+    const description = await screen.findByDisplayValue('Original body')
+    fireEvent.change(description, { target: { value: 'Keep this edit' } })
+    const archive = screen.getByRole('button', { name: 'archive' })
+    fireEvent.click(archive)
+    expect(await screen.findByText(/Couldn't save:.*Try again/)).toBeInTheDocument()
+    expect(description).toHaveValue('Keep this edit')
+    expect(saved).not.toHaveBeenCalled()
+    expect(posts).toEqual([`/api/tasks/${task.id}/update`])
+    fireEvent.click(archive)
+    await waitFor(() => expect(saved).toHaveBeenCalledTimes(1))
+    expect(posts).toEqual([`/api/tasks/${task.id}/update`, `/api/tasks/${task.id}/update`, `/api/tasks/${task.id}/archive`])
+  })
+
+  it('keeps a saved new turn when archiving fails and avoids appending it again on retry', async () => {
+    const task = { id: 'tk_turn_archive', title: 'Original', status: 'todo', project: 'p' } as TaskRow
+    const first = { n: 1, text: 'First turn' }
+    const posts: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        posts.push(url)
+        if (url.endsWith('/turn')) return json(201, { turns: [first, { n: 2, text: 'Next turn' }] })
+        if (posts.length === 2) return json(503, { detail: 'Could not archive yet' })
+      }
+      if (url === `/api/tasks/${task.id}`) return json(200, { turns: [first] })
+      return json(200, {})
+    }))
+    const saved = renderEditor(task)
+    const description = await screen.findByDisplayValue('First turn')
+    fireEvent.click(screen.getByRole('button', { name: '+ next turn' }))
+    fireEvent.change(description, { target: { value: 'Next turn' } })
+    const archive = screen.getByRole('button', { name: 'archive' })
+    fireEvent.click(archive)
+    await waitFor(() => expect(archive).toBeEnabled())
+    expect(posts).toEqual([`/api/tasks/${task.id}/turn`, `/api/tasks/${task.id}/archive`])
+    expect(description).toHaveValue('Next turn')
+    expect(saved).not.toHaveBeenCalled()
+    fireEvent.click(archive)
+    await waitFor(() => expect(saved).toHaveBeenCalledTimes(1))
+    expect(posts).toEqual([`/api/tasks/${task.id}/turn`, `/api/tasks/${task.id}/archive`, `/api/tasks/${task.id}/archive`])
+  })
+
+  it.each(['milestone', 'cores'] as const)('keeps the window open when the %s write fails before archiving', async (which) => {
+    const task = { id: 'tk_links_archive', title: 'Original', status: 'todo', project: 'p' } as TaskRow
+    const path = `/api/tasks/${task.id}`
+    const milestone = '/api/milestones/ms_1/tasks'
+    const cores = `${path}/cores`
+    const failed = which === 'milestone' ? milestone : cores
+    const posts: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        const first = !posts.includes(url)
+        posts.push(url)
+        if (first && url === failed) return json(503, { detail: 'Try again' })
+      }
+      if (url === '/api/milestones?project=p') return json(200, { milestones: [{ id: 'ms_1', title: 'Release', tasks: [] }] })
+      if (url === '/api/cores?project=p') return json(200, { cores: [{ id: 'cr_1', name: 'Core one', type: 'feature', status: 'view' }] })
+      return json(200, {})
+    }))
+    const saved = renderEditor(task)
+    const release = await screen.findByRole('radio', { name: 'Release' })
+    fireEvent.click(release)
+    fireEvent.change(await screen.findByRole('combobox', { name: 'Add a core' }), { target: { value: 'cr_1' } })
+    fireEvent.change(screen.getByDisplayValue('Original'), { target: { value: 'Updated title' } })
+    const archive = screen.getByRole('button', { name: 'archive' })
+    fireEvent.click(archive)
+    await waitFor(() => expect(archive).toBeEnabled())
+    expect(posts).toEqual([`${path}/update`, milestone, cores])
+    expect(saved).not.toHaveBeenCalled()
+    expect(release).toHaveAttribute('aria-checked', 'true')
+    expect(screen.getByRole('button', { name: 'Remove Core one' })).toBeInTheDocument()
+    fireEvent.click(archive)
+    await waitFor(() => expect(saved).toHaveBeenCalledTimes(1))
+    expect(posts).toEqual([`${path}/update`, milestone, cores, failed, `${path}/archive`])
+  })
+
+  it('does not resend a saved milestone when the expanded project list arrives late', async () => {
+    const task = { id: 'tk_archive_projects', title: 'Original', status: 'todo', project: 'p', projects: 'p' } as TaskRow
+    const path = `/api/tasks/${task.id}`
+    const milestone = '/api/milestones/ms_1/tasks'
+    const cores = `${path}/cores`
+    const release = { id: 'ms_1', title: 'Release', tasks: [] }
+    const posts: string[] = []
+    let finishRead!: (response: Response) => void
+    const pending = new Promise<Response>((resolve) => { finishRead = resolve })
+    let requestedExpandedList = false
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        const first = !posts.includes(url)
+        posts.push(url)
+        if (url === cores && first) return json(503, { detail: 'Try again' })
+        return json(200, {})
+      }
+      if (url === '/api/snapshot') return json(200, { projects: [{ code: 'p', name: 'P' }, { code: 'q', name: 'Q' }] })
+      if (url === '/api/milestones?project=p') return json(200, { milestones: [release] })
+      if (url === '/api/milestones?project=p%2Cq') { requestedExpandedList = true; return pending }
+      if (url === '/api/cores?project=p') return json(200, { cores: [{ id: 'cr_1', name: 'Core one', type: 'feature', status: 'view' }] })
+      return json(200, {})
+    }))
+    const saved = renderEditor(task)
+    fireEvent.click(await screen.findByRole('radio', { name: 'Release' }))
+    fireEvent.change(await screen.findByRole('combobox', { name: 'Add a core' }), { target: { value: 'cr_1' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Add a project' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'q' }))
+    await waitFor(() => expect(requestedExpandedList).toBe(true))
+    const archive = screen.getByRole('button', { name: 'archive' })
+    fireEvent.click(archive)
+    await waitFor(() => expect(archive).toBeEnabled())
+    expect(posts).toEqual([`${path}/update`, milestone, cores])
+    expect(saved).not.toHaveBeenCalled()
+    await act(async () => finishRead(json(200, { milestones: [release, { id: 'ms_2', title: 'Other milestone', tasks: [] }] })))
+    expect(await screen.findByRole('radio', { name: 'Other milestone' })).toBeInTheDocument()
+    fireEvent.click(archive)
+    await waitFor(() => expect(saved).toHaveBeenCalledTimes(1))
+    expect(posts).toEqual([`${path}/update`, milestone, cores, cores, `${path}/archive`])
+  })
+
   it('saves a task from supplied text and leaves the regular board draft alone', async () => {
     const boardDraft = JSON.stringify({ title: 'Other unfinished task', body: 'Keep this draft' })
     localStorage.setItem('sp-task-draft:p', boardDraft)
@@ -110,6 +296,18 @@ describe('what a save sends', () => {
     expect(body).toEqual({ title: 'Fix the login page', actor: 'operator' })
   })
 
+  it('keeps the status picker an ordinary board move', async () => {
+    const task = { id: 'tk_plain_move', title: 'Review this', status: 'review', project: 'p',
+      agent_done_by: 'cc-a' } as TaskRow
+    const posts = open(task, [])
+    fireEvent.click(screen.getByRole('button', { name: 'Doing' }))
+    expect(screen.queryByRole('dialog', { name: 'Send back' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /^Save/ }))
+    await waitFor(() => expect(posts).toEqual([{
+      url: '/api/tasks/tk_plain_move/update', body: { status: 'doing', actor: 'operator' },
+    }]))
+  })
+
   it('the text, when it changed', async () => {
     const task = { id: 'tk_3', title: 'Keep', status: 'todo', project: 'p' } as unknown as TaskRow
     const posts = open(task, [{ n: 1, text: 'one' }])
@@ -128,4 +326,62 @@ describe('what a save sends', () => {
     const select = await screen.findByLabelText('Priority') as HTMLSelectElement
     expect(select.value).toBe('')
   })
+})
+
+it('hides the handover mark when a completed task has received another report', () => {
+  vi.stubGlobal('fetch', vi.fn(async () => json(200, {})))
+  const task = { id: 'tk_done', title: 'Finished', status: 'done', project: 'p', agent_done_by: 'cc-a' } as TaskRow
+  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter>
+    <TaskAddModal projectCode="p" initialStatus="done" existingTask={task} onClose={() => {}} onSaved={() => {}} />
+  </MemoryRouter></QueryClientProvider>)
+  expect(screen.queryByText(/reported this done/)).toBeNull()
+})
+
+it('returns a pending handover only after confirming a blank reason in the task window', async () => {
+  const task = { id: 'tk_return', title: 'Handover', status: 'doing', project: 'p',
+    agent_done_by: 'cc-a', agent_done_at: '2026-11-29T11:00:00', agent_done_note: 'Ready' } as TaskRow
+  const posts: Array<{ url: string; body: Record<string, unknown> }> = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      posts.push({ url, body: JSON.parse(String(init.body)) })
+      return json(200, { task: { ...task, agent_done_by: '', agent_done_at: '', agent_done_note: '' } })
+    }
+    return json(200, {})
+  }))
+  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter>
+    <TaskAddModal projectCode="p" initialStatus="doing" existingTask={task} onClose={() => {}} onSaved={() => {}} />
+  </MemoryRouter></QueryClientProvider>)
+  fireEvent.click(screen.getByRole('button', { name: 'Send back' }))
+  const dialog = within(screen.getByRole('dialog', { name: 'Send back' }))
+  fireEvent.click(dialog.getByRole('button', { name: 'Send back' }))
+  expect(posts).toEqual([])
+  fireEvent.click(dialog.getByRole('button', { name: 'Send back without a reason' }))
+  await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Send back' })).toBeNull())
+  expect(posts).toEqual([{
+    url: '/api/tasks/tk_return/send-back',
+    body: { actor: 'operator', report: { by: 'cc-a', at: task.agent_done_at, note: 'Ready', note_id: '', version: '' },
+      reason: '', comment: '', confirm_empty: true },
+  }])
+  expect(screen.queryByText(/reported this done/)).toBeNull()
+})
+
+it('offers to resend a saved return from the task window after reopening', async () => {
+  const id = 'rr_001122ff001122ff001122ff001122ff'
+  const task = { id: 'tk_unsent', title: 'Returned', status: 'doing', project: 'p',
+    review_outbox: JSON.stringify([{ id, to: 'cc-a', text: 'The stored reason' }]) } as TaskRow
+  const posts: Array<{ url: string; body: unknown }> = []
+  vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+    if (init?.method === 'POST') {
+      posts.push({ url, body: JSON.parse(String(init.body)) })
+      return json(200, { task: { ...task, review_outbox: '' }, message_id: 'msg_001122ff' })
+    }
+    return json(200, {})
+  }))
+  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter>
+    <TaskAddModal projectCode="p" initialStatus="doing" existingTask={task} onClose={() => {}} onSaved={() => {}} />
+  </MemoryRouter></QueryClientProvider>)
+  expect(screen.getByText('Return message not sent.')).toBeInTheDocument()
+  fireEvent.click(screen.getByRole('button', { name: 'Resend' }))
+  await waitFor(() => expect(screen.queryByRole('button', { name: 'Resend' })).toBeNull())
+  expect(posts).toEqual([{ url: '/api/tasks/tk_unsent/send-back', body: { actor: 'operator', resend: id } }])
 })

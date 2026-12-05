@@ -109,7 +109,7 @@ test.describe('an agent\'s input box (tk_11bd239e)', () => {
   test('a Codex-shaped program started before the window attaches is told the ground and draws its box', async ({ win, server }) => {
     const { page } = win
     await agentTab(win.app, page, server.api, server.dir, 'codexish', CODEXISH)
-    // What the terminal shows, when the line does not come (docs/testing.md §1).
+    // What the terminal shows, when the line does not come (the test suite §1).
     await expectLine(page, /^told /).catch(async (e) => { throw new Error(`${e}\n${(await lines(page)).join('\n')}`) })
     const told = (await lines(page)).find((l) => l.startsWith('told '))!
     expect(told, 'the program was told the ground before any window attached').toMatch(/^told shade=\d+,\d+,\d+$/)

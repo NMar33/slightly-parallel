@@ -124,10 +124,18 @@ describe('the dots on a tab', () => {
 })
 
 describe('the tab state setting', () => {
-  const tab = (f: Facts) => (
-    <StripTab s={row()} title="hbr" f={f} index={0} on={false} dim={false} alt={false} gapBefore={false} canClose
+  const tab = (f: Facts, s = row()) => (
+    <StripTab s={s} title="hbr" f={f} index={0} on={false} dim={false} alt={false} gapBefore={false} canClose
       tabRef={() => {}} onSelect={() => {}} onClose={() => {}} onRename={() => {}} onMenu={() => {}} />
   )
+
+  it('labels a new plain terminal while the foreground is unknown', () => {
+    const starting = row({ backend: 'plain', state: 'unknown', program: '', starting: true })
+    const { rerender } = render(tab(facts(), starting))
+    expect(screen.getByRole('img', { name: 'starting…' }).getAttribute('title')).toBe('starting…')
+    rerender(tab(facts(), { ...starting, starting: undefined }))
+    expect(screen.getByRole('img', { name: 'unknown' })).toBeTruthy()
+  })
 
   it('is rhythm by default; a broken value is the default', () => {
     expect(TAB_STATE_DEFAULT).toBe('rhythm')

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import logging
+import os
+import subprocess
+import sys
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from backend import logbook
@@ -71,3 +75,88 @@ def test_a_slow_request_is_named_slow_in_the_log(tmp_path: Path, monkeypatch):
         c.get("/api/health")
         rows = [r for r in logbook.RING.snapshot() if r.get("path") == "/api/health"]
     assert rows and rows[-1]["level"] == "WARNING" and rows[-1]["why"] == "slow"
+
+
+@pytest.mark.parametrize("app_ref", ["backend.server:app", "tests.e2e_desktop_server:app"])
+def test_uvicorn_and_playwright_server_output_mask_terminal_tokens(tmp_path: Path, app_ref: str):
+    result = subprocess.run(
+        [sys.executable, "-c", """
+import asyncio
+import logging
+import os
+import socket
+
+import httpx
+import uvicorn
+from websockets.asyncio.client import connect
+from websockets.exceptions import ConnectionClosed
+
+async def exercise():
+    # Apply Uvicorn's defaults just as the Playwright webServer command does.
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        config = uvicorn.Config(os.environ["SP_TEST_APP"], host="127.0.0.1", port=port)
+        server = uvicorn.Server(config)
+        serving = asyncio.create_task(server.serve(sockets=[listener]))
+        try:
+            while not server.started:
+                if serving.done():
+                    await serving
+                    raise RuntimeError("server stopped before startup")
+                await asyncio.sleep(0.01)
+            for key in ("token", "%74oke%6E"):
+                path = f"/ws/terminal/example?{key}=sample-ws-token&cols=82"
+                async with connect(f"ws://127.0.0.1:{port}{path}", proxy=None) as client:
+                    try:
+                        await client.recv()
+                    except ConnectionClosed as exc:
+                        assert exc.rcvd is not None
+                        assert exc.rcvd.code in (4401, 4403)
+                    else:
+                        raise AssertionError("terminal accepted a sample token")
+            # Access logging is normally quiet, but must still be safe when enabled.
+            logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+            async with httpx.AsyncClient(trust_env=False) as http:
+                response = await http.get(f"http://127.0.0.1:{port}/api/health?sp%5Fto%4Ben=sample-access-token&limit=5")
+                assert response.status_code == 200
+        finally:
+            server.should_exit = True
+            await serving
+
+async def main():
+    await asyncio.wait_for(exercise(), timeout=15)
+
+asyncio.run(main())
+"""],
+        cwd=Path(__file__).resolve().parents[1],
+        env={**os.environ, "SP_TEST_APP": app_ref, "SP_DATA_ROOT": str(tmp_path / "data"),
+             "SP_BACKUP_ROOT": str(tmp_path / "backups"), "SP_EXAMPLE": "0", "SP_SANDBOX": "1",
+             "SP_ENABLE_TERMINAL": "1", "SP_LOG_DIR": str(tmp_path / "logs"), "SP_LOG_FILE": "1",
+             "PYTHONIOENCODING": "utf-8"},
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="replace", timeout=25,
+    )
+    # Playwright pipes these same streams. Never include their raw contents in failure output.
+    if any(token in result.stdout for token in ("sample-ws-token", "sample-access-token")):
+        pytest.fail("Uvicorn output exposed a query token", pytrace=False)
+    assert result.returncode == 0, logbook.redact(result.stdout)
+    assert '"WebSocket /ws/terminal/example?token=…&cols=82" [accepted]' in result.stdout
+    assert '"WebSocket /ws/terminal/example?%74oke%6E=…&cols=82" [accepted]' in result.stdout
+    assert "GET /api/health?sp%5Fto%4Ben=…&limit=5 HTTP/" in result.stdout
+
+
+@pytest.mark.parametrize("key", ["token", "%74oke%6e", "sp%5Fto%4Ben"])
+def test_logbook_masks_tokens_in_structured_fields_and_exceptions(key: str):
+    token = "sample-structured-token"
+    ring = logbook.RingHandler()
+    try:
+        raise ValueError(f"/ws/terminal/example?{key}={token}")
+    except ValueError:
+        record = logging.LogRecord("test", logging.ERROR, "", 1, "req", (), sys.exc_info())
+    record.path = f"/ws/terminal/example?{key}={token}&cols=82"
+    ring.emit(record)
+    for output in (logbook.line(ring.snapshot()[0]), logbook.JsonFormatter().format(record)):
+        if token in output:
+            pytest.fail("structured log exposed a query token", pytrace=False)
+        assert f"/ws/terminal/example?{key}=…&cols=82" in output
+        assert f"ValueError: /ws/terminal/example?{key}=…" in output

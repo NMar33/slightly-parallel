@@ -66,6 +66,31 @@ def root(tmp_path: Path, monkeypatch) -> Path:
     return r
 
 
+def test_agent_links_only_rereads_changed_chat_metadata(root: Path, monkeypatch) -> None:
+    agents = ("cc-a", "cc-b", "cc-c")
+    for agent in agents:
+        _chat(root, agent, "claude-code", agent, "2026-11-30T12:00:00")
+    reads = []
+    read = Path.read_text
+
+    def watch(path, *args, **kwargs):
+        if path.name == "meta.json":
+            reads.append(path.parent.name)
+        return read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", watch)
+    assert set(termlib.agent_links(root, fresh=True)) == set(agents)
+    assert sorted(reads) == list(agents)
+    reads.clear()
+
+    assert set(termlib.agent_links(root, fresh=True)) == set(agents)
+    assert not reads
+    _chat(root, "cc-b", "claude-code", "replacement", "2026-11-30T12:01:00")
+    (root / "projects" / "alpha" / "chats" / "cc-c" / "meta.json").unlink()
+    assert set(termlib.agent_links(root, fresh=True)) == {"cc-a", "replacement"}
+    assert reads == ["cc-b"]
+
+
 def test_codex_chats_under_the_daemon_are_not_given_its_terminal(root: Path, monkeypatch) -> None:
     # The pane of terminal t1: this test's parent is its shell. The daemon is
     # elsewhere: a process that is no ancestor of the pane's.
@@ -125,3 +150,57 @@ def test_the_hook_records_no_terminal_under_the_daemon(tmp_path: Path, monkeypat
     monkeypatch.setattr(capture.shared, "codex_daemon_above", lambda *a, **k: False)
     capture.TurnCapture(root, "alpha", "codex-cccc0003").note_origin("codex", "thread-c", "")
     assert meta("codex-cccc0003")["terminal"] == "t868b1baa"
+
+
+def test_local_capture_survives_server_loss_but_cannot_claim_another_live_pane(root, monkeypatch):
+    capture = _load("sp_capture_restore", "capture.py")
+    monkeypatch.setenv("SP_TERMINAL", "t12345678")
+    monkeypatch.setattr(capture.shared, "codex_daemon_above", lambda: False)
+    cap = capture.TurnCapture(root, "alpha", "codex-aabb0011")
+    cap.note_origin("codex", "session-aabb0011", "", session_start=True)
+    monkeypatch.setattr(termlib, "tmux_panes", lambda _: {})
+    link = termlib.agent_links(root, fresh=True)["t12345678"]
+    assert link["agent_id"] == "codex-aabb0011"
+
+    monkeypatch.setattr(termlib, "tmux_panes", lambda _: {"t12345678": {"pid": str(os.getpid())}})
+    assert "t12345678" not in termlib.agent_links(root, fresh=True)
+
+
+def test_cached_terminal_metadata_preserves_fields_used_by_restore(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "projects" / "alpha" / "chats" / "codex-aabb0011" / "meta.json"
+    path.parent.mkdir(parents=True)
+    metadata = {
+        "terminal": "t12345678",
+        "agent_id": "codex-aabb0011",
+        "tool": "codex",
+        "helper": False,
+        "codex_tab": "t12345678",
+        "codex_tab_at": "2026-11-19T22:00:00",
+        "last_stop": {"at": "2026-11-19T22:00:00"},
+        "future_field": {"value": "keep every field that restore may read"},
+    }
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+    monkeypatch.setattr(termlib, "tmux_panes", lambda _: {})
+    links, cache = termlib._scan_agent_links(tmp_path, {})
+    assert links[metadata["terminal"]]["agent_id"] == metadata["agent_id"]
+    assert cache[path][1] == metadata
+    _, refreshed = termlib._scan_agent_links(tmp_path, cache)
+    assert refreshed[path][1] is cache[path][1]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Unix PTY process groups")
+@pytest.mark.parametrize("child_group,expected", [(17, "codex-12345678"), (18, "")])
+def test_node_launcher_only_links_a_codex_child_in_the_foreground_group(monkeypatch, child_group, expected):
+    from types import SimpleNamespace
+
+    import psutil
+
+    thread = "01876543-2100-7000-abcd-123412345678"
+    child = SimpleNamespace(pid=18, exe=lambda: "/opt/bin/codex", cmdline=lambda: ["codex"],
+                            open_files=lambda: [SimpleNamespace(path=f"/tmp/thread-writer-locks/{thread}.lock")])
+    node = SimpleNamespace(pid=17, exe=lambda: "/opt/bin/node", name=lambda: "MainThread", children=lambda: [child])
+    monkeypatch.setattr(psutil, "Process", lambda pid: node)
+    monkeypatch.setattr(Path, "is_file", lambda self: False)
+    monkeypatch.setattr(termlib.subprocess, "check_output", lambda *args, **kwargs: "17")
+    monkeypatch.setattr(os, "getpgid", lambda pid: child_group)
+    assert termlib._codex_tui_agent({"pid": 17, "fg": "node"}) == expected

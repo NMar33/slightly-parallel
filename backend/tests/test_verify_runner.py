@@ -22,6 +22,17 @@ runner = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(runner)
 
 
+@pytest.fixture(autouse=True)
+def private_hub(tmp_path, monkeypatch):
+    monkeypatch.setattr(runner.testhub, "directory", lambda: tmp_path / "registry")
+    monkeypatch.setattr(runner, "LOCK", tmp_path / "queue.lock")
+
+
+def test_queue_fixture_uses_private_paths(tmp_path):
+    assert runner.testhub.directory().is_relative_to(tmp_path)
+    assert runner.LOCK.is_relative_to(tmp_path)
+
+
 def _waves():
     return tuple((name, ((name, [], ".", 1),)) for name in ("logic", "window", "rest"))
 
@@ -73,27 +84,19 @@ def test_a_timed_out_subprocess_returns_a_failure(tmp_path):
 
 def test_a_direct_command_waits_for_the_same_lock_and_returns_its_status(tmp_path):
     lock = tmp_path / "queue.lock"
-    waiting = tmp_path / "waiting"
     ran = tmp_path / "ran"
-    handoff = (
-        "import runpy, sys; from pathlib import Path; "
-        "main = runpy.run_path(sys.argv.pop(1))['main']; "
-        "main.__globals__['LOCK'] = Path(sys.argv.pop(1)); "
-        "Path(sys.argv.pop(1)).touch(); raise SystemExit(main())"
-    )
-    command = [
-        sys.executable, "-c", handoff, str(ROOT / "scripts" / "verify.py"), str(lock), str(waiting),
-        "queue", "--", sys.executable, "-c",
+    command = _queued_command(
+        lock, "--", sys.executable, "-c",
         "import sys; from pathlib import Path; Path(sys.argv[1]).touch(); sys.exit(7)", str(ran),
-    ]
+    )
     queued = None
     try:
         with runner.machine_queue(lock):
             queued = subprocess.Popen(command)
             deadline = time.monotonic() + 10
-            while not waiting.exists() and time.monotonic() < deadline and queued.poll() is None:
+            while not runner.testhub.snapshot() and time.monotonic() < deadline and queued.poll() is None:
                 time.sleep(0.01)
-            assert waiting.exists()
+            assert [row["status"] for row in runner.testhub.snapshot()] == ["queued"]
             with pytest.raises(subprocess.TimeoutExpired):
                 queued.wait(timeout=0.5)
             assert not ran.exists()
@@ -165,7 +168,9 @@ def _queued_command(lock, *args):
     wrapper = (
         "import runpy, sys; from pathlib import Path; "
         "main = runpy.run_path(sys.argv.pop(1))['main']; "
-        "main.__globals__['LOCK'] = Path(sys.argv.pop(1)); raise SystemExit(main())"
+        "lock = Path(sys.argv.pop(1)); main.__globals__['LOCK'] = lock; "
+        "main.__globals__['testhub'].directory = lambda: lock.parent / 'registry'; "
+        "raise SystemExit(main())"
     )
     return [sys.executable, "-c", wrapper, str(ROOT / "scripts" / "verify.py"), str(lock), "queue", *args]
 
@@ -268,3 +273,84 @@ def test_windows_weekly_heavy_suite_has_a_runner_deadline():
     )
     evidence = next(step for step in heavy["steps"] if step.get("run", "").startswith("python ../scripts/ci/check_skips"))
     assert evidence["run"].endswith("--minimum 2")
+
+
+def test_memory_gate_times_out_before_start(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(runner, "LOCK", tmp_path / "slot")
+    monkeypatch.setattr(runner, "local_linux", lambda: True)
+    monkeypatch.setattr(runner, "stop_scope", lambda: None)
+    monkeypatch.setattr(runner, "available_mib", lambda: 10240)
+    monkeypatch.setenv("VERIFY_WAIT_SECONDS", "1")
+    ran = tmp_path / "ran"
+    assert runner.queue_command([sys.executable, "-c", f"open({str(ran)!r}, 'w').close()"]) == 124
+    assert not ran.exists()
+    assert "Waiting for memory" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="legacy flock admission order runs on Linux")
+def test_legacy_and_hub_waiters_enter_in_order_after_a_waiter_dies(tmp_path):
+    import fcntl
+
+    # Record each process's first lock attempt before bringing up its successor.
+    waiter = """
+import fcntl, runpy, sys, time
+from pathlib import Path
+runner, directory, number, kind = sys.argv[1:]
+directory = Path(directory)
+path = directory / 'slot'
+flock = fcntl.flock
+def attempted(fd, mode):
+    (directory / number).touch()
+    return flock(fd, mode)
+fcntl.flock = attempted
+def enter():
+    with (directory / 'starts').open('a') as log:
+        print(number, file=log)
+    time.sleep(0.05)
+if kind == 'legacy':
+    with path.open('a+b') as lock:
+        attempted(lock.fileno(), fcntl.LOCK_EX)
+        enter()
+else:
+    with runpy.run_path(runner)['machine_queue'](path, time.monotonic() + 15):
+        enter()
+"""
+    children = []
+    try:
+        with (tmp_path / "slot").open("a+b") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            for i, kind in enumerate(("hub", "legacy", "hub", "hub", "legacy")):
+                child = subprocess.Popen([sys.executable, "-c", waiter, str(ROOT / "scripts/verify.py"),
+                                          str(tmp_path), str(i), kind])
+                children.append(child)
+                limit = time.monotonic() + 5
+                while not (tmp_path / str(i)).exists():
+                    assert time.monotonic() < limit and child.poll() is None
+                    time.sleep(0.01)
+            children[2].kill()
+            children[2].wait(timeout=5)
+        for i in (0, 1, 3, 4):
+            assert children[i].wait(timeout=10) == 0
+        assert (tmp_path / "starts").read_text().splitlines() == ["0", "1", "3", "4"]
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="fcntl.flock is POSIX only; runs on Linux and macOS")
+def test_blocked_native_wait_expires_and_releases_its_place(tmp_path):
+    lock = tmp_path / "slot"
+    with runner.machine_queue(lock):
+        with pytest.raises(TimeoutError, match="machine test queue"):
+            with runner.machine_queue(lock, time.monotonic() + 0.1):
+                pytest.fail("entered a held slot")
+    with runner.machine_queue(lock, time.monotonic() + 2):
+        assert lock.exists()
+
+
+def test_memory_gate_admits_above_ten_gib_by_default(monkeypatch):
+    monkeypatch.delenv("VERIFY_MIN_AVAILABLE_MIB", raising=False)
+    monkeypatch.setattr(runner, "available_mib", lambda: 10241)
+    assert runner.wait_for_memory(time.monotonic() + 1) is False

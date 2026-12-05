@@ -22,6 +22,32 @@ the 200/201 payload. `—` means none beyond the lens shape.
   same payload again writes nothing and answers `200` with `existing: true`;
   something written answers `201`. This holds on every create route: the
   lenses, scans, the architecture form, task evidence, story notes and tasks.
+  On a generic lens create and the architecture form, a post that mints an
+  id already written but says otherwise is refused with `409`, naming the
+  fields; stamps (who, when, session) are not compared, and a lens compares
+  only the fields sent with a value, the form every change field as sent.
+  One named exception: `prompt_run` text is not compared (its row keeps no
+  `md_ref`), so a same-id prompt run answers `200` existing whatever its
+  text. A `project`, when sent, must be a JSON string that names a project
+  folder once trimmed, and is stored trimmed; anything else (a number, a
+  boolean, null, a list, an object, a blank or unknown code) is `422` with
+  nothing written. A create without `project` goes on as before.
+- **Retry IDs** — the optional top-level `request_id` identifies one
+  intended lens or task create, message, note write, map write, task
+  report or task comment. Keep it when retrying after a lost reply.
+  Reuse with changed content returns 409. A replay returns the stored
+  ID or version and says it already exists. Use a fresh ID for a
+  separate intended write. The ID is scoped to the recorded writer
+  and the resource or ledger that stores the write. When the schema
+  advertises `automatic_retry_keys`, the MCP bridge supplies an ID
+  for an unkeyed write and keeps the route's existing deduplication.
+  An explicit fresh ID identifies a separate write where the route
+  allows one. If the transport loses the reply, the bridge gives
+  the caller the ID and remembers it for the same request from an
+  identified chat while that bridge is running. Pass the reported
+  ID explicitly after a bridge restart or when the chat identity
+  is ambiguous. The first keyed standup fixes its covered day even
+  if the caller relies on the date default.
 - **Named fields** — an entry is written by what it holds, not by slot
   numbers. Each lens has its own names (`backend/backend/entry_fields.py`):
   a decision has `decision`, `why`, `alternatives`, `excerpt`; a problem has
@@ -43,6 +69,13 @@ the 200/201 payload. `—` means none beyond the lens shape.
   `problem.status`. A decision or goal with no first line is refused the
   same way; the requirement is derived from the read models, so the two
   sides cannot drift.
+- **Every reason at once** — a refusal whose checks do not depend on each
+  other names all of them (`backend/backend/refusals.py`): `detail` is
+  text, one line per reason (`reason — what to do`), most general first,
+  and the status is the first reason's; one reason reads as it always has.
+  The answer adds `reasons`, one `{reason, instead, code, field?}` each; the
+  MCP translator numbers two or more. A missing entity (404) and no access
+  (403) are each the only reason: the other checks are not run.
 - **Agents write through MCP** — a POST whose `actor` or `agent_id` names an
   agent is accepted only with the header `X-SP-Via: mcp`, which the MCP
   translator sets on every call; otherwise 422, naming the tools. The
@@ -76,7 +109,7 @@ noted writes.
 - `GET /api/snapshot` — the Overview payload: KPIs, per-project summaries
   with task counts, recent chats and decisions, open tasks in play, every agent.
   Helper chats (a `codex exec`, a `claude -p`, an `opencode run` another chat
-  started; `helper` in their `meta.json`, see [logging.md](logging.md)) are
+  started; `helper` in their `meta.json`) are
   left out of the agents, the counts, the hours and the recent chats here, in
   `GET /api/project/{code}` and in `GET /api/timeline`; search answers no
   helper as an agent (its turns are still found).
@@ -118,6 +151,14 @@ noted writes.
   decisions. Agents carry `tool`, `session_ref`, `cwd` — the origin the
   capture hooks record from the first turn, enough to print a resume command.
   Answers: `agent`, `chat_lines`, `chat_available`, `decisions`.
+- `GET /api/agents/ping-status` — keep-alive status keyed by agent ID; an
+  omitted agent is off. Each value has `state` (`eligible`, `scheduled`,
+  `quiet_hours`, `waiting_idle`, `waiting_input`, `waiting_draft`,
+  `unavailable` or `unknown`) and `next_at` (ISO time with offset or null).
+  `waiting_draft` includes the `terminal_id` and `waiting_since` (ISO time of
+  the first observed draft hold on this ping). The terminal tab and agent card
+  show the wait and its age. The sender retries on its regular schedule and
+  leaves the draft intact.
 - `GET /api/agents/groups?project=` — the groups in use, with their members.
 - `GET /api/agents/links?project=` — the hand-drawn links between agent lanes.
 - `POST /api/agents/links` — draw one. Body: `from`, `to`, `kind`, `style?`,
@@ -196,9 +237,15 @@ hook and the server (`hookshared.resolve_braces`): `{project:x}` /
 `{lane:x}`; an exact project code or alias, any case (a project the chat is
 not a member of is refused); an exact live lane of the target board; a near
 miss of a code or alias (difflib ratio ≥ 0.8) refused with a hint; anything
-else a new lane. A name both a project and a lane, two projects or two lanes
-are refused in one line and no card is made. An agent's create on that
-command must send the project the braces named.
+else a new lane. Two projects or two lanes are refused and no card is made.
+Every refusal of the braces is named at once (`reasons`; the hook's notice
+joins them with "; "), except a project the chat is not a member of, which
+is said alone. A lane name close to an existing lane files the card in the
+default lane with its proposed name and suggestions. A bare name that is
+both a project and a lane still asks which after filing. A new lane named
+by the operator opens on the board. An exact match to an agent lane promotes it. An agent's create on that command must send the project
+the braces named; its status, text, lane, title and tags are then checked
+together, every refusal in one answer.
 - `POST /api/agents/{agent_id}/group` — body: `group` (empty removes).
   Answers: `agent_id`, `agent_group`.
 - `POST /api/agents/{agent_id}/rename` — body: `name`, stored as
@@ -215,6 +262,12 @@ command must send the project the braces named.
   window (`produced.py`) — and `marks`: the saved prompt the chat was sent
   from, and the messages kept out of it by kind (`kept-vision`, `kept-skill`,
   …). Both are read once per store version.
+  The session's `git` totals are omitted when its repository history
+  could not be confirmed. The response then uses `Cache-Control: no-store`
+  and has no ETag, so a later request can show the recovered totals.
+  When an incomplete response overlaps startup discovery or a queued or
+  running Git read for the repository, it carries `git_pending: true`.
+  The Chats page refreshes while the server sends that signal.
 - `GET /api/sessions/turns?ids=a,b,c` — the turns of many chats in one
   round trip, up to 500. Answers: `turns`.
 - `GET /api/sessions/{session_id}` — one chat: turn summaries plus a raw
@@ -297,12 +350,58 @@ Routes that do not follow the trio:
 The board, its blocks, and everything hung off a task.
 
 - `GET /api/tasks` · `GET /api/tasks/{id}` · `POST /api/tasks` —
-  the lens trio. Create takes the text in `description`; turns come later.
+  The task list accepts `review_queue=yes` to read all open agent handovers
+  and tasks in Review, including manually moved tasks. An explicit `limit`
+  still applies. Create takes the text in `description`; turns come later.
   The operator's create may add `title_from: "message"` and `title_source`
   (`<agent_id>#<turn>`, `…/reply`): the server titles the task from that
   message for now, and the title waits for that chat's agent, who sets it
   once with `title` on update (the hook's `#task-title` notice asks); an
   operator rename first ends the wait.
+  An agent retrying an unfinished `#now` or `#now-todo` create may repeat
+  the exact body without a status after ordinary chat turns or a restart.
+  The server uses the original chat turn and column and completes its history.
+  A newer task command starts a new turn for this purpose. After completion,
+  an ordinary create can use the same title. While a create is unfinished,
+  an identical keyless request counts as its retry; send `status: "agent"`
+  to distinguish a separate finding after an ordinary turn.
+  Before the task row exists, recovery relies on a temporary receipt in
+  `write_requests/now-create`. Each chat has one slot, cleared on success.
+  The task row's saved follow-ups cover a missing or damaged receipt after
+  the row lands. If both records are absent, a later keyless request follows
+  the current chat turn. A saved request identifies the original row even
+  after an operator edit; completing the history preserves that edit.
+  For pre-upgrade rows the submitted fields must match the saved values,
+  including title, tags and any supplied lane. An ambiguous match is a new card.
+  Deleting the original card ends its retry. An unavailable receipt directory still permits the
+  ordinary task write.
+  For a card filed on the agent's own initiative, `lane` uses an existing
+  lane or creates one in the Agents group. A similar name is refused
+  with suggestions. The task rows carry `lane_kind` (`agent` or empty)
+  and `lane_choice` (empty or a JSON cell with `name` and `options`).
+- `POST /api/tasks/{task_id}/lane-choice` — operator only. Body: `lane`,
+  the proposed name or one of the card's suggestions. Assigns the existing
+  card and clears its unresolved choice.
+- `GET /api/tasks/lanes?project=` lists lane names the operator saved on
+  the board, including empty ones. `POST /api/tasks/lanes` takes `project`,
+  `lane` and `op` (`add`, `remove` or `rename` with `previous`).
+- `POST /api/tasks/lanes/promote` — operator only. Body: `project`, `lane`.
+  Moves a lane and its tasks out of the Agents group.
+- `GET /api/tasks/easy?project=` lists marked, unfinished, unclaimed tasks
+  on the project board. Tasks with a think mark stay with the operator.
+- `POST /api/tasks/{task_id}/easy` sets or clears the easy mark with
+  `{marked: true|false}`, or clears just its claim with `{release: true}`.
+  This is an operator action. Clearing the mark also clears the claim.
+- `POST /api/tasks/{task_id}/easy-take` claims an available task for the
+  agent stamped by MCP. The same chat can retry its claim. A competing
+  claim gets 409 with the claiming chat's id.
+  **Chat capture order.** The mark follows the latest captured `#easy` or
+  `#easy-off` command. If the index sees a later `#easy` before an earlier
+  `#easy-off`, the earlier command releases a claim whose saved time is
+  before the re-mark. A temporarily unavailable re-mark defers the release
+  until its captured turn can be read. When the claim and the re-mark have
+  the same recorded second, the claim stays because the saved time cannot distinguish their
+  order (tk_6d379f4c). The operator can release it in the task window.
 - `POST /api/tasks/{task_id}/update` — body: `title`, `description`,
   `status`, `turn` (which round to rewrite), plus the mutable columns
   (`assignee`, `priority`, `lane`, `sprint_id`, `remember`, `today_on`,
@@ -313,8 +412,12 @@ The board, its blocks, and everything hung off a task.
   projects, priority, due date and the switches are the operator's too;
   an agent's tags are `ag_*`. `comment`
   adds a note after the task's text, under `--- comment from agent:` (an
-  agent's) — each call adds one; on a #now card an agent's `description` is
-  refused, since its text is the operator's message. An agent changes
+  agent's). A comment can carry a `request_id` of 1–128 printable characters
+  with no surrounding whitespace. Retry the same update with the same ID.
+  Each new ID appends a comment, including repeated text. IDs are scoped to
+  the task and actor. Reusing one for a different update returns 409. Without
+  an explicit ID, a late agent retry after the one-minute window can append a second comment. On a #now card an agent's
+  `description` is refused, since its text is the operator's message. An agent changes
   `title`, `description` and `today_on` only on a task it created (the
   task's `agent_id`); on the operator's or another agent's task they are
   refused, naming the creator. `comment` is open to every agent on any
@@ -327,7 +430,10 @@ The board, its blocks, and everything hung off a task.
   `POST /api/tasks/{task_id}/report`, its archive and its move to another
   project are refused with a reason that names the mark; comments, notes, evidence and links stay
   open. The operator is never refused; the operator's `#done` closes the
-  task and clears the mark.
+  task and clears the mark. A refused update names every reason at once: a
+  task that is not there alone (404), then who may change what (the mark,
+  the operator's switches, the card's creator, the status), then the values
+  (vocabulary, tags, lengths, shapes).
 - `POST /api/tasks/{task_id}/turn` — the next round of instruction. Body:
   `text`, `actor`, `created_date`, `created_time`. Answers: `task`, `turn`,
   `turns`, `description`, `ref`.
@@ -344,7 +450,10 @@ The board, its blocks, and everything hung off a task.
   (the hook records these calls for Claude Code, Codex and OpenCode), else
   whose tools touched its files, else whose turn was running; when nothing
   tells, it is nobody's until linked (stamps from before the calls were
-  recorded keep the chat that stamped it first). Answers: `task_id`, `work`.
+  recorded keep the chat that stamped it first). An uncommitted file
+  counts when a task turn records a tool edit or a dirty-tree change.
+  Files with competing edit evidence are listed under `unattributed`
+  and excluded from task totals. Answers: `task_id`, `work`.
 - `POST /api/tasks/{task_id}/commits` — `{shas: [sha …]}` (7–40 hex): the
   agent (MCP `task_commits`) or the operator links commits that carry no
   `Task:` line to this task. Answers `linked` (the new ones) and the task's
@@ -356,7 +465,7 @@ The board, its blocks, and everything hung off a task.
   task's `work` (GET `/api/tasks/{task_id}/work`) reads the same set, merged
   newest first.
 - `POST /api/tasks/{task_id}/move` — `{to}`: the task moves to project `to`
-  and keeps its id (MCP `task_move`). The operator, or an agent at task level
+  and keeps its id (MCP `task_move {id, project}`). The operator, or an agent at task level
   3 that is a member of both projects. `project` becomes `to`, `projects`
   loses the old project (the card leaves its board), the column and the
   document stay, the lane stays when a live card of `to` carries it (else it
@@ -364,12 +473,18 @@ The board, its blocks, and everything hung off a task.
   the head), a sprint and milestone links are let go, and its notes,
   evidence, story requests and story images move with it. The
   history gets `project` (old → new) and «moved from A to B, by …». Refused
-  in one line, writing nothing, the most general reason first: no such
-  project (404), the same project (409); an agent below level 3 or not a
-  member (403); a done or archived task (409); for an agent, a task with the
-  operator's think mark (422, naming the mark; the operator's move keeps
+  with every reason at once, writing nothing, the most general first: no
+  such task or project (404, alone); an agent below level 3 or not a member
+  of `to` (403, both named, nothing else said); then together a done or
+  archived task (409), the same project (409) and, for an agent, a task with
+  the operator's think mark (422, naming the mark; the operator's move keeps
   the mark). Answers `task_id`, `from`, `to`, `lane`, `projects`, `lane_cleared`,
   `topic_dropped`, `stack_dropped`, `sprint_dropped`, `milestones_dropped`, `where`, `said`.
+  The operator can include `projects` as a comma-separated list of known
+  codes that includes `to`, together with `projects_from: {project, projects}`
+  from the opened card. This sets home and membership in one write under
+  the same move rules. `/update` also accepts `projects_from` with `projects`.
+  Both routes refuse an outdated home or membership with 409 before any write.
 - `GET /api/commits/signed?project=&days=7` — per project with a repository:
   commits in the last `days` days, how many carry a `Task:` line (`signed`),
   how many were linked later (`linked`), and the same by the `Agent:` line.
@@ -416,15 +531,39 @@ The board, its blocks, and everything hung off a task.
 
 An agent reports; the operator judges. The report is never the verdict.
 
-- `POST /api/tasks/{task_id}/report` — body: `agent_id`, `summary`. Answers:
+- `POST /api/tasks/{task_id}/report` — body: `agent_id`, `summary`, and
+  optional `handover` with text fields `done`, `not_promised`, `evidence`
+  and `questions`. The report writes a note attached to the task and returns
+  its `handover_note_id`. A changed report from the same agent writes another
+  version. The review queue exposes the note ID and committed version. Answers:
   `task_id`, `status`, `recorded`, `moved`, `auto_manage`, `evidence`,
   `evidence_extra`, `evidence_prompt`, `evidence_prompt_id`, `next` — the
-  instructions for the evidence the report owes.
+  instructions for the evidence the report owes. Refused with every reason
+  at once after the 404: no `agent_id`, the think mark, the summary's shape
+  and length. An archived task is refused (409) on the file, under its lock.
+- `POST /api/tasks/{task_id}/accept` — operator only. Body carries the
+  selected `status` and `report` stamp (`by`, `at`, `note`, `note_id`,
+  `version`). The normal action requires a pending handover. With
+  `batch: true`, an open task from a review note can also be accepted.
+  The server compares the snapshot under the task lock and replies 409
+  if the task is closed or the selected result has changed.
+- `POST /api/tasks/{task_id}/send-back` requires an operator session. Send
+  the same report stamp as Accept, using empty strings for missing values.
+  Legacy reports use `{by, at, note}` without a note version. Include `reason` (up to 500 characters) and an
+  optional `comment` (up to 4000). An empty reason requires `confirm_empty: true`.
+  A changed or closed handover returns 409. Two identical reports by one agent
+  within the same second count as one. A successful return moves the task to
+  Doing, clears the handover and records the reason before sending the message.
+  If the message reaches the ledger, the response includes its `message_id`
+  and `waiting` state. If recording the message fails, the task still moves
+  and the response includes `return_id` and `message_error`. Post
+  `{resend: return_id}` to the same route to retry that stored message.
 - `GET /api/tasks/{task_id}/evidence` — the task's evidence with git's
   account of the same work beside it. Query: `path`, `paths`, `changes`,
   `start_here`. Answers: `task_id`, `evidence`, `missing`, `work`.
 - `POST /api/tasks/{task_id}/evidence` — body: `agent_id`, `items`.
-  Answers: `task_id`, `saved`, `existing`.
+  Answers: `task_id`, `saved`, `existing`. A missing task is the 404 before
+  anything; every bad item is named, by its index.
 - `GET /api/tasks/{task_id}/evidence/ask` — `#evidence`: the same
   instructions a done-report would have carried. Answers: `task_id`, `next`,
   `work`, `evidence_prompt`, `evidence_prompt_id`, `evidence_extra`.
@@ -441,7 +580,11 @@ An agent reports; the operator judges. The report is never the verdict.
 ### Story notes, docs and press releases
 
 - `POST /api/tasks/{task_id}/notes` — body: `type` ∈ article · post ·
-  release, `body`, `template?`, `actor?`. Answers: `note`, `existing`.
+  release, `body`, `template?`, `actor?`. Within two minutes, a repeat of
+  the same note by the same author returns it with 200 and `existing: true`.
+  A new note returns 201 and records its timestamp with the UTC offset.
+  An older timestamp without an offset is interpreted in the server's
+  local timezone for retry matching. Existing note IDs stay valid.
 - `GET /api/tasks/{task_id}/notes` — the notes of one task.
 - `GET /api/tasks/notes?project=` — every story note of the project's tasks.
 - `GET /api/tasks/notes/summary?project=` — counts per task.
@@ -481,7 +624,10 @@ An agent reports; the operator judges. The report is never the verdict.
 - `POST /api/story/requests/{request_id}/cancel` — answers: `request`.
 - `POST /api/tasks/{task_id}/story` — the agent answers a request. Body:
   `request_id`, `agent_id`, `body`, `images?` (`title`, `data_base64`,
-  `ext`). Answers: `note`, `images`, `request_id`.
+  `ext`). Answers: `note`, `images`, `request_id`. A missing task or request
+  (404) and a request of another task (422) are each the only reason; the
+  rest — the request's state, the agent, the body, each image — are named
+  together.
 - `GET /api/story/images?…` — answers: `images`, `total`.
 - `GET /api/story/images/{image_id}/file` — the image itself.
 - `GET /api/story/prompts` — the saved brief and style presets.
@@ -538,11 +684,11 @@ operator writes about it, as a new version under `kept_versions/`.
 - `POST /api/examples/restore` — put them back. Answers: `added`.
 
 **Publish** (`#publish`, the operator's: what shipped, worth telling): the
-cards are the kept kind `publish` (`GET /api/publish`, `GET /api/publish/{id}`,
+cards are the kept kind `publish` (`GET /api/publish`, `POST /api/publish`, `GET /api/publish/{id}`,
 `POST /api/publish/{id}/update` — `tags`; `POST /api/publish/{id}/interpretation` is
 the operator's edit of the text, the same as the page's `text` route); an agent's
 write there is refused: it writes a card with MCP `publish_write`. The Publish page reads and writes under
-`/api/publishing` (docs/publish.md): `GET /api/publishing?project=` (the
+`/api/publishing` (the Publish API): `GET /api/publishing?project=` (the
 cards with their sources, text and context versions, and what was attached
 — tasks, notes, commits, files, images, links — and placements; the
 documents with their versions and items) ·
@@ -563,9 +709,8 @@ current items copied) · `POST /api/publishing/docs/{doc_id}/items`
 (`n?`) · `POST /api/publishing/items/{item_id}/update` (`text?`, `before?`) ·
 `POST /api/publishing/items/{item_id}/remove` ·
 `POST /api/publishing/cards/{card_id}/attach` (attachments only, as `write`
-takes them — the operator on the page, or the agent with MCP
-`publish_attach`, which forwards to `write`; the same attachment again is
-the existing one) · `GET /api/publishing/attachments/{attachment_id}/file` ·
+takes them on the operator page. Agents use MCP `publish_write`. The same
+attachment again is the existing one) · `GET /api/publishing/attachments/{attachment_id}/file` ·
 `POST /api/publishing/attachments/{attachment_id}/remove` (the operator's).
 - `GET /api/example` — the example project: `enabled`, `present`, `building`
   and the last error.
@@ -604,7 +749,7 @@ A built-in skill template may hold `{{part:<key>}}`; seeding puts that
 contract part's body there (`{{writing-rules}}` is `{{part:writing}}`), so a
 skill and the contract have one source. Built-in skills: `make-a-scan`,
 `keep-the-architecture-page`, `map-the-program`, `update-the-architecture`,
-`daily-standup`, `log-a-decision`, `write-a-task`, `task-evidence`,
+`daily-standup`, `log-a-decision`, `write-a-task`, `take-easy-work`, `task-evidence`,
 `make-an-artifact`, `finish-a-task`, `sp-help`.
 
 ---
@@ -617,9 +762,12 @@ One ledger, `<data root>/messages.csv`: `id` (`msg_…`), `project`,
 `landed_at` and `landed_turn` (the prompt the marker came in as),
 `read_at`. Each message is taken once, by the first way that reaches it.
 
-- `POST /api/messages` — `{to, text, reply_to?}`; an agent's through the MCP
+- `POST /api/messages` — `{to, text, reply_to?, request_id?}`; an agent's through the MCP
   tool `message` (`agent_id` stamped), the operator's from the page (no
-  agent). 404 for an unknown chat or `reply_to`, 422 for an empty text, one
+  agent). Handover keeps a pending question and its request ID in the browser tab
+  until the server acknowledges the saved message or the operator cancels. Reopen
+  Ask after a reload to retry. A fresh question gets a new ID even with identical text.
+  404 for an unknown chat or `reply_to`, 422 for an empty text, one
   over 8,000 characters or one to itself. For Codex, the server matches the captured full thread UUID against
   the threads loaded on the local app-server under the server user's
   `CODEX_HOME` (default `~/.codex`). It sends a marker asking the chat to
@@ -627,17 +775,50 @@ One ledger, `<data root>/messages.csv`: `id` (`msg_…`), `project`,
   ledger reserves the wake before sending. An uncertain send is checked in
   thread history before another path may deliver the notice. The notice is
   also typed into a verified empty terminal input, announced on the next
-  operator prompt or announced once at Stop when supported. The inbox
-  supplies the body. Answers `{message, delivered_via,
+  operator prompt or announced once at Stop when supported. Claude Code's
+  framed composer must be unique and at the cursor. Whitespace and the
+  recognized `Try "…"` placeholder count as empty. The placeholder's
+  non-space characters must all be faint. Whitespace may use any styling.
+  Other text keeps the notice waiting.
+  The inbox supplies the body. Answers `{message, delivered_via,
   typed, waiting}`.
 - `POST /api/messages/inbox` — `{agent_id}` (the MCP tool `messages`): the
   chat's `unread` messages, marked read now, then its `recent` read ones
-  (`?recent=`, default 10).
+  and its newest outgoing messages in `sent` (`?recent=`, default 10 per list).
+  If a send gets no answer, check `sent` for it before retrying.
 - `GET /api/messages?agent_id=&project=&limit=` — the ledger, newest first
   (one chat's sent and received, one project's, or all). No write.
+- `GET /api/messages/waiting` — `{total, messages}`: waiting messages with a
+  draft hold or older than `agent.message_wait_minutes`. Each entry has its ID, sender, recipient,
+  send time and reason code. Draft holds also include `age_seconds`. The
+  message body stays in the ordinary ledger.
+  The operator sees the warning on Messages and on each rendered recipient
+  tab, including sleeping or ended tabs. The sender receives the warning in
+  a prompt or in the agent-visible Stop reason, including during a keep-alive
+  turn. A Stop continuation that cannot block leaves it for the next prompt.
 - `GET /api/messages/{message_id}` — `{message, thread}`. The thread is the
   connected replies between the same two participants, in ledger order.
   Returns 404 for an unknown message. Does not mark messages read.
+- `GET /api/messages/terminal?agent_id=&terminal=` — `{types}`: whether
+  this server types the calling chat's waiting messages into that terminal.
+  Claude Code's Stop hook sends a proof for its own chat and data root in
+  `X-SP-Stop-Proof`. With `types: true`, the terminal delivers the notice
+  once the Claude Code composer is visibly empty, at least three seconds
+  have passed since the last typing, and copy mode has ended. Whitespace
+  alone does not keep the composer busy. Otherwise the Stop block opens with a line
+  saying the message is not an error. The lookup changes no files and
+  types nothing.
+
+Continued typing can defer an automatic terminal wake indefinitely. The
+message body stays available in the inbox, and the capture hook can
+announce it on the operator's next prompt. The inbox delivers each
+message body once. An automatic terminal wake is best effort. If the
+server crashes mid-send and the paste may already have reached the
+terminal, the message stays available on the next prompt or in the inbox.
+A late terminal notice after that delivery is ignored.
+If an exact late notice starts a submission, capture keeps the operator's
+text that follows and processes its commands normally. A notice quoted
+elsewhere in the submission stays in the operator's text.
 
 The capture hook reads a prompt that opens with the marker as the sender's
 message only when the ledger holds that id, for this chat, from that
@@ -664,9 +845,13 @@ the marks, comments and the archive are the operator's.
 - `GET /api/notes/feed` and `GET /api/notes/{note_id}/full` include a
   `comments` array for the notes returned. `GET /api/notes/{note_id}/agent`
   includes the same comments for the MCP `notes` tool.
+  With `review_candidates=true`, the feed includes the review snapshot of
+  referenced tasks for guarded batch acceptance.
 - `POST /api/notes/{note_id}/comments` adds an operator comment. Send
   `{text, item?, section?, request_id?}`. Text is limited to 2,000 characters.
-  Omit `item` for a note-level comment. Supply the section title when the same
+  Omit `item` for a note-level comment. A task report's section has a stable
+  anchor based on its title. Supply the title with its anchor. For checks
+  or choices, supply the section title when the same
   item text appears in multiple sections. Keep the same `request_id` when
   retrying a submission. The returned `comment` records the original label,
   section and note version.
@@ -815,6 +1000,8 @@ chat of that day, written the next time anyone works on the project
   — the lens trio. A standup is written by name: `summary`, `deviation`
   (what went wrong), `movement` (what moved), `story` (the day told),
   `decisions`, `forgotten` (maybe forgotten), `detail`, and `for_date`.
+  The project and covered day identify one standup. A repeat returns the
+  existing ID. To change its content, use the update route.
 - `POST /api/standups/{item_id}/update` — a standup can be rewritten whole,
   its `summary` too. An update that sends some of `story`, `decisions`,
   `forgotten` and `detail` keeps the others.
@@ -864,6 +1051,17 @@ more, a normal one its alternatives, a major one also what would undo it.
   rebuilds, requests by path with p50 and max, errors) and the last lines;
   `GET /api/logs/text` is the same as plain text, for the health page's copy
   button and for `curl`.
+- `GET /api/logs/ultra?start=&end=&slow_limit=` reads all retained ultra-log
+  request data in the given Unix time range (the past day by default).
+  It returns `archive`, `paths` with p50, p95 and max in milliseconds, and
+  `slowest` with the measured wait and hold fields plus a trace ID.
+  Git subprocess events in the archive can carry `git_subcommand` from a
+  fixed set or the value `unknown`, and `git_repo` with the registered
+  project code or a private
+  identifier scoped to the active recorder. If a recent commit history is
+  already cached, `git_history_size` gives its class: small below 100
+  commits, medium below 1,000, or large. The events carry no command
+  arguments or working-directory paths.
 - `GET /api/checkup?cwd=&agent_id=` — `#sp`: is Slightly Parallel working for
   this chat and folder (checkup.py). `verdict`, `counts`, and `findings`, each
   with `status` (`ok`, `note`, `concern`, `unknown`), `title`, `evidence` and
@@ -903,6 +1101,11 @@ more, a normal one its alternatives, a major one also what would undo it.
   (`sample`), the last few minutes (`spark`), the connection check (`ping`),
   events still going on (`open`), today's counts by severity, `unseen`, what
   the monitor itself costs (`cost`), `host` facts, and the `topbar` setting.
+- `GET /api/monitor/thread-stacks` — a snapshot of the server's Python threads.
+  Each entry in `threads` contains the thread ID, name and stack frames with
+  the filename, line number and function name. Requires a loopback connection
+  and the operator's cookie. Cross-origin and MCP requests receive 403.
+  The response uses `Cache-Control: no-store`.
 - `GET /api/monitor/series?range=` (15m · 1h · 6h · 24h · 7d · 30d · 90d · 1y)
   or `?from=&to=` (unix seconds) — every measure over the span, about 400
   points from the finest tier that holds it: `series` columns (averages, and
@@ -914,6 +1117,7 @@ more, a normal one its alternatives, a major one also what would undo it.
   heaviest processes of its moment.
 - `GET /api/monitor/processes?sort=rss|cpu&limit=` — the heaviest processes
   and programs (processes summed by name) at the last scan.
+- `GET /api/monitor/test-hub` returns active and waiting local test runs, with runner, owner, admission status, submission time and Linux cgroup peak memory in bytes when available.
 - `GET /api/monitor/storage` — the record's file, size and rows per tier.
 - `POST /api/monitor/events/{event_id}/seen` · `POST /api/monitor/events/seen`
   — mark one or all seen. `POST /api/monitor/clear` — body `what` ∈ samples ·
@@ -932,7 +1136,10 @@ more, a normal one its alternatives, a major one also what would undo it.
   and the board's side: `priority`, `assignee`, `impact`, `effort`, `tags`, `lane`,
   `due`, `starred`, `archived`, `age_days`, `in_status_days`, `status_since`,
   `moves`, `edits`, `named_in` (chats) and `activity` (the last 91 days, oldest
-  first, today last).
+  first, today last). Attribution retries a failed Git history read once
+  per repository. The numeric fields keep their existing shape. A build
+  with incomplete history is retried on a later request. The analytics
+  tasks table uses the same statistics.
 - `GET /api/done-tags?agent_id=` — `#done` (donelib.py): applies every `#done`
   not applied yet (the task moves to done as the operator's move) and answers
   what this agent's latest `#done` did: `tasks` (each with `result` moved ·
@@ -943,7 +1150,7 @@ more, a normal one its alternatives, a major one also what would undo it.
   409. When IDs need confirmation, the outcome includes `doubt` with each
   ID and reason and `confirmation` with the ready command.
 - `POST /api/done-tags` — the same answer, and the next tasks offered after it
-  (nextlib.py, [next-tasks.md](next-tasks.md)). Body: `agent_id`, `proposals`
+  (nextlib.py). Body: `agent_id`, `proposals`
   (at most three `{title, line}`; absent, null or `[]` answers exactly as the
   GET). Each proposal comes back with `n` and `similar` (up to three open tasks
   of the project: `id`, `title`, `status`, `score`), with `offer` (its id) and
@@ -965,10 +1172,33 @@ more, a normal one its alternatives, a major one also what would undo it.
   the `#done` turn and the tasks it closed, `chosen`, `made`; an offer still
   `offered` carries `answer_in_chat`, the operator's next message as read
   (`turn`, `kind`, `numbers`), or null. Reads only.
+- `POST /api/tasks/due` — use the current operator message's `#due` grant
+  through MCP. Provide the captured `turn` and `changes` with a task `id`
+  and one or more of `due_date`, `resurface_on` (ISO dates) and
+  `resurface_every_days` (whole days). An empty string clears a field. The
+  agent's session is stamped by MCP. Only tasks named or created in the
+  granting turn can be scheduled. The batch consumes the grant once and
+  returns `{turn, changes}`. Each card's history records the granting turn.
+- `POST /api/sudo/proposals` — MCP `propose_changes {changes}` stores a
+  pending batch for this chat and returns a numbered summary and an ID.
+  The tool stamps the chat project and full captured session reference.
+  Each row has `task`, `field`, `from`, `to` and `reason`. The operator
+  approves the batch with a message containing only `#sudo` as the next
+  captured operator turn in that session. Capture records the originating
+  session on each eligible turn. Repeating a pending proposal returns
+  the same ID. A different proposal waits for the operator's next message.
+  Codex approval requires a verifiable rollout. Claude Code approval
+  requires the session's own transcript. If capture cannot verify the
+  session, approve from a verified chat.
+- `GET /api/sudo/capture?agent_id=&project=&session_id=&capture_root=&capture_turn=` — settles
+  and reads the approval from that chat and session. Previous values are checked under
+  the task lock. The reply includes the entire outcome and names stale
+  rows when any value changed. A different data root gets 409.
 - `GET /api/undo/candidates?agent_id=` — `#undo` (undolib.py): this chat's live
   `#undo` request (`said`: the operator's words) and the entries it could mean,
   numbered, this chat's first. 409 when the chat has no `#undo` request. The MCP
-  tool `undo_find` reads it.
+  tool `undo_find` reads it. A bare `#undo` after an applied `#sudo`
+  returns `sudo_batch` with the numbered reverse edits and both values.
 - `POST /api/undo/propose` — the entries the operator chose. Body: `agent_id`,
   `ids`. Answers `confirm`, the text the agent shows, ending with the reply that
   confirms (`#undo-yes`). Archives nothing. 409 without a live request.
@@ -977,7 +1207,8 @@ more, a normal one its alternatives, a major one also what would undo it.
   request (409). Body: `agent_id`. A rule, skill, artifact or prompt takes its
   `archived` status; a vision, problem or entry point gets `archived_at` and
   leaves the list reads (`?include_archived=1` reads it) and the sets written
-  into AGENTS.md; a task gets `archived_at`.
+  into AGENTS.md; a task gets `archived_at`. A confirmed `sudo_batch`
+  reverses the entire edit set together, with a stale-value check.
 - `POST /api/undo/restore` — brings one archived entry back with the status it
   had. Body: `id`, `agent_id?`.
 - `GET /api/undo` — every `#undo` request (`undo.csv`): `state` open · proposed ·
@@ -1112,6 +1343,9 @@ not apply here because agents never call these.
   `data_projects`, `integrations`, `adapters`, `codex`, `tools_installed`,
   `computer` (start at login and the shortcut: each `on` and its `paths`;
   `system`; `sandbox`).
+  Codex status has `state` (`installed`, `foreign`, `absent` or
+  `unreadable`) and `config` (the file path). An unreadable file also has
+  an `error` naming it.
 - `POST /api/setup/data-root` — switch the data root: persisted to `.env`
   and hot-swapped in the running app. Body: `path`. Answers: `data_root`,
   `env_file`, `restart_required`.
@@ -1127,10 +1361,19 @@ not apply here because agents never call these.
   removed), `computer`. A test server (`SP_SANDBOX=1`) answers 409.
 - `POST /api/setup/codex` — install or remove the global Codex notify hook.
   Body: `action`, `dry_run`. Answers: `action`, `file`, `file_action`,
-  `line`, `status`.
+  `line`, `status`. This route and integration with `write_codex_hooks`
+  return 422 when they read an unreadable Codex config. The error names
+  the file. Setup serializes its own writes and rereads the config
+  immediately before every replace attempt, including Windows retries.
+  If that check finds a readable config changed, the route returns 409.
+  An external edit between the last check and the atomic replacement
+  can still be overwritten. A conflict during Re-wire can occur after
+  project hook files have already been written.
 - `POST /api/setup/forget` — disconnect: drop the registry row and undo
   every file Setup wrote. Body: `project_code`, `path`. Answers:
   `forgotten`, `path`, `agents_md`, `claude_md`, `hooks`, `sets`.
+  `claude_md: "preserved"` means an `@AGENTS.md` import remains, for example in a project connected before Setup added markers.
+  Disconnect preserves a pre-existing `CLAUDE.md`, including an empty one.
 - `POST /api/setup/delete-data` — archive everything Slightly Parallel holds for a
   project into `.trash/`. Body: `project_code`, `confirm` (must repeat the
   code). Holds the membership ledger's lock from its check to the trash.
@@ -1185,12 +1428,23 @@ block, and kept current.
 
 ### Backups
 
-- `GET /api/backup` — the ladder, the archives and the clock.
+Every backup endpoint requires the operator’s authenticated page.
+
+- `GET /api/backup` — the ladder, the archives and the clock. Each archive
+  has a `sidecar_state` (`ok`, `missing`, or `unreadable`). Archives with
+  an unknown pin state stay listed and are kept by rotation with the reason
+  `backup pin unknown`.
 - `POST /api/backup/run` — take one now. Body: `kind` (`manual` | `auto`),
   `label`.
 - `POST /api/backup/reveal` — open the backup folder in the file manager.
   Body: `name`. Answers: `opened`, `path`, `detail`.
-- `GET /api/backup/{name}/download` — the archive itself.
+- `GET /api/backup/{name}/download` — the archive itself, for the operator’s
+  authenticated page. The response is not cached. Unpacking a new
+  archive by hand yields a single `sp-data/` folder. Restore also reads
+  older wrappers named after the original data folder. A legacy wrapper
+  named `diagnostics` in any letter case can contain ordinary data.
+  Restore refuses an empty or snapshots-only diagnostics folder. It omits
+  capture files from a mixed diagnostics wrapper and keeps the local snapshots.
 - `POST /api/backup/{name}/trial` — a trial restore: verify, then unpack into
   a temporary folder and read it as the dashboard would (every file loads,
   the data check finds no error, each ledger's rows all readable). Answers
@@ -1202,6 +1456,7 @@ block, and kept current.
 - `POST /api/backup/{name}/restore` — put it back over the live data root.
   Body: `confirm`.
 - `POST /api/backup/{name}/pin` — body: `pinned`; exempt from rotation.
+  Returns 409 when the metadata or original checksum is unavailable.
   Answers: `archive`, `state`.
 - `POST /api/backup/{name}/delete` — answers: `deleted`, `state`.
 
@@ -1458,7 +1713,9 @@ existing topic takes it, its old name written to `entrypoint_names.csv`);
   `entrypoint_names.csv` (by the operator).
 - `GET /api/tasks/{task_id}/topic` — the task's topic, or null.
 - `POST /api/tasks/{task_id}/topic` — `entrypoint_id` ("" clears): a topic of
-  the task's project.
+  the task's project. An agent not a member of the topic's project is
+  refused first and alone, 403 like the gate; a topic of another project
+  after it (422).
 
 ### Usage
 
@@ -1471,7 +1728,7 @@ cache), `output` (thinking included), `thinking`, `ttl`, `helper` (the
 helper agent's id, or ""), `effort` (the reasoning effort the reply ran
 with: `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`; ""
 when the log does not say, and on every line written before 2026-11-11;
-see [logging.md](logging.md)), `limit?`, `compacted?` (on the turn's first
+see the in-app Guide), `limit?`, `compacted?` (on the turn's first
 line after a context compaction); the last line of an id wins. Account
 wide `.usage/limits.jsonl` (one line per limits reading: `at`, `tool`,
 `account` (12 hex characters naming the tool's config folder:
@@ -1479,15 +1736,26 @@ wide `.usage/limits.jsonl` (one line per limits reading: `at`, `tool`,
 `CODEX_HOME`, else `~/.codex`), `model` (the status line's `model.id`;
 Codex: the rollout's current model, else ""), `session` (the session's
 first 8 characters, Codex's last 8; for diagnosis), `five_hour` and
-`seven_day` as `{used, resets_at, window_minutes?}`, `plan`, `source`;
-read incrementally, only the bytes appended since). The limits are the
-account's, whatever the model: the readings of one (tool, account) are a
-series, and `model` and `session` are data. A line is written for its
-series when a window's `resets_at` is later than any written, when a
-window's `used` is higher than the highest written for that `resets_at`,
-when the plan changed, or when the series' last line is older than 5
-minutes (a heartbeat); an equal or lower reading of the same reset is
-skipped (an idle session's status line sends its last reading again).
+`seven_day` as `{used, resets_at, window_minutes?, seen?}`, `plan`,
+`source`; read incrementally, only the bytes appended since). The limits
+are the account's, whatever the model: the readings of one (tool, account)
+are a series, and `model` and `session` are data. Claude Code: a window's
+`seen` is when its session first showed that value (the status line keeps
+it in the session's state file as `limits_seen`; an idle session's status
+line sends its last reading again, with its old `seen`). A line is written
+when a window was first shown by its session after the reading the series
+holds (the same value too) or in the same second with another value. A
+session's repeat — every window showing the value that session showed
+before, decided by the status line from the session's own `limits_seen`,
+not from the log — is never news: it goes in only as the heartbeat, marked
+`"repeat": true`; such a line never competes for the value a window holds,
+it keeps the reading fresh and serves a turn's `limit`. Codex: a line is
+written when a window's `resets_at` is later than any written or its
+`used` higher than the highest written for that `resets_at`; an equal or
+lower reading of the same reset is skipped. Both: also when the plan
+changed, or when the series' last line is older than 5 minutes (a
+heartbeat). Not promised: a session opened before
+this version (no `limits_seen` yet) may still resend an old value once.
 Lines written before `account` existed read as `""`, one series of their
 tool, given way to by any newer named one. And
 `.usage/sessions/<tool>-<session>.json`: an open chat's context and prompt
@@ -1521,8 +1789,10 @@ moment. The golden root `testdata/usage/root` and its snapshots
   `rebuilt`: an estimate of old context written to the cache again;
   `cost_usd` the row at API prices with the helpers, `cost {new, rebuilt,
   warm, output, helpers}` the same by kind, `unpriced` the tokens of
-  models with no price), `by_cause` (`cause` expired | model | other,
-  `rebuilt`, `cost_usd`, `events`: rebuilds over 20k tokens, `chats`),
+  models with no price), `keep_alive` (token, cost and turn subtotals for
+  captured ping turns in the same project and date range),
+  `by_cause` (`cause` expired | model | other, `rebuilt`, `cost_usd`,
+  `events`: rebuilds over 20k tokens, `chats`),
   `analysis` (backend usageanalysis.py; Claude Code's own replies only,
   since the 5-hour window is Claude Code's: other tools' replies, an
   OpenCode chat on a Claude model included, are left out of every part;
@@ -1597,11 +1867,18 @@ moment. The golden root `testdata/usage/root` and its snapshots
   the newest series entry's (what one reading answered before);
   `accounts_n` counts the accounts, `models_n` the models the series'
   lines named (information only). A series other than the newest whose
-  every window passed its reset is left out. Within one window — the same series, window and
-  `resets_at` — the percentage never goes down (an idle session's status
-  line sends its last, older reading again), so a window holds its highest
-  reading of its newest `resets_at`, and `read_at` is when the 5-hour value
-  (else the weekly one) was read. A turn's `limit` is what the series of
+  every window passed its reset is left out. Claude Code: a window holds
+  the reading first shown last (its `seen`; a line written before `seen`
+  existed takes its session's previous own time when it repeats that
+  value, else its `at`) — a lower one too, and another `resets_at` too, as
+  after a limit reset that came before the stored reset time. A session's
+  repeat never displaces another session's line, it only refreshes its own
+  held one; an older line written late never wins. Not promised: two
+  different values first shown in the same second by two sessions —
+  either may show until the next fresh reading. Codex: within one window —
+  the same series, window and `resets_at` — the percentage never goes
+  down, so a window holds its highest reading of its newest `resets_at`.
+  `read_at` is when the 5-hour value (else the weekly one) was read. A turn's `limit` is what the series of
   the newest reading from 30 minutes before the turn to a minute after
   held then, by the same rule. With several accounts the #usage block
   prints one part per account and the page one group per account, newest
@@ -1635,6 +1912,24 @@ moment. The golden root `testdata/usage/root` and its snapshots
   /api/usage/insights/{id}/hide` hides one. `POST /api/usage/insights/clear`
   hides every message that is not pinned. An agent's request is refused;
   409 when `.usage/insights.json` cannot be read (nothing is changed).
+- `GET /api/usage/outcomes?project=<code|all>&range=today|7d|30d` defaults
+  to all projects and today. It returns `{as_of, days, tasks, started_before,
+  without_start}`. Each task whose first observed start falls in the range
+  appears once, including tasks still open. Task rows include dated status
+  events, counts of operator acceptances and reopenings, and models observed
+  on turns linked to that task. `elapsed_seconds` runs from the start to the
+  first operator acceptance, or to `as_of` if none was recorded.
+  `started_before` counts earlier starts and `without_start` counts tasks
+  whose first start could not be established.
+- `GET /api/usage/subscriptions` returns `{prices: [...]}` from the local
+  subscription history. Each row has a tool, account, plan, decimal amount
+  as a string, three-letter currency code, period (`week`, `month`, or
+  `year`), and an `effective_from` date.
+- `POST /api/usage/subscriptions` saves terms from the operator's Usage
+  page and returns the updated history. Send `{terms, previous}` with the
+  row last read for the same tool, account and date, or null for a new
+  date. Repeating a successful save is safe. A conflicting edit or unreadable
+  history returns 409. Prices are stored in `.usage/subscription-prices.json`.
 - `GET /api/usage/prices/material` — `{models_used, prices_now, as_of,
   pages, instructions}`: what an update of the API prices is written from
   (MCP `usage_prices_material`, the command #usage-price).
@@ -1696,17 +1991,61 @@ Every route refuses a foreign `Origin` or a cross-site request.
   passes it to the socket), `tmux`, `supported` (false only on Windows
   without the pywinpty package; the other routes then answer 501 saying what
   to install), `windows` (true on Windows: plain terminals only), and the
-  settings: `keep`, `launch`, `agent`, `font_size`, and the `projects` a
+  settings: `keep`, `launch`, `agent`, `font_size`, `max_sessions`, and the `projects` a
   terminal may open in.
 - `GET /api/terminal/sessions?project=` — every terminal: `id`, `label`,
   `kind` (shell · resume · start), `project`, `cwd`, `command`,
   `agent_id` (the agent the capture hook saw started in it), `task_id`, and
   its `state` — shell · working · waiting (an agent done answering: your
-  turn) · running (another program, quiet) · ended — with the foreground `program`; `counts` by state.
+  turn) · running (another program, quiet) · ended · asleep · unknown (the
+  foreground could not be observed). The foreground name is in `program`,
+  and `counts` totals the known states.
+  For up to five seconds after this server opens a plain terminal, a display
+  read of a verified live PTY with no foreground observation may include
+  `starting: true` alongside `state: "unknown"`. The label disappears when
+  the foreground is observed or the deadline expires. Pass `fresh=true`
+  for an action to bypass display caches and get the state without the label.
+- `GET /api/terminal/resume/{agent_id}` — the folder where this chat would
+  resume, the `command` it would run there (to the operator's pages only),
+  and its `resume_revision`.
+  The terminal confirmation sends `cwd` and `resume_revision`
+  as `expected_cwd` and `resume_revision` when opening. A changed chat
+  or destination returns 409. The shell checks the physical folder before
+  running the command. Simultaneous resume requests for one chat reuse one
+  terminal. A path containing a control character or line break returns 422.
 - `POST /api/terminal/sessions` — open one: `kind`, `project`, and `cwd` ·
   `command` (shell), `agent` (resume: its chat's resume command, reused
   when already open), `task_id` (start: the agent of setting
   `terminal.agent` with the task as its first message). The operator's.
+  At `terminal.max_sessions` (default 36, range 1–256, 0 for unlimited), returns 429 with
+  `detail`, `count`, `limit`, `maximum`, `requested` (label, project and
+  kind), and `sessions` in activity order.
+  Each session has its project, agent id, creation time and last activity
+  (Unix seconds or null), plus `attached` and `running`. The
+  `attachment_known` and `foreground_known` flags indicate whether the
+  attachment and foreground program checks answered.
+- `GET /api/terminal/limit` — the live count, limit, terminal process-tree
+  RSS in bytes (total, available and used RAM with totals by agent kind),
+  plus the live sessions with last attach, activity index, and RSS. An
+  unreadable host memory sample leaves total and available RAM null.
+- `GET /api/terminal/sessions/{sid}/excerpts` — the first and last captured
+  operator messages or tmux history lines. Returns `kind`, `first`, and `last`.
+  Both reads leave the session and its history untouched.
+- `GET /api/terminal/drafts` — `{drafts}` lists saved drafts by `id` (terminal ID)
+  and `agent_id`. A draft can remain after its terminal closes.
+- `GET /api/terminal/drafts/{sid}` — `{text}` gives the saved draft verbatim.
+- `POST /api/terminal/drafts/{sid}/restore` — put the saved text back into a
+  verified idle tmux composer. Returns `{restored: true}` after confirmation,
+  or `409` with the saved copy available for recovery. All three routes
+  require the operator's page and send `Cache-Control: no-store`.
+- `GET /api/terminal/sessions/{sid}/input-line` — the line the cursor stands
+  on (`line`), the cursor's column (`x`), `wrapped` (that line continues the
+  one above: a long input wrapped), and `idle_shell`: the pane's shell
+  process has no child (no command, script, server or background job).
+  `readable` is false for a plain (non-tmux) terminal. Operator pages only;
+  reads only. «Close unneeded» calls a terminal empty only from these. The
+  terminal list also carries `idle_shell` for a shell at its prompt, from one
+  scan of the process table per listing.
 - `POST /api/terminal/sessions/{sid}/type` — `{text, enter}`: type into it.
 - `GET /api/terminal/sessions/{sid}/pos` — where the pane stands in its
   history: `history`, `scroll`, `rows`, `cursor`. The page anchors a
@@ -1718,6 +2057,13 @@ Every route refuses a foreign `Origin` or a cross-site request.
   ids. At most 20 000 lines (`truncated` says when). `{mode: "selection"}`
   asks tmux to send its active selection as an explicit clipboard copy.
   It returns `copied: false` when there is no selection. tmux only.
+- `POST /api/terminal/sessions/{sid}/diagnostics` — operator cookie required.
+  Takes the browser snapshot (`capturedAt`, `xterm`, `dom`, `scrollLayer`).
+  Saves it with the current pane, PTY sizes and ANSI screen under
+  `diagnostics/` in the data folder. Returns the local file `path` and
+  `owner_only`. On Windows the file inherits the folder's permissions.
+  The top-level `diagnostics` name is reserved in any letter case. Backups
+  omit it, and restoring an archive keeps the local folder.
 - `POST /api/terminal/sessions/{sid}/open` — `{path, line?, col?}`: open a
   path the terminal printed in the operator's editor (Settings › Terminal ›
   Open printed paths in; `auto` takes the first installed). A relative path
@@ -1727,21 +2073,50 @@ Every route refuses a foreign `Origin` or a cross-site request.
   copy mode; answers the new position.
 - `POST /api/terminal/sessions/{sid}/rename` — `{label}`.
 - `POST /api/terminal/sessions/{sid}/close` — end it (tmux too).
+  When supplied, `expected` contains `{state, program, agent_id, idle_shell}` from a fresh
+  read. A mismatch returns 409 and leaves the terminal open.
+  Closing an ended tmux tab this way requires evidence that its panes ended or its session is gone.
+  When `from_limit: true`, an active terminal or one whose state could
+  not be checked requires `confirmed: true`. Without confirmation the
+  route returns 409.
 - `POST /api/terminal/sessions/{sid}/sleep` — stop what runs in it and keep
   its row (`state: asleep`, `wake`: what it will run): a chat's agent is
   resumed on waking, a server (`role: server`) runs its command again, a
-  plain shell comes back empty.
+  plain shell comes back empty. Its profile can change its working folder.
+  A confirmed wake of an empty tmux shell reports `observed_cwd` when it
+  can read the live pane. A confirmed agent command checks its physical
+  working folder before it runs.
+- `POST /api/terminal/sessions/{sid}/resume-agent` resumes the tab’s
+  `remembered_agent` directly in tmux. Send `{actor: "operator", agent}`.
+  The route waits briefly for a starting login shell to become observable.
+  An occupied or unverified pane, a running agent, or a changed owner
+  returns 409. A successful launch
+  returns `{status: "restored" | "waiting", reason}` after checking the pane.
 - `POST /api/terminal/sessions/{sid}/wake` — bring it back under the same id.
+  The agent menu sends `expected_agent` and the sleeping row's `wake_revision`
+  and resolved `wake_cwd` (as `expected_cwd`). A changed owner, wake command
+  or folder returns 409.
   With `{shell: true}`, open an ended terminal with an empty shell and keep its
   original command for a later wake. A sleeping terminal refuses this mode with
   409. `GET …/state` advertises support as `open_shell`.
   A terminal's `role` is `chat`, `server` or `shell` (sent on opening, else
   worked out from its kind).
+- `GET /api/terminal/services` — the Codex control socket and saved
+  server-role tabs. Each item has `id`, `label`, `kind` (`codex` or `server`),
+  `state` (`up` or `down`) and a `reason` code. The socket item reports
+  `terminal_fallback` when delivery can try a supported live tab. The check
+  opens a WebSocket over the existing Unix socket and starts no processes.
+  A server tab reports whether a service process is running in its foreground process group.
+  A failed restore can include `error`.
 - `GET /api/terminal/restore` — `needed` and the `sessions` that ended
   without being closed or put to sleep because their tmux server is gone (a
   restart of the computer), each with the `wake` command it would run.
   `POST /api/terminal/restore` — `{ids?}`: bring them back; `results` holds
-  `id`, `label`, `ok`, `error`, `command` per terminal.
+  `id`, `label`, `ok`, `status`, `error`, `command` per terminal. A lost
+  server tab runs its saved command in the same directory without a shell
+  startup profile. A verified process reports `restored`; an exited
+  command reports `failed` and stays available to retry. After verification,
+  Restore requires confirmation from tmux before reporting that a tab stopped.
 - `GET /api/terminal/groups` — custom workspaces and tab groups: `id`, `name`,
   `color` (1–8), and `project` for groups inside a project.
   `POST /api/terminal/groups` `{name, color?, project?, tabs?}` makes one.
@@ -1771,19 +2146,60 @@ Every route refuses a foreign `Origin` or a cross-site request.
   `commits` — the chat's repository, signed `Agent:` by it, or unsigned and
   naming one of its tasks or listed in its own turn stamps —, `tasks` — its
   tasks moved to done —, `tokens` — the main agent's new input + output; the
-  tab's six dots, tk_d2e11125).
+  tab's six dots, tk_d2e11125). A background worker refreshes `rhythm`.
+  The field is absent until its first result and the previous result
+  stays visible while a refresh is running.
 - `GET /api/terminal/agents` — `agents: {claude, codex, opencode}`: which of
   them this computer has (the "+" menu offers only those).
 - `GET /api/terminal/resumable?project=` — `chats`: the newest chats of the
   project (at most 12) that a terminal can resume and no open terminal
   holds: `agent_id`, `name`, `tool`, `last_active`.
+- `GET /api/terminal/project-agents?project=` — the window's «Agents» tab
+  (tk_9eaeace2): `days` (14) and `agents`, every chat of the project,
+  helpers left out, newest first: `agent_id`, `name` (a Codex chat's is its
+  latest thread name in `$CODEX_HOME/session_index.jsonl`; `""` when
+  none is known), `tool`, `resumable`
+  (its tool and session are recorded; a Codex chat with no `terminal` in
+  its meta still is), `last_active` (epoch seconds or `null`), `turns_7d`,
+  `times` — the epoch seconds of the operator's turns of the last `days`
+  days, oldest first, from the derived `turn_prints` table. The page
+  computes its activity index from them. Operator pages only; read-only.
+- `GET /api/terminal/project-agents/{agent_id}/preview` — `first`, `last`
+  (each at most 3 messages: `turn`, `at`, `role` `user`/`agent`, `text`
+  clipped to 600 characters) and `more`: the chat's first and last
+  messages, read from the two ends of its chat.md only, each byte once, at
+  most 8 MiB in all. `last` is never empty while the chat has a message
+  `first` does not show: when the end is all pings they stand in, and when
+  the last message alone is longer than the window its end stands in with
+  `role` `""`, `turn` `null` and text starting with «…». 404 for an
+  unknown agent. Operator pages only; read-only.
 - `GET /api/terminal/branch/{agent_id}` — `command`, `project`, `cwd`,
   `name`: the command that opens a copy of the chat from where it stands
   (`claude -r <session> --fork-session`, `codex fork <session>`); 422 for a
   tool that cannot.
 - `WS /ws/terminal/{id}?token=&project=&cols=&rows=` — the screen. Not an
   HTTP route and not in the OpenAPI document. Closed with 4000 when the
-  terminal ended, 4500 when its shell did not start (the reason says why).
+  terminal ended, 4500 when its shell did not start (the reason says why),
+  or 1011 when a data frame could not be written to the PTY in full.
+
+Add `input_ready=1` to receive a text frame `{"type":"terminal-ready"}`
+after the server authenticates and attaches that socket. PTY output stays
+binary. The page pauses typing and pasting until attachment is confirmed.
+An older server confirms attachment by sending its first PTY output. If
+that terminal stays quiet, the page keeps input paused and suggests
+restarting SP. Input attempted during the pause is neither counted nor sent.
+
+On one open, healthy socket, accepted input frames reach the PTY in
+order. Automatic delivery gives them priority and skips submission while
+the operator has pending input. Across simultaneous views, including an
+HTTP `/type` request and a WebSocket, either writer may go first.
+
+A socket close, a dying view or a server restart can lose input in
+flight, as with a plain terminal. The server tries each frame only on
+its original view and keeps it in memory for that attempt. This applies
+to Enter too. A failed or uncertain PTY write is logged without the
+contents of the frame. An uncertain write may have typed part of the
+frame.
 
 The terminal log (`backend/termlog.py`): how the terminal works, for
 finding its bugs and slowdowns. Counts, sizes and times only — never what
@@ -1922,3 +2338,17 @@ Checked against /openapi.json on 2026-11-20: 391 routes, 0 missing, 0 stale.
 Re-run it with `backend/.venv/bin/python scripts/check_api_doc.py`. The 391
 is route shapes: `/api/tasks/{item_id}` and `/api/tasks/{task_id}` are one
 shape, as are `/api/prompts/{item_id}` and `/api/prompts/{key}`.
+
+### Agent roles
+
+The installation-wide Settings switch **Multi-agent development** defaults to off.
+With it enabled, an operator session can post `{"to":"<chat ID>","role":"task-manager"}`
+with `POST /api/roles/assign`. Assignment binds the full captured session reference to the chat and project. An operator can assign the role again to bind an older assignment that predates session references. A null role removes the assignment. The addressed notice
+refers the recipient to the `my_role` MCP tool. The translator resolves the caller through `whoami`, as it does for
+`write_entry` and `message`, and posts the stamped agent ID and home project
+with `POST /api/roles/current` on the MCP path. The assignment must match both.
+Built-in role cards are public product text. This local trust model assumes
+processes on the machine respect MCP identity stamping (tk_f72ff4c0). An unassigned chat
+or a disabled installation receives an empty object.
+
+The tool list reflects the setting when the MCP session opens. Each call checks the current setting, including calls from an already open session. Claude Code and Codex read the current role again when the chat resumes or its context is compacted. This works even when the MCP session opened with the switch off. The hook checks the project, chat and captured session before returning the role text. Role re-delivery for the Cursor and OpenCode adapters is outside this stage.

@@ -230,3 +230,42 @@ def test_every_row_of_the_page_can_be_shown_in_dollars(golden: tuple[TestClient,
     rows = [got["totals"], *got["by_tool"], *[m for t in got["by_tool"] for m in t["models"]], *got["chats"], *got["tasks"]]
     for row in rows:
         assert set(row["cost"]) == {"new", "rebuilt", "warm", "output", "helpers"} and "cost_usd" in row
+
+def test_outcomes_choose_first_start_including_cards_without_usage(golden) -> None:
+    client, root = golden
+    with (root / "task_events.csv").open("a", encoding="utf-8") as f:
+        f.write("ev_s,tk_gold_a,2026-10-31T08:00:00,operator,started,,#now\n")
+        f.write("ev_o,tk_side_c,2026-11-01T08:00:00,operator,status,todo,doing\n")
+        f.write("ev_r,tk_gold_b,2026-11-01T14:31:00,operator,status,done,doing\n")
+        f.write("ev_a,tk_gold_b,2026-11-01T14:32:00,operator,status,doing,done\n")
+    client.app.state.store.rebuild()
+    data = client.get("/api/usage/outcomes?range=today").json()
+    by_id = {t["id"]: t for t in data["tasks"]}
+    assert data["started_before"] == 1
+    assert set(by_id) == {"tk_gold_b", "tk_side_c"}
+    card = by_id["tk_gold_b"]
+    assert card["acceptances"] == 2 and card["reopenings"] == 1
+    assert card["first_accepted_at"] == "2026-11-01T14:30:30"
+    assert card["models"]
+    assert by_id["tk_side_c"]["acceptances"] == 0 and by_id["tk_side_c"]["models"] == []
+    scoped = client.get("/api/usage/outcomes?range=today&project=GOLD").json()
+    assert [t["id"] for t in scoped["tasks"]] == ["tk_gold_b"]
+
+
+def test_outcomes_exclude_future_and_agent_evidence(golden) -> None:
+    client, root = golden
+    with (root / "task_events.csv").open("a", encoding="utf-8") as f:
+        f.write("ev_agent,tk_gold_b,2026-11-01T14:31:00,cx-agent,status,done,doing\n")
+    with (root / "done.csv").open("a", encoding="utf-8") as f:
+        f.write("dn_future,tk_gold_a,GOLD,cc-golden,,4,4,2026-11-02T10:00:00,,moved,doing,#done\n")
+    client.app.state.store.rebuild()
+    url = "/api/usage/outcomes?range=today&project=GOLD"
+    row = client.get(url).json()["tasks"][0]
+    assert row["id"] == "tk_gold_b" and row["reopenings"] == 0
+    assert row["linked_turns"] >= 1  # the future receipt does not make turn 4 ambiguous
+    usage = root / "projects/GOLD/chats/cc-golden/usage.jsonl"
+    with usage.open("a", encoding="utf-8") as f:
+        for turn in (4, 6):
+            f.write(json.dumps({"turn": turn, "at": "2026-11-02T10:00:00", "id": f"future{turn}",
+                                "tool": "codex", "model": "future-model", "new": 1, "output": 1}) + "\n")
+    assert "future-model" not in client.get(url).json()["tasks"][0]["models"]

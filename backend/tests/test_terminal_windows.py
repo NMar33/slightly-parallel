@@ -19,7 +19,9 @@ import os
 import queue
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -55,6 +57,25 @@ def test_a_windows_terminal_runs_powershell_7_then_windows_powershell_then_cmd()
     assert termlib.windows_shell(_which(), env={"ComSpec": r"C:\Windows\system32\cmd.exe"}) == \
         [r"C:\Windows\system32\cmd.exe", "/K", "chcp 65001>nul"]
     assert termlib.windows_shell(_which(), env={})[0] == "cmd.exe"
+
+
+@pytest.mark.parametrize(("program", "state", "reason"), [
+    ("python", "up", "process_running"),
+    ("pwsh", "down", "process_stopped"),
+    ("", "down", "process_stopped"),
+])
+def test_windows_plain_service_status_uses_its_conpty_foreground(client, data_root, monkeypatch, program, state, reason):
+    sid = "taaaa1111"
+    termlib.put(data_root, {"id": sid, "backend": "plain", "role": "server"})
+    monkeypatch.setattr(client.app.state.terminal_hub, "_plain_snapshot",
+                        lambda _: ({sid: {"fg": program, "pid": 2345}}, set()))
+    monkeypatch.setattr(termlib, "WINDOWS", True)
+    monkeypatch.setattr(termlib, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(terminal.codexdelivery, "control_status", lambda: ("down", "socket_unsupported", False))
+    response = client.get("/api/terminal/services")
+    assert response.status_code == 200, response.text
+    service = next(row for row in response.json()["services"] if row["id"] == sid)
+    assert (service["state"], service["reason"]) == (state, reason)
 
 
 def test_a_shell_is_known_by_its_program_name() -> None:
@@ -151,17 +172,48 @@ def test_windows_never_uses_tmux_even_with_one_on_the_path(monkeypatch) -> None:
     assert termlib.lost([{"id": "a", "state": "ended", "backend": "plain", "server": "1"}], "") == []
 
 
-def test_the_program_in_a_plain_windows_terminal_comes_from_its_process_tree() -> None:
+def test_the_program_in_a_plain_windows_terminal_comes_from_its_process_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """No foreground process group on Windows: the newest process at the
     bottom of the shell's tree. Run here on real processes (psutil)."""
+    ready = tmp_path / "leaf-ready"
+    child_code = (
+        "import os, pathlib, sys, time; "
+        "time.sleep(1); pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)"
+    )
     code = ("import subprocess, sys, time; "
-            "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); time.sleep(30)")
-    shell = subprocess.Popen([sys.executable, "-c", code])
+            "subprocess.Popen([sys.executable, '-c', *sys.argv[1:]]); time.sleep(30)")
+    shell = subprocess.Popen([sys.executable, "-c", code, child_code, str(ready)])
+    process_name = psutil.Process.name
+
+    def name(process: psutil.Process) -> str:
+        # Both processes use the same interpreter. Give the outer process
+        # its own name so finding it instead of the ready leaf fails the test.
+        if process.pid == shell.pid:
+            return "stand-shell"
+        # Reproduce macOS returning the loader name on the first lookup.
+        if process.ppid() == shell.pid and not ready.exists():
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), "the leaf did not finish starting"
+            return "bootstrap-python"
+        return process_name(process)
+
+    monkeypatch.setattr(psutil.Process, "name", name)
     try:
-        deadline = time.time() + 10
-        while not psutil.Process(shell.pid).children() and time.time() < deadline:
-            time.sleep(0.05)
-        child = psutil.Process(shell.pid).children()[0]
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            try:
+                leaf_pid = int(ready.read_text())
+                break
+            except (FileNotFoundError, ValueError):
+                time.sleep(0.05)
+        else:
+            pytest.fail("the leaf did not report its PID after starting")
+        assert leaf_pid in {child.pid for child in psutil.Process(shell.pid).children(recursive=True)}
+        child = psutil.Process(leaf_pid)
         want = os.path.basename(child.name())
         want = want[:-4] if want.lower().endswith(".exe") else want
         assert termlib.foreground_of_pid(shell.pid) == want
@@ -172,8 +224,8 @@ def test_the_program_in_a_plain_windows_terminal_comes_from_its_process_tree() -
         assert not alive or alive[0].status() == psutil.STATUS_ZOMBIE
     finally:
         if shell.poll() is None:
-            shell.kill()
-            shell.wait()
+            conpty.kill_tree(shell.pid)
+            shell.wait(timeout=10)
     assert termlib.foreground_of_pid(shell.pid) == ""
 
 
@@ -214,6 +266,7 @@ class FakePTY:
         self.out: queue.Queue[str] = queue.Queue()
         self.cancelled = False
         self.written: list[str] = []
+        self.previous_write_bytes = 0
         FakePTY.made.append(self)
 
     def spawn(self, appname, cmdline=None, cwd=None, env=None):
@@ -227,6 +280,11 @@ class FakePTY:
         return self.proc.pid
 
     def read(self, blocking=False):
+        if not blocking:
+            try:
+                return self.out.get_nowait()
+            except queue.Empty:
+                return ""
         while True:
             try:
                 return self.out.get(timeout=0.02)
@@ -244,7 +302,13 @@ class FakePTY:
         if "exit\r" in text:
             self.proc.kill()
             self.proc.wait()
-        return len(text)
+        count = len(text.encode("utf-8"))
+        if self.backend == 1:
+            return count
+        # pywinpty's asynchronous ConPTY may report the previous submission.
+        previous = self.previous_write_bytes
+        self.previous_write_bytes = count
+        return previous
 
     def set_size(self, cols, rows):
         self.size = (cols, rows)
@@ -278,8 +342,11 @@ def test_a_conpty_reads_writes_resizes_and_ends_with_its_whole_tree() -> None:
         assert fake.cmdline == '-NoLogo -EncodedCommand "a b"' and fake.cwd == "C:\\work"
         assert fake.env == "SP_TERMINAL=t1\0"
         assert "PS C:\\>" in _drain(con, "PS C:\\>")
-        con.write("echo ünï ✓\r".encode())
+        assert con.write("echo ünï ✓\r".encode()) == "written"
         assert "echo ünï ✓" in _drain(con, "✓")
+        assert con.write(b"x\r") == "written"
+        assert "x\r" in _drain(con, "x\r")
+
         con.resize(120, 40)
         assert "[size 120x40]" in _drain(con, "[size")
         assert con.alive() and con.foreground()
@@ -292,6 +359,107 @@ def test_a_conpty_reads_writes_resizes_and_ends_with_its_whole_tree() -> None:
             fake.proc.wait()
     con.release()
     assert con.read() == b""
+    assert con.write(b"not replayed\r") == "failed"
+
+
+def test_conpty_error_after_first_chunk_is_uncertain_and_never_resends(monkeypatch) -> None:
+    con = conpty.ConPty(["cmd.exe"], "", 80, 24, {}, module=FAKE)
+    fake = FakePTY.made[-1]
+    first_chunk = "x" * 8192
+    frame = first_chunk + "possible Enter\r"
+    attempts = []
+
+    def partial_then_error(text):
+        attempts.append(text)
+        fake.written.append(text[:8192])
+        raise FakeError("The input pipe stopped after one chunk")
+
+    try:
+        monkeypatch.setattr(fake, "write", partial_then_error)
+        assert con.write(frame.encode()) == "uncertain"
+        assert attempts == [frame] and fake.written == [first_chunk]
+    finally:
+        con.kill()
+        fake.proc.wait(timeout=10)
+
+
+def test_windows_session_reads_queued_output_in_fewer_chunks_without_losing_bytes(tmp_path: Path) -> None:
+    session = terminal.WinPtySession("batch", ["cmd.exe"], str(tmp_path), 80, 24, {}, module=FAKE)
+    fake = FakePTY.made[-1]
+    try:
+        assert session.read_chunk() == b"PS C:\\> "  # the prompt is sent even without a second read ready
+        fragments = [f"{i:04d}:✓ \x1b[32mhello\x1b[0m\r\n" for i in range(6000)]
+        for fragment in fragments:
+            fake.out.put_nowait(fragment)
+        fake.proc.kill()
+        fake.proc.wait(timeout=10)
+
+        chunks = list(iter(session.read_chunk, b""))
+        assert b"".join(chunks) == "".join(fragments).encode()
+        assert 1 < len(chunks) < len(fragments) // 100
+        assert all(len(chunk) <= 64 * 1024 for chunk in chunks)
+    finally:
+        session.close()
+
+
+def test_windows_session_coalesces_an_active_burst_and_flushes_after_idle(tmp_path: Path, monkeypatch) -> None:
+    session = terminal.WinPtySession("batch", ["cmd.exe"], str(tmp_path), 80, 24, {}, module=FAKE)
+    fake = FakePTY.made[-1]
+    now = 1.0
+    waits = []
+
+    def yield_to_producer(seconds):
+        waits.append(seconds)
+        fake.out.put_nowait("+line 2")
+        fake.out.put_nowait("+line 3")
+
+    monkeypatch.setattr(conpty, "time", SimpleNamespace(perf_counter=lambda: now, sleep=yield_to_producer))
+    try:
+        assert session.read_chunk() == b"PS C:\\> "
+        assert not waits
+
+        now += 0.001  # another small fragment in the same burst
+        fake.out.put_nowait("line 1")
+        assert session.read_chunk() == b"line 1+line 2+line 3"
+        assert len(waits) == 1
+
+        now += 1.0
+        fake.out.put_nowait("prompt>")
+        assert session.read_chunk() == b"prompt>"
+        assert len(waits) == 1
+    finally:
+        session.close()
+
+
+def test_windows_session_collects_more_fragments_at_bulk_output_rate(tmp_path: Path, monkeypatch) -> None:
+    session = terminal.WinPtySession("batch", ["cmd.exe"], str(tmp_path), 80, 24, {}, module=FAKE)
+    fake = FakePTY.made[-1]
+    now = 1.0
+    waits = []
+
+    def yield_to_producer(seconds):
+        waits.append(seconds)
+        if seconds >= 0.010:
+            fake.out.put_nowait("later fragment")
+
+    monkeypatch.setattr(conpty, "time", SimpleNamespace(perf_counter=lambda: now, sleep=yield_to_producer))
+    try:
+        bulk = "line ✓\r\n" * 500
+        fake.out.put_nowait(bulk)
+        assert session.read_chunk().endswith(bulk.encode())
+        assert not waits
+
+        now += 0.030  # still close to the previous bulk batch
+        fake.out.put_nowait("first fragment+")
+        assert session.read_chunk() == b"first fragment+later fragment"
+        assert len(waits) == 1
+
+        now += 1.0
+        fake.out.put_nowait("prompt>")
+        assert session.read_chunk() == b"prompt>"
+        assert len(waits) == 1
+    finally:
+        session.close()
 
 
 def test_a_conpty_whose_shell_exits_reads_to_the_end() -> None:
@@ -320,7 +488,7 @@ def test_a_read_error_while_the_shell_lives_is_retried(monkeypatch) -> None:
         fake.proc.wait(timeout=10)
 
 
-def test_without_conpty_the_older_backend_is_taken() -> None:
+def test_legacy_winpty_uses_the_synchronous_count(monkeypatch) -> None:
     class NoConPTY(FakePTY):
         def __init__(self, cols, rows, backend=None):
             if backend == 0:
@@ -328,9 +496,17 @@ def test_without_conpty_the_older_backend_is_taken() -> None:
             super().__init__(cols, rows, backend)
     con = conpty.ConPty(["cmd.exe"], "", 80, 24, {}, module=SimpleNamespace(PTY=NoConPTY, WinptyError=FakeError,
                                                                              Backend=FAKE.Backend))
-    assert FakePTY.made[-1].backend is None
-    con.kill()
-    FakePTY.made[-1].proc.wait(timeout=10)
+    fake = FakePTY.made[-1]
+    try:
+        assert fake.backend == FAKE.Backend.WinPTY
+        assert con.write("x✓".encode()) == "written"
+        monkeypatch.setattr(fake, "write", lambda _: 0)
+        assert con.write(b"keys\r") == "failed"
+        monkeypatch.setattr(fake, "write", lambda _: 2)
+        assert con.write(b"keys\r") == "uncertain"
+    finally:
+        con.kill()
+        fake.proc.wait(timeout=10)
 
 
 def test_without_pywinpty_the_terminal_says_what_to_install(tmp_path: Path, monkeypatch) -> None:
@@ -387,6 +563,52 @@ def _until(ws: WebSocketTestSession, want: bytes, timeout: float = 8.0) -> bytes
 
 def _row(c, sid: str) -> dict:
     return next(x for x in c.get("/api/terminal/sessions").json()["sessions"] if x["id"] == sid)
+
+
+def test_quiet_terminal_confirms_each_opted_in_view_only_after_attach(plain, monkeypatch) -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    class QuietPTY(FakePTY):
+        def spawn(self, *args, **kwargs):
+            spawned = super().spawn(*args, **kwargs)
+            self.out.get_nowait()
+            return spawned
+
+        def set_size(self, cols, rows):
+            self.size = (cols, rows)
+
+    c, _, _ = plain
+    monkeypatch.setattr(termlib, "WINDOWS", True)
+    monkeypatch.setattr(termlib, "windows_shell", lambda *a, **k: [r"C:\pwsh\pwsh.exe", "-NoLogo"])
+    module = SimpleNamespace(PTY=QuietPTY, WinptyError=FakeError, Backend=FAKE.Backend)
+    monkeypatch.setattr(terminal, "open_pty", lambda sid, argv, cwd, cols, rows, env:
+                        terminal.WinPtySession(sid, argv, cwd, cols, rows, env, module=module))
+    token = c.get("/api/terminal/state").json()["token"]
+    sid = c.post("/api/terminal/sessions", json={"kind": "shell", "project": "alpha"}).json()["session"]["id"]
+    path = f"/ws/terminal/{sid}?token={token}"
+
+    async def first_frame(view):
+        with move_on_after(2):
+            return await view._send_rx.receive()
+        return None
+
+    with c.websocket_connect(path) as legacy:
+        with c.websocket_connect(path + "&input_ready=1") as first:
+            assert first.portal.call(first_frame, first) == {
+                "type": "websocket.send", "text": '{"type":"terminal-ready"}',
+            }
+            with c.websocket_connect(path + "&input_ready=1") as second:
+                assert second.portal.call(first_frame, second) == {
+                    "type": "websocket.send", "text": '{"type":"terminal-ready"}',
+                }
+                first.send_json({"type": "input", "data": "once", "typed": True})
+                assert b"once" in _until(legacy, b"once")
+                assert b"once" in _until(second, b"once")
+    with pytest.raises(WebSocketDisconnect) as refused:
+        with c.websocket_connect(f"/ws/terminal/{sid}?token=wrong&input_ready=1") as view:
+            view.receive_json()
+    assert refused.value.code == 4401
+    assert c.post(f"/api/terminal/sessions/{sid}/close", json={}).status_code == 200
 
 
 def test_the_windows_path_through_the_routes(plain, monkeypatch) -> None:
@@ -651,28 +873,132 @@ def test_closing_twenty_windows_terminals_never_stalls_the_server(plain, monkeyp
     """The Windows bench closed 20 terminals and the server answered nothing
     for an hour: a pseudo console's close waited for its host on the event loop."""
     c, _, _ = plain
+    allow_drop = threading.Event()
+    drops: queue.Queue[tuple[int, bool]] = queue.Queue()
+    caller = threading.local()
+    release = conpty.ConPty.release
+
+    def mark_release(self):
+        caller.releasing = True
+        try:
+            release(self)
+        finally:
+            caller.releasing = False
+
+    class WaitingPTY(HostPTY):
+        def __del__(self):
+            inline = getattr(caller, "releasing", False)
+            drops.put((self.host.pid, inline))
+            # Report an inline drop without hanging the request on the fixture.
+            if not inline:
+                allow_drop.wait()
+
+    module = SimpleNamespace(PTY=WaitingPTY, WinptyError=FakeError, Backend=FAKE.Backend)
+    monkeypatch.setattr(conpty.ConPty, "release", mark_release)
     monkeypatch.setattr(termlib, "WINDOWS", True)
     monkeypatch.setattr(termlib, "windows_shell", lambda *a, **k: [r"C:\pwsh\pwsh.exe", "-NoLogo"])
     monkeypatch.setattr(terminal, "open_pty", lambda sid, argv, cwd, cols, rows, env:
-                        terminal.WinPtySession(sid, argv, cwd, cols, rows, env, module=HOSTED))
+                        terminal.WinPtySession(sid, argv, cwd, cols, rows, env, module=module))
+
+    def close_and_list(sid):
+        assert c.post(f"/api/terminal/sessions/{sid}/close", json={}).status_code == 200
+        listed = c.get("/api/terminal/sessions")
+        assert listed.status_code == 200
+        return listed.json()["sessions"]
+
     HostPTY.made_procs.clear()
-    ids = [c.post("/api/terminal/sessions", json={"kind": "shell", "project": "alpha"}).json()["session"]["id"]
-           for _ in range(20)]
-    procs = list(HostPTY.made_procs)
-    assert len(procs) == 20
-    try:
-        t0 = time.time()
-        for sid in ids:
-            assert c.post(f"/api/terminal/sessions/{sid}/close", json={}).status_code == 200
-            assert c.get("/api/terminal/sessions").status_code == 200
-        assert time.time() - t0 < 15
-        for proc, host in procs:
-            host.wait(timeout=10)
-            proc.wait(timeout=10)
-        assert c.get("/api/terminal/sessions").json()["sessions"] == []
-    finally:
-        for proc, host in procs:
-            for p in (proc, host):
-                if p.poll() is None:
-                    p.kill()
-                    p.wait()
+    with ThreadPoolExecutor(max_workers=1) as client_thread:
+        try:
+            ids = [c.post("/api/terminal/sessions", json={"kind": "shell", "project": "alpha"}).json()["session"]["id"]
+                   for _ in range(20)]
+            procs = list(HostPTY.made_procs)
+            assert len(procs) == 20
+            for sid in ids:
+                # If the server waits for a drop, release the fake in finally
+                # before joining the client thread.
+                try:
+                    remaining = client_thread.submit(close_and_list, sid).result(timeout=15)
+                except TimeoutError:
+                    pytest.fail(f"close or list stalled while dropping terminal {sid}")
+            assert remaining == []
+            for proc, host in procs:
+                host.wait(timeout=10)
+                proc.wait(timeout=10)
+            assert dict(drops.get(timeout=10) for _ in procs) == {
+                host.pid: False for _, host in procs
+            }
+        finally:
+            allow_drop.set()
+            for proc, host in HostPTY.made_procs:
+                for p in (proc, host):
+                    if p.poll() is None:
+                        p.kill()
+                        p.wait()
+
+
+def test_windows_limit_reads_one_process_snapshot_for_a_plain_terminal(plain, monkeypatch):
+    c, _, _ = plain
+    monkeypatch.setattr(termlib, "WINDOWS", True)
+    monkeypatch.setattr(terminal, "open_pty", lambda sid, argv, cwd, cols, rows, env:
+                        terminal.WinPtySession(sid, argv, cwd, cols, rows, env, module=FAKE))
+    sid = c.post("/api/terminal/sessions", json={"kind": "shell", "project": "alpha"}).json()["session"]["id"]
+    scans = 0
+    snapshot = psutil._ppid_map  # Same platform-specific entry point as _process_parents.
+
+    def counted():
+        nonlocal scans
+        scans += 1
+        return snapshot()
+
+    monkeypatch.setattr(psutil, "_ppid_map", counted)
+    result = c.get("/api/terminal/limit")
+    assert result.status_code == 200
+    assert any(row["id"] == sid for row in result.json()["sessions"])
+    assert scans == 1
+
+
+def test_reconnected_plain_terminal_returns_resources_after_close(plain):
+    import asyncio
+    import gc
+
+    import psutil
+
+    client, _, _ = plain
+    token = client.get("/api/terminal/state").json()["token"]
+    process = psutil.Process()
+    descriptors = process.num_handles if os.name == "nt" else process.num_fds
+
+    async def tasks():
+        return len(asyncio.all_tasks())
+
+    def counts():
+        gc.collect()
+        return (sum(t.name.startswith("pty_") for t in threading.enumerate()),
+                descriptors(), client.portal.call(tasks))
+
+    def cycle():
+        response = client.post("/api/terminal/sessions", json={"kind": "shell", "project": "alpha"})
+        assert response.is_success, response.text
+        sid = response.json()["session"]["id"]
+        try:
+            for visit in range(2):
+                with client.websocket_connect(f"/ws/terminal/{sid}?token={token}") as ws:
+                    command = f"echo budget-round-{visit}\r"
+                    ws.send_text(json.dumps({"type": "input", "data": command, "typed": True}))
+                    assert f"budget-round-{visit}".encode() in _until(ws, f"budget-round-{visit}".encode())
+        finally:
+            assert client.post(f"/api/terminal/sessions/{sid}/close", json={}).is_success
+
+    before_readers = sum(t.name.startswith("pty_") for t in threading.enumerate())
+    cycle()
+    _, warm_descriptors, warm_tasks = counts()
+    baseline = before_readers, warm_descriptors, warm_tasks
+    for _ in range(4):
+        cycle()
+    deadline = time.monotonic() + 5
+    while True:
+        current = counts()
+        if all(now <= start for now, start in zip(current, baseline, strict=True)):
+            break
+        assert time.monotonic() < deadline, (current, baseline)
+        time.sleep(0.02)

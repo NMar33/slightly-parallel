@@ -16,7 +16,10 @@ for (const persistent of [false, true]) {
       return persistent || chunkRequests === 1 ? route.fulfill({ status: 404 }) : route.continue()
     })
 
-    await link.click()
+    // Keyboard activation avoids following the pointer as the About page lays out.
+    // The old document can show a crash screen while its reload is in flight.
+    await Promise.all([page.waitForEvent('domcontentloaded'), link.press('Enter')])
+    await expect(page).toHaveURL('/guide')
     if (persistent) {
       await expect(page.getByTestId('crash-screen')).toBeVisible()
     } else {

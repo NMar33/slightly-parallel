@@ -5,8 +5,8 @@
  * (./env), so a tick in one place shows everywhere.
  */
 
-import { useMemo, useState, type ReactNode } from 'react'
-import ReactMarkdown from 'react-markdown'
+import { useMemo, useState, type ReactNode, type SyntheticEvent } from 'react'
+import ReactMarkdown, { type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { createPortal } from 'react-dom'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
@@ -15,10 +15,12 @@ import { CopyButton } from '../../../components/CopyButton'
 import { ImageZoom } from '../../../components/ImageZoom'
 import { Button } from '../../../components/primitives/Button'
 import { LABEL } from '../../../components/ui'
+import { useTaskOpener } from '../../agents/parts'
 import { t, tn } from '../../../i18n/scope/notes'
 import { CommentSection, CommentThread, NoteComments } from './comments'
 import { isTicked, useMarks, useNoteEnv } from './env'
 import { blocksOf, ID_RE, type Block, type CheckItem, type Note, type Section } from './model'
+import { Contained, useSurfaceTaskOpener } from './taskOpener'
 
 /* ------------------------------------------------------------------ chips */
 
@@ -27,16 +29,43 @@ const STATUS_TONE: Record<string, string> = {
   dead: 'text-tertiary', draft: 'text-status-purple', major: 'text-status-amber', normal: 'text-tertiary',
 }
 
-/** tk_ / ep_ / dc_ / pu_ as a chip: the id, the live title, the status. */
+/** tk_ / ep_ / dc_ / pu_ as a chip: the id, the live title, the status. A tk_ chip opens its task window, as the board does. */
 export function IdChip({ id, full = false }: { id: string; full?: boolean }) {
   const e = useNoteEnv().entity(id)
-  return (
-    <span data-chip={id} title={e ? `${id} · ${e.title} · ${e.status}` : t('{id}: not found', { id })}
-      className={`inline-flex items-baseline gap-4 max-w-full align-baseline rounded-input border border-border-subtle bg-elevated px-4 text-11 font-mono leading-[18px] ${full ? 'flex-wrap' : 'whitespace-nowrap'}`}>
+  const body = (
+    <>
       <span className="text-tertiary">{id}</span>
       {e && <span className={`text-secondary font-sans text-12 ${full ? '' : 'truncate max-w-[260px]'}`}>{e.title}</span>}
       {e && <span className={`text-10 ${STATUS_TONE[e.status] ?? 'text-tertiary'}`}>{e.status}</span>}
-    </span>
+    </>
+  )
+  const title = e ? `${id} · ${e.title} · ${e.status}` : t('{id}: not found', { id })
+  const className = `inline-flex items-baseline gap-4 max-w-full align-baseline rounded-input border border-border-subtle bg-elevated px-4 text-11 font-mono leading-[18px] ${full ? 'flex-wrap' : 'whitespace-nowrap'}`
+  if (id.startsWith('tk_')) return <TaskChip id={id} project={e?.project ?? ''} title={title} className={className}>{body}</TaskChip>
+  return <span data-chip={id} title={title} className={className}>{body}</span>
+}
+
+/**
+ * The tk_ chip as a button. It asks the surface's one opener (./taskOpener),
+ * so the last chip clicked on a surface wins; outside a surface it keeps an
+ * opener of its own (useTaskOpener), whose window it draws itself.
+ */
+function TaskChip({ id, project, title, className, children }: { id: string; project: string; title: string; className: string; children: ReactNode }) {
+  const surface = useSurfaceTaskOpener()
+  const own = useTaskOpener(project)
+  const go = (ev: SyntheticEvent) => {
+    ev.preventDefault(); ev.stopPropagation()
+    if (surface) surface(id, project)
+    else own.open(id)
+  }
+  return (
+    <>
+      <span data-chip={id} title={title} role="button" tabIndex={0} className={`${className} cursor-pointer`}
+        onClick={go} onKeyDown={(ev) => { if (ev.key === 'Enter' || ev.key === ' ') go(ev) }}>
+        {children}
+      </span>
+      {own.modal && <Contained>{own.modal}</Contained>}
+    </>
   )
 }
 
@@ -54,9 +83,8 @@ export function NoteText({ text, density = 'read' }: { text: string; density?: D
   const p = density === 'read' ? 'text-14 text-primary leading-[1.65]' : 'text-13 text-secondary leading-relaxed'
   const src = useMemo(() => chipped(text), [text])
   const { Picture } = useNoteEnv()
-  return (
-    <div className="min-w-0 break-words">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} components={{
+  // One components object per density and Picture: a new one each render would remount every chip (and its opener) on any redraw.
+  const components = useMemo<Components>(() => ({
         p: ({ children }) => <p className={`${p} mb-10 last:mb-0`}>{children}</p>,
         strong: ({ children }) => <strong className="font-semibold text-primary">{children}</strong>,
         a: ({ href, children }) => href?.startsWith('#chip-')
@@ -75,7 +103,10 @@ export function NoteText({ text, density = 'read' }: { text: string; density?: D
         td: ({ children }) => <td className="border-b border-border-subtle px-8 py-4 align-top">{children}</td>,
         hr: () => <hr className="border-border-subtle my-12" />,
         img: ({ src, alt }) => <span className="block my-6 max-w-[640px]"><Zoomable shots={[{ src: String(src ?? ''), caption: String(alt ?? '') }]} at={0}><Picture src={String(src ?? '')} alt={String(alt ?? '')} /></Zoomable></span>,
-      }}>
+  }), [p, Picture])
+  return (
+    <div className="min-w-0 break-words">
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
         {src}
       </ReactMarkdown>
     </div>

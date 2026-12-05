@@ -64,3 +64,29 @@ def test_readers_see_whole_builds(tmp_path: Path) -> None:
         st.rebuild()
         assert st.query("SELECT COUNT(*) AS n FROM time_blocks")[0]["n"] >= 0
         assert st.query("SELECT COUNT(*) AS n FROM scans_mutual")[0]["n"] == 0
+
+
+def test_store_releases_staged_rows_after_materializing_sessions(tmp_path, monkeypatch):
+    import weakref
+    from tests.conftest import make_chat
+
+    class StagedRows(dict):
+        pass
+
+    staged = []
+    derive = ViewStore._derive
+
+    def track(store, agents):
+        rows = StagedRows(derive(store, agents))
+        staged.append(weakref.ref(rows))
+        return rows
+
+    monkeypatch.setattr(ViewStore, "_derive", track)
+    root = tmp_path / "data"
+    make_chat(root, "alpha", "cc-stage", [("2026-09-01T10:01:00", "question", "answer")])
+    store = ViewStore(root)
+    assert staged and all(ref() is None for ref in staged)
+    before = len(staged)
+    store.rebuild()
+    assert len(staged) == before
+    assert store.query_one("SELECT turns_n FROM sessions WHERE agent_id = ?", ("cc-stage",)) == {"turns_n": 1}

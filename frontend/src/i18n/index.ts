@@ -14,7 +14,7 @@
  * Dictionaries live per area under `i18n/ru/*.json`, so parallel work on two
  * areas never edits one file. They are not in the main bundle: main.tsx
  * loads them (`loadDictionaries`) only for a Russian interface, before the
- * app's modules load, and falls back to English (`setLang`) when they fail. Docs: docs/wording.ru.md.
+ * app's modules load, and falls back to English (`setLang`) when they fail. Docs: the locale dictionaries.
  */
 
 export type Lang = 'en' | 'ru'
@@ -31,9 +31,9 @@ export const DICTS: Record<string, Record<string, Entry>> = {}
 /** Fetch every Russian dictionary into DICTS (each is its own chunk). */
 export async function loadDictionaries(): Promise<void> {
   const loaded = await Promise.all(
-    Object.entries(files).map(async ([path, load]) => [path.replace(/^.*\/(\w+)\.json$/, '$1'), await load()] as const),
+    Object.entries(files).map(async ([path, load]) => [path.slice(path.lastIndexOf('/') + 1, -5).replace(/^preview-/, ''), await load()] as const),
   )
-  for (const [area, d] of loaded) DICTS[area] = d
+  for (const [area, d] of loaded) DICTS[area] = { ...DICTS[area], ...d }
 }
 
 function detect(): Lang {

@@ -43,7 +43,7 @@ export function useTaskCoreField(project: string, existingTask: TaskRow | null |
    *  picked, an existing one only when the pick changed. */
   const syncCores = async (taskIds: string[]) => {
     const [first, ...steps] = taskIds.filter(Boolean)
-    if (!first) return
+    if (!first) return true
     const same = cores.length === was.length && cores.every((c) => was.includes(c))
     // The task itself: a new one when any core is picked, an existing one
     // only when the pick changed. Steps made behind it are new: they take
@@ -52,16 +52,17 @@ export function useTaskCoreField(project: string, existingTask: TaskRow | null |
       ...((existingTask ? touched.current && !same : cores.length > 0) ? [first] : []),
       ...(cores.length > 0 ? steps : []),
     ]
-    if (ids.length === 0) return
+    if (ids.length === 0) return true
     const results = await Promise.all(ids.map((id) =>
       postJson(`/api/tasks/${encodeURIComponent(id)}/cores`, { cores, actor: OPERATOR_ACTOR }).then(() => true, () => false)))
     void qc.invalidateQueries({ queryKey: ['cores'] })
     void qc.invalidateQueries({ queryKey: ['core'] })
     if (results.includes(false)) {
       toast.error(t('The task is saved. Its core was not. Open the task and pick the core again.'))
-      return
+      return false
     }
     if (existingTask) setWas(cores)
+    return true
   }
   return { coreOptions: options, cores, setCores, syncCores }
 }

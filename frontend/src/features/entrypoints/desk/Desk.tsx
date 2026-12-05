@@ -23,6 +23,7 @@
  * the list or the shelves; a link to one unfolds it.
  */
 
+import { persistPref } from '../../../lib/uiPrefs'
 import { Fragment, useEffect, useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
 import { useLocation, useSearchParams } from 'react-router-dom'
 import { Archive, ChevronRight, DoorOpen, LayoutGrid, PanelLeft, Pencil, Search, X } from 'lucide-react'
@@ -77,7 +78,7 @@ function read(key: string): string | null {
   try { return localStorage.getItem(key) } catch { return null }
 }
 function keep(key: string, v: string) {
-  try { localStorage.setItem(key, v) } catch { /* private mode */ }
+  persistPref(key, v)
 }
 
 export function EntryPointsDesk({ project }: { project?: string } = {}) {

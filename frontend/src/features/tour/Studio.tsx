@@ -129,7 +129,7 @@ function BeatRow({
             />
           </div>
           {kindOf(beat) === 'slide' ? (
-            <Field label={tr('picture (an address this app serves, optional)')} value={beat.image ?? ''} onChange={(v) => set('image', v)} placeholder="/tour/qr-repo.png" />
+            <Field label={tr('picture (an address this app serves, optional)')} value={beat.image ?? ''} onChange={(v) => set('image', v)} placeholder="/app-icon.png" />
           ) : null}
           {kindOf(beat) === 'page' ? (<>
           <Field label={tr('page')} value={beat.page} onChange={(v) => set('page', v)} />

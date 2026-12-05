@@ -4,6 +4,9 @@ import { flushSync } from 'react-dom'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import type { WaitingMessage } from '../../../lib/waitingMessages'
+import type { Feed, WireNote } from '../../notes/page/data'
+import type { EvidenceItem, WorkFile } from '../../project/kanban/evidenceItems'
 import type { AquaSession, Group } from './model'
 
 // The live terminal is xterm on a socket: here a stub that says which terminal it is and types on request.
@@ -21,6 +24,7 @@ vi.mock('../../terminal/Screen', async () => {
     return (
       <>
         <button type="button" data-testid="screen" data-sid={sid} onClick={() => onInput?.('a')}>screen {sid}</button>
+        <textarea className="xterm-helper-textarea" data-testid="xterm-input" data-sid={sid} aria-hidden />
         <button type="button" data-testid="osc" onClick={() => onTitle?.('hbr-2611-18')}>osc</button>
       </>
     )
@@ -29,6 +33,7 @@ vi.mock('../../terminal/Screen', async () => {
 })
 
 import { TermApp } from './TermApp'
+import { readAgentTerminals } from './agentTerminals'
 
 let n = 0
 const row = (p: Partial<AquaSession>): AquaSession => ({
@@ -36,16 +41,43 @@ const row = (p: Partial<AquaSession>): AquaSession => ({
   created: `2026-11-16T10:${String(n).padStart(2, '0')}`, backend: 'tmux', state: 'working', program: 'claude', last_output: 0, ...p,
 })
 
+function noteOf(fields: Partial<WireNote>): WireNote {
+  return {
+    id: 'nt_abc01234', project: 'harbor', kind: 'report', task: 'tk_1234abcd', title: 'Report',
+    entrypoint: '', chat: 'cc-reporter', agent_id: 'cc-reporter',
+    created: '2026-11-16T10:00:00', updated: '2026-11-16T10:00:00', versions: 1, archived_at: '',
+    replaces: [], replaced_by: '', words: 10, body: '', images: [], ...fields,
+  }
+}
+
+function feedOf(note: WireNote, entities: Feed['entities'] = {}): Feed {
+  return { notes: [note], comments: [], marks: { ticks: {}, answers: {}, copied: {} }, entities, projects: ['harbor'] }
+}
+
 interface World {
   enabled?: boolean
+  readSessions?: () => Promise<Response>
+  rename?: (label: string) => Promise<Response>
   sessions: AquaSession[]
+  displayedSessions?: AquaSession[]
+  actionSessions?: AquaSession[]
   groups?: Group[] | null
+  restoreFailure?: boolean
+  services?: Array<{ id: string; label: string; kind: string; state: string; reason: string; terminal_fallback?: boolean }>
   restore?: { needed: number; sessions: Array<{ id: string; label: string }> } | null
   /** The time routes: absent (404) unless given. */
   time?: { running: unknown[]; project: Record<string, number>; total: number; totalAgent?: number; working?: string[] }
   /** GET /api/terminal/tabs: absent (404) unless given. */
   tabs?: Record<string, { title: string; agent_id: string; chat: Record<string, unknown> | null }>
   agentProfile?: Record<string, unknown>
+  reviewTasks?: Array<{ id: string; title: string; project: string; status: string; agent_done_by: string; agent_done_note: string; handover_note_id?: string }>
+  changeSleep?: (id: string, sleep: boolean) => Promise<Response>
+  sendMessage?: (body: { request_id?: string }) => Promise<Response>
+  noteFeed?: Feed
+  evidence?: { evidence: EvidenceItem[]; work: { commit_list: Array<{ sha: string; subject: string }>; files?: WorkFile[] } }
+  pingStatuses?: Record<string, unknown>
+  waitingMessages?: WaitingMessage[]
+  drafts?: Array<{ id: string; agent_id: string }>
 }
 let world: World
 const posts: Array<[string, unknown]> = []
@@ -60,6 +92,7 @@ beforeEach(() => {
   for (const k of Object.keys(made)) delete made[k]
   posts.length = 0
   localStorage.clear()
+  sessionStorage.clear()
   Object.defineProperty(window, 'innerWidth', { value: 1680, configurable: true })
   Object.defineProperty(window, 'innerHeight', { value: 1000, configurable: true })
   vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
@@ -67,7 +100,11 @@ beforeEach(() => {
     if (init?.method === 'POST') {
       const body = JSON.parse(String(init.body ?? '{}'))
       posts.push([path, body])
-      if (path === '/api/terminal/restore') return answer({ results: [{ id: 'r1', label: 'release-notes', ok: true }, { id: 'r2', label: 'api-limits', ok: false, error: 'the session id is gone' }] })
+      if (world.changeSleep && /\/(sleep|wake)$/.test(path)) return world.changeSleep(path.split('/')[4]!, path.endsWith('/sleep'))
+      if (path === '/api/messages' && world.sendMessage) return world.sendMessage(body)
+      if (path === '/api/terminal/restore' && world.restoreFailure) return answer({ detail: 'test server unavailable' }, 500)
+      if (path === '/api/terminal/restore') return answer({ results: [{ id: 'r1', label: 'release-notes', ok: true }, { id: 'r2', label: 'api-limits', ok: false, error: 'the session id is gone' },
+        { id: 'r3', label: 'trusted-folder', ok: false, status: 'waiting', error: 'waiting for a trust decision' }] })
       if (path === '/api/terminal/groups') {
         const group = { id: 'g9', name: body.name, color: body.color, project: body.project }
         world.groups?.push(group)
@@ -78,6 +115,13 @@ beforeEach(() => {
         session.group = body.group
         return answer({ session })
       }
+      if (path.endsWith('/rename')) {
+        if (world.rename) return world.rename(body.label)
+        const session = world.sessions.find((s) => s.id === path.split('/')[4])!
+        session.label = body.label
+        return answer({ session })
+      }
+      if (path.endsWith('/resume-agent')) return answer({ status: 'waiting', reason: 'Waiting for folder trust' })
       if (path.endsWith('/capture')) return answer({ text: '$ make test\n41 passed' })
       if (path.endsWith('/wake') && body.shell === true) {
         const id = path.split('/')[4]
@@ -86,16 +130,38 @@ beforeEach(() => {
       return answer({ ok: true })
     }
     if (path === '/api/terminal/state') {
-      return answer({ enabled: world.enabled ?? true, supported: true, token: 'tok', open_shell: true, font_size: 13, scrollback: 1000, editor: '', agent: 'claude', projects: { harbor: '/h', kelp: '/k', lumen: '/l' } })
+      return answer({ enabled: world.enabled ?? true, supported: true, tmux: true, token: 'tok', open_shell: true, font_size: 13, scrollback: 1000, editor: '', agent: 'claude', projects: { harbor: '/h', kelp: '/k', lumen: '/l' } })
     }
-    if (path === '/api/terminal/sessions') return answer({ sessions: world.sessions, counts: {} })
+    if (path === '/api/terminal/sessions' && world.readSessions) return world.readSessions()
+    if (path === '/api/agents/ping-status') return answer(world.pingStatuses ?? {})
+    if (path === '/api/messages/waiting' && world.waitingMessages) {
+      return answer({ total: world.waitingMessages.length, messages: world.waitingMessages })
+    }
+    if (path === '/api/terminal/services') return world.services ? answer({ services: world.services }) : answer({}, 404)
+    if (path === '/api/terminal/sessions') return answer({ sessions: world.displayedSessions ?? world.sessions, counts: {} })
+    if (path === '/api/terminal/sessions?fresh=true') return answer({ sessions: world.actionSessions ?? world.sessions })
     if (path === '/api/terminal/tabs') return world.tabs ? answer({ tabs: world.tabs }) : answer({ detail: 'Not Found' }, 404)
     if (path === '/api/terminal/agents') return answer({ agents: { claude: true, codex: true, opencode: false } })
-    if (path.startsWith('/api/terminal/resumable')) return answer({ chats: [{ agent_id: 'cc-old', name: 'old chat', tool: 'claude-code' }] })
+    if (path.startsWith('/api/terminal/project-agents?project=')) {
+      const now = Date.now() / 1000
+      return answer({ days: 14, agents: [
+        { agent_id: 'cc-old', name: 'old chat', tool: 'claude-code', resumable: true, last_active: now - 86400, turns_7d: 2, times: [now - 2 * 86400, now - 86400] },
+        { agent_id: 'cc-a', name: 'hbr', tool: 'claude-code', resumable: true, last_active: now - 60, turns_7d: 1, times: [now - 60] },
+      ] })
+    }
+    if (path === '/api/terminal/resume/cc-old') return answer({ cwd: '/h', resume_revision: 'rev1' })
     if (path.startsWith('/api/terminal/branch/')) return answer({ command: 'cd /h && claude -r ref --fork-session', project: 'harbor', name: 'x' })
     if (path === '/api/agents/codex-current/profile' && world.agentProfile) return answer(world.agentProfile)
+    if (path === '/api/tasks?review_queue=yes') {
+      return answer({ tasks: world.reviewTasks ?? [], total: world.reviewTasks?.length ?? 0 })
+    }
+    if (path.startsWith('/api/notes/feed')) return answer(world.noteFeed ?? { notes: [], comments: [], marks: { ticks: {}, answers: {}, copied: {} }, entities: {}, projects: [] })
+    if (path.match(/^\/api\/tasks\/tk_[0-9a-f]{8}\/evidence$/)) {
+      return answer(world.evidence ?? { evidence: [], work: { commit_list: [] } })
+    }
     if (path.startsWith('/api/tasks?project=')) return answer({ tasks: [{ id: 'tk_1', title: 'Fix the bill', status: 'todo' }, { id: 'tk_2', title: 'Old', status: 'done' }] })
     if (path === '/api/terminal/groups') return world.groups ? answer({ groups: world.groups }) : answer({ detail: 'Not Found' }, 404)
+    if (path === '/api/terminal/drafts') return answer({ drafts: world.drafts ?? [] })
     if (path === '/api/terminal/restore') return world.restore ? answer(world.restore) : answer({ detail: 'Not Found' }, 404)
     if (path.startsWith('/api/pins') || path.startsWith('/api/carries') || path.startsWith('/api/forks')) return answer({ items: [] })
     if (path.startsWith('/api/sessions')) return answer({ sessions: [] })
@@ -122,6 +188,15 @@ const key = (code: string, mods: { alt?: boolean; ctrl?: boolean; shift?: boolea
   fireEvent.keyDown(window, { code, key: code, altKey: !!mods.alt, ctrlKey: !!mods.ctrl, shiftKey: !!mods.shift })
 
 describe('SP Aqua at /term', () => {
+  it('announces keep-alive on the focusable tab only for enrolled chats', async () => {
+    world = { sessions: [row({ label: 'Enrolled', agent_id: 'cc-a' }), row({ label: 'Other', agent_id: 'cc-b' })], pingStatuses: { 'cc-a': { state: 'eligible', next_at: null } } }
+    page()
+    const tab = await screen.findByRole('tab', { name: /Enrolled.*Keep-alive enabled/ })
+    tab.focus()
+    expect(tab).toHaveFocus()
+    expect(screen.getByRole('tab', { name: /Other/ })).not.toHaveAccessibleName(/Keep-alive enabled/)
+  })
+
   it('says in one line how to turn the terminal on when it is off', async () => {
     world = { enabled: false, sessions: [] }
     page()
@@ -160,6 +235,188 @@ describe('SP Aqua at /term', () => {
     expect(screen.queryByTestId('screen')).toBeNull()
     expect(screen.getByText(/dusty is asleep/)).toBeTruthy()
     expect(screen.getByText(/dusty is asleep/).closest('.aqua-screen')).toBeTruthy()
+  })
+
+  it.each(['working', 'asleep', 'ended'] as const)('marks the rendered recipient tab when it is %s', async (state) => {
+    const recipient = row({ label: 'recipient', agent_id: 'cc-recipient', state, asleep: state === 'asleep' })
+    const unrelated = row({ label: 'unrelated', agent_id: 'cc-other' })
+    world = { sessions: [unrelated, recipient], waitingMessages: [
+      { id: 'msg_waiting', from_agent: 'cc-sender', to_agent: recipient.agent_id, sent_at: '2026-11-16T10:00:00', reason: 'inbox' },
+    ] }
+    page()
+    const tab = await screen.findByRole('tab', { name: /recipient/ })
+    expect(await within(tab).findByText('1 waiting')).toBeTruthy()
+    expect(within(screen.getByRole('tab', { name: /unrelated/ })).queryByText('1 waiting')).toBeNull()
+  })
+
+  it('keeps the failed terminal restore and its recoverable draft visible together', async () => {
+    const failed = row({ label: 'failed chat', state: 'ended', restore_status: 'failed',
+      restore_reason: 'The saved conversation is unavailable.', agent_id: 'cc-failed' })
+    world = { sessions: [failed], drafts: [{ id: failed.id, agent_id: failed.agent_id }] }
+    page()
+    fireEvent.click(await screen.findByRole('tab', { name: /failed chat/ }))
+    expect(await screen.findByRole('button', { name: 'Restore draft' })).toBeVisible()
+    expect(screen.getByText('The saved conversation is unavailable.', { selector: 'div[role="status"]' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Copy draft' })).toBeVisible()
+    expect(screen.queryByTestId('screen')).toBeNull()
+  })
+
+  it('shows how long a ping and a message have waited on the draft in their tab', async () => {
+    const recipient = row({ label: 'draft holder', agent_id: 'cc-recipient' })
+    const otherTab = row({ label: 'another tab', agent_id: recipient.agent_id })
+    const since = new Date(Date.now() - 125_000).toISOString()
+    world = { sessions: [recipient, otherTab], pingStatuses: {
+      [recipient.agent_id]: { state: 'waiting_draft', next_at: null, terminal_id: recipient.id, waiting_since: since },
+    }, waitingMessages: [
+      { id: 'msg_draft', from_agent: 'cc-sender', to_agent: recipient.agent_id, sent_at: since, reason: 'draft', age_seconds: 125 },
+    ] }
+    page()
+
+    const tab = await screen.findByRole('tab', { name: /draft holder/ })
+    expect(await within(tab).findByLabelText('Ping waiting · Your draft is in the input line · 2 min')).toBeVisible()
+    expect(within(tab).getByText('1 waiting')).toHaveAttribute('title', expect.stringContaining('2 min'))
+    expect(within(screen.getByRole('tab', { name: /another tab/ })).queryByLabelText(/Ping waiting/)).toBeNull()
+  })
+
+  it('opens Handovers as a third space and reads a legacy report without losing the terminal', async () => {
+    const shell = row({})
+    world = { sessions: [shell], reviewTasks: [
+      { id: 'tk_1234abcd', title: 'Pending result', project: 'harbor', status: 'doing',
+        agent_done_by: 'cc-reporter', agent_done_note: 'Older summary <plain text>' },
+      { id: 'tk_5678abcd', title: 'Second result', project: 'harbor', status: 'review',
+        agent_done_by: 'cc-other', agent_done_note: 'Second summary' },
+    ] }
+    page()
+    await screen.findByTestId('screen')
+    fireEvent.click(screen.getByRole('button', { name: 'Handovers' }))
+    expect(await screen.findByText('Older summary <plain text>')).toBeVisible()
+    expect(screen.getByTestId('screen')).not.toBeVisible()
+    fireEvent.keyDown(window, { key: 'j' })
+    expect(await screen.findByText('Second summary')).toBeVisible()
+    fireEvent.keyDown(window, { key: 'q' })
+    fireEvent.change(screen.getByRole('textbox', { name: 'Question for the agent' }), { target: { value: 'Which run?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send question' }))
+    await waitFor(() => expect(posts).toContainEqual(['/api/messages', { to: 'cc-other', text: 'Which run?', request_id: expect.any(String) }]))
+    expect(posts.some(([path]) => path.endsWith('/accept'))).toBe(false)
+    fireEvent.keyDown(window, { key: 'a' })
+    await waitFor(() => expect(posts).toContainEqual(['/api/tasks/tk_5678abcd/accept', {
+      actor: 'operator', status: 'review', report: { by: 'cc-other', at: '', note: 'Second summary', note_id: '', version: '' },
+    }]))
+    fireEvent.click(screen.getByRole('button', { name: 'Terminal' }))
+    expect(screen.getByTestId('screen')).toBeVisible()
+    expect(made[shell.id]).toBe(1)
+  })
+
+  it('retries one saved Handover question after a lost response and reload', async () => {
+    const records = new Set<string>()
+    const attempts: Array<string | undefined> = []
+    let lose!: () => void
+    world = { sessions: [], reviewTasks: [
+      { id: 'tk_1234abcd', title: 'Retry', project: 'harbor', status: 'review', agent_done_by: 'cc-other', agent_done_note: 'Report' },
+    ], sendMessage: ({ request_id }) => {
+      attempts.push(request_id)
+      records.add(request_id ?? String(attempts.length))
+      if (attempts.length === 1) return new Promise((_, reject) => { lose = () => reject(new TypeError('lost response')) })
+      return answer({ message: { id: 'msg_saved' }, waiting: 'awaiting delivery' })
+    } }
+    async function open(reloaded = false) {
+      if (!reloaded) fireEvent.click(await screen.findByRole('button', { name: 'Handovers' }))
+      await screen.findByText('Report')
+      fireEvent.keyDown(window, { key: 'q' })
+      return screen.getByRole('textbox', { name: 'Question for the agent' })
+    }
+    const view = page()
+    const input = await open()
+    fireEvent.change(input, { target: { value: 'Which run?' } })
+    const form = input.closest('form')!
+    act(() => { fireEvent.submit(form); fireEvent.submit(form) })
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0]).toEqual(expect.any(String))
+    await act(async () => lose())
+    view.unmount()
+    page()
+    const restored = await open(true)
+    expect(restored).toHaveValue('Which run?')
+    fireEvent.change(restored, { target: { value: 'Which run? ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send question' }))
+    await waitFor(() => expect(screen.queryByRole('textbox', { name: 'Question for the agent' })).toBeNull())
+    expect(attempts[1]).toBe(attempts[0])
+    expect(records.size).toBe(1)
+    fireEvent.keyDown(window, { key: 'q' })
+    const fresh = screen.getByRole('textbox', { name: 'Question for the agent' })
+    expect(fresh).toHaveValue('')
+    fireEvent.change(fresh, { target: { value: 'Which run?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send question' }))
+    await waitFor(() => expect(records.size).toBe(2))
+  })
+
+  it('renders the attached note and live proof, saves reading settings, and comments or returns from the keyboard', async () => {
+    const note = noteOf({ body: '# Pending result\n\n## What was done\n\nReader shipped.\n\n## Not promised\n\nBoard changes.\n\n## Evidence\n\nRun 123.\n\n## Questions\n\nReadable?' })
+    world = { sessions: [row({})], noteFeed: feedOf(note), reviewTasks: [
+      { id: note.task, title: 'Pending result', project: 'harbor', status: 'review',
+        agent_done_by: 'cc-reporter', agent_done_note: 'Old summary', handover_note_id: note.id },
+    ], evidence: {
+      evidence: [{ id: 'te_123', title: 'Desktop view', kind: 'image', body: '', agent_id: 'cc-reporter',
+        created_at: '2026-11-16T10:00:00', url: '/api/tasks/evidence/te_123/file' }],
+      work: { commit_list: [{ sha: 'cd12345', subject: 'Ship the reader' }],
+        files: [{ path: 'src/reader.tsx', lines_add: 12, lines_del: 1 }] },
+    } }
+    page()
+    await screen.findByTestId('screen')
+    fireEvent.click(screen.getByRole('button', { name: 'Handovers' }))
+    expect(await screen.findByText('Reader shipped.')).toBeVisible()
+    expect(screen.getByText('Board changes.')).toBeVisible()
+    expect(screen.getByText('Readable?')).toBeVisible()
+    expect(await screen.findByText('cd12345')).toBeVisible()
+    expect(screen.getByText('src/reader.tsx')).toBeVisible()
+    fireEvent.click(await screen.findByRole('button', { name: 'Open Desktop view large' }))
+    expect(within(screen.getByRole('dialog', { name: 'Desktop view' })).getByRole('img')).toHaveAttribute('src', '/api/tasks/evidence/te_123/file')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.change(screen.getByRole('combobox', { name: 'Text size' }), { target: { value: '22' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Terminal' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Handovers' }))
+    expect(screen.getByRole('combobox', { name: 'Text size' })).toHaveValue('22')
+
+    fireEvent.keyDown(window, { key: 'c' })
+    expect(screen.getByRole('textbox', { name: 'Comment' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on: Evidence' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Comment' }), { target: { value: 'Please attach the log.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send comment' }))
+    await waitFor(() => expect(posts).toContainEqual(['/api/notes/' + note.id + '/comments',
+      expect.objectContaining({ text: 'Please attach the log.', section: 'Evidence', item: expect.stringContaining(note.id + ':s:') })]))
+    fireEvent.keyDown(window, { key: 'r' })
+    expect(screen.getByRole('dialog', { name: 'Send back' })).toBeVisible()
+  })
+
+  it('applies only the checked candidates from the closing section of the review note', async () => {
+    const note = noteOf({ kind: 'review', title: 'Board review', body:
+      '# Board review\n\n## Сделано — закрыть? (3)\n\n:::fold November\n- [ ] tk_1234abcd · first\n- [ ] tk_2345abcd · second\n- [ ] tk_3456abcd · done\n:::\n\n## Дубликаты\n\n- [ ] tk_4567abcd · duplicate' })
+    const review = { by: '', at: '', note: '', note_id: '', version: '' }
+    world = { sessions: [row({})], noteFeed: feedOf(note, {
+      tk_1234abcd: { title: 'First', project: 'harbor', status: 'review', review },
+      tk_2345abcd: { title: 'Second', project: 'harbor', status: 'todo', review },
+      tk_3456abcd: { title: 'Done', project: 'harbor', status: 'done', review },
+      tk_4567abcd: { title: 'Duplicate', project: 'harbor', status: 'doing', review },
+    }) }
+    page()
+    await screen.findByTestId('screen')
+    fireEvent.click(screen.getByRole('button', { name: 'Handovers' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Ready to close?' }))
+    const first = await screen.findByRole('checkbox', { name: /first/ })
+    const second = screen.getByRole('checkbox', { name: /second/ })
+    expect(screen.getAllByRole('checkbox')).toHaveLength(2)
+    expect(screen.getByRole('button', { name: 'Apply selected (0)' })).toBeDisabled()
+    fireEvent.click(first)
+    fireEvent.click(second)
+    expect(posts.some(([path]) => path.endsWith('/accept'))).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Apply selected (2)' }))
+    expect(await screen.findByText('Accepted 2')).toBeVisible()
+    expect(posts.filter(([path]) => path.endsWith('/accept'))).toEqual([
+      ['/api/tasks/tk_1234abcd/accept', { status: 'review', actor: 'operator', report: review, batch: true }],
+      ['/api/tasks/tk_2345abcd/accept', { status: 'todo', actor: 'operator', report: review, batch: true }],
+    ])
+    expect(screen.getByRole('button', { name: 'Apply selected (0)' })).toBeDisabled()
   })
 
   it('keeps the first terminal when the second tab is clicked as soon as the first one appears', async () => {
@@ -469,6 +726,41 @@ describe('SP Aqua at /term', () => {
     expect(body().getAttribute('data-level')).toBe('chat')
   })
 
+  it.each([true, false])('counts only confirmed workspace changes and retries the refused chat (sleep=%s)', async (sleep) => {
+    const a = row({ label: 'first chat', asleep: !sleep })
+    const b = row({ label: 'second chat', asleep: !sleep })
+    const calls: string[] = []
+    let approve!: () => void
+    const firstBatch = sleep ? [a, b] : [b]
+    world = { sessions: firstBatch, displayedSessions: firstBatch, changeSleep: async (id, asleep) => {
+      calls.push(id)
+      if (id === b.id && calls.length === firstBatch.length) return answer({ detail: 'busy' }, 409)
+      if (calls.length === firstBatch.length + 1) await new Promise<void>((resolve) => { approve = resolve })
+      world.sessions = world.sessions.map((s) => s.id === id ? { ...s, asleep } : s)
+      return answer({ session: world.sessions.find((s) => s.id === id) })
+    } }
+    page()
+    await screen.findByRole('tablist', { name: 'Chats' })
+    key('ArrowUp', { ctrl: true, shift: true })
+    const action = () => screen.getAllByRole('button', { name: sleep ? 'Sleep the workspace' : 'Wake the workspace' }).at(-1)!
+    fireEvent.click(action())
+    const success = sleep ? '1 chat put to sleep' : '1 chat woken'
+    await waitFor(() => {
+      const status = screen.getByRole('status')
+      expect(status).toHaveTextContent(sleep ? success : '0 chats woken')
+      expect(status).toHaveTextContent('second chat (busy)')
+    })
+    fireEvent.click(action())
+    fireEvent.click(action())
+    await waitFor(() => expect(calls).toEqual([...firstBatch.map((s) => s.id), b.id]))
+    await act(async () => approve())
+    await waitFor(() => {
+      const status = screen.getByRole('status')
+      expect(status).toHaveTextContent(success)
+      expect(status).not.toHaveTextContent('second chat')
+    })
+  })
+
   it('folds the title row with alt+T: a thin row that a click unfolds, the toggles half as wide in the tab strip', async () => {
     world = { sessions: [row({})] }
     page()
@@ -544,13 +836,75 @@ describe('SP Aqua at /term', () => {
     await waitFor(() => expect(within(screen.getByRole('group', { name: 'Release' })).getAllByRole('tab')).toHaveLength(1))
   })
 
+  it('resumes the remembered agent from the tab and shows its verified result there', async () => {
+    const tab = row({ remembered_agent: 'cc-known', state: 'shell', program: 'sh' })
+    world = { sessions: [tab] }
+    page()
+    fireEvent.click(await screen.findByRole('button', { name: 'Resume cc-known' }))
+    expect(await screen.findByText('Waiting for folder trust')).toBeTruthy()
+    expect(posts).toContainEqual([`/api/terminal/sessions/${tab.id}/resume-agent`, { actor: 'operator', agent: 'cc-known' }])
+  })
+
+  it('keeps the running terminal clear of inactive Resume controls', async () => {
+    const tab = row({ remembered_agent: 'cc-known', state: 'working', program: 'python3' })
+    world = { sessions: [tab] }
+    page()
+    await waitFor(() => expect(screen.getByTestId('screen').getAttribute('data-sid')).toBe(tab.id))
+    expect(screen.queryByRole('button', { name: 'Resume cc-known' })).toBeNull()
+  })
+
+  it('explains why verified resume is unavailable on a plain tab', async () => {
+    world = { sessions: [row({ remembered_agent: 'cc-known', state: 'shell', program: 'sh', backend: 'plain' })] }
+    page()
+    const resume = await screen.findByRole('button', { name: 'Resume cc-known' }) as HTMLButtonElement
+    expect(resume.disabled).toBe(true)
+    expect(screen.getByText('Verified resume requires tmux.')).toBeTruthy()
+  })
+
   it('offers Restore all after a restart and shows each chat\'s result, failures with their reason', async () => {
     world = { sessions: [row({})], restore: { needed: 2, sessions: [{ id: 'r1', label: 'release-notes' }, { id: 'r2', label: 'api-limits' }] } }
     page()
     const run = await screen.findByRole('button', { name: 'Restore all' })
     await act(async () => { fireEvent.click(run) })
     expect(await screen.findByText(/the session id is gone/)).toBeTruthy()
-    expect(screen.getByText('Restored')).toBeTruthy()
+    expect(screen.getByText(/waiting for a trust decision/)).toBeTruthy()
+    expect(screen.queryByText('Restored')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Restore all' })).toBeTruthy()
+  })
+
+  it('shows the service states after boot and keeps them available after closing Restore all', async () => {
+    world = {
+      sessions: [row({})], restore: { needed: 1, sessions: [{ id: 'dev', label: 'dev-server' }] },
+      services: [
+        { id: 'codex-app-server', label: 'Codex app-server', kind: 'codex', state: 'down', reason: 'socket_missing', terminal_fallback: true },
+        { id: 'dev', label: 'dev-server', kind: 'server', state: 'down', reason: 'terminal_lost' },
+        { id: 'running', label: 'another service', kind: 'server', state: 'up', reason: 'process_running' },
+      ],
+    }
+    page()
+    const restore = (await screen.findByRole('button', { name: 'Restore all' })).closest<HTMLElement>('[role="status"]')!
+    expect(await within(restore).findByText('Codex app-server')).toBeVisible()
+    expect(within(restore).getByText('The control socket is missing.')).toBeVisible()
+    expect(within(restore).getByText('Delivery tries the terminal when a live tab is available.')).toBeVisible()
+    expect(within(restore).getByText('The terminal was lost. Restore all can restart it.')).toBeVisible()
+    expect(within(restore).getByText('The process is running in its tab.')).toBeVisible()
+
+    fireEvent.click(within(restore).getByRole('button', { name: 'Close' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Services' }))
+    expect(within(screen.getByRole('region', { name: 'Services' })).getByText('Codex app-server')).toBeVisible()
+  })
+
+  it('keeps the restore offer visible when the request fails', async () => {
+    world = { sessions: [row({})], restoreFailure: true,
+      restore: { needed: 1, sessions: [{ id: 'r1', label: 'release-notes' }] } }
+    page()
+    const run = await screen.findByRole('button', { name: 'Restore all' })
+    await act(async () => { fireEvent.click(run) })
+    const offer = screen.getByRole('status')
+    expect(within(offer).getByText('Restore did not run')).toBeTruthy()
+    expect(within(offer).getByRole('button', { name: 'Restore all' })).toBeTruthy()
+    expect(within(offer).getByText('release-notes')).toBeTruthy()
+    expect(within(offer).queryByText('Restored')).toBeNull()
   })
 
   it('a detached chat window: that one chat, no strip, its workspace named in the title', async () => {
@@ -688,6 +1042,47 @@ describe('the tab strip of tk_a9306fb1', () => {
     expect(JSON.parse(localStorage.getItem('sp-term-named') ?? '[]')).toContain(a.id)
   })
 
+  it('keeps automatic titles through a refused rename and honours the next confirmed rename', async () => {
+    const a = row({ label: 'harbor' })
+    const pending: Array<(ok: boolean) => void> = []
+    let finishRead!: () => void
+    world = { sessions: [a], tabs: { [a.id]: { title: 'Live title', agent_id: '', chat: null } },
+      rename: (label) => new Promise<Response>((resolve) => {
+        pending.push((ok) => {
+          if (ok) {
+            world.sessions = [{ ...a, label }]
+            world.readSessions = () => new Promise<Response>((resume) => {
+              finishRead = () => resume(Response.json({ sessions: world.sessions, counts: {} }))
+            })
+          }
+          resolve(Response.json(ok ? { session: world.sessions[0] } : { detail: 'rename refused' }, { status: ok ? 200 : 409 }))
+        })
+      }) }
+    page()
+    await waitFor(() => expect(tabTexts()).toEqual(['Live title']))
+    const tab = screen.getByRole('tab', { name: /Live title/ })
+    fireEvent.doubleClick(tab)
+    const input = screen.getByRole('textbox', { name: 'Name' })
+    fireEvent.change(input, { target: { value: 'Rejected name' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    await waitFor(() => expect(pending).toHaveLength(1))
+    expect(tabTexts()).toEqual(['Live title'])
+    fireEvent.contextMenu(within(screen.getByRole('tablist', { name: 'Chats' })).getByRole('tab'))
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Rename…' }))
+    const menuInput = screen.getByRole('textbox', { name: 'Name' })
+    fireEvent.change(menuInput, { target: { value: 'Saved name' } })
+    fireEvent.submit(menuInput.closest('form')!)
+    await waitFor(() => expect(pending).toHaveLength(2))
+    await act(async () => pending[0]!(false))
+    expect(tabTexts()).toEqual(['Live title'])
+    expect(JSON.parse(localStorage.getItem('sp-term-named') ?? '[]')).not.toContain(a.id)
+    await act(async () => pending[1]!(true))
+    await waitFor(() => expect(tabTexts()).toEqual(['Saved name']))
+    expect(JSON.parse(localStorage.getItem('sp-term-named') ?? '[]')).toEqual([a.id])
+    await waitFor(() => expect(finishRead).toBeTypeOf('function'))
+    await act(async () => finishRead())
+  })
+
   it('held Alt shows each tab\'s facts and a ×; releasing Alt or leaving the window brings the tabs back', async () => {
     const a = row({ label: 'claude', state: 'waiting', last_output: Date.now() / 1000 - 12 * 60 })
     world = { sessions: [a], tabs: { [a.id]: { title: 'hbr', agent_id: 'cc-a', chat: chat({ tasks_done: 1, tasks_all: 2, branches: 3 }) } } }
@@ -754,7 +1149,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     expect(within(menu).getByRole('menuitem', { name: /New chat in its own worktree/ }).hasAttribute('disabled')).toBe(true)
     // the installed agents only (the stub: Claude Code and Codex)
     await waitFor(() => expect(within(menu).getAllByRole('menuitem').map((x) => x.getAttribute('data-item')).filter(Boolean))
-      .toEqual(['shell', 'agent:claude', 'agent:codex', 'server', 'branch', 'resume', 'task', 'worktree']))
+      .toEqual(['shell', 'agent', 'server', 'branch', 'resume', 'task', 'worktree', 'tidy']))
     fireEvent.keyDown(window, { key: 'Escape' })
     await waitFor(() => expect(screen.queryByRole('menu', { name: 'Open a new terminal' })).toBeNull())
 
@@ -767,7 +1162,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Choose what to open' }))
     posts.length = 0
     fireEvent.keyDown(window, { key: '3' })
-    await waitFor(() => expect(posts.find(([p, b]) => p === '/api/terminal/sessions' && (b as { command: string }).command === 'codex')).toBeTruthy())
+    await waitFor(() => expect(posts.find(([p, b]) => p === '/api/terminal/sessions' && (b as { role: string }).role === 'server')).toBeTruthy())
     expect(screen.queryByRole('menu', { name: 'Open a new terminal' })).toBeNull()
 
     // alt+N opens the list; Ctrl+Shift+T opens a shell at once
@@ -823,7 +1218,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     await waitFor(() => expect(posts.find(([p, b]) => p === '/api/terminal/groups' && (b as { name: string }).name === 'Launch')).toBeTruthy())
   })
 
-  it('the list branches the chat, starts one from a board task, resumes a closed one', async () => {
+  it('the list branches the chat and starts one from a board task', async () => {
     const a = row({ label: 'claude' })
     world = { sessions: [a], tabs: { [a.id]: { title: 'hbr', agent_id: 'cc-a', chat: chat() } } }
     page()
@@ -838,14 +1233,158 @@ describe('the tab strip of tk_a9306fb1', () => {
     expect(screen.queryByRole('menuitem', { name: /tk_2/ })).toBeNull()
     fireEvent.click(await screen.findByRole('menuitem', { name: /tk_1 · Fix the bill/ }))
     await waitFor(() => expect(posts.find(([p, b]) => p === '/api/terminal/sessions' && (b as { kind: string; task_id: string }).kind === 'start' && (b as { task_id: string }).task_id === 'tk_1')).toBeTruthy())
-    open()
-    fireEvent.click(screen.getByRole('menuitem', { name: /^Resume a sleeping chat/ }))
-    fireEvent.click(await screen.findByRole('menuitem', { name: /old chat/ }))
-    await waitFor(() => expect(posts.find(([p, b]) => p === '/api/terminal/sessions' && (b as { kind: string; agent: string }).kind === 'resume' && (b as { agent: string }).agent === 'cc-old')).toBeTruthy())
+  })
+
+  it('«New chat…» opens a tab with a choice of agent; picking one starts it as before and the tab goes (tk_9eaeace2)', async () => {
+    const a = row({ label: 'claude' })
+    world = { sessions: [a], tabs: { [a.id]: { title: 'hbr', agent_id: 'cc-a', chat: chat() } } }
+    page()
+    await waitFor(() => expect(tabTexts()).toEqual(['hbr']))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose what to open' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^New chat…/ }))
+    const strip = screen.getByRole('tablist', { name: 'Chats' })
+    expect(within(strip).getByRole('tab', { name: /New chat/ }).getAttribute('aria-selected')).toBe('true')
+    expect(within(strip).getByRole('tab', { name: /hbr/ }).getAttribute('aria-selected')).toBe('false')
+    const picker = screen.getByRole('region', { name: 'New chat' })
+    // the installed agents only (the stub: Claude Code and Codex)
+    await waitFor(() => expect([...picker.querySelectorAll('[data-start]')].map((x) => x.getAttribute('data-start'))).toEqual(['agent:claude', 'agent:codex']))
+    posts.length = 0
+    fireEvent.click(within(picker).getByRole('button', { name: /^Codex/ }))
+    await waitFor(() => expect(posts.find(([p, b]) => p === '/api/terminal/sessions' && (b as { command: string; role: string }).command === 'codex' && (b as { role: string }).role === 'chat')).toBeTruthy())
+    expect(screen.queryByRole('region', { name: 'New chat' })).toBeNull()
+    expect(within(strip).queryByRole('tab', { name: /New chat/ })).toBeNull()
+  })
+
+  it('«Resume…» opens the Agents tab: a running chat goes to its tab, another resumes through the confirm (tk_9eaeace2)', async () => {
+    const a = row({ label: 'claude', agent_id: 'cc-a' })
+    const b = row({ label: 'shell' })
+    world = { sessions: [a, b], tabs: { [a.id]: { title: 'hbr', agent_id: 'cc-a', chat: chat() }, [b.id]: { title: 'sh', agent_id: '', chat: null } } }
+    page()
+    await waitFor(() => expect(tabTexts()).toEqual(['hbr', 'sh']))
+    fireEvent.click(within(screen.getByRole('tablist', { name: 'Chats' })).getByRole('tab', { name: /sh/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose what to open' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Resume…/ }))
+    const agentsPage = screen.getByRole('region', { name: 'Agents' })
+    await waitFor(() => expect(agentsPage.querySelector('tr[data-agent="cc-a"]')).toBeTruthy())
+    const runningRow = agentsPage.querySelector('tr[data-agent="cc-a"]') as HTMLElement
+    fireEvent.click(within(runningRow).getByRole('button', { name: /open in tab hbr/ }))
+    await waitFor(() => expect(screen.getByTestId('screen').getAttribute('data-sid')).toBe(a.id))
+    expect(screen.queryByRole('region', { name: 'Agents' })).toBeNull()
+    // The Agents tab stays in the strip; back to it, and resume the closed chat.
+    fireEvent.click(within(screen.getByRole('tablist', { name: 'Chats' })).getByRole('tab', { name: /Agents/ }))
+    const oldRow = screen.getByRole('region', { name: 'Agents' }).querySelector('tr[data-agent="cc-old"]') as HTMLElement
+    fireEvent.click(within(oldRow).getByRole('button', { name: /Resume/ }))
+    expect(await screen.findByRole('dialog', { name: 'Resume agent terminal' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    // Closing the tab shows the terminal again.
+    fireEvent.click(screen.getByRole('button', { name: 'Close the tab Agents' }))
+    expect(within(screen.getByRole('tablist', { name: 'Chats' })).queryByRole('tab', { name: /Agents/ })).toBeNull()
+    expect(screen.getByTestId('screen').getAttribute('data-sid')).toBe(a.id)
+  })
+
+  it('a tab whose agent exited (or whose restore fell back to the shell) does not hold the chat: the Agents tab offers Resume and confirms it, never jumping to that shell (tk_9eaeace2)', async () => {
+    const a = row({ label: 'claude', agent_id: 'cc-old', state: 'shell', program: 'bash' })
+    const b = row({ label: 'other' })
+    world = { sessions: [a, b], tabs: { [a.id]: { title: 'bash tab', agent_id: 'cc-old', chat: chat() }, [b.id]: { title: 'other', agent_id: '', chat: null } } }
+    page()
+    await waitFor(() => expect(tabTexts()).toEqual(['bash tab', 'other']))
+    fireEvent.click(within(screen.getByRole('tablist', { name: 'Chats' })).getByRole('tab', { name: /other/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose what to open' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Resume…/ }))
+    const agentsPage = screen.getByRole('region', { name: 'Agents' })
+    await waitFor(() => expect(agentsPage.querySelector('tr[data-agent="cc-old"]')).toBeTruthy())
+    const oldRow = agentsPage.querySelector('tr[data-agent="cc-old"]') as HTMLElement
+    expect(within(oldRow).queryByRole('button', { name: /open in tab/ })).toBeNull()
+    fireEvent.click(within(oldRow).getByRole('button', { name: /Resume/ }))
+    expect(await screen.findByRole('dialog', { name: 'Resume agent terminal' })).toBeTruthy()
+    // Still on the Agents page, not sent to the bash tab.
+    expect(within(screen.getByRole('tablist', { name: 'Chats' })).getByRole('tab', { name: /bash tab/ }).getAttribute('aria-selected')).toBe('false')
+  })
+
+  it('resolves the chat from fresh terminal state and ignores an associated service', async () => {
+    const old = row({ agent_id: 'cc-old' })
+    const current = row({ agent_id: 'cc-old' })
+    const service = row({ role: 'server', state: 'running', agent_id: 'cc-old' })
+    world = {
+      sessions: [old], actionSessions: [service, current],
+      tabs: { [old.id]: { title: 'old', agent_id: 'cc-old', chat: chat() } },
+    }
+
+    expect((await readAgentTerminals('cc-old')).map((session) => session.id)).toEqual([current.id])
+  })
+
+  it('with a chat in two tabs, the running one is the one to go to, not a newer sleeping one (tk_9eaeace2)', async () => {
+    const run = row({ label: 'claude', agent_id: 'cc-old', created: '2026-11-16T09:00' })
+    const nap = row({ label: 'claude', agent_id: 'cc-old', asleep: true, state: 'asleep', created: '2026-11-16T11:00', woken_at: '2026-11-16T11:00' })
+    world = { sessions: [run, nap], tabs: { [run.id]: { title: 'awake', agent_id: 'cc-old', chat: chat() }, [nap.id]: { title: 'napping', agent_id: 'cc-old', chat: chat() } } }
+    page()
+    await waitFor(() => expect(tabTexts()).toEqual(['awake', 'napping']))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose what to open' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Resume…/ }))
+    const agentsPage = screen.getByRole('region', { name: 'Agents' })
+    await waitFor(() => expect(agentsPage.querySelector('tr[data-agent="cc-old"]')).toBeTruthy())
+    expect(within(agentsPage.querySelector('tr[data-agent="cc-old"]') as HTMLElement).getByRole('button', { name: /open in tab awake/ })).toBeTruthy()
+  })
+
+  it('«Close unneeded…» opens a page tab listing the window\'s terminals, ranked, with a close ×; Esc closes it (tk_62ac0568)', async () => {
+    const a = row({ label: 'claude', agent_id: 'cc-a', state: 'waiting', program: 'claude' })
+    const b = row({ label: 'bare', state: 'ended', program: '' })
+    world = { sessions: [a, b], tabs: { [a.id]: { title: 'hbr', agent_id: 'cc-a', chat: chat() }, [b.id]: { title: 'old', agent_id: '', chat: null } } }
+    page()
+    await waitFor(() => expect(tabTexts()).toEqual(['hbr', 'old']))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose what to open' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Close unneeded…/ }))
+    const tidy = screen.getByRole('region', { name: 'Close unneeded' })
+    await waitFor(() => expect([...tidy.querySelectorAll('tr[data-close]')].map((x) => x.getAttribute('data-tier'))).toEqual(['ended', 'busy']))
+    expect(within(screen.getByRole('tablist', { name: 'Chats' })).getByRole('tab', { name: /Close unneeded/ })).toBeTruthy()
+    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Close unneeded' })).toBeNull())
+    expect(within(screen.getByRole('tablist', { name: 'Chats' })).queryByRole('tab', { name: /Close unneeded/ })).toBeNull()
+    expect(posts.filter(([p]) => p.endsWith('/close'))).toHaveLength(0)
+  })
+
+  it('Esc closes the page tab in front and returns to the last terminal tab; while a page is in front the terminal never gets the keyboard (tk_9eaeace2)', async () => {
+    const a = row({ label: 'claude' })
+    world = { sessions: [a], tabs: { [a.id]: { title: 'hbr', agent_id: 'cc-a', chat: chat() } } }
+    page()
+    await waitFor(() => expect(tabTexts()).toEqual(['hbr']))
+    fireEvent.click(screen.getByRole('button', { name: 'Choose what to open' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /^Resume…/ }))
+    const search = await screen.findByRole('searchbox', { name: 'Search by name or agent id' })
+    search.focus()
+    // Window actions that hand the keyboard back to the terminal (a sidebar toggle) leave it on the page.
+    key('BracketRight', { alt: true })
+    key('BracketRight', { alt: true })
+    await new Promise((r) => setTimeout(r, 20))
+    expect(document.activeElement).not.toBe(screen.getByTestId('xterm-input'))
+    expect(screen.getByRole('region', { name: 'Agents' }).contains(document.activeElement)).toBe(true)
+    fireEvent.keyDown(document.activeElement!, { key: 'x' })
+    expect(posts.filter(([p]) => p.endsWith('/type'))).toHaveLength(0)
+
+    fireEvent.keyDown(window, { key: 'Escape', code: 'Escape' })
+    await waitFor(() => expect(screen.queryByRole('region', { name: 'Agents' })).toBeNull())
+    expect(within(screen.getByRole('tablist', { name: 'Chats' })).queryByRole('tab', { name: /Agents/ })).toBeNull()
+    expect(within(screen.getByRole('tablist', { name: 'Chats' })).getByRole('tab', { name: /hbr/ }).getAttribute('aria-selected')).toBe('true')
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('xterm-input')))
   })
 })
 
 describe('switching workspaces (tk_f7a924a6)', () => {
+  it('follows the last-tab map written in another window while showing the fallback tab', async () => {
+    const a = row({ project: 'kelp', label: 'first' })
+    const b = row({ project: 'kelp', label: 'second' })
+    world = { sessions: [a, b] }
+    page('?ws=kelp')
+    await waitFor(() => expect(screen.getByTestId('screen').getAttribute('data-sid')).toBe(a.id))
+    const key = 'sp-aqua-ws-tabs'
+    const value = JSON.stringify({ 'p:kelp': b.id })
+    act(() => {
+      localStorage.setItem(key, value)
+      window.dispatchEvent(new StorageEvent('storage', { key, newValue: value }))
+    })
+    await waitFor(() => expect(screen.getByTestId('screen').getAttribute('data-sid')).toBe(b.id))
+  })
+
   it('a workspace opens on the tab last in front there, also after a reload', async () => {
     const a1 = row({ label: 'a-one' })
     const a2 = row({ label: 'a-two' })

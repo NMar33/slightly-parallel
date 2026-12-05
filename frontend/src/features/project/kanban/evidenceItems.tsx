@@ -154,7 +154,7 @@ export function ItemCard({
   item, onRemove, children,
 }: {
   item: EvidenceItem
-  onRemove: () => void
+  onRemove?: () => void
   children: React.ReactNode
 }) {
   return (
@@ -162,7 +162,7 @@ export function ItemCard({
       <div className="flex items-baseline gap-8 text-10 font-mono text-tertiary">
         <span className="text-12 font-sans font-medium text-primary normal-case">{item.title || 'note'}</span>
         <span className="ml-auto shrink-0"><AgentName id={item.agent_id} /> · {formatStamp(item.created_at)}</span>
-        <Button
+        {onRemove && <Button
           variant="danger-text"
           size="bare"
           onClick={onRemove}
@@ -171,7 +171,7 @@ export function ItemCard({
           className="shrink-0"
         >
           <Trash2 size={10} aria-hidden />
-        </Button>
+        </Button>}
       </div>
       {children}
     </div>
@@ -276,7 +276,7 @@ function Row({ p }: { p: EvidencePath }) {
   )
 }
 
-export function FilesItem({ item, onRemove }: { item: EvidenceItem; onRemove: () => void }) {
+export function FilesItem({ item, onRemove }: { item: EvidenceItem; onRemove?: () => void }) {
   return (
     <ItemCard item={item} onRemove={onRemove}>
       <div className="flex flex-col gap-6">
@@ -309,7 +309,7 @@ export function groupChanges(changes: EvidenceChange[]): { group: string; change
     .map(([group, list]) => ({ group, changes: list }))
 }
 
-export function ChangeItem({ item, onRemove }: { item: EvidenceItem; onRemove: () => void }) {
+export function ChangeItem({ item, onRemove }: { item: EvidenceItem; onRemove?: () => void }) {
   const groups = groupChanges(item.changes ?? [])
   return (
     <ItemCard item={item} onRemove={onRemove}>
@@ -356,6 +356,18 @@ export function ChangeItem({ item, onRemove }: { item: EvidenceItem; onRemove: (
 const MISSING_SHOWN = 5
 
 /** `missing` carries the whole file record, so the counts come with it. */
+export function UnattributedFiles({ files }: { files: Array<{ path: string }> }) {
+  if (!files.length) return null
+  return (
+    <section>
+      <h3 className="text-12 text-secondary">{t('Changed files with no clear author')}</h3>
+      <ul className="mt-4 space-y-2 text-12 text-tertiary">
+        {files.map(file => <li key={file.path}><code className="break-all">{file.path}</code></li>)}
+      </ul>
+    </section>
+  )
+}
+
 export function MissingFiles({ missing }: { missing: WorkFile[] }) {
   if (missing.length === 0) return null
   return (

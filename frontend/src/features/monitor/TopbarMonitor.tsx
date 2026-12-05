@@ -117,8 +117,10 @@ export function TopbarMonitor({ look: forced }: { look?: Look }) {
   }
 
   return (
+    // Wider than the bar on a narrow window: the figures wrap inside the
+    // pill instead of running off the screen.
     <Link to="/monitor" title={title}
-      className="inline-flex items-center gap-10 h-24 px-8 rounded-pill hover:bg-hover text-11 font-mono tabular-nums text-secondary whitespace-nowrap">
+      className="inline-flex flex-wrap items-center gap-x-10 gap-y-2 min-h-[24px] max-w-full px-8 py-2 rounded-pill hover:bg-hover text-11 font-mono tabular-nums text-secondary whitespace-nowrap">
       {alert && (
         <span className="inline-flex items-center gap-4 max-w-[180px]" style={{ color: SEVERITY_COLOR[h.tone as 'warning'] }}>
           <span className="w-6 h-6 rounded-pill animate-pulse" style={{ background: 'currentColor' }} />

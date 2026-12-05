@@ -187,6 +187,12 @@ export const GUIDE_PAGES: GuidePage[] = [
       t('Everything you marked important, in three sections: messages, agents and tasks. Type #important in a message to mark it, its agent and the task it names; #important-agent, #important-task or #important-message marks only one. You can also click ★ on the board, on agent cards and in the chat reader. A task\'s ★ is the same star as on the board.'),
   },
   {
+    route: '/messages',
+    title: t('Messages'),
+    text:
+      t('See messages that have been waiting for delivery. Each row shows the sender, the recipient, when the message was sent, and what you can do next. Select a sender or recipient to open their agent page.'),
+  },
+  {
     route: '/pins',
     title: t('Pins'),
     text:
@@ -214,7 +220,7 @@ export const GUIDE_PAGES: GuidePage[] = [
     route: '/terminal',
     title: t('Terminal'),
     text:
-      t('A shell on this computer, in the dashboard. The ` key opens it on any page; this page lists the terminals by project. Resume reopens a chat\'s agent; Start an agent opens one on a task. Each terminal shows its state; the top bar is highlighted when an agent waits. To copy, drag or Shift+drag; right-click for Paste, Copy the last output and Select lines (click two lines to copy all between). Ctrl+click a path such as src/app.ts:42 to open it in your editor. Ctrl+Shift+F searches. With tmux, terminals stay open after a reload or restart.'),
+      t('A shell on this computer, in the dashboard. The ` key opens it on any page; this page lists the terminals by project. Resume reopens a chat\'s agent; Start an agent opens one on a task. Each terminal shows its state; the top bar is highlighted when an agent waits. To copy, drag or Shift+drag; right-click for Paste, Copy the last output and Select lines (click two lines to copy all between). Ctrl+click a path such as src/app.ts:42 to open it in your editor. Ctrl+Shift+F searches. With tmux, terminals stay open after a reload or restart. Open Handovers in Aqua to review a task report.'),
   },
   {
     route: '/monitor',

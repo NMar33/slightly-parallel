@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import AbstractSet, Any
 
 OPERATOR_COOKIE_TIMEOUT_S = 10
 API_REQUEST_TIMEOUT_S = 30
@@ -210,7 +210,7 @@ class Space:
 
     def env(self) -> dict[str, str]:
         """A new user's environment: their own home, nothing of Slightly Parallel set."""
-        keep = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "NVM_DIR", "NVM_BIN")
+        keep = ("PATH", "LANG", "LC_ALL", "TERM", "TMPDIR", "NVM_DIR", "NVM_BIN", "VERIFY_HUB_SLOT", "GITHUB_ACTIONS")
         if WINDOWS:
             # What Windows itself needs to run a program (sockets fail without SYSTEMROOT).
             keep += ("SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT", "TEMP", "TMP",
@@ -231,6 +231,17 @@ class Space:
                    GIT_AUTHOR_NAME="Fresh User", GIT_AUTHOR_EMAIL="fresh@example.com",
                    GIT_COMMITTER_NAME="Fresh User", GIT_COMMITTER_EMAIL="fresh@example.com")
         return env
+
+
+def exclude_from_scan(folder: Path, *paths: str) -> None:
+    """Keep generated harness files out of the scratch project's Git scan."""
+    exclude = folder / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    existing = set(exclude.read_text(encoding="utf-8").splitlines()) if exclude.exists() else set()
+    missing = [f"/{path}" for path in paths if f"/{path}" not in existing]
+    if missing:
+        with exclude.open("a", encoding="utf-8") as ignored:
+            ignored.write("\n" + "\n".join(missing) + "\n")
 
 
 def free_port() -> int:
@@ -311,7 +322,7 @@ def eventually(read, seconds: float = 20):
     return got
 
 
-def new_task_rows(space: Space, code: str, known: set[str], seconds: float = BOARD_SETTLE_S) -> list[dict]:
+def new_task_rows(space: Space, code: str, known: AbstractSet[str | None], seconds: float = BOARD_SETTLE_S) -> list[dict]:
     """Collect new cards while the file watcher catches up after the CLI has exited."""
     deadline = time.monotonic() + seconds
     seen: dict[str, dict] = {}

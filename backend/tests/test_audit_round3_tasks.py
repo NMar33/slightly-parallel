@@ -12,8 +12,9 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import gitwork, mcp
+from backend import gitwork, mcp, taskwork
 from backend.actors import AGENT_REFUSED
+from backend.csvio import read_rows
 from backend.hookshared import escape_content
 from backend.sessions import task_command
 from tests.conftest import git_env, git_repo
@@ -89,9 +90,21 @@ def test_task_commits_links_only_commits_that_exist_and_are_the_writers(client: 
     assert r.status_code == 422 and other in r.json()["detail"]
     r = client.post(f"/api/tasks/{mine}/commits", json={**me, "shas": [plain[:7]]})
     assert r.status_code == 200 and r.json()["linked"] == [plain[:7]]
+    assert read_rows(data_root / taskwork.LINKS_FILE)[0]["sha"] == plain
     # The operator links another chat's commit; a signed one still counts for its task only.
     assert client.post(f"/api/tasks/{mine}/commits", json={"shas": [theirs]}).status_code == 200
     assert client.post(f"/api/tasks/{mine}/commits", json={"shas": [signed]}).status_code == 422
+
+
+def test_an_agent_needs_a_readable_log_to_link_commits(client: TestClient, data_root: Path, monkeypatch) -> None:
+    task_id = _task(client, "Repository unavailable")
+    monkeypatch.setattr(taskwork, "task_repo_log", lambda _store, _task_id: [])
+    ledger = data_root / taskwork.LINKS_FILE
+    before = ledger.read_bytes() if ledger.exists() else None
+    response = client.post(f"/api/tasks/{task_id}/commits", json={"agent_id": AGENT, "shas": ["abcdef1"]})
+    assert response.status_code == 422
+    assert "no readable commit history" in response.json()["detail"]
+    assert (ledger.read_bytes() if ledger.exists() else None) == before
 
 
 # -- #done's answer -----------------------------------------------------------

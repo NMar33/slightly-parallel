@@ -1,4 +1,4 @@
-import { Suspense, lazy } from 'react'
+import { Suspense, lazy, useRef } from 'react'
 import { Drawer } from './features/terminal/Dock'
 import { useDockShortcut } from './lib/terminal'
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom'
@@ -10,8 +10,12 @@ import { SmartTimer } from './features/time/SmartTimer'
 import { useApplyAppearance } from './lib/appearance'
 import { useApplyTermScheme } from './features/terminal/useScheme'
 import { useSidebarCollapsed } from './hooks/useSidebarCollapsed'
+import { DashboardStyle } from './features/shell/DashboardStyle'
 import { Sidebar } from './features/shell/Sidebar'
 import { Topbar } from './features/shell/Topbar'
+import { useDashboardRecordNavigation } from './features/aqua/app/dashboard'
+import { isNative } from './features/aqua/app/bridge'
+import { RestoreOffer } from './features/aqua/app/restoreOffer'
 
 // The tour player loads only when the address asks for a tour (?tour=).
 const LiveTour = lazy(() => import('./features/tour/LiveTour').then((m) => ({ default: m.LiveTour })))
@@ -26,6 +30,7 @@ const SearchPage = lazy(() => import('./pages/Search'))
 const GuidePage = lazy(() => import('./pages/GuidePage'))
 const AboutPage = lazy(() => import('./pages/AboutPage'))
 const InternalsPage = lazy(() => import('./pages/InternalsPage'))
+const WaitingMessagesPage = lazy(() => import('./pages/WaitingMessagesPage'))
 const ImportantPage = lazy(() => import('./pages/ImportantPage'))
 const PinsPage = lazy(() => import('./pages/PinsPage'))
 const MonitorPage = lazy(() => import('./pages/MonitorPage'))
@@ -62,8 +67,8 @@ const StandupsPage = lazy(() => import('./pages/StandupsPage'))
 const DecisionsPage = lazy(() => import('./pages/DecisionsPage'))
 const PublishPage = lazy(() => import('./pages/PublishPage'))
 const NotesPage = lazy(() => import('./pages/NotesPage'))
-const NotesDesignPage = lazy(() => import('./pages/NotesDesignPage'))
-const AquaPage = lazy(() => import('./pages/AquaPage'))
+// Optional development routes are absent from public builds.
+const optionalRoutes = import.meta.glob<{ routes: import('react').ReactNode }>('./*PreviewRoutes.tsx', { eager: true })
 // SP Aqua, the terminal window (tk_bbb84183): a page of its own, without the app's sidebar and top bar.
 const TermWindow = lazy(() => import('./features/aqua/app/TermApp').then((m) => ({ default: m.TermApp })))
 const NotFoundPage = lazy(() =>
@@ -99,18 +104,27 @@ function Freshness() {
 
 export function App() {
   const appLocation = useLocation()
+  const terminalFocus = useRef<(() => void) | null>(null)
+  useDashboardRecordNavigation()
   // Skin, accent and interface scale — the operator's appearance choices.
   useApplyAppearance()
   // The terminal's colour scheme on the page's terminal tokens (the drawer, /term).
-  useApplyTermScheme()
+  const scheme = useApplyTermScheme()
   const [collapsed, toggleSidebar] = useSidebarCollapsed()
   useDockShortcut()
   // /term is a window of its own (the desktop app's, or a browser tab): no
   // sidebar, no top bar, no drawer — the terminal is the whole page.
   if (appLocation.pathname === '/term') {
+    const windowParams = new URLSearchParams(appLocation.search)
     return (
       <ErrorBoundary resetKey={appLocation.pathname}>
-        <Suspense fallback={null}><TermWindow /></Suspense>
+        <Suspense fallback={null}><TermWindow restoreFocus={terminalFocus} /></Suspense>
+        {/* The native decision is ready even while the terminal page loads. */}
+        {isNative() && !windowParams.has('detached') && !windowParams.has('ws') && (
+          <div className="aq contents" data-v="j">
+            <RestoreOffer refocus={() => terminalFocus.current?.()} />
+          </div>
+        )}
       </ErrorBoundary>
     )
   }
@@ -139,6 +153,7 @@ export function App() {
       </PanelBoundary>
       <div className="flex-1 min-w-0 flex flex-col">
         <PanelBoundary name="Top bar" quiet><Topbar /></PanelBoundary>
+        <DashboardStyle scheme={scheme} />
         <main id="main" role="main" className="flex-1 min-w-0 min-h-0 overflow-auto">
           {/* Collapsing the sidebar is a request for room: the reading cap
               goes with it, so tables and boards take the width they were
@@ -147,10 +162,7 @@ export function App() {
             <Suspense fallback={<LoadingSkeleton variant="card" count={3} />}>
               <ErrorBoundary resetKey={appLocation.pathname}>
               <Routes>
-                {/* Notes: the design round's variants on mock data (tk_3e544086); the page itself is /notes, below. A design round, so the guide leaves it out. */}
-                <Route path="/notes/design" element={<NotesDesignPage />} />
-                {/* SP Aqua: the design round of the desktop terminal app, on mock data (tk_bbb84183). A design round, so the guide leaves it out. */}
-                <Route path="/aqua" element={<AquaPage />} />
+                {Object.values(optionalRoutes).map(module => module.routes)}
                 {/* ------------------------------- the product ---------- */}
                 <Route path="/" element={<Overview />} />
                 <Route path="/project/:code" element={<ProjectPage />} />
@@ -189,6 +201,7 @@ export function App() {
                 {/* Health became the lower half of Monitor; the hash (#capture, #level=…) still points into it. */}
                 <Route path="/health" element={<ToMonitor />} />
                 <Route path="/important" element={<ImportantPage />} />
+                <Route path="/messages" element={<WaitingMessagesPage />} />
                 <Route path="/pins" element={<PinsPage />} />
                 {/* Notes: the long texts agents write for you (tk_3e544086), the design round's K on the server's notes. */}
                 <Route path="/notes" element={<NotesPage />} />

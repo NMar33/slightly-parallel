@@ -4,15 +4,17 @@ from __future__ import annotations
 
 import bisect
 import time
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
-from ..csvio import rewrite_rows
+from ..csvio import read_rows, rewrite_rows
 from ..db import ViewStore
 from ..docs_md import read_detail
 from ..entities import ENTITIES, is_done
 from ..project_admin import TRASH_DIR, _archive_file, _split_rows, _stamp
 from .deps import day_date, etag_for, get_store, json_response, maybe_304, not_found, ymd
+from ..timelib import ATTRIBUTED_MIN_SQL
 from ..taskevents import DEFAULT_ACTOR as _DEFAULT_ACTOR, append_events as _append_events
 
 router = APIRouter()
@@ -83,6 +85,15 @@ def sprints_board(
     return json_response({"sprints": out, "no_sprint": int(unassigned["n"]) if unassigned else 0}, etag)
 
 
+def _archived_sprint(parent: Path, sprint_id: str, csv_name: str) -> tuple[Path, dict[str, str]] | None:
+    for trash in sorted(parent.glob("*"), reverse=True):
+        if trash.name.startswith(f"{sprint_id}-") and trash.is_dir():
+            row = next((item for item in read_rows(trash / csv_name) if item.get("id") == sprint_id), None)
+            if row is not None:
+                return trash, row
+    return None
+
+
 @router.post("/api/sprints/{sprint_id}/delete")
 def sprints_delete(sprint_id: str, store: ViewStore = Depends(get_store)) -> dict:
     """Delete a sprint that should not exist (mistakes — real endings use
@@ -90,30 +101,38 @@ def sprints_delete(sprint_id: str, store: ViewStore = Depends(get_store)) -> dic
     ``<data_root>/.trash/sprints/<id>-<stamp>/``; tasks pointing at it
     return to the backlog, each logged in its history."""
     ent = ENTITIES["sprint"]
-    row = store.query_one("SELECT id, md_ref FROM sprints_mutual WHERE id = ?", (sprint_id,))
-    if row is None:
-        raise not_found("sprint", sprint_id)
     root = store.data_root
-    trash = root / TRASH_DIR / "sprints" / f"{sprint_id}-{_stamp()}"
-    trash.mkdir(parents=True, exist_ok=True)
-    moved = _split_rows(root, trash, ent.csv, ent.columns, lambda r: r.get("id") == sprint_id)
-    if row.get("md_ref") and _archive_file(root, trash, str(row["md_ref"])):
-        pass
-    # Tasks return to the backlog.
+    parent = root / TRASH_DIR / "sprints"
     freed: list[str] = []
-    tasks_csv = root / "tasks.csv"
-    if tasks_csv.exists():
-        def strip(rows: list[dict[str, str]]) -> bool:
-            changed = False
-            for t in rows:
-                if t.get("sprint_id") == sprint_id:
-                    t["sprint_id"] = ""
-                    freed.append(str(t.get("id") or ""))
-                    changed = True
-            return changed
-        rewrite_rows(tasks_csv, ENTITIES["task"].columns, strip)
-    for tid in freed:
-        _append_events(store, tid, _DEFAULT_ACTOR, [("sprint_id", sprint_id, "")])
+
+    def strip(rows: list[dict[str, str]]) -> bool:
+        for task in rows:
+            if task.get("sprint_id") == sprint_id:
+                task["sprint_id"] = ""
+                freed.append(str(task.get("id") or ""))
+        return bool(freed)
+
+    with store.source_files_lock:
+        # A failed delete can leave the in-memory sprint table behind the CSV.
+        row = next((item for item in read_rows(root / ent.csv) if item.get("id") == sprint_id), None)
+        moved = 0
+        if row is not None:
+            trash = parent / f"{sprint_id}-{_stamp()}"
+            moved = _split_rows(root, trash, ent.csv, ent.columns, lambda r: r.get("id") == sprint_id)
+        elif archived := _archived_sprint(parent, sprint_id, ent.csv):
+            trash, row = archived
+        else:
+            raise not_found("sprint", sprint_id)
+
+        if md_ref := row.get("md_ref"):
+            _archive_file(root, trash, md_ref)
+        tasks_csv = root / ENTITIES["task"].csv
+        if tasks_csv.exists():
+            rewrite_rows(tasks_csv, ENTITIES["task"].columns, strip)
+        if not moved and not freed:
+            raise not_found("sprint", sprint_id)
+        for tid in freed:
+            _append_events(store, tid, _DEFAULT_ACTOR, [("sprint_id", sprint_id, "")])
     store.rebuild()
     return {"deleted": sprint_id, "trash": str(trash), "sprint_rows": moved, "tasks_freed": len(freed)}
 
@@ -335,7 +354,7 @@ def _sprint_clocks_many(
     human = {
         str(r["sprint_id"]): float(r["m"] or 0)
         for r in store.query(
-            "SELECT sprint_id, COALESCE(SUM(COALESCE(duration_min, 0) * COALESCE(share_pct, 100) / 100.0), 0) AS m "
+            f"SELECT sprint_id, COALESCE(SUM({ATTRIBUTED_MIN_SQL}), 0) AS m "
             f"FROM time_entries_mutual WHERE sprint_id IN ({_ph(sids)}) GROUP BY sprint_id", tuple(sids),
         )
     }

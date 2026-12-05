@@ -17,10 +17,12 @@ const info = {
 describe('SetupPage', () => {
   it("Re-integrate sends the row's project and folder, not the empty form", async () => {
     const posted: Array<Record<string, unknown>> = []
+    const notice = 'Legacy Codex notify is still configured globally. Project hooks capture this folder when available.'
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       if (init?.method === 'POST') {
         posted.push(JSON.parse(String(init.body)))
-        const body = { dry_run: false, project_code: 'shop', project_dir: '/work/shop', results: [] }
+        const results = [{ file: '~/.codex/config.toml', action: 'unchanged', content: '', notice }]
+        const body = { dry_run: false, project_code: 'shop', project_dir: '/work/shop', results }
         return { ok: true, status: 200, json: async () => body }
       }
       const body = url.startsWith('/api/setup/info') ? info : { projects: [], agents: [] }
@@ -31,5 +33,6 @@ describe('SetupPage', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Re-integrate' }))
     await waitFor(() => expect(posted).toHaveLength(1))
     expect(posted[0]).toMatchObject({ project_code: 'shop', project_dir: '/work/shop', dry_run: false })
+    expect(await screen.findByText(notice)).toBeInTheDocument()
   })
 })

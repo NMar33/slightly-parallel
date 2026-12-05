@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest'
 import { routeLinks, sameColumn, type Box } from './linkRoutes'
-import { glowOf, linkGraph, type LinkKind, type TaskLink } from './model'
+import { glowOf, linkGraph, linkInfoByTask, type LinkKind, type TaskLink } from './model'
 
 const L = (from: string, to: string, kind: LinkKind = 'relates', id = `${from}-${to}-${kind}`): TaskLink => ({
   id, from_id: from, to_id: to, kind, from: { id: from }, to: { id: to },
@@ -9,6 +9,16 @@ const L = (from: string, to: string, kind: LinkKind = 'relates', id = `${from}-$
 const box = (col: number, row: number): Box => ({ left: col * 220, right: col * 220 + 200, top: row * 80, bottom: row * 80 + 60 })
 const bounds = { left: -40, right: 1000 }
 const nums = (d: string) => d.match(/-?\d+(\.\d+)?/g)!.map(Number)
+
+it('only live, unfinished sources block a task', () => {
+  const links = [
+    { ...L('active', 'target', 'blocks'), from: { id: 'active', status: 'todo' } },
+    { ...L('archived', 'target', 'blocks'), from: { id: 'archived', status: 'todo', archived_at: '2026-11-30T11:00:00' } },
+    { ...L('done-archived', 'target', 'blocks'), from: { id: 'done-archived', status: 'done-archived' } },
+    { ...L('missing', 'target', 'blocks'), from: { id: 'missing', title: '', status: '', missing: true } },
+  ]
+  expect(linkInfoByTask(links).target!.blockedBy.filter((source) => source.open).map((source) => source.id)).toEqual(['active'])
+})
 
 describe('routeLinks', () => {
   it('joins cards in different columns right side to left side', () => {

@@ -69,7 +69,7 @@ describe('the commands of a reply, from its markdown', () => {
   it('looksLikeCommand: conservative', () => {
     for (const yes of ['cd ..', 'npm run build', 'python3 -m pytest -q', 'scripts/release-ready.sh main', 'backend/.venv/bin/python -m x', '~/bin/tool --x', 'sp.py restart'])
       expect(looksLikeCommand(yes), yes).toBe(true)
-    for (const no of ['true', 'npm', 'docs/audit/index.md', 'cat is here', 'find out why', 'git\nstatus', 'a | b', 'Record', "'url' | 'path'"])
+    for (const no of ['true', 'npm', 'example/notes.md', 'cat is here', 'find out why', 'git\nstatus', 'a | b', 'Record', "'url' | 'path'"])
       expect(looksLikeCommand(no), no).toBe(false)
   })
 })

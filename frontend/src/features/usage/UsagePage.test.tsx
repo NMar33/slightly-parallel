@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { fireEvent, render, screen, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -58,8 +58,7 @@ function Where() {
   return <span data-testid="where">{useLocation().pathname}</span>
 }
 
-function wrap(ui: ReactNode) {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+function wrap(ui: ReactNode, client = new QueryClient({ defaultOptions: { queries: { retry: false } } })) {
   return (
     <QueryClientProvider client={client}>
       <MemoryRouter initialEntries={['/usage']}>
@@ -77,6 +76,7 @@ function serve(summary: UsageSummary | null, seen: string[] = []) {
     const path = String(url)
     seen.push(path)
     const body = path.startsWith('/api/usage/limits') ? { limits: summary?.limits ?? {} }
+      : path.startsWith('/api/usage/outcomes') ? { as_of: '2026-11-30T10:00:00', tasks: [], started_before: 2, without_start: 3 }
       : path.startsWith('/api/usage') ? summary
         : path.startsWith('/api/snapshot') ? { projects: [{ code: 'merkhet' }, { code: 'alpha' }] }
           : {}
@@ -88,6 +88,55 @@ function serve(summary: UsageSummary | null, seen: string[] = []) {
 afterEach(() => { vi.unstubAllGlobals(); localStorage.clear() })
 
 describe('UsagePage', () => {
+  it('keeps saved account terms visible when an older refresh finishes', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    let finishRefresh!: (response: Response) => void
+    const delayedRefresh = new Promise<Response>(resolve => { finishRefresh = resolve })
+    let historyReads = 0
+    const posts: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      let data: unknown = String(url).startsWith('/api/usage/limits') ? { limits: {} } : EMPTY
+      if (String(url) === '/api/usage/subscriptions') {
+        if (init?.method === 'POST') {
+          const body = JSON.parse(String(init.body))
+          posts.push(body)
+          data = { prices: [body.terms] }
+        } else if (++historyReads === 1) data = { prices: [] }
+        else return delayedRefresh
+      }
+      return new Response(JSON.stringify(data), { headers: { 'content-type': 'application/json' } })
+    }))
+    render(wrap(<UsagePage />, client))
+    fireEvent.click(screen.getByText('Subscription prices'))
+    fireEvent.change(await screen.findByLabelText('Subscription account'), { target: { value: 'personal' } })
+    for (const [label, value] of [['Plan name', 'Local'], ['Price for the period', '25'], ['Currency code', 'aud'], ['Effective from', '2026-12-01']]) {
+      fireEvent.change(screen.getByLabelText(label!), { target: { value } })
+    }
+    const refresh = client.refetchQueries({ queryKey: ['usage-subscriptions'] })
+    expect(historyReads).toBe(2)
+    fireEvent.click(screen.getByText('Save price'))
+    expect(await screen.findByText('Subscription price saved locally.')).toBeInTheDocument()
+    expect(posts).toEqual([{ previous: null, terms: { tool: 'claude-code', account: 'personal', plan: 'Local',
+      amount: '25', currency: 'AUD', period: 'month', effective_from: '2026-12-01' } }])
+    await act(async () => {
+      finishRefresh(new Response(JSON.stringify({ prices: [] })))
+      await refresh
+    })
+    expect(client.getQueryData(['usage-subscriptions'])).toMatchObject({ prices: [{ amount: '25' }] })
+    expect(screen.getByRole('button', { name: /25 AUD/ })).toBeInTheDocument()
+  })
+
+  it('loads the task cohort when opened and shows its missing starts', async () => {
+    const seen: string[] = []
+    serve(EMPTY, seen)
+    render(wrap(<UsagePage />))
+    const summary = screen.getByText('Task outcomes and models')
+    expect(seen.some(path => path.startsWith('/api/usage/outcomes'))).toBe(false)
+    fireEvent.click(summary)
+    expect(await screen.findByText('Started before this period: 2. No recorded start: 3.')).toBeInTheDocument()
+    expect(seen).toContain('/api/usage/outcomes?project=all&range=today')
+  })
+
   it('shows measured wait separately from clock conflicts and uncollected jobs', async () => {
     serve({...EMPTY, tool_waits: {ready: true, updated: '2026-11-18T12:00:00', seconds: 60, families: {tests: 60}, clock: 2, jobs: 4,
       collected: 1, blocked: 1, immediate: 0, median: 40, p90: 40, daily: {}, agents: {}}})
@@ -133,6 +182,17 @@ describe('UsagePage', () => {
     expect(screen.getAllByTestId('task-state').map((c) => c.textContent)).toEqual(['Doing', 'done 31 Oct'])
     // Two of 41 are listed: the rest are counted, not drawn.
     expect(screen.getByText('… 39 more')).toBeTruthy()
+  })
+
+  it('shows the keep-alive subtotal alongside the existing totals', async () => {
+    serve({ ...SUMMARY, keep_alive: { new: 1200, output: 30, cache: 500, share: 0.2, turns: 2, cost_usd: 0.04 } })
+    render(wrap(<UsagePage />))
+    const subtotal = within((await screen.findByText('Keep-alive')).parentElement!)
+    expect(subtotal.getByText('2 turns')).toBeTruthy()
+    expect(subtotal.getByText('1.2k new + output')).toBeTruthy()
+    expect(subtotal.getByText('500 cache')).toBeTruthy()
+    expect(subtotal.getByText('$0.04')).toBeTruthy()
+    expect(screen.getByText('4.1M')).toBeTruthy()
   })
 
   it('gives each tool its own total row, under its models', async () => {

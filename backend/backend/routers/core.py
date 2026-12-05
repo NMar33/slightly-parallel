@@ -13,12 +13,12 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
-from .. import app_settings, memberships
+from .. import app_settings, memberships, notelib
 from ..sessions import helper_ids, is_helper
 from ..date_utils import format_yymm_dd
 from ..db import ViewStore
 from ..entities import DONE_STATUSES
-from ..file_safety import acquire_flock, atomic_write_json
+from ..file_safety import acquire_flock, atomic_write_json, given_path
 from ..models import (
     Activity,
     LoadError,
@@ -40,6 +40,7 @@ from ..models import (
     TimelineResponse,
 )
 from .deps import (
+    agent_meta_path,
     not_found,
     DONE_SQL,
     clean_agent,
@@ -169,6 +170,7 @@ def health(store: ViewStore = Depends(get_store)) -> HealthResponse:
         degraded=bool(errors),
         load_errors=[LoadError(**e) for e in errors],
         fs_mtime=fs_mtime,
+        notes_revision=notelib.feed_stamp(store),
         stamps=store.stamps,
         view_age_ms=max(view_age_ms, 0),
         projects=len(store.projects),
@@ -418,9 +420,9 @@ def agent(
     if raw is None:
         raise not_found("agent", agent_id)
 
-    chat_path = Path(raw.get("_chat_path", ""))
+    chat_path = given_path(raw.get("_chat_path"))
     chat_lines = 0
-    if chat_path.exists():
+    if chat_path is not None and chat_path.exists():
         try:
             with open(chat_path, encoding="utf-8", errors="replace") as fh:
                 chat_lines = sum(1 for _ in fh)
@@ -434,7 +436,7 @@ def agent(
     payload = AgentDetail(
         agent=Agent(**clean_agent(memberships.with_projects(store, [raw])[0])),
         chat_lines=chat_lines,
-        chat_available=chat_path.exists(),
+        chat_available=chat_path is not None and chat_path.exists(),
         decisions=decisions,
     )
     return json_response(payload, etag)
@@ -466,8 +468,8 @@ def chat(
     )
     if raw is None:
         raise not_found("agent", agent_id)
-    chat_path = Path(raw.get("_chat_path", ""))
-    if not chat_path.exists():
+    chat_path = given_path(raw.get("_chat_path"))
+    if chat_path is None or not chat_path.exists():
         return ChatSlice(agent_id=agent_id, start=0, end=0, total_lines=0)
 
     start, end = _parse_range(range, default=(1, 200))
@@ -701,7 +703,7 @@ def rename_agent(
     if raw is None:
         raise not_found("agent", agent_id)
 
-    meta_path = Path(raw.get("_chat_path", "")).parent / "meta.json"
+    meta_path = agent_meta_path(raw)
     # Under the sidecar lock the capture hook takes for its own writes, so a
     # rename landing mid-turn cannot revert pending_turn and drop a reply.
     with acquire_flock(meta_path.with_name("meta.json.lock")):

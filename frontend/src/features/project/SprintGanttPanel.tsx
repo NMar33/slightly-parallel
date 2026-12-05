@@ -50,7 +50,7 @@ export function SprintGanttPanel({ projectCode }: { projectCode: string }) {
     const spanDays = Math.max(days(t0, today) + 4, 10)
     const frac = (iso: string) => Math.max(0, Math.min(days(t0, iso), spanDays)) / spanDays
     const x = (iso: string) => `${frac(iso) * 100}%`
-    const w = (a: string, b: string) => `${(Math.max(0, Math.min(days(a, b), spanDays)) / spanDays) * 100}%`
+    const w = (a: string, b: string) => `${Math.max(0, frac(b) - frac(a)) * 100}%`
     return { t0, spanDays, today, frac, x, w }
   }, [rows])
 
@@ -113,7 +113,7 @@ export function SprintGanttPanel({ projectCode }: { projectCode: string }) {
                           {s.name}
                         </button>
                       </div>
-                      <div className="relative flex-1" style={{ height: 20 }}>
+                      <div className="sprint-span relative flex-1" style={{ height: 20 }}>
                         {Number(s.bet_days) > 0 && (
                           <div
                             className="absolute rounded-pill"

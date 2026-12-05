@@ -9,7 +9,7 @@ import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Button, toast } from '../../../../components/primitives'
 import { OPERATOR_ACTOR } from '../../types'
 import { getJson, postJson, refused } from '../../../../lib/getJson'
-import { normalizeStatus } from '../model'
+import { displayStatus, isOpenBlocker, normalizeStatus } from '../model'
 import type { LinkKind, TaskLink } from '../model'
 import { useProjectTasks, type TaskLinksAnswer } from '../../../tasks/data'
 import { LABEL } from '../../../promptlib/taskstyle'
@@ -60,26 +60,27 @@ export function TaskLinks({ taskId, projectCode, onOpen, onChanged }: { taskId: 
     const other = l.from_id === taskId ? l.to : l.from
     const label =
       l.kind === 'relates' ? t('relates to')
-      : l.kind === 'blocks' ? (l.from_id === taskId ? 'blocks' : 'blocked by')
+      : l.kind === 'blocks' ? (l.from_id === taskId ? t('blocks') : t('blocked by'))
       : (l.from_id === taskId ? t('parent of') : t('sub-task of'))
     return { other, label }
   }
   return (
     <details className="border-t border-border-subtle pt-8" open={rows.length > 0}>
       <summary className={`${LABEL} cursor-pointer hover:text-brand`}>
-        {t('Links')} <span className="text-tertiary/70">— {links.isError ? t('The links could not be read') : rows.length === 0 ? 'none' : `${rows.length}`}</span>
+        {t('Links')} <span className="text-tertiary/70">— {links.isError ? t('The links could not be read') : rows.length === 0 ? t('none') : `${rows.length}`}</span>
       </summary>
       <div className="mt-6 flex flex-col gap-4">
         {rows.map((l) => {
           const { other, label } = describe(l)
           const done = normalizeStatus(other.status) === 'done'
+          const blocked = l.kind === 'blocks' && l.to_id === taskId && isOpenBlocker(other)
           return (
             <div key={l.id} className="flex items-center gap-8 text-11 font-mono px-6 py-3 rounded-input hover:bg-hover">
-              <span className={label === 'blocked by' && !done ? 'text-status-red' : label.startsWith('parent') || label.startsWith('sub') ? 'text-brand' : 'text-tertiary'}>{label}</span>
+              <span className={blocked ? 'text-status-red' : l.kind === 'parent' ? 'text-brand' : 'text-tertiary'}>{label}</span>
               <button type="button" onClick={() => onOpen(other.id)} className="text-secondary hover:text-primary truncate text-left" title={t('Open')}>
                 {other.title || other.id}
               </button>
-              <span className={`text-10 ${done ? 'text-status-green' : 'text-tertiary'}`}>{other.status || ''}</span>
+              <span className={`text-10 ${done ? 'text-status-green' : 'text-tertiary'}`}>{other.status && displayStatus(other.status)}</span>
               <Button variant="danger-text" size="bare" onClick={() => void remove(l.id)} className="ml-auto" aria-label={t('Remove link')}>×</Button>
             </div>
           )
@@ -100,12 +101,12 @@ export function TaskLinks({ taskId, projectCode, onOpen, onChanged }: { taskId: 
         </div>
         {hits.length > 0 && (
           <ul className="flex flex-col gap-2">
-            {hits.map((t) => (
-              <li key={t.id}>
-                <button type="button" onClick={() => void add(t.id)} className="w-full text-left text-11 font-mono px-8 py-3 rounded-input hover:bg-hover flex items-center gap-8">
-                  <span className="text-primary truncate">{t.title}</span>
-                  <span className="text-tertiary">{t.status}</span>
-                  <span className="ml-auto text-tertiary">{t.id}</span>
+            {hits.map((task) => (
+              <li key={task.id}>
+                <button type="button" onClick={() => void add(task.id)} className="w-full text-left text-11 font-mono px-8 py-3 rounded-input hover:bg-hover flex items-center gap-8">
+                  <span className="text-primary truncate">{task.title}</span>
+                  <span className="text-tertiary">{task.status && displayStatus(task.status)}</span>
+                  <span className="ml-auto text-tertiary">{task.id}</span>
                 </button>
               </li>
             ))}

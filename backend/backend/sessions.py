@@ -28,21 +28,26 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from bisect import bisect_left
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Iterator
 
+from .file_safety import given_path
 from .hookshared import (
-    MESSAGE_MARK_RE, NOT_OPERATOR, command_text, message_mark_kinds, pick_task_hit, plain_text, yymm_dd as _yymm_dd,
+    EASY_ORDER_MARKER, MESSAGE_MARK_RE, NOT_OPERATOR, command_text, message_mark_kinds,
+    parse_turn_session, pick_task_hit, plain_text, yymm_dd as _yymm_dd,
 )
+from .pingstate import HEADER_SUFFIX
 from .task_refs import TASK_REF_RE, task_ids
 
 _TURN_RE = re.compile(r"^## Turn (\d+) · (\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
 # Quoted structure inside captured content is escaped at write time.
 _ESCAPED_RE = re.compile(r"^\\(## Turn \d+ · |\*\*User\*\*: ?|\*\*Agent\*\*: ?)")
+_EASY_ORDER_RE = re.compile(rf"^<!-- {EASY_ORDER_MARKER}=(\d{{1,19}}) -->$")
 _USER_RE = re.compile(r"^\*\*User\*\*: ?(.*)")
 _AGENT_RE = re.compile(r"^\*\*Agent\*\*: ?(.*)")
 
@@ -60,6 +65,9 @@ class Turn:
     # the helpers' own seconds in that window.
     busy: list[tuple[datetime, datetime]] | None = None
     helper_sec: int = 0
+    ping: bool = False
+    easy_order: int = 0
+    session_ref: str = ""
 
 
 @dataclass
@@ -97,6 +105,7 @@ class Session:
     # Turns tagged #think / #think-off — the operator's think mark on a
     # task; thinklib.py applies them.
     think_tags: list[dict] = field(default_factory=list)
+    easy_tags: list[dict] = field(default_factory=list)
     # The agent's working minutes, the minutes it waited on the person, and
     # whether every turn's end was known ("exact") or one was estimated.
     agent_min: int = 0
@@ -560,7 +569,27 @@ def _thinks_of(
                 "kind": kind, "project": project, "agent_id": agent_id, "session_id": session_id,
                 "turn": t.number, "at": t.at.strftime("%Y-%m-%dT%H:%M:%S"),
                 "tasks": ",".join(named), "creates": "1" if creates else "",
+                "capture_order": t.easy_order,
             })
+    return out
+
+
+def _easies_of(session_id: str, agent_id: str, block: list[Turn]) -> list[dict]:
+    from .hookshared import easy_targets
+
+    out: list[dict] = []
+    for turn in block:
+        text = _operator_text(turn)
+        if "#easy" not in text.lower():
+            continue
+        for kind, named in easy_targets(command_text(text)).items():
+            if named:
+                out.append({
+                    "agent_id": agent_id, "session_id": session_id, "turn": turn.number,
+                    "at": turn.at.strftime("%Y-%m-%dT%H:%M:%S"), "marked": kind == "easy",
+                    "capture_order": turn.easy_order,
+                    "tasks": ",".join(named),
+                })
     return out
 
 
@@ -590,12 +619,84 @@ def _nows_of(
 
 
 def parse_turns(chat_path: Path) -> list[Turn]:
-    """All turns of one chat.md, with their full texts and header lines."""
+    """The work turns of one chat.md, with their full texts and header lines."""
     return parse_chat(chat_path)[0]
 
 
-def parse_chat(chat_path: Path) -> tuple[list[Turn], int]:
-    """(all turns of one chat.md, the number of lines in it).
+_EXCERPT_WINDOW_BYTES = 16_384
+
+
+def user_turn_edges(path: Path, count: int) -> tuple[list[Turn], list[Turn]]:
+    """First and last nonempty user turns, without overlap or reading a long middle."""
+    def parse(raw: bytes, *, partial_end: bool = False) -> list[Turn]:
+        text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+        turns, _ = _parse_chat_text(text, include_pings=True)
+        if partial_end:
+            turns = turns[:-1]
+        return [turn for turn in turns if turn.user_summary and not turn.ping]
+
+    def split(raw: bytes) -> tuple[list[Turn], list[Turn]]:
+        turns = parse(raw)
+        return turns[:count], turns[count:][-count:]
+
+    try:
+        # Buffered reads can prefetch across the unread gap into the
+        # other window, even when the requested byte ranges are disjoint.
+        with path.open("rb", buffering=0) as stream:
+            size = stream.seek(0, 2)
+            stream.seek(0)
+
+            def read(length: int) -> bytes:
+                data = stream.read(length)
+                while len(data) < length:
+                    chunk = stream.read(length - len(data))
+                    if not chunk:
+                        raise OSError("chat shrank while reading its excerpts")
+                    data += chunk
+                return data
+
+            head = b""
+            while True:
+                # Grow towards the middle, keeping bytes already read.
+                head += read(min(size - len(head), max(_EXCERPT_WINDOW_BYTES, len(head))))
+                if len(head) == size:
+                    return split(head)
+                # A partial header must not make the preceding turn appear complete.
+                first = parse(head[:head.rfind(b"\n") + 1], partial_end=True)
+                if len(first) >= count:
+                    break
+
+            tail = b""
+            while True:
+                gap = size - len(head) - len(tail)
+                length = min(gap, max(_EXCERPT_WINDOW_BYTES, len(tail)))
+                stream.seek(size - len(tail) - length)
+                tail = read(length) + tail
+                if length == gap:
+                    # The windows now meet. Parse once to handle short chats
+                    # and turns split across the boundary.
+                    return split(head + tail)
+                # Drop the first line before decoding. It may start inside
+                # a UTF-8 character or an unfinished user block.
+                last = parse(tail.partition(b"\n")[2])
+                if len(last) >= count:
+                    return first[:count], last[-count:]
+    except OSError:
+        return [], []
+
+
+def work_chat_lines(lines: Iterable[str]) -> Iterator[str]:
+    """A raw chat excerpt with the captured keep-alive blocks removed."""
+    ping = False
+    for line in lines:
+        if _TURN_RE.match(line):
+            ping = line.rstrip("\r\n").endswith(HEADER_SUFFIX)
+        if not ping:
+            yield line
+
+
+def parse_chat(chat_path: Path, *, include_pings: bool = False) -> tuple[list[Turn], int]:
+    """(work turns of one chat.md by default, total number of lines in it).
 
     Handles both formats: one-line summaries (legacy) and multiline verbatim
     blocks (hook capture) — a **User**/**Agent** marker starts a block that
@@ -611,6 +712,10 @@ def parse_chat(chat_path: Path) -> tuple[list[Turn], int]:
         text = chat_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return [], 0
+    return _parse_chat_text(text, include_pings=include_pings)
+
+
+def _parse_chat_text(text: str, *, include_pings: bool = False) -> tuple[list[Turn], int]:
     turns: list[Turn] = []
     user_buf: list[str] = []
     agent_buf: list[str] = []
@@ -628,6 +733,7 @@ def parse_chat(chat_path: Path) -> tuple[list[Turn], int]:
     lines = text.split("\n")
     if lines and lines[-1] == "":
         lines.pop()   # the file ends with a newline: that is no line
+    session_line = 0
     for i, line in enumerate(lines, start=1):
         m = _TURN_RE.match(line)
         if m:
@@ -636,10 +742,22 @@ def parse_chat(chat_path: Path) -> tuple[list[Turn], int]:
             except ValueError:
                 continue
             flush()
-            turns.append(Turn(number=int(m.group(1)), at=at, line=i))
+            turns.append(Turn(number=int(m.group(1)), at=at, line=i, ping=line.endswith(HEADER_SUFFIX)))
+            session_line = i + 1
             continue
         if not turns:
             continue
+        if i == turns[-1].line + 1 and (order := _EASY_ORDER_RE.fullmatch(line)):
+            stamped = int(order.group(1))
+            if stamped < 2**63:
+                turns[-1].easy_order = stamped
+            session_line += 1
+            continue
+        # Only the structural line before the User marker carries provenance.
+        if not mode and i == session_line:
+            if session_ref := parse_turn_session(line):
+                turns[-1].session_ref = session_ref
+                continue
         mu = _USER_RE.match(line)
         if mu:
             mode = "user"
@@ -657,7 +775,7 @@ def parse_chat(chat_path: Path) -> tuple[list[Turn], int]:
         elif mode == "agent":
             agent_buf.append(line)
     flush()
-    return turns, len(lines)
+    return (turns if include_pings else [t for t in turns if not t.ping]), len(lines)
 
 
 # The tags a pasted block arrives in (Claude Code's <pasted_content id="…">):
@@ -739,15 +857,22 @@ def group_sessions(
     total_lines: int,
 ) -> list[Session]:
     """Split one agent's turn list into sessions at gaps > ``gap_minutes``."""
-    if not turns:
-        return []
-    sessions: list[Session] = []
-    block: list[Turn] = [turns[0]]
-    # answered_from[i]: a turn at or after i has an answer (one reverse pass:
-    # a scan of the rest at every boundary was quadratic on a long chat).
+    # A later answer ends the agent's chance to write a #now card.
     answered_from = [False] * (len(turns) + 1)
     for i in range(len(turns) - 1, -1, -1):
         answered_from[i] = answered_from[i + 1] or bool((turns[i].agent_summary or "").strip())
+    return [
+        _close(project, agent_id, block, end_line, before, gap_minutes, answered_from[next_index])
+        for block, end_line, before, next_index in _session_blocks(turns, gap_minutes, total_lines)
+    ]
+
+
+def _session_blocks(turns: list[Turn], gap_minutes: int, total_lines: int) -> Iterator[
+    tuple[list[Turn], int, list[tuple[datetime, datetime]] | None, int]
+]:
+    if not turns:
+        return
+    block = [turns[0]]
     for i, turn in enumerate(turns[1:], start=1):
         # Helpers still working after the last answer are recorded on this
         # turn's line, before its prompt: they belong to the block before.
@@ -757,14 +882,11 @@ def group_sessions(
         last = max([block[-1].end or block[-1].at, *(b for _, b in before)])
         gap = (turn.at - last).total_seconds() / 60
         if gap > gap_minutes or turn.at.date() != block[-1].at.date():
-            # A #now cut off before any answer is answered by the chat's
-            # next session, not left waiting for a card forever.
-            sessions.append(_close(project, agent_id, block, turn.line - 1, before, gap_minutes, answered_from[i]))
+            yield block, turn.line - 1, before, i
             block = [turn]
         else:
             block.append(turn)
-    sessions.append(_close(project, agent_id, block, total_lines, None, gap_minutes))
-    return sessions
+    yield block, total_lines, None, len(turns)
 
 
 def _close(
@@ -774,7 +896,6 @@ def _close(
     answered_later: bool = False,
 ) -> Session:
     first, last = block[0], block[-1]
-    seed = f"{project}|{agent_id}|{first.at.isoformat()}"
     from .turntimes import clip, length
     worked, exact = _worked(block)
     acts = _acts(block, worked, before or [])
@@ -801,7 +922,7 @@ def _close(
         }
         for t, w in zip(block, worked)
     ]
-    sid = "ses_" + hashlib.sha256(seed.encode()).hexdigest()[:8]
+    sid = _session_id(project, agent_id, first.at)
     marks, prints = _prompts_of(sid, project, agent_id, block)
     return Session(
         id=sid,
@@ -828,7 +949,23 @@ def _close(
         done_tags=_dones_of(sid, project, agent_id, block),
         now_tags=_nows_of(sid, project, agent_id, block, answered_later),
         think_tags=_thinks_of(sid, project, agent_id, block),
+        easy_tags=_easies_of(sid, agent_id, block),
     )
+
+
+def _session_id(project: str, agent_id: str, at: datetime) -> str:
+    seed = f"{project}|{agent_id}|{at.isoformat()}"
+    return "ses_" + hashlib.sha256(seed.encode()).hexdigest()[:8]
+
+
+def _fill_turn_times(path: Path, turns: list[Turn]) -> None:
+    from . import turntimes
+
+    known = turntimes.times(path.parent)
+    for turn in turns:
+        got = known.get(turn.number)
+        if got is not None:
+            turn.end, turn.active_sec, turn.busy, turn.helper_sec = got.end, got.active_sec, got.busy, got.helper_sec
 
 
 def derive_sessions(
@@ -836,19 +973,43 @@ def derive_sessions(
 ) -> list[Session]:
     """Sessions for every (project, agent_id, chat_path) triple."""
     out: list[Session] = []
-    from . import turntimes
-
     for project, agent_id, chat_path in chats:
         turns, total = parse_chat(chat_path)
-        if not turns:
-            continue
-        known = turntimes.times(chat_path.parent)
-        for t in turns:
-            got = known.get(t.number)
-            if got is not None:
-                t.end, t.active_sec, t.busy, t.helper_sec = got.end, got.active_sec, got.busy, got.helper_sec
-        out.extend(group_sessions(project, agent_id, turns, gap_minutes, total))
+        if turns:
+            _fill_turn_times(chat_path, turns)
+            out.extend(group_sessions(project, agent_id, turns, gap_minutes, total))
     return out
+
+
+def chat_think_tags(path: Path, project: str, agent: str, gap: int) -> list[dict[str, Any]]:
+    """Read #think tags from one chat with the same session IDs as the store."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    if "#think" not in text.lower():
+        return []
+    turns, total = _parse_chat_text(text)
+    if not turns:
+        return []
+    _fill_turn_times(path, turns)
+    out = []
+    for block, _, _, _ in _session_blocks(turns, gap, total):
+        for tag in _thinks_of(_session_id(project, agent, block[0].at), project, agent, block):
+            tag["at_ts"] = tag.pop("at")
+            out.append(tag)
+    return out
+
+
+def first_operator_turn(agent: dict[str, Any]) -> float:
+    """Ignore commands from helpers and from imported turns before capture."""
+    if is_helper(agent):
+        return math.inf
+    if agent.get("capture") != "import":
+        return 0
+    try:
+        live = int(agent.get("live_from") or 0)
+    except (TypeError, ValueError):
+        return math.inf
+    return live if live > 0 else math.inf
+
 
 # ---------------------------------------------------------------------------
 # Where an agent's chat is, and what its turns changed
@@ -864,8 +1025,8 @@ def chat_paths(store: Any) -> dict[str, Path | None]:
         return cached[1]
     out: dict[str, Path | None] = {}
     for a in store.agents():
-        path = Path(a.get("_chat_path") or "")
-        out[str(a.get("agent_id") or "")] = path if path.exists() else None
+        path = given_path(a.get("_chat_path"))
+        out[str(a.get("agent_id") or "")] = path if path is not None and path.exists() else None
     store._chat_paths_cache = (version, out)
     return out
 
@@ -907,7 +1068,8 @@ def turns_with_work(store: Any, row: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def turns_with_usage(store: Any, row: dict[str, Any],
-                     memo: dict[str, dict[int, dict[str, Any]]] | None = None) -> list[dict[str, Any]]:
+                     memo: dict[str, dict[int, dict[str, Any]]] | None = None, *,
+                     book: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     """One chat's turns with their work, each also carrying ``usage`` (the
     tokens of that turn, usagelib.TurnUsage) when the chat recorded them.
     ``memo`` (agent → its turns' usage) lets a request over many sessions
@@ -922,7 +1084,7 @@ def turns_with_usage(store: Any, row: dict[str, Any],
     if memo is not None and agent in memo:
         used = memo[agent]
     else:
-        used = usagelib.turns_in(path.parent, Path(store.data_root))
+        used = usagelib.turns_in(path.parent, Path(store.data_root), book=book)
         if memo is not None:
             memo[agent] = used
     if used:
@@ -933,7 +1095,7 @@ def turns_with_usage(store: Any, row: dict[str, Any],
     return turns
 
 
-def usage_signature(store: Any, agents: Any) -> str:
+def usage_signature(store: Any, agents: Any, *, price_stamp: str) -> str:
     """What the usage on these chats' turns depends on outside the store
     (the limits, each chat's status-line file, settings): for their ETags."""
     from . import usagelib
@@ -941,5 +1103,6 @@ def usage_signature(store: Any, agents: Any) -> str:
     parts = []
     for agent in sorted({str(a) for a in agents}):
         path = chat_path(store, agent)
-        parts.append(usagelib.signature(Path(store.data_root), path.parent if path is not None else None))
+        parts.append(usagelib.signature(Path(store.data_root), path.parent if path is not None else None,
+                                        price_stamp=price_stamp))
     return ";".join(parts)

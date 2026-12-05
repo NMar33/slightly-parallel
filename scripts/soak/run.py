@@ -36,6 +36,13 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any, TypedDict, cast
+
+class LedgerRow(TypedDict):
+    t: float
+    kind: str
+    what: str
+
 
 HEALTH_REQUEST_TIMEOUT_S = 3
 SERVER_START_POLL_S = 0.5
@@ -180,7 +187,7 @@ class Soak:
                 p = psutil.Process(self.proc.pid)
                 rss = p.memory_info().rss / 1e6
                 threads = p.num_threads()
-                files = p.num_handles() if hasattr(p, "num_handles") else p.num_fds()
+                files = cast(Any, p).num_handles() if hasattr(p, "num_handles") else p.num_fds()
             except psutil.Error:
                 pass
         with self.lock:
@@ -191,7 +198,7 @@ class Soak:
         self.samples.write(f"{(time.time() - t0) / 3600:.3f}\t{rss:.0f}\t{threads:.0f}\t{files:.0f}\t{p50:.0f}\t{p95:.0f}\t{writes}\t{len(self.errors)}\n")
         self.samples.flush()
 
-    def ledger_rows(self, until: float | None = None) -> list[dict]:
+    def ledger_rows(self, until: float | None = None) -> list[LedgerRow]:
         with open(self.root / "ledger.jsonl", encoding="utf-8") as fh:
             return [r for r in map(json.loads, fh) if until is None or r["t"] < until]
 

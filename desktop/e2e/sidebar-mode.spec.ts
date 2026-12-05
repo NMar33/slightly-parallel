@@ -180,7 +180,7 @@ test('window settings replace the left sidebar and resize the two rows independe
   await expect(page.locator('[data-window-tabs]')).toHaveCSS('height', '21px')
   await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setSize(420, 400) })
   await expect.poll(() => page.evaluate(() => innerWidth)).toBe(420)
-  for (const name of ['Left sidebar', 'Window settings', 'Fold the title row (alt+T)', 'Minimise', 'Enter fullscreen', 'Close the window', 'Right sidebar']) {
+  for (const name of ['Left sidebar', 'Window settings', 'Fold the title row (alt+T)', 'Dashboard', 'Handovers', 'Minimise', 'Enter fullscreen', 'Close the window', 'Right sidebar']) {
     const button = page.getByRole('button', { name, exact: true })
     await expectClickTarget(button, await center(button))
   }
@@ -209,6 +209,11 @@ test('the title row can fold immediately after the native window narrows', async
     await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setSize(420, 320) })
     await expect.poll(() => page.evaluate(() => innerWidth)).toBe(420)
     const fold = page.getByRole('button', { name: /Fold the title row/ })
+    for (const name of ['System resources', 'Services']) {
+      const button = page.getByRole('button', { name, exact: true })
+      await expect(button).toBeVisible()
+      await expectClickTarget(button, await center(button))
+    }
     const point = await center(fold)
     await expectClickTarget(fold, point)
     await page.mouse.click(point.x, point.y)

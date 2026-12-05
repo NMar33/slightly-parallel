@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import runpy
 import sys
 from pathlib import Path
+from shutil import copytree
 
-from backend import keeplib, skilllib
+import pytest
+
+from backend import db, keeplib, skilllib
+from backend.csvio import read_rows, rewrite_rows
+from backend.db import FIXTURES, ViewStore
 from tests.conftest import make_chat
 
 AGENT = "alpha-lead-2608-01"
@@ -296,6 +302,110 @@ def test_the_hook_records_a_use_once_however_often_stop_is_retried(tmp_path):
     assert len(lines) == 2
 
 
+
+def test_skill_backfill_and_capture_wait_for_the_same_lock(client, tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from backend import hookshared
+    from backend.file_safety import acquire_flock, lock_path
+
+    store = client.app.state.store
+    root = Path(store.data_root)
+    folder = _project(root, tmp_path)
+    session = "abcdef12-0000"
+    agent = f"cc-{session[:8]}"
+    make_chat(root, "ALPHA", agent, [("2026-09-01T10:00:00", "work", "ok")])
+    cap = _hook("sp_capture_skill_lock", "capture.py")
+    chat = cap.TurnCapture(root, "ALPHA", agent)
+    path = chat.folder / "skills.jsonl"
+
+    logs = tmp_path / "claude" / "project"
+    logs.mkdir(parents=True)
+    records = [
+        {"sessionId": session, "cwd": str(folder), "type": "assistant", "timestamp": stamp,
+         "message": {"content": [{"type": "tool_use", "name": "Skill", "input": {"skill": name}}]}}
+        for stamp, name in (("2026-09-01T10:00:05", "shared-skill"), ("2026-09-01T10:00:06", "history-skill"))
+    ]
+    (logs / "record.jsonl").write_text("".join(json.dumps(rec) + "\n" for rec in records), encoding="utf-8")
+    live = [
+        {"at": "2026-09-01T10:00:05", "skill": "shared-skill"},
+        {"at": "2026-09-01T10:00:07", "skill": "live-skill"},
+    ]
+
+    backfill_tried, capture_tried = Event(), Event()
+
+    def observe_lock(module, saw):
+        original = module.try_lock
+
+        def observed(file):
+            if Path(file.name) == lock_path(path):
+                saw.set()
+            return original(file)
+
+        monkeypatch.setattr(module, "try_lock", observed)
+
+    observe_lock(hookshared, backfill_tried)
+    observe_lock(cap.shared, capture_tried)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        with acquire_flock(lock_path(path)):
+            historical = pool.submit(skilllib.backfill, store, tmp_path / "claude")
+            captured = pool.submit(chat.record_skills, live)
+            assert capture_tried.wait(4), "capture should contend for skills.jsonl.lock"
+            assert backfill_tried.wait(4), "backfill should contend for skills.jsonl.lock"
+            assert not path.exists()
+            assert not historical.done() and not captured.done()
+        historical.result(timeout=12)
+        captured.result(timeout=12)
+
+    stored = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert sorted(row["skill"] for row in stored) == ["history-skill", "live-skill", "shared-skill"]
+    assert skilllib.backfill(store, tmp_path / "claude")["added"] == 0
+
+
+def test_live_skill_retry_is_deduplicated_after_a_large_backfill(client, tmp_path):
+    store = client.app.state.store
+    root = Path(store.data_root)
+    folder = _project(root, tmp_path)
+    session = "abcdef12-0000"
+    agent = f"cc-{session[:8]}"
+    make_chat(root, "ALPHA", agent, [("2026-09-01T10:00:00", "work", "ok")])
+    cap = _hook("sp_capture_large_skill_retry", "capture.py")
+    chat = cap.TurnCapture(root, "ALPHA", agent)
+    path = chat.folder / "skills.jsonl"
+    at = "2026-09-01T10:00:05"
+    live = [{"at": at, "skill": "live-skill"}]
+    chat.record_skills(live)
+
+    logs = tmp_path / "claude" / "project"
+    logs.mkdir(parents=True)
+    with (logs / "record.jsonl").open("w", encoding="utf-8") as stream:
+        for name in ["live-skill", *(f"history-skill-{i}" for i in range(3200))]:
+            stream.write(json.dumps({
+                "sessionId": session, "cwd": str(folder), "type": "assistant", "timestamp": at,
+                "message": {"content": [{"type": "tool_use", "name": "Skill", "input": {"skill": name}}]},
+            }) + "\n")
+    assert skilllib.backfill(store, tmp_path / "claude")["added"] == 3200
+    assert path.stat().st_size > 256 * 1024
+    chat.record_skills(live)
+    assert sum(json.loads(line)["skill"] == "live-skill" for line in path.read_text(encoding="utf-8").splitlines()) == 1
+
+
+def test_a_permanent_windows_lock_error_is_not_reported_as_contention(tmp_path, monkeypatch):
+    import errno
+    from types import SimpleNamespace
+
+    from backend import hookshared
+
+    def invalid(*_args):
+        raise OSError(errno.EINVAL, "invalid lock argument")
+
+    monkeypatch.setattr(hookshared, "fcntl", None)
+    monkeypatch.setattr(hookshared, "msvcrt", SimpleNamespace(LK_NBLCK=1, locking=invalid))
+    with (tmp_path / "skills.jsonl.lock").open("a", encoding="utf-8") as handle:
+        with pytest.raises(OSError, match="invalid lock argument"):
+            hookshared.try_lock(handle)
+
 def test_the_two_builtin_command_lists_are_one():
     from backend import hookshared
 
@@ -496,3 +606,53 @@ def test_an_install_that_wrote_nothing_leaves_the_stamp_alone(client, tmp_path):
                                                   "skill_md": GOOD.replace("pytest -q", "pytest -vv")})
     assert client.post(f"/api/skills/{kid}/install", json={"project": "ALPHA"}).json()["action"] == "updated"
     assert row()["version"] > first["version"] and ledger.read_bytes() != before
+
+
+def _run_fixture_refresh(staged: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(db, "FIXTURES", staged)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    runpy.run_path(str(_HOOKS.parent / "refresh_builtin_skill_fixtures.py"), run_name="__main__")
+
+
+def test_shipped_builtin_skill_fixtures_match_the_templates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    staged = Path(copytree(FIXTURES, tmp_path / "fixtures"))
+    before = (staged / "skills.csv").read_bytes()
+    _run_fixture_refresh(staged, monkeypatch)
+    result = capsys.readouterr().out.strip()
+    assert result == "Built-in fixture skills updated: none" and (staged / "skills.csv").read_bytes() == before, (
+        f"Built-in skills in fixtures/ are stale ({result}). "
+        "Run backend/.venv/bin/python scripts/refresh_builtin_skill_fixtures.py "
+        "and commit the fixture changes."
+    )
+
+
+@pytest.mark.parametrize(("stale_csv", "stale_card"), [(True, True), (True, False), (False, True)])
+def test_fixture_refresh_reports_partial_version_updates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_csv: bool, stale_card: bool,
+) -> None:
+    staged = Path(copytree(FIXTURES, tmp_path / "fixtures"))
+    kid = skilllib.builtin_id("write-a-task")
+    csv_file = staged / "skills.csv"
+    row = next(row for row in read_rows(csv_file) if row["id"] == kid)
+    card = staged / row["md_ref"]
+    history = staged / keeplib.versions_ref(kid)
+    n = max(version.n for version in keeplib.read_versions(ViewStore(staged), kid))
+    if stale_csv:
+        def lower_csv(rows: list[dict[str, str]]) -> bool:
+            next(item for item in rows if item["id"] == kid)["versions_n"] = str(n - 1)
+            return True
+
+        rewrite_rows(csv_file, list(row), lower_csv)
+    if stale_card:
+        card.write_text(card.read_text(encoding="utf-8").replace(
+            f"versions_n: {n}\n", f"versions_n: {n - 1}\n",
+        ), encoding="utf-8")
+    before = [path.read_bytes() for path in (csv_file, card, history)]
+
+    expected = rf"{kid}.*history={n}.*skills\.csv={n - int(stale_csv)}.*card={n - int(stale_card)}"
+    with pytest.raises(SystemExit, match=expected):
+        _run_fixture_refresh(staged, monkeypatch)
+
+    assert [path.read_bytes() for path in (csv_file, card, history)] == before

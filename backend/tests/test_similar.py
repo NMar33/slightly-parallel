@@ -148,7 +148,6 @@ def _board() -> list[tuple[str, str]]:
 
 
 def test_reworded_tasks_are_found() -> None:
-
     fx, board = _fixture(), _board()
     found = [p for p in fx["same"] if p["same_as"] in [i for i, _ in rank(f"{p['title']} {p['line']}", board)]]
     english = [p for p in fx["same"] if not _cyrillic(p["title"])]

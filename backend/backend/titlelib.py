@@ -23,7 +23,7 @@ import re
 from pathlib import Path
 
 from . import hookshared
-from .csvio import append_row
+from .csvio import append_if_absent, append_row
 from .date_utils import now_iso
 from .nowlib import _ANY_TAG_RE, _cut
 
@@ -108,8 +108,9 @@ def open_wait(data_root: Path, task_id: str, project: str, source: str, provisio
     if parsed is None:
         return
     agent, turn, side = parsed
-    append_row(Path(data_root) / hookshared.TITLES_CSV, hookshared.TITLE_COLUMNS,
-               _row(task_id, project, agent, turn, side, provisional, hookshared.TITLE_WAITING, "operator"))
+    append_if_absent(Path(data_root) / hookshared.TITLES_CSV, hookshared.TITLE_COLUMNS,
+                     _row(task_id, project, agent, turn, side, provisional, hookshared.TITLE_WAITING, "operator"),
+                     same=lambda row: row.get("task_id") == task_id)
 
 
 def close_wait(data_root: Path, row: dict[str, str], state: str, by: str) -> None:

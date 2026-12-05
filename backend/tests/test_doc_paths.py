@@ -60,6 +60,7 @@ def test_a_task_row_pointing_outside_never_writes_there(client: TestClient, data
 
 
 def test_a_lens_row_pointing_outside_never_writes_there(client: TestClient, data_root: Path) -> None:
+    (data_root / "projects" / "alpha").mkdir(exist_ok=True)   # a create names a project that exists
     r = client.post("/api/decisions", json={
         "created_date": "2608-29", "created_time": "10:00", "project": "alpha",
         "agent_id": "cc-abc12345", "l1": "chose sqlite", "l2": "why"})
@@ -127,6 +128,7 @@ def test_a_detail_name_holds_no_character_windows_refuses(client: TestClient, da
     """A colon in the project, the agent or the date went into the detail
     file's name; Windows refused the write and the create was a 500 (found by
     the write fuzzer on Windows, 2026-11-10)."""
+    (data_root / "projects" / "alpha").mkdir(exist_ok=True)   # a create names a project that exists
     from backend.docs_md import safe_ref_part
     assert safe_ref_part("cc:abc") == "cc-abc" and safe_ref_part("{'a': 1}") == "a-1"
     r = client.post("/api/ideas", json={"created_date": "2611-10", "created_time": "10:00", "project": "alpha",

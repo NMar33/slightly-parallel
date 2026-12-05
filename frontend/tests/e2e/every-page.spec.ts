@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -48,20 +49,40 @@ async function lookup(request: APIRequestContext): Promise<Ids> {
  */
 function watch(page: Page): { problems: string[] } {
   const problems: string[] = []
-  page.on('pageerror', (e) => problems.push(`uncaught: ${String(e)}`))
-  page.on('response', (r) => { if (r.status() >= 500) problems.push(`${r.status()} ${r.request().method()} ${r.url()}`) })
+  const report = (text: string) => {
+    problems.push(text.replace(/(?<![\w%])([\w%]+)=([^?&\s"']+)/g, (match, key: string) => {
+      // Decode percent-escaped ASCII in the key. Malformed escapes stay literal.
+      const name = key.replace(/%[0-9a-f]{2}/gi, (escape) => String.fromCharCode(parseInt(escape.slice(1), 16)))
+      return /^(sp_)?token$/i.test(name) ? `${key}=…` : match
+    }))
+  }
+  page.on('pageerror', (e) => report(`uncaught: ${String(e)}`))
+  page.on('response', (r) => { if (r.status() >= 500) report(`${r.status()} ${r.request().method()} ${r.url()}`) })
   page.on('requestfailed', (r) => {
     const failure = r.failure()?.errorText
-    if (failure === 'net::ERR_NO_BUFFER_SPACE') problems.push(`${failure} ${r.method()} ${r.url()}`)
+    if (failure === 'net::ERR_NO_BUFFER_SPACE') report(`${failure} ${r.method()} ${r.url()}`)
   })
   page.on('console', (m) => {
     if (m.type() !== 'error') return
     const text = m.text()
     if (/^Failed to load resource: the server responded with a status of 4\d\d/.test(text)) return
-    problems.push(`console.error: ${text}`)
+    report(`console.error: ${text}`)
   })
   return { problems }
 }
+
+test('page diagnostics mask tokens in every reported event', () => {
+  const events = new EventEmitter()
+  const { problems } = watch(events as unknown as Page)
+  const url = () => 'ws://127.0.0.1/ws/terminal/example?%74oken=sample-browser-token&cols=82'
+  const method = () => 'GET'
+  events.emit('pageerror', new Error(`Socket failed at url=${url()}`))
+  events.emit('response', { status: () => 500, request: () => ({ method }), url })
+  events.emit('requestfailed', { failure: () => ({ errorText: 'net::ERR_NO_BUFFER_SPACE' }), method, url })
+  events.emit('console', { type: () => 'error', text: url })
+  expect(problems).toHaveLength(4)
+  expect(problems.every((line) => line.includes('%74oken=…&cols=82') && !line.includes('sample-browser-token'))).toBe(true)
+})
 
 function fill(route: string, v: Ids): string {
   return route

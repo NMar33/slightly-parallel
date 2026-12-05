@@ -17,7 +17,7 @@ Four kinds, at most one per reply, the first that applies:
 The percent of the limit is the turn's dollars at API prices (usagelib's
 cost fields) times the percent-of-limit per dollar of its model: the units
 the Usage page's analysis measures (usageanalysis.units). The server writes
-them to ``<data root>/.usage/units.json`` each time it builds the analysis
+them to ``<data root>/.usage/units.json`` at startup and every five minutes
 (``write_units``); the hook reads that file. A model without a unit takes
 the file's fallback; without the file there is no percent. Only models whose
 id starts with ``claude-`` count.
@@ -211,7 +211,7 @@ def context_window(lib: Any, data_root: Path, folder: Path, turns: dict[int, dic
     size = ctx.get("size")
     if not isinstance(size, bool) and isinstance(size, (int, float)) and size == size and size > COMPACT_HEADROOM:
         return int(size)
-    peak = max((int(t.get("context_tokens") or 0) for t in turns.values()), default=0)
+    peak = max((lib._context_tokens(t) for t in turns.values()), default=0)
     return BIG_WINDOW if peak > SMALL_WINDOW else SMALL_WINDOW
 
 
@@ -240,9 +240,7 @@ def due(lib: Any, data_root: Path, folder: Path, turn: int, state: dict[str, Any
     shown is written into it, so nothing repeats; the caller saves it."""
     # The prices the server counts with (an update in .usage/api-prices.jsonl),
     # not the built-in ones: the same dollars as units.json's.
-    lib.use_prices(data_root)
-    turns = lib.turns_in(folder, data_root)
-    tu = turns.get(turn) if isinstance(turns, dict) else None
+    tu, usage = lib.hook_turn(folder, data_root, turn)
     if not tu or str(tu.get("tool") or "claude-code") != "claude-code":
         return None
     units = read_units(data_root)
@@ -258,7 +256,7 @@ def due(lib: Any, data_root: Path, folder: Path, turn: int, state: dict[str, Any
     shown = [int(x) for x in state.get("context") or [] if isinstance(x, int)]
     crossed = [s for s in CONTEXT_STEPS if ctx >= s and s not in shown]
     if not state.get("compact"):
-        limit = context_window(lib, data_root, folder, turns) - COMPACT_HEADROOM
+        limit = context_window(lib, data_root, folder, usage["turns"]) - COMPACT_HEADROOM
         if ctx >= limit:
             state["compact"] = True
             if crossed:          # the size is told here; its steps are not told again
@@ -277,8 +275,7 @@ def due(lib: Any, data_root: Path, folder: Path, turn: int, state: dict[str, Any
     if not kind:
         rb = tu.get("rebuild") or {}
         if rb.get("kind") == "expired" and state.get("rebuild_turn") != turn:
-            cu = lib.chat_usage(Path(folder) / lib.USAGE_FILE)
-            gap = _break_s(cu, turn, lib)
+            gap = _break_s(usage, turn, lib)
             if gap is not None and gap > BREAK_S:
                 state["rebuild_turn"] = turn
                 kind = "rebuild"
@@ -287,8 +284,7 @@ def due(lib: Any, data_root: Path, folder: Path, turn: int, state: dict[str, Any
                     text += f" It used about {pct_words(pct, lib)} of the 5-hour limit."
 
     if not kind and units is not None:
-        cu = lib.chat_usage(Path(folder) / lib.USAGE_FILE)
-        win = _window(lib, data_root, cu, units, at)
+        win = _window(lib, data_root, usage, units, at)
         if win is not None and win[1] > WINDOW_SHARE and state.get("window") != win[0]:
             state["window"] = win[0]
             kind = "window"

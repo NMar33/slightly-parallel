@@ -291,3 +291,32 @@ def test_standup_by_hand_asks_which_model_first(tmp_path: Path) -> None:
     note = hook.format_signals({"commands": ["standup"], "helper_models": models})
     assert "#standup — ask the user now" in note and "helper agent on haiku" in note
     assert "Do not call standup_material" in note
+
+
+def test_previous_reads_an_old_standup_the_way_written_does(client: TestClient) -> None:
+    """An older standup has no for_date and covers the day before it was
+    written; previous() must date it as written() does, not by created_date."""
+    store = client.app.state.store
+    old = client.post("/api/standups", json={
+        "created_date": "2611-10", "project": "ALPHA", "agent_id": "cc-one", "summary": "Old day.",
+    })
+    assert old.status_code in (200, 201), old.text
+    dated = client.post("/api/standups", json={
+        "created_date": "2611-05", "project": "ALPHA", "agent_id": "cc-one", "summary": "Dated day.",
+        "for_date": "2611-04",
+    })
+    assert dated.status_code in (200, 201), dated.text
+    store.rebuild()
+    old_id = old.json()["metadata"]["id"]
+    assert old.json()["metadata"].get("for_date") in (None, "")
+    assert standuplib.written(store, "ALPHA", "2611-09") == old_id
+
+    # The day it was written is after the day it covers: it comes before 2611-10.
+    assert standuplib.previous(store, "ALPHA", "2611-10") == {"date": "2611-09", "summary": "Old day."}
+    # Later on it is labelled with the day it covers.
+    assert standuplib.previous(store, "ALPHA", "2611-12") == {"date": "2611-09", "summary": "Old day."}
+    # Not before the day it covers.
+    assert standuplib.previous(store, "ALPHA", "2611-09") == {"date": "2611-04", "summary": "Dated day."}
+    # A standup with for_date is unchanged.
+    assert standuplib.previous(store, "ALPHA", "2611-05") == {"date": "2611-04", "summary": "Dated day."}
+    assert standuplib.previous(store, "ALPHA", "2611-04") is None

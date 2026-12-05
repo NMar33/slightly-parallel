@@ -161,3 +161,29 @@ def test_agents_installed(client: TestClient, monkeypatch: pytest.MonkeyPatch) -
 def test_foreign_origin_is_refused(client: TestClient) -> None:
     r = client.get("/api/terminal/tabs", headers={"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"})
     assert r.status_code == 403
+
+
+def test_tabs_reads_idle_shell_titles_without_a_second_pane_or_process_scan(tmp_path, monkeypatch) -> None:
+    from subprocess import CompletedProcess
+
+    sid = "idle-shell"
+    termlib.put(tmp_path, {"id": sid, "backend": "tmux", "kind": "shell", "project": "alpha"})
+    monkeypatch.setattr(termlib, "tmux_path", lambda: "tmux")
+    calls = []
+
+    def read(_root, *args):
+        calls.append(args[0])
+        return CompletedProcess(args, 0, f"{termlib.PREFIX}{sid}\t1\t1\tsh\t0\t500\tMy shell\n", "")
+
+    def process_table():
+        pytest.fail("the facts route does not need the process table for an idle shell")
+
+    monkeypatch.setattr(termlib, "tmux_read", read)
+    monkeypatch.setattr(termlib, "_parent_pids", process_table)
+    with TestClient(create_app(data_root=tmp_path, watch=False, run_monitor=False)) as client:
+        calls.clear()
+        for _ in range(2):
+            response = client.get("/api/terminal/tabs")
+            assert response.status_code == 200, response.text
+            assert response.json()["tabs"][sid]["title"] == "My shell"
+        assert calls == ["list-panes", "list-panes"]

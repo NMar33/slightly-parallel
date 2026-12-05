@@ -12,8 +12,6 @@ on:
         description: ID of the pipeline self-test dispatching this run
         type: string
         default: ''
-  push:
-    branches: [ci-user-profiles]
 
 permissions:
   contents: read

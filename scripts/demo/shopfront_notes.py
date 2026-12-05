@@ -14,7 +14,8 @@ chat's last turn in shopfront_chats_*.py.
 from __future__ import annotations
 
 import base64
-from typing import Any
+from collections.abc import Sequence
+from typing import Any, cast
 
 from engine import D, mock_screen
 
@@ -22,7 +23,7 @@ P = "shopfront"
 
 
 def write(sim, chat, key: str, kind: str, text: str, *, task: str = "", ep: str = "",
-          images: list[tuple[str, str, str, int]] = (), version_of: str = "") -> Any:
+          images: Sequence[tuple[str, str, str, int]] = (), version_of: str = "") -> Any:
     """An action for ``Chat.turn``: note_write from this chat. ``images``:
     (file name the text uses, caption, mock kind, seed)."""
     def run() -> None:
@@ -50,7 +51,7 @@ def mark(sim, when, key: str, kind: str, match: str, value: Any = 1) -> None:
     def run() -> None:
         from backend import notelib
         nid = sim.ids[key]
-        text = notelib.text_of(sim.store, notelib.row_of(sim.store, nid))
+        text = notelib.text_of(sim.store, cast(dict[str, str], notelib.row_of(sim.store, nid)))
         want = {"tick": "check", "answer": "choice", "copy": "copy"}[kind]
         item = next(it for it in notelib.parse(nid, text)["items"] if it["type"] == want
                     and str(it.get("text") or it.get("question") or it.get("title") or "").startswith(match))

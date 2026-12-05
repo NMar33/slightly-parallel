@@ -1,7 +1,5 @@
 /**
- * The Notes page's workspace (tk_3e544086). The operator chose K · Zoom from
- * the third design round; J and L stay drawable here for the design switch
- * (/notes/design?v=j|l). Built on round 2's F:
+ * The Notes page's workspace (tk_3e544086). The dashboard uses the Zoom layout:
  * the list, an endless feed of whole notes, the outline rail following the
  * note in view. Common to the three variants:
  *

@@ -1,4 +1,4 @@
-"""The start-up spike does not come back (docs/performance.md, 2026-10-20).
+"""The start-up spike does not come back (docs/running.md, 2026-10-20).
 
 At every start the server times old Claude Code turns from their
 transcripts (turntimes.backfill). A 329 MB transcript read whole took it

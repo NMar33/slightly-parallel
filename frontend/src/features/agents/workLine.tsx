@@ -35,7 +35,7 @@ export function WorkLine({ work, sessionId }: { work: TurnWork; sessionId: strin
     <div className="ml-16 flex flex-col gap-4">
       <button type="button" onClick={() => setOpen((v) => !v)} aria-expanded={open}
         title={work.exact ? t('Exact: recorded when the turn ended') : t('Approximate: commits made during this turn')}
-        className="self-start inline-flex items-center gap-6 text-10 font-mono text-tertiary hover:text-primary">
+        className="self-start max-w-full inline-flex items-center gap-6 text-10 font-mono text-tertiary hover:text-primary">
         <GitCommit size={10} aria-hidden className={committed ? 'text-brand' : 'text-status-amber'} />
         {committed && (
           <>

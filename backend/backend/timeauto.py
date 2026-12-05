@@ -6,7 +6,10 @@ Two jobs, one background tick (every 15 s):
 **Away.** The server reads how long the computer has had no keyboard or
 mouse (idle.py — any app, not only Slightly Parallel). Past the Away setting
 (10 min), every running manual timer pauses *back-dated to the last
-input*, so the idle minutes never count. On return a timer away for up
+input*, so the idle minutes never count. A laptop asleep does not tick,
+and on wake the idle reading says seconds: a gap since the last tick
+longer than the Away setting is an absence too, back-dated to that tick
+(only for timers running unchanged since it; tk_4b371500). On return a timer away for up
 to three hours resumes by itself and the page says "Away 23 min, not
 counted · Count it anyway"; a longer absence stays paused and asks.
 
@@ -74,6 +77,35 @@ _iso = clocktime.iso
 _parse = clocktime.parse
 
 
+def suspended_seconds() -> float | None:
+    """How long the machine has been suspended since boot, all told: a
+    clock that counts through sleep minus one that stands still in it.
+    A stalled tick or a wall-clock step (NTP) moves neither apart, so
+    only a real sleep reads as one. Linux: CLOCK_BOOTTIME − CLOCK_MONOTONIC;
+    macOS: CLOCK_MONOTONIC (counts asleep) − CLOCK_UPTIME_RAW (does not).
+    Elsewhere (Windows: its monotonic clock may keep counting through
+    sleep) None, and no sleep is ever seen: a running timer keeps counting,
+    as before tk_4b371500 — the safe direction."""
+    pairs = (("CLOCK_BOOTTIME", "CLOCK_MONOTONIC"), ("CLOCK_MONOTONIC", "CLOCK_UPTIME_RAW"))
+    for counts, stands in pairs:
+        a, b = getattr(time, counts, None), getattr(time, stands, None)
+        if a is None or b is None:
+            continue
+        try:
+            return max(0.0, time.clock_gettime(a) - time.clock_gettime(b))
+        except OSError:
+            continue
+    return None
+
+
+def _banked(row: dict[str, Any]) -> int:
+    """A row's paused_total_sec as a number: the view reads 0, the CSV "0"."""
+    try:
+        return int(float(row.get("paused_total_sec") or 0))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
 @dataclass
 class Span:
     """An auto entry being written: its row, the top-up it carries, the
@@ -87,11 +119,13 @@ class Span:
 
 class AutoTimer:
     def __init__(self, store: ViewStore, *, read_idle: Callable[[], tuple[float | None, str]] = idle.reading,
-                 clock: Callable[[], float] = time.time):
+                 clock: Callable[[], float] = time.time,
+                 read_suspended: Callable[[], float | None] = suspended_seconds):
         self.store = store
         self.root = Path(store.data_root)
         self.read_idle = read_idle
         self.clock = clock   # tests move time by hand
+        self.read_suspended = read_suspended
         self._lock = threading.RLock()
         self._beats: dict[str, dict[str, Any]] = {}      # project → {at, task_id, source}
         self._focus: dict[str, tuple[str, float]] = {}   # project → (task_id, at)
@@ -101,6 +135,13 @@ class AutoTimer:
         self.spans: dict[str, Span] = {}
         self.paused: dict[str, str] = {}                  # entry id → paused_at this wrote
         self.away: dict[str, dict[str, Any]] = {}         # entry id → the notice
+        # The last tick (Unix time, and suspended_seconds() then) and the
+        # manual timers running then (entry id → paused_total_sec): a sleep
+        # since it longer than Away is an absence. In memory only: a gap
+        # while the server was stopped is not seen.
+        self._last_tick: float | None = None
+        self._last_suspended: float | None = None
+        self._ticked_running: dict[str, int] = {}
         self._load()
 
     # ------------------------------------------------------------ storage
@@ -337,19 +378,47 @@ class AutoTimer:
                 self._save()
 
     def _away(self, now: datetime, cfg: dict[str, Any], idle_sec: float | None) -> None:
-        from .timelib import _patch, time_resume_row
         if not cfg.get("time.idle_pause", True) or idle_sec is None:
+            self._last_tick, self._last_suspended, self._ticked_running = None, None, {}
             return
+        suspended = self.read_suspended()
+        self._away_rule(now, cfg, idle_sec, suspended)
+        # Remembered after the pauses and the resumes of this tick: a timer
+        # resumed just now is running, and a sleep before the next tick is
+        # measured from here.
+        self._last_tick, self._last_suspended = now.timestamp(), suspended
+        self._ticked_running = {str(r["id"]): _banked(r)
+                                for r in self._running_manual() if not str(r.get("paused_at") or "")}
+
+    def _away_rule(self, now: datetime, cfg: dict[str, Any], idle_sec: float,
+                   suspended: float | None) -> None:
+        from .timelib import _patch, time_resume_row
         limit = int(cfg.get("time.idle_minutes") or 10) * 60
-        if idle_sec >= limit:
-            last_input = now - timedelta(seconds=int(idle_sec))
+        last_tick, ticked = self._last_tick, self._ticked_running
+        # Asleep, not only a late tick: the suspended time since the last
+        # tick, not the wall gap, must pass the limit.
+        was = self._last_suspended
+        slept = (last_tick is not None and suspended is not None and was is not None
+                 and suspended - was > limit)
+        if idle_sec >= limit or slept:
+            away_sec = max(idle_sec, now.timestamp() - last_tick) if slept and last_tick is not None else idle_sec
+            last_input = now - timedelta(seconds=int(away_sec))
             for r in self._running_manual():
-                if str(r.get("paused_at") or "") or r["id"] in self.paused:
+                entry_id = str(r["id"])
+                if str(r.get("paused_at") or "") or entry_id in self.paused:
                     continue
+                seen = ticked.get(entry_id) if idle_sec < limit else None
+                if idle_sec < limit and seen != _banked(r):
+                    continue   # started, or paused and resumed, during the gap: the user's
                 started = _parse(str(r.get("started_at") or "")) or last_input
                 at = _iso(max(last_input, started))
-                _patch(self.store, str(r["id"]), {"paused_at": at})
-                self.paused[str(r["id"])] = at
+                got = _patch(self.store, entry_id, lambda row, at=at, seen=seen: (
+                    {} if str(row.get("ended_at") or "") or str(row.get("paused_at") or "")
+                    or (seen is not None and _banked(row) != seen)
+                    else {"paused_at": at}))
+                if got.get("paused_at") == at:
+                    self.paused[entry_id] = at
+        if idle_sec >= limit:
             return
         if idle_sec >= 60 or not self.paused:
             return

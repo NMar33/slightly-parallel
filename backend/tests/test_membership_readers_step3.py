@@ -69,7 +69,7 @@ def test_a_checkpoint_finds_its_session_by_agent_and_day(world) -> None:
 
 def test_the_terminal_list_shows_member_chats(world, monkeypatch) -> None:
     c, _root = world
-    monkeypatch.setattr(termlib, "listing", lambda root, status: [
+    monkeypatch.setattr(termlib, "listing", lambda root, status, *_: [
         {"id": "t1", "project": "ALPHA", "agent_id": A, "state": "working"},
         {"id": "t2", "project": "ALPHA", "agent_id": "", "state": "shell"},
         {"id": "t3", "project": "BETA", "agent_id": B, "state": "working"}])

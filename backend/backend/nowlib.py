@@ -27,8 +27,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import threading
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -37,7 +39,8 @@ from fastapi import HTTPException
 from .csvio import append_row, read_rows
 from .date_utils import as_local, now_iso
 from .db import ViewStore
-from .file_safety import atomic_write_json
+from .file_safety import atomic_write_json, safe_read_json
+from . import writekeys
 from .task_refs import task_ids
 
 NOW_CSV = "now.csv"
@@ -51,7 +54,11 @@ TITLE_CHARS = 80
 WRITTEN_FIELDS = ("started", "filed")
 
 log = logging.getLogger("sp.now")
-_lock = threading.Lock()
+# A #now create and its fallback must see each other's card and history.
+# The deterministic task ID also survives a process restart between them.
+card_writes = threading.Lock()
+_stamp_warning_lock = threading.Lock()
+_warned_stamps: dict[Path, tuple[int, int]] = {}
 # Tags found to need no card — the agent wrote it, or the message is about a
 # task already on the board — per data root. They get no row in now.csv
 # (its rows are the server's cards, which the task thread and the late-write
@@ -94,7 +101,11 @@ def _keep_settled(data_root: Path, settled: set[str]) -> None:
         log.warning("%s not written (%s); settled tags are checked again after a restart", SETTLED, exc)
 
 #: The chat commands whose tags count from a moment on (their since-stamps).
-STAMPS = (("now.json", "#now"), ("done.json", "#done"), ("think.json", "#think"))
+def stamps() -> tuple[tuple[str, str], ...]:
+    """Each command's since-stamp file and its tag: the modules' own STATE
+    names (read here, not at import: donelib imports this module)."""
+    from . import donelib, easychat, thinklib
+    return ((STATE, "#now"), (donelib.STATE, "#done"), (thinklib.STATE, "#think"), (easychat.STATE, "#easy"))
 
 
 def stamp_starts(data_root: Path) -> None:
@@ -102,7 +113,7 @@ def stamp_starts(data_root: Path) -> None:
     list read before, a ``#think tk_…`` typed before anyone opened the board
     was taken as history by the agent's next write (thinklib.refusal reads
     only a stamped root): from the start, it counts."""
-    for name, what in STAMPS:
+    for name, what in stamps():
         if not (data_root / name).exists():
             since_stamp(data_root / name, what)
 
@@ -112,15 +123,27 @@ def since_stamp(path: Path, what: str) -> str | None:
     ``path``); tags older than it are history. Written on first use. None
     when it cannot be kept: the caller applies nothing, rather than run with
     a moment that is "now" again on every call and so passes every tag by.
-    #now and #done each keep one (now.json, done.json)."""
+    #now, #done, #think and #easy each keep one;
+    stamp_starts makes the missing ones at the server's start."""
     try:
-        got = json.loads(path.read_text(encoding="utf-8-sig"))
-        value = str(got.get("since") or "") if isinstance(got, dict) else ""
-        if as_local(value) is not None:
-            return value
-        log.warning("%s: %s holds no readable moment; starting it again", what, path.name)
+        with path.open(encoding="utf-8-sig") as source:
+            got = json.load(source)
+            value = str(got.get("since") or "") if isinstance(got, dict) else ""
+            if as_local(value) is not None:
+                with _stamp_warning_lock:
+                    _warned_stamps.pop(path, None)
+                return value
+            stat = os.fstat(source.fileno())
+        signature = (stat.st_size, stat.st_mtime_ns)
+        with _stamp_warning_lock:
+            already_warned = _warned_stamps.get(path) == signature
+            _warned_stamps[path] = signature
+        if not already_warned:
+            log.warning("%s not applied: %s holds no readable moment", what, path.name)
+        return None
     except FileNotFoundError:
-        pass
+        with _stamp_warning_lock:
+            _warned_stamps.pop(path, None)
     except (OSError, ValueError) as exc:
         # A file that is there but cannot be read is not a missing one: a new
         # moment would pass every tag typed before it by. Nothing is applied
@@ -146,6 +169,60 @@ def rows(store: ViewStore) -> list[dict[str, str]]:
 
 def _id(agent_id: str, turn: int) -> str:
     return "nw_" + hashlib.sha256(f"{agent_id}|{turn}".encode()).hexdigest()[:8]
+
+
+def task_id_for(agent_id: str, turn: int) -> str:
+    """The two writers mint the same task ID from the captured turn."""
+    return "tk_" + hashlib.sha256(f"#now|{agent_id}|{turn}".encode()).hexdigest()[:8]
+
+
+@dataclass(frozen=True)
+class CreateAttempt:
+    path: Path
+    target: str
+    payload: str
+
+    def matches(self) -> bool:
+        try:
+            return safe_read_json(self.path, retries=0) == {"target": self.target, "payload": self.payload}
+        except (OSError, ValueError):
+            return False
+
+    def start(self) -> None:
+        try:
+            atomic_write_json(self.path, {"target": self.target, "payload": self.payload})
+        except OSError as exc:
+            log.warning("Cannot save #now retry receipt: %s", exc)
+
+    def finish(self) -> None:
+        if self.matches():
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError as exc:
+                log.warning("Cannot remove #now retry receipt: %s", exc)
+                try:
+                    atomic_write_json(self.path, {"target": self.target, "payload": self.payload, "accepted": True})
+                except OSError as error:
+                    log.warning("Cannot retire #now retry receipt: %s", error)
+
+
+def create_attempt(store: ViewStore, agent: str, target: str, body: dict) -> CreateAttempt:
+    # One slot per captured chat, including interrupted attempts that never wrote a row.
+    path = store.data_root / "write_requests" / "now-create" / (writekeys.digest(agent) + ".json")
+    return CreateAttempt(path, target, writekeys.digest(body))
+
+
+def existing_card(store: ViewStore, agent: str, turn: int) -> str:
+    from .entities import ENTITIES
+
+    for row in rows(store):
+        if row.get("agent_id") == agent and row.get("turn") == str(turn):
+            return row.get("task_id") or ""
+    task_id = task_id_for(agent, turn)
+    if any(r.get("id") == task_id for r in read_rows(store.data_root / ENTITIES["task"].csv)):
+        return task_id
+    # Cards written before #now had one ID per turn still belong to it.
+    return next((tid for _a, n, tid in card_turns(store, {agent}, skip_server=True) if n == turn), "")
 
 
 # The closing tag carries the same id as the opening one in Claude Code's pastes.
@@ -181,7 +258,7 @@ def title_of(message: str) -> str:
 
 def adopt(store: ViewStore) -> list[dict[str, str]]:
     """Write every #now card an agent left unwritten. Idempotent; safe on every read."""
-    with _lock:
+    with card_writes:
         return _adopt_locked(store)
 
 
@@ -252,7 +329,7 @@ def _adopt_locked(store: ViewStore) -> list[dict[str, str]]:
 
 
 def _write_card(store: ViewStore, tag: dict) -> str:
-    """The card the agent would have written; "" when the lane is not on the board."""
+    """The operator card the agent would have written; "" when the braces are refused."""
     from .csvio import rewrite_rows
     from .entities import ENTITIES
     from .tasklib import DESCRIPTION_MAX, _lane_for, create_task
@@ -289,7 +366,8 @@ def _write_card(store: ViewStore, tag: dict) -> str:
         body.update(thinklib.mark_fields())
     # The operator's message is kept whole: the limit is for text written onto
     # the board, and this text is already in the chat. The card says it is long.
-    out = create_task(store, body, text_max=None)
+    turn = int(tag["turn"])
+    out = create_task(store, body, text_max=None, operator_braces=braces, fallback_id=task_id_for(agent, turn))
     task_id = str((out.get("metadata") or {}).get("id") or "")
     if not task_id:
         return ""
@@ -304,6 +382,7 @@ def _write_card(store: ViewStore, tag: dict) -> str:
         if view is not None and view.home and project != view.home:
             append_events(store, task_id, agent, [("created_in", "", f"{project} (home {view.home})")])
     verb, tagname = ("started", "#now") if column == "doing" else ("filed", f"#now-{column}")
+    agent_wrote = bool(out.get("existing") and (out.get("metadata") or {}).get("tags"))
     if out.get("existing"):
         # The id comes from the message: a retry after a write that stopped
         # half way finds the same card. Its history is there unless the
@@ -311,7 +390,15 @@ def _write_card(store: ViewStore, tag: dict) -> str:
         # (the "#now" line is what keeps agents off the operator's text).
         if store.query_one("SELECT task_id FROM task_events_mutual WHERE task_id = ? AND field IN ('started', 'filed') "
                            "AND new_value LIKE '%#now%'", (task_id,)):
-            return task_id
+            return "" if agent_wrote else task_id
+    if agent_wrote:
+        # The agent's card landed before its history was written. Recover
+        # the turn without adding a fallback receipt for an agent-made card.
+        append_events(store, task_id, "operator", [
+            (verb, "", f"in the chat, with {tagname} ({agent}#{turn}; written by {agent})"),
+        ])
+        store.rebuild()
+        return ""
     append_events(store, task_id, "operator", [
         (verb, "", f"in the chat, with {tagname} ({agent}#{tag['turn']}); "
                    "the agent wrote no card, so the server did, titled with the message's start"),
@@ -340,7 +427,7 @@ def card_turns(store: ViewStore, agents: set[str], fields: tuple[str, ...] = WRI
 
     marks = ",".join("?" for _ in fields)
     found = store.query(
-        "SELECT e.task_id, e.timestamp, t.agent_id FROM task_events_mutual e "
+        "SELECT e.task_id, e.timestamp, e.new_value, t.agent_id FROM task_events_mutual e "
         f"JOIN tasks_mutual t ON t.id = e.task_id WHERE e.field IN ({marks})", fields)
     server = {r.get("task_id") for r in rows(store)} if skip_server else set()
     out: list[tuple[str, int, str]] = []
@@ -349,6 +436,10 @@ def card_turns(store: ViewStore, agents: set[str], fields: tuple[str, ...] = WRI
         agent = str(r["agent_id"] or "")
         if agent not in agents or str(r["task_id"]) in server:
             continue
+        if match := _EXACT_TURN.search(str(r.get("new_value") or "")):
+            if match[1] == agent:
+                out.append((agent, int(match[2]), str(r["task_id"])))
+                continue
         if agent not in turns_of:
             path = chat_path(store, agent)
             turns_of[agent] = parse_turns(path) if path else []
@@ -359,3 +450,6 @@ def card_turns(store: ViewStore, agents: set[str], fields: tuple[str, ...] = WRI
         if before:
             out.append((agent, before[-1], str(r["task_id"])))
     return out
+
+
+_EXACT_TURN = re.compile(r"with #now(?:-[a-z]+)? \(([^\s#();]+)#(\d+)[;)]")

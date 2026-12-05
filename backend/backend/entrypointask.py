@@ -400,7 +400,7 @@ def ask(store: ViewStore, agent: str, cmd_id: str, name: Any = None) -> dict[str
         cmd = _command_for(store, agent, cmd_id)
         if cmd.get("how") != "pending":
             view = E.command_view(store, cmd_id)
-            if view.get("id"):
+            if view.get("id") and view.get("opened") != "archived":
                 view["next"] = f"{view['next']} {after_record(store, view, cmd)}"
             return {"asked": False, **view}
         turns = _turns(store, agent)
@@ -680,6 +680,9 @@ def _result(store: ViewStore, row: dict[str, str], lines: list[dict[str, Any]], 
     chosen = as_int(row.get("chosen"))
     line = lines[chosen - 1] if 1 <= chosen <= len(lines) else {}
     view = E.command_view(store, row["id"])
+    if view.get("opened") == "archived":
+        # Archived since the answer (an answer read again): nothing to write.
+        return {**view, "state": "chosen", "chosen": chosen, "existing": again}
     topic = E.entry_of(store, str(view.get("id") or "")) or {}
     said = ""
     if line.get("kind") == "new":

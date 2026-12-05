@@ -34,11 +34,12 @@ from typing import Any
 
 from . import chatstore
 from .actors import identity_of, is_agent, refuse_agent
-from .csvio import append_row, read_rows, rewrite_rows
+from .csvio import append_if_absent, append_row, read_rows, rewrite_rows
 from .date_utils import now_iso
 from .db import ViewStore
 from .entities import CORE_COLUMNS, CORE_EVENT_COLUMNS, CORE_LINK_COLUMNS, CORE_NOTE_COLUMNS, CORE_STATUSES, CORE_TYPES
 from .file_entries import project_path
+from .hookshared import parse_target
 
 CORES_FILE = "cores.csv"
 NOTES_FILE = "core_notes.csv"
@@ -340,11 +341,20 @@ def create(store: ViewStore, body: dict) -> dict[str, Any]:
     kind = _check_type(body.get("type"))
     reason = str(body.get("reason") or "").strip()[:REASON_MAX]
     actor = identity_of(body) or "operator"
-    same = next((c for c in _rows(store, CORES_FILE)
-                 if c.get("project") == project and c.get("name", "").lower() == name.lower()
-                 and c.get("status") == "view"), None)
-    if same is not None:
-        return {"core": same, "existing": True}
+    anchors = body.get("anchors")
+    if anchors is None:
+        anchors = []
+    if not isinstance(anchors, list) or any(not isinstance(a, str) for a in anchors):
+        raise CoreRefused("anchors must be a list of strings")
+    anchors = [_checked_target(store, "anchor", a) for a in anchors]
+    task_id = body.get("task_id")
+    if task_id is not None and not isinstance(task_id, str):
+        raise CoreRefused("task_id must be a string")
+    task_id = _checked_target(store, "task", task_id) if task_id else ""
+    text = str(body.get("text") or "").strip()
+    comment = str(body.get("comment") or "").strip()
+    if text:
+        _check_note_text(text, comment)
     now = now_iso()
     n = sum(1 for c in _rows(store, CORES_FILE) if c.get("project") == project)
     row = {
@@ -352,16 +362,32 @@ def create(store: ViewStore, body: dict) -> dict[str, Any]:
         "status": "view", "position": str(body.get("position") or n + 1),
         "tracking_on": "", "tracking_until": "", "created_at": now, "updated_at": now, "actor": actor, "off_at": "",
     }
-    append_row(store.data_root / CORES_FILE, CORE_COLUMNS, row)
+    folded_name = name.lower()
+
+    def same_core(stored: dict[str, str]) -> bool:
+        return (stored.get("project") == project and stored.get("status") == "view"
+                and stored.get("name", "").lower() == folded_name)
+
+    existing = append_if_absent(store.data_root / CORES_FILE, CORE_COLUMNS, row, same=same_core)
+    if existing is not None:
+        return {"core": existing, "existing": True}
     _event(store, row["id"], "created", "", actor)
-    text = str(body.get("text") or "").strip()
     if text:
-        add_note(store, row["id"], {**body, "text": text, "kind": "founding", "comment": body.get("comment") or ""})
-    for a in body.get("anchors") or []:
-        link(store, row["id"], {"kind": "anchor", "target": str(a), "actor": actor})
-    if body.get("task_id"):
-        link(store, row["id"], {"kind": "task", "target": str(body["task_id"]), "actor": actor})
+        _append_note(store, row["id"], {**body, "task_id": task_id}, text, comment, "founding", actor)
+    if task_id and text:
+        _append_link(store, row["id"], "task", task_id, "", actor)
+    for anchor in anchors:
+        _append_link(store, row["id"], "anchor", anchor, "", actor)
+    if task_id and not text:
+        _append_link(store, row["id"], "task", task_id, "", actor)
     return {"core": row, "existing": False}
+
+
+def _check_note_text(text: str, comment: str) -> None:
+    if not text and not comment:
+        raise CoreRefused("a note needs its text")
+    if len(text) > NOTE_MAX or len(comment) > NOTE_MAX:
+        raise CoreRefused(f"a note is at most {NOTE_MAX} characters")
 
 
 def add_note(store: ViewStore, core_id: str, body: dict) -> dict[str, str]:
@@ -376,10 +402,7 @@ def add_note(store: ViewStore, core_id: str, body: dict) -> dict[str, str]:
         raise CoreRefused(f"{core_id} is out of view: bring it back on its page first")
     text = str(body.get("text") or "").strip()
     comment = str(body.get("comment") or "").strip()
-    if not text and not comment:
-        raise CoreRefused("a note needs its text")
-    if len(text) > NOTE_MAX or len(comment) > NOTE_MAX:
-        raise CoreRefused(f"a note is at most {NOTE_MAX} characters")
+    _check_note_text(text, comment)
     kind = str(body.get("kind") or "note").strip().lower()
     if kind not in NOTE_KINDS:
         raise CoreRefused(f"kind must be one of {', '.join(NOTE_KINDS)}")
@@ -390,6 +413,14 @@ def add_note(store: ViewStore, core_id: str, body: dict) -> dict[str, str]:
         if not tracking_state(core)["on"]:
             refuse_agent(f"tracking is off for {core['name']}", "notes on it come from the operator's #core-note; "
                          "the operator switches tracking on, on the core's page")
+    row = _append_note(store, core_id, body, text, comment, kind, actor)
+    if row["task_id"]:
+        link(store, core_id, {"kind": "task", "target": row["task_id"], "actor": actor})
+    return row
+
+
+def _append_note(store: ViewStore, core_id: str, body: dict, text: str, comment: str, kind: str,
+                 actor: str) -> dict[str, str]:
     now = now_iso()
     operator = not is_agent(actor)
     row = {
@@ -400,8 +431,6 @@ def add_note(store: ViewStore, core_id: str, body: dict) -> dict[str, str]:
     }
     append_row(store.data_root / NOTES_FILE, CORE_NOTE_COLUMNS, row)
     _touch(store, core_id)
-    if row["task_id"]:
-        link(store, core_id, {"kind": "task", "target": row["task_id"], "actor": actor})
     return row
 
 
@@ -428,24 +457,40 @@ def approve(store: ViewStore, core_id: str, note_id: str, body: dict) -> dict[st
     return hit[0]
 
 
-def link(store: ViewStore, core_id: str, body: dict) -> dict[str, str] | None:
-    """Attach one thing: ``{kind, target, note?, actor|agent_id}``. The same
-    target twice is one link."""
-    kind = str(body.get("kind") or "").strip().lower()
-    target = str(body.get("target") or "").strip()
-    if kind not in LINK_KINDS:
-        raise CoreRefused(f"kind must be one of {', '.join(LINK_KINDS)}")
+def _checked_target(store: ViewStore, kind: str, target: str) -> str:
+    target = target.strip()
     if not target:
         raise CoreRefused("a link needs its target")
     if kind == "anchor" and (".." in target or target.startswith(("/", "~"))):
         raise CoreRefused("an anchor is a path inside the project, as file or file:symbol")
     if kind == "task" and not store.query_one("SELECT id FROM tasks_mutual WHERE id = ?", (target,)):
         raise CoreRefused(f"task not found: {target}")
+    return target
+
+
+def link(store: ViewStore, core_id: str, body: dict) -> dict[str, str] | None:
+    """Attach one thing: ``{kind, target, note?, actor|agent_id}``. The same
+    target twice is one link."""
+    kind = str(body.get("kind") or "").strip().lower()
+    if kind not in LINK_KINDS:
+        raise CoreRefused(f"kind must be one of {', '.join(LINK_KINDS)}")
+    target = _checked_target(store, kind, str(body.get("target") or ""))
+    actor = identity_of(body)
+    if kind == "message":
+        parsed = parse_target(target)
+        if parsed is None:
+            raise CoreRefused("message is <agent_id>#<turn> or <agent_id>#<turn>/reply")
+        if is_agent(actor) and parsed[0] != actor:
+            raise CoreRefused("a message link must name a message of this chat")
+    return _append_link(store, core_id, kind, target, str(body.get("note") or "")[:200], actor or "operator")
+
+
+def _append_link(store: ViewStore, core_id: str, kind: str, target: str, note: str, actor: str) -> dict[str, str] | None:
     if any(l.get("core_id") == core_id and l.get("kind") == kind and l.get("target") == target
            for l in _rows(store, LINKS_FILE)):
         return None
     row = {"id": _mint("cl_", core_id, kind, target), "core_id": core_id, "kind": kind, "target": target,
-           "note": str(body.get("note") or "")[:200], "at": now_iso(), "actor": identity_of(body) or "operator"}
+           "note": note, "at": now_iso(), "actor": actor}
     append_row(store.data_root / LINKS_FILE, CORE_LINK_COLUMNS, row)
     _touch(store, core_id)
     return row

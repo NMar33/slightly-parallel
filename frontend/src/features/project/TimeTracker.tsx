@@ -377,7 +377,7 @@ export function ContributionGrid({ minutesOn, today, weeks = 26 }: { minutesOn: 
   })
   const max = Math.max(...cells.map((c) => c.min), 60)
   const level = (m: number) => (m === 0 ? 0 : m < max * 0.25 ? 1 : m < max * 0.5 ? 2 : m < max * 0.75 ? 3 : 4)
-  const fill = (l: number) => (l === 0 ? 'var(--bg-elevated)' : `color-mix(in oklab, var(--brand) ${[0, 28, 48, 70, 95][l]}%, var(--bg-elevated))`)
+  const fill = (l: number) => (l === 0 ? 'var(--timer-track, var(--bg-elevated))' : `color-mix(in oklab, var(--brand) ${[0, 28, 48, 70, 95][l]}%, var(--timer-track, var(--bg-elevated)))`)
   const sum = cells.reduce((a, c) => a + c.min, 0)
   const active = cells.filter((c) => c.min > 0).length
   const best = cells.reduce((a, c) => (c.min > a.min ? c : a), cells[0]!)
@@ -394,12 +394,12 @@ export function ContributionGrid({ minutesOn, today, weeks = 26 }: { minutesOn: 
         <div className="grid text-10 font-mono text-tertiary pt-14" style={{ gridTemplateRows: `repeat(7, ${CELL}px)`, rowGap: GAP }}>
           {['M', '', 'W', '', 'F', '', 'S'].map((d, i) => <span key={i} style={{ lineHeight: `${CELL}px` }}>{d}</span>)}
         </div>
-        <div className="flex flex-col gap-2">
-          <div className="relative h-12" style={{ width: weeks * (CELL + GAP) - GAP }}>
-            {ticks.map((wk) => <span key={wk} className="absolute text-10 font-mono text-tertiary" style={{ left: (weeks - wk) * (CELL + GAP) }}>{wk}w</span>)}
+        <div className="flex flex-col gap-2 min-w-0" style={{ width: weeks * (CELL + GAP) - GAP }}>
+          <div className="relative h-12">
+            {ticks.map((wk) => <span key={wk} className="absolute text-10 font-mono text-tertiary" style={{ left: `${100 * (weeks - wk) / weeks}%` }}>{wk}w</span>)}
             <span className="absolute right-0 text-10 font-mono text-status-red">{t('now')}</span>
           </div>
-          <div className="grid" style={{ gridTemplateColumns: `repeat(${weeks}, ${CELL}px)`, gridAutoFlow: 'column', gridTemplateRows: `repeat(7, ${CELL}px)`, gap: GAP }}>
+          <div className="grid" style={{ gridTemplateColumns: `repeat(${weeks}, minmax(0,1fr))`, gridAutoFlow: 'column', gridTemplateRows: `repeat(7, ${CELL}px)`, gap: GAP }}>
             {Array.from({ length: firstDow }, (_, i) => <div key={`pad${i}`} />)}
             {cells.map((c) => (
               <div key={c.k} title={`${c.k} · ${c.min ? formatDuration(c.min * 60) : 'nothing logged'}`}
@@ -452,7 +452,7 @@ export function DayDial({
         const a = ang(h * 60)
         return <text key={h} x={C + (C - 8) * Math.cos(a)} y={C + (C - 8) * Math.sin(a) + 3} fontSize={8} fill="var(--text-tertiary)" textAnchor="middle" fontFamily="monospace">{h}</text>
       })}
-      {blocks.map((b) => <circle key={b.key} cx={C} cy={C} r={rings[b.key]!.r} fill="none" stroke="var(--bg-elevated)" strokeWidth={10} />)}
+      {blocks.map((b) => <circle key={b.key} cx={C} cy={C} r={rings[b.key]!.r} fill="none" stroke="var(--timer-track, var(--bg-elevated))" strokeWidth={10} />)}
       {todays.filter((e) => e.ended_at).map((e) => {
         const d0 = startDate(e), d1 = new Date(Date.parse(e.ended_at!))
         const ring = ringFor(e)

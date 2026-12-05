@@ -39,12 +39,13 @@ import base64
 import hashlib
 import re
 import secrets
+from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Iterator
 
-from . import chatstore, limits, memberships
+from . import chatstore, limits, memberships, writekeys
 from .actors import identity_of, is_agent
-from .csvio import append_row, as_int, read_rows, rewrite_rows
+from .csvio import append_row, as_int, lock_path, prepare_append, read_rows, read_rows_for_write, rewrite_rows
 from .date_utils import now_iso, today_yymm_dd
 from .db import ViewStore
 from .docs_md import build_detail, read_detail, resolve_under
@@ -76,8 +77,9 @@ class NoteRefused(ValueError):
     """A write the server will not make; answered as 422 with the sentence."""
 
 
-def _rows(store: Any, name: str) -> list[dict[str, str]]:
-    return read_rows(Path(getattr(store, "data_root", store)) / name)
+def _rows(store: Any, name: str, *, for_write: bool = False) -> list[dict[str, str]]:
+    read = read_rows_for_write if for_write else read_rows
+    return read(Path(getattr(store, "data_root", store)) / name)
 
 
 def _text(body: dict, key: str, most: int, *, required: bool = False, what: str = "") -> str:
@@ -194,14 +196,14 @@ def _mint(prefix: str, n: int, *parts: str) -> str:
     return prefix + hashlib.sha256("|".join(parts).encode()).hexdigest()[:n]
 
 
-def all_rows(store: ViewStore) -> list[dict[str, str]]:
-    return read_rows(store.data_root / ENTITIES["note"].csv)
+def all_rows(store: ViewStore, *, for_write: bool = False) -> list[dict[str, str]]:
+    return _rows(store, ENTITIES["note"].csv, for_write=for_write)
 
 
-def row_of(store: ViewStore, note_id: str) -> dict[str, str] | None:
+def row_of(store: ViewStore, note_id: str, *, for_write: bool = False) -> dict[str, str] | None:
     if not str(note_id or "").startswith("nt_"):
         return None
-    return next((r for r in all_rows(store) if r.get("id") == note_id), None)
+    return next((r for r in all_rows(store, for_write=for_write) if r.get("id") == note_id), None)
 
 
 def kind_of(row: dict[str, Any]) -> str:
@@ -209,16 +211,16 @@ def kind_of(row: dict[str, Any]) -> str:
     return k if k in NOTE_KINDS else "context"
 
 
-def versions_of(store: Any, note_id: str) -> list[dict[str, str]]:
-    out = [v for v in _rows(store, VERSIONS_FILE) if v.get("note_id") == note_id]
+def versions_of(store: Any, note_id: str, *, for_write: bool = False) -> list[dict[str, str]]:
+    out = [v for v in _rows(store, VERSIONS_FILE, for_write=for_write) if v.get("note_id") == note_id]
     out.sort(key=lambda v: int(v.get("n") or 0))
     return out
 
 
-def text_of(store: ViewStore, row: dict[str, Any], n: int | None = None) -> str:
+def text_of(store: ViewStore, row: dict[str, Any], n: int | None = None, *, for_write: bool = False) -> str:
     """A version's text (the current one by default). A note written before
     versions (the old lens) reads from its detail document."""
-    vs = versions_of(store, str(row.get("id") or ""))
+    vs = versions_of(store, str(row.get("id") or ""), for_write=for_write)
     if n is not None:
         vs = [v for v in vs if int(v.get("n") or 0) == n]
         if not vs:
@@ -236,8 +238,8 @@ def text_of(store: ViewStore, row: dict[str, Any], n: int | None = None) -> str:
     return (f"# {title}\n\n" if title and not body.startswith("# ") else "") + body
 
 
-def images_of(store: Any, note_id: str) -> list[dict[str, str]]:
-    return [r for r in _rows(store, IMAGES_FILE)
+def images_of(store: Any, note_id: str, *, for_write: bool = False) -> list[dict[str, str]]:
+    return [r for r in _rows(store, IMAGES_FILE, for_write=for_write)
             if r.get("note_id") == note_id and not str(r.get("removed_at") or "").strip()]
 
 
@@ -256,13 +258,13 @@ def image_file(store: ViewStore, image_id: str) -> Path | None:
 # ---------------------------------------------------------------------------
 
 
-def marks_of(store: Any, note_ids: set[str] | None = None) -> dict[str, dict[str, Any]]:
+def marks_of(store: Any, note_ids: set[str] | None = None, *, for_write: bool = False) -> dict[str, dict[str, Any]]:
     """{ticks: {item: bool}, answers: {item: int}, copied: {item: at}} —
     the latest act per item wins; an untick or a taken-back answer clears."""
     ticks: dict[str, bool] = {}
     answers: dict[str, int] = {}
     copied: dict[str, str] = {}
-    for r in _rows(store, MARKS_FILE):
+    for r in _rows(store, MARKS_FILE, for_write=for_write):
         if note_ids is not None and r.get("note_id") not in note_ids:
             continue
         item, kind, value = str(r.get("item") or ""), r.get("kind"), str(r.get("value") or "")
@@ -300,14 +302,14 @@ def mark(store: ViewStore, note_id: str, body: Any) -> dict[str, Any]:
     current text."""
     if not isinstance(body, dict):
         raise NoteRefused("send the body as a JSON object")
-    row = _need(store, note_id)
+    row = _need(store, note_id, for_write=True)
     kind = _text(body, "kind", 10, required=True)
     if kind not in MARK_KINDS:
         raise NoteRefused(f"kind is one of {', '.join(MARK_KINDS)}")
     item = _text(body, "item", 80, required=True)
     want = {"tick": "check", "answer": "choice", "copy": "copy"}[kind]
     # A gallery has no id: it is shown, not marked.
-    found = next((it for it in parse(note_id, text_of(store, row))["items"] if it.get("id") == item), None)
+    found = next((it for it in parse(note_id, text_of(store, row, for_write=True))["items"] if it.get("id") == item), None)
     if found is None or found["type"] != want:
         raise NoteRefused(f"{item} is not a {want} of {note_id} as it reads now")
     raw = body.get("value")
@@ -324,7 +326,7 @@ def mark(store: ViewStore, note_id: str, body: Any) -> dict[str, Any]:
     else:
         value = "1"
     at = now_iso()
-    rec = {"id": _mint("nm_", 12, note_id, item, kind, value, at, str(len(_rows(store, MARKS_FILE)))),
+    rec = {"id": _mint("nm_", 12, note_id, item, kind, value, at, str(len(_rows(store, MARKS_FILE, for_write=True)))),
            "note_id": note_id, "item": item, "kind": kind, "value": value, "at": at, "actor": "operator"}
     append_row(store.data_root / MARKS_FILE, NOTE_MARK_COLUMNS, rec)
     return {"mark": rec, "marks": marks_of(store, {note_id})}
@@ -346,20 +348,23 @@ def comments_of(store: ViewStore, note_ids: set[str]) -> list[dict[str, Any]]:
 
 
 def feed_stamp(store: ViewStore) -> str:
-    """Invalidate the feed after comments or revisions without waiting for the watcher."""
+    """A cheap disk revision for the notes, their marks, and the entities shown on their chips."""
     stamps = []
-    for name in (COMMENTS_FILE, VERSIONS_FILE):
+    for name in (COMMENTS_FILE, VERSIONS_FILE, MARKS_FILE, IMAGES_FILE,
+                 *(ENTITIES[k].csv for k in ("note", "task", "decision", "entrypoint", "publish"))):
         try:
             stamp = (store.data_root / name).stat()
         except FileNotFoundError:
             stamps.append("0")
+        except OSError:
+            return ""  # The notes revision is optional on the health and terminal polls.
         else:
             stamps.append(f"{stamp.st_mtime_ns}:{stamp.st_size}")
     return ":".join(stamps)
 
 
 def comment(store: ViewStore, note_id: str, body: Any) -> dict[str, Any]:
-    """Add operator feedback to a note or a check/choice in its current version."""
+    """Add operator feedback to the current note, item or report section."""
     if not isinstance(body, dict):
         raise NoteRefused("send the body as a JSON object")
     text = _text(body, "text", COMMENT_MAX, required=True)
@@ -383,9 +388,9 @@ def comment(store: ViewStore, note_id: str, body: Any) -> dict[str, Any]:
     # Note revisions and comment retries share one lock so a target and its
     # recorded version agree, and a retried request appends at most one row.
     with acquire_flock(store.data_root / WRITE_LOCK, mode="a"):
-        row = _need(store, note_id)
+        row = _need(store, note_id, for_write=True)
         if request:
-            existing = next((r for r in _rows(store, COMMENTS_FILE) if r.get("id") == cid), None)
+            existing = next((r for r in _rows(store, COMMENTS_FILE, for_write=True) if r.get("id") == cid), None)
             if existing is not None:
                 if (existing.get("item") != item or existing.get("text") != text
                         or (requested_section is not None and existing.get("section") != requested_section)):
@@ -395,18 +400,26 @@ def comment(store: ViewStore, note_id: str, body: Any) -> dict[str, Any]:
             raise NoteRefused(f"{note_id} is archived")
         section = label = ""
         if item:
-            matches = [it for it in parse(note_id, text_of(store, row))["items"]
-                       if it.get("id") == item and it["type"] in ("check", "choice")
-                       and (requested_section is None or it["section"] == requested_section)]
-            if not matches:
-                raise NoteRefused(f"{item} is not a checklist item or choice of {note_id} as it reads now")
-            if len(matches) > 1:
-                raise NoteRefused("this point appears more than once; comment on the whole note instead")
-            found = matches[0]
-            section = found["section"]
-            label = found["text"] if found["type"] == "check" else found["question"]
+            parsed = parse(note_id, text_of(store, row, for_write=True))
+            # Structured handovers have stable section anchors, independent
+            # of the prose that an agent may revise in a later version.
+            if (kind_of(row) == "report" and row.get("task_id") and requested_section
+                    and item == f"{note_id}:s:{hash_of(requested_section)}"
+                    and parsed["sections"].count(requested_section) == 1):
+                section = label = requested_section
+            else:
+                matches = [it for it in parsed["items"]
+                           if it.get("id") == item and it["type"] in ("check", "choice")
+                           and (requested_section is None or it["section"] == requested_section)]
+                if not matches:
+                    raise NoteRefused(f"{item} is not a checklist item or choice of {note_id} as it reads now")
+                if len(matches) > 1:
+                    raise NoteRefused("this point appears more than once; comment on the whole note instead")
+                found = matches[0]
+                section = found["section"]
+                label = found["text"] if found["type"] == "check" else found["question"]
         rec = {"id": cid, "note_id": note_id, "item": item, "text": text, "at": now_iso(),
-               "version": len(versions_of(store, note_id)) or 1, "section": section, "label": label}
+               "version": len(versions_of(store, note_id, for_write=True)) or 1, "section": section, "label": label}
         append_row(store.data_root / COMMENTS_FILE, NOTE_COMMENT_COLUMNS, rec)
     return {"comment": _comment_view(rec)}
 
@@ -416,15 +429,18 @@ def comment(store: ViewStore, note_id: str, body: Any) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
-def entities_of(store: ViewStore, ids: set[str]) -> dict[str, dict[str, str]]:
+def entities_of(store: ViewStore, ids: set[str], *, review_candidates: bool = False) -> dict[str, dict[str, Any]]:
     """The live title and status of every id a note names: the chips."""
-    out: dict[str, dict[str, str]] = {}
+    out: dict[str, dict[str, Any]] = {}
     want = {p: {i for i in ids if i.startswith(p)} for p in ("tk_", "ep_", "dc_", "pu_", "nt_")}
     if want["tk_"]:
         for r in read_rows(store.data_root / ENTITIES["task"].csv):
             if r.get("id") in want["tk_"]:
                 out[r["id"]] = {"title": str(r.get("title") or ""), "project": str(r.get("project") or ""),
                                 "status": "archived" if str(r.get("archived_at") or "").strip() else str(r.get("status") or "")}
+                if review_candidates:
+                    from .taskreview import versioned_stamp
+                    out[r["id"]]["review"] = versioned_stamp(r)
     if want["ep_"]:
         from . import entrypointlib as E
         for r in read_rows(store.data_root / ENTITIES["entrypoint"].csv):
@@ -450,7 +466,7 @@ def entities_of(store: ViewStore, ids: set[str]) -> dict[str, dict[str, str]]:
 
 
 def _task_row(store: ViewStore, task_id: str) -> dict[str, str] | None:
-    return next((r for r in read_rows(store.data_root / ENTITIES["task"].csv) if r.get("id") == task_id), None)
+    return next((r for r in read_rows_for_write(store.data_root / ENTITIES["task"].csv) if r.get("id") == task_id), None)
 
 
 # ---------------------------------------------------------------------------
@@ -458,8 +474,8 @@ def _task_row(store: ViewStore, task_id: str) -> dict[str, str] | None:
 # ---------------------------------------------------------------------------
 
 
-def _need(store: ViewStore, note_id: str) -> dict[str, str]:
-    row = row_of(store, note_id)
+def _need(store: ViewStore, note_id: str, *, for_write: bool = False) -> dict[str, str]:
+    row = row_of(store, note_id, for_write=for_write)
     if row is None:
         raise LookupError(note_id)
     return row
@@ -508,7 +524,8 @@ def _replaced_by(rows: list[dict[str, str]]) -> dict[str, str]:
     return out
 
 
-def feed(store: ViewStore, *, project: str = "", task: str = "", archived: bool = False) -> dict[str, Any]:
+def feed(store: ViewStore, *, project: str = "", task: str = "", archived: bool = False,
+         review_candidates: bool = False) -> dict[str, Any]:
     """Every live note (of a project, or naming a task) with its text, its
     pictures and what waits on the operator; the marks; the chips' titles."""
     rows = all_rows(store)
@@ -534,7 +551,7 @@ def feed(store: ViewStore, *, project: str = "", task: str = "", archived: bool 
     return {"notes": notes,
             "marks": {k: {i: v for i, v in m.items() if i.split(":", 1)[0] in keep} for k, m in marks.items()},
             "comments": comments_of(store, keep),
-            "entities": entities_of(store, named),
+            "entities": entities_of(store, named, review_candidates=review_candidates),
             "projects": sorted({n["project"] for n in notes})}
 
 
@@ -616,13 +633,26 @@ def _decode_image(item: Any, i: int) -> tuple[bytes, str, str, str]:
     return raw, ext, " ".join(str(caption or "").split())[:CAPTION_MAX], str(name or "").strip()
 
 
-def _store_image(store: ViewStore, note_id: str, raw: bytes, ext: str, caption: str, agent: str) -> dict[str, str]:
+@contextmanager
+def _image_writer(store: ViewStore) -> Iterator[
+    tuple[dict[str, dict[str, str]], Callable[[dict[str, Any]], None]]
+]:
+    path = store.data_root / IMAGES_FILE
+    with acquire_flock(lock_path(path), mode="a"):
+        rows = {r["id"]: r for r in _rows(store, IMAGES_FILE, for_write=True) if r.get("id")}
+        yield rows, prepare_append(path, NOTE_IMAGE_COLUMNS)
+
+
+def _image_id(note_id: str, raw: bytes) -> str:
+    return _mint("ni_", 10, note_id, hashlib.sha256(raw).hexdigest())
+
+
+def _store_image(store: ViewStore, note_id: str, raw: bytes, ext: str, caption: str, agent: str,
+                 rows: dict[str, dict[str, str]], append: Callable[[dict[str, Any]], None]) -> dict[str, str]:
     from .story_images import dimensions
-    digest = hashlib.sha256(raw).hexdigest()
-    iid = _mint("ni_", 10, note_id, digest)
-    known = next((r for r in _rows(store, IMAGES_FILE) if r.get("id") == iid), None)
-    if known is not None:
-        return known
+    iid = _image_id(note_id, raw)
+    if iid in rows:
+        return rows[iid]
     rel = f"{IMAGES_DIR}/{note_id}/{iid}.{ext}"
     path = store.data_root / rel
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -630,7 +660,8 @@ def _store_image(store: ViewStore, note_id: str, raw: bytes, ext: str, caption: 
     w, h = dimensions(raw)
     rec = {"id": iid, "note_id": note_id, "file": rel, "caption": caption, "at": now_iso(), "agent_id": agent,
            "width": str(w or ""), "height": str(h or ""), "removed_at": ""}
-    append_row(store.data_root / IMAGES_FILE, NOTE_IMAGE_COLUMNS, rec)
+    append(rec)
+    rows[iid] = rec
     return rec
 
 
@@ -651,12 +682,14 @@ def add_image(store: ViewStore, note_id: str, body: Any) -> dict[str, Any]:
     who = identity_of(body)
     if not is_agent(who):
         raise NoteRefused("agent_id is required: the chat that adds the picture")
-    row = _need(store, note_id)
+    row = _need(store, note_id, for_write=True)
     _member_of_row(store, row, who)
-    if len(images_of(store, note_id)) >= IMAGES_MAX:
-        raise NoteRefused(f"{note_id} holds {IMAGES_MAX} pictures already")
-    raw, ext, caption, _name = _decode_image(body, 1)
-    rec = _store_image(store, note_id, raw, ext, caption, who)
+    with _image_writer(store) as (rows, append):
+        if sum(r.get("note_id") == note_id and not str(r.get("removed_at") or "").strip()
+               for r in rows.values()) >= IMAGES_MAX:
+            raise NoteRefused(f"{note_id} holds {IMAGES_MAX} pictures already")
+        raw, ext, caption, _name = _decode_image(body, 1)
+        rec = _store_image(store, note_id, raw, ext, caption, who, rows, append)
     return {"image": {"id": rec["id"], "caption": rec.get("caption") or ""},
             "markdown": f"![{rec.get('caption') or ''}]({rec['id']})",
             "next": f"put the markdown line in the next version of {note_id} (note_write with id), "
@@ -675,11 +708,58 @@ def _home(store: ViewStore, agent: str) -> str:
     return view.home if view is not None else ""
 
 
-def write(store: ViewStore, body: Any) -> dict[str, Any]:
+def write(store: ViewStore, body: Any, *, report_for: str = "") -> dict[str, Any]:
     """A new note, or (with ``id``) the next version of one. The agent's
-    chat and project are stamped by the MCP tool."""
+    chat and project are stamped by the MCP tool. Tied to a topic, the
+    write runs under the topics' lock: the archive check below and the
+    note's commit are one step (tk_4bad3754)."""
     if not isinstance(body, dict):
         raise NoteRefused("send the body as a JSON object")
+    if not body.get("entrypoint_id"):
+        return _write_with_key(store, body, report_for=report_for)
+    from . import entrypointlib as E
+    with E.topic_lock(store, identity_of(body)):
+        return _write_with_key(store, body, report_for=report_for)
+
+
+def _write_with_key(store: ViewStore, body: dict[str, Any], *, report_for: str) -> dict[str, Any]:
+    who = identity_of(body)
+    key = writekeys.key(body, who)
+    if not key:
+        return _write(store, body, report_for=report_for)
+
+    fingerprint = writekeys.digest({k: v for k, v in body.items() if k not in ("request_id", "agent_id", "actor")})
+    with acquire_flock(store.data_root / WRITE_LOCK, mode="a"):
+        for version in _rows(store, VERSIONS_FILE, for_write=True):
+            file = version.get("file")
+            if not file:
+                continue
+            _, match, payload = Path(file).stem.partition(f"-{key}-")
+            if not match:
+                continue
+            if payload != fingerprint:
+                raise writekeys.conflict()
+            note_id, n = version["note_id"], int(version["n"])
+            row = row_of(store, note_id, for_write=True)
+            if row is None or as_int(row.get("versions_n")) < n:
+                # The immutable version was accepted before the note row or
+                # its current document was published. Finish that same write.
+                answer = _write(store, body, report_for=report_for, request=(key, fingerprint), recovery=version)
+            else:
+                _member_of_row(store, row, who)
+                saved = resolve_under(store.data_root, version["file"])
+                if saved is None:
+                    raise NoteRefused("the accepted note version has an invalid file reference")
+                parsed = parse(note_id, saved.read_text(encoding="utf-8"))
+                answer = _note_answer(note_id, n, version["title"], version["kind"], row["project"],
+                                      str(row.get("task_id") or ""), str(row.get("entrypoint_id") or ""),
+                                      parsed, marks_of(store, {note_id}, for_write=True))
+            return {**answer, "existing": True}
+        return _write(store, body, report_for=report_for, request=(key, fingerprint))
+
+
+def _write(store: ViewStore, body: dict[str, Any], *, report_for: str = "",
+           request: tuple[str, str] | None = None, recovery: dict[str, str] | None = None) -> dict[str, Any]:
     who = identity_of(body)
     if not is_agent(who):
         raise NoteRefused("agent_id is required: notes are written by an agent's chat through note_write")
@@ -695,12 +775,16 @@ def write(store: ViewStore, body: Any) -> dict[str, Any]:
     replaces = _text(body, "replaces", 200)
     row = None
     if note_id:
-        row = row_of(store, note_id)
+        row = row_of(store, note_id, for_write=True)
         if row is None:
             raise NoteRefused(f"{note_id} is not a note; leave id out to write a new one")
         if str(row.get("archived_at") or "").strip():
             raise NoteRefused(f"{note_id} is archived by the operator; write a new note instead")
-        _member_of_row(store, row, who)
+        # The report route already authorizes updating the task. That permits
+        # revising this agent's own attached report, including cross-project tasks.
+        if not (report_for and row.get("task_id") == report_for and row.get("agent_id") == who
+                and kind_of(row) == "report"):
+            _member_of_row(store, row, who)
         # The next version stays in its note's project, whatever the body names.
         project = str(row.get("project") or "") or project
         kind = kind or kind_of(row)
@@ -709,7 +793,10 @@ def write(store: ViewStore, body: Any) -> dict[str, Any]:
         replaces = replaces if "replaces" in body else str(row.get("replaces") or "")
     if kind not in NOTE_KINDS:
         raise NoteRefused(f"kind is one of {', '.join(NOTE_KINDS)}")
-    if task_id:
+    # For an attached report, its route already found this task in the CSV
+    # under the task lock. Older task IDs may predate the hex ID format.
+    attached_report = bool(report_for and task_id == report_for and kind == "report")
+    if task_id and not attached_report:
         if not re.match(r"^tk_[0-9a-f]{8}$", task_id) or _task_row(store, task_id) is None:
             raise NoteRefused(f"{task_id} is not a task; give the tk_… id of the task the note is for, or leave it out")
     if ep_id:
@@ -719,9 +806,13 @@ def write(store: ViewStore, body: Any) -> dict[str, Any]:
             raise NoteRefused(f"{ep_id} is not an entry point; leave entrypoint_id out or give an ep_… of the project")
         if ep.get("project") and ep.get("project") != project:
             raise NoteRefused(f"{ep_id} is an entry point of {ep.get('project')}, not of {project}")
-    olds = [x.strip() for x in replaces.split(",") if x.strip()]
+        # A note newly tied to an archived topic is refused (tk_4bad3754); a
+        # next version of a note already tied to it keeps the tie.
+        if E.archived_at(ep) and (row is None or ep_id != str(row.get("entrypoint_id") or "")):
+            raise NoteRefused(E.archived_line(ep))
+    olds =[x.strip() for x in replaces.split(",") if x.strip()]
     for old in olds:
-        r = row_of(store, old)
+        r = row_of(store, old, for_write=True)
         if r is None or r.get("project") != project or old == note_id:
             raise NoteRefused(f"replaces: {old} is not an older note of {project}")
     raw_images = body.get("images") or []
@@ -734,10 +825,10 @@ def write(store: ViewStore, body: Any) -> dict[str, Any]:
     if len(bases) != len(set(bases)):
         raise NoteRefused("two pictures of one write have the same file name; rename one, the text refers to them by name")
     base = body.get("base")
-    if base not in (None, "") and row is not None:
+    if base not in (None, "") and row is not None and recovery is None:
         if isinstance(base, bool) or not str(base).isdigit():
             raise NoteRefused("base is the version number you read and changed")
-        now_n = len(versions_of(store, note_id)) or 1
+        now_n = len(versions_of(store, note_id, for_write=True)) or 1
         if int(str(base)) != now_n:
             raise NoteRefused(f"{note_id} is at v{now_n} now, not v{base}: another chat wrote a version since. "
                               "Read it with notes {id} and write yours on top of it. Nothing was written")
@@ -749,46 +840,88 @@ def write(store: ViewStore, body: Any) -> dict[str, Any]:
         text = f"# {title}\n\n{text}"
     else:
         raise NoteRefused("a note has a title: the text's first line `# Title`, or title")
-    at = now_iso()
+    at = recovery["at"] if recovery is not None else now_iso()
+    if recovery is not None:
+        note_id = recovery["note_id"]
     if not note_id:
         # Random, not from the text: one chat writing two notes of one title in a minute gets two ids.
         while True:
             note_id = "nt_" + secrets.token_hex(4)
-            if row_of(store, note_id) is None:
+            if row_of(store, note_id, for_write=True) is None:
                 break
-    if row is not None and len(images_of(store, note_id)) + len(decoded) > IMAGES_MAX:
-        raise NoteRefused(f"{note_id} would hold more than {IMAGES_MAX} pictures")
-    for raw, ext, caption, name in decoded:
-        rec = _store_image(store, note_id, raw, ext, caption, who)
-        text = _with_ids(text, name, rec["id"])
-    p = parse(note_id, text)
+    if request and recovery is None:
+        note_id = writekeys.reserve(store.data_root, "note", *request, note_id)
+    if row is not None and recovery is None:
+        current = images_of(store, note_id, for_write=True)
+        count = len(current) + len(decoded)
+        if request:
+            expected = {_image_id(note_id, raw) for raw, *_ in decoded}
+            count = len(expected.union(image["id"] for image in current))
+        if count > IMAGES_MAX:
+            raise NoteRefused(f"{note_id} would hold more than {IMAGES_MAX} pictures")
     ent = ENTITIES["note"]
     md_ref = f"{ent.detail_dir}/{note_id}.md"
-    with acquire_flock(store.data_root / WRITE_LOCK, mode="a"):
-        n = len(versions_of(store, note_id)) + 1
-        rel = f"{ent.detail_dir}/{note_id}/v{n:03d}.md"
-        atomic_write(store.data_root / rel, text)
-        append_row(store.data_root / VERSIONS_FILE, NOTE_VERSION_COLUMNS, {
-            "id": f"{note_id}#{n}", "note_id": note_id, "n": str(n), "at": at, "agent_id": who,
-            "title": title, "kind": kind, "words": str(p["words"]), "file": rel})
-        atomic_write(store.data_root / md_ref, build_detail(
-            {"title": title, "kind": kind, "project": project, "version": n, "l2": p["lead"], "l4": _escaped(text)}, note_id))
+    note_path = store.data_root / ent.csv
+    version_path = store.data_root / VERSIONS_FILE
+    write_lock = nullcontext() if request else acquire_flock(store.data_root / WRITE_LOCK, mode="a")
+    with write_lock, ExitStack() as locks:
+        locks.enter_context(acquire_flock(lock_path(version_path), mode="a"))
+        n = int(recovery["n"]) if recovery else len(versions_of(store, note_id, for_write=True)) + 1
+        append_version = prepare_append(version_path, NOTE_VERSION_COLUMNS)
+        marks = marks_of(store, {note_id}, for_write=True)
+        image_writer = locks.enter_context(_image_writer(store)) if decoded and recovery is None else None
+        marker = f"-{request[0]}-{request[1]}" if request else ""
+        rel = recovery["file"] if recovery else f"{ent.detail_dir}/{note_id}/v{n:03d}{marker}.md"
         fields = {"title": title, "kind": kind, "task_id": task_id, "entrypoint_id": ep_id, "replaces": ",".join(olds),
                   "versions_n": str(n), "updated_at": at, "updated_by": who, "md_ref": md_ref}
+        p: dict[str, Any] = {}
+
+        def write_payload() -> None:
+            revised_text = text
+            if image_writer is not None:
+                for raw, ext, caption, name in decoded:
+                    rec = _store_image(store, note_id, raw, ext, caption, who, *image_writer)
+                    revised_text = _with_ids(revised_text, name, rec["id"])
+            if recovery is not None:
+                saved = resolve_under(store.data_root, rel)
+                if saved is None:
+                    raise NoteRefused("the accepted note version has an invalid file reference")
+                revised_text = saved.read_text(encoding="utf-8")
+            p.update(parse(note_id, revised_text))
+            if recovery is None:
+                atomic_write(store.data_root / rel, revised_text)
+                append_version({
+                    "id": f"{note_id}#{n}", "note_id": note_id, "n": str(n), "at": at, "agent_id": who,
+                    "title": title, "kind": kind, "words": str(p["words"]), "file": rel})
+            atomic_write(store.data_root / md_ref, build_detail(
+                {"title": title, "kind": kind, "project": project, "version": n,
+                 "l2": p["lead"], "l4": _escaped(revised_text)}, note_id))
+
         if row is None:
+            locks.enter_context(acquire_flock(lock_path(note_path), mode="a"))
+            append_note = prepare_append(note_path, ent.columns)
             date = f"{at[2:4]}{at[5:7]}-{at[8:10]}"
-            append_row(store.data_root / ent.csv, ent.columns, {
+            write_payload()
+            append_note({
                 "id": note_id, "created_date": date, "created_time": at[11:16], "project": project,
                 "agent_id": who, "tags": "", "archived_at": "", **fields})
         else:
             def change(rows: list[dict[str, str]]) -> bool:
                 for r in rows:
                     if r.get("id") == note_id:
+                        write_payload()
                         r.update(fields)
                         return True
                 return False
-            rewrite_rows(store.data_root / ent.csv, ent.columns, change)
-    waits = open_of(kind, p["items"], marks_of(store, {note_id}))
+
+            if not rewrite_rows(note_path, ent.columns, change):
+                raise NoteRefused(f"{note_id} is no longer a note")
+    return _note_answer(note_id, n, title, kind, project, task_id, ep_id, p, marks)
+
+
+def _note_answer(note_id: str, n: int, title: str, kind: str, project: str, task_id: str, ep_id: str,
+                 p: dict[str, Any], marks: dict[str, Any]) -> dict[str, Any]:
+    waits = open_of(kind, p["items"], marks)
     return {"id": note_id, "version": n, "title": title, "kind": kind, "project": project,
             "task": task_id, "entrypoint": ep_id, "words": p["words"], "open": waits,
             "unknown_images": [s for it in p["items"] if it["type"] == "gallery" for s in
@@ -809,7 +942,7 @@ def _escaped(text: str) -> str:
 
 
 def archive(store: ViewStore, note_id: str, on: bool) -> dict[str, str]:
-    _need(store, note_id)
+    _need(store, note_id, for_write=True)
     ent = ENTITIES["note"]
     # The date as #undo stamps it (undolib._archive), so restore and the lists agree.
     stamp = today_yymm_dd() if on else ""

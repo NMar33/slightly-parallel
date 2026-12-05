@@ -97,3 +97,5 @@ fixtures/operator.token
 # Rendered channel videos (MP4, GIF) made from the tour; large and remade on demand.
 brand/channel/videos/
 slightly-parallel-report-*.md
+
+/docs/internal/work-registry.md

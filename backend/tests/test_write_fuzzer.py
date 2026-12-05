@@ -1,6 +1,6 @@
 """Every write route answers a body of the wrong shape with a refusal, never a 500.
 
-P16 in docs/audit/patterns.md: `relations: 5`, `add: 5`, `item_ids: 5`,
+P16 in the route regression checks: `relations: 5`, `add: 5`, `item_ids: 5`,
 `tasks: true` were 500s (a loop over an int). A fuzzer found those four once
 and was not kept; this one is. It walks the app's own routes, so a route
 added tomorrow is walked with no one remembering to:
@@ -21,7 +21,14 @@ a folder of its own, so a route that writes relative to the server's working
 folder (P01) shows up as a file there and fails too.
 
 Heavy (about 15 000 requests): CI runs it on Linux on every push, and on the
-three systems weekly (.github/workflows/weekly.yml).
+three systems weekly (.github/workflows/weekly.yml). It was made cheaper
+with the same requests and checks: the snapshot taken after one answer is
+the one the next request is compared against (one walk of the data root per
+request, not up to two), the requests go to the app on the test client's own
+event loop (no thread hop per request), and httpx no longer retries a
+sniffio import per request. Chaining the snapshots relies on the fixture
+staying quiescent between requests: watch=False, so no sweeps, pollers or
+example job write while the walk runs.
 """
 
 from __future__ import annotations
@@ -32,6 +39,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -120,14 +128,14 @@ def _columns_of(path: str) -> set[str]:
 LAST = re.compile(r"/(delete|remove|off|archive|uninstall|clear|unmark|forget)$")
 
 
-def _id_for(c: TestClient, path: str, name: str, known: dict[str, str], seen: dict[str, str]) -> str:
+async def _id_for(c: httpx.AsyncClient, path: str, name: str, known: dict[str, str], seen: dict[str, str]) -> str:
     """A real id for a path's parameter: a known one, else the first id the
     list above it answers (GET /api/boards for /api/boards/{board_id}/…)."""
     if name in known:
         return known[name]
     base = path.split("/{" + name)[0]
     if base not in seen:
-        r = c.get(base)
+        r = await c.get(base)
         found = _ids_in(r.json()) if r.status_code == 200 and "json" in r.headers.get("content-type", "") else None
         seen[base] = found or "x"
     return seen[base]
@@ -174,7 +182,21 @@ def fuzz_client(tmp_path: Path, monkeypatch):
         yield c, root, cwd
 
 
-def test_no_write_route_answers_a_wrong_shape_with_a_server_error(fuzz_client) -> None:
+def _in_loop(c: TestClient, monkeypatch) -> httpx.AsyncClient:
+    """The test client's requests, sent from its own event loop: the same app,
+    base URL, cookie, client and answer (a 500 for an exception, as with
+    raise_server_exceptions off), without the two thread hops TestClient
+    takes for every request."""
+    # The transport asks per request whether trio runs by importing sniffio;
+    # without sniffio installed every request searched sys.path for it again
+    # (a quarter of the walk's own time). The loop is anyio's asyncio one.
+    monkeypatch.setattr(httpx._transports.asgi, "is_running_trio", lambda: False)
+    transport = httpx.ASGITransport(app=c.app, raise_app_exceptions=False, client=("testclient", 50000))
+    return httpx.AsyncClient(transport=transport, base_url=c.base_url, cookies=c.cookies,
+                             headers={"user-agent": "testclient"})
+
+
+def test_no_write_route_answers_a_wrong_shape_with_a_server_error(fuzz_client, monkeypatch) -> None:
     c, root, cwd = fuzz_client
     project = sorted(p.name for p in (root / "projects").iterdir() if p.is_dir())[0]
     known = {
@@ -185,40 +207,51 @@ def test_no_write_route_answers_a_wrong_shape_with_a_server_error(fuzz_client) -
     failures: list[str] = []
     refused_writes: list[str] = []
     contradictions: list[str] = []
-    sent = walked = 0
+    counts = {"sent": 0, "walked": 0}
     seen: dict[str, str] = {}
     routes = sorted(_write_routes(c.app), key=lambda r: bool(LAST.search(r.path)))
-    for route in routes:
-        if route.path in SKIP or any(route.path.startswith(p) for p in SKIP_PREFIX):
-            continue
-        url = route.path
-        for n in PARAM.findall(route.path):
-            url = re.sub(r"{" + n + r"(?::\w+)?}", _id_for(c, route.path, n, known, seen), url, count=1)
-        method = sorted(route.methods - {"GET", "HEAD", "OPTIONS"})[0]
-        names = sorted(set(_names_of(route.endpoint)) | _columns_of(route.path))
-        base = {n: _plain(n, known) for n in names}
-        # A handler that reads no field is asked once with an object and
-        # once without; the shapes go to the fields of those that read some.
-        bodies: list[Any] = [base, [], 5, "x", None] if names else [base, 5]
-        bodies += [{**base, n: v} for n in names for v in VALUES]
-        # An allowed value in a list: the shape that was refused as "unknown".
-        bodies += [{**base, n: [sorted(allowed)[0]]} for n in names for allowed in _enums(n)]
-        walked += 1
-        for body in bodies:
-            before = snapshot(root, skip=QUIET)
-            r = c.request(method, url, json=body)
-            sent += 1
-            if r.status_code >= 500:
-                failures.append(f"{r.status_code} {method} {url} {str(body)[:200]}: {r.text[:160]}")
-                continue
-            if 400 <= r.status_code < 500:
-                moved = changed(before, snapshot(root, skip=QUIET))
-                if moved:
-                    refused_writes.append(f"{r.status_code} {method} {url} {str(body)[:120]} changed {moved[:3]}")
-                detail = _detail(r)
-                for n, v in (body.items() if isinstance(body, dict) else []):
-                    if who := contradicts(detail, v):
-                        contradictions.append(f"{method} {url} {n}={v!r}: {detail[:200]} ({who})")
+
+    async def walk() -> None:
+        async with _in_loop(c, monkeypatch) as ac:
+            for route in routes:
+                if route.path in SKIP or any(route.path.startswith(p) for p in SKIP_PREFIX):
+                    continue
+                url = route.path
+                for n in PARAM.findall(route.path):
+                    url = re.sub(r"{" + n + r"(?::\w+)?}", await _id_for(ac, route.path, n, known, seen), url, count=1)
+                method = sorted(route.methods - {"GET", "HEAD", "OPTIONS"})[0]
+                names = sorted(set(_names_of(route.endpoint)) | _columns_of(route.path))
+                base = {n: _plain(n, known) for n in names}
+                # A handler that reads no field is asked once with an object and
+                # once without; the shapes go to the fields of those that read some.
+                bodies: list[Any] = [base, [], 5, "x", None] if names else [base, 5]
+                bodies += [{**base, n: v} for n in names for v in VALUES]
+                # An allowed value in a list: the shape that was refused as "unknown".
+                bodies += [{**base, n: [sorted(allowed)[0]]} for n in names for allowed in _enums(n)]
+                counts["walked"] += 1
+                # Taken after the id lookups above: they are reads, which may write.
+                before = snapshot(root, skip=QUIET)
+                for body in bodies:
+                    r = await ac.request(method, url, json=body)
+                    counts["sent"] += 1
+                    # The tree right after this answer is the tree right before
+                    # the next request: nothing runs between the two.
+                    after = snapshot(root, skip=QUIET)
+                    moved, before = changed(before, after), after
+                    if r.status_code >= 500:
+                        failures.append(f"{r.status_code} {method} {url} {str(body)[:200]}: {r.text[:160]}")
+                        continue
+                    if 400 <= r.status_code < 500:
+                        if moved:
+                            refused_writes.append(f"{r.status_code} {method} {url} {str(body)[:120]} changed {moved[:3]}")
+                        detail = _detail(r)
+                        for n, v in (body.items() if isinstance(body, dict) else []):
+                            if who := contradicts(detail, v):
+                                contradictions.append(f"{method} {url} {n}={v!r}: {detail[:200]} ({who})")
+
+    assert c.portal is not None
+    c.portal.call(walk)
+    sent, walked = counts["sent"], counts["walked"]
     stray = sorted(p.relative_to(cwd).as_posix() for p in cwd.rglob("*"))
     assert not failures, f"{len(failures)} server errors:\n" + "\n".join(failures[:60])
     assert not contradictions, f"{len(contradictions)} refusals list the refused value as allowed:\n" + "\n".join(contradictions[:40])

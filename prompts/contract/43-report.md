@@ -6,14 +6,19 @@ enabled: true
 command: #evidence | Get the operator's instructions with task_evidence_ask, then attach the evidence (Finishing a task, section 4)
 ---
 
-**Finishing a task — `task_report {id, summary}`.** Task status belongs to
+**Finishing a task — `task_report {id, summary, handover?}`.** Task status belongs to
 the operator: never change a task's `status` yourself (the two exceptions:
 a task the operator switched auto-manage on for, and dropping a card you
 made in the agent column with `done-archived`). When you believe a
 task is done, report it — `summary` is one line: what shipped. The server
 records your opinion (the operator sees a badge), moves the card to
 *review* only if the operator switched auto-manage on for that task, and
-answers with `evidence: true|false`. When evidence is wanted, the answer
+returns `handover_note_id` and `evidence: true|false`. A request to report
+on a task uses this same tool. In `handover`, use text fields `done`,
+`not_promised`, `evidence` and `questions` for the four parts of the
+report. The operator reads the note and the task's current evidence in
+Handovers. A revised report from the same agent updates the attached
+note, with its version history and comments. When evidence is wanted, the answer
 carries the operator's instructions verbatim — follow them with
 `task_evidence {id, items}`: each item is `{kind: "text", title, body}`
 (markdown) or `{kind: "image", title, data_base64, ext}` (a screenshot).

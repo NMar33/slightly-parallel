@@ -196,3 +196,49 @@ def test_the_thread_is_read_from_any_of_the_three_places_codex_puts_it() -> None
     assert mcp.codex_thread({"_meta": {"sessionId": THREAD_A}}) == THREAD_A
     for params in ({}, {"_meta": "x"}, {"_meta": {"threadId": "../../etc"}}, {"_meta": {"threadId": 5}}):
         assert mcp.codex_thread(params) == ""
+
+
+def test_my_role_reads_only_the_calling_thread(world, monkeypatch):
+    from backend import app_settings, msgdeliver
+
+    c, root, work, _, _ = world
+    app_settings.save(root, {"agents.multi_agent_development": True})
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda *args: (False, "test inbox"))
+    assert c.post("/api/roles/assign", json={"to": CODEX_A, "role": "task-manager"}).status_code == 200
+    tr = _server_for(c, work, "codex-mcp-client")
+    error, result = _call(tr, "my_role", {}, THREAD_A)
+    assert not error and result["role"] == "task-manager"
+    assert _call(tr, "my_role", {}, THREAD_B) == (False, {})
+    assert _call(tr, "my_role", {"agent_id": CODEX_A}, THREAD_B)[0]
+    assert _call(tr, "my_role", {}, None)[0]
+    assert c.post("/api/roles/assign", json={"to": CODEX_B, "role": "critic", "agent_id": CODEX_A},
+                  headers={mcp.VIA_HEADER: mcp.VIA_VALUE}).status_code == 403
+
+
+def test_open_connection_reads_no_role_after_switch_off(world, monkeypatch):
+    from backend import app_settings, msgdeliver
+
+    c, root, work, _, _ = world
+    app_settings.save(root, {"agents.multi_agent_development": True})
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda *args: (False, "test inbox"))
+    assert c.post("/api/roles/assign", json={"to": CODEX_A, "role": "critic"}).status_code == 200
+    tr = _server_for(c, work, "codex-mcp-client")
+    assert "my_role" in {tool["name"] for tool in tr.tool_defs()}
+    error, result = _call(tr, "my_role", {}, THREAD_A)
+    assert not error and result["role"] == "critic"
+    app_settings.save(root, {"agents.multi_agent_development": False})
+    assert _call(tr, "my_role", {}, THREAD_A) == (False, {})
+
+
+def test_role_tool_is_advertised_only_when_enabled(world):
+    c, root, work, _, _ = world
+    from backend import app_settings
+
+    off = _server_for(c, work, "codex-mcp-client").tool_defs()
+    assert all(t["name"] != "my_role" for t in off)
+    app_settings.save(root, {"agents.multi_agent_development": True})
+    on = _server_for(c, work, "codex-mcp-client").tool_defs()
+    assert [t for t in on if t["name"] != "my_role"] == off
+    assert sum(t["name"] == "my_role" for t in on) == 1
+    app_settings.save(root, {"agents.multi_agent_development": False})
+    assert _server_for(c, work, "codex-mcp-client").tool_defs() == off

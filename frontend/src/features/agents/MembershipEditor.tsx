@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
+import { Confirm } from '../../components/Confirm'
 import { PillGroup } from '../../components/PillGroup'
 import { api, qk } from '../../lib/api'
 import { getJson, postJson } from '../../lib/getJson'
@@ -11,7 +12,8 @@ import { t } from '../../i18n/scope/views'
 /**
  * The agent's projects on its card (tk_d1d25a4d step 3; the part of step 7
  * step 3 needs): its projects as chips, the home marked and never left; a
- * picker that joins one more; «leave» on the others; the task level as a
+ * picker that joins one more; «leave» and «make home» on the others (the
+ * new home asked first — the chat folder stays where it is); the task level as a
  * radio group. Each action is the operator's POST
  * /api/agents/{id}/membership, and the line it answers — the refusal or the
  * operator summary — is shown under the field, as the task window shows a
@@ -55,12 +57,15 @@ export function MembershipEditor({ agentId }: { agentId: string }) {
   const projects = useQuery({ queryKey: qk.snapshot(), queryFn: ({ signal }) => api.snapshot(signal) })
   const [said, setSaid] = useState<{ ok: boolean; text: string } | null>(null)
   const [pick, setPick] = useState('')
+  /** The project the operator is asked to confirm as the new home. */
+  const [asking, setAsking] = useState<string | null>(null)
   const act = useMutation({
     mutationFn: (body: Record<string, string | number>) => postJson<MembershipAnswer>(path, body),
     onSuccess: (answer) => {
       qc.setQueryData(membershipKey(agentId), answer)
       setSaid({ ok: true, text: answer.summary })
       setPick('')
+      setAsking(null)
       void qc.invalidateQueries({ predicate: (q) => touchedByMembership(q.queryKey) })
     },
     onError: (e) => setSaid({ ok: false, text: (e as Error).message }),
@@ -85,16 +90,30 @@ export function MembershipEditor({ agentId }: { agentId: string }) {
             {code === m.home
               ? <span className="text-tertiary">· {t('home')}</span>
               : (
-                <button type="button" disabled={act.isPending}
-                  onClick={() => act.mutate({ op: 'leave', project: code })}
-                  aria-label={t('Leave {project}', { project: code })}
-                  className="text-tertiary hover:text-brand">
-                  {t('leave')}
-                </button>
+                <>
+                  <button type="button" disabled={act.isPending}
+                    onClick={() => act.mutate({ op: 'leave', project: code })}
+                    aria-label={t('Leave {project}', { project: code })}
+                    className="text-tertiary hover:text-brand">
+                    {t('leave')}
+                  </button>
+                  <button type="button" disabled={act.isPending}
+                    onClick={() => setAsking(code)}
+                    aria-label={t('Make {project} home', { project: code })}
+                    className="text-tertiary hover:text-brand">
+                    {t('make home')}
+                  </button>
+                </>
               )}
           </li>
         ))}
       </ul>
+      {asking && m.members.includes(asking) && asking !== m.home && (
+        <Confirm text={t("Make {project} this agent's home? The chat folder stays where it is.", { project: asking })}
+          action={t('Make home')} busy={act.isPending}
+          onYes={() => act.mutate({ op: 'home', project: asking })}
+          onNo={() => setAsking(null)} />
+      )}
       <label className="flex items-center gap-6">
         <span className={`${LABEL} shrink-0`}>{t('join')}</span>
         <select value={pick} disabled={act.isPending || others.length === 0}

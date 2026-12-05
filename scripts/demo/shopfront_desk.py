@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import base64
 import zlib
+from collections.abc import Sequence
 from typing import Any
 
 from engine import D, mock_screen
@@ -90,9 +91,9 @@ def card_of(sim, chat, turn: int) -> str:
     return sim.capture.keep_id("publish", chat.project, chat.agent_id, turn)
 
 
-def write(sim, chat, context: str, *, text: str = "", tasks: list[str] = (), card: str = "",
-          images: list[tuple[str, str]] = (), files: list[tuple[str, str, str]] = (),
-          links: list[tuple[str, str]] = ()) -> Any:
+def write(sim, chat, context: str, *, text: str = "", tasks: Sequence[str] = (), card: str = "",
+          images: Sequence[tuple[str, str]] = (), files: Sequence[tuple[str, str, str]] = (),
+          links: Sequence[tuple[str, str]] = ()) -> Any:
     """publish_write right after the operator's #publish in this turn (the
     chat's next, as the turn is scheduled): the context, the text when the
     operator asked for it, and what belongs to the card. ``card`` names the

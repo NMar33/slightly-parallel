@@ -47,12 +47,12 @@ export function ThenSteps({ title, thenSteps, setThenSteps }: {
                 e.preventDefault(); removeAt(i, true)
               }
             }}
-            placeholder={`step ${i + 2}…`}
-            aria-label={`Step ${i + 2} of the stack`}
+            placeholder={t('step {n}…', { n: i + 2 })}
+            aria-label={t('Step {n} of the stack', { n: i + 2 })}
             className="flex-1 bg-elevated border border-border-default rounded-input px-8 py-4 text-12 text-primary outline-none focus:border-brand"
           />
           <Button variant="danger-text" size="bare" onClick={() => removeAt(i)}
-            aria-label={`Remove step ${i + 2}`} className="px-2">×</Button>
+            aria-label={t('Remove step {n}', { n: i + 2 })} className="px-2">×</Button>
         </div>
       ))}
       <div className="flex items-center gap-6">

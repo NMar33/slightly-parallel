@@ -30,7 +30,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import usagelib
+from . import usagelib, usagewarn
 
 UNIT_DAYS = 30
 PURE_SHARE = 0.85      # a window counts for a model when it made this share of the dollars
@@ -46,13 +46,14 @@ def _usd(micro: float) -> float:
     return round(micro / 1_000_000, 2)
 
 
-def _series(data_root: Path) -> list[dict[str, Any]]:
-    """Claude Code's readings of its newest account, oldest first."""
+def _series(data_root: Path, *, account: str | None = None) -> list[dict[str, Any]]:
+    """Claude Code's readings of an account, newest account by default, oldest first."""
     rows, _bad = usagelib.limit_history(data_root)
     lines = [r for r in rows.get("claude-code") or [] if isinstance(r.get("five_hour"), dict)]
     if not lines:
         return []
-    account = max(lines, key=lambda r: r["at"]).get("account", "")
+    if account is None:
+        account = max(lines, key=lambda r: r["at"]).get("account", "")
     return sorted((r for r in lines if r.get("account", "") == account), key=lambda r: r["at"])
 
 
@@ -72,14 +73,14 @@ def _windows(series: list[dict[str, Any]]) -> dict[str, list[tuple[datetime, flo
     return out
 
 
-def _slots(store: Any) -> dict[tuple[str, str], int]:
+def _slots(store: Any, book: dict[str, Any]) -> dict[tuple[str, str], int]:
     """Every chat's ten-minute slots of dollars by model, summed."""
     out: dict[tuple[str, str], int] = {}
     for a in store.agents():
         folder = usagelib.chat_folder(a)
         if folder is None:
             continue
-        for key, micro in (usagelib.chat_usage(folder / usagelib.USAGE_FILE).get("slots") or {}).items():
+        for key, micro in (usagelib.chat_usage(folder / usagelib.USAGE_FILE, book=book).get("slots") or {}).items():
             out[key] = out.get(key, 0) + micro
     return out
 
@@ -136,6 +137,14 @@ def units(series: list[dict[str, Any]], slots: dict[tuple[str, str], int], ref: 
     # A model with no window of its own is counted at the rate of all windows.
     fallback = round(statistics.median(every), 3) if every else None
     return {"models": models, "windows": counted, "mixed": mixed, "days": UNIT_DAYS, "fallback": fallback}
+
+
+def refresh_units(store: Any) -> bool:
+    """Persist the account-wide calibration used by the hook."""
+    root = Path(store.data_root)
+    ref = usagelib.now()
+    book = usagelib.use_prices(root)
+    return usagewarn.write_units(root, units(_series(root), _slots(store, book), ref))
 
 
 HISTORY_DAYS = 14
@@ -265,16 +274,20 @@ def chats_by_window(chats: list[dict[str, Any]], costs: dict[str, dict[tuple[str
     return sorted(out, key=lambda x: -x["pct"])[:top]
 
 
-def window_now(series: list[dict[str, Any]], slots: dict[tuple[str, str], int], ref: datetime) -> dict[str, Any] | None:
+def window_now(series: list[dict[str, Any]], slots: dict[tuple[str, str], int], ref: datetime, *,
+               reading: dict[str, Any] | None) -> dict[str, Any] | None:
     """The 5-hour window open now: ``{used, resets_at, read_at, pace_per_hour,
     runs_out_at, lasts, spent_usd}``; None without a reading of an open window.
 
     The pace is the rise over the hour before now, every reading counted (one
     that did not change too): while the operator is idle the pace falls to 0,
     and the window lasts, instead of keeping the last busy hour's pace."""
-    if not series:
+    if reading is None:
         return None
-    resets = series[-1]["five_hour"].get("resets_at") or ""
+    window = reading.get("five_hour")
+    if window is None or window.get("used") is None:
+        return None
+    resets = window.get("resets_at") or ""
     end = usagelib._moment(resets)
     if end is None or end <= ref:
         return None
@@ -285,21 +298,21 @@ def window_now(series: list[dict[str, Any]], slots: dict[tuple[str, str], int], 
             continue
         # Within one window the percentage never goes down (an idle session sends an older one again).
         points.append((at, max(float(w["used"]), points[-1][1] if points else 0.0)))
-    if not points:
-        return None
-    last_at, used = points[-1]
+    used = float(window["used"])
     pace = None
-    start = ref - timedelta(seconds=PACE_SPAN_S)
-    before = [p for p in points if p[0] <= start]
-    base_at, base_used = (start, before[-1][1]) if before else points[0]
-    if (ref - base_at).total_seconds() >= PACE_MIN_S:
-        pace = round((used - base_used) / ((ref - base_at).total_seconds() / 3600), 1)
+    if points:
+        start = ref - timedelta(seconds=PACE_SPAN_S)
+        before = [p for p in points if p[0] <= start]
+        base_at, base_used = (start, before[-1][1]) if before else points[0]
+        elapsed = (ref - base_at).total_seconds()
+        if elapsed >= PACE_MIN_S:
+            pace = round(max(0.0, used - base_used) / (elapsed / 3600), 1)
     runs_out = None
     if pace and pace > 0:
         at = ref + timedelta(hours=(100 - used) / pace)
         runs_out = usagelib._iso(at) if at < end else None
     spent = sum(_between(slots, end - timedelta(hours=5), ref + timedelta(seconds=SLOT_S)).values())
-    return {"used": used, "resets_at": resets, "read_at": usagelib._iso(last_at),
+    return {"used": used, "resets_at": resets, "read_at": reading["read_at"],
             "pace_per_hour": pace, "runs_out_at": runs_out,
             "lasts": pace is not None and runs_out is None, "spent_usd": _usd(spent)}
 
@@ -322,10 +335,17 @@ def build(store: Any, ref: datetime, bands: dict[int, list[Any]], resumes: dict[
           resume_chats: dict[str, list[int]], agent_rows: dict[str, dict[str, Any]],
           tools: list[dict[str, Any]] | None = None, totals: dict[str, Any] | None = None,
           chats: list[dict[str, Any]] | None = None,
-          chat_costs: dict[str, dict[tuple[str, str], int]] | None = None) -> dict[str, Any]:
+          chat_costs: dict[str, dict[tuple[str, str], int]] | None = None, *,
+          book: dict[str, Any], limit_reading: dict[str, Any] | None) -> dict[str, Any]:
     root = Path(store.data_root)
     series = _series(root)
-    slots = _slots(store)
+    # Use the limits card's held reading for the current window. A raw
+    # heartbeat can be newer without showing a new value or account.
+    selected = next(iter((limit_reading or {}).get("series") or []), None)
+    current_series = series
+    if selected is not None and series and series[-1].get("account", "") != selected["account"]:
+        current_series = _series(root, account=selected["account"])
+    slots = _slots(store, book)
     u = units(series, slots, ref)
     unit = {m["model"]: m["pct_per_usd"] for m in u["models"]}
     tops = sorted(resume_chats.items(), key=lambda kv: -kv[1][1])[:TOP_CHATS]
@@ -340,7 +360,7 @@ def build(store: Any, ref: datetime, bands: dict[int, list[Any]], resumes: dict[
         "prices": prices(tools or [], resumes, resumed_pct, bands, mixed, rate),
         "history": history(series, slots, ref),
         "chats": chats_by_window(chats or [], chat_costs or {}, rate),
-        "window_now": window_now(series, slots, ref),
+        "window_now": window_now(current_series, slots, ref, reading=selected),
         "units": u,
         "resumes": {
             "events": events, "cost_usd": _usd(resumes["cost"]),

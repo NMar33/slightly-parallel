@@ -104,7 +104,7 @@ def test_the_stop_hook_keeps_the_effort_in_usage_and_facts(tmp_path: Path) -> No
     t = tmp_path / "t.jsonl"
     # Stamped from now, not a fixed day: the hook reads only the replies
     # after the prompt it saw, so a fixed 10:00Z failed every day after
-    # 10:00 UTC (docs/testing.md, two "now"s).
+    # 10:00 UTC (the test suite, two "now"s).
     from datetime import datetime, timedelta, timezone
     base = datetime.now(timezone.utc) + timedelta(minutes=1)
     at = lambda s: (base + timedelta(seconds=s)).strftime("%Y-%m-%dT%H:%M:%S.000Z")  # noqa: E731
@@ -130,7 +130,7 @@ def test_the_stop_hook_keeps_the_effort_in_usage_and_facts(tmp_path: Path) -> No
 
 
 def test_the_effort_split_adds_up_to_each_models_tokens() -> None:
-    """docs/testing.md case 4: on the golden data the split equals the row."""
+    """the test suite case 4: on the golden data the split equals the row."""
     root = Path(__file__).resolve().parents[2] / "testdata" / "usage" / "expected"
     for name in ("summary.today.json", "summary.30d.json", "summary.7d.json"):
         d = json.loads((root / name).read_text(encoding="utf-8"))

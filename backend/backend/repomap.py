@@ -29,8 +29,9 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-from . import folderwalk, frontmatter, gitwork, versioned
+from . import folderwalk, frontmatter, gitwork, versioned, writekeys
 from .db import ViewStore
+from .file_safety import atomic_write
 from .file_entries import project_path
 from .date_utils import now_iso
 
@@ -134,12 +135,13 @@ def folder(store: ViewStore, project: str) -> Path:
     return versioned.folder(store, project, KIND)
 
 
-def versions(store: ViewStore, project: str) -> list[dict[str, Any]]:
+def versions(store: ViewStore, project: str, *, include_requests: bool = False) -> list[dict[str, Any]]:
     def read(text: str) -> dict[str, Any]:
         doc = json.loads(text)
         m = doc.get("map") or {}
         return {"at": doc.get("at", ""), "agent_id": doc.get("agent_id", ""), "note": doc.get("note", ""),
-                "template": m.get("template", ""), "rows_n": len(m.get("rows") or []), "shape": doc.get("shape", ""), "_map": m}
+                "template": m.get("template", ""), "rows_n": len(m.get("rows") or []), "shape": doc.get("shape", ""), "_map": m,
+                **({"_request": doc.get("request")} if include_requests else {})}
 
     return versioned.versions(store, project, KIND, read)
 
@@ -225,7 +227,7 @@ def check(store: ViewStore, project: str, m: dict[str, Any]) -> list[str]:
     return out
 
 
-def write(store: ViewStore, project: str, agent_id: str, m: Any, note: str = "") -> dict[str, Any]:
+def write(store: ViewStore, project: str, agent_id: str, m: Any, note: str = "", *, request_key: str = "") -> dict[str, Any]:
     if not isinstance(m, dict) or not isinstance(m.get("rows"), list):
         raise ValueError("map is an object {template, rows: [...], relations: [...], notes: {...}}")
     if len(m["rows"]) > ROWS_MAX:
@@ -248,14 +250,37 @@ def write(store: ViewStore, project: str, agent_id: str, m: Any, note: str = "")
         raise ValueError("; ".join(hard[:6]))
     # The shape it was written against: what `architecture_status` compares.
     shape = shape_print(facts(store, project))
+    note = versioned.note_of(note)
+    fingerprint = writekeys.digest([clean, note]) if request_key else ""
     with versioned.numbering(store, project, KIND):
-        prior = versions(store, project)
+        prior = versions(store, project, include_requests=bool(request_key))
+        answer = {"existing": True, "warnings": problems[:30], "by_kind": _by_kind(clean)}
+        receipt_path = folder(store, project) / f".request-{request_key}.json"
+        if request_key:
+            for version in prior:
+                receipt = version.get("_request")
+                if isinstance(receipt, dict) and receipt.get("key") == request_key:
+                    if receipt.get("payload") != fingerprint:
+                        raise writekeys.conflict()
+                    return {"n": version["n"], **answer}
+            try:
+                unchanged = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                unchanged = None
+            if unchanged is not None:
+                if unchanged.get("payload") != fingerprint:
+                    raise writekeys.conflict()
+                return {"n": unchanged["n"], **answer}
         if prior and prior[-1]["_map"] == clean:
-            return {"n": prior[-1]["n"], "existing": True, "warnings": problems[:30], "by_kind": _by_kind(clean)}
+            n = prior[-1]["n"]
+            if request_key:
+                atomic_write(receipt_path, json.dumps({"n": n, "payload": fingerprint}))
+            return {"n": n, **answer}
         n = versioned.next_number(prior)
         at = now_iso()
-        doc = {"n": n, "at": at, "agent_id": agent_id, "note": versioned.note_of(note), "map": clean,
-               "shape": shape}
+        doc = {"n": n, "at": at, "agent_id": agent_id, "note": note, "map": clean, "shape": shape}
+        if request_key:
+            doc["request"] = {"key": request_key, "payload": fingerprint}
         versioned.write(store, project, KIND, n, "json", json.dumps(doc, ensure_ascii=False, indent=1))
     return {"n": n, "existing": False, "at": at, "warnings": problems[:30], "by_kind": _by_kind(clean),
             "changes": {k: len(v) for k, v in diff(clean, prior[-1]["_map"] if prior else None).items()}}

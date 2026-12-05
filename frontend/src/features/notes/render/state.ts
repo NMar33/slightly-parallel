@@ -12,6 +12,7 @@
  * way the Entry points page keeps its layout: the address wins when it says.
  */
 
+import { persistPref } from '../../../lib/uiPrefs'
 import { useCallback, useEffect, useState, useSyncExternalStore } from 'react'
 import { useSearchParams } from 'react-router-dom'
 
@@ -25,7 +26,7 @@ export function read(key: string): string | null {
   try { return localStorage.getItem(key) } catch { return null }
 }
 export function keep(key: string, v: string) {
-  try { localStorage.setItem(key, v) } catch { /* private mode */ }
+  persistPref(key, v)
 }
 
 const sidesOf = (s: string | null) => new Set((s ?? '').split(',').filter((c): c is Side => c === 'list' || c === 'rail'))

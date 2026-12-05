@@ -24,47 +24,23 @@ import os as _os
 import re as _re
 import subprocess
 import sys as _sys
+import threading
 import time
+from concurrent.futures import Future
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, NamedTuple
 
-GIT_TIMEOUT = 5
-
-#: Git is run in repositories an agent works in, and a repository's own
-#: config can name programs for git to run (a file-system monitor, hooks).
-#: These switch that off for every call made from here.
-from . import chatstore  # noqa: E402
-from .file_safety import given_path  # noqa: E402
-from .hookshared import GIT_PLAIN_PATHS, numstat_path  # noqa: E402 — shared with the hook
-from .task_refs import task_ids  # noqa: E402
-
-SAFE_GIT = ("-c", "core.fsmonitor=", "-c", f"core.hooksPath={_os.devnull}", *GIT_PLAIN_PATHS)
-
-
-def git(repo: Path, *args: str, timeout: float = GIT_TIMEOUT) -> str | None:
-    """Run git in ``repo``; its stdout, or ``None`` when it did not succeed.
-
-    The one wrapper. There were three: this one, a copy in
-    ``file_entries`` and a third in ``projectfacts`` that never looked at
-    the return code — so a git that failed handed back its empty stdout and
-    the Architecture page rendered "no commits" as if that were the answer.
-    ``None`` is failure, ``""`` is a command that ran and said nothing;
-    every caller can tell them apart.
-    """
-    try:
-        proc = subprocess.run(
-            ["git", *SAFE_GIT, *args], cwd=str(repo), capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if proc.returncode != 0:
-        return None
-    return proc.stdout
-
-
+from . import chatstore
+from .csvio import as_int
+from .file_safety import given_path
+from .hookshared import git_read as git
+from .hookshared import GIT_CANCEL_POLL_INTERVAL_S, git_worktree, numstat_path
+from .setup_work import is_setup_artifact
+from .task_refs import task_ids
 
 # How long after the last turn a commit still counts as that turn's. The
 # reply that says "committed" is written before the commit exists.
@@ -74,13 +50,21 @@ TAIL = timedelta(minutes=45)
 # turns simply carry no work, and the number is one line to change.
 HORIZON_DAYS = 120
 
-_RS, _US = "\x1e", "\x1f"
 # The trailers a commit carries: the Claude-Session one, and the two the
 # contract asks agents to write — ``Task: tk_…`` (one line per task) and
 # ``Agent: <agent_id>``. Each comes out on one line, comma-separated.
-# The subject comes last: whatever it holds cannot move the other fields.
-_FORMAT = (f"{_RS}%H{_US}%aI{_US}%cI{_US}%an{_US}%(trailers:key=Claude-Session,valueonly,separator=%x2C)"
-           f"{_US}%(trailers:key=Task,valueonly,separator=%x2C){_US}%(trailers:key=Agent,valueonly,separator=%x2C){_US}%s")
+# Then the subject and the raw message: git reads trailers from the last
+# paragraph only, so a ``Co-Authored-By:`` paragraph after the Task lines
+# hid them (tk_035f5b19); see _block_trailers.
+#
+# Every field is cut by NUL, which no commit, author name or trailer can
+# hold — so no byte a message carries can move a boundary. A commit is
+# exactly _FIELD_COUNT fields: the nine below and the numstat text after them.
+_FORMAT = ("%x00%H%x00%aI%x00%cI%x00%an%x00%(trailers:key=Claude-Session,valueonly,separator=%x2C)"
+           "%x00%(trailers:key=Task,valueonly,separator=%x2C)%x00%(trailers:key=Agent,valueonly,separator=%x2C)"
+           "%x00%s%x00%B%x00")
+_FIELD_COUNT = 10
+_FULL_SHA_RE = _re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 
 
 @dataclass
@@ -97,6 +81,7 @@ class Commit:
     # When the commit object was made (the committer date): a cherry-pick,
     # rebase or amend keeps the old author date in ``at``.
     made: datetime | None = None
+    made_epoch: float | None = None
 
     @property
     def add(self) -> int:
@@ -126,39 +111,129 @@ _repo_of_chat: dict[str, Path | None] = {}
 # began, left the chat with no commits until the server restarted.
 _no_repo_at: dict[str, float] = {}
 NO_REPO_RETRY_S = 300.0
-# repo → (HEAD, its commits, the day the log was last read in full).
-_log_cache: dict[str, tuple[str, list[Commit], str]] = {}
+class _CachedHistory(NamedTuple):
+    sha: str
+    commits: list[Commit]
+    day: str
+    expires: float
+
+
+# (repo, horizon) → last confirmed log.
+_log_cache: dict[tuple[Path, int], _CachedHistory] = {}
+_History = tuple[list[Commit], bool]
+_HistoryKey = tuple[Path, int, str]
+_pending_logs: dict[_HistoryKey, Future[_History]] = {}
+_warming_logs: dict[Path, threading.Event] = {}
+_discovering_logs: set[threading.Event] = set()
+_WARM_HISTORY_TIMEOUT_S = 30
+_WARM_HISTORY_BACKOFF_S = 2
+_log_lock = threading.Lock()
+
+
+@dataclass
+class _HistoryRequest:
+    heads: dict[Path, str] = field(default_factory=dict)
+    logs: dict[_HistoryKey, Future[_History]] = field(default_factory=dict)
+    repositories: dict[Path, tuple[Path | None, bool]] = field(default_factory=dict)
+    confirmed: dict[Path, tuple[str, int]] = field(default_factory=dict)
+    complete: bool = True
+    git_pending: bool = False
+
+
+_history_request: ContextVar[_HistoryRequest | None] = ContextVar("git_history_request", default=None)
+
+
+@contextmanager
+def history_request():
+    """One HEAD and one history result per repo and horizon for this read."""
+    existing = _history_request.get()
+    if existing is not None:
+        yield existing
+        return
+    with _log_lock:
+        request = _HistoryRequest(git_pending=bool(_discovering_logs))
+    token = _history_request.set(request)
+    try:
+        yield request
+    finally:
+        _history_request.reset(token)
+
+
+def history_dependencies() -> tuple[tuple[Path, str, int], ...]:
+    request = _history_request.get()
+    return tuple(sorted((repo, sha, n) for repo, (sha, n) in request.confirmed.items())) if request else ()
+
+
+def history_without_repo() -> tuple[Path, ...]:
+    request = _history_request.get()
+    return tuple(sorted(chat for chat, result in request.repositories.items() if result == (None, True))) if request else ()
+
+
+def history_warming() -> bool:
+    request = _history_request.get()
+    with _log_lock:
+        return request is not None and not request.complete and (request.git_pending or bool(_discovering_logs))
+
+
+def history_complete() -> bool:
+    request = _history_request.get()
+    return request is None or request.complete
+
+
 # work.jsonl path → (its time and size, its stamps); see read_stamps.
-_stamps_cache: dict[str, tuple[tuple[int, int], dict[int, dict[str, Any]]]] = {}
+_WorkLog = tuple[dict[int, dict[str, Any]], list[dict[str, Any]]]
+_stamps_cache: dict[str, tuple[tuple[int, int], _WorkLog]] = {}
 
 
 def repo_for_chat(chat_path: Path) -> Path | None:
-    """The repository the agent ran in, from the capture's own ``cwd``."""
+    """The repository the agent ran in, from the capture's own cwd."""
+    return chat_repository(chat_path)[0]
+
+
+def chat_repository(chat_path: Path) -> tuple[Path | None, bool]:
+    """Return the repository and whether its discovery is confirmed."""
+    request = _history_request.get()
+    if request is None:
+        return _discover_repo(chat_path)
+    if chat_path not in request.repositories:
+        result = request.repositories.setdefault(chat_path, _discover_repo(chat_path))
+        if not result[1]:
+            request.complete = False
+    return request.repositories[chat_path]
+
+
+def _discover_repo(chat_path: Path) -> tuple[Path | None, bool]:
     key = str(chat_path)
     if key in _repo_of_chat:
         if _repo_of_chat[key] is not None or time.monotonic() - _no_repo_at.get(key, 0.0) < NO_REPO_RETRY_S:
-            return _repo_of_chat[key]
-    repo: Path | None = None
+            return _repo_of_chat[key], True
+    repo = None
     try:
         meta = json.loads((chat_path.parent / "meta.json").read_text(encoding="utf-8"))
-        cwd = given_path(meta.get("cwd"))
+        cwd = given_path(meta.get("cwd")) if isinstance(meta, dict) else None
         if cwd is not None and cwd.is_dir():
-            top = git(cwd, "rev-parse", "--show-toplevel")
+            top = git_worktree(cwd)
+            if top is None:
+                return None, False
             if top:
-                repo = Path(top.strip())
+                repo = Path(top)
     except (OSError, ValueError):
-        repo = None
+        return None, False
     _repo_of_chat[key] = repo
     if repo is None:
         _no_repo_at[key] = time.monotonic()
-    return repo
+    return repo, True
 
 
 def forget() -> None:
     """Drop every cache — for tests, and for a data root swap."""
     _repo_of_chat.clear()
     _no_repo_at.clear()
-    _log_cache.clear()
+    with _log_lock:
+        _log_cache.clear()
+        for stop in _discovering_logs | set(_warming_logs.values()):
+            stop.set()
+    _metadata_logs.clear()
     _stamps_cache.clear()
     _owners_cache.clear()
 
@@ -187,91 +262,389 @@ def head(repo: Path) -> str:
     return (git(repo, "rev-parse", "HEAD") or "").strip()
 
 
-def commits(repo: Path, since_days: int = HORIZON_DAYS) -> list[Commit]:
-    """The repo's commits, newest first, read once per HEAD.
+def cached_history_count(repo: Path) -> int | None:
+    """Number of commits in a previously read standard-horizon log."""
+    # This optional telemetry must never wait for a history reader.
+    cached = _log_cache.get((repo, HORIZON_DAYS))
+    return len(cached[1]) if cached is not None else None
 
-    ``--numstat`` is the slow part — a diff per commit, two and a half
-    seconds over 700 commits — and agents commit all day, each commit a new
-    HEAD. So when the new HEAD descends from the one read, only the commits
-    between them are read and put on top. The whole log is read again when
-    that cannot be done exactly (a rebase, a branch switch, a commit dated
-    before the newest one held) and once a day, which keeps the horizon
-    where a full read would put it.
+
+def history_head(repo: Path) -> str:
+    request = _history_request.get()
+    if request is None:
+        return head(repo)
+    if repo not in request.heads:
+        resolved = request.heads.setdefault(repo, head(repo))
+        if not resolved:
+            request.complete = False
+    return request.heads[repo]
+
+
+def commits(repo: Path, since_days: int = HORIZON_DAYS, *,
+            snapshot: dict[Path, list[Commit]] | None = None, retry_once: bool = False) -> list[Commit]:
+    """Read history, recording only confirmed results in an optional board snapshot."""
+    history, confirmed = commit_history(repo, since_days, retry_once=retry_once)
+    if confirmed and snapshot is not None:
+        snapshot[repo] = history
+    return history
+
+
+def _history_attempt(key: _HistoryKey, retry_once: bool) -> _History:
+    result = _shared_history(key)
+    if retry_once and not result[1] and key[2]:
+        return _shared_history(key)
+    return result
+
+
+def commit_history(repo: Path, since_days: int = HORIZON_DAYS, *, sha: str | None = None,
+                   retry_once: bool = False) -> _History:
+    """Return the commits and whether they describe the requested HEAD.
+
+    Board statistics can retry once before publishing the request's result.
+    Other readers share the first attempt, including a temporary failure.
     """
-    head_sha = head(repo)
-    key = str(repo)
+    sha = history_head(repo) if sha is None else sha
+    key = (repo, since_days, sha)
+    request = _history_request.get()
+    if request is None:
+        return _history_attempt(key, retry_once)
+    existing = request.logs.get(key)
+    if existing is not None:
+        return existing.result()
+    pending: Future[_History] = Future()
+    existing = request.logs.setdefault(key, pending)
+    if existing is not pending:
+        return existing.result()
+    try:
+        result = _history_attempt(key, retry_once)
+    except BaseException as exc:
+        request.complete = False
+        pending.set_exception(exc)
+        raise
+    if not result[1]:
+        request.complete = False
+        if since_days == HORIZON_DAYS:
+            # Startup may have reserved the repo while this foreground
+            # attempt was still running.
+            with _log_lock:
+                request.git_pending |= bool(_discovering_logs) or repo in _warming_logs
+    elif since_days == HORIZON_DAYS:
+        request.confirmed[repo] = (sha, len(result[0]))
+    pending.set_result(result)
+    return result
+
+
+_GIT_DAY_SECONDS = 24 * 60 * 60
+
+
+def _git_now() -> int:
+    fake = _os.environ.get("GIT_TEST_DATE_NOW", "")
+    return int(fake) if fake.isascii() and fake.isdecimal() else int(time.time())
+
+
+def _history_expiry(commits: list[Commit], days: int) -> float:
+    return min(((c.made_epoch or 0) + days * _GIT_DAY_SECONDS for c in commits), default=float("inf"))
+
+
+def history_cache_current(repo: Path, sha: str, count: int) -> bool:
+    """Whether a conditional response can still use this confirmed history."""
+    cached = _log_cache.get((repo, HORIZON_DAYS))
+    return (cached is not None and cached.sha == sha and len(cached.commits) == count
+            and _git_now() <= cached.expires)
+
+
+def begin_history_discovery(stop: threading.Event) -> None:
+    with _log_lock:
+        _discovering_logs.add(stop)
+
+
+def end_history_discovery(stop: threading.Event) -> None:
+    with _log_lock:
+        _discovering_logs.discard(stop)
+
+
+def warm_histories(repos: list[Path], stop: threading.Event) -> bool:
+    """Run the startup reads in order, then retry failures once after a delay."""
+    with _log_lock:
+        owned = [repo for repo in repos if repo not in _warming_logs]
+        # The discovery signal passes directly to the reserved repo slots.
+        _warming_logs.update((repo, stop) for repo in owned)
+        _discovering_logs.discard(stop)
+    retry: dict[Path, float] = {}
+    complete = len(owned) == len(repos)
+    try:
+        for repo in owned:
+            if stop.is_set():
+                return False
+            if _warm_history(repo, stop):
+                with _log_lock:
+                    del _warming_logs[repo]
+            else:
+                retry[repo] = time.monotonic() + _WARM_HISTORY_BACKOFF_S
+        for repo, due in retry.items():
+            if stop.wait(max(0.0, due - time.monotonic())):
+                return False
+            if not _warm_history(repo, stop):
+                complete = False
+            with _log_lock:
+                del _warming_logs[repo]
+        return complete
+    finally:
+        with _log_lock:
+            for repo in owned:
+                if _warming_logs.get(repo) is stop:
+                    del _warming_logs[repo]
+
+
+def _warm_history(repo: Path, stop: threading.Event) -> bool:
+    key = (repo, HORIZON_DAYS)
+    # A foreground read may already own this repo when startup discovers it.
+    # The reserved startup slot prevents any new reads while we wait for that one.
+    with _log_lock:
+        pending = [future for request, future in _pending_logs.items() if request[:2] == key]
+    for future in pending:
+        while not future.done():
+            if stop.wait(GIT_CANCEL_POLL_INTERVAL_S):
+                return False
+    if stop.is_set():
+        return False
+    sha = head(repo)
+    if not sha:
+        return False
+    with _log_lock:
+        cached = _log_cache.get(key)
+        if cached is not None and cached.sha == sha and _git_now() <= cached.expires:
+            return True
+    commits = _log_commits(repo, f"--since={HORIZON_DAYS} days ago", sha, cancel=stop)
+    if commits is None or stop.is_set() or head(repo) != sha:
+        return False
+    entry = _CachedHistory(sha, commits, datetime.now().date().isoformat(), _history_expiry(commits, HORIZON_DAYS))
+    with _log_lock:
+        if stop.is_set():
+            return False
+        _log_cache[key] = entry
+    return True
+
+
+def _shared_history(key: _HistoryKey) -> _History:
+    repo, since_days, sha = key
+    cache_key = (repo, since_days)
+    with _log_lock:
+        cached = _log_cache.get(cache_key)
+        if cached and cached.sha == sha and _git_now() <= cached.expires:
+            return cached.commits, True
+        # Discovery protects the cold history until the warm-up reserves each repo.
+        if since_days == HORIZON_DAYS and (_discovering_logs or repo in _warming_logs):
+            request = _history_request.get()
+            if request is not None:
+                request.git_pending = True
+            return (cached.commits if cached else []), False
+        if not sha:
+            return (cached.commits if cached else []), False
+        pending = _pending_logs.get(key)
+        owner = pending is None
+        if pending is None:
+            pending = _pending_logs[key] = Future()
+    if not owner:
+        return pending.result()
     today = datetime.now().date().isoformat()
-    cached = _log_cache.get(key)
-    if cached and cached[0] == head_sha:
-        return cached[1]
-    if cached and cached[2] == today and cached[0] and head_sha:
-        newer = _commits_since(repo, cached[0], head_sha, since_days, cached[1])
-        if newer is not None:
-            out = newer + cached[1]
-            _log_cache[key] = (head_sha, out, today)
-            return out
-    raw = git(
-        repo, "log", f"--since={since_days} days ago", "--date=iso-strict",
-        "--numstat", f"--format={_FORMAT}",
-    )
-    if raw is None:
-        # git did not answer (a timeout on a busy disk). Nothing is kept: an
-        # empty list stored under this HEAD was "no commits" on every page
-        # until the next commit. The log read before, if any, is the best
-        # there is, and the next ask tries again.
-        return cached[1] if cached else []
-    out = _parse_log(raw)
-    _log_cache[key] = (head_sha, out, today)
-    return out
+    try:
+        result = _read_commits(repo, since_days, sha, today, cached)
+        entry = _CachedHistory(sha, result[0], today, _history_expiry(result[0], since_days)) if result[1] else None
+    except BaseException as exc:
+        with _log_lock:
+            del _pending_logs[key]
+        pending.set_exception(exc)
+        raise
+    with _log_lock:
+        if entry is not None and _log_cache.get(cache_key) is cached:
+            _log_cache[cache_key] = entry
+        del _pending_logs[key]
+    pending.set_result(result)
+    return result
 
 
-def _commits_since(repo: Path, old: str, new: str, since_days: int, held: list[Commit]) -> list[Commit] | None:
-    """The commits ``new`` has and ``old`` has not, newest first — or None
-    when they cannot simply go on top of ``held`` (old's whole log)."""
-    if git(repo, "merge-base", "--is-ancestor", old, new) is None:
-        return None
-    raw = git(
-        repo, "log", f"--since={since_days} days ago", "--date=iso-strict",
-        "--numstat", f"--format={_FORMAT}", f"{old}..{new}",
-    )
+def _read_commits(repo: Path, since_days: int, sha: str, today: str, cached: _CachedHistory | None) -> _History:
+    """Reuse history only when it agrees with Git's date-limited walk."""
+    if cached is None:
+        full = _log_range(repo, since_days, sha)
+        return ([], False) if full is None else (full, True)
+
+    held = cached.commits
+    if held and cached.sha != sha:
+        # Git uses the current attributes even when diffing old commits.
+        # Compare the tracked attribute files before reusing any numstat.
+        attributes = git(repo, "diff-tree", "--no-commit-id", "--no-renames", "--name-only", "-r",
+                         cached.sha, sha, "--", ".gitattributes", ":(glob)**/.gitattributes")
+        if attributes is None:
+            return held, False
+        if attributes:
+            full = _log_range(repo, since_days, sha)
+            return (held, False) if full is None else (full, True)
+
+    if (cached.sha != sha and cached.day == today and _git_now() <= cached.expires
+            and held and held[0].sha == cached.sha):
+        rev = f"{cached.sha}..{sha}"
+        parents = git(repo, "rev-list", "--first-parent", "--parents", rev)
+        if parents is None:
+            return held, False
+        extension = _linear_extension(parents, sha, cached.sha)
+        if extension is not None:
+            newer = _log_range(repo, since_days, rev)
+            if newer is None:
+                return held, False
+            if ([commit.sha for commit in newer] == extension and _git_now() <= cached.expires
+                    and _can_prepend(newer, held)):
+                return newer + held, True
+            full = _log_range(repo, since_days, sha)
+            return (held, False) if full is None else (full, True)
+
+    return _reuse_ordered_history(repo, since_days, sha, held)
+
+
+def _linear_extension(parents: str, head: str, base: str) -> list[str] | None:
+    """Prove every new commit has exactly one parent, ending at the cached HEAD."""
+    expected = head
+    commits: list[str] = []
+    for line in parents.splitlines():
+        parts = line.split()
+        if len(parts) != 2 or parts[0] != expected:
+            return None
+        commits.append(expected)
+        expected = parts[1]
+    return commits if expected == base else None
+
+
+# Leave room under the Windows command-line limit even for SHA-256 repositories.
+_MAX_EXPLICIT_HISTORY_SHAS = 384
+
+
+def _reuse_ordered_history(repo: Path, since_days: int, sha: str, held: list[Commit]) -> _History:
+    # A merge can make an already reachable ancestor visible again by going
+    # around a too-old commit. Ask Git for the actual walk and keep its order.
+    raw = git(repo, "rev-list", f"--since={since_days} days ago", sha)
     if raw is None:
-        return None
-    newer = _parse_log(raw)
-    if held and any(c.at < held[0].at for c in newer):
-        return None      # a full read would interleave it with the commits held
-    return newer
+        return held, False
+    order = raw.splitlines()
+    by_sha = {commit.sha: commit for commit in held}
+    missing = [commit for commit in order if commit not in by_sha]
+    if len(missing) > _MAX_EXPLICIT_HISTORY_SHAS:
+        full = _log_range(repo, since_days, sha)
+        return (held, False) if full is None else (full, True)
+    if missing:
+        found = _log_commits(repo, "--no-walk=unsorted", *missing)
+        if found is None:
+            return held, False
+        by_sha.update((commit.sha, commit) for commit in found)
+        if any(commit not in by_sha for commit in missing):
+            return held, False
+    return [by_sha[commit] for commit in order], True
+
+
+def _can_prepend(newer: list[Commit], held: list[Commit]) -> bool:
+    if not newer or not held:
+        return True
+    newest_held = max(c.made_epoch or 0 for c in held)
+    # Git can interleave the sides of a merge according to committer time.
+    # At an equal timestamp we cannot assume which side Git visits first.
+    return all(c.made_epoch is not None and c.made_epoch > newest_held and c.at >= held[0].at for c in newer)
+
+
+def _log_range(repo: Path, since_days: int, rev: str) -> list[Commit] | None:
+    return _log_commits(repo, f"--since={since_days} days ago", rev)
+
+
+def _log_commits(repo: Path, *args: str, cancel: threading.Event | None = None) -> list[Commit] | None:
+    command = ("log", "--date=iso-strict", "--numstat", f"--format={_FORMAT}", *args)
+    raw = (git(repo, *command) if cancel is None
+           else git(repo, *command, timeout=_WARM_HISTORY_TIMEOUT_S, cancel=cancel))
+    return None if raw is None else _parse_log(raw)
+
+
+# The tab dots need trailers and dates, without calculating file diffs.
+_metadata_logs: dict[Path, tuple[str, str, list[Commit]]] = {}
+
+
+def commit_metadata(repo: Path) -> list[Commit]:
+    sha = head(repo)
+    day = datetime.now().date().isoformat()
+    cached = _metadata_logs.get(repo)
+    if sha and cached and cached[:2] == (sha, day):
+        return cached[2]
+    raw = git(repo, "log", f"--since={HORIZON_DAYS} days ago", f"--format={_FORMAT}", sha or "HEAD")
+    if raw is None:
+        return cached[2] if cached else []
+    entries = _parse_log(raw)
+    _metadata_logs[repo] = sha, day, entries
+    return entries
+
+
+# A trailer-shaped line: ``Key: value``, the key as git spells one.
+_TRAILER_LINE_RE = _re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]*:[ \t]*\S")
+
+
+def _block_trailers(message: str) -> tuple[list[str], list[str]]:
+    """The Task ids and Agent values of the trailer paragraphs *before* the
+    last one, in message order — the last one git reads itself.
+
+    The scan walks back from the end of the message over paragraphs whose
+    every line is ``Key: value`` and stops at the first that is not (prose,
+    a mixed paragraph) or at the subject's paragraph. So a ``Task:`` in the
+    middle of the body never counts, and a message whose trailers sit in
+    its last paragraph reads exactly as before.
+    """
+    text = message.replace("\r\n", "\n").replace("\r", "\n")
+    paras = [p for p in _re.split(r"\n[ \t]*\n", text.strip("\n")) if p.strip()]
+    block: list[list[str]] = []
+    for para in reversed(paras[1:]):          # never the subject's paragraph
+        lines = [ln.strip() for ln in para.split("\n") if ln.strip()]
+        if not all(_TRAILER_LINE_RE.match(ln) for ln in lines):
+            break
+        block.append(lines)
+    tasks: list[str] = []
+    agents: list[str] = []
+    for lines in reversed(block[1:]):          # block[0] is the last paragraph
+        for ln in lines:
+            key, _, value = ln.partition(":")
+            if key.lower() == "task":
+                tasks += task_ids(value)
+            elif key.lower() == "agent" and value.strip():
+                agents.append(value.strip())
+    return tasks, agents
 
 
 def _parse_log(raw: str) -> list[Commit]:
     out: list[Commit] = []
-    for rec in raw.split(_RS):
-        if not rec.strip():
-            continue
-        head, _, body = rec.partition("\n")
-        parts = head.split(_US)
-        if len(parts) < 8:
-            continue
+    tokens = raw.split("\x00")
+    for i in range(1, len(tokens) - _FIELD_COUNT + 1, _FIELD_COUNT):
+        parts = tokens[i:i + _FIELD_COUNT]
         sha, at_iso, made_iso, author, session = parts[0], parts[1], parts[2], parts[3], parts[4].strip()
-        tasks = task_ids(parts[5])
-        agent = parts[6].split(",")[0].strip()[:64]
-        subject = _US.join(parts[7:])
+        if not _FULL_SHA_RE.match(sha):
+            break        # out of step: nothing after this can be read safely
+        early_tasks, early_agents = _block_trailers(parts[8])
+        tasks = list(dict.fromkeys([*early_tasks, *task_ids(parts[5])]))
+        agent = (parts[6] if parts[6].strip() else ",".join(early_agents)).split(",")[0].strip()[:64]
+        subject, body = parts[7], parts[9]
         try:
             at = datetime.fromisoformat(at_iso).astimezone().replace(tzinfo=None)
         except ValueError:
             continue
         try:
-            made = datetime.fromisoformat(made_iso).astimezone().replace(tzinfo=None)
+            committer_date = datetime.fromisoformat(made_iso).astimezone()
+            made = committer_date.replace(tzinfo=None)
+            made_epoch = committer_date.timestamp()
         except ValueError:
             made = at
+            made_epoch = None
         files: list[tuple[str, int, int]] = []
-        for line in body.splitlines():
+        for line in body.split("\n"):
             cols = line.split("\t")
             if len(cols) != 3:
                 continue
             a, d, path = cols
             files.append((numstat_path(path), int(a) if a.isdigit() else 0, int(d) if d.isdigit() else 0))
         out.append(Commit(sha=sha, at=at, author=author, subject=subject.strip(),
-                          session=session, files=files, tasks=tasks, agent=agent, made=made))
+                          session=session, files=files, tasks=tasks, agent=agent, made=made, made_epoch=made_epoch))
     return out
 
 
@@ -341,17 +714,22 @@ def read_stamps(chat_path: Path) -> dict[int, dict[str, Any]]:
     all of it, and a long chat's work.jsonl is megabytes. Read-only for the
     caller — the answer is the cached one.
     """
+    return _read_work_log(chat_path)[0]
+
+
+def _read_work_log(chat_path: Path) -> _WorkLog:
+    """Keep latest stamps for commit readers and each edit-backed snapshot."""
     path = chat_path.parent / "work.jsonl"
-    out: dict[int, dict[str, Any]] = {}
+    latest: dict[int, dict[str, Any]] = {}
+    edits: list[dict[str, Any]] = []
+    edited_turns: set[int] = set()
     try:
         st = path.stat()
         version = (st.st_mtime_ns, st.st_size)
         hit = _stamps_cache.get(str(path))
         if hit is not None and hit[0] == version:
             return hit[1]
-        # On "\n" only (newline="\n"): the hook writes JSON with ensure_ascii
-        # off, so a commit subject may hold U+2028, which splitlines() cut a
-        # record at. One line at a time: a long chat's file runs to megabytes.
+        # On "\n" only, since a subject may contain U+2028.
         with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
             for line in fh:
                 try:
@@ -359,11 +737,113 @@ def read_stamps(chat_path: Path) -> dict[int, dict[str, Any]]:
                 except ValueError:
                     continue
                 if isinstance(obj, dict) and isinstance(obj.get("turn"), int):
-                    out[obj["turn"]] = obj
+                    turn = obj["turn"]
+                    latest[turn] = obj
+                    if isinstance(obj.get("dirty"), dict):
+                        if obj.get("touched") or obj.get("dirty_changed"):
+                            edited_turns.add(turn)
+                        if turn in edited_turns:
+                            # A later clean snapshot closes earlier edit evidence.
+                            edits.append(obj)
     except OSError:
-        return {}
+        return {}, []
+    out = (latest, edits)
     _stamps_cache[str(path)] = (version, out)
     return out
+
+
+class DirtyClaim(NamedTuple):
+    """Evidence that one captured turn edited a still-dirty path."""
+    chat: Path
+    turn: int
+    started: str
+    ended: str
+    head: str
+    explicit: bool
+    add: int
+    deleted: int
+    order: int
+
+
+def dirty_claims(chat: Path, repo: Path, wanted: set[str] | None = None) -> dict[str, list[DirtyClaim]]:
+    """Read evidence for exact repository paths, independent of commit attribution."""
+    if wanted is not None and not wanted:
+        return {}
+    try:
+        meta = json.loads((chat.parent / "meta.json").read_text(encoding="utf-8"))
+        cwd = given_path(meta.get("cwd")) if isinstance(meta, dict) else None
+    except (OSError, ValueError):
+        return {}
+    if cwd is None:
+        return {}
+    try:
+        cwd = cwd.resolve()
+    except (OSError, RuntimeError):
+        return {}
+    active: dict[int, dict[str, DirtyClaim]] = {}
+    setup_artifacts: dict[str, bool] = {}
+    for order, stamp in enumerate(_read_work_log(chat)[1]):
+        turn = int(stamp["turn"])
+        edits = active.setdefault(turn, {})
+        dirty = stamp["dirty"]
+        if (remaining := _complete_dirty_paths(stamp)) is not None:
+            for path in edits.keys() - remaining:
+                del edits[path]
+        touched = {_repo_path(repo, cwd, name) for name in stamp.get("touched") or [] if isinstance(name, str)}
+        changed = {name for name in stamp.get("dirty_changed") or [] if isinstance(name, str)}
+        possible = touched | changed
+        if wanted is not None:
+            possible &= wanted
+        for item in dirty.get("paths") or []:
+            if not isinstance(item, dict) or (path := str(item.get("path") or "")) not in possible:
+                continue
+            if item.get("new"):
+                if path not in setup_artifacts:
+                    setup_artifacts[path] = is_setup_artifact(repo, path)
+                if setup_artifacts[path]:
+                    continue
+            edits[path] = DirtyClaim(
+                chat, turn, str(stamp.get("started") or ""), str(stamp.get("at") or ""),
+                str(stamp.get("head") or ""), path in touched, as_int(item.get("add")),
+                as_int(item.get("del")), order,
+            )
+    claims: dict[str, list[DirtyClaim]] = {}
+    for edits in active.values():
+        for path, claim in edits.items():
+            claims.setdefault(path, []).append(claim)
+    return claims
+
+
+def _complete_dirty_paths(stamp: dict) -> set[str] | None:
+    """A complete, later snapshot can establish that a path became clean."""
+    dirty = stamp.get("dirty")
+    if not isinstance(dirty, dict):
+        return None
+    paths = dirty.get("paths")
+    count = dirty.get("files")
+    if not isinstance(paths, list) or not isinstance(count, int) or count != len(paths):
+        return None
+    return {str(item.get("path") or "") for item in paths if isinstance(item, dict)}
+
+
+def _repo_path(repo: Path, cwd: Path, name: str) -> str:
+    if not name:
+        return ""
+    # A tool's relative paths are from the chat's cwd. A suffix match
+    # invents evidence for a different file in another directory.
+    try:
+        path = Path(_os.path.abspath(cwd / name))
+        return path.relative_to(repo).as_posix()
+    except (OSError, ValueError):
+        return ""
+
+
+def same_uncommitted_work(a: DirtyClaim, b: DirtyClaim) -> bool:
+    """Two claims can describe parts of the same uncommitted change."""
+    if a.head and a.head == b.head:
+        return True
+    return bool(a.started and a.ended and b.started and b.ended
+                and a.started <= b.ended and b.started <= a.ended)
 
 
 def _path_matches(commit_path: str, touched: str) -> bool:
@@ -407,7 +887,7 @@ def _turn_starts(chat: Path) -> dict[int, str]:
                     r = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(r, dict) and isinstance(r.get("turn"), int) and r.get("start"):
+                if isinstance(r, dict) and not r.get("ping") and isinstance(r.get("turn"), int) and r.get("start"):
                     # The first stamp of a turn is its start; a later one is
                     # the reply after the tool woke the agent (a continuation).
                     out.setdefault(r["turn"], str(r["start"]))
@@ -538,6 +1018,7 @@ def owns_commit(chat_path: Path, commit: "Commit", stamp: dict[str, Any]) -> boo
 
 def session_work(
     chat_path: Path, created_date: str, end_time: str, turns: list[dict[str, Any]],
+    *, history: list[Commit] | None = None,
 ) -> tuple[list[dict[str, Any] | None], dict[str, Any]]:
     """(per-turn work or None, session totals) for one session's turns.
 
@@ -561,7 +1042,12 @@ def session_work(
                 end = end + timedelta(days=1)
         except ValueError:
             end = None
-    log = commits(repo)
+    if history is None:
+        log, confirmed = commit_history(repo)
+        if not confirmed:
+            log = []
+    else:
+        log = history
     by_sha = {c.sha: c for c in log}
     claimed: set[str] = set()
     exact: dict[int, list[Commit]] = {}
@@ -592,20 +1078,29 @@ def session_work(
     work: list[dict[str, Any] | None] = []
     total = dict(empty)
     seen: set[str] = set()
+    setup_artifacts: dict[str, bool] = {}
     for i, cs in enumerate(per):
         st = stamps.get(int(turns[i].get("n") or 0))
         dirty = (st or {}).get("dirty") or {}
         uncommitted = None
-        if st is not None and int(dirty.get("files") or 0) > 0:
-            uncommitted = {
-                "files_n": int(dirty.get("files") or 0),
-                "add": int(dirty.get("add") or 0), "del": int(dirty.get("del") or 0),
-                "paths": [
-                    {"path": str(f.get("path") or ""), "add": int(f.get("add") or 0),
-                     "del": int(f.get("del") or 0), "new": bool(f.get("new"))}
-                    for f in (dirty.get("paths") or [])[:200]
-                ],
-            }
+        files_n = int(dirty.get("files") or 0)
+        if st is not None and files_n > 0:
+            paths = []
+            add, deleted = int(dirty.get("add") or 0), int(dirty.get("del") or 0)
+            for item in (dirty.get("paths") or [])[:200]:
+                path = str(item.get("path") or "")
+                new = bool(item.get("new"))
+                if new and path not in setup_artifacts:
+                    setup_artifacts[path] = is_setup_artifact(repo, path)
+                if new and setup_artifacts[path]:
+                    files_n -= 1
+                    add -= int(item.get("add") or 0)
+                    deleted -= int(item.get("del") or 0)
+                    continue
+                paths.append({"path": path, "add": int(item.get("add") or 0),
+                              "del": int(item.get("del") or 0), "new": new})
+            if files_n > 0:
+                uncommitted = {"files_n": files_n, "add": max(0, add), "del": max(0, deleted), "paths": paths}
         if not cs and uncommitted is None:
             work.append(None)
             continue
@@ -682,7 +1177,7 @@ def diff(repo: Path, sha: str | None, path: str | None) -> dict[str, Any] | None
             return None
         args = ["show", "--no-color", "--no-ext-diff", "--no-textconv", "--format=", sha]
     else:
-        args = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "HEAD"]
+        args = ["diff-index", "-p", "-M", "--no-color", "HEAD"]
     if path:
         full = _inside(repo, path)
         if full is None:

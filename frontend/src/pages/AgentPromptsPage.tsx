@@ -127,7 +127,18 @@ export default function AgentPromptsPage() {
           onRestore={(v, k) => setAsking({ text: v === 'original' ? t('Restore the original. The current text is kept as a version.') : t('Restore {version}. The current text is kept as a version.', { version: v }), action: t('Restore'), run: () => restore.mutate({ version: v, key: k }) })} />
       )}
 
-      <div className="grid gap-20" style={{ gridTemplateColumns: 'minmax(0, 1fr) 240px' }}>
+      {parsed.sections.length > 0 && <label className="flex items-center gap-8 lg:hidden text-12 text-secondary">
+        {t('Contents')}
+        <select className="min-w-0 max-w-full rounded-input border border-border-default bg-surface px-8 py-4"
+          value="" onChange={e => document.getElementById(e.target.value)?.scrollIntoView({ block: 'start' })}>
+          <option value="">{t('Contents')}</option>
+          {parsed.sections.map(section => <optgroup key={section.id} label={section.title}>
+            <option value={section.id}>{section.number}. {section.title}</option>
+            {parsed.chunks.filter(c => c.kind === 'part' && c.section === section.number).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </optgroup>)}
+        </select>
+      </label>}
+      <div className="grid min-w-0 grid-cols-1 gap-20 lg:grid-cols-[minmax(0,1fr)_240px]">
         <article className="flex flex-col gap-16 min-w-0">
           {parsed.chunks.map((c) => (
             <div key={c.id} id={c.id} className="flex flex-col gap-6 scroll-mt-16">
@@ -139,7 +150,7 @@ export default function AgentPromptsPage() {
             </div>
           ))}
         </article>
-        <nav aria-label={t('Contents')} className="self-start sticky top-16 flex flex-col gap-2 text-12 max-h-[90vh] overflow-auto">
+        <nav aria-label={t('Contents')} className="self-start sticky top-16 hidden lg:flex flex-col gap-2 text-12 max-h-[90vh] overflow-auto">
           {parsed.sections.length === 0 && <span className="text-tertiary">{t('one block')}</span>}
           {parsed.sections.map((s) => (
             <div key={s.id} className="flex flex-col gap-1">

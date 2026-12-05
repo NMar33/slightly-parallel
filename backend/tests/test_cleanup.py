@@ -43,6 +43,7 @@ def test_an_agent_write_over_plain_http_is_refused_and_the_mcp_mark_lets_it_thro
     data_root: Path, monkeypatch,
 ):
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: True)
+    (data_root / "projects" / "alpha").mkdir(exist_ok=True)
     with TestClient(create_app(data_root=data_root, watch=False)) as c:
         body = {"created_date": "2609-17", "created_time": "12:00", "project": "alpha",
                 "agent_id": "cc-abc12345", "l1": "chose duckdb", "l2": "why"}
@@ -374,6 +375,7 @@ def test_an_mcp_server_from_before_the_rename_still_writes(data_root: Path, monk
     # A session started before the rename runs the old translator, which
     # sends X-Merkhet-Via: its writes are the MCP's, not a side door.
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: True)
+    (data_root / "projects" / "alpha").mkdir(exist_ok=True)
     with TestClient(create_app(data_root=data_root, watch=False)) as c:
         body = {"created_date": "2609-17", "created_time": "12:00", "project": "alpha",
                 "agent_id": "cc-abc12345", "l1": "chose sqlite", "l2": "why"}

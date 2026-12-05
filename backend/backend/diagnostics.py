@@ -22,7 +22,6 @@ import json
 import os
 import platform
 import sqlite3
-import subprocess
 import sys
 import time
 from collections import Counter, deque
@@ -31,15 +30,22 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable
 
 if TYPE_CHECKING:
-    from . import chatstore
+    from . import chatstore, hookshared
 else:
     try:
-        from . import chatstore
+        from . import chatstore, hookshared
     except ImportError:  # loaded by path (sp.py report): no package
         import importlib.util as _ilu
-        _spec = _ilu.spec_from_file_location("sp_chatstore_for_diagnostics", Path(__file__).resolve().parent / "chatstore.py")
-        chatstore = _ilu.module_from_spec(_spec)
-        _spec.loader.exec_module(chatstore)
+
+        def _load_sibling(name: str):
+            spec = _ilu.spec_from_file_location(f"sp_{name}_for_diagnostics", Path(__file__).with_name(f"{name}.py"))
+            assert spec is not None and spec.loader is not None
+            module = _ilu.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
+
+        chatstore = _load_sibling("chatstore")
+        hookshared = _load_sibling("hookshared")
 
 DAY = 86400
 SECRETISH = ("token", "secret", "password", "key")
@@ -122,12 +128,9 @@ def _json_lines(path: Path, max_bytes: int = 5_000_000) -> Iterable[dict[str, An
 
 
 def machine(app_root: Path) -> list[str]:
-    version = ""
-    try:
-        version = subprocess.run(["git", "describe", "--tags", "--always", "--dirty"], cwd=app_root,
-                                 capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=GIT_DESCRIBE_TIMEOUT_S).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
-        pass
+    version = (hookshared.git_read(app_root, "describe", "--tags", "--always", timeout=GIT_DESCRIBE_TIMEOUT_S) or "").strip()
+    if version and hookshared.git_read(app_root, "diff-index", "--numstat", "HEAD", "--", timeout=GIT_DESCRIBE_TIMEOUT_S):
+        version += "-dirty"
     mem = ""
     try:
         import psutil  # in the backend's environment; sp.py's own Python may lack it
@@ -252,7 +255,7 @@ def data_sizes(data_root: Path) -> list[str]:
 
 def transcripts() -> list[str]:
     """The tools' own logs the server reads: their size is what memory at
-    start depended on (docs/performance.md)."""
+    start depended on (docs/running.md)."""
     out = []
     claude = Path.home() / ".claude" / "projects"
     codex = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
@@ -273,7 +276,7 @@ def transcripts() -> list[str]:
 
 def settings_section(data_root: Path) -> list[str]:
     try:
-        values = json.loads((Path(data_root) / "settings.json").read_text(encoding="utf-8"))
+        values = json.loads((Path(data_root) / "settings.json").read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         return ["(defaults: no settings.json)"]
     flat: list[str] = []

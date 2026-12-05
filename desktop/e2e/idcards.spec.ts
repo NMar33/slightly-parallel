@@ -119,10 +119,10 @@ test.describe('record cards', () => {
       await expectLine(page, 'cards printed')
 
       const openCard = async (text: string, name: string | RegExp) => {
-        const p = await pointOf(page, text)
         const dialog = page.getByRole('dialog', { name })
         // A link is known once xterm asked for the row's links (on hover); a hash after the server answered.
         await expect.poll(async () => {
+          const p = await pointOf(page, text)
           await page.mouse.move(p.x, p.y - 30)
           await page.mouse.move(p.x, p.y)
           await page.mouse.click(p.x, p.y)
@@ -155,7 +155,7 @@ test.describe('record cards', () => {
 
       // 4. The chat: its terminal is this one.
       const a = await openCard(AGENT, `Chat ${AGENT}`)
-      await expect(a.getByRole('button', { name: 'Go to its tab' })).toBeVisible()
+      await expect(a.getByRole('menuitem', { name: "Go to agent's terminal" })).toBeVisible()
       await expect(a.getByRole('button', { name: 'Open the chat in Slightly Parallel' })).toBeVisible()
       await page.keyboard.press('Escape')
       await expect(a).toHaveCount(0)
@@ -171,10 +171,11 @@ test.describe('record cards', () => {
       await expect(m).toHaveCount(0)
 
       // 6. The fake hash: asked about, never a link — a click opens nothing.
-      const f = await pointOf(page, FAKE)
-      await page.mouse.move(f.x, f.y - 30)
-      await page.mouse.move(f.x, f.y)
+      const hover = await pointOf(page, FAKE)
+      await page.mouse.move(hover.x, hover.y - 30)
+      await page.mouse.move(hover.x, hover.y)
       await expect.poll(() => asked.includes(FAKE), { message: 'the fake hash asked about' }).toBe(true)
+      const f = await pointOf(page, FAKE)
       await page.mouse.click(f.x, f.y)
       await page.waitForTimeout(800)
       await expect(page.locator('.mm-pop')).toHaveCount(0)
