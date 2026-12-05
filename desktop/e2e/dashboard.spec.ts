@@ -55,6 +55,9 @@ test('the dashboard and terminal switch without reloading and keep both document
   const other = await openShell(server.api, 'dashboard-test-second')
   await expect(sessionTab(page, other.id)).toBeVisible()
   await sessionTab(page, other.id).click()
+  await expect(sessionTab(page, other.id)).toHaveAttribute('aria-selected', 'true')
+  // The fresh terminal's input comes online only after its socket attaches.
+  await ready(page)
   const file = path.join(ROOT, 'work', 'dashboard-scroll.txt')
   fs.writeFileSync(file, Array.from({ length: 240 }, (_, i) => 'L' + String(i + 1).padStart(5, '0') + ' terminal history').join('\n') + '\n')
   await typeLine(page, printFile(file))
