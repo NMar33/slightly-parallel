@@ -1,0 +1,2731 @@
+"""Terminals: what they are, where they live, what runs in them.
+
+A terminal is a row in ``<data root>/terminal/sessions.json`` — its id, its
+label, the project and folder it opened in, the command it was opened for
+(a resume, a start on a task, or none), and the agent and task it belongs
+to. The shell itself lives in one of two places (setting ``terminal.keep``):
+
+- **tmux** (the default when tmux is installed): each terminal is a session
+  on Slightly Parallel's own tmux socket (``tmux -L sp-<hash of the data root>``), with no status bar and
+  the mouse wheel scrolling its history. The browser attaches to it through
+  a pty; a closed tab, a reload or a server restart detaches, and the next
+  look attaches again — an agent in it keeps working meanwhile.
+- **plain**: a pty the server holds (routers/terminal.py); it ends with the
+  server.
+
+On Windows every terminal is plain: the pty is a ConPTY (conpty.py, through
+pywinpty) and the shell is PowerShell 7, else Windows PowerShell, else cmd.
+tmux does not exist there, so nothing survives a server restart, there is no
+server-side history (capture, pos, bottom answer 409 as for any plain
+terminal) and Restore never offers anything. A command typed into a terminal
+is built for the shell it is typed into (``family_of``).
+
+What runs in a terminal is read, not guessed: tmux says the program in the
+foreground and when the terminal last printed; the capture hook records the
+terminal an agent was started in (``SP_TERMINAL`` → chat meta
+``terminal``) and when the agent last finished an answer (``last_stop``).
+From those, each terminal has a state:
+
+- ``shell``   — a prompt, nothing running;
+- ``working`` — a program is running and printing;
+- ``waiting`` — an agent is running and has finished its answer, or has
+  printed nothing for a while: your turn;
+- ``running`` — any other program, quiet (a dev server, a watcher);
+- ``ended``   — the terminal is gone.
+
+The terminal folder is left out of the file watcher and of backups.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import json
+import logging
+import os
+import re
+import secrets
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unicodedata
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from functools import lru_cache
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping
+
+from . import request_profile, ultralog
+from .csvio import read_rows
+from .docs_md import resolve_under
+from .file_safety import FileSafetyError, acquire_flock, atomic_write, edit_json, lock_path, safe_read_json
+from . import chatstore, termlog
+
+if TYPE_CHECKING:
+    from .terminal_limit import DisplayProcesses
+
+
+log = logging.getLogger("sp.terminal")
+
+FOLDER = "terminal"
+REGISTRY = "sessions.json"
+SOCKET = "sp"
+OLD_SOCKET = "merkhet"  # the socket's name before the product was renamed
+PREFIX = "mk-"
+QUIET_SECONDS = 4            # printed nothing this long: not working any more
+SHELLS = {"bash", "zsh", "sh", "fish", "dash", "ksh", "tmux", "login",
+          # Windows' shells, as foreground_of_pid names them (no ".exe").
+          "pwsh", "powershell", "cmd"}
+#: Windows: every terminal is a plain ConPTY, and commands are built for its shell.
+WINDOWS = os.name == "nt"
+TMUX_CONF = """\
+# Slightly Parallel's own tmux: invisible, the browser is the window.
+set -g status off
+set -g mouse on
+set -g history-limit 50000
+set -g default-terminal "xterm-256color"
+set -ga terminal-overrides ",xterm-256color:Tc"
+set -g escape-time 0
+set -g focus-events on
+set -g set-clipboard on
+set -g window-size latest
+set -g aggressive-resize on
+# Two views of one terminal at two sizes: the one typed in last sets the
+# size, and the other's spare room is left blank, not dotted.
+set -g fill-character " "
+# tmux's own marks in the terminal's calm palette, not its default yellow:
+# the scrolled-up position and a copy selection wear the screen's teal
+# selection; the edge a wider view draws is a quiet line.
+set -g mode-style "fg=#E6E8EB,bg=#1F4A40"
+set -g pane-border-style "fg=#2A2E35"
+set -g pane-active-border-style "fg=#2A2E35"
+# A middle click is the page's paste (the browser pastes the selection into
+# the terminal), never tmux's too: its default pastes its own buffer as well,
+# and a line just copied in the terminal reached the shell twice, glued.
+# A program that reads the mouse still gets the click.
+bind -n MouseDown2Pane select-pane -t = \\; if -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" "send -M"
+# Leave the selection on screen until the operator asks to copy it. A
+# program which reads the mouse still receives its own drag and clicks.
+unbind -T copy-mode MouseDragEnd1Pane
+unbind -T copy-mode-vi MouseDragEnd1Pane
+# tmux moves to the mouse cell before a copy-mode command. Newer tmux
+# freezes selection endpoints on release. Reactivate the end, then restore
+# the view captured before other-end moves it so the same mouse cell names
+# the same line. run-shell -C expands the view and runs only tmux commands.
+bind -T copy-mode S-MouseDown1Pane if-shell -F '#{&&:#{selection_present},#{&&:#{==:#{selection_active},0},#{!=:#{copy_position},}}}' {
+    run-shell -C 'send-keys -X other-end ; send-keys -X goto-line #{copy_position} ; send-keys -X rectangle-off ; send-keys -X stop-selection'
+} { send-keys -X rectangle-off }
+bind -T copy-mode-vi S-MouseDown1Pane if-shell -F '#{&&:#{selection_present},#{&&:#{==:#{selection_active},0},#{!=:#{copy_position},}}}' {
+    run-shell -C 'send-keys -X other-end ; send-keys -X goto-line #{copy_position} ; send-keys -X rectangle-off ; send-keys -X stop-selection'
+} { send-keys -X rectangle-off }
+bind -T copy-mode C-c send-keys -X cancel \\; send-keys C-c
+bind -T copy-mode-vi C-c send-keys -X cancel \\; send-keys C-c
+bind -T copy-mode DoubleClick1Pane select-pane \\; send-keys -X select-word
+bind -T copy-mode-vi DoubleClick1Pane select-pane \\; send-keys -X select-word
+bind -T copy-mode TripleClick1Pane select-pane \\; send-keys -X select-line
+bind -T copy-mode-vi TripleClick1Pane select-pane \\; send-keys -X select-line
+bind -n DoubleClick1Pane select-pane -t = \\; if -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" { send-keys -M } { copy-mode -H ; send-keys -X select-word }
+bind -n TripleClick1Pane select-pane -t = \\; if -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" { send-keys -M } { copy-mode -H ; send-keys -X select-line }
+# The wheel over a full-screen program that does not read the mouse (less,
+# man, vim without mouse=a) moves it by arrow keys, as GNOME Terminal does.
+# tmux's default enters copy mode there, which has no history on that
+# screen: the wheel did nothing at all. A line per wheel report; the page
+# sends one report per row the wheel moved.
+bind -n WheelUpPane if -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" { send -M } { if -F "#{alternate_on}" { send -t = Up } { copy-mode -e } }
+bind -n WheelDownPane if -F "#{||:#{pane_in_mode},#{mouse_any_flag}}" { send -M } { if -F "#{alternate_on}" { send -t = Down } }
+"""
+
+class _AgentLinks(dict[str, dict[str, Any]]):
+    """Live associations and their separate history from the same capture snapshot."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.remembered: dict[str, tuple[str, str]] = {}
+
+
+_link_lock = threading.Lock()
+_link_refreshing: dict[Path, int] = {}
+_link_cache: tuple[Path | None, float, dict[str, dict[str, Any]]] = (None, 0.0, {})
+
+
+_LinkMetadataCache = dict[str, tuple[tuple[int, ...], dict[str, Any] | None]]
+_link_meta_cache: tuple[Path | None, _LinkMetadataCache] = (None, {})
+
+#: The page's polls read the links by how recently each chat changed.
+#: A chat changed in the last LINK_HOT_S, a chat that names a live tab, a new
+#: chat and a chat the file watcher reported are looked at on every read.
+#: Every other chat is looked at again within LINK_COLD_S: the read that
+#: comes this long after the last complete one is complete again.
+LINK_HOT_S = 600.0
+LINK_COLD_S = 30.0
+#: A folder's list of chats is used again only when the folder was last
+#: changed this long before it was listed (file times move in steps).
+LINK_SETTLED_S = 2.0
+_LINK_WALKS_KEPT = 8
+_LINK_TOUCHED_KEPT = 4096
+_link_clock = time.time
+
+
+@dataclass
+class _LinkWalk:
+    """What the reads of one data root's links last saw."""
+
+    generation: int = 0               # counts the reads whose view was kept
+    complete_at: float | None = None  # monotonic time of the last read that looked at every chat
+    complete_due: bool = False        # the next read looks at every chat
+    folders: dict[str, tuple[tuple[int, int, int], float, list[str]]] = field(default_factory=dict)
+    touched: set[str] = field(default_factory=set)       # meta.json paths the watcher reported
+    unlinked: frozenset[str] = frozenset()                # live tabs with an agent in front and no link
+
+
+_link_walks: dict[Path, _LinkWalk] = {}
+_link_recent_cache: tuple[Path | None, float, dict[str, dict[str, Any]]] = (None, 0.0, {})
+
+
+def link_file_changed(path: str) -> None:
+    """The file watcher saw a chat's meta.json change: the next read of the
+    links looks at it. Called from the watcher's thread."""
+    with _link_lock:
+        for walk in _link_walks.values():
+            if len(walk.touched) >= _LINK_TOUCHED_KEPT:
+                walk.touched.clear()
+                walk.complete_due = True
+            walk.touched.add(path)
+
+
+def _link_folder_names(walk: _LinkWalk | None, path: str, complete: bool) -> list[str]:
+    """The folders in ``path``; from the last listing when the folder has not changed since."""
+    if walk is None:
+        return chatstore.folder_names(path)
+    try:
+        st = os.stat(path)
+    except OSError:
+        walk.folders.pop(path, None)
+        return []
+    stamp = (st.st_dev, st.st_ino, st.st_mtime_ns)
+    kept = walk.folders.get(path)
+    if not complete and kept is not None and kept[0] == stamp and st.st_mtime_ns / 1e9 + LINK_SETTLED_S < kept[1]:
+        return kept[2]
+    listed_at = _link_clock()  # before the listing: a change after it is newer than what is kept
+    names = chatstore.folder_names(path)
+    walk.folders[path] = (stamp, listed_at, names)
+    return names
+
+
+def _link_chats(root: Path, walk: _LinkWalk | None, complete: bool) -> Iterator[tuple[str, str]]:
+    """``(agent, folder as text)`` for every chat folder: the folders and the order of
+    ``chatstore.iter_chats(root, sort=False)``. With ``walk`` and not ``complete``,
+    a folder that has not changed since its last listing is not listed again."""
+    base = os.path.join(root, chatstore.PROJECTS)
+    for project in _link_folder_names(walk, base, complete):
+        chats = os.path.join(base, project, chatstore.CHATS)
+        for agent in _link_folder_names(walk, chats, complete):
+            if not agent.startswith(chatstore.INCOMING):
+                yield agent, os.path.join(chats, agent)
+
+
+# ---------------------------------------------------------------------------
+# Places
+# ---------------------------------------------------------------------------
+
+
+def folder(data_root: Path) -> Path:
+    p = Path(data_root) / FOLDER
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def registered_project_dirs(data_root: Path) -> dict[str, Path]:
+    """project code → source folder, from integrations.csv (the Setup page).
+
+    These folders are the allowlist for where a terminal may open.
+    """
+    out: dict[str, Path] = {}
+    for row in read_rows(Path(data_root) / "integrations.csv"):
+        code = (row.get("project") or "").strip()
+        raw = (row.get("path") or "").strip()
+        if code and raw:
+            out[code] = Path(raw)
+    return out
+
+
+def resolve_cwd(data_root: Path, project: str, cwd: str = "") -> Path:
+    """Where a terminal opens: ``cwd`` when it lies under a registered project
+    folder (or the data root), else the project's folder, else the data root."""
+    projects = registered_project_dirs(data_root)
+    if cwd:
+        for root in (*projects.values(), Path(data_root)):
+            # Resolved, both: `..` and symlinks must not walk out of the allowlist.
+            got = Path(cwd).resolve() if Path(cwd).is_absolute() else None
+            base = root.resolve()
+            if got is not None and got.is_dir() and (got == base or base in got.parents):
+                return got
+            resolved = resolve_under(root, cwd)
+            if resolved is not None and resolved.is_dir():
+                return resolved
+    candidate = projects.get(project)
+    if candidate is not None and candidate.is_dir():
+        return candidate
+    return Path(data_root)
+
+
+# ---------------------------------------------------------------------------
+# tmux
+# ---------------------------------------------------------------------------
+
+
+def tmux_path() -> str | None:
+    """tmux, where it can hold a terminal. Never on Windows: a tmux from MSYS
+    or Cygwin on the PATH cannot hold a native Windows shell."""
+    return None if WINDOWS else shutil.which("tmux")
+
+
+def tmux_version() -> str:
+    t = tmux_path()
+    if not t:
+        return ""
+    try:
+        return subprocess.run([t, "-V"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                              timeout=READ_TIMEOUT).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def _socket_dir() -> Path:
+    """Where tmux keeps its sockets: $TMUX_TMPDIR or /tmp, then tmux-<uid>."""
+    base = Path(os.environ.get("TMUX_TMPDIR") or tempfile.gettempdir())
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return base / f"tmux-{uid}"
+
+
+def socket_of(data_root: Path) -> str:
+    """Each data root its own tmux socket: a test's terminals never meet yours.
+    A server still running under the old name (terminals opened before the
+    rename) is kept talking to until it is gone, so no session is lost."""
+    tail = hashlib.sha1(str(Path(data_root).resolve()).encode()).hexdigest()[:8]
+    new, old = f"{SOCKET}-{tail}", f"{OLD_SOCKET}-{tail}"
+    sockets = _socket_dir()
+    if (sockets / old).exists() and not (sockets / new).exists():
+        return old
+    return new
+
+
+def tmux_argv(data_root: Path, *args: str) -> list[str]:
+    conf = folder(data_root) / "tmux.conf"
+    if not conf.exists() or conf.read_text(encoding="utf-8") != TMUX_CONF:
+        atomic_write(conf, TMUX_CONF, fsync=False)
+        # A tmux already running reads the new settings now, not at its next start.
+        try:
+            subprocess.run([tmux_path() or "tmux", "-L", socket_of(data_root), "source-file", str(conf)],
+                           capture_output=True, timeout=READ_TIMEOUT)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return [tmux_path() or "tmux", "-L", socket_of(data_root), "-f", str(conf), *args]
+
+
+#: How long a tmux command may take. tmux answers in milliseconds; one that
+#: takes longer is a server busy dying (the last session ended, a kill-server)
+#: or stuck. A read (list-panes, has-session, display-message) runs on every
+#: poll of the terminal list and must not hold it: 2 s. A capture of up to
+#: CAPTURE_MAX_LINES lines, and a write (new-session, send-keys, load-buffer,
+#: kill-session), wait 5 s.
+READ_TIMEOUT = 2.0
+WRITE_TIMEOUT = 5.0
+TMUX_START_ATTEMPTS = 4
+TMUX_START_RETRY_STEP_S = 0.05
+SHELL_PROMPT_TIMEOUT_S = 4.0
+SHELL_PROMPT_POLL_INTERVAL_S = 0.15
+CODEX_HELP_TIMEOUT_S = 2
+FOREGROUND_PS_TIMEOUT_S = 2
+RESTORE_VERIFY_SECONDS = 5.0
+RESTORE_SETTLE_SECONDS = 0.75
+
+
+CWD_CONTROL_ERROR = "The terminal folder contains a control character or line break."
+
+
+def cwd_has_controls(cwd: str) -> bool:
+    return any(unicodedata.category(char) in ("Cc", "Zl", "Zp") for char in cwd)
+
+
+class CwdChangedError(ValueError):
+    """The terminal could not open in the folder the operator confirmed."""
+
+    def __init__(self):
+        super().__init__("The terminal folder changed or is unavailable. Select it again.")
+
+
+class CwdControlError(ValueError):
+    def __init__(self):
+        super().__init__(CWD_CONTROL_ERROR)
+
+
+@dataclass(frozen=True)
+class ConfirmedFolder:
+    path: str
+
+
+def confirm_folder(value: object) -> ConfirmedFolder:
+    """Check the exact physical directory the operator chose."""
+    cwd = value.path if isinstance(value, ConfirmedFolder) else value
+    if not isinstance(cwd, str) or not cwd:
+        raise CwdChangedError()
+    if cwd_has_controls(cwd):
+        raise CwdControlError()
+    try:
+        resolved = Path(cwd).resolve(strict=True)
+        available = resolved.is_dir()
+    except (OSError, RuntimeError, ValueError):
+        raise CwdChangedError() from None
+    if str(resolved) != cwd or not available:
+        raise CwdChangedError()
+    return ConfirmedFolder(cwd)
+
+
+def confirmed_folder_for(row: dict[str, Any]) -> ConfirmedFolder | None:
+    return confirm_folder(row.get("cwd")) if row.get("strict_cwd") else None
+
+
+class TmuxError(RuntimeError):
+    """tmux did not answer in time, or could not be run. A write lets it
+    reach the route, which answers 503 with this message; a read never sees
+    it (tmux_read)."""
+
+
+def tmux(data_root: Path, *args: str, timeout: float | None = None, input: str | None = None) -> subprocess.CompletedProcess:
+    """A tmux command. A failing command comes back with its returncode; a
+    tmux that does not answer in `timeout` seconds (WRITE_TIMEOUT) raises TmuxError."""
+    return _tmux(data_root, args, timeout=WRITE_TIMEOUT if timeout is None else timeout, input=input)
+
+
+def _tmux(data_root: Path, args: tuple[str, ...], *, timeout: float, input: str | None = None,
+          read_only: bool = False) -> subprocess.CompletedProcess:
+    cmd = args[0] if args else "tmux"
+    t0 = time.perf_counter()
+    try:
+        # Reads talk to an existing server without creating or loading its config.
+        argv = ([tmux_path() or "tmux", "-L", socket_of(data_root), *args]
+                if read_only else tmux_argv(data_root, *args))
+        out = subprocess.run(argv, input=input, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=timeout)
+        ms = (time.perf_counter() - t0) * 1000
+        termlog.REC.tmux_call(cmd, ms)
+        ultralog.emit("tmux", operation=cmd, ms=round(ms, 3), status=out.returncode)
+        return out
+    except subprocess.TimeoutExpired:
+        ms = (time.perf_counter() - t0) * 1000
+        termlog.REC.tmux_call(cmd, ms, timed_out=True)
+        ultralog.emit("tmux", operation=cmd, ms=round(ms, 3), error="timeout")
+        raise TmuxError(f"tmux did not answer in {timeout:g} s ({args[0] if args else 'tmux'})") from None
+    except OSError as exc:
+        ultralog.emit("tmux", operation=cmd, ms=ultralog.elapsed(t0), error=type(exc).__name__)
+        raise TmuxError(f"tmux could not run: {exc}") from None
+
+
+def tmux_read(data_root: Path, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess:
+    """A tmux read that never raises: a tmux that is slow, dying or gone
+    answers like a session that is not there — returncode 1, nothing on
+    stdout — so the terminal list, the restore offer and a capture answer
+    from the registry instead of failing."""
+    try:
+        return _tmux(data_root, args, timeout=READ_TIMEOUT if timeout is None else timeout, read_only=True)
+    except TmuxError as exc:
+        log.info("%s: read as no answer", exc)
+        return subprocess.CompletedProcess(list(args), 1, "", str(exc))
+
+
+#: What a tmux client says when the server it reached went away under it.
+#: tmux's server quits when its last session ends; a client that connects in
+#: that moment talks to a server already on its way out and exits 1.
+SERVER_GOING = ("server exited unexpectedly", "lost server")
+
+
+def tmux_starting(data_root: Path, *args: str, tries: int = TMUX_START_ATTEMPTS) -> subprocess.CompletedProcess:
+    """A command that starts tmux's server when none runs (new-session).
+    Right after the last terminal closes, the old server may still take the
+    connection and then quit: the command is lost, not refused. It is sent
+    again, after a moment, to the next server — at most `tries` times, and
+    only for that failure; any other error is raised at once."""
+    for i in range(tries):
+        got = tmux(data_root, *args)
+        if got.returncode == 0:
+            return got
+        if i == tries - 1 or not any(s in (got.stderr or "") for s in SERVER_GOING):
+            break
+        log.info("tmux's server was going away as a terminal opened: sent again (%s)", (got.stderr or "").strip())
+        time.sleep(TMUX_START_RETRY_STEP_S * (i + 1))
+    raise subprocess.CalledProcessError(got.returncode, got.args, got.stdout, got.stderr)
+
+
+def scrollback_of(settings: dict[str, Any]) -> int:
+    """The lines a new terminal keeps (Settings › Terminal history)."""
+    try:
+        return max(1000, min(200_000, int(settings.get("terminal.scrollback", 50_000))))
+    except (TypeError, ValueError):
+        return 50_000
+
+
+#: Each colour scheme's text and ground, as the page's xterm draws them
+#: (frontend/src/features/terminal/schemes.ts holds the whole scheme; a test
+#: there checks these agree).
+SCHEME_COLOURS: dict[str, tuple[str, str]] = {
+    "sp-now": ("#E6E8EB", "#0E1013"),
+    "sp-graphite": ("#D3D9D6", "#171B1E"),
+    "sp-paper": ("#1F2522", "#F6F5F1"),
+    "catppuccin-mocha": ("#CDD6F4", "#1E1E2E"),
+    "catppuccin-latte": ("#4C4F69", "#EFF1F5"),
+    "tokyo-night": ("#C0CAF5", "#1A1B26"),
+    "gruvbox-dark": ("#EBDBB2", "#282828"),
+    "one-dark": ("#ABB2BF", "#282C34"),
+    "nord": ("#D8DEE9", "#2E3440"),
+    "solarized-light": ("#657B83", "#FDF6E3"),
+    "dracula": ("#F8F8F2", "#282A36"),
+    "rose-pine": ("#E0DEF4", "#191724"),
+}
+
+
+def window_style(settings: dict[str, Any]) -> str:
+    """tmux's window-style for the scheme in force: the page's text and ground.
+
+    tmux answers a program's question for the terminal's colours (OSC 10/11)
+    from an attached client only, and a terminal's program starts before the
+    page attaches (an agent's command is typed while the session is born, a
+    restored session has no window yet). Codex asks once, at its start, and
+    draws its input box in a shade of the ground it was told; told nothing,
+    it draws no box at all (tk_11bd239e). With the style set, tmux answers
+    at once, for every pane, whether a page is attached or not. The pane is
+    painted in the same colours the page's xterm draws, so nothing shows."""
+    fg, bg = SCHEME_COLOURS.get(str(settings.get("terminal.scheme") or ""), SCHEME_COLOURS["sp-now"])
+    return f"fg={fg},bg={bg}"
+
+
+def apply_scheme(data_root: Path, settings: dict[str, Any]) -> None:
+    """A new scheme for the terminals already open: tmux's panes (and its
+    answers) take its colours. Nothing when no tmux server runs: the next
+    terminal sets them as it opens."""
+    if not tmux_path():
+        return
+    try:
+        tmux(data_root, "set-option", "-g", "window-style", window_style(settings))
+    except TmuxError as exc:
+        log.info("the terminals' colours were not set: %s", exc)
+
+
+# ---------------------------------------------------------------------------
+# Opening a path the terminal printed, in the operator's editor
+# ---------------------------------------------------------------------------
+
+#: The editors a printed path can open in, by their command-line launchers.
+#: `{target}` is `path:line:col`; every one of these understands it.
+EDITORS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "vscode": ("code", ("-g", "{target}")),
+    "cursor": ("cursor", ("-g", "{target}")),
+    "windsurf": ("windsurf", ("-g", "{target}")),
+    "zed": ("zed", ("{target}",)),
+    "sublime": ("subl", ("{target}",)),
+}
+
+
+def editor_of(settings: dict[str, Any]) -> str:
+    """The editor paths open in: the chosen one if installed, the first
+    installed one for "auto", "" when off or none is found."""
+    choice = str(settings.get("terminal.editor", "auto"))
+    if choice == "off":
+        return ""
+    names = list(EDITORS) if choice == "auto" else [choice]
+    return next((n for n in names if n in EDITORS and shutil.which(EDITORS[n][0])), "")
+
+
+def tmux_pane_cwd(data_root: Path, sid: str) -> str:
+    out = tmux_read(data_root, "display-message", "-p", "-t", PREFIX + sid, "#{pane_current_path}")
+    return out.stdout.removesuffix("\n") if out.returncode == 0 else ""
+
+
+def pane_dir(data_root: Path, row: dict[str, Any]) -> Path:
+    """Where the terminal's shell stands now — after any `cd` — so a relative
+    path it printed resolves where it was printed. A plain terminal (or a
+    pane tmux cannot answer for) falls back to the folder it opened in."""
+    if row.get("backend") == "tmux":
+        here = tmux_pane_cwd(data_root, str(row["id"]))
+        if here and Path(here).is_dir():
+            return Path(here)
+    return Path(str(row.get("cwd") or Path.home()))
+
+
+def resolve_printed(data_root: Path, row: dict[str, Any], raw: str) -> Path | None:
+    """A path as printed (relative, ~/…, or absolute) → the file, if it exists."""
+    text = raw.strip()
+    if not text or "\0" in text or len(text) > 1024:
+        return None
+    p = Path(os.path.expanduser(text))
+    if not p.is_absolute():
+        p = pane_dir(data_root, row) / p
+    try:
+        p = p.resolve()
+    except OSError:
+        return None
+    return p if p.exists() else None
+
+
+def open_in_editor(editor: str, path: Path, line: int = 0, col: int = 0) -> None:
+    """Start the editor on `path` at `line:col` — a fixed argument list, never
+    a shell; detached, so the editor outlives nothing of ours."""
+    binary, args = EDITORS[editor]
+    target = str(path) + (f":{line}" if line > 0 else "") + (f":{col}" if line > 0 and col > 0 else "")
+    _spawn([shutil.which(binary) or binary, *(a.replace("{target}", target) for a in args)])
+
+
+def _spawn(argv: list[str]) -> None:
+    """Start a program and let it go (the tests watch this seam)."""
+    subprocess.Popen(  # noqa: S603 — fixed argv, never a shell
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+
+
+def to_bottom(data_root: Path, sid: str) -> None:
+    """Leave the pane's copy mode — the view jumps back to the newest line."""
+    tmux(data_root, "send-keys", "-X", "-t", PREFIX + sid, "cancel")
+
+
+def copy_selection(data_root: Path, sid: str) -> str | None:
+    """Return the selected bytes from our buffer, even if OSC 52 is blocked."""
+    prefix = f"sp-copy-{secrets.token_hex(8)}-"
+    out = tmux(data_root, "if-shell", "-F", "-t", PREFIX + sid, "#{selection_present}",
+               f"send-keys -X copy-selection-and-cancel {prefix} ; display-message -p copied")
+    if out.returncode != 0:
+        raise TmuxError((out.stderr or "").strip() or "tmux selection could not be copied")
+    if out.stdout.strip() != "copied":
+        return None
+    buffers = tmux(data_root, "list-buffers", "-F", "#{buffer_name}")
+    name = next((line for line in buffers.stdout.splitlines() if line.startswith(prefix)), None)
+    if not name:
+        raise TmuxError("tmux did not save the copied selection")
+    contents = tmux(data_root, "save-buffer", "-b", name, "-")
+    if contents.returncode != 0:
+        raise TmuxError((contents.stderr or "").strip() or "tmux selection could not be read")
+    return contents.stdout
+
+
+def cancel_selection(data_root: Path, sid: str) -> None:
+    """Leave copy mode if it currently holds a selection."""
+    out = tmux(data_root, "if-shell", "-F", "-t", PREFIX + sid, "#{selection_present}",
+               "send-keys -X cancel")
+    if out.returncode != 0:
+        raise TmuxError((out.stderr or "").strip() or "tmux selection could not be cancelled")
+
+
+def uses_tmux(settings: dict[str, Any]) -> bool:
+    # False on Windows whatever the setting says: tmux_path() is None there.
+    return settings.get("terminal.keep", "tmux") == "tmux" and tmux_path() is not None
+
+
+# ---------------------------------------------------------------------------
+# The shell a terminal runs, and the family its commands are written for
+# ---------------------------------------------------------------------------
+
+#: How commands are quoted: bash ($'…'), PowerShell, or cmd.
+FAMILIES = ("bash", "powershell", "cmd")
+CONFIRMED_CWD_ENV = "SP_TERMINAL_CONFIRMED_CWD"
+CONFIRMED_PYTHON_ENV = "SP_TERMINAL_SERVER_PYTHON"
+WINDOWS_CWD_CHECK = (
+    "import os, sys; from pathlib import Path; "
+    "here = Path(sys.argv[1]) if len(sys.argv) > 1 else Path.cwd(); "
+    f"sys.exit(str(here.resolve(strict=True)) != os.environ['{CONFIRMED_CWD_ENV}'])"
+)
+
+
+def windows_shell(which=shutil.which, env: Mapping[str, str] | None = None) -> list[str]:
+    """The shell a Windows terminal runs, as argv: PowerShell 7 (pwsh), else
+    Windows PowerShell, else cmd (%ComSpec%). Its output is UTF-8: PowerShell
+    sets its console encodings at start, cmd switches to code page 65001.
+    There is no setting for it: $SHELL on Windows is Git Bash's, a Unix path."""
+    env = os.environ if env is None else env
+    for name in ("pwsh", "powershell"):
+        exe = which(name)
+        if exe:
+            # A bare string (no quotes, no $ the command line could take):
+            # -EncodedCommand is UTF-16LE base64, as PowerShell documents.
+            utf8 = ("$OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding"
+                    " = New-Object System.Text.UTF8Encoding $false")
+            packed = base64.b64encode(utf8.encode("utf-16-le")).decode("ascii")
+            return [exe, "-NoLogo", "-NoExit", "-EncodedCommand", packed]
+    comspec = env.get("ComSpec") or env.get("COMSPEC") or which("cmd") or "cmd.exe"
+    return [comspec, "/K", "chcp 65001>nul"]
+
+
+def plain_shell() -> list[str]:
+    """argv of the shell a plain terminal runs on this system."""
+    if WINDOWS:
+        return windows_shell()
+    return [os.environ.get("SHELL") or "bash", "-l"]
+
+
+def plain_shell_launch(confirmed: ConfirmedFolder | None) -> tuple[list[str], dict[str, str]]:
+    shell = plain_shell()
+    family = family_of(shell[0])
+    if confirmed is None or family not in ("cmd", "powershell"):
+        return shell, {}
+    if family == "cmd":
+        shell = [shell[0], "/D", "/V:OFF", *shell[1:]]
+    return shell, {CONFIRMED_CWD_ENV: confirmed.path, CONFIRMED_PYTHON_ENV: sys.executable}
+
+
+def family_of(shell: str) -> str:
+    """The quoting family of a shell, by its program name."""
+    name = Path(shell or "bash").name.lower().replace("\\", "/").rsplit("/", 1)[-1]
+    name = name[:-4] if name.endswith(".exe") else name
+    if name in ("pwsh", "powershell"):
+        return "powershell"
+    if name == "cmd":
+        return "cmd"
+    return "bash"
+
+
+def command_family(shell: str | None = None) -> str:
+    """The family the terminals' commands are built for here: bash on macOS
+    and Linux (typed_form hands a command to bash in other shells), the
+    shell's own on Windows, where there is no bash to hand it to."""
+    return family_of(shell or plain_shell()[0]) if WINDOWS else "bash"
+
+
+# ---------------------------------------------------------------------------
+# The registry
+# ---------------------------------------------------------------------------
+
+
+def registry_path(data_root: Path) -> Path:
+    # Not folder(): reading the list must not create the terminal folder.
+    return Path(data_root) / FOLDER / REGISTRY
+
+
+def rows(data_root: Path, *, require_readable: bool = False) -> list[dict[str, Any]]:
+    """Read the registry. An unconfirmed close must distinguish errors from absence."""
+    p = registry_path(data_root)
+    try:
+        if not require_readable and not p.exists():
+            return []
+        data = safe_read_json(p)
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError):
+        if require_readable:
+            raise
+        return []
+    sessions = data.get("sessions", []) if isinstance(data, dict) else None
+    if not isinstance(sessions, list):
+        if require_readable:
+            raise ValueError("invalid terminal registry")
+        return []
+    return [row for row in sessions if isinstance(row, dict)]
+
+
+def get(data_root: Path, sid: str, *, require_readable: bool = False) -> dict[str, Any] | None:
+    return next((r for r in rows(data_root, require_readable=require_readable) if r.get("id") == sid), None)
+
+
+def _edit(data_root: Path, change) -> Any:
+    folder(data_root)  # a write makes the folder; a read never does
+    out: list[Any] = []
+
+    def apply(doc: Any) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        sessions = [r for r in doc.get("sessions") or [] if isinstance(r, dict)]
+        out.append(change(sessions))
+        return {"sessions": sessions}
+
+    edit_json(registry_path(data_root), apply)
+    return out[0] if out else None
+
+
+def _update_row(sessions: list[dict[str, Any]], sid: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+    for i, row in enumerate(sessions):
+        if row.get("id") == sid:
+            sessions[i] = {**row, **fields, "id": sid}
+            return sessions[i]
+    return None
+
+
+def update(data_root: Path, sid: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+    """Change an existing session under the registry lock, or report that it is gone."""
+    return _edit(data_root, lambda sessions: _update_row(sessions, sid, fields))
+
+
+def record_opened(data_root: Path, stamps: dict[str, float]) -> None:
+    """Persist last-opened times for the views that still have a row."""
+    if not registry_path(data_root).is_file():
+        return
+
+    def apply(sessions: list[dict[str, Any]]) -> None:
+        for row in sessions:
+            sid = row.get("id")
+            stamp = stamps.get(sid) if isinstance(sid, str) else None
+            if stamp is None:
+                continue
+            previous = row.get("last_opened")
+            if not isinstance(previous, (int, float)) or stamp > previous:
+                row["last_opened"] = stamp
+
+    _edit(data_root, apply)
+
+
+def put(data_root: Path, row: dict[str, Any]) -> dict[str, Any]:
+    def change(sessions: list[dict[str, Any]]) -> dict[str, Any]:
+        found = _update_row(sessions, row["id"], row)
+        if found is not None:
+            return found
+        sessions.append(row)
+        return row
+    return _edit(data_root, change)
+
+
+def forget(data_root: Path, sid: str) -> bool:
+    def change(sessions: list[dict[str, Any]]) -> bool:
+        n = len(sessions)
+        sessions[:] = [r for r in sessions if r.get("id") != sid]
+        return len(sessions) < n
+    return bool(_edit(data_root, change))
+
+
+SAFE_ID = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
+
+
+def new_id() -> str:
+    return "t" + secrets.token_hex(4)
+
+
+# ---------------------------------------------------------------------------
+# Commands
+# ---------------------------------------------------------------------------
+
+
+#: The longest text one argument carries on Windows: cmd.exe takes a command
+#: line of 8191 characters, and an npm-installed agent is a .cmd that cmd runs.
+WINDOWS_ARG_MAX = 7000
+
+
+def windows_arg_text(text: str) -> str:
+    """Text that stays one argument on its way through PowerShell or cmd to a
+    Windows program, and through cmd again when that program is a .cmd (an
+    npm-installed claude or codex). Control characters are dropped, a line
+    break or tab becomes a space (a newline ends a cmd line), a double quote
+    becomes a single one (Windows PowerShell and a .cmd both split an
+    argument at an inner "), and % becomes the full-width ％ (cmd expands
+    %NAME% even inside quotes). Cut at WINDOWS_ARG_MAX, and without a
+    trailing backslash, which would escape the quote a program's command
+    line closes the argument with."""
+    text = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    text = re.sub(r"[\x00-\x1f\x7f]", "", text)
+    text = text.replace('"', "'").replace("%", "\uff05")
+    return text[:WINDOWS_ARG_MAX].rstrip("\\")
+
+
+def ps_quote(text: str, *, literal: bool = False) -> str:
+    """One PowerShell argument holding `text`: single quotes, where nothing is
+    expanded and a quote is written twice (PowerShell also reads the curly
+    single quotes as quotes). `literal`: a path, kept as it is otherwise."""
+    body = text if literal else windows_arg_text(text)
+    return "'" + re.sub("['\u2018\u2019\u201a\u201b]", lambda m: m.group(0) * 2, body) + "'"
+
+
+def cmd_quote(text: str, *, literal: bool = False) -> str:
+    """One cmd argument holding `text`: double quotes, inside which & | < > ^
+    are plain characters; windows_arg_text took out the " and % that could
+    still act. `literal`: a path (a Windows path has no ")."""
+    return '"' + (text.replace('"', "") if literal else windows_arg_text(text)) + '"'
+
+
+def quote_for(family: str, text: str) -> str:
+    """`text` as one argument of a command in `family`."""
+    if family == "powershell":
+        return ps_quote(text)
+    if family == "cmd":
+        return cmd_quote(text)
+    return ansi_quote(text)
+
+
+def ansi_quote(text: str, *, literal: bool = False) -> str:
+    """One line of bash that holds text with escapes. A literal path keeps
+    its control characters as escapes. Prompt text omits terminal keys."""
+    if not literal:
+        text = re.sub(r"[\x00-\x08\x0b-\x1f\x7f]", "", text)
+    body = text.replace("\\", "\\\\").replace("'", "\\'")
+    if literal:
+        body = re.sub(r"[\x00-\x1f\x7f]", lambda match: f"\\x{ord(match.group()):02x}", body)
+    else:
+        body = body.replace("\n", "\\n").replace("\r", "").replace("\t", "\\t")
+    return f"$'{body}'"
+
+
+def launch_in_cwd(command: str, cwd: str, family: str) -> str:
+    """Check the confirmed directory inside the shell just before the command."""
+    if family == "powershell":
+        # Resolve the provider path with the same interpreter that approved it.
+        check = f"& $env:{CONFIRMED_PYTHON_ENV} -I -c {ps_quote(WINDOWS_CWD_CHECK, literal=True)} (Get-Location).ProviderPath"
+        return (
+            f"Set-Location -LiteralPath {ps_quote(cwd, literal=True)}; if ($?) {{ "
+            f"{check}; if ($? -and $LASTEXITCODE -eq 0) {{ {command} }} }}"
+        )
+    if family == "cmd":
+        # The PTY provides the literal path with delayed expansion off.
+        check = f'"%{CONFIRMED_PYTHON_ENV}%" -I -c "{WINDOWS_CWD_CHECK}"'
+        return f'pushd "%{CONFIRMED_CWD_ENV}%" && {check} && ({command})'
+    where = ansi_quote(cwd, literal=True)
+    return f"builtin cd -- {where} && {_physical_cwd_test(cwd)} && ({command})"
+
+
+def _physical_cwd_test(cwd: str) -> str:
+    expected = ansi_quote(cwd + "\n.", literal=True)
+    # The sentinel prevents command substitution from stripping trailing newlines.
+    return f'[ "$(builtin pwd -P && printf .)" = {expected} ]'
+
+
+@lru_cache(maxsize=8)
+def _codex_has_no_daemon(exe: str) -> bool:
+    try:
+        path = os.pathsep.join((str(Path(exe).parent), os.environ.get("PATH", "")))
+        got = subprocess.run([exe, "--help"], capture_output=True, text=True, encoding="utf-8",
+                             errors="replace", timeout=CODEX_HELP_TIMEOUT_S, check=False,
+                             env={**os.environ, "PATH": path})
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return got.returncode == 0 and bool(re.search(r"^\s+--no-daemon\b", got.stdout, re.MULTILINE))
+
+
+def codex_in_terminal() -> str:
+    """Keep Codex hooks in the calling terminal's environment when the CLI supports it."""
+    exe = shutil.which("codex")
+    return "codex --no-daemon" if exe and _codex_has_no_daemon(exe) else "codex"
+
+
+def resume_command(tool: str, session_ref: str) -> str:
+    # A ref starting with "-" would be read as an option of the tool.
+    if not session_ref or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$", session_ref):
+        return ""
+    if tool == "claude-code":
+        return f"claude -r {session_ref}"
+    if tool == "codex":
+        return f"{codex_in_terminal()} resume {session_ref}"
+    if tool == "opencode":
+        return f"opencode --session {session_ref}"
+    return ""
+
+
+#: The longest first prompt a fork command carries: one argument of a
+#: command line is at most 128 KiB on Linux.
+FORK_PROMPT_MAX = 100_000
+
+
+def fork_command(tool: str, session_ref: str, cwd: str, prompt: str, family: str | None = None) -> str:
+    """The command that starts a copy of a chat with ``prompt`` as its first
+    message, in the chat's folder: Claude Code resumes the session into a
+    new one (``--fork-session``), Codex forks it (``codex fork``). "" for a
+    tool that cannot, or a chat with no session or folder known. The server
+    never runs it: the operator copies it, or the page types it into a
+    terminal — so it is written for the terminals' shell (``family``)."""
+    if not cwd or not prompt.strip() or not session_ref \
+            or not re.match(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$", session_ref):
+        return ""
+    family = family or command_family()
+    q = quote_for(family, prompt if family != "bash" else prompt[:FORK_PROMPT_MAX])
+    if tool == "claude-code":
+        run = f"claude -r {session_ref} --fork-session {q}"
+    elif tool == "codex":
+        run = f"{codex_in_terminal()} fork {session_ref} {q}"
+    else:
+        return ""
+    if family == "powershell":
+        # Windows PowerShell 5.1 has no &&: the run waits on Set-Location's success.
+        return f"Set-Location -LiteralPath {ps_quote(cwd, literal=True)}; if ($?) {{ {run} }}"
+    if family == "cmd":
+        return f"cd /d {cmd_quote(cwd, literal=True)} && {run}"
+    return f"cd {shlex.quote(cwd)} && {run}"
+
+
+def task_prompt(task: dict[str, Any]) -> str:
+    title = str(task.get("title") or "").strip()
+    desc = str(task.get("description") or "").strip()
+    head = f"Work on the Slightly Parallel task {task.get('id')} · {title}."
+    body = f"{head}\n\n{desc[:3000]}" if desc else head
+    return body
+
+
+def start_command(tool: str, task: dict[str, Any], family: str | None = None) -> str:
+    """The command that starts `tool` on a task, written for the terminals'
+    shell (``family``; bash on macOS and Linux)."""
+    q = quote_for(family or command_family(), task_prompt(task))
+    if tool == "codex":
+        return f"{codex_in_terminal()} {q}"
+    if tool == "opencode":
+        return f"opencode --prompt {q}"
+    return f"claude {q}"
+
+
+def typed_form(command: str, shell: str, *, guarded: bool = False) -> str:
+    """`command` as it is typed into `shell`. The commands built above use
+    bash's ``$'…'`` quoting, and a task's text is inside them: typed as they
+    are into another shell, a quote in that text would end the string and
+    the rest would run. bash and zsh read it as written; a POSIX shell hands
+    it to bash in one quoted word; any other shell (fish, nu — their quoting
+    rules differ) gets it as base64, which holds nothing to quote.
+
+    On Windows a command was built for the shell it goes into (start_command
+    and fork_command quote for PowerShell or cmd there): typed as it is."""
+    if WINDOWS:
+        return command
+    name = Path(shell or "bash").name
+    if name in ("bash", "zsh"):
+        return command
+    # A guarded child Bash must inherit the current directory without
+    # running startup code before the verifier.
+    bash = "env -u BASH_ENV -u ENV bash --norc --noprofile -c" if guarded else "bash -lc"
+    if name in ("sh", "dash", "ash", "ksh"):
+        return f"{bash} {shlex.quote(command)}"
+    packed = base64.b64encode(command.encode("utf-8")).decode("ascii")
+    return f"{bash} 'eval \"$(echo {packed} | base64 -d)\"'"
+
+
+# ---------------------------------------------------------------------------
+# Opening, typing, closing
+# ---------------------------------------------------------------------------
+
+
+def session_command(command: str, shell: str, confirmed: ConfirmedFolder | None, *, tmux: bool = False) -> str:
+    """Build the shell's launch guard for a confirmed directory, on either backend."""
+    if confirmed is not None:
+        command = launch_in_cwd(command, confirmed.path, "bash" if tmux else command_family(shell))
+    return typed_form(command, shell, guarded=confirmed is not None)
+
+
+_RESTORE_INPUT = (
+    (re.compile(r"(?im)^\s*(?:quick safety check:\s*)?(?:do you trust|trust this (?:folder|project)|is this a project you (?:created|trust))\b"),
+     "The agent is waiting for a trust decision."),
+    (re.compile(r"(?im)(?:^\s*\[sudo\]|\b(?:enter (?:your |the )?password|password for)\b)"),
+     "The terminal is waiting for a password."),
+)
+_RESTORE_DIALOG_CONTEXT_LINES = 8
+_RESTORE_ERROR_LINES = 3
+_RESTORE_OUTPUT_BYTES = 64 * 1024
+_RESTORE_BOOTSTRAP = """
+import os
+import sys
+import time
+from pathlib import Path
+
+gate = Path(sys.argv[1])
+deadline = time.monotonic() + float(sys.argv[2])
+while not gate.exists():
+    if time.monotonic() >= deadline:
+        raise SystemExit("Restore timed out before the terminal was ready.")
+    time.sleep(float(sys.argv[3]))
+gate.unlink()
+os.execvp(sys.argv[4], sys.argv[4:])
+"""
+
+_STARTUP_REASONS = {
+    "update": "The agent is waiting for an update decision.",
+    "trust": "The agent is waiting for a trust decision.",
+    "login": "The agent is waiting for sign-in.",
+}
+
+
+def startup_question(screen: str, tool: str, row: int, column: int) -> str:
+    from . import msgdeliver
+
+    if msgdeliver.input_empty(screen, tool, cursor_row=row, cursor_column=column):
+        return ""
+    rows = [msgdeliver._text(msgdeliver._cells(line)) for line in screen.split("\n")]
+    if not 0 <= row < len(rows):
+        return ""
+    # Codex leaves its hidden cursor at the old composer's position below
+    # the startup menu. Use the last drawn row when the rest is blank.
+    while rows and not rows[-1].strip():
+        rows.pop()
+    row = min(row, len(rows) - 1)
+    context = "\n".join(rows[max(0, row - _RESTORE_DIALOG_CONTEXT_LINES):row + _RESTORE_DIALOG_CONTEXT_LINES + 1])
+    text = context.lower()
+    if tool == "codex" and all(word in text for word in ("update available", "update now", "skip until next version")):
+        return "update"
+    if _RESTORE_INPUT[0][0].search(context):
+        return "trust"
+    if (("welcome to codex" in text and ("sign in with chatgpt" in text or "use an api key" in text))
+            or "select login method" in text
+            or ("sign in to claude" in text and "login" in text)):
+        return "login"
+    return ""
+
+
+_STARTUP_ANSWERS: dict[tuple[Path, str, str, str, float], str] = {}
+_STARTUP_ANSWERS_LOCK = threading.Lock()
+_STARTUP_ANSWERS_MAX_ENTRIES = 256
+#: Panes read by one tmux process. The argument list stays short.
+_STARTUP_BATCH_MAX_PANES = 32
+
+
+def _read_startup_screens(data_root: Path, sids: list[str]) -> dict[str, tuple[str, str, str]] | None:
+    """Each pane's cursor row, cursor column and screen from one tmux process. None when any
+    read failed: tmux stops a command sequence at its first error."""
+    mark = "sp-" + secrets.token_hex(8)
+    args: list[str] = []
+    for index, sid in enumerate(sids):
+        target = PREFIX + sid
+        args += [";"] if args else []
+        args += ["display-message", "-p", "-t", target, f"{mark} {index} #{{cursor_y}}:#{{cursor_x}}",
+                 ";", "capture-pane", "-pe", "-t", target]
+    got = tmux_read(data_root, *args)
+    if got.returncode:
+        return None
+    lines = got.stdout.split("\n")
+    if lines and not lines[-1]:
+        lines.pop()
+    blocks: list[tuple[str, list[str]]] = []
+    for line in lines:
+        if line.startswith(mark + " "):
+            blocks.append((line[len(mark) + 1:], []))
+        elif blocks:
+            blocks[-1][1].append(line)
+    if len(blocks) != len(sids):
+        return None
+    out: dict[str, tuple[str, str, str]] = {}
+    for position, (head, screen) in enumerate(blocks):
+        index, _, cursor = head.partition(" ")
+        if index != str(position):
+            return None
+        row, _, column = cursor.strip().partition(":")
+        out[sids[position]] = (row, column, "".join(line + "\n" for line in screen))
+    return out
+
+
+def _startup_questions(data_root: Path, panes: list[tuple[str, str, str, float]]) -> dict[str, str]:
+    """The startup question of each (sid, tool, pid, activity) pane.
+    The foreground process and its last redraw invalidate this read-only probe."""
+    out: dict[str, str] = {}
+    missing: list[tuple[str, str, str, float]] = []
+    with _STARTUP_ANSWERS_LOCK:
+        for pane in panes:
+            if (answer := _STARTUP_ANSWERS.get((data_root, *pane))) is None:
+                missing.append(pane)
+            else:
+                out[pane[0]] = answer
+    for start in range(0, len(missing), _STARTUP_BATCH_MAX_PANES):
+        batch = missing[start:start + _STARTUP_BATCH_MAX_PANES]
+        read = _read_startup_screens(data_root, [pane[0] for pane in batch])
+        for pane in batch:
+            # A pane that closed during the batch fails every read after it:
+            # read the rest one by one, as a pane that does not answer has no question.
+            got = read if read is not None else _read_startup_screens(data_root, [pane[0]]) or {}
+            row, column, screen = got.get(pane[0], ("", "", ""))
+            answer = (startup_question(screen, pane[1], int(row), int(column))
+                      if row.isdecimal() and column.isdecimal() else "")
+            out[pane[0]] = answer
+            with _STARTUP_ANSWERS_LOCK:
+                _STARTUP_ANSWERS[(data_root, *pane)] = answer
+                while len(_STARTUP_ANSWERS) > _STARTUP_ANSWERS_MAX_ENTRIES:
+                    del _STARTUP_ANSWERS[next(iter(_STARTUP_ANSWERS))]
+    return out
+
+
+def _pane_startup_question(data_root: Path, sid: str, tool: str, pid: str, activity: float) -> str:
+    return _startup_questions(data_root, [(sid, tool, pid, activity)])[sid]
+
+
+def startup_for_agent(data_root: Path, agent: str) -> str:
+    tool = "codex" if agent.startswith("codex-") else "claude-code" if agent.startswith("cc-") else ""
+    if not tool:
+        return ""
+    matching = [r for r in rows(data_root) if r.get("agent_id") == agent and r.get("backend") == "tmux"]
+    if not matching:
+        return ""
+    panes = tmux_panes(data_root)
+    for row in matching:
+        pane = panes.get(row["id"])
+        if pane and not pane["dead"] and pane["fg"] not in SHELLS:
+            if question := _pane_startup_question(data_root, row["id"], tool, pane["pid"], pane["activity"]):
+                return question
+    return ""
+
+
+def _pane_matches_agent(foreground: str, pid: str, argv: list[str], executable: Path) -> bool:
+    if not foreground or foreground in SHELLS:
+        return False
+    if foreground in {Path(argv[0]).name, executable.name}:
+        return True
+    if not pid.isdecimal():
+        return False
+    # tmux can truncate an argv[0] containing spaces. Ask the OS about the
+    # program we started directly before treating the foreground as unknown.
+    import psutil
+    try:
+        process = psutil.Process(int(pid))
+        image = Path(process.exe()).resolve()
+        if image == executable:
+            return True
+        # Framework Python replaces its bin/python launcher with Python.app
+        # in the same version directory before running the restore fixture.
+        if (foreground == "Python" and executable.parent.name == "bin"
+                and re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)?)?", executable.name)):
+            framework = executable.parent.parent
+            return (image == framework / "Resources/Python.app/Contents/MacOS/Python"
+                    and process.cmdline()[1:] == argv[1:])
+        if foreground == "node" and image.name == "node":
+            # An npm launcher can remain the process-group leader while the
+            # native CLI runs. Verify the script's path and the saved arguments.
+            command = process.cmdline()
+            return (len(command) > 1 and Path(command[1]).is_absolute()
+                    and Path(command[1]).resolve() == executable and command[2:] == argv[1:])
+        return False
+    except (psutil.Error, OSError):
+        return False
+
+
+class _RestoreFailure(TmuxError):
+    def __init__(self, message: str, screen: str = ""):
+        super().__init__(message)
+        self.screen = screen
+
+
+def service_process(foreground: str, pid: str = "") -> tuple[int, float] | None:
+    """Prove that the pane exec'd a service or owns a separate foreground job."""
+    if os.name != "posix" or not foreground or not pid.isascii() or not pid.isdecimal():
+        return None
+    import psutil
+
+    try:
+        groups = subprocess.run(  # noqa: S603 — fixed ps query with a numeric PID
+            ["/bin/ps", "-p", pid, "-o", "pgid=", "-o", "tpgid="],
+            capture_output=True, text=True, encoding="utf-8", check=True, timeout=FOREGROUND_PS_TIMEOUT_S,
+        ).stdout.split()
+        pane_group, foreground_group = map(int, groups)
+        if pane_group <= 0 or foreground_group <= 0:
+            return None
+        pane = psutil.Process(int(pid))
+        # When job control did not separate the groups, a shell and its
+        # background children all look foreground. Only a direct exec counts.
+        candidates = [pane] if pane_group == foreground_group else pane.children(recursive=True)
+    except (ValueError, psutil.Error, OSError, subprocess.SubprocessError):
+        return None
+    for process in candidates:
+        try:
+            if os.getpgid(process.pid) != foreground_group:
+                continue
+            if process.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD, psutil.STATUS_STOPPED):
+                continue
+            image = process.exe()
+            if not image:
+                continue
+            name = Path(image).name.lstrip("-").lower()
+            if name in SHELLS or name == "env":
+                continue
+            if process is pane:
+                argv = process.cmdline()
+                if not argv or argv[1:4] == ["-I", "-c", _RESTORE_BOOTSTRAP]:
+                    continue
+            return process.pid, process.create_time()
+        except (psutil.Error, OSError):
+            continue
+    return None
+
+
+def _restore_pane_tail(data_root: Path, target: str) -> tuple[str, str]:
+    screen = tmux_read(data_root, "capture-pane", "-p", "-S", f"-{_RESTORE_ERROR_LINES}", "-t", target).stdout
+    lines = [line.strip() for line in screen.splitlines() if line.strip() and not line.startswith("Pane is dead (")]
+    return screen, " ".join(lines[-_RESTORE_ERROR_LINES:])
+
+
+def _verify_restored_agent(data_root: Path, sid: str, argv: list[str], tool: str,
+                           *, service: bool = False, pane_id: str = "") -> tuple[str, str]:
+    from . import msgdeliver  # it also uses termlib to inspect panes
+
+    target = pane_id or PREFIX + sid
+    resolved = Path(shutil.which(argv[0]) or argv[0]).resolve()
+    started = time.monotonic()
+    dead_since = None
+    service_since = started
+    service_identity = None
+    process_label = "server command" if service else "agent"
+    while True:
+        pane = tmux_read(data_root, "display-message", "-p", "-t", target,
+                         "#{pane_current_command}\t#{pane_dead}\t#{pane_dead_status}\t#{pane_pid}"
+                         "\t#{cursor_y}\t#{cursor_x}\t#{pane_dead_signal}")
+        fields = pane.stdout.rstrip("\n").split("\t")
+        if pane.returncode or len(fields) != 7:
+            raise TmuxError("The restored pane disappeared.")
+        foreground, dead, exit_status, pid, y, x, exit_signal = fields
+        now = time.monotonic()
+        if dead == "1":
+            # The pane can be marked dead before tmux collects its exit code.
+            if not exit_status and not exit_signal:
+                dead_since = now if dead_since is None else dead_since
+                if now - dead_since < RESTORE_SETTLE_SECONDS:
+                    time.sleep(SHELL_PROMPT_POLL_INTERVAL_S)
+                    continue
+            # tmux may scroll the last output into history to draw its own
+            # exit banner. Include that part of the capture in the reason.
+            screen, tail = _restore_pane_tail(data_root, target)
+            if exit_signal:
+                detail = f"signal {exit_signal}"
+            else:
+                detail = f"code {exit_status}" if exit_status else "exit status unavailable"
+            reason = f"The {process_label} exited ({detail})."
+            raise _RestoreFailure(f"{reason} {tail}".strip(), screen)
+        elapsed = now - started
+        if service:
+            identity = service_process(foreground, pid)
+            if identity != service_identity:
+                service_identity, service_since = identity, now
+            if identity is not None and now - service_since >= RESTORE_SETTLE_SECONDS:
+                screen = tmux_read(data_root, "capture-pane", "-p", "-t", target)
+                if screen.returncode == 0:
+                    for marker, reason in _RESTORE_INPUT:
+                        if marker.search(screen.stdout):
+                            raise _RestoreFailure(reason, screen.stdout)
+                    return "restored", ""
+            if elapsed >= RESTORE_VERIFY_SECONDS:
+                screen, tail = _restore_pane_tail(data_root, target)
+                raise _RestoreFailure(f"The server command has no verified foreground process. {tail}".strip(), screen)
+            time.sleep(SHELL_PROMPT_POLL_INTERVAL_S)
+            continue
+        running = _pane_matches_agent(foreground, pid, argv, resolved)
+        if elapsed >= RESTORE_SETTLE_SECONDS and running and y.isdecimal() and x.isdecimal():
+            row, column = int(y), int(x)
+            # These rows are physical, like tmux's cursor coordinates.
+            screen = tmux_read(data_root, "capture-pane", "-pe", "-t", target)
+            if screen.returncode == 0:
+                if question := startup_question(screen.stdout, tool, row, column):
+                    return "waiting", _STARTUP_REASONS[question]
+                resuming = tool == "codex" and any(
+                    msgdeliver._text(msgdeliver._cells(line)).strip() == "Resuming session…"
+                    for line in screen.stdout.splitlines()
+                )
+                if not resuming and msgdeliver.input_empty(screen.stdout, tool, cursor_row=row, cursor_column=column):
+                    return "restored", ""
+            dialog_start = str(max(0, row - _RESTORE_DIALOG_CONTEXT_LINES))
+            dialog = tmux_read(data_root, "capture-pane", "-p", "-S", dialog_start, "-t", target)
+            for marker, reason in _RESTORE_INPUT:
+                if dialog.returncode == 0 and marker.search(dialog.stdout):
+                    return "waiting", reason
+        if elapsed >= RESTORE_VERIFY_SECONDS:
+            if running:
+                return "waiting", "The agent is running, but its prompt is still unavailable."
+            raise TmuxError(f"The agent did not take over the pane (foreground: {foreground or 'unknown'}).")
+        time.sleep(SHELL_PROMPT_POLL_INTERVAL_S)
+
+
+def _restore_output_file(data_root: Path, sid: str) -> Path:
+    return folder(data_root) / "restore-output" / (sid + ".log")
+
+
+def _restore_output(data_root: Path, sid: str) -> str:
+    from . import msgdeliver
+
+    try:
+        with _restore_output_file(data_root, sid).open("rb") as stream:
+            raw = stream.read(_RESTORE_OUTPUT_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    return "\n".join(msgdeliver._text(msgdeliver._cells(line)) for line in raw.splitlines()).strip()
+
+
+def _start_restored(data_root: Path, sid: str, opening: list[str], command: str, agent_id: str,
+                    *, service: bool = False) -> tuple[str, str]:
+    # Start the saved command directly, with no login shell reading it as input.
+    if service:
+        if not command.strip():
+            raise TmuxError("The server tab has no saved command.")
+        shell = Path(os.environ.get("SHELL", "")).name
+        interpreter = ["zsh", "-f"] if shell == "zsh" else ["bash", "--noprofile", "--norc"]
+        # Enable monitor mode after shell initialization (Bash 3.2 clears
+        # invocation-time -m). The exit keeps the shell from auto-execing
+        # its last command and losing the foreground job's separate group.
+        script = 'set -m || exit\neval "shift\n$1"\nexit $?'
+        argv = ["env", "-u", "BASH_ENV", "-u", "ENV", *interpreter, "-c", script, interpreter[0], command]
+        tool, launch = "", argv
+        editor: list[str] = []
+    else:
+        argv = shlex.split(command)
+        if len(argv) < 2:
+            raise TmuxError("The saved chat has no resume command with a session id.")
+        tool = {"claude": "claude-code", "codex": "codex"}.get(Path(argv[0]).name)
+        if tool is None:
+            tool = {"cc": "claude-code", "codex": "codex"}.get(agent_id.partition("-")[0], "")
+        executable_name = argv[0]
+        launch = argv
+        if argv[0] == "codex":
+            from . import codexlimits
+
+            executable = codexlimits.find_codex()
+            if not executable:
+                raise TmuxError("Codex could not be found for restore.")
+            argv[0] = executable
+            if "--no-daemon" not in argv and _codex_has_no_daemon(executable):
+                argv.insert(1, "--no-daemon")
+            path = os.pathsep.join((str(Path(executable).parent), os.environ.get("PATH", "")))
+            # tmux uses its invoking client's PATH for a detached launch.
+            # Pass the npm wrapper's Node directory to the exec itself.
+            launch = ["/usr/bin/env", f"PATH={path}", *argv]
+        elif argv[0] == "claude" and not shutil.which("claude"):
+            executable = shutil.which("claude", path=str(Path.home() / ".local" / "bin"))
+            if not executable:
+                raise TmuxError("Claude could not be found for restore.")
+            argv[0] = executable
+        from . import drafteditor
+
+        editor = drafteditor.for_restore(data_root, sid, executable_name)
+    target = PREFIX + sid
+    output = _restore_output_file(data_root, sid)
+    output.parent.mkdir(mode=0o700, exist_ok=True)
+    output.unlink(missing_ok=True)
+    gate = output.with_suffix(f".{secrets.token_hex(8)}.start")
+    bootstrap = [sys.executable, "-I", "-c", _RESTORE_BOOTSTRAP, str(gate),
+                 str(RESTORE_VERIFY_SECONDS), str(SHELL_PROMPT_POLL_INTERVAL_S)]
+    # Arm retention before the process writes. The bootstrap execs the
+    # agent in the same pane without reading a user's shell profile.
+    try:
+        tmux_starting(data_root, *opening, *editor, *bootstrap, *launch, ";",
+                      "set-option", "-w", "-t", target, "remain-on-exit", "on")
+    except subprocess.CalledProcessError as exc:
+        raise TmuxError((exc.stderr or "").strip() or "The restored pane did not start.") from exc
+    gate.touch(mode=0o600, exist_ok=False)
+    try:
+        status, reason = _verify_restored_agent(data_root, sid, argv, tool, service=service)
+    except TmuxError as exc:
+        # Capture only once on failure. Reading a dead pane later can
+        # show only tmux's exit banner even when the verifier saw output.
+        screen = exc.screen if isinstance(exc, _RestoreFailure) else ""
+        if not screen:
+            screen = tmux_read(data_root, "capture-pane", "-p", "-t", target).stdout
+        diagnostic = screen if screen.strip() else str(exc)
+        atomic_write(output, diagnostic.encode("utf-8")[-_RESTORE_OUTPUT_BYTES:], mode=0o600)
+        if service and not tmux_ended(data_root, sid):
+            _kill_tmux_session(data_root, sid)
+        return "failed", str(exc)
+    finally:
+        gate.unlink(missing_ok=True)
+    marker = ("set-option", "-p", "-t", target, "@sp_resumed_agent", agent_id, ";") if agent_id and not service else ()
+    tmux(data_root, *marker, "set-option", "-w", "-u", "-t", target, "remain-on-exit")
+    return status, reason
+
+
+def resume_in_window(root: Path, row: dict[str, Any], command: str, tool: str, agent: str) -> tuple[str, str]:
+    """Exec the agent in a new tmux window of this tab, preserving the original shell and its jobs."""
+    target = PREFIX + row["id"]
+    cwd = wake_cwd(row)
+    if not cwd:
+        raise TmuxError("The tab's saved working directory is unavailable.")
+    argv = shlex.split(command)
+    from . import drafteditor
+
+    editor = drafteditor.for_restore(root, row["id"], argv[0])
+    # Capture the new pane id so verification and cleanup cannot follow focus
+    # to another pane. A failed attempt closes only the window we just made.
+    opened = tmux(root, "new-window", "-P", "-F", "#{pane_id}", "-t", target + ":",
+                  "-c", cwd, "-e", f"SP_TERMINAL={row['id']}", *editor, *argv, ";",
+                  "set-option", "-w", "-t", target, "remain-on-exit", "on", ";",
+                  "set-option", "-p", "-t", target, "@sp_resumed_agent", agent)
+    pane = opened.stdout.strip()
+    if opened.returncode or not re.fullmatch(r"%[0-9]+", pane):
+        raise TmuxError(opened.stderr.strip() or "The new agent window did not start.")
+    try:
+        result = _verify_restored_agent(root, row["id"], argv, tool, pane_id=pane)
+    except TmuxError:
+        tmux(root, "kill-pane", "-t", pane)
+        raise
+    tmux(root, "set-option", "-w", "-u", "-t", pane, "remain-on-exit")
+    return result
+
+
+def open_session(data_root: Path, settings: dict[str, Any], *, kind: str, project: str, cwd: str,
+                 command: str = "", label: str = "", agent_id: str = "", task_id: str = "",
+                 sid: str = "", role: str = "", group: str = "",
+                 expected_cwd: str | ConfirmedFolder | None = None,
+                 waking: dict[str, Any] | None = None, restore_agent: bool = False,
+                 restore_server: bool = False) -> dict[str, Any]:
+    """A new terminal: its row, and — with tmux — the session, running `command`."""
+    wake_command_text = command
+    if command == "codex":
+        command = codex_in_terminal()
+    sid = sid if sid and SAFE_ID.match(sid) else new_id()
+    confirmed = confirm_folder(expected_cwd) if expected_cwd is not None else None
+    where = str(resolve_cwd(data_root, project, cwd))
+    if confirmed is not None:
+        try:
+            actual = Path(where).resolve(strict=True)
+        except (OSError, RuntimeError):
+            raise CwdChangedError() from None
+        if str(actual) != confirmed.path or not actual.is_dir():
+            raise CwdChangedError()
+        where = confirmed.path
+    backend = "tmux" if uses_tmux(settings) else "plain"
+    verified_restore = restore_agent or restore_server
+    if verified_restore and backend != "tmux":
+        raise TmuxError("The saved tab needs tmux to restore it.")
+    verification = None
+    # `created` orders the tabs (and alt+1…9). To the millisecond: two
+    # terminals opened in the same second tied, the page broke the tie by
+    # their random ids, and a new tab came first or second by chance.
+    now = time.time()
+    row = {
+        "id": sid, "kind": kind, "label": label or (project or "shell"), "project": project,
+        "cwd": where, "command": command, "agent_id": agent_id, "task_id": task_id,
+        "created": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(now)) + f".{int(now * 1000) % 1000:03d}",
+        "backend": backend,
+        "launch": settings.get("terminal.launch", "run"),
+        "strict_cwd": confirmed is not None,
+    }
+    if role in ROLES:
+        row["role"] = role
+    if group:
+        row["group"] = group
+    row["asleep"] = False
+
+    def commit_open() -> dict[str, Any]:
+        if verification is not None:
+            row["restore_status"], row["restore_reason"] = verification
+        elif waking is not None and waking.get("restore_status"):
+            row.update(restore_status="", restore_reason="")
+        if waking is None:
+            return put(data_root, row)
+        # Publish the wake and its command in the same registry write. While
+        # tmux owns a live session, a failed write must still roll it back.
+        stamp = time.time()
+        woken_at = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(stamp)) + f".{int(stamp * 1000) % 1000:03d}"
+        opened = update(data_root, sid, {**row, "created": waking.get("created") or row["created"],
+                                         "command": waking.get("command") or "", "wake": wake_command_text,
+                                         "typed": False, "woken_at": woken_at})
+        if opened is None:
+            raise OSError("the terminal was closed while waking")
+        return opened
+
+    if backend == "plain":
+        return commit_open()
+
+    # Reserve ownership before tmux can create a process. Keep the row if
+    # rollback cannot confirm that tmux killed it. A wake already has a row.
+    previous = get(data_root, sid, require_readable=True)
+    previous_backend = previous.get("backend") if previous is not None else None
+    if previous is None:
+        put(data_root, row)
+    elif previous_backend != "tmux":
+        update(data_root, sid, {"backend": "tmux"})
+    started = False
+    try:
+        shell = os.environ.get("SHELL") or "bash"
+        # Give the pane the history limit and scheme in force when it is born.
+        opening = ["set-option", "-g", "history-limit", str(scrollback_of(settings)), ";",
+                   "set-option", "-g", "window-style", window_style(settings), ";",
+                   "new-session", "-d", "-s", PREFIX + sid, "-x", "200", "-y", "50", "-c", where,
+                   "-e", f"SP_TERMINAL={sid}", "-e", "TERM=xterm-256color"]
+        if verified_restore:
+            started = True
+            verification = _start_restored(data_root, sid, opening, command, agent_id, service=restore_server)
+        else:
+            tmux_starting(data_root, *opening, shell, "-l")
+            started = True
+        if command and not verified_restore:
+            wait_for_prompt(data_root, sid)
+            submitted = command
+            if kind in ("resume", "start") or command in ("claude", "codex", "codex --no-daemon"):
+                from . import drafteditor
+
+                submitted = drafteditor.for_launch(data_root, sid, command)
+            typed = session_command(submitted, shell, confirmed, tmux=True)
+            if not type_into(data_root, row, typed, enter=row["launch"] == "run", operator=False):
+                raise TmuxError("tmux did not accept the startup command")
+        # Restore uses the server PID to tell whether the terminal was lost.
+        row["server"] = tmux_server_pid(data_root)
+        return commit_open()
+    except Exception as exc:
+        try:
+            # A timed-out tmux client may have sent new-session already.
+            if started or isinstance(exc, TmuxError):
+                _kill_tmux_session(data_root, sid)
+            if previous is None:
+                forget(data_root, sid)
+            elif previous_backend != "tmux":
+                update(data_root, sid, {"backend": previous_backend})
+        except (OSError, ValueError, TmuxError):
+            log.exception("could not roll back tmux terminal %s", sid)
+        raise
+
+
+def pane_pos(data_root: Path, sid: str) -> dict[str, int]:
+    """Where the pane stands: how much history is above the screen, how far
+    the view is scrolled up into it, the screen height, and the cursor row.
+    Everything the page needs to anchor a clicked row to an absolute line."""
+    out = tmux_read(data_root, "display-message", "-p", "-t", PREFIX + sid,
+                    "#{history_size}:#{scroll_position}:#{pane_height}:#{cursor_y}"
+                    ":#{pane_width}:#{alternate_on}:#{mouse_any_flag}:#{pane_in_mode}:#{selection_present}")
+    parts = (out.stdout or "").strip().split(":")
+    def n(i: int) -> int:
+        try:
+            return int(parts[i])
+        except (IndexError, ValueError):
+            return 0
+    # What the wheel should do in the page (Screen.tsx): a full-screen program
+    # (alt) or one that reads the mouse gets it; otherwise the history scrolls.
+    return {"history": n(0), "scroll": n(1), "rows": n(2), "cursor": n(3), "cols": n(4),
+            "alt": bool(n(5)), "mouse": bool(n(6)), "in_mode": bool(n(7)), "selecting": bool(n(8))}
+
+
+#: The most rows the page's reader asks for at once (about 0.4 s and 5 MB at 50 000).
+HISTORY_MAX_ROWS = 50_000
+
+
+def history_rows(data_root: Path, sid: str, rows: int) -> dict[str, Any]:
+    """The last ``rows`` rows of the pane's history and its screen, as tmux
+    shows them: one row per line (wrapped lines stay wrapped, so they line up
+    with the page's own rows), colours kept (escape sequences). The page's
+    smooth reader draws them in an xterm of its own and scrolls by pixels.
+    ``history`` is the history above the screen at that moment: row i of the
+    answer is absolute line ``history - (rows above the screen) + i``."""
+    pos = pane_pos(data_root, sid)
+    want = max(0, min(int(rows), HISTORY_MAX_ROWS, pos["history"]))
+    out = tmux_read(data_root, "capture-pane", "-p", "-e", "-t", PREFIX + sid, "-S", str(-want), "-E", str(pos["rows"] - 1),
+                    timeout=WRITE_TIMEOUT)
+    text = out.stdout or ""
+    if text.endswith("\n"):
+        text = text[:-1]
+    return {**pos, "text": text, "above": want, "complete": want >= pos["history"]}
+
+
+#: More than this in one copy is a mistake, not a copy.
+CAPTURE_MAX_LINES = 20_000
+
+
+def capture(data_root: Path, sid: str, from_abs: int | None = None, to_abs: int | None = None, *,
+            include_diagnostic_history: bool = False) -> dict[str, Any]:
+    """Text out of the pane, wrapped lines joined back into real lines.
+
+    Absolute line ids count from the top of the pane's history (the id a
+    clicked row got from ``pane_pos`` arithmetic), so a range keeps meaning
+    while the view scrolls and new output streams in. Without a range: the
+    visible screen. A failed restore can use the saved diagnostic frame.
+    Trailing blank rows are dropped.
+    """
+    if include_diagnostic_history and from_abs is None and to_abs is None:
+        if diagnostic := _restore_output(data_root, sid):
+            return {"text": diagnostic, "lines": len(diagnostic.splitlines()), "truncated": False}
+    pos = pane_pos(data_root, sid)
+    args = ["capture-pane", "-p", "-J", "-t", PREFIX + sid]
+    truncated = False
+    if from_abs is not None and to_abs is not None:
+        a, b = sorted((int(from_abs), int(to_abs)))
+        a = max(0, a)
+        if b - a + 1 > CAPTURE_MAX_LINES:
+            a, truncated = b - CAPTURE_MAX_LINES + 1, True
+        args += ["-S", str(a - pos["history"]), "-E", str(b - pos["history"])]
+    out = tmux_read(data_root, *args, timeout=WRITE_TIMEOUT)  # up to CAPTURE_MAX_LINES lines
+    text = (out.stdout or "").rstrip("\n")
+    lines = text.split("\n") if text else []
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return {"text": "\n".join(lines), "lines": len(lines), "truncated": truncated}
+
+
+def wait_for_tmux_shell(data_root: Path, sid: str, timeout: float = SHELL_PROMPT_TIMEOUT_S) -> bool:
+    """Wait for the active pane to show a live shell after its login process starts."""
+    deadline = time.monotonic() + timeout
+    target = f"={PREFIX}{sid}:"
+    while (remaining := deadline - time.monotonic()) > 0:
+        sample = tmux_read(data_root, "display-message", "-p", "-t", target,
+                           "#{pane_dead}\t#{pane_current_command}", timeout=min(READ_TIMEOUT, remaining))
+        dead, _, program = sample.stdout.rstrip("\n").partition("\t")
+        if sample.returncode == 0 and dead == "0" and state_of(program, 0, 0, None, False) == "shell":
+            return True
+        time.sleep(max(0.0, min(SHELL_PROMPT_POLL_INTERVAL_S, deadline - time.monotonic())))
+    return False
+
+
+def wait_for_prompt(data_root: Path, sid: str, timeout: float = SHELL_PROMPT_TIMEOUT_S) -> None:
+    """Until the shell has printed its prompt and gone quiet (a login shell can
+    print a page first) — typed sooner, the command lands before the prompt."""
+    end = time.monotonic() + timeout
+    last = ""
+    while time.monotonic() < end:
+        got = tmux_read(data_root, "capture-pane", "-p", "-t", PREFIX + sid).stdout.rstrip()
+        if got and got == last and got.splitlines()[-1].rstrip().endswith(("$", "#", "%", ">", "❯")):
+            return
+        last = got
+        time.sleep(SHELL_PROMPT_POLL_INTERVAL_S)
+    log.warning("terminal %s shell prompt was not detected within %g s; sending startup command", sid, timeout)
+
+
+
+# All SP writers of a tmux session share its input lock. Intent is recorded
+# before the lock wait, so the automatic sender gives the operator priority.
+_input_state_lock = threading.Lock()
+_operator_waiters: dict[tuple[Path, str], int] = {}
+_operator_input_at: dict[tuple[Path, str], float] = {}
+_operator_revisions: dict[tuple[Path, str], int] = {}
+# Input written to a PTY can still be waiting for the composer to render.
+OPERATOR_EDIT_SECONDS = 3.0
+_sp_clients: dict[tuple[Path, str], set[int]] = {}
+
+
+def input_lock(data_root: Path, sid: str) -> Path:
+    return lock_path(folder(data_root) / ("input-" + sid))
+
+
+def delivery_lock(data_root: Path, sid: str) -> Path:
+    return lock_path(folder(data_root) / ("deliver-" + sid))
+
+
+@contextmanager
+def operator_intent(data_root: Path, sid: str, *, typed: bool = True) -> Iterator[None]:
+    key = (data_root, sid)
+    with _input_state_lock:
+        _operator_waiters[key] = _operator_waiters.get(key, 0) + 1
+        if typed:
+            _operator_input_at[key] = time.monotonic()
+            _operator_revisions[key] = _operator_revisions.get(key, 0) + 1
+    try:
+        yield
+    finally:
+        with _input_state_lock:
+            if typed:
+                _operator_input_at[key] = time.monotonic()
+            if _operator_waiters[key] == 1:
+                del _operator_waiters[key]
+            else:
+                _operator_waiters[key] -= 1
+
+
+def operator_revision(data_root: Path, sid: str) -> int:
+    with _input_state_lock:
+        return _operator_revisions.get((data_root, sid), 0)
+
+
+def commit_operator_action(data_root: Path, sid: str, revision: int, publish: Callable[[], None]) -> bool:
+    """Order an atomic publication with operator input intent."""
+    key = data_root, sid
+    with _input_state_lock:
+        if _operator_waiters.get(key) or _operator_revisions.get(key, 0) != revision:
+            return False
+        publish()
+        return True
+
+
+def operator_editing(data_root: Path, sid: str) -> bool:
+    key = (data_root, sid)
+    with _input_state_lock:
+        if _operator_waiters.get(key):
+            return True
+        at = _operator_input_at.get(key)
+        if at is None:
+            return False
+        if time.monotonic() - at < OPERATOR_EDIT_SECONDS:
+            return True
+        del _operator_input_at[key]
+        return False
+
+
+def register_client(data_root: Path, sid: str, pid: int) -> Callable[[], None]:
+    """Identify only the tmux child actually created for a server-owned view."""
+    key = (data_root, sid)
+    with _input_state_lock:
+        _sp_clients.setdefault(key, set()).add(pid)
+
+    def release() -> None:
+        with _input_state_lock:
+            clients = _sp_clients[key]
+            clients.remove(pid)
+            if not clients:
+                del _sp_clients[key]
+
+    return release
+
+
+def owns_clients(data_root: Path, sid: str, pids: set[int]) -> bool:
+    with _input_state_lock:
+        return pids <= _sp_clients.get((data_root, sid), set())
+
+
+InputWrite = Literal["written", "failed", "uncertain"]
+
+
+def write_operator(data_root: Path, sid: str, write: Callable[[bytes], InputWrite], data: bytes, *,
+                   typed: bool = False) -> InputWrite:
+    # A received key stays queued until it can reach the PTY. Only the
+    # bounded final tmux submission holds this lock for an automatic notice.
+    from . import draftdelivery
+
+    outcome: InputWrite = "failed"
+    try:
+        with acquire_flock(input_lock(data_root, sid), timeout_s=float("inf")):
+            candidate = None
+            if typed:
+                try:
+                    candidate = draftdelivery.start_input(data_root, sid, data)
+                except (OSError, ValueError, TmuxError):
+                    draftdelivery.forget_input(data_root, sid)
+            outcome = "uncertain"
+            outcome = write(data)
+            if outcome == "written":
+                draftdelivery.wrote_input(data_root, sid, candidate)
+    except OSError:
+        pass
+    return outcome
+
+
+def type_into(data_root: Path, row: dict[str, Any], text: str, *, enter: bool,
+              delay: float = 0.0, operator: bool = True) -> bool:
+    """Type into a tmux terminal as if at the keyboard (a plain one: routers/terminal.py)."""
+    if row.get("backend") != "tmux":
+        return False
+    if delay:
+        time.sleep(delay)
+    sid = row["id"]
+    with operator_intent(data_root, sid, typed=operator and bool(text or enter)):
+        try:
+            with acquire_flock(input_lock(data_root, sid), timeout_s=float("inf")):
+                return _type_into_locked(data_root, sid, text, enter)
+        except FileSafetyError as exc:
+            raise TmuxError("terminal input is busy") from exc
+
+
+def _type_into_locked(data_root: Path, sid: str, text: str, enter: bool) -> bool:
+    target = PREFIX + sid
+    # Through a paste buffer, not send-keys: tmux reads a trailing ";" in an
+    # argument as a command separator and a leading "-" as an option.
+    buf = f"mk-type-{sid}"
+    load = tmux(data_root, "load-buffer", "-b", buf, "-", input=text)
+    if load.returncode != 0:
+        return False
+    if tmux(data_root, "paste-buffer", "-d", "-b", buf, "-t", target).returncode != 0:
+        return False
+    if enter:
+        return tmux(data_root, "send-keys", "-t", target, "Enter").returncode == 0
+    return True
+
+
+def _tmux_session_missing(result: subprocess.CompletedProcess) -> bool:
+    detail = (result.stderr or "").strip()
+    return bool(result.returncode) and (
+        detail.startswith(("can't find session:", "no server running on "))
+        or (detail.startswith("error connecting to ") and detail.endswith("(No such file or directory)"))
+    )
+
+
+def tmux_ended(data_root: Path, sid: str) -> bool:
+    """Prove the tab is absent or every pane in it is dead."""
+    target = "=" + PREFIX + sid
+    present = tmux_read(data_root, "has-session", "-t", target)
+    if present.returncode:
+        return _tmux_session_missing(present)
+    panes = tmux_read(data_root, "list-panes", "-s", "-t", target, "-F", "#{pane_dead}")
+    states = panes.stdout.splitlines()
+    return panes.returncode == 0 and bool(states) and all(state == "1" for state in states)
+
+
+def _kill_tmux_session(data_root: Path, sid: str) -> None:
+    target = "=" + PREFIX + sid
+    result = tmux(data_root, "kill-session", "-t", target)
+    if result.returncode == 0:
+        return
+    # The listing's tmux_read folds transport errors into absence. Here a
+    # failed kill must be followed by positive evidence the session is gone.
+    probe = tmux(data_root, "has-session", "-t", target, timeout=READ_TIMEOUT)
+    if _tmux_session_missing(probe):
+        return
+    raise TmuxError((result.stderr or "").strip() or "tmux did not close the session")
+
+
+def close(data_root: Path, sid: str) -> None:
+    row = get(data_root, sid, require_readable=True)
+    if row and row.get("backend") == "tmux":
+        _kill_tmux_session(data_root, sid)
+    forget(data_root, sid)
+    with _input_state_lock:
+        _operator_input_at.pop((data_root, sid), None)
+        _operator_revisions.pop((data_root, sid), None)
+    from . import draftdelivery, drafteditor
+
+    draftdelivery.forget_input(data_root, sid)
+    try:
+        drafteditor.close(data_root, sid)
+    except OSError:
+        log.warning("could not remove the draft editor for terminal %s", sid)
+
+
+def attach_argv(data_root: Path, sid: str) -> list[str]:
+    return tmux_argv(data_root, "attach-session", "-t", PREFIX + sid)
+
+
+def alive_tmux(data_root: Path, sid: str) -> bool:
+    return tmux_path() is not None and tmux_read(data_root, "has-session", "-t", PREFIX + sid).returncode == 0
+
+
+# ---------------------------------------------------------------------------
+# Roles, sleep, restore, groups, typing
+# ---------------------------------------------------------------------------
+
+#: What a terminal is for: an agent's chat, a local server kept apart from
+#: the chats, or a plain shell.
+ROLES = ("chat", "server", "shell")
+GROUPS = "groups.json"
+TYPING = "typing.csv"
+
+
+def role_of(row: dict[str, Any]) -> str:
+    role = str(row.get("role") or "")
+    if role in ROLES:
+        return role
+    return "chat" if row.get("kind") in ("resume", "start") or row.get("agent_id") else "shell"
+
+
+def tmux_server_pid(data_root: Path) -> str:
+    """The pid of Slightly Parallel's tmux server, "" when none runs."""
+    exe = tmux_path()
+    if exe is None:
+        return ""
+    # Asked without the config file: a read writes nothing, and with no
+    # server running tmux answers an error instead of starting one.
+    try:
+        got = subprocess.run([exe, "-L", socket_of(data_root), "display-message", "-p", "#{pid}"],
+                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=READ_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return got.stdout.strip() if got.returncode == 0 else ""
+
+
+def wake_command(row: dict[str, Any], resume: str = "") -> str:
+    """What a terminal runs when it comes back. An agent's chat resumes its
+    session (`resume`, worked out by the caller from the chat's record); a
+    server runs its command again; a plain shell comes back empty — its
+    one-off command is not repeated, and a terminal that started an agent on
+    a task never starts a second one."""
+    if resume:
+        return resume
+    if row.get("kind") == "resume":
+        return str(row.get("command") or "")
+    if role_of(row) == "server":
+        return str(row.get("command") or "")
+    return ""
+
+
+def wake_cwd(row: dict[str, Any]) -> str:
+    """The existing directory the terminal confirmation can show."""
+    cwd = row.get("cwd")
+    if not isinstance(cwd, str) or not cwd:
+        return ""
+    try:
+        path = Path(cwd).resolve(strict=True)
+        return str(path) if path.is_dir() else ""
+    except (OSError, RuntimeError):
+        return ""
+
+
+def wake_revision(row: dict[str, Any]) -> str:
+    """Identify the saved wake the operator selected, without returning more data."""
+    fields = ("id", "agent_id", "wake_agent_id", "kind", "project", "cwd", "backend",
+              "created", "slept_at", "woken_at", "wake")
+    return hashlib.sha256(json.dumps([row.get(key) for key in fields]).encode()).hexdigest()
+
+
+def sleep(data_root: Path, sid: str, wake: str, *, agent_id: str = "") -> dict[str, Any] | None:
+    """Stop what runs in the terminal and keep its row: `wake` is what it
+    runs when woken. The tmux session is killed; the caller drops a plain pty."""
+    row = get(data_root, sid)
+    if row is None:
+        return None
+    if row.get("backend") == "tmux":
+        tmux(data_root, "kill-session", "-t", PREFIX + sid)
+    return update(data_root, sid, {"asleep": True, "wake": wake, "wake_agent_id": agent_id,
+                           "slept_at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+
+
+def wake(data_root: Path, settings: dict[str, Any], sid: str, command: str | None = None, *,
+         expected_cwd: str | ConfirmedFolder | None = None, restore_agent: bool = False,
+         restore_agent_id: str = "", restore_server: bool = False) -> dict[str, Any] | None:
+    """The terminal again, under its own id, running `command` (default: what
+    sleep() kept). Its label, role, group, agent and task stay."""
+    row = get(data_root, sid)
+    if row is None:
+        return None
+    if expected_cwd is None:
+        expected_cwd = confirmed_folder_for(row)
+    if restore_server and expected_cwd is None:
+        expected_cwd = wake_cwd(row)
+        if not expected_cwd:
+            raise TmuxError("The server tab's saved working directory is unavailable.")
+    if row.get("backend") == "tmux" and alive_tmux(data_root, sid):
+        if row.get("restore_status") == "failed" and tmux_ended(data_root, sid):
+            _kill_tmux_session(data_root, sid)
+        else:
+            if restore_agent or restore_server:
+                raise TmuxError("A session with this id is already running.")
+            return update(data_root, sid, {"asleep": False})
+    cmd = str(row.get("wake") or "") if command is None else command
+    raw_cwd = row.get("cwd")
+    cwd = str(raw_cwd) if raw_cwd and Path(str(raw_cwd)).is_dir() else ""
+    return open_session(data_root, settings, kind=str(row.get("kind") or "shell"),
+                        project=str(row.get("project") or ""), cwd=cwd, command=cmd,
+                        label=str(row.get("label") or ""), agent_id=restore_agent_id or str(row.get("agent_id") or ""),
+                        task_id=str(row.get("task_id") or ""), sid=sid, expected_cwd=expected_cwd,
+                        waking=row, restore_agent=restore_agent, restore_server=restore_server)
+
+
+def running_resume_refs(refs: set[str]) -> set[str]:
+    if not refs:
+        return set()
+    import psutil
+
+    running = set()
+    for process in psutil.process_iter(("cmdline", "status")):
+        argv = process.info.get("cmdline") or []
+        if not argv or process.info.get("status") == psutil.STATUS_ZOMBIE:
+            continue
+        executable = Path(argv[0]).name
+        if executable == "node" and len(argv) > 1 and Path(argv[1]).name in ("codex", "codex.js"):
+            executable = "codex"
+        if executable not in ("codex", "claude"):
+            continue
+        option = ("resume",) if executable == "codex" else ("-r", "--resume")
+        running.update(ref for flag, ref in zip(argv, argv[1:]) if flag in option and ref in refs)
+    return running
+
+
+def lost(items: list[dict[str, Any]], server_pid: str) -> list[dict[str, Any]]:
+    """Terminals that ended without anyone ending them: their tmux server is
+    not the one running now (the computer restarted, tmux was killed). One
+    put to sleep is not lost; one whose shell was left with `exit` under the
+    server still running is not either, and neither is one from before the
+    server was recorded (nobody can tell how that one ended)."""
+    return [x for x in items if x.get("state") == "ended" and not x.get("asleep")
+            and x.get("backend") == "tmux" and (x.get("restore_status") == "failed"
+            or (x.get("server") and str(x["server"]) != server_pid))]
+
+
+def groups(data_root: Path) -> list[dict[str, Any]]:
+    p = Path(data_root) / FOLDER / GROUPS
+    if not p.exists():
+        return []
+    try:
+        data = safe_read_json(p)
+    except (OSError, ValueError):
+        return []
+    return [g for g in (data.get("groups") if isinstance(data, dict) else []) or [] if isinstance(g, dict)]
+
+
+def _edit_groups(data_root: Path, change) -> Any:
+    out: list[Any] = []
+
+    def apply(doc: Any) -> dict:
+        doc = doc if isinstance(doc, dict) else {}
+        gs = [g for g in doc.get("groups") or [] if isinstance(g, dict)]
+        out.append(change(gs))
+        return {"groups": gs}
+
+    edit_json(folder(data_root) / GROUPS, apply)
+    return out[0] if out else None
+
+
+def group_put(data_root: Path, gid: str, name: str | None = None, color: int | None = None,
+              *, project: str | None = None) -> dict[str, Any] | None:
+    """Create or edit a terminal group. A project scope is set at creation.
+
+    Groups without a scope are custom workspaces spanning projects.
+    """
+    def change(gs: list[dict[str, Any]]) -> dict[str, Any] | None:
+        for g in gs:
+            if g.get("id") == gid:
+                if name is not None:
+                    g["name"] = name
+                if color is not None:
+                    g["color"] = color
+                return g
+        if gid:
+            return None
+        g = {"id": "g" + secrets.token_hex(4), "name": name or f"Group {len(gs) + 1}",
+             "color": color or (len(gs) % 8) + 1, "created": time.strftime("%Y-%m-%dT%H:%M:%S")}
+        if project is not None:
+            g["project"] = project
+        gs.append(g)
+        return g
+    return _edit_groups(data_root, change)
+
+
+def group_remove(data_root: Path, gid: str) -> bool:
+    """The group goes; its terminals return to their projects."""
+    def change(gs: list[dict[str, Any]]) -> bool:
+        n = len(gs)
+        gs[:] = [g for g in gs if g.get("id") != gid]
+        return len(gs) < n
+    gone = bool(_edit_groups(data_root, change))
+
+    def clear(sessions: list[dict[str, Any]]) -> None:
+        for r in sessions:
+            if r.get("group") == gid:
+                r["group"] = ""
+    if gone and rows(data_root):
+        _edit(data_root, clear)
+    return gone
+
+
+def _selected_tabs(sessions: list[dict[str, Any]], tabs: set[str], project: str) -> list[dict[str, Any]]:
+    selected = [s for s in sessions if s.get("id") in tabs]
+    if len(selected) != len(tabs):
+        raise ValueError("a selected terminal is no longer open")
+    if any((s.get("project") or "") != project for s in selected):
+        raise ValueError("select tabs from a single project")
+    return selected
+
+
+def set_tab_groups(data_root: Path, tabs: set[str], project: str, group: str) -> None:
+    """Validate the entire selection before changing any of its memberships."""
+    def change(sessions: list[dict[str, Any]]) -> None:
+        for session in _selected_tabs(sessions, tabs, project):
+            session["group"] = group
+
+    _edit(data_root, change)
+
+
+def group_selected_tabs(data_root: Path, tabs: set[str], project: str, name: str | None,
+                        color: int | None) -> dict[str, Any]:
+    """Create a group only after checking its selection under the session registry lock."""
+    created: dict[str, Any] | None = None
+
+    def change(sessions: list[dict[str, Any]]) -> dict[str, Any]:
+        nonlocal created
+        selected = _selected_tabs(sessions, tabs, project)
+        created = group_put(data_root, "", name, color, project=project)
+        assert created is not None
+        for session in selected:
+            session["group"] = created["id"]
+        return created
+
+    try:
+        return _edit(data_root, change)
+    except OSError:
+        if created is not None:
+            group_remove(data_root, created["id"])
+        raise
+
+
+#: What a terminal (xterm in the page) sends for itself, not for the operator:
+#: mouse reports (SGR, urxvt, X10), focus in/out, its answers to a program's
+#: questions — device attributes, cursor and status reports, mode reports,
+#: window sizes, colours (OSC) and DCS replies. tmux with `mouse on` turns a
+#: click into two of these, and attaching asks for the attributes and colours.
+_REPLY = (
+    r"\x1b\[<\d+;\d+;\d+[Mm]"            # SGR mouse
+    r"|\x1b\[\d+;\d+;\d+M"               # urxvt mouse
+    r"|\x1b\[M[\x20-\U0010ffff]{3}"      # X10 mouse
+    r"|\x1b\[[IO]"                       # focus in / out
+    r"|\x1b\[[?>=][\d;]*c"               # device attributes
+    r"|\x1b\[\??\d+;\d+(?:;\d+)?R"       # cursor position (a modified F3 looks the same: the page marks keys)
+    r"|\x1b\[\??\d*n"                    # status report
+    r"|\x1b\[\??[\d;]*\$y"               # mode report
+    r"|\x1b\[\d+(?:;\d+)*t"              # window size
+    r"|\x1b\[\?\d*u"                     # keyboard flags
+    r"|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)"  # OSC answer (colours)
+    r"|\x1bP[^\x1b]*\x1b\\"              # DCS answer
+)
+_REPLIES_ONLY = re.compile(f"(?:{_REPLY})+")
+
+
+def is_terminal_reply(data: str | bytes) -> bool:
+    """Is this input only the terminal's own reports and replies, with no key
+    the operator typed in it? Then it is not typing. The page marks its
+    input (`typed`); this is for a message that does not say."""
+    if isinstance(data, bytes):
+        data = data.decode("utf-8", "replace")
+    return bool(data) and _REPLIES_ONLY.fullmatch(data) is not None
+
+
+def note_typing(data_root: Path, row: dict[str, Any], keys: int) -> None:
+    """One line per report: when the operator typed into which terminal, and
+    how many keys. Counts only — what was typed is never kept."""
+    p = folder(data_root) / TYPING
+    new = not p.exists()
+    with p.open("a", encoding="utf-8", newline="") as f:
+        if new:
+            f.write("at,terminal,project,agent_id,keys\n")
+        f.write(",".join([time.strftime("%Y-%m-%dT%H:%M:%S"), str(row.get("id") or ""),
+                          str(row.get("project") or ""), str(row.get("agent_id") or ""), str(keys)]) + "\n")
+
+
+@dataclass
+class _TypingHistory:
+    path: Path
+    identity: tuple[int, int]
+    stamp: tuple[int, int, int] = (0, 0, 0)
+    offset: int = 0
+    checkpoint: bytes = b""
+    days: dict[str, dict[str, set[str]]] = field(default_factory=dict)
+
+
+_TYPING_CHECKPOINT_BYTES = 256
+_typing_lock = threading.Lock()
+_typing_history: _TypingHistory | None = None
+
+
+def typing_minutes(data_root: Path, day: str) -> dict[str, int]:
+    """Project → minutes of `day` in which the operator typed."""
+    global _typing_history
+    path = Path(data_root) / FOLDER / TYPING
+    with _typing_lock:
+        try:
+            stream = path.open("rb")
+        except FileNotFoundError:
+            _typing_history = None
+            return {}
+        with stream:
+            st = os.fstat(stream.fileno())
+            identity = (st.st_dev, st.st_ino)
+            stamp = (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            history = _typing_history
+            if (history is None or history.path != path or history.identity != identity
+                    or (history.stamp != stamp and st.st_size <= history.stamp[0])):
+                history = _TypingHistory(path, identity)
+            elif history.stamp != stamp and history.checkpoint:
+                # Truncation and regrowth can retain the inode and increase
+                # the size. Check the bytes immediately before the saved offset.
+                stream.seek(history.offset - len(history.checkpoint))
+                if stream.read(len(history.checkpoint)) != history.checkpoint:
+                    history = _TypingHistory(path, identity)
+            if history.stamp != stamp:
+                stream.seek(history.offset)
+                while history.offset < st.st_size:
+                    line = stream.readline(st.st_size - history.offset)
+                    if not line.endswith(b"\n"):
+                        break  # a concurrent append has not finished this line
+                    if history.offset:  # skip the CSV header
+                        parts = line.decode("utf-8").split(",")
+                        if len(parts) >= 5:
+                            by_project = history.days.setdefault(parts[0][:10], {})
+                            by_project.setdefault(parts[2], set()).add(parts[0][:16])
+                    history.offset += len(line)
+                    history.checkpoint = (history.checkpoint + line)[-_TYPING_CHECKPOINT_BYTES:]
+                history.stamp = stamp
+            _typing_history = history
+            return {project: len(minutes) for project, minutes in history.days.get(day, {}).items()}
+
+
+# ---------------------------------------------------------------------------
+# What runs where
+# ---------------------------------------------------------------------------
+
+
+def tmux_panes(data_root: Path) -> dict[str, dict[str, Any]]:
+    """Every Slightly Parallel tmux session: foreground program, last print, its pid."""
+    if tmux_path() is None:
+        return {}
+    got = tmux_read(data_root, "list-panes", "-a", "-f", "#{&&:#{window_active},#{pane_active}}", "-F",
+                    "#{session_name}\t#{pane_current_command}\t#{window_activity}\t#{pane_dead}\t#{pane_pid}")
+    out: dict[str, dict[str, Any]] = {}
+    for line in got.stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 5 or not parts[0].startswith(PREFIX):
+            continue
+        try:
+            activity = float(parts[2])
+        except ValueError:
+            activity = 0.0
+        out[parts[0][len(PREFIX):]] = {"fg": parts[1], "activity": activity, "dead": parts[3] == "1", "pid": parts[4]}
+    return out
+
+
+def _read_link_metadata(meta_path: Path) -> dict[str, Any] | None:
+    """Keep the complete on-disk metadata for terminal-linked chats."""
+    try:
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    except ValueError:
+        return None
+    return meta if isinstance(meta, dict) and meta.get("terminal") else None
+
+
+def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[str, dict[str, Any]] | None = None,
+                      walk: _LinkWalk | None = None, recent: bool = False, touched: frozenset[str] = frozenset()):
+    """``panes``: tmux's panes when the caller has just read them (the terminal list).
+    ``walk`` keeps the folders' listings between reads. ``recent``: a poll's
+    read by recency (see LINK_HOT_S); without it every chat is looked at.
+    ``touched``: the meta.json paths the watcher reported since the last read."""
+    from . import msgdeliver
+
+    next_cache: _LinkMetadataCache = {}
+    out = _AgentLinks()
+    newest: dict[str, str] = {}
+    crumbs = None
+    hot_after_ns = (_link_clock() - LINK_HOT_S) * 1e9
+    # A read of every chat builds a path object for each meta.json, as it
+    # always has. Behind a busy thread a file call costs a wait for the
+    # interpreter when the calls follow each other closely; the work on the
+    # path between two of them keeps that wait from every call (measured: 300
+    # stats in a row 1.3 s, with that work between them 0.8 s).
+    chats = _link_chats(root, walk, not recent)
+    for folder_name, chat in chats:
+        meta_path = os.path.join(chat, "meta.json") if recent else str(Path(chat) / "meta.json")
+        cached = meta_cache.get(meta_path)
+        look = True
+        if recent and cached is not None and meta_path not in touched and cached[0][3] < hot_after_ns:
+            # Not changed for a while: looked at only while a live tab is its chat's.
+            kept = cached[1]
+            if kept is None:
+                look = False
+            elif panes is not None:
+                pane = panes.get(str(kept["terminal"]))
+                look = pane is not None and not pane["dead"]
+        if look:
+            try:
+                st = os.stat(meta_path) if recent else Path(meta_path).stat()
+                stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                meta = cached[1] if cached is not None and cached[0] == stamp else _read_link_metadata(Path(meta_path))
+            except OSError:
+                continue
+            next_cache[meta_path] = (stamp, meta)
+        else:
+            next_cache[meta_path] = cached  # type: ignore[assignment]
+            meta = cached[1]  # type: ignore[index]
+        if meta is None:
+            continue
+        tid = str(meta["terminal"])
+        agent = str(meta.get("agent_id") or folder_name)
+        activity = str(meta.get("last_active") or "")
+        if meta.get("tool") == "codex" or agent.startswith("codex-"):
+            if meta.get("helper"):
+                continue
+            if panes is None:
+                panes = tmux_panes(root)
+            pane = panes.get(tid)
+            recorded = meta.get("codex_tab") == tid
+            if recorded:
+                activity = max(activity, str(meta.get("codex_tab_at") or ""))
+                if tid not in out.remembered or out.remembered[tid][0] < activity:
+                    out.remembered[tid] = (activity, agent)
+            if not (recorded and (not pane or pane.get("dead"))):
+                try:
+                    pid = int((pane or {}).get("pid") or 0)
+                except ValueError:
+                    continue
+                if not pid:
+                    continue
+                if crumbs is None:
+                    crumbs = msgdeliver.process_breadcrumbs(root)
+                if msgdeliver.occupant_from_breadcrumbs(crumbs, agent, pid):
+                    continue
+        if tid in newest and newest[tid] >= activity:
+            continue
+        newest[tid] = activity
+        stop = meta.get("last_stop")
+        out[tid] = {"agent_id": agent, "project": meta.get("project") or "",
+                    "last_active": meta.get("last_active") or "",
+                    "last_stop": (stop.get("at") or "") if isinstance(stop, dict) else ""}
+    return out, next_cache
+
+
+@request_profile.terminal_stage("agent_links")
+def agent_links(data_root: Path, *, fresh: bool = False, panes: dict[str, dict[str, Any]] | None = None,
+                recent: bool = False) -> dict[str, dict[str, Any]]:
+    """Terminal → newest recorded agent. Codex requires process proof for a
+    live pane and a dedicated SessionStart association after server loss.
+    ``panes``: tmux's panes when the caller has just read them.
+    ``recent``: the page's poll, which reads by recency (LINK_HOT_S,
+    LINK_COLD_S); every other caller gets a read that looked at every chat."""
+    global _link_cache, _link_meta_cache, _link_recent_cache
+    root = Path(data_root)
+    with _link_lock:
+        now = time.monotonic()
+        cached_root, cached_at, cached_links = _link_cache
+        if not fresh and cached_root == root and (now - cached_at < 3 or root in _link_refreshing):
+            return cached_links
+        if recent and not fresh:
+            recent_root, recent_at, recent_links = _link_recent_cache
+            if recent_root == root and now - recent_at < 3:
+                return recent_links
+        meta_root, meta_cache = _link_meta_cache
+        if meta_root != root:
+            meta_cache = {}
+        walk = _link_walks.get(root)
+        if walk is None:
+            while len(_link_walks) >= _LINK_WALKS_KEPT:
+                del _link_walks[next(iter(_link_walks))]
+            walk = _link_walks[root] = _LinkWalk()
+        touched, walk.touched = frozenset(walk.touched), set()
+        generation = walk.generation
+        # A changed meta.json these reads have not seen (a new chat, or the
+        # watcher names the file another way) makes the read complete.
+        by_recency = (recent and not fresh and not walk.complete_due and bool(meta_cache)
+                      and walk.complete_at is not None and now - walk.complete_at < LINK_COLD_S
+                      and touched <= meta_cache.keys())
+        if not by_recency:
+            walk.complete_due = False
+            _link_refreshing[root] = _link_refreshing.get(root, 0) + 1
+    kept = False
+    try:
+        out, next_cache = _scan_agent_links(root, meta_cache, panes, walk, by_recency, touched)
+        with _link_lock:
+            # Each read starts from the kept view of every chat and writes it
+            # back whole. A read that another one overtook would put back what
+            # that one had just replaced: it answers its caller and keeps nothing.
+            if walk.generation == generation and _link_walks.get(root) is walk:
+                walk.generation += 1
+                kept = True
+                _link_meta_cache = (root, next_cache)
+                if by_recency:
+                    _link_recent_cache = (root, now, out)
+                else:
+                    _link_cache = (root, now, out)
+                    walk.complete_at = now
+        return out
+    finally:
+        with _link_lock:
+            if not kept:
+                walk.touched |= touched  # not kept: the next read looks at them
+                if not by_recency:
+                    walk.complete_due = True
+            if not by_recency:
+                _link_refreshing[root] -= 1
+                if not _link_refreshing[root]:
+                    del _link_refreshing[root]
+
+
+def note_agent_tabs(data_root: Path, panes: dict[str, dict[str, Any]], links: dict[str, dict[str, Any]]) -> None:
+    """A live tab that shows an agent and has no chat yet: a chat that was not
+    looked at lately may have just taken it (an old chat resumed by hand), so
+    the next read of the links looks at every chat. Once for each such tab."""
+    unlinked = frozenset(sid for sid, pane in panes.items() if not pane["dead"] and sid not in links
+                         and pane["fg"].split("/")[-1].lstrip("-") in AGENT_PROGRAMS)
+    with _link_lock:
+        walk = _link_walks.get(Path(data_root))
+        if walk is not None:
+            if unlinked - walk.unlinked:
+                walk.complete_due = True
+            walk.unlinked = unlinked
+
+
+AGENT_PROGRAMS = {"claude", "codex", "opencode", "aider", "gemini"}
+
+
+def state_of(fg: str, activity: float, now: float, link: dict[str, Any] | None, dead: bool) -> str:
+    """Summarize an observed foreground program, or report unknown when it cannot be named."""
+    if dead:
+        return "ended"
+    name = fg.split("/")[-1].lstrip("-") if fg else ""
+    if name in SHELLS:
+        return "shell"
+    if not name:
+        return "unknown"
+    if link and link.get("last_stop") and str(link["last_stop"]) >= str(link.get("last_active") or ""):
+        # The agent finished its answer after your last message.
+        return "waiting" if now - activity > 1.5 else "working"
+    if now - activity < QUIET_SECONDS:
+        return "working"
+    # Quiet: an agent is waiting for you; a server or a sleep is only running.
+    return "waiting" if (link or name in AGENT_PROGRAMS) else "running"
+
+
+# /proc/<pid>/stat fields after the closing parenthesis begin at field 3 (state).
+_PROC_STAT_TPGID_INDEX = 5  # field 8, foreground process group
+
+
+def _foreground_process_group(pid: int) -> int:
+    # The pane PID is usually the login shell, not its foreground process.
+    stat = Path(f"/proc/{pid}/stat")
+    if stat.is_file():
+        return int(stat.read_text(encoding="utf-8", errors="replace").rsplit(")", 1)[1].split()[_PROC_STAT_TPGID_INDEX])
+    return int(subprocess.check_output(["ps", "-o", "tpgid=", "-p", str(pid)],
+                                       timeout=FOREGROUND_PS_TIMEOUT_S, encoding="utf-8").strip())
+
+
+@request_profile.terminal_stage("pid_walk")
+def _codex_tui_agent(pane: dict[str, Any], display: DisplayProcesses | None = None) -> str:
+    """The thread whose writer lock the foreground local Codex TUI holds before its first prompt."""
+    foreground = pane.get("fg")
+    if pane.get("dead") or not isinstance(foreground, str) or not foreground:
+        return ""
+    if Path(foreground).stem.lower() not in {"node", "codex"}:
+        return ""
+
+    import psutil
+
+    try:
+        root = psutil.Process(int(pane.get("pid") or 0))
+        group = None if WINDOWS else _foreground_process_group(root.pid)
+        if group is not None and group <= 0:
+            return ""
+        process = root if group is None else psutil.Process(group)
+        candidates: list[tuple[psutil.Process, ...]] = [(process,)]
+        if group is None or Path(process.exe()).stem.lower() == "node":
+            if display is None:
+                children = process.children(recursive=True) if group is None else process.children()
+                candidates.extend((child,) for child in children)
+            else:
+                candidates.extend(display.descendants(process, recursive=group is None))
+
+        writers: list[tuple[str, tuple[psutil.Process, ...]]] = []
+        for path in candidates:
+            process = path[-1]
+            if group is not None and process.pid != group and os.getpgid(process.pid) != group:
+                continue
+            if Path(process.exe()).stem.lower() != "codex":
+                continue
+            argv = process.cmdline()[1:]
+            if any(arg in argv for arg in ("exec", "app-server", "mcp-server")):
+                continue
+            for handle in process.open_files():
+                handle_path = Path(handle.path)
+                if (handle_path.parent.name == "thread-writer-locks" and
+                        re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.lock", handle_path.name)):
+                    writers.append((handle_path.stem, path))
+
+        threads = set()
+        for thread, path in writers:
+            if display is not None:
+                if any(not display.current(proc) for proc in path):
+                    continue
+                # Unix can reparent a child after the display snapshot.
+                # Windows parent IDs are fixed at creation. The snapshot
+                # checks the birth time and we verify every ancestor above.
+                process = path[-1]
+                if (group is not None and len(path) > 1
+                        and (process.ppid() != path[-2].pid or os.getpgid(process.pid) != group)):
+                    continue
+            threads.add(thread)
+        if len(threads) == 1:
+            if (display is not None and
+                    (not display.current(root) or group is not None and _foreground_process_group(root.pid) != group)):
+                return ""
+            from .hookshared import session_key
+            return "codex-" + session_key("codex", threads.pop())
+    except (OSError, psutil.Error, ValueError, IndexError, subprocess.SubprocessError):
+        pass
+    return ""
+
+
+PlainStatus = dict[str, dict[str, Any]]
+
+
+def _registered(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus, set[str]]] | None,
+                ) -> tuple[list[dict[str, Any]], PlainStatus, set[str], dict[str, dict[str, Any]]]:
+    """The registry's rows with what holds each one now: the plain PTYs,
+    the ids still opening, and tmux's panes."""
+    rs = rows(data_root)
+    if not rs:
+        # Nothing to ask tmux about: a read must not write (its config, a folder).
+        return [], {}, set(), {}
+    # Sample held PTYs after reading the registry. A newly persisted row
+    # can already be in the registry while its shell is still opening.
+    if callable(plain):
+        plain, pending = plain()
+        # A failed start may remove the row and release the reservation
+        # between the registry read and this snapshot. Recheck only when a
+        # plain row could otherwise be reported as ended. A listing begun
+        # after a failed open sees the rollback in its first registry read.
+        if any(row.get("backend") != "tmux" and not row.get("asleep")
+               and row["id"] not in plain and row["id"] not in pending for row in rs):
+            present = {row["id"] for row in rows(data_root)}
+            rs = [row for row in rs if row["id"] in present]
+    else:
+        plain, pending = plain or {}, set()
+    panes = tmux_panes(data_root) if any(row.get("backend") == "tmux" for row in rs) else {}
+    return rs, plain, pending, panes
+
+
+def live_ids(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus, set[str]]] | None = None) -> set[str]:
+    """The ids `listing` reports in a state other than 'ended' and 'asleep',
+    without reading what each terminal runs: a tmux row whose pane is alive,
+    a plain row whose PTY is held."""
+    rs, plain, _pending, panes = _registered(data_root, plain)
+    out = set()
+    for r in rs:
+        p = panes.get(r["id"]) if r.get("backend") == "tmux" else plain.get(r["id"])
+        if p and not (r.get("backend") == "tmux" and p["dead"]):
+            out.add(r["id"])
+    return out
+
+
+def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus, set[str]]] | None = None,
+            parents: dict[int, int] | None = None, fresh_links: bool = False,
+            display: DisplayProcesses | None = None, recent_links: bool = False) -> list[dict[str, Any]]:
+    """Every terminal with its state; a tmux one that is gone is 'ended'.
+    `recent_links`: the page's poll, whose links are read by recency (agent_links).
+    `parents` (pid → parent pid) is a process-table snapshot the caller read
+    already; without it the first shell row reads one (_parent_pids)."""
+    now = time.time()
+    rs, plain, pending, panes = _registered(data_root, plain)
+    if not rs:
+        return []
+    tmux_rows = any(row.get("backend") == "tmux" for row in rs)
+    # The links' own check of Codex panes uses the panes read above, not a second tmux run.
+    links = agent_links(data_root, fresh=fresh_links, panes=panes if tmux_rows else None, recent=recent_links)
+    if recent_links and tmux_rows:
+        note_agent_tabs(data_root, panes, links)
+    remembered = links.remembered if isinstance(links, _AgentLinks) else {}
+    out = []
+    probes: list[tuple[dict[str, Any], tuple[str, str, str, float]]] = []
+    having: Any = ... if parents is None else (set(parents.values()) or None)  # pids with a child
+    for r in rs:
+        sid = r["id"]
+        link = links.get(sid)
+        if r.get("backend") == "tmux":
+            p = panes.get(sid)
+            st = state_of(p["fg"], p["activity"], now, link, p["dead"]) if p else "ended"
+            fg, last = (p or {}).get("fg", ""), (p or {}).get("activity", 0.0)
+        else:
+            p = plain.get(sid)
+            if p is None and sid in pending and not r.get("asleep"):
+                continue
+            st = state_of(p["fg"], p["activity"], now, link, False) if p else "ended"
+            fg, last = (p or {}).get("fg", ""), (p or {}).get("activity", 0.0)
+        if st == "ended" and r.get("asleep"):
+            st = "asleep"
+        # A shell at its prompt that runs nothing at all: what «Close unneeded» may call empty.
+        # One process-table scan per listing, only when a shell row needs it (tk_c904e54a: the hot path).
+        pid = (p or {}).get("pid")
+        idle = False
+        if st == "shell" and pid is not None and r.get("backend") == "tmux":
+            if having is ...:
+                having = _parent_pids() if display is None else (display.children or None)
+            try:
+                idle = having is not None and int(pid) not in having
+            except (TypeError, ValueError):
+                idle = False
+        tui_agent = _codex_tui_agent(p, display) if p else ""
+        item = {**r, "role": role_of(r), "state": st, "program": fg, "last_output": last, "idle_shell": idle,
+                "agent_id": tui_agent or (link or {}).get("agent_id") or r.get("agent_id")
+                or (r.get("wake_agent_id") if st == "asleep" else "") or ""}
+        if r.get("backend") == "tmux" and p and p.get("pid") and st in ("working", "waiting"):
+            agent = item["agent_id"]
+            tool = "codex" if agent.startswith("codex-") or fg == "codex" else (
+                "claude-code" if agent.startswith("cc-") or fg == "claude" else ""
+            )
+            if tool:
+                probes.append((item, (sid, tool, p["pid"], p["activity"])))
+        if r.get("restore_status") == "failed" and p:
+            item["restore_screen"] = True
+        owner = item["agent_id"] or remembered.get(sid, ("", ""))[1]
+        if owner and role_of(r) != "server":
+            item["remembered_agent"] = owner
+        if st == "asleep":
+            item["wake_revision"] = wake_revision(r)
+            cwd = wake_cwd(r)
+            if cwd_has_controls(cwd):
+                item["wake_cwd_has_controls"] = True
+            else:
+                item["wake_cwd"] = cwd
+        out.append(item)
+    if probes:
+        # One tmux process reads every pane whose screen changed since its last probe.
+        questions = _startup_questions(data_root, [pane for _, pane in probes])
+        for item, pane in probes:
+            if question := questions[pane[0]]:
+                item.update(state="waiting", startup_question=question)
+    out.sort(key=lambda x: x.get("created") or "")
+    return out
+
+
+_PROC = "/proc"
+
+
+def foreground_of_fd(fd: int) -> str:
+    """The program in the foreground of a pty: Linux's /proc, else ps
+    (macOS has no /proc, and every plain terminal read as idle there)."""
+    try:
+        pgid = os.tcgetpgrp(fd)
+    except (OSError, ValueError):
+        return ""
+    try:
+        return Path(f"{_PROC}/{pgid}/comm").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pass
+    try:
+        out = subprocess.run(["ps", "-o", "comm=", "-p", str(pgid)], capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=FOREGROUND_PS_TIMEOUT_S).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return os.path.basename(out)
+
+
+#: A console host is a ConPTY's helper, not a program the operator runs.
+_HOSTS = {"conhost", "openconsole"}
+
+
+def _parent_pids() -> set[int] | None:
+    """Every pid that has a child, from one scan of the process table (the
+    snapshot psutil's own Process.children reads). None when it cannot be
+    read: then no shell counts as idle."""
+    from .terminal_limit import _process_parents  # it imports this module
+    try:
+        parents = set(_process_parents().values())
+    except Exception:  # noqa: BLE001 — unreadable is «not known», never «idle»
+        return None
+    return parents or None
+
+
+def shell_idle(pid: Any) -> bool | None:
+    """A terminal's shell runs nothing: its process has no child at all — no
+    command, script, server or background job (tk_62ac0568). The program
+    tmux names in front is not enough: a running ``./run.sh`` shows as bash.
+    None when the process cannot be read. One process; ``listing`` scans the
+    process table once for all its rows instead (_parent_pids)."""
+    if WINDOWS:
+        # ConPTY has no readable input line. A console host or a quiet
+        # foreground process cannot establish that the tab is empty.
+        return None
+    try:
+        import psutil
+        return not psutil.Process(int(pid)).children()
+    except ImportError:  # pragma: no cover — psutil is a backend dependency
+        return None
+    except Exception:  # noqa: BLE001 — unreadable is «not known», never «idle»
+        return None
+
+
+def input_line(data_root: Path, sid: str) -> dict[str, Any]:
+    """The line the cursor stands on, the cursor's column on it, and whether
+    the pane's shell runs nothing (shell_idle): what «Close unneeded» needs
+    to call a terminal empty. Reads only."""
+    out = tmux_read(data_root, "display-message", "-p", "-t", PREFIX + sid, "#{cursor_x}\t#{cursor_y}\t#{pane_pid}")
+    if out.returncode != 0:
+        raise TmuxError((out.stderr or "").strip() or "the pane could not be read")
+    parts = (out.stdout or "").strip().split("\t")
+    try:
+        x, y = int(parts[0]), int(parts[1])
+    except (IndexError, ValueError):
+        raise TmuxError("the cursor could not be read") from None
+    got = tmux_read(data_root, "capture-pane", "-p", "-t", PREFIX + sid, "-S", str(y), "-E", str(y))
+    # The cursor's line continues the one above it (a long input wrapped):
+    # joined (-J) the two lines read as one.
+    pair = [tmux_read(data_root, "capture-pane", "-p", *join, "-t", PREFIX + sid, "-S", str(y - 1), "-E", str(y))
+            for join in ((), ("-J",))]
+    for capture in (got, *pair):
+        if capture.returncode or not capture.stdout:
+            raise TmuxError((capture.stderr or "").strip() or "the pane could not be read")
+    wrapped = pair[1].stdout.count("\n") < pair[0].stdout.count("\n")
+    return {"line": (got.stdout or "").rstrip("\n"), "x": x, "wrapped": wrapped,
+            "idle_shell": shell_idle(parts[2] if len(parts) > 2 else None) is True}
+
+
+@request_profile.terminal_stage("pid_walk")
+def foreground_of_pid(pid: int, children: dict[int, list[int]] | None = None) -> str:
+    """Windows has no foreground process group: the program a plain terminal
+    runs is read from its shell's process tree instead — the newest process
+    at the bottom of it (``claude`` under ``pwsh``; a build's last child),
+    the shell itself when it has no children. "" when the shell is gone.
+    It names what runs, not what holds the keyboard: a program left running
+    in the background with ``Start-Process -NoNewWindow`` counts as running."""
+    try:
+        import psutil
+    except ImportError:  # pragma: no cover — psutil is a backend dependency
+        return ""
+
+    def name_of(p: Any) -> str:
+        n = os.path.basename(p.name() or "")
+        return n[:-4] if n.lower().endswith(".exe") else n
+
+    try:
+        here = psutil.Process(pid)
+        for _ in range(16):  # a chain of shells is short; a loop is never infinite
+            descendants = here.children() if children is None else [psutil.Process(k) for k in children.get(here.pid, ())]
+            kids = [k for k in descendants if name_of(k).lower() not in _HOSTS]
+            if not kids:
+                return name_of(here)
+            here = max(kids, key=lambda k: k.create_time())
+    except (psutil.Error, OSError):
+        return ""
+    return name_of(here)

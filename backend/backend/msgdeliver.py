@@ -1,0 +1,1281 @@
+"""Typing a message into the chat's terminal (tk_c1caab80).
+
+A message waits in the ledger (msgledger.py) until a way takes it. The
+quickest is the chat's own terminal: the capture hook fires only when a
+prompt comes in, so an agent left idle would never hear of it otherwise.
+The server types a short notice there as one prompt that opens with the
+marker, and presses Enter — only when all of this holds:
+
+- the chat has a live terminal in Slightly Parallel's tmux. Claude's meta
+  records the terminal. Codex uses the unique tab proven by the hook's
+  process breadcrumb after the app-server connection fails;
+- the program in front is not a shell (the agent has not quit), and the
+  pane is not in copy mode;
+- the chat is the one running in that pane now (``occupant_why``): the
+  terminal a chat's meta names is only where it was last seen starting, and
+  a terminal is reused — a newer chat started there, or a tool that serves
+  every session from one shared process (Codex's app-server daemon) handed
+  its own terminal to chats that run elsewhere. The hook's breadcrumb (the
+  processes above it at the chat's last prompt) must hold the pane's shell,
+  the program under it must be the same process still, and no newer chat
+  may have prompted from that program since;
+- the tool is one whose input line can be read: Claude Code (``❯`` on a
+  row inside a framed composer) or Codex (``›`` on the last
+  such row, nothing typed under it);
+- the active pane has no unregistered tmux client and its window belongs
+  to this session alone. The operator's SP views and direct SP terminal
+  writes share an input lock with automatic delivery;
+- that input line is empty. A faint placeholder counts as empty. Claude
+  Code also treats whitespace in its framed composer as empty. Ordinary
+  non-space input blocks delivery. Codex keeps its whitespace draft check.
+  Codex must also be idle to receive a notice through its terminal.
+
+When in doubt, nothing is typed. A message that waits is tried again on the
+server's next round (``retry_waiting``) and is handed over by the hook on the
+chat's next prompt, whichever comes first (each takes it once, under the
+ledger's lock).
+
+The Stop hook asks the same check before it blocks a Claude Code Stop
+(``stop_leaves``, ``GET /api/messages/terminal``): where this server types
+into the chat's terminal, now or once the operator's line is empty, the
+message is left for that typed prompt, and Claude Code shows no "Stop hook
+reported a problem" for it (tk_40450bfa).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from . import ultralog
+from . import app_settings, chatstore, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, termlib
+from .file_safety import FileSafetyError, acquire_flock
+from .hookshared import epoch_of, process_started
+
+log = logging.getLogger("sp.messages")
+
+#: Tools whose input line this module can read.
+TOOLS = ("claude-code", "codex")
+_PING_SUBMIT_MARGIN_S = 10
+_PING_SUBMIT_TIMEOUT_S = 1.5
+_RULE = "─"
+_CLAUDE_PROMPT = "❯"
+_INPUT_START_COLUMN = 2  # one cell for the glyph and one for its separator
+_CLAUDE_SUGGESTION = re.compile(r'Try (?:".+"|“.+”)')
+_CODEX_PROMPT = "›"
+_CODEX_COLOR = re.compile(
+    r"\x1b\[(?:[34][0-9]|9[0-7]|10[0-7]|(?:38|48);(?:5;[0-9]+|2;[0-9]+;[0-9]+;[0-9]+))m"
+)
+_CODEX_SHORTCUTS = re.compile(
+    r" {2}(?:\x1b\[1m←\x1b\[0m for agents · )?\x1b\[1m\?\x1b\[0m for shortcuts"
+    r"(?: +⚠ [0-9]+ warnings? · \x1b\[1mf2\x1b\[0m to view)? *"
+)
+_SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
+_OTHER_ESC_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|.)")
+
+
+def _cells(line: str) -> list[tuple[str, bool]]:
+    """A captured row (with tmux's escapes, ``capture-pane -e``) as its
+    visible characters, each with whether it was drawn dim (SGR 2)."""
+    out: list[tuple[str, bool]] = []
+    dim = False
+    i = 0
+    while i < len(line):
+        if line[i] == "\x1b":
+            m = _SGR_RE.match(line, i)
+            if m:
+                params = [p for p in re.split(r"[;:]", m.group(1))] or ["0"]
+                j = 0
+                while j < len(params):
+                    p = params[j]
+                    if p in ("", "0"):
+                        dim = False
+                    elif p == "2":
+                        dim = True
+                    elif p == "22":
+                        dim = False
+                    elif p in ("38", "48", "58"):
+                        # An extended colour: its own arguments follow.
+                        kind = params[j + 1] if j + 1 < len(params) else ""
+                        j += 2 if kind == "5" else 4 if kind == "2" else 1
+                    j += 1
+                i = m.end()
+                continue
+            m = _OTHER_ESC_RE.match(line, i)
+            i = m.end() if m else i + 1
+            continue
+        out.append((line[i], dim))
+        i += 1
+    return out
+
+
+def _text(cells: list[tuple[str, bool]]) -> str:
+    return "".join(c for c, _ in cells)
+
+
+def _blank(ch: str) -> bool:
+    return ch.isspace() or ch == " "
+
+
+def _typed(cells: list[tuple[str, bool]]) -> bool:
+    """Written Codex cells count as a draft unless they contain dim placeholder text."""
+    if not cells:
+        return False
+    return any(not dim for _, dim in cells) or all(_blank(ch) for ch, _ in cells)
+
+
+def _is_rule(cells: list[tuple[str, bool]]) -> bool:
+    """A rule of the input box. Claude Code writes the chat's name into its
+    top rule (``──── name ─``): a row that opens with the rule is one."""
+    return _text(cells).strip().startswith(_RULE * 3)
+
+
+def _after_prompt(cells: list[tuple[str, bool]], glyph: str) -> list[tuple[str, bool]] | None:
+    """The cells after the prompt glyph when the row opens with it (spaces
+    before it allowed), else None."""
+    k = 0
+    while k < len(cells) and _blank(cells[k][0]):
+        k += 1
+    # Codex indents continuation rows. A draft that starts one with › is
+    # text inside the composer, not a new composer.
+    if k >= len(cells) or cells[k][0] != glyph or (k and glyph == _CODEX_PROMPT):
+        return None
+    rest = cells[k + 1:]
+    # The prompt draws its own separator before the editable cells.
+    return rest[1:] if rest and _blank(rest[0][0]) else rest
+
+
+def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
+                 cursor_column: int | None = None) -> bool | None:
+    """True for an empty composer, False for a draft, None when unreadable."""
+    raw_rows = screen.split("\n")
+    rows = [_cells(r) for r in raw_rows]
+    glyph = _CLAUDE_PROMPT if tool == "claude-code" else _CODEX_PROMPT if tool == "codex" else ""
+    if not glyph:
+        return None
+    at = next((i for i in range(len(rows) - 1, -1, -1) if _after_prompt(rows[i], glyph) is not None), None)
+    if at is None or (cursor_row is not None and at != cursor_row):
+        return None
+    rest = _after_prompt(rows[at], glyph) or []
+    if tool == "claude-code":
+        if at == 0 or rows[at][0][0] != glyph or not _is_rule(rows[at - 1]):
+            return None
+        if any(_is_rule(rows[i - 1]) and _after_prompt(rows[i], glyph) is not None for i in range(1, at)):
+            return None
+        # The bottom is a full rule. A draft continuation may itself start
+        # with box-drawing characters, or even include a whole line of them.
+        width = len(_text(rows[at - 1]).strip())
+        bottom = next((i for i in range(len(rows) - 1, at, -1)
+                       if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)), None)
+        if bottom is None:
+            return None
+        # Claude can fill the first row with a contextual suggestion, in
+        # one or more dim runs, while the cursor is at the empty input start.
+        text = _text(rest).strip()
+        if text:
+            if any(not dim and not _blank(ch) for ch, dim in rest):
+                return False
+            if cursor_column is None:
+                if not _CLAUDE_SUGGESTION.fullmatch(text):
+                    return False
+            elif cursor_column != _INPUT_START_COLUMN:
+                return False
+        return all(_blank(ch) for row in rows[at + 1:bottom] for ch, _ in row)
+    # Codex may put a blank row before a later line of the draft. A footer
+    # that the TUI did not draw dim is ambiguous, so we leave it alone.
+    if _text(rest).strip():
+        if (any(not dim and not _blank(ch) for ch, dim in rest)
+                or cursor_column is not None and cursor_column != _INPUT_START_COLUMN):
+            return False
+        # A dim placeholder at the input start can precede a spacer and the
+        # status area. Codex wraps the status across indented rows and can
+        # color the shortcut keys. Keep their bold styling as proof of the
+        # footer. tmux can keep plain padding after the dim hint when a
+        # draft was erased. Multiline input omits the empty placeholder.
+        end = len(rows)
+        while end > at + 1 and not rows[end - 1]:
+            end -= 1
+        if end > at + 2 and not _text(rows[at + 1]).strip():
+            shortcuts = _CODEX_COLOR.sub("", raw_rows[end - 1])
+            status = [_text(row) for row in rows[at + 2:end - 1]]
+            if (_CODEX_SHORTCUTS.fullmatch(shortcuts)
+                    and (not status or " · " in status[0]
+                         and all(row.startswith("  ") and row.strip() for row in status))):
+                return True
+    if _typed(rest):
+        return False
+    for row in rows[at + 1:]:
+        # The dim Codex footer can have an unstyled margin. A row made
+        # only of spaces lacks the footer and may be a draft continuation.
+        visible = next((i for i, (ch, _) in enumerate(row) if not _blank(ch)), None)
+        if _typed(row if visible is None else row[visible:]):
+            return False
+    return True
+
+
+def draft_matches(screen: str, tool: str, row: int, column: int, text: str, *, reject_stash: bool = False) -> bool:
+    """A plain, unwrapped line must equal the operator bytes and have no hidden continuation."""
+    lines = screen.split("\n")
+    if not 0 <= row < len(lines) or column != _INPUT_START_COLUMN + len(text):
+        return False
+    glyph = _CLAUDE_PROMPT if tool == "claude-code" else _CODEX_PROMPT
+    body = _after_prompt(_cells(lines[row]), glyph)
+    if body is None or _text(body).rstrip(" ") != text.rstrip(" ") or any(dim for _, dim in body):
+        return False
+    if reject_stash and "draft stashed" in screen.lower():
+        return False
+    if tool == "claude-code":
+        if row == 0 or row + 1 >= len(lines) or not _is_rule(_cells(lines[row + 1])):
+            return False
+        lines[row] = glyph + " "
+    else:
+        lines[row] = f"{glyph} \x1b[2mAsk Codex to do anything\x1b[0m"
+    return _input_state("\n".join(lines), tool, cursor_row=row, cursor_column=_INPUT_START_COLUMN) is True
+
+
+def _claude_draft_frame(screen: str, column: int, row: int) -> str:
+    """Capture only the composer, relative to its cursor, independent of chat output."""
+    raw = screen.splitlines()
+    rows = [_cells(line) for line in raw]
+    if not 0 < row < len(rows):
+        return ""
+    top = next((i for i in range(row, 0, -1)
+                if _after_prompt(rows[i], _CLAUDE_PROMPT) is not None and _is_rule(rows[i - 1])), None)
+    if top is None:
+        return ""
+    width = len(_text(rows[top - 1]).strip())
+    bottom = next((i for i in range(len(rows) - 1, row, -1)
+                   if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)), None)
+    if bottom is None or _input_state(screen, "claude-code", cursor_row=top, cursor_column=column) is not False:
+        return ""
+    return "\n".join([f"{row - top}:{column}", *(_text(cells) for cells in rows[top:bottom])])
+
+
+def input_empty(screen: str, tool: str, *, cursor_row: int | None = None,
+                cursor_column: int | None = None) -> bool:
+    """An input line is safe to type into only when known empty."""
+    return _input_state(screen, tool, cursor_row=cursor_row, cursor_column=cursor_column) is True
+
+
+# ---------------------------------------------------------------------------
+# The chat's terminal
+# ---------------------------------------------------------------------------
+
+
+def chat_meta(data_root: Path, agent_id: str) -> dict[str, Any] | None:
+    if not msgledger.AGENT_RE.match(agent_id or ""):
+        return None
+    for _project, folder in chatstore.folders_of(data_root, agent_id, has="meta.json"):
+        try:
+            got = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(got, dict):
+            # Present, the meta's project stays as it is (even empty); absent, the folder's.
+            got.setdefault("project", chatstore.project_of(folder, got))
+            return got
+    return None
+
+
+def terminal_of(data_root: Path, agent_id: str) -> str:
+    """The terminal the chat's hook last said it started in (its id), ''
+    when none. Only a claim: several chats can name one terminal (a reused
+    one, a shared Codex daemon), and the page's link (termlib.agent_links)
+    gives it to the one active last (a Codex chat only when occupant_why
+    proves it there). Who is in the pane now is checked against the
+    processes (occupant_why)."""
+    meta = chat_meta(data_root, agent_id) or {}
+    return str(meta.get("terminal") or "")
+
+
+def _client_ids_format(name: str) -> str:
+    # Use client_session, not session_id: a non-attached command client
+    # can inherit the command's session context.
+    return "#{L:#{?#{==:#{client_session}," + name + "},#{client_pid}|,}}"
+
+
+def _pane(data_root: Path, sid: str) -> dict[str, str] | None:
+    name = termlib.PREFIX + sid
+    fields = {
+        "fg": "#{pane_current_command}", "in_mode": "#{pane_in_mode}", "dead": "#{pane_dead}",
+        "pid": "#{pane_pid}", "id": "#{pane_id}", "session": "#{session_id}",
+        "active": "#{pane_active}", "window_active": "#{window_active}",
+        "linked": "#{window_linked}", "attached": "#{session_attached}",
+        "clients": _client_ids_format(name), "cursor_y": "#{cursor_y}", "cursor_x": "#{cursor_x}",
+        "width": "#{pane_width}", "sync": "#{synchronize-panes}", "input_off": "#{pane_input_off}",
+    }
+    got = termlib.tmux_read(data_root, "display-message", "-p", "-t", f"={name}:",
+                            "\t".join(fields.values()))
+    parts = (got.stdout or "").rstrip("\n").split("\t")
+    return dict(zip(fields, parts)) if got.returncode == 0 and len(parts) == len(fields) else None
+
+
+def _clients_owned(data_root: Path, sid: str, pane: dict[str, str]) -> bool:
+    attached, ids = pane["attached"], pane["clients"]
+    if not attached.isdecimal() or not re.fullmatch(r"(?:[0-9]+\|)*", ids):
+        return False
+    pids = {int(pid) for pid in ids.split("|") if pid}
+    if len(pids) != int(attached) or not termlib.owns_clients(data_root, sid, pids):
+        return False
+    if not pids:
+        return True
+    clients = termlib.tmux_read(data_root, "list-clients", "-t", termlib.PREFIX + sid, "-F", "#{client_pid}")
+    listed = (clients.stdout or "").split()
+    return clients.returncode == 0 and set(listed) == {str(pid) for pid in pids}
+
+
+#: A process that started more than this after the breadcrumb was written
+#: is not the one the breadcrumb names (process numbers come back).
+_SAME_PROCESS_S = 2.0
+
+
+_CrumbStamp = tuple[int, int, int, int]
+#: A parsed breadcrumb is used again only when its file was last written this
+#: long before it was read. A file system keeps times in steps (100 ns on
+#: NTFS, 2 s on FAT) and the creation time on Windows does not move: a
+#: rewrite of the same size right after a read can leave the stamp as it was.
+#: A file written more recently is read on every call.
+_CRUMB_SETTLED_S = 2.0
+_crumb_clock = time.time
+#: Each ``.sessions`` folder's parsed breadcrumbs by file path, with the file's
+#: stamp and when it was read.
+_crumb_cache: dict[str, dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]]] = {}
+_crumb_lock = threading.Lock()
+
+
+def _read_breadcrumb(path: str) -> dict[str, Any] | None:
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    try:
+        c = json.loads(text)
+        pids = [int(x) for x in c.get("pids") or []]
+        at = float(c.get("at") or 0)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return {**c, "pids": pids, "at": at} if isinstance(c, dict) and pids and at else None
+
+
+def process_breadcrumbs(data_root: Path) -> list[dict[str, Any]]:
+    """Every chat's own breadcrumb (``.sessions/<folder>/<session>.json``,
+    written by the capture hook on each prompt): its agent, when, and the
+    processes above the hook then, nearest first."""
+    base = os.path.join(data_root, ".sessions")
+    with _crumb_lock:
+        known = _crumb_cache.get(base, {})
+    seen: dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]] = {}
+    out: list[dict[str, Any]] = []
+    try:
+        with os.scandir(base) as listed:
+            folders = [entry.path for entry in listed]
+    except OSError:
+        folders = []
+    for folder in folders:
+        try:
+            with os.scandir(folder) as listed:
+                # pathlib's glob, which read these before, ignores case where the system does.
+                paths = [entry.path for entry in listed if os.path.normcase(entry.name).endswith(".json")]
+        except OSError:  # a file beside the folders, or a folder removed meanwhile
+            continue
+        for path in paths:
+            try:
+                # The stamp and the clock are read before the file: a write
+                # after them is newer than the kept entry and is read again.
+                st = os.stat(path)
+                stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                cached = known.get(path)
+                if (cached is not None and cached[0] == stamp
+                        and st.st_mtime_ns / 1e9 + _CRUMB_SETTLED_S < cached[1]):
+                    read_at, crumb = cached[1], cached[2]
+                else:
+                    read_at = _crumb_clock()
+                    crumb = _read_breadcrumb(path)
+            except OSError:
+                continue
+            seen[path] = (stamp, read_at, crumb)
+            if crumb is not None:
+                # Each caller owns its list: the kept copy is never handed out.
+                out.append({**crumb, "pids": list(crumb["pids"])})
+    with _crumb_lock:
+        _crumb_cache[base] = seen
+    return out
+
+
+def occupant_why(data_root: Path, agent_id: str, pane_pid: int,
+                 crumbs: list[dict[str, Any]] | None = None) -> str:
+    """'' when the chat is the one running in the pane whose shell is
+    ``pane_pid``; else why that cannot be said (nothing is typed then).
+    ``crumbs``: the breadcrumbs already read by a caller asking for
+    several chats at once."""
+    if crumbs is None:
+        crumbs = process_breadcrumbs(data_root)
+    return occupant_from_breadcrumbs(crumbs, agent_id, pane_pid)
+
+
+def occupant_from_breadcrumbs(crumbs: list[dict[str, Any]], agent_id: str, pane_pid: int) -> str:
+    own = [c for c in crumbs if str(c.get("agent_id") or "") == agent_id]
+    if not own:
+        return "no breadcrumb says which processes the chat runs under"
+    mine = max(own, key=lambda c: c["at"])
+    pids, at = mine["pids"], mine["at"]
+    if pane_pid not in pids:
+        return "the chat does not run in this terminal (its hook's processes do not include the pane's shell)"
+    i = pids.index(pane_pid)
+    # The program under the pane's shell the chat ran in at its last prompt
+    # (claude, codex): still that process, or the chat has left the pane.
+    program = pids[i - 1] if i else pane_pid
+    for pid in {pane_pid, program}:
+        started = process_started(pid)
+        if started is None or started > at + _SAME_PROCESS_S:
+            return "the program the chat ran in has quit; the terminal may hold another chat now"
+    # One program, two chats: a /clear or a resume inside it. The newer one
+    # prompted from that same process, at the same depth (a helper the chat
+    # started sits deeper and is no rival).
+    depth = i - 1 if i else i
+    for c in crumbs:
+        if c is mine or str(c.get("agent_id") or "") == agent_id or c["at"] <= at:
+            continue
+        if len(c["pids"]) > depth and c["pids"][depth] == program:
+            return f"a newer chat ({c.get('agent_id') or '?'}) has prompted in that program since"
+    return ""
+
+
+def _codex_terminal(data_root: Path, agent: str) -> str:
+    """A conflicting or missing process breadcrumb cannot select a tab."""
+    panes = termlib.tmux_panes(data_root)
+    crumbs = process_breadcrumbs(data_root) if panes else []
+    matches = []
+    for sid, pane in panes.items():
+        pid = pane["pid"]
+        if not pane["dead"] and pid.isdecimal() and not occupant_from_breadcrumbs(crumbs, agent, int(pid)):
+            row = termlib.get(data_root, sid)
+            if row is not None and row.get("backend") == "tmux":
+                matches.append(sid)
+    return matches[0] if len(matches) == 1 else ""
+
+
+#: Why nothing is typed now that passes: the server's next round types it.
+WHY_INPUT = "the input line is not empty"
+WHY_BUSY = "terminal input is busy"
+WHY_UNREADABLE_INPUT = "the input line cannot be read"
+WHY_STARTUP = "the agent is waiting for an answer to its startup question"
+WHY_COPY_MODE = "the terminal is in copy mode"
+WHY_FOREIGN = "terminal input is not controlled by Slightly Parallel"
+WHY_NO_TERMINAL = "the chat has no live terminal in Slightly Parallel"
+WHY_WORKING = "the agent is working or is a helper"
+_PASSING = (WHY_INPUT, WHY_COPY_MODE, WHY_BUSY)
+
+
+def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
+           columns: int = 0, terminal_sid: str = "", recording: bool = False,
+           draft_text: str | None = None, reject_stash: bool = False,
+           draft_probe: bool = False) -> tuple[str, dict[str, str] | None, str]:
+    if termlib.tmux_path() is None:
+        return "", None, "no tmux"
+    meta = chat_meta(data_root, agent_id)
+    if meta is None:
+        return "", None, "no such chat"
+    tool = str(meta.get("tool") or "")
+    if terminal_sid and tool != "codex":
+        return "", None, WHY_NO_TERMINAL
+    if idle_only and (meta.get("pending_turn") is not None or meta.get("helper")):
+        return "", None, WHY_WORKING
+    if idle_only and tool == "codex" and not meta.get("prompt_hook"):
+        return "", None, WHY_UNREADABLE_INPUT
+    if tool not in TOOLS:
+        return "", None, f"the chat's tool ({tool or 'unknown'}) has no input line this server can read"
+    sid = terminal_sid or str(meta.get("terminal") or "")
+    row = termlib.get(data_root, sid) if sid else None
+    if row is None or row.get("backend") != "tmux":
+        return "", None, WHY_NO_TERMINAL
+    pane = _pane(data_root, sid)
+    if pane is None or pane["dead"] != "0":
+        return sid, None, "the terminal is gone"
+    name = pane["fg"].split("/")[-1].lstrip("-")
+    if not name or name in termlib.SHELLS:
+        return sid, None, "a shell is in front: the agent is not running there"
+    if not pane["pid"].isdecimal():
+        return sid, None, "the pane's process cannot be read"
+    why = occupant_why(data_root, agent_id, int(pane["pid"]))
+    if why:
+        return sid, None, why
+    if not (re.fullmatch(r"%[0-9]+", pane["id"]) and re.fullmatch(r"\$[0-9]+", pane["session"])
+            and re.fullmatch(r"[A-Za-z0-9_./:+-]+", pane["fg"])):
+        return sid, None, WHY_FOREIGN
+    if pane["active"] != "1" or pane["window_active"] != "1":
+        return sid, None, WHY_FOREIGN
+    if (not all(re.fullmatch(r"[0-9]+", pane[k]) for k in ("cursor_x", "cursor_y", "width"))
+            or int(pane["width"]) <= int(pane["cursor_x"]) or int(pane["width"]) < columns):
+        return sid, None, WHY_UNREADABLE_INPUT
+    if pane["linked"] != "0" or not _clients_owned(data_root, sid, pane):
+        return sid, None, WHY_FOREIGN
+    if pane["sync"] != "0":
+        return sid, None, "the terminal has synchronized panes"
+    if pane["input_off"] != "0":
+        return sid, None, "the pane does not accept input"
+    if pane["in_mode"] == "1":
+        return sid, None, WHY_COPY_MODE
+    if pane["in_mode"] != "0":
+        return sid, None, WHY_FOREIGN
+    if not recording and termlib.operator_editing(data_root, sid):
+        return sid, None, WHY_BUSY
+    # -J joins wrapped rows and keeps trailing spaces for Codex's draft check.
+    screen = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"])
+    display = screen.stdout or ""
+    if idle_only and any("esc to interrupt" in _text(_cells(line)).lower() for line in display.split("\n")):
+        return sid, None, WHY_WORKING
+    column = int(pane["cursor_x"])
+    if draft_text is not None:
+        physical = termlib.tmux_read(data_root, "capture-pane", "-pe", "-t", pane["id"])
+        y = int(pane["cursor_y"])
+        frame = (physical.stdout or "").rstrip("\n")
+        if (physical.returncode or column + 1 >= int(pane["width"])
+                or not draft_matches(frame, tool, y, column, draft_text, reject_stash=reject_stash)):
+            return sid, None, WHY_INPUT
+        return sid, {**pane, "draft_row": frame.split("\n")[y]}, ""
+    state = _input_state(display, tool, cursor_column=column) if screen.returncode == 0 else None
+    if draft_probe:
+        if tool == "claude-code":
+            physical = termlib.tmux_read(data_root, "capture-pane", "-pe", "-t", pane["id"])
+            composer = _claude_draft_frame(physical.stdout or "", int(pane["cursor_x"]), int(pane["cursor_y"]))
+            return (sid, {**pane, "draft_row": composer}, "") if composer and not physical.returncode else (sid, None, WHY_INPUT)
+        if state is not False:
+            return sid, None, WHY_INPUT
+        rows = display.split("\n")
+        top = next((i for i in range(len(rows) - 1, -1, -1)
+                    if _after_prompt(_cells(rows[i]), _CODEX_PROMPT) is not None), None)
+        if top is None:
+            return sid, None, WHY_UNREADABLE_INPUT
+        return sid, {**pane, "draft_row": "\n".join(rows[top:])}, ""
+    if state is True and tool == "claude-code":
+        # Count joined rows from the physical cursor to the bottom. Wrapped
+        # history or frame rules above the cursor can shift its joined index.
+        cursor = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"], "-S", pane["cursor_y"])
+        tail = (cursor.stdout or "").split("\n")
+        first = _cells(tail[0])
+        at = display.count("\n") + 1 - len(tail)
+        if (cursor.returncode != 0 or not first or first[0][0] != _CLAUDE_PROMPT
+                or _input_state(display, tool, cursor_row=at, cursor_column=column) is not True):
+            state = None
+    elif state is True and idle_only and tool == "codex":
+        # The joined screen above can contain wrapped history. Verify the
+        # actual cursor row independently of the logical capture indices.
+        y = pane["cursor_y"]
+        cursor = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"], "-S", y)
+        if (cursor.returncode != 0
+                or _input_state(cursor.stdout or "", tool, cursor_row=0, cursor_column=column) is not True):
+            state = None
+    if state is None:
+        return sid, None, WHY_UNREADABLE_INPUT
+    return (sid, pane, "") if state else (sid, None, WHY_INPUT)
+
+
+def check(data_root: Path, agent_id: str) -> tuple[str, str]:
+    """The chat's terminal and why automatic typing must defer, if anything."""
+    sid, _, why = _check(data_root, agent_id)
+    return sid, why
+
+
+def stop_leaves(data_root: Path, agent_id: str) -> tuple[str, str]:
+    """(terminal id, why not) for leaving this chat's waiting messages to
+    its terminal instead of a Stop hook's block: why is '' when this server
+    types them there, now or on a later round. Drafts, recent input and copy
+    mode delay it. Every other reason the terminal is
+    refused (no live terminal, another chat in the pane, a shell in front)
+    keeps the block."""
+    if not msgledger.AGENT_RE.match(agent_id or "") or agent_id.startswith("codex-"):
+        # This is the Claude Stop hook's blocking-delivery path.
+        return "", "not a chat whose terminal this server types into"
+    if msgledger.stop_needs_wake(data_root, agent_id):
+        return "", "a waiting message cannot be retried in the terminal"
+    try:
+        sid, why = check(data_root, agent_id)
+    except termlib.TmuxError as exc:
+        return "", str(exc)
+    return sid, "" if why in _PASSING else why
+
+
+def _submit(data_root: Path, sid: str, pane: dict[str, str], buf: str, *,
+            deadline: int | None = None) -> bool | None:
+    """True if submitted, False if tmux refused before writing, else uncertain."""
+    target = pane["id"]
+    return _guarded_pane_action(data_root, sid, pane, f"paste-buffer -p -d -b {buf} -t {target} ; send-keys -t {target} Enter",
+                                deadline=deadline)
+
+
+def _guarded_pane_action(data_root: Path, sid: str, pane: dict[str, str], action: str, *,
+                         deadline: int | None = None) -> bool | None:
+    target = pane["id"]
+    # An immediate format test and synchronous command list in tmux. Native
+    # client changes and selection changes cannot get between paste and Enter.
+    guards = {
+        "#{session_id}": pane["session"], "#{pane_pid}": pane["pid"],
+        "#{pane_current_command}": pane["fg"], "#{window_active}": "1", "#{pane_active}": "1",
+        "#{window_linked}": "0", "#{pane_dead}": "0", "#{pane_in_mode}": "0", "#{synchronize-panes}": "0", "#{pane_input_off}": "0",
+        "#{cursor_y}": pane["cursor_y"], "#{cursor_x}": pane["cursor_x"], "#{pane_width}": pane["width"],
+        "#{session_attached}": pane["attached"], _client_ids_format(termlib.PREFIX + sid): pane["clients"],
+    }
+    condition = "1"
+    options = {}
+    if deadline is not None:
+        # Killing the tmux client does not cancel a command already queued by
+        # the server. Have the server check the deadline before pasting too.
+        epoch = "#{T:#{l:%s}}"
+        condition = f"#{{&&:#{{m/r:^[0-9]+$,{epoch}}},#{{e|<|:{epoch},{deadline}}}}}"
+        options["timeout"] = _PING_SUBMIT_TIMEOUT_S
+    for key, value in guards.items():
+        condition = f"#{{&&:{condition},#{{==:{key},{value}}}}}"
+    out = termlib.tmux(data_root, "if-shell", "-F", "-t", target, condition,
+                       f"{action} ; display-message -p sent", "display-message -p deferred", **options)
+    if out.returncode != 0:
+        return None
+    result = (out.stdout or "").strip()
+    return {"sent": True, "deferred": False}.get(result)
+
+
+def _submit_checked(data_root: Path, sid: str, pinned: dict[str, str], agent: str, buf: str, *,
+                    idle_only: bool = False, columns: int = 0,
+                    submit: Callable[[dict[str, str]], bool | None] | None = None) -> tuple[bool | None, str]:
+    # A message fallback pins the tab found by process proof. Keep-alive
+    # already selected its tab through its own idle-only check.
+    codex_fallback = not idle_only and agent.startswith("codex-")
+    current, pane, why = _check(data_root, agent, idle_only=idle_only or codex_fallback, columns=columns,
+                              terminal_sid=sid if codex_fallback else "")
+    if current != sid or pane is None or any(pane[k] != pinned[k] for k in ("id", "session", "pid")):
+        return False, why if current == sid else ""
+    try:
+        with acquire_flock(termlib.input_lock(data_root, sid), timeout_s=0):
+            if termlib.operator_editing(data_root, sid):
+                return False, WHY_BUSY
+            result = _submit(data_root, sid, pane, buf) if submit is None else submit(pane)
+            return result, ""
+    except FileSafetyError:
+        return False, WHY_BUSY
+
+
+def _type(data_root: Path, sid: str, pinned: dict[str, str], row: dict[str, str]) -> tuple[bool | None, str]:
+    buf = "sp-" + row["id"]
+    if termlib.tmux(data_root, "load-buffer", "-b", buf, "-", input=msgledger.terminal_text(row)).returncode != 0:
+        return False, ""
+    sent = None
+    try:
+        if not msgledger.begin_terminal(data_root, row["id"]):
+            return False, ""
+        sent, why = _submit_checked(data_root, sid, pinned, row["to_agent"], buf)
+        return sent, why
+    finally:
+        if sent is not True:
+            termlib.tmux(data_root, "delete-buffer", "-b", buf)
+
+
+def try_terminal(data_root: Path, msg_id: str) -> tuple[bool, str]:
+    """Type one waiting message into its chat's terminal, when that is safe.
+    (typed, why not)."""
+    row = msgledger.find(data_root, msg_id)
+    if row is None:
+        return False, "no such message"
+    if row["delivered_via"]:
+        return False, f"already delivered ({row['delivered_via']})"
+    if row["codex_thread"]:
+        return False, codexdelivery.AWAITING_CONFIRMATION
+    if row["strayed"]:
+        return False, "typed once into a terminal another chat held: its own chat's next prompt or inbox takes it"
+    agent = row["to_agent"]
+    sid = row["terminal_sid"] or (
+        _codex_terminal(data_root, agent) if agent.startswith("codex-") else terminal_of(data_root, agent)
+    )
+    if not re.fullmatch(r"t[0-9a-f]{8}", sid):
+        return False, WHY_NO_TERMINAL
+    try:
+        with acquire_flock(termlib.delivery_lock(data_root, sid), timeout_s=0):
+            return _try_in_pane(data_root, sid, msg_id)
+    except FileSafetyError:
+        return False, WHY_BUSY
+
+
+_DRAFT_REDRAW_WAIT_S = 0.04
+_DRAFT_REDRAW_ATTEMPTS = 25
+
+
+def _draft_check(root: Path, sid: str, agent: str, **kwargs: Any) -> dict[str, str] | None:
+    current, pane, _ = _check(root, agent, idle_only=True, terminal_sid=sid if agent.startswith("codex-") else "", **kwargs)
+    return pane if current == sid else None
+
+
+def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None, draftdelivery.Candidate | None]:
+    if agent.startswith("codex-"):
+        return _move_editor_draft(root, sid, agent)
+    if (pane := _draft_check(root, sid, agent, draft_probe=True)) and _draft_connection(root, sid, agent, pane):
+        return _move_editor_draft(root, sid, agent)
+    candidate = draftdelivery.candidate_for(root, sid, agent)
+    if candidate is None:
+        return None, None
+    try:
+        with acquire_flock(termlib.input_lock(root, sid), timeout_s=0):
+            if draftdelivery.saved(root, sid):
+                return None, None
+            pane = _draft_check(root, sid, agent, draft_text=candidate.text, reject_stash=True)
+            wait = int(app_settings.load(root)["agent.draft_idle_seconds"])
+            if (pane is None or candidate.pane != draftdelivery.pane_identity(pane)
+                    or not draftdelivery.observe(root, sid, candidate, pane, wait)):
+                return None, None
+            draftdelivery.save(root, sid, candidate, pane)
+            fresh = _draft_check(root, sid, agent, draft_text=candidate.text, reject_stash=True)
+            if (fresh != pane or termlib.operator_editing(root, sid)
+                    or termlib.operator_revision(root, sid) != candidate.revision):
+                draftdelivery.forget(root, sid)
+                return None, None
+            moved = _guarded_pane_action(root, sid, pane, f"send-keys -t {pane['id']} C-s")
+            if moved is False:
+                draftdelivery.discard_saved(root, sid)
+            if moved is not True:
+                return None, None
+            for _ in range(_DRAFT_REDRAW_ATTEMPTS):
+                if termlib.operator_revision(root, sid) != candidate.revision or termlib.operator_editing(root, sid):
+                    break
+                empty = _draft_check(root, sid, agent)
+                if empty and draftdelivery.pane_identity(empty) == candidate.pane and _claude_stash_present(root, empty) is True:
+                    return empty, candidate
+                time.sleep(_DRAFT_REDRAW_WAIT_S)
+    except (OSError, ValueError, termlib.TmuxError):
+        log.warning("could not move the saved terminal draft in %s", sid)
+    return None, None
+
+
+def _draft_connection(root: Path, sid: str, agent: str, pane: dict[str, str]) -> tuple[Path, str] | None:
+    crumbs = process_breadcrumbs(root)
+    pane_pid = int(pane["pid"])
+    if occupant_from_breadcrumbs(crumbs, agent, pane_pid):
+        return None
+    latest = max((c for c in crumbs if c.get("agent_id") == agent), key=lambda c: c["at"])
+    ancestry = latest["pids"]
+    for pid in ancestry[:ancestry.index(pane_pid)] or [pane_pid]:
+        if connection := drafteditor.connection(root, sid, pid):
+            return connection
+    return None
+
+
+def _move_editor_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None, draftdelivery.Candidate | None]:
+    try:
+        with acquire_flock(termlib.input_lock(root, sid), timeout_s=0):
+            if draftdelivery.saved(root, sid):
+                return None, None
+            pane = _draft_check(root, sid, agent, draft_probe=True)
+            if pane is None or (connection := _draft_connection(root, sid, agent, pane)) is None:
+                return None, None
+            revision = termlib.operator_revision(root, sid)
+            identity = draftdelivery.pane_identity(pane)
+            wait = int(app_settings.load(root)["agent.draft_idle_seconds"])
+            if not draftdelivery.observe_editor(root, sid, revision, pane, wait):
+                return None, None
+            if (_draft_check(root, sid, agent, draft_probe=True) != pane
+                    or termlib.operator_revision(root, sid) != revision):
+                return None, None
+            native = agent.startswith("cc-")
+            if native and _claude_stash_present(root, pane) is not False:
+                return None, None
+            candidate = None
+
+            def accept(text: str) -> bool:
+                nonlocal candidate
+                if termlib.operator_editing(root, sid) or termlib.operator_revision(root, sid) != revision:
+                    return False
+                current = _pane(root, sid)
+                if current is None or draftdelivery.pane_identity(current) != identity:
+                    return False
+                if not text:
+                    return False
+                tool = "claude-code" if native else "codex"
+                candidate = draftdelivery.Candidate(agent, tool, identity, revision, text, 0)
+                draftdelivery.save(root, sid, candidate, pane, frame=pane["draft_row"] if native else "")
+                return termlib.operator_revision(root, sid) == revision and not termlib.operator_editing(root, sid)
+
+            if not drafteditor.transfer(*connection, "verify" if native else "stash", "",
+                                        lambda: _draft_editor_key(root, sid, pane), accept,
+                                        publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant)):
+                return None, None
+            if native and not _stash_exported_claude(root, sid, agent, pane, revision):
+                return None, None
+            for _ in range(_DRAFT_REDRAW_ATTEMPTS):
+                if termlib.operator_revision(root, sid) != revision:
+                    break
+                empty = _draft_check(root, sid, agent)
+                if (empty and draftdelivery.pane_identity(empty) == identity
+                        and (not native or _claude_stash_present(root, empty) is True)):
+                    return empty, candidate
+                time.sleep(_DRAFT_REDRAW_WAIT_S)
+    except (OSError, ValueError, termlib.TmuxError):
+        log.warning("could not move the saved terminal draft in %s", sid)
+    return None, None
+
+
+def _claude_stash_present(root: Path, pane: dict[str, str]) -> bool | None:
+    frame = termlib.tmux_read(root, "capture-pane", "-p", "-t", pane["id"])
+    if frame.returncode or not frame.stdout:
+        return None
+    return "draft stashed" in frame.stdout.lower()
+
+
+def _stash_exported_claude(root: Path, sid: str, agent: str, before: dict[str, str], revision: int) -> bool:
+    for _ in range(_DRAFT_REDRAW_ATTEMPTS):
+        if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
+            return False
+        current = _draft_check(root, sid, agent, draft_probe=True)
+        if (current and draftdelivery.pane_identity(current) == draftdelivery.pane_identity(before)
+                and current["draft_row"] == before["draft_row"] and _claude_stash_present(root, current) is False):
+            return _guarded_pane_action(root, sid, current, f"send-keys -t {current['id']} C-s") is True
+        time.sleep(_DRAFT_REDRAW_WAIT_S)
+    return False
+
+
+def _draft_editor_key(root: Path, sid: str, pane: dict[str, str]) -> bool | None:
+    if termlib.operator_editing(root, sid):
+        return False
+    return _guarded_pane_action(root, sid, pane, f"send-keys -t {pane['id']} C-g")
+
+
+def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRestore | None = None) -> bool:
+    """Recover into a proved empty editor, leaving the saved copy on any ambiguity."""
+    try:
+        with acquire_flock(termlib.input_lock(root, sid), timeout_s=0):
+            record = draftdelivery.saved(root, sid)
+            if not record:
+                draftdelivery.manual(root, sid)
+                return False
+            agent, text = str(record.get("agent_id") or ""), record["text"]
+            revision = termlib.operator_revision(root, sid)
+            if automatic is not None and automatic.revision != revision:
+                draftdelivery.manual(root, sid)
+                return False
+            codex = record.get("tool") == "codex"
+            if codex and automatic is not None and automatic.verifying:
+                if _verify_codex_draft(root, sid, agent, automatic.pane, text, revision):
+                    draftdelivery.forget(root, sid)
+                    return True
+                if time.monotonic() >= automatic.settle_until:
+                    draftdelivery.manual(root, sid)
+                return False
+            if automatic is not None and record.get("frame"):
+                restored = _draft_check(root, sid, agent, draft_probe=True)
+                if (restored and draftdelivery.pane_identity(restored) == automatic.pane
+                        and restored["draft_row"] == record["frame"] and _claude_stash_present(root, restored) is False):
+                    draftdelivery.forget(root, sid)
+                    return True
+                if automatic.verifying:
+                    if time.monotonic() >= automatic.settle_until:
+                        draftdelivery.manual(root, sid)
+                    return False
+            current, pane, why = _check(root, agent, idle_only=True, terminal_sid=sid if agent.startswith("codex-") else "")
+            if pane is None or current != sid:
+                if automatic is not None:
+                    mapped = _pane(root, sid)
+                    meta = chat_meta(root, agent) or {}
+                    same_pane = mapped is not None and draftdelivery.pane_identity(mapped) == automatic.pane
+                    settling = why in (WHY_INPUT, WHY_UNREADABLE_INPUT) and time.monotonic() < automatic.settle_until
+                    busy = why in (WHY_WORKING, WHY_BUSY) or meta.get("pending_turn") is not None
+                    if not (same_pane and (busy or settling)):
+                        draftdelivery.manual(root, sid)
+                return False
+            identity = draftdelivery.pane_identity(pane)
+            if automatic is not None and identity != automatic.pane:
+                draftdelivery.manual(root, sid)
+                return False
+            if codex:
+                restored = _restore_codex_draft(root, sid, agent, pane, text, revision)
+                if restored is True:
+                    if _verify_codex_draft(root, sid, agent, identity, text, revision, attempts=_DRAFT_REDRAW_ATTEMPTS):
+                        draftdelivery.forget(root, sid)
+                        return True
+                    if automatic is not None:
+                        # A confirmation on a later frame cannot insert the draft again.
+                        draftdelivery.verify_when_ready(root, sid, automatic)
+                        return False
+                if restored is False or automatic is None or time.monotonic() >= automatic.settle_until:
+                    draftdelivery.manual(root, sid)
+                return False
+            target = pane["id"]
+            stash = _claude_stash_present(root, pane)
+            if stash is None:
+                if automatic is None or time.monotonic() >= automatic.settle_until:
+                    draftdelivery.manual(root, sid)
+                return False
+            native = stash and record.get("tool") == "claude-code" and list(identity) == record.get("pane")
+            if stash and not native:
+                draftdelivery.manual(root, sid)
+                return False
+            buf = f"sp-draft-{sid}"
+            if native:
+                action = f"send-keys -t {target} C-s"
+            else:
+                if termlib.tmux(root, "load-buffer", "-b", buf, "-", input=text).returncode != 0:
+                    draftdelivery.manual(root, sid)
+                    return False
+                action = f"paste-buffer -p -d -b {buf} -t {target}"
+            try:
+                if (_draft_check(root, sid, agent) != pane or termlib.operator_editing(root, sid)
+                        or termlib.operator_revision(root, sid) != revision):
+                    draftdelivery.manual(root, sid)
+                    return False
+                if _guarded_pane_action(root, sid, pane, action) is not True:
+                    draftdelivery.manual(root, sid)
+                    return False
+                if native and record.get("frame") and automatic is not None:
+                    draftdelivery.verify_when_ready(root, sid, automatic)
+                    return False
+                for _ in range(_DRAFT_REDRAW_ATTEMPTS):
+                    if termlib.operator_revision(root, sid) != revision:
+                        break
+                    frame = record.get("frame")
+                    verified = (_draft_check(root, sid, agent, draft_probe=True) if frame
+                                else _draft_check(root, sid, agent, draft_text=text))
+                    if (verified and draftdelivery.pane_identity(verified) == identity
+                            and (not frame or verified["draft_row"] == frame)
+                            and _claude_stash_present(root, verified) is False):
+                        draftdelivery.forget(root, sid)
+                        return True
+                    time.sleep(_DRAFT_REDRAW_WAIT_S)
+            finally:
+                if not native:
+                    termlib.tmux(root, "delete-buffer", "-b", buf)
+            draftdelivery.manual(root, sid)
+    except FileSafetyError:
+        return False
+    except (OSError, ValueError, termlib.TmuxError):
+        draftdelivery.manual(root, sid)
+        log.warning("could not restore the saved terminal draft in %s", sid)
+    return False
+
+
+def restore_saved_draft(root: Path, sid: str) -> bool:
+    try:
+        with acquire_flock(termlib.delivery_lock(root, sid), timeout_s=0):
+            return restore_draft(root, sid)
+    except FileSafetyError:
+        return False
+
+
+def _restore_codex_draft(root: Path, sid: str, agent: str, pane: dict[str, str], text: str, revision: int) -> bool | None:
+    connection = _draft_connection(root, sid, agent, pane)
+    if connection is None:
+        return False
+    if _draft_check(root, sid, agent) != pane:
+        return None
+
+    def unchanged() -> bool:
+        return termlib.operator_revision(root, sid) == revision and not termlib.operator_editing(root, sid)
+
+    def accept(before: str) -> bool:
+        return not before and unchanged()
+
+    if text.rstrip() == text:
+        restored = drafteditor.transfer(
+            *connection, "restore", text, lambda: _draft_editor_key(root, sid, pane), accept,
+            publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
+        )
+    else:
+        # The external editor import trims trailing whitespace. Bracketed
+        # paste can preserve it, and the editor then exports it for comparison.
+        buf = f"sp-draft-{sid}"
+        target = pane["id"]
+        if termlib.tmux(root, "load-buffer", "-b", buf, "-", input=text).returncode != 0:
+            return False
+        try:
+            if not unchanged() or _draft_check(root, sid, agent) != pane:
+                return None
+            restored = _guarded_pane_action(root, sid, pane, f"paste-buffer -p -d -b {buf} -t {target}")
+            if restored is False:
+                return None
+        finally:
+            termlib.tmux(root, "delete-buffer", "-b", buf)
+    return restored is True
+
+
+def _verify_codex_draft(root: Path, sid: str, agent: str, identity: tuple[str, ...], text: str, revision: int, *,
+                        attempts: int = 1) -> bool:
+    def unchanged() -> bool:
+        return termlib.operator_revision(root, sid) == revision and not termlib.operator_editing(root, sid)
+
+    for attempt in range(attempts):
+        if not unchanged():
+            return False
+        current = _draft_check(root, sid, agent, draft_probe=True)
+        if current and draftdelivery.pane_identity(current) == identity:
+            connection = _draft_connection(root, sid, agent, current)
+            return connection is not None and drafteditor.transfer(
+                *connection, "verify", "", lambda pinned=current: _draft_editor_key(root, sid, pinned),
+                lambda before: before == text and unchanged(),
+                publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
+            )
+        if attempt + 1 < attempts:
+            time.sleep(_DRAFT_REDRAW_WAIT_S)
+    return False
+
+
+def _try_in_pane(data_root: Path, sid: str, msg_id: str) -> tuple[bool, str]:
+    row = msgledger.find(data_root, msg_id)
+    if row is None or row["delivered_via"]:
+        return False, "taken by another way meanwhile"
+    if row["codex_thread"]:
+        return False, codexdelivery.AWAITING_CONFIRMATION
+    if row["terminal_sid"] == sid:
+        # We hold the pane lock, so its previous sender is gone. The claim
+        # itself tells us whether we can retry or may still see a prompt.
+        msgledger.finish_terminal(data_root, msg_id)
+        row = msgledger.find(data_root, msg_id)
+        if row is None or row["delivered_via"] or not msgledger.retryable(row):
+            return False, "the earlier terminal send may have landed; the inbox or next prompt takes it"
+    if row["terminal_state"]:
+        return False, "this message already has a terminal send"
+    agent = row["to_agent"]
+    codex = agent.startswith("codex-")
+    current, pane, why = _check(data_root, agent, idle_only=codex, terminal_sid=sid if codex else "")
+    moved = None
+    if current == sid and pane is None and why == WHY_INPUT:
+        pane, moved = _move_draft(data_root, sid, agent)
+    if pane is None:
+        return False, why
+    if current != sid:
+        return False, "the chat's terminal changed"
+    try:
+        claimed = msgledger.claim_terminal(data_root, msg_id, sid)
+        if claimed is None:
+            return False, "taken by another way meanwhile"
+        try:
+            ok, why = _type(data_root, sid, pane, claimed)
+        except termlib.TmuxError as exc:
+            ok, why = None, str(exc)
+        msgledger.finish_terminal(data_root, msg_id, sent=ok is True, untouched=ok is False)
+    finally:
+        if moved is not None:
+            draftdelivery.keep_for_automatic_restore(data_root, sid, moved)
+    if ok is True:
+        return True, ""
+    if ok is False:
+        return False, why or "the pane or its input changed before submission"
+    return False, why or "tmux did not confirm the submission"
+
+
+def try_delivery(data_root: Path, msg_id: str) -> tuple[bool, str]:
+    if not ultralog.enabled():
+        return _try_delivery(data_root, msg_id)
+    started = time.perf_counter()
+    reason = "error"
+    ok = False
+    seen: dict[str, str] = {}
+    try:
+        ok, why = _try_delivery(data_root, msg_id, seen)
+        # The reason as the recipient's own kind of chat names it: a Claude
+        # Code chat's refusals are not a Codex thread's.
+        reason = "sent" if ok else waiting_reason(seen.get("agent", ""), why)
+    finally:
+        ultralog.emit("delivery", ms=ultralog.elapsed(started), delivered=ok, reason=reason)
+    return ok, why
+
+
+def _try_delivery(data_root: Path, msg_id: str, seen: dict[str, str] | None = None) -> tuple[bool, str]:
+    row = msgledger.find(data_root, msg_id)
+    if row is not None and seen is not None:
+        seen["agent"] = row["to_agent"]
+    if row and not any(row[key] for key in ("delivered_via", "terminal_state", "codex_thread", "strayed")):
+        if termlib.startup_for_agent(data_root, row["to_agent"]):
+            return False, WHY_STARTUP
+    if not row or not row["to_agent"].startswith("codex-") or row["terminal_state"]:
+        return try_terminal(data_root, msg_id)
+    if row["delivered_via"]:
+        return False, "already delivered"
+    try:
+        return codexdelivery.try_delivery(data_root, row, chat_meta(data_root, row["to_agent"]) or {})
+    except codexdelivery.SocketUnavailable:
+        sent, why = try_terminal(data_root, msg_id)
+        return (False, codexdelivery.SOCKET_UNAVAILABLE) if why == WHY_NO_TERMINAL else (sent, why)
+
+
+def waiting_reason(agent: str, why: str) -> str:
+    """Translate a transport outcome into a public reason, without raw errors."""
+    if agent.startswith("codex-"):
+        if why == codexdelivery.AWAITING_CONFIRMATION:
+            return "confirm"
+        if why in ("unknown Codex thread", "unverified Codex thread", "thread absent or ambiguous"):
+            return "codex_thread"
+        if why == codexdelivery.SOCKET_UNAVAILABLE:
+            return "codex_offline"
+    if why == WHY_INPUT:
+        return "draft"
+    if why == WHY_STARTUP:
+        return "startup"
+    if why == WHY_UNREADABLE_INPUT:
+        return "unreadable"
+    if why == WHY_COPY_MODE:
+        return "copy"
+    if why in (WHY_WORKING, WHY_BUSY, "the pane or its input changed before submission", "the chat's terminal changed"):
+        return "busy"
+    if why in ("no tmux", "no such chat", WHY_NO_TERMINAL,
+               "the terminal is gone", "a shell is in front: the agent is not running there"):
+        return "terminal"
+    if why == WHY_FOREIGN or not agent.startswith("codex-"):
+        return "unsafe"
+    return "codex"
+
+
+def track_waiting(data_root: Path, reasons: dict[str, str]) -> None:
+    try:
+        msgledger.remember_waiting(data_root, reasons)
+    except Exception:  # noqa: BLE001 — a failed status write leaves delivery intact
+        log.exception("waiting message reasons not recorded")
+
+
+_last_seen: dict[str, tuple[float, int, bool]] = {}
+
+
+@ultralog.measured("loop", "retry_messages")
+def retry_waiting(data_root: Path) -> int:
+    """One round of the server's loop: each waiting message tried in its
+    terminal. Nothing read past a stat when the ledger has not changed since
+    a round that found nothing waiting."""
+    for sid, automatic in draftdelivery.awaiting_automatic_restore(data_root):
+        try:
+            with acquire_flock(termlib.delivery_lock(data_root, sid), timeout_s=0):
+                restore_draft(data_root, sid, automatic=automatic)
+        except FileSafetyError:
+            continue
+    path = msgledger.ledger_path(data_root)
+    try:
+        st = path.stat()
+    except OSError:
+        return 0
+    key = str(path)
+    seen = _last_seen.get(key)
+    if seen is not None and seen[0] == st.st_mtime and seen[1] == st.st_size and not seen[2]:
+        return 0
+    rows = msgledger.waiting(data_root)
+    typed = 0
+    reasons: dict[str, str] = {}
+    for r in rows:
+        try:
+            ok, why = try_delivery(data_root, r["id"])
+        except Exception:  # noqa: BLE001 — one message must not stop the round
+            log.exception("message %s not typed", r["id"])
+            ok, why = False, ""
+        typed += ok
+        if not ok:
+            code = waiting_reason(r["to_agent"], why)
+            if r["wait_reason"] != code:
+                reasons[r["id"]] = code
+    track_waiting(data_root, reasons)
+    # Cache the snapshot we inspected. A concurrent arrival after waiting()
+    # must be picked up next round, even when all earlier rows were delivered.
+    _last_seen[key] = (st.st_mtime, st.st_size, len(rows) > typed)
+    return typed
+
+
+def _idle_since(root: Path, agent: str) -> float | None:
+    meta = chat_meta(root, agent) or {}
+    if not meta.get("message_count") or meta.get("pending_turn") is not None or meta.get("helper"):
+        return None
+    return epoch_of(meta.get("last_answer_at", meta.get("last_active")))
+
+
+def _quiet_at(quiet_hours: str, now: datetime) -> bool:
+    if not quiet_hours:
+        return False
+    start, end = quiet_hours.split("-")
+    local = now.strftime("%H:%M")
+    return start <= local < end if start <= end else local >= start or local < end
+
+
+def _ping_one(root: Path, path: Path, clock: Callable[[], datetime], seconds: int) -> bool:
+    agent = path.stem
+    now = clock().timestamp()
+    state = pingstate.read(path)
+    if not pingstate.due(state, now, seconds):
+        return False
+    ended = _idle_since(root, agent)
+    if ended is None or now - ended < seconds:
+        return False
+    sid = terminal_of(root, agent)
+    if not re.fullmatch(r"t[0-9a-f]{8}", sid):
+        return False
+    nonce, text = pingstate.envelope()
+    columns = len(text) + 5
+    buf = "sp-" + nonce
+
+    def submit(pane: dict[str, str]) -> bool | None:
+        # A successful #ping off waits for this transaction. If another
+        # operation has the lock, leave the pane free and defer this ping.
+        with pingstate.edit(path, timeout=0) as state:
+            quiet_hours = app_settings.load(root)["ping.quiet_hours"]
+            current = clock()
+            timestamp = current.timestamp()
+            # Quiet hours start on a minute boundary. The endpoint is
+            # excluded so exactly ten seconds of lead time is sufficient.
+            end_of_margin = timestamp + _PING_SUBMIT_MARGIN_S
+            last_safe = datetime.fromtimestamp(end_of_margin - 0.000001, current.tzinfo)
+            if (_quiet_at(quiet_hours, current) or _quiet_at(quiet_hours, last_safe)
+                    or not pingstate.reservation_live(state, nonce, sid, timestamp, margin=_PING_SUBMIT_MARGIN_S)):
+                return False
+            # tmux's clock has second granularity, so round down to keep
+            # this deadline within the client timeout.
+            return _submit(root, sid, pane, buf, deadline=int(timestamp + _PING_SUBMIT_TIMEOUT_S))
+
+    with acquire_flock(termlib.delivery_lock(root, sid), timeout_s=0):
+        current, pinned, why = _check(root, agent, idle_only=True, columns=columns)
+        if current == sid and why == WHY_INPUT:
+            pingstate.record_draft_wait(path, sid, ended, clock().timestamp(), seconds)
+        elif state.get("draft_wait") and why != WHY_BUSY:
+            with pingstate.edit(path, timeout=0) as current_state:
+                current_state.pop("draft_wait", None)
+        if current != sid or pinned is None:
+            return False
+        if termlib.tmux(root, "load-buffer", "-b", buf, "-", input=text).returncode != 0:
+            return False
+        sent = None
+        try:
+            now = clock().timestamp()
+            ended = _idle_since(root, agent)
+            if ended is None or now - ended < seconds:
+                return False
+            previous = pingstate.reserve(path, nonce, sid, now, seconds)
+            if previous is None:
+                return False
+            sent, why = _submit_checked(root, sid, pinned, agent, buf, idle_only=True, columns=columns,
+                                        submit=submit)
+            if sent is False:
+                pingstate.release(path, nonce, previous)
+                if why == WHY_INPUT:
+                    pingstate.record_draft_wait(path, sid, ended, clock().timestamp(), seconds)
+            return sent is True
+        finally:
+            if sent is not True:
+                termlib.tmux(root, "delete-buffer", "-b", buf)
+
+
+@ultralog.measured("loop", "pings")
+def ping_due(root: Path, *, now: datetime | None = None) -> int:
+    """Try the enrolled chats once. The ordinary terminal proof still has to pass."""
+    paths = sorted((root / pingstate.DIRECTORY).glob("*.json"))
+    if not paths:
+        return 0
+    def clock() -> datetime:
+        return now if now is not None else datetime.now()
+
+    settings = app_settings.load(root)
+    if _quiet_at(settings["ping.quiet_hours"], clock()):
+        return 0
+    seconds = int(settings["ping.interval_minutes"]) * 60
+    sent = 0
+    for path in paths:
+        if not pingstate.AGENT_RE.fullmatch(path.stem):
+            continue
+        try:
+            sent += _ping_one(root, path, clock, seconds)
+        except FileSafetyError:
+            continue  # another sender holds the pane
+        except (OSError, ValueError, TypeError, termlib.TmuxError):
+            log.warning("keep-alive could not be sent to %s", path.stem, exc_info=True)
+    return sent

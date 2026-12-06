@@ -1,0 +1,275 @@
+[data-dashboard-style=aqua] {
+  --status-neutral-ink: var(--text-secondary);
+  --text-on-brand: var(--aq-accent-ink);
+  --brand-hover: var(--brand);
+  --radius-card: 8px;
+  --radius-input: 6px;
+}
+
+[data-dashboard-style=aqua] #main > div {
+  padding: 14px 16px;
+}
+
+[data-dashboard-style=aqua] #main h1 {
+  font: 600 16px/1.35 var(--font-sans);
+  letter-spacing: normal;
+}
+
+[data-dashboard-style=aqua] #main header {
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--border-default);
+}
+
+[data-dashboard-style=aqua] :is(#main,[role=dialog]) :is(label,.uppercase.font-mono) {
+  font-family: var(--font-sans);
+  text-transform: none;
+  letter-spacing: normal;
+}
+
+[data-dashboard-style=aqua] [data-ui-button] {
+  font-family: var(--font-sans);
+  border-radius: 6px;
+}
+
+[data-dashboard-style=aqua] [data-ui-button=sm] {
+  height: 24px;
+}
+
+[data-dashboard-style=aqua] [data-ui-button=md] {
+  height: 26px;
+}
+
+[data-dashboard-style=aqua] [data-task-id][draggable] {
+  padding: 8px;
+  background: var(--bg-base);
+  border-radius: 7px;
+}
+
+[data-dashboard-style=aqua] [data-task-id][draggable]:hover {
+  background: var(--bg-hover);
+}
+
+[data-dashboard-style=aqua] :focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+
+[data-dashboard-style=aqua] .dash-column {
+  background: var(--bg-surface);
+  border: 1px solid var(--border-default);
+  border-radius: 8px;
+  padding: 8px;
+}
+
+[data-dashboard-style=aqua] [data-task-id][draggable] {
+  border-radius: 0;
+  border-top-color: transparent;
+  border-right-color: transparent;
+  background: transparent;
+  padding: 6px 5px;
+}
+
+[data-dashboard-style=aqua] [data-task-id][draggable]:not([class*="border-l-"]) {
+  border-left-color: transparent;
+}
+
+.dash-editor-fields {
+  display: contents;
+}
+
+[data-dashboard-style=aqua] [aria-labelledby=task-modal-title] {
+  background: var(--bg-base);
+  border-radius: 10px;
+}
+
+[data-dashboard-style=aqua] [aria-labelledby=task-modal-title] :is(input,textarea,select) {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+[data-dashboard-style=aqua] [aria-labelledby=task-modal-title] :is(label,.uppercase) {
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+@media (min-width:850px) {
+  [data-dashboard-style=aqua] [aria-labelledby=task-modal-title] {
+    min-width: min(860px,92vw);
+  }
+  [data-dashboard-style=aqua] .dash-editor-fields {
+    display: grid;
+    grid-template-columns: minmax(0,1.65fr) minmax(210px,1fr);
+    align-items: start;
+    gap: 12px;
+  }
+  [data-dashboard-style=aqua] .dash-editor-fields > :last-child {
+    grid-template-columns: repeat(2,minmax(0,1fr));
+    border-left: 1px solid var(--border-default);
+    padding-left: 12px;
+  }
+}
+
+@media (max-width:650px) {
+[data-dashboard-style=aqua] #main > div {
+    padding: 10px;
+  }
+}
+
+[data-dashboard-style=aqua] aside nav a[aria-current=page] {
+  background: var(--aq-accent-soft);
+  color: var(--text-primary);
+  box-shadow: inset 2px 0 var(--brand);
+}
+
+[data-dashboard-style=aqua] .dash-overview {
+  gap: 16px;
+}
+
+[data-dashboard-style=aqua] .dash-overview > .grid {
+  gap: 16px;
+}
+
+[data-dashboard-style=aqua] .dash-overview h2 {
+  font: 600 14px/1.4 var(--font-sans);
+}
+
+[data-dashboard-style=aqua] .dash-overview section {
+  border-radius: 8px;
+}
+
+[data-dashboard-style=aqua] [aria-labelledby=task-modal-title] #task-title {
+  font: 600 15px/1.4 var(--font-sans);
+}
+
+[data-dashboard-style=aqua] .text-on-brand {
+  color: var(--aq-accent-ink);
+}
+
+[data-dashboard-style=aqua] #main button[aria-pressed] {
+  border-radius: 6px;
+  font-family: var(--font-sans);
+}
+
+[data-dashboard-style=aqua] #main button[aria-pressed=true]:not(.dash-star) {
+  box-shadow: inset 0 0 0 1px var(--brand);
+}
+
+@media (max-width:759px) {
+  [data-dashboard-style=aqua] header[role=banner] {
+    height: auto;
+    min-height: 36px;
+    flex-wrap: wrap;
+    gap: 2px 8px;
+    padding: 3px 8px;
+  }
+  [data-dashboard-style=aqua] header[role=banner] > div:last-child {
+    max-width: 100%;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  [data-dashboard-style=aqua] header[role=banner] form[role=search] {
+    width: 108px;
+    max-width: 25vw;
+  }
+}
+
+[data-dashboard-style=aqua] #r3-feed [data-testid=note-feed] { max-width: none; }
+[data-dashboard-style=aqua] #r3-feed article p { max-width: 78ch; }
+
+[data-dashboard-style=aqua] [data-testid=note-tile] {
+  position: relative;
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-card);
+  background: var(--bg-surface);
+  padding: 14px;
+}
+[data-dashboard-style=aqua] [data-testid=note-tile][data-waiting] {
+  border-color: color-mix(in srgb, var(--status-amber) 58%, var(--border-default));
+}
+[data-dashboard-style=aqua] [data-testid=note-tile]:is(:hover,:focus-within,[data-reading]) {
+  border-color: var(--brand);
+}
+[data-dashboard-style=aqua] [data-testid=note-tile] > button:first-child::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  cursor: pointer;
+}
+[data-dashboard-style=aqua] #main .dash-star:hover { background: var(--bg-hover); }
+
+[data-dashboard-style=aqua] #main .dash-agent-header {
+  display: grid;
+  grid-template-columns: minmax(0,1fr) auto;
+  grid-template-areas: "identity status" "identity actions";
+  align-items: start;
+  gap: 5px 8px;
+}
+[data-dashboard-style=aqua] .dash-agent-header > :first-child { grid-area: identity; }
+[data-dashboard-style=aqua] .dash-agent-header > :last-child { display: contents; }
+[data-dashboard-style=aqua] .dash-card-actions {
+  grid-area: actions;
+  justify-self: end;
+  align-items: center;
+}
+[data-dashboard-style=aqua] #main .dash-card-actions .dash-star {
+  min-width: 24px;
+  min-height: 24px;
+}
+[data-dashboard-style=aqua] .dash-card-status {
+  grid-area: status;
+  justify-self: end;
+}
+[data-dashboard-style=aqua] .dash-card-status > span { padding: 1px 6px; line-height: 16px; }
+[data-dashboard-style=aqua] .dash-time-charts {
+  --timer-track: color-mix(in srgb, var(--text-primary) 14%, var(--bg-base));
+  grid-template-columns: 220px minmax(0,440px) !important;
+}
+[data-dashboard-style=aqua] .dash-time-charts > :last-child { max-width: 440px; }
+@media (max-width: 940px) {
+  [data-dashboard-style=aqua] .dash-time-charts { grid-template-columns: minmax(0,1fr) !important; }
+}
+
+@media (max-width: 760px) {
+  [data-dashboard-style=aqua] .dash-month-layout { flex-direction: column; align-items: stretch; }
+  [data-dashboard-style=aqua] .dash-month-layout > aside { width: 100%; max-height: 180px; }
+  [data-dashboard-style=aqua] .dash-month-layout > aside:first-child { order: 1; }
+}
+
+@media (max-width: 760px) {
+  [data-dashboard-style=aqua] #main:has(.dash-month-layout) [role=radiogroup] {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+}
+
+[data-dashboard-style=aqua] .agent-profile { container-type: inline-size; }
+[data-dashboard-style=aqua] .agent-profile-totals > span:not(:last-child) {
+  border: 0;
+  background: transparent;
+  padding: 2px 0;
+  margin-right: 8px;
+}
+@container (max-width: 720px) {
+  .agent-profile-title { flex-wrap: wrap; align-items: center; }
+  .agent-profile-title > :last-child { margin-left: 0; flex-wrap: wrap; max-width: 100%; }
+  .agent-sections { flex-direction: column; }
+  .agent-sections > [role=tablist] {
+    flex-direction: row; flex-wrap: wrap; min-width: 0;
+    border-bottom: 1px solid var(--border-default); padding-bottom: 6px;
+  }
+  .agent-sections > [role=tablist] button { border: 1px solid var(--border-default); }
+  .agent-sections > [role=tablist] button[aria-selected=true] { border-color: var(--brand); }
+  .agent-chats { grid-template-columns: minmax(0,1fr) !important; grid-template-rows: auto auto auto !important; }
+  .agent-chats > :first-child { flex-wrap: wrap; }
+  .agent-chats ol { max-height: 12rem; }
+}
+@media (max-width: 900px) {
+  [data-dashboard-style=aqua] .sprint-span { height: auto !important; min-height: 34px; padding-top: 18px; }
+  [data-dashboard-style=aqua] .sprint-span > span {
+    position: static; display: block; white-space: normal;
+    max-width: 100%; font-variant-numeric: tabular-nums;
+  }
+  [data-dashboard-style=aqua] .sprint-span > div { height: 10px; }
+}
+
+.agent-profile .agent-sections svg[viewBox][role=img] { max-width: 100%; }
