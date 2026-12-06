@@ -255,6 +255,10 @@ def main(argv: list[str] | None = None) -> int:
                 report.add("upgrade", f"no earlier commit to upgrade from: {base or 'no eligible release'}", False)
     finally:
         aborted = sys.exc_info()[0] is not None
+        if aborted:
+            # The folder is removed below and finish() is not reached: keep
+            # what tells why the run stopped first (a CI run keeps only OUT).
+            keep_what_failed(space, report, started, shots, proc, sys.exc_info()[1])
         try:
             stages.stop(proc)
             if (space.clone / "sp.py").is_file():
@@ -268,22 +272,59 @@ def main(argv: list[str] | None = None) -> int:
     return finish(space, report, args, started, shots)
 
 
+def keep_outputs(space: Space, shots: Path | None) -> None:
+    """The pictures, and the browser runs' and the servers' own logs, into OUT
+    beside the report: a CI run keeps only this folder."""
+    OUT.mkdir(parents=True, exist_ok=True)
+    if shots is not None and shots.is_dir():
+        shutil.rmtree(OUT / "screens", ignore_errors=True)
+        shutil.copytree(shots, OUT / "screens")
+    logs = OUT / "logs"
+    shutil.rmtree(logs, ignore_errors=True)
+    logs.mkdir(parents=True, exist_ok=True)
+    for directory, prefix in ((space.root, ""), (space.root / "upgrade", "upgrade-")):
+        for log in directory.glob("*.log"):
+            (logs / f"{prefix}{log.name}").write_text(
+                redact_diagnostics(log.read_text(encoding="utf-8", errors="replace")), encoding="utf-8",
+            )
+
+
+#: The last lines of the server's log a stopped run quotes in its report.
+FAILED_SERVER_LINES = 60
+
+
+def keep_what_failed(space: Space, report: Report, started: float, shots: Path | None, proc, error: BaseException | None) -> None:
+    """The run stopped on an exception (a server gone after a data-folder
+    switch, a refused connection): the report gets one failed check with the
+    exception, the server process's exit code and the last lines of its log,
+    and the logs and pictures go to OUT as finish() would have put them.
+    Never raises: the exception that stopped the run is what CI shows."""
+    try:
+        import traceback
+
+        if proc is None:
+            exit_code = "no server process"
+        else:
+            code = proc.poll()
+            exit_code = "still running" if code is None else str(code)
+        log = space.root / "server.log"
+        tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-FAILED_SERVER_LINES:] if log.is_file() else []
+        trace = "".join(traceback.format_exception(error)) if error is not None else ""
+        report.add("aborted", f"the run stopped: {type(error).__name__ if error is not None else 'unknown'}", False,
+                   f"server process exit code: {exit_code}\n{trace[-3000:]}\n--- server.log, last {len(tail)} lines ---\n"
+                   + "\n".join(tail))
+        report.notes["seconds"] = round(time.time() - started)
+        report.notes["aborted"] = True
+        keep_outputs(space, shots)
+        report.write(OUT / "report.json")
+    except Exception as failure:  # noqa: BLE001
+        print(f"the stopped run's logs could not be kept: {failure}", flush=True)
+
+
 def finish(space: Space, report: Report, args: argparse.Namespace, started: float, shots: Path | None, proc=None) -> int:
     try:
         stages.stop(proc)
-        OUT.mkdir(parents=True, exist_ok=True)
-        if shots is not None and shots.is_dir():
-            shutil.rmtree(OUT / "screens", ignore_errors=True)
-            shutil.copytree(shots, OUT / "screens")
-        # The browser runs' and the servers' own logs, beside the report: a CI run keeps only this folder.
-        logs = OUT / "logs"
-        shutil.rmtree(logs, ignore_errors=True)
-        logs.mkdir(parents=True, exist_ok=True)
-        for directory, prefix in ((space.root, ""), (space.root / "upgrade", "upgrade-")):
-            for log in directory.glob("*.log"):
-                (logs / f"{prefix}{log.name}").write_text(
-                    redact_diagnostics(log.read_text(encoding="utf-8", errors="replace")), encoding="utf-8",
-                )
+        keep_outputs(space, shots)
         report.notes["seconds"] = round(time.time() - started)
         report.notes["folder"] = str(space.root) if args.keep else "removed"
         report.write(OUT / "report.json")
