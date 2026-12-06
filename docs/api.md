@@ -1867,7 +1867,8 @@ moment. The golden root `testdata/usage/root` and its snapshots
   the newest series entry's (what one reading answered before);
   `accounts_n` counts the accounts, `models_n` the models the series'
   lines named (information only). A series other than the newest whose
-  every window passed its reset is left out. Claude Code: a window holds
+  every window passed its reset, or whose windows are all gone (below), is
+  left out. Claude Code: a window holds
   the reading first shown last (its `seen`; a line written before `seen`
   existed takes its session's previous own time when it repeats that
   value, else its `at`) — a lower one too, and another `resets_at` too, as
@@ -1878,14 +1879,18 @@ moment. The golden root `testdata/usage/root` and its snapshots
   either may show until the next fresh reading. Codex: within one window —
   the same series, window and `resets_at` — the percentage never goes
   down, so a window holds its highest reading of its newest `resets_at`.
-  `read_at` is when the 5-hour value (else the weekly one) was read. A turn's `limit` is what the series of
+  `read_at` (and `age_min`, `stale`) is when the newest reading among the
+  windows still shown was read, the 5-hour one's on a tie. A turn's `limit` is what the series of
   the newest reading from 30 minutes before the turn to a minute after
   held then, by the same rule. With several accounts the #usage block
   prints one part per account and the page one group per account, newest
   first, named `Claude Code · account 2403ec81`; with one account only the
   tool's name. A window is `{used,
   resets_at, in, expired, span_s, resets_text, expired_text}` or null when
-  the tool did not give it: `used` is null when the reading had no number;
+  the tool did not give it, and also once the series' newest line no
+  longer carries it (the tool stopped sending it) and its reset passed;
+  an expired window is returned exactly when the series' newest line
+  carries it: `used` is null when the reading had no number;
   `span_s` the window's length (Codex's `window_minutes`, else 18000 and
   604800); `in` the time to the reset (`1 h 52 min`, "" once passed);
   `resets_text` `16:40`, or `Thu 09:00` on another day and always for the

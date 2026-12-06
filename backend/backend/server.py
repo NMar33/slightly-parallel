@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import urllib.parse
@@ -1760,11 +1761,29 @@ def _mount_frontend(app: FastAPI) -> None:
 # must not settle on the default data folder and write into it.
 _app: FastAPI | None = None
 
+# How often a thread that runs Python hands the interpreter over. A thread
+# coming back from a file read or a process listing waits for its turn; at
+# Python's default of 5 ms, a rebuild that stats ~29 000 files while one
+# request runs Python took 46 s instead of 0.3 s, and every file-reading
+# request waited the same way (measured 6 Dec, tk_dbee23ec). Set for the
+# server process only, where it starts. SP_SWITCH_INTERVAL_S is a measuring
+# aid, not a setting: SP_SWITCH_INTERVAL_S=0.005 restores Python's default.
+SERVER_SWITCH_INTERVAL_S = 0.0005
+
+
+def _server_switch_interval() -> float:
+    try:
+        wanted = float(os.environ.get("SP_SWITCH_INTERVAL_S") or SERVER_SWITCH_INTERVAL_S)
+    except ValueError:
+        wanted = SERVER_SWITCH_INTERVAL_S
+    return wanted if 0 < wanted <= 1 else SERVER_SWITCH_INTERVAL_S
+
 
 def __getattr__(name: str) -> Any:
     if name == "app":
         global _app
         if _app is None:
+            sys.setswitchinterval(_server_switch_interval())
             sandbox = os.environ.get("SP_SANDBOX") == "1"
             _app = create_app(autoinstall_skills=not sandbox, run_monitor=not sandbox)
         return _app

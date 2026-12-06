@@ -1156,19 +1156,33 @@ def _reading(last: dict[str, Any], ref: datetime) -> dict[str, Any]:
     }
 
 
-def _held(newest: dict[str, Any], win: dict[str, Any]) -> dict[str, Any]:
+def _gone(newest: dict[str, Any], w: str, v: dict[str, Any], ref: datetime) -> bool:
+    """Window ``w``'s held reading ``v`` no longer holds: the series' newest
+    reading does not carry the window (the tool stopped sending it) and
+    its reset passed. Before the reset it stays: one line without it does
+    not make a still-valid window vanish."""
+    if w in newest:
+        return False
+    resets = _moment(v.get("resets_at"))
+    return resets is not None and resets <= ref
+
+
+def _held(newest: dict[str, Any], win: dict[str, Any], ref: datetime) -> dict[str, Any]:
     """What a series holds at its reading ``newest`` (``win``, its held
-    windows): each window's reading that holds (``_takes``, ``_beats``); read when the
-    5-hour value was read (the weekly one without it), with that reading's
-    session and model; plan and source from ``newest``."""
-    # Read when the 5-hour window's value was (the weekly one's without it).
-    read = next((win[w][1] for w in WINDOWS if w in win), newest)
+    windows) at ``ref``: each window's reading that holds (``_takes``,
+    ``_beats``), less a window the tool stopped sending whose reset passed
+    (``_gone``, ``gone`` true); read when the newest held reading was read,
+    whichever window it carries (the 5-hour one's on a tie), with that
+    reading's session and model; plan and source from ``newest``."""
+    kept = {w: win[w][1] for w in WINDOWS if w in win and not _gone(newest, w, win[w][1][w], ref)}
+    read = max(kept.values(), key=lambda x: x["at"], default=newest)
     out = {**newest, "at": read["at"], "session": read["session"], "model": read["model"]}
     for w in WINDOWS:
         out.pop(w, None)
-        if w in win:
-            out[w] = win[w][1][w]
+        if w in kept:
+            out[w] = kept[w][w]
     out["newest_at"] = newest["at"]
+    out["gone"] = len(kept) < sum(w in win for w in WINDOWS)
     return out
 
 
@@ -1176,7 +1190,8 @@ def _series(lines: list[dict[str, Any]], ref: datetime) -> list[dict[str, Any]]:
     """The series of one tool to show, newest first: a line that named no
     account (written before they were named) gives way to any newer named
     one; a series other than the newest whose every window passed its
-    reset (an account not used this week) is left out."""
+    reset (an account not used this week), or whose windows are all gone
+    (``_held``), is left out."""
     lines = sorted(lines, key=lambda x: (x["at"], x.get("newest_at", "")), reverse=True)
     newest_named = max((x.get("newest_at", x["at"]) for x in lines if x["named"]), default="")
     out: list[dict[str, Any]] = []
@@ -1186,7 +1201,7 @@ def _series(lines: list[dict[str, Any]], ref: datetime) -> list[dict[str, Any]]:
         got = {"account": line["account"], "model": line["model"], **_reading(line, ref),
                "session": line["session"]}
         given = [got[w] for w in WINDOWS if got[w] is not None]
-        if out and given and all(v["expired"] for v in given):
+        if out and (given or line.get("gone")) and all(v["expired"] for v in given):
             continue
         out.append(got)
     return out
@@ -1205,16 +1220,20 @@ def limits(data_root: Path, at: datetime | None = None) -> dict[str, dict[str, A
     (information only). A window is ``{used,
     resets_at, in, expired, span_s, resets_text, expired_text}`` (``used``
     None when the tool gave no number) or None when the tool did not give
-    it. ``expired``: the window's reset passed and no reading came since,
-    so its percentage no longer holds. ``stale``: the reading is older than
-    15 minutes."""
+    it, and also once the series' newest line no longer carries it and its
+    reset passed (``_held``). ``expired``: the window's reset passed and no
+    reading came since, so its percentage no longer holds; an expired
+    window is returned exactly when the series' newest line carries it.
+    ``read_at`` (and ``age_min``, ``stale``): when the newest reading among
+    the windows still shown was read, the 5-hour one's on a tie. ``stale``:
+    the reading is older than 15 minutes."""
     ref = at or now()
     reader = _limits_of(data_root)
     with reader.lock:
         latest: dict[str, list[dict[str, Any]]] = {}
         for sk, rows in reader.srows.items():
             if rows:
-                latest.setdefault(sk[0], []).append(_held(rows[-1], reader.held[sk][-1]))
+                latest.setdefault(sk[0], []).append(_held(rows[-1], reader.held[sk][-1], ref))
         models = {sk: set(m) for sk, m in reader.models.items()}
     out: dict[str, dict[str, Any]] = {}
     for tool, lines in sorted(latest.items()):
@@ -2164,12 +2183,14 @@ def summary(store: Any, project: str | None, rng: str = "today", now: datetime |
 
 def clock_marks(data_root: Path, at: datetime, folder: Path | None = None) -> str:
     """What changes with the clock inside a minute, for the ETags: each
-    limits window passed its reset or not, each reading stale or not, and
-    the chat's prompt cache warm or not."""
+    limits window passed its reset or not (or left out once it did:
+    ``_held``), each reading stale or not, and the chat's prompt cache warm
+    or not."""
     marks = []
     for tool, got in limits(data_root, at).items():
         for one in got.get("series") or [got]:
-            marks.append(tool + "".join("1" if (one.get(w) or {}).get("expired") else "0" for w in WINDOWS)
+            marks.append(tool + "".join("-" if one.get(w) is None else "1" if one[w].get("expired") else "0"
+                                        for w in WINDOWS)
                          + ("s" if one["stale"] else ""))
     if folder is not None:
         meta = chat_meta(folder)
