@@ -1136,8 +1136,28 @@ def try_delivery(data_root: Path, msg_id: str) -> tuple[bool, str]:
         stages = {k: round(v, 3) for k, v in (_stages.record or {}).items()}
         stages["other"] = round(max(0.0, total - sum(stages.values())), 3)
         _stages.record = None
-        ultralog.emit("delivery", ms=total, delivered=ok, reason=reason, agent=seen.get("agent", ""), stages=stages)
+        ultralog.emit("delivery", ms=total, delivered=ok, reason=reason, agent=seen.get("agent", ""), stages=stages,
+                      attempt=_attempt(data_root, msg_id, ok, reason))
     return ok, why
+
+
+#: message → (the reason it last failed for, how many times in a row).
+_failing: dict[tuple[str, str], tuple[str, int]] = {}
+
+
+def _attempt(data_root: Path, msg_id: str, ok: bool, reason: str) -> int:
+    """Which try in a row this is for the message and this outcome: a wait
+    is one run of failures for one reason, and it starts at 1. A reader of
+    the measurement log counts waits by ``attempt == 1``, not by events. A
+    delivery says how many failures came before it, plus one."""
+    key = (str(data_root), msg_id)
+    was, n = _failing.get(key, ("", 0))
+    if ok:
+        _failing.pop(key, None)
+        return n + 1
+    n = n + 1 if was == reason else 1
+    _failing[key] = (reason, n)
+    return n
 
 
 def _try_delivery(data_root: Path, msg_id: str, seen: dict[str, str] | None = None) -> tuple[bool, str]:
@@ -1201,9 +1221,17 @@ _last_seen: dict[str, tuple[float, int, bool]] = {}
 BACKOFF_AFTER = 5
 BACKOFF_SECONDS = 30.0
 #: Reasons a person at the recipient's terminal clears by hand (a half-typed
-#: line, copy mode, an open menu): they never hold a message back, so it
-#: goes in at the next round once the line is free, as before.
-_NO_BACKOFF = ("draft", "copy", "unreadable")
+#: line, copy mode): they never hold a message back, so it goes in at the
+#: next round once the line is free, as before.
+_NO_BACKOFF = ("draft", "copy")
+#: An input line that cannot be read is an open menu, or a chat compacting
+#: its context for minutes (tk_36ff26f2: a try every round was 20 failures a
+#: minute). The pause between tries doubles from the first to the longest:
+#: 3, 6, 12, 12 … seconds. A message goes in at most that long after the
+#: menu closes, which a person at the terminal does not notice.
+_GROWING = ("unreadable",)
+UNREADABLE_FIRST_PAUSE_S = 3.0
+UNREADABLE_MAX_PAUSE_S = 12.0
 
 
 @dataclass
@@ -1229,7 +1257,15 @@ def _end_backoff(key: tuple[str, str], why: str, now: float | None = None) -> No
 
 def _held_back(data_root: Path, agent: str, now: float) -> bool:
     b = _backoff.get((str(data_root), agent))
-    return b is not None and b.fails >= BACKOFF_AFTER and now < b.next_at
+    return b is not None and now < b.next_at
+
+
+def _pause(reason: str, fails: int) -> float:
+    """How long the loop leaves a recipient alone after its ``fails``-th
+    failure in a row for ``reason``; 0 is «try at the next round»."""
+    if reason in _GROWING:
+        return min(UNREADABLE_MAX_PAUSE_S, UNREADABLE_FIRST_PAUSE_S * 2 ** min(fails - 1, 8))
+    return BACKOFF_SECONDS if fails >= BACKOFF_AFTER else 0.0
 
 
 def clear_backoff(data_root: Path, agent: str) -> None:
@@ -1252,11 +1288,12 @@ def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float
         b = None
     fails = b.fails + 1 if b is not None else 1
     held_since = b.held_since if b is not None else 0.0
-    if fails >= BACKOFF_AFTER and not held_since:
+    pause = _pause(reason, fails)
+    # Held from the first pause longer than the loop's own step.
+    if pause > UNREADABLE_FIRST_PAUSE_S and not held_since:
         held_since = now
-        ultralog.emit("backoff", event="hold", agent=agent, reason=reason, fails=fails,
-                      next_in_s=BACKOFF_SECONDS)
-    _backoff[key] = _Backoff(reason, fails, now + BACKOFF_SECONDS if fails >= BACKOFF_AFTER else now, held_since)
+        ultralog.emit("backoff", event="hold", agent=agent, reason=reason, fails=fails, next_in_s=pause)
+    _backoff[key] = _Backoff(reason, fails, now + pause, held_since)
 
 
 @ultralog.measured("loop", "retry_messages")
@@ -1308,6 +1345,9 @@ def retry_waiting(data_root: Path) -> int:
     waiting_for = {r["to_agent"] for r in rows}
     for stale in [k for k in _backoff if k[0] == str(data_root) and k[1] not in waiting_for]:
         _end_backoff(stale, "nothing waiting", now)
+    waiting_ids = {r["id"] for r in rows}
+    for gone in [k for k in _failing if k[0] == str(data_root) and k[1] not in waiting_ids]:
+        del _failing[gone]
     track_waiting(data_root, reasons)
     # Cache the snapshot we inspected. A concurrent arrival after waiting()
     # must be picked up next round, even when all earlier rows were delivered.
