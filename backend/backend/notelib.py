@@ -217,10 +217,12 @@ def versions_of(store: Any, note_id: str, *, for_write: bool = False) -> list[di
     return out
 
 
-def text_of(store: ViewStore, row: dict[str, Any], n: int | None = None, *, for_write: bool = False) -> str:
+def text_of(store: ViewStore, row: dict[str, Any], n: int | None = None, *, for_write: bool = False,
+            versions: list[dict[str, str]] | None = None) -> str:
     """A version's text (the current one by default). A note written before
-    versions (the old lens) reads from its detail document."""
-    vs = versions_of(store, str(row.get("id") or ""), for_write=for_write)
+    versions (the old lens) reads from its detail document. `versions`: the
+    note's versions when the caller has read them already (_Shelf)."""
+    vs = versions_of(store, str(row.get("id") or ""), for_write=for_write) if versions is None else list(versions)
     if n is not None:
         vs = [v for v in vs if int(v.get("n") or 0) == n]
         if not vs:
@@ -481,13 +483,38 @@ def _need(store: ViewStore, note_id: str, *, for_write: bool = False) -> dict[st
     return row
 
 
+class _Shelf:
+    """The versions and the pictures of every note, from one read of each file.
+
+    A feed asked the disk for both files again for each note (the versions
+    twice): 169 notes were 511 reads and 170 000 parsed rows a request. What
+    comes out for a note is what versions_of and images_of give for it."""
+
+    def __init__(self, store: ViewStore) -> None:
+        self._versions: dict[str, list[dict[str, str]]] = {}
+        for v in _rows(store, VERSIONS_FILE):
+            self._versions.setdefault(str(v.get("note_id")), []).append(v)
+        for vs in self._versions.values():
+            vs.sort(key=lambda v: int(v.get("n") or 0))
+        self._images: dict[str, list[dict[str, str]]] = {}
+        for r in _rows(store, IMAGES_FILE):
+            if not str(r.get("removed_at") or "").strip():
+                self._images.setdefault(str(r.get("note_id")), []).append(r)
+
+    def versions(self, note_id: str) -> list[dict[str, str]]:
+        return self._versions.get(note_id, [])
+
+    def images(self, note_id: str) -> list[dict[str, str]]:
+        return self._images.get(note_id, [])
+
+
 def view(store: ViewStore, row: dict[str, str], *, marks: dict[str, Any], replaced_by: dict[str, str],
-         text: str | None = None) -> dict[str, Any]:
+         text: str | None = None, shelf: _Shelf | None = None) -> dict[str, Any]:
     nid = str(row["id"])
-    body = text_of(store, row) if text is None else text
+    vs = versions_of(store, nid) if shelf is None else shelf.versions(nid)
+    body = text_of(store, row, versions=vs) if text is None else text
     p = parse(nid, body)
-    imgs = images_of(store, nid)
-    vs = versions_of(store, nid)
+    imgs = images_of(store, nid) if shelf is None else shelf.images(nid)
     replaces = [x for x in str(row.get("replaces") or "").split(",") if x.strip()]
     created = vs[0]["at"] if vs else _stamp(row)
     return {
@@ -524,10 +551,8 @@ def _replaced_by(rows: list[dict[str, str]]) -> dict[str, str]:
     return out
 
 
-def feed(store: ViewStore, *, project: str = "", task: str = "", archived: bool = False,
-         review_candidates: bool = False) -> dict[str, Any]:
-    """Every live note (of a project, or naming a task) with its text, its
-    pictures and what waits on the operator; the marks; the chips' titles."""
+def _notes(store: ViewStore, project: str, task: str, archived: bool) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """The notes of a feed, newest first, and the marks they were read with."""
     rows = all_rows(store)
     by = _replaced_by(rows)
     picked = []
@@ -539,10 +564,19 @@ def feed(store: ViewStore, *, project: str = "", task: str = "", archived: bool 
         picked.append(r)
     ids = {str(r["id"]) for r in picked}
     marks = marks_of(store, ids)
-    notes = [view(store, r, marks=marks, replaced_by=by) for r in picked]
+    shelf = _Shelf(store)
+    notes = [view(store, r, marks=marks, replaced_by=by, shelf=shelf) for r in picked]
     if task:
         notes = [n for n in notes if n["task"] == task or task in n["refs"]]
     notes.sort(key=lambda n: n["updated"], reverse=True)
+    return notes, marks
+
+
+def feed(store: ViewStore, *, project: str = "", task: str = "", archived: bool = False,
+         review_candidates: bool = False) -> dict[str, Any]:
+    """Every live note (of a project, or naming a task) with its text, its
+    pictures and what waits on the operator; the marks; the chips' titles."""
+    notes, marks = _notes(store, project, task, archived)
     named: set[str] = set()
     for n in notes:
         named.update(n["refs"])
@@ -591,9 +625,10 @@ def for_agent(store: ViewStore, note_id: str) -> dict[str, Any]:
 
 
 def listing(store: ViewStore, project: str = "", task: str = "") -> dict[str, Any]:
-    got = feed(store, project=project, task=task)
+    # The notes only: a list shows no comments and no chips, so it does not read them (a feed does).
+    notes, _marks = _notes(store, project, task, False)
     return {"notes": [{k: n[k] for k in ("id", "project", "kind", "title", "task", "entrypoint", "versions", "updated",
-                                         "chat", "open", "replaced_by", "words")} for n in got["notes"]]}
+                                         "chat", "open", "replaced_by", "words")} for n in notes]}
 
 
 # ---------------------------------------------------------------------------

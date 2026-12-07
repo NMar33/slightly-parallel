@@ -15,6 +15,8 @@
 
 /** The suites' own knobs: how a run is made, never what the product does. */
 const KNOB_PREFIXES = ['SP_E2E_', 'SP_DESKTOP_E2E_', 'SP_BENCH_', 'SP_SCHEME_', 'SP_SCROLL_', 'SP_TERMLOG_']
+/** Where every test runner writes its per-test report (testRun.ts junitFile). */
+const KNOB_NAMES = new Set(['SP_JUNIT_DIR'])
 
 const LEAKED_NAMES = new Set([
   'SCAN_DATA_ROOT', 'DATA_ROOT', 'SCAN_PORT', 'SCAN_CORS_ORIGINS', 'PORT', 'HOST', 'RELOAD', 'VITE_PORT',
@@ -22,7 +24,7 @@ const LEAKED_NAMES = new Set([
 ])
 
 export function leaked(name: string): boolean {
-  if (KNOB_PREFIXES.some((p) => name.startsWith(p))) return false
+  if (KNOB_NAMES.has(name) || KNOB_PREFIXES.some((p) => name.startsWith(p))) return false
   return LEAKED_NAMES.has(name) || name.startsWith('SP_') || name.startsWith('CLAUDE_CODE_')
 }
 

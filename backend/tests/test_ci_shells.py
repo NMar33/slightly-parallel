@@ -147,7 +147,7 @@ def test_only_the_named_backend_junit_upload_can_continue_on_error(issues):
         "with": {
             "name": "backend-junit-${{ matrix.os }}-py${{ matrix.python }}-attempt-${{ github.run_attempt }}",
             "path": "backend/pytest.xml",
-            "retention-days": 7,
+            "retention-days": 90,
             "if-no-files-found": "ignore",
         },
     }

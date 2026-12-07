@@ -125,6 +125,7 @@ jobs:
       # run here on Linux with Python 3.12, and on all three systems in the
       # weekly workflow (weekly.yml).
       - name: "Run tests (-rs: a skipped test is named, never silent)"
+        id: tests
         if: ${{ !inputs.expect_failure }}
         run: |
           if [ "$RUNNER_OS" = "Windows" ]; then
@@ -132,6 +133,22 @@ jobs:
           else
             python -m pytest -q -rs --durations=25 --junitxml=pytest.xml tests ${{ !(runner.os == 'Linux' && matrix.python == '3.12') && '-m "not heavy"' || '' }}
           fi
+      # Data for the test hub, not a second chance: the job stays red. A test
+      # that passes here is marked flaky in the data (scripts/ci/rerun_failed.py:
+      # at most 50 tests; more, and nothing is rerun).
+      - name: Rerun the failed tests once, as data (the job stays red)
+        id: rerun
+        if: ${{ failure() && !inputs.expect_failure && steps.tests.outcome == 'failure' }}
+        timeout-minutes: 10
+        run: python ../scripts/ci/rerun_failed.py pytest.xml pytest-rerun.xml
+      - name: Upload the rerun's JUnit report
+        if: ${{ !cancelled() && !inputs.expect_failure && steps.rerun.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-rerun-${{ matrix.os }}-py${{ matrix.python }}${{ matrix.shard && format('-part-{0}', matrix.shard) || '' }}-attempt-${{ github.run_attempt }}
+          path: backend/pytest-rerun.xml
+          retention-days: 90
+          if-no-files-found: ignore
       - name: "Only the skips expected on this system (scripts/ci/check_skips.py: a new skip fails, named)"
         if: ${{ !inputs.expect_failure && !matrix.shard }}
         run: python ../scripts/ci/check_skips.py pytest.xml --minimum 2700
@@ -145,7 +162,7 @@ jobs:
         with:
           name: backend-junit-${{ matrix.os }}-py${{ matrix.python }}-attempt-${{ github.run_attempt }}
           path: backend/pytest.xml
-          retention-days: 7
+          retention-days: 90
           if-no-files-found: ignore
       - name: Upload Windows backend part
         if: ${{ !cancelled() && !inputs.expect_failure && matrix.shard }}
@@ -155,7 +172,7 @@ jobs:
           path: |
             backend/pytest.xml
             backend/windows-coverage.json
-          retention-days: 7
+          retention-days: 90
           if-no-files-found: error
           overwrite: true
       - name: "macOS: a server started at login finds Codex in /opt/homebrew/bin (a short PATH)"
@@ -212,7 +229,7 @@ jobs:
         with:
           name: backend-junit-windows-latest-py3.12-attempt-${{ github.run_attempt }}
           path: pytest.xml
-          retention-days: 7
+          retention-days: 90
           if-no-files-found: error
 
   zones:
@@ -278,10 +295,30 @@ jobs:
         if: ${{ !inputs.expect_failure }}
         run: sudo apt-get install -y -qq tmux
       - name: "Run tests in ${{ matrix.tz }} (-rs: a skipped test is named)"
+        id: tests
         if: ${{ !inputs.expect_failure }}
         env:
           TZ: ${{ matrix.tz }}
         run: python -m pytest -q -rs --junitxml=pytest.xml tests -m "not heavy"
+      # As in Backend: data for the test hub; the job stays red. An artifact
+      # name has no "/": the zone's is replaced.
+      - name: Rerun the failed tests once, as data (the job stays red)
+        id: rerun
+        if: ${{ failure() && !inputs.expect_failure && steps.tests.outcome == 'failure' }}
+        timeout-minutes: 10
+        env:
+          TZ: ${{ matrix.tz }}
+        run: |
+          echo "name=${TZ//\//-}" >> "$GITHUB_OUTPUT"
+          python ../scripts/ci/rerun_failed.py pytest.xml pytest-rerun.xml
+      - name: Upload the rerun's JUnit report
+        if: ${{ !cancelled() && !inputs.expect_failure && steps.rerun.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-rerun-tz-${{ steps.rerun.outputs.name }}-attempt-${{ github.run_attempt }}
+          path: backend/pytest-rerun.xml
+          retention-days: 90
+          if-no-files-found: ignore
       - name: Only the skips expected on this system
         if: ${{ !inputs.expect_failure }}
         run: python ../scripts/ci/check_skips.py pytest.xml --minimum 2700
@@ -349,6 +386,7 @@ jobs:
         if: ${{ !inputs.expect_failure }}
         run: pip install -r requirements.lock -r requirements-dev.txt
       - name: The date-heavy tests at ${{ matrix.at }}, Los Angeles time
+        id: tests
         if: ${{ !inputs.expect_failure }}
         env:
           TZ: America/Los_Angeles
@@ -379,6 +417,26 @@ jobs:
           tests/test_usageinsights.py
           tests/test_usage_golden.py
           tests/test_consistency.py
+      # As in Backend: data for the test hub; the job stays red. An artifact
+      # name has no ":": the time's are replaced.
+      - name: Rerun the failed tests once, as data (the job stays red)
+        id: rerun
+        if: ${{ failure() && !inputs.expect_failure && steps.tests.outcome == 'failure' }}
+        timeout-minutes: 10
+        env:
+          TZ: America/Los_Angeles
+          SP_TEST_CLOCK: ${{ matrix.at }}
+        run: |
+          echo "name=${SP_TEST_CLOCK//:/-}" >> "$GITHUB_OUTPUT"
+          python ../scripts/ci/rerun_failed.py clock.xml pytest-rerun.xml
+      - name: Upload the rerun's JUnit report
+        if: ${{ !cancelled() && !inputs.expect_failure && steps.rerun.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-rerun-clock-${{ steps.rerun.outputs.name }}-attempt-${{ github.run_attempt }}
+          path: backend/pytest-rerun.xml
+          retention-days: 90
+          if-no-files-found: ignore
       - name: Check that the clock suite actually ran
         if: ${{ !inputs.expect_failure }}
         run: python ../scripts/ci/check_skips.py clock.xml --minimum 100
@@ -789,12 +847,23 @@ jobs:
         run: npx tsc -p tsconfig.node.json
       - name: Unit tests
         if: ${{ !inputs.expect_failure }}
+        env:
+          SP_JUNIT_DIR: ${{ github.workspace }}/junit/vitest-utc
         run: npx vitest run
       - name: Unit tests with the clock behind UTC (a day's edge, a date read as UTC)
         if: ${{ !inputs.expect_failure && (matrix.node == 22) }}
         env:
           TZ: America/Los_Angeles
+          SP_JUNIT_DIR: ${{ github.workspace }}/junit/vitest-la
         run: npx vitest run
+      - name: Keep the result of each unit test (JUnit)
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-vitest-node${{ matrix.node }}-attempt-${{ github.run_attempt }}
+          path: junit/
+          retention-days: 90
+          if-no-files-found: ignore
 
   e2e:
     if: ${{ !inputs.interactive_only }}
@@ -859,6 +928,14 @@ jobs:
         if: ${{ !inputs.expect_failure }}
         working-directory: frontend
         run: npx playwright test
+      - name: Keep the result of each browser test (JUnit; a test that passed on a retry is flaky)
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-e2e-linux-attempt-${{ github.run_attempt }}
+          path: frontend/test-results/*/playwright.xml
+          retention-days: 90
+          if-no-files-found: ignore
       - name: Playwright report (on failure; a test that passed only on a retry fails the run, so its first attempt's trace is here)
         if: ${{ !inputs.expect_failure && (failure()) }}
         uses: actions/upload-artifact@v7
@@ -931,10 +1008,12 @@ jobs:
     # The macOS jobs wait for the fast checks only (the operator, 7 Dec: «1»):
     # the backend's lint and types (python-checks), the frontend's lint,
     # types, build, refactoring budgets and case clash (frontend, ~8 min),
-    # the dependency audit, and the backend installed from the lock and run
-    # at three clocks (clock, ~3 min). Not for every Linux and Windows job
-    # (~32 min): a run still fails when any of those fails.
-    needs: &fast_checks [python-checks, frontend, audit, clock]
+    # and the backend installed from the lock and run at three clocks (clock,
+    # ~3 min). Not for every Linux and Windows job (~32 min): a run still
+    # fails when any of those fails. Not for the dependency audit: an
+    # advisory published that day says nothing about the change, and would
+    # skip every macOS job.
+    needs: &fast_checks [python-checks, frontend, clock]
     if: ${{ !inputs.interactive_only }}
     # The same browser tests on macOS: the shortcuts there take the Command
     # key (metaKey, 24 branches in the frontend), and the flows press
@@ -1004,6 +1083,14 @@ jobs:
         if: ${{ !inputs.expect_failure }}
         working-directory: frontend
         run: npx playwright test
+      - name: Keep the result of each browser test (JUnit; a test that passed on a retry is flaky)
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-e2e-macos-attempt-${{ github.run_attempt }}
+          path: frontend/test-results/*/playwright.xml
+          retention-days: 90
+          if-no-files-found: ignore
       - name: Playwright report (on failure; a test that passed only on a retry fails the run, so its first attempt's trace is here)
         if: ${{ !inputs.expect_failure && (failure()) }}
         uses: actions/upload-artifact@v7
@@ -1271,7 +1358,7 @@ jobs:
   interactive-cli-macos:
     # Its own Linux and Windows run first: the interactive-only dispatch runs
     # these two jobs and nothing else.
-    needs: [python-checks, frontend, audit, clock, interactive-cli]
+    needs: [python-checks, frontend, clock, interactive-cli]
     # The interactive-only dispatch intentionally skips every other prerequisite.
     if: ${{ !cancelled() && needs.interactive-cli.result == 'success' && (inputs.interactive_only || success()) }}
     name: Interactive agent (${{ matrix.cli }}, ${{ matrix.os }}${{ matrix.drive_trust && ', trust dialog' || '' }})

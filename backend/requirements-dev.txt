@@ -7,6 +7,10 @@ pytest-xdist==3.8.0
 httpx==0.28.1
 hypothesis==6.170.15
 time-machine==3.6.0
+# The per-test coverage map (Weekly «Coverage map»; scripts/ci/coverage_map.py
+# reads coverage.py's data file, schema 7).
+pytest-cov==7.1.0
+coverage==7.18.0
 pyflakes==4.0.0
 pyright==1.1.414
 ruff==0.17.2

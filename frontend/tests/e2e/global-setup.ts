@@ -8,7 +8,8 @@ import { fileURLToPath } from 'node:url'
  * last. A run once tested a five-day-old build for a whole session. Here the
  * build is redone whenever a file under src/ (or index.html, the Vite config)
  * is newer than dist/index.html — a run always tests the code on disk.
- * Skipped when the suite points at a running server (SP_E2E_URL).
+ * Skipped when the suite points at a running server (SP_E2E_URL) or its
+ * server serves a build of the caller's own (SP_E2E_DIST, buildDist.ts).
  */
 const here = path.dirname(fileURLToPath(import.meta.url))
 const root = path.resolve(here, '../..')
@@ -23,7 +24,7 @@ function newest(dir: string): number {
 }
 
 export default function globalSetup(): void {
-  if (process.env.SP_E2E_URL) return
+  if (process.env.SP_E2E_URL || process.env.SP_E2E_DIST) return
   const built = path.join(root, 'dist', 'index.html')
   const builtAt = fs.existsSync(built) ? fs.statSync(built).mtimeMs : 0
   const source = Math.max(newest(path.join(root, 'src')),

@@ -5,7 +5,8 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { defineConfig, devices } from '@playwright/test'
 import { cleanEnv } from './tests/e2e/cleanEnv'
-import { buildIfStale } from './tests/e2e/buildDist'
+import { buildIfStale, givenDist } from './tests/e2e/buildDist'
+import { junitReporter, playwrightOutput, portFrom } from './tests/e2e/testRun'
 import { guard } from '../scripts/test-hub-guard.cjs'
 guard('playwright')
 
@@ -14,7 +15,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 /**
  * Playwright config — happy-path E2E for Slightly Parallel.
  *
- * Hermetic by design: boots its OWN backend on :8129 on a fresh COPY of
+ * Hermetic by design: boots its OWN backend, on a port free when the run
+ * starts (SP_E2E_PORT names one), on a fresh COPY of
  * the shipped demo fixtures, so results never depend on the operator's
  * live data root or an already-running dev server — and a run never
  * writes into the fixtures themselves (preferences, tmux configs, the
@@ -30,8 +32,6 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url))
 cleanEnv()
 
 const REPO = path.resolve(__dirname, '..')
-// SP_E2E_PORT lets two runs share a machine (each boots its own server).
-const E2E_PORT = Number(process.env.SP_E2E_PORT) || 8129
 
 /**
  * The data root the test server runs on: a throwaway copy of fixtures/.
@@ -128,6 +128,12 @@ function addEntryPoint(root: string): void {
 }
 
 const DATA_ROOT = dataRoot()
+const DIST = givenDist()
+// A port free now, after the build above, unless SP_E2E_PORT names one: two
+// runs share a machine, each with its own server. The runner writes it
+// back into SP_E2E_PORT, so its workers' baseURL names the same port.
+const E2E_PORT = process.env.SP_E2E_URL ? 0 : portFrom('SP_E2E_PORT')
+const OUTPUT = playwrightOutput(path.join(__dirname, 'test-results'))
 // The backend's own interpreter, where each system puts it.
 const PYTHON = process.platform === 'win32'
   ? path.join(REPO, 'backend', '.venv', 'Scripts', 'python.exe')
@@ -147,7 +153,15 @@ export default defineConfig({
   retries: process.env.CI ? 2 : 0,
   failOnFlakyTests: !!process.env.CI,
   workers: process.env.CI ? 2 : undefined,
-  reporter: process.env.CI ? [['github'], ['html', { open: 'never' }]] : 'list',
+  // A folder per run (test-results/<run id>): Playwright empties it at the
+  // start, and a second run in this checkout must not erase the first's.
+  outputDir: OUTPUT,
+  // Beside what is printed, a result per test: playwright.xml in the run's
+  // folder (or SP_JUNIT_DIR), a test that passed only on a retry as flaky.
+  reporter: [
+    ...(process.env.CI ? [['github'], ['html', { open: 'never' }]] as const : [['list']] as const),
+    ...junitReporter('playwright', OUTPUT),
+  ],
   use: {
     baseURL: process.env.SP_E2E_URL ?? `http://127.0.0.1:${E2E_PORT}`,
     trace: 'retain-on-failure',
@@ -178,6 +192,8 @@ export default defineConfig({
           // Beside the copy, removed with it (the restore flow takes backups).
           ...(DATA_ROOT ? { SP_BACKUP_ROOT: `${DATA_ROOT}-backups` } : {}),
           SP_PORT: String(E2E_PORT),
+          // A build of the caller's own instead of frontend/dist (buildDist.ts).
+          ...(DIST ? { SP_FRONTEND_DIST: DIST } : {}),
           // No skills into the home folder, no monitor writing into the fixtures.
           SP_SANDBOX: '1',
           // The usage clock of the golden data (see addUsageGolden).

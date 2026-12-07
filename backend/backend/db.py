@@ -417,9 +417,7 @@ class ViewStore:
     nothing.
     """
 
-    def __init__(self, data_root: Path | None = None, *, build: bool = True):
-        """``build=False``: no first build here; the caller loads the
-        catalogue on disk (disk_catalogue.load) or calls rebuild() itself."""
+    def __init__(self, data_root: Path | None = None):
         self.data_root = Path(data_root) if data_root else default_data_root()
         self._lock = threading.RLock()
         self._con = self._connect()
@@ -481,9 +479,6 @@ class ViewStore:
         # stamp even when no mtime grew (see _rebuild_inner).
         self._built_areas: set[str] = set()
         self._rebuild_timings: request_profile.RebuildTimings | None = None
-        # The catalogue on disk (disk_catalogue.py): set by the server only,
-        # told after each publication.
-        self.disk_catalogue: Any = None
         # Per-version caches the chat pages keep (produced.posts,
         # task_mentions, marks): (view_mtime, value).
         self._tab_relations: tuple[tuple, tuple] | None = None
@@ -501,14 +496,7 @@ class ViewStore:
         self._requested = 0
         self._completed = 0
         self._build_done_at = float("-inf")
-        # The next build parses every chat although the chats signature did
-        # not move: set by warm() after a catalogue was loaded from disk,
-        # whose tables came without the parse behind them.
-        self._rederive = False
-        # The catalogue version a start loaded from disk; None: built.
-        self.loaded_version: int | None = None
-        if build:
-            self.rebuild()
+        self.rebuild()
 
     @staticmethod
     def _connect() -> duckdb.DuckDBPyConnection:
@@ -1094,8 +1082,6 @@ class ViewStore:
             self._sigs.update({name: sig for name, sig in self._built.items() if sig is not None and name in swaps})
             self._view_errors.update({name: self._built_errors[name] for name in swaps})
             self._chats_sig = chats_sig
-        if self.disk_catalogue is not None:
-            self.disk_catalogue.wake()
         if errors:
             log.warning("rebuild degraded: %d source(s) unreadable", len(errors))
         ms = int((time.perf_counter() - t0) * 1000)
@@ -1155,7 +1141,8 @@ class ViewStore:
         # every source normalised to the entity's canonical schema.
         for ent in ENTITIES.values():
             mutual = self._mutual_csv_path(ent)
-            sig = self._entity_sig(ent, projects)
+            overlays = [getattr(pf, ent.project_overlay) for pf in projects] if ent.project_overlay else []
+            sig = self._file_sig([mutual, *[o for o in overlays if o is not None]])
             if self._sigs.get(ent.view) == sig:
                 errors.extend(self._view_errors.get(ent.view, []))
                 continue
@@ -1213,7 +1200,7 @@ class ViewStore:
         # detail, no generic create) but need the same typed-empty view.
         for view_name, csv_name, cols in LEDGERS:
             ledger_csv = self.data_root / csv_name
-            sig = self._ledger_sig(csv_name)
+            sig = self._file_sig([ledger_csv])
             if self._sigs.get(view_name) == sig:
                 errors.extend(self._view_errors.get(view_name, []))
                 continue
@@ -1246,15 +1233,14 @@ class ViewStore:
         agents = self._published.agents
         old_sig = self._chats_sig
         derived = None
-        if chats_sig != old_sig or agents is None or "sessions" not in self._sigs or self._rederive:
-            if partial is not None and (agents is None or self._rederive):
+        if chats_sig != old_sig or agents is None or "sessions" not in self._sigs:
+            if partial is not None and agents is None:
                 raise _FullWalkNeeded()
             try:
                 agents = (self._reload_agents(agents, partial) if partial is not None and agents is not None
                           else self._load_agents(projects))
                 with request_profile.rebuild_stage(self, "derive"):
                     derived = self._derive(agents)
-                self._rederive = False
             except _FullWalkNeeded:
                 raise
             except Exception as exc:  # noqa: BLE001 — chat logs are foreign input
@@ -1270,65 +1256,6 @@ class ViewStore:
                 self._built[table], self._built_errors[table] = ("derived", chats_sig), []
             self._built_areas.add("chats")
         return errors, projects, agents, chats_sig, collected, stamps
-
-    def _entity_sig(self, ent: Entity, projects: Iterable[ProjectFolder]) -> tuple:
-        """What an entity's table is built from: its mutual CSV and the
-        projects' overlays."""
-        overlays = [getattr(pf, ent.project_overlay) for pf in projects] if ent.project_overlay else []
-        return self._file_sig([self._mutual_csv_path(ent), *[o for o in overlays if o is not None]])
-
-    def _ledger_sig(self, csv_name: str) -> tuple:
-        return self._file_sig([self.data_root / csv_name])
-
-    def source_sigs(self, projects: list[ProjectFolder]) -> tuple[dict[str, tuple], tuple]:
-        """Each table's signature as a build would record it now, without
-        building anything (stats only): by table name, and the chats
-        signature. Equal to ``_sigs`` after a full build over the same files
-        (the disk catalogue's start check compares the two)."""
-        chats_sig = self._chats_signature(projects)
-        sigs: dict[str, tuple] = {ent.view: self._entity_sig(ent, projects) for ent in ENTITIES.values()}
-        sigs.update({view: self._ledger_sig(csv) for view, csv, _cols in LEDGERS})
-        sigs["scans"] = self._file_sig([self._scans_csv()])
-        sigs.update({table: ("derived", chats_sig) for table in self._DERIVED_TABLES})
-        return sigs, chats_sig
-
-    def publish_loaded(
-        self, files: dict[str, Path], sigs: dict[str, tuple], chats_sig: tuple,
-        projects: list[ProjectFolder], agents: list[dict[str, Any]], stamps: dict[str, float],
-        errors: list[dict[str, str]], view_errors: dict[str, list[dict[str, str]]],
-    ) -> None:
-        """Publish a catalogue read from Parquet files (disk_catalogue.load)
-        as the first publication, in place of a first build: the files were
-        checked unchanged since it was written. Only before any build."""
-        con = self._con.cursor()
-        try:
-            for name, path in files.items():
-                escaped = str(path).replace("'", "''")
-                con.execute(f'CREATE OR REPLACE TABLE "{name}__n" AS SELECT * FROM read_parquet(\'{escaped}\')')
-        finally:
-            con.close()
-        collected = max(stamps.values(), default=0.0)
-        with request_profile.view_lock(self._lock):
-            publication = _Publication(self._published.revision + 1, collected or time.time(), dict(stamps),
-                                       projects, agents, errors)
-            self._commit_publication(publication, {name: f"{name}__n" for name in files}, aliases=True)
-            self._sigs = dict(sigs)
-            self._view_errors = {name: list(view_errors.get(name, [])) for name in files}
-            self._chats_sig = chats_sig
-            self._chat_layout = None
-            self._last_stamps = dict(stamps)
-        with self._build_cv:
-            self._requested += 1
-            self._completed = self._requested
-            self._build_done_at = time.monotonic()
-            self._build_cv.notify_all()
-
-    def warm(self) -> None:
-        """After a load from disk: parse every chat once, as a full build
-        does, so later builds read only what moved; its tables equal the
-        loaded ones over the same files."""
-        self._rederive = True
-        self.rebuild()
 
     def _derive(self, agents: list[dict[str, Any]]) -> dict[str, Any]:
         """Everything the chat logs say, parsed once: ``_blocks`` (each chat

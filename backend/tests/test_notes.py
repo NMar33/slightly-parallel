@@ -488,3 +488,67 @@ def test_parse_mirrors_the_page() -> None:
                      ("copy", "The store text"), ("choice", "Which icon?")]
     assert p["items"][0]["id"] == f"nt_00000001:k:{N.hash_of('Rotate the signing key')}"
     assert N._escaped("## L4 cache\n## l2") == "## ​L4 cache\n## ​l2"
+
+
+def _many_notes(tr: mcp.Translator, c: TestClient, task: str, tmp_path: Path) -> list[str]:
+    """Notes of every shape the feed knows: versions, pictures (one removed by a new version),
+    a mark, a comment, a replaced note, an archived one, and one of another project's task."""
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(_png())
+    other = tmp_path / "other.png"
+    other.write_bytes(_png(salt=b"y"))
+    first = _write(tr, task)["id"]
+    tr.call("note_write", {"id": first, "base": 1, "text": BODY.replace("tk_TASK", task) + "\nA second version.\n", "kind": "actions"})
+    tr.call("note_write", {"id": first, "base": 2, "text": BODY.replace("tk_TASK", task) + "\nA third version.\n", "kind": "actions"})
+    pictured = tr.call("note_write", {"text": "# Review\n\n```gallery\n![Home](shot.png)\n```\n", "kind": "review",
+                                      "images": [{"path": str(shot), "caption": "Home"}]})["id"]
+    tr.call("note_image", {"id": pictured, "path": str(other), "caption": "Menu"})
+    old = tr.call("note_write", {"text": "# Plan, first\n\nOld.", "kind": "plan"})["id"]
+    new = tr.call("note_write", {"text": "# Plan, second\n\nNewer.", "kind": "plan", "replaces": old})["id"]
+    gone = tr.call("note_write", {"text": "# Put away\n\nArchived.", "kind": "context"})["id"]
+    assert c.post(f"/api/notes/{gone}/archive", json={"archived": True}).status_code == 200
+    plain = [tr.call("note_write", {"text": f"# Note {i}\n\nText {i} about {task}.", "kind": "context"})["id"] for i in range(6)]
+    item = next(it["id"] for it in N.parse(first, c.get(f"/api/notes/{first}/full").json()["body"])["items"] if it["type"] == "check")
+    assert c.post(f"/api/notes/{first}/marks", json={"item": item, "kind": "tick", "value": True, "actor": "operator"}).status_code == 200
+    return [first, pictured, old, new, gone, *plain]
+
+
+def test_a_feed_reads_each_ledger_once_and_answers_what_reading_per_note_answers(env, tmp_path: Path, monkeypatch) -> None:
+    """A feed read the versions and the pictures again for every note (tk_e18112df).
+    One read of each now, whatever the number of notes, and the same notes come out."""
+    tr, c, _root, task, _who = env
+    ids = _many_notes(tr, c, task, tmp_path)
+    store = c.app.state.store
+    reads: list[str] = []
+    real = N._rows
+    monkeypatch.setattr(N, "_rows", lambda s, name, **kw: reads.append(name) or real(s, name, **kw))
+
+    for archived in (False, True):
+        reads.clear()
+        got = N.feed(store, archived=archived)
+        assert (reads.count(N.VERSIONS_FILE), reads.count(N.IMAGES_FILE)) == (1, 1), reads
+        # Each note as the per-note readers build it (view with no shelf): what the feed gave before.
+        rows = {r["id"]: r for r in N.all_rows(store)}
+        marks = N.marks_of(store, {r["id"] for r in rows.values() if bool(str(r.get("archived_at") or "").strip()) == archived})
+        by = N._replaced_by(list(rows.values()))
+        assert got["notes"] == sorted((N.view(store, rows[n["id"]], marks=marks, replaced_by=by) for n in got["notes"]),
+                                      key=lambda n: n["updated"], reverse=True)
+        assert {n["id"] for n in got["notes"]} == {i for i in ids if bool(str(rows[i].get("archived_at") or "").strip()) == archived}
+    live = {n["id"]: n for n in N.feed(store)["notes"]}
+    assert live[ids[0]]["versions"] == 3 and len(live[ids[1]]["images"]) == 2 and live[ids[2]]["replaced_by"] == ids[3]
+
+    reads.clear()
+    listed = N.listing(store)
+    assert (reads.count(N.VERSIONS_FILE), reads.count(N.IMAGES_FILE)) == (1, 1)
+    # A list shows no comments and no chips: it does not read the comments, nor the ledgers the chips' titles come from.
+    assert N.COMMENTS_FILE not in reads and not any(name in reads for name in ("tasks.csv", "decisions.csv"))
+    keys = ("id", "project", "kind", "title", "task", "entrypoint", "versions", "updated", "chat", "open", "replaced_by", "words")
+    assert listed == {"notes": [{k: n[k] for k in keys} for n in N.feed(store)["notes"]]}
+    assert listed == c.get("/api/notes/list").json()
+
+    # A task's feed and list: the note of the task and the notes naming it.
+    reads.clear()
+    of_task = N.feed(store, task=task)
+    assert reads.count(N.VERSIONS_FILE) == 1 and {n["id"] for n in of_task["notes"]} >= {ids[0], *ids[5:]}
+    assert N.listing(store, task=task)["notes"] == [{k: n[k] for k in keys} for n in of_task["notes"]]
+

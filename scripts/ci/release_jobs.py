@@ -124,11 +124,16 @@ def required_jobs(workflow: str) -> dict[str, tuple[str, ...]]:
 
 
 #: Called jobs that run only when an input asks for them (weekly.yml
-#: «Store series»: the nightly cron, probe_id "series", or the probe). On a
-#: release run nothing asks, so GitHub lists the caller once, skipped, with
-#: no steps: that and only that is not required. Run (any other conclusion)
-#: it is an extra job and fails the count like any other.
-OPTIONAL_CALLED = {"weekly.yml": ("Store series",)}
+#: «Store series»: the nightly cron, probe_id "series", or the probe;
+#: «Batch»: batch_tests, or the probe). On a release run nothing asks, so
+#: GitHub lists the caller once, skipped, with no steps: that and only that
+#: is not required. Run (any other conclusion) it is an extra job and fails
+#: the count like any other.
+OPTIONAL_CALLED = {"weekly.yml": ("Store series", "Batch")}
+#: Jobs that are no evidence either way, excused whatever their conclusion:
+#: weekly.yml «Coverage map» is data for the test hub (Monday's cron runs it
+#: inside the run titled «Weekly»); a red map is read, never a gate.
+OPTIONAL_ANY = {"weekly.yml": ("Coverage map (ubuntu-latest, Python 3.12)",)}
 
 
 def _asked_for_nothing(job: dict) -> bool:
@@ -140,8 +145,9 @@ def problem(workflow: str, payload: dict, sha: str) -> str:
     jobs = payload["jobs"]
     if len(jobs) != payload["total_count"]:
         return "GitHub did not return the complete job list"
-    optional = OPTIONAL_CALLED.get(workflow, ())
-    jobs = [job for job in jobs if not (job["name"] in optional and _asked_for_nothing(job))]
+    optional, excused = OPTIONAL_CALLED.get(workflow, ()), OPTIONAL_ANY.get(workflow, ())
+    jobs = [job for job in jobs
+            if job["name"] not in excused and not (job["name"] in optional and _asked_for_nothing(job))]
     by_name = {job["name"]: job for job in jobs}
     if len(by_name) != len(jobs):
         return "duplicate job names"

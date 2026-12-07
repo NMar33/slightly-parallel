@@ -14,7 +14,7 @@ BENCHMARK_EXCEPTION = "${{ !inputs.expect_failure }}"
 BACKEND_JUNIT_INPUTS = {
     "name": "backend-junit-${{ matrix.os }}-py${{ matrix.python }}-attempt-${{ github.run_attempt }}",
     "path": "backend/pytest.xml",
-    "retention-days": 7,
+    "retention-days": 90,
     "if-no-files-found": "ignore",
 }
 MASKED_FAILURE = re.compile(r"\|\||(?:^|[;{])\s*exit\s+0\b", re.I)

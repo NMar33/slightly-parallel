@@ -64,6 +64,8 @@ server.lock
 frontend/test-results/
 frontend/playwright-report/
 desktop/e2e/test-results/
+# The window's unit tests: node.xml per run (scripts/test-hub-guard.cjs)
+desktop/test-results/
 desktop/e2e/bench/out/
 
 # The 2608 article kit: 21.5 MB of screenshots of pages that no longer exist

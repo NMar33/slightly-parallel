@@ -168,6 +168,17 @@ jobs:
           # disabled_software); macOS's has GPU compositing.
           SP_E2E_NO_GPU: ${{ runner.os == 'Windows' && '1' || '' }}
         run: npm run e2e
+      - name: Keep the result of each window test (JUnit; a test that passed on a retry is flaky)
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-terminal-window-${{ matrix.os }}${{ matrix.suite == 'plain' && '-plain' || '' }}-attempt-${{ github.run_attempt }}
+          # The suite's electron.xml, and node.xml of the window's unit tests.
+          path: |
+            desktop/e2e/test-results/**/electron.xml
+            desktop/test-results/*/node.xml
+          retention-days: 90
+          if-no-files-found: ignore
       - name: Traces and screenshots of failed attempts (also from a green job; a test that passed only on a retry does not fail it, and its first attempt's trace is here)
         if: ${{ !inputs.expect_failure && (!cancelled()) }}
         uses: actions/upload-artifact@v7
@@ -232,6 +243,14 @@ jobs:
         if: ${{ !inputs.expect_failure }}
         working-directory: desktop
         run: npm ci && npm test
+      - name: Keep the result of each unit test (JUnit)
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-terminal-window-checks-attempt-${{ github.run_attempt }}
+          path: desktop/test-results/*/node.xml
+          retention-days: 90
+          if-no-files-found: ignore
 
   window-macos:
     needs: [window-checks]

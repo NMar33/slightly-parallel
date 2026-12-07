@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { execSync } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { buildIfStale } from '../../tests/e2e/buildDist'
+import { buildIfStale, givenDist } from '../../tests/e2e/buildDist'
 
 vi.mock('node:child_process', () => ({ execSync: vi.fn() }))
 
@@ -48,5 +48,19 @@ describe('running tests against a prebuilt frontend snapshot', () => {
     putBuildAt(new Date(Date.now() + 60_000))
     expect(() => buildIfStale(frontend)).not.toThrow()
     expect(execSync).not.toHaveBeenCalled()
+  })
+
+  it('a run on a build of its own (SP_E2E_DIST) neither builds nor reads the checkout\'s dist', () => {
+    // The checkout has no build and SP_E2E_NO_BUILD is set: without the
+    // given folder this throws (the first test).
+    const own = path.join(frontend, 'run-dist')
+    fs.mkdirSync(own)
+    fs.writeFileSync(path.join(own, 'index.html'), '<html></html>')
+    vi.stubEnv('SP_E2E_DIST', own)
+    expect(() => buildIfStale(frontend)).not.toThrow()
+    expect(givenDist()).toBe(path.resolve(own))
+    expect(execSync).not.toHaveBeenCalled()
+    vi.stubEnv('SP_E2E_DIST', path.join(frontend, 'not-built'))
+    expect(() => buildIfStale(frontend)).toThrow(/not-built, which holds no index.html/)
   })
 })
