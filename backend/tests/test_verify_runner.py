@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
-import os
 import signal
 import subprocess
 import sys
@@ -283,8 +282,7 @@ def test_windows_weekly_heavy_suite_has_a_runner_deadline():
 def test_memory_gate_times_out_before_start(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(runner, "LOCK", tmp_path / "slot")
     monkeypatch.setattr(runner, "local_linux", lambda: True)
-    monkeypatch.setattr(runner, "stop_scope", lambda unit=None: None)
-    monkeypatch.setattr(runner, "stale_scopes", lambda: [])
+    monkeypatch.setattr(runner, "stop_scope", lambda: None)
     monkeypatch.setattr(runner, "available_mib", lambda: 10240)
     monkeypatch.setenv("VERIFY_WAIT_SECONDS", "1")
     ran = tmp_path / "ran"
@@ -399,10 +397,9 @@ def _scoped_without_systemd(monkeypatch):
     """The local machine's path (memory floor on), with the systemd scope
     replaced by a plain run so the test needs no user session."""
     monkeypatch.setattr(runner, "local_linux", lambda: True)
-    monkeypatch.setattr(runner, "stop_scope", lambda unit=None: None)
-    monkeypatch.setattr(runner, "stale_scopes", lambda: [])
-    monkeypatch.setattr(runner, "wait_for_memory", lambda deadline, entry=None, threshold=None: False)
-    monkeypatch.setattr(runner, "scoped_command", lambda launch, timeout, lane="heavy": launch)
+    monkeypatch.setattr(runner, "stop_scope", lambda: None)
+    monkeypatch.setattr(runner, "wait_for_memory", lambda deadline, entry=None: False)
+    monkeypatch.setattr(runner, "scoped_command", lambda launch, timeout: launch)
     def plain(lock, entry, env, launch, timeout):
         return subprocess.run(launch, env=env, timeout=timeout).returncode
     monkeypatch.setattr(runner, "guarded_run", plain)
@@ -525,7 +522,7 @@ def test_a_job_gives_the_lock_back_when_memory_goes_while_it_waited(monkeypatch,
 
 def test_the_queue_flag_takes_only_known_classes(monkeypatch):
     seen = {}
-    monkeypatch.setattr(runner, "queue_command", lambda command, timeout, priority, lane="heavy": seen.update(p=priority) or 0)
+    monkeypatch.setattr(runner, "queue_command", lambda command, timeout, priority: seen.update(p=priority) or 0)
     monkeypatch.setattr(sys, "argv", ["verify.py", "queue", "--priority", "low", "--", "true"])
     assert runner.main() == 0 and seen["p"] == "low"
     monkeypatch.setattr(sys, "argv", ["verify.py", "queue", "--priority", "urgent", "--", "true"])
@@ -604,155 +601,3 @@ with (directory / 'queue.lock').open('a+b') as lock:
         for child in children:
             if child.poll() is None:
                 child.kill(); child.wait(timeout=5)
-
-
-# The light lane (tk_f6cf2e16): small checks beside the one heavy job.
-
-def _hold(path):
-    import fcntl
-    handle = path.open("a+b")
-    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-    return handle
-
-
-def _touch(tmp_path):
-    ran = tmp_path / "ran"
-    return ran, [sys.executable, "-c", f"open({str(ran)!r}, 'w').close()"]
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
-def test_a_light_job_runs_while_the_heavy_job_holds_its_lock(monkeypatch, tmp_path):
-    _scoped_without_systemd(monkeypatch)
-    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
-    monkeypatch.setenv("VERIFY_WAIT_SECONDS", "5")
-    ran, command = _touch(tmp_path)
-    with _hold(runner.LOCK):
-        assert runner.queue_command(command, 60, lane="light") == 0
-    assert ran.exists()
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
-def test_two_light_jobs_take_turns(monkeypatch, tmp_path):
-    _scoped_without_systemd(monkeypatch)
-    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
-    monkeypatch.setenv("VERIFY_WAIT_SECONDS", "2")
-    ran, command = _touch(tmp_path)
-    with _hold(runner.lane_lock("light")):
-        assert runner.queue_command(command, 60, lane="light") == 124
-    assert not ran.exists()
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
-def test_a_light_job_waits_for_its_own_memory_floor(monkeypatch, tmp_path):
-    _scoped_without_systemd(monkeypatch)
-    monkeypatch.setattr(runner, "available_mib", lambda: runner.LIGHT_FLOOR_MIB)
-    monkeypatch.setenv("VERIFY_WAIT_SECONDS", "2")
-    ran, command = _touch(tmp_path)
-    assert runner.queue_command(command, 60, lane="light") == 124
-    assert not ran.exists()
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
-def test_off_the_local_machine_a_light_job_takes_the_heavy_lock(monkeypatch, tmp_path):
-    monkeypatch.setattr(runner, "local_linux", lambda: False)
-    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
-    monkeypatch.setenv("VERIFY_WAIT_SECONDS", "2")
-    ran, command = _touch(tmp_path)
-    with _hold(runner.LOCK):
-        assert runner.queue_command(command, 60, lane="light") == 124
-    assert not ran.exists()
-
-
-def test_a_light_job_is_bounded(monkeypatch):
-    with pytest.raises(ValueError, match="at most"):
-        runner.queue_command(["true"], runner.LIGHT_MAX_S + 1, lane="light")
-    with pytest.raises(ValueError, match="lane"):
-        runner.queue_command(["true"], 60, lane="medium")
-    seen = {}
-    monkeypatch.setattr(runner, "queue_command", lambda command, timeout, priority, lane="heavy": seen.update(t=timeout, l=lane) or 0)
-    monkeypatch.delenv("VERIFY_TIMEOUT_SECONDS", raising=False)
-    monkeypatch.setattr(sys, "argv", ["verify.py", "queue", "--lane", "light", "--", "true"])
-    assert runner.main() == 0 and seen == {"t": runner.LIGHT_MAX_S, "l": "light"}
-    monkeypatch.setattr(sys, "argv", ["verify.py", "queue", "--lane", "light", "--timeout", "900", "--", "true"])
-    with pytest.raises(SystemExit) as stop:
-        runner.main()
-    assert stop.value.code == 2
-
-
-def test_the_light_scope_is_small_and_on_cores_the_heavy_scope_never_gets(monkeypatch):
-    # Linux only in os; the light lane is computed here for a 14-core machine on any system.
-    monkeypatch.setattr(runner.os, "sched_getaffinity", lambda _pid: set(range(14)), raising=False)
-    for name in ("CPUS", "MEMORY_MIB", "SWAP_MIB", "TASKS"):
-        monkeypatch.delenv("VERIFY_" + name, raising=False)
-    heavy, light = runner.lane_cores("heavy"), runner.lane_cores("light")
-    assert heavy == list(range(12)) and light == [12, 13]
-    assert runner.resource_limits(len(light), "light") == (2, 2048, 0, 256)
-    command = runner.scoped_command(["true"], 60, "light")
-    assert "MemoryMax=2048M" in command and "CPUQuota=200%" in command and "12,13" in command
-
-
-def test_each_job_has_its_own_scope_and_only_dead_ones_are_stopped(monkeypatch):
-    me, started = os.getpid(), runner.process_started(os.getpid())
-    assert runner.scope_name(me, started) != runner.scope_name(me + 1, started)
-    prefix = runner.scope_prefix()
-    listing = "\n".join([f"{prefix}-{me}-{started}.scope loaded active running x",
-                         f"{prefix}-999999-123.scope loaded active running x",
-                         f"{prefix}.scope loaded active running an older launcher's"])
-    monkeypatch.setattr(runner.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, listing, ""))
-    assert runner.stale_scopes() == [f"{prefix}-999999-123.scope"]
-
-
-@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
-def test_every_job_is_logged_from_enqueue_to_end(monkeypatch, tmp_path):
-    import json
-    monkeypatch.setattr(runner, "local_linux", lambda: False)
-    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
-    _, command = _touch(tmp_path)
-    assert runner.queue_command(command, 60) == 0
-    assert runner.queue_command([sys.executable, "-c", "raise SystemExit(3)"], 60) == 3
-    rows = [json.loads(line) for line in runner.testhub.log_path().read_text().splitlines()]
-    assert [r["event"] for r in rows] == ["enqueue", "start", "end"] * 2
-    assert rows[0]["job"] == rows[1]["job"] == rows[2]["job"] != rows[3]["job"]
-    assert rows[2]["exit"] == 0 and rows[5]["exit"] == 3
-    assert rows[2]["run_s"] is not None and rows[2]["wait_s"] >= 0 and rows[0]["lane"] == "heavy"
-    assert rows[0]["command"] == Path(sys.executable).name
-
-
-def test_a_dead_waiters_entry_is_removed_and_logged_as_abandoned(tmp_path):
-    import json
-    hub = runner.testhub.directory()
-    hub.mkdir(parents=True)
-    dead = subprocess.Popen([sys.executable, "-c", "pass"])
-    dead.wait()
-    (hub / "gone.json").write_text(json.dumps({"pid": dead.pid, "submitted": time.time() - 60, "status": "queued",
-                                               "command": "pytest", "owner": "cc-test"}))
-    (hub / "mine.json").write_text(json.dumps({"pid": os.getpid(), "submitted": time.time(), "status": "running"}))
-    assert runner.testhub.sweep() == 1
-    assert not (hub / "gone.json").exists() and (hub / "mine.json").exists()
-    row = json.loads(runner.testhub.log_path().read_text().splitlines()[-1])
-    assert row["event"] == "abandoned" and row["job"] == "gone" and row["status"] == "queued" and row["waited_s"] >= 59
-
-
-def test_off_linux_a_light_job_takes_the_heavy_lock_and_no_linux_call(monkeypatch, tmp_path):
-    """macOS and Windows have no light lane: the job waits for the heavy lock,
-    and nothing on the way calls a Linux-only API (train 25: sched_getaffinity
-    on macOS and Windows)."""
-    monkeypatch.setattr(runner.sys, "platform", "darwin")
-    monkeypatch.delattr(runner.os, "sched_getaffinity", raising=False)
-    def linux_only(*_args, **_kwargs):
-        raise AssertionError("a Linux-only path was taken off Linux")
-    for name in ("lane_cores", "scoped_command", "stale_scopes", "write_ticket"):
-        monkeypatch.setattr(runner, name, linux_only)
-    monkeypatch.setenv("VERIFY_WAIT_SECONDS", "1")
-    ran, command = _touch(tmp_path)
-    if sys.platform == "win32":
-        held = runner.machine_queue(runner.LOCK)
-        held.__enter__()
-    else:
-        held = _hold(runner.LOCK)
-    try:
-        assert runner.queue_command(command, 60, lane="light") == 124
-    finally:
-        held.__exit__(None, None, None) if sys.platform == "win32" else held.close()
-    assert not ran.exists()
-    assert runner.queue_command(command, 60, lane="light") == 0 and ran.exists()

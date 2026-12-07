@@ -4,11 +4,17 @@ const { WebContentsView } = require('electron')
 const { sameSite, shouldPreloadDashboard } = require('./lib')
 const { bindDashboardAgent } = require('./agent-terminal')
 
-function hostDashboard(win, url, guardNavigation, openAgent) {
+/**
+ * `makeView` is for the unit test (lib.test.js has no Electron): the app
+ * leaves it out and gets a real WebContentsView.
+ */
+function hostDashboard(win, url, guardNavigation, openAgent, makeView = (options) => new WebContentsView(options)) {
   let view
   let wanted = false
   let ready = false
   let loading = false
+  // The Dashboard was asked for again while a load was still ending.
+  let askedAgain = false
   const entry = new URL('/', url).href
   let titleHeight = 34
   let pending
@@ -38,8 +44,17 @@ function hostDashboard(win, url, guardNavigation, openAgent) {
   }
 
   function loadEntry(contents) {
-    if (ready || loading || contents.isDestroyed()) return
+    if (ready || contents.isDestroyed()) return
+    if (loading) {
+      // A load that failed is over for the page (it showed its error) a moment
+      // before its promise settles here. An open in that moment used to be
+      // dropped: the Dashboard stayed on «Loading» until it was opened again.
+      // It is remembered, and the entry is loaded once that load has ended.
+      askedAgain = true
+      return
+    }
     loading = true
+    askedAgain = false
     let reachedEntry = false
     let finished = false
     const navigate = (_event, at, status) => {
@@ -59,13 +74,14 @@ function hostDashboard(win, url, guardNavigation, openAgent) {
       contents.removeListener('did-navigate', navigate)
       contents.removeListener('did-finish-load', finish)
       loading = false
+      if (askedAgain && !ready) loadEntry(contents)
     })
   }
 
   function ensureView() {
     if (win.isDestroyed()) return
     if (!view) {
-      view = new WebContentsView({
+      view = makeView({
         webPreferences: {
           session: win.webContents.session,
           contextIsolation: true,

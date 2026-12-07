@@ -1,0 +1,409 @@
+"""The catalogue on disk (tk_f6cf2e16): the server's catalogue kept as
+versioned folders of Parquet files beside the data, so a start can load it
+instead of building it from every file (the files stay the truth).
+
+After a publication (once the store is quiet; see QUIET_S) the server writes
+the tables it built as a new version under ``<data root>/.catalogue/`` and
+points ``current.json`` at it. At start (load) it reads the pointed version
+instead of building, only when a stat of every source file finds nothing
+moved since that version was written; otherwise it builds as before. The
+catalogue stays in memory as before: no query reads these files.
+
+    .catalogue/current.json        {"format": 1, "version": N}
+    .catalogue/builder.lock        held by the one process that writes
+    .catalogue/vNNNNNN/manifest.json, <table>.parquet
+    .catalogue/vNNNNNN.tmp/        a version being written, never read
+
+A version is written once under a name nobody reads, renamed into place, and
+only then named by the pointer; a table that did not change since the
+previous version is hard-linked from it (copied where the drive has no
+links), so each folder is complete and deleting an old one never takes a
+file another needs. Only the holder of ``builder.lock`` deletes: ``.tmp``
+folders, folders newer than the pointer (never published), and folders
+older than the one before the current one. The folder is a dot folder: the
+watcher ignores it, and backups leave it out (step 3).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import duckdb
+
+from . import request_profile
+from .file_safety import atomic_write_json
+from .hookshared import try_lock
+
+log = logging.getLogger("sp.catalogue")
+
+FOLDER = ".catalogue"
+POINTER = "current.json"
+LOCK = "builder.lock"
+MANIFEST = "manifest.json"
+#: The layout of this folder.
+FORMAT = 1
+#: The stored tables' columns and meaning: bump on any change to them, and a
+#: copy written by other code is not used (step 2 reads this).
+SCHEMA = 1
+
+#: A version is written once the store has had no publication for this long
+#: (the newest catalogue is what a start needs, not every one) …
+QUIET_S = 60.0
+#: … and at most this often; and once more at a clean stop.
+MIN_INTERVAL_S = 300.0
+
+_VERSION = re.compile(r"^v(\d{6})$")
+_TEMP = re.compile(r"^v(\d{6})\.tmp$")
+#: Tables of the store that are build bookkeeping, not catalogue.
+_SKIPPED = ("_sp_",)
+_STAGED = ("__n", "__c")
+
+
+def folder(data_root: Path) -> Path:
+    return Path(data_root) / FOLDER
+
+
+def _versions(base: Path) -> list[int]:
+    out = []
+    for p in base.iterdir() if base.is_dir() else ():
+        if (m := _VERSION.match(p.name)) and p.is_dir():
+            out.append(int(m.group(1)))
+    return sorted(out)
+
+
+def pointed(data_root: Path) -> int | None:
+    """The version current.json names, or None."""
+    try:
+        got = json.loads((folder(data_root) / POINTER).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    v = got.get("version") if isinstance(got, dict) else None
+    return v if isinstance(v, int) and got.get("format") == FORMAT else None
+
+
+def _name(v: int) -> str:
+    return f"v{v:06d}"
+
+
+def _fsync(path: Path) -> None:
+    with open(path, "rb") as fh:
+        os.fsync(fh.fileno())
+
+
+_CODE: str | None = None
+
+
+def code_fingerprint() -> str:
+    """The code that builds the tables: a hash of this package's Python
+    sources (names and bytes), read once. A version written by other code —
+    any update that touched a view's SQL, a column, the session parse or the
+    clustering — is not loaded, with no number to bump by hand. Where the
+    sources are not files (a frozen build), the release's version stands in."""
+    global _CODE
+    if _CODE is None:
+        package = Path(__file__).resolve().parent
+        h = hashlib.sha256()
+        files = sorted(package.rglob("*.py"))
+        for f in files:
+            try:
+                data = f.read_bytes()
+            except OSError:
+                continue
+            h.update(f.relative_to(package).as_posix().encode("utf-8") + b"\0")
+            h.update(hashlib.sha256(data).digest())
+        if not files:
+            from . import __version__
+            h.update(f"release {__version__}".encode())
+        _CODE = h.hexdigest()[:24]
+    return _CODE
+
+
+def _sig_hash(sig: Any) -> str:
+    return hashlib.sha256(repr(sig).encode("utf-8", errors="surrogateescape")).hexdigest()[:24]
+
+
+class DiskCatalogue:
+    """Writes the store's published tables as versions, on its own thread."""
+
+    def __init__(self, store: Any) -> None:
+        self.store = store
+        self.base = folder(store.data_root)
+        self._wake = threading.Event()
+        self._stop = threading.Event()
+        self._lock_fh: Any = None
+        self._thread: threading.Thread | None = None
+        self.written = 0
+        # When the last publication was told, when a version was last
+        # written, and whether a publication waits for one.
+        self._told_at = 0.0
+        self._written_at = float("-inf")
+        self._dirty = False
+        self._write_lock = threading.Lock()
+
+    # -- life ---------------------------------------------------------
+
+    def start(self) -> bool:
+        """Take builder.lock and start the writer; False (and nothing
+        written) when another process holds the lock or the folder cannot
+        be made."""
+        try:
+            self.base.mkdir(parents=True, exist_ok=True)
+            fh = open(self.base / LOCK, "a+", encoding="utf-8")  # noqa: SIM115 — held for the writer's life
+        except OSError as exc:
+            log.warning("catalogue on disk off: %s", exc)
+            return False
+        if not try_lock(fh):
+            fh.close()
+            log.warning("catalogue on disk off: another process holds %s", self.base / LOCK)
+            return False
+        self._lock_fh = fh
+        self.cleanup()
+        self._thread = threading.Thread(target=self._run, name="sp-catalogue", daemon=True)
+        self._thread.start()
+        return True
+
+    def stop(self, wait: float = 10.0) -> None:
+        """Stop the writer; a publication not yet written is written now,
+        so a clean stop leaves the newest catalogue on disk."""
+        self._stop.set()
+        self._wake.set()
+        if self._thread is not None:
+            self._thread.join(wait)
+        if self._dirty and self._lock_fh is not None:
+            try:
+                self.write()
+            except Exception:  # noqa: BLE001 — the files stay the truth
+                log.exception("catalogue version not written at stop")
+        if self._lock_fh is not None:
+            self._lock_fh.close()
+            self._lock_fh = None
+
+    def wake(self) -> None:
+        """A publication happened: a version is due once the store has been
+        quiet for QUIET_S and MIN_INTERVAL_S have passed since the last."""
+        self._told_at = time.monotonic()
+        self._dirty = True
+        self._wake.set()
+
+    def _due_in(self) -> float:
+        now = time.monotonic()
+        return max(self._told_at + QUIET_S - now, self._written_at + MIN_INTERVAL_S - now, 0.0)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            self._wake.wait()
+            self._wake.clear()
+            # Wait out the quiet and the interval; a new publication moves
+            # the quiet on, a stop ends the wait (stop() writes then).
+            while not self._stop.is_set() and (wait := self._due_in()) > 0:
+                self._stop.wait(wait)
+            if self._stop.is_set():
+                return
+            if not self._dirty:
+                continue  # a wake the last write already covered
+            try:
+                self.write()
+            except Exception:  # noqa: BLE001 — the files stay the truth; the next publication tries again
+                log.exception("catalogue version not written")
+
+    # -- one version --------------------------------------------------
+
+    def _tables(self, cur: duckdb.DuckDBPyConnection) -> list[str]:
+        rows = cur.execute(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema = 'main' AND table_type = 'BASE TABLE' ORDER BY table_name").fetchall()
+        return [r[0] for r in rows if not r[0].startswith(_SKIPPED) and not r[0].endswith(_STAGED)]
+
+    def write(self) -> int | None:
+        """Write the published catalogue as the next version and point at
+        it; the number written, or None when nothing was written."""
+        if self._lock_fh is None:
+            return None
+        with self._write_lock:
+            return self._write()
+
+    def _write(self) -> int | None:
+        store = self.store
+        self._dirty = False
+        cur = store._con.cursor()
+        try:
+            # The signatures and the snapshot of one publication: taken
+            # together under the store's lock, so a table is never filed
+            # under a signature newer or older than its rows.
+            with request_profile.view_lock(store._lock):
+                sigs = {name: _sig_hash(sig) for name, sig in store._sigs.items()}
+                view_errors = {name: list(errs) for name, errs in store._view_errors.items() if errs}
+                published = store._published
+                cur.execute("BEGIN TRANSACTION")
+                cur.execute("SELECT revision FROM _sp_publication").fetchall()
+            tables = self._tables(cur)
+            have = _versions(self.base)
+            previous = pointed(store.data_root)
+            prev_manifest = self._manifest(previous) if previous is not None else None
+            number = max([*have, previous or 0]) + 1
+            tmp = self.base / f"{_name(number)}.tmp"
+            if tmp.exists():
+                shutil.rmtree(tmp)
+            tmp.mkdir()
+            manifest: dict[str, Any] = {
+                "format": FORMAT, "schema": SCHEMA, "version": number,
+                "made": time.strftime("%Y-%m-%dT%H:%M:%S"), "duckdb": duckdb.__version__,
+                "code": code_fingerprint(),
+                "revision": published.revision, "stamps": dict(published.stamps),
+                "errors": list(published.errors),
+                "tables": {}, "rows": {}, "sizes": {}, "sigs": {}, "view_errors": {},
+            }
+            linked = written = 0
+            for name in tables:
+                target = tmp / f"{name}.parquet"
+                sig = sigs.get(name)
+                old = (prev_manifest or {}).get("sigs", {}).get(name)
+                source = self.base / _name(previous) / f"{name}.parquet" if previous is not None else None
+                if sig is not None and sig == old and source is not None and source.is_file():
+                    try:
+                        os.link(source, target)
+                    except OSError:
+                        shutil.copy2(source, target)
+                    rows = (prev_manifest or {}).get("rows", {}).get(name)
+                    linked += 1
+                else:
+                    escaped = str(target).replace("'", "''")
+                    cur.execute(f"COPY \"{name}\" TO '{escaped}' (FORMAT parquet)")
+                    _fsync(target)
+                    rows = cur.execute(f'SELECT count(*) FROM "{name}"').fetchone()[0]  # type: ignore[index]
+                    written += 1
+                manifest["tables"][name] = target.name
+                manifest["rows"][name] = rows
+                manifest["sizes"][name] = target.stat().st_size
+                if name in view_errors:
+                    manifest["view_errors"][name] = view_errors[name]
+                if sig is not None:
+                    manifest["sigs"][name] = sig
+            cur.execute("COMMIT")
+            atomic_write_json(tmp / MANIFEST, manifest)
+            final = self.base / _name(number)
+            os.replace(tmp, final)
+            atomic_write_json(self.base / POINTER, {"format": FORMAT, "version": number})
+            self.written += 1
+            self._written_at = time.monotonic()
+            log.info("catalogue version written", extra={"profile": {
+                "version": number, "tables": len(tables), "written": written, "linked": linked}})
+        finally:
+            cur.close()
+        self.cleanup()
+        return number
+
+    def _manifest(self, v: int) -> dict[str, Any] | None:
+        try:
+            got = json.loads((self.base / _name(v) / MANIFEST).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return got if isinstance(got, dict) and got.get("format") == FORMAT else None
+
+    # -- cleanup ------------------------------------------------------
+
+    def cleanup(self) -> None:
+        """Delete what no reader needs: .tmp folders, folders newer than the
+        pointer (never published), and folders older than the one before
+        the pointer's. Only the lock holder runs this; a folder that cannot
+        be deleted now (Windows: a file open somewhere) is left for the
+        next try, never waited on."""
+        if self._lock_fh is None or not self.base.is_dir():
+            return
+        current = pointed(self.store.data_root)
+        have = _versions(self.base)
+        older = [v for v in have if current is not None and v < current]
+        keep = {current, older[-1] if older else None}
+        for p in self.base.iterdir():
+            doomed = False
+            if _TEMP.match(p.name):
+                doomed = True
+            elif (m := _VERSION.match(p.name)) and p.is_dir():
+                v = int(m.group(1))
+                doomed = v not in keep if current is not None else False
+            if doomed:
+                shutil.rmtree(p, ignore_errors=True)
+
+
+# -- the start --------------------------------------------------------
+
+
+def _usable(manifest: Any, version: Path) -> str:
+    """Why this manifest cannot be loaded by this code, or "" when it can."""
+    if not isinstance(manifest, dict) or manifest.get("format") != FORMAT:
+        return "manifest of another format"
+    if manifest.get("schema") != SCHEMA:
+        return f"schema {manifest.get('schema')}, this code reads {SCHEMA}"
+    if str(manifest.get("duckdb", "")).split(".")[:1] != duckdb.__version__.split(".")[:1]:
+        return f"written by DuckDB {manifest.get('duckdb')}"
+    if manifest.get("code") != code_fingerprint():
+        return "written by other code (another version of the server)"
+    tables, sizes, sigs = (manifest.get(k) for k in ("tables", "sizes", "sigs"))
+    if not (isinstance(tables, dict) and isinstance(sizes, dict) and isinstance(sigs, dict)) or not tables:
+        return "manifest without tables, sizes or signatures"
+    for name, file in tables.items():
+        try:
+            size = (version / str(file)).stat().st_size
+        except OSError:
+            return f"{file} missing"
+        if size != sizes.get(name):
+            return f"{file} is {size} bytes, the manifest says {sizes.get(name)}"
+    return ""
+
+
+def load(store: Any) -> bool:
+    """Publish the pointed version as the store's first catalogue, when the
+    files have not moved since it was written: True when loaded; False (and
+    the store untouched) when the caller must build as before.
+
+    The check is the store's own: each table's signature (the stat of the
+    files it is built from) as a build would record it now must equal the
+    one the version was written under, for every table and no other. A
+    version this code cannot read, a file of another size, or anything
+    moved means a build; the reason is logged once."""
+    t0 = time.perf_counter()
+    root = Path(store.data_root)
+    number = pointed(root)
+    if number is None:
+        return False
+    version = folder(root) / _name(number)
+    try:
+        manifest = json.loads((version / MANIFEST).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        log.info("catalogue on disk not loaded: %s", exc)
+        return False
+    if why := _usable(manifest, version):
+        log.info("catalogue on disk not loaded: %s", why)
+        return False
+    try:
+        projects = store._discover_projects()
+        sigs, chats_sig = store.source_sigs(projects)
+        now = {name: _sig_hash(sig) for name, sig in sigs.items()}
+        stored = manifest["sigs"]
+        if set(manifest["tables"]) != set(now) or now != stored:
+            moved = sorted(n for n in set(now) | set(stored) if now.get(n) != stored.get(n))
+            log.info("catalogue on disk not loaded: moved since version %d: %s", number,
+                     ", ".join(moved[:8]) + (" …" if len(moved) > 8 else ""))
+            return False
+        stamps = store._collect_stamps(projects)
+        agents = store._load_agents(projects)
+        store.publish_loaded(
+            {name: version / str(file) for name, file in manifest["tables"].items()},
+            sigs, chats_sig, projects, agents, stamps,
+            list(manifest.get("errors") or []), dict(manifest.get("view_errors") or {}))
+    except Exception:  # noqa: BLE001 — the files stay the truth: build instead
+        log.exception("catalogue on disk not loaded")
+        return False
+    store.loaded_version = number
+    log.info("catalogue loaded from disk", extra={
+        "ms": int((time.perf_counter() - t0) * 1000), "profile": {"version": number, "tables": len(sigs)}})
+    return True

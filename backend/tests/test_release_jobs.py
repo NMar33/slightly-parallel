@@ -168,3 +168,25 @@ def test_another_skipped_weekly_job_still_fails_the_gate():
     jobs = _weekly(module, sha)
     jobs[0] = {**jobs[0], "conclusion": "skipped", "steps": [{"name": s["name"], "conclusion": "skipped"} for s in jobs[0]["steps"]]}
     assert module["problem"]("weekly.yml", {"jobs": jobs, "total_count": len(jobs)}, sha)
+
+
+def test_flaky_tests_are_read_from_playwrights_summary_notice():
+    module = run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "ci" / "release_jobs.py"))
+    flaky = module["flaky_tests"]
+    summary = lambda text: [{"title": "🎭 Playwright Run Summary", "message": text}]  # noqa: E731
+    # Recorded from two jobs of 6–7 December 2026.
+    assert flaky(summary("  1 flaky\n    e2e/tab-split.spec.ts:56:5 › a tab starts a new shell immediately to its right without splitting the window \n"
+                         "  9 skipped\n  150 passed (9.0m)")) == [
+        "e2e/tab-split.spec.ts:56:5 › a tab starts a new shell immediately to its right without splitting the window"]
+    assert flaky(summary("  1 flaky\n    [chromium] › tests/e2e/easy.spec.ts:3:1 › the operator can mark and filter an easy task from the board \n"
+                         "  150 passed (3.9m)")) == [
+        "[chromium] › tests/e2e/easy.spec.ts:3:1 › the operator can mark and filter an easy task from the board"]
+    assert flaky(summary("  4 skipped\n  156 passed (9.5m)")) == []
+    # Failed tests are listed the same way and are not flaky; two flaky ones are both named.
+    assert flaky(summary("  1 failed\n    a.spec.ts:1:1 › never passes \n  2 flaky\n    b.spec.ts:2:2 › first \n    c.spec.ts:3:3 › second \n"
+                         "  1 interrupted\n    d.spec.ts:4:4 › cut \n  7 passed (1.0m)")) == ["b.spec.ts:2:2 › first", "c.spec.ts:3:3 › second"]
+    # Other notices, and answers that are not a list of annotations, name nothing.
+    assert flaky([{"title": "", "message": "  1 flaky\n    x.spec.ts:1:1 › not Playwright's summary"}]) == []
+    for other in (None, 1, {}, "text", [None, 3]):
+        assert flaky(other) == []
+    assert module["job_ids"]({"jobs": [{"id": 5, "name": "A"}, {"name": "no id"}, {"id": "7"}]}) == [("5", "A")]

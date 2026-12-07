@@ -23,7 +23,8 @@ Three properties, in order of how much they matter:
    there, so it is the one about to cross into the next rung: every rung is
    fed by the one below it instead of starving behind the boundary.
 
-Machine-local folders are left out (``EXCLUDE_DIRS``): ``tour_shots``, the tour's
+Machine-local folders are left out (``EXCLUDE_DIRS``): ``.catalogue``, the
+server's catalogue on disk (rebuilt from the files); ``tour_shots``, the tour's
 page photographs — two thirds of the archive, and two minutes to regenerate —
 and ``monitor``, ``terminal`` and ``diagnostics``, the machine's samples, terminal
 registry and local snapshots. Everything else goes in.
@@ -79,12 +80,15 @@ EXCLUDE_GLOBS: tuple[str, ...] = ("*.lock", "operator.token")
 # regenerable in about two minutes by re-running the capture. ``monitor`` is
 # the system monitor's samples of this machine and ``terminal`` the registry
 # of its open terminals. `diagnostics` holds local terminal snapshots,
-# which can contain private terminal output. Nothing else
+# which can contain private terminal output. `.catalogue` is the server's
+# catalogue on disk (disk_catalogue.py): rebuilt from the files, and its
+# unchanged tables are hard links an archive must not hold (the operator, 7
+# Dec: «не включать в бэкапы»). Nothing else
 # belongs here — a backup that quietly leaves things out is the class of bug
 # this feature exists against, so both lists are reported by the API and
 # shown on the page rather than living only in this file.
 DIAGNOSTICS_DIR = "diagnostics"
-EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR)
+EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR, ".catalogue")
 _RESTORE_WORK_PREFIX = ".sp-restore-"
 
 KINDS = ("auto", "manual")

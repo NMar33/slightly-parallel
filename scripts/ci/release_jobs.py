@@ -179,7 +179,56 @@ def problem(workflow: str, payload: dict, sha: str) -> str:
     return ""
 
 
+PLAYWRIGHT_SUMMARY = "Playwright Run Summary"
+
+
+def flaky_tests(annotations: object) -> list[str]:
+    """The tests Playwright's summary names as flaky: failed, then passed on its own retry.
+
+    `annotations` is a job's annotations (GET check-runs/ID/annotations). Playwright's
+    GitHub reporter leaves one notice, «🎭 Playwright Run Summary», whose text is the
+    run's tally: under «N flaky» one indented line per test, then the other counts.
+    """
+    found: list[str] = []
+    for note in annotations if isinstance(annotations, list) else []:
+        if not isinstance(note, dict) or PLAYWRIGHT_SUMMARY not in str(note.get("title") or ""):
+            continue
+        listing = False
+        for line in str(note.get("message") or "").splitlines():
+            head = line.strip().split()
+            if len(head) == 2 and head[0].isdigit():        # «  3 flaky», «  150 passed (9.0m)» is longer
+                listing = head[1] == "flaky"
+            elif len(head) >= 2 and head[0].isdigit() and not line.startswith("    "):
+                listing = False                              # another count of the tally
+            elif listing and line.strip():
+                found.append(line.strip())
+    return found
+
+
+def job_ids(payload: object) -> list[tuple[str, str]]:
+    """(job id, job name) of a run's jobs payload, for the jobs that have an id."""
+    jobs = payload.get("jobs") if isinstance(payload, dict) else None
+    return [(str(job["id"]), str(job.get("name") or "")) for job in jobs or []
+            if isinstance(job, dict) and isinstance(job.get("id"), int)]
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--job-ids"]:
+        try:
+            for job, name in job_ids(json.load(sys.stdin)):
+                print(f"{job}\t{name}")
+        except ValueError as exc:
+            sys.exit(f"cannot read the run's jobs: {exc}")
+        sys.exit(0)
+    if sys.argv[1:2] == ["--flaky"]:
+        # One job's annotations on stdin; prints «JOB: TEST» per flaky test.
+        try:
+            tests = flaky_tests(json.load(sys.stdin))
+        except ValueError as exc:
+            sys.exit(f"cannot read the annotations of {sys.argv[2]}: {exc}")
+        for test in tests:
+            print(f"{sys.argv[2]}: {test}")
+        sys.exit(0)
     try:
         issue = problem(sys.argv[1], json.load(sys.stdin), sys.argv[2])
     except (ValueError, KeyError, TypeError) as exc:
