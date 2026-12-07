@@ -170,3 +170,84 @@ test('the startup settings are read once more when the first read failed, and on
   assert.equal(calls.n, 2)
   assert.equal(shouldPreloadDashboard(null, ROOMY), false)
 })
+
+/* The Dashboard's view (dashboard.js), with stand-ins for Electron's window and view. */
+const { hostDashboard } = require('./dashboard')
+
+function dashboardWorld() {
+  const listeners = new Map()
+  const loads = []
+  const scripts = []
+  let at = 'about:blank'
+  const contents = {
+    on: (name, fn) => { listeners.set(name, [...(listeners.get(name) ?? []), fn]) },
+    removeListener: (name, fn) => { listeners.set(name, (listeners.get(name) ?? []).filter((f) => f !== fn)) },
+    emit: (name, ...args) => { for (const fn of listeners.get(name) ?? []) fn(...args) },
+    loadURL: (url) => new Promise((resolve, reject) => { loads.push({ url, resolve, reject }) }),
+    isDestroyed: () => false, isLoadingMainFrame: () => false, getURL: () => at, focus() {}, close() {},
+    executeJavaScript: (code) => { scripts.push(code); return Promise.resolve() },
+  }
+  let visible = true
+  const view = { webContents: contents, setVisible: (v) => { visible = v }, getVisible: () => visible, setBounds() {} }
+  const win = {
+    webContents: { on() {}, session: {}, focus() {} }, on() {}, isDestroyed: () => false,
+    getContentBounds: () => ({ width: 800, height: 600 }), contentView: { addChildView() {} },
+  }
+  const host = hostDashboard(win, 'http://127.0.0.1:8123/term', () => {}, () => {}, () => view)
+  /** The load `n` ends: failed, or having reached the entry page. */
+  const fail = (n) => loads[n].reject(new Error('ERR_ABORTED'))
+  const land = (n) => {
+    at = loads[n].url
+    contents.emit('did-navigate', {}, at, 200)
+    contents.emit('did-finish-load')
+    loads[n].resolve()
+  }
+  const settled = () => new Promise((resolve) => setImmediate(resolve))
+  return { host, loads, scripts, fail, land, settled, shown: () => visible }
+}
+
+test('a Dashboard opened again while its failed load is still ending is loaded again, once', async () => {
+  const w = dashboardWorld()
+  w.host.open('tk_0123abcd')
+  w.host.show(true, 34)
+  assert.equal(w.loads.length, 1)
+  // The page has shown its error; the operator goes to the terminal and back before the load's promise settles.
+  w.host.show(false, 34)
+  w.host.show(true, 34)
+  assert.equal(w.loads.length, 1)          // one load at a time
+  w.fail(0)
+  await w.settled()
+  assert.equal(w.loads.length, 2)          // the open that came meanwhile was not dropped
+  assert.equal(w.shown(), false)
+  assert.equal(w.scripts.length, 0)
+  w.land(1)
+  await w.settled()
+  assert.equal(w.shown(), true)
+  assert.equal(w.scripts.length, 1)        // the queued record, delivered once
+  assert.match(w.scripts[0], /__spDashboardRecord = "tk_0123abcd"/)
+  w.host.show(false, 34)
+  w.host.show(true, 34)
+  await w.settled()
+  assert.equal(w.loads.length, 2)          // ready: no further load
+  assert.equal(w.scripts.length, 1)
+})
+
+test('a failed Dashboard load is not tried again by itself, only when it is opened again', async () => {
+  const w = dashboardWorld()
+  w.host.show(true, 34)
+  w.fail(0)
+  await w.settled()
+  assert.equal(w.loads.length, 1)          // nobody asked meanwhile: no loop of retries
+  w.host.show(false, 34)
+  w.host.show(true, 34)
+  assert.equal(w.loads.length, 2)          // the next open retries, as before
+  w.host.show(true, 34)
+  w.host.show(true, 34)
+  w.fail(1)
+  await w.settled()
+  assert.equal(w.loads.length, 3)          // asked several times during one load: one more load, not three
+  w.fail(2)
+  await w.settled()
+  assert.equal(w.loads.length, 3)
+})
+

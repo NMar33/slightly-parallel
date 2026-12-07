@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { ElectronApplication, Page } from '@playwright/test'
 import { tmuxSockets } from './sockets'
-import { test, expect, HEADLESS, WINDOWS, echoCalc, expectLine, fullSize, lines, printFile, ready, typeLine } from './fixtures'
+import { test, expect, HEADLESS, WINDOWS, echoCalc, expectLine, fullSize, lines, printFile, ready, scrollAtRest, typeLine } from './fixtures'
 
 /**
  * Pasting into a terminal of the window: every way in sends the text once.
@@ -362,7 +362,11 @@ for (const native of [false, true]) test(`Shift-click extends a selection across
   waitForPaneKind = false
   await page.mouse.wheel(0, -1100)
   await expect.poll(async () => (await inventory()).some((row) => row.n < 130)).toBe(true)
-  // Wait for the wheel animation to settle before targeting a rendered row.
+  // The wheel glides, and the reader comes in front while it does: a row's
+  // place is read only once the view stands still (fixtures.ts scrollAtRest).
+  await scrollAtRest(page)
+  // tmux's own copy mode scrolls in tmux, not in the page: the page has no
+  // state for it, so there the rows are seen twice in the same place.
   const earliest = async () => (await inventory()).find((row) => row.n < 130)
   let previous: Awaited<ReturnType<typeof earliest>>
   await expect.poll(async () => {

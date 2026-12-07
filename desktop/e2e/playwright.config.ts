@@ -80,7 +80,12 @@ export default defineConfig({
   workers: 1,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
-  failOnFlakyTests: !!process.env.CI,
+  // A test that failed and passed on a retry no longer fails the run: for a
+  // train it counts green, and Playwright's summary names it (the job's
+  // «Playwright Run Summary» notice) so it becomes a task. A release still
+  // takes first attempts only: scripts/release-ready.sh refuses a run whose
+  // summary names a flaky test.
+  failOnFlakyTests: false,
   reporter: process.env.CI ? [['github'], ['list']] : 'list',
   // Traces and screenshots of a failed test stay after the copy is gone.
   outputDir: path.join(__dirname, 'test-results'),

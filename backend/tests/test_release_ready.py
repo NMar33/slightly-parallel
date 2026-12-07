@@ -55,6 +55,12 @@ if [[ $1 == run && $2 == download ]]; then
   exit $?
 fi
 if [[ $1 == api ]]; then
+  if [[ $2 == */check-runs/*/annotations ]]; then
+    job=${2%/annotations}
+    [[ ! -e "$FAKE_GH/annotations_fail_${job##*/}" ]] || exit 1
+    cat "$FAKE_GH/annotations_${job##*/}" 2>/dev/null || echo '[]'
+    exit 0
+  fi
   if [[ $* == *'/attempts/1/jobs?'* || $* == *'/jobs?'* ]]; then
     path=${*: -1}
     path=${path%/jobs*}
@@ -172,17 +178,73 @@ def test_both_green_prints_the_release_commands(world) -> None:
     assert "git tag -a v9.9.9" in r.stdout
 
 
+GREEN = dict(ci_yml="11 completed success", terminal_yml="22 completed success",
+             weekly_yml="33 completed success", agents_yml="44 completed success", machine_yml="55 completed success",
+             user_profiles_yml="66 completed success", pipeline_self_test_yml="77 completed success")
+# As GitHub answers for a job of run 47671477150 (7 Dec 2026): one test failed and passed on Playwright's retry.
+FLAKY_SUMMARY = [{
+    "annotation_level": "notice", "title": "🎭 Playwright Run Summary", "path": ".github", "start_line": 567,
+    "message": "  1 flaky\n    e2e/tab-split.spec.ts:56:5 › a tab starts a new shell immediately to its right without splitting the window \n"
+               "  9 skipped\n  150 passed (9.0m)",
+}]
+CLEAN_SUMMARY = [{"annotation_level": "notice", "title": "🎭 Playwright Run Summary", "path": ".github",
+                  "start_line": 567, "message": "  4 skipped\n  156 passed (9.5m)"},
+                 {"annotation_level": "notice", "title": "", "path": ".github", "start_line": 1,
+                  "message": "Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times."}]
+
+
+def _number_jobs(fake: Path, run_id: int) -> list[int]:
+    """Give the run's jobs ids, as GitHub's answer has them."""
+    path = fake / f"jobs_{run_id}"
+    payload = json.loads(path.read_text())
+    for n, job in enumerate(payload["jobs"]):
+        job["id"] = run_id * 1000 + n
+    path.write_text(json.dumps(payload))
+    return [job["id"] for job in payload["jobs"]]
+
+
+@pytest.mark.parametrize("workflow,run_id,label", [("ci_yml", 11, "CI"), ("terminal_yml", 22, "Terminal window")])
+def test_a_test_that_passed_only_on_playwrights_retry_stops_the_release(world, workflow, run_id, label) -> None:
+    """For a train such a run is green (failOnFlakyTests is off); for a release only first attempts count."""
+    assert world(**GREEN).returncode == 0                       # writes the runs' jobs
+    for run in (11, 22):
+        for job in _number_jobs(world.fake, run):
+            (world.fake / f"annotations_{job}").write_text(json.dumps(CLEAN_SUMMARY))
+    clean = world(**GREEN)
+    assert clean.returncode == 0, clean.stderr                  # summaries with no flaky test: released
+    assert "/check-runs/11000/annotations" in (world.fake / "calls").read_text()
+
+    flaky_job = run_id * 1000 + 1
+    (world.fake / f"annotations_{flaky_job}").write_text(json.dumps(FLAKY_SUMMARY))
+    r = world(**GREEN)
+    assert r.returncode == 1
+    assert f"{label} run {run_id}" in r.stderr and "passed only on Playwright's retry" in r.stderr
+    assert "e2e/tab-split.spec.ts:56:5 › a tab starts a new shell immediately to its right" in r.stderr
+    assert "git tag" not in r.stdout
+
+
+def test_annotations_that_cannot_be_read_stop_the_release(world) -> None:
+    assert world(**GREEN).returncode == 0
+    job = _number_jobs(world.fake, 22)[0]
+    (world.fake / f"annotations_fail_{job}").write_text("")
+    r = world(**GREEN)
+    assert r.returncode == 1
+    assert "could not be read, so flaky tests cannot be ruled out" in r.stderr and "git tag" not in r.stdout
+
+
 def test_release_selects_full_workflow_profiles_for_the_candidate(world) -> None:
     r = world(ci_yml="11 completed success", terminal_yml="22 completed success",
               weekly_yml="33 completed success", agents_yml="44 completed success", machine_yml="55 completed success",
               user_profiles_yml="66 completed success", pipeline_self_test_yml="77 completed success")
     assert r.returncode == 0, r.stderr
     rows = (world.fake / "calls").read_text(encoding="utf-8").splitlines()
-    for workflow in ("terminal.yml", "weekly.yml", "user-profiles.yml"):
+    for workflow in ("terminal.yml", "user-profiles.yml"):
         invocation = next(line for line in rows if line.startswith("run list") and f"--workflow {workflow} " in line)
         assert 'startswith("Pipeline probe ")' in invocation
+    # Weekly: exactly «Weekly», never a run titled «Store series» (the series
+    # alone, weekly.yml's run-name) that GitHub lists for the same commit.
     for workflow, profile in (("ci.yml", "CI (full)"), ("agents.yml", "Agents (core, pinned)"),
-                              ("machine.yml", "Machine (full)")):
+                              ("machine.yml", "Machine (full)"), ("weekly.yml", "Weekly")):
         invocation = next(line for line in rows if line.startswith("run list") and f"--workflow {workflow} " in line)
         assert f'.displayTitle == "{profile}"' in invocation
         assert "--commit " in invocation

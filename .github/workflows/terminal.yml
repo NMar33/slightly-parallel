@@ -168,8 +168,8 @@ jobs:
           # disabled_software); macOS's has GPU compositing.
           SP_E2E_NO_GPU: ${{ runner.os == 'Windows' && '1' || '' }}
         run: npm run e2e
-      - name: Traces and screenshots (on failure; a test that passed only on a retry fails the run, so its first attempt's trace is here)
-        if: ${{ !inputs.expect_failure && (failure()) }}
+      - name: Traces and screenshots of failed attempts (also from a green job; a test that passed only on a retry does not fail it, and its first attempt's trace is here)
+        if: ${{ !inputs.expect_failure && (!cancelled()) }}
         uses: actions/upload-artifact@v7
         with:
           name: terminal-window-${{ matrix.os }}${{ matrix.suite == 'plain' && '-plain' || '' }}

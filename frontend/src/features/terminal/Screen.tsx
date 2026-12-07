@@ -792,6 +792,8 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       }
 
       /* ---- tmux: the reader ---- */
+      // `data-history="loading"` on the screen while a reader is being fetched and put in front
+      // (the longer history after it too): the view is not at rest until it is gone (scrollLayer.ts mark).
       let opening = false
       let pendingEvents: WheelEvent[] = []
       const make = { Terminal: XTerminal, Search }
@@ -1097,6 +1099,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
         const kept = ahead && ahead.at === received && rows === FIRST_ROWS ? ahead.got : null
         ahead = null
         opening = true
+        el.dataset.history = 'loading'
         pendingEvents = first ? [first] : []
         lead.start(paneKind === 'history')
         if (first || px) lead.push(first ?? px)
@@ -1119,7 +1122,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
             await longer(got)
           })
           .catch(() => undefined)
-          .finally(() => { opening = false; pendingEvents = []; lead.end() })
+          .finally(() => { opening = false; delete el.dataset.history; pendingEvents = []; lead.end() })
       }
       openReaderRef.current = openReader
 
@@ -1127,6 +1130,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       const openPlain = async (first?: WheelEvent) => {
         if (readerRef.current || opening || disposed) return
         opening = true
+        el.dataset.history = 'loading'
         pendingEvents = []
         lead.start(false)
         if (first) lead.push(first)
@@ -1143,7 +1147,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
           // The live terminal waits at its newest line: the reader closes onto it.
           layer.bottom()
           show(r, 0)
-        } catch { /* the live terminal stays */ } finally { opening = false; pendingEvents = []; lead.end() }
+        } catch { /* the live terminal stays */ } finally { opening = false; delete el.dataset.history; pendingEvents = []; lead.end() }
       }
 
       /** The collapsed messages changed: the reader made again at the same text (a plain terminal scrolled up gets one). */

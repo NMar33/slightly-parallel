@@ -1,5 +1,5 @@
 name: Weekly
-run-name: ${{ inputs.expect_failure && format('Pipeline probe {0} / Weekly', inputs.probe_id) || 'Weekly' }}
+run-name: ${{ inputs.expect_failure && format('Pipeline probe {0} / Weekly', inputs.probe_id) || (inputs.probe_id == 'series' || github.event.schedule == '41 17 * * *') && 'Store series' || 'Weekly' }}
 
 # The checks too slow for every push on every system, once a week on all
 # three, by hand (Actions → Weekly → Run workflow, once this file is on the
