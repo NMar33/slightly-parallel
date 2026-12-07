@@ -35,6 +35,22 @@ on:
         description: "Coverage map: which backend files each test runs (the other weekly jobs skip)"
         type: boolean
         default: false
+      series_faults:
+        description: Store series, Linux failures, comma-separated (empty = series.yml's list)
+        type: string
+        default: ''
+      series_short_faults:
+        description: Store series, macOS and Windows failures, comma-separated (empty = series.yml's list)
+        type: string
+        default: ''
+      series_hours:
+        description: Store series, hours of the Linux run (empty = 1)
+        type: string
+        default: ''
+      series_seed:
+        description: Store series, seed of the load and the failures (empty = the run number)
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -312,6 +328,11 @@ jobs:
     uses: ./.github/workflows/series.yml
     with:
       expect_failure: ${{ inputs.expect_failure == true }}
+      # By hand only; empty (and on the schedule) series.yml's own defaults.
+      faults: ${{ inputs.series_faults }}
+      short_faults: ${{ inputs.series_short_faults }}
+      hours: ${{ inputs.series_hours }}
+      seed: ${{ inputs.series_seed }}
 
   batch:
     # Chosen tests on chosen systems (batch.yml): by hand or from the test hub

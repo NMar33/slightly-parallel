@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from collections.abc import Iterator
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
@@ -63,6 +64,14 @@ def _basic_seed(data: Path, chats: int, seed: int) -> None:
         turns = [(f"2026-12-0{1 + n % 6}T{(9 + n) % 24:02d}:00:00", f"invented question {i}.{n}", "an answer " * rnd.randint(1, 40))
                  for n in range(rnd.randint(2, 12))]
         make_chat(data, "series", f"cc-{0x5e000000 + i:08x}", turns)
+
+
+def fault_order(names: list[str], rng: random.Random) -> Iterator[str]:
+    """Each named fault once, in a seeded random order, before any comes
+    again: a run of N faults covers the list it was given (a random pick per
+    fault left some out of a short run)."""
+    while names:
+        yield from rng.sample(names, len(names))
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
@@ -112,6 +121,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
     sampling.start()
     report["checkpoints"] = []
     names = [n for n in args.faults.split(",") if n]
+    order = fault_order(names, rng)
     end = started + seconds
     next_fault = started + args.every
     next_check = started + args.check_every if args.check_every > 0 else float("inf")
@@ -121,7 +131,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             report["checkpoints"].append(_checkpoint(ctx, round(time.monotonic() - started, 1), _spared(faults_mod, data)))
             next_check = time.monotonic() + args.check_every
         if names and time.monotonic() >= next_fault:
-            name = rng.choice(names)
+            name = next(order)
             at = round(time.monotonic() - started, 1)
             if name == NO_FAULT or faults_mod is None:
                 result = {"fault": name, "skipped": faults_mod is None and name != NO_FAULT}

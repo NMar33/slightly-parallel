@@ -27,6 +27,8 @@ SPEC.loader.exec_module(runner)
 def private_hub(tmp_path, monkeypatch):
     monkeypatch.setattr(runner.testhub, "directory", lambda: tmp_path / "registry")
     monkeypatch.setattr(runner, "LOCK", tmp_path / "queue.lock")
+    # Never the machine's real test hub: a port nothing listens on.
+    monkeypatch.setenv("VERIFY_HUB_URL", "http://127.0.0.1:9")
 
 
 def test_queue_fixture_uses_private_paths(tmp_path):
@@ -402,7 +404,7 @@ def _scoped_without_systemd(monkeypatch):
     monkeypatch.setattr(runner, "stop_scope", lambda unit=None: None)
     monkeypatch.setattr(runner, "stale_scopes", lambda: [])
     monkeypatch.setattr(runner, "wait_for_memory", lambda deadline, entry=None, threshold=None: False)
-    monkeypatch.setattr(runner, "scoped_command", lambda launch, timeout, lane="heavy": launch)
+    monkeypatch.setattr(runner, "scoped_command", lambda launch, timeout, lane="heavy", limits=None: launch)
     def plain(lock, entry, env, launch, timeout):
         return subprocess.run(launch, env=env, timeout=timeout).returncode
     monkeypatch.setattr(runner, "guarded_run", plain)
@@ -758,3 +760,190 @@ def test_off_linux_a_light_job_takes_the_heavy_lock_and_no_linux_call(monkeypatc
         assert runner.queue_command(command, 60, lane="light") == 124
     assert not ran.exists()
     assert runner.queue_command(command, 60, lane="light") == 0 and ran.exists()
+
+
+# The bridge to the machine's test hub (the operator, 7 Dec: «1, делим машину
+# по измеренным ресурсам»). A stand-in hub over HTTP: the real one lives in
+# another repository and is not on CI.
+
+class _StubHub:
+    def __init__(self, answers):
+        import http.server
+        import json as _json
+        import threading
+
+        self.calls, self.answers = [], list(answers)
+        hub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):  # noqa: N802 - the http.server hook
+                body = _json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                hub.calls.append((self.path, body))
+                if self.path.endswith("/release"):
+                    answer = {"id": "ls_test", "state": "released"}
+                else:
+                    answer = hub.answers.pop(0) if len(hub.answers) > 1 else hub.answers[0]
+                if answer is None:  # silent: close without an answer
+                    self.close_connection = True
+                    return
+                data = _json.dumps(answer).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_address[1]}"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def paths(self):
+        return [path for path, _ in self.calls]
+
+    def close(self):
+        self.server.shutdown()
+
+
+GRANTED = {"id": "ls_test", "state": "granted", "wait_s": 0.0,
+           "env": {"HUB_LEASE": "ls_test", "VERIFY_TEST_FROM_HUB": "yes", "LD_PRELOAD": "/nowhere.so"},
+           "unset": ["VERIFY_TEST_DROPPED", "HOME"]}
+WAITING = {"id": "ls_test", "state": "waiting", "position": 1, "reason": "CPU: needs 4 cores"}
+
+
+@pytest.fixture
+def stub_hub(monkeypatch):
+    hubs = []
+
+    def start(*answers):
+        hub = _StubHub(answers)
+        hubs.append(hub)
+        monkeypatch.setenv("VERIFY_HUB_URL", hub.url)
+        return hub
+
+    for name in ("VERIFY_NEED_CPUS", "VERIFY_NEED_MIB", "VERIFY_HUB"):
+        monkeypatch.delenv(name, raising=False)  # a run that sets them must not change the expected need
+    monkeypatch.setattr(runner, "HUB_POLL_S", 0.05)
+    monkeypatch.setattr(runner, "HUB_BEAT_S", 0.05)
+    monkeypatch.setattr(runner, "SCREEN_GUARD_S", 0.05)
+    yield start
+    for hub in hubs:
+        hub.close()
+
+
+def _echo_env(tmp_path, *names):
+    out = tmp_path / "env.txt"
+    code = "import os; open(%r, 'w').write(repr({k: os.environ.get(k) for k in %r}))" % (str(out), names)
+    return out, [sys.executable, "-c", code]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
+def test_a_granted_slot_runs_beside_the_lock_holder_and_is_released(monkeypatch, tmp_path, stub_hub):
+    import ast
+    import json
+    _scoped_without_systemd(monkeypatch)
+    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
+    monkeypatch.setenv("VERIFY_WAIT_SECONDS", "5")
+    monkeypatch.setenv("VERIFY_TEST_DROPPED", "was here")
+    hub = stub_hub(GRANTED)
+    out, command = _echo_env(tmp_path, "HUB_LEASE", "VERIFY_TEST_FROM_HUB", "VERIFY_TEST_DROPPED", "VERIFY_LANE_RUN",
+                             "VERIFY_FLOOR_MIB", "LD_PRELOAD", "HOME")
+    with runner.machine_queue(runner.LOCK):  # another agent's heavy job holds the lock
+        assert runner.queue_command(command, 60) == 0
+    seen = ast.literal_eval(out.read_text())
+    # The hub may set or unset only the names a test run reads from it;
+    # LD_PRELOAD and HOME are left as they were.
+    assert seen == {"HUB_LEASE": "ls_test", "VERIFY_TEST_FROM_HUB": "yes", "VERIFY_TEST_DROPPED": None,
+                    "VERIFY_LANE_RUN": "slot", "VERIFY_FLOOR_MIB": str(runner.NEED_MIB + runner.SCREEN_MIB),
+                    "LD_PRELOAD": os.environ.get("LD_PRELOAD"), "HOME": os.environ.get("HOME")}
+    request = hub.calls[0][1]
+    assert hub.paths()[0] == "/api/slots/request" and hub.paths()[-1] == "/api/slots/ls_test/release"
+    assert (request["cpu"], request["mem_mib"], request["priority"], request["kind"]) == (4.0, 4096, "normal", "script")
+    assert request["pid"] == os.getpid() and "--" not in request["command"]
+    assert hub.calls[-1][1]["exit"] == 0
+    rows = [json.loads(line) for line in runner.testhub.log_path().read_text().splitlines()]
+    assert [r["event"] for r in rows if r.get("lease") == "ls_test"] == ["enqueue", "start", "end"]
+    assert rows[-1]["exit"] == 0 and rows[0]["via"] == "hub"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
+def test_a_job_waits_in_the_hub_then_runs(monkeypatch, tmp_path, stub_hub):
+    _scoped_without_systemd(monkeypatch)
+    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
+    monkeypatch.setenv("VERIFY_WAIT_SECONDS", "5")
+    hub = stub_hub(WAITING, WAITING, GRANTED)
+    ran, command = _touch(tmp_path)
+    assert runner.queue_command(command, 60) == 0 and ran.exists()
+    assert hub.paths()[:3] == ["/api/slots/request", "/api/slots/ls_test/heartbeat", "/api/slots/ls_test/heartbeat"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
+@pytest.mark.parametrize("answers", [
+    pytest.param((None,), id="the hub does not answer"),
+    pytest.param(({"error": "cpu: a number"},), id="the hub refuses"),
+    pytest.param((WAITING, {"id": "ls_test", "state": "withdrawn", "reason": "x"}), id="the hub ends the request"),
+    pytest.param((WAITING, None), id="the hub falls silent while the job waits"),
+])
+def test_without_a_slot_the_job_takes_the_lock_as_before(monkeypatch, tmp_path, stub_hub, answers):
+    import json
+    _scoped_without_systemd(monkeypatch)
+    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
+    monkeypatch.setattr(runner, "HUB_SILENT_S", 0.2)
+    monkeypatch.setenv("VERIFY_WAIT_SECONDS", "4")
+    stub_hub(*answers)
+    ran, command = _touch(tmp_path)
+    # Runs, through the lock, before its wait deadline (a job that waited it
+    # out returns 124): the hub's silence or refusal hands the job to the lock.
+    assert runner.queue_command(command, 60) == 0 and ran.exists()
+    rows = [json.loads(line) for line in runner.testhub.log_path().read_text().splitlines()]
+    assert [r for r in rows if r["event"] == "enqueue" and "via" not in r], "the lock path ran"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
+def test_the_light_lane_declares_its_own_need_and_verify_hub_0_skips_the_hub(monkeypatch, tmp_path, stub_hub):
+    _scoped_without_systemd(monkeypatch)
+    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
+    hub = stub_hub(GRANTED)
+    _, command = _touch(tmp_path)
+    assert runner.queue_command(command, 60, lane="light") == 0
+    assert (hub.calls[0][1]["cpu"], hub.calls[0][1]["mem_mib"]) == (2.0, 2048)
+    monkeypatch.setenv("VERIFY_NEED_CPUS", "6")
+    monkeypatch.setenv("VERIFY_NEED_MIB", "6144")
+    assert runner.queue_command(command, 60) == 0
+    assert (hub.calls[-2][1]["cpu"], hub.calls[-2][1]["mem_mib"]) == (6.0, 6144)
+    before = len(hub.calls)
+    monkeypatch.setenv("VERIFY_HUB", "0")
+    assert runner.queue_command(command, 60) == 0 and len(hub.calls) == before
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
+def test_below_2_gib_available_the_queue_goes_back_to_one_heavy_job(monkeypatch, tmp_path, stub_hub):
+    import json
+    _scoped_without_systemd(monkeypatch)
+    hub = stub_hub(GRANTED)
+    monkeypatch.setattr(runner, "available_mib", lambda: runner.SCREEN_MIB - 1)
+    command = [sys.executable, "-c", "import time; time.sleep(0.5)"]
+    assert runner.queue_command(command, 60) == 0
+    mark = runner.hub_off_mark()
+    assert mark.exists() and json.loads(mark.read_text())["available_mib"] == runner.SCREEN_MIB - 1
+    rows = [json.loads(line) for line in runner.testhub.log_path().read_text().splitlines()]
+    assert any(r["event"] == "screen-guard" for r in rows)
+    # From now on: the lock, one heavy job at a time; the hub is not asked.
+    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
+    before = len(hub.calls)
+    monkeypatch.setenv("VERIFY_WAIT_SECONDS", "2")
+    ran, command = _touch(tmp_path)
+    with runner.machine_queue(runner.LOCK):
+        assert runner.queue_command(command, 60) == 124
+    assert len(hub.calls) == before and not ran.exists()
+    monkeypatch.setattr(sys, "argv", ["verify.py", "hub-on"])
+    assert runner.main() == 0 and not mark.exists()
+
+
+def test_a_slot_scope_is_capped_at_what_the_job_declared(monkeypatch):
+    monkeypatch.setattr(runner.os, "sched_getaffinity", lambda _pid: set(range(14)), raising=False)
+    command = runner.scoped_command(["true"], 60, "slot", runner.ResourceLimits(4, 4096, 0, 1024))
+    assert "MemoryMax=4096M" in command and "CPUQuota=400%" in command and "MemorySwapMax=0M" in command
+    assert ",".join(map(str, range(14))) in command  # the hub counts the sum; no core numbers

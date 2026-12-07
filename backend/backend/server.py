@@ -260,6 +260,42 @@ def _watch_commands(store: ViewStore) -> Callable[[], None] | None:
     return sync
 
 
+def _open_store(root: Path) -> ViewStore:
+    """The store for a data root. Its catalogue is loaded from disk when no
+    source file moved since that version was written (disk_catalogue.load),
+    and a full build then parses the chats in the background, so later
+    builds read only what moved; otherwise it is built from the files before
+    the first answer, as before. Never from disk for the repository's
+    fixtures."""
+    from . import disk_catalogue
+
+    store = ViewStore(data_root=root, build=False)
+    if root.resolve() != FIXTURES.resolve() and disk_catalogue.load(store):
+        disk_catalogue.warm_in_background(store)
+    else:
+        store.rebuild()
+    return store
+
+
+def _start_disk_catalogue(store: ViewStore) -> None:
+    """The catalogue on disk (disk_catalogue.py): the writer, for a store
+    the server watches; never for the repository's fixtures."""
+    from .disk_catalogue import DiskCatalogue
+
+    if store.data_root.resolve() == FIXTURES.resolve():
+        return
+    writer = DiskCatalogue(store)
+    if writer.start():
+        store.disk_catalogue = writer
+        writer.wake()
+
+
+def _stop_disk_catalogue(store: ViewStore) -> None:
+    writer, store.disk_catalogue = store.disk_catalogue, None
+    if writer is not None:
+        writer.stop()
+
+
 def _start_watchers(
     root: Path, store: ViewStore, on_change: Callable[[], None] | None = None,
 ) -> list[Watcher]:
@@ -1186,7 +1222,7 @@ def create_app(
                          got["changed"], got["rows"], got["backup"])
         except (OSError, RuntimeError, ValueError, DamagedFile) as exc:
             log.warning("time entry migration skipped: %s", exc)
-    store = ViewStore(data_root=root)
+    store = _open_store(root)
     from .tasklib import migrate_legacy_board_lanes
     if root.resolve() != FIXTURES.resolve():
         try:
@@ -1276,6 +1312,7 @@ def create_app(
             app.state.watchers = _start_watchers(
                 app.state.settings.data_root, app.state.store, _watch_commands(app.state.store)
             )
+            _start_disk_catalogue(app.state.store)
             app.state.backup_task = asyncio.create_task(_backup_loop(app))
             app.state.memory_task = asyncio.create_task(_memory_loop(app))
             # Freed heap pages go back to the system once the rebuilds stop
@@ -1363,6 +1400,7 @@ def create_app(
             await app.state.terminal_hub.finish_opened()
             app.state.close_terminals()
             held = getattr(app.state, "root_lock", None)
+            _stop_disk_catalogue(app.state.store)
             if held is not None:
                 held.close()
                 app.state.root_lock = None
@@ -1524,7 +1562,7 @@ def create_app(
             app.state.root_lock = held
             if old is not None:
                 old.close()
-        new_store = ViewStore(data_root=new_root)
+        new_store = _open_store(new_root)
         if new_root.resolve() != FIXTURES.resolve():
             try:
                 migrate_legacy_board_lanes(new_store)
@@ -1534,6 +1572,7 @@ def create_app(
         app.state.profile_requests = bool(cfg[request_profile.KEY])
         ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
         app.state.tab_rhythm.reset(new_store)
+        _stop_disk_catalogue(app.state.store)
         app.state.store = new_store
         app.state.settings = dataclasses.replace(
             app.state.settings, data_root=new_root
@@ -1541,6 +1580,8 @@ def create_app(
         app.state.watchers = (
             _start_watchers(new_root, new_store, _watch_commands(new_store)) if watch else []
         )
+        if watch:
+            _start_disk_catalogue(new_store)
         # A root switched into at runtime gets what a root started on gets,
         # in create_app's order: its example entries, then the skills
         # Slightly Parallel ships with — now, not at the next restart.

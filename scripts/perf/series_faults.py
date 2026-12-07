@@ -30,6 +30,15 @@ The faults:
   down.
 - stale-tmp: temporary files of every writer left beside their targets while
   the server is down.
+- catalogue-kill-write / -rename / -pointer / -cleanup: the server killed at
+  that step of writing a catalogue version on disk (series_app.py's kill
+  points); after the restart the catalogue equals a cold build, whether the
+  start loaded a version or built.
+- catalogue-restart: a clean stop (it writes the newest version) and a
+  start that loads it when nothing moved.
+- catalogue-open-reader: a version's Parquet file held open by another
+  process while the server writes newer versions and cleans the old ones
+  (Windows: the delete fails and is retried later; the server goes on).
 
 What a cut file loses is by design: its torn tail is not counted as lost,
 everything before it is. A killed process is not a power cut: the system
@@ -81,6 +90,9 @@ DOWN_TURNS_COUNT = 4            # turns written while the server sleeps or is do
 SECOND_SERVER_WAIT_S = 60       # the longest a second server may take to refuse
 CLOCK_BACK_S = 86400            # how far back a moved clock sets the files
 MEMORY_CAP_MB = 400             # the server's memory under the memory-cap fault
+CATALOGUE_KILL_WAIT_S = 60      # the longest a catalogue kill point may take to be reached
+CATALOGUE_ROUND_S = 3.0         # a turn, then this long for a version to be written
+CATALOGUE_VERSIONS = 3          # versions written while a reader holds an old one
 
 
 def _sha(text: str) -> str:
@@ -538,6 +550,91 @@ def _memory_cap(run: _Run) -> None:
 FULL_DISK = "needs a mount (sudo, or unprivileged user namespaces)"
 
 
+# -- the catalogue on disk (tk_f6cf2e16, step 2) ----------------------------------
+
+def _get(server: Any, path: str, data_root: Path) -> dict:
+    req = urllib.request.Request(server.url + path, headers={"Cookie": _operator_cookie(server, data_root),
+                                                              "Sec-Fetch-Site": "same-origin"})
+    with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_S) as r:
+        return json.loads(r.read())
+
+
+def _disk(run: _Run) -> dict | None:
+    """series_app's read-out of the catalogue on disk, or None (a server
+    without it: the stand-in context)."""
+    try:
+        return _get(run.server, "/series/catalogue/disk", run.ctx.data_root)
+    except (OSError, ValueError):
+        return None
+
+
+def _catalogue_kill(at: str) -> Callable[[_Run], None]:
+    def fault(run: _Run) -> None:
+        if _disk(run) is None:
+            run.detail["skipped"] = "this server has no catalogue kill points"
+            run.ctx.stop_server(run.server)
+            return
+        _get(run.server, f"/series/catalogue/kill?at={at}", run.ctx.data_root)
+        deadline = time.monotonic() + CATALOGUE_KILL_WAIT_S
+        rounds = 0
+        while run.server.proc.poll() is None and time.monotonic() < deadline:
+            _write_turns(run, f"catalogue {at}", 1)   # a publication, then a version
+            rounds += 1
+            end = time.monotonic() + CATALOGUE_ROUND_S
+            while run.server.proc.poll() is None and time.monotonic() < end:
+                time.sleep(POLL_S)
+        died = run.server.proc.poll() is not None
+        run.detail.update(at=at, rounds=rounds, died=died)
+        if not died:
+            run.errors.append(f"the kill point «{at}» was not reached in {CATALOGUE_KILL_WAIT_S} s")
+            run.ctx.stop_server(run.server, kill=True)
+    return fault
+
+
+def _catalogue_restart(run: _Run) -> None:
+    before = _disk(run)
+    run.ctx.stop_server(run.server)
+    run.server = run.ctx.start_server()
+    after = _disk(run)
+    run.detail.update(pointed_at_stop=(before or {}).get("pointed"), loaded=(after or {}).get("loaded"),
+                      pointed=(after or {}).get("pointed"))
+    run.ctx.stop_server(run.server)
+
+
+def _catalogue_open_reader(run: _Run) -> None:
+    disk = _disk(run)
+    if disk is None:
+        run.detail["skipped"] = "this server has no catalogue read-out"
+        run.ctx.stop_server(run.server)
+        return
+    deadline = time.monotonic() + CATALOGUE_KILL_WAIT_S
+    while disk.get("pointed") is None and time.monotonic() < deadline:
+        _write_turns(run, "catalogue reader", 1)
+        time.sleep(CATALOGUE_ROUND_S)
+        disk = _disk(run) or {}
+    held_version = disk.get("pointed")
+    if held_version is None:
+        run.errors.append("no catalogue version was written")
+        run.ctx.stop_server(run.server)
+        return
+    base = run.ctx.data_root / ".catalogue" / f"v{held_version:06d}"
+    held = open(next(base.glob("*.parquet")), "rb")  # noqa: SIM115 — held across the writes on purpose
+    try:
+        while (disk.get("pointed") or 0) < held_version + CATALOGUE_VERSIONS and time.monotonic() < deadline:
+            _write_turns(run, "catalogue reader", 1)
+            time.sleep(CATALOGUE_ROUND_S)
+            disk = _disk(run) or {}
+        alive = run.server.proc.poll() is None and _wait_health(run.server.url, HEALTH_REQUEST_TIMEOUT_S) is not None
+    finally:
+        held.close()
+    run.detail.update(held=held_version, pointed=disk.get("pointed"), kept=disk.get("kept"), alive=alive)
+    if not alive:
+        run.errors.append("the server stopped answering while a version was held open")
+    if (disk.get("pointed") or 0) < held_version + CATALOGUE_VERSIONS:
+        run.errors.append(f"{CATALOGUE_VERSIONS} newer versions were not written while one was held open")
+    run.ctx.stop_server(run.server)
+
+
 FAULTS: dict[str, Callable[[_Run], None]] = {
     "server-kill-build": _server_kill_build,
     "server-kill-append": _server_kill_append,
@@ -552,6 +649,12 @@ FAULTS: dict[str, Callable[[_Run], None]] = {
     "two-servers": _two_servers,
     "clock-back": _clock_back,
     "memory-cap": _memory_cap,
+    "catalogue-kill-write": _catalogue_kill("write"),
+    "catalogue-kill-rename": _catalogue_kill("rename"),
+    "catalogue-kill-pointer": _catalogue_kill("pointer"),
+    "catalogue-kill-cleanup": _catalogue_kill("cleanup"),
+    "catalogue-restart": _catalogue_restart,
+    "catalogue-open-reader": _catalogue_open_reader,
 }
 
 
