@@ -15,6 +15,7 @@ import { writeClipboard } from '../../../lib/useCopy'
 import { getJson, postJson } from '../../../lib/getJson'
 import { entryText } from '../../../lib/entryText'
 import { terminalStateWord } from '../../../lib/terminal'
+import { isProgram } from '../../../lib/programs'
 import { todayYYMMDD } from '../../../utils/dateUtils'
 import { useAquaActions, useSessions } from '../../aqua/app/api'
 import { hasNativeAgentTerminal, openWindow } from '../../aqua/app/bridge'
@@ -137,6 +138,11 @@ export function KeptCard(p: CardProps & { kind: keyof typeof KEPT_CARDS }) {
   )
 }
 
+/** A message's sender or recipient; a program is labelled as one. */
+function Who({ id }: { id: string }) {
+  return isProgram(id) ? <span>{id} · {t('program')}</span> : <span>{id}</span>
+}
+
 export function MessageCard(p: CardProps) {
   const q = useMessageCard(p.id)
   const [thread, setThread] = useState(false)
@@ -152,7 +158,7 @@ export function MessageCard(p: CardProps) {
       </>}>
       {!m ? <Status q={q} missing={t('No such message')} /> : <>
         <div className="flex flex-wrap gap-6 text-11" style={DIM}>
-          <span>{m.from_agent}</span><span aria-hidden="true">→</span><span>{m.to_agent}</span>
+          <Who id={m.from_agent} /><span aria-hidden="true">→</span><Who id={m.to_agent} />
           {m.sent_at && <time dateTime={m.sent_at}>{when(m.sent_at)}</time>}
         </div>
         <p className="m-0 text-12 leading-snug whitespace-pre-wrap break-words" style={FG}>{m.text}</p>
@@ -161,7 +167,7 @@ export function MessageCard(p: CardProps) {
             <ol className="m-0 p-0 list-none flex flex-col gap-8">
               {q.data!.thread.map((reply) => <li key={reply.id} aria-current={reply.id === p.id || undefined}>
                 <IdLink id={reply.id} kind="message" onId={p.onId} />
-                <span className="ml-6 text-11" style={DIM}>{reply.from_agent}</span>
+                <span className="ml-6 text-11" style={DIM}><Who id={reply.from_agent} /></span>
                 {reply.id !== p.id && <p className="m-0 text-12 whitespace-pre-wrap break-words" style={FG}>{reply.text}</p>}
               </li>)}
             </ol>

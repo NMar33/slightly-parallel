@@ -5,6 +5,7 @@ import { ErrorBanner, LoadingSkeleton } from '../components/states'
 import { scoped, locale } from '../i18n'
 import { DraftRecovery, useSavedDrafts } from '../features/terminal/DraftRecovery'
 import { useWaitingMessages, waitAge, waitingReason } from '../lib/waitingMessages'
+import { isProgram } from '../lib/programs'
 
 const { t } = scoped('messages')
 
@@ -42,7 +43,8 @@ export default function WaitingMessagesPage() {
 }
 
 function ChatLink({ id }: { id: string }) {
-  return id === 'operator'
-    ? <span>{t('Operator')}</span>
-    : <Link to={`/agent/${encodeURIComponent(id)}`} className="hover:underline">{id}</Link>
+  if (id === 'operator') return <span>{t('Operator')}</span>
+  // A program has no chat and no agent page: its id, labelled.
+  if (isProgram(id)) return <span>{id} <span className="text-11 text-tertiary">· {t('program')}</span></span>
+  return <Link to={`/agent/${encodeURIComponent(id)}`} className="hover:underline">{id}</Link>
 }

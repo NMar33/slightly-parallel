@@ -154,7 +154,10 @@ class DebouncedHandler(FileSystemEventHandler):
     # capture drops seventeen screenshots into the data root in a minute;
     # rebuilding every view for each of them starves the app the capture is
     # photographing, and the shots come back missing what they aimed at.
-    IGNORED_DIRS = frozenset({"tour_shots", "monitor", ".capture", "terminal", "timer"})
+    # ``programs`` holds the programs' registry and the log of their calls
+    # (programs.py), which no view reads: a program polling its mailbox
+    # appends a line a call.
+    IGNORED_DIRS = frozenset({"tour_shots", "monitor", ".capture", "terminal", "timer", "programs"})
 
     # Filter noise: swap files, lock files, anything under a dot folder
     # (the hook's own .sessions registry, which no view reads), obvious junk.

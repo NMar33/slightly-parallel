@@ -758,7 +758,8 @@ skill and the contract have one source. Built-in skills: `make-a-scan`,
 
 One ledger, `<data root>/messages.csv`: `id` (`msg_…`), `project`,
 `from_agent` (an agent id, or `operator`), `to_agent`, `text`, `sent_at`,
-`reply_to`, `delivered_at`, `delivered_via` (`codex`, `terminal`, `stop`, `hook`, `inbox`),
+`reply_to`, `delivered_at`, `delivered_via` (`codex`, `terminal`, `stop`, `hook`, `inbox`,
+`program` — kept in a program's mailbox, see Programs below),
 `landed_at` and `landed_turn` (the prompt the marker came in as),
 `read_at`. Each message is taken once, by the first way that reaches it.
 
@@ -832,6 +833,76 @@ message only when the ledger holds that id, for this chat, from that
 sender, not taken before; it keeps the turn as
 `<sp-message from="…" id="…">…</sp-message>` in chat.md, so no tag in it
 acts. A marker the ledger does not know is the operator's text.
+
+## Programs
+
+A program — the test hub first — is a participant like a bot account in
+Slack or an app on GitHub: its own id `prog-<name>`, a key the operator
+issues, revoked with one button. It talks to Slightly Parallel only through
+the MCP translator, as agents do: `python -m backend.mcp` with
+`SP_PROGRAM_KEY_FILE` (or `SP_PROGRAM_KEY`) in its environment. The
+translator sends the key in `X-SP-Program-Key` on every request, next to
+`X-SP-Via: mcp`, and offers three tools: `whoami`, `messages` (its mailbox)
+and `message` (an answer). The public guide is
+[programs.md](programs.md).
+
+The operator's routes (Settings › Programs, `sp.py program add|list|revoke`):
+
+- `GET /api/programs` — `{programs, limits}`: each program's `id`, `name`,
+  `about`, `created_at`, `revoked_at`, `last_action_at` and `last_action`
+  (its newest call in the log), `key_file`, and `config`, the MCP server
+  block to put into the program. Never a key or its hash.
+- `POST /api/programs` — `{name, about}`: connects `prog-<name>` (lowercase
+  letters, digits and inner hyphens, up to 40). Answers 201 with the row,
+  `key` (shown this once), `key_file` and `config`. The key file is
+  `~/.slightly-parallel/program-keys/<name>.key` (`SP_PROGRAM_KEYS_DIR`
+  names another folder; a sandbox server keeps it in its data root), mode
+  600; backups leave the folder out. The data root keeps only the key's
+  sha256. 422 for a name outside the rule or a program connected already
+  (revoke it first to issue a new key); an agent is refused.
+- `POST /api/programs/{name}/revoke` — the key is refused from its next
+  call. The row, the program's messages and its log stay. 404 for an
+  unknown name.
+
+What a request with a program's key may do (`server.ProgramGate`, checked
+before any router): the key must be one the operator issued and did not
+revoke, the request must carry `X-SP-Via: mcp`, and it must be one of three
+routes. Anything else is 403 with the reason, sockets and pages included:
+
+- `GET /api/whoami?cwd=…` — `{agent_id: "prog-<name>", kind: "program",
+  name, about}`, no project and no chat.
+- `POST /api/messages/inbox` — `{agent_id}`: the program's mailbox, as an
+  agent's inbox answers.
+- `POST /api/messages` — `{agent_id, reply_to, text, to?}`: an answer, never
+  a first message. `reply_to` must name a message sent to this program
+  (403 for one sent to anyone else, 422 for one the operator sent from the
+  page, 404 for no message, 422 for none at all) within 7 days of it (403
+  after). The answer goes to that message's sender; `to`, when given, must
+  be the sender (403). At most 10 answers to one message and 30 messages a
+  minute per program, counted over the ledger and its archive under the
+  ledger's lock (429 with the reason).
+
+The body's `agent_id` must be the key's program: a body that names a
+program without its key, or a key with another name or none, is 403.
+
+A message to a program (from an agent or the operator's page) is stored
+with `delivered_via: "program"` at once: no terminal is tried, it never
+waits or strays, and its sender gets no waiting notice. 404 for a program
+that is unknown or revoked. A program's message to an agent is delivered as
+any message; the notice names the sender as one:
+`[SP · from prog-test-hub (программа) · msg_…]`, and the Stop line says «a
+program». The Messages page and the message card label the sender
+«программа» ("program").
+
+Every call a program makes and every refusal is one line of
+`<data root>/programs/log.csv`, append-only: `at`, `program` (`?` for a key
+nobody was issued), `by` (`program`, `operator` for add and revoke, `no key`
+for a body that named a program without its key, `unknown key`), `action`
+(`whoami`, `messages`, `message`, `other`, `added`, `revoked`), `method`,
+`path`, `status`, `result` (`ok`, `refused`, `error`), `to`, `message` (the
+answer's id, or the ids a mailbox read returned), `reply_to`, `count`,
+`reason`. The key is never written there. The watcher ignores the
+`programs/` folder.
 
 ## Notes
 
@@ -2290,6 +2361,8 @@ the operator's pages call. By purpose:
 - the architecture: `architecture_status`, `architecture_page`, `map_write`
 - messages between agents: `message {to, text, reply_to?}`, `messages`
   (the inbox; reading marks read)
+- a program's translator (Programs above) serves `whoami`, `messages` and
+  `message {reply_to, text, to?}` only
 - readers: `search`, `project`, `deck`, `doctor`, `usage` (the `#usage`
   text for this chat and the Usage page's numbers; from a chat the hook
   never saw, `block` is "" and the summary is the project asked, else all)
@@ -2331,6 +2404,7 @@ data_root/
 ├── examples.json                 # which example entries are in or out
 ├── agent_links/                  # the hand-drawn links between lanes
 ├── standup_state.json · scan_marks.json    # claims, postponements, uncommitted marks
+├── programs/                     # programs.csv (keys' hashes) and log.csv (every program call)
 └── projects/<code>/
     ├── architecture/vNNN.md      # the architecture page, in versions
     ├── map/vNNN.json             # the map of the program, in versions

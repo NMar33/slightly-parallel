@@ -1117,5 +1117,6 @@
   "Keep detailed internal telemetry and DEBUG logs on this computer until you remove them.": "Хранить подробную телеметрию и журналы DEBUG на этом компьютере до удаления вручную.",
   "Recording": "Идёт запись",
   "Recording paused": "Запись приостановлена",
-  "{mb} MB stored": "На диске {mb} МБ"
+  "{mb} MB stored": "На диске {mb} МБ",
+  "Programs": "Программы"
 }

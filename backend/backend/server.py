@@ -28,6 +28,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import errno
+import gzip
 import json
 import logging
 import os
@@ -54,7 +55,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .file_safety import given_path
 from .keeplib import PartialWrite
 from .server_address import DEFAULT_PORT
-from . import __version__, app_settings, backup as backup_engine, gitwork, logbook, memberships, msgledger, request_profile, sudolib, ultralog
+from . import __version__, app_settings, backup as backup_engine, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
 from .entitylib import project_codes
 from .csvio import CsvReadUnavailable, DamagedFile
 from .refusals import Reasons, Refused, refusal_response, refused_response
@@ -86,6 +87,7 @@ from .routers import (
     memberships as memberships_routes,
     messages as messages_routes,
     pins,
+    programs as programs_routes,
     done,
     sudo,
     undo,
@@ -617,6 +619,7 @@ _MCP_WRITE_PATHS = (
     r"/api/messages/inbox",
     r"/api/roles/current",
 )
+from .routers.messages import PROGRAM_KEY_NEEDED  # noqa: E402 — one sentence for both gates
 MCP_PATH_REFUSAL = (
     "the Slightly Parallel MCP tools do not write here, so an agent cannot either. "
     "This is a change for the operator to make on Slightly Parallel's own pages."
@@ -1000,6 +1003,139 @@ def mcp_marked(headers: Iterable[tuple[bytes, bytes]]) -> bool:
     return any(k.lower() in MCP_VIA_HEADERS and v.lower() == b"mcp" for k, v in headers)
 
 
+# ---------------------------------------------------------------------------
+# Programs (programs.py): a key of their own, three routes, every call logged
+# ---------------------------------------------------------------------------
+
+PROGRAM_KEY_HEADER = programs.KEY_HEADER.lower().encode("latin-1")
+PROGRAM_ROUTE_REFUSAL = (
+    "a program may only ask who it is (whoami), read its own mailbox (messages) and answer "
+    "a message sent to it (message); {what} is none of them"
+)
+PROGRAM_VIA_REFUSAL = (
+    "a program talks to Slightly Parallel only through its MCP translator (python -m backend.mcp), "
+    "as agents do"
+)
+
+
+def _json_of(raw: bytes) -> Any:
+    try:
+        return json.loads(raw.decode("utf-8")) if raw else {}
+    except (ValueError, UnicodeDecodeError):
+        return {}
+
+
+def _refusal_text(answer: Any) -> str:
+    """The reason of a refusal answer: its ``detail``, or its numbered reasons."""
+    if not isinstance(answer, dict):
+        return ""
+    reasons = answer.get("reasons")
+    if isinstance(reasons, list) and len(reasons) > 1:
+        return "; ".join(str(r.get("reason") or "") for r in reasons if isinstance(r, dict))
+    return str(answer.get("detail") or "")
+
+
+class ProgramGate:
+    """A request that carries a program's key (``X-SP-Program-Key``) is the
+    program's, and the program's rights are these: the key is one the
+    operator issued and did not revoke, the request came through the MCP
+    translator, and it is one of the three routes of ``programs.ROUTES``.
+    Anything else is refused here, before any router. A request let in
+    carries the program's id in ``request.state.sp_program``: the message
+    routes and the whoami answer read it, and AgentsViaMcp holds the body's
+    identity to it. Every call and every refusal is one line of
+    programs/log.csv. Pure ASGI, outside AgentsViaMcp."""
+
+    def __init__(self, app, app_ref) -> None:
+        self.app = app
+        self.app_ref = app_ref
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            await self.app(scope, receive, send)
+            return
+        raw = [v for k, v in scope.get("headers") or [] if k.lower() == PROGRAM_KEY_HEADER]
+        if not raw:
+            await self.app(scope, receive, send)
+            return
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 4403,
+                        "reason": PROGRAM_ROUTE_REFUSAL.format(what="a socket")})
+            return
+        root = self.app_ref.state.settings.data_root
+        method, path = scope.get("method") or "", scope.get("path") or ""
+        action = programs.ROUTES.get((method, path), "")
+        row, why = await asyncio.to_thread(programs.identify, root, raw[0].decode("latin-1").strip())
+        who = row["id"] if row is not None else ""
+        if not why and len(raw) > 1:
+            why = "a request carries one program key"
+        if not why and not mcp_marked(scope.get("headers") or []):
+            why = PROGRAM_VIA_REFUSAL
+        if not why and not action:
+            why = PROGRAM_ROUTE_REFUSAL.format(what=f"{method} {path}")
+        if why:
+            await self._log(root, program=who or "?", by="program" if who else "unknown key",
+                            action=action or "other", method=method, path=path, status=403,
+                            result="refused", reason=why)
+            await refusal_response(why, 403)(scope, receive, send)
+            return
+        scope.setdefault("state", {})["sp_program"] = who
+        asked: list[bytes] = []
+        answered: list[bytes] = []
+        status = 0
+
+        async def tee():
+            message = await receive()
+            if message.get("type") == "http.request":
+                asked.append(message.get("body", b""))
+            return message
+
+        zipped = False
+
+        async def kept(message):
+            nonlocal status, zipped
+            if message["type"] == "http.response.start":
+                status = int(message.get("status") or 0)
+                zipped = any(k.lower() == b"content-encoding" and b"gzip" in v.lower()
+                             for k, v in message.get("headers") or [])
+            elif message["type"] == "http.response.body":
+                answered.append(message.get("body", b""))
+            await send(message)
+
+        line = {"program": who, "by": "program", "action": action, "method": method, "path": path}
+        try:
+            await self.app(scope, tee, kept)
+        except Exception:
+            await self._log(root, **line, status=500, result="error", reason="the server failed on this call")
+            raise
+        raw_answer = b"".join(answered)
+        if zipped:
+            try:
+                raw_answer = gzip.decompress(raw_answer)
+            except (OSError, EOFError):
+                raw_answer = b""
+        body, answer = _json_of(b"".join(asked)), _json_of(raw_answer)
+        body = body if isinstance(body, dict) else {}
+        answer = answer if isinstance(answer, dict) else {}
+        line.update(status=status, result="ok" if status < 400 else "refused")
+        if status >= 400:
+            line.update(reason=_refusal_text(answer), to=body.get("to") or "", reply_to=body.get("reply_to") or "")
+        elif action == "message":
+            sent = answer.get("message") if isinstance(answer.get("message"), dict) else {}
+            line.update(to=sent.get("to_agent", ""), message=sent.get("id", ""), reply_to=sent.get("reply_to", ""))
+        elif action == "messages":
+            unread = [m.get("id", "") for m in answer.get("unread") or [] if isinstance(m, dict)]
+            line.update(count=len(unread), message=" ".join(unread))
+        await self._log(root, **line)
+
+    @staticmethod
+    async def _log(root: Path, **fields: Any) -> None:
+        try:
+            await asyncio.to_thread(programs.log, root, **fields)
+        except Exception:  # noqa: BLE001 — the answer stands; the server's own log says the line is missing
+            log.exception("programs/log.csv: a line was not written", extra={"line": fields})
+
+
 class AgentsViaMcp:
     """Refuse an agent's write that did not come through the MCP translator.
 
@@ -1063,6 +1199,20 @@ class AgentsViaMcp:
         except (ValueError, UnicodeDecodeError):
             data = {}
         actor = deps.identity_of(data)
+        program = str((scope.get("state") or {}).get("sp_program") or "")
+        if program or programs.is_program(actor):
+            # A program writes as itself, with its key (ProgramGate); a body
+            # that names a program without it, or anyone else with it, is refused.
+            why = ("" if program and actor == program
+                   else f"a program writes as itself ({program}), not as {actor or 'the operator'}" if program
+                   else PROGRAM_KEY_NEEDED)
+            if why:
+                if not program:
+                    await ProgramGate._log(self.app_ref.state.settings.data_root, program=actor,
+                                           by="no key", action="other", method=scope.get("method") or "",
+                                           path=path, status=403, result="refused", reason=why)
+                await refusal_response(why, 403)(scope, replay, send)
+                return
         if isinstance(data, dict):
             claims = {str(data.get(k) or "").strip() for k in ("actor", "agent_id")}
             agents = sorted(c for c in claims if deps.is_agent(c))
@@ -1091,12 +1241,13 @@ class AgentsViaMcp:
             return
         if deps.is_agent(actor):
             # Every agent writer, through the MCP or (agents.mcp_only off)
-            # over plain HTTP: the projects it names must be its own.
-            refused = membership_refusal(self.app_ref.state.store, path, data, actor)
+            # over plain HTTP: the projects it names must be its own. A
+            # program has no chat and no project: ProgramGate checked it.
+            refused = Reasons() if program else membership_refusal(self.app_ref.state.store, path, data, actor)
             if refused:
                 await refused.as_response()(scope, replay, send)
                 return
-            if memberships.agent_view(self.app_ref.state.store, actor) is None:
+            if not program and memberships.agent_view(self.app_ref.state.store, actor) is None:
                 # A writer Slightly Parallel has no chat of: the project gate
                 # refused it, a write that names no project took it as it came
                 # (usage prices, messages; tk_0b8a32d2).
@@ -1647,6 +1798,9 @@ def create_app(
     app.add_middleware(GZipMiddleware, minimum_size=MIN_GZIP_BODY_BYTES)
     # Added last, so it is asked first.
     app.add_middleware(OwnPagesOnly, app_ref=app)
+    # Before it: a program's key is checked, and every call of a program
+    # logged, whoever refuses it after (programs.py).
+    app.add_middleware(ProgramGate, app_ref=app)
 
     class PublishedViewRequests:
         def __init__(self, app):
@@ -1708,6 +1862,7 @@ def create_app(
     app.include_router(marks.router)
     app.include_router(pins.router)
     app.include_router(messages_routes.router)
+    app.include_router(programs_routes.router)
     app.include_router(done.router)
     app.include_router(sudo.router)
     app.include_router(undo.router)

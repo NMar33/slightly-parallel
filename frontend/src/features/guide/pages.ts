@@ -256,7 +256,7 @@ export const GUIDE_PAGES: GuidePage[] = [
   {
     route: '/settings',
     title: t('Settings'),
-    text: t("The language first: it applies at once and reloads the page. Then the dashboard's settings, each with its label, limits and default, saved when you click Save. Below them, cards for appearance, the sidebar, agent prompts and the data folder, and what is set in .env."),
+    text: t("The language first: it applies at once and reloads the page. Then the dashboard's settings, each with its label, limits and default, saved when you click Save. Below them, cards for appearance, the sidebar, agent prompts, programs and the data folder, and what is set in .env."),
   },
   {
     route: '/settings/prompts',

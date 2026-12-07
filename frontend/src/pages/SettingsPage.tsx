@@ -9,6 +9,7 @@ import { AppearanceCard } from '../features/settings/AppearanceCard'
 import { ProjectTabsCard } from '../features/settings/ProjectTabsCard'
 import { SidebarCard } from '../features/settings/SidebarCard'
 import { PromptsCard } from '../features/settings/PromptsCard'
+import { ProgramsCard } from '../features/settings/ProgramsCard'
 import { ComputerCard } from '../features/setup/Computer'
 import { SchemeSetting } from '../features/terminal/SchemePicker'
 import { SCHEME_KEY, SCOPE_KEY } from '../features/terminal/useScheme'
@@ -95,6 +96,7 @@ export default function SettingsPage() {
             { id: 'sidebar', text: t('Sidebar') },
             { id: 'project-tabs', text: t('Project tabs') },
             { id: 'prompts', text: t('Agent prompts') },
+            { id: 'programs', text: t('Programs') },
             { id: 'data-root', text: t('Data folder') },
             { id: 'environment', text: t('Environment') },
           ]}
@@ -135,6 +137,8 @@ export default function SettingsPage() {
           <div id="project-tabs" className="scroll-mt-16"><ProjectTabsCard /></div>
 
           <div id="prompts" className="scroll-mt-16"><PromptsCard /></div>
+
+          <div id="programs" className="scroll-mt-16"><ProgramsCard /></div>
 
           <div id="data-root" className="scroll-mt-16">
             <DataRootCard current={dataRootValue(query.data.environment)} />

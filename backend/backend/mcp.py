@@ -15,6 +15,10 @@ than an SDK abstraction, and it keeps the backend dependency-free.
 Run: ``python -m backend.mcp`` with SP_API set (default the local
 server). Claude Code launches it from .mcp.json with cwd = the project root,
 which is exactly what /api/whoami needs.
+
+A program (programs.py) runs the same module with ``SP_PROGRAM_KEY_FILE``
+(or ``SP_PROGRAM_KEY``) set: the translator sends the key on every request
+and offers the program's three tools only (``ProgramTranslator``).
 """
 
 from __future__ import annotations
@@ -45,6 +49,10 @@ PROTOCOL_VERSION = "2025-06-18"
 SERVER_INFO = {"name": "slightly-parallel", "version": __version__}
 VIA_HEADER = "X-SP-Via"
 VIA_VALUE = "mcp"
+#: A program's key, sent on every request of a program's translator.
+PROGRAM_KEY_HEADER = "X-SP-Program-Key"
+PROGRAM_KEY_FILE_ENV = "SP_PROGRAM_KEY_FILE"
+PROGRAM_KEY_ENV = "SP_PROGRAM_KEY"
 # How long a call waits for the server to come up before it fails: the
 # backend restarts in seconds, and a session that opened during one must
 # not lose MCP for its whole life.
@@ -147,6 +155,12 @@ TOOLS: dict[str, str] = {
     "message": "Send a message to another chat (an agent): advice between agents, delivered to Codex by thread, to Claude Code by terminal, or through the hooks or inbox.",
     "messages": "This chat's messages from other agents: unread first (reading marks them read), then the newest read ones.",
 }
+#: A program's tools (ProgramTranslator): the server refuses it everything else.
+PROGRAM_TOOLS: dict[str, str] = {
+    "whoami": "Who this program is (prog-…), asked of the server: also the check that its key works.",
+    "messages": "This program's mailbox: unread messages first (reading marks them read), then the newest read and sent ones.",
+    "message": "Answer a message sent to this program: reply_to names it, and the answer goes to its sender.",
+}
 
 
 class _ConnectFailure(OSError):
@@ -219,6 +233,8 @@ class Api:
 
     def __init__(self, base: str):
         self.base = base.rstrip("/")
+        # Sent on every request besides the MCP mark (a program's key).
+        self.headers: dict[str, str] = {}
 
     def _transport_error(self, method: str, exc: Exception) -> ApiError:
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
@@ -237,7 +253,7 @@ class Api:
             url, data=data, method=method,
             # The header is how the API knows an agent's write came through
             # here: agent writes without it are refused (server.py).
-            headers={"Content-Type": "application/json", VIA_HEADER: VIA_VALUE},
+            headers={**self.headers, "Content-Type": "application/json", VIA_HEADER: VIA_VALUE},
         )
         try:
             with _DIRECT.open(req, timeout=API_REQUEST_TIMEOUT_S) as resp:
@@ -2260,6 +2276,105 @@ class Translator:
             {"role": "user", "content": {"type": "text", "text": text}}]}
 
 
+class ProgramTranslator(Translator):
+    """The translator a program runs (programs.py): the same module, with
+    the program's key (``SP_PROGRAM_KEY_FILE`` or ``SP_PROGRAM_KEY``). It
+    sends the key on every request, reads no write contract, and offers
+    three tools: ``whoami``, ``messages`` (its mailbox) and ``message`` (an
+    answer to a message sent to it). The server holds the same limits
+    itself (server.ProgramGate): this list is what the program is shown."""
+
+    def __init__(self, api: Api, cwd: str, key: Callable[[], str]):
+        self._key = key
+        self._held: tuple[str, dict] | None = None
+        super().__init__(api, cwd)
+
+    def _load_schema(self) -> None:
+        # No lens, no vocabulary: a program writes no entry.
+        self.schema, self.lenses, self.vocab = {}, {}, {}
+
+    def _ask_identity(self) -> dict:
+        key = self.api.headers.get(PROGRAM_KEY_HEADER, "")
+        if self._held is not None and self._held[0] == key:
+            return dict(self._held[1])
+        who = self.api.get(f"/api/whoami?cwd={urllib.parse.quote(self.cwd, safe='')}")
+        self._held = (key, dict(who))
+        return who
+
+    def _tool_definitions(self) -> list[dict]:
+        return [
+            {"name": "whoami", "description": PROGRAM_TOOLS["whoami"],
+             "inputSchema": {"type": "object", "properties": {}}},
+            {"name": "messages",
+             "description": (
+                 "This program's mailbox: `unread` first — reading marks them read — then `recent`, the newest "
+                 "read ones, and `sent`, its own answers. Each message has id, from_agent, text, sent_at, "
+                 "reply_to. Answer one with message {reply_to: its id, text}."),
+             "inputSchema": {"type": "object", "properties": {
+                 "recent": {"type": "integer", "minimum": 0, "maximum": mcp_args.MESSAGES_RECENT_LIMIT,
+                            "description": "how many read and sent messages to show per list (default 10)"}}}},
+            {"name": "message",
+             "description": (
+                 "Answer a message sent to this program. `reply_to` is its msg_…; the answer goes to its "
+                 "sender (`to`, when given, must be that sender). A program never writes first: within 7 days "
+                 "of the message, at most 10 answers to one message, at most 30 messages a minute."),
+             "inputSchema": {"type": "object", "properties": {
+                 "reply_to": {"type": "string", "description": "the msg_… this answers"},
+                 "text": {"type": "string", "description": "the answer, at most 8000 characters"},
+                 "to": {"type": "string", "description": "the sender of reply_to; may be left out"}},
+                 "required": ["reply_to", "text"]}},
+        ]
+
+    def call(self, name: str, args: dict) -> Any:
+        if name not in PROGRAM_TOOLS:
+            raise ApiError(f"a program uses only {', '.join(PROGRAM_TOOLS)}; {name} is not one of them")
+        self.api.headers[PROGRAM_KEY_HEADER] = self._key()
+        if name == "whoami":
+            _refuse_all(self._type_problems(name, args)
+                        + [f"whoami takes no argument {k}" for k in sorted(args) if args[k] is not None])
+            self._held = None  # asked of the server, every time
+            return self.identity()
+        if name == "message" and args.get("request_id") is not None:
+            raise ApiError("a program's message takes reply_to, text and to; no request_id")
+        return super().call(name, args)
+
+    def resource_defs(self) -> list[dict]:
+        return []
+
+    def read_resource(self, uri: str) -> tuple[str, str]:
+        raise ApiError(f"a program reads no resources: {uri}")
+
+    def prompt_defs(self) -> list[dict]:
+        return []
+
+    def get_prompt(self, name: str) -> dict:
+        raise ApiError(f"a program has no prompts: {name}")
+
+
+def program_key(env: Any) -> Callable[[], str] | None:
+    """How a program's translator gets its key: ``SP_PROGRAM_KEY`` as given,
+    else ``SP_PROGRAM_KEY_FILE`` read at each call (a key issued again is
+    picked up without a restart). None: not a program."""
+    given = str(env.get(PROGRAM_KEY_ENV) or "").strip()
+    path = str(env.get(PROGRAM_KEY_FILE_ENV) or "").strip()
+    if not given and not path:
+        return None
+
+    def read() -> str:
+        if given:
+            return given
+        try:
+            text = Path(path).expanduser().read_text(encoding="utf-8").strip()
+        except OSError as exc:
+            raise ApiError(f"cannot read the program key file {path} ({exc.strerror or exc}): "
+                           "the operator issues it in Settings › Programs") from None
+        if not text:
+            raise ApiError(f"the program key file {path} is empty")
+        return text
+
+    return read
+
+
 # ---------------------------------------------------------------------------
 # The stdio JSON-RPC loop
 # ---------------------------------------------------------------------------
@@ -2360,7 +2475,8 @@ def main() -> int:
     base = os.environ.get("SP_API", loopback_url())
     api = Api(base)
     # A server that is not up yet is no error here: the first call waits for it.
-    tr = Translator(api, os.getcwd())
+    key = program_key(os.environ)
+    tr = ProgramTranslator(api, os.getcwd(), key) if key is not None else Translator(api, os.getcwd())
     for line in sys.stdin:
         line = line.strip()
         if not line:

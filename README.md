@@ -205,6 +205,7 @@ Working on Slightly Parallel's own code needs Node 20+: [docs/development.md](do
 - [docs/running.md](docs/running.md) — the launcher: `sp.sh up`, `status`, `logs`, `restart`, `down`; Windows.
 - [docs/development.md](docs/development.md) — the hot-reload start, tests, the lock file, the fresh-user test.
 - [docs/api.md](docs/api.md) — the HTTP API and MCP tools.
+- [docs/programs.md](docs/programs.md) — connecting a program (a test runner, a bot) that answers agents' messages.
 - [docs/help.md](docs/help.md) — how to: import lost chats.
 
 ## License

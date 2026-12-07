@@ -1184,11 +1184,12 @@ def test_clearing_an_old_streak_keeps_the_ledger_snapshot_key(tmp_path, monkeypa
     assert set(msgdeliver._last_seen) == {str(msgledger.ledger_path(tmp_path))}
 
 
-@pytest.mark.parametrize("why", [msgdeliver.WHY_INPUT, msgdeliver.WHY_COPY_MODE, msgdeliver.WHY_UNREADABLE_INPUT])
+@pytest.mark.parametrize("why", [msgdeliver.WHY_INPUT, msgdeliver.WHY_COPY_MODE])
 def test_a_line_the_person_clears_never_holds_a_message_back(tmp_path, monkeypatch, why):
-    """A half-typed line, copy mode or an open menu: tried every round
-    however long it lasts, so the message goes in at the next round once the
-    person clears it."""
+    """A half-typed line or copy mode: tried every round however long it
+    lasts, so the message goes in at the next round once the person clears
+    it. (An input line that cannot be read has its own, short pause: the
+    test after this one.)"""
     from backend import draftdelivery
 
     monkeypatch.setattr(msgdeliver, "_backoff", {})
@@ -1202,6 +1203,95 @@ def test_a_line_the_person_clears_never_holds_a_message_back(tmp_path, monkeypat
         msgdeliver.retry_waiting(tmp_path)
         clock[0] += 3
     assert len(tries) == 3 * msgdeliver.BACKOFF_AFTER
+
+
+def test_an_unreadable_input_line_is_tried_with_a_pause_that_doubles_to_twelve_seconds(tmp_path, monkeypatch):
+    """An open menu, or a chat compacting its context for minutes
+    (tk_36ff26f2: a try every 3 s was 20 failures in one minute). Tries at
+    0, 3, 9, 21, 33 … s: the pause doubles from 3 s to 12 s and stays, so
+    the message goes in at most 12 s after the line can be read again; the
+    log says once that the recipient is held, and for how long when it ends."""
+    from backend import draftdelivery, ultralog
+
+    monkeypatch.setattr(msgdeliver, "_backoff", {})
+    agent = "cc-bbbb0002"
+    msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent=agent, text="one")
+    answer = [(False, msgdeliver.WHY_UNREADABLE_INPUT)]
+    tried: list[float] = []
+    clock = [1000.0]
+    monkeypatch.setattr(draftdelivery, "awaiting_automatic_restore", lambda *_: [])
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda *_: (tried.append(clock[0] - 1000.0), answer[0])[1])
+    monkeypatch.setattr(msgdeliver.time, "monotonic", lambda: clock[0])
+    events: list[dict] = []
+    monkeypatch.setattr(ultralog, "emit", lambda kind, **fields: events.append(fields) if kind == "backoff" else None)
+
+    six_minutes_of_rounds = int(360 / 3)
+    for _ in range(six_minutes_of_rounds):
+        msgdeliver.retry_waiting(tmp_path)
+        clock[0] += 3
+    assert tried[:6] == [0.0, 3.0, 9.0, 21.0, 33.0, 45.0]
+    assert len(tried) == 32                                   # was 120: one a round
+    assert all(b - a <= msgdeliver.UNREADABLE_MAX_PAUSE_S for a, b in zip(tried, tried[1:]))
+    assert events == [{"event": "hold", "agent": agent, "reason": "unreadable", "fails": 2, "next_in_s": 6.0}]
+
+    # The line can be read again: the message goes in at the next try, and the run ends.
+    answer[0] = (True, "")
+    events.clear()
+    for _ in range(5):
+        msgdeliver.retry_waiting(tmp_path)
+        clock[0] += 3
+    assert tried[-1] - tried[-2] <= msgdeliver.UNREADABLE_MAX_PAUSE_S
+    assert [e["event"] for e in events] == ["release"] and events[0]["why"] == "sent" and events[0]["reason"] == "unreadable"
+    assert not msgdeliver._backoff
+
+
+def test_a_half_typed_line_after_an_unreadable_one_is_tried_at_the_next_round_again(tmp_path, monkeypatch):
+    """Another reason ends the unreadable run's pause: the person closed the menu and is typing."""
+    from backend import draftdelivery
+
+    monkeypatch.setattr(msgdeliver, "_backoff", {})
+    msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent="cc-bbbb0002", text="one")
+    answer = [(False, msgdeliver.WHY_UNREADABLE_INPUT)]
+    tried: list[float] = []
+    clock = [1000.0]
+    monkeypatch.setattr(draftdelivery, "awaiting_automatic_restore", lambda *_: [])
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda *_: (tried.append(clock[0] - 1000.0), answer[0])[1])
+    monkeypatch.setattr(msgdeliver.time, "monotonic", lambda: clock[0])
+
+    def rounds(n: int) -> None:
+        for _ in range(n):
+            msgdeliver.retry_waiting(tmp_path)
+            clock[0] += 3
+
+    rounds(8)                                                 # tries at 0, 3, 9, 21
+    answer[0] = (False, msgdeliver.WHY_INPUT)
+    rounds(4)                                                 # 24 is held (till 33); then every round
+    assert tried == [0.0, 3.0, 9.0, 21.0, 33.0]
+    rounds(3)
+    assert tried[5:] == [36.0, 39.0, 42.0]
+
+
+def test_the_delivery_event_numbers_the_failures_of_one_wait(tmp_path, monkeypatch):
+    """One wait is one run of failures of a message for one reason. The
+    measurement log numbers them, so a reader counts waits (attempt == 1),
+    not tries; a delivery says how many failures came before it, plus one."""
+    from backend import ultralog
+
+    monkeypatch.setattr(msgdeliver, "_failing", {})
+    monkeypatch.setattr(ultralog, "enabled", lambda: True)
+    events: list[dict] = []
+    monkeypatch.setattr(ultralog, "emit", lambda kind, **fields: events.append(fields) if kind == "delivery" else None)
+    outcomes = iter([(False, msgdeliver.WHY_UNREADABLE_INPUT)] * 3 + [(False, msgdeliver.WHY_INPUT)] * 2 + [(True, "")]
+                    + [(False, msgdeliver.WHY_UNREADABLE_INPUT)])
+    monkeypatch.setattr(msgdeliver, "_try_delivery", lambda root, msg_id, seen=None: next(outcomes))
+    for _ in range(6):
+        msgdeliver.try_delivery(tmp_path, "msg_one")
+    msgdeliver.try_delivery(tmp_path, "msg_two")
+
+    assert [(e["reason"], e["attempt"]) for e in events] == [
+        ("unreadable", 1), ("unreadable", 2), ("unreadable", 3), ("draft", 1), ("draft", 2), ("sent", 3), ("unreadable", 1)]
+    assert sum(e["attempt"] == 1 and not e["delivered"] for e in events) == 3      # three waits, six failed tries
+    assert list(msgdeliver._failing) == [(str(tmp_path), "msg_two")]             # a delivered message is forgotten
 
 
 def test_the_back_off_says_when_it_holds_a_recipient_and_how_long_it_held(tmp_path, monkeypatch):
