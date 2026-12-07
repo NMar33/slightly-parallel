@@ -356,6 +356,48 @@ class _ChatBlock:
     counts: dict[str, int]
     # The cluster of each of the chat's turn prints, in order (turn_prints).
     groups: tuple[str, ...] = ()
+    # Per table, the chat's rows as runs of one session each, in order:
+    # (session id, rows, digest of the rows). None until the chat changes
+    # once after a full build (_session_runs).
+    runs: dict[str, tuple[tuple[str, int, bytes], ...]] | None = None
+
+
+#: Bytes of the digest that tells a session's rows from the published ones.
+RUN_DIGEST_BYTES = 16
+
+
+def _session_runs(rows: list[tuple], at: int) -> tuple[tuple[str, int, bytes], ...] | None:
+    """A chat's rows of one table as (session id, rows, digest) runs, or None
+    when one session's rows are not together. The digest is of the rows
+    themselves, so two runs with one digest are the same rows (tk_4c1b0caa:
+    a turn changes the chat's last session, and only it is staged again)."""
+    import hashlib
+
+    runs: list[tuple[str, int, bytes]] = []
+    seen: set[str] = set()
+    start = 0
+    for i in range(1, len(rows) + 1):
+        if i < len(rows) and rows[i][at] == rows[start][at]:
+            continue
+        sid = str(rows[start][at])
+        if sid in seen:
+            return None
+        seen.add(sid)
+        runs.append((sid, i - start, hashlib.blake2b(repr(rows[start:i]).encode("utf-8"), digest_size=RUN_DIGEST_BYTES).digest()))
+        start = i
+    return tuple(runs)
+
+
+def _add_piece(pieces: list[tuple[str, int, int]], piece: tuple[str, int, int]) -> None:
+    """Append (source, first row, rows) to a table's pieces, joining it to
+    the last one when it continues it."""
+    if not piece[2]:
+        return
+    last = pieces[-1] if pieces else None
+    if last is not None and last[0] == piece[0] and last[1] + last[2] == piece[1]:
+        pieces[-1] = (last[0], last[1], last[2] + piece[2])
+    else:
+        pieces.append(piece)
 
 
 @dataclass(frozen=True)
@@ -1710,24 +1752,23 @@ class ViewStore:
             b = before.get(key)
             same = b is not None and b.parse is parse and b.acts_from == acts_from
             counts = {}
+            runs: dict[str, tuple[tuple[str, int, bytes], ...]] | None = {}
             for table in self._PER_CHAT_TABLES:
                 keep = same and (table != "turn_prints" or (b is not None and b.groups == chat_groups))
                 if keep:
                     assert b is not None
                     counts[table] = b.counts[table]
-                    piece = ("old", starts[table][key], counts[table])
+                    _add_piece(pieces[table], ("old", starts[table][key], counts[table]))
+                    table_runs = b.runs.get(table) if b.runs is not None else None
                 else:
                     made = self._chat_rows(table, parse[1], acts_from, chat_groups)
-                    piece = ("new", len(fresh[table]), len(made))
-                    fresh[table].extend(made)
                     counts[table] = len(made)
-                if piece[2]:
-                    last = pieces[table][-1] if pieces[table] else None
-                    if last is not None and last[0] == piece[0] and last[1] + last[2] == piece[1]:
-                        pieces[table][-1] = (last[0], last[1], last[2] + piece[2])
-                    else:
-                        pieces[table].append(piece)
-            layout.append(_ChatBlock(key, parse, acts_from, counts, chat_groups))
+                    table_runs = self._stage_chat(table, made, b, starts[table].get(key, 0), fresh[table], pieces[table])
+                if runs is not None and table_runs is not None:
+                    runs[table] = table_runs
+                else:
+                    runs = None
+            layout.append(_ChatBlock(key, parse, acts_from, counts, chat_groups, runs))
         for table in self._PER_CHAT_TABLES:
             columns = self._DERIVED_TABLES[table]
             con.execute(f"CREATE OR REPLACE TEMP TABLE {table}__c ("
@@ -1752,6 +1793,35 @@ class ViewStore:
                 log.warning("staged %s has the wrong row count — writing the tables in full", table)
                 return None
         return layout
+
+    def _stage_chat(self, table: str, made: list[tuple], b: _ChatBlock | None, start: int,
+                    fresh: list[tuple], pieces: list[tuple[str, int, int]]) -> tuple[tuple[str, int, bytes], ...] | None:
+        """A changed chat's rows of ``table`` into ``pieces``: a session whose
+        rows are the ones published (same id, count and digest) is copied
+        from the published table at its place; the others go to ``fresh``,
+        to be written. The chat's session runs, for its next change."""
+        at = list(self._DERIVED_TABLES[table]).index("id" if table == "sessions" else "session_id")
+        runs = _session_runs(made, at)
+        old_runs = b.runs.get(table) if b is not None and b.runs is not None else None
+        published: dict[str, tuple[int, int, bytes]] = {}
+        offset = 0
+        for sid, n, digest in old_runs or ():
+            published[sid] = (offset, n, digest)
+            offset += n
+        if runs is None or old_runs is None or len(published) != len(old_runs):
+            _add_piece(pieces, ("new", len(fresh), len(made)))
+            fresh.extend(made)
+            return runs
+        row = 0
+        for sid, n, digest in runs:
+            hit = published.get(sid)
+            if hit is not None and hit[1:] == (n, digest):
+                _add_piece(pieces, ("old", start + hit[0], n))
+            else:
+                _add_piece(pieces, ("new", len(fresh), n))
+                fresh.extend(made[row:row + n])
+            row += n
+        return runs
 
     @staticmethod
     def _fetch_dicts(con: duckdb.DuckDBPyConnection, sql: str) -> list[dict[str, Any]]:
