@@ -14,6 +14,12 @@ read ones.
 ``GET /api/messages`` (``?agent_id=&project=&limit=``) is the ledger,
 newest first, for a page to show: no write.
 
+A program (programs.py, ``prog-<name>``) reads its mailbox through the
+inbox and answers a message sent to it (``reply_to``), never first: the
+gate (server.ProgramGate) let the request in with the program's key, and
+the send checks the answer here. A message to a program waits in its
+mailbox: no terminal is tried.
+
 ``GET /api/messages/terminal`` is what the Stop hook asks
 before it blocks a Claude Code Stop for a waiting message: whether this
 server types that chat's messages into its terminal (msgdeliver.stop_leaves).
@@ -29,7 +35,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 
-from .. import chatstore, mcp_args, msgdeliver, msgledger, writekeys
+from .. import chatstore, mcp_args, msgdeliver, msgledger, programs, writekeys
 from ..actors import identity_of, is_agent, refuse_agent
 
 router = APIRouter()
@@ -64,16 +70,31 @@ def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[
     to = str(body.get("to") or "").strip()
     text = msgledger.clean_text(str(body.get("text") or ""))
     reply_to = str(body.get("reply_to") or "").strip()
+    program = programs.is_program(sender)
+    if program:
+        if getattr(request.state, "sp_program", "") != sender:
+            # The gate admits a program only with its own key (server.ProgramGate).
+            raise HTTPException(status_code=403, detail=PROGRAM_KEY_NEEDED)
+        try:
+            _, to = programs.answer_target(root, sender, reply_to, to)
+        except programs.Refused as exc:
+            raise HTTPException(status_code=exc.status, detail=exc.reason) from None
     if not to:
         raise HTTPException(status_code=422, detail="to is the agent_id of the chat the message is for")
     key = writekeys.key(body, sender)
     if key and not return_key:
         return_key = "request:" + key
 
+    def limits(rows: list[dict[str, str]], months: list[Any]) -> str:
+        return programs.limit_refusal(msgledger.sent_by(rows, months, sender), reply_to)
+
     def record(project: str) -> tuple[dict[str, str], bool]:
         try:
             return msgledger.record(root, project=project, from_agent=sender, to_agent=to, text=text,
-                                    reply_to=reply_to, return_key=return_key)
+                                    reply_to=reply_to, return_key=return_key,
+                                    check=limits if program else None)
+        except msgledger.SendRefused as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from None
         except ValueError as exc:
             if key:
                 raise writekeys.conflict() from exc
@@ -84,6 +105,11 @@ def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[
         row, _ = record(existing["project"])
         return _send_result(row, False, "already in the message ledger", replay=bool(key))
     target = msgdeliver.chat_meta(root, to)
+    if target is None and not program and programs.is_program(to):
+        # A program has no chat: its messages wait in its mailbox.
+        if programs.active(root, to) is None:
+            raise HTTPException(status_code=404, detail=f"no connected program {to!r} (Settings › Programs)")
+        target = {"project": ""}
     if target is None:
         raise HTTPException(status_code=404, detail=f"no chat {to!r}: to is a chat's agent_id (cc-…, codex-…)")
     if to == sender:
@@ -103,19 +129,21 @@ def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[
     # (tk_d1d25a4d step 3, note nt_258a7ed7 §7); the operator's in the target's.
     from .. import memberships
     store = request.app.state.store
-    who = memberships.agent_view(store, to if sender == msgledger.OPERATOR else sender)
-    if sender != msgledger.OPERATOR and who is None:
+    who = None if program else memberships.agent_view(store, to if sender == msgledger.OPERATOR else sender)
+    if sender != msgledger.OPERATOR and not program and who is None:
         # A sender Slightly Parallel has no chat of was filed as written
         # (tk_0b8a32d2); every other agent write refuses it the same way.
         raise HTTPException(status_code=403, detail=memberships.UNINDEXED.format(agent=sender))
     project = who.home if who is not None and who.home else str(target.get("project") or "")
-    if sender != msgledger.OPERATOR and (who is None or not who.home):
+    if sender != msgledger.OPERATOR and not program and (who is None or not who.home):
         own = msgdeliver.chat_meta(root, sender)
         if own is not None and own.get("project"):
             project = str(own["project"])
     row, replay = record(project)
     if replay:
         return _send_result(row, False, "already in the message ledger", replay=bool(key))
+    if row["delivered_via"] == "program":
+        return _send_result(row, False, "kept in the program's mailbox")
     try:
         typed, why = msgdeliver.try_delivery(root, row["id"])
     except Exception as exc:  # noqa: BLE001 — the message is kept; the next round tries again
@@ -126,6 +154,10 @@ def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[
         msgdeliver.track_waiting(root, {row["id"]: msgdeliver.waiting_reason(to, why)})
     row = msgledger.find(root, row["id"]) or row
     return _send_result(row, typed, why)
+
+
+PROGRAM_KEY_NEEDED = ("a program writes only through its MCP translator, with the key the operator "
+                      "issued (Settings › Programs)")
 
 
 def _send_result(row: dict[str, str], typed: bool, why: str, *, replay: bool = False) -> dict[str, Any]:
@@ -151,6 +183,8 @@ def inbox(request: Request, body: dict = Body(...),
     who = identity_of(body)
     if not is_agent(who):
         refuse_agent("An inbox is a chat's", "the operator reads the messages on GET /api/messages")
+    if programs.is_program(who) and getattr(request.state, "sp_program", "") != who:
+        raise HTTPException(status_code=403, detail=PROGRAM_KEY_NEEDED)
     if not msgledger.AGENT_RE.match(who):
         raise HTTPException(status_code=422, detail="agent_id is a chat's agent_id")
     try:

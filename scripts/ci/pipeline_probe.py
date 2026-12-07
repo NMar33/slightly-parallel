@@ -20,8 +20,10 @@ from release_jobs import required_jobs
 WORKFLOWS = {
     "ci.yml": (23, 10, 10),
     "terminal.yml": (3, 1, 1),
-    # The four weekly jobs and «Store series» (series.yml, called): 1 Linux, 1 macOS, 1 Windows.
-    "weekly.yml": (5, 5, 5),
+    # The four weekly jobs, «Store series» (series.yml, called): 1 Linux, 1 macOS,
+    # 1 Windows, «Batch» (batch.yml, called): the plan and a row per system, and
+    # «Coverage map»: 1 Linux.
+    "weekly.yml": (8, 6, 6),
     "agents.yml": (7, 3, 3),
     "machine.yml": (4, 1, 1),
     "user-profiles.yml": (1, 1, 2),
@@ -30,7 +32,7 @@ WORKFLOWS = {
 }
 # Workflows only other workflows call (on: workflow_call): the probe reaches
 # their jobs through the caller, never dispatches them.
-CALLED_ONLY = {"series.yml"}
+CALLED_ONLY = {"series.yml", "batch.yml"}
 MACOS_MATRIX_JOBS = {
     "ci.yml": {
         "backend-macos": "Backend (",

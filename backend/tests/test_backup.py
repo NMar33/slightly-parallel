@@ -614,7 +614,8 @@ def test_the_state_endpoint_describes_the_ladder_and_the_source(client):
     assert body["source"]["files"] > 0
     assert [r["days"] for r in body["rungs"]] == [1, 3, 7, 14, 30, 90]
     assert body["keep"]["manual"] == 10
-    assert body["excluded"] == ["*.lock", "operator.token", "tour_shots/", "monitor/", "terminal/", "diagnostics/", ".catalogue/"]
+    assert body["excluded"] == ["*.lock", "operator.token", "tour_shots/", "monitor/", "terminal/", "diagnostics/",
+                                ".catalogue/", "program-keys/"]
     assert body["backup_root"].endswith("-backups")
 
 

@@ -10,9 +10,11 @@ CORS and the terminal are security settings, and a web page cannot change them.
 | `HOST` / `SP_PORT` | `127.0.0.1` / `8123` | The address and port the backend listens on; `SCAN_PORT` and `PORT` are also read |
 | `VITE_PORT` | `5173` | The hot-reload UI's port (`./run.sh` with no flag) |
 | `SP_REBUILD_UI` | off | A production start rebuilds the UI (needs Node 20+); otherwise it serves the build that comes with the release, `frontend/dist` |
+| `SP_FRONTEND_DIST` | `frontend/dist` | The folder of the built UI the server serves. The test suites point their own server at a build of their own (`SP_E2E_DIST`) |
 | `SP_ALLOW_LAN` | off | Needed to start with a `HOST` other than `127.0.0.1`; see below |
 | `SP_CORS_ORIGINS` | localhost dev origins | The addresses the pages are opened at; `SCAN_CORS_ORIGINS` is also read |
 | `SP_ENABLE_TERMINAL` | off | Forces the terminal on (it is otherwise a switch in Settings) |
+| `SP_PROGRAM_KEYS_DIR` | `~/.slightly-parallel/program-keys` | Where the keys of connected programs are written ([programs.md](programs.md)) |
 
 > **Security note:** Slightly Parallel has no login. It is built to be reached from the computer it runs on.
 >
@@ -21,6 +23,7 @@ CORS and the terminal are security settings, and a web page cannot change them.
 > - **The terminal** runs a real shell on the host. It is off until switched on in Settings › Terminal. The server makes the token and hands it only to Slightly Parallel's own pages; every connection carries it, and requests from other sites are refused.
 > - **Writes as the operator.** The server gives its own pages a cookie the first time they load (`HttpOnly`, `SameSite=Strict`). A write that names no agent and comes without the cookie is refused. A plain request from a script or an agent, such as `curl`, cannot write as the operator.
 > - **Agents.** "Agents write through MCP only" and "only the operator moves a task to done" are rules for agents that follow instructions. They are not a defence against a hostile program on the same computer: it can load the page to get the cookie, or edit the data files directly. Run agents you would trust with your files.
+> - **Programs** ([programs.md](programs.md)) carry a key you issue. With it the server lets a program read its own mailbox and answer messages sent to it, and refuses everything else on every request. A revoked key is refused from its next call. Like the agents' rules, this does not stop a hostile program that can read your files.
 > - **Artifacts** are files an agent wrote. Slightly Parallel shows them in a sandbox, where a script in one cannot reach the dashboard.
 
 ## The data folder

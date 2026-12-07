@@ -58,10 +58,14 @@ const READ = { ...MSG, id: 'msg_aaaa1111', text: 'A message the agent has read',
 const READ_REPLY = { ...MSG, id: 'msg_aaaa2222', from_agent: 'codex-9f3e21b0', to_agent: 'cc-676175ea', text: 'Its reply', reply_to: 'msg_aaaa1111' }
 const QUEUED = { ...MSG, id: 'msg_bbbb1111', text: 'A message still waiting for its turn', wait_reason: 'busy', wait_reported_at: '2026-11-18T10:02:00' }
 const LONE = { ...MSG, id: 'msg_cccc1111', text: 'A message nobody answered', delivered_at: '2026-11-18T10:01:00', delivered_via: 'terminal' }
+/* A program's answer (backend/programs.py): its sender is labelled as a program. */
+const FROM_PROGRAM = { ...MSG, id: 'msg_dddd1111', from_agent: 'prog-test-hub', to_agent: 'cc-676175ea', text: 'Suite queued as job 4',
+  reply_to: 'msg_aaaa1111', delivered_at: '2026-11-18T10:01:00', delivered_via: 'terminal' }
 const MESSAGES: Record<string, { message: typeof MSG & { id: string }; thread: Array<typeof MSG & { id: string }> }> = {
   '/api/messages/msg_aaaa1111': { message: READ, thread: [READ, READ_REPLY] },
   '/api/messages/msg_bbbb1111': { message: QUEUED, thread: [QUEUED] },
   '/api/messages/msg_cccc1111': { message: LONE, thread: [LONE] },
+  '/api/messages/msg_dddd1111': { message: FROM_PROGRAM, thread: [FROM_PROGRAM] },
 }
 
 beforeEach(() => {
@@ -398,6 +402,15 @@ describe('a message card, by its state', () => {
     expect(within(card).queryByText('No replies')).toBeNull()
     expect(button(card, 'msg_aaaa2222')).toBeTruthy()
     expect(button(card, 'Hide thread')).toBeTruthy()
+    await quiet('the card was only read')
+  })
+
+  it('a program\'s message names its sender as a program; agents are named as before', async () => {
+    const r = rig()
+    const card = await open(r, '[SP · from prog-test-hub (программа) · msg_dddd1111] Read messages', 'msg_dddd1111')
+    await within(card).findByText('Suite queued as job 4')
+    expect(within(card).getByText('prog-test-hub · program')).toBeTruthy()
+    expect(within(card).getByText('cc-676175ea')).toBeTruthy()
     await quiet('the card was only read')
   })
 

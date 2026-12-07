@@ -39,6 +39,9 @@ restarted:
 ./sp.sh run [--prod]  # in the foreground; Ctrl+C stops it
 ./sp.sh terminal on   # switch the embedded terminal on (the same switch as Settings › Terminal)
 ./sp.sh terminal off
+./sp.sh program add test-hub --about "one line"   # connect a program (docs/programs.md)
+./sp.sh program list  # the programs and their last call
+./sp.sh program revoke test-hub
 ```
 
 On Windows the same commands are `sp up`, `sp status`, … in the

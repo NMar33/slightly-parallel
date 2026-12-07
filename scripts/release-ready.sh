@@ -34,7 +34,8 @@ passed() {
   case "$workflow" in
     ci.yml) profile='CI (full)' ;;
     # The twelve weekly jobs, not a run titled «Store series» (the series
-    # alone, by hand or nightly) or another run of this file.
+    # alone, by hand or nightly), «Batch …» or «Coverage map» (by hand), or
+    # another run of this file.
     weekly.yml) profile='Weekly' ;;
     agents.yml) profile='Agents (core, pinned)' ;;
     machine.yml) profile='Machine (full)' ;;

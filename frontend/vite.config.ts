@@ -5,9 +5,11 @@ import react from '@vitejs/plugin-react'
 import tailwind from '@tailwindcss/vite'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import { junitFile, runFolder } from './tests/e2e/testRun'
 // Vite bundles this config as ESM. Load the shared Node CLI guard with the native CJS loader.
 const { guard } = createRequire(import.meta.url)('../scripts/test-hub-guard.cjs') as typeof import('../scripts/test-hub-guard.cjs')
-if (process.argv[1]?.includes('vitest')) guard('vitest')
+const VITEST = process.argv[1]?.includes('vitest') ?? false
+if (VITEST) guard('vitest')
 else if (process.argv[2] === 'build') guard('build')
 
 /**
@@ -54,6 +56,10 @@ function externalReactRefresh(): Plugin {
 
 export default defineConfig({
   plugins: [react(), externalReactRefresh(), tailwind()],
+  // Vite's and vitest's cache in this checkout, not node_modules/.vite: a
+  // worktree's node_modules is a link to the main checkout's, and two
+  // worktrees' dev servers or vitest runs wrote one cache.
+  cacheDir: path.resolve(__dirname, '.vite'),
   resolve: {
     alias: {
       '@': path.resolve(__dirname, 'src'),
@@ -109,5 +115,12 @@ export default defineConfig({
     // tests/e2e/ (run via `npm run e2e`) — never collect those specs here.
     include: ['src/**/*.test.{ts,tsx}'],
     exclude: ['node_modules/**', 'dist/**', 'tests/e2e/**'],
+    // What vitest prints by default (with GitHub's annotations there), and a
+    // result per test: vitest.xml in test-results/<run id>/, or SP_JUNIT_DIR.
+    reporters: VITEST ? [
+      'default',
+      ...(process.env.GITHUB_ACTIONS === 'true' ? ['github-actions' as const] : []),
+      ['junit', { outputFile: junitFile('vitest', runFolder(path.resolve(__dirname, 'test-results'))) }],
+    ] : undefined,
   },
 })

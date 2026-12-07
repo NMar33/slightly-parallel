@@ -29,6 +29,10 @@ on:
         description: Failures on Linux, comma-separated (series_faults.FAULTS)
         type: string
         default: "server-kill-build,server-kill-append,server-kill-swap,hook-kill,torn-chat,torn-csv,stale-tmp,server-sleep-30,hooks-while-down,two-servers,clock-back"
+      short_faults:
+        description: Failures on macOS and Windows, comma-separated (empty = the list in the step)
+        type: string
+        default: ""
       seed:
         description: Seed of the load and the failures (empty = the run number)
         type: string
@@ -205,13 +209,14 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
           SEED: ${{ inputs.seed || github.run_number }}
+          FAULTS: ${{ inputs.short_faults || 'server-kill-build,server-kill-append,hook-kill,torn-chat,torn-csv,stale-tmp,hooks-while-down,two-servers,clock-back' }}
           OUT: ${{ runner.temp }}/series
         # Kill (TerminateProcess on Windows), torn files, stale temp files,
         # hooks while the server is down, a second server, file times back:
         # the failures these systems have. No SIGSTOP sleep, no memory cap.
         run: |
           python scripts/perf/series.py --hours 0.25 --speed 4 --chats 24 \
-            --faults server-kill-build,server-kill-append,hook-kill,torn-chat,torn-csv,stale-tmp,hooks-while-down,two-servers,clock-back \
+            --faults "$FAULTS" \
             --every 120 --check-every 180 --seed "$SEED" --keep --work "$OUT/work" --out "$OUT/out"
       - name: Keep the report, the logs and any mismatch
         if: ${{ always() && !inputs.expect_failure }}

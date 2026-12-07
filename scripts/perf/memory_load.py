@@ -18,6 +18,7 @@ import concurrent.futures as cf
 import json
 import os
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -32,11 +33,17 @@ LOAD_REQUEST_TIMEOUT_S = 120
 SERVER_EXIT_TIMEOUT_S = 30
 
 ROOT = Path(__file__).resolve().parents[2]
-PORT = 8131
 ROUNDS = 6
 PARALLEL = 12
 SKIP = ("terminal", "download", "export")
 COPY_SKIP = shutil.ignore_patterns("tour_shots", "monitor", "*.lock")
+
+
+def free_port() -> int:
+    """A loopback port nobody listens on now: an e2e run may hold another."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
 
 
 def rss_mb(pid: int) -> int:
@@ -54,9 +61,10 @@ def main() -> int:
     data = work / "data"
     shutil.copytree(source, data, ignore=COPY_SKIP)
     python = ROOT / "backend" / (".venv/Scripts/python.exe" if os.name == "nt" else ".venv/bin/python")
-    env = {**os.environ, "SP_DATA_ROOT": str(data), "SP_PORT": str(PORT), "SP_SANDBOX": "1", "SP_EXAMPLES": "0", **extra}
-    base = f"http://127.0.0.1:{PORT}"
-    proc = subprocess.Popen([str(python), "-m", "uvicorn", "backend.server:app", "--host", "127.0.0.1", "--port", str(PORT)],
+    port = free_port()
+    env = {**os.environ, "SP_DATA_ROOT": str(data), "SP_PORT": str(port), "SP_SANDBOX": "1", "SP_EXAMPLES": "0", **extra}
+    base = f"http://127.0.0.1:{port}"
+    proc = subprocess.Popen([str(python), "-m", "uvicorn", "backend.server:app", "--host", "127.0.0.1", "--port", str(port)],
                             cwd=ROOT / "backend", env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(120):

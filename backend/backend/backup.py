@@ -83,12 +83,14 @@ EXCLUDE_GLOBS: tuple[str, ...] = ("*.lock", "operator.token")
 # which can contain private terminal output. `.catalogue` is the server's
 # catalogue on disk (disk_catalogue.py): rebuilt from the files, and its
 # unchanged tables are hard links an archive must not hold (the operator, 7
-# Dec: «не включать в бэкапы»). Nothing else
+# Dec: «не включать в бэкапы»). `program-keys` holds the keys of the
+# connected programs when the data folder is the default one
+# (programs.keys_dir): secrets of this machine, like operator.token. Nothing else
 # belongs here — a backup that quietly leaves things out is the class of bug
 # this feature exists against, so both lists are reported by the API and
 # shown on the page rather than living only in this file.
 DIAGNOSTICS_DIR = "diagnostics"
-EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR, ".catalogue")
+EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR, ".catalogue", "program-keys")
 _RESTORE_WORK_PREFIX = ".sp-restore-"
 
 KINDS = ("auto", "manual")

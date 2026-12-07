@@ -159,3 +159,53 @@ def test_only_the_meta_changing_when_commands_act_rewrites_the_marks(data_root: 
     after = _marks(store, agent)
     assert sum(after.values()) < sum(before.values()), after
     assert _tables(store) == _fresh(data_root)
+
+
+def _many_sessions(n: int, start: int = 0) -> list[tuple[str, str, str]]:
+    """Turns a day apart: each is a session of its own."""
+    return [(f"2026-09-{1 + (i // 2):02d}T{10 + (i % 2) * 6:02d}:00:00", PROMPTS[i % len(PROMPTS)], f"answer {i}")
+            for i in range(start, start + n)]
+
+
+def test_a_turn_stages_only_the_session_it_changed(data_root: Path, monkeypatch) -> None:
+    """tk_4c1b0caa: a turn in a long chat wrote every row of the chat to a
+    temp file again (5.4 MB a turn on a 1,041-turn chat). After the chat's
+    first change, only the sessions whose rows changed are written; the
+    others are copied from the published tables at their place."""
+    make_chat(data_root, "ALPHA", "cc-00000001", _many_sessions(20))
+    make_chat(data_root, "ALPHA", "cc-00000002", _many_sessions(4))
+    store = ViewStore(data_root)
+    store.rebuild()
+    staged: dict[str, int] = {}
+    real = ViewStore._bulk_insert
+
+    def counted(con, table, columns, rows):
+        staged[table] = staged.get(table, 0) + len(rows)
+        return real(con, table, columns, rows)
+
+    monkeypatch.setattr(ViewStore, "_bulk_insert", staticmethod(counted))
+    for n in (21, 22, 23):
+        staged.clear()
+        make_chat(data_root, "ALPHA", "cc-00000001", _many_sessions(n))
+        store.rebuild()
+        assert _tables(store) == _fresh(data_root), n
+        if n > 21:   # the first change after a full build writes the chat whole
+            sessions = store.query("SELECT count(*) AS n FROM sessions WHERE agent_id = 'cc-00000001'")[0]["n"]
+            assert sessions > 10
+            assert staged.get("sessions__c", 0) <= 2, staged
+
+
+def test_a_session_changed_in_the_middle_is_staged_in_its_place(data_root: Path) -> None:
+    """A rewritten earlier turn (an edited chat): its session is written
+    again and lands where it was; the tables still equal a full build."""
+    turns = _many_sessions(12)
+    make_chat(data_root, "ALPHA", "cc-00000001", turns)
+    store = ViewStore(data_root)
+    store.rebuild()
+    make_chat(data_root, "ALPHA", "cc-00000001", turns + _many_sessions(1, 12))
+    store.rebuild()
+    edited = list(turns + _many_sessions(1, 12))
+    edited[5] = (edited[5][0], "#important a different question in the middle", edited[5][2])
+    make_chat(data_root, "ALPHA", "cc-00000001", edited)
+    store.rebuild()
+    assert _tables(store) == _fresh(data_root)

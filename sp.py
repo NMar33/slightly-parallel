@@ -21,6 +21,10 @@
     python3 sp.py shortcut [off]    a desktop and menu shortcut that runs open
     python3 sp.py report            one file to send when something is wrong
     python3 sp.py check             is it working: the #sp checks, also with the server down
+    python3 sp.py program add NAME --about "one line" | list | revoke NAME
+                                         connect a program (the test hub) to
+                                         the running server: its key, key file
+                                         and MCP config; revoke its key
 
 `./sp.sh …` and `./run.sh …` (Linux, macOS) and `sp …` (Windows,
 sp.cmd) run this file. Configuration comes from .env (see .env.example):
@@ -945,6 +949,62 @@ def cmd_terminal(args: list[str]) -> None:
         cmd_status()
 
 
+def _program_call(method: str, path: str, body: dict | None = None) -> dict:
+    """One call of the operator's /api/programs on the running server."""
+    import json
+    if not health():
+        fail("start Slightly Parallel first (sp up), or use Settings › Programs")
+    data = json.dumps(body or {}).encode() if method == "POST" else None
+    req = urllib.request.Request(f"{base_url()}{path}", data=data, method=method,
+                                 headers={"Content-Type": "application/json", "Cookie": operator_cookie()})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            detail = json.loads(exc.read().decode("utf-8")).get("detail") or exc.reason
+        except Exception:  # noqa: BLE001 — the status is the answer then
+            detail = exc.reason
+        fail(str(detail))
+
+
+def cmd_program(args: list[str]) -> None:
+    """Programs as participants (backend/programs.py): `add NAME --about
+    "…"` connects one and prints its key once, the key file and the MCP
+    config to put into the program; `list`; `revoke NAME`."""
+    import json
+    from urllib.parse import quote
+    word = args[0] if args else "list"
+    if word == "add":
+        rest = args[1:]
+        about = ""
+        if "--about" in rest:
+            at = rest.index("--about")
+            about = " ".join(rest[at + 1:at + 2])
+            rest = rest[:at] + rest[at + 2:]
+        if len(rest) != 1:
+            fail('usage: sp program add NAME --about "one line"')
+        made = _program_call("POST", "/api/programs", {"name": rest[0], "about": about})
+        say(f"program {made['id']} connected")
+        print(f"  key (shown once): {made['key']}")
+        print(f"  key file (only you can read it): {made['key_file']}")
+        print("  MCP config for the program:")
+        print(json.dumps(made["config"], indent=2, ensure_ascii=False))
+    elif word == "list":
+        got = _program_call("GET", "/api/programs")["programs"]
+        if not got:
+            say("no programs: sp program add NAME --about \"one line\"")
+        for p in got:
+            state = f"revoked {p['revoked_at']}" if p["revoked_at"] else "connected"
+            last = f"last call {p['last_action_at']} ({p['last_action']})" if p["last_action_at"] else "no call yet"
+            print(f"  {p['id']:<24} {state:<30} {last}  {p['about']}")
+    elif word == "revoke" and len(args) == 2:
+        got = _program_call("POST", f"/api/programs/{quote(args[1], safe='')}/revoke", {})
+        say(f"program {got['id']} revoked at {got['revoked_at']}: its next call is refused")
+    else:
+        fail('usage: sp program add NAME --about "one line" | list | revoke NAME')
+
+
 def autostart_module():
     """backend/backend/autostart.py, by path: standard library only, and the
     backend's own environment may not exist yet."""
@@ -1184,7 +1244,8 @@ def cmd_shortcut(args: list[str]) -> None:
 COMMANDS = {
     "run": cmd_run, "up": cmd_up, "down": cmd_down, "restart": cmd_restart, "status": cmd_status,
     "logs": cmd_logs, "terminal": cmd_terminal, "open": cmd_open, "autostart": cmd_autostart,
-    "shortcut": cmd_shortcut, "window": cmd_window, "report": cmd_report, "check": cmd_check, "__supervise": cmd_supervise,
+    "shortcut": cmd_shortcut, "window": cmd_window, "report": cmd_report, "check": cmd_check,
+    "program": cmd_program, "__supervise": cmd_supervise,
 }
 
 

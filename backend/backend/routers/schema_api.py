@@ -26,7 +26,7 @@ from ..hookshared import process_started, session_key
 from .deps import etag_for, get_store, json_response, maybe_304
 from ..entities import ENTITIES
 from ..tasklib import AGENT_TAGS
-from .. import app_settings, chatstore, entry_fields, memberships
+from .. import app_settings, chatstore, entry_fields, memberships, programs
 from ..mcp import OPTIONAL_TOOLS, TOOLS as _MCP_TOOLS
 from ..entitylib import AGENT_CREATE_REFUSED
 from .lenses import ENUM_FIELDS, HEADLINE_REQUIRED, OPERATOR_ONLY
@@ -292,12 +292,17 @@ def _crumb_by_thread(data_root: Path, thread: str) -> dict | None:
 
 @router.get("/api/whoami")
 def whoami(
+    request: Request,
     cwd: str = Query(..., description="the client's working directory"),
     pids: str = Query("", description="the client's parent processes, nearest first"),
     thread: str = Query("", description="the Codex thread the call came from (its _meta)"),
     store: ViewStore = Depends(get_store),
 ) -> dict:
     """Identity for the session running in ``cwd``.
+
+    A program's translator sends its key (server.ProgramGate checked it):
+    the answer is the program, ``kind: "program"``, with no chat and no
+    project.
 
     The capture hook writes a breadcrumb per working directory on every
     prompt, and one per chat with the processes above the hook. A client
@@ -311,6 +316,12 @@ def whoami(
     chat. A process that several Codex chats share answers 409, never the
     newest of them.
     """
+    program = getattr(request.state, "sp_program", "")
+    if program:
+        row = programs.find(store.data_root, program) or {}
+        return {"agent_id": program, "kind": "program", "name": row.get("name", ""),
+                "about": row.get("about", ""), "project": "", "session_id": "", "home": "",
+                "members": [], "level": 0, "identity_source": "program key"}
     if thread:
         # A Codex call names its own thread: that chat, or none — never a
         # guess by folder or by the daemon's processes.

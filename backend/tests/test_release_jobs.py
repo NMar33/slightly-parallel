@@ -190,3 +190,66 @@ def test_flaky_tests_are_read_from_playwrights_summary_notice():
     for other in (None, 1, {}, "text", [None, 3]):
         assert flaky(other) == []
     assert module["job_ids"]({"jobs": [{"id": 5, "name": "A"}, {"name": "no id"}, {"id": "7"}]}) == [("5", "A")]
+
+
+COVERAGE_MAP = "Coverage map (ubuntu-latest, Python 3.12)"
+
+
+def _skipped(name, sha):
+    """How GitHub lists a job whose «if» was false: skipped, no steps."""
+    return {"name": name, "head_sha": sha, "conclusion": "skipped", "status": "completed", "steps": []}
+
+
+def _ran(name, sha, conclusion):
+    return {"name": name, "head_sha": sha, "conclusion": conclusion, "status": "completed",
+            "steps": [{"name": "A step", "conclusion": conclusion}]}
+
+
+@pytest.mark.parametrize("conclusion", ["success", "failure", "cancelled"])
+def test_a_monday_weekly_run_passes_whatever_the_coverage_map_did(conclusion):
+    """Monday's cron runs the coverage map inside the run titled «Weekly»: data
+    for the test hub, never evidence; Batch and the series are skipped."""
+    module = run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "ci" / "release_jobs.py"))
+    sha = "b" * 40
+    jobs = _weekly(module, sha, series=[_skipped("Store series", sha), _skipped("Batch", sha),
+                                        _ran(COVERAGE_MAP, sha, conclusion)])
+    assert module["problem"]("weekly.yml", {"jobs": jobs, "total_count": len(jobs)}, sha) == ""
+
+
+def test_a_release_weekly_run_passes_with_batch_and_the_coverage_map_skipped():
+    """A plain dispatch on the release branch: nothing asks for Batch or the map."""
+    module = run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "ci" / "release_jobs.py"))
+    sha = "b" * 40
+    jobs = _weekly(module, sha, series=[_skipped(name, sha) for name in ("Store series", "Batch", COVERAGE_MAP)])
+    assert module["problem"]("weekly.yml", {"jobs": jobs, "total_count": len(jobs)}, sha) == ""
+
+
+@pytest.mark.parametrize("conclusion", ["failure", "cancelled", "success"])
+def test_batch_is_excused_only_when_skipped(conclusion):
+    module = run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "ci" / "release_jobs.py"))
+    sha = "b" * 40
+    jobs = _weekly(module, sha, series=[_skipped("Store series", sha), _ran("Batch", sha, conclusion)])
+    assert module["problem"]("weekly.yml", {"jobs": jobs, "total_count": len(jobs)}, sha)
+
+
+def test_the_coverage_map_excuses_nothing_but_itself():
+    """A required weekly job that failed still fails the gate beside a map."""
+    module = run_path(str(Path(__file__).resolve().parents[2] / "scripts" / "ci" / "release_jobs.py"))
+    sha = "b" * 40
+    jobs = _weekly(module, sha, series=[_ran(COVERAGE_MAP, sha, "success")])
+    jobs[0] = {**jobs[0], "conclusion": "failure"}
+    assert module["problem"]("weekly.yml", {"jobs": jobs, "total_count": len(jobs)}, sha).startswith("job did not pass")
+
+
+def test_the_excused_names_are_weekly_job_names():
+    """A renamed job would stop being excused: the names are read from weekly.yml."""
+    import yaml
+
+    root = Path(__file__).resolve().parents[2]
+    module = run_path(str(root / "scripts" / "ci" / "release_jobs.py"))
+    weekly = yaml.load((root / ".github/workflows/weekly.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    names = {job.get("name") for job in weekly["jobs"].values()}
+    excused = {*module["OPTIONAL_CALLED"]["weekly.yml"], *module["OPTIONAL_ANY"]["weekly.yml"]}
+    assert excused == {"Store series", "Batch", COVERAGE_MAP} and excused <= names
+    callers = {weekly["jobs"][job_id]["name"] for job_id in ("series", "batch")}
+    assert set(module["OPTIONAL_CALLED"]["weekly.yml"]) == callers
