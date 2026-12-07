@@ -1,0 +1,37 @@
+{
+  "_version": 3,
+  "backend": {
+    "numeric_settings": 27,
+    "duplicate_windows": 2
+  },
+  "scripts": {
+    "numeric_settings": 50,
+    "duplicate_windows": 1
+  },
+  "frontend/src": {
+    "numeric_settings": 43,
+    "duplicate_windows": 229
+  },
+  "desktop": {
+    "numeric_settings": 0,
+    "duplicate_windows": 0
+  },
+  "_public": {
+    "backend": {
+      "numeric_settings": 27,
+      "duplicate_windows": 2
+    },
+    "scripts": {
+      "numeric_settings": 14,
+      "duplicate_windows": 1
+    },
+    "frontend/src": {
+      "numeric_settings": 37,
+      "duplicate_windows": 52
+    },
+    "desktop": {
+      "numeric_settings": 0,
+      "duplicate_windows": 0
+    }
+  }
+}

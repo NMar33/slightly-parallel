@@ -1,0 +1,27 @@
+[
+  {
+    "name": "wrapped-directory-pe",
+    "column": 2,
+    "screen": "\u001b[1m\u001b[48;5;237m›\u001b[0m\u001b[48;5;237m \u001b[2mAsk Codex to do anything\u001b[0m\u001b[48;5;237m\n\n\u001b[49m  \u001b[38;5;223mGPT-6.2-Sol medium\u001b[38;5;245m · \u001b[38;5;151m~/code/test projects/01-agent-dashboard/\u001b[39m\n  \u001b[38;5;151mworktree\u001b[38;5;245m · \u001b[38;5;217msample\u001b[39m\n  \u001b[1m\u001b[38;5;188m←\u001b[0m\u001b[38;5;245m for agents · \u001b[1m\u001b[38;5;188m?\u001b[0m\u001b[38;5;245m for shortcuts\u001b[39m      \u001b[38;5;245m⚠ \u001b[38;5;179m1 warning\u001b[38;5;245m · \u001b[1m\u001b[38;5;188mf2\u001b[0m\u001b[38;5;245m to view\u001b[39m"
+  },
+  {
+    "name": "wrapped-directory-peJ",
+    "column": 2,
+    "screen": "\u001b[1m\u001b[48;5;237m›\u001b[0m\u001b[48;5;237m \u001b[2mAsk Codex to do anything\n\u001b[0m\u001b[48;5;237m \n\u001b[49m  \u001b[38;5;223mGPT-6.2-Sol medium\u001b[38;5;245m · \u001b[38;5;151m~/code/test projects/01-agent-dashboard/\n\u001b[39m  \u001b[38;5;151mworktree\u001b[38;5;245m · \u001b[38;5;217msample\n\u001b[39m  \u001b[1m\u001b[38;5;188m←\u001b[0m\u001b[38;5;245m for agents · \u001b[1m\u001b[38;5;188m?\u001b[0m\u001b[38;5;245m for shortcuts\u001b[39m      \u001b[38;5;245m⚠ \u001b[38;5;179m1 warning\u001b[38;5;245m · \u001b[1m\u001b[38;5;188mf2\u001b[0m\u001b[38;5;245m to view"
+  },
+  {
+    "name": "wrapped-session-name-pe",
+    "column": 2,
+    "screen": "\u001b[1m\u001b[48;5;237m›\u001b[0m\u001b[48;5;237m \u001b[2mAsk Codex to do anything\u001b[0m\u001b[48;5;237m\n\n\u001b[49m  \u001b[38;5;223mGPT-6.2-Sol medium\u001b[38;5;245m · \u001b[38;5;151m~/code/test projects/01-agent-dashboard/worktree\u001b[38;5;245m · \u001b[38;5;223mtask-\u001b[39m\n  \u001b[38;5;223mlong-session-name\u001b[39m\n  \u001b[1m\u001b[38;5;188m←\u001b[0m\u001b[38;5;245m for agents · \u001b[1m\u001b[38;5;188m?\u001b[0m\u001b[38;5;245m for shortcuts\u001b[39m                      \u001b[38;5;245m⚠ \u001b[38;5;179m2 warnings\u001b[38;5;245m · \u001b[1m\u001b[38;5;188mf2\u001b[0m\u001b[38;5;245m to view\u001b[39m"
+  },
+  {
+    "name": "wrapped-session-name-peJ",
+    "column": 2,
+    "screen": "\u001b[1m\u001b[48;5;237m›\u001b[0m\u001b[48;5;237m \u001b[2mAsk Codex to do anything\n\u001b[0m\u001b[48;5;237m \n\u001b[49m  \u001b[38;5;223mGPT-6.2-Sol medium\u001b[38;5;245m · \u001b[38;5;151m~/code/test projects/01-agent-dashboard/worktree\u001b[38;5;245m · \u001b[38;5;223mtask-\n\u001b[39m  \u001b[38;5;223mlong-session-name\n\u001b[39m  \u001b[1m\u001b[38;5;188m←\u001b[0m\u001b[38;5;245m for agents · \u001b[1m\u001b[38;5;188m?\u001b[0m\u001b[38;5;245m for shortcuts\u001b[39m                      \u001b[38;5;245m⚠ \u001b[38;5;179m2 warnings\u001b[38;5;245m · \u001b[1m\u001b[38;5;188mf2\u001b[0m\u001b[38;5;245m to view"
+  },
+  {
+    "name": "narrow-after-erasing-draft",
+    "column": 2,
+    "screen": "\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m      \n \n  local-test default · /tmp/sample-worktree/work · bas…\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts     ⚠ 2 warnings · \u001b[1mf2\u001b[0m to view"
+  }
+]

@@ -1,0 +1,248 @@
+# The terminal window (desktop/, Electron) end to end on every system: the
+# real window against a sandbox server on the demo data (desktop/e2e).
+# Free: GitHub's standard runners, no tokens. Dispatch on the candidate ref
+# after publishing it.
+#
+# What runs where: the server's terminal is a Unix pty with /bin/sh on Linux
+# and macOS, a ConPTY (pywinpty) with PowerShell 7 on Windows — plain only,
+# so restore after a tmux restart skips there, named. tmux is installed on
+# Linux and macOS. On Windows the backend's ConPTY tests run first
+# (backend/tests/test_conpty.py and the terminal's routes): a pty that does
+# not work fails there, before the window's suite.
+name: Terminal window
+run-name: ${{ inputs.expect_failure && format('Pipeline probe {0} / Terminal window', inputs.probe_id) || 'Terminal window' }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      expect_failure:
+        description: Inject and check a failure in every job without running normal steps
+        type: boolean
+        default: false
+      probe_macos:
+        description: Prove macOS failure after successful Linux and Windows probe prerequisites
+        type: boolean
+        default: false
+      probe_id:
+        description: ID of the pipeline self-test dispatching this run
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  window:
+    name: Terminal window${{ matrix.suite == 'plain' && ' plain' || '' }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      SP_E2E_NO_BUILD: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        suite: [window]
+        include:
+          - os: ubuntu-latest
+            suite: plain
+    steps: &terminal_steps
+      - name: Pipeline probe starts
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
+        working-directory: .
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
+        working-directory: .
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
+        shell: pwsh
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+            backend/requirements.txt
+            scripts/fresh_user/requirements-pty.txt
+      - uses: actions/setup-node@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+      - name: "No two paths differ only by case (one file on macOS and Windows: scripts/ci/case_clash_check.py)"
+        if: ${{ !inputs.expect_failure && matrix.suite != 'plain' }}
+        run: python scripts/ci/case_clash_check.py
+      - name: tmux, and Xvfb for a display (Linux); tmux (macOS)
+        if: ${{ !inputs.expect_failure && (runner.os != 'Windows') }}
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then sudo apt-get install -y -qq tmux xvfb libxtst6; else brew install tmux; fi
+      - name: Backend environment (the suite starts the server from backend/.venv)
+        if: ${{ !inputs.expect_failure }}
+        working-directory: backend
+        shell: bash
+        run: |
+          python -m venv .venv
+          .venv/${{ runner.os == 'Windows' && 'Scripts' || 'bin' }}/python -m pip install -q -r requirements.lock -r requirements-dev.txt
+      - name: "Windows: the ConPTY and the terminal's routes (pywinpty, from requirements.lock)"
+        if: ${{ !inputs.expect_failure && (runner.os == 'Windows') }}
+        working-directory: backend
+        run: |
+          .venv/Scripts/python.exe -m pytest -q -rs -p no:cacheprovider --junitxml=conpty.xml tests/test_conpty.py
+          .venv/Scripts/python.exe ../scripts/ci/check_skips.py conpty.xml --minimum 8
+          .venv/Scripts/python.exe -m pytest -q -rs -p no:cacheprovider --junitxml=windows-terminal.xml tests/test_terminal_windows.py tests/test_terminal.py
+          .venv/Scripts/python.exe ../scripts/ci/check_skips.py windows-terminal.xml --minimum 80
+      - name: Frontend build (the server serves it) and the Playwright the suite runs on
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: Electron
+        if: ${{ !inputs.expect_failure }}
+        working-directory: desktop
+        run: npm ci
+      - name: The window's unit tests
+        if: ${{ !inputs.expect_failure && matrix.suite != 'plain' }}
+        working-directory: desktop
+        run: npm test
+      - name: Codex CLI for the interactive terminal check
+        if: ${{ !inputs.expect_failure && (runner.os == 'Linux') }}
+        run: npm install -g @openai/codex@0.170.0
+      # Playwright clears its output directory before each run. Keep the
+      # three Linux modes apart so a later run cannot erase an earlier failure.
+      - name: "End to end, Linux: an X11 window under Xvfb (no GPU there)"
+        if: ${{ !inputs.expect_failure && (runner.os == 'Linux') && matrix.suite != 'plain' }}
+        working-directory: desktop
+        env:
+          SP_E2E_NO_GPU: "1"
+          SP_E2E_REAL_CODEX: "1"
+          SP_E2E_VISIBLE: "1"
+        run: |
+          xvfb-run -a --server-args="-screen 0 1920x1080x24" bash -ec '
+            export SP_E2E_X11_DISPLAY="$DISPLAY"
+            SP_E2E_X11_PID=$(pgrep -f "^([^ ]*/)?Xvfb $DISPLAY ")
+            export SP_E2E_X11_PID
+            npm run e2e -- --output=e2e/test-results/x11
+          '
+      - name: "End to end, Linux: no display at all (Chromium's headless Ozone, as on a laptop with SP_E2E_HEADLESS=1)"
+        if: ${{ !inputs.expect_failure && (always() && runner.os == 'Linux') && matrix.suite != 'plain' }}
+        working-directory: desktop
+        env:
+          SP_E2E_HEADLESS: "1"
+        run: npm run e2e -- --output=e2e/test-results/headless
+      - name: "End to end, Linux, plain terminals (no tmux, what Windows has): restore skips, named"
+        if: ${{ !inputs.expect_failure && (always() && runner.os == 'Linux') && matrix.suite == 'plain' }}
+        working-directory: desktop
+        env:
+          SP_E2E_KEEP: plain
+          SP_E2E_HEADLESS: "1"
+        run: npm run e2e -- --output=e2e/test-results/plain
+      - name: End to end, ${{ runner.os }}
+        if: ${{ !inputs.expect_failure && (runner.os != 'Linux') }}
+        working-directory: desktop
+        env:
+          # The Windows runner draws in software (first run: gpu_compositing
+          # disabled_software); macOS's has GPU compositing.
+          SP_E2E_NO_GPU: ${{ runner.os == 'Windows' && '1' || '' }}
+        run: npm run e2e
+      - name: Traces and screenshots (on failure; a test that passed only on a retry fails the run, so its first attempt's trace is here)
+        if: ${{ !inputs.expect_failure && (failure()) }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: terminal-window-${{ matrix.os }}${{ matrix.suite == 'plain' && '-plain' || '' }}
+          path: desktop/e2e/test-results
+          if-no-files-found: ignore
+
+  window-checks:
+    # The cheap part of the window job, on its own: the case clash, the
+    # frontend build and the window's unit tests. The macOS window waits for
+    # this, not for the whole window matrix (the operator, 7 Dec: «1»).
+    name: Terminal window checks (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Pipeline probe starts
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
+        working-directory: .
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
+        working-directory: .
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
+        shell: pwsh
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+      - name: "No two paths differ only by case (one file on macOS and Windows: scripts/ci/case_clash_check.py)"
+        if: ${{ !inputs.expect_failure }}
+        run: python scripts/ci/case_clash_check.py
+      - name: Frontend build (typecheck-gated)
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: The window's unit tests
+        if: ${{ !inputs.expect_failure }}
+        working-directory: desktop
+        run: npm ci && npm test
+
+  window-macos:
+    needs: [window-checks]
+    name: Terminal window (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      SP_E2E_NO_BUILD: "1"
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest]
+        suite: [window]
+    steps: *terminal_steps

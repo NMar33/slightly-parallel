@@ -1,0 +1,19 @@
+{
+  "name": "slightly-parallel-terminal",
+  "productName": "Slightly Parallel Terminal",
+  "version": "0.4.0-beta",
+  "private": true,
+  "description": "The terminal of Slightly Parallel in a window of its own",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node ../scripts/test-hub-guard.cjs desktop",
+    "e2e": "node e2e/run.mjs",
+    "e2e:x11": "node e2e/run.mjs --private-x11",
+    "prebench": "node ../scripts/test-hub-guard.cjs bench",
+    "bench": "node e2e/bench/run-bench.mjs"
+  },
+  "devDependencies": {
+    "electron": "45.3.3"
+  }
+}

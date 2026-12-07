@@ -1,0 +1,93 @@
+.hv {
+  position: absolute;
+  display: grid;
+  inset: 0;
+  grid-template-columns: clamp(180px, 23vw, 324px) minmax(0, 1fr);
+  background: var(--bg-base);
+  color: var(--text-primary);
+  font: 14px/1.45 var(--font-sans);
+}
+
+.hv :is(h1, h2, p, figure) { margin: 0; }
+.hv button, .hv select { cursor: pointer; }
+.hv button:disabled { cursor: default; opacity: .55; }
+.hv-queue {
+  overflow: auto;
+  padding: 16px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-default);
+}
+
+.hv-queue h2 { font-size: 13px; font-weight: 600; margin: 8px; }
+.hv-queue h2 small { float: right; }
+.hv-queue > button {
+  display: grid;
+  gap: 3px;
+  padding: 11px 12px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: 6px;
+}
+.hv-queue > button:hover { border-color: var(--border-default); }
+.hv-queue [aria-current="page"] { background: var(--aq-accent-soft); border-color: var(--brand); }
+.hv-meta, .hv-reading, .hv-verdict, .hv-verdict form, .hv-section-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.hv-meta { justify-content: space-between; }
+.hv :is(.hv-meta, .hv-muted, .hv-by, label, small, figcaption) { color: var(--text-tertiary); font-size: 12px; }
+.hv-verdict :is(input, button), .hv-reading select {
+  border: 1px solid var(--border-default);
+  border-radius: 5px;
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  padding: 4px 8px;
+}
+.hv-main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.hv-scroll { flex: 1; overflow: auto; }
+.hv-paper { padding: 26px clamp(14px, 3vw, 42px); font-size: var(--read-size); }
+.hv-paper h1 { font-size: 1.9em; font-weight: 620; letter-spacing: -.03em; line-height: 1.15; margin: 12px 0 6px; }
+.hv-reading { border-block: 1px solid var(--border-default); margin: 16px 0; padding: 7px 0; }
+.hv-sections { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 24px; align-items: start; }
+.hv-sections :is(.hv-report-text, .hv-proof) { min-width: 0; overflow-wrap: anywhere; }
+.hv-report-text { max-width: var(--read-width); }
+.hv-report-text section + section { margin-top: 20px; }
+.hv-sections h2 { font-size: 1em; font-weight: 650; margin-block: 0 5px; }
+.hv-sections h3 { font-size: .9em; font-weight: 650; }
+.hv-sections .prose, .hv-sections [data-block="md"], .hv-sections p { font-size: var(--read-size); line-height: 1.55; }
+.hv-legacy { white-space: pre-wrap; }
+.hv-proof { border-left: 1px solid var(--border-default); padding-left: 20px; }
+.hv-proof figure + figure { margin-top: 12px; }
+.hv-shot { display: block; width: 100%; padding: 0; text-align: left; cursor: zoom-in; }
+.hv-shot img { display: block; width: 100%; height: auto; border: 1px solid var(--border-default); border-radius: 6px; }
+.hv-verdict { padding: 10px 16px; background: var(--bg-surface); border-top: 1px solid var(--border-default); }
+.hv-verdict .hv-spacer { flex: 1; }
+.hv-verdict button.hv-primary { background: var(--aq-accent); color: var(--aq-accent-ink); }
+.hv-verdict kbd { font: 10px var(--font-mono); opacity: .75; }
+.hv-verdict form, .hv-verdict form label { flex: 1; }
+.hv-verdict input { display: block; width: 100%; }
+.hv-verdict [role="alert"] { flex-basis: 100%; }
+.hv [role="alert"] { color: var(--status-red); }
+.hv-notice { padding: 16px; }
+.hv-batch { border: 0; margin: 12px 0; padding: 0; min-width: 0; }
+.hv-batch ul { list-style: none; margin: 0; padding: 0; }
+.hv-batch > div { padding: 10px 0; border-bottom: 1px solid var(--border-default); }
+@media (max-width: 800px) {
+  .hv-sections { grid-template-columns: minmax(0, 1fr); }
+  .hv-proof { border-left: 0; border-top: 1px solid var(--border-default); padding: 12px 0 0; }
+}
+@media (max-width: 590px) {
+  .hv { display: flex; flex-direction: column; }
+  .hv-queue { flex-direction: row; max-height: 104px; flex-shrink: 0; padding: 5px; }
+  .hv-queue > button { min-width: 132px; padding: 7px; }
+  .hv-queue h2 { display: none; }
+  .hv-main { flex: 1; }
+  .hv-paper { padding: 14px; }
+  .hv-verdict { gap: 4px; }
+  .hv-verdict kbd { display: none; }
+}

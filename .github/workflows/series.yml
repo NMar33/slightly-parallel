@@ -1,0 +1,227 @@
+name: Store series
+
+# The store and process series (scripts/perf/series.py, tk_f6cf2e16): a
+# scratch server on an invented data root under the operator's usage
+# profile, with failures, checking that the catalogue equals a cold build of
+# the same files and that every acknowledged write stays visible. Not a
+# required check: a red run is a finding to read, it blocks no merge.
+# Linux runs the full series; macOS and Windows a short run with the
+# failures that exist there. Full disk and the memory cap stay on the
+# operator's machine. Started from weekly.yml: nightly (the newest train, see
+# SERIES_PICK_TREE) and by hand (Weekly with probe_id "series", on the branch
+# it is started on). Free: GitHub's standard runners, no secrets.
+on:
+  # Called by weekly.yml (job «Store series»): a workflow already on main, so
+  # a run by hand works on any branch whose files carry this one (GitHub
+  # takes a reusable workflow from the caller's own commit), and the
+  # pipeline probe covers these jobs through Weekly.
+  workflow_call:
+    inputs:
+      hours:
+        description: Hours of the full run on Linux (the short runs take a quarter of an hour)
+        type: string
+        default: "1"
+      speed:
+        description: The load runs this many times faster than real use
+        type: string
+        default: "1"
+      faults:
+        description: Failures on Linux, comma-separated (series_faults.FAULTS)
+        type: string
+        default: "server-kill-build,server-kill-append,server-kill-swap,hook-kill,torn-chat,torn-csv,stale-tmp,server-sleep-30,hooks-while-down,two-servers,clock-back"
+      seed:
+        description: Seed of the load and the failures (empty = the run number)
+        type: string
+        default: ""
+      expect_failure:
+        description: The pipeline probe (weekly.yml passes its own input on)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read   # also what the tree step's branch and commit lookups need
+
+# GitHub has no master: a schedule runs on the default branch (main, the
+# release export). The nightly run tests master's newest work instead: the
+# train candidate (ci-candidate-* or ci-try) whose head is the newest
+# «Train …» commit; main when there is none. A run by hand tests its branch.
+env:
+  SERIES_PICK_TREE: |
+    import json, os, subprocess
+    def api(path):
+        return json.loads(subprocess.run(["gh", "api", path], check=True, capture_output=True, text=True).stdout)
+    ref = os.environ["OWN"]
+    if os.environ["EVENT"] == "schedule":
+        repo, newest = os.environ["REPO"], None
+        for branch in api(f"repos/{repo}/branches?per_page=100"):
+            name = branch["name"]
+            if not (name.startswith("ci-candidate-") or name == "ci-try"):
+                continue
+            commit = api(f"repos/{repo}/commits/{branch['commit']['sha']}")["commit"]
+            if commit["message"].startswith("Train ") and (newest is None or commit["committer"]["date"] > newest[0]):
+                newest = (commit["committer"]["date"], name)
+        ref = newest[1] if newest else "main"
+    print(f"the series tests branch {ref}")
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        out.write(f"ref={ref}\n")
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  full:
+    name: Series, full (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Pipeline probe starts
+        if: inputs.expect_failure
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Which tree (a nightly run tests the newest train; a run by hand its own branch)
+        if: ${{ !inputs.expect_failure }}
+        id: tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          OWN: ${{ github.ref_name }}
+        # Before setup-python: the runner's own Python; Windows names it python.
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then python -c "$SERIES_PICK_TREE"; else python3 -c "$SERIES_PICK_TREE"; fi
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          ref: ${{ steps.tree.outputs.ref }}
+          persist-credentials: false
+      - name: The commit under test
+        if: ${{ !inputs.expect_failure }}
+        run: git log -1 --format='the series tests %H (%cd) %s'
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+      - name: Install dependencies
+        if: ${{ !inputs.expect_failure }}
+        run: pip install -r backend/requirements.lock -r backend/requirements-dev.txt
+      - name: The series (report in the artifact)
+        if: ${{ !inputs.expect_failure }}
+        env:
+          HOURS: ${{ inputs.hours || '1' }}
+          SPEED: ${{ inputs.speed || '1' }}
+          FAULTS: ${{ inputs.faults || 'server-kill-build,server-kill-append,server-kill-swap,hook-kill,torn-chat,torn-csv,stale-tmp,server-sleep-30,hooks-while-down,two-servers,clock-back' }}
+          SEED: ${{ inputs.seed || github.run_number }}
+          OUT: ${{ runner.temp }}/series
+        run: |
+          python scripts/perf/series.py --hours "$HOURS" --speed "$SPEED" --chats 51 --faults "$FAULTS" \
+            --every 240 --check-every 300 --seed "$SEED" --keep --work "$OUT/work" --out "$OUT/out"
+      - name: Keep the report, the logs and any mismatch
+        if: ${{ always() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: series-full-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/series/out
+            ${{ runner.temp }}/series/work/mismatch
+            ${{ runner.temp }}/series/work/logs
+            ${{ runner.temp }}/series/work/server-*.log
+          retention-days: 14
+          if-no-files-found: ignore
+
+  short:
+    name: Series, short (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+    steps:
+      - name: Pipeline probe starts
+        if: inputs.expect_failure
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Which tree (a nightly run tests the newest train; a run by hand its own branch)
+        if: ${{ !inputs.expect_failure }}
+        id: tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          OWN: ${{ github.ref_name }}
+        # Before setup-python: the runner's own Python; Windows names it python.
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then python -c "$SERIES_PICK_TREE"; else python3 -c "$SERIES_PICK_TREE"; fi
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          ref: ${{ steps.tree.outputs.ref }}
+          persist-credentials: false
+      - name: The commit under test
+        if: ${{ !inputs.expect_failure }}
+        run: git log -1 --format='the series tests %H (%cd) %s'
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.lock
+            backend/requirements-dev.txt
+      - name: Install dependencies
+        if: ${{ !inputs.expect_failure }}
+        run: pip install -r backend/requirements.lock -r backend/requirements-dev.txt
+      - name: The series, a quarter of an hour (report in the artifact)
+        if: ${{ !inputs.expect_failure }}
+        env:
+          PYTHONIOENCODING: utf-8
+          SEED: ${{ inputs.seed || github.run_number }}
+          OUT: ${{ runner.temp }}/series
+        # Kill (TerminateProcess on Windows), torn files, stale temp files,
+        # hooks while the server is down, a second server, file times back:
+        # the failures these systems have. No SIGSTOP sleep, no memory cap.
+        run: |
+          python scripts/perf/series.py --hours 0.25 --speed 4 --chats 24 \
+            --faults server-kill-build,server-kill-append,hook-kill,torn-chat,torn-csv,stale-tmp,hooks-while-down,two-servers,clock-back \
+            --every 120 --check-every 180 --seed "$SEED" --keep --work "$OUT/work" --out "$OUT/out"
+      - name: Keep the report, the logs and any mismatch
+        if: ${{ always() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: series-short-${{ matrix.os }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/series/out
+            ${{ runner.temp }}/series/work/mismatch
+            ${{ runner.temp }}/series/work/logs
+            ${{ runner.temp }}/series/work/server-*.log
+          retention-days: 14
+          if-no-files-found: ignore
