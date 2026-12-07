@@ -21,10 +21,8 @@ import socket
 import subprocess
 import sys
 import tempfile
-from threading import Event, Lock, Thread
+from threading import Event, Lock
 import time
-import urllib.error
-import urllib.request
 
 WINDOWS_QUEUE_POLL_S = 0.5
 TASKKILL_TIMEOUT_S = 5
@@ -50,33 +48,6 @@ LANES = ("heavy", "light")
 LIGHT_LIMITS_CPUS, LIGHT_LIMITS_MIB, LIGHT_TASKS = 2, 2048, 256
 LIGHT_FLOOR_MIB = 4096
 LIGHT_MAX_S = 600
-# The machine's test hub (project 114-2612-test-hub, docs/alloc-api.md; the
-# operator, 7 Dec: «1, делим машину по измеренным ресурсам»). When it answers,
-# a job takes a slot of its allocator instead of a lock and runs beside others
-# while their CPU and memory fit (each job's memory + 2 GiB for the screen +
-# 10%, the rest measured over the last minute: the hub's rule). Its scope is
-# capped at what it declared, so the hub's sum holds. When the hub does not
-# answer (3 s), or falls silent for a minute while a job waits, the lock, as
-# before. VERIFY_HUB=0 takes the lock always.
-HUB_TIMEOUT_S, HUB_POLL_S, HUB_BEAT_S, HUB_SILENT_S = 3, 3, 10, 60
-# A heavy job's need when it declares none (VERIFY_NEED_CPUS, VERIFY_NEED_MIB):
-# 119 jobs of this queue measured on 7 Dec, CPU p99 4.0 cores (pytest is held to
-# four workers), memory peak at most 3.3 GiB. A light job: its lane's 2 and 2 GiB.
-NEED_CPUS, NEED_MIB = 4, 4096
-SCREEN_MIB = 2048
-# The operator's rule (8 Dec): when the screen gets worse — less than 2 GiB
-# available while a slot job runs — back to one heavy job at once. The job
-# that sees it writes this mark; from then on every job takes the lock, until
-# someone removes the mark (python3 scripts/verify.py hub-on).
-SCREEN_GUARD_S = 1.0
-# The only environment names the hub's answer may set or unset for a job
-# (docs/alloc-api.md: HUB_LEASE, HUB_RUN_DIR, VERIFY_HUB_SLOT, SP_JUNIT_DIR,
-# SP_E2E_RUN_ID, SP_E2E_DIST, SP_E2E_PORT …): a wrong answer stays harmless.
-HUB_ENV_PREFIXES = ("HUB_", "VERIFY_", "SP_E2E_", "SP_DESKTOP_E2E_", "SP_JUNIT_", "PYTEST_")
-
-
-def hub_off_mark() -> Path:
-    return testhub.directory() / "hub-off"
 # A waiter that took the lock out of turn gives it back and waits this long
 # before it queues on the lock again.
 YIELD_PAUSE_S = 0.2
@@ -513,15 +484,7 @@ class ResourceLimits(NamedTuple):
     pids: int
 
 
-def hub_url() -> str:
-    return os.environ.get("VERIFY_HUB_URL", "http://127.0.0.1:8160")
-
-
 def resource_limits(available_cpus: int, lane: str = "heavy") -> ResourceLimits:
-    if lane == "slot":
-        # A hub slot: what the job declared, not the heavy lane's 10 GiB.
-        return ResourceLimits(min(setting("SLOT_CPUS", NEED_CPUS), available_cpus), setting("SLOT_MIB", NEED_MIB),
-                              0, setting("TASKS", 1024))
     if lane == "light":
         return ResourceLimits(min(LIGHT_LIMITS_CPUS, available_cpus), LIGHT_LIMITS_MIB, 0, LIGHT_TASKS)
     return ResourceLimits(min(setting("CPUS", 12), available_cpus), setting("MEMORY_MIB", 10240),
@@ -538,15 +501,12 @@ def lane_cores(lane: str) -> list[int]:
     cores = sorted(affinity(0)) if affinity else list(range(os.cpu_count() or 1))
     if lane == "light":
         return cores[-min(LIGHT_LIMITS_CPUS, len(cores)):]
-    if lane == "slot":
-        return cores  # the hub counts the sum, not core numbers; the quota holds the job
     return cores[:resource_limits(max(1, len(cores) - 1)).cpus]
 
 
-def scoped_command(command: list[str], timeout: float, lane: str = "heavy",
-                   limits: ResourceLimits | None = None) -> list[str]:
+def scoped_command(command: list[str], timeout: float, lane: str = "heavy") -> list[str]:
     cores = lane_cores(lane)
-    limits = limits or resource_limits(len(cores), lane)
+    limits = resource_limits(len(cores), lane)
     return ["systemd-run", "--user", "--scope", "--collect", "--quiet", "--unit", scope_name(),
             "-p", f"MemoryMax={limits.memory_mib}M",
             "-p", f"MemorySwapMax={limits.swap_mib}M",
@@ -554,7 +514,7 @@ def scoped_command(command: list[str], timeout: float, lane: str = "heavy",
             "-p", f"RuntimeMaxSec={math.ceil(timeout) + PROCESS_EXIT_TIMEOUT_S}",
             "-p", "TimeoutStopSec=2s", "-p", "OOMPolicy=kill",
             "--", sys.executable, str(Path(__file__).resolve()), "_scope_exec",
-            ",".join(map(str, cores if lane == "slot" else cores[:limits.cpus])), *command]
+            ",".join(map(str, cores[:limits.cpus])), *command]
 
 
 def scope_exec(cpus: str, command: list[str]) -> None:
@@ -746,136 +706,6 @@ def queue_turn(ticket: Ticket, deadline: float, entry: Path | None = None, lane:
         time.sleep(YIELD_PAUSE_S)  # out of turn: the lock went back to the queue
 
 
-def hub_call(path: str, body: dict) -> dict | None:
-    """POST to the machine's test hub; None when it does not answer or
-    refuses (a refusal is no slot: the lock decides)."""
-    request = urllib.request.Request(hub_url() + path, data=json.dumps(body).encode(), method="POST",
-                                     headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=HUB_TIMEOUT_S) as response:
-            answer = json.loads(response.read())
-            return answer if isinstance(answer, dict) else None
-    except (OSError, ValueError):  # refused, timed out, an HTTP error, not JSON
-        return None
-
-
-def hub_kind(command: list[str]) -> str:
-    name = Path(command[0]).name
-    if command[1:3] == ["-m", "pytest"] or name in ("pytest", "py.test"):
-        return "pytest"
-    words = command[1:4]
-    if any("e2e" in w or "playwright" in w for w in words):
-        return "e2e"
-    return "build" if "build" in words else "script"
-
-
-def screen_guard(stop: Event, job: dict) -> None:
-    """While a slot job runs: when less than SCREEN_MIB is available, mark
-    the bridge off (the operator's rule) and log it."""
-    while not stop.wait(SCREEN_GUARD_S):
-        try:
-            available = available_mib()
-        except (OSError, RuntimeError):
-            continue
-        if available < SCREEN_MIB:
-            mark = hub_off_mark()
-            if not mark.exists():
-                mark.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                mark.write_text(json.dumps({"at": time.time(), "available_mib": available, **job}), encoding="utf-8")
-                testhub.log("screen-guard", **job, available_mib=available)
-                print(f"Only {available} MiB available: the queue goes back to one heavy job at a time "
-                      f"(remove with: python3 scripts/verify.py hub-on)", file=sys.stderr, flush=True)
-            return
-
-
-def hub_command(command: list[str], timeout: float, priority: str, lane: str, deadline: float) -> int | None:
-    """Run the job in a slot of the machine's test hub, in its own scope capped
-    at its declared need; None when the hub does not answer, refuses, or ends
-    the request before a grant (the lock decides, as before)."""
-    cpus, mib = ((LIGHT_LIMITS_CPUS, LIGHT_LIMITS_MIB) if lane == "light"
-                 else (setting("NEED_CPUS", NEED_CPUS), setting("NEED_MIB", NEED_MIB)))
-    described = testhub.describe(command)
-    answer = hub_call("/api/slots/request", {
-        "cpu": float(cpus), "mem_mib": mib, "minutes": max(0.1, timeout / 60), "kind": hub_kind(command),
-        "priority": priority, "pid": os.getpid(), "cwd": os.getcwd(),
-        "command": described["command"][:60], "owner": described["owner"]})
-    if not answer or not isinstance(answer.get("id"), str):
-        return None
-    lease = answer["id"]
-    code, beating = 1, Event()
-    with testhub.live_entry(command) as entry:
-        job = {"job": entry.stem, "lane": lane, "priority": priority, "lease": lease}
-        testhub.log("enqueue", **job, via="hub", need_cpus=cpus, need_mib=mib, **described)
-        queued_at = time.monotonic()
-        started_at = None
-        peak = testhub.PeakWatch(entry)
-        try:
-            silent_since = None
-            while answer.get("state") == "waiting":
-                if time.monotonic() >= deadline:
-                    raise TimeoutError("Timed out waiting for the machine test hub")
-                testhub.update(entry, status="queued")
-                time.sleep(HUB_POLL_S)
-                got = hub_call(f"/api/slots/{lease}/heartbeat", {})
-                if got is None:
-                    silent_since = silent_since or time.monotonic()
-                    if time.monotonic() - silent_since > HUB_SILENT_S:
-                        print("The machine test hub stopped answering: taking the queue's lock", file=sys.stderr, flush=True)
-                        return None
-                    continue
-                silent_since, answer = None, got
-            if answer.get("state") != "granted":
-                print(f"The machine test hub ended the request ({answer.get('state')}): taking the queue's lock",
-                      file=sys.stderr, flush=True)
-                return None
-            started_at = time.monotonic()
-            testhub.log("start", **job, wait_s=round(started_at - queued_at, 1))
-
-            def beat() -> None:
-                while not beating.wait(HUB_BEAT_S):
-                    hub_call(f"/api/slots/{lease}/heartbeat", {})
-
-            Thread(target=beat, daemon=True).start()
-            Thread(target=screen_guard, args=(beating, job), daemon=True).start()
-            env = queued_env(command, timeout)
-            for name in answer.get("unset") or []:
-                if str(name).startswith(HUB_ENV_PREFIXES):
-                    env.pop(str(name), None)
-            env.update({str(k): str(v) for k, v in (answer.get("env") or {}).items() if str(k).startswith(HUB_ENV_PREFIXES)})
-            # The memory check inside the scope: this job's need and the
-            # screen's 2 GiB, not the heavy lane's 10 GiB (the hub admitted it).
-            floor = mib + SCREEN_MIB
-            env.update(VERIFY_HUB_SLOT=str(os.getpid()), VERIFY_HUB_ENTRY=str(entry),
-                       VERIFY_ADMIT_DEADLINE=str(deadline), VERIFY_SCOPE_NAME=scope_name(),
-                       VERIFY_LANE_RUN="slot", VERIFY_FLOOR_MIB=str(floor),
-                       VERIFY_SLOT_CPUS=str(cpus), VERIFY_SLOT_MIB=str(mib))
-            for unit in stale_scopes():
-                stop_scope(unit)
-            launch = scoped_command([shutil.which(command[0]) or command[0], *command[1:]], timeout, "slot",
-                                    ResourceLimits(cpus, mib, 0, setting("TASKS", 1024)))
-            testhub.update(entry, status="starting")
-            with open(os.devnull, "rb") as nothing, peak:  # the guardian's lock: the lease is the slot
-                code = guarded_run(nothing.fileno(), entry, env, launch, timeout)
-            return code
-        except TimeoutError as error:
-            print(error, file=sys.stderr)
-            code = 124
-            return code
-        except KeyboardInterrupt:
-            code = 130
-            return code
-        finally:
-            beating.set()
-            hub_call(f"/api/slots/{lease}/release", {"exit": code if started_at else None,
-                                                     "reason": "done" if started_at else "not started"})
-            if started_at is not None or code in (124, 130):
-                ended = time.monotonic()
-                testhub.log("end", **job, exit=code, wait_s=round((started_at or ended) - queued_at, 1),
-                            run_s=round(ended - started_at, 1) if started_at else None, peak_bytes=peak.peak)
-            else:
-                testhub.log("end", **job, exit=None, handed_to="lock")
-
-
 def queue_command(command: list[str], timeout: float = QUEUE_TIMEOUT_S, priority: str = "normal",
                   lane: str = "heavy") -> int:
     print("Waiting for the machine test queue", flush=True)
@@ -894,13 +724,6 @@ def queue_command(command: list[str], timeout: float = QUEUE_TIMEOUT_S, priority
     # The light lane is the local machine's: elsewhere its jobs take the
     # heavy lock (one job at a time, as before).
     lane = lane if scoped else "heavy"
-    if scoped and os.environ.get("VERIFY_HUB") != "0" and hub_off_mark().exists():
-        print("The test hub's slots are off (the screen guard): one heavy job at a time", flush=True)
-    elif scoped and os.environ.get("VERIFY_HUB") != "0":
-        testhub.sweep()
-        code = hub_command(command, timeout, priority, lane, deadline)
-        if code is not None:
-            return code if code >= 0 else 128 - code
     floor = (LIGHT_FLOOR_MIB if lane == "light" else setting("MIN_AVAILABLE_MIB", MIN_AVAILABLE_MIB)) if scoped else -1
     ticket = write_ticket(priority, floor, lane) if sys.platform == "linux" else None
     testhub.sweep()
@@ -971,12 +794,6 @@ def main() -> int:
     if sys.argv[1:2] == ["_profile"] and os.environ.get("VERIFY_HUB_SLOT"):
         _, _, sha, directory, profile, jobs, queued_at = sys.argv
         return verify(sha, Path(directory), profile, int(jobs), float(queued_at))
-    if sys.argv[1:2] == ["hub-on"]:
-        # Undo the screen guard: jobs take the hub's slots again.
-        hub_off_mark().unlink(missing_ok=True)
-        testhub.log("hub-on")
-        print("The test hub's slots are on again")
-        return 0
     if sys.argv[1:2] == ["queue"]:
         queue_parser = argparse.ArgumentParser(prog=f"{parser.prog} queue")
         queue_parser.add_argument("--timeout", type=queue_timeout, default=setting("TIMEOUT_SECONDS", QUEUE_TIMEOUT_S),
