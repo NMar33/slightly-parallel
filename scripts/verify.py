@@ -1,0 +1,743 @@
+#!/usr/bin/env python3
+"""Run the fast terminal checks on one committed snapshot in a machine-local queue."""
+
+from __future__ import annotations
+
+import argparse
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import errno
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+from typing import Any, NamedTuple, cast
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+from threading import Event, Lock
+import time
+
+WINDOWS_QUEUE_POLL_S = 0.5
+TASKKILL_TIMEOUT_S = 5
+PROCESS_EXIT_TIMEOUT_S = 5
+QUEUE_TIMEOUT_S = 45 * 60
+MIN_AVAILABLE_MIB = 10240  # the operator, 5 Dec 2026: admit a run with more than 10 GiB free
+# The order of waiting jobs (scripts/verify.py queue --priority, or VERIFY_PRIORITY):
+# a publish step first, measurements last, one class in arrival order.
+PRIORITIES = {"publish": 0, "normal": 1, "low": 2}
+# A waiter moves up one class for every this many seconds it has waited, so a
+# low job is never passed for ever.
+PRIORITY_AGE_S = 15 * 60
+# A first-in-line waiter whose memory floor is not met lets jobs that fit pass
+# it for at most this long; then it holds the turn and nothing else starts
+# until memory frees for it (or its own deadline ends its wait).
+RESERVE_AFTER_S = 10 * 60
+# A waiter that took the lock out of turn gives it back and waits this long
+# before it queues on the lock again.
+YIELD_PAUSE_S = 0.2
+PYTEST_TRACE_TIMEOUT_S = 300
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO / "backend"))
+from backend import testhub
+
+WINDOWS = os.name == "nt"
+def machine_lock_path() -> Path:
+    if WINDOWS:
+        import ctypes
+        directory = ctypes.create_unicode_buffer(260)
+        # CSIDL_LOCAL_APPDATA belongs to the account, independent of TEMP/TMP.
+        if cast(Any, ctypes).windll.shell32.SHGetFolderPathW(None, 28, None, 0, directory):
+            raise OSError("Cannot resolve the account's local application data directory")
+        base = Path(directory.value)
+    else:
+        base = Path("/tmp")  # Preserve the existing Linux slot across all worktrees and TMPDIRs.
+    return base / "slightly-parallel-terminal-verify.lock"
+
+
+LOCK = machine_lock_path()
+FAST_TERMINAL = (
+    ("scroll.spec.ts", "the first wheel frame moves while terminal output is streaming"),
+    ("paste.spec.ts", "a mouse selection writes|typing after a mouse drag|Shift-click extends|Ctrl\\+Shift\\+V pastes|the context menu pastes"),
+    ("tabs.spec.ts", "Alt\\+N, Alt|Alt\\+W jumps"),
+    ("tab-rename.spec.ts", "double-click renames"),
+    ("tab-order.spec.ts", "dragging tabs saves"),
+    ("tab-split.spec.ts", "opening a tab on the right"),
+    ("msgmenu.spec.ts", "a right click on a reply in a narrow window"),
+    ("sidebar-mode.spec.ts", "inward sidebar controls can be clicked"),
+    ("layout.spec.ts", "Alt|Ctrl\\+Shift"),
+)
+DEPENDENCY_DIRS = ("frontend/node_modules", "desktop/node_modules", "backend/.venv")
+FAST_PYTEST_WORKERS = min(4, getattr(os, "process_cpu_count", os.cpu_count)() or 1)
+TERMINAL_LOGIC = "src/features/terminal"
+Step = tuple[str, list[str], str, int]
+Wave = tuple[str, tuple[Step, ...]]
+
+
+@contextmanager
+def machine_queue(path: Path = LOCK, deadline: float | None = None):
+    """Hold an OS lock tied to this open file, even across PID reuse.
+
+    The kernel releases it when the holder dies. Keep the lock file in place:
+    unlinking it could let separate waiters lock different file objects.
+    """
+    with path.open("a+b") as lock:
+        if lock.tell() == 0:
+            lock.write(b"\0")
+            lock.flush()
+        lock.seek(0)
+        def pause():
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("Timed out waiting for the machine test queue")
+            time.sleep(WINDOWS_QUEUE_POLL_S)
+
+        if WINDOWS:
+            import msvcrt
+
+            windows_locks = cast(Any, msvcrt)  # these functions exist on Windows
+            while True:
+                lock.seek(0)
+                try:
+                    windows_locks.locking(lock.fileno(), windows_locks.LK_NBLCK, 1)
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    pause()
+        else:
+            import fcntl
+
+            if deadline is None:
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+            else:
+                # Register with the same kernel wait queue as older launchers.
+                # A polling lock attempt can lose every handoff to a later waiter.
+                def expired(_signum, _frame):
+                    raise TimeoutError("Timed out waiting for the machine test queue")
+
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out waiting for the machine test queue")
+                previous = signal.signal(signal.SIGALRM, expired)
+                try:
+                    signal.setitimer(signal.ITIMER_REAL, remaining)
+                    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+                finally:
+                    signal.setitimer(signal.ITIMER_REAL, 0)
+                    signal.signal(signal.SIGALRM, previous)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("Timed out waiting for the machine test queue")
+        yield lock.fileno()
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def git(*args: str, cwd: Path = REPO) -> str:
+    return subprocess.check_output(["git", *args], cwd=cwd, text=True).strip()
+
+
+def link_dependencies(snapshot: Path) -> None:
+    for lock in ("frontend/package-lock.json", "desktop/package-lock.json", "backend/requirements.lock"):
+        if (snapshot / lock).read_bytes() != (REPO / lock).read_bytes():
+            raise RuntimeError(f"{lock} differs from the installed checkout. Install that revision's dependencies first.")
+    for name in DEPENDENCY_DIRS:
+        src, dst = REPO / name, snapshot / name
+        if not src.is_dir():
+            raise RuntimeError(f"Missing {src}. Install project dependencies first.")
+        if WINDOWS:
+            subprocess.run(
+                [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "mklink", "/j", str(dst), str(src)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+            )
+        else:
+            dst.symlink_to(src, target_is_directory=True)
+
+
+def terminal_args() -> list[str]:
+    files = [file for file, _ in FAST_TERMINAL]
+    titles = "|".join(f"(?:{re.escape(file)}.*(?:{pattern}))" for file, pattern in FAST_TERMINAL)
+    return [*files, "--grep", titles]
+
+
+def signal_process_group(pgid: int, sig: signal.Signals) -> None:
+    try:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # On macOS a group with only zombies can reject a follow-up signal.
+        # A denial for a group with a live member still fails the cleanup.
+        rows = subprocess.check_output(["ps", "-axo", "pgid=,state="],
+                                       text=True, timeout=PROCESS_EXIT_TIMEOUT_S)
+        for row in rows.splitlines():
+            group, state = row.split()
+            if int(group) == pgid and not state.startswith("Z"):
+                raise
+
+
+def stop_process(child: subprocess.Popen) -> None:
+    if WINDOWS:
+        try:
+            subprocess.run(["taskkill", "/pid", str(child.pid), "/t", "/f"], check=False, timeout=TASKKILL_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            if child.poll() is None:
+                child.kill()
+    else:
+        signal_process_group(child.pid, signal.SIGTERM)
+        try:
+            child.wait(timeout=PROCESS_EXIT_TIMEOUT_S)
+        except subprocess.TimeoutExpired:
+            pass
+        # The parent can already be gone while its descendants still run.
+        signal_process_group(child.pid, signal.SIGKILL)
+    child.wait(timeout=PROCESS_EXIT_TIMEOUT_S)
+
+
+def run_step(command: list[str], cwd: Path, log: Path, env: dict[str, str], timeout: int, cancelled: Event) -> int:
+    with log.open("wb") as output:
+        child = subprocess.Popen(
+            command, cwd=cwd, env=env, stdout=output, stderr=subprocess.STDOUT,
+            start_new_session=not WINDOWS,
+            creationflags=cast(Any, subprocess).CREATE_NEW_PROCESS_GROUP if WINDOWS else 0,
+        )
+        deadline = time.monotonic() + timeout
+        try:
+            while not cancelled.is_set() and (left := deadline - time.monotonic()) > 0:
+                try:
+                    code = child.wait(timeout=min(left, 0.25))
+                    return code if code >= 0 else 128 - code
+                except subprocess.TimeoutExpired:
+                    pass
+        except KeyboardInterrupt:
+            stop_process(child)
+            raise
+        stop_process(child)
+        return 130 if cancelled.is_set() else 124
+
+
+def load() -> tuple[float, float, float] | None:
+    return os.getloadavg() if hasattr(os, "getloadavg") else None
+
+
+def test_counts(log: Path) -> dict[str, int]:
+    counts = {}
+    for line in log.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = re.sub(r"\x1b\[[0-9;]*m", "", line).strip()
+        if re.match(r"^(Tests\s+|=+\s*|\d+\s+(passed|failed|skipped)\b)", line):
+            counts.update({label: int(number) for number, label in re.findall(r"(\d+) (passed|failed|skipped|deselected)\b", line)})
+    return counts
+
+
+def write_report(directory: Path, report: dict) -> None:
+    pending = directory / "result.json.tmp"
+    pending.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    pending.replace(directory / "result.json")
+
+
+def run_waves(
+    run_step: Callable[[Step], int],
+    finish_wave: Callable[[str, int], None],
+    waves: tuple[Wave, ...],
+    jobs: int,
+    cancelled: Event,
+) -> int:
+    def run_wave(name: str, steps: tuple[Step, ...]) -> int:
+        code = 0
+        for step in steps:
+            if cancelled.is_set():
+                return 130
+            code = run_step(step) or code
+        finish_wave(name, code)
+        return code
+
+    (first, *remaining) = waves
+    first_code = run_wave(*first)
+    if jobs == 1:
+        return max([first_code, *(run_wave(*wave) for wave in remaining)])
+
+    with ThreadPoolExecutor(max_workers=jobs) as pool:
+        futures = [pool.submit(run_wave, *wave) for wave in remaining]
+        try:
+            return max([first_code, *(future.result() for future in futures)])
+        except KeyboardInterrupt:
+            cancelled.set()
+            raise
+
+
+def verify(sha: str, report_dir: Path, profile: str, jobs: int, queued_at: float) -> int:
+    started_at = time.monotonic()
+    workers = FAST_PYTEST_WORKERS if profile == "fast" else min(6, FAST_PYTEST_WORKERS)
+    report: dict = {
+        "run_id": report_dir.name, "family": "test",
+        "sha": sha, "profile": profile, "status": "running", "load_start": load(),
+        "queue_seconds": round(started_at - queued_at, 2),
+        "pytest_workers": workers, "steps": {},
+    }
+    if profile == "waves":
+        report.update(jobs=jobs, waves={})
+    lock = Lock()
+    cancelled = Event()
+    snapshot = report_dir / "worktree"
+    write_report(report_dir, report)
+    try:
+        npm = shutil.which("npm.cmd" if WINDOWS else "npm")
+        if not npm:
+            raise RuntimeError("npm is not on PATH.")
+        node = shutil.which("node")
+        if not node:
+            raise RuntimeError("node is not on PATH.")
+        git("worktree", "add", "--detach", str(snapshot), sha)
+        link_dependencies(snapshot)
+        port = free_port()
+        report["port"] = port
+        env = {key: value for key, value in os.environ.items() if not key.startswith("SP_")}
+        env.update(SP_E2E_NO_BUILD="1", SP_DESKTOP_E2E_PORT=str(port))
+        # Linux always uses its own headless display for this quick profile.
+        if sys.platform.startswith("linux"):
+            env["SP_E2E_HEADLESS"] = "1"
+        python = snapshot / "backend" / ".venv" / ("Scripts/python.exe" if WINDOWS else "bin/python")
+        build = ("build", [node, "node_modules/vite/bin/vite.js", "build"], "frontend", 240)
+        vitest = ("vitest", [npm, "test"], "frontend", 240)
+        pytest = ("pytest", [
+            str(python), "-m", "pytest", "-o", "addopts=", "-q",
+            "-n", str(workers), "--dist", "loadfile",
+            "-m", "not heavy and not slow", "--durations", "15",
+        ], "backend", 480)
+        electron = ("electron", [node, "e2e/run.mjs", *terminal_args(), "--output", str(report_dir / "electron-artifacts")], "desktop", 240)
+
+        def run(step: Step) -> int:
+            name, command, folder, limit = step
+            log = report_dir / f"{name}.log"
+            started = time.monotonic()
+            code = run_step(command, snapshot / folder, log, env, limit, cancelled)
+            finished = time.monotonic()
+            result = {
+                "exit_code": code, "seconds": round(finished - started, 2), "log": log.name,
+                "started_seconds": round(started - started_at, 2),
+                "finished_seconds": round(finished - started_at, 2), "load": load(),
+            }
+            if name != "build":
+                result.update(test_counts(log))
+            with lock:
+                if name == "build" and code == 0:
+                    index = snapshot / "frontend" / "dist" / "index.html"
+                    report["index_sha256"] = hashlib.sha256(index.read_bytes()).hexdigest()
+                elif name != "build":
+                    report.setdefault("first_test_result_seconds", result["finished_seconds"])
+                report["steps"][name] = result
+                write_report(report_dir, report)
+                print(f"{name}: {code} · {log}", flush=True)
+            return code
+
+        def finish_wave(name: str, code: int) -> None:
+            with lock:
+                report["waves"][name] = {
+                    "exit_code": code, "finished_seconds": round(time.monotonic() - started_at, 2),
+                }
+                write_report(report_dir, report)
+
+        code = run(build)
+        if code == 0 and profile == "waves":
+            unit = [npm, "test", "--", "--maxWorkers=3", "--minWorkers=1"]
+            waves = (
+                ("terminal_logic", (("vitest-terminal", [*unit, TERMINAL_LOGIC], "frontend", 120),)),
+                ("terminal_window", (electron,)),
+                ("remaining_logic", (("vitest-remaining", [*unit, "--exclude", f"{TERMINAL_LOGIC}/**"], "frontend", 240), pytest)),
+            )
+            code = run_waves(run, finish_wave, waves, jobs, cancelled)
+        elif code == 0:
+            for step in (vitest, pytest, electron):
+                if code := run(step):
+                    break
+        report.update(status="passed" if code == 0 else "failed", exit_code=code)
+        return code
+    except KeyboardInterrupt:
+        report.update(status="cancelled", exit_code=130)
+        return 130
+    except Exception as error:
+        report.update(status="error", error=str(error))
+        raise
+    finally:
+        report["elapsed_seconds"] = round(time.monotonic() - started_at, 2)
+        report["load_finish"] = load()
+        write_report(report_dir, report)
+        if snapshot.exists():
+            if WINDOWS:
+                # Remove directory junctions themselves before Git walks the worktree.
+                for name in DEPENDENCY_DIRS:
+                    linked = snapshot / name
+                    if linked.exists():
+                        linked.rmdir()
+            git("worktree", "remove", "--force", str(snapshot))
+
+
+def queue_timeout(value: str) -> float:
+    try:
+        seconds = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be a positive number of seconds") from None
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a positive number of seconds")
+    return seconds
+
+
+def queued_env(command: list[str], timeout: float) -> dict[str, str]:
+    env = os.environ.copy()
+    executable = Path(command[0]).stem.lower()
+    if executable in {"pytest", "py.test"} or command[1:3] == ["-m", "pytest"]:
+        # Pytest's built-in per-test watchdog also runs inside xdist workers.
+        # Leave time for its stderr dump before the process group is stopped.
+        trace_after = min(PYTEST_TRACE_TIMEOUT_S, timeout / 4)
+        addopts = env.get("PYTEST_ADDOPTS", "")
+        env["PYTEST_ADDOPTS"] = f"{addopts} -o faulthandler_timeout={trace_after:g}".strip()
+    return env
+
+
+def setting(name: str, default: int, minimum: int = 1) -> int:
+    value = int(os.environ.get("VERIFY_" + name, default))
+    if value < minimum:
+        raise ValueError(f"VERIFY_{name} must be at least {minimum}")
+    return value
+
+
+def available_mib() -> int:
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith("MemAvailable:"):
+            return int(line.split()[1]) // 1024
+    raise RuntimeError("Cannot read MemAvailable. The test hub cannot admit this run.")
+
+
+def wait_for_memory(deadline: float, entry: Path | None = None) -> bool:
+    threshold = setting("MIN_AVAILABLE_MIB", MIN_AVAILABLE_MIB)
+    announced = False
+    while True:
+        available = available_mib()
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Memory admission timed out")
+        if available > threshold:
+            return announced
+        if not announced:
+            print(f"Waiting for memory: {available} MiB available, need more than {threshold} MiB", flush=True)
+            if entry is not None:
+                testhub.update(entry, status="waiting for memory")
+            announced = True
+        time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+
+def scope_name() -> str:
+    key = hashlib.sha256(os.fsencode(LOCK.resolve())).hexdigest()[:16]
+    return f"sp-test-hub-{key}.scope"
+
+
+def local_linux() -> bool:
+    return sys.platform == "linux" and os.environ.get("GITHUB_ACTIONS") != "true"
+
+
+class ResourceLimits(NamedTuple):
+    cpus: int
+    memory_mib: int
+    swap_mib: int
+    pids: int
+
+
+def resource_limits(available_cpus: int) -> ResourceLimits:
+    return ResourceLimits(min(setting("CPUS", 12), available_cpus), setting("MEMORY_MIB", 10240),
+                          setting("SWAP_MIB", 0, 0), setting("TASKS", 1024))
+
+
+def scoped_command(command: list[str], timeout: float) -> list[str]:
+    cores = sorted(os.sched_getaffinity(0))
+    limits = resource_limits(max(1, len(cores) - 1))
+    return ["systemd-run", "--user", "--scope", "--collect", "--quiet", "--unit", scope_name(),
+            "-p", f"MemoryMax={limits.memory_mib}M",
+            "-p", f"MemorySwapMax={limits.swap_mib}M",
+            "-p", f"CPUQuota={limits.cpus * 100}%", "-p", f"TasksMax={limits.pids}",
+            "-p", f"RuntimeMaxSec={math.ceil(timeout) + PROCESS_EXIT_TIMEOUT_S}",
+            "-p", "TimeoutStopSec=2s", "-p", "OOMPolicy=kill",
+            "--", sys.executable, str(Path(__file__).resolve()), "_scope_exec",
+            ",".join(map(str, cores[:limits.cpus])), *command]
+
+
+def scope_exec(cpus: str, command: list[str]) -> None:
+    """Check the actual controller files before executing any workload."""
+    relative = Path("/proc/self/cgroup").read_text().split("0::")[-1].strip()
+    group = Path("/sys/fs/cgroup") / relative.lstrip("/")
+    if group.name != os.environ["VERIFY_SCOPE_NAME"]:
+        raise RuntimeError("Test command did not enter its systemd scope")
+    cpuset = {int(cpu) for cpu in cpus.split(",")}
+    quota, period = (group / "cpu.max").read_text().split()
+    limits = resource_limits(len(cpuset))
+    maxima = {"memory.max": limits.memory_mib * 2**20, "memory.swap.max": limits.swap_mib * 2**20,
+              "pids.max": limits.pids}
+    for filename, maximum in maxima.items():
+        actual = (group / filename).read_text().strip()
+        if actual == "max" or int(actual) > maximum:
+            raise RuntimeError(f"Missing kernel limit {filename}")
+    if quota == "max" or int(quota) > len(cpuset) * int(period):
+        raise RuntimeError("Missing kernel CPU quota")
+    os.sched_setaffinity(0, cpuset)
+    try:
+        entry = os.environ.get("VERIFY_HUB_ENTRY")
+        deadline = float(os.environ["VERIFY_ADMIT_DEADLINE"])
+        while True:
+            if entry:
+                testhub.update(Path(entry), status="running", workload_pid=os.getpid(), unit=group.name)
+            if not wait_for_memory(deadline, Path(entry) if entry else None):
+                break
+    except TimeoutError as error:
+        print(error, file=sys.stderr)
+        raise SystemExit(124) from error
+    os.execvpe(command[0], command, os.environ)
+
+
+def stop_scope(unit: str | None = None) -> None:
+    # A killed launcher can leave an entire scope (even setsid children).
+    # Only the current lock holder may stop it. A missing unit is normal.
+    result = subprocess.run(["systemctl", "--user", "stop", unit or scope_name()],
+                            capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+    if result.returncode and "not loaded" not in result.stderr and "not found" not in result.stderr:
+        raise RuntimeError(result.stderr.strip())
+
+
+def guarded_run(lock: int, entry: Path, env: dict[str, str], launch: list[str], timeout: float) -> int:
+    # The guardian owns both the bootstrap child and a duplicate of the acquired flock.
+    read_fd, write_fd = os.pipe()
+    try:
+        env["VERIFY_DOCKER_RECEIPT"] = str(entry.with_suffix(".docker"))
+        guardian = subprocess.Popen(
+            [sys.executable, str(REPO / "scripts/docker_slot.py"), str(lock), str(read_fd), str(timeout), *launch],
+            env=env, pass_fds=(lock, read_fd), start_new_session=True,
+        )
+    except BaseException:
+        os.close(write_fd)
+        raise
+    finally:
+        os.close(read_fd)
+    try:
+        return guardian.wait()
+    finally:
+        os.close(write_fd)
+        guardian.wait()
+
+
+class Ticket(NamedTuple):
+    path: Path
+    pid: int
+    started: str
+    priority: str
+    arrived: float
+    floor: int
+
+
+def tickets_dir() -> Path:
+    return LOCK.with_name(LOCK.name + ".waiting")
+
+
+def process_started(pid: int) -> str:
+    """The kernel's start time of a process: a ticket stays valid only for
+    the process that wrote it, not for a later one with the same pid. A
+    killed process its parent has not reaped yet (state Z) counts as gone."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return ""
+    return "" if fields[0] in ("Z", "X") or len(fields) < 20 else fields[19]
+
+
+def write_ticket(priority: str, floor: int) -> Ticket:
+    directory = tickets_dir()
+    directory.mkdir(exist_ok=True)
+    pid = os.getpid()
+    ticket = Ticket(directory / f"{pid}.json", pid, process_started(pid), priority, time.time(), floor)
+    temporary = ticket.path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"pid": pid, "started": ticket.started, "priority": priority,
+                                     "arrived": ticket.arrived, "floor": floor}))
+    temporary.replace(ticket.path)
+    return ticket
+
+
+def live_tickets() -> list[Ticket]:
+    """Every waiter that is still alive; a dead waiter's ticket is removed."""
+    out = []
+    for path in sorted(tickets_dir().glob("*.json")):
+        try:
+            data = json.loads(path.read_text())
+            ticket = Ticket(path, int(data["pid"]), str(data["started"]), str(data["priority"]),
+                            float(data["arrived"]), int(data["floor"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if ticket.priority not in PRIORITIES or not ticket.started or process_started(ticket.pid) != ticket.started:
+            path.unlink(missing_ok=True)
+            continue
+        out.append(ticket)
+    return out
+
+
+def rank(ticket: Ticket, now: float) -> tuple[int, float, int]:
+    aged = int(max(0.0, now - ticket.arrived) // PRIORITY_AGE_S)
+    return max(0, PRIORITIES[ticket.priority] - aged), ticket.arrived, ticket.pid
+
+
+def next_turn(tickets: list[Ticket], available: int, now: float) -> Ticket | None:
+    """The waiter that may take the lock now: the first in order whose memory
+    floor is met; the first in order regardless, once it has been passed for
+    RESERVE_AFTER_S; nobody when no waiter's floor is met."""
+    ordered = sorted(tickets, key=lambda t: rank(t, now))
+    if not ordered:
+        return None
+    first = ordered[0]
+    if available <= first.floor and now - first.arrived >= RESERVE_AFTER_S:
+        return first
+    return next((t for t in ordered if available > t.floor), None)
+
+
+@contextmanager
+def queue_turn(ticket: Ticket, deadline: float, entry: Path | None = None):
+    """Hold the machine lock once this waiter's turn has come and its memory
+    floor is met.
+
+    A waiter whose floor is not met waits without touching the lock, so a job
+    that fits can pass one that does not. A waiter that fits queues on the
+    same lock as machine_queue and stays in the kernel's queue until it has
+    it, so it keeps its place among launchers of older versions. With the
+    lock in hand it checks the order again: when a waiter that outranks it
+    (or a reserved one) is waiting, or memory fell, it gives the lock back,
+    pauses and queues again."""
+    status = ""
+    def show(wanted: str, available: int) -> None:
+        nonlocal status
+        if wanted == status:
+            return
+        status = wanted
+        if wanted == "waiting for memory":
+            print(f"Waiting for memory: {available} MiB available, need more than {ticket.floor} MiB", flush=True)
+        if entry is not None:
+            testhub.update(entry, status=wanted)
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Timed out waiting for the machine test queue")
+        available = available_mib()
+        if available <= ticket.floor:
+            show("waiting for memory", available)
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+            continue
+        chosen = next_turn(live_tickets(), available, time.time())
+        if chosen is not None and chosen.pid != ticket.pid and available <= chosen.floor:
+            # A reserved waiter holds the turn: nothing else may start.
+            show("queued", available)
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+            continue
+        show("queued", available)
+        with machine_queue(LOCK, deadline) as lock:
+            available = available_mib()
+            chosen = next_turn(live_tickets(), available, time.time())
+            if available > ticket.floor and chosen is not None and chosen.pid == ticket.pid:
+                ticket.path.unlink(missing_ok=True)
+                yield lock
+                return
+        time.sleep(YIELD_PAUSE_S)  # out of turn: the lock went back to the queue
+
+
+def queue_command(command: list[str], timeout: float = QUEUE_TIMEOUT_S, priority: str = "normal") -> int:
+    print("Waiting for the machine test queue", flush=True)
+    deadline = time.monotonic() + setting("WAIT_SECONDS", 2700)
+    scoped = local_linux()
+    # On Linux every waiter leaves a ticket, and the order and the memory
+    # wait are decided before the lock (queue_turn). Elsewhere the lock alone.
+    # The memory floor applies where it always did: the local machine's
+    # scoped runs; a CI runner has no floor (-1 always fits).
+    if priority not in PRIORITIES:
+        raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
+    floor = setting("MIN_AVAILABLE_MIB", MIN_AVAILABLE_MIB) if scoped else -1
+    ticket = write_ticket(priority, floor) if sys.platform == "linux" else None
+    try:
+        with testhub.live_entry(command) as entry, (
+                queue_turn(ticket, deadline, entry) if ticket else machine_queue(LOCK, deadline)) as lock:
+            executable = shutil.which(command[0]) or command[0]
+            launch = [executable, *command[1:]]
+            env = queued_env(command, timeout)
+            env["VERIFY_HUB_SLOT"] = str(os.getpid())
+            if scoped:
+                stop_scope()
+                wait_for_memory(deadline, entry)
+                env["VERIFY_HUB_ENTRY"] = str(entry)
+                env["VERIFY_ADMIT_DEADLINE"] = str(deadline)
+                env["VERIFY_SCOPE_NAME"] = scope_name()
+                launch = scoped_command(launch, timeout)
+            testhub.update(entry, status="starting" if scoped else "running")
+            if scoped:
+                return guarded_run(lock, entry, env, launch, timeout)
+            child = subprocess.Popen(launch, env=env, start_new_session=not WINDOWS,
+                                     creationflags=cast(Any, subprocess).CREATE_NEW_PROCESS_GROUP if WINDOWS else 0)
+            try:
+                code = child.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                print(f"Queued command timed out after {timeout:g}s.", file=sys.stderr, flush=True)
+                stop_process(child)
+                return 124
+            except KeyboardInterrupt:
+                stop_process(child)
+                raise
+    except TimeoutError as error:
+        print(error, file=sys.stderr)
+        return 124
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if ticket is not None:
+            ticket.path.unlink(missing_ok=True)
+    return code if code >= 0 else 128 - code
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, epilog="To queue another command, use %(prog)s queue [--timeout SECONDS] -- COMMAND [ARG ...].",
+    )
+    if sys.argv[1:2] == ["_scope_exec"]:
+        scope_exec(sys.argv[2], sys.argv[3:])
+    if sys.argv[1:2] == ["_profile"] and os.environ.get("VERIFY_HUB_SLOT"):
+        _, _, sha, directory, profile, jobs, queued_at = sys.argv
+        return verify(sha, Path(directory), profile, int(jobs), float(queued_at))
+    if sys.argv[1:2] == ["queue"]:
+        queue_parser = argparse.ArgumentParser(prog=f"{parser.prog} queue")
+        queue_parser.add_argument("--timeout", type=queue_timeout, default=setting("TIMEOUT_SECONDS", QUEUE_TIMEOUT_S),
+                                  help="per-run deadline in seconds after acquiring the lock (default: 2700)")
+        queue_parser.add_argument("--priority", choices=list(PRIORITIES), default=os.environ.get("VERIFY_PRIORITY", "normal"),
+                                  help="publish steps first, measurements (low) last; one class in arrival order")
+        tail = sys.argv[2:]
+        split = tail.index("--") if "--" in tail else len(tail)
+        args = queue_parser.parse_args(tail[:split])
+        if args.priority not in PRIORITIES:  # a default from VERIFY_PRIORITY is not checked by argparse
+            queue_parser.error(f"VERIFY_PRIORITY must be one of {', '.join(PRIORITIES)}")
+        if not tail[split + 1:]:
+            queue_parser.error("queue requires -- followed by a command")
+        return queue_command(tail[split + 1:], args.timeout, args.priority)
+    parser.add_argument("profile", choices=["fast", "waves"])
+    parser.add_argument("--ref", default="HEAD", help="commit to snapshot before waiting for the queue")
+    parser.add_argument("--jobs", type=int, choices=[1, 2], default=1, help="run one or two groups at once for the waves pilot")
+    args = parser.parse_args()
+    if args.profile == "fast" and args.jobs != 1:
+        parser.error("--jobs is only available for waves")
+    sha = git("rev-parse", "--verify", "--end-of-options", f"{args.ref}^{{commit}}")
+    directory = Path(tempfile.mkdtemp(prefix=f"sp-verify-{sha[:8]}-"))
+    queued_at = time.monotonic()
+    write_report(directory, {"run_id": directory.name, "family": "test", "sha": sha, "profile": args.profile, "status": "queued"})
+    print(f"{sha} · waiting for the machine test queue · {directory}", flush=True)
+    return queue_command([sys.executable, str(Path(__file__).resolve()), "_profile", sha, str(directory),
+                          args.profile, str(args.jobs), str(queued_at)], setting("TIMEOUT_SECONDS", QUEUE_TIMEOUT_S))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
