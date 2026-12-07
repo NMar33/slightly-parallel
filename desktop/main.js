@@ -42,7 +42,7 @@ const { terminalAgent } = require('./agent-terminal')
 const { guardNavigation, openExternal } = require('./navigation')
 const {
   MIN_W, MIN_H, sizeOf, sameSite, pageUrl, grown, num, parseArgs,
-  restoreChoice, isWayland, windowRecord, savedText, readSaved, onScreen, startPlan,
+  restoreChoice, readSettingsTwice, isWayland, windowRecord, savedText, readSaved, onScreen, startPlan,
 } = require('./lib')
 
 const WINDOW_SAVE_DEBOUNCE_MS = 400
@@ -143,9 +143,9 @@ function openSaved() {
   }
 }
 
-/** Both startup decisions use the same settings snapshot. */
+/** Both startup decisions use the same settings snapshot: read once, and once more if that failed. */
 function readStartupSettings() {
-  return startupSettings ??= fetchSettings()
+  return startupSettings ??= readSettingsTwice(fetchSettings)
 }
 
 async function fetchSettings() {
@@ -163,9 +163,8 @@ async function restoreAtStart() {
   try { pending = readSaved(fs.readFileSync(stateFile(), 'utf-8'), args.url) } catch { /* no file: nothing saved */ }
   stateLoaded = true
   const saved = pending
-  let settings = saved.length ? await readStartupSettings() : null
-  // Retry a failed settings read before applying the startup default.
-  if (!quitting && saved.length && settings === null) settings = await fetchSettings()
+  // A failed settings read is tried once more inside, before the startup default applies.
+  const settings = saved.length ? await readStartupSettings() : null
   if (quitting) return
   const choice = restoreChoice(settings)
   const plan = startPlan(choice, saved)

@@ -253,7 +253,7 @@ def build_router(app: FastAPI) -> APIRouter:
             "keep": cfg.get("terminal.keep", "tmux"),
             "launch": cfg.get("terminal.launch", "run"),
             "agent": cfg.get("terminal.agent", "claude"),
-            "font_size": cfg.get("terminal.font_size", 13),
+            "font_size": cfg.get("terminal.font_size", app_settings.DEFAULT_TERMINAL_FONT_SIZE_PX),
             "scrollback": termlib.scrollback_of(cfg),
             # Pixel scrolling of the history (Settings › Smooth scrolling).
             "smooth_scroll": bool(cfg.get("terminal.smooth_scroll", True)),

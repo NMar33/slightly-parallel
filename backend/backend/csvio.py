@@ -12,6 +12,7 @@ from __future__ import annotations
 import csv
 import errno
 import io
+import logging
 import os
 import shutil
 import tempfile
@@ -23,6 +24,8 @@ from typing import IO, Any, Callable, Iterable, Iterator, Sequence, cast
 from . import file_safety
 from .entities import DONE_MOVE_COLUMN, DONE_MOVE_REOPENED, ENTITIES, is_done
 from .file_safety import acquire_flock
+
+log = logging.getLogger(__name__)
 
 
 def lock_path(csv_path: Path) -> Path:
@@ -168,6 +171,7 @@ def append_row(csv_path: Path, columns: Sequence[str], row: dict[str, Any]) -> N
     cannot both write a header.
     """
     with acquire_flock(lock_path(csv_path), mode="a"):
+        _set_torn_tail_aside(csv_path)
         _read_for_write(csv_path, collect=False)
         _append_locked(csv_path, columns, row)
 
@@ -199,6 +203,7 @@ def append_if_absent(
         rid = str(row.get("id") or "")
         same = lambda r: r.get("id") == rid  # noqa: E731
     with acquire_flock(lock_path(csv_path), mode="a"):
+        _set_torn_tail_aside(csv_path)
         _, stored = _read_for_write(csv_path)
         for r in stored:
             if same(r):
@@ -236,6 +241,7 @@ def append_checked(
 
 def _check_then_append(csv_path: Path, columns: Sequence[str], row: dict[str, Any],
                        check: "Callable[[list[dict[str, str]]], str | None]") -> str | None:
+    _set_torn_tail_aside(csv_path)
     _, stored = _read_for_write(csv_path)
     refusal = check(stored)
     if refusal:
@@ -253,6 +259,7 @@ def _flush_csv(file: IO[Any]) -> None:
 def prepare_append(csv_path: Path, columns: Sequence[str]) -> Callable[[dict[str, Any]], None]:
     """Validate an append now and return its writer. The caller holds the lock
     from preparation through the last append."""
+    _set_torn_tail_aside(csv_path)
     _read_for_write(csv_path, collect=False)
     return _prepare_append(csv_path, columns)
 
@@ -317,6 +324,87 @@ def _prepare_append(csv_path: Path, columns: Sequence[str], *,
         write_header = separator = False
 
     return append
+
+
+#: Where a torn last record goes: a file beside the ledger, «tasks.csv.torn»
+#: for tasks.csv; appended to, never written over. One place to change.
+TORN_SUFFIX = ".torn"
+
+
+def torn_path(csv_path: Path) -> Path:
+    return csv_path.with_name(csv_path.name + TORN_SUFFIX)
+
+
+def _last_record_start(data: bytes) -> int:
+    """The byte where the file's last record starts (a quoted field may hold
+    line breaks, so this is not always the last line)."""
+    lines = data.splitlines(keepends=True)
+    offsets, at = [], 0
+    for line in lines:
+        offsets.append(at)
+        at += len(line)
+    text = [line.decode("utf-8", errors="replace") for line in lines]
+    reader = csv.reader(iter(text), strict=True)
+    last = 0
+    while True:
+        before = reader.line_num          # the lines every earlier record took
+        try:
+            if next(reader, None) is None:
+                break
+        except csv.Error:
+            last = before                 # a quote left open at the end: it began here
+            break
+        last = before
+    return offsets[last] if last < len(offsets) else len(data)
+
+
+def _set_torn_tail_aside(csv_path: Path) -> int:
+    """Under the writer's lock, before it writes: a last record cut short
+    (no line break after it, and fewer cells than the record before it, or
+    than the header when there is none) is an append a crash interrupted. One that leaves a quote open is not moved: the writers
+    refuse it loudly, as before (DamagedFile), for the operator to look at. Left in place it would read as a
+    record: an id it carries looks taken, so a create repeated with that id
+    writes nothing and the item never shows (tk_7b2c6c3a); an edit finds it
+    before the real row. Its bytes go to «<file>.torn» first (flushed), then
+    the ledger is cut back to the line before it. A full last row saved by
+    hand without a line break is left alone. The bytes moved, or 0.
+
+    Not caught: a cut inside the last field leaves as many cells as the
+    record before it, so it reads as a complete row with a shortened last
+    value (in tasks.csv the last of its columns, rarely filled); that row
+    then shows, and a repeated create answers «existing» rather than 500."""
+    try:
+        if csv_path.stat().st_size == 0 or not _ends_open(csv_path):
+            return 0
+    except FileNotFoundError:
+        return 0
+    data = csv_path.read_bytes()
+    first_break = data.find(b"\n")
+    if first_break < 0:
+        return 0                # the header alone, unfinished: nothing to move
+    start = max(_last_record_start(data), first_break + 1)
+    tail = data[start:]
+    # An append writes as many cells as the record before it: a last row as
+    # wide as its neighbour is complete (an older row, before the header
+    # grew, saved by hand without a line break), however narrow next to the
+    # header.
+    before = list(csv.reader(io.StringIO(data[:start].decode("utf-8-sig", errors="replace"), newline="")))
+    width = len(before[-1]) if before else 0
+    try:
+        cells = list(csv.reader([tail.decode("utf-8", errors="replace")], strict=True))
+    except csv.Error:
+        return 0                # a quote left open: refused by the read that follows
+    if not tail or len(cells) != 1 or len(cells[0]) >= width:
+        return 0
+    with open(torn_path(csv_path), "ab") as fh:
+        fh.write(tail + b"\n")
+        _flush_csv(fh)
+    with open(csv_path, "r+b") as fh:
+        fh.truncate(start)
+        _flush_csv(fh)
+    log.warning("%s: its last record was cut short (%d bytes, a crash mid-append); "
+                "moved to %s", csv_path.name, len(tail), torn_path(csv_path).name)
+    return len(tail)
 
 
 def _ends_open(csv_path: Path) -> bool:
@@ -509,6 +597,7 @@ def rewrite_rows(
     and never when the replace failed.
     """
     with acquire_flock(lock_path(csv_path), mode="a"):
+        _set_torn_tail_aside(csv_path)
         existing_cols, rows = _read_for_write(csv_path)
         fieldnames = list(columns) + [c for c in existing_cols if c and c not in columns]
 
@@ -587,6 +676,7 @@ def append_rows_raw(
         rewrite_rows(csv_path, columns, merge_receipt)
         return
     with acquire_flock(lock_path(csv_path), mode="a"):
+        _set_torn_tail_aside(csv_path)
         _, stored = _read_for_write(csv_path, collect=bool(unique_by))
         if unique_by:
             index = columns.index(unique_by)

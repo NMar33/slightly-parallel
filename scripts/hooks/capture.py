@@ -52,6 +52,14 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
 
 
 def timed_hook(main, tool: str):
+    """Run a hook; then tell the server which chats it wrote (signal_changed_chats)."""
+    try:
+        return _timed_hook(main, tool)
+    finally:
+        signal_changed_chats()
+
+
+def _timed_hook(main, tool: str):
     """Write a small private spool record only while the server's opt-in marker is set."""
     root = Path(__file__).resolve().parents[2]
     configured = os.environ.get("SP_LOG_DIR")
@@ -865,6 +873,7 @@ class TurnCapture:
                            f"chatstore not loaded, the turn goes to the fallback folder: {_CHATSTORE_ERROR}")
         self.chat_path = self.folder / "chat.md"
         self.meta_path = self.folder / "meta.json"
+        _TOUCHED[self.folder] = (self.data_root, project, agent_name)
         # Set by record_usage: the usage of the last call was not kept (the
         # caller then keeps its read positions, so the next one reads again).
         self.usage_failed = False
@@ -2726,6 +2735,76 @@ def _sudo_notice(signals: dict) -> str:
         answer = (f"Approval result pending confirmation for turn {turn}. "
                   f"Check this captured approval before proposing again: {url}")
     return "[slightly-parallel] #sudo — " + answer
+
+
+#: The chats this hook run opened, for signal_changed_chats.
+_TOUCHED: dict[Path, tuple[Path, str, str]] = {}
+
+#: All a hook gives the server to take its «chat changed» signals, connect
+#: and answer together. A server that is not there refuses at once on Linux
+#: and macOS; on Windows a refused connection to localhost can take seconds,
+#: so this is the ceiling of what the signal costs a hook anywhere.
+CHAT_SIGNAL_TIMEOUT_S = 0.2
+
+
+def _stop_token(folder: Path) -> str | None:
+    """The chat's own token, made on first use (msgledger.STOP_TOKEN_FILE)."""
+    from secrets import token_hex
+
+    key = folder / msgs.STOP_TOKEN_FILE
+    try:
+        token = json.loads(key.read_text(encoding="utf-8"))["token"]
+    except FileNotFoundError:
+        token = token_hex(32)
+        _atomic_write_json(key, {"token": token})
+    return token if isinstance(token, str) else None
+
+
+def signal_changed_chats() -> None:
+    """Tell the running server which chats this hook wrote (tk_ffd17e5f), so
+    a build the watcher starts can read them without walking every file. It
+    starts no build: it matters when the watcher lost that chat's event and
+    another event starts the build.
+
+    Bounded and blind: one plain socket per chat, CHAT_SIGNAL_TIMEOUT_S for
+    all of them, the request sent and the socket closed; no answer is read
+    (the route only marks), and no http module is imported on the hook's
+    path. Every error is swallowed. A lost signal is caught by the
+    watcher's event or the server's periodic full walk. SP_CHAT_SIGNAL=0
+    turns it off (the test suite does, so its hooks stay off the live server)."""
+    touched = dict(_TOUCHED)
+    _TOUCHED.clear()
+    if not touched or os.environ.get("SP_CHAT_SIGNAL") == "0":
+        return
+    import socket
+
+    deadline = time.monotonic() + CHAT_SIGNAL_TIMEOUT_S
+    try:
+        where = server_url().split("://", 1)[-1].split("/", 1)[0]
+        host, _, port = where.rpartition(":")
+        address = (host.strip("[]") or "127.0.0.1", int(port))
+    except Exception:  # noqa: BLE001 — no server address, no signal
+        return
+    for folder, (root, project, agent) in touched.items():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        try:
+            if not (folder / "meta.json").is_file():
+                continue
+            token = _stop_token(folder)
+            if token is None:
+                continue
+            # The names are plain path components (the server refuses any
+            # other): no quoting needed in the query.
+            head = (f"GET /api/hooks/chat-changed?project={project}&agent={agent} HTTP/1.1\r\n"
+                    f"Host: {where}\r\n{msgs.STOP_PROOF_HEADER}: {msgs.stop_proof(root, token)}\r\n"
+                    "Connection: close\r\n\r\n").encode("ascii")
+            with socket.create_connection(address, timeout=remaining) as conn:
+                conn.settimeout(max(0.001, deadline - time.monotonic()))
+                conn.sendall(head)
+        except Exception:  # noqa: BLE001 — a signal never fails a hook
+            continue
 
 
 def terminal_types(root: str, agent: str, meta_path: Path) -> bool:

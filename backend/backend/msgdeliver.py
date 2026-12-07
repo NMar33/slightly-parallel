@@ -44,15 +44,18 @@ reported a problem" for it (tk_40450bfa).
 
 from __future__ import annotations
 
+import functools
 import json
 import logging
 import os
 import re
 import threading
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 from . import ultralog
 from . import app_settings, chatstore, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, termlib
@@ -660,24 +663,40 @@ def _submit_checked(data_root: Path, sid: str, pinned: dict[str, str], agent: st
 
 
 def _type(data_root: Path, sid: str, pinned: dict[str, str], row: dict[str, str]) -> tuple[bool | None, str]:
+    """Type one message into the pane we hold the lock of: its text goes
+    into a tmux buffer first (no input reaches the pane), then one ledger
+    write claims it and marks a resend unsafe, then the paste and Enter.
+    A cut between any two steps leaves the message retried (nothing typed)
+    or uncertain (possibly typed), as with a separate claim and begin."""
     buf = "sp-" + row["id"]
-    if termlib.tmux(data_root, "load-buffer", "-b", buf, "-", input=msgledger.terminal_text(row)).returncode != 0:
-        return False, ""
-    sent = None
     try:
-        if not msgledger.begin_terminal(data_root, row["id"]):
-            return False, ""
-        sent, why = _submit_checked(data_root, sid, pinned, row["to_agent"], buf)
+        loaded = _in_stage("tmux", termlib.tmux)(data_root, "load-buffer", "-b", buf, "-",
+                                                 input=msgledger.terminal_text(row)).returncode == 0
+    except termlib.TmuxError as exc:
+        return None, str(exc)
+    if not loaded:
+        return False, ""
+    sent: bool | None = None
+    try:
+        claimed = _in_stage("ledger", msgledger.claim_terminal)(data_root, row["id"], sid, "sending")
+        if claimed is None:
+            sent = False
+            return False, "taken by another way meanwhile"
+        try:
+            sent, why = _submit_checked(data_root, sid, pinned, claimed["to_agent"], buf)
+        except termlib.TmuxError as exc:
+            sent, why = None, str(exc)
+        _in_stage("ledger", msgledger.finish_terminal)(data_root, row["id"], sent=sent is True, untouched=sent is False)
         return sent, why
     finally:
         if sent is not True:
-            termlib.tmux(data_root, "delete-buffer", "-b", buf)
+            _in_stage("tmux", termlib.tmux)(data_root, "delete-buffer", "-b", buf)
 
 
 def try_terminal(data_root: Path, msg_id: str) -> tuple[bool, str]:
     """Type one waiting message into its chat's terminal, when that is safe.
     (typed, why not)."""
-    row = msgledger.find(data_root, msg_id)
+    row = _in_stage("ledger", msgledger.find)(data_root, msg_id)
     if row is None:
         return False, "no such message"
     if row["delivered_via"]:
@@ -1018,7 +1037,7 @@ def _verify_codex_draft(root: Path, sid: str, agent: str, identity: tuple[str, .
 
 
 def _try_in_pane(data_root: Path, sid: str, msg_id: str) -> tuple[bool, str]:
-    row = msgledger.find(data_root, msg_id)
+    row = _in_stage("ledger", msgledger.find)(data_root, msg_id)
     if row is None or row["delivered_via"]:
         return False, "taken by another way meanwhile"
     if row["codex_thread"]:
@@ -1026,8 +1045,8 @@ def _try_in_pane(data_root: Path, sid: str, msg_id: str) -> tuple[bool, str]:
     if row["terminal_sid"] == sid:
         # We hold the pane lock, so its previous sender is gone. The claim
         # itself tells us whether we can retry or may still see a prompt.
-        msgledger.finish_terminal(data_root, msg_id)
-        row = msgledger.find(data_root, msg_id)
+        _in_stage("ledger", msgledger.finish_terminal)(data_root, msg_id)
+        row = _in_stage("ledger", msgledger.find)(data_root, msg_id)
         if row is None or row["delivered_via"] or not msgledger.retryable(row):
             return False, "the earlier terminal send may have landed; the inbox or next prompt takes it"
     if row["terminal_state"]:
@@ -1042,15 +1061,9 @@ def _try_in_pane(data_root: Path, sid: str, msg_id: str) -> tuple[bool, str]:
         return False, why
     if current != sid:
         return False, "the chat's terminal changed"
+    ok: bool | None = False
     try:
-        claimed = msgledger.claim_terminal(data_root, msg_id, sid)
-        if claimed is None:
-            return False, "taken by another way meanwhile"
-        try:
-            ok, why = _type(data_root, sid, pane, claimed)
-        except termlib.TmuxError as exc:
-            ok, why = None, str(exc)
-        msgledger.finish_terminal(data_root, msg_id, sent=ok is True, untouched=ok is False)
+        ok, why = _type(data_root, sid, pane, row)
     finally:
         if moved is not None:
             draftdelivery.keep_for_automatic_restore(data_root, sid, moved)
@@ -1061,6 +1074,49 @@ def _try_in_pane(data_root: Path, sid: str, msg_id: str) -> tuple[bool, str]:
     return False, why or "tmux did not confirm the submission"
 
 
+# -- where a delivery attempt spends its time (the measurement log only) --
+
+#: Per thread, while try_delivery measures: ms per named stage, each stage's
+#: own time (a stage inside another is taken out of the outer one).
+_stages = threading.local()
+
+
+@contextmanager
+def _stage(name: str) -> Iterator[None]:
+    record = getattr(_stages, "record", None)
+    if record is None:
+        yield
+        return
+    opened: list[list[float]] = _stages.open
+    frame = [time.perf_counter(), 0.0]     # started, time of stages inside
+    opened.append(frame)
+    try:
+        yield
+    finally:
+        opened.pop()
+        took = (time.perf_counter() - frame[0]) * 1000
+        record[name] = record.get(name, 0.0) + took - frame[1]
+        if opened:
+            opened[-1][1] += took
+
+
+def _in_stage(name: str, fn: Callable[..., Any]) -> Callable[..., Any]:
+    def staged(*args: Any, **kwargs: Any) -> Any:
+        with _stage(name):
+            return fn(*args, **kwargs)
+    return staged
+
+
+def _staged(name: str) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+    def wrap(fn: Callable[..., Any]) -> Callable[..., Any]:
+        @functools.wraps(fn)
+        def staged(*args: Any, **kwargs: Any) -> Any:
+            with _stage(name):
+                return fn(*args, **kwargs)
+        return staged
+    return wrap
+
+
 def try_delivery(data_root: Path, msg_id: str) -> tuple[bool, str]:
     if not ultralog.enabled():
         return _try_delivery(data_root, msg_id)
@@ -1068,29 +1124,35 @@ def try_delivery(data_root: Path, msg_id: str) -> tuple[bool, str]:
     reason = "error"
     ok = False
     seen: dict[str, str] = {}
+    _stages.record = {}
+    _stages.open = []
     try:
         ok, why = _try_delivery(data_root, msg_id, seen)
         # The reason as the recipient's own kind of chat names it: a Claude
         # Code chat's refusals are not a Codex thread's.
         reason = "sent" if ok else waiting_reason(seen.get("agent", ""), why)
     finally:
-        ultralog.emit("delivery", ms=ultralog.elapsed(started), delivered=ok, reason=reason)
+        total = ultralog.elapsed(started)
+        stages = {k: round(v, 3) for k, v in (_stages.record or {}).items()}
+        stages["other"] = round(max(0.0, total - sum(stages.values())), 3)
+        _stages.record = None
+        ultralog.emit("delivery", ms=total, delivered=ok, reason=reason, agent=seen.get("agent", ""), stages=stages)
     return ok, why
 
 
 def _try_delivery(data_root: Path, msg_id: str, seen: dict[str, str] | None = None) -> tuple[bool, str]:
-    row = msgledger.find(data_root, msg_id)
+    row = _in_stage("ledger", msgledger.find)(data_root, msg_id)
     if row is not None and seen is not None:
         seen["agent"] = row["to_agent"]
     if row and not any(row[key] for key in ("delivered_via", "terminal_state", "codex_thread", "strayed")):
-        if termlib.startup_for_agent(data_root, row["to_agent"]):
+        if _in_stage("startup", termlib.startup_for_agent)(data_root, row["to_agent"]):
             return False, WHY_STARTUP
     if not row or not row["to_agent"].startswith("codex-") or row["terminal_state"]:
         return try_terminal(data_root, msg_id)
     if row["delivered_via"]:
         return False, "already delivered"
     try:
-        return codexdelivery.try_delivery(data_root, row, chat_meta(data_root, row["to_agent"]) or {})
+        return _in_stage("codex", codexdelivery.try_delivery)(data_root, row, chat_meta(data_root, row["to_agent"]) or {})
     except codexdelivery.SocketUnavailable:
         sent, why = try_terminal(data_root, msg_id)
         return (False, codexdelivery.SOCKET_UNAVAILABLE) if why == WHY_NO_TERMINAL else (sent, why)
@@ -1132,6 +1194,70 @@ def track_waiting(data_root: Path, reasons: dict[str, str]) -> None:
 
 _last_seen: dict[str, tuple[float, int, bool]] = {}
 
+#: A recipient whose waiting messages failed this many rounds in a row for
+#: the same reason is tried at most once per BACKOFF_SECONDS by the loop.
+#: A success or another reason ends it; a new message is still tried at
+#: once when it is sent (routers/messages.py), outside this loop.
+BACKOFF_AFTER = 5
+BACKOFF_SECONDS = 30.0
+#: Reasons a person at the recipient's terminal clears by hand (a half-typed
+#: line, copy mode, an open menu): they never hold a message back, so it
+#: goes in at the next round once the line is free, as before.
+_NO_BACKOFF = ("draft", "copy", "unreadable")
+
+
+@dataclass
+class _Backoff:
+    reason: str
+    fails: int
+    next_at: float
+    held_since: float = 0.0   # when the run first held the recipient back
+
+
+_backoff: dict[tuple[str, str], _Backoff] = {}
+
+
+def _end_backoff(key: tuple[str, str], why: str, now: float | None = None) -> None:
+    """Forget a recipient's run; when it was holding messages back, the
+    measurement log says so and for how long."""
+    b = _backoff.pop(key, None)
+    if b is not None and b.held_since:
+        held = (time.monotonic() if now is None else now) - b.held_since
+        ultralog.emit("backoff", event="release", agent=key[1], reason=b.reason, fails=b.fails,
+                      held_s=round(max(0.0, held), 3), why=why)
+
+
+def _held_back(data_root: Path, agent: str, now: float) -> bool:
+    b = _backoff.get((str(data_root), agent))
+    return b is not None and b.fails >= BACKOFF_AFTER and now < b.next_at
+
+
+def clear_backoff(data_root: Path, agent: str) -> None:
+    """A message reached ``agent`` another way (typed when it was sent):
+    its other waiting messages go back to the loop's usual rhythm."""
+    _end_backoff((str(data_root), agent), "typed when sent")
+
+
+def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float) -> None:
+    key = (str(data_root), agent)
+    if sent:
+        _end_backoff(key, "sent", now)
+        return
+    if reason in _NO_BACKOFF:
+        _end_backoff(key, "cleared by hand: " + reason, now)
+        return
+    b = _backoff.get(key)
+    if b is not None and b.reason != reason:
+        _end_backoff(key, "another reason: " + reason, now)
+        b = None
+    fails = b.fails + 1 if b is not None else 1
+    held_since = b.held_since if b is not None else 0.0
+    if fails >= BACKOFF_AFTER and not held_since:
+        held_since = now
+        ultralog.emit("backoff", event="hold", agent=agent, reason=reason, fails=fails,
+                      next_in_s=BACKOFF_SECONDS)
+    _backoff[key] = _Backoff(reason, fails, now + BACKOFF_SECONDS if fails >= BACKOFF_AFTER else now, held_since)
+
 
 @ultralog.measured("loop", "retry_messages")
 def retry_waiting(data_root: Path) -> int:
@@ -1156,17 +1282,32 @@ def retry_waiting(data_root: Path) -> int:
     rows = msgledger.waiting(data_root)
     typed = 0
     reasons: dict[str, str] = {}
+    now = time.monotonic()
+    rounds: dict[str, tuple[bool, str]] = {}
     for r in rows:
+        agent = r["to_agent"]
+        if _held_back(data_root, agent, now):
+            continue
         try:
             ok, why = try_delivery(data_root, r["id"])
         except Exception:  # noqa: BLE001 — one message must not stop the round
             log.exception("message %s not typed", r["id"])
             ok, why = False, ""
         typed += ok
-        if not ok:
-            code = waiting_reason(r["to_agent"], why)
-            if r["wait_reason"] != code:
-                reasons[r["id"]] = code
+        code = "" if ok else waiting_reason(agent, why)
+        if not ok and r["wait_reason"] != code:
+            reasons[r["id"]] = code
+        # One count per recipient and round: a success wins, else the
+        # first failure's reason.
+        if ok or agent not in rounds:
+            rounds[agent] = (bool(ok), code)
+    for agent, (sent, code) in rounds.items():
+        _note_round(data_root, agent, sent, code, now)
+    # A recipient with nothing waiting any more (its messages went another
+    # way: a Stop or prompt hook, the inbox) starts from nothing next time.
+    waiting_for = {r["to_agent"] for r in rows}
+    for stale in [k for k in _backoff if k[0] == str(data_root) and k[1] not in waiting_for]:
+        _end_backoff(stale, "nothing waiting", now)
     track_waiting(data_root, reasons)
     # Cache the snapshot we inspected. A concurrent arrival after waiting()
     # must be picked up next round, even when all earlier rows were delivered.
@@ -1279,3 +1420,15 @@ def ping_due(root: Path, *, now: datetime | None = None) -> int:
         except (OSError, ValueError, TypeError, termlib.TmuxError):
             log.warning("keep-alive could not be sent to %s", path.stem, exc_info=True)
     return sent
+
+
+# The measurement log's stages of a delivery attempt (try_delivery): the
+# functions rebound, so every call inside this module goes through them.
+# Inside the ledger: waiting for its lock, reading it, writing it back.
+msgledger.stage = _stage
+_check = _staged("check")(_check)
+_move_draft = _staged("draft")(_move_draft)
+_submit = _staged("submit")(_submit)
+terminal_of = _staged("locate")(terminal_of)
+_codex_terminal = _staged("locate")(_codex_terminal)
+chat_meta = _staged("meta")(chat_meta)

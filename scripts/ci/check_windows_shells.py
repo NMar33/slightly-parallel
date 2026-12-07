@@ -14,7 +14,7 @@ BENCHMARK_EXCEPTION = "${{ !inputs.expect_failure }}"
 BACKEND_JUNIT_INPUTS = {
     "name": "backend-junit-${{ matrix.os }}-py${{ matrix.python }}-attempt-${{ github.run_attempt }}",
     "path": "backend/pytest.xml",
-    "retention-days": 7,
+    "retention-days": 90,
     "if-no-files-found": "ignore",
 }
 MASKED_FAILURE = re.compile(r"\|\||(?:^|[;{])\s*exit\s+0\b", re.I)
@@ -30,10 +30,15 @@ PWSH_OVERRIDE = re.compile(
     r"|\s-(?:ErrorAction|ea)(?:\s+|:)\s*['\"]?(?:SilentlyContinue|Ignore|Continue)\b",
     re.I,
 )
+#: Where a job's local reusable workflow must sit to count as reviewed.
+WORKFLOWS_DIR = "./.github/workflows/"
 PWSH_GUARDS = {"$erroractionpreference = 'stop'", "$psnativecommanduseerroractionpreference = $true"}
 
 
-def unsafe_steps(workflow: dict, *, workflow_name: str = "") -> list[str]:
+def unsafe_steps(workflow: dict, *, workflow_name: str = "", reviewed: frozenset[str] = frozenset()) -> list[str]:
+    """``reviewed``: the workflow files this run checks itself; a job may call
+    one of those (``uses: ./.github/workflows/<name>``), since its own steps
+    are checked here too. Any other local reusable workflow fails closed."""
     problems = []
     workflow_run = workflow.get("defaults", {}).get("run", {})
     for name, job in workflow.get("jobs", {}).items():
@@ -41,7 +46,8 @@ def unsafe_steps(workflow: dict, *, workflow_name: str = "") -> list[str]:
         benchmark = workflow_name == "terminal-bench.yml" and name == "bench"
         if continue_on_error is not False and not (benchmark and continue_on_error == BENCHMARK_EXCEPTION):
             problems.append(f"{name}: continue-on-error can hide a required job failure")
-        if job.get("uses", "").startswith("./"):
+        uses = job.get("uses", "")
+        if uses.startswith("./") and not (uses.startswith(WORKFLOWS_DIR) and uses[len(WORKFLOWS_DIR):] in reviewed):
             problems.append(f"{name}: review local reusable workflows before using them")
         # Job run defaults replace the workflow run defaults as a group.
         job_run = job.get("defaults", {}).get("run", workflow_run)
@@ -101,7 +107,9 @@ def check(directory: Path) -> list[str]:
             timeout = job.get("timeout-minutes")
             if "uses" not in job and (type(timeout) is not int or timeout <= 0):
                 issues.append(f"{path.name}: {name}: set a positive timeout-minutes")
-        issues.extend(f"{path.name}: {problem}" for problem in unsafe_steps(workflow, workflow_name=path.name))
+        reviewed = frozenset(p.name for p in directory.iterdir() if p.suffix in {".yml", ".yaml"})
+        issues.extend(f"{path.name}: {problem}"
+                      for problem in unsafe_steps(workflow, workflow_name=path.name, reviewed=reviewed))
     return issues
 
 

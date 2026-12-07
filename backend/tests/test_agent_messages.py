@@ -4,6 +4,7 @@ tmux). The hook that reads the marker: test_agent_message_hook.py."""
 
 from __future__ import annotations
 
+import subprocess
 import csv
 import errno
 import json
@@ -930,3 +931,384 @@ def test_a_process_without_a_log_says_nothing_when_the_ledger_is_over_the_limit(
     out, err = capfd.readouterr()
     assert (out, err) == ("", "")
     assert msgledger._PARSED == {}
+
+
+def test_a_delivery_attempt_says_where_its_time_went(tmp_path, monkeypatch):
+    """The measurement log's delivery event names its stages; a stage inside
+    another counts once, and the stages add up to the attempt. A clock of
+    the test's own: what is checked is what was measured, not how long the
+    machine took."""
+    from backend import ultralog
+
+    row = msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent="cc-bbbb0002", text="body")
+    events: list[dict[str, Any]] = []
+    now = [1000.0]
+
+    def wait(seconds: float) -> None:
+        now[0] += seconds
+    monkeypatch.setattr(time, "perf_counter", lambda: now[0])
+    monkeypatch.setattr(ultralog, "enabled", lambda: True)
+    monkeypatch.setattr(ultralog, "emit", lambda kind, **fields: events.append({"kind": kind, **fields}))
+    monkeypatch.setattr(termlib, "startup_for_agent", lambda *_: (wait(0.02), False)[1])
+
+    def in_pane(root, msg_id):
+        with msgdeliver._stage("check"):
+            wait(0.03)
+            with msgdeliver._stage("tmux"):
+                wait(0.01)
+        wait(0.005)          # inside the attempt, in no stage
+        return False, msgdeliver.WHY_NO_TERMINAL
+    monkeypatch.setattr(msgdeliver, "try_terminal", in_pane)
+    msgdeliver.try_delivery(tmp_path, row["id"])
+    (event,) = [e for e in events if e["kind"] == "delivery"]
+    stages = event["stages"]
+    assert stages["startup"] == pytest.approx(20) and stages["check"] == pytest.approx(30)
+    assert stages["tmux"] == pytest.approx(10) and stages["other"] == pytest.approx(5)
+    assert "ledger" in stages
+    assert sum(stages.values()) == pytest.approx(event["ms"]) and event["ms"] == pytest.approx(65)
+    # Outside a measured attempt a stage records nothing.
+    with msgdeliver._stage("check"):
+        pass
+    assert getattr(msgdeliver._stages, "record", None) is None
+
+
+def test_a_delivery_attempt_splits_the_ledger_into_lock_read_and_write(tmp_path, monkeypatch):
+    """Inside the ledger stage: waiting for its lock, reading it and writing
+    it back are stages of their own, each counted once."""
+    from backend import ultralog
+
+    row = msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent="cc-bbbb0002", text="body")
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(ultralog, "enabled", lambda: True)
+    monkeypatch.setattr(ultralog, "emit", lambda kind, **fields: events.append({"kind": kind, **fields}))
+    monkeypatch.setattr(termlib, "startup_for_agent", lambda *_: False)
+
+    def in_pane(root, msg_id):
+        with msgdeliver._stage("ledger"), msgledger.editing(root) as rows:
+            rows[0]["wait_reason"] = "busy"
+        return False, msgdeliver.WHY_NO_TERMINAL
+    monkeypatch.setattr(msgdeliver, "try_terminal", in_pane)
+    msgdeliver.try_delivery(tmp_path, row["id"])
+    (event,) = [e for e in events if e["kind"] == "delivery"]
+    stages = event["stages"]
+    assert {"ledger_lock", "ledger_read", "ledger_write"} <= set(stages)
+    assert all(v >= 0 for v in stages.values())
+    assert sum(stages.values()) == pytest.approx(event["ms"], abs=1)
+    # Outside a measured attempt (a hook, the MCP server) nothing is recorded.
+    with msgledger.editing(tmp_path) as rows:
+        rows[0]["wait_reason"] = ""
+    assert getattr(msgdeliver._stages, "record", None) is None
+
+
+class _PaneDelivery:
+    """A real ledger, a pane that is free, tmux and the paste observed."""
+
+    SID = "t0000aaaa"
+    PANE = {"id": "%1", "session": "$1", "pid": "1", "fg": "claude", "clients": ""}
+
+    def __init__(self, root: Path, monkeypatch: Any):
+        self.root = root
+        self.steps: list[str] = []
+        self.row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="body")
+        real_write = msgledger._write_rows
+
+        def write(path, rows):
+            mine = next(r for r in rows if r["id"] == self.row["id"])
+            self.steps.append(f"write:{mine['terminal_state'] or mine['delivered_via'] or '-'}")
+            real_write(path, rows)
+
+        def tmux(_root, op, *args, **_kw):
+            self.steps.append(op)
+            return subprocess.CompletedProcess([op], 1 if op == self.fail_op else 0, "", "")
+
+        def submit(_root, sid, pinned, agent, buf):
+            self.steps.append(f"paste:{self.state()}")
+            return self.submit_result()
+        self.fail_op = ""
+        self.submit_result: Any = lambda: (True, "")
+        monkeypatch.setattr(msgledger, "_write_rows", write)
+        monkeypatch.setattr(termlib, "tmux", tmux)
+        monkeypatch.setattr(msgdeliver, "_check", lambda *_, **__: (self.SID, self.PANE, ""))
+        monkeypatch.setattr(msgdeliver, "_submit_checked", submit)
+
+    def state(self) -> str:
+        row = msgledger.find(self.root, self.row["id"])
+        return row["terminal_state"] or row["delivered_via"] or "-"
+
+    def attempt(self) -> tuple[bool, str]:
+        return msgdeliver._try_in_pane(self.root, self.SID, self.row["id"])
+
+
+def test_a_terminal_send_writes_the_ledger_twice_and_marks_it_unsafe_before_the_paste(tmp_path, monkeypatch):
+    d = _PaneDelivery(tmp_path, monkeypatch)
+    assert d.attempt() == (True, "")
+    # The text into a tmux buffer (no input reaches the pane), one write that
+    # claims the message and marks a resend unsafe, the paste, the delivery.
+    assert d.steps == ["load-buffer", "write:sending", "paste:sending", "write:terminal"]
+    assert msgledger.find(tmp_path, d.row["id"])["delivered_via"] == "terminal"
+
+
+def test_a_send_cut_off_after_the_claim_is_never_typed_twice(tmp_path, monkeypatch):
+    d = _PaneDelivery(tmp_path, monkeypatch)
+
+    def die():
+        raise KeyboardInterrupt  # the server stops while the paste is under way
+    d.submit_result = die
+    with pytest.raises(KeyboardInterrupt):
+        d.attempt()
+    assert d.state() == "sending"
+    d.steps.clear()
+    d.submit_result = lambda: (True, "")
+    assert d.attempt()[0] is False
+    assert not [s for s in d.steps if s.startswith("paste")], "a possibly typed message was typed again"
+    assert d.state() == "uncertain"
+
+
+def test_a_send_cut_off_before_the_claim_leaves_the_message_to_retry(tmp_path, monkeypatch):
+    d = _PaneDelivery(tmp_path, monkeypatch)
+    real_claim = msgledger.claim_terminal
+
+    def die(*_a, **_k):
+        raise KeyboardInterrupt  # the server stops right after loading the buffer
+    monkeypatch.setattr(msgledger, "claim_terminal", die)
+    with pytest.raises(KeyboardInterrupt):
+        d.attempt()
+    assert d.state() == "-" and not [s for s in d.steps if s.startswith("write")]
+    monkeypatch.setattr(msgledger, "claim_terminal", real_claim)
+    d.steps.clear()
+    assert d.attempt() == (True, "")
+    assert d.steps == ["load-buffer", "write:sending", "paste:sending", "write:terminal"]
+
+
+def test_a_buffer_that_cannot_be_loaded_writes_nothing(tmp_path, monkeypatch):
+    d = _PaneDelivery(tmp_path, monkeypatch)
+    d.fail_op = "load-buffer"
+    ok, _why = d.attempt()
+    assert ok is False and d.steps == ["load-buffer"] and d.state() == "-"
+
+
+def test_a_refused_paste_returns_the_claim_for_a_retry(tmp_path, monkeypatch):
+    d = _PaneDelivery(tmp_path, monkeypatch)
+    d.submit_result = lambda: (False, "the input line changed")
+    assert d.attempt() == (False, "the input line changed")
+    assert d.steps == ["load-buffer", "write:sending", "paste:sending", "write:-", "delete-buffer"]
+    assert d.state() == "-" and msgledger.retryable(msgledger.find(tmp_path, d.row["id"]))
+
+
+def test_a_recipient_failing_the_same_way_is_retried_at_most_every_backoff(tmp_path, monkeypatch):
+    """Five rounds in a row with the same reason: the loop then tries that
+    recipient once per BACKOFF_SECONDS; a success, another reason or a
+    message typed when sent restores the usual rhythm. Other recipients
+    are not held back."""
+    from backend import draftdelivery
+
+    msgdeliver._backoff.clear()
+    stuck, other = "cc-bbbb0002", "cc-cccc0003"
+    for text in ("one", "two"):
+        msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent=stuck, text=text)
+    msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent=other, text="three")
+    by_id = {r["id"]: r["to_agent"] for r in msgledger.read_rows(tmp_path)}
+    calls: list[str] = []
+    answer = {stuck: (False, msgdeliver.WHY_FOREIGN), other: (False, msgdeliver.WHY_FOREIGN)}
+    monkeypatch.setattr(draftdelivery, "awaiting_automatic_restore", lambda *_: [])
+    monkeypatch.setattr(msgdeliver, "try_delivery",
+                        lambda root, msg_id: calls.append(by_id[msg_id]) or answer[by_id[msg_id]])
+    clock = [1000.0]
+    monkeypatch.setattr(msgdeliver.time, "monotonic", lambda: clock[0])
+
+    def round_at(t: float) -> list[str]:
+        clock[0] = 1000.0 + t
+        calls.clear()
+        msgdeliver.retry_waiting(tmp_path)
+        return sorted(calls)
+
+    for n in range(msgdeliver.BACKOFF_AFTER):
+        assert round_at(3 * n) == [stuck, stuck, other]
+    # After five failing rounds both recipients are held back, each on its own.
+    assert round_at(15) == []
+    assert round_at(12 + msgdeliver.BACKOFF_SECONDS - 1) == []
+    assert round_at(12 + msgdeliver.BACKOFF_SECONDS) == [stuck, stuck, other]
+    assert round_at(12 + msgdeliver.BACKOFF_SECONDS + 3) == []
+    # Another reason starts the count again.
+    answer[stuck] = (False, msgdeliver.WHY_NO_TERMINAL)
+    assert round_at(12 + 2 * msgdeliver.BACKOFF_SECONDS) == [stuck, stuck, other]
+    assert round_at(12 + 2 * msgdeliver.BACKOFF_SECONDS + 3) == [stuck, stuck]
+    # A success restores the rhythm at once.
+    answer[stuck] = (True, "")
+    assert round_at(12 + 2 * msgdeliver.BACKOFF_SECONDS + 6) == [stuck, stuck]
+    assert round_at(12 + 2 * msgdeliver.BACKOFF_SECONDS + 9) == [stuck, stuck]
+    # A message typed when it was sent ends the hold too.
+    msgdeliver.clear_backoff(tmp_path, other)
+    assert other in round_at(12 + 2 * msgdeliver.BACKOFF_SECONDS + 12)
+    msgdeliver._backoff.clear()
+
+
+def test_an_old_failure_streak_does_not_hold_back_a_new_message(tmp_path, monkeypatch):
+    """A streak counted on messages that later went another way (a Stop
+    hook) does not hold back the next message: it gets the full five rounds."""
+    clock = [1000.0]
+    monkeypatch.setattr(msgdeliver.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(msgdeliver, "_backoff", {})
+    monkeypatch.setattr(msgdeliver, "_last_seen", {})
+    monkeypatch.setattr(msgdeliver.draftdelivery, "awaiting_automatic_restore", lambda *_: [])
+    tries = []
+    outcome = [(False, msgdeliver.WHY_WORKING)]
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda root, mid: (tries.append(mid), outcome[0])[1])
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="one")
+    for _ in range(6):
+        msgdeliver.retry_waiting(tmp_path)
+        clock[0] += 3
+    # The message reaches the chat another way (its Stop hook): the loop never sees a success.
+    with msgledger.editing(tmp_path) as rows:
+        for r in rows:
+            r["delivered_via"] = "stop"
+    clock[0] += 3600
+    msgdeliver.retry_waiting(tmp_path)
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="two")
+    tries.clear()
+    for _ in range(5):
+        msgdeliver.retry_waiting(tmp_path)
+        clock[0] += 3
+    assert len(tries) == 5
+
+
+def test_clearing_an_old_streak_keeps_the_ledger_snapshot_key(tmp_path, monkeypatch):
+    """Dropping a stale back-off entry must not change the key the round
+    stores its ledger snapshot under: the next quiet round is skipped."""
+    monkeypatch.setattr(msgdeliver, "_backoff", {(str(tmp_path), "cc-gone0003"): msgdeliver._Backoff("unsafe", 5, 0.0)})
+    monkeypatch.setattr(msgdeliver, "_last_seen", {})
+    monkeypatch.setattr(msgdeliver.draftdelivery, "awaiting_automatic_restore", lambda *_: [])
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda root, mid: (True, ""))
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="one")
+    msgdeliver.retry_waiting(tmp_path)
+    assert set(msgdeliver._last_seen) == {str(msgledger.ledger_path(tmp_path))}
+
+
+@pytest.mark.parametrize("why", [msgdeliver.WHY_INPUT, msgdeliver.WHY_COPY_MODE, msgdeliver.WHY_UNREADABLE_INPUT])
+def test_a_line_the_person_clears_never_holds_a_message_back(tmp_path, monkeypatch, why):
+    """A half-typed line, copy mode or an open menu: tried every round
+    however long it lasts, so the message goes in at the next round once the
+    person clears it."""
+    from backend import draftdelivery
+
+    monkeypatch.setattr(msgdeliver, "_backoff", {})
+    msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent="cc-bbbb0002", text="one")
+    tries: list[int] = []
+    monkeypatch.setattr(draftdelivery, "awaiting_automatic_restore", lambda *_: [])
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda *_: (tries.append(1), (False, why))[1])
+    clock = [1000.0]
+    monkeypatch.setattr(msgdeliver.time, "monotonic", lambda: clock[0])
+    for _ in range(3 * msgdeliver.BACKOFF_AFTER):
+        msgdeliver.retry_waiting(tmp_path)
+        clock[0] += 3
+    assert len(tries) == 3 * msgdeliver.BACKOFF_AFTER
+
+
+def test_the_back_off_says_when_it_holds_a_recipient_and_how_long_it_held(tmp_path, monkeypatch):
+    """The measurement log: one «hold» when a run starts holding a recipient
+    back, one «release» with the time held when it ends (sent, another
+    reason, a reason the person clears, nothing waiting); and the delivery
+    event names the recipient."""
+    from backend import draftdelivery, ultralog
+
+    msgdeliver._backoff.clear()
+    stuck = "cc-bbbb0002"
+    row = msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent=stuck, text="one")
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(ultralog, "emit", lambda kind, **f: events.append({"kind": kind, **f}))
+    monkeypatch.setattr(draftdelivery, "awaiting_automatic_restore", lambda *_: [])
+    answer = [(False, msgdeliver.WHY_FOREIGN)]
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda root, msg_id: answer[0])
+    clock = [1000.0]
+    monkeypatch.setattr(msgdeliver.time, "monotonic", lambda: clock[0])
+
+    def round_at(t: float) -> None:
+        clock[0] = 1000.0 + t
+        msgdeliver.retry_waiting(tmp_path)
+
+    def backoff() -> list[dict[str, Any]]:
+        return [e for e in events if e["kind"] == "backoff"]
+
+    for n in range(msgdeliver.BACKOFF_AFTER - 1):
+        round_at(3 * n)
+    assert backoff() == []
+    round_at(12)
+    assert backoff() == [{"kind": "backoff", "event": "hold", "agent": stuck, "reason": "unsafe",
+                          "fails": msgdeliver.BACKOFF_AFTER, "next_in_s": msgdeliver.BACKOFF_SECONDS}]
+    round_at(15)                                   # held: no try, no second «hold»
+    round_at(12 + msgdeliver.BACKOFF_SECONDS)      # tried again, still failing
+    assert [e["event"] for e in backoff()] == ["hold"]
+    answer[0] = (True, "")
+    round_at(12 + msgdeliver.BACKOFF_SECONDS + 3)  # held: not tried, nothing ends yet
+    assert [e["event"] for e in backoff()] == ["hold"]
+    round_at(12 + 2 * msgdeliver.BACKOFF_SECONDS)  # tried, typed
+    release = backoff()[-1]
+    assert release["event"] == "release" and release["why"] == "sent"
+    assert release["held_s"] == pytest.approx(2 * msgdeliver.BACKOFF_SECONDS)
+    # A run that never held anything ends silently.
+    events.clear()
+    answer[0] = (False, msgdeliver.WHY_FOREIGN)
+    with msgledger.editing(tmp_path) as rows:
+        rows[0]["delivered_via"] = ""
+    round_at(200)
+    answer[0] = (False, msgdeliver.WHY_INPUT)      # the person's draft: ends the run
+    round_at(203)
+    assert backoff() == []
+    # The delivery event names the recipient.
+    monkeypatch.undo()
+    events.clear()
+    monkeypatch.setattr(ultralog, "enabled", lambda: True)
+    monkeypatch.setattr(ultralog, "emit", lambda kind, **f: events.append({"kind": kind, **f}))
+    monkeypatch.setattr(termlib, "startup_for_agent", lambda *_: False)
+    monkeypatch.setattr(msgdeliver, "try_terminal", lambda root, msg_id: (False, msgdeliver.WHY_NO_TERMINAL))
+    msgdeliver.try_delivery(tmp_path, row["id"])
+    (delivery,) = [e for e in events if e["kind"] == "delivery"]
+    assert delivery["agent"] == stuck
+
+
+def test_a_held_recipient_with_nothing_waiting_any_more_is_released_in_the_log(tmp_path, monkeypatch):
+    from backend import draftdelivery, ultralog
+
+    msgdeliver._backoff.clear()
+    msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent="cc-bbbb0002", text="one")
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(ultralog, "emit", lambda kind, **f: events.append({"kind": kind, **f}))
+    monkeypatch.setattr(draftdelivery, "awaiting_automatic_restore", lambda *_: [])
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda root, msg_id: (False, msgdeliver.WHY_FOREIGN))
+    clock = [1000.0]
+    monkeypatch.setattr(msgdeliver.time, "monotonic", lambda: clock[0])
+    for n in range(msgdeliver.BACKOFF_AFTER):
+        clock[0] = 1000.0 + 3 * n
+        msgdeliver.retry_waiting(tmp_path)
+    msgledger.inbox(tmp_path, "cc-bbbb0002")       # the message goes another way
+    clock[0] = 1100.0
+    msgdeliver.retry_waiting(tmp_path)
+    release = [e for e in events if e["kind"] == "backoff"][-1]
+    assert release["event"] == "release" and release["why"] == "nothing waiting"
+    assert release["held_s"] == pytest.approx(1100.0 - 1012.0)
+
+
+@pytest.mark.parametrize("failures", range(1, msgdeliver.BACKOFF_AFTER))
+def test_a_run_that_held_nobody_ends_without_a_log_event(tmp_path, monkeypatch, failures):
+    """One to four failures, then a success: the back-off never held the
+    recipient, so the measurement log gets no «backoff» event at all."""
+    from backend import draftdelivery, ultralog
+
+    msgdeliver._backoff.clear()
+    msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent="cc-bbbb0002", text="one")
+    events: list[dict[str, Any]] = []
+    monkeypatch.setattr(ultralog, "emit", lambda kind, **f: events.append({"kind": kind, **f}))
+    monkeypatch.setattr(draftdelivery, "awaiting_automatic_restore", lambda *_: [])
+    answer = [(False, msgdeliver.WHY_FOREIGN)]
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda root, msg_id: answer[0])
+    clock = [1000.0]
+    monkeypatch.setattr(msgdeliver.time, "monotonic", lambda: clock[0])
+    for n in range(failures):
+        clock[0] = 1000.0 + 3 * n
+        msgdeliver.retry_waiting(tmp_path)
+    assert (str(tmp_path), "cc-bbbb0002") in msgdeliver._backoff, "the run did not start: nothing tested"
+    answer[0] = (True, "")
+    clock[0] = 1000.0 + 3 * failures
+    msgdeliver.retry_waiting(tmp_path)
+    assert (str(tmp_path), "cc-bbbb0002") not in msgdeliver._backoff
+    assert [e for e in events if e["kind"] == "backoff"] == []

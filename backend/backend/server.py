@@ -32,6 +32,7 @@ import json
 import logging
 import os
 import re
+import sys
 import threading
 import time
 import urllib.parse
@@ -259,6 +260,42 @@ def _watch_commands(store: ViewStore) -> Callable[[], None] | None:
     return sync
 
 
+def _open_store(root: Path) -> ViewStore:
+    """The store for a data root. Its catalogue is loaded from disk when no
+    source file moved since that version was written (disk_catalogue.load),
+    and a full build then parses the chats in the background, so later
+    builds read only what moved; otherwise it is built from the files before
+    the first answer, as before. Never from disk for the repository's
+    fixtures."""
+    from . import disk_catalogue
+
+    store = ViewStore(data_root=root, build=False)
+    if root.resolve() != FIXTURES.resolve() and disk_catalogue.load(store):
+        disk_catalogue.warm_in_background(store)
+    else:
+        store.rebuild()
+    return store
+
+
+def _start_disk_catalogue(store: ViewStore) -> None:
+    """The catalogue on disk (disk_catalogue.py): the writer, for a store
+    the server watches; never for the repository's fixtures."""
+    from .disk_catalogue import DiskCatalogue
+
+    if store.data_root.resolve() == FIXTURES.resolve():
+        return
+    writer = DiskCatalogue(store)
+    if writer.start():
+        store.disk_catalogue = writer
+        writer.wake()
+
+
+def _stop_disk_catalogue(store: ViewStore) -> None:
+    writer, store.disk_catalogue = store.disk_catalogue, None
+    if writer is not None:
+        writer.stop()
+
+
 def _start_watchers(
     root: Path, store: ViewStore, on_change: Callable[[], None] | None = None,
 ) -> list[Watcher]:
@@ -270,7 +307,8 @@ def _start_watchers(
     two or three rebuilds — and the debounce coalesces the rest.
     """
     (root / "snapshots").mkdir(parents=True, exist_ok=True)
-    watchers = [Watcher(root, on_change=on_change or store.rebuild, recursive=True)]
+    watchers = [Watcher(root, on_change=on_change or (lambda: store.rebuild(partial_ok=True)), recursive=True,
+                        on_event=getattr(store, "note_watch_event", None))]
     for w in watchers:
         w.start()
     if on_change is not None:
@@ -353,6 +391,23 @@ async def _trim_loop(app: FastAPI) -> None:
             log.exception("memory not given back")
 
 
+#: How often the server asks whether a full walk of the data root is due
+#: (ViewStore.FULL_WALK_EVERY_S): builds the watcher starts read only the
+#: chats they were told about, and this walk catches a change nobody told.
+FULL_WALK_TICK_SECONDS = 15.0
+
+
+async def _full_walk_loop(app: FastAPI) -> None:
+    while True:
+        await asyncio.sleep(FULL_WALK_TICK_SECONDS)
+        store = app.state.store
+        try:
+            if store.full_walk_due():
+                await asyncio.to_thread(store.rebuild)
+        except Exception:
+            log.exception("full walk of the data root failed")
+
+
 #: How often a message that waits is tried in its chat's terminal again.
 MESSAGE_TICK_SECONDS = 3.0
 
@@ -370,6 +425,28 @@ async def _message_loop(app: FastAPI) -> None:
             raise
         except Exception:  # noqa: BLE001 — one failed round must not end the loop
             log.exception("waiting messages not tried")
+
+
+#: The message archive (msgarchive.move): a minute after start, then daily.
+ARCHIVE_FIRST_SECONDS = 60.0
+ARCHIVE_EVERY_SECONDS = 24 * 3600.0
+
+
+async def _archive_loop(app: FastAPI) -> None:
+    """Move old messages between agents out of the working ledger, off the
+    request path. A failed round keeps everything where it was."""
+    from . import msgarchive
+
+    await asyncio.sleep(ARCHIVE_FIRST_SECONDS)
+    while True:
+        try:
+            if msgarchive.AUTOMATIC:
+                await asyncio.to_thread(msgarchive.move, app.state.store.data_root)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — the ledger stays as it was; the next day tries again
+            log.exception("message archive not moved")
+        await asyncio.sleep(ARCHIVE_EVERY_SECONDS)
 
 
 PING_TICK_SECONDS = 60.0
@@ -1145,7 +1222,7 @@ def create_app(
                          got["changed"], got["rows"], got["backup"])
         except (OSError, RuntimeError, ValueError, DamagedFile) as exc:
             log.warning("time entry migration skipped: %s", exc)
-    store = ViewStore(data_root=root)
+    store = _open_store(root)
     from .tasklib import migrate_legacy_board_lanes
     if root.resolve() != FIXTURES.resolve():
         try:
@@ -1214,7 +1291,11 @@ def create_app(
         # An embedded Uvicorn may configure its handlers after app import.
         logbook.protect_uvicorn_logs()
         data_root = app.state.store.data_root
-        ultralog.configure(bool(app_settings.load(data_root)[ultralog.KEY]), data_root=data_root)
+        start_settings = app_settings.load(data_root)
+        ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
+        # Terminals kept by tmux from before this start wear the scheme in force now.
+        from . import termlib
+        termlib.apply_scheme_at_start(data_root, start_settings)
         background_stop = asyncio.Event()
         git_warm_stop = threading.Event()
         git_warm_done = threading.Event()
@@ -1231,15 +1312,18 @@ def create_app(
             app.state.watchers = _start_watchers(
                 app.state.settings.data_root, app.state.store, _watch_commands(app.state.store)
             )
+            _start_disk_catalogue(app.state.store)
             app.state.backup_task = asyncio.create_task(_backup_loop(app))
             app.state.memory_task = asyncio.create_task(_memory_loop(app))
             # Freed heap pages go back to the system once the rebuilds stop
             # (memtrim.py; Linux with glibc only).
             app.state.trim_task = asyncio.create_task(_trim_loop(app))
+            app.state.walk_task = asyncio.create_task(_full_walk_loop(app))
             # Messages between agents that wait for their chat's terminal
             # (msgdeliver.py): tried again every few seconds.
             app.state.message_task = asyncio.create_task(_message_loop(app))
             app.state.ping_task = asyncio.create_task(_ping_loop(app))
+            app.state.archive_task = asyncio.create_task(_archive_loop(app))
             resurface_task = asyncio.create_task(_resurface_loop(app, background_stop))
             usage_units_task = asyncio.create_task(_usage_units_loop(app, background_stop))
             # The system monitor samples the machine in the background; it
@@ -1316,10 +1400,12 @@ def create_app(
             await app.state.terminal_hub.finish_opened()
             app.state.close_terminals()
             held = getattr(app.state, "root_lock", None)
+            _stop_disk_catalogue(app.state.store)
             if held is not None:
                 held.close()
                 app.state.root_lock = None
-            for name in ("backup_task", "memory_task", "trim_task", "message_task", "ping_task"):
+            for name in ("backup_task", "memory_task", "trim_task", "message_task", "ping_task", "archive_task",
+                         "walk_task"):
                 task = getattr(app.state, name, None)
                 if task is not None:
                     task.cancel()
@@ -1476,7 +1562,7 @@ def create_app(
             app.state.root_lock = held
             if old is not None:
                 old.close()
-        new_store = ViewStore(data_root=new_root)
+        new_store = _open_store(new_root)
         if new_root.resolve() != FIXTURES.resolve():
             try:
                 migrate_legacy_board_lanes(new_store)
@@ -1486,6 +1572,7 @@ def create_app(
         app.state.profile_requests = bool(cfg[request_profile.KEY])
         ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
         app.state.tab_rhythm.reset(new_store)
+        _stop_disk_catalogue(app.state.store)
         app.state.store = new_store
         app.state.settings = dataclasses.replace(
             app.state.settings, data_root=new_root
@@ -1493,6 +1580,8 @@ def create_app(
         app.state.watchers = (
             _start_watchers(new_root, new_store, _watch_commands(new_store)) if watch else []
         )
+        if watch:
+            _start_disk_catalogue(new_store)
         # A root switched into at runtime gets what a root started on gets,
         # in create_app's order: its example entries, then the skills
         # Slightly Parallel ships with — now, not at the next restart.
@@ -1686,9 +1775,17 @@ PAGE_HEADERS = {
 }
 
 
+def _served_dist() -> Path:
+    """The built frontend this server serves: its checkout's frontend/dist, or
+    the folder SP_FRONTEND_DIST names — an e2e run's own build, which a
+    `vite build` in the checkout does not rewrite under the running suite."""
+    given = (os.environ.get("SP_FRONTEND_DIST") or "").strip()
+    return Path(given).expanduser().resolve() if given else _REPO_ROOT / "frontend" / "dist"
+
+
 def _mount_frontend(app: FastAPI) -> None:
     """Serve the production frontend build when present (SPA fallback)."""
-    frontend_dist = _REPO_ROOT / "frontend" / "dist"
+    frontend_dist = _served_dist()
     dev_ui = (os.environ.get("SP_UI_DEV") or "").strip().rstrip("/")
     if dev_ui:
         # The hot-reload start (sp.py with no --prod): the UI lives on the
@@ -1760,11 +1857,33 @@ def _mount_frontend(app: FastAPI) -> None:
 # must not settle on the default data folder and write into it.
 _app: FastAPI | None = None
 
+# How often a thread that runs Python hands the interpreter over. A thread
+# coming back from a file read or a process listing waits for its turn; at
+# Python's default of 5 ms, a rebuild that stats ~29 000 files while one
+# request runs Python took 46 s instead of 0.3 s, and every file-reading
+# request waited the same way (measured 6 Dec, tk_dbee23ec). Set for the
+# server process only, where it starts, and only where it was measured:
+# Linux. macOS and Windows keep Python's default (tk_5db912fd: Windows CI
+# lost its server after a data folder switch with 0.5 ms). SP_SWITCH_INTERVAL_S
+# is a measuring aid, not a setting, and wins on every system.
+SERVER_SWITCH_INTERVAL_S = 0.0005
+PYTHON_SWITCH_INTERVAL_S = 0.005
+
+
+def _server_switch_interval() -> float:
+    default = SERVER_SWITCH_INTERVAL_S if sys.platform.startswith("linux") else PYTHON_SWITCH_INTERVAL_S
+    try:
+        wanted = float(os.environ.get("SP_SWITCH_INTERVAL_S") or default)
+    except ValueError:
+        wanted = default
+    return wanted if 0 < wanted <= 1 else default
+
 
 def __getattr__(name: str) -> Any:
     if name == "app":
         global _app
         if _app is None:
+            sys.setswitchinterval(_server_switch_interval())
             sandbox = os.environ.get("SP_SANDBOX") == "1"
             _app = create_app(autoinstall_skills=not sandbox, run_monitor=not sandbox)
         return _app

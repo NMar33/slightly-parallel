@@ -122,7 +122,8 @@ class Lock:
 original_rebuild = db.ViewStore.rebuild
 
 
-def rebuild(self):
+def rebuild(self, **kwargs):
+    # Keyword arguments pass through (ViewStore.rebuild's partial_ok).
     if not isinstance(self._lock, Lock):
         self._lock = Lock(self._lock, "view")
         self.source_files_lock = Lock(self.source_files_lock, "source")
@@ -138,7 +139,7 @@ def rebuild(self):
                 waited("build_condition", "rebuild", start, clock())
 
         self._build_cv.wait = timed_wait
-    return original_rebuild(self)
+    return original_rebuild(self, **kwargs)
 
 
 db.ViewStore.rebuild = rebuild

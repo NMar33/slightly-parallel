@@ -126,9 +126,12 @@ export const SCHEMES: Scheme[] = [
   },
 ]
 
-/** The colours as they were: nothing changes until the operator picks. */
-export const DEFAULT_SCHEME = 'sp-now'
+/** The skin's own colours, as the terminal was before the schemes: it sets no tokens. */
+export const PLAIN_SCHEME = 'sp-now'
+/** Until the operator picks, and until the settings load: the server's defaults (app_settings.py; a test checks). */
+export const DEFAULT_SCHEME = 'sp-graphite'
 export type SchemeScope = 'terminal' | 'window'
+export const DEFAULT_SCOPE: SchemeScope = 'window'
 
 export const isSchemeId = (id: unknown): id is string => typeof id === 'string' && SCHEMES.some((s) => s.id === id)
 export const schemeOf = (id: unknown): Scheme => SCHEMES.find((s) => s.id === id) ?? SCHEMES[0]!
@@ -204,7 +207,7 @@ export function xtermTheme(s: Scheme, accent = ''): XtermTheme {
  * the right-click menu. sp-now gives none: the skin's own stay.
  */
 export function termTokens(s: Scheme): Record<string, string> {
-  if (s.id === DEFAULT_SCHEME) return {}
+  if (s.id === PLAIN_SCHEME) return {}
   return {
     '--term-ground': s.bg, '--term-bar': s.surface, '--term-text': s.fg,
     '--term-soft': readable(mix(s.fg, s.bg, 0.85), [s.surface, s.bg]), '--term-muted': readable(dimOf(s), [s.surface, s.bg]),
@@ -213,7 +216,7 @@ export function termTokens(s: Scheme): Record<string, string> {
 
 /** The tokens of the terminal window (the .aq root at /term) for its terminal and its tab in front. */
 export function windowTermVars(s: Scheme): Record<string, string> {
-  if (s.id === DEFAULT_SCHEME) return {}
+  if (s.id === PLAIN_SCHEME) return {}
   return {
     ...termTokens(s),
     '--aq-term-bg': s.bg, '--aq-term-fg': s.fg, '--aq-term-dim': dimOf(s), '--aq-term-you': s.surface,

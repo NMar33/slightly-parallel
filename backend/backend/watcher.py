@@ -113,8 +113,11 @@ class DebouncedHandler(FileSystemEventHandler):
     """Fires ``on_change`` once, ``delay_ms`` after the last event."""
 
     def __init__(self, on_change: Callable[[], None], delay_ms: int = CHANGE_DEBOUNCE_MS,
-                 root: Path | str | None = None):
+                 root: Path | str | None = None, on_event: Callable[..., None] | None = None):
         super().__init__()
+        # Told each change it schedules a callback for: the file's path, or a
+        # folder's path with folder=<event type> (ViewStore.note_watch_event).
+        self._on_event = on_event
         # The watched folder: the filters below read the path inside it. The
         # data root itself may sit under a dot folder (~/.slightly-parallel
         # is the default) or one named like an ignored folder.
@@ -257,16 +260,35 @@ class DebouncedHandler(FileSystemEventHandler):
                 return
             # Directory events are useful (new project folder) — pass them,
             # unless they are inside a folder we deliberately ignore.
-            if not self._ignored(self._inside(event.src_path, self._root), self._root):
+            parts = self._inside(event.src_path, self._root)
+            if not self._ignored(parts, self._root):
+                self._tell(os.fsdecode(event.src_path), folder=event.event_type)
                 self._schedule()
             return
         self._chat_meta_changed(event)
         # An atomic write renames a dot-prefixed temp file into place: the
         # move's source is noise, where it lands is the write.
+        dest = (getattr(event, "dest_path", "") or "") if event.event_type == "moved" else ""
         if self._relevant(event.src_path, self._root):
+            self._tell(os.fsdecode(event.src_path))
+            if dest and self._relevant(dest, self._root):
+                self._tell(os.fsdecode(dest))
             self._schedule()
-        elif event.event_type == "moved" and self._relevant(getattr(event, "dest_path", "") or "", self._root):
+        elif dest and self._relevant(dest, self._root):
+            self._tell(os.fsdecode(dest))
             self._schedule()
+
+    def _tell(self, path: str | None, folder: str | None = None) -> None:
+        """Pass a change on (ViewStore.note_watch_event): a file's path, or
+        a folder's path with what happened to it."""
+        if self._on_event is not None:
+            try:
+                if folder is None:
+                    self._on_event(path)
+                else:
+                    self._on_event(path, folder=folder)
+            except Exception:  # noqa: BLE001 — never let it crash the observer thread
+                log.exception("watcher on_event failed")
 
 
 #: The events ``on_any_event`` acts on (``DebouncedHandler.CHANGES``), as the
@@ -312,10 +334,11 @@ class Watcher:
         on_change: Callable[[], None],
         delay_ms: int = CHANGE_DEBOUNCE_MS,
         recursive: bool = True,
+        on_event: Callable[..., None] | None = None,
     ):
         self.path = Path(path)
         self.recursive = recursive
-        self._handler = DebouncedHandler(on_change, delay_ms=delay_ms, root=self.path)
+        self._handler = DebouncedHandler(on_change, delay_ms=delay_ms, root=self.path, on_event=on_event)
         self._observer: BaseObserver | None = None
 
     def start(self) -> None:

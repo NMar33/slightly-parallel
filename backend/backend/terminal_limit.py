@@ -50,7 +50,11 @@ def _ps_parents() -> dict[int, int] | None:
     Python (a view rebuild) every one of them waits to get it back. With 520
     processes that took 6.6 s instead of 16 ms, the whole of a slow terminal
     list. One child process waits for the GIL a few times instead.
-    macOS and Windows read the table in one C call: they keep psutil.
+    Windows reads the table in one C call (psutil 7.2.2: _pswindows.ppid_map
+    = cext.ppid_map). macOS has no such call: psutil asks each process for
+    its parent, one C call per process (__init__._ppid_map's fallback);
+    whether that waits for the GIL like Linux is not measured, so macOS and
+    Windows keep psutil (tk_5db912fd).
     """
     try:
         child = subprocess.Popen(["ps", "-A", "-o", "pid=", "-o", "ppid="], stdin=subprocess.DEVNULL,

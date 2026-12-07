@@ -38,7 +38,9 @@ SLOW_REBUILD_MS = 2000
 
 STARTED_AT = time.time()
 EXTRA_FIELDS = ("method", "path", "status", "ms", "etag", "client", "why",
-                "rss_mb", "peak_mb", "threads", "open_files", "profile", "python_threads", "child_processes", "asyncio_tasks", "growing")
+                "rss_mb", "peak_mb", "threads", "open_files", "profile", "python_threads", "child_processes", "asyncio_tasks", "growing",
+                # «views rebuilt»: whether the build walked every file or only the chats it was told about.
+                "walk")
 
 _ID = re.compile(r"/(?:[a-z]{2,3}_[0-9a-f]{6,}|cc-[0-9a-f]{6,}|ses_[0-9a-f]{6,})(?=/|$)")
 

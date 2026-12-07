@@ -336,7 +336,61 @@ test('first open shows loading, and returning to Terminal before it finishes kee
   }
 })
 
-test('a failed first Dashboard load retries in the same view and delivers its queued record once', async ({ server }) => {
+const DASHBOARD_STATE_TIMEOUT_MS = 5000
+
+/**
+ * The Dashboard page as it stood when the queued record's window did not
+ * open, for the failure's attachment. On Windows (run 47473867638) the page
+ * was at «/» showing «Loading tasks» ten seconds after its load, and the
+ * trace of an Electron page holds none of its requests: whether the task list
+ * was asked for, answered or still on its way could not be told.
+ */
+function watchDashboard(dash: Page) {
+  const trouble: string[] = []
+  const asked = new Map<object, { path: string; at: number }>()
+  const origin = Date.now()
+  const api = (url: string) => { const at = url.indexOf('/api/'); return at < 0 ? '' : url.slice(at) }
+  dash.on('pageerror', (error) => trouble.push(`uncaught: ${error.stack ?? error.message}`))
+  dash.on('console', (message) => { if (message.type() === 'error') trouble.push(`console.error: ${message.text()}`) })
+  dash.on('crash', () => trouble.push('the renderer process crashed'))
+  dash.on('request', (request) => { const path = api(request.url()); if (path) asked.set(request, { path, at: Date.now() - origin }) })
+  dash.on('requestfinished', (request) => { asked.delete(request) })
+  dash.on('requestfailed', (request) => {
+    const path = api(request.url())
+    if (path) trouble.push(`request failed: ${path} (${request.failure()?.errorText ?? 'no reason'})`)
+    asked.delete(request)
+  })
+  return async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const stuck = new Promise<{ unreadable: string }>((resolve) => {
+      timer = setTimeout(() => resolve({ unreadable: `the page did not answer in ${DASHBOARD_STATE_TIMEOUT_MS} ms` }), DASHBOARD_STATE_TIMEOUT_MS)
+    })
+    const seen = await Promise.race([dash.evaluate(() => ({
+      url: location.href,
+      readyState: document.readyState,
+      visibility: document.visibilityState,
+      record: String(Reflect.get(window, '__spDashboardRecord') ?? ''),
+      text: (document.body?.innerText ?? '').slice(0, 2000),
+      // Every request of the page since it loaded that has an answer: when it began, how long it took, its status.
+      answered: (performance.getEntriesByType('resource') as PerformanceResourceTiming[])
+        .filter((entry) => entry.name.includes('/api/'))
+        .map((entry) => ({
+          path: entry.name.slice(entry.name.indexOf('/api/')), start: Math.round(entry.startTime),
+          ms: Math.round(entry.duration), status: entry.responseStatus,
+        })),
+      now: Math.round(performance.now()),
+    })).catch((failure: unknown) => ({ unreadable: String(failure) })), stuck])
+    clearTimeout(timer)
+    return {
+      ...seen,
+      // Asked since the test took the page and not answered yet: the path and how long ago (ms).
+      waiting: [...asked.values()].map(({ path, at }) => ({ path, for_ms: Date.now() - origin - at })),
+      renderer: trouble,
+    }
+  }
+}
+
+test('a failed first Dashboard load retries in the same view and delivers its queued record once', async ({ server }, info) => {
   await setDashboardPolicy(server.api, 'on_click')
   const userData = fs.mkdtempSync(path.join(os.tmpdir(), 'sp-dashboard-retry-'))
   let app: ElectronApplication | undefined
@@ -386,8 +440,17 @@ test('a failed first Dashboard load retries in the same view and delivers its qu
     await dashboardButton(page).click()
     await expect.poll(async () => (await probe()).requests).toBe(2)
     const dash = await dashboardPage(app, page)
-    await expect(dash.getByRole('dialog', { name: 'Edit task' }).getByLabel('Title', { exact: true }))
-      .toHaveValue('Dashboard record after a failed load')
+    const dashboardState = watchDashboard(dash)
+    try {
+      await expect(dash.getByRole('dialog', { name: 'Edit task' }).getByLabel('Title', { exact: true }))
+        .toHaveValue('Dashboard record after a failed load')
+    } catch (error) {
+      await info.attach('Dashboard page when the queued record did not open', {
+        body: JSON.stringify({ ...await dashboardState(), probe: await probe().catch(() => 'unreadable') }, null, 2),
+        contentType: 'application/json',
+      })
+      throw error
+    }
     await expect.poll(() => dashboardViews(nativeApp)).toEqual([{ id: first?.id, visible: true }])
     await switchSide(app, page, 'Terminal')
     await switchSide(app, page, 'Dashboard')

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import subprocess
@@ -160,3 +161,15 @@ def test_logbook_masks_tokens_in_structured_fields_and_exceptions(key: str):
             pytest.fail("structured log exposed a query token", pytrace=False)
         assert f"/ws/terminal/example?{key}=…&cols=82" in output
         assert f"ValueError: /ws/terminal/example?{key}=…" in output
+
+
+def test_a_rebuild_line_says_whether_it_walked_every_file() -> None:
+    """The «views rebuilt» line names its walk (full or partial) in the log
+    file and the ring, so partial builds can be counted in .sp/sp.log."""
+    record = logging.LogRecord("sp.db", logging.INFO, __file__, 1, "views rebuilt: projects=%d", (3,), None)
+    record.ms, record.walk = 41, "partial"
+    line = json.loads(logbook.JsonFormatter().format(record))
+    assert line["walk"] == "partial" and line["ms"] == 41
+    ring = logbook.RingHandler()
+    ring.emit(record)
+    assert ring.tail(10)[-1]["walk"] == "partial"

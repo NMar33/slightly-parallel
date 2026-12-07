@@ -35,6 +35,7 @@ needed, nothing that costs time at import.
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import hashlib
 import io
@@ -43,12 +44,14 @@ import logging
 import os
 import re
 import secrets
+import sys
 import tempfile
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
 try:
     from . import hookshared as _shared
@@ -194,15 +197,32 @@ def _public_message(row: dict[str, str]) -> dict[str, str]:
 #: about twice the file's size in steady memory (12 MB for 6.7 MB), so a
 #: ledger over _PARSED_MAX_BYTES is not kept (about +65 MB at the limit;
 #: some 50 days from 6.7 MiB at 0.5 MiB a day): from then it is parsed on
-#: every read, as before the cache, and the log says so once.
-_PARSED: dict[str, tuple[bytes, tuple[dict[str, str], ...], str | None]] = {}
-_PARSED_MAX = 4
+#: every read, as before the cache, and the log says so once. The limit is
+#: on the sum of the files kept (the ledger and its archive's months): the
+#: least recently parsed ones are dropped to stay under it.
+_PARSED: dict[str, tuple[bytes, tuple[dict[str, str], ...], str | None, int]] = {}
+_PARSED_MAX = 64
 _PARSED_MAX_BYTES = 32 * 2 ** 20
 _PARSED_LOCK = threading.Lock()
 _OVER_LIMIT_WARNED: set[str] = set()
 
 
+def _no_stage(_name: str) -> contextlib.AbstractContextManager[None]:
+    return contextlib.nullcontext()
+
+
+#: A stage of the measurement log: msgdeliver sets its own while it times a
+#: delivery attempt (ledger_lock, ledger_read, ledger_write); a pass-through
+#: everywhere else, hooks included.
+stage: Callable[[str], contextlib.AbstractContextManager[None]] = _no_stage
+
+
 def _parsed(path: Path) -> tuple[tuple[dict[str, str], ...], str | None]:
+    with stage("ledger_read"):
+        return _parsed_now(path)
+
+
+def _parsed_now(path: Path) -> tuple[tuple[dict[str, str], ...], str | None]:
     with open(path, "rb") as fh:
         raw = fh.read()
     key = str(path)
@@ -233,9 +253,11 @@ def _parsed(path: Path) -> tuple[tuple[dict[str, str], ...], str | None]:
     if not keep:
         return rows, damage
     with _PARSED_LOCK:
-        if key not in _PARSED and len(_PARSED) >= _PARSED_MAX:
+        _PARSED.pop(key, None)
+        while _PARSED and (len(_PARSED) >= _PARSED_MAX
+                           or sum(e[3] for e in _PARSED.values()) + len(raw) > _PARSED_MAX_BYTES):
             _PARSED.pop(next(iter(_PARSED)), None)
-        _PARSED[key] = (digest, rows, damage)
+        _PARSED[key] = (digest, rows, damage, len(raw))
     return rows, damage
 
 
@@ -246,6 +268,207 @@ def read_rows(data_root: Any) -> list[dict[str, str]]:
         return [_public_message(row) for row in _parsed(ledger_path(data_root))[0]]
     except (OSError, csv.Error, UnicodeDecodeError):
         return []
+
+
+#: Delivered and received messages past the keep rule (msgarchive.py) live
+#: here, one file per month of sent_at, in the ledger's own columns. The
+#: ledger and the archive hold each message once; while a move is cut off
+#: half-way one can be in both, and the ledger's copy wins on every read.
+ARCHIVE_DIR = "messages-archive"
+_MONTH_RE = re.compile(r"\A\d{4}-\d{2}\.csv\Z")
+
+#: What the server keeps of an archived message to find it: no text. A
+#: month's index is built once and kept while the file's identity, size and
+#: modification time stay the same; only the move (and a project's deletion)
+#: writes a month, always as a new file renamed over the old, and a file
+#: changed in the last two seconds is not kept, so a write the clock cannot
+#: tell apart is read again.
+_INDEX = ("id", "sent_at", "from_agent", "to_agent", "project", "reply_to", _RETURN_KEY)
+_I_ID, _I_SENT, _I_FROM, _I_TO, _I_PROJECT, _I_REPLY, _I_KEY = range(len(_INDEX))
+_SETTLE_NS = 2 * 10 ** 9
+_INTERNED = frozenset({"from_agent", "to_agent", "project"})
+
+
+class _Month(NamedTuple):
+    path: Path
+    index: tuple[tuple[str, ...], ...]
+    ids: frozenset[str]
+    keys: dict[str, str]   # return key -> id
+    newest: str            # the latest sent_at in the month
+
+
+_MONTHS: dict[str, tuple[tuple[int, int, int], _Month]] = {}
+
+
+def archive_dir(data_root: Any) -> Path:
+    return Path(data_root) / ARCHIVE_DIR
+
+
+def archive_paths(data_root: Any) -> list[Path]:
+    """The archive's month files, oldest first."""
+    try:
+        return sorted(p for p in archive_dir(data_root).iterdir() if _MONTH_RE.match(p.name) and p.is_file())
+    except OSError:
+        return []
+
+
+def _month(path: Path) -> _Month:
+    st = path.stat()
+    stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
+    hit = _MONTHS.get(str(path))
+    if hit is not None and hit[0] == stamp:
+        return hit[1]
+    # Agent and project names repeat on every row: one string each.
+    index = tuple(tuple(sys.intern(r[f]) if f in _INTERNED else r[f] for f in _INDEX) for r in _read(path))
+    month = _Month(path, index, frozenset(t[_I_ID] for t in index),
+                   {t[_I_KEY]: t[_I_ID] for t in index if t[_I_KEY]},
+                   max((t[_I_SENT] for t in index), default=""))
+    if time.time_ns() - st.st_mtime_ns >= _SETTLE_NS:
+        with _PARSED_LOCK:
+            _MONTHS[str(path)] = (stamp, month)
+    return month
+
+
+def archive_months(data_root: Any) -> list[_Month]:
+    """The archive's months, indexed; a month that cannot be read is left out."""
+    out = []
+    for path in archive_paths(data_root):
+        try:
+            out.append(_month(path))
+        except (OSError, csv.Error, UnicodeDecodeError):
+            continue
+    return out
+
+
+def _month_rows(month: _Month, ids: set[str]) -> dict[str, dict[str, str]]:
+    """The full rows of these ids from one month (its file read once)."""
+    try:
+        return {r["id"]: r for r in _read(month.path) if r["id"] in ids}
+    except (OSError, csv.Error, UnicodeDecodeError):
+        return {}
+
+
+def archived_rows(data_root: Any, *, strict: bool = False) -> list[dict[str, str]]:
+    """Every archived message in full (storage columns): the move's and the
+    tests' read, never a route's. ``strict``: a month that cannot be read
+    raises, as an edit of the ledger does; else it is left out."""
+    out: list[dict[str, str]] = []
+    for path in archive_paths(data_root):
+        try:
+            out.extend(_read(path, strict=strict))
+        except (OSError, UnicodeDecodeError) as exc:
+            if strict:
+                raise LedgerReadUnavailable(f"{ARCHIVE_DIR}/{path.name} cannot be read. Try again.") from exc
+        except csv.Error as exc:
+            if strict:
+                raise LedgerDamaged(f"{ARCHIVE_DIR}/{path.name} is damaged: the CSV cannot be parsed. "
+                                    "Fix the file or restore it from a backup.") from exc
+    return out
+
+
+def read_all_rows(data_root: Any) -> list[dict[str, str]]:
+    """Every message, the ledger's and the archive's, each once (the
+    ledger's copy wins); the ledger's first, in its order. Reads every month
+    in full: for tools and tests; the routes use ``listing`` and ``thread``."""
+    rows = read_rows(data_root)
+    seen = {r["id"] for r in rows}
+    for row in archived_rows(data_root):
+        if row["id"] not in seen:
+            seen.add(row["id"])
+            rows.append(_public_message(row))
+    return rows
+
+
+def find_archived(data_root: Any, msg_id: str) -> dict[str, str] | None:
+    for month in archive_months(data_root):
+        if msg_id in month.ids:
+            row = _month_rows(month, {msg_id}).get(msg_id)
+            return _public_message(row) if row is not None else None
+    return None
+
+
+def listing(data_root: Any, wanted: Callable[[str, str, str], bool] | None,
+            limit: int) -> tuple[int, list[dict[str, str]]]:
+    """``(total, newest first up to limit)`` of the messages ``wanted(project,
+    from_agent, to_agent)`` accepts (None: all), the ledger's and the
+    archive's. Months are counted from their index, or by their size when
+    nothing is filtered and none of their rows can make the page; a month's
+    rows are read only when some of them make the page."""
+    working = read_rows(data_root)
+    present = {r["id"] for r in working}
+    chosen = [r for r in working if wanted is None or wanted(r["project"], r["from_agent"], r["to_agent"])]
+    total = len(chosen)
+    page: list[tuple[str, str, _Month | None, dict[str, str] | None]] = [
+        (r["sent_at"], r["id"], None, r) for r in chosen]
+    page.sort(key=lambda c: (c[0], c[1]), reverse=True)
+    del page[limit:]
+    for month in sorted(archive_months(data_root), key=lambda m: m.newest, reverse=True):
+        floor = (page[-1][0], page[-1][1]) if len(page) >= limit else None
+        if wanted is None and floor is not None and month.newest < floor[0]:
+            # Nothing of it makes the page: its count alone (a message left
+            # in the ledger too by a cut-off move counts once).
+            total += len(month.ids) - len(month.ids & present)
+            continue
+        for t in month.index:
+            if t[_I_ID] in present or (wanted is not None and not wanted(t[_I_PROJECT], t[_I_FROM], t[_I_TO])):
+                continue
+            total += 1
+            if floor is None or (t[_I_SENT], t[_I_ID]) > floor:
+                page.append((t[_I_SENT], t[_I_ID], month, None))
+        page.sort(key=lambda c: (c[0], c[1]), reverse=True)
+        del page[limit:]
+    need: dict[str, tuple[_Month, set[str]]] = {}
+    for _, msg_id, month, row in page:
+        if row is None and month is not None:
+            need.setdefault(str(month.path), (month, set()))[1].add(msg_id)
+    full: dict[str, dict[str, str]] = {}
+    for month, ids in need.values():
+        full.update(_month_rows(month, ids))
+    out = [row if row is not None else _public_message(full[msg_id])
+           for _, msg_id, _, row in page if row is not None or msg_id in full]
+    return total, out
+
+
+def thread(data_root: Any, message_id: str) -> tuple[dict[str, str] | None, list[dict[str, str]]]:
+    """One message and its reply thread (the messages between the same two
+    chats linked by reply_to), from the ledger and the archive; the ledger's
+    in its order first, then the archive's. Only the months that hold the
+    thread are read in full."""
+    working = read_rows(data_root)
+    meta: dict[str, tuple[str, str, str, _Month | None]] = {
+        r["id"]: (r["from_agent"], r["to_agent"], r["reply_to"], None) for r in working}
+    months = archive_months(data_root)
+    for month in months:
+        for t in month.index:
+            meta.setdefault(t[_I_ID], (t[_I_FROM], t[_I_TO], t[_I_REPLY], month))
+    if message_id not in meta:
+        return None, []
+    participants = {meta[message_id][0], meta[message_id][1]}
+    conversation = [k for k, m in meta.items() if {m[0], m[1]} == participants]
+    inside = set(conversation)
+    neighbors: dict[str, list[str]] = {}
+    for key in conversation:
+        parent = meta[key][2]
+        if parent in inside:
+            neighbors.setdefault(parent, []).append(key)
+            neighbors.setdefault(key, []).append(parent)
+    visited = {message_id}
+    pending = [message_id]
+    while pending:
+        for related in neighbors.get(pending.pop(), []):
+            if related not in visited:
+                visited.add(related)
+                pending.append(related)
+    by_id = {r["id"]: r for r in working}
+    need: dict[str, tuple[_Month, set[str]]] = {}
+    for key in visited:
+        month = meta[key][3]
+        if month is not None:
+            need.setdefault(str(month.path), (month, set()))[1].add(key)
+    for month, ids in need.values():
+        by_id.update({k: _public_message(v) for k, v in _month_rows(month, ids).items()})
+    rows = [by_id[k] for k in conversation if k in visited and k in by_id]
+    return by_id.get(message_id), rows
 
 
 def _write_rows(path: Path, rows: list[dict[str, str]]) -> None:
@@ -277,7 +500,9 @@ def editing(data_root: Any) -> Iterator[list[dict[str, str]]]:
     path = ledger_path(data_root)
     # Capture's append lock can proceed unlocked at its deadline. A claim
     # cannot: the other holder may be handing this same message over.
-    with _shared.locked(path, timeout_s=MESSAGE_LEDGER_LOCK_TIMEOUT_S) as held:
+    with contextlib.ExitStack() as stack:
+        with stage("ledger_lock"):
+            held = stack.enter_context(_shared.locked(path, timeout_s=MESSAGE_LEDGER_LOCK_TIMEOUT_S))
         if not held:
             raise LedgerBusy("the message ledger is busy")
         # Read strictly: a ledger that cannot be read is never written over
@@ -286,7 +511,8 @@ def editing(data_root: Any) -> Iterator[list[dict[str, str]]]:
         before = [dict(r) for r in rows]
         yield rows
         if rows != before:
-            _write_rows(path, rows)
+            with stage("ledger_write"):
+                _write_rows(path, rows)
 
 
 #: Control characters a message never carries into a terminal: an escape
@@ -303,7 +529,8 @@ def clean_text(text: str) -> str:
 def find(data_root: Any, msg_id: str, *, for_write: bool = False) -> dict[str, str] | None:
     if for_write:
         return next((_public_message(row) for row in _read_for_write(ledger_path(data_root)) if row["id"] == msg_id), None)
-    return next((r for r in read_rows(data_root) if r["id"] == msg_id), None)
+    found = next((r for r in read_rows(data_root) if r["id"] == msg_id), None)
+    return found if found is not None else find_archived(data_root, msg_id)
 
 
 def new_id(taken: set[str]) -> str:
@@ -315,7 +542,17 @@ def new_id(taken: set[str]) -> str:
 
 def find_return(data_root: Any, return_key: str) -> dict[str, str] | None:
     rows = _read_for_write(ledger_path(data_root))
-    return next((_public_message(row) for row in rows if row[_RETURN_KEY] == return_key), None)
+    found = next((row for row in rows if row[_RETURN_KEY] == return_key), None)
+    if found is None:
+        found = _archived_return(archive_months(data_root), return_key)
+    return _public_message(found) if found is not None else None
+
+
+def _archived_return(months: list[_Month], return_key: str) -> dict[str, str] | None:
+    for month in months:
+        if return_key in month.keys:
+            return _month_rows(month, {month.keys[return_key]}).get(month.keys[return_key])
+    return None
 
 
 def add(data_root: Any, *, project: str, from_agent: str, to_agent: str, text: str,
@@ -329,8 +566,15 @@ def record(data_root: Any, *, project: str, from_agent: str, to_agent: str, text
            reply_to: str = "", return_key: str = "") -> tuple[dict[str, str], bool]:
     """Record a message and say whether the same write already committed."""
     with editing(data_root) as rows:
+        # Under the ledger's lock, as the move is: a move between a look at
+        # the archive and this edit would hide a message from both.
+        months = archive_months(data_root)
         if return_key:
             existing = next((r for r in rows if r[_RETURN_KEY] == return_key), None)
+            if existing is None:
+                # A send repeated after its message moved to the archive is
+                # the same send: never a second message.
+                existing = _archived_return(months, return_key)
             if existing is not None:
                 if (existing["from_agent"], existing["to_agent"], existing["text"], existing["reply_to"]) != (
                     from_agent, to_agent, text, reply_to
@@ -338,7 +582,12 @@ def record(data_root: Any, *, project: str, from_agent: str, to_agent: str, text
                     raise ValueError("return key is already in use")
                 return _public_message(existing), True
         row = {c: "" for c in _STORAGE_COLUMNS}
-        row.update(id=new_id({r["id"] for r in rows}), project=project, from_agent=from_agent,
+        taken = {r["id"] for r in rows}
+        msg_id = new_id(taken)
+        while any(msg_id in m.ids for m in months):
+            taken.add(msg_id)
+            msg_id = new_id(taken)
+        row.update(id=msg_id, project=project, from_agent=from_agent,
                    to_agent=to_agent, text=text, sent_at=now_local(), reply_to=reply_to)
         row[_RETURN_KEY] = return_key
         rows.append(row)
@@ -396,14 +645,18 @@ def checked_absent(data_root: Any, msg_id: str) -> None:
             row["codex_checked"] = "1"
 
 
-def claim_terminal(data_root: Any, msg_id: str, sid: str) -> dict[str, str] | None:
-    """Reserve a pending message while the sender holds its pane lock."""
+def claim_terminal(data_root: Any, msg_id: str, sid: str, state: str = "reserved") -> dict[str, str] | None:
+    """Reserve a pending message while the sender holds its pane lock.
+    ``state="sending"`` claims it and marks a later resend unsafe in one
+    write, for a sender whose next step puts input into the pane."""
+    if state not in _TERMINAL_IN_FLIGHT:
+        raise ValueError(f"not a claim state: {state}")
     with editing(data_root) as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if row is None or row["delivered_via"] or row["codex_thread"] or row["terminal_state"] or row["strayed"]:
             return None
         row["terminal_sid"] = sid
-        row["terminal_state"] = "reserved"
+        row["terminal_state"] = state
         return _public_message(row)
 
 

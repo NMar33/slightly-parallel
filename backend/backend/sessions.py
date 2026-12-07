@@ -334,6 +334,27 @@ def cluster(signatures: list[tuple[str, frozenset[int], int]]) -> dict[str, str]
     return clusters.result()
 
 
+def cluster_labels(groups: dict[str, str], prints: list[dict]) -> dict[str, str]:
+    """print key → the label of its cluster: the print (text fingerprint) of
+    the cluster's earliest member, by the time of its turn, then its key.
+
+    The label names the cluster to the operator's pages (a dismissed
+    candidate is kept by it), so it must not change while the cluster only
+    grows: a new send is always later than the earliest one, whatever its
+    key or its text (tk_2a07f911). Two clusters that merge take the earlier
+    one's label. ``groups`` is cluster()/TurnClusters.result(): key → root."""
+    by_key = {p["key"]: p for p in prints if "key" in p}
+    first: dict[str, tuple[tuple[str, str], str]] = {}
+    for key, root in groups.items():
+        p = by_key.get(key)
+        if p is None:
+            continue
+        rank = (str(p.get("at") or ""), key)
+        if root not in first or rank < first[root][0]:
+            first[root] = (rank, str(p["print"]))
+    return {key: first[root][1] for key, root in groups.items() if root in first}
+
+
 class TurnClusters:
     """The clusters of a growing set of texts (``cluster``). Texts are only
     added: a pair is proposed when the samples of its two texts share a

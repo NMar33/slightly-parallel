@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Page } from '@playwright/test'
-import { expect, expectLine, PROMPT, ROOT, test, typeLine } from './fixtures'
+import { expect, expectLine, PROMPT, ready, ROOT, test, typeLine } from './fixtures'
 import { runPlan, touchpad } from './scrollProbe'
 
 async function diagnosticsAction(page: Page) {
@@ -12,6 +12,8 @@ async function diagnosticsAction(page: Page) {
 
 test('the terminal menu saves diagnostics without changing the displayed rows', async ({ win, shell }) => {
   const { page } = win
+  // The prompt first: a line typed before the view is attached is held for a second at most (held-input.spec.ts), and a slow runner can take longer.
+  await ready(page)
   await typeLine(page, 'echo diagnostic-42')
   const rows = page.locator('.aqua-screen .xterm-rows > div')
   // The result can arrive before the shell draws its next prompt.
@@ -42,6 +44,7 @@ test('the terminal menu saves diagnostics without changing the displayed rows', 
 test('the diagnostic shortcut leaves the tmux history reader where it was', async ({ win, shell }) => {
   test.skip(shell.backend !== 'tmux' || process.platform === 'darwin', 'tmux reader and shortcut')
   const { page } = win
+  await ready(page)
   await typeLine(page, 'i=0; while [ "$i" -lt 100 ]; do echo diagnostic-history-$i; i=$((i + 1)); done')
   await expectLine(page, 'diagnostic-history-99')
   await runPlan(page, touchpad(85), 15)
@@ -66,6 +69,7 @@ test('the diagnostic shortcut leaves the tmux history reader where it was', asyn
 
 test('the diagnostic notice identifies inherited Windows permissions', async ({ win, shell }) => {
   const { page } = win
+  await ready(page)
   await typeLine(page, 'echo diagnostic-42')
   await expectLine(page, 'diagnostic-42')
   await page.route(`**/api/terminal/sessions/${shell.id}/diagnostics`, async (route) => {

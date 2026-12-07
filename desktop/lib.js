@@ -91,6 +91,32 @@ function restoreChoice(payload) {
   return settingChoice(payload, RESTORE_KEY, RESTORE_CHOICES) ?? 'restore'
 }
 
+/** Settings › Desktop › Open Dashboard. */
+const DASHBOARD_PRELOAD_KEY = 'desktop.dashboard_preload'
+const DASHBOARD_PRELOAD_CHOICES = ['auto', 'on_launch', 'on_click']
+const DASHBOARD_PRELOAD_BYTES = 4 * 1024 ** 3
+
+/**
+ * Load the Dashboard at the start, before it is asked for? `settings` is the
+ * server's answer, or null when it could not be read. Unread settings do not
+ * say «auto»: the operator may have chosen on_click, and the Dashboard then
+ * loads when it is first opened, as that choice says.
+ */
+function shouldPreloadDashboard(settings, freeBytes) {
+  if (!settings || !Array.isArray(settings.groups)) return false
+  const choice = settingChoice(settings, DASHBOARD_PRELOAD_KEY, DASHBOARD_PRELOAD_CHOICES) ?? 'auto'
+  return choice === 'on_launch' || (choice === 'auto' && freeBytes > DASHBOARD_PRELOAD_BYTES)
+}
+
+/**
+ * The settings for the start's decisions: `read` once more when its first
+ * answer is null (the server was not up yet, a connection was cut). One
+ * second try, never a loop: the start goes on with null after it.
+ */
+async function readSettingsTwice(read) {
+  return (await read()) ?? await read()
+}
+
 /** Linux draws the window through Wayland: the command line names it, or
  *  Electron's automatic choice (ozone-platform-hint auto) finds a Wayland
  *  display. There a window cannot place itself; the desktop does. */
@@ -169,5 +195,5 @@ function startPlan(choice, saved) {
 
 module.exports = {
   MIN_W, MIN_H, sizeOf, webUrl, sameSite, pageUrl, grown, num, parseArgs,
-  RESTORE_KEY, RESTORE_CHOICES, restoreChoice, settingChoice, isWayland, windowRecord, savedText, readSaved, onScreen, startPlan,
+  RESTORE_KEY, RESTORE_CHOICES, restoreChoice, settingChoice, shouldPreloadDashboard, readSettingsTwice, isWayland, windowRecord, savedText, readSaved, onScreen, startPlan,
 }

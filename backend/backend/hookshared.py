@@ -1204,6 +1204,19 @@ def process_started(pid: int) -> float | None:
             # it is a process that is gone: no ps for it (a ps run costs
             # ~25 ms, and a breadcrumb names many processes long gone).
             return None
+        # No /proc (macOS): one system call says whether the number is in
+        # use; a gone process is answered without ps (tk_5db912fd). A live
+        # one, another user's (PermissionError: it exists) and a zombie go
+        # to ps as before, so its start time still tells a reused number
+        # apart. 0 and below name process groups for kill, not a process:
+        # they keep the ps path unchanged.
+        if pid > 0:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return None
+            except PermissionError:
+                pass
         import subprocess
         got = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=PROCESS_LOOKUP_TIMEOUT_S, env={**os.environ, "LC_ALL": "C"})

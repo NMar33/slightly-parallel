@@ -53,7 +53,7 @@ npm run e2e
 
 ```bash
 # The terminal window (desktop/, Electron) against its own sandbox server on
-# port 8131: about a minute. Needs frontend/node_modules (its Playwright) and
+# a free port: about a minute. Needs frontend/node_modules (its Playwright) and
 # Electron in desktop/ (npm ci). Local Linux runs use headless Ozone by default.
 # For private X11 or native display access see the test suite. CI: .github/workflows/terminal.yml (ci-terminal).
 cd desktop && npm ci && npm test && npm run e2e

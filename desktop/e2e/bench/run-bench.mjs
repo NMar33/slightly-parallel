@@ -21,7 +21,7 @@ const out = path.resolve(process.env.SP_BENCH_OUT || path.join(here, 'out'))
 const parts = path.join(out, 'parts')
 fs.rmSync(parts, { recursive: true, force: true })
 
-/** A port nobody listens on now: another run (or helper) may hold the suite's 8131. */
+/** A port nobody listens on now: another run may be on the machine. */
 const freePort = () => new Promise((resolve, reject) => {
   const s = net.createServer().once('error', reject)
   s.listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => resolve(port)) })

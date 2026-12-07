@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import * as Mock from '../aqua/design/round3/lab2/schemes'
 import { THEME } from './palette'
 import {
-  DEFAULT_SCHEME, SCHEMES, chromeSurfaces, contrast, grade, lowContrast, ratios, readable, schemeOf, termTokens, windowTermVars, windowVars, xtermTheme,
+  DEFAULT_SCHEME, DEFAULT_SCOPE, PLAIN_SCHEME, SCHEMES, chromeSurfaces, contrast, grade, lowContrast, ratios, readable, schemeOf, termTokens, windowTermVars, windowVars, xtermTheme,
 } from './schemes'
 
 const HEX = /^#[0-9A-F]{6}$/i
@@ -17,7 +17,10 @@ describe('the colour schemes', () => {
     expect(block, 'terminal.scheme in app_settings.py').not.toBeNull()
     const server = [...block![1]!.matchAll(/"([\w-]+)"/g)].map((m) => m[1])
     expect(server).toEqual(SCHEMES.map((s) => s.id))
-    expect(/key="terminal\.scheme",[\s\S]*?default="sp-now"/.test(settingsPy)).toBe(true)
+    // The page's defaults are the server's: the scheme and where it applies.
+    expect(/key="terminal\.scheme",[\s\S]*?default=DEFAULT_TERMINAL_SCHEME/.test(settingsPy)).toBe(true)
+    expect(/^DEFAULT_TERMINAL_SCHEME = "([\w-]+)"$/m.exec(settingsPy)?.[1]).toBe(DEFAULT_SCHEME)
+    expect(/key="terminal\.scheme_scope",[\s\S]*?default="(\w+)"/.exec(settingsPy)?.[1]).toBe(DEFAULT_SCOPE)
   })
 
   it('give the server each scheme\'s text and ground, the colours tmux tells programs (tk_11bd239e)', () => {
@@ -54,8 +57,9 @@ describe('the colour schemes', () => {
     expect(`${nord.text.toFixed(1)} ${grade(nord.text)}`).toBe('9.2 AAA')
   })
 
-  it('defaults to sp-now, whose xterm theme is exactly the old one', () => {
-    expect(DEFAULT_SCHEME).toBe('sp-now')
+  it('defaults to sp-graphite on the whole window; sp-now stays the terminal as it was, its xterm theme exactly the old one', () => {
+    expect([DEFAULT_SCHEME, DEFAULT_SCOPE, PLAIN_SCHEME]).toEqual(['sp-graphite', 'window', 'sp-now'])
+    expect(Object.keys(termTokens(schemeOf(DEFAULT_SCHEME)))).toContain('--term-ground')
     expect(schemeOf('nonsense').id).toBe('sp-now')
     expect(xtermTheme(schemeOf('sp-now'), '#4FB39A')).toEqual({ ...THEME, cursor: '#4FB39A' })
     // And it leaves the page's terminal tokens to the skin.

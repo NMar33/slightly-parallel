@@ -27,8 +27,11 @@ log = logging.getLogger("sp.settings")
 SETTINGS_FILENAME = "settings.json"
 DRAFT_IDLE_DEFAULT_SECONDS = 30
 TERMINAL_SESSION_LIMIT = "terminal.max_sessions"
-DEFAULT_TERMINAL_SESSIONS = 36
+DEFAULT_TERMINAL_SESSIONS = 32
 MAX_TERMINAL_SESSIONS = 256
+DEFAULT_TERMINAL_FONT_SIZE_PX = 19
+#: frontend/src/features/terminal/schemes.ts names the same one (a test there checks).
+DEFAULT_TERMINAL_SCHEME = "sp-graphite"
 RESOURCE_YELLOW = "terminal.resource_yellow"
 RESOURCE_RED = "terminal.resource_red"
 
@@ -520,21 +523,21 @@ SPECS: tuple[SettingSpec, ...] = (
     SettingSpec(
         key="terminal.font_size", label="Terminal text",
         description="The size of the text in every terminal.",
-        type="int", default=13, group="Terminal", unit="px", minimum=10, maximum=22,
+        type="int", default=DEFAULT_TERMINAL_FONT_SIZE_PX, group="Terminal", unit="px", minimum=10, maximum=22,
     ),
     # The colour schemes (frontend/src/features/terminal/schemes.ts holds
     # their colours; the ids here and there are the same, a test checks).
     SettingSpec(
         key="terminal.scheme", label="Colour scheme",
         description="The colours of every terminal: its ground, text, cursor, selection and the 16 colours programs print in. sp-now is the terminal's colours as they were.",
-        type="choice", default="sp-now", group="Terminal",
+        type="choice", default=DEFAULT_TERMINAL_SCHEME, group="Terminal",
         options=("sp-now", "sp-graphite", "sp-paper", "catppuccin-mocha", "catppuccin-latte", "tokyo-night",
                  "gruvbox-dark", "one-dark", "nord", "solarized-light", "dracula", "rose-pine"),
     ),
     SettingSpec(
         key="terminal.scheme_scope", label="Where the scheme applies",
         description="terminal: the terminal only. window: the terminal window's title row, tabs, sidebars and menus take the scheme's colours too.",
-        type="choice", default="terminal", group="Terminal", options=("terminal", "window"),
+        type="choice", default="window", group="Terminal", options=("terminal", "window"),
     ),
     # The terminal window (desktop/main.js) reads this at start: the windows
     # besides the main one that were open when the app was closed.

@@ -1,5 +1,7 @@
+import fs from 'node:fs'
+import path from 'node:path'
 import type { Page } from '@playwright/test'
-import { test, expect, WINDOWS, ready, typeLine, expectLine } from './fixtures'
+import { test, expect, ROOT, WINDOWS, ready, typeLine, expectLine } from './fixtures'
 
 /**
  * The terminal's colour schemes (tk_83077846) in the real window.
@@ -100,6 +102,44 @@ test.describe('colour schemes', () => {
     await expect.poll(async () => (await colours(page, 'schemered')).ground).toBe(before.ground)
     expect((await colours(page, 'schemered')).word).toBe(before.word)
     await expect.poll(() => strip(page)).toBe(stripBefore)
+  })
+
+  test('with nothing chosen the window wears the defaults: sp-graphite on the whole window, 19 px text', async ({ win }) => {
+    const { page } = win
+    await ready(page)
+    const look = () => page.evaluate(() => {
+      const root = document.querySelector('.aq') as HTMLElement
+      const viewport = document.querySelector('.aqua-screen .xterm-viewport') as HTMLElement | null
+      const rows = document.querySelector('.aqua-screen .xterm-rows') as HTMLElement | null
+      return {
+        scheme: root.dataset.scheme, scope: root.dataset.schemeScope,
+        ground: viewport ? getComputedStyle(viewport).backgroundColor : '',
+        text: rows ? getComputedStyle(rows).fontSize : '',
+      }
+    })
+    // The suite's own settings first (playwright.config.ts).
+    expect(await look()).toEqual({ scheme: 'sp-now', scope: 'terminal', ground: rgb('#0E1013'), text: '13px' })
+    const stripChosen = await strip(page)
+
+    // The settings file of someone who never chose a size, a scheme or where it applies.
+    const file = path.join(ROOT, 'data', 'settings.json')
+    const kept = fs.readFileSync(file, 'utf-8')
+    const stored = JSON.parse(kept) as { terminal?: Record<string, unknown> }
+    const { font_size: _size, scheme: _scheme, scheme_scope: _scope, ...rest } = stored.terminal ?? {}
+    try {
+      fs.writeFileSync(file, JSON.stringify({ ...stored, terminal: rest }))
+      await page.reload()
+      await ready(page)
+      await expect.poll(look).toEqual({ scheme: 'sp-graphite', scope: 'window', ground: rgb('#171B1E'), text: '19px' })
+      // The whole window: the tab strip is the scheme's, not the skin's.
+      expect(await strip(page)).not.toBe(stripChosen)
+      await shot(page, 'defaults')
+    } finally {
+      fs.writeFileSync(file, kept)
+    }
+    await page.reload()
+    await ready(page)
+    await expect.poll(look).toEqual({ scheme: 'sp-now', scope: 'terminal', ground: rgb('#0E1013'), text: '13px' })
   })
 
   test('Settings › Terminal shows the twelve schemes; a pick there is saved', async ({ bare, server }) => {

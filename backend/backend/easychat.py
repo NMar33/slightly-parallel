@@ -94,7 +94,8 @@ def after_watch(store: ViewStore) -> Callable[[], None] | None:
 
     def sync() -> None:
         nonlocal start, seen
-        store.rebuild()
+        # The watcher's own build: the changes it noted are all there is.
+        store.rebuild(partial_ok=True)
         if start is None:
             start = since_stamp(path, "#easy")
         stamp = store.stamps.get("chats", 0.0)

@@ -28,8 +28,22 @@ function newest(dir: string): number {
   return t
 }
 
+/**
+ * SP_E2E_DIST: a build the caller made in a folder of its own, which the
+ * suite's server then serves (SP_FRONTEND_DIST) instead of frontend/dist, so
+ * a build in the checkout cannot rewrite it under a running suite. The run
+ * neither builds it nor checks it against src/: it only has to be there.
+ */
+export function givenDist(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  if (!env.SP_E2E_DIST) return undefined
+  const dist = path.resolve(env.SP_E2E_DIST)
+  if (!fs.existsSync(path.join(dist, 'index.html'))) throw new Error(`SP_E2E_DIST names ${dist}, which holds no index.html`)
+  return dist
+}
+
 /** Build frontend/ (the folder given) when its source is newer than dist/. */
 export function buildIfStale(frontend: string): void {
+  if (givenDist()) return
   const built = path.join(frontend, 'dist', 'index.html')
   const builtAt = fs.existsSync(built) ? fs.statSync(built).mtimeMs : 0
   const source = Math.max(newest(path.join(frontend, 'src')),

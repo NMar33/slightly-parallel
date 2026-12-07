@@ -12,7 +12,7 @@ import { Input } from '../../components/primitives'
 import { ErrorBanner, LoadingSkeleton } from '../../components/states'
 import { useHashState } from '../../hooks/useHashState'
 import { LABEL, PillGroup, RunChips } from './taskstyle'
-import { ageOf, matches, tagList, useLibrary, useLibraryWrites, type PromptRow } from './data'
+import { ageOf, isDismissed, matches, tagList, useLibrary, useLibraryWrites, type PromptRow } from './data'
 import {
   DaysOfSends, NoticedRow, pulse, useDismissed, useOverview,
 } from './overview'
@@ -94,7 +94,7 @@ export function PromptsTable() {
     })
     return desc ? out.reverse() : out
   }, [rows, q, project, sort, desc])
-  const offers = (candidates.data?.candidates ?? []).filter((c) => !dismissed.includes(c.cluster))
+  const offers = (candidates.data?.candidates ?? []).filter((c) => !isDismissed(c, dismissed))
 
   // Keys: j/k walk the rows, Enter opens in place, c copies, o goes to the page.
   useEffect(() => {

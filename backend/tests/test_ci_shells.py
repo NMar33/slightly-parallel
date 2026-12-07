@@ -147,7 +147,7 @@ def test_only_the_named_backend_junit_upload_can_continue_on_error(issues):
         "with": {
             "name": "backend-junit-${{ matrix.os }}-py${{ matrix.python }}-attempt-${{ github.run_attempt }}",
             "path": "backend/pytest.xml",
-            "retention-days": 7,
+            "retention-days": 90,
             "if-no-files-found": "ignore",
         },
     }
@@ -203,6 +203,17 @@ def test_unreviewed_local_composite_and_reusable_actions_fail_closed(issues):
         "reuse": {"uses": "./.github/workflows/reuse.yml"},
     }}
     assert len(issues(workflow)) == 2
+
+
+def test_a_reusable_workflow_the_same_check_reviews_may_be_called(issues):
+    """weekly.yml calls series.yml: check() reads both files, so series.yml's
+    own steps are held to the same rules; a file outside the checked folder
+    is not."""
+    workflow = {"jobs": {"series": {"uses": "./.github/workflows/series.yml"}}}
+    assert issues(workflow, reviewed=frozenset({"series.yml"})) == []
+    assert issues(workflow, reviewed=frozenset({"other.yml"}))
+    outside = {"jobs": {"x": {"uses": "./elsewhere/series.yml"}}}
+    assert issues(outside, reviewed=frozenset({"series.yml"}))
 
 
 @pytest.mark.parametrize("runner", ["ubuntu-latest", "macos-latest", "windows-latest"])

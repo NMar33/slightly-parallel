@@ -168,16 +168,92 @@ jobs:
           # disabled_software); macOS's has GPU compositing.
           SP_E2E_NO_GPU: ${{ runner.os == 'Windows' && '1' || '' }}
         run: npm run e2e
-      - name: Traces and screenshots (on failure; a test that passed only on a retry fails the run, so its first attempt's trace is here)
-        if: ${{ !inputs.expect_failure && (failure()) }}
+      - name: Keep the result of each window test (JUnit; a test that passed on a retry is flaky)
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-terminal-window-${{ matrix.os }}${{ matrix.suite == 'plain' && '-plain' || '' }}-attempt-${{ github.run_attempt }}
+          # The suite's electron.xml, and node.xml of the window's unit tests.
+          path: |
+            desktop/e2e/test-results/**/electron.xml
+            desktop/test-results/*/node.xml
+          retention-days: 90
+          if-no-files-found: ignore
+      - name: Traces and screenshots of failed attempts (also from a green job; a test that passed only on a retry does not fail it, and its first attempt's trace is here)
+        if: ${{ !inputs.expect_failure && (!cancelled()) }}
         uses: actions/upload-artifact@v7
         with:
           name: terminal-window-${{ matrix.os }}${{ matrix.suite == 'plain' && '-plain' || '' }}
           path: desktop/e2e/test-results
           if-no-files-found: ignore
 
+  window-checks:
+    # The cheap part of the window job, on its own: the case clash, the
+    # frontend build and the window's unit tests. The macOS window waits for
+    # this, not for the whole window matrix (the operator, 7 Dec: «1»).
+    name: Terminal window checks (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Pipeline probe starts
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
+        working-directory: .
+        run: echo SP_PIPELINE_PROBE_STARTED
+      - name: Pipeline probe rejects a failed native command
+        if: inputs.expect_failure && (!inputs.probe_macos || runner.os == 'macOS')
+        working-directory: .
+        run: |
+          bash -c 'echo SP_PIPELINE_NATIVE_FAILURE; exit 73'
+          echo SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe rejects a failed PowerShell command
+        if: failure() && inputs.expect_failure && !inputs.probe_macos && runner.os == 'Windows'
+        shell: pwsh
+        working-directory: .
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          pwsh -NoProfile -Command 'Write-Output SP_PIPELINE_POWERSHELL_FAILURE; exit 73'
+          Write-Output SP_PIPELINE_UNREACHABLE
+      - name: Pipeline probe prerequisites passed
+        if: inputs.expect_failure && inputs.probe_macos && runner.os != 'macOS'
+        working-directory: .
+        run: echo SP_PIPELINE_PREREQUISITES_PASSED
+      - uses: actions/checkout@v7
+        if: ${{ !inputs.expect_failure }}
+      - uses: actions/setup-python@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v7
+        if: ${{ !inputs.expect_failure }}
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            frontend/package-lock.json
+            desktop/package-lock.json
+      - name: "No two paths differ only by case (one file on macOS and Windows: scripts/ci/case_clash_check.py)"
+        if: ${{ !inputs.expect_failure }}
+        run: python scripts/ci/case_clash_check.py
+      - name: Frontend build (typecheck-gated)
+        if: ${{ !inputs.expect_failure }}
+        working-directory: frontend
+        run: npm ci && npm run build
+      - name: The window's unit tests
+        if: ${{ !inputs.expect_failure }}
+        working-directory: desktop
+        run: npm ci && npm test
+      - name: Keep the result of each unit test (JUnit)
+        if: ${{ !cancelled() && !inputs.expect_failure }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: junit-terminal-window-checks-attempt-${{ github.run_attempt }}
+          path: desktop/test-results/*/node.xml
+          retention-days: 90
+          if-no-files-found: ignore
+
   window-macos:
-    needs: [window]
+    needs: [window-checks]
     name: Terminal window (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30

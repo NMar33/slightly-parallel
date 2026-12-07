@@ -596,6 +596,14 @@ def _faked_process_table_is_read(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _hooks_signal_no_server(monkeypatch):
+    """The capture hooks tell the server which chats they wrote (capture.py
+    signal_changed_chats); the suite's hooks must never reach the operator's
+    own server on 127.0.0.1. The tests of the signal turn it back on."""
+    monkeypatch.setenv("SP_CHAT_SIGNAL", "0")
+
+
+@pytest.fixture(autouse=True)
 def _agents_may_write_over_http(monkeypatch):
     """The suite posts as agents over plain HTTP everywhere; in the product
     those writes come through the MCP translator. The gate is off here and

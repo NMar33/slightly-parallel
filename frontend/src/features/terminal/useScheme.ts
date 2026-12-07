@@ -16,21 +16,22 @@ import { toast } from 'sonner'
 
 import { SETTINGS_CHANNEL, SETTINGS_QUERY_KEY, saveSettings, useSettingsValues } from '../../lib/settings'
 import { t } from '../../i18n/scope/aqua'
-import { DEFAULT_SCHEME, isSchemeId, schemeOf, termTokens, type Scheme, type SchemeScope } from './schemes'
+import { DEFAULT_SCHEME, DEFAULT_SCOPE, isSchemeId, schemeOf, termTokens, type Scheme, type SchemeScope } from './schemes'
 
 export const SCHEME_KEY = 'terminal.scheme'
 export const SCOPE_KEY = 'terminal.scheme_scope'
 
 type Payload = { groups: Array<{ name: string; settings: Array<{ key: string; value: unknown }> }> }
 
-/** The scheme and where it applies; sp-now and the terminal only until settings load. */
+/** The scheme and where it applies; the defaults until settings load. */
 export function useTermScheme(): { scheme: Scheme; scope: SchemeScope } {
   const values = useSettingsValues()
   useSettingsSync()
   const id = values?.[SCHEME_KEY]
+  const scope = values?.[SCOPE_KEY]
   return {
     scheme: schemeOf(isSchemeId(id) ? id : DEFAULT_SCHEME),
-    scope: values?.[SCOPE_KEY] === 'window' ? 'window' : 'terminal',
+    scope: scope === 'terminal' || scope === 'window' ? scope : DEFAULT_SCOPE,
   }
 }
 

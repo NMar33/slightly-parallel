@@ -396,10 +396,13 @@ class TmuxError(RuntimeError):
     it (tmux_read)."""
 
 
-def tmux(data_root: Path, *args: str, timeout: float | None = None, input: str | None = None) -> subprocess.CompletedProcess:
+def tmux(data_root: Path, *args: str, timeout: float | None = None, input: str | None = None,
+         running_only: bool = False) -> subprocess.CompletedProcess:
     """A tmux command. A failing command comes back with its returncode; a
-    tmux that does not answer in `timeout` seconds (WRITE_TIMEOUT) raises TmuxError."""
-    return _tmux(data_root, args, timeout=WRITE_TIMEOUT if timeout is None else timeout, input=input)
+    tmux that does not answer in `timeout` seconds (WRITE_TIMEOUT) raises TmuxError.
+    `running_only`: for a server that already runs; none is started and no config is loaded."""
+    return _tmux(data_root, args, timeout=WRITE_TIMEOUT if timeout is None else timeout, input=input,
+                 read_only=running_only)
 
 
 def _tmux(data_root: Path, args: tuple[str, ...], *, timeout: float, input: str | None = None,
@@ -499,8 +502,37 @@ def window_style(settings: dict[str, Any]) -> str:
     it draws no box at all (tk_11bd239e). With the style set, tmux answers
     at once, for every pane, whether a page is attached or not. The pane is
     painted in the same colours the page's xterm draws, so nothing shows."""
-    fg, bg = SCHEME_COLOURS.get(str(settings.get("terminal.scheme") or ""), SCHEME_COLOURS["sp-now"])
+    from .app_settings import DEFAULT_TERMINAL_SCHEME
+
+    # No scheme, or one that is gone: the default scheme, which the page draws then too.
+    fg, bg = SCHEME_COLOURS.get(str(settings.get("terminal.scheme") or ""), SCHEME_COLOURS[DEFAULT_TERMINAL_SCHEME])
     return f"fg={fg},bg={bg}"
+
+
+def _tmux_socket_exists(data_root: Path) -> bool:
+    """Whether this data root has a tmux socket: a tmux server ran for it and
+    may still run. tmux keeps its sockets under $TMUX_TMPDIR, else /tmp —
+    never under $TMPDIR, which is where Python's temp folder is on macOS; the
+    folder `_socket_dir` names is looked at too."""
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    name = socket_of(data_root)
+    folders = {Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{uid}", _socket_dir()}
+    return any((folder / name).exists() for folder in folders)
+
+
+def apply_scheme_at_start(data_root: Path, settings: dict[str, Any]) -> None:
+    """The scheme in force for the terminals that outlived the last server:
+    their tmux still holds the colours it was last told, and the scheme may
+    be another since (a new default, a settings.json edited by hand). With no
+    tmux socket for this data root nothing is run. With one, a single tmux
+    call, sent to a server that is already running: a socket left by a server
+    that is gone answers «no server running» and starts nothing."""
+    if not tmux_path() or not _tmux_socket_exists(data_root):
+        return
+    try:
+        tmux(data_root, "set-option", "-g", "window-style", window_style(settings), running_only=True)
+    except TmuxError as exc:
+        log.info("the terminals' colours were not set at start: %s", exc)
 
 
 def apply_scheme(data_root: Path, settings: dict[str, Any]) -> None:

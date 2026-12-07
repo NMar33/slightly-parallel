@@ -109,7 +109,14 @@ async function withWindow(use: (w: Win) => Promise<void>) {
   const app = await _electron.launch({ executablePath: ELECTRON, args: launchArgs(userData), env: launchEnv(), timeout: 30_000 })
   const context = app.context()
   const pageErrors: string[] = []
-  const watchErrors = (page: Page) => { page.on('pageerror', (error) => pageErrors.push(error.stack ?? error.message)) }
+  const watchErrors = (page: Page) => {
+    const seen: string[] = []
+    rendererTrouble.set(page, seen)
+    page.on('pageerror', (error) => { pageErrors.push(error.stack ?? error.message); seen.push(`uncaught: ${error.stack ?? error.message}`) })
+    page.on('console', (message) => { if (message.type() === 'error') seen.push(`console.error: ${message.text()}`) })
+    page.on('crash', () => seen.push('the renderer process crashed'))
+    page.on('close', () => seen.push('the page was closed'))
+  }
   for (const page of context.pages()) watchErrors(page)
   context.on('page', watchErrors)
   try {
@@ -237,8 +244,65 @@ export async function expectLine(page: Page, text: string | RegExp, timeout = 10
     { timeout, message: `a terminal line ${text}` }).toBe(true)
 }
 
+/**
+ * The terminal's view stands still: no glide under way in the live terminal
+ * or the history reader (scrollLayer.ts says `data-scroll`), and no history
+ * being fetched or put in front (Screen.tsx says `data-history="loading"`).
+ * Wait for this before reading a row's place to click it: a row seen while
+ * the view moves is not the row under the pointer a moment later.
+ */
+export async function scrollAtRest(page: Page) {
+  await expect.poll(() => page.evaluate(() => {
+    const area = document.querySelector<HTMLElement>('.aqua-screen')
+    if (!area) return 'no terminal'
+    if (area.querySelector('[data-history="loading"]') || area.dataset.history === 'loading') return 'history loading'
+    if (area.querySelector('.xterm[data-scroll="moving"]')) return 'moving'
+    return area.querySelector('.xterm[data-scroll="rest"]') ? 'rest' : 'no scroll state'
+  }), { message: 'the terminal\'s view at rest' }).toBe('rest')
+}
+
+const WINDOW_STATE_TIMEOUT_MS = 5000
+
+/** What each window's renderer reported while the test ran: uncaught errors, console errors, a crash, a close. */
+const rendererTrouble = new WeakMap<Page, string[]>()
+
+/**
+ * The page as it stood when the terminal did not come up, for the failure's
+ * attachment. On Windows (run 47697495601) no terminal was mounted in 40 s
+ * and the trace held neither a snapshot of the page nor a line of its
+ * console: nothing to find the cause from.
+ */
+async function windowState(page: Page) {
+  const trouble = rendererTrouble.get(page) ?? ['this page was not watched']
+  // A renderer that is alive but stuck never answers: the question gets a
+  // time of its own, so the failure stays the one the test met, not a timeout.
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const stuck = new Promise<{ unreadable: string }>((resolve) => {
+    timer = setTimeout(() => resolve({ unreadable: `the page did not answer in ${WINDOW_STATE_TIMEOUT_MS} ms` }), WINDOW_STATE_TIMEOUT_MS)
+  })
+  const asked = page.evaluate(() => ({
+    url: location.href,
+    readyState: document.readyState,
+    visibility: document.visibilityState,
+    focused: document.hasFocus(),
+    terminals: document.querySelectorAll('.xterm').length,
+    screens: document.querySelectorAll('.aqua-screen').length,
+    text: (document.body?.innerText ?? '').slice(0, 2000),
+  })).catch((failure: unknown) => ({ unreadable: String(failure) }))
+  const seen = await Promise.race([asked, stuck])
+  clearTimeout(timer)
+  return { ...seen, renderer: trouble }
+}
+
 export async function ready(page: Page) {
-  await expect(page.locator('.aqua-screen .xterm-rows')).toContainText(PROMPT, { timeout: WINDOWS ? 40_000 : 20_000 })
+  try {
+    await expect(page.locator('.aqua-screen .xterm-rows')).toContainText(PROMPT, { timeout: WINDOWS ? 40_000 : 20_000 })
+  } catch (error) {
+    await test.info().attach('window state when the terminal was not ready', {
+      body: JSON.stringify(await windowState(page), null, 2), contentType: 'application/json',
+    })
+    throw error
+  }
 }
 
 /**

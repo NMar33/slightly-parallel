@@ -392,6 +392,9 @@ def _sweep_side_ledgers(data_root: Path, trash: Path, code: str, owned: dict[str
         ("now.csv", is_project),
         ("next_tasks.csv", is_project),
     ]
+    # The project's messages that moved to the archive (msgarchive.py) go too.
+    from . import msgledger
+    plan += [(f"{msgledger.ARCHIVE_DIR}/{p.name}", is_project) for p in msgledger.archive_paths(data_root)]
     for name, belongs in plan:
         cols = _header(data_root / name)
         if not cols:

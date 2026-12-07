@@ -29,6 +29,28 @@ TASKKILL_TIMEOUT_S = 5
 PROCESS_EXIT_TIMEOUT_S = 5
 QUEUE_TIMEOUT_S = 45 * 60
 MIN_AVAILABLE_MIB = 10240  # the operator, 5 Dec 2026: admit a run with more than 10 GiB free
+# The order of waiting jobs (scripts/verify.py queue --priority, or VERIFY_PRIORITY):
+# a publish step first, measurements last, one class in arrival order.
+PRIORITIES = {"publish": 0, "normal": 1, "low": 2}
+# A waiter moves up one class for every this many seconds it has waited, so a
+# low job is never passed for ever.
+PRIORITY_AGE_S = 15 * 60
+# A first-in-line waiter whose memory floor is not met lets jobs that fit pass
+# it for at most this long; then it holds the turn and nothing else starts
+# until memory frees for it (or its own deadline ends its wait).
+RESERVE_AFTER_S = 10 * 60
+# The light lane (tk_f6cf2e16): small checks beside the one heavy job. Its
+# own lock (one light job at a time), its own scope: two CPUs the heavy
+# scope never gets, 2 GiB, ten minutes; admitted with 4 GiB free (the job's
+# two and two left for the screen). Only on the local Linux machine; elsewhere
+# a light job takes the heavy lock, as every job did before.
+LANES = ("heavy", "light")
+LIGHT_LIMITS_CPUS, LIGHT_LIMITS_MIB, LIGHT_TASKS = 2, 2048, 256
+LIGHT_FLOOR_MIB = 4096
+LIGHT_MAX_S = 600
+# A waiter that took the lock out of turn gives it back and waits this long
+# before it queues on the lock again.
+YIELD_PAUSE_S = 0.2
 PYTEST_TRACE_TIMEOUT_S = 300
 
 REPO = Path(__file__).resolve().parents[1]
@@ -406,8 +428,8 @@ def available_mib() -> int:
     raise RuntimeError("Cannot read MemAvailable. The test hub cannot admit this run.")
 
 
-def wait_for_memory(deadline: float, entry: Path | None = None) -> bool:
-    threshold = setting("MIN_AVAILABLE_MIB", MIN_AVAILABLE_MIB)
+def wait_for_memory(deadline: float, entry: Path | None = None, threshold: int | None = None) -> bool:
+    threshold = setting("MIN_AVAILABLE_MIB", MIN_AVAILABLE_MIB) if threshold is None else threshold
     announced = False
     while True:
         available = available_mib()
@@ -423,9 +445,32 @@ def wait_for_memory(deadline: float, entry: Path | None = None) -> bool:
         time.sleep(min(1, max(0, deadline - time.monotonic())))
 
 
-def scope_name() -> str:
+def scope_prefix() -> str:
     key = hashlib.sha256(os.fsencode(LOCK.resolve())).hexdigest()[:16]
-    return f"sp-test-hub-{key}.scope"
+    return f"sp-test-hub-{key}"
+
+
+def scope_name(pid: int | None = None, started: str | None = None) -> str:
+    """The job's own scope: one per waiter (its pid and the kernel's start
+    time), so a job never stops another's scope. Older launchers use the
+    bare prefix, which only they stop."""
+    pid = os.getpid() if pid is None else pid
+    started = process_started(pid) if started is None else started
+    return f"{scope_prefix()}-{pid}-{started or 0}.scope"
+
+
+def stale_scopes() -> list[str]:
+    """Scopes of this queue whose waiter is gone (a killed launcher can
+    leave a whole scope, even setsid children)."""
+    out = subprocess.run(["systemctl", "--user", "list-units", "--type=scope", "--all", "--plain", "--no-legend",
+                          f"{scope_prefix()}-*"], capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+    stale = []
+    for line in out.stdout.splitlines():
+        unit = line.split()[0] if line.split() else ""
+        match = re.fullmatch(re.escape(scope_prefix()) + r"-(\d+)-(\d+)\.scope", unit)
+        if match and process_started(int(match[1])) != match[2]:
+            stale.append(unit)
+    return stale
 
 
 def local_linux() -> bool:
@@ -439,14 +484,29 @@ class ResourceLimits(NamedTuple):
     pids: int
 
 
-def resource_limits(available_cpus: int) -> ResourceLimits:
+def resource_limits(available_cpus: int, lane: str = "heavy") -> ResourceLimits:
+    if lane == "light":
+        return ResourceLimits(min(LIGHT_LIMITS_CPUS, available_cpus), LIGHT_LIMITS_MIB, 0, LIGHT_TASKS)
     return ResourceLimits(min(setting("CPUS", 12), available_cpus), setting("MEMORY_MIB", 10240),
                           setting("SWAP_MIB", 0, 0), setting("TASKS", 1024))
 
 
-def scoped_command(command: list[str], timeout: float) -> list[str]:
-    cores = sorted(os.sched_getaffinity(0))
-    limits = resource_limits(max(1, len(cores) - 1))
+def lane_cores(lane: str) -> list[int]:
+    """The heavy scope takes the first cores (one spare kept, as before);
+    the light scope the last two, which the heavy one does not get when the
+    machine has two more than it takes (14 here: heavy 0-11, light 12-13)."""
+    # Only the local Linux machine runs scoped jobs (local_linux); os has no
+    # sched_getaffinity on macOS and Windows, so never reach it there.
+    affinity = getattr(os, "sched_getaffinity", None)
+    cores = sorted(affinity(0)) if affinity else list(range(os.cpu_count() or 1))
+    if lane == "light":
+        return cores[-min(LIGHT_LIMITS_CPUS, len(cores)):]
+    return cores[:resource_limits(max(1, len(cores) - 1)).cpus]
+
+
+def scoped_command(command: list[str], timeout: float, lane: str = "heavy") -> list[str]:
+    cores = lane_cores(lane)
+    limits = resource_limits(len(cores), lane)
     return ["systemd-run", "--user", "--scope", "--collect", "--quiet", "--unit", scope_name(),
             "-p", f"MemoryMax={limits.memory_mib}M",
             "-p", f"MemorySwapMax={limits.swap_mib}M",
@@ -465,7 +525,7 @@ def scope_exec(cpus: str, command: list[str]) -> None:
         raise RuntimeError("Test command did not enter its systemd scope")
     cpuset = {int(cpu) for cpu in cpus.split(",")}
     quota, period = (group / "cpu.max").read_text().split()
-    limits = resource_limits(len(cpuset))
+    limits = resource_limits(len(cpuset), os.environ.get("VERIFY_LANE_RUN", "heavy"))
     maxima = {"memory.max": limits.memory_mib * 2**20, "memory.swap.max": limits.swap_mib * 2**20,
               "pids.max": limits.pids}
     for filename, maximum in maxima.items():
@@ -481,7 +541,8 @@ def scope_exec(cpus: str, command: list[str]) -> None:
         while True:
             if entry:
                 testhub.update(Path(entry), status="running", workload_pid=os.getpid(), unit=group.name)
-            if not wait_for_memory(deadline, Path(entry) if entry else None):
+            if not wait_for_memory(deadline, Path(entry) if entry else None,
+                                   int(os.environ.get("VERIFY_FLOOR_MIB", MIN_AVAILABLE_MIB))):
                 break
     except TimeoutError as error:
         print(error, file=sys.stderr)
@@ -491,7 +552,8 @@ def scope_exec(cpus: str, command: list[str]) -> None:
 
 def stop_scope(unit: str | None = None) -> None:
     # A killed launcher can leave an entire scope (even setsid children).
-    # Only the current lock holder may stop it. A missing unit is normal.
+    # A job stops its own scope name and the scopes of dead waiters, never a
+    # live job's. A missing unit is normal.
     result = subprocess.run(["systemctl", "--user", "stop", unit or scope_name()],
                             capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
     if result.returncode and "not loaded" not in result.stderr and "not found" not in result.stderr:
@@ -519,42 +581,207 @@ def guarded_run(lock: int, entry: Path, env: dict[str, str], launch: list[str], 
         guardian.wait()
 
 
-def queue_command(command: list[str], timeout: float = QUEUE_TIMEOUT_S) -> int:
+class Ticket(NamedTuple):
+    path: Path
+    pid: int
+    started: str
+    priority: str
+    arrived: float
+    floor: int
+
+
+def lane_lock(lane: str = "heavy") -> Path:
+    """The lock a lane's jobs take: the machine's lock for heavy jobs (the
+    one older launchers take), a second one beside it for light jobs."""
+    return LOCK if lane == "heavy" else LOCK.with_name(LOCK.name.removesuffix(".lock") + "-light.lock")
+
+
+def tickets_dir(lane: str = "heavy") -> Path:
+    lock = lane_lock(lane)
+    return lock.with_name(lock.name + ".waiting")
+
+
+def process_started(pid: int) -> str:
+    """The kernel's start time of a process: a ticket stays valid only for
+    the process that wrote it, not for a later one with the same pid. A
+    killed process its parent has not reaped yet (state Z) counts as gone."""
+    try:
+        fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    except (OSError, IndexError):
+        return ""
+    return "" if fields[0] in ("Z", "X") or len(fields) < 20 else fields[19]
+
+
+def write_ticket(priority: str, floor: int, lane: str = "heavy") -> Ticket:
+    directory = tickets_dir(lane)
+    directory.mkdir(exist_ok=True)
+    pid = os.getpid()
+    ticket = Ticket(directory / f"{pid}.json", pid, process_started(pid), priority, time.time(), floor)
+    temporary = ticket.path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"pid": pid, "started": ticket.started, "priority": priority,
+                                     "arrived": ticket.arrived, "floor": floor}))
+    temporary.replace(ticket.path)
+    return ticket
+
+
+def live_tickets(lane: str = "heavy") -> list[Ticket]:
+    """Every waiter that is still alive; a dead waiter's ticket is removed."""
+    out = []
+    for path in sorted(tickets_dir(lane).glob("*.json")):
+        try:
+            data = json.loads(path.read_text())
+            ticket = Ticket(path, int(data["pid"]), str(data["started"]), str(data["priority"]),
+                            float(data["arrived"]), int(data["floor"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if ticket.priority not in PRIORITIES or not ticket.started or process_started(ticket.pid) != ticket.started:
+            path.unlink(missing_ok=True)
+            continue
+        out.append(ticket)
+    return out
+
+
+def rank(ticket: Ticket, now: float) -> tuple[int, float, int]:
+    aged = int(max(0.0, now - ticket.arrived) // PRIORITY_AGE_S)
+    return max(0, PRIORITIES[ticket.priority] - aged), ticket.arrived, ticket.pid
+
+
+def next_turn(tickets: list[Ticket], available: int, now: float) -> Ticket | None:
+    """The waiter that may take the lock now: the first in order whose memory
+    floor is met; the first in order regardless, once it has been passed for
+    RESERVE_AFTER_S; nobody when no waiter's floor is met."""
+    ordered = sorted(tickets, key=lambda t: rank(t, now))
+    if not ordered:
+        return None
+    first = ordered[0]
+    if available <= first.floor and now - first.arrived >= RESERVE_AFTER_S:
+        return first
+    return next((t for t in ordered if available > t.floor), None)
+
+
+@contextmanager
+def queue_turn(ticket: Ticket, deadline: float, entry: Path | None = None, lane: str = "heavy"):
+    """Hold the machine lock once this waiter's turn has come and its memory
+    floor is met.
+
+    A waiter whose floor is not met waits without touching the lock, so a job
+    that fits can pass one that does not. A waiter that fits queues on the
+    same lock as machine_queue and stays in the kernel's queue until it has
+    it, so it keeps its place among launchers of older versions. With the
+    lock in hand it checks the order again: when a waiter that outranks it
+    (or a reserved one) is waiting, or memory fell, it gives the lock back,
+    pauses and queues again."""
+    status = ""
+    def show(wanted: str, available: int) -> None:
+        nonlocal status
+        if wanted == status:
+            return
+        status = wanted
+        if wanted == "waiting for memory":
+            print(f"Waiting for memory: {available} MiB available, need more than {ticket.floor} MiB", flush=True)
+        if entry is not None:
+            testhub.update(entry, status=wanted)
+    while True:
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Timed out waiting for the machine test queue")
+        available = available_mib()
+        if available <= ticket.floor:
+            show("waiting for memory", available)
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+            continue
+        chosen = next_turn(live_tickets(lane), available, time.time())
+        if chosen is not None and chosen.pid != ticket.pid and available <= chosen.floor:
+            # A reserved waiter holds the turn: nothing else may start.
+            show("queued", available)
+            time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+            continue
+        show("queued", available)
+        with machine_queue(lane_lock(lane), deadline) as lock:
+            available = available_mib()
+            chosen = next_turn(live_tickets(lane), available, time.time())
+            if available > ticket.floor and chosen is not None and chosen.pid == ticket.pid:
+                ticket.path.unlink(missing_ok=True)
+                yield lock
+                return
+        time.sleep(YIELD_PAUSE_S)  # out of turn: the lock went back to the queue
+
+
+def queue_command(command: list[str], timeout: float = QUEUE_TIMEOUT_S, priority: str = "normal",
+                  lane: str = "heavy") -> int:
     print("Waiting for the machine test queue", flush=True)
     deadline = time.monotonic() + setting("WAIT_SECONDS", 2700)
     scoped = local_linux()
-    try:
-        with testhub.live_entry(command) as entry, machine_queue(LOCK, deadline) as lock:
-            executable = shutil.which(command[0]) or command[0]
-            launch = [executable, *command[1:]]
-            env = queued_env(command, timeout)
-            env["VERIFY_HUB_SLOT"] = str(os.getpid())
-            if scoped:
-                stop_scope()
-                wait_for_memory(deadline, entry)
-                env["VERIFY_HUB_ENTRY"] = str(entry)
-                env["VERIFY_ADMIT_DEADLINE"] = str(deadline)
-                env["VERIFY_SCOPE_NAME"] = scope_name()
-                launch = scoped_command(launch, timeout)
-            testhub.update(entry, status="starting" if scoped else "running")
-            if scoped:
-                return guarded_run(lock, entry, env, launch, timeout)
-            child = subprocess.Popen(launch, env=env, start_new_session=not WINDOWS,
-                                     creationflags=cast(Any, subprocess).CREATE_NEW_PROCESS_GROUP if WINDOWS else 0)
-            try:
-                code = child.wait(timeout=timeout)
-            except subprocess.TimeoutExpired:
-                print(f"Queued command timed out after {timeout:g}s.", file=sys.stderr, flush=True)
-                stop_process(child)
-                return 124
-            except KeyboardInterrupt:
-                stop_process(child)
-                raise
-    except TimeoutError as error:
-        print(error, file=sys.stderr)
-        return 124
-    except KeyboardInterrupt:
-        return 130
+    # On Linux every waiter leaves a ticket, and the order and the memory
+    # wait are decided before the lock (queue_turn). Elsewhere the lock alone.
+    # The memory floor applies where it always did: the local machine's
+    # scoped runs; a CI runner has no floor (-1 always fits).
+    if priority not in PRIORITIES:
+        raise ValueError(f"priority must be one of {', '.join(PRIORITIES)}")
+    if lane not in LANES:
+        raise ValueError(f"lane must be one of {', '.join(LANES)}")
+    if lane == "light" and timeout > LIGHT_MAX_S:
+        raise ValueError(f"a light job runs at most {LIGHT_MAX_S} s; this one asks for {timeout:g} s")
+    # The light lane is the local machine's: elsewhere its jobs take the
+    # heavy lock (one job at a time, as before).
+    lane = lane if scoped else "heavy"
+    floor = (LIGHT_FLOOR_MIB if lane == "light" else setting("MIN_AVAILABLE_MIB", MIN_AVAILABLE_MIB)) if scoped else -1
+    ticket = write_ticket(priority, floor, lane) if sys.platform == "linux" else None
+    testhub.sweep()
+    code = 1
+    with testhub.live_entry(command) as entry:
+        job = {"job": entry.stem, "lane": lane, "priority": priority}
+        testhub.log("enqueue", **job, **testhub.describe(command))
+        queued_at = time.monotonic()
+        started_at = None
+        peak = testhub.PeakWatch(entry)
+        try:
+            with (queue_turn(ticket, deadline, entry, lane) if ticket else machine_queue(lane_lock(lane), deadline)) as lock:
+                started_at = time.monotonic()
+                testhub.log("start", **job, wait_s=round(started_at - queued_at, 1))
+                executable = shutil.which(command[0]) or command[0]
+                launch = [executable, *command[1:]]
+                env = queued_env(command, timeout)
+                env["VERIFY_HUB_SLOT"] = str(os.getpid())
+                if scoped:
+                    for unit in stale_scopes():
+                        stop_scope(unit)
+                    wait_for_memory(deadline, entry, floor)
+                    env["VERIFY_HUB_ENTRY"] = str(entry)
+                    env["VERIFY_ADMIT_DEADLINE"] = str(deadline)
+                    env["VERIFY_SCOPE_NAME"] = scope_name()
+                    env["VERIFY_LANE_RUN"] = lane
+                    env["VERIFY_FLOOR_MIB"] = str(floor)
+                    launch = scoped_command(launch, timeout, lane)
+                testhub.update(entry, status="starting" if scoped else "running")
+                if scoped:
+                    with peak:
+                        code = guarded_run(lock, entry, env, launch, timeout)
+                    return code
+                child = subprocess.Popen(launch, env=env, start_new_session=not WINDOWS,
+                                         creationflags=cast(Any, subprocess).CREATE_NEW_PROCESS_GROUP if WINDOWS else 0)
+                try:
+                    code = child.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    print(f"Queued command timed out after {timeout:g}s.", file=sys.stderr, flush=True)
+                    stop_process(child)
+                    code = 124
+                    return code
+                except KeyboardInterrupt:
+                    stop_process(child)
+                    raise
+        except TimeoutError as error:
+            print(error, file=sys.stderr)
+            code = 124
+            return code
+        except KeyboardInterrupt:
+            code = 130
+            return code
+        finally:
+            if ticket is not None:
+                ticket.path.unlink(missing_ok=True)
+            ended = time.monotonic()
+            testhub.log("end", **job, exit=code, wait_s=round((started_at or ended) - queued_at, 1),
+                        run_s=round(ended - started_at, 1) if started_at else None, peak_bytes=peak.peak)
     return code if code >= 0 else 128 - code
 
 
@@ -571,12 +798,28 @@ def main() -> int:
         queue_parser = argparse.ArgumentParser(prog=f"{parser.prog} queue")
         queue_parser.add_argument("--timeout", type=queue_timeout, default=setting("TIMEOUT_SECONDS", QUEUE_TIMEOUT_S),
                                   help="per-run deadline in seconds after acquiring the lock (default: 2700)")
+        queue_parser.add_argument("--lane", default=os.environ.get("VERIFY_LANE", "heavy"),
+                                  help=f"light: beside the heavy job, at most {LIGHT_LIMITS_CPUS} CPUs, "
+                                       f"{LIGHT_LIMITS_MIB} MiB and {LIGHT_MAX_S} s (default: heavy)")
+        queue_parser.add_argument("--priority", choices=list(PRIORITIES), default=os.environ.get("VERIFY_PRIORITY", "normal"),
+                                  help="publish steps first, measurements (low) last; one class in arrival order")
         tail = sys.argv[2:]
         split = tail.index("--") if "--" in tail else len(tail)
         args = queue_parser.parse_args(tail[:split])
+        if args.priority not in PRIORITIES:  # a default from VERIFY_PRIORITY is not checked by argparse
+            queue_parser.error(f"VERIFY_PRIORITY must be one of {', '.join(PRIORITIES)}")
+        if args.lane not in LANES:  # a default from VERIFY_LANE is not checked by argparse either
+            queue_parser.error(f"--lane / VERIFY_LANE must be one of {', '.join(LANES)}")
+        timeout = args.timeout
+        if args.lane == "light":
+            given = "--timeout" in tail[:split] or "VERIFY_TIMEOUT_SECONDS" in os.environ
+            if not given:
+                timeout = LIGHT_MAX_S
+            elif timeout > LIGHT_MAX_S:
+                queue_parser.error(f"a light job runs at most {LIGHT_MAX_S} s")
         if not tail[split + 1:]:
             queue_parser.error("queue requires -- followed by a command")
-        return queue_command(tail[split + 1:], args.timeout)
+        return queue_command(tail[split + 1:], timeout, args.priority, args.lane)
     parser.add_argument("profile", choices=["fast", "waves"])
     parser.add_argument("--ref", default="HEAD", help="commit to snapshot before waiting for the queue")
     parser.add_argument("--jobs", type=int, choices=[1, 2], default=1, help="run one or two groups at once for the waves pilot")

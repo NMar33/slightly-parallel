@@ -34,7 +34,7 @@ from collections import Counter
 from datetime import datetime
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 from .date_utils import format_yymm_dd
 from .db import ViewStore
@@ -145,6 +145,24 @@ def _chats_stamp(root: Path) -> float:
     return latest
 
 
+def _sessions_with_turns(store: ViewStore) -> Iterator[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """Each session with its turns. The store's own parsed sessions first:
+    their texts are the strings it already holds, so the index keeps no
+    second copy of every chat (about the size of all turns). A store
+    without them (none built yet) is read from the sessions table."""
+    parsed = store.parsed_sessions()
+    if parsed:
+        for s in parsed:
+            yield ({"id": s.id, "project": s.project, "agent_id": s.agent_id,
+                    "created_date": s.created_date}, s.turns)
+        return
+    for ses in store.query("SELECT * FROM sessions"):
+        try:
+            yield ses, json.loads(str(ses.get("turns_json") or "[]"))
+        except ValueError:
+            continue
+
+
 def build(store: ViewStore, stamp: tuple[float, float]) -> Index:
     """Every searchable thing, once. Cheap enough to hold in memory."""
     rows: list[Row] = []
@@ -220,11 +238,7 @@ def build(store: ViewStore, stamp: tuple[float, float]) -> Index:
         pinned = {str(m.get("target") or "") for m in marklib.active(store) if m.get("kind") == "pin"}
     except Exception:  # noqa: BLE001 — a damaged ledger costs the flag, never the search
         pinned = set()
-    for ses in store.query("SELECT * FROM sessions"):
-        try:
-            turns = json.loads(str(ses.get("turns_json") or "[]"))
-        except ValueError:
-            continue
+    for ses, turns in _sessions_with_turns(store):
         agent = names.get(str(ses.get("agent_id") or ""), {})
         chat = str(agent.get("chat_title") or agent.get("agent_name") or ses.get("agent_id") or "")
         for t in turns:

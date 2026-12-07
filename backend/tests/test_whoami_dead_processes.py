@@ -49,9 +49,61 @@ def test_without_proc_the_answer_still_comes_from_ps(monkeypatch):
         calls.append(list(argv))
         return subprocess.CompletedProcess(argv, 0, stdout="Sat Dec  5 10:00:00 2026\n", stderr="")
     monkeypatch.setattr(subprocess, "run", fake_ps)
+    monkeypatch.setattr(hookshared.os, "kill", lambda pid, sig: None)  # the number is in use
     got = hookshared.process_started(4242)
     assert calls and calls[0][:2] == ["ps", "-o"] and calls[0][-1] == "4242"
     assert got is not None
+
+
+def _no_proc(monkeypatch):
+    real_isdir = os.path.isdir
+    monkeypatch.setattr(hookshared.os.path, "isdir", lambda p: False if str(p).startswith("/proc") else real_isdir(p))
+    monkeypatch.setattr(hookshared.os, "name", "posix")
+    calls: list[list[str]] = []
+
+    def fake_ps(argv, **_kw):
+        calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="Sat Dec  5 10:00:00 2026\n", stderr="")
+    monkeypatch.setattr(subprocess, "run", fake_ps)
+    return calls
+
+
+def _kill_raising(error):
+    def kill(pid, sig):
+        assert sig == 0, "only asked whether the number is in use"
+        if error is not None:
+            raise error
+    return kill
+
+
+def test_without_proc_a_gone_number_is_answered_without_ps(monkeypatch):
+    """macOS, imitated (tk_5db912fd): os.kill(pid, 0) says the number is
+    not in use, and ps is not started for it."""
+    calls = _no_proc(monkeypatch)
+    monkeypatch.setattr(hookshared.os, "kill", _kill_raising(ProcessLookupError()))
+    assert hookshared.process_started(4242) is None
+    assert calls == []
+
+
+def test_without_proc_another_users_process_still_goes_to_ps(monkeypatch):
+    """A live process this user may not signal (PermissionError) is alive:
+    its start time still comes from ps, so a reused number is told apart."""
+    calls = _no_proc(monkeypatch)
+    monkeypatch.setattr(hookshared.os, "kill", _kill_raising(PermissionError()))
+    assert hookshared.process_started(4242) is not None
+    assert [c[-1] for c in calls] == ["4242"]
+
+
+def test_linux_and_windows_do_not_ask_os_kill(monkeypatch):
+    """Linux answers from /proc and Windows from its kernel call, as before."""
+    monkeypatch.setattr(hookshared.os, "kill", lambda *a: pytest.fail("os.kill on a system that has its own answer"))
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("ps was started"))
+    if os.path.isdir("/proc/self"):
+        assert hookshared.process_started(os.getpid()) is not None
+        assert hookshared.process_started(2 ** 22 + 12345) is None
+    monkeypatch.setattr(hookshared.os, "name", "nt")
+    monkeypatch.setattr(hookshared, "_win_started", lambda pid: 1234.5)
+    assert hookshared.process_started(4242) == 1234.5
 
 
 def _crumb(folder: Path, agent: str, pids: list[int], at: float) -> None:
@@ -107,3 +159,13 @@ def test_whoami_is_asked_once_per_tool_call_and_again_for_the_next(monkeypatch):
     tr.call("any", {})
     assert seen == [1, 1, 1, 2, 2, 2]
     assert tr.identity()["n"] == 3, "outside a tool call every ask is fresh"
+
+
+def test_without_proc_zero_and_negative_numbers_keep_the_ps_path(monkeypatch):
+    """kill() reads 0 and below as process groups: they are not asked, and
+    ps answers them as before."""
+    calls = _no_proc(monkeypatch)
+    monkeypatch.setattr(hookshared.os, "kill", lambda *a: pytest.fail("os.kill for a group number"))
+    hookshared.process_started(0)
+    hookshared.process_started(-7)
+    assert [c[-1] for c in calls] == ["0", "-7"]

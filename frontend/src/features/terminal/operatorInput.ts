@@ -53,3 +53,65 @@ export class InputMarker {
     return keyed || !isTerminalReply(data)
   }
 }
+
+/**
+ * What the operator typed while the terminal's view was not attached yet
+ * (the tab just opened, or the connection blinked): held, and delivered in
+ * order once the view attaches (tk_6eb39d88). Before, those keys were
+ * dropped, and the first characters typed into a new tab were lost.
+ *
+ * The hold is bounded, and it is all or nothing: half a command is never
+ * delivered. Past HELD_INPUT_MAX_MS since the first held key, or past
+ * HELD_INPUT_MAX_CHARS, everything held is dropped and `onDropped` says so
+ * (the screen shows «Input is stopped»). The screen also drops the hold when
+ * it shows that notice for its own reasons, and when it goes away.
+ */
+export const HELD_INPUT_MAX_MS = 3000
+export const HELD_INPUT_MAX_CHARS = 4096
+
+export class HeldInput {
+  private chunks: string[] = []
+  private chars = 0
+  private timer: ReturnType<typeof setTimeout> | undefined
+
+  constructor(
+    private readonly onDropped: () => void,
+    private readonly maxMs = HELD_INPUT_MAX_MS,
+    private readonly maxChars = HELD_INPUT_MAX_CHARS,
+  ) {}
+
+  get held(): number { return this.chunks.length }
+
+  /** Keep one piece of typed input. False: it did not fit, and all that was held is gone. */
+  hold(data: string): boolean {
+    if (this.chars + data.length > this.maxChars) {
+      this.drop()
+      this.onDropped()
+      return false
+    }
+    this.chunks.push(data)
+    this.chars += data.length
+    this.timer ??= setTimeout(() => {
+      this.timer = undefined
+      if (!this.chunks.length) return
+      this.drop()
+      this.onDropped()
+    }, this.maxMs)
+    return true
+  }
+
+  /** The view attached: what was held, in the order it was typed. Nothing stays held. */
+  take(): string[] {
+    const chunks = this.chunks
+    this.drop()
+    return chunks
+  }
+
+  /** Forget what is held, silently (the notice is up, or the screen is gone). */
+  drop(): void {
+    clearTimeout(this.timer)
+    this.timer = undefined
+    this.chunks = []
+    this.chars = 0
+  }
+}

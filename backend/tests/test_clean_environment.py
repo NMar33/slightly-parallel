@@ -21,7 +21,7 @@ BACKEND = Path(__file__).resolve().parents[1]
 #: What conftest itself sets for the run (SP_EXAMPLES by an autouse
 #: fixture, per test); nothing else of the leaked kind.
 SET_BY_CONFTEST = {"SP_SANDBOX", "SP_DATA_ROOT", "SP_LOG_FILE", "SP_FSYNC", "SP_EXAMPLE",
-                   "SP_EXAMPLES"}
+                   "SP_EXAMPLES", "SP_CHAT_SIGNAL"}
 
 #: The tests that failed in Slightly Parallel's terminal (18 Nov 2026).
 WERE_FAILING = [

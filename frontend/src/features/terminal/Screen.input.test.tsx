@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, expect, it, vi } from 'vitest'
 import type { Terminal } from 'xterm'
 import { Screen } from './Screen'
@@ -51,21 +51,76 @@ it('allows input immediately when a quiet terminal confirms attachment, before a
   expect(terminal.buffer.active.getLine(0)?.translateToString(true)).not.toContain('terminal-ready')
 })
 
-it('blocks a paste before attach and ignores an old socket after reconnect', async () => {
+it('holds what is typed before attach and sends it in order when the view attaches (tk_6eb39d88)', async () => {
+  const { sockets, terminal, onInput } = await view()
+  const s = sockets[0]!
+  // Typed while the socket is still connecting, and again after it opened: no view yet.
+  act(() => { terminal.paste('ec'); s.open(); terminal.paste('ho '); terminal.paste('hi\r') })
+  expect(s.input()).toEqual([])
+  expect(onInput).not.toHaveBeenCalled()
+  expect(screen.queryByText(/input is stopped/i)).toBeNull()
+  act(() => { s.message(ready); terminal.paste('next') })
+  expect(s.input()).toEqual(['ec', 'ho ', 'hi\r', 'next'])
+  expect(onInput.mock.calls).toEqual([['ec'], ['ho '], ['hi\r'], ['next']])
+  expect(s.frames.filter((frame) => frame.type === 'input').every((frame) => (frame as { typed?: boolean }).typed === true)).toBe(true)
+  expect(screen.queryByText(/input is stopped/i)).toBeNull()
+})
+
+it('holds a paste typed during a short reconnect, ignores the old socket, and sends it to the new one', async () => {
   const { sockets, terminal, onInput } = await view()
   const first = sockets[0]!
   act(() => { first.open(); first.message(ready); terminal.paste('before'); first.close() })
   await waitFor(() => expect(sockets).toHaveLength(2), { timeout: 3000 })
   const next = sockets[1]!
+  // The old socket's late confirmation attaches nothing: what is typed now waits for the new one.
   act(() => { next.open(); first.message(ready); terminal.paste('during') })
   expect(next.input()).toEqual([])
+  expect(first.input()).toEqual(['before'])
   expect(onInput.mock.calls).toEqual([['before']])
-  expect(screen.getByText(/input is stopped/i)).toBeVisible()
   act(() => { next.message(ready); terminal.paste('after') })
   expect(first.input()).toEqual(['before'])
-  expect(next.input()).toEqual(['after'])
-  expect(onInput.mock.calls).toEqual([['before'], ['after']])
+  expect(next.input()).toEqual(['during', 'after'])
+  expect(onInput.mock.calls).toEqual([['before'], ['during'], ['after']])
   expect(screen.queryByText(/input is stopped/i)).toBeNull()
+})
+
+it('forgets what was held once «Input is stopped» is shown, and takes no keys until the view attaches', async () => {
+  const { sockets, terminal, onInput } = await view()
+  const s = sockets[0]!
+  vi.useFakeTimers()
+  try {
+    act(() => { s.open(); terminal.paste('rm -rf ') })
+    act(() => vi.advanceTimersByTime(2000))               // no attach: the notice is up
+    expect(screen.getByText(/input is stopped/i)).toBeVisible()
+    act(() => terminal.paste('build\r'))                  // typed under the notice: not taken
+    act(() => { s.message(ready) })
+    expect(s.input()).toEqual([])                         // neither the held half nor the later one
+    expect(onInput).not.toHaveBeenCalled()
+    expect(screen.queryByText(/input is stopped/i)).toBeNull()
+    act(() => terminal.paste('ls\r'))
+    expect(s.input()).toEqual(['ls\r'])
+  } finally {
+    vi.useRealTimers()
+  }
+})
+
+it('writes nothing held after the screen is gone', async () => {
+  const { sockets, terminal } = await view()
+  const s = sockets[0]!
+  act(() => { s.open(); terminal.paste('typed into a tab that is then closed') })
+  cleanup()
+  s.message(ready)
+  expect(s.input()).toEqual([])
+})
+
+it('does not hold a report or an answer of the terminal itself', async () => {
+  const { sockets, terminal } = await view()
+  const s = sockets[0]!
+  // xterm's own data, as it sends a focus report and an answer to «who are you»: not through a key or a paste.
+  const own = (terminal as unknown as { _core: { coreService: { triggerDataEvent(data: string): void } } })._core.coreService
+  act(() => { s.open(); own.triggerDataEvent('\x1b[I'); own.triggerDataEvent('\x1b[?1;2c'); terminal.paste('x') })
+  act(() => { s.message(ready) })
+  expect(s.input()).toEqual(['x'])
 })
 
 it('does not flash on a quick reattachment or defer input after it', async () => {

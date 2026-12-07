@@ -103,6 +103,10 @@ export function attachSmoothLayer(t: Terminal, opts: { onMove?: (fromBottom: num
 
   const rowH = () => (t.rows > 0 ? screen.clientHeight / t.rows : 0)
   const maxPx = () => t.buffer.active.baseY * rowH()
+  /** Said on the terminal's element: `moving` while a glide is under way, `rest` otherwise.
+   *  What reads rows off the page (the window's suite, a diagnostic) waits for `rest`:
+   *  a row seen while the view moves is not the row a click lands on a moment later. */
+  const mark = () => { el.dataset.scroll = raf ? 'moving' : 'rest' }
 
   const drawGhost = (line: number) => {
     const b = t.buffer.active
@@ -160,6 +164,7 @@ export function attachSmoothLayer(t: Terminal, opts: { onMove?: (fromBottom: num
     const more = s.step(now)
     apply()
     if (more) raf = requestAnimationFrame(tick)
+    mark()
   }
 
   const resync = () => {
@@ -168,6 +173,7 @@ export function attachSmoothLayer(t: Terminal, opts: { onMove?: (fromBottom: num
     s.set(b.viewportY * rowH(), maxPx())
     if (raf) { cancelAnimationFrame(raf); raf = 0 }
     setShift(0, b.viewportY)
+    mark()
   }
 
   const owns = () => t.buffer.active.type === 'normal' && t.modes.mouseTrackingMode === 'none'
@@ -184,6 +190,7 @@ export function attachSmoothLayer(t: Terminal, opts: { onMove?: (fromBottom: num
     const { px, notch } = wheelPx(e, h, t.rows)
     s.push(px * (t.options.scrollSensitivity ?? 1), notch)
     if (notch) { if (!raf) raf = requestAnimationFrame(tick) } else apply()
+    mark()
     return true
   }
 
@@ -201,6 +208,7 @@ export function attachSmoothLayer(t: Terminal, opts: { onMove?: (fromBottom: num
     t.onRender(() => { if (shift > 0 && ghostLine >= 0) drawGhost(ghostLine) }),
   ]
   s.set(t.buffer.active.viewportY * rowH(), maxPx())
+  mark()
 
   return {
     wheel, owns, resync,
@@ -208,12 +216,15 @@ export function attachSmoothLayer(t: Terminal, opts: { onMove?: (fromBottom: num
     where: () => ({ pos: s.pos, target: s.target, max: s.max, rowH: rowH() }),
     setPos: (px: number) => {
       s.set(px, maxPx())
+      // A glide's frame still pending goes on from the new place; its last frame says `rest`.
       apply()
+      mark()
     },
     by: (px: number, glide: boolean) => {
       s.max = maxPx()
       s.push(px, glide)
       if (glide) { if (!raf) raf = requestAnimationFrame(tick) } else apply()
+      mark()
     },
     atBottom: () => s.target >= maxPx() - 0.5,
     dispose: () => {

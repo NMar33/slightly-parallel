@@ -2339,8 +2339,9 @@ def test_scheme_colours_are_known_for_every_scheme_the_server_accepts() -> None:
     spec = next(s for s in app_settings.SPECS if s.key == "terminal.scheme")
     assert sorted(termlib.SCHEME_COLOURS) == sorted(spec.options)
     assert termlib.window_style({"terminal.scheme": "sp-paper"}) == "fg=#1F2522,bg=#F6F5F1"
-    # No scheme, or one the server no longer knows: the terminal's own colours.
-    assert termlib.window_style({}) == termlib.window_style({"terminal.scheme": "gone"}) == "fg=#E6E8EB,bg=#0E1013"
+    # No scheme, or one the server no longer knows: the default scheme's colours.
+    assert termlib.window_style({}) == termlib.window_style({"terminal.scheme": "gone"}) == "fg=#D3D9D6,bg=#171B1E"
+    assert spec.default == app_settings.DEFAULT_TERMINAL_SCHEME == "sp-graphite"
 
 
 @needs_tmux
@@ -2354,7 +2355,8 @@ def test_a_program_started_before_any_page_attaches_is_told_the_schemes_colours(
     # terminal opens and its command starts before the window attaches.
     s = _open(c, command=f"{ask} first", label="agent")
     got = _wait_screen(root, s["id"], "told-first")
-    assert "told-first text=rgb:e6e6/e8e8/ebeb ground=rgb:0e0e/1010/1313" in got, got
+    # The default scheme, sp-graphite.
+    assert "told-first text=rgb:d3d3/d9d9/d6d6 ground=rgb:1717/1b1b/1e1e" in got, got
     # A new scheme reaches the terminal already open: a program started now hears it.
     assert c.post("/api/settings", json={"values": {"terminal.scheme": "sp-paper"}}).status_code == 200
     termlib.type_into(root, _row(c, s["id"]) | {"backend": "tmux"}, f"{ask} again", enter=True)
@@ -2363,6 +2365,59 @@ def test_a_program_started_before_any_page_attaches_is_told_the_schemes_colours(
     # And a terminal opened after the change is born with it.
     t = _open(c, command=f"{ask} new", label="next")
     assert "told-new text=rgb:1f1f/2525/2222 ground=rgb:f6f6/f5f5/f1f1" in _wait_screen(root, t["id"], "told-new")
+
+
+@needs_tmux
+def test_terminals_from_before_a_server_start_are_told_the_scheme_in_force(env) -> None:
+    """A terminal that outlives the server keeps tmux's last colours; the next
+    start tells tmux the scheme in force (a default that changed, tk_93a0c343)."""
+    c, root, work = env
+    _on(c)
+    (work / "ask.py").write_text(ASK_GROUND, encoding="utf-8")
+    import sys
+    ask = f"{shlex.quote(sys.executable)} ask.py"
+    s = _open(c, label="kept")
+    row = _row(c, s["id"]) | {"backend": "tmux"}
+    # As an older version left it: sp-now's colours, no scheme stored.
+    assert termlib.tmux(root, "set-option", "-g", "window-style", "fg=#E6E8EB,bg=#0E1013").returncode == 0
+    termlib.type_into(root, row, f"{ask} before", enter=True)
+    assert "told-before text=rgb:e6e6/e8e8/ebeb ground=rgb:0e0e/1010/1313" in _wait_screen(root, s["id"], "told-before")
+    assert "scheme" not in json.loads((root / "settings.json").read_text(encoding="utf-8")).get("terminal", {})
+
+    with TestClient(create_app(data_root=root, watch=False)):   # the server starts again
+        termlib.type_into(root, row, f"{ask} after", enter=True)
+        got = _wait_screen(root, s["id"], "told-after")
+    assert "told-after text=rgb:d3d3/d9d9/d6d6 ground=rgb:1717/1b1b/1e1e" in got, got
+
+
+def test_a_server_start_with_no_tmux_socket_runs_no_tmux(env, monkeypatch) -> None:
+    c, root, _ = env
+    calls = []
+    real = termlib._tmux
+    monkeypatch.setattr(termlib, "_tmux", lambda root, args, **kw: calls.append((args, kw)) or real(root, args, **kw))
+    with TestClient(create_app(data_root=root, watch=False)):
+        pass
+    assert calls == []      # a data root that never had a terminal: no tmux process at start
+    if TMUX:
+        assert termlib.tmux_read(root, "list-sessions").returncode != 0
+
+
+@needs_tmux
+def test_a_server_start_beside_a_dead_tmux_socket_starts_no_server(env, monkeypatch) -> None:
+    c, root, _ = env
+    _on(c)
+    _open(c, label="gone")
+    assert termlib.tmux(root, "kill-server").returncode == 0
+    socket = next(p for p in (Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}", termlib._socket_dir())
+                  if (p / termlib.socket_of(root)).exists()) / termlib.socket_of(root)
+    calls = []
+    real = termlib._tmux
+    monkeypatch.setattr(termlib, "_tmux", lambda root, args, **kw: calls.append((args, kw)) or real(root, args, **kw))
+    with TestClient(create_app(data_root=root, watch=False)):
+        start = [(args[0], kw.get("read_only")) for args, kw in calls]
+    # One call, of the kind that reaches a running server only and loads no config.
+    assert start[0] == ("set-option", True) and socket.exists()
+    assert termlib.tmux_read(root, "list-sessions").returncode != 0      # and no server was started
 
 
 def test_a_new_scheme_with_no_tmux_running_changes_nothing(env) -> None:
@@ -2733,7 +2788,7 @@ def test_terminal_limit_reports_live_sessions_and_can_be_raised(env, monkeypatch
     c, _root, _work = env
     monkeypatch.setattr(terminal, "SUPPORTED", True)
     _on(c)
-    assert c.get("/api/terminal/state").json().get("max_sessions") == 36
+    assert c.get("/api/terminal/state").json().get("max_sessions") == 32
     for invalid in (-1, 257, 2.5, "2", True):
         refused = c.post("/api/settings", json={"values": {"terminal.max_sessions": invalid}})
         assert refused.status_code == 422
@@ -2771,6 +2826,14 @@ def test_terminal_limit_reports_live_sessions_and_can_be_raised(env, monkeypatch
     assert recent["last_activity"] == 200.0
     assert recent["running"] is True
     assert recent["attached"] is True
+    assert not opened
+    # A limit under the number already open (a lower default after an upgrade):
+    # the open ones stay and are listed, a new one is refused.
+    assert c.post("/api/settings", json={"values": {"terminal.max_sessions": 1}}).status_code == 200
+    under = c.post("/api/terminal/sessions", json=req)
+    assert under.status_code == 429
+    assert (under.json()["count"], under.json()["limit"]) == (2, 1)
+    assert [row["id"] for row in under.json()["sessions"]] == ["idle", "recent"]
     assert not opened
     assert c.post("/api/settings", json={"values": {"terminal.max_sessions": 3}}).status_code == 200
     assert c.post("/api/terminal/sessions", json=req).status_code == 201
@@ -2845,7 +2908,7 @@ def test_terminal_limit_memory_counts_live_process_trees_without_writing(env, mo
     response = c.get("/api/terminal/limit")
     assert response.status_code == 200, response.text
     data = response.json()
-    assert (data["count"], data["limit"]) == (2, 36)
+    assert (data["count"], data["limit"]) == (2, 32)
     assert snapshots == [True]
     assert data["memory"]["total"] == (1000 if host_readable else None)
     assert data["memory"]["available"] == (500 if host_readable else None)

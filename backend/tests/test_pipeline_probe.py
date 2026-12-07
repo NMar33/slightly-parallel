@@ -78,14 +78,15 @@ def log(windows=False):
 
 
 def test_checks_each_runner_and_ignores_commands_written_to_the_log():
-    jobs = [job(1, "ubuntu-latest"), job(2, "macos-15"), job(3, "WINDOWS-2025"), job(4, "ubuntu-24.04")]
+    jobs = [job(1, "ubuntu-latest"), job(2, "macos-15"), job(3, "WINDOWS-2025"), job(4, "ubuntu-24.04"),
+            job(5, "ubuntu-22.04")]
     assert pp.check_jobs("terminal.yml", payload(jobs), SHA, RUN_ID) == jobs
     for row in jobs:
         pp.check_log(row, log(windows=row["id"] == 3))
 
 
 def test_gated_probe_refuses_macos_runtime_after_linux_and_windows_fail():
-    prerequisites = [job(1, "ubuntu-latest"), job(3, "windows-latest"), job(4, "ubuntu-24.04")]
+    prerequisites = [job(1, "ubuntu-latest"), job(3, "windows-latest"), job(4, "ubuntu-24.04"), job(5, "ubuntu-22.04")]
     mac = job(2, "macos-15")
     dormant = dict(mac, name="Terminal window (macos-latest)", labels=[], steps=[], conclusion="skipped")
     assert pp.check_jobs("terminal.yml", payload([*prerequisites, dormant]), SHA, RUN_ID,
@@ -115,7 +116,7 @@ def test_macos_probe_needs_successful_prerequisites_and_its_own_native_failure()
             step(3, "Run normal tests", "skipped"),
             step(10, "Complete job"),
         ])
-        for number, label in ((1, "ubuntu-latest"), (2, "ubuntu-24.04"), (3, "windows-latest"))
+        for number, label in ((1, "ubuntu-latest"), (2, "ubuntu-24.04"), (3, "windows-latest"), (5, "ubuntu-22.04"))
     ]
     mac = job(4, "macos-15")
     assert pp.check_jobs("terminal.yml", payload([*prerequisites, mac]), SHA, RUN_ID,
@@ -128,7 +129,7 @@ def test_macos_probe_needs_successful_prerequisites_and_its_own_native_failure()
 @pytest.mark.parametrize(
     ("mutate", "reason"),
     [
-        (lambda rows: rows.pop(), "expected 4 jobs"),
+        (lambda rows: rows.pop(), "expected 5 jobs"),
         (lambda rows: rows[1].update(id=rows[0]["id"]), "duplicate job"),
         (lambda rows: rows[1].update(name=rows[0]["name"]), "duplicate job"),
         (lambda rows: rows[1].update(head_sha="b" * 40), "wrong run or SHA"),
@@ -148,7 +149,8 @@ def test_macos_probe_needs_successful_prerequisites_and_its_own_native_failure()
     ],
 )
 def test_job_evidence_rejects_bad_runs(mutate, reason):
-    jobs = [job(1, "ubuntu-latest"), job(2, "macos-latest"), job(3, "windows-latest"), job(4, "ubuntu-24.04")]
+    jobs = [job(1, "ubuntu-latest"), job(2, "macos-latest"), job(3, "windows-latest"), job(4, "ubuntu-24.04"),
+            job(5, "ubuntu-22.04")]
     mutate(jobs)
     with pytest.raises(pp.ProbeError, match=reason):
         pp.check_jobs("terminal.yml", payload(jobs), SHA, RUN_ID)
@@ -298,6 +300,10 @@ def test_production_jobs_accept_the_probe_and_isolate_normal_steps(workflow):
             assert condition(job["if"]) == "always() && !inputs.expect_failure && inputs.output_ladder"
             assert job["needs"] == "bench"
             continue
+        if "uses" in job:
+            # A called workflow (weekly.yml «Store series» → series.yml): its
+            # own jobs carry the probe steps, checked below.
+            continue
         start, native, powershell, *production = job["steps"]
         assert [step["name"] for step in (start, native, powershell)] == [
             pp.START_STEP, pp.NATIVE_STEP, pp.POWERSHELL_STEP,
@@ -364,7 +370,41 @@ def test_probe_registry_matches_the_exported_workflows():
     exclusions = repo / "scripts" / "release-exclude.txt"
     excluded = set(exclusions.read_text(encoding="utf-8").splitlines()) if exclusions.is_file() else set()
     exported = {path.name for path in workflow_dir.glob("*.yml") if path.relative_to(repo).as_posix() not in excluded}
-    assert set(pp.WORKFLOWS) == exported - {"pipeline-self-test.yml"}
+    assert set(pp.WORKFLOWS) == exported - {"pipeline-self-test.yml"} - pp.CALLED_ONLY
+
+
+def test_called_only_workflows_are_called_and_never_dispatched():
+    """series.yml runs inside Weekly («Store series»): GitHub takes a called
+    workflow from the caller's own commit, so it works on a branch before it
+    is on main, and the probe counts its jobs under weekly.yml."""
+    import yaml
+
+    root = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+    for name in pp.CALLED_ONLY:
+        config = yaml.load((root / name).read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+        assert set(config["on"]) == {"workflow_call"}
+        assert config["on"]["workflow_call"]["inputs"]["expect_failure"]["type"] == "boolean"
+        assert config["defaults"]["run"]["shell"] == "bash"
+        for job in config["jobs"].values():
+            start, native, powershell, *production = job["steps"]
+            assert [step["name"] for step in (start, native, powershell)] == [
+                pp.START_STEP, pp.NATIVE_STEP, pp.POWERSHELL_STEP,
+            ]
+            assert powershell["shell"] == "pwsh" and "failure()" in powershell["if"]
+            assert all("!inputs.expect_failure" in step["if"] for step in production)
+    weekly = yaml.load((root / "weekly.yml").read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    series = weekly["jobs"]["series"]
+    assert series["uses"] == "./.github/workflows/series.yml"
+    assert "inputs.expect_failure" in series["if"] and "inputs.probe_id == 'series'" in series["if"]
+    assert series["with"]["expect_failure"] == "${{ inputs.expect_failure == true }}"
+    others = [job for job_id, job in weekly["jobs"].items() if job_id not in {"series", "batch", "coverage"}]
+    assert others and all("inputs.probe_id != 'series'" in job["if"] for job in others)
+    callers = {job["uses"].removeprefix("./.github/workflows/") for job in weekly["jobs"].values() if "uses" in job}
+    assert callers == pp.CALLED_ONLY
+    for job in weekly["jobs"].values():
+        if "uses" in job:
+            assert "inputs.expect_failure" in job["if"]
+            assert job["with"]["expect_failure"] == "${{ inputs.expect_failure == true }}"
 
 
 @pytest.mark.parametrize("workflow,job_id", [("ci.yml", "codex"), ("weekly.yml", "codex-latest")])
@@ -741,8 +781,17 @@ def test_dashboard_profile_shell_only_accepts_matching_exit_and_valid_report(
         assert "Synthetic profile:" in summary and "Base:" in summary and "Candidate:" in summary
 
 
+# What the macOS jobs wait for. CI (full): the fast checks only (the
+# operator, 7 Dec, nt_ae05ada1 «1»): frontend (lint, types, build, budgets,
+# case clash), clock; not the dependency audit, which a new advisory turns
+# red whatever the change. The interactive macOS job also waits for its own
+# Linux and Windows run. Terminal window: its checks job (case clash, build,
+# the window's unit tests), not the whole window matrix.
+MACOS_WAITS_FOR = {"ci.yml": {"python-checks", "frontend", "clock"}, "terminal.yml": {"window-checks"}}
+
+
 @pytest.mark.parametrize("workflow", ["ci.yml", "terminal.yml"])
-def test_macos_waits_for_all_linux_and_windows_jobs(workflow):
+def test_macos_waits_for_the_named_linux_and_windows_jobs(workflow):
     import yaml
 
     path = Path(__file__).resolve().parents[2] / ".github/workflows" / workflow
@@ -759,7 +808,58 @@ def test_macos_waits_for_all_linux_and_windows_jobs(workflow):
             macos.add(name)
     assert macos
     for name in macos:
-        assert set(jobs[name]["needs"]) == set(jobs) - macos
+        fast = MACOS_WAITS_FOR[workflow]
+        expected = set(jobs) - macos if fast is None else fast | ({"interactive-cli"} if name == "interactive-cli-macos" else set())
+        assert set(jobs[name]["needs"]) == expected, name
+        # The pipeline probe skips macOS by failing what it waits for: each
+        # of those jobs runs the probe's failing step.
+        for need in expected:
+            assert any(step.get("name") == "Pipeline probe rejects a failed native command" for step in jobs[need]["steps"]), need
         statement = condition(jobs[name].get("if", ""))
         assert "always()" not in statement
         assert "inputs.expect_failure ||" not in statement
+
+
+# A result per test, kept for the test hub's history (tk_a9690d07): every
+# JUnit artifact is uploaded whatever the tests' outcome and kept 90 days.
+JUNIT_UPLOADS = {
+    "ci.yml": {
+        "backend-junit-${{ matrix.os }}-py${{ matrix.python }}-attempt-${{ github.run_attempt }}",
+        "windows-backend-part-${{ matrix.shard }}",
+        "backend-junit-windows-latest-py3.12-attempt-${{ github.run_attempt }}",
+        "junit-vitest-node${{ matrix.node }}-attempt-${{ github.run_attempt }}",
+        "junit-e2e-linux-attempt-${{ github.run_attempt }}",
+        "junit-e2e-macos-attempt-${{ github.run_attempt }}",
+    },
+    "terminal.yml": {
+        "junit-terminal-window-${{ matrix.os }}${{ matrix.suite == 'plain' && '-plain' || '' }}-attempt-${{ github.run_attempt }}",
+        "junit-terminal-window-checks-attempt-${{ github.run_attempt }}",
+    },
+    "batch.yml": {"junit-batch-${{ matrix.kind }}-${{ matrix.os }}-attempt-${{ github.run_attempt }}"},
+}
+
+
+@pytest.mark.parametrize("workflow", sorted(JUNIT_UPLOADS))
+def test_per_test_results_are_uploaded_whatever_the_outcome_and_kept_90_days(workflow):
+    import yaml
+
+    path = Path(__file__).resolve().parents[2] / ".github/workflows" / workflow
+    config = yaml.load(path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader)
+    uploads = {}
+    for job in config["jobs"].values():
+        for step in job["steps"]:
+            if step.get("uses", "").startswith("actions/upload-artifact@"):
+                name = step["with"]["name"]
+                if "junit" in name or name.startswith("windows-backend-part-"):
+                    uploads.setdefault(name, []).append(step)
+    assert set(uploads) == JUNIT_UPLOADS[workflow]
+    for name, steps in uploads.items():
+        for step in steps:
+            assert step["uses"] == "actions/upload-artifact@v7", name
+            assert step["with"]["retention-days"] == "90", name
+            statement = condition(step["if"])
+            # The combined report runs only after its check passed.
+            assert statement.startswith("!cancelled() && !inputs.expect_failure") or (
+                statement == "!inputs.expect_failure" and step["with"]["if-no-files-found"] == "error"), name
+            if name.startswith("junit-"):
+                assert step["with"]["if-no-files-found"] == "ignore", name

@@ -1,6 +1,6 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { InputMarker, isTerminalReply } from './operatorInput'
+import { HELD_INPUT_MAX_CHARS, HELD_INPUT_MAX_MS, HeldInput, InputMarker, isTerminalReply } from './operatorInput'
 
 // What xterm sent through the socket when the timer's e2e test clicked once
 // in a tmux terminal (logged on the server, 2026-11-18): none of it typing.
@@ -54,5 +54,59 @@ describe('InputMarker', () => {
     m.key()
     await Promise.resolve()
     expect(m.typed('\x1b[<0;1;1M')).toBe(false)
+  })
+})
+
+/* ------------------------------------------------------------ held before the view is attached */
+
+describe('input held until the view is attached', () => {
+  beforeEach(() => { vi.useFakeTimers() })
+  afterEach(() => { vi.useRealTimers() })
+
+  it('gives back what was typed in the order it was typed, once', () => {
+    const dropped = vi.fn()
+    const held = new HeldInput(dropped)
+    for (const key of ['e', 'c', 'h', 'o', ' ', 'привет', '\r', '\x1b[A']) expect(held.hold(key)).toBe(true)
+    expect(held.take()).toEqual(['e', 'c', 'h', 'o', ' ', 'привет', '\r', '\x1b[A'])
+    expect(held.take()).toEqual([])
+    vi.advanceTimersByTime(HELD_INPUT_MAX_MS * 2)
+    expect(dropped).not.toHaveBeenCalled()      // taken in time: the bound never fires
+  })
+
+  it('drops everything, never a part, when the view does not attach in time', () => {
+    const dropped = vi.fn()
+    const held = new HeldInput(dropped)
+    held.hold('rm ')
+    vi.advanceTimersByTime(HELD_INPUT_MAX_MS - 1)
+    held.hold('-rf build\r')                     // a later key does not extend the time
+    expect(held.held).toBe(2)
+    vi.advanceTimersByTime(1)
+    expect(dropped).toHaveBeenCalledTimes(1)
+    expect(held.take()).toEqual([])
+    // The next hold starts a time of its own.
+    held.hold('x')
+    vi.advanceTimersByTime(HELD_INPUT_MAX_MS - 1)
+    expect(held.take()).toEqual(['x'])
+  })
+
+  it('drops everything when what is typed does not fit', () => {
+    const dropped = vi.fn()
+    const held = new HeldInput(dropped)
+    expect(held.hold('a'.repeat(HELD_INPUT_MAX_CHARS))).toBe(true)
+    expect(held.hold('b')).toBe(false)
+    expect(dropped).toHaveBeenCalledTimes(1)
+    expect(held.take()).toEqual([])
+    vi.advanceTimersByTime(HELD_INPUT_MAX_MS * 2)
+    expect(dropped).toHaveBeenCalledTimes(1)     // the old timer is gone with what it guarded
+  })
+
+  it('forgets silently when the screen drops it', () => {
+    const dropped = vi.fn()
+    const held = new HeldInput(dropped)
+    held.hold('typed into a tab that was closed')
+    held.drop()
+    vi.advanceTimersByTime(HELD_INPUT_MAX_MS * 2)
+    expect(held.take()).toEqual([])
+    expect(dropped).not.toHaveBeenCalled()
   })
 })

@@ -342,6 +342,11 @@ _TIME_BLOCKS_SQL = """CREATE OR REPLACE VIEW time_blocks AS
     FROM activity_mutual"""
 
 
+class _FullWalkNeeded(Exception):
+    """A partial walk met something it cannot place (a new or gone chat, an
+    unreadable meta): the build walks every file instead."""
+
+
 @dataclass(frozen=True)
 class _ChatBlock:
     """One chat's rows in the published per-chat tables (ViewStore._chat_layout)."""
@@ -412,7 +417,9 @@ class ViewStore:
     nothing.
     """
 
-    def __init__(self, data_root: Path | None = None):
+    def __init__(self, data_root: Path | None = None, *, build: bool = True):
+        """``build=False``: no first build here; the caller loads the
+        catalogue on disk (disk_catalogue.load) or calls rebuild() itself."""
         self.data_root = Path(data_root) if data_root else default_data_root()
         self._lock = threading.RLock()
         self._con = self._connect()
@@ -437,6 +444,32 @@ class ViewStore:
         self._chat_layout: list[_ChatBlock] | None = None
         self._staged_layout: list[_ChatBlock] | None = None
         self._turn_clusters: Any = None
+        # What changed since the last build, as the watcher and the capture
+        # hooks report it (note_watch_event, note_chat_changed): chat folders,
+        # or «unknown» for anything else. A build that knows every change
+        # reads only those chats' files (a partial walk); any doubt, and at
+        # least every FULL_WALK_EVERY_S, walks every file (tk_ffd17e5f).
+        self._changes_lock = threading.Lock()
+        self._changed_chats: set[Path] = set()
+        # Source files outside the chats that moved (their area's stamp
+        # moves; their views rebuild by their own signatures), and whether
+        # a file no build reads moved (it needs a build, not a walk).
+        self._changed_sources: set[Path] = set()
+        self._changed_other = False
+        self._changes_unknown = True
+        self._full_wanted = False
+        self._last_full_walk = 0.0
+        # The build under way: whether it must walk every file, and the
+        # chats a partial walk reads (None: every file). Attributes, not
+        # arguments, so the build methods keep their signatures.
+        self._next_build_full = True
+        self._partial: set[Path] | None = None
+        self._partial_sources: set[Path] = set()
+        # The last full walk's results, kept for partial walks: each chat
+        # file in the chats signature, the stamps collected, the skill uses.
+        self._sig_entries: dict[str, tuple[tuple, tuple[str, float, int]]] = {}
+        self._last_stamps: dict[str, float] | None = None
+        self._uses_cache: dict[str, tuple[Any, Any, list[tuple]]] = {}
         self.think_source_cache: dict[Path, tuple[tuple, list[dict[str, Any]]]] = {}
         # file path → the area its change is felt in; see _collect_stamps.
         self._area_memo: dict[str, str] = {}
@@ -448,6 +481,9 @@ class ViewStore:
         # stamp even when no mtime grew (see _rebuild_inner).
         self._built_areas: set[str] = set()
         self._rebuild_timings: request_profile.RebuildTimings | None = None
+        # The catalogue on disk (disk_catalogue.py): set by the server only,
+        # told after each publication.
+        self.disk_catalogue: Any = None
         # Per-version caches the chat pages keep (produced.posts,
         # task_mentions, marks): (view_mtime, value).
         self._tab_relations: tuple[tuple, tuple] | None = None
@@ -465,7 +501,14 @@ class ViewStore:
         self._requested = 0
         self._completed = 0
         self._build_done_at = float("-inf")
-        self.rebuild()
+        # The next build parses every chat although the chats signature did
+        # not move: set by warm() after a catalogue was loaded from disk,
+        # whose tables came without the parse behind them.
+        self._rederive = False
+        # The catalogue version a start loaded from disk; None: built.
+        self.loaded_version: int | None = None
+        if build:
+            self.rebuild()
 
     @staticmethod
     def _connect() -> duckdb.DuckDBPyConnection:
@@ -503,30 +546,52 @@ class ViewStore:
                 out.append(ProjectFolder.discover(p))
         return out
 
-    def _chats_signature(self, projects: Iterable[ProjectFolder]) -> tuple:
+    # The files of a chat that session derivation reads. Not usage.jsonl: no
+    # session is derived from it, and the hook appends to it every turn (it
+    # moves view_mtime through _collect_stamps, which is all the turns'
+    # usage needs).
+    _SIGNED_CHAT_FILES = ("meta.json", "chat.md", "skills.jsonl", "work.jsonl", "turns.jsonl")
+
+    def _chat_entries(self, chat: Path, into: dict[str, tuple[tuple, tuple[str, float, int]]]) -> None:
+        project, agent = chatstore.project_folder_of(chat), chat.name
+        for f in sorted(chat.glob("*")):
+            if f.name not in self._SIGNED_CHAT_FILES:
+                continue
+            try:
+                st = f.stat()
+            except OSError:
+                continue
+            into[str(f)] = ((project, agent, f.name), (str(f), st.st_mtime, st.st_size))
+
+    def _chats_signature(self, projects: Iterable[ProjectFolder], partial: set[Path] | None = None) -> tuple:
         """What session derivation actually depends on: the chat logs, the
         agent metas, skill uses and turn times beside them, and the gap setting. Parsing every
         transcript costs ~300 ms, so a rebuild triggered by a task write —
-        which cannot change any of this — should skip it."""
+        which cannot change any of this — should skip it.
+
+        A partial walk re-reads only the chats in ``partial`` and keeps the
+        last walk's entries for the others; both order the entries the same
+        way (project, chat, file), so the two signatures compare equal."""
         from . import app_settings
-        parts: list[tuple[str, float, int]] = []
-        for pf in projects:
-            if pf.chats_root is None:
-                continue
-            for f in (entry for _p, _a, chat in chatstore.iter_chats(self.data_root, pf.code)
-                      for entry in sorted(chat.glob("*"))):
-                # Not usage.jsonl: no session is derived from it, and the hook
-                # appends to it every turn (it moves view_mtime through
-                # _collect_stamps, which is all the turns' usage needs).
-                if f.name not in ("meta.json", "chat.md", "skills.jsonl", "work.jsonl", "turns.jsonl"):
+        if partial is None:
+            entries: dict[str, tuple[tuple, tuple[str, float, int]]] = {}
+            for pf in projects:
+                if pf.chats_root is None:
                     continue
-                try:
-                    st = f.stat()
-                    parts.append((str(f), st.st_mtime, st.st_size))
-                except OSError:
-                    pass
+                for _p, _a, chat in chatstore.iter_chats(self.data_root, pf.code):
+                    self._chat_entries(chat, entries)
+        else:
+            entries = dict(self._sig_entries)
+            for chat in partial:
+                if not chat.is_dir():
+                    raise _FullWalkNeeded()
+                inside = str(chat) + os.sep
+                for key in [k for k in entries if k.startswith(inside)]:
+                    del entries[key]
+                self._chat_entries(chat, entries)
+        self._sig_entries = entries
         gap = app_settings.load(self.data_root).get("sessions.gap_minutes", 30)
-        return (tuple(parts), gap)
+        return (tuple(entry for _, entry in sorted(entries.values())), gap)
 
     # Where a file's change is felt. The browser asks for the stamps and
     # reloads only the pages that read that area; a file nobody has placed
@@ -550,6 +615,36 @@ class ViewStore:
         if any(w in n for w in ("scan", "snapshot", "file", "architecture")):
             return "scans"
         return "rest"
+
+    # The files of a chat _collect_stamps notes (chat.md moves the chats
+    # stamp through the derived tables instead).
+    _STAMPED_CHAT_FILES = ("meta.json", "skills.jsonl", "work.jsonl", "usage.jsonl")
+
+    def _collect_chat_stamps(self, chats: set[Path]) -> dict[str, float]:
+        """The last walk's stamps, moved by these chats' files and the
+        sources noted outside the chats only. A noted source that is gone
+        needs the full walk: a deletion can lower no stamp here."""
+        stamps = dict(self._last_stamps or {"chats": 0.0, "tasks": 0.0, "scans": 0.0, "rest": 0.0})
+        told = [(chat / name, False) for chat in chats for name in self._STAMPED_CHAT_FILES]
+        told += [(f, True) for f in self._partial_sources]
+        for f, required in told:
+            try:
+                m = f.stat().st_mtime
+            except OSError:
+                if required:
+                    raise _FullWalkNeeded() from None
+                continue
+            key = str(f)
+            area = self._area_memo.get(key)
+            if area is None:
+                try:
+                    area = self._area(f.relative_to(self.data_root))
+                except ValueError:
+                    area = "rest"
+                self._area_memo[key] = area
+            if m > stamps.get(area, 0.0):
+                stamps[area] = m
+        return stamps
 
     def _collect_stamps(self, projects: Iterable[ProjectFolder]) -> dict[str, float]:
         """max(mtime) per area across every source file we materialise."""
@@ -584,7 +679,7 @@ class ViewStore:
                 # meta.json is written; each feeds a table of its own.
                 # usage.jsonl too: the chat viewer's turns carry it.
                 for _p, _a, chat in chatstore.iter_chats(self.data_root, pf.code, sort=False):
-                    for name in ("meta.json", "skills.jsonl", "work.jsonl", "usage.jsonl"):
+                    for name in self._STAMPED_CHAT_FILES:
                         note(chat / name)
             # The architecture page: markdown versions under the project,
             # written by an MCP tool and by no CSV. Without them here, a new
@@ -636,8 +731,109 @@ class ViewStore:
                 note(md)
         return stamps
 
-    def rebuild(self) -> None:
+    # A partial walk trusts the changes it was told about. At least this
+    # often every file is walked again, so a change nobody reported (a
+    # lost hook signal and a lost watcher event) shows within this time.
+    FULL_WALK_EVERY_S = 120.0
+
+    def note_chat_changed(self, folder: Path) -> None:
+        """A capture hook wrote this chat folder's files."""
+        with self._changes_lock:
+            self._changed_chats.add(Path(folder))
+
+    def note_watch_event(self, path: str | None, *, folder: str | None = None) -> None:
+        """The watcher saw ``path`` change (None: nothing it can place;
+        ``folder``: the path is a folder and this happened to it). A file in
+        a chat folder names that chat. A source the stamp walk reads outside
+        the chats (a CSV, a detail file) moves its area's stamp only, and a
+        file outside projects/ that no build reads (the message ledger,
+        write receipts) needs no walk at all; nor does a folder created
+        outside projects/ (a new note's folder): its files come as their own
+        events. Anything else — a folder moved or deleted, any folder or
+        non-source file under projects/, a source whose area is the chats —
+        makes the next build walk every file."""
+        chat = source = None
+        other = False
+        if folder is not None:
+            parts = ()
+            if path:
+                try:
+                    parts = Path(path).relative_to(self.data_root).parts
+                except ValueError:
+                    pass
+            if folder == "created" and parts and parts[0] != chatstore.PROJECTS:
+                other = True
+            path = None
+        if path is not None:
+            try:
+                parts = Path(path).relative_to(self.data_root).parts
+            except ValueError:
+                parts = ()
+            if (len(parts) >= 5 and parts[0] == chatstore.PROJECTS and parts[2] == chatstore.CHATS
+                    and not parts[3].startswith(chatstore.INCOMING)):
+                chat = self.data_root.joinpath(*parts[:4])
+            elif parts and self._stamped_source(parts):
+                if self._area(Path(*parts)) != "chats":
+                    source = self.data_root.joinpath(*parts)
+            elif parts and parts[0] != chatstore.PROJECTS:
+                other = True
+        with self._changes_lock:
+            if chat is not None:
+                self._changed_chats.add(chat)
+            elif source is not None:
+                self._changed_sources.add(source)
+            elif other:
+                self._changed_other = True
+            else:
+                self._changes_unknown = True
+
+    # The project files the stamp walk reads (ProjectFolder.discover).
+    _PROJECT_SOURCES = ("goals.csv", "decisions.csv", "activity_log.csv", "log.md")
+
+    @classmethod
+    def _stamped_source(cls, rel: tuple[str, ...]) -> bool:
+        """Is this path (below the data root) one _collect_stamps notes?
+        The same places, in the same order; test_partial_walk checks that
+        every file the walk notes answers yes."""
+        name = rel[-1]
+        if len(rel) == 1:
+            return (name.endswith(".json") or name == "scans.csv" or name in FILE_SOURCES
+                    or any(name == e.csv for e in ENTITIES.values()) or any(name == c for _, c, _ in LEDGERS))
+        if rel[0] == "snapshots":
+            return len(rel) == 2 and name.endswith(".md")
+        if any(rel[0] == e.detail_dir for e in ENTITIES.values()):
+            if len(rel) == 2:
+                return name.endswith(".md")
+            return (rel[0] == ENTITIES["note"].detail_dir and len(rel) == 3
+                    and name.startswith("v") and name.endswith(".md"))
+        if rel[0] == chatstore.PROJECTS:
+            if len(rel) == 3:
+                return name in cls._PROJECT_SOURCES
+            if len(rel) == 4 and rel[2] == "architecture":
+                return name.endswith(".md")
+            if len(rel) == 4 and rel[2] in VERSIONED_KINDS:
+                return name.startswith("v")
+        return False
+
+    def full_walk_due(self) -> bool:
+        return time.monotonic() - self._last_full_walk >= self.FULL_WALK_EVERY_S
+
+    def _take_changes(self) -> tuple[set[Path], set[Path], bool, bool]:
+        """(chats, sources, other, unknown) noted since the last build."""
+        with self._changes_lock:
+            taken = (self._changed_chats, self._changed_sources, self._changed_other, self._changes_unknown)
+            self._changed_chats, self._changed_sources = set(), set()
+            self._changed_other = self._changes_unknown = False
+        return taken
+
+    def rebuild(self, *, partial_ok: bool = False) -> None:
         """Build again what changed, in staging tables, then swap them in.
+
+        ``partial_ok``: the caller is the watcher, and the changes noted
+        since the last build (note_watch_event, note_chat_changed) are all
+        there is; when they are all chat files, only those chats are read.
+        Every other caller (a writer reading back its own write) walks
+        every file, as does any build that is not sure.
 
         One build runs at a time, on the caller's thread, and it never holds
         the read lock. A call that lands during a build asks for one more
@@ -656,6 +852,8 @@ class ViewStore:
         with self._build_cv:
             self._requested += 1
             want = self._requested
+            if not partial_ok:
+                self._full_wanted = True
             if self._building:
                 while self._completed < want:
                     self._build_cv.wait()
@@ -665,7 +863,9 @@ class ViewStore:
             while True:
                 with self._build_cv:
                     target = self._requested
+                    full, self._full_wanted = self._full_wanted, False
                 with self.source_files_lock:
+                    self._next_build_full = full
                     self._build_once()
                 with self._build_cv:
                     self._completed = target
@@ -688,10 +888,35 @@ class ViewStore:
         with self._build_cv:
             return self._completed, self._building, self._build_done_at
 
+    def parsed_sessions(self) -> list[Any]:
+        """The sessions of the last build as parsed from the chats (the
+        ``Session`` objects behind the sessions table). Their turn texts are
+        the strings the store already holds: a reader that keeps them keeps
+        no copy, where ``turns_json`` would be parsed into new strings."""
+        return [s for _sig, sessions in list(self._chat_cache.values()) for s in sessions]
+
     def _build_once(self) -> None:
+        full, self._next_build_full = self._next_build_full, True
+        changed, sources, other, unknown = self._take_changes()
+        self._partial = None
+        self._partial_sources = set()
+        # Nothing told is not «nothing changed»: a caller that noted nothing
+        # (a test, a command sync run by hand) gets the full walk.
+        told = bool(changed or sources or other)
+        if told and not (full or unknown or self._last_stamps is None or self.full_walk_due()):
+            self._partial = changed
+            self._partial_sources = sources
         try:
-            self._rebuild_inner()
+            try:
+                self._rebuild_inner()
+            except _FullWalkNeeded:
+                log.info("partial walk not enough — walking every file")
+                self._partial = None
+                self._rebuild_inner()
         except Exception as exc:  # noqa: BLE001 — the store must survive anything
+            with self._changes_lock:
+                self._changes_unknown = True
+
             log.exception("rebuild failed — keeping previous views")
             with request_profile.view_lock(self._lock):
                 self._published = replace(self._published, errors=[{
@@ -831,6 +1056,9 @@ class ViewStore:
 
     def _rebuild_inner(self) -> None:
         t0 = time.perf_counter()
+        partial = self._partial
+        if partial is None:
+            self._last_full_walk = time.monotonic()
         con = self._con.cursor()
         self._built = {}
         self._built_errors = {}
@@ -866,13 +1094,16 @@ class ViewStore:
             self._sigs.update({name: sig for name, sig in self._built.items() if sig is not None and name in swaps})
             self._view_errors.update({name: self._built_errors[name] for name in swaps})
             self._chats_sig = chats_sig
+        if self.disk_catalogue is not None:
+            self.disk_catalogue.wake()
         if errors:
             log.warning("rebuild degraded: %d source(s) unreadable", len(errors))
         ms = int((time.perf_counter() - t0) * 1000)
         log.log(
             logging.WARNING if ms >= SLOW_REBUILD_MS else logging.INFO,
             "views rebuilt: projects=%d tables=%d view_mtime=%.3f", len(projects), len(swaps), publication.mtime,
-            extra={"ms": ms, **({"why": "slow rebuild"} if ms >= SLOW_REBUILD_MS else {})},
+            extra={"ms": ms, "walk": "full" if partial is None else "partial",
+                   **({"why": "slow rebuild"} if ms >= SLOW_REBUILD_MS else {})},
         )
 
     def _next_publication(
@@ -906,13 +1137,15 @@ class ViewStore:
     ]:
         """Every view and derived table on ``con``, which nobody reads yet."""
         errors: list[dict[str, str]] = []
+        partial = self._partial
         projects = self._discover_projects()
         # The mtime snapshot is taken before any table is staged, not after:
         # a write landing while a table is built must bump the next build's
         # stamp, not be folded into this one's while the table predates it
         # (the next build would then rebuild the table and move no stamp,
         # and every ETag would say 304 over new rows).
-        stamps = self._collect_stamps(projects)
+        stamps = self._collect_stamps(projects) if partial is None else self._collect_chat_stamps(partial)
+        self._last_stamps = dict(stamps)
         collected = max(stamps.values(), default=0.0)
         self._built_areas = set()
 
@@ -922,8 +1155,7 @@ class ViewStore:
         # every source normalised to the entity's canonical schema.
         for ent in ENTITIES.values():
             mutual = self._mutual_csv_path(ent)
-            overlays = [getattr(pf, ent.project_overlay) for pf in projects] if ent.project_overlay else []
-            sig = self._file_sig([mutual, *[o for o in overlays if o is not None]])
+            sig = self._entity_sig(ent, projects)
             if self._sigs.get(ent.view) == sig:
                 errors.extend(self._view_errors.get(ent.view, []))
                 continue
@@ -981,7 +1213,7 @@ class ViewStore:
         # detail, no generic create) but need the same typed-empty view.
         for view_name, csv_name, cols in LEDGERS:
             ledger_csv = self.data_root / csv_name
-            sig = self._file_sig([ledger_csv])
+            sig = self._ledger_sig(csv_name)
             if self._sigs.get(view_name) == sig:
                 errors.extend(self._view_errors.get(view_name, []))
                 continue
@@ -1010,15 +1242,21 @@ class ViewStore:
         # moved. Everything above is a view over CSVs and costs
         # milliseconds; the parse reads every chat log, so it runs on its
         # own signal and its rows are kept for the builds in between.
-        chats_sig = self._chats_signature(projects)
+        chats_sig = self._chats_signature(projects, partial)
         agents = self._published.agents
         old_sig = self._chats_sig
         derived = None
-        if chats_sig != old_sig or agents is None or "sessions" not in self._sigs:
+        if chats_sig != old_sig or agents is None or "sessions" not in self._sigs or self._rederive:
+            if partial is not None and (agents is None or self._rederive):
+                raise _FullWalkNeeded()
             try:
-                agents = self._load_agents(projects)
+                agents = (self._reload_agents(agents, partial) if partial is not None and agents is not None
+                          else self._load_agents(projects))
                 with request_profile.rebuild_stage(self, "derive"):
                     derived = self._derive(agents)
+                self._rederive = False
+            except _FullWalkNeeded:
+                raise
             except Exception as exc:  # noqa: BLE001 — chat logs are foreign input
                 errors.append({"file": "chats", "stage": "sessions",
                                "error": f"{type(exc).__name__}: {exc}"})
@@ -1033,6 +1271,65 @@ class ViewStore:
             self._built_areas.add("chats")
         return errors, projects, agents, chats_sig, collected, stamps
 
+    def _entity_sig(self, ent: Entity, projects: Iterable[ProjectFolder]) -> tuple:
+        """What an entity's table is built from: its mutual CSV and the
+        projects' overlays."""
+        overlays = [getattr(pf, ent.project_overlay) for pf in projects] if ent.project_overlay else []
+        return self._file_sig([self._mutual_csv_path(ent), *[o for o in overlays if o is not None]])
+
+    def _ledger_sig(self, csv_name: str) -> tuple:
+        return self._file_sig([self.data_root / csv_name])
+
+    def source_sigs(self, projects: list[ProjectFolder]) -> tuple[dict[str, tuple], tuple]:
+        """Each table's signature as a build would record it now, without
+        building anything (stats only): by table name, and the chats
+        signature. Equal to ``_sigs`` after a full build over the same files
+        (the disk catalogue's start check compares the two)."""
+        chats_sig = self._chats_signature(projects)
+        sigs: dict[str, tuple] = {ent.view: self._entity_sig(ent, projects) for ent in ENTITIES.values()}
+        sigs.update({view: self._ledger_sig(csv) for view, csv, _cols in LEDGERS})
+        sigs["scans"] = self._file_sig([self._scans_csv()])
+        sigs.update({table: ("derived", chats_sig) for table in self._DERIVED_TABLES})
+        return sigs, chats_sig
+
+    def publish_loaded(
+        self, files: dict[str, Path], sigs: dict[str, tuple], chats_sig: tuple,
+        projects: list[ProjectFolder], agents: list[dict[str, Any]], stamps: dict[str, float],
+        errors: list[dict[str, str]], view_errors: dict[str, list[dict[str, str]]],
+    ) -> None:
+        """Publish a catalogue read from Parquet files (disk_catalogue.load)
+        as the first publication, in place of a first build: the files were
+        checked unchanged since it was written. Only before any build."""
+        con = self._con.cursor()
+        try:
+            for name, path in files.items():
+                escaped = str(path).replace("'", "''")
+                con.execute(f'CREATE OR REPLACE TABLE "{name}__n" AS SELECT * FROM read_parquet(\'{escaped}\')')
+        finally:
+            con.close()
+        collected = max(stamps.values(), default=0.0)
+        with request_profile.view_lock(self._lock):
+            publication = _Publication(self._published.revision + 1, collected or time.time(), dict(stamps),
+                                       projects, agents, errors)
+            self._commit_publication(publication, {name: f"{name}__n" for name in files}, aliases=True)
+            self._sigs = dict(sigs)
+            self._view_errors = {name: list(view_errors.get(name, [])) for name in files}
+            self._chats_sig = chats_sig
+            self._chat_layout = None
+            self._last_stamps = dict(stamps)
+        with self._build_cv:
+            self._requested += 1
+            self._completed = self._requested
+            self._build_done_at = time.monotonic()
+            self._build_cv.notify_all()
+
+    def warm(self) -> None:
+        """After a load from disk: parse every chat once, as a full build
+        does, so later builds read only what moved; its tables equal the
+        loaded ones over the same files."""
+        self._rederive = True
+        self.rebuild()
+
     def _derive(self, agents: list[dict[str, Any]]) -> dict[str, Any]:
         """Everything the chat logs say, parsed once: ``_blocks`` (each chat
         with its parse and the turn its commands act from), ``_groups`` (each
@@ -1041,10 +1338,11 @@ class ViewStore:
         unchanged builds reuse the materialized tables."""
         from . import app_settings
         from . import turntimes
-        from .sessions import TurnClusters, derive_sessions, first_operator_turn
+        from .sessions import TurnClusters, cluster_labels, derive_sessions, first_operator_turn
         from .skilllib import read_uses
 
         gap = int(app_settings.load(self.data_root).get("sessions.gap_minutes", 30))
+        partial = self._partial
         # A chat imported from a tool's own log afterwards (sessionimport.py)
         # is read, never acted on: a #done or #vision in an old message must
         # not close a task or keep a vision weeks later.
@@ -1062,7 +1360,10 @@ class ViewStore:
         chats = []
         for a in agents:
             chat_path = given_path(a.get("_chat_path"))
-            if chat_path is not None and chat_path.exists():
+            # A partial walk trusts the last build for the chats it was not
+            # told about: no stat of their files (_build_once).
+            if chat_path is not None and ((partial is not None and chat_path.parent not in partial
+                                           and str(chat_path) in self._chat_cache) or chat_path.exists()):
                 chats.append(
                     (str(a.get("project") or ""), str(a.get("agent_id") or ""), chat_path)
                 )
@@ -1072,11 +1373,18 @@ class ViewStore:
         blocks: list[tuple[str, tuple, float]] = []
         rows = []
         for project, agent_id, chat_path in chats:
+            key = str(chat_path)
+            hit = self._chat_cache.get(key)
+            if (partial is not None and chat_path.parent not in partial and hit is not None
+                    and hit[0][2:5] == (gap, project, agent_id)):
+                kept[key] = hit
+                blocks.append((key, hit, muted.get(agent_id, 0)))
+                rows.extend(hit[1])
+                continue
             try:
                 st = chat_path.stat()
             except OSError:
                 continue
-            key = str(chat_path)
             # The turn times beside the chat change a session's numbers too.
             sig = (st.st_mtime_ns, st.st_size, gap, project, agent_id, turntimes.signature(chat_path.parent))
             hit = self._chat_cache.get(key)
@@ -1107,14 +1415,44 @@ class ViewStore:
         else:
             kept_clusters.add([s for s in signatures if s[0] not in kept_clusters.by_key])
         self._turn_clusters = kept_clusters
-        groups = kept_clusters.result()
+        # The label the pages know a cluster by: stable while it grows.
+        groups = cluster_labels(kept_clusters.result(), prints)
         return {
             # The per-chat tables come as blocks: _materialize_sessions makes
             # the rows of a chat that changed and copies the others' (_chat_rows).
             "_blocks": blocks,
             "_groups": groups,
-            "skill_uses": [tuple(u) for u in read_uses(chats, rows)],
+            "skill_uses": self._skill_uses(chats, kept, read_uses, partial),
         }
+
+    def _skill_uses(self, chats: list[tuple[str, str, Path]], kept: dict[str, tuple[tuple, list]],
+                    read_uses: Any, partial: set[Path] | None) -> list[tuple]:
+        """skill_uses rows, chat by chat in _derive's order: read_uses for a
+        chat whose skills.jsonl or sessions changed, the kept rows for the
+        others (a partial walk does not even stat theirs)."""
+        cache: dict[str, tuple[Any, Any, list[tuple]]] = {}
+        out: list[tuple] = []
+        for project, agent_id, chat_path in chats:
+            key = str(chat_path)
+            hit = kept.get(key)
+            sessions = hit[1] if hit is not None else []
+            old = self._uses_cache.get(key)
+            if partial is not None and chat_path.parent not in partial and old is not None and old[1] is sessions:
+                cache[key] = old
+                out.extend(old[2])
+                continue
+            try:
+                st = (chat_path.parent / "skills.jsonl").stat()
+                stamp: Any = (st.st_mtime_ns, st.st_size, st.st_ino)
+            except OSError:
+                stamp = None
+            if old is not None and old[0] == stamp and old[1] is sessions:
+                cache[key] = old
+            else:
+                cache[key] = (stamp, sessions, [tuple(u) for u in read_uses([(project, agent_id, chat_path)], sessions)])
+            out.extend(cache[key][2])
+        self._uses_cache = cache
+        return out
 
     @staticmethod
     def _chat_rows(table: str, sessions: list[Any], acts_from: float, groups: tuple[str, ...] = ()) -> list[tuple]:
@@ -1462,43 +1800,79 @@ class ViewStore:
                 continue
             for _p, _a, chat in chatstore.iter_chats(self.data_root, pf.code, has="meta.json"):
                 meta_path = chat / "meta.json"
-                try:
-                    with open(meta_path, encoding="utf-8") as fh:
-                        obj = json.load(fh)
-                except (OSError, json.JSONDecodeError) as e:
-                    log.warning("skip agent %s: %s", meta_path, e)
+                obj = self._read_meta(meta_path)
+                if obj is None:
                     continue
-                if not isinstance(obj, dict):
-                    # Valid JSON, not an object ("[]", "null"): one such file
-                    # must not stop every chat from loading.
-                    log.warning("skip agent %s: meta.json is not an object", meta_path)
-                    continue
-                # Normalise + fill defaults so response models never explode.
                 obj.setdefault("agent_id", meta_path.parent.name)
                 if agent and str(obj["agent_id"] or "") != agent:
                     continue
-                obj.setdefault("agent_name", obj["agent_id"])
-                obj.setdefault("chat_title", "")
-                obj.setdefault("tool", "")
-                obj.setdefault("session_ref", "")
-                obj.setdefault("cwd", "")
-                obj.setdefault("agent_group", "")
-                obj.setdefault("project", pf.code)
-                obj.setdefault("parent_agent_id", None)
-                obj.setdefault("created_date", "")
-                obj.setdefault("last_active", "")
-                obj.setdefault("message_count", 0)
-                obj.setdefault("l1_headline", "")
-                obj.setdefault("files_touched", [])
-                obj.setdefault("tags", [])
-                obj.setdefault("goals_declared", [])
-                obj.setdefault("decisions_made", [])
-                obj.setdefault("root_goal_id", None)
-                obj.setdefault("schema_version", 1)
-                obj["_chat_path"] = str(meta_path.parent / "chat.md")
-                obj["_folder"] = meta_path.parent.name
-                agents.append(obj)
+                agents.append(self._agent_of(obj, meta_path, pf.code))
         return agents
+
+    @staticmethod
+    def _agent_of(obj: dict[str, Any], meta_path: Path, code: str) -> dict[str, Any]:
+        """A chat's meta.json as an agent row."""
+        # Normalise + fill defaults so response models never explode.
+        obj.setdefault("agent_id", meta_path.parent.name)
+        obj.setdefault("agent_name", obj["agent_id"])
+        obj.setdefault("chat_title", "")
+        obj.setdefault("tool", "")
+        obj.setdefault("session_ref", "")
+        obj.setdefault("cwd", "")
+        obj.setdefault("agent_group", "")
+        obj.setdefault("project", code)
+        obj.setdefault("parent_agent_id", None)
+        obj.setdefault("created_date", "")
+        obj.setdefault("last_active", "")
+        obj.setdefault("message_count", 0)
+        obj.setdefault("l1_headline", "")
+        obj.setdefault("files_touched", [])
+        obj.setdefault("tags", [])
+        obj.setdefault("goals_declared", [])
+        obj.setdefault("decisions_made", [])
+        obj.setdefault("root_goal_id", None)
+        obj.setdefault("schema_version", 1)
+        obj["_chat_path"] = str(meta_path.parent / "chat.md")
+        obj["_folder"] = meta_path.parent.name
+        return obj
+
+    @staticmethod
+    def _read_meta(meta_path: Path) -> dict[str, Any] | None:
+        try:
+            with open(meta_path, encoding="utf-8") as fh:
+                obj = json.load(fh)
+        except (OSError, json.JSONDecodeError) as e:
+            log.warning("skip agent %s: %s", meta_path, e)
+            return None
+        if not isinstance(obj, dict):
+            # Valid JSON, not an object ("[]", "null"): one such file
+            # must not stop every chat from loading.
+            log.warning("skip agent %s: meta.json is not an object", meta_path)
+            return None
+        return obj
+
+    def _reload_agents(self, agents: list[dict[str, Any]], chats: set[Path]) -> list[dict[str, Any]]:
+        """The last build's agents with these chats' metas read again, in
+        place: what _load_agents gives when only these chats changed. A chat
+        that is new, gone or unreadable needs the full walk."""
+        if not chats:
+            return agents
+        out = []
+        seen = set()
+        for old in agents:
+            folder = Path(old["_chat_path"]).parent
+            if folder not in chats:
+                out.append(old)
+                continue
+            seen.add(folder)
+            meta_path = folder / "meta.json"
+            obj = self._read_meta(meta_path) if meta_path.exists() else None
+            if obj is None:
+                raise _FullWalkNeeded()
+            out.append(self._agent_of(obj, meta_path, chatstore.project_folder_of(folder)))
+        if seen != chats:
+            raise _FullWalkNeeded()
+        return out
 
     # ------------------------------------------------------------------
     # Public read helpers

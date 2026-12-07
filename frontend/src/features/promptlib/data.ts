@@ -130,8 +130,17 @@ export interface Detail {
   mark_names: string[]
 }
 
+/** A candidate stays out of view when its label, or any member's print, was
+ * dismissed: two groups that merge take the earlier one's label, and the
+ * later one's old label is still a member's print (tk_2a07f911). */
+export function isDismissed(c: Pick<Candidate, 'cluster' | 'prints'>, dismissed: readonly string[]): boolean {
+  return dismissed.includes(c.cluster) || (c.prints ?? []).some((p) => dismissed.includes(p))
+}
+
 export interface Candidate {
   cluster: string
+  /** Every member's print: a label dismissed before two groups merged is one of them. */
+  prints?: string[]
   sends: number
   first_at: string
   last_at: string

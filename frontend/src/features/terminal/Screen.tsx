@@ -45,7 +45,7 @@ import { joinedRows, tmuxRows } from './fold'
 import { foldIds, hasFolds, onFolds, setFolds, clearFolds } from './foldStore'
 import { RowAccumulator, Scroller, sgrWheel, wheelPx } from './smoothScroll'
 import { startTermLog, termLog, type Attached } from './telemetry'
-import { InputMarker } from './operatorInput'
+import { HeldInput, InputMarker } from './operatorInput'
 import { enableTextSelection, hasTextSelectionAnchor, transferTextSelection } from './textSelection'
 import { useProgramClipboard } from './programClipboard'
 import { terminalSnapshot } from './diagnostics'
@@ -197,6 +197,8 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
   const api = useRef<{ fit: () => void; focus: () => void; size: (n: number) => void } | null>(null)
   const termRef = useRef<Terminal | null>(null)
   const readySocket = useRef<WebSocket | null>(null)
+  /** Show «Input is stopped» and forget what was held for the view (operatorInput.ts). */
+  const stopInputRef = useRef<() => void>(() => {})
   const searchRef = useRef<SearchAddon | null>(null)
   const qc = useQueryClient()
   // The colour scheme (Settings › Terminal › Colour scheme): set live on the
@@ -590,7 +592,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
     const term = termRef.current
     const socket = readySocket.current
     if (!term || socket?.readyState !== WebSocket.OPEN) {
-      setInputNotice((notice) => notice ?? 'paused')
+      stopInputRef.current()
       return
     }
     try {
@@ -623,12 +625,25 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
     /** The terminal log's view of this screen (telemetry.ts): kinds, sizes, times. */
     let logged: Attached | null = null
 
+    // Typed before the view is attached: held, and sent in order when it
+    // attaches (operatorInput.ts). Once «Input is stopped» is up nothing is
+    // held: what was is forgotten, and keys are not taken until the view
+    // attaches, so the notice never lies and half a command never arrives.
+    let stopped = false
+    let deliver: ((data: string, typed: boolean) => void) | null = null
+    const held = new HeldInput(() => stopInput('paused'))
+    const stopInput = (notice: 'paused' | 'restart') => {
+      stopped = true
+      held.drop()
+      setInputNotice((shown) => (notice === 'restart' ? notice : shown ?? notice))
+    }
+    stopInputRef.current = () => stopInput('paused')
     const pauseInput = () => {
       readySocket.current = null
       clearTimeout(restartHint)
       // A quickly confirmed attachment should never show the notice.
       pauseNotice ??= setTimeout(() => {
-        setInputNotice('paused')
+        stopInput('paused')
         pauseNotice = undefined
       }, INPUT_PAUSE_NOTICE_MS)
     }
@@ -639,6 +654,8 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       pauseNotice = undefined
       clearTimeout(restartHint)
       setInputNotice(null)
+      stopped = false
+      for (const data of held.take()) deliver?.(data, true)
     }
 
     const onDiagnosticsKey = (e: KeyboardEvent) => {
@@ -775,6 +792,8 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       }
 
       /* ---- tmux: the reader ---- */
+      // `data-history="loading"` on the screen while a reader is being fetched and put in front
+      // (the longer history after it too): the view is not at rest until it is gone (scrollLayer.ts mark).
       let opening = false
       let pendingEvents: WheelEvent[] = []
       const make = { Terminal: XTerminal, Search }
@@ -1080,6 +1099,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
         const kept = ahead && ahead.at === received && rows === FIRST_ROWS ? ahead.got : null
         ahead = null
         opening = true
+        el.dataset.history = 'loading'
         pendingEvents = first ? [first] : []
         lead.start(paneKind === 'history')
         if (first || px) lead.push(first ?? px)
@@ -1102,7 +1122,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
             await longer(got)
           })
           .catch(() => undefined)
-          .finally(() => { opening = false; pendingEvents = []; lead.end() })
+          .finally(() => { opening = false; delete el.dataset.history; pendingEvents = []; lead.end() })
       }
       openReaderRef.current = openReader
 
@@ -1110,6 +1130,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       const openPlain = async (first?: WheelEvent) => {
         if (readerRef.current || opening || disposed) return
         opening = true
+        el.dataset.history = 'loading'
         pendingEvents = []
         lead.start(false)
         if (first) lead.push(first)
@@ -1126,7 +1147,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
           // The live terminal waits at its newest line: the reader closes onto it.
           layer.bottom()
           show(r, 0)
-        } catch { /* the live terminal stays */ } finally { opening = false; pendingEvents = []; lead.end() }
+        } catch { /* the live terminal stays */ } finally { opening = false; delete el.dataset.history; pendingEvents = []; lead.end() }
       }
 
       /** The collapsed messages changed: the reader made again at the same text (a plain terminal scrolled up gets one). */
@@ -1261,10 +1282,12 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
       // nor beat the timer, nor count as keys.
       const marker = new InputMarker()
       t.onKey(() => marker.key())
-      t.onData((data) => {
-        const typed = marker.typed(data)
+      deliver = (data, typed) => {
         if (readySocket.current !== ws || ws?.readyState !== WebSocket.OPEN) {
-          if (typed) setInputNotice((notice) => notice ?? 'paused')
+          // A report or an answer of xterm's own is not kept: it is about a moment that has passed.
+          if (!typed) return
+          if (stopped) setInputNotice((notice) => notice ?? 'paused')
+          else held.hold(data)
           return
         }
         ws.send(JSON.stringify({ type: 'input', data, typed }))
@@ -1276,7 +1299,8 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
           const b = t.buffer.active
           plainStamp.current = b.baseY + b.cursorY
         }
-      })
+      }
+      t.onData((data) => deliver?.(data, marker.typed(data)))
 
       const connect = () => {
         if (disposed) return
@@ -1291,7 +1315,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
           if (disposed || ws !== s) return
           tries = 0
           doFit()
-          restartHint = setTimeout(() => setInputNotice('restart'), INPUT_RESTART_HINT_MS)
+          restartHint = setTimeout(() => stopInput('restart'), INPUT_RESTART_HINT_MS)
         }
         // Whole characters only: a frame can end inside one (utf8Tail.ts).
         const tail = new Utf8Tail()
@@ -1340,6 +1364,10 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
     return () => {
       disposed = true
       readySocket.current = null
+      // The screen is going (the tab closed, a new token): nothing held is ever written.
+      held.drop()
+      deliver = null
+      stopInputRef.current = () => {}
       if (retry) clearTimeout(retry)
       clearTimeout(pauseNotice)
       clearTimeout(restartHint)

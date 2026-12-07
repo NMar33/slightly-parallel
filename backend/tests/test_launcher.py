@@ -476,6 +476,37 @@ def test_the_hot_reload_start_sends_pages_to_the_vite_port(monkeypatch: pytest.M
         assert c.get("/api/health").status_code == 200
 
 
+def test_an_e2e_run_points_the_server_at_a_build_of_its_own(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """A `vite build` in the checkout rewrote frontend/dist under a running
+    e2e suite. SP_FRONTEND_DIST names another folder, served instead; unset,
+    the checkout's frontend/dist as before; a folder that is not there is
+    named, as a missing frontend/dist is."""
+    from fastapi.testclient import TestClient
+    from backend import server
+    from backend.server import create_app
+    for dist, word in ((tmp_path / "checkout" / "frontend" / "dist", "checkout"), (tmp_path / "run-dist", "own")):
+        (dist / "assets").mkdir(parents=True)
+        (dist / "index.html").write_text(f"<title>{word}</title>", encoding="utf-8")
+        (dist / "assets" / "a.js").write_text(word, encoding="utf-8")
+    (tmp_path / "data").mkdir()
+    monkeypatch.setattr(server, "_REPO_ROOT", tmp_path / "checkout")
+
+    def pages() -> tuple[str, str, str]:
+        with TestClient(create_app(data_root=tmp_path / "data", watch=False)) as c:
+            assert c.get("/api/nothing-here").status_code == 404
+            return c.get("/").text, c.get("/project/alpha").text, c.get("/assets/a.js").text
+
+    monkeypatch.setenv("SP_FRONTEND_DIST", str(tmp_path / "run-dist"))
+    page, deep, asset = pages()
+    assert "own" in page and "own" in deep and asset == "own"
+    monkeypatch.delenv("SP_FRONTEND_DIST")
+    page, deep, asset = pages()
+    assert "checkout" in page and "checkout" in deep and asset == "checkout"
+    monkeypatch.setenv("SP_FRONTEND_DIST", str(tmp_path / "not-built"))
+    page, _, _ = pages()
+    assert "frontend build not present" in page and "not-built" in page
+
+
 def test_the_environment_is_made_with_a_python_the_packages_are_built_for(launcher, monkeypatch: pytest.MonkeyPatch) -> None:
     """A Windows runner whose newest Python was 3.15 built DuckDB from source
     and failed: no wheel past 3.14. Too new a Python looks for a supported

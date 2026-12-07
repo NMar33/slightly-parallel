@@ -95,7 +95,9 @@ def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[
             f"a message is at most {msgledger.TEXT_MAX} characters ({len(text)} here): "
             "put the long part in a note (note_write) and send its id"))
     if reply_to:
-        if not msgledger.ID_RE.match(reply_to) or msgledger.find(root, reply_to, for_write=True) is None:
+        if not msgledger.ID_RE.match(reply_to) or (
+                msgledger.find(root, reply_to, for_write=True) is None
+                and msgledger.find_archived(root, reply_to) is None):
             raise HTTPException(status_code=404, detail=f"reply_to {reply_to!r} is no message (msg_…)")
     # A message is filed in the sender's home, never where the body says
     # (tk_d1d25a4d step 3, note nt_258a7ed7 §7); the operator's in the target's.
@@ -118,7 +120,9 @@ def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[
         typed, why = msgdeliver.try_delivery(root, row["id"])
     except Exception as exc:  # noqa: BLE001 — the message is kept; the next round tries again
         typed, why = False, f"{type(exc).__name__}: {exc}"
-    if not typed:
+    if typed:
+        msgdeliver.clear_backoff(root, to)
+    else:
         msgdeliver.track_waiting(root, {row["id"]: msgdeliver.waiting_reason(to, why)})
     row = msgledger.find(root, row["id"]) or row
     return _send_result(row, typed, why)
@@ -159,18 +163,23 @@ def inbox(request: Request, body: dict = Body(...),
 @router.get("/api/messages")
 def listing(request: Request, agent_id: str = Query(""), project: str = Query(""),
             limit: int = Query(100, ge=1, le=1000)) -> dict[str, Any]:
-    """The ledger, newest first: one chat's (sent or received), one project's, or all."""
-    rows = msgledger.read_rows(_root(request))
-    if agent_id:
-        rows = [r for r in rows if agent_id in (r["from_agent"], r["to_agent"])]
+    """The ledger and its archive, newest first: one chat's (sent or
+    received), one project's, or all."""
+    listed = None
     if project:
         # The project's messages and its member chats' (memberships.Listing).
         from .. import memberships
         listed = memberships.listing(request.app.state.store, project)
-        rows = [r for r in rows if r["project"] == project or listed.has(r["project"], r["from_agent"])
-                or listed.has(r["project"], r["to_agent"])]
-    rows.sort(key=lambda r: (r["sent_at"], r["id"]), reverse=True)
-    return {"total": len(rows), "messages": rows[:limit]}
+
+    def wanted(home: str, sender: str, recipient: str) -> bool:
+        if agent_id and agent_id not in (sender, recipient):
+            return False
+        if listed is not None:
+            return home == project or listed.has(home, sender) or listed.has(home, recipient)
+        return True
+
+    total, rows = msgledger.listing(_root(request), wanted if agent_id or listed is not None else None, limit)
+    return {"total": total, "messages": rows}
 
 
 def _owns_stop_lookup(root, agent_id: str, proof: str) -> bool:
@@ -184,6 +193,38 @@ def _owns_stop_lookup(root, agent_id: str, proof: str) -> bool:
         except (OSError, ValueError, AttributeError):
             continue
     return False
+
+
+# A chat folder's two names as the capture hook gives them: one plain
+# path component each, never a path.
+_FOLDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+
+
+@router.get("/api/hooks/chat-changed", status_code=204)
+def chat_changed(request: Request, project: str = Query(""), agent: str = Query("")) -> Response:
+    """A capture hook wrote this chat's files (tk_ffd17e5f). The next build
+    the watcher starts reads this chat without walking every file. It only
+    marks: nothing is built here, and a lost call costs nothing but the
+    full walk the store does anyway (ViewStore.FULL_WALK_EVERY_S).
+
+    Proved like the Stop lookup: the chat's own token, kept beside it, so a
+    process that cannot read the chat folder cannot send it. A GET, like the
+    hook's other calls: it writes nothing (a write without the operator's
+    cookie is refused, server.AgentsViaMcp), and a repeated call marks the
+    same chat again."""
+    root = _root(request)
+    proof = request.headers.get(msgledger.STOP_PROOF_HEADER, "")
+    if not (_FOLDER_NAME.fullmatch(project) and _FOLDER_NAME.fullmatch(agent) and re.fullmatch(r"[0-9a-f]{64}", proof)):
+        raise HTTPException(status_code=403, detail="a chat signal is for its own capture hook")
+    folder = chatstore.folder(root, project, agent)
+    try:
+        token = json.loads((folder / msgledger.STOP_TOKEN_FILE).read_text(encoding="utf-8")).get("token")
+    except (OSError, ValueError, AttributeError):
+        token = None
+    if not isinstance(token, str) or not compare_digest(msgledger.stop_proof(root, token), proof):
+        raise HTTPException(status_code=403, detail="a chat signal is for its own capture hook")
+    request.app.state.store.note_chat_changed(folder)
+    return Response(status_code=204)
 
 
 @router.get("/api/messages/terminal")
@@ -205,24 +246,9 @@ def waiting_listing(request: Request) -> dict[str, Any]:
 
 @router.get("/api/messages/{message_id}")
 def detail(request: Request, message_id: str) -> dict[str, Any]:
-    """Read one message and its reply thread without marking them read."""
-    rows = msgledger.read_rows(_root(request))
-    message = next((row for row in rows if row["id"] == message_id), None)
+    """Read one message and its reply thread without marking them read,
+    from the ledger or its archive."""
+    message, thread = msgledger.thread(_root(request), message_id)
     if message is None:
         raise HTTPException(status_code=404, detail="No such message")
-    participants = {message["from_agent"], message["to_agent"]}
-    conversation = {row["id"]: row for row in rows if {row["from_agent"], row["to_agent"]} == participants}
-    neighbors: dict[str, list[str]] = {}
-    for row in conversation.values():
-        parent = row["reply_to"]
-        if parent in conversation:
-            neighbors.setdefault(parent, []).append(row["id"])
-            neighbors.setdefault(row["id"], []).append(parent)
-    visited = {message_id}
-    pending = [message_id]
-    while pending:
-        for related in neighbors.get(pending.pop(), []):
-            if related not in visited:
-                visited.add(related)
-                pending.append(related)
-    return {"message": message, "thread": [row for key, row in conversation.items() if key in visited]}
+    return {"message": message, "thread": thread}

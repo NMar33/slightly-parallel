@@ -240,13 +240,13 @@ def test_a_retired_setting_in_settings_json_still_loads(env) -> None:
 
 
 def test_terminal_scheme_round_trips_and_refuses_an_unknown_one(env) -> None:
-    """Settings › Terminal › Colour scheme: sp-now (the colours as they were)
+    """Settings › Terminal › Colour scheme: sp-graphite on the whole window
     until the operator picks; a pick and its scope are stored and read back;
     an unknown id or scope is refused and changes nothing."""
     client, data_root = env
     by_key = lambda: {s["key"]: s["value"] for g in client.get("/api/settings").json()["groups"] for s in g["settings"]}  # noqa: E731
-    assert by_key()["terminal.scheme"] == "sp-now"
-    assert by_key()["terminal.scheme_scope"] == "terminal"
+    assert by_key()["terminal.scheme"] == "sp-graphite"
+    assert by_key()["terminal.scheme_scope"] == "window"
     r = client.post("/api/settings", json={"values": {"terminal.scheme": "catppuccin-latte", "terminal.scheme_scope": "window"}})
     assert r.status_code == 200
     assert by_key()["terminal.scheme"] == "catppuccin-latte"
@@ -319,3 +319,34 @@ def test_terminal_restore_windows_defaults_to_restore_and_takes_the_three_choice
         assert client.post("/api/settings", json={"values": {"terminal.restore_windows": choice}}).status_code == 200
         assert by_key()["terminal.restore_windows"] == choice
     assert client.post("/api/settings", json={"values": {"terminal.restore_windows": "all"}}).status_code == 422
+
+
+def test_new_terminal_defaults_reach_only_those_who_never_chose(env) -> None:
+    """The four terminal defaults of 6 Dec 2026 (tk_93a0c343): someone who
+    never set them gets them; a stored value stays, also one equal to the old
+    default; reading rewrites nothing."""
+    from backend import app_settings
+
+    client, data_root = env
+    file = data_root / "settings.json"
+    new = {"terminal.font_size": 19, "terminal.max_sessions": 32,
+           "terminal.scheme": "sp-graphite", "terminal.scheme_scope": "window"}
+    old = {"terminal.font_size": 13, "terminal.max_sessions": 36,
+           "terminal.scheme": "sp-now", "terminal.scheme_scope": "terminal"}
+    by_key = lambda: {s["key"]: s["value"] for g in client.get("/api/settings").json()["groups"] for s in g["settings"]}  # noqa: E731
+
+    assert {key: by_key()[key] for key in new} == new      # a fresh install
+    assert not file.exists()
+    file.write_text(json.dumps({"terminal": {"agent": "codex"}, "ui": {"clock": "local"}}), encoding="utf-8")
+    before = file.read_bytes()
+    assert {key: by_key()[key] for key in new} == new      # settings of their own, none of the four
+    assert {key: app_settings.load(data_root)[key] for key in new} == new
+    assert file.read_bytes() == before
+
+    file.write_text(json.dumps({"terminal": {name.split(".")[1]: value for name, value in old.items()}}), encoding="utf-8")
+    before = file.read_bytes()
+    assert {key: by_key()[key] for key in old} == old      # chosen before, the old values among them
+    assert file.read_bytes() == before
+    assert client.post("/api/settings", json={"values": {"terminal.agent": "codex"}}).status_code == 200
+    stored = json.loads(file.read_text(encoding="utf-8"))["terminal"]
+    assert stored == {"font_size": 13, "max_sessions": 36, "scheme": "sp-now", "scheme_scope": "terminal", "agent": "codex"}

@@ -47,8 +47,13 @@ def test_draft_is_restored_even_when_inbox_takes_message_during_stash(tmp_path, 
     sid = "t01234567"
     agent = "cc-01234567"
     candidate = draftdelivery.Candidate(agent, "claude-code", ("%1",), 4, "operator draft", 0)
-    row = {"to_agent": agent, "delivered_via": "", "codex_thread": "", "terminal_sid": "", "terminal_state": ""}
+    row = {"id": "msg_123", "to_agent": agent, "delivered_via": "", "codex_thread": "", "terminal_sid": "",
+           "terminal_state": ""}
     monkeypatch.setattr(msgledger, "find", lambda *_: row)
+    monkeypatch.setattr(msgledger, "terminal_text", lambda *_: "automatic message")
+    # The text goes into a tmux buffer before the claim; the inbox takes the
+    # message in between.
+    monkeypatch.setattr(termlib, "tmux", lambda *args, **_: subprocess.CompletedProcess(args, 0, "", ""))
     monkeypatch.setattr(msgledger, "claim_terminal", lambda *_: None)
     monkeypatch.setattr(msgdeliver, "_check", lambda *_, **__: (sid, None, msgdeliver.WHY_INPUT))
     monkeypatch.setattr(msgdeliver, "_move_draft", lambda *_: ({"id": "%1"}, candidate))

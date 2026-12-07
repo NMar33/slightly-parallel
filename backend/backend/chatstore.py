@@ -70,6 +70,12 @@ def chats_root_of(folder: str | os.PathLike[str]) -> Path:
     return Path(folder).parent
 
 
+def project_folder_of(folder: str | os.PathLike[str]) -> str:
+    """The name of the project folder a chat's folder sits in (not meta's
+    ``project``, see project_of)."""
+    return Path(folder).parent.parent.name
+
+
 def folder(root: str | os.PathLike[str], project: str, agent: str) -> Path:
     """``<root>/projects/<project>/chats/<agent>``: the chat's folder."""
     return Path(root) / PROJECTS / project / CHATS / agent
