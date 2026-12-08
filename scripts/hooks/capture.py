@@ -2684,7 +2684,10 @@ def _standup_chat_counts(data_root: Path, project: str, day: datetime) -> tuple[
     date = day.strftime("%Y-%m-%d")
     boundary = datetime(day.year, day.month, day.day).timestamp()
     stamp = re.compile(rf"^## Turn \d+ · {date}T", re.MULTILINE)
-    cache = data_root / ".catalogue" / "standup" / f"{project}.json" if chatstore.is_code(project) else None
+    # Windows st_ctime is the creation time. A same-size rewrite that
+    # restores the mtime would otherwise look like the old file.
+    can_cache = sys.platform != "win32" and chatstore.is_code(project)
+    cache = data_root / ".catalogue" / "standup" / f"{project}.json" if can_cache else None
     previous: dict = {}
     if cache is not None:
         try:
@@ -2721,7 +2724,7 @@ def _standup_chat_counts(data_root: Path, project: str, day: datetime) -> tuple[
                     if stamp.match(turn) and not turn.partition("\n")[0].endswith(pings.HEADER_SUFFIX):
                         count += 1
                         size += len(turn)
-                if len(body) == first.st_size and sig == finished and sig == version(chat.stat()):
+                if cache is not None and len(body) == first.st_size and sig == finished and sig == version(chat.stat()):
                     current[agent] = [sig, count, size]
         except OSError:
             continue
