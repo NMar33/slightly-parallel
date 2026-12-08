@@ -442,47 +442,45 @@ def test_a_cursor_chat_the_operator_types_in_still_acts(root: Path, monkeypatch:
 
 
 # ---------------------------------------------------------------------------
-# Probe: the newest transcript's queued messages carry the known markers
+# Probe: queued messages carry the known markers
 # ---------------------------------------------------------------------------
 
-def test_probe_claude_codes_queued_messages_carry_the_known_markers() -> None:
-    """Fails when Claude Code's newest transcripts hold a queued_command
-    with an origin or a commandMode the rule does not know (read
-    queued_prompt and tool_wrote again), or an operator's queued message
-    stops saying origin human."""
-    base = Path.home() / ".claude" / "projects"
-    files = sorted((p for p in base.glob("*/*.jsonl") if p.is_file()), key=lambda p: p.stat().st_mtime)[-20:] \
-        if base.is_dir() else []
-    if not files:
-        pytest.skip("no Claude Code transcript on this machine")
+def test_probe_claude_codes_queued_messages_carry_the_known_markers(tmp_path: Path) -> None:
+    at = 1730000000
+    records = [_queued("One more question", at),
+               *[_queued(at=at + n, **case) for n, case in enumerate(TOOL_QUEUED.values(), 1)]]
+    transcript = _write(tmp_path / "transcript.jsonl", records)
+    assert queued_prompt_markers(transcript) == len(records)
+
+
+def queued_prompt_markers(transcript: Path) -> int:
+    """Check every queued message in a test-owned transcript."""
     known_origin = hookshared.OPERATOR_ORIGINS | hookshared.TOOL_ORIGINS | hookshared.SUBAGENT_ORIGINS | {""}
     unknown: set[str] = set()
     seen = 0
-    for f in files:
-        with open(f, encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if "queued_command" not in line:
-                    continue
-                try:
-                    raw = json.loads(line)
-                except ValueError:
-                    continue
-                rec = hookshared.queued_prompt(raw)
-                if rec is None:
-                    continue
-                seen += 1
-                origin = rec.get("origin")
-                kind = str(origin.get("kind") or "") if isinstance(origin, dict) else ""
-                mode = str(rec.get("commandMode") or "")
-                if kind not in known_origin:
-                    unknown.add(f"origin.kind={kind}")
-                if mode not in hookshared.QUEUED_MODES:
-                    unknown.add(f"commandMode={mode}")
-                text = str(rec["message"]["content"])
-                if kind == "" and mode == "prompt" and not text.lstrip().startswith(hookshared.NOT_OPERATOR):
-                    unknown.add("a prompt with no origin")
-                if kind == "peer" and not (hookshared.tool_wrote(rec) or not hookshared.operator_wrote(text)):
-                    unknown.add("a peer message the rule reads as the operator's")
-    if not seen:
-        pytest.skip("no queued message in the newest transcripts")
+    with open(transcript, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if "queued_command" not in line:
+                continue
+            try:
+                raw = json.loads(line)
+            except ValueError:
+                continue
+            rec = hookshared.queued_prompt(raw)
+            if rec is None:
+                continue
+            seen += 1
+            origin = rec.get("origin")
+            kind = str(origin.get("kind") or "") if isinstance(origin, dict) else ""
+            mode = str(rec.get("commandMode") or "")
+            if kind not in known_origin:
+                unknown.add(f"origin.kind={kind}")
+            if mode not in hookshared.QUEUED_MODES:
+                unknown.add(f"commandMode={mode}")
+            text = str(rec["message"]["content"])
+            if kind == "" and mode == "prompt" and not text.lstrip().startswith(hookshared.NOT_OPERATOR):
+                unknown.add("a prompt with no origin")
+            if kind == "peer" and not (hookshared.tool_wrote(rec) or not hookshared.operator_wrote(text)):
+                unknown.add("a peer message the rule reads as the operator's")
     assert not unknown, f"queued_command markers the rule does not know: {sorted(unknown)}"
+    return seen

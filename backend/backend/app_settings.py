@@ -131,6 +131,16 @@ SPECS: tuple[SettingSpec, ...] = (
         description="Recognize repeated writes for at least this many hours.",
         type="int", default=24, group="Storage", unit="hours", minimum=1,
     ),
+    SettingSpec(
+        key="storage.facts_detail_kib", label="Turn facts per chat",
+        description="Keep recent turn facts within this size. Older facts are combined into totals.",
+        type="int", default=256, group="Storage", unit="KiB", minimum=16, maximum=16384,
+    ),
+    SettingSpec(
+        key="storage.insights_days", label="Keep unpinned Usage insights for",
+        description="Combine older unpinned insights into counts. Pinned insights keep their full text and numbers.",
+        type="int", default=90, group="Storage", unit="days", minimum=7, maximum=3650,
+    ),
     # ------------------------------------------------------------- agent ---
     SettingSpec(
         key="agent.message_wait_minutes", label="Waiting message notice",

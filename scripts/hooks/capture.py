@@ -692,6 +692,11 @@ def now_iso() -> str:
     return shared.now_dt().strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def describe_stop(payload_keys: list[str], found_text: bool) -> dict:
+    return {"at": shared.now_dt().isoformat(timespec="microseconds"),
+            "keys": list(payload_keys), "found_text": bool(found_text)}
+
+
 # One escape for the chat format, shared with the server's import (hookshared.py).
 escape_content = shared.escape_content
 
@@ -1597,7 +1602,8 @@ class TurnCapture:
                       points: list | None = None, touched: list[str] | None = None,
                       committed: bool | None = None, commit_calls: list | None = None,
                       turn_started: str | None = None, continuation: bool = False,
-                      codex_turn_id: str | None = None, recover_session: str = "") -> bool:
+                      codex_turn_id: str | None = None, recover_session: str = "",
+                      stop_observation: dict | None = None) -> bool:
         """Attach the final answer and return whether it belonged to a ping.
 
         Without a pending turn (the prompt event was skipped or lost) the
@@ -1633,7 +1639,7 @@ class TurnCapture:
             closed = self._close_turn(agent_text, close_if_missing=close_if_missing,
                                       continuation=continuation, codex_turn_id=codex_turn_id,
                                       transcript=transcript, recover_session=recover_session,
-                                      touched_work=bool(touched))
+                                      touched_work=bool(touched), stop_observation=stop_observation)
             if closed is None:
                 return False
             # The stamps read a transcript and ask git — seconds, on a long chat
@@ -1687,7 +1693,8 @@ class TurnCapture:
     @_with_meta_lock
     def _close_turn(self, agent_text: str, *, close_if_missing: bool,
                     continuation: bool = False, codex_turn_id: str | None = None,
-                    transcript: str | None = None, recover_session: str = "", touched_work: bool = False
+                    transcript: str | None = None, recover_session: str = "", touched_work: bool = False,
+                    stop_observation: dict | None = None,
                     ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         """The answer into chat.md and the turn out of meta.json, under the
         lock. Answers what the stamps need, or None when nothing closed."""
@@ -1711,9 +1718,19 @@ class TurnCapture:
             if not close_if_missing:
                 return None
             agent_text = REPLY_MISSING
+        observed = False
+        if stop_observation is not None and self.meta_path.exists():
+            previous = meta.get("last_stop")
+            previous_at = str(previous.get("at") or "") if isinstance(previous, dict) else ""
+            if stop_observation["at"] >= previous_at:
+                meta["last_stop"] = stop_observation
+                observed = True
         turn = meta.pop("pending_turn", None)
         if turn is None:
-            return self._continue_turn(agent_text, meta) if continuation and agent_text != REPLY_MISSING else None
+            continued = self._continue_turn(agent_text, meta) if continuation and agent_text != REPLY_MISSING else None
+            if continued is None and observed:
+                self._write_stop_observation(meta)
+            return continued
         user_text = str(meta.pop("pending_user_text", None) or "")
         meta.pop("pending_session_ref", None)
         meta.pop("pending_codex_pos", None)
@@ -1967,11 +1984,16 @@ class TurnCapture:
             return  # no chat here yet — a Stop with no turn behind it leaves no trace
         try:
             meta = self._load_meta()
-            meta["last_stop"] = {
-                "at": now_iso(), "keys": list(payload_keys), "found_text": bool(found_text),
-            }
+            meta["last_stop"] = describe_stop(payload_keys, found_text)
             if transcript is not None:
                 meta["transcript_pos"] = {"path": str(transcript[0]), "pos": int(transcript[1])}
+        except OSError as exc:
+            self._lost("transcript position not kept", exc)
+            return
+        self._write_stop_observation(meta)
+
+    def _write_stop_observation(self, meta: dict) -> None:
+        try:
             _atomic_write_json(self.meta_path, meta)
         except OSError as exc:
             self._lost("transcript position not kept", exc)

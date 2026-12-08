@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import pytest
@@ -166,6 +167,12 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, prepared_opencod
             assert chat.read_text(encoding="utf-8").count("\n## Turn ") == 1
             meta = json.loads(chat.with_name("meta.json").read_text(encoding="utf-8"))
             assert meta["helper_kind"] == "opencode-run"
+            # Capture uses OpenCode's parent link to distinguish subagents.
+            # This top-level session must exist and have no parent.
+            db = Path(env["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+                parent = connection.execute("SELECT parent_id FROM session WHERE id = ?", (tool.session,)).fetchone()
+            assert parent == (None,), f"unexpected parent for OpenCode session {tool.session}: {parent}"
             return
 
         terminal = Screen(args, space.sample, env, trace=trace, reply_to_kitty_query=cli != "claude-code")
@@ -256,6 +263,23 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, prepared_opencod
             final = get(space, "/api/tasks?project=cli")["tasks"]
             assert len(final) == 1 and final[0]["id"] == cards[0]["id"] and final[0]["status"] == "done"
             assert sum('"method": "POST"' in line for line in model_log.read_text(encoding="utf-8").splitlines()) >= 5
+            # These real clients wrote into this test's temporary home. Apply
+            # the format checks to their output as well as the example records.
+            if cli == "claude-code":
+                from tests.test_injected_prompts import check_typed_claude_prompts
+                from tests.test_queued_messages import queued_prompt_markers
+
+                transcripts = list((Path(env["CLAUDE_CONFIG_DIR"]) / "projects").glob("*/*.jsonl"))
+                check_typed_claude_prompts(transcripts)
+                for transcript in transcripts:
+                    queued_prompt_markers(transcript)
+            if cli == "codex":
+                from tests.test_injected_prompts import check_codex_rollout
+
+                rollouts = list((Path(env["CODEX_HOME"]) / "sessions").rglob("rollout-*.jsonl"))
+                assert rollouts
+                for rollout in rollouts:
+                    check_codex_rollout(rollout)
             verdicts[layer] = "pass"
         except BaseException:
             verdicts[layer] = "fail"

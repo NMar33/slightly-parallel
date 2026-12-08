@@ -1698,6 +1698,55 @@ def test_retry_of_answer_with_a_deferred_usage_exchange(root, monkeypatch):
     assert history.count("**Agent**: current usage") == 1
 
 
+def test_a_direct_stop_keeps_its_diagnostics_with_the_confirmed_answer(root, monkeypatch):
+    cap = capture.TurnCapture(root, "alpha", "cc-direct")
+    observation = capture.describe_stop(["last_assistant_message"], True)
+    assert not cap.complete_turn("answer", stop_observation=observation)
+    assert not cap.meta_path.exists()
+    cap.open_turn("question", snapshot_work=False)
+    write_meta = capture._atomic_write_json
+
+    def interrupted_checkpoint(path, value):
+        if path == cap.meta_path and value.get("last_stop") == observation:
+            raise OSError("Stop checkpoint interrupted")
+        write_meta(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture, "_atomic_write_json", interrupted_checkpoint)
+        with pytest.raises(OSError, match="Stop checkpoint interrupted"):
+            cap.complete_turn("answer", stop_observation=observation)
+    assert "last_stop" not in cap._load_meta()
+    assert cap._load_meta()["pending_turn"] == 1
+    assert cap.chat_path.read_text(encoding="utf-8").count("**Agent**: answer") == 1
+
+    cap.complete_turn("answer", stop_observation=observation)
+    assert cap._load_meta()["last_stop"] == observation
+    assert "pending_turn" not in cap._load_meta()
+    assert cap._load_meta()["chat_bytes"] == cap.chat_path.stat().st_size
+    duplicate = capture.describe_stop(["last_assistant_message", "stop_hook_active"], True)
+    cap.complete_turn("answer", stop_observation=duplicate)
+    assert cap._load_meta()["last_stop"] == duplicate
+    assert cap.chat_path.read_text(encoding="utf-8").count("**Agent**: answer") == 1
+
+
+def test_an_older_direct_stop_does_not_replace_newer_diagnostics(root, monkeypatch):
+    cap = capture.TurnCapture(root, "alpha", "cc-direct")
+    cap.open_turn("question", snapshot_work=False)
+    meta = cap._load_meta()
+    meta["last_stop"] = {"at": "2026-12-08T10:00:01", "keys": ["legacy"], "found_text": True}
+    capture._atomic_write_json(cap.meta_path, meta)
+    monkeypatch.setenv("SP_NOW", "2026-12-08T10:00:01.010")
+    earlier = capture.describe_stop(["stop_hook_active"], True)
+    monkeypatch.setenv("SP_NOW", "2026-12-08T10:00:01.900")
+    latest = capture.describe_stop(["last_assistant_message"], True)
+
+    cap.complete_turn("answer", stop_observation=latest)
+    cap.complete_turn("answer", stop_observation=earlier)
+
+    assert cap._load_meta()["last_stop"] == latest
+    assert cap.chat_path.read_text(encoding="utf-8").count("**Agent**: answer") == 1
+
+
 def test_old_chat_checkpoints_its_first_stop_then_protects_the_next_turn(root: Path) -> None:
     cap = capture.TurnCapture(root, "alpha", "cc-legacy")
     question = "old question\n" * 1200

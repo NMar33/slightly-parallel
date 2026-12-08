@@ -57,6 +57,8 @@ def test_retention_settings_and_protected_typing_size(env):
     assert (values["storage.limits_high_mb"], values["storage.limits_low_mb"]) == (36, 24)
     assert (values["storage.typing_high_mb"], values["storage.typing_low_mb"], values["storage.typing_months"]) == (200, 150, 14)
     assert (values["storage.trash_days"], values["storage.trash_floor_mb"], values["storage.write_request_hours"]) == (31, 64, 24)
+    assert (values["storage.facts_detail_kib"], values["storage.insights_days"]) == (256, 90)
+    assert client.post("/api/settings", json={"values": {"storage.insights_days": 6}}).status_code == 422
     assert client.post("/api/settings", json={"values": {"storage.typing_months": 13}}).status_code == 422
     assert client.post("/api/settings", json={"values": {"storage.limits_low_mb": 36}}).status_code == 422
     updates = {"storage.typing_high_mb": 3, "storage.typing_low_mb": 2}

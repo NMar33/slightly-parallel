@@ -490,14 +490,14 @@ ARCHIVE_EVERY_SECONDS = 24 * 3600.0
 
 async def _archive_loop(app: FastAPI) -> None:
     """Run daily storage maintenance for the active data folder."""
-    from . import msgarchive, trash_retention, typing_retention, writekeys
+    from . import msgarchive, trash_retention, typing_retention, usage_retention, writekeys
 
     await asyncio.sleep(ARCHIVE_FIRST_SECONDS)
     while True:
         jobs = [msgarchive.export_completed, msgarchive.prune_database]
         if msgarchive.AUTOMATIC:
             jobs.append(msgarchive.move)
-        jobs.extend([typing_retention.maintain, trash_retention.maintain, writekeys.maintain])
+        jobs.extend([typing_retention.maintain, trash_retention.maintain, writekeys.maintain, usage_retention.maintain])
         for job in jobs:
             try:
                 await asyncio.to_thread(_run_storage_job, app, job)
