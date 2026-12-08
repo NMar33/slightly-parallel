@@ -10,7 +10,7 @@ import { LABEL } from './ui'
  * a row on its own leaves it out, so no gap opens after a short label.
  */
 export function PillGroup({
-  label, value, onChange, options, hint, labelWidth, clearable = true, wrap = false,
+  label, value, onChange, options, hint, labelWidth,
 }: {
   label: string
   value: string
@@ -18,8 +18,6 @@ export function PillGroup({
   /** Value, the word on the button, and an optional tooltip. */
   options: Array<readonly [string, string, string?]>
   /** A tooltip on the label. */
-  clearable?: boolean
-  wrap?: boolean
   hint?: string
   /** The label column's width in px, for rows stacked under each other. */
   labelWidth?: number
@@ -27,7 +25,7 @@ export function PillGroup({
   return (
     <div className="flex items-center gap-6 flex-wrap">
       <span className={`${LABEL} shrink-0`} title={hint} style={labelWidth ? { width: labelWidth } : undefined}>{label}</span>
-      <Segmented label={label} value={value} onChange={onChange} options={options} className={wrap ? 'flex-wrap' : undefined} clearable={clearable} />
+      <Segmented label={label} value={value} onChange={onChange} options={options} clearable />
     </div>
   )
 }

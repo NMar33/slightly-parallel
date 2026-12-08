@@ -19,7 +19,7 @@ import type { Turn } from './turns'
 /** What `/api/tasks` answers with. */
 interface TasksAnswer { tasks?: TaskRow[] }
 /** What `/api/tasks/{id}` answers with: the row, and the rounds of its text. */
-export interface TaskAnswer { metadata?: TaskRow; description?: string; turns?: Turn[] }
+export interface TaskAnswer { metadata?: TaskRow; turns?: Turn[] }
 /** What `/api/tasks/links` and `/api/tasks/{id}/links` answer with. */
 export interface TaskLinksAnswer { links?: TaskLink[] }
 
@@ -56,12 +56,9 @@ const ALL_TASKS_KEY = ['tasks', 'all'] as const
 const fetchProjectTasks = (project: string, signal?: AbortSignal): Promise<TaskRow[]> =>
   getJson<TasksAnswer>(`/api/tasks?project=${encodeURIComponent(project)}&limit=${PROJECT_TASKS_LIMIT}`, signal).then(rows)
 
-export const fetchTaskDetail = (id: string, signal?: AbortSignal) =>
-  getJson<TaskAnswer>(`/api/tasks/${encodeURIComponent(id)}`, signal)
-
 /** One task as it is now (the editor needs the row, not a list's copy of it). */
 export const fetchTask = (id: string, signal?: AbortSignal): Promise<TaskRow | null> =>
-  fetchTaskDetail(id, signal).then((d) => (d?.metadata ? { ...d.metadata } : null))
+  getJson<TaskAnswer>(`/api/tasks/${encodeURIComponent(id)}`, signal).then((d) => (d?.metadata ? { ...d.metadata } : null))
 
 /** Every task of one project, archived ones included. `enabled` holds the read until it is wanted. */
 export function useProjectTasks(project: string, enabled = true) {

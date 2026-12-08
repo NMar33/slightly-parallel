@@ -133,8 +133,8 @@ test.describe('core flows', () => {
     await addTask(page, title)
 
     const win = await openTask(page, title)
-    await expect(win.getByLabel('Priority').getByRole('radio', { name: 'med' })).toBeChecked()
-    await win.getByLabel('Priority').getByRole('radio', { name: 'high' }).click()
+    await expect(win.getByLabel('Priority')).toHaveValue('med')
+    await win.getByLabel('Priority').selectOption('high')
     await win.getByLabel('Title').fill(renamed)
     await win.getByLabel('Title').press('ControlOrMeta+Enter')
     await expect(win).toBeHidden()
@@ -144,7 +144,7 @@ test.describe('core flows', () => {
 
     // Reopen: the window reads what was saved, not what was typed.
     const again = await openTask(page, renamed)
-    await expect(again.getByLabel('Priority').getByRole('radio', { name: 'high' })).toBeChecked()
+    await expect(again.getByLabel('Priority')).toHaveValue('high')
     await again.getByRole('button', { name: 'Cancel', exact: true }).click()
     await expect(again).toBeHidden()
 
@@ -162,7 +162,7 @@ test.describe('core flows', () => {
 
     // Chips: To do → Doing.
     const win = await openTask(page, title)
-    await win.getByRole('radio', { name: 'Doing', exact: true }).click()
+    await win.getByRole('button', { name: 'Doing', exact: true }).click()
     await win.getByRole('button', { name: 'Save', exact: true }).click()
     await expect(win).toBeHidden()
     await expect(column(page, 'Doing').getByRole('button', { name: `Edit task: ${title}`, exact: true })).toBeVisible()
@@ -189,7 +189,7 @@ test.describe('core flows', () => {
     await addTask(page, title)
 
     const win = await openTask(page, title)
-    await win.getByRole('radio', { name: 'Done', exact: true }).click()
+    await win.getByRole('button', { name: 'Done', exact: true }).click()
     await win.getByLabel('Title').press('ControlOrMeta+Enter')
     await expect(win).toBeHidden()
 
