@@ -175,13 +175,14 @@ def test_group_kill_permission_is_only_ignored_after_all_members_exit(monkeypatc
 
 
 def _queued_command(lock, *args):
+    # These tests are about the lock; the machine's real free memory must not
+    # decide them (the memory floor has its own tests). The floor is checked
+    # before the lock since tk_f6cf2e16, so a busy machine would hold them.
     wrapper = (
         "import os, runpy, sys; from pathlib import Path; "
+        "os.environ.setdefault('VERIFY_MIN_AVAILABLE_MIB', '1'); "
         "main = runpy.run_path(sys.argv.pop(1))['main']; "
         "lock = Path(sys.argv.pop(1)); main.__globals__['LOCK'] = lock; "
-        # Exercise the runner's ordinary unscoped queue. The fixture has a
-        # real lock, tickets, workers and timeout, and no user systemd bus.
-        "main.__globals__['local_linux'] = lambda: False; "
         "main.__globals__['testhub'].directory = lambda: lock.parent / 'registry'; "
         "raise SystemExit(main())"
     )

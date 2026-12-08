@@ -10,7 +10,6 @@ import atexit
 import os
 import shutil
 import tempfile
-from pathlib import Path
 from contextlib import contextmanager
 
 # Before anything imports the backend: a test run never reads or writes the
@@ -57,19 +56,7 @@ for _name in [n for n in os.environ if leaked(n)]:
     del os.environ[_name]
 os.environ["SP_SANDBOX"] = "1"
 _SESSION_ROOT = tempfile.mkdtemp(prefix="sp-tests-")
-# Setup and capture resolve some paths at import time. Children started by
-# the tests must resolve the same defaults without consulting a login home.
-_session_home = Path(_SESSION_ROOT) / "home"
-_session_home.mkdir()
-_session_data = Path(_SESSION_ROOT) / "data"
-_session_data.mkdir()
-os.environ.update(HOME=str(_session_home), USERPROFILE=str(_session_home),
-                  SP_DATA_ROOT=str(_session_data))
-for _name in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"):
-    os.environ.pop(_name, None)
-if os.name == "nt":
-    os.environ.update(APPDATA=str(_session_home / "AppData/Roaming"),
-                      LOCALAPPDATA=str(_session_home / "AppData/Local"))
+os.environ["SP_DATA_ROOT"] = _SESSION_ROOT
 atexit.register(shutil.rmtree, _SESSION_ROOT, True)
 
 # Tests log to memory and stdout only; the real log file beside the
@@ -82,6 +69,7 @@ os.environ.setdefault("SP_FSYNC", "0")
 os.environ.setdefault("SP_EXAMPLE", "0")
 
 import json
+from pathlib import Path
 from typing import NoReturn
 
 import pytest
