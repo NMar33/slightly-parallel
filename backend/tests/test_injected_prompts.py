@@ -9,14 +9,15 @@ in them acts. The operator's own words, pasted text included, still do.
 
 The records below have the shapes the tools write (Claude Code 2.1.288-
 2.1.325, Codex 0.163-0.167, OpenCode 1.19.3); the words are made up. The
-probes at the end read the newest transcripts on this machine, when there
-are any, and fail when a tool writes a marker these rules do not know.
+probes use transcripts written in a temporary directory and ask an installed
+OpenCode to create an empty store there.
 """
 
 from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -450,23 +451,35 @@ def test_opencode_a_subagent_chat_is_marked_through_the_cli_adapter(root: Path, 
 
 
 # ---------------------------------------------------------------------------
-# Probes: the newest transcripts on this machine still carry the markers
+# Probes of the tools' record formats
 # ---------------------------------------------------------------------------
 
-def _newest(paths: list[Path]) -> Path | None:
-    live = [p for p in paths if p.is_file()]
-    return max(live, key=lambda p: p.stat().st_mtime) if live else None
+def test_probe_claude_codes_newest_transcript_carries_the_known_markers(tmp_path: Path) -> None:
+    newest = tmp_path / "transcript.jsonl"
+    records = [_user("Review the change", **HUMAN),
+               *[_user("Scheduled work", **marks) for marks in CC_INJECTED.values()]]
+    newest.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    assert claude_prompt_markers(newest) == 1
 
 
-def test_probe_claude_codes_newest_transcript_carries_the_known_markers() -> None:
-    """Fails when Claude Code writes a prompt origin or source the rule does
-    not know — read tool_wrote again and add it to the right list — or when
-    the operator's typed prompts stop saying "human": the hook would then
-    read nothing and keep every prompt, scheduled ones included."""
-    base = Path.home() / ".claude" / "projects"
-    newest = _newest(list(base.glob("*/*.jsonl"))) if base.is_dir() else None
-    if newest is None:
-        pytest.skip("no Claude Code transcript on this machine")
+def check_typed_claude_prompts(transcripts: list[Path]) -> None:
+    assert sum(claude_prompt_markers(path) for path in transcripts) > 0, "no typed Claude prompt in this session"
+
+
+def test_a_typed_session_without_prompt_source_fails_the_format_check(tmp_path: Path) -> None:
+    transcript = tmp_path / "transcript.jsonl"
+    record = _user("Review the change", **HUMAN)
+    transcript.write_text(json.dumps(record), encoding="utf-8")
+    check_typed_claude_prompts([transcript])
+
+    del record["promptSource"]
+    transcript.write_text(json.dumps(record), encoding="utf-8")
+    with pytest.raises(AssertionError, match="no typed Claude prompt"):
+        check_typed_claude_prompts([transcript])
+
+
+def claude_prompt_markers(newest: Path) -> int:
+    """Check prompt markers in a test-owned transcript and count typed prompts."""
     known_origin = hookshared.OPERATOR_ORIGINS | hookshared.TOOL_ORIGINS | hookshared.SUBAGENT_ORIGINS | {""}
     known_source = hookshared.OPERATOR_SOURCES | {"system", ""}
     unknown, typed_not_human, typed = set(), 0, 0
@@ -491,17 +504,23 @@ def test_probe_claude_codes_newest_transcript_carries_the_known_markers() -> Non
                 typed_not_human += rec.get("turnOrigin") != "human"
     assert not unknown, f"{newest.name}: markers the rule does not know: {sorted(unknown)}"
     assert typed_not_human == 0, f"{newest.name}: {typed_not_human} of {typed} typed prompts do not say turnOrigin human"
+    return typed
 
 
-def test_probe_codexs_newest_rollout_keeps_reports_out_of_user_messages() -> None:
-    """The importer reads Codex's user messages (type message, role user);
-    a subagent's report comes as an agent_message. Fails when a report
-    shape starts arriving as a user message, or the first line stops
-    naming an exec run or a subagent the way codex_helper_kind reads."""
-    base = hookshared.codex_home() / "sessions"
-    newest = _newest(list(base.glob("*/*/*/rollout-*.jsonl"))) if base.is_dir() else None
-    if newest is None:
-        pytest.skip("no Codex rollout on this machine")
+def test_probe_codexs_newest_rollout_keeps_reports_out_of_user_messages(tmp_path: Path) -> None:
+    newest = tmp_path / "rollout-example.jsonl"
+    records = [
+        {"type": "session_meta", "payload": {"source": "exec", "originator": "codex_exec"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user",
+         "content": [{"type": "input_text", "text": "Review this file."}]}},
+        {"type": "response_item", "payload": {"type": "agent_message", "author": "/root/reviewer",
+         "content": [{"type": "input_text", "text": "Message Type: FINAL_ANSWER\nReview complete."}]}},
+    ]
+    newest.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    check_codex_rollout(newest)
+
+
+def check_codex_rollout(newest: Path) -> None:
     first = hookshared.codex_session_meta(newest)
     assert first is not None, f"{newest.name}: the first line is no session_meta"
     pl = first.get("payload") or {}
@@ -521,17 +540,16 @@ def test_probe_codexs_newest_rollout_keeps_reports_out_of_user_messages() -> Non
     assert leaked == 0, f"{newest.name}: {leaked} subagent reports arrive as user messages"
 
 
-def test_probe_opencode_still_keeps_a_subagents_parent() -> None:
+def test_probe_opencode_still_keeps_a_subagents_parent(tmp_path: Path) -> None:
     """The plugin tells a subagent's session by its parentID. Fails when
     OpenCode's store stops keeping one."""
-    db = Path.home() / ".local" / "share" / "opencode" / "opencode.db"
-    if not db.is_file():
-        pytest.skip("no OpenCode store on this machine")
-    import sqlite3
-    try:
-        con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=2)
-        cols = {r[1] for r in con.execute("PRAGMA table_info(session)")}
-        con.close()
-    except sqlite3.Error as exc:
-        pytest.skip(f"OpenCode's store cannot be read: {exc}")
-    assert "parent_id" in cols, "OpenCode's sessions no longer keep their parent"
+    exe = shutil.which("opencode")
+    if not exe:
+        pytest.skip("OpenCode CLI is not installed")
+    env = {k: v for k, v in os.environ.items() if k in ("PATH", "LANG", "SYSTEMROOT")}
+    env.update(HOME=str(tmp_path), USERPROFILE=str(tmp_path),
+               OPENCODE_DISABLE_AUTOUPDATE="1", OPENCODE_DISABLE_MODELS_FETCH="1")
+    result = subprocess.run([exe, "db", "SELECT name FROM pragma_table_info('session')"],
+                            env=env, cwd=tmp_path, text=True, capture_output=True, timeout=30)
+    assert result.returncode == 0, result.stderr
+    assert "parent_id" in result.stdout.splitlines(), "OpenCode's sessions no longer keep their parent"

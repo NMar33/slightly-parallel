@@ -175,14 +175,13 @@ def test_group_kill_permission_is_only_ignored_after_all_members_exit(monkeypatc
 
 
 def _queued_command(lock, *args):
-    # These tests are about the lock; the machine's real free memory must not
-    # decide them (the memory floor has its own tests). The floor is checked
-    # before the lock since tk_f6cf2e16, so a busy machine would hold them.
     wrapper = (
         "import os, runpy, sys; from pathlib import Path; "
-        "os.environ.setdefault('VERIFY_MIN_AVAILABLE_MIB', '1'); "
         "main = runpy.run_path(sys.argv.pop(1))['main']; "
         "lock = Path(sys.argv.pop(1)); main.__globals__['LOCK'] = lock; "
+        # Exercise the runner's ordinary unscoped queue. The fixture has a
+        # real lock, tickets, workers and timeout, and no user systemd bus.
+        "main.__globals__['local_linux'] = lambda: False; "
         "main.__globals__['testhub'].directory = lambda: lock.parent / 'registry'; "
         "raise SystemExit(main())"
     )
@@ -818,6 +817,46 @@ GRANTED = {"id": "ls_test", "state": "granted", "wait_s": 0.0,
            "env": {"HUB_LEASE": "ls_test", "VERIFY_TEST_FROM_HUB": "yes", "LD_PRELOAD": "/nowhere.so"},
            "unset": ["VERIFY_TEST_DROPPED", "HOME"]}
 WAITING = {"id": "ls_test", "state": "waiting", "position": 1, "reason": "CPU: needs 4 cores"}
+
+
+@pytest.mark.parametrize(("env", "expected"), [
+    ({"SP_AGENT_ID": "oc-3456abcd", "CLAUDE_CODE_SESSION_ID": "a1234567-example"}, "oc-3456abcd"),
+    ({"CLAUDE_CODE_SESSION_ID": "b1234567-1234-4321-9876-c2abcdef4321"}, "cc-b1234567"),
+    ({"CODEX_THREAD_ID": "019b0000-0000-7000-8000-10001234abcd"}, "codex-1234abcd"),
+    ({"CODEX_THREAD_ID": "019b0000-0000-7000-8000-10004321dcba"}, "codex-4321dcba"),
+])
+def test_hub_request_keeps_terminal_and_agent_separate(monkeypatch, tmp_path, stub_hub, env, expected):
+    for key in runner.HUB_WHO_ENV:
+        monkeypatch.delenv(key, raising=False)
+    started = tmp_path / "self"
+    started.mkdir()
+    (started / "environ").write_bytes(b"SP_TERMINAL=t12341234\0PRIVATE_VALUE=private\0")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    identity = runner.hub_identity
+    monkeypatch.setattr(runner, "hub_identity", lambda: identity(tmp_path))
+    hub = stub_hub(GRANTED)
+    for path in ("/api/slots/request", "/api/admit"):
+        runner.hub_call(path, {"owner": "business-as-usual", "pid": 123})
+        assert hub.calls[-1] == (path, {"owner": "business-as-usual", "pid": 123,
+                                        "who": {"SP_TERMINAL": "t12341234", **env},
+                                        "terminal_id": "t12341234", "agent_id": expected})
+    runner.hub_call("/api/slots/ls_test/heartbeat", {})
+    assert hub.calls[-1][1] == {}
+
+
+def test_hub_identity_without_session_sends_parent_names(monkeypatch, tmp_path):
+    for key in runner.HUB_WHO_ENV:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("SP_TERMINAL", "t11112222")
+    monkeypatch.setattr(runner.os, "getppid", lambda: 100)
+    for pid, name, parent in [(100, "sh (wrapper)", 99), (99, "codex", 98)]:
+        folder = tmp_path / str(pid)
+        folder.mkdir()
+        (folder / "stat").write_text(f"{pid} ({name}) S {parent} 0", encoding="utf-8")
+    assert runner.hub_identity(tmp_path) == {
+        "who": {"SP_TERMINAL": "t11112222"}, "terminal_id": "t11112222",
+        "chain": [[100, "sh (wrapper)"], [99, "codex"]]}
 
 
 @pytest.fixture

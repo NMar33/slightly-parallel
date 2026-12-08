@@ -84,6 +84,7 @@ PYTEST_TRACE_TIMEOUT_S = 300
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "backend"))
+from backend.hookshared import session_key
 from backend import testhub
 
 WINDOWS = os.name == "nt"
@@ -749,6 +750,8 @@ def queue_turn(ticket: Ticket, deadline: float, entry: Path | None = None, lane:
 def hub_call(path: str, body: dict) -> dict | None:
     """POST to the machine's test hub; None when it does not answer or
     refuses (a refusal is no slot: the lock decides)."""
+    if path in ("/api/slots/request", "/api/admit"):
+        body = {**body, **hub_identity()}
     request = urllib.request.Request(hub_url() + path, data=json.dumps(body).encode(), method="POST",
                                      headers={"Content-Type": "application/json"})
     try:
@@ -767,6 +770,55 @@ def hub_kind(command: list[str]) -> str:
     if any("e2e" in w or "playwright" in w for w in words):
         return "e2e"
     return "build" if "build" in words else "script"
+
+
+# Identity fields shared with the hub's intercept client (WHO_ENV).
+HUB_WHO_ENV = ("SP_AGENT_ID", "SP_TERMINAL", "VERIFY_OWNER", "CLAUDE_CODE_SESSION_ID",
+               "CODEX_THREAD_ID", "OPENCODE", "OPENCODE_CLIENT")
+HUB_PARENT_LIMIT = 8
+
+
+def hub_identity(proc: Path = Path("/proc")) -> dict:
+    # A test harness may have cleared its environment since exec. Recover
+    # just the identity fields, with current values taking precedence.
+    who = {}
+    try:
+        for item in (proc / "self" / "environ").read_bytes().split(b"\0"):
+            key, _, value = item.partition(b"=")
+            name = os.fsdecode(key)
+            if name in HUB_WHO_ENV and value:
+                who[name] = value.decode("utf-8", "replace")[:200]
+    except OSError:
+        pass
+    who.update({name: os.environ[name][:200] for name in HUB_WHO_ENV if os.environ.get(name)})
+    result: dict[str, Any] = {"who": who}
+    if terminal := who.get("SP_TERMINAL"):
+        result["terminal_id"] = terminal
+    candidates = [who.get("SP_AGENT_ID", "")]
+    for variable, tool, prefix in (("CLAUDE_CODE_SESSION_ID", "claude-code", "cc"),
+                                   ("CODEX_THREAD_ID", "codex", "codex")):
+        if session := who.get(variable):
+            candidates.append(f"{prefix}-{session_key(tool, session)}")
+    for candidate in candidates:
+        if re.fullmatch(r"(?:cc|codex|oc|cursor)-[0-9a-z]{8}", candidate):
+            result["agent_id"] = candidate
+            return result
+    # A process name can identify the chat application but not its session.
+    chain, pid = [], os.getppid()
+    for _ in range(HUB_PARENT_LIMIT):
+        if pid <= 1:
+            break
+        try:
+            stat = (proc / str(pid) / "stat").read_bytes()
+            name, fields = stat.split(b"(", 1)[1].rsplit(b")", 1)
+            parent = int(fields.split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        chain.append([pid, name.decode("utf-8", "replace")])
+        pid = parent
+    if chain:
+        result["chain"] = chain
+    return result
 
 
 def screen_guard(stop: Event, job: dict) -> None:

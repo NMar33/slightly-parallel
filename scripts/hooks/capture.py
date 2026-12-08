@@ -1861,7 +1861,7 @@ class TurnCapture:
                 since = _epoch(self._last_stamp_at()) or _epoch(started)
                 if since:
                     try:
-                        changed, capped = changed_since(cwd, since)
+                        changed, capped = changed_since(cwd, since, exclude=self.data_root)
                     except Exception as exc:  # noqa: BLE001 — capture must never break the tool
                         self._lost("changed files not found", exc)
                         changed, capped = [], False
@@ -1947,6 +1947,10 @@ class TurnCapture:
             v = str(val or "").strip()
             if v and meta.get(key) != v:
                 updates[key] = v
+        if prompt_hook and "chat_bytes" not in meta and not meta.get("message_count") and not self.chat_path.exists():
+            # This publication precedes the first Markdown bytes, so the
+            # first prompt already has its durable empty boundary.
+            updates["chat_bytes"] = 0
         if not updates:
             return
         meta.update(updates)
@@ -2096,8 +2100,11 @@ class TurnCapture:
         epoch, quiet], the last TURN_HISTORY of them)."""
         hist = [h for h in (meta.get("turns") or []) if isinstance(h, list) and len(h) >= 2]
         hist = [h for h in hist if h[0] != turn]
-        hist.append([int(turn), round(float(started), 3), bool(quiet)])
+        started_at = round(float(started), 3)
+        hist.append([int(turn), started_at, bool(quiet)])
         meta["turns"] = hist[-shared.TURN_HISTORY:]
+        if turn == 1 and started_at > 0 and "usage_from_t" not in meta and not _epoch(meta.get("usage_from")):
+            meta["usage_from_t"] = started_at - shared.HISTORY_SLACK_S
 
     @staticmethod
     def _history(meta: dict) -> list:
@@ -2469,12 +2476,14 @@ _WALK_MAX_SECONDS = 1.0
 _WALK_MAX_LISTED = 200
 
 
-def changed_since(cwd: str, since: float) -> tuple[list[str], bool]:
+def changed_since(cwd: str, since: float, *, exclude: Path | None = None) -> tuple[list[str], bool]:
     """Files under ``cwd`` modified after ``since`` (epoch seconds), relative
     and newest first — the folder's own record of a turn where there is no
     git. Hidden folders and dependency folders are skipped; the walk stops
-    at a number of entries or a time budget, and says it was capped."""
+    at a number of entries or a time budget, and says it was capped.
+    A nested capture directory is skipped because the hook writes it."""
     root = os.path.abspath(cwd)
+    excluded = os.path.abspath(exclude) if exclude is not None else None
     found: list[tuple[float, str]] = []
     stack, seen, t0, capped = [root], 0, time.monotonic(), False
     while stack:
@@ -2491,7 +2500,7 @@ def changed_since(cwd: str, since: float) -> tuple[list[str], bool]:
             name = e.name
             try:
                 if e.is_dir(follow_symlinks=False):
-                    if not name.startswith(".") and name not in _WALK_SKIP:
+                    if e.path != excluded and not name.startswith(".") and name not in _WALK_SKIP:
                         stack.append(e.path)
                 elif e.is_file(follow_symlinks=False):
                     m = e.stat(follow_symlinks=False).st_mtime
@@ -2670,6 +2679,79 @@ STANDUP_STATE = "standup_state.json"
 STANDUP_CLAIM_S = 45 * 60   # mirrors backend/backend/standuplib.py
 
 
+def _standup_chat_counts(data_root: Path, project: str, day: datetime) -> tuple[int, int, int]:
+    """Count yesterday's turns. Reuse observations only for the same file version."""
+    date = day.strftime("%Y-%m-%d")
+    boundary = datetime(day.year, day.month, day.day).timestamp()
+    stamp = re.compile(rf"^## Turn \d+ · {date}T", re.MULTILINE)
+    cache = data_root / ".catalogue" / "standup" / f"{project}.json" if chatstore.is_code(project) else None
+    previous: dict = {}
+    if cache is not None:
+        try:
+            saved = json.loads(cache.read_text(encoding="utf-8"))
+            if saved.get("day") == date and isinstance(saved.get("chats"), dict):
+                previous = saved["chats"]
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def version(stat):
+        return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+    current: dict = {}
+    messages = chats = chars = 0
+    for _project, agent, folder in chatstore.iter_chats(data_root, project, has="chat.md", sort=False):
+        chat = folder / "chat.md"
+        try:
+            first = chat.stat()
+            if first.st_mtime < boundary:
+                continue
+            sig = version(first)
+            entry = previous.get(agent)
+            if (isinstance(entry, list) and len(entry) == 3 and entry[0] == sig
+                    and all(type(value) is int and 0 <= value <= first.st_size for value in entry[1:])):
+                count, size = entry[1:]
+                current[agent] = entry
+            else:
+                with chat.open("rb") as source:
+                    body = source.read()
+                    finished = version(os.fstat(source.fileno()))
+                text = body.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+                count = size = 0
+                for turn in re.split(r"(?m)^(?=## Turn )", text):
+                    if stamp.match(turn) and not turn.partition("\n")[0].endswith(pings.HEADER_SUFFIX):
+                        count += 1
+                        size += len(turn)
+                if len(body) == first.st_size and sig == finished and sig == version(chat.stat()):
+                    current[agent] = [sig, count, size]
+        except OSError:
+            continue
+        if count:
+            messages += count
+            chats += 1
+            chars += size
+
+    if cache is not None and current != previous:
+        # The chat is the source. An interrupted cache write only means that
+        # the next hook counts again, so this file needs no fsync.
+        temporary = None
+        try:
+            cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache.parent,
+                                             prefix=".standup-", delete=False) as staged:
+                temporary = Path(staged.name)
+                json.dump({"day": date, "chats": current}, staged, separators=(",", ":"))
+            shared.replace_file(temporary, cache)
+        except OSError:
+            pass
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return messages, chats, chars
+
+
 def _standup_owed(data_root: Path, project: str) -> dict | None:
     """Yesterday's standup for this project, if it is owed and nobody has it.
 
@@ -2684,31 +2766,6 @@ def _standup_owed(data_root: Path, project: str) -> dict | None:
     now = datetime.now()
     then = now - timedelta(days=1)
     day = _yymm_dd(then)
-    stamp = re.compile(rf"^## Turn \d+ · {then:%Y-%m-%d}T", re.M)
-    # A log nobody wrote to since before yesterday began holds none of
-    # yesterday's turns: it is not read. (Every chat of the project used to
-    # be, in full, on each agent's first message of the day.)
-    day_start = datetime(then.year, then.month, then.day).timestamp()
-    messages = chats = chars = 0
-    for _p, _a, folder in chatstore.iter_chats(data_root, project, has="chat.md", sort=False):
-        chat = folder / "chat.md"
-        try:
-            if chat.stat().st_mtime < day_start:
-                continue
-            text = chat.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        found = 0
-        # The day's size, for the operator's choice of whole or clipped messages.
-        for part in re.split(r"(?m)^(?=## Turn )", text):
-            if stamp.match(part) and not part.partition("\n")[0].endswith(pings.HEADER_SUFFIX):
-                found += 1
-                chars += len(part)
-        if found:
-            messages += found
-            chats += 1
-    if not messages:
-        return None
     for row in _read_csv(data_root / "standups.csv"):
         if str(row.get("project") or "") != project:
             continue
@@ -2730,6 +2787,9 @@ def _standup_owed(data_root: Path, project: str) -> dict | None:
     if claim and time.time() - float(claim.get("at") or 0) < STANDUP_CLAIM_S:
         return None
     if float(state.get("postponed_until") or 0) > time.time():
+        return None
+    messages, chats, chars = _standup_chat_counts(data_root, project, then)
+    if not messages:
         return None
     try:
         settings = json.loads((data_root / "settings.json").read_text(encoding="utf-8-sig"))

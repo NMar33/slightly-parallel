@@ -14,8 +14,10 @@ import os
 import subprocess
 import sys
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -284,6 +286,95 @@ def test_a_chat_untouched_since_before_yesterday_is_not_read_for_the_standup(roo
     os.utime(stale, (old, old))                    # nobody wrote to it for five days
     owed = capture._standup_owed(root, "alpha")
     assert owed is not None and (owed["chats_n"], owed["messages_n"]) == (1, 1)
+
+
+def test_standup_reuses_only_unchanged_chat_versions(root, monkeypatch):
+    today = datetime.now()
+    yesterday = today - timedelta(days=1)
+    body = f"## Turn 1 · {yesterday:%Y-%m-%d}T10:00:00\n**User**: hi\n"
+    next_day = body.replace(f"{yesterday:%Y-%m-%d}", f"{today:%Y-%m-%d}")
+    chats = root / "projects/alpha/chats"
+    first, second = chats / "cc-first/chat.md", chats / "cc-second/chat.md"
+    for chat in (first, second):
+        chat.parent.mkdir(parents=True)
+    first.write_text(body, encoding="utf-8")
+    opened = []
+    original_open = Path.open
+
+    def track_open(path, *args, **kwargs):
+        if path.name == "chat.md" and args == ("rb",):
+            opened.append(path)
+        return original_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", track_open)
+    assert capture._standup_chat_counts(root, "alpha", yesterday) == (1, 1, len(body))
+    assert opened == [first]
+    opened.clear()
+    assert capture._standup_chat_counts(root, "alpha", yesterday) == (1, 1, len(body))
+    assert opened == []
+
+    old = first.stat()
+    replacement = first.with_suffix(".new")
+    replacement.write_text(next_day, encoding="utf-8")
+    os.utime(replacement, ns=(old.st_atime_ns, old.st_mtime_ns))
+    replacement.replace(first)
+    second.write_text(body, encoding="utf-8")
+    assert capture._standup_chat_counts(root, "alpha", yesterday) == (1, 1, len(body))
+    assert set(opened) == {first, second}
+    second.unlink()
+    assert capture._standup_chat_counts(root, "alpha", yesterday) == (0, 0, 0)
+    assert capture._standup_chat_counts(root, "alpha", today) == (1, 1, len(next_day))
+
+
+def test_standup_does_not_cache_a_chat_replaced_during_the_read(root, monkeypatch):
+    day = datetime.now() - timedelta(days=1)
+    chat = root / "projects/alpha/chats/cc-first/chat.md"
+    chat.parent.mkdir(parents=True)
+    body = f"## Turn 1 · {day:%Y-%m-%d}T10:00:00\n**User**: hi\n"
+    chat.write_text(body, encoding="utf-8")
+    replacement = chat.with_suffix(".new")
+    replacement.write_text(body * 2, encoding="utf-8")
+    original_fstat = os.fstat
+
+    def replace_during_read(fd):
+        replacement.replace(chat)
+        return original_fstat(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture.os, "fstat", replace_during_read)
+        assert capture._standup_chat_counts(root, "alpha", day) == (1, 1, len(body))
+    assert not (root / ".catalogue/standup/alpha.json").exists()
+    assert capture._standup_chat_counts(root, "alpha", day) == (2, 1, 2 * len(body))
+
+
+def test_work_walk_skips_nested_capture_storage(root):
+    (root / "chat.md").touch()
+    (root.parent / "source.py").touch()
+    assert capture.changed_since(str(root.parent), 0, exclude=root) == (["source.py"], False)
+    assert capture.changed_since(str(root), 0, exclude=root) == (["chat.md"], False)
+
+
+def test_standup_does_not_cache_a_short_read(root, monkeypatch):
+    day = datetime.now() - timedelta(days=1)
+    chat = root / "projects/alpha/chats/cc-first/chat.md"
+    chat.parent.mkdir(parents=True)
+    body = f"## Turn 1 · {day:%Y-%m-%d}T10:00:00\n**User**: hi\n"
+    chat.write_text(body * 2, encoding="utf-8")
+    original_open = Path.open
+
+    @contextmanager
+    def short_read():
+        with original_open(chat, "rb") as source:
+            yield SimpleNamespace(read=lambda: source.read(len(body.encode("utf-8"))), fileno=source.fileno)
+
+    def open_chat(path, *args, **kwargs):
+        return short_read() if path == chat and args == ("rb",) else original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", open_chat)
+        assert capture._standup_chat_counts(root, "alpha", day) == (1, 1, len(body))
+    assert not (root / ".catalogue/standup/alpha.json").exists()
+    assert capture._standup_chat_counts(root, "alpha", day) == (2, 1, 2 * len(body))
 
 
 # ---------------------------------------------------------------------------
