@@ -367,25 +367,31 @@ def test_a_move_failing_at_any_step_writes_no_leave_and_names_the_trash(root: Pa
 @pytest.mark.parametrize("step", list(MOVE_STEPS))
 def test_a_second_move_after_a_failure_doubles_nothing(root: Path, monkeypatch, step: str) -> None:
     memberships.write(root, A, "join", "BETA")
+    original = chatstore.folder(root, "ALPHA", A)
+    target = chatstore.folder(root, "BETA", A)
+    history = (original / "chat.md").read_bytes()
     with monkeypatch.context() as m:
         MOVE_STEPS[step](m)
         with pytest.raises(chatmove.MoveRefused):
             chatmove.move(root, A, "BETA")
-    original = chatstore.folder(root, "ALPHA", A)
-    target = chatstore.folder(root, "BETA", A)
-    if original.is_dir():
-        if target.is_dir():
-            with pytest.raises(chatmove.MoveRefused) as again:
-                chatmove.move(root, A, "BETA")
-            assert again.value.status == 409 and "abandon" in again.value.detail
-            chatmove.abandon(root, A, "BETA")
-        age(original)
-        chatmove.move(root, A, "BETA")
+    prepared_id = None
+    if step in {"trash-crash", "trash-rename", "moved-row"}:
+        assert original.is_dir() == (step != "moved-row")
+        receipt = json.loads((target / chatmove.MOVE_RECEIPT).read_text(encoding="utf-8"))
+        prepared_id = receipt["move_id"]
+
+    resumed = chatmove.move(root, A, "BETA")
+    repeated = chatmove.move(root, A, "BETA")
+    assert repeated["row"]["id"] == resumed["row"]["id"]
+    assert repeated["trash"] == resumed["trash"]
+    if prepared_id is not None:
+        assert resumed["row"]["id"] == prepared_id
     rows = ledger(root)
-    assert len([r for r in rows if r[1] == "moved"]) <= 1, rows
+    assert len([r for r in rows if r[1] == "moved"]) == 1, rows
     assert not [r for r in rows if r[1] == "leave"], rows
     assert not original.exists() and target.is_dir()
     assert not chatstore.incoming(root, "BETA", A).exists()
+    assert (target / "chat.md").read_bytes() == history
     assert json.loads((target / "meta.json").read_text(encoding="utf-8"))["project"] == "BETA"
     assert len(trash_folders(root, f"move-{A}-")) == 1
 

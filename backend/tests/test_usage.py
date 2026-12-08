@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import time
 import zlib
 from contextlib import nullcontext
@@ -268,13 +269,30 @@ def test_stop_falls_back_after_a_usage_append_without_the_lock(tmp_path: Path, m
     assert marker.read_bytes() == before
 
 
-def test_stop_indexes_limits_and_preserves_late_readings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("different_ctime", [False, True], ids=["native", "windows-stat"])
+def test_stop_indexes_limits_and_preserves_late_readings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, different_ctime: bool,
+) -> None:
     def reading(minutes, pct, session="one"):
         return {"tool": "claude-code", "at": (T0 + timedelta(minutes=minutes)).isoformat(), "session": session,
                 "five_hour": {"used": pct, "resets_at": (T0 + timedelta(hours=4)).isoformat()}}
 
     path = tmp_path / ".usage" / "limits.jsonl"
     _write(path, [reading(0, 59), reading(2, 72)])
+    if different_ctime:
+        real_stat = Path.stat
+
+        def stat_by_path(filename, *args, **kwargs):
+            actual = real_stat(filename, *args, **kwargs)
+            if filename == path:
+                return os.stat_result(actual, {
+                    "st_mtime_ns": actual.st_mtime_ns,
+                    "st_ctime_ns": actual.st_ctime_ns - 1_000_000_000,
+                })
+            return actual
+
+        monkeypatch.setattr(Path, "stat", stat_by_path)
+        monkeypatch.setattr(usagelib.usagecheckpoint, "_WINDOWS", True)
     monkeypatch.setattr(usagelib.usagecheckpoint, "MIN_CHECKPOINT_SIZE", 1)
     monkeypatch.setattr(hookshared, "_usage_checkpoint", lambda: usagelib.usagecheckpoint)
     hookshared.append_locked(path, json.dumps(reading(1, 45, "other")) + "\n")

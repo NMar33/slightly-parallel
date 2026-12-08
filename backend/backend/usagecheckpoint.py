@@ -15,6 +15,7 @@ MIN_CHECKPOINT_SIZE = 256 * 1024
 REFRESH_BYTES = 128 * 1024
 ANCHOR_BYTES = 256
 FORMAT = 2
+_WINDOWS = os.name == "nt"
 
 
 class Replay(ValueError):
@@ -23,6 +24,15 @@ class Replay(ValueError):
 
 def _stamp(stat: os.stat_result) -> list[int]:
     return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _path_stamp(path: Path, stat: os.stat_result | None = None) -> list[int]:
+    # On Windows, stat(path) may give the creation time as ctime while
+    # fstat(fd) gives the change time. Use handle metadata for both sides.
+    if _WINDOWS:
+        with path.open("rb") as source:
+            return _stamp(os.fstat(source.fileno()))
+    return _stamp(stat if stat is not None else path.stat())
 
 
 def _anchor(source: BinaryIO, offset: int) -> str:
@@ -81,8 +91,9 @@ def _lineage(path: Path, stamp: list[int]) -> str:
 def before_append(path: Path, size: int) -> tuple[str, int, int] | None:
     """Stamp only appends to these journals, with the writer's lock held."""
     try:
-        stamp = _stamp(path.stat())
-        if stamp[2] + size >= MIN_CHECKPOINT_SIZE and not path.is_symlink():
+        stat = path.stat()
+        if stat.st_size + size >= MIN_CHECKPOINT_SIZE and not path.is_symlink():
+            stamp = _path_stamp(path, stat)
             return _lineage(path, stamp) or os.urandom(16).hex(), stamp[0], stamp[1]
     except OSError:
         pass
@@ -93,7 +104,7 @@ def after_append(path: Path, previous: tuple[str, int, int] | None, replace: Cal
     if previous is not None:
         try:
             run, device, inode = previous
-            stamp = _stamp(path.stat())
+            stamp = _path_stamp(path)
             if stamp[:2] == [device, inode]:
                 data = json.dumps({"stamp": stamp, "run": run}).encode()
                 _write(_lineage_path(path), data, replace)
@@ -132,7 +143,7 @@ def project(path: Path, key: str, replay: Callable[[dict[str, Any] | None, bytes
             value = replay(saved, tail)
             # Reuse the base while the tail is small. Writing a new index on
             # every reply costs more than replaying this bounded tail.
-            if len(tail) < REFRESH_BYTES and before == _stamp(path.stat()):
+            if len(tail) < REFRESH_BYTES and before == _path_stamp(path):
                 return value
         except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, zlib.error):
             source.seek(0)
@@ -140,14 +151,14 @@ def project(path: Path, key: str, replay: Callable[[dict[str, Any] | None, bytes
             value = replay(None, data)
             if not data.endswith(b"\n"):
                 return value
-        if before != _stamp(path.stat()):
+        if before != _path_stamp(path):
             raise Replay("journal changed while it was being read")
         snapshot = {"format": FORMAT, "stamp": before, "anchor": _anchor(source, size), "run": run,
                     "key": key, "state": save(value)}
         try:
             data = zlib.compress(json.dumps(snapshot, separators=(",", ":")).encode(), level=1)
             with lock(path) as held:
-                if held and before == _stamp(path.stat()):
+                if held and before == _path_stamp(path):
                     _write(checkpoint, data, replace)
         except OSError:
             pass  # Stop still returns the correct projection on read-only disks.
