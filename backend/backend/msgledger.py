@@ -1,7 +1,7 @@
 """Messages between agents (tk_c1caab80): the ledger, the marker, who takes
 a message.
 
-One ledger, ``<data root>/messages.csv``, one row per message: who sent it
+One ledger, ``<data root>/sp.sqlite``, one row per message: who sent it
 (an agent id, or ``operator`` from Slightly Parallel's own page), to which
 chat, the text, when it was sent, what it answers (``reply_to``), and how it
 reached the chat — ``delivered_via``:
@@ -36,49 +36,46 @@ needed, nothing that costs time at import.
 from __future__ import annotations
 
 import contextlib
-import csv
 import hashlib
-import io
 import json
 import logging
 import os
 import re
 import secrets
-import sys
 import tempfile
-import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, NamedTuple
+from typing import Any
 
 try:
-    from . import hookshared as _shared
+    from . import hookshared as _shared, messagedb
 except ImportError:  # loaded by path (the capture hook): no package
     import importlib.util as _ilu
     _spec = _ilu.spec_from_file_location("sp_hookshared_for_msgledger", Path(__file__).resolve().parent / "hookshared.py")
     _shared = _ilu.module_from_spec(_spec)  # type: ignore[arg-type]
     _spec.loader.exec_module(_shared)  # type: ignore[union-attr]
 
+    _dbspec = _ilu.spec_from_file_location("sp_messagedb", Path(__file__).with_name("messagedb.py"))
+    assert _dbspec is not None and _dbspec.loader is not None
+    messagedb = _ilu.module_from_spec(_dbspec)
+    _dbspec.loader.exec_module(messagedb)
+
 log = logging.getLogger(__name__)
 
-LEDGER = "messages.csv"
+LEDGER = messagedb.NAME
 STOP_TOKEN_FILE = ".stop-terminal-token.json"
 STOP_PROOF_HEADER = "X-SP-Stop-Proof"
 
-MESSAGE_LEDGER_LOCK_TIMEOUT_S = 3.0
+MESSAGE_LEDGER_LOCK_TIMEOUT_S = messagedb.LOCK_TIMEOUT_S
+HOOK_CLAIM_TIMEOUT_S = 0.2
 WAIT_MINUTES_DEFAULT = 5
 WAIT_MINUTES_MAX = 1440
 WAIT_REMINDER_S = 30 * 60
-COLUMNS: tuple[str, ...] = (
-    "id", "project", "from_agent", "to_agent", "text", "sent_at", "reply_to",
-    "delivered_at", "delivered_via", "landed_at", "landed_turn", "read_at",
-    "strayed", "codex_thread", "codex_checked", "terminal_sid", "terminal_state",
-    "wait_reason", "wait_reported_at", "wait_reminded_at",
-)
+_STORAGE_COLUMNS = messagedb.FIELDS
+COLUMNS = _STORAGE_COLUMNS[:-1]
 _RETURN_KEY = "_return_key"
-_STORAGE_COLUMNS = (*COLUMNS, _RETURN_KEY)
 
 #: The sender of a message written on Slightly Parallel's own page.
 OPERATOR = "operator"
@@ -149,377 +146,112 @@ def stop_proof(data_root: Any, token: str) -> str:
     return hashlib.sha256(os.fsencode(Path(data_root).resolve()) + b"\0" + token.encode("ascii")).hexdigest()
 
 
-def _parse(fh: Any, *, strict: bool) -> list[dict[str, str]]:
-    rows = []
-    for row in csv.DictReader(fh, strict=strict):
-        if strict and None in row:
-            raise csv.Error("the record is wider than the header")
-        rows.append({c: str(row.get(c) or "") for c in _STORAGE_COLUMNS})
-    return rows
+LedgerDamaged = messagedb.LedgerDamaged
+LedgerReadUnavailable = messagedb.LedgerReadUnavailable
+LedgerBusy = messagedb.LedgerBusy
 
 
-def _read(path: Path, *, strict: bool = False) -> list[dict[str, str]]:
-    with open(path, encoding="utf-8", newline="") as fh:
-        return _parse(fh, strict=strict)
-
-
-class LedgerDamaged(csv.Error):
-    """The message ledger has to be repaired before it can be changed."""
-
-
-class LedgerReadUnavailable(OSError):
-    """The message ledger could not be read before a write."""
-
-
-def _read_for_write(path: Path) -> list[dict[str, str]]:
-    try:
-        rows, damage = _parsed(path)
-        if damage is not None:
-            raise csv.Error(damage)
-        return [dict(row) for row in rows]
-    except FileNotFoundError:
-        return []
-    except UnicodeDecodeError as exc:
-        raise LedgerDamaged(f"{path.name} is damaged: the file contains invalid UTF-8. "
-                            "Fix the file or restore it from a backup.") from exc
-    except csv.Error as exc:
-        raise LedgerDamaged(f"{path.name} is damaged: the CSV cannot be parsed. "
-                            "Fix the file or restore it from a backup.") from exc
-    except OSError as exc:
-        raise LedgerReadUnavailable(f"{path.name} cannot be read. Try again.") from exc
-
-
-def _public_message(row: dict[str, str]) -> dict[str, str]:
+def _public_message(row):
     return {key: row[key] for key in COLUMNS}
 
 
-#: The last parsed ledger per file: its content's digest, its rows, and
-#: the error a strict read of it raised (rows then come from a lenient
-#: read, as read_rows always took them). A reader hashes the file's bytes
-#: (a few ms) instead of parsing them again (~90 ms for a 6.7 MB ledger, 6 600 messages)
-#: when nothing changed since: the server's lookups, sends and deliveries
-#: each read the whole ledger. Keyed by content, not by modification
-#: time, so a write the clock or the file system cannot tell apart is
-#: never missed. Every caller gets its own copies of the rows. It costs
-#: about twice the file's size in steady memory (12 MB for 6.7 MB), so a
-#: ledger over _PARSED_MAX_BYTES is not kept (about +65 MB at the limit;
-#: some 50 days from 6.7 MiB at 0.5 MiB a day): from then it is parsed on
-#: every read, as before the cache, and the log says so once. The limit is
-#: on the sum of the files kept (the ledger and its archive's months): the
-#: least recently parsed ones are dropped to stay under it.
-_PARSED: dict[str, tuple[bytes, tuple[dict[str, str], ...], str | None, int]] = {}
-_PARSED_MAX = 64
-_PARSED_MAX_BYTES = 32 * 2 ** 20
-_PARSED_LOCK = threading.Lock()
-_OVER_LIMIT_WARNED: set[str] = set()
-
-
-def _no_stage(_name: str) -> contextlib.AbstractContextManager[None]:
+def _no_stage(name):
     return contextlib.nullcontext()
 
 
-#: A stage of the measurement log: msgdeliver sets its own while it times a
-#: delivery attempt (ledger_lock, ledger_read, ledger_write); a pass-through
-#: everywhere else, hooks included.
-stage: Callable[[str], contextlib.AbstractContextManager[None]] = _no_stage
+stage = _no_stage
 
 
-def _parsed(path: Path) -> tuple[tuple[dict[str, str], ...], str | None]:
-    with stage("ledger_read"):
-        return _parsed_now(path)
-
-
-def _parsed_now(path: Path) -> tuple[tuple[dict[str, str], ...], str | None]:
-    with open(path, "rb") as fh:
-        raw = fh.read()
-    key = str(path)
-    keep = len(raw) <= _PARSED_MAX_BYTES
-    if not keep:
-        with _PARSED_LOCK:
-            _PARSED.pop(key, None)
-            first = key not in _OVER_LIMIT_WARNED
-            _OVER_LIMIT_WARNED.add(key)
-        # Only where a log is set up (the server): a hook or MCP process
-        # has none, and Python would print the line on its stderr each run.
-        if first and log.hasHandlers():
-            log.warning("message ledger %s is %.1f MiB, over the %d MiB the read cache keeps: "
-                        "every message read and send parses it again from now on",
-                        key, len(raw) / 2 ** 20, _PARSED_MAX_BYTES // 2 ** 20)
-    digest = hashlib.sha256(raw).digest() if keep else b""
-    hit = _PARSED.get(key) if keep else None
-    if hit is not None and hit[0] == digest:
-        return hit[1], hit[2]
-    text = raw.decode("utf-8")
-    damage: str | None = None
-    try:
-        rows = tuple(_parse(io.StringIO(text, newline=""), strict=True))
-    except csv.Error as exc:
-        # Its text only: the error's traceback would keep the file's bytes.
-        damage = str(exc)
-        rows = tuple(_parse(io.StringIO(text, newline=""), strict=False))
-    if not keep:
-        return rows, damage
-    with _PARSED_LOCK:
-        _PARSED.pop(key, None)
-        while _PARSED and (len(_PARSED) >= _PARSED_MAX
-                           or sum(e[3] for e in _PARSED.values()) + len(raw) > _PARSED_MAX_BYTES):
-            _PARSED.pop(next(iter(_PARSED)), None)
-        _PARSED[key] = (digest, rows, damage, len(raw))
-    return rows, damage
-
-
-def read_rows(data_root: Any) -> list[dict[str, str]]:
-    """Every message, each row the caller's own copy; none when the ledger
-    is missing or cannot be read."""
-    try:
-        return [_public_message(row) for row in _parsed(ledger_path(data_root))[0]]
-    except (OSError, csv.Error, UnicodeDecodeError):
+def _rows(data_root, where, *, archive_first=False):
+    if not ledger_path(data_root).exists():
         return []
+    with messagedb.connection(data_root) as db:
+        order = "archived DESC, rowid" if archive_first else "rowid"
+        return [_public_message(row) for row in db.execute(f"SELECT * FROM messages WHERE {where} ORDER BY {order}")]
 
 
-#: Delivered and received messages past the keep rule (msgarchive.py) live
-#: here, one file per month of sent_at, in the ledger's own columns. The
-#: ledger and the archive hold each message once; while a move is cut off
-#: half-way one can be in both, and the ledger's copy wins on every read.
-ARCHIVE_DIR = "messages-archive"
-_MONTH_RE = re.compile(r"\A\d{4}-\d{2}\.csv\Z")
-
-#: What the server keeps of an archived message to find it: no text. A
-#: month's index is built once and kept while the file's identity, size and
-#: modification time stay the same; only the move (and a project's deletion)
-#: writes a month, always as a new file renamed over the old, and a file
-#: changed in the last two seconds is not kept, so a write the clock cannot
-#: tell apart is read again.
-_INDEX = ("id", "sent_at", "from_agent", "to_agent", "project", "reply_to", _RETURN_KEY)
-_I_ID, _I_SENT, _I_FROM, _I_TO, _I_PROJECT, _I_REPLY, _I_KEY = range(len(_INDEX))
-_SETTLE_NS = 2 * 10 ** 9
-_INTERNED = frozenset({"from_agent", "to_agent", "project"})
+def read_rows(data_root):
+    return _rows(data_root, "archived=0")
 
 
-class _Month(NamedTuple):
-    path: Path
-    index: tuple[tuple[str, ...], ...]
-    ids: frozenset[str]
-    keys: dict[str, str]   # return key -> id
-    newest: str            # the latest sent_at in the month
+def archived_rows(data_root):
+    return _rows(data_root, "archived=1")
 
 
-_MONTHS: dict[str, tuple[tuple[int, int, int], _Month]] = {}
+def read_all_rows(data_root, *, archive_first=False):
+    return _rows(data_root, "1", archive_first=archive_first)
 
 
-def archive_dir(data_root: Any) -> Path:
-    return Path(data_root) / ARCHIVE_DIR
+def listing(data_root, wanted, limit):
+    if not ledger_path(data_root).exists():
+        return 0, []
+    with messagedb.connection(data_root) as db:
+        where = ""
+        if wanted:
+            db.create_function("wanted", 3, wanted)
+            where = " WHERE wanted(project,from_agent,to_agent)"
+        db.execute("BEGIN")
+        total = db.execute("SELECT count(*) FROM messages" + where).fetchone()[0]
+        page = db.execute("SELECT * FROM messages" + where + " ORDER BY sent_at DESC, id DESC LIMIT ?", (limit,))
+        return total, [_public_message(row) for row in page]
 
 
-def archive_paths(data_root: Any) -> list[Path]:
-    """The archive's month files, oldest first."""
-    try:
-        return sorted(p for p in archive_dir(data_root).iterdir() if _MONTH_RE.match(p.name) and p.is_file())
-    except OSError:
-        return []
-
-
-def _month(path: Path) -> _Month:
-    st = path.stat()
-    stamp = (st.st_ino, st.st_size, st.st_mtime_ns)
-    hit = _MONTHS.get(str(path))
-    if hit is not None and hit[0] == stamp:
-        return hit[1]
-    # Agent and project names repeat on every row: one string each.
-    index = tuple(tuple(sys.intern(r[f]) if f in _INTERNED else r[f] for f in _INDEX) for r in _read(path))
-    month = _Month(path, index, frozenset(t[_I_ID] for t in index),
-                   {t[_I_KEY]: t[_I_ID] for t in index if t[_I_KEY]},
-                   max((t[_I_SENT] for t in index), default=""))
-    if time.time_ns() - st.st_mtime_ns >= _SETTLE_NS:
-        with _PARSED_LOCK:
-            _MONTHS[str(path)] = (stamp, month)
-    return month
-
-
-def archive_months(data_root: Any) -> list[_Month]:
-    """The archive's months, indexed; a month that cannot be read is left out."""
-    out = []
-    for path in archive_paths(data_root):
-        try:
-            out.append(_month(path))
-        except (OSError, csv.Error, UnicodeDecodeError):
-            continue
-    return out
-
-
-def _month_rows(month: _Month, ids: set[str]) -> dict[str, dict[str, str]]:
-    """The full rows of these ids from one month (its file read once)."""
-    try:
-        return {r["id"]: r for r in _read(month.path) if r["id"] in ids}
-    except (OSError, csv.Error, UnicodeDecodeError):
-        return {}
-
-
-def archived_rows(data_root: Any, *, strict: bool = False) -> list[dict[str, str]]:
-    """Every archived message in full (storage columns): the move's and the
-    tests' read, never a route's. ``strict``: a month that cannot be read
-    raises, as an edit of the ledger does; else it is left out."""
-    out: list[dict[str, str]] = []
-    for path in archive_paths(data_root):
-        try:
-            out.extend(_read(path, strict=strict))
-        except (OSError, UnicodeDecodeError) as exc:
-            if strict:
-                raise LedgerReadUnavailable(f"{ARCHIVE_DIR}/{path.name} cannot be read. Try again.") from exc
-        except csv.Error as exc:
-            if strict:
-                raise LedgerDamaged(f"{ARCHIVE_DIR}/{path.name} is damaged: the CSV cannot be parsed. "
-                                    "Fix the file or restore it from a backup.") from exc
-    return out
-
-
-def read_all_rows(data_root: Any) -> list[dict[str, str]]:
-    """Every message, the ledger's and the archive's, each once (the
-    ledger's copy wins); the ledger's first, in its order. Reads every month
-    in full: for tools and tests; the routes use ``listing`` and ``thread``."""
-    rows = read_rows(data_root)
-    seen = {r["id"] for r in rows}
-    for row in archived_rows(data_root):
-        if row["id"] not in seen:
-            seen.add(row["id"])
-            rows.append(_public_message(row))
-    return rows
-
-
-def find_archived(data_root: Any, msg_id: str) -> dict[str, str] | None:
-    for month in archive_months(data_root):
-        if msg_id in month.ids:
-            row = _month_rows(month, {msg_id}).get(msg_id)
-            return _public_message(row) if row is not None else None
-    return None
-
-
-def listing(data_root: Any, wanted: Callable[[str, str, str], bool] | None,
-            limit: int) -> tuple[int, list[dict[str, str]]]:
-    """``(total, newest first up to limit)`` of the messages ``wanted(project,
-    from_agent, to_agent)`` accepts (None: all), the ledger's and the
-    archive's. Months are counted from their index, or by their size when
-    nothing is filtered and none of their rows can make the page; a month's
-    rows are read only when some of them make the page."""
-    working = read_rows(data_root)
-    present = {r["id"] for r in working}
-    chosen = [r for r in working if wanted is None or wanted(r["project"], r["from_agent"], r["to_agent"])]
-    total = len(chosen)
-    page: list[tuple[str, str, _Month | None, dict[str, str] | None]] = [
-        (r["sent_at"], r["id"], None, r) for r in chosen]
-    page.sort(key=lambda c: (c[0], c[1]), reverse=True)
-    del page[limit:]
-    for month in sorted(archive_months(data_root), key=lambda m: m.newest, reverse=True):
-        floor = (page[-1][0], page[-1][1]) if len(page) >= limit else None
-        if wanted is None and floor is not None and month.newest < floor[0]:
-            # Nothing of it makes the page: its count alone (a message left
-            # in the ledger too by a cut-off move counts once).
-            total += len(month.ids) - len(month.ids & present)
-            continue
-        for t in month.index:
-            if t[_I_ID] in present or (wanted is not None and not wanted(t[_I_PROJECT], t[_I_FROM], t[_I_TO])):
-                continue
-            total += 1
-            if floor is None or (t[_I_SENT], t[_I_ID]) > floor:
-                page.append((t[_I_SENT], t[_I_ID], month, None))
-        page.sort(key=lambda c: (c[0], c[1]), reverse=True)
-        del page[limit:]
-    need: dict[str, tuple[_Month, set[str]]] = {}
-    for _, msg_id, month, row in page:
-        if row is None and month is not None:
-            need.setdefault(str(month.path), (month, set()))[1].add(msg_id)
-    full: dict[str, dict[str, str]] = {}
-    for month, ids in need.values():
-        full.update(_month_rows(month, ids))
-    out = [row if row is not None else _public_message(full[msg_id])
-           for _, msg_id, _, row in page if row is not None or msg_id in full]
-    return total, out
-
-
-def thread(data_root: Any, message_id: str) -> tuple[dict[str, str] | None, list[dict[str, str]]]:
-    """One message and its reply thread (the messages between the same two
-    chats linked by reply_to), from the ledger and the archive; the ledger's
-    in its order first, then the archive's. Only the months that hold the
-    thread are read in full."""
-    working = read_rows(data_root)
-    meta: dict[str, tuple[str, str, str, _Month | None]] = {
-        r["id"]: (r["from_agent"], r["to_agent"], r["reply_to"], None) for r in working}
-    months = archive_months(data_root)
-    for month in months:
-        for t in month.index:
-            meta.setdefault(t[_I_ID], (t[_I_FROM], t[_I_TO], t[_I_REPLY], month))
-    if message_id not in meta:
+def thread(data_root, message_id):
+    row = find(data_root, message_id)
+    if row is None:
         return None, []
-    participants = {meta[message_id][0], meta[message_id][1]}
-    conversation = [k for k, m in meta.items() if {m[0], m[1]} == participants]
-    inside = set(conversation)
-    neighbors: dict[str, list[str]] = {}
-    for key in conversation:
-        parent = meta[key][2]
-        if parent in inside:
-            neighbors.setdefault(parent, []).append(key)
-            neighbors.setdefault(key, []).append(parent)
-    visited = {message_id}
+    pair = row["from_agent"], row["to_agent"]
+    with messagedb.connection(data_root) as db:
+        rows = list(db.execute("SELECT * FROM messages WHERE (from_agent=? AND to_agent=?) "
+                               "OR (from_agent=? AND to_agent=?) ORDER BY rowid", (*pair, *reversed(pair))))
+    neighbors = {}
+    for item in rows:
+        if item["reply_to"]:
+            neighbors.setdefault(item["reply_to"], []).append(item["id"])
+    parents = {item["id"]: item["reply_to"] for item in rows}
     pending = [message_id]
+    visited = set()
     while pending:
-        for related in neighbors.get(pending.pop(), []):
-            if related not in visited:
-                visited.add(related)
-                pending.append(related)
-    by_id = {r["id"]: r for r in working}
-    need: dict[str, tuple[_Month, set[str]]] = {}
-    for key in visited:
-        month = meta[key][3]
-        if month is not None:
-            need.setdefault(str(month.path), (month, set()))[1].add(key)
-    for month, ids in need.values():
-        by_id.update({k: _public_message(v) for k, v in _month_rows(month, ids).items()})
-    rows = [by_id[k] for k in conversation if k in visited and k in by_id]
-    return by_id.get(message_id), rows
-
-
-def _write_rows(path: Path, rows: list[dict[str, str]]) -> None:
-    buf = io.StringIO()
-    columns = _STORAGE_COLUMNS if any(r.get(_RETURN_KEY) for r in rows) else COLUMNS
-    w = csv.DictWriter(buf, fieldnames=list(columns), extrasaction="ignore", lineterminator="\n")
-    w.writeheader()
-    w.writerows(rows)
-    fd, tmp = tempfile.mkstemp(prefix=".messages-", suffix=".tmp", dir=str(path.parent))
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-            fh.write(buf.getvalue())
-        _shared.replace_file(tmp, path)
-    except BaseException:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
-
-
-class LedgerBusy(TimeoutError):
-    """The edit could not acquire the ledger lock and made no changes."""
+        key = pending.pop()
+        if key in visited or key not in parents:
+            continue
+        visited.add(key)
+        pending.extend(neighbors.get(key, []))
+        pending.append(parents[key])
+    return row, [_public_message(item) for item in rows if item["id"] in visited]
 
 
 @contextmanager
-def editing(data_root: Any) -> Iterator[list[dict[str, str]]]:
-    """The rows under the ledger's lock; written back when the block changed them."""
-    path = ledger_path(data_root)
-    # Capture's append lock can proceed unlocked at its deadline. A claim
-    # cannot: the other holder may be handing this same message over.
+def transaction(root):
     with contextlib.ExitStack() as stack:
         with stage("ledger_lock"):
-            held = stack.enter_context(_shared.locked(path, timeout_s=MESSAGE_LEDGER_LOCK_TIMEOUT_S))
-        if not held:
-            raise LedgerBusy("the message ledger is busy")
-        # Read strictly: a ledger that cannot be read is never written over
-        # with what little was read of it.
-        rows = _read_for_write(path)
-        before = [dict(r) for r in rows]
+            if not ledger_path(root).is_file():
+                messagedb.initialize(root)
+            db = stack.enter_context(messagedb.connection(root, write=True, timeout=MESSAGE_LEDGER_LOCK_TIMEOUT_S))
+        yield db
+
+
+def _update(db, row, changes):
+    if changes:
+        assignments = ", ".join(f"{field}=?" for field in changes)
+        db.execute(f"UPDATE messages SET {assignments} WHERE id=?", (*changes.values(), row["id"]))
+
+
+@contextmanager
+def editing(data_root, where="1", args=()):
+    with transaction(data_root) as db:
+        with stage("ledger_read"):
+            rows = [dict(row) for row in db.execute("SELECT * FROM messages WHERE archived=0 AND (" + where + ") ORDER BY rowid", args)]
+        before = {row["id"]: row.copy() for row in rows}
         yield rows
-        if rows != before:
-            with stage("ledger_write"):
-                _write_rows(path, rows)
+        with stage("ledger_write"):
+            for row in rows:
+                original = before.pop(row["id"], None)
+                if original is None:
+                    db.execute(messagedb.INSERT, tuple(row.get(key, "") for key in _STORAGE_COLUMNS))
+                else:
+                    _update(db, row, {key: row[key] for key in original if row[key] != original[key]})
+            db.executemany("DELETE FROM messages WHERE id=?", [(key,) for key in before])
 
 
 #: Control characters a message never carries into a terminal: an escape
@@ -534,10 +266,15 @@ def clean_text(text: str) -> str:
 
 
 def find(data_root: Any, msg_id: str, *, for_write: bool = False) -> dict[str, str] | None:
-    if for_write:
-        return next((_public_message(row) for row in _read_for_write(ledger_path(data_root)) if row["id"] == msg_id), None)
-    found = next((r for r in read_rows(data_root) if r["id"] == msg_id), None)
-    return found if found is not None else find_archived(data_root, msg_id)
+    return _find(data_root, "id", msg_id)
+
+
+def _find(root, column, value):
+    if not ledger_path(root).exists():
+        return None
+    with messagedb.connection(root) as db:
+        row = db.execute(f"SELECT * FROM messages WHERE {column}=?", (value,)).fetchone()
+        return _public_message(row) if row else None
 
 
 def new_id(taken: set[str]) -> str:
@@ -547,19 +284,45 @@ def new_id(taken: set[str]) -> str:
             return mid
 
 
+def _request_hash(text):
+    return hashlib.sha256(text.encode("utf-8")).digest()
+
+
+def _payload_hash(sender, recipient, text, reply_to):
+    return _request_hash(json.dumps([sender, recipient, text, reply_to], ensure_ascii=False))
+
+
+def remember_retired_requests(db):
+    # Keep only what a retry needs to acknowledge the first send.
+    db.execute("CREATE TABLE IF NOT EXISTS retired_requests "
+               "(id TEXT PRIMARY KEY, key_hash BLOB UNIQUE, payload_hash BLOB, delivered_via TEXT)")
+    rows = db.execute("SELECT * FROM messages WHERE id IN (SELECT id FROM retiring) AND _return_key!=''")
+    db.executemany("INSERT OR IGNORE INTO retired_requests VALUES(?,?,?,?)",
+                   ((row["id"], _request_hash(row["_return_key"]),
+                     _payload_hash(row["from_agent"], row["to_agent"], row["text"], row["reply_to"]),
+                     row["delivered_via"]) for row in rows))
+
+
+def _has_retired_requests(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='retired_requests'").fetchone()
+
+
+def _retired_message(row):
+    return {**dict.fromkeys(COLUMNS, ""), "id": row["id"], "delivered_via": row["delivered_via"]}
+
+
 def find_return(data_root: Any, return_key: str) -> dict[str, str] | None:
-    rows = _read_for_write(ledger_path(data_root))
-    found = next((row for row in rows if row[_RETURN_KEY] == return_key), None)
-    if found is None:
-        found = _archived_return(archive_months(data_root), return_key)
-    return _public_message(found) if found is not None else None
-
-
-def _archived_return(months: list[_Month], return_key: str) -> dict[str, str] | None:
-    for month in months:
-        if return_key in month.keys:
-            return _month_rows(month, {month.keys[return_key]}).get(month.keys[return_key])
-    return None
+    if not ledger_path(data_root).exists():
+        return None
+    with messagedb.connection(data_root) as db:
+        row = db.execute("SELECT * FROM messages WHERE _return_key=?", (return_key,)).fetchone()
+        if row:
+            return _public_message(row)
+        if _has_retired_requests(db):
+            row = db.execute("SELECT * FROM retired_requests WHERE key_hash=?", (_request_hash(return_key),)).fetchone()
+            if row:
+                return _retired_message(row)
+        return None
 
 
 def add(data_root: Any, *, project: str, from_agent: str, to_agent: str, text: str,
@@ -573,60 +336,39 @@ class SendRefused(Exception):
     """``record``'s check refused the message; nothing was written."""
 
 
-def sent_by(rows: list[dict[str, str]], months: list[_Month], sender: str) -> list[tuple[str, str]]:
-    """``(sent_at, reply_to)`` of every message ``sender`` sent, the
-    ledger's and the archive's (each once)."""
-    out = [(r["sent_at"], r["reply_to"]) for r in rows if r["from_agent"] == sender]
-    present = {r["id"] for r in rows}
-    for month in months:
-        out.extend((t[_I_SENT], t[_I_REPLY]) for t in month.index
-                   if t[_I_FROM] == sender and t[_I_ID] not in present)
-    return out
-
-
-def record(data_root: Any, *, project: str, from_agent: str, to_agent: str, text: str,
-           reply_to: str = "", return_key: str = "",
-           check: Callable[[list[dict[str, str]], list[_Month]], str] | None = None,
-           ) -> tuple[dict[str, str], bool]:
-    """Record a message and say whether the same write already committed.
-
-    ``check`` sees the ledger's rows and the archive's months under the
-    ledger's lock, before a new message is added; a reason it answers is
-    raised as SendRefused and nothing is written (a program's limits). A
-    message to a program is in its mailbox at once (``program``)."""
-    with editing(data_root) as rows:
-        # Under the ledger's lock, as the move is: a move between a look at
-        # the archive and this edit would hide a message from both.
-        months = archive_months(data_root)
+def record(data_root, *, project, from_agent, to_agent, text, reply_to="", return_key="", check=None):
+    with transaction(data_root) as db:
+        has_retired = _has_retired_requests(db)
         if return_key:
-            existing = next((r for r in rows if r[_RETURN_KEY] == return_key), None)
-            if existing is None:
-                # A send repeated after its message moved to the archive is
-                # the same send: never a second message.
-                existing = _archived_return(months, return_key)
-            if existing is not None:
-                if (existing["from_agent"], existing["to_agent"], existing["text"], existing["reply_to"]) != (
-                    from_agent, to_agent, text, reply_to
-                ):
+            existing = db.execute("SELECT * FROM messages WHERE _return_key=?", (return_key,)).fetchone()
+            if existing:
+                if tuple(existing[key] for key in ("from_agent", "to_agent", "text", "reply_to")) != (
+                        from_agent, to_agent, text, reply_to):
                     raise ValueError("return key is already in use")
                 return _public_message(existing), True
-        if check is not None:
-            refusal = check(rows, months)
+            if has_retired:
+                retired = db.execute("SELECT * FROM retired_requests WHERE key_hash=?", (_request_hash(return_key),)).fetchone()
+                if retired:
+                    if retired["payload_hash"] != _payload_hash(from_agent, to_agent, text, reply_to):
+                        raise ValueError("return key is already in use")
+                    return {**_retired_message(retired), "from_agent": from_agent, "to_agent": to_agent,
+                            "text": text, "reply_to": reply_to}, True
+        if check:
+            refusal = check([tuple(r) for r in db.execute(
+                "SELECT sent_at, reply_to FROM messages WHERE from_agent=?", (from_agent,))])
             if refusal:
                 raise SendRefused(refusal)
-        row = {c: "" for c in _STORAGE_COLUMNS}
-        taken = {r["id"] for r in rows}
-        msg_id = new_id(taken)
-        while any(msg_id in m.ids for m in months):
-            taken.add(msg_id)
-            msg_id = new_id(taken)
-        row.update(id=msg_id, project=project, from_agent=from_agent,
-                   to_agent=to_agent, text=text, sent_at=now_local(), reply_to=reply_to)
+        mid = new_id(set())
+        while (db.execute("SELECT 1 FROM messages WHERE id=?", (mid,)).fetchone()
+               or (has_retired and db.execute("SELECT 1 FROM retired_requests WHERE id=?", (mid,)).fetchone())):
+            mid = new_id({mid})
+        row: dict[str, str] = {key: "" for key in _STORAGE_COLUMNS}
+        row.update(id=mid, project=project, from_agent=from_agent, to_agent=to_agent,
+                   text=text, sent_at=now_local(), reply_to=reply_to, _return_key=return_key)
         if to_agent.startswith(PROGRAM_PREFIX):
             _deliver(row, "program", row["sent_at"])
-        row[_RETURN_KEY] = return_key
-        rows.append(row)
-    return _public_message(row), False
+        db.execute(messagedb.INSERT, tuple(row[key] for key in _STORAGE_COLUMNS))
+        return _public_message(row), False
 
 
 def _deliver(row: dict[str, str], via: str, at: str) -> None:
@@ -652,29 +394,65 @@ def wake_text(row: dict[str, str]) -> str:
     return f"{marker(row['from_agent'], row['id'])} {_WAKE_INSTRUCTION}"
 
 
+@contextmanager
+def hook_restore_lock(root, *, timeout):
+    # This top-level sidecar stays in place while restore swaps the data folders.
+    with _shared.locked(Path(root) / ".message-restore", timeout_s=timeout) as held:
+        if not held:
+            raise LedgerBusy("the message ledger is busy")
+        yield
+
+
+@contextmanager
+def _claim_lock(root, actor, timeout):
+    # All chat copies of one actor share this short critical section.
+    # Hold it over observation publication or the corresponding server claim.
+    if not AGENT_RE.fullmatch(actor):
+        raise ValueError("invalid message recipient")
+    path = Path(root) / ".message-claims" / actor
+    path.parent.mkdir(exist_ok=True)
+    with _shared.locked(path, timeout_s=timeout) as held:
+        if not held:
+            raise LedgerBusy("the message ledger is busy")
+        yield
+
+
+@contextmanager
+def _claim_message(root, mid):
+    row = find(root, mid)
+    if row is None:
+        yield []
+        return
+    with _claim_lock(root, row["to_agent"], MESSAGE_LEDGER_LOCK_TIMEOUT_S):
+        reconcile(root, actor=row["to_agent"])
+        with editing(root, "id=?", (mid,)) as rows:
+            yield rows
+
+
 def claim_codex(data_root: Any, msg_id: str, thread: str) -> bool:
-    with editing(data_root) as rows:
+    with _claim_message(data_root, msg_id) as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if row is None or row["delivered_via"] or row["codex_thread"] or row["terminal_state"] or row["strayed"]:
             return False
+        row["attempt"] += 1
         row["codex_thread"] = thread
         return True
 
 
 def finish_codex(data_root: Any, msg_id: str, *, confirmed: bool) -> None:
-    with editing(data_root) as rows:
+    with editing(data_root, "id=?", (msg_id,)) as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if row is not None and row["codex_thread"]:
             row["codex_thread"] = ""
             row["codex_checked"] = ""
-            if confirmed:
+            if confirmed and not row["delivered_via"]:
                 _deliver(row, "codex", now_local())
 
 
 def checked_absent(data_root: Any, msg_id: str) -> None:
     """A lost send may still land. Permit a pull after checking history,
     but retain the reservation so no worker repeats the wake."""
-    with editing(data_root) as rows:
+    with editing(data_root, "id=?", (msg_id,)) as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if row is not None and row["codex_thread"]:
             row["codex_checked"] = "1"
@@ -686,10 +464,11 @@ def claim_terminal(data_root: Any, msg_id: str, sid: str, state: str = "reserved
     write, for a sender whose next step puts input into the pane."""
     if state not in _TERMINAL_IN_FLIGHT:
         raise ValueError(f"not a claim state: {state}")
-    with editing(data_root) as rows:
+    with _claim_message(data_root, msg_id) as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if row is None or row["delivered_via"] or row["codex_thread"] or row["terminal_state"] or row["strayed"]:
             return None
+        row["attempt"] += 1
         row["terminal_sid"] = sid
         row["terminal_state"] = state
         return _public_message(row)
@@ -697,7 +476,7 @@ def claim_terminal(data_root: Any, msg_id: str, sid: str, state: str = "reserved
 
 def begin_terminal(data_root: Any, msg_id: str) -> bool:
     """Before any input reaches the pane, make a later resend unsafe."""
-    with editing(data_root) as rows:
+    with editing(data_root, "id=?", (msg_id,)) as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if row is None or row["terminal_state"] != "reserved":
             return False
@@ -712,7 +491,7 @@ def finish_terminal(data_root: Any, msg_id: str, *, sent: bool = False, untouche
     retried. An unconfirmed send may still land. Make its body available via the inbox or a hook
     without typing that notice again.
     """
-    with editing(data_root) as rows:
+    with editing(data_root, "id=?", (msg_id,)) as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if row is None or row["terminal_state"] not in _TERMINAL_IN_FLIGHT:
             return  # the prompt (or a stray) may have arrived already
@@ -726,13 +505,141 @@ def finish_terminal(data_root: Any, msg_id: str, *, sent: bool = False, untouche
                 row["terminal_state"] = "uncertain"
 
 
-def claim_for_hook(data_root: Any, agent_id: str) -> list[dict[str, str]]:
+_HOOK_FIELDS = frozenset(("delivered_via", "delivered_at", "wait_reason", "landed_at",
+                          "landed_turn", "read_at", "terminal_state", "terminal_sid",
+                          "codex_thread", "strayed", "wait_reported_at", "wait_reminded_at"))
+
+
+def _merge_observation(row, changes):
+    """Preserve confirmations received between the observation and its import."""
+    result = {key: value for key, value in changes.items() if key in _HOOK_FIELDS}
+    if row["landed_at"]:
+        for key in ("landed_at", "landed_turn", "delivered_at", "delivered_via",
+                    "terminal_state", "terminal_sid", "strayed"):
+            result.pop(key, None)
+    if "strayed" in result and row["delivered_via"] in ("", "terminal"):
+        result.update(delivered_via="inbox" if row["read_at"] else "",
+                      delivered_at=row["read_at"], terminal_state="", terminal_sid="")
+    if row["read_at"]:
+        result.pop("read_at", None)
+    if row["delivered_via"] and ("strayed" not in result or row["delivered_via"] != "terminal"):
+        for key in ("delivered_via", "delivered_at"):
+            result.pop(key, None)
+    return result
+
+
+@contextmanager
+def _observation(root, folder, where, args, kind):
+    if folder is None:
+        if not __package__:
+            raise ValueError("capture must provide its chat folder for message receipts")
+        with editing(root, where, args) as rows:
+            yield rows
+        return
+    directory = Path(folder) / "message-receipts"
+    # Capture normally serializes one chat; Stop and another hook may overlap.
+    with hook_restore_lock(root, timeout=HOOK_CLAIM_TIMEOUT_S), _claim_lock(root, Path(folder).name, HOOK_CLAIM_TIMEOUT_S):
+        pending = []
+        for path in sorted(directory.glob("*.json")):
+            try:
+                pending.append(json.loads(path.read_text(encoding="utf-8")))
+            except FileNotFoundError:
+                pass  # the server committed this observation
+        with messagedb.connection(root) as db:
+            rows = [dict(row) for row in db.execute("SELECT * FROM messages WHERE archived=0 AND (" + where + ")", args)]
+        indexed = {row["id"]: row for row in rows}
+        for receipt in pending:
+            row = indexed.get(receipt["id"])
+            if row and row["attempt"] == receipt["attempt"]:
+                row.update(_merge_observation(row, receipt["changes"]))
+        before = {key: dict(row) for key, row in indexed.items()}
+        yield rows
+        for row in rows:
+            changes = {key: row[key] for key in _HOOK_FIELDS if row[key] != before[row["id"]][key]}
+            if not changes:
+                continue
+            event = "reminder" if kind == "waiting" and "wait_reminded_at" in changes else kind
+            receipt = dict(id=row["id"], attempt=row["attempt"], kind=event, changes=changes)
+            directory.mkdir(exist_ok=True)
+            path = directory / f"{time.time_ns()}-{secrets.token_hex(4)}.json"
+            fd, tmp = tempfile.mkstemp(dir=directory, suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(receipt, fh)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _shared.replace_file(tmp, path)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+
+
+def reconcile(root, *, actor=None):
+    """Apply observations atomically and acknowledge only committed receipts."""
+    with messagedb.access():
+        _reconcile(root, actor)
+
+
+def _reconcile(root, actor):
+    from . import chatstore
+    folders = ((actor, folder) for _, folder in chatstore.folders_of(root, actor, has="message-receipts")) if actor else (
+        (agent, folder) for _, agent, folder in chatstore.iter_chats(root, has="message-receipts", sort=False))
+    files = sorted(((path, agent) for agent, folder in folders
+                    for path in (folder / "message-receipts").glob("*.json")), key=lambda pair: pair[0].name)
+    if not files:
+        return
+    applied = []
+    with transaction(root) as db:
+        for path, actor in files:
+            try:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+                mid, attempt, kind = (receipt[key] for key in ("id", "attempt", "kind"))
+                changes = receipt["changes"]
+                if not isinstance(changes, dict) or not changes.keys() <= _HOOK_FIELDS:
+                    raise ValueError("unknown observation fields")
+                if not isinstance(mid, str) or not ID_RE.fullmatch(mid) or type(attempt) is not int or not isinstance(kind, str):
+                    raise ValueError("invalid message or attempt")
+                row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
+                if row is None or row["attempt"] != attempt:
+                    log.warning("unmatched message receipt %s", path)
+                    continue
+                if kind in ("waiting", "reminder"):
+                    valid = row["from_agent"] == actor and changes.keys() <= {"wait_reported_at", "wait_reminded_at"}
+                elif kind == "stray":
+                    valid = (actor != row["to_agent"] and "strayed" in changes
+                             and (row["terminal_state"] in ("sending", "uncertain") or row["delivered_via"] == "terminal")
+                             and changes.keys() <= {"strayed", "delivered_via", "delivered_at", "terminal_sid",
+                                                    "terminal_state", "wait_reason"})
+                else:
+                    valid = row["to_agent"] == actor and (
+                        (kind == "land" and "landed_at" in changes
+                         and changes.keys() <= {"landed_at", "landed_turn", "read_at", "terminal_state", "terminal_sid",
+                                                "delivered_via", "delivered_at", "codex_thread", "wait_reason"})
+                        or (kind in ("hook", "stop") and changes.get("delivered_via") == kind
+                            and changes.keys() <= {"delivered_via", "delivered_at", "wait_reason", "codex_thread"}))
+                valid = (valid and changes.get("terminal_sid", "") == "" and changes.get("terminal_state", "") == ""
+                         and changes.get("codex_thread", "") == "" and changes.get("wait_reason", "") == ""
+                         and changes.get("delivered_via", "") in ("", *VIAS))
+                if not valid or any(not isinstance(value, str) for value in changes.values()):
+                    raise ValueError("observation does not match chat or event")
+                first = db.execute("INSERT OR IGNORE INTO receipts VALUES (?,?,?)", (mid, attempt, kind))
+                if first.rowcount:
+                    _update(db, row, _merge_observation(row, changes))
+                applied.append(path)
+            except FileNotFoundError:
+                continue
+            except (KeyError, TypeError, ValueError) as exc:
+                log.warning("invalid message receipt %s: %s", path, exc)
+    for path in applied:
+        path.unlink(missing_ok=True)
+
+
+def claim_for_hook(data_root: Any, agent_id: str, folder=None) -> list[dict[str, str]]:
     """The messages to this chat that no way has taken, taken by the hook's
     notice now, oldest first."""
     if not ledger_path(data_root).exists():
         return []
     out: list[dict[str, str]] = []
-    with editing(data_root) as rows:
+    with _observation(data_root, folder, "to_agent=? AND delivered_via=''", (agent_id,), "hook") as rows:
         at = now_local()
         for row in rows:
             if (row["to_agent"] == agent_id and not row["delivered_via"]
@@ -752,7 +659,11 @@ def _stop_pending(rows: list[dict[str, str]], agent_id: str) -> list[dict[str, s
 def stop_waiting(data_root: Any, agent_id: str) -> bool:
     """Would the Stop hook have a message to hand over now? A read only: the
     hook asks the terminal first (msgdeliver.stop_leaves) only when it would."""
-    return bool(_stop_pending(read_rows(data_root), agent_id))
+    if not ledger_path(data_root).exists():
+        return False
+    with messagedb.connection(data_root) as db:
+        return bool(db.execute("SELECT 1 FROM messages WHERE archived=0 AND to_agent=? AND delivered_via='' "
+                               "AND codex_thread='' AND terminal_state='' LIMIT 1", (agent_id,)).fetchone())
 
 
 def stop_needs_wake(data_root: Any, agent_id: str) -> bool:
@@ -773,12 +684,12 @@ def stop_opening(row: dict[str, str]) -> str:
     return f"Not an error: this is a message from {who}."
 
 
-def stop_notice(data_root: Any, agent_id: str, *, opening: bool = False) -> str:
+def stop_notice(data_root: Any, agent_id: str, *, opening: bool = False, folder=None) -> str:
     """Reserve pending messages for one tag-free wake. MCP supplies the bodies.
     ``opening``: the reason opens with stop_opening's line (Claude Code)."""
     if not ledger_path(data_root).exists():
         return ""
-    with editing(data_root) as rows:
+    with _observation(data_root, folder, "to_agent=? AND delivered_via=''", (agent_id,), "stop") as rows:
         pending = _stop_pending(rows, agent_id)
         if not pending:
             return ""
@@ -799,7 +710,7 @@ def _was_delivered_before_late_notice(row: dict[str, str]) -> bool:
     return row["terminal_state"] == "uncertain" and row["delivered_via"] in ("hook", "inbox")
 
 
-def take_marker(data_root: Any, agent_id: str, prompt: str, turn: int | None = None) -> dict[str, str] | None:
+def take_marker(data_root: Any, agent_id: str, prompt: str, turn: int | None = None, folder=None) -> dict[str, str] | None:
     """The message a prompt opens with, when the marker is a real one: the
     id is in the ledger, addressed to this chat, from the sender the marker
     names, not handed over by the hook or the inbox, not taken by a prompt
@@ -809,7 +720,7 @@ def take_marker(data_root: Any, agent_id: str, prompt: str, turn: int | None = N
     if m is None or not ledger_path(data_root).exists():
         return None
     sender, msg_id = m.group(1), m.group(2)
-    with editing(data_root) as rows:
+    with _observation(data_root, folder, "id=?", (msg_id,), "land") as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if (row is None or row["to_agent"] != agent_id or row["from_agent"] != sender
                 or row["landed_at"] or row["terminal_state"] == "reserved"
@@ -841,7 +752,7 @@ def take_marker(data_root: Any, agent_id: str, prompt: str, turn: int | None = N
         return _public_message(row)
 
 
-def strip_late_notice(data_root: Any, agent_id: str, prompt: str, turn: int) -> tuple[str, str | None]:
+def strip_late_notice(data_root: Any, agent_id: str, prompt: str, turn: int, folder=None) -> tuple[str, str | None]:
     """Separate a complete leading late wake from the operator's input."""
     match = _WAKE_RE.match(prompt)
     if match is None or not ledger_path(data_root).exists():
@@ -850,7 +761,7 @@ def strip_late_notice(data_root: Any, agent_id: str, prompt: str, turn: int) -> 
     if not operator_text.strip():
         return prompt, None
     sender, msg_id = match.groups()
-    with editing(data_root) as rows:
+    with _observation(data_root, folder, "id=?", (msg_id,), "land") as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if row is None or row["from_agent"] != sender or row["landed_at"] or not _was_delivered_before_late_notice(row):
             return prompt, None
@@ -859,7 +770,7 @@ def strip_late_notice(data_root: Any, agent_id: str, prompt: str, turn: int) -> 
         return operator_text.lstrip(), msg_id
 
 
-def take_stray(data_root: Any, agent_id: str, prompt: str, turn: int | None = None) -> dict[str, str] | None:
+def take_stray(data_root: Any, agent_id: str, prompt: str, turn: int | None = None, folder=None) -> dict[str, str] | None:
     """Take an exact terminal notice that landed in a different chat.
 
     Any edits or additional text belong to the operator. An exact stray
@@ -869,7 +780,7 @@ def take_stray(data_root: Any, agent_id: str, prompt: str, turn: int | None = No
     if m is None or not ledger_path(data_root).exists():
         return None
     sender, msg_id = m.group(1), m.group(2)
-    with editing(data_root) as rows:
+    with _observation(data_root, folder, "id=?", (msg_id,), "stray") as rows:
         row = next((r for r in rows if r["id"] == msg_id), None)
         if (row is None or row["to_agent"] == agent_id or row["from_agent"] != sender
                 or row["landed_at"] or (row["delivered_via"] != "terminal"
@@ -892,23 +803,25 @@ def inbox(data_root: Any, agent_id: str, recent: int = 10) -> dict[str, list[dic
         return {"unread": [], "recent": [], "in_flight": [], "sent": []}
     unread: list[dict[str, str]] = []
     flying: list[dict[str, str]] = []
-    with editing(data_root) as rows:
-        at = now_local()
-        mine = [r for r in rows if r["to_agent"] == agent_id]
-        sent = sorted((r for r in reversed(rows) if r["from_agent"] == agent_id),
-                      key=lambda r: r["sent_at"], reverse=True)[:max(0, recent)] if recent > 0 else []
-        seen = [_public_message(r) for r in mine if r["read_at"]]
-        for row in mine:
-            if row["read_at"]:
-                continue
-            if row["codex_thread"] and not row["codex_checked"]:
-                flying.append({k: row[k] for k in ("id", "from_agent", "sent_at", "delivered_at")})
-                continue
-            if not row["delivered_via"] and row["terminal_state"] not in _TERMINAL_IN_FLIGHT:
-                row["codex_thread"] = ""
-                _deliver(row, "inbox", at)
-            row["read_at"] = at
-            unread.append(_public_message(row))
+    with _claim_lock(data_root, agent_id, MESSAGE_LEDGER_LOCK_TIMEOUT_S):
+        reconcile(data_root, actor=agent_id)
+        with editing(data_root, "to_agent=? OR from_agent=?", (agent_id, agent_id)) as rows:
+            at = now_local()
+            mine = [r for r in rows if r["to_agent"] == agent_id]
+            sent = sorted((r for r in reversed(rows) if r["from_agent"] == agent_id),
+                          key=lambda r: r["sent_at"], reverse=True)[:max(0, recent)] if recent > 0 else []
+            seen = [_public_message(r) for r in mine if r["read_at"]]
+            for row in mine:
+                if row["read_at"]:
+                    continue
+                if row["codex_thread"] and not row["codex_checked"]:
+                    flying.append({k: row[k] for k in ("id", "from_agent", "sent_at", "delivered_at")})
+                    continue
+                if not row["delivered_via"] and row["terminal_state"] not in _TERMINAL_IN_FLIGHT:
+                    row["codex_thread"] = ""
+                    _deliver(row, "inbox", at)
+                row["read_at"] = at
+                unread.append(_public_message(row))
     seen.sort(key=lambda r: r["sent_at"], reverse=True)
     return {"unread": unread, "recent": seen[:max(0, recent)], "in_flight": flying,
             "sent": [_public_message(row) for row in sent]}
@@ -928,7 +841,8 @@ def waiting(data_root: Any, now: datetime | None = None) -> list[dict[str, str]]
     """Messages no way has taken that the terminal may still try: not one
     that strayed into another chat's terminal once."""
     now = now or _shared.now_dt()
-    return [row for row in read_rows(data_root) if row["terminal_state"] in _TERMINAL_IN_FLIGHT or retryable(row, now)]
+    rows = _rows(data_root, "archived=0 AND (delivered_via='' OR terminal_state IN ('reserved','sending'))")
+    return [row for row in rows if row["terminal_state"] in _TERMINAL_IN_FLIGHT or retryable(row, now)]
 
 
 # Short, safe descriptions for the hook. The UI translates the same codes.
@@ -1010,7 +924,7 @@ def remember_waiting(data_root: Any, reasons: dict[str, str]) -> None:
                 row["wait_reason"] = code
 
 
-def claim_wait_notices(data_root: Any, sender: str) -> list[dict[str, str]]:
+def claim_wait_notices(data_root: Any, sender: str, folder=None) -> list[dict[str, str]]:
     """Pick overdue sends once for this chat, including across concurrent hooks."""
     if not ledger_path(data_root).is_file():
         return []
@@ -1026,20 +940,7 @@ def claim_wait_notices(data_root: Any, sender: str) -> list[dict[str, str]]:
         earlier = _shared.epoch_of(row["wait_reported_at"])
         return earlier is None or (not row["wait_reminded_at"] and at - earlier >= WAIT_REMINDER_S)
 
-    # Every prompt and Stop of every chat asks; almost always nothing is
-    # due. Look without the lock first, so the ledger is not held from the
-    # server's sends for a whole parse; whatever is due is checked again
-    # under the lock below. A row only becomes due as time passes, so a
-    # look at a moment-older ledger misses nothing a later look would not.
-    # The look is as strict as the locked read: a ledger that read would
-    # refuse (unreadable, damaged) goes on to it and is reported as before.
-    try:
-        seen = _read(ledger_path(data_root), strict=True)
-    except (OSError, csv.Error, UnicodeDecodeError):
-        seen = None
-    if seen is not None and not any(due_now(row) for row in seen):
-        return []
-    with editing(data_root) as rows:
+    with _observation(data_root, folder, "from_agent=? AND delivered_via=''", (sender,), "waiting") as rows:
         for row in rows:
             if row["from_agent"] != sender or not _overdue(row, cutoff):
                 continue

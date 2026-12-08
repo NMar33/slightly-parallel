@@ -45,6 +45,11 @@ SESSION = "w0rker01-0000-0000-0000-000000000000"
 RACE_RUNS = 50
 
 
+def _reconciled_message(root, message_id):
+    msgledger.reconcile(root)
+    return msgledger.find(root, message_id)
+
+
 def _chat(root: Path, agent: str, **meta: Any) -> None:
     d = root / "projects" / "alpha" / "chats" / agent
     d.mkdir(parents=True, exist_ok=True)
@@ -108,7 +113,7 @@ def test_outside_an_sp_terminal_the_block_opens_with_not_an_error(root: Path) ->
     first, rest = got["reason"].split("\n", 1)
     assert first == f"Not an error: this is a message from another agent ({COORD}), sent through Slightly Parallel."
     assert rest == msgledger.wake_text(row) and "#done" not in got["reason"]
-    assert msgledger.find(root, row["id"])["delivered_via"] == "stop"  # type: ignore[index]
+    assert _reconciled_message(root, row["id"])["delivered_via"] == "stop"  # type: ignore[index]
 
 
 def test_the_operators_message_names_the_page(root: Path) -> None:
@@ -179,7 +184,7 @@ def test_stop_keeps_the_wake_for_a_message_the_retry_loop_will_not_take(root, mo
     assert msgledger.waiting(root) == [fresh]
     assert msgdeliver.stop_leaves(root, WORKER)[1]
     assert msgledger.wake_text(fresh) in msgledger.stop_notice(root, WORKER)
-    assert msgledger.find(root, row["id"])["delivered_via"] == "stop"
+    assert _reconciled_message(root, row["id"])["delivered_via"] == "stop"
 
 
 @pytest.mark.parametrize(("interrupted", "recover_via"), [
@@ -207,10 +212,10 @@ def test_after_a_crash_the_message_arrives_once_by_terminal_next_prompt_or_inbox
     monkeypatch.setattr(termlib, "tmux", tmux)
     with pytest.raises(SystemExit):
         msgdeliver.try_terminal(root, row["id"])
-    assert not msgledger.find(root, row["id"])["delivered_via"]
+    assert not _reconciled_message(root, row["id"])["delivered_via"]
     if recover_via == "terminal":
         assert msgdeliver.retry_waiting(root) == 1
-        assert msgledger.find(root, row["id"])["delivered_via"] == "terminal"
+        assert _reconciled_message(root, row["id"])["delivered_via"] == "terminal"
     else:
         assert msgdeliver.retry_waiting(root) == 0
         def prompt(text: str):
@@ -226,7 +231,7 @@ def test_after_a_crash_the_message_arrives_once_by_terminal_next_prompt_or_inbox
         assert "Read it first with MCP tool messages" not in late
         assert "Answer it when it asks" not in late
         assert "already delivered" in late
-        saved = msgledger.find(root, row["id"])
+        saved = _reconciled_message(root, row["id"])
         assert saved is not None and saved["delivered_via"] == recover_via and saved["landed_at"]
         chat = root / "projects" / "alpha" / "chats" / WORKER / "chat.md"
         assert f'<sp-message from="{COORD}" id="{row["id"]}">' in chat.read_text(encoding="utf-8")
@@ -250,7 +255,7 @@ def test_a_late_stray_does_not_reopen_a_delivered_message(root, delivered_via):
         assert [r["id"] for r in msgledger.inbox(root, WORKER)["unread"]] == [mid]
 
     assert msgledger.take_stray(root, "cc-other", msgledger.wake_text(row)) is not None
-    saved = msgledger.find(root, mid)
+    saved = _reconciled_message(root, mid)
     assert saved is not None and saved["delivered_via"] == delivered_via and saved["strayed"]
     assert not msgledger.stop_waiting(root, WORKER)
     assert msgledger.stop_notice(root, WORKER) == ""
@@ -282,7 +287,7 @@ def test_two_terminal_sends_cannot_overlap_in_one_pane(root, monkeypatch):
     try:
         assert pasting.wait(timeout=5)
         assert not msgdeliver.try_terminal(root, second["id"])[0]
-        assert not msgledger.find(root, second["id"])["delivered_via"]
+        assert not _reconciled_message(root, second["id"])["delivered_via"]
     finally:
         finish.set()
         thread.join(timeout=5)
@@ -374,7 +379,7 @@ def test_a_capture_failure_on_stop_is_not_a_message(root: Path, monkeypatch, cap
     assert out.out == ""
     assert out.err.startswith("[slightly-parallel] capture failed: RuntimeError: disk gone")
     assert "Not an error" not in out.err and "[SP · from" not in out.err
-    assert msgledger.find(root, row["id"])["delivered_via"] == ""  # type: ignore[index]
+    assert _reconciled_message(root, row["id"])["delivered_via"] == ""  # type: ignore[index]
 
 
 def _all_at_once(ways: dict[str, Any]) -> dict[str, Any]:
@@ -415,7 +420,7 @@ def test_the_ledger_hands_each_message_to_one_way_under_races(root: Path) -> Non
                             "hook": lambda: msgledger.claim_for_hook(root, WORKER)})
         winners = [n for n, v in won.items() if v]
         assert len(winners) == 1, won
-        assert msgledger.find(root, msg_id)["delivered_via"] == winners[0]  # type: ignore[index]
+        assert _reconciled_message(root, msg_id)["delivered_via"] == winners[0]  # type: ignore[index]
 
 
 # ---------------------------------------------------------------------------
@@ -503,10 +508,10 @@ def test_stop_in_an_sp_terminal_leaves_the_message_to_one_typed_prompt(term) -> 
     typed, why = msgdeliver.try_terminal(root, row["id"])
     assert not typed and "input line" in why
     assert msgdeliver.retry_waiting(root) == 0
-    assert msgledger.find(root, row["id"])["wait_reason"] == "draft"
+    assert _reconciled_message(root, row["id"])["wait_reason"] == "draft"
     env = _env(SP_TERMINAL=sid, SP_PORT=port)
     assert "decision" not in _stop(root, env)
-    assert msgledger.find(root, row["id"])["delivered_via"] == ""  # type: ignore[index]
+    assert _reconciled_message(root, row["id"])["delivered_via"] == ""  # type: ignore[index]
     assert _verdict(c, root, sid).json() == {"types": True}
     assert _verdict(c, root, "t0000bbbb").json() == {"types": False}
     # The line is cleared: the next round types the notice, once.
@@ -516,14 +521,14 @@ def test_stop_in_an_sp_terminal_leaves_the_message_to_one_typed_prompt(term) -> 
     assert msgdeliver.retry_waiting(root) == 0 and "decision" not in _stop(root, env)
     time.sleep(0.5)
     assert _lines(log, 2, wait=0.3) == [msgledger.wake_text(row)]
-    got = msgledger.find(root, row["id"])
+    got = _reconciled_message(root, row["id"])
     assert got is not None and got["delivered_via"] == "terminal" and not got["landed_at"]
     # The typed notice comes in as the prompt: landed, as today; then the inbox reads it.
     _hook(root, {"hook_event_name": "UserPromptSubmit", "session_id": SESSION, "prompt": msgledger.wake_text(row)}, env)
-    got = msgledger.find(root, row["id"])
+    got = _reconciled_message(root, row["id"])
     assert got is not None and got["landed_at"] and got["delivered_via"] == "terminal" and not got["read_at"]
     assert [m["id"] for m in msgledger.inbox(root, WORKER)["unread"]] == [row["id"]]
-    assert msgledger.find(root, row["id"])["read_at"]  # type: ignore[index]
+    assert _reconciled_message(root, row["id"])["read_at"]  # type: ignore[index]
 
 
 @needs_tmux
@@ -538,7 +543,7 @@ def test_automatic_delivery_can_wait_for_the_next_prompt_and_inbox_while_typing(
     out = _hook(root, {"hook_event_name": "UserPromptSubmit", "session_id": SESSION,
                        "prompt": "the operator's own prompt"}, env).stdout
     assert msgledger.wake_text(row) in out
-    assert msgledger.find(root, row["id"])["delivered_via"] == "hook"  # type: ignore[index]
+    assert _reconciled_message(root, row["id"])["delivered_via"] == "hook"  # type: ignore[index]
     assert [(m["id"], m["text"]) for m in msgledger.inbox(root, WORKER)["unread"]] == [(row["id"], "x")]
     Path(str(log) + ".clear").write_text("", encoding="utf-8")
     time.sleep(0.5)
@@ -572,7 +577,7 @@ def test_stop_and_the_typer_at_once_deliver_each_message_once(term, in_sp_termin
             if blocked:
                 assert row["id"] in result["stop"]["reason"]
         typed_total += typed
-        got = msgledger.find(root, row["id"])
+        got = _reconciled_message(root, row["id"])
         assert got is not None and got["delivered_via"] == ("stop" if blocked else "terminal")
         lines = _lines(log, typed_total)
         assert len(lines) == typed_total, (i, lines)
@@ -673,7 +678,7 @@ def test_terminal_send_aborts_if_ownership_changes_after_screen_read(term, monke
         if other:
             assert row["id"] not in tmux_read(root, "capture-pane", "-p", "-t", other).stdout
             assert not other_log.exists()
-        saved = msgledger.find(root, row["id"])
+        saved = _reconciled_message(root, row["id"])
         assert saved is not None and msgledger.retryable(saved)
     finally:
         if foreign is not None:
@@ -857,7 +862,7 @@ def test_terminal_send_defers_recent_operator_input_even_while_screen_looks_empt
     row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="later")
     assert msgdeliver.try_terminal(root, row["id"]) == (False, msgdeliver.WHY_BUSY)
     assert msgdeliver.retry_waiting(root) == 0
-    saved = msgledger.find(root, row["id"])
+    saved = _reconciled_message(root, row["id"])
     assert saved is not None and saved["wait_reason"] == "busy" and msgledger.retryable(saved)
     assert not log.exists()
 
@@ -937,7 +942,7 @@ def test_automatic_enter_never_reaches_a_synchronized_sibling(term, monkeypatch,
     assert captures == (2 if changed_late else 0)
     assert not log.exists() and not other_log.exists()
     assert "sibling draft" in read(root, "capture-pane", "-p", "-t", sibling).stdout
-    saved = msgledger.find(root, row["id"])
+    saved = _reconciled_message(root, row["id"])
     assert saved is not None and msgledger.retryable(saved)
 
 
@@ -971,7 +976,7 @@ def test_input_disabled_pane_cannot_confirm_delivery(term, monkeypatch, changed_
     row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="will be retried")
     assert not msgdeliver.try_terminal(root, row["id"])[0]
     assert not log.exists()
-    saved = msgledger.find(root, row["id"])
+    saved = _reconciled_message(root, row["id"])
     assert saved is not None and not saved["delivered_via"] and msgledger.retryable(saved)
     assert termlib.tmux(root, "select-pane", "-e", "-t", pane).returncode == 0
     assert msgdeliver.try_terminal(root, row["id"])[0]

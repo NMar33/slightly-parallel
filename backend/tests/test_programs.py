@@ -293,13 +293,8 @@ def test_ten_answers_to_one_message_counting_the_archive(client, bare, root, mon
         monkeypatch.setenv("SP_NOW", f"2026-12-08T10:{i * 2 + 1:02d}:00")
         assert _answer(bare, key, msg, f"answer {i}").status_code == 201
     # The answers leave the working ledger for the archive: still counted.
-    rows = msgledger.read_rows(root)
-    answers = [r for r in rows if r["from_agent"] == HUB]
-    with msgledger.editing(root) as live:
-        live[:] = [r for r in live if r["from_agent"] != HUB]
-    msgledger.archive_dir(root).mkdir()
-    full = [{**{c: "" for c in msgledger.COLUMNS}, **r} for r in answers]
-    msgledger._write_rows(msgledger.archive_dir(root) / "2026-12.csv", full)
+    with msgledger.transaction(root) as db:
+        db.execute("UPDATE messages SET archived=1 WHERE from_agent=?", (HUB,))
     monkeypatch.setenv("SP_NOW", "2026-12-08T11:00:00")
     r = _answer(bare, key, msg, "eleventh")
     assert r.status_code == 429 and "at most 10 answers" in r.json()["detail"]

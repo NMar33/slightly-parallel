@@ -20,6 +20,7 @@
     python3 sp.py autostart on|off  start the server when you log in
     python3 sp.py shortcut [off]    a desktop and menu shortcut that runs open
     python3 sp.py report            one file to send when something is wrong
+    python3 sp.py export messages   write messages as UTF-8 CSV to standard output
     python3 sp.py check             is it working: the #sp checks, also with the server down
     python3 sp.py program add NAME --about "one line" | list | revoke NAME
                                          connect a program (the test hub) to
@@ -1241,7 +1242,25 @@ def cmd_shortcut(args: list[str]) -> None:
     _switch("shortcut", args, "the shortcut opens the app, and starts the server first when it is not running")
 
 
+def cmd_export(args: list[str]) -> None:
+    """Stream the complete message ledger in importable CSV format."""
+    if args != ["messages"]:
+        fail("usage: sp.py export messages")
+    import csv
+    sys.path.insert(0, str(ROOT / "backend"))
+    from backend import messagedb
+    root = Path(named_data_root(settings()) or _home_data_root())
+    configure = getattr(sys.stdout, "reconfigure", None)
+    if configure:
+        configure(encoding="utf-8", newline="")
+    with messagedb.connection(root) as db:
+        writer = csv.writer(sys.stdout, lineterminator="\n")
+        writer.writerow(messagedb.FIELDS)
+        writer.writerows(db.execute(f"SELECT {messagedb.FIELD_LIST} FROM messages ORDER BY rowid"))
+
+
 COMMANDS = {
+    "export": cmd_export,
     "run": cmd_run, "up": cmd_up, "down": cmd_down, "restart": cmd_restart, "status": cmd_status,
     "logs": cmd_logs, "terminal": cmd_terminal, "open": cmd_open, "autostart": cmd_autostart,
     "shortcut": cmd_shortcut, "window": cmd_window, "report": cmd_report, "check": cmd_check,
@@ -1261,7 +1280,7 @@ def record_launcher_python() -> None:
 
 def main(argv: list[str]) -> None:
     # Server-start commands record the interpreter only after admission.
-    if not argv or argv[0] not in ("run", "up", "restart", "open", "window"):
+    if not argv or argv[0] not in ("run", "up", "restart", "open", "window", "export"):
         record_launcher_python()
     if not argv or argv[0] not in COMMANDS:
         print(__doc__.split("\n\n")[1])

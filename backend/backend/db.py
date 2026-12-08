@@ -32,6 +32,7 @@ from typing import Any, Iterable, Iterator
 import duckdb
 
 from . import request_profile
+from .csvio import csv_escape
 from .file_safety import given_path
 from . import chatstore, membership_fold
 from .data_root import home_data_root, named_data_root
@@ -429,6 +430,37 @@ def _add_piece(pieces: list[tuple[str, int, int]], piece: tuple[str, int, int]) 
         pieces[-1] = (last[0], last[1], last[2] + piece[2])
     else:
         pieces.append(piece)
+
+
+@dataclass(frozen=True)
+class TaskAppend:
+    """The file versions observed under the writer lock around one task insertion."""
+
+    before: tuple
+    after: tuple
+    row: dict
+    prefix: bytes
+
+    def matches(self, path: Path, version: tuple) -> bool:
+        """Only a single canonical CSV record appended to the published inode."""
+        prior, row = self.before, self.row
+        if version != self.after or len(prior[0]) != 4 or len(version[0]) != 4 or prior[0][3] != version[0][3]:
+            return False
+        columns = ENTITIES["task"].columns
+        record = (",".join(csv_escape(row.get(c)) for c in columns) + "\n").encode("utf-8")
+        if version[0][2] - prior[0][2] != len(record) or list(columns) != _read_csv_header(path):
+            return False
+        # Use the full CSV reader for multiline or oversized fields and for a
+        # legacy tail without a newline. External edits use the regular rebuild.
+        if len(record) > 1024**2 or b"\r" in record or b"\n" in record[:-1] or b"\0" in record:
+            return False
+        if not self.prefix.endswith(b"\n"):
+            return False
+        try:
+            with path.open("rb") as source:
+                return source.read(len(self.prefix)) == self.prefix and source.read(len(record) + 1) == record
+        except OSError:
+            return False
 
 
 @dataclass(frozen=True)
@@ -1046,10 +1078,15 @@ class ViewStore:
 
     def _commit_publication(
         self, publication: _Publication, swaps: dict[str, str], *, aliases: bool = False,
+        task_row: tuple[str | None, ...] | None = None,
     ) -> None:
         """Commit the catalog and its revision while holding the publication lock."""
         self._con.execute("BEGIN TRANSACTION")
         try:
+            if task_row is not None:
+                ent = ENTITIES["task"]
+                values = ", ".join(f"TRY_CAST(? AS {ent.sql_type(col)})" for col in ent.view_columns)
+                self._con.execute(f"INSERT INTO {ent.view} VALUES ({values})", task_row)
             for name, staged in swaps.items():
                 self._con.execute(f"DROP TABLE IF EXISTS {name}")
                 self._con.execute(f"ALTER TABLE {staged} RENAME TO {name}")
@@ -1083,7 +1120,30 @@ class ViewStore:
         )
         return body, empty
 
-    def rebuild_tasks(self) -> None:
+    def task_source_version(self) -> tuple:
+        return self._file_sig((self.data_root / ENTITIES["task"].csv,))
+
+    def task_append_prefix(self) -> tuple[tuple, bytes] | None:
+        """Read a stable copy of the published prefix under the CSV writer lock.
+
+        An external editor can overwrite existing bytes without taking that
+        lock. The append masks its mtime, so the bytes must still match later.
+        Bound the temporary memory and let larger ledgers use the usual scan.
+        """
+        ent = ENTITIES["task"]
+        before = self.task_source_version()
+        if before != self._sigs.get(ent.view) or len(before[0]) != 4 or not 0 < before[0][2] <= 4 * 1024**2:
+            return None
+        try:
+            with (self.data_root / ent.csv).open("rb") as source:
+                prefix = source.read(before[0][2] + 1)
+        except OSError:
+            return None
+        if len(prefix) != before[0][2] or self.task_source_version() != before:
+            return None
+        return before, prefix
+
+    def rebuild_tasks(self, appended: TaskAppend | None = None) -> None:
         """Publish the durable task files without joining the transcript rebuild."""
         if (read := self._read_request()) is not None:
             read.reset()
@@ -1092,20 +1152,26 @@ class ViewStore:
         with self.task_sources_lock:
             con = self._reader.cursor()
             try:
-                while not self._publish_task_files(con, sources, ent):
+                while not self._publish_task_files(con, sources, ent, appended):
                     pass  # A concurrent file write moved the source while it was reading.
             finally:
                 con.close()
 
     def _publish_task_files(
-        self, con: duckdb.DuckDBPyConnection, sources: dict[str, Path], ent: Entity,
+        self, con: duckdb.DuckDBPyConnection, sources: dict[str, Path], ent: Entity, appended: TaskAppend | None = None,
     ) -> bool:
         signatures = {name: self._file_sig((path,)) for name, path in sources.items()}
         changed = {name for name, sig in signatures.items() if sig != self._sigs.get(name)}
-        staged = {name: f"{name}__task__n" for name in changed}
+        task_row = None
+        if (appended is not None and changed == {ent.view} and self._sigs.get(ent.view) == appended.before
+                and not self._view_errors.get(ent.view)
+                and appended.matches(sources[ent.view], signatures[ent.view])):
+            task_row = tuple(None if (v := appended.row.get(c)) is None or v == "" else str(v)
+                             for c in ent.view_columns)
+        staged = {name: f"{name}__task__n" for name in changed if task_row is None}
         errors: dict[str, list[dict[str, str]]] = {name: [] for name in changed}
         try:
-            if ent.view in changed:
+            if ent.view in staged:
                 path = sources[ent.view]
                 empty = _empty_entity_sql(ent)
                 sql = _entity_select(ent, path) if path.exists() else None
@@ -1128,7 +1194,12 @@ class ViewStore:
                     errors=[error for error in old.errors if error["file"] not in replaced_files]
                     + [error for group in errors.values() for error in group],
                 )
-                self._commit_publication(publication, staged)
+                if task_row is None:
+                    self._commit_publication(publication, staged)
+                else:
+                    if appended is None or self._sigs.get(ent.view) != appended.before:
+                        return False
+                    self._commit_publication(publication, staged, task_row=task_row)
                 self._sigs.update({name: signatures[name] for name in changed})
                 self._view_errors.update(errors)
                 staged.clear()

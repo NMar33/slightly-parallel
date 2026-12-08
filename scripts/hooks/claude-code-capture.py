@@ -872,7 +872,7 @@ def main() -> int:
             # moves until they are kept.
             if args.tool == "codex":
                 lines, limits = codex_usage(payload, session_id, cap.codex_read_at())
-                shared.limits_append(args.data_root, limits)
+                shared.capture_limits(args.data_root, limits)
                 turn, _ = cap.record_usage(lines)
                 if not cap.usage_failed:
                     cap.note_codex_read(lines)
@@ -940,7 +940,7 @@ def main() -> int:
                 incoming = ""
                 if not ping and not (cc and msgs.stop_waiting(args.data_root, agent)
                                      and terminal_types(args.data_root, agent, cap.meta_path)):
-                    incoming = msgs.stop_notice(args.data_root, agent, opening=cc)
+                    incoming = msgs.stop_notice(args.data_root, agent, opening=cc, folder=cap.folder)
                 reasons = [incoming] if incoming else []
                 # A Codex incoming wake must remain the exact prompt marker.
                 # Its next prompt can carry any outgoing reminders instead.

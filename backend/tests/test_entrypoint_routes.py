@@ -7,13 +7,18 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import socket
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from backend import entrypointlib as E
+from backend.csvio import append_row
 from backend.server import create_app
 from tests.conftest import choose_new_topic, make_chat
 
@@ -222,6 +227,84 @@ def test_a_shot_is_an_image_of_one_of_its_ways_and_replacing_keeps_the_history(w
     assert r.status_code == 201 and r.json()["shot"]["author"] == "operator"
     assert [s["id"] for s in E.shots_of(root, eid)] == [r.json()["shot"]["id"]]
     assert c.get("/api/entrypoints/shots/eh_nothere/file").status_code == 404
+
+
+def test_replacing_a_shot_can_retry_after_a_killed_ledger_update(world, tmp_path):
+    client, root, entry_id, _ = world
+    way = client.post(f"/api/entrypoints/{entry_id}/ways", json={
+        "way": {"name": "Console", "kind": "page", "url": "http://localhost:8120"},
+    }).json()["way"]
+    url = f"/api/entrypoints/{entry_id}/shots"
+    old = client.post(url, json={"way_id": way["id"], "data_base64": PNG}).json()["shot"]
+    raw = base64.b64decode(PNG) + b"\x01"
+    payload = {"way_id": way["id"], "data_base64": base64.b64encode(raw).decode(), "replaces": old["id"]}
+    ready = tmp_path / "before-rewrite"
+    code = """
+import json
+import sys
+import time
+from pathlib import Path
+
+from backend import entrypointlib
+from backend.db import ViewStore
+
+root, entry_id, ready, payload = sys.argv[1:]
+rewrite = entrypointlib.rewrite_rows
+
+def pause_before_shots(path, *args, **kwargs):
+    if path.name == entrypointlib.SHOTS_FILE:
+        Path(ready).touch()
+        time.sleep(60)
+    return rewrite(path, *args, **kwargs)
+
+entrypointlib.rewrite_rows = pause_before_shots
+entrypointlib.add_shot(ViewStore(Path(root)), entry_id, json.loads(payload))
+"""
+    command = [sys.executable, "-c", code, str(root), entry_id, str(ready), json.dumps(payload)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1]) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), child.poll()
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+
+    before_retry = [row["id"] for row in E.shots_of(root, entry_id)]
+    retried = client.post(url, json=payload)
+    assert retried.status_code in (200, 201), retried.text
+    shot = retried.json()["shot"]
+    assert (root / shot["file"]).read_bytes() == raw
+    assert [row["id"] for row in E.shots_of(root, entry_id)] == [shot["id"]]
+    assert before_retry == [old["id"]]
+    replay = client.post(url, json=payload)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()["shot"]["id"] == shot["id"]
+    unrelated = {**old, "id": "eh_outside_this_topic", "entrypoint_id": "ep_other"}
+    append_row(root / E.SHOTS_FILE, E.ENTRYPOINT_SHOT_COLUMNS, unrelated)
+    assert client.post(url, json={**payload, "replaces": unrelated["id"]}).status_code == 422
+    assert [row["id"] for row in E.shots_of(root, entry_id)] == [shot["id"]]
+
+
+def test_an_already_active_shot_cannot_claim_to_have_replaced_another(world):
+    client, root, entry_id, _ = world
+    way = client.post(f"/api/entrypoints/{entry_id}/ways", json={
+        "way": {"name": "Console", "kind": "page", "url": "http://localhost:8120"},
+    }).json()["way"]
+    url = f"/api/entrypoints/{entry_id}/shots"
+    first = client.post(url, json={"way_id": way["id"], "data_base64": PNG}).json()["shot"]
+    other_data = base64.b64encode(base64.b64decode(PNG) + b"\x01").decode()
+    second_body = {"way_id": way["id"], "data_base64": other_data}
+    second = client.post(url, json=second_body).json()["shot"]
+    before = E.shots_of(root, entry_id)
+
+    response = client.post(url, json={**second_body, "replaces": first["id"]})
+
+    assert response.status_code == 422, response.text
+    assert f"{second['id']} is already active and did not replace {first['id']}" in response.json()["detail"]
+    assert {shot["id"] for shot in before} == {first["id"], second["id"]}
+    assert E.shots_of(root, entry_id) == before
 
 
 def test_stops_are_one_message_per_text_and_task_and_shape_checked(world) -> None:

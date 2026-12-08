@@ -57,7 +57,8 @@ def _light(root: Path) -> Path:
 
 
 @pytest.mark.parametrize("mode", ["light", "full"])
-def test_a_retried_terminal_batch_does_not_join_an_interrupted_record(root, tmp_path, mode):
+def test_a_retried_terminal_batch_does_not_join_an_interrupted_record(root, tmp_path, mode, monkeypatch):
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
     now = time.time()
     termlog.set_mode(root, mode, now=now)
     batch = {"page": "w1", "rows": [_row(now)], "events": [[1, "frame", "t-1", 16.6, None]]}

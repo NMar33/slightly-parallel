@@ -26,6 +26,8 @@ import errno
 import json
 import logging
 import os
+import stat
+import sys
 import tempfile
 import time
 from contextlib import contextmanager
@@ -373,3 +375,25 @@ def acquire_flock(
         if hookshared.fcntl is None:  # pragma: no cover — the Windows lock moved the position
             fh.seek(0, os.SEEK_END)
         yield fh
+
+def cleanup_boundary(path: Path) -> bool:
+    """A link, reparse point or mounted directory is outside a retention sweep."""
+    info = path.lstat()
+    return (stat.S_ISLNK(info.st_mode)
+            or bool(getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+            or path.is_mount())
+
+
+def contains_linux_mount(path: Path) -> bool:
+    """Include same-device bind mounts, which ismount alone cannot identify."""
+    if not sys.platform.startswith("linux"):
+        return False
+    base = os.fsencode(path.resolve())
+    # Kernel mountinfo encodes whitespace and backslashes as octal escapes.
+    # Match its representation directly; no decoding of arbitrary filenames.
+    base = (base.replace(b"\\", br"\134").replace(b" ", br"\040")
+            .replace(b"\t", br"\011").replace(b"\n", br"\012"))
+    mounts = Path("/proc/self/mountinfo").read_bytes().splitlines()
+    if not mounts:
+        raise OSError("empty mount table")
+    return any((target := row.split()[4]) == base or target.startswith(base + b"/") for row in mounts)

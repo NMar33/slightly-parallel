@@ -32,6 +32,9 @@ def private_hub(tmp_path, monkeypatch):
     # seconds on Windows, longer than some tests' whole wait (train 36).
     monkeypatch.setenv("VERIFY_HUB_URL", "http://127.0.0.1:9")
     monkeypatch.setenv("VERIFY_HUB", "0")
+    # These tests queue as a top-level caller, also when the suite itself runs
+    # inside a queued job.
+    monkeypatch.delenv("VERIFY_HUB_SLOT", raising=False)
 
 
 def test_queue_fixture_uses_private_paths(tmp_path):
@@ -114,6 +117,13 @@ def test_a_direct_command_waits_for_the_same_lock_and_returns_its_status(tmp_pat
             queued.wait(timeout=5)
 
 
+def _running(process):
+    try:
+        return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
+    except psutil.NoSuchProcess:
+        return False
+
+
 def test_stopping_a_command_also_ends_a_child_that_ignores_term(tmp_path):
     marker = tmp_path / "descendant.pid"
     script = (
@@ -128,12 +138,6 @@ def test_stopping_a_command_also_ends_a_child_that_ignores_term(tmp_path):
                              creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if runner.WINDOWS else 0)
     descendant = None
 
-    def running(process):
-        try:
-            return process.is_running() and process.status() != psutil.STATUS_ZOMBIE
-        except psutil.NoSuchProcess:
-            return False
-
     try:
         deadline = time.monotonic() + 10
         while (not marker.exists() or not marker.stat().st_size) and time.monotonic() < deadline:
@@ -141,11 +145,11 @@ def test_stopping_a_command_also_ends_a_child_that_ignores_term(tmp_path):
         descendant = psutil.Process(int(marker.read_text()))
         runner.stop_process(child)
         deadline = time.monotonic() + 2
-        while running(descendant) and time.monotonic() < deadline:
+        while _running(descendant) and time.monotonic() < deadline:
             time.sleep(0.01)
-        assert not running(descendant)
+        assert not _running(descendant)
     finally:
-        if descendant is not None and running(descendant):
+        if descendant is not None and _running(descendant):
             descendant.kill()
         if child.poll() is None:
             child.kill()
@@ -952,3 +956,79 @@ def test_a_slot_scope_is_capped_at_what_the_job_declared(monkeypatch):
     command = runner.scoped_command(["true"], 60, "slot", runner.ResourceLimits(4, 4096, 0, 1024))
     assert "MemoryMax=4096M" in command and "CPUQuota=400%" in command and "MemorySwapMax=0M" in command
     assert ",".join(map(str, range(14))) in command  # the hub counts the sum; no core numbers
+
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
+def test_a_job_queued_from_inside_a_queued_job_runs_in_its_slot(monkeypatch, tmp_path):
+    """A job that itself queues (prereview run through the queue) used to wait
+    for the lock or slot its own parent holds, forever."""
+    import json
+    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
+    monkeypatch.setenv("VERIFY_WAIT_SECONDS", "2")
+    ran = tmp_path / "ran"
+    inner = [sys.executable, "-c", f"open({str(ran)!r}, 'w').close()"]
+    with runner.machine_queue(runner.LOCK):  # the parent holds the lock
+        monkeypatch.setenv("VERIFY_HUB_SLOT", str(os.getpid()))  # this test process stands for the queue
+        monkeypatch.setattr(runner.os, "getppid", lambda: os.getpid())
+        assert runner.queue_command(inner, 60) == 0 and ran.exists()
+    rows = [json.loads(line) for line in runner.testhub.log_path().read_text().splitlines()]
+    assert rows[-1]["event"] == "nested" and rows[-1]["parent"] == str(os.getpid())
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
+def test_a_slot_number_counts_only_as_a_live_ancestor(monkeypatch):
+    monkeypatch.setenv("VERIFY_HUB_SLOT", "999999999")  # a stale number: not this process's queue
+    assert not runner.queued_parent()
+    monkeypatch.setenv("VERIFY_HUB_SLOT", str(os.getppid()))  # the process that started this one
+    assert runner.queued_parent()
+    monkeypatch.setenv("VERIFY_HUB_SLOT", "hub-ls_test")  # a lease or a harness's mark
+    assert runner.queued_parent()
+    monkeypatch.delenv("VERIFY_HUB_SLOT")
+    assert not runner.queued_parent()
+
+
+@pytest.mark.parametrize("cancel", ["external", "outer_timeout", "nested_timeout"])
+def test_nested_queue_cancellation_stops_the_workload_and_its_child(tmp_path, cancel):
+    marker = tmp_path / "ready"
+    grandchild = (
+        "import os, signal, sys, time; from pathlib import Path; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "Path(sys.argv[1]).write_text(str(os.getppid()) + ' ' + str(os.getpid())); time.sleep(60)"
+    )
+    workload = "import subprocess, sys; sys.exit(subprocess.call(sys.argv[1:]))"
+    cmd = _queued_command(tmp_path / "lock", "--timeout", "8" if cancel == "nested_timeout" else "60",
+                          "--", sys.executable, "-c", workload, sys.executable, "-c", grandchild, str(marker))
+    env = {**os.environ, "VERIFY_HUB_SLOT": "test-slot"}
+    if cancel == "outer_timeout":
+        # The real outer timer, using the hosted runner's unscoped lock path.
+        cmd = _queued_command(tmp_path / "lock", "--timeout", "8", "--", *cmd)
+        del env["VERIFY_HUB_SLOT"]
+        env["GITHUB_ACTIONS"] = "true"
+    launcher = subprocess.Popen(cmd, env=env,
+                                start_new_session=not runner.WINDOWS)
+    processes = []
+    try:
+        deadline = time.monotonic() + 15
+        while not (marker.exists() and marker.stat().st_size) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        processes = [psutil.Process(int(pid)) for pid in marker.read_text().split()]
+        if cancel == "external":
+            if runner.WINDOWS:
+                launcher.terminate()
+            else:
+                os.killpg(launcher.pid, signal.SIGTERM)
+        code = launcher.wait(timeout=15)
+        if cancel != "external":
+            assert code == 124
+        deadline = time.monotonic() + 8
+        while any(_running(p) for p in processes) and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert not any(_running(p) for p in processes)
+    finally:
+        for p in processes:
+            if _running(p):
+                p.kill()
+        if launcher.poll() is None:
+            launcher.kill()
+        launcher.wait(timeout=5)

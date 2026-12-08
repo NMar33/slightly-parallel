@@ -1091,7 +1091,7 @@ class TurnCapture:
 
     def outgoing_wait_notices(self) -> list[str]:
         try:
-            return [msgs.wait_notice(row) for row in msgs.claim_wait_notices(self.data_root, self.agent_name)]
+            return [msgs.wait_notice(row) for row in msgs.claim_wait_notices(self.data_root, self.agent_name, folder=self.folder)]
         except Exception as exc:  # noqa: BLE001 — a notice must not interrupt capture
             self._lost("outgoing waiting messages not reported", exc)
             return []
@@ -1173,7 +1173,7 @@ class TurnCapture:
         if not quiet:
             try:
                 message_in = msgs.take_marker(self.data_root, self.agent_name, user_text,
-                                              int(meta.get("message_count", 0)) + 1)
+                                              int(meta.get("message_count", 0)) + 1, folder=self.folder)
             except Exception as exc:  # noqa: BLE001 — the turn is recorded either way
                 self._lost("message marker not read", exc)
             if message_in is not None:
@@ -1186,7 +1186,7 @@ class TurnCapture:
         if not quiet and message_in is None:
             try:
                 message_stray = msgs.take_stray(self.data_root, self.agent_name, user_text,
-                                                int(meta.get("message_count", 0)) + 1)
+                                                int(meta.get("message_count", 0)) + 1, folder=self.folder)
             except Exception as exc:  # noqa: BLE001 — the turn is recorded either way
                 self._lost("message marker not read", exc)
             if message_stray is not None:
@@ -1197,7 +1197,7 @@ class TurnCapture:
         elif not quiet and message_in is None and message_stray is None:
             try:
                 user_text, late_notice = msgs.strip_late_notice(
-                    self.data_root, self.agent_name, user_text, int(meta.get("message_count", 0)) + 1,
+                    self.data_root, self.agent_name, user_text, int(meta.get("message_count", 0)) + 1, folder=self.folder,
                 )
             except Exception as exc:  # noqa: BLE001 — keep the operator's prompt
                 self._lost("late message marker not read", exc)
@@ -1345,7 +1345,7 @@ class TurnCapture:
         waiting: list[dict] = []
         if deliver and not quiet:
             try:
-                waiting = msgs.claim_for_hook(self.data_root, self.agent_name)
+                waiting = msgs.claim_for_hook(self.data_root, self.agent_name, folder=self.folder)
             except Exception as exc:  # noqa: BLE001
                 self._lost("waiting messages not handed over", exc)
 

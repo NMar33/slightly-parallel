@@ -20,12 +20,12 @@ from . import entry_fields, frontmatter, mcp_args, writekeys
 from .actors import identity_of, refuse_agent, written_by_agent
 from .answers import create_answer
 from .chatstore import PROJECT_CODE_RE
-from .csvio import append_if_absent, read_rows
-from .db import ViewStore
+from .csvio import append_if_absent, lock_path, read_rows
+from .db import TaskAppend, ViewStore
 from .docs_md import build_detail, parse_sections, read_detail, resolve_under, safe_ref_part
 from .entities import Entity
 from .file_entries import assessment_summary, prepare_file_entry
-from .file_safety import atomic_write
+from .file_safety import acquire_flock, atomic_write
 from .refusals import Reasons
 from .vocab import HEADLINE_REQUIRED, enum_problems
 
@@ -567,11 +567,8 @@ def _create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str, s
         same = same_standup
         # A legacy row can cover the same day without a stored for_date.
         sent.discard("for_date")
-    existing = store.query_one(
-        f"SELECT * FROM {ent.view} WHERE id = ?", (eid,)
-    )
     similar: list[dict[str, Any]] = []
-    if existing is None and ent.name == "decision":
+    if ent.name == "decision" and store.query_one(f"SELECT id FROM {ent.view} WHERE id = ?", (eid,)) is None:
         # A warning, never a refusal: the decision already logged that this
         # one is most like, read before this one is written.
         from .similarlib import similar_decisions
@@ -619,15 +616,23 @@ def _create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str, s
     before_append = write_detail if keyed or natural_retry else None
     if request and standup_key is not None:
         before_append = remember_standup
-    raced = append_if_absent(store.data_root / ent.csv, ent.columns, row, same=same,
-                            before_append=before_append, after_append=after_append)
+    path = store.data_root / ent.csv
+    is_task = ent.name == "task"
+    appended = None
+    with acquire_flock(lock_path(path), mode="a") if is_task else nullcontext():
+        observed = store.task_append_prefix() if is_task else None
+        raced = append_if_absent(path, ent.columns, row, same=same, held=is_task,
+                                before_append=before_append, after_append=after_append)
+        if observed is not None and raced is None:
+            before, prefix = observed
+            appended = TaskAppend(before, store.task_source_version(), row, prefix)
     if raced is not None:
         eid = raced["id"]
         if standup_key is not None and _standup_identity(raced) != standup_key:
             raise HTTPException(status_code=409, detail="This standup ID already belongs to another day or project.")
 
-    if ent.name == "task":
-        store.rebuild_tasks()
+    if is_task:
+        store.rebuild_tasks(appended)
     else:
         store.rebuild()
     stored = store.query_one(f"SELECT * FROM {ent.view} WHERE id = ?", (eid,))
