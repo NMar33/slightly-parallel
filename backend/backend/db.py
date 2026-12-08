@@ -1004,11 +1004,14 @@ class ViewStore:
             return self._completed, self._building, self._build_done_at
 
     def parsed_sessions(self) -> list[Any]:
-        """The sessions of the last build as parsed from the chats (the
-        ``Session`` objects behind the sessions table). Their turn texts are
-        the strings the store already holds: a reader that keeps them keeps
-        no copy, where ``turns_json`` would be parsed into new strings."""
-        return [s for _sig, sessions in list(self._chat_cache.values()) for s in sessions]
+        """The parsed sessions behind the published table, when complete.
+
+        Readers can reuse their turn strings. After a disk load the parse
+        cache can contain only the changed chats, so readers use the table
+        until a full parsed layout is published.
+        """
+        layout = self._chat_layout or ()
+        return [session for block in layout for session in block.parse[1]]
 
     def _build_once(self) -> None:
         full, self._next_build_full = self._next_build_full, True

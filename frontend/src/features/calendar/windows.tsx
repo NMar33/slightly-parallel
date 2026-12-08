@@ -10,7 +10,7 @@ import { toast } from '../../components/primitives'
 import { Button } from '../../components/primitives/Button'
 import { Modal } from '../../components/Modal'
 import { FIELD, LABEL, PillGroup } from '../promptlib/taskstyle'
-import { lastProject, useCalendarWrites, type EntryInput, type MilestoneInput } from './data'
+import { useCalendarWriteProject, useCalendarWrites, type EntryInput, type MilestoneInput } from './data'
 import {
   ENTRY_KINDS, KIND_COLOR, KIND_GLYPH, MILESTONE_STATUSES, isDone, shortDate,
   type CalEntry, type CalTask, type EntryKind, type Milestone, type Quick,
@@ -80,14 +80,14 @@ export function EntryWindow({ project, date, entry, tasks, milestones, seed, onC
   const [taskId, setTaskId] = useState(entry?.task_id ?? '')
   const [milestoneId, setMilestoneId] = useState(entry?.milestone_id ?? '')
   const [status, setStatus] = useState<string>(entry?.status ?? 'open')
-  const choices = projects && projects.length > 0 ? projects : [project]
-  const [proj, setProj] = useState(entry?.project || lastProject(choices, project))
+  const { choices, proj, setProj } = useCalendarWriteProject(project, projects, entry?.project)
   const titleRef = useRef<HTMLInputElement>(null)
   useEffect(() => { titleRef.current?.focus() }, [])
   const busy = w.createEntry.isPending || w.updateEntry.isPending || w.deleteEntry.isPending
   const openTasks = useMemo(() => tasks.filter((it) => !isDone(it) && !it.archived && (choices.length < 2 || it.project === proj)).sort((a, b) => a.title.localeCompare(b.title)), [tasks, choices.length, proj])
 
   const save = async () => {
+    if (!proj) return
     if (!title.trim()) { titleRef.current?.focus(); return }
     const input: EntryInput = { project: proj, kind, title: title.trim(), date: day, time, end_date: endDate, end_time: endTime, body, people, link, task_id: taskId, milestone_id: milestoneId, status }
     try {
@@ -147,7 +147,7 @@ export function EntryWindow({ project, date, entry, tasks, milestones, seed, onC
         </Labelled>
       </div>
       {isEdit && <PillGroup label={t('status')} value={status} onChange={(v) => v && setStatus(v)} options={[['open', 'open'], ['done', 'done'], ['cancelled', 'cancelled']]} />}
-      <WindowFooter add={t('Add')} isEdit={isEdit} busy={busy} onSave={save} onClose={onClose} onRemove={remove} removeTitle={t('Remove this entry')} />
+      <WindowFooter add={t('Add')} isEdit={isEdit} busy={busy || !proj} onSave={save} onClose={onClose} onRemove={remove} removeTitle={t('Remove this entry')} />
     </Frame>
   )
 }
@@ -196,8 +196,7 @@ export function MilestoneWindow({ project, milestone, tasks, date, onClose, proj
   const [status, setStatus] = useState<string>(milestone?.status ?? 'planned')
   const [proof, setProof] = useState(milestone?.proof ?? '')
   const [picked, setPicked] = useState<Set<string>>(() => new Set(milestone?.tasks ?? []))
-  const choices = projects && projects.length > 0 ? projects : [project]
-  const [proj, setProj] = useState(milestone?.project || lastProject(choices, project))
+  const { choices, proj, setProj } = useCalendarWriteProject(project, projects, milestone?.project)
   const [q, setQ] = useState('')
   const titleRef = useRef<HTMLInputElement>(null)
   useEffect(() => { titleRef.current?.focus() }, [])
@@ -212,6 +211,7 @@ export function MilestoneWindow({ project, milestone, tasks, date, onClose, proj
   const flip = (id: string) => setPicked((cur) => { const n = new Set(cur); if (n.has(id)) n.delete(id); else n.add(id); return n })
 
   const save = async () => {
+    if (!proj) return
     if (!title.trim()) { titleRef.current?.focus(); return }
     const input: MilestoneInput = { project: proj, title: title.trim(), outcome, check, target_date: target, status, proof }
     try {
@@ -282,7 +282,7 @@ export function MilestoneWindow({ project, milestone, tasks, date, onClose, proj
           ))}
         </div>
       </div>
-      <WindowFooter add={t('Set milestone')} isEdit={isEdit} busy={busy} onSave={save} onClose={onClose} onRemove={remove} removeTitle={t('Remove this milestone')} />
+      <WindowFooter add={t('Set milestone')} isEdit={isEdit} busy={busy || !proj} onSave={save} onClose={onClose} onRemove={remove} removeTitle={t('Remove this milestone')} />
     </Frame>
   )
 }

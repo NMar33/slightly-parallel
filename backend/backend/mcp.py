@@ -1417,7 +1417,7 @@ class Translator:
              }},
             {"name": "skill_draft",
              "description": (
-                 "Write SKILL.md (and the files beside it) for a kept #skill: "
+                 "Write SKILL.md (and the files beside it) for this session’s captured #skill while it is an unedited draft: "
                  "the steps as they were done in this session. Leave `files` "
                  "out to keep the ones the skill has; send {} to remove them. "
                  "The answer lists `checks` — fix every error and post again."),

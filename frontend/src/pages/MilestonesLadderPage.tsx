@@ -7,7 +7,7 @@ import { IconButton } from '../components/primitives/IconButton'
 import { ErrorBanner, LoadingSkeleton } from '../components/states'
 import { useHashState } from '../hooks/useHashState'
 import { CalendarShell, MilestoneWindow, type CalendarPageProps } from '../features/calendar/parts'
-import { lastProject, rememberProject, scopePatch, useProjectCodes, useScope } from '../features/calendar/data'
+import { lastProject, rememberProject, scopePatch, useScope } from '../features/calendar/data'
 import { usePageKeys } from '../features/calendar/keys'
 import { openTaskRow } from '../features/calendar/tasks'
 import { isDone, isoToday, relativeDay, type Milestone } from '../features/calendar/model'
@@ -40,9 +40,8 @@ export default function MilestonesLadderPage({ projectCode, embedded, views, onV
   // board or every project; the ladder then shows one of them and offers
   // the others as pills.
   const scope = useScope(hash, projectCode)
-  const known = useProjectCodes()
-  const choices = scope.multi ? (scope.codes.length ? scope.codes : known) : []
-  const project = projectCode || (scope.multi ? (hash.ladder && choices.includes(hash.ladder) ? hash.ladder : lastProject(choices)) : scope.key)
+  const choices = scope.codes
+  const project = hash.ladder && choices.includes(hash.ladder) ? hash.ladder : lastProject(choices)
   const showDropped = hash.dropped === '1'
   const openIds = useMemo(() => new Set((hash.open ?? '').split(',').filter(Boolean)), [hash.open])
   const today = isoToday()
@@ -165,7 +164,7 @@ export default function MilestonesLadderPage({ projectCode, embedded, views, onV
           >
             {t('dropped')} {steps.filter((s) => s.dropped).length}
           </button>
-          <Button variant="primary" size="sm" onClick={() => setMsWin({ milestone: null })} iconLeft={<Plus size={12} aria-hidden />}>
+          <Button variant="primary" size="sm" disabled={!project} onClick={() => setMsWin({ milestone: null })} iconLeft={<Plus size={12} aria-hidden />}>
             {t('New milestone')}
           </Button>
         </>
@@ -219,7 +218,7 @@ export default function MilestonesLadderPage({ projectCode, embedded, views, onV
         )}
       </div>
 
-      {msWin && (
+      {msWin && (msWin.milestone || project) && (
         <MilestoneWindow project={project} milestone={msWin.milestone} tasks={tasks} onClose={() => { setMsWin(null); writes.refresh() }} />
       )}
       {taskWin?.kind === 'edit' && (

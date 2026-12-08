@@ -526,11 +526,11 @@ def _attach_text(store: ViewStore, ent: Entity, rows: list[dict[str, Any]]) -> N
 # before this router, answers the same method and path: the generic one would
 # never answer and would take over the path's entry in /openapi.json.
 #   task create         -> tasks_extra.tasks_create (tk_c239649a)
-#   prompt list         -> prompts.list_prompts (tk_4fd7cea4)
+#   prompt list/detail  -> prompts.list_prompts/get_prompt (tk_4fd7cea4)
 #   architecture create -> architecture.architecture_form (tk_4fd7cea4)
 _OWN_ROUTES: dict[str, set[str]] = {
     "task": {"create"},
-    "prompt": {"list"},
+    "prompt": {"list", "detail"},
     "architecture": {"create"},
 }
 
@@ -666,10 +666,11 @@ def _register(ent: Entity) -> None:
             f"/api/{base}", list_endpoint,
             methods=["GET"], name=f"{base}_list",
         )
-    router.add_api_route(
-        f"/api/{base}/{{item_id}}", detail_endpoint,
-        methods=["GET"], name=f"{base}_detail",
-    )
+    if "detail" not in own:
+        router.add_api_route(
+            f"/api/{base}/{{item_id}}", detail_endpoint,
+            methods=["GET"], name=f"{base}_detail",
+        )
     if "create" not in own:
         router.add_api_route(
             f"/api/{base}", create_endpoint,

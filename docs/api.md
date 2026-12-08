@@ -726,7 +726,7 @@ is on disk, and installing writes a copy into a project.
 - `POST /api/skills/new` — a skill written on the Skills page. Body:
   `skill_md`, `files?`, `project?`, `tags?`.
 - `POST /api/skills/{item_id}/draft` — the next version. Body: `agent_id` or
-  `actor`, `skill_md`, `files?`, `note?`. This is the MCP tool `skill_draft`.
+  `actor`, `skill_md`, `files?`, `note?`. The MCP tool `skill_draft` accepts only an unedited draft captured by the same agent with `#skill`.
 - `GET /api/skills/{item_id}/versions/{n}` — one kept version.
 - `POST /api/skills/{item_id}/install` — body: `project`, `dry_run?`,
   `force?`; writes the current version into the project's skill folders.
@@ -1393,10 +1393,9 @@ The judgments are also a lens: `GET /api/prompt-runs`,
 `POST /api/prompt-runs/{item_id}/update`.
 
 The `prompt` lens itself (`POST /api/prompts`,
-`POST /api/prompts/{item_id}/update`) writes the harvested rows. Its list
-and detail routes are **shadowed** by the contract-part routes above, which
-are registered first and answer `/api/prompts` and `/api/prompts/{key}`;
-read the harvested prompts at `/api/prompt-library`.
+`POST /api/prompts/{item_id}/update`) writes the harvested rows. Read the harvested rows at
+`GET /api/prompt-library` and `GET /api/prompt-library/{prompt_id}`. The
+Settings prompt files use `GET /api/prompts` and `GET /api/prompts/{key}`.
 
 ---
 

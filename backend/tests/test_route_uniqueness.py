@@ -49,18 +49,21 @@ def _routes(data_root: Path) -> list[APIRoute]:
 OWN_ROUTES = {
     ("POST", "/api/tasks"): (tasks_extra.tasks_create, "tasks_create_api_tasks_post"),
     ("GET", "/api/prompts"): (prompts.list_prompts, "list_prompts_api_prompts_get"),
+    ("GET", "/api/prompts/{key}"): (prompts.get_prompt, "get_prompt_api_prompts__key__get"),
     ("POST", "/api/architecture"): (
         architecture.architecture_form, "architecture_form_api_architecture_post",
     ),
 }
-SKIPPED = {("task", "create"), ("prompt", "list"), ("architecture", "create")}
+SKIPPED = {("task", "create"), ("prompt", "list"), ("prompt", "detail"), ("architecture", "create")}
 
 
 @pytest.mark.parametrize("key", sorted(OWN_ROUTES))
 def test_own_route_is_the_only_one(data_root: Path, key: tuple[str, str]) -> None:
     method, path = key
     routes = _routes(data_root)
-    found = [r for r in routes if r.path == path and method in (r.methods or ())]
+    # Parameter names differ between the file reader and the generic lens.
+    shape = re.sub(r"\{[^{}]+\}", "{}", path)
+    found = [r for r in routes if re.sub(r"\{[^{}]+\}", "{}", r.path) == shape and method in (r.methods or ())]
     assert len(found) == 1, [(r.endpoint.__module__, r.name) for r in found]
     endpoint, unique_id = OWN_ROUTES[key]
     # The route that answered before the fix, with the same operation id.

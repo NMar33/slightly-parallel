@@ -1,3 +1,5 @@
+import os
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -18,21 +20,34 @@ def test_trash_keeps_recent_recoveries_and_the_minimum_size(tmp_path):
     assert [p.exists() for p in paths] == [False, False, True, True]
 
 
-def test_nested_mount_in_kernel_table_stops_cleanup(tmp_path, monkeypatch):
-    from backend import file_safety, trash_retention
+def test_nested_mount_stops_cleanup(tmp_path, monkeypatch):
+    from backend import trash_retention
 
-    trash = tmp_path / ".trash"
-    entry = trash / "alpha-20250101-120000"
-    (entry / "mounted folder").mkdir(parents=True)
+    entry = tmp_path / ".trash" / "alpha-20250101-120000"
+    entry.mkdir(parents=True)
     (entry / "record").write_bytes(b"keep")
-    target = str((entry / "mounted folder").resolve()).encode()
-    target = target.replace(b"\\", br"\134").replace(b" ", br"\040")
-    monkeypatch.setattr(file_safety.sys, "platform", "linux")
-    original = Path.read_bytes
-    monkeypatch.setattr(Path, "read_bytes", lambda p: b"1 2 0:1 / " + target + b" rw\n"
-                        if p == Path("/proc/self/mountinfo") else original(p))
+    mount = entry / "mounted folder"
+    target = tmp_path / "other volume"
+    target.mkdir()
+    (target / "record").write_bytes(b"outside")
+    if os.name == "nt":
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(mount))
+    else:
+        mount.mkdir()
+        if sys.platform.startswith("linux"):
+            encoded = os.fsencode(mount.resolve()).replace(b"\\", br"\134").replace(b" ", br"\040")
+            read_bytes = Path.read_bytes
+            monkeypatch.setattr(Path, "read_bytes", lambda p: b"1 2 0:1 / " + encoded + b" rw\n"
+                                if p == Path("/proc/self/mountinfo") else read_bytes(p))
+        else:
+            is_mount = Path.is_mount
+            monkeypatch.setattr(Path, "is_mount", lambda p: p == mount or is_mount(p))
+
     trash_retention.prune(tmp_path, now=datetime(2025, 6, 1), days=31, floor=0)
-    assert (entry / "record").exists()
+    assert (entry / "record").read_bytes() == b"keep"
+    assert (target / "record").read_bytes() == b"outside"
 
 
 def test_archive_loop_continues_after_each_failed_job(tmp_path, monkeypatch):

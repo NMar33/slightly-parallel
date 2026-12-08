@@ -58,7 +58,7 @@ export default function CalendarWeekPage({ projectCode, embedded, views, onView 
   const strip = useMemo(() => stripRange(week), [week])
   const query = useCalendar(project, strip.from, strip.to)
   const p = query.data
-  const codes = p?.projects?.length ? p.projects : scope.codes
+  const codes = scope.codes
   const writes = useCalendarWrites(project)
 
   const [open, setOpen] = useState<Open | null>(null)
@@ -138,7 +138,7 @@ export default function CalendarWeekPage({ projectCode, embedded, views, onView 
   return (
     <CalendarShell
       view="week"
-      scope={{ ...scope, codes }}
+      scope={scope}
       onScope={(v) => setHash(scopePatch(v))}
       embedded={embedded}
       views={views}
@@ -248,10 +248,10 @@ export default function CalendarWeekPage({ projectCode, embedded, views, onView 
               <aside className="flex flex-col gap-10 min-h-0 min-w-0 overflow-y-auto rounded-card border border-border-subtle bg-surface p-12" aria-label={t('Picked day')}>
                 <div className="flex items-start gap-8">
                   <DayHeading date={sel} today={today} />
-                  <button type="button" onClick={() => setOpen({ kind: 'milestone', milestone: null, date: sel })} className="ml-auto h-20 px-8 rounded-pill border border-border-default text-10 font-mono text-tertiary hover:text-primary inline-flex items-center gap-4" title={t('Set a milestone on this day')}>
+                  <button type="button" disabled={!codes.length} onClick={() => setOpen({ kind: 'milestone', milestone: null, date: sel })} className="ml-auto h-20 px-8 rounded-pill border border-border-default text-10 font-mono text-tertiary hover:text-primary inline-flex items-center gap-4" title={t('Set a milestone on this day')}>
                     <Flag size={10} aria-hidden /> {t('milestone')}
                   </button>
-                  <button type="button" onClick={() => setOpen({ kind: 'task', row: null, due: sel })} className="h-20 px-8 rounded-pill border border-border-default text-10 font-mono text-tertiary hover:text-primary inline-flex items-center gap-4" title={t('New task due this day')}>
+                  <button type="button" disabled={!codes.length} onClick={() => setOpen({ kind: 'task', row: null, due: sel })} className="h-20 px-8 rounded-pill border border-border-default text-10 font-mono text-tertiary hover:text-primary inline-flex items-center gap-4" title={t('New task due this day')}>
                     <Plus size={10} aria-hidden /> {t('task')}
                   </button>
                 </div>
@@ -321,9 +321,9 @@ export default function CalendarWeekPage({ projectCode, embedded, views, onView 
         )}
       </div>
 
-      {open?.kind === 'task' && (
+      {open?.kind === 'task' && (open.row || codes.length > 0) && (
         <TaskAddModal
-          projectCode={open.row?.project || open.project || lastProject(codes, project)}
+          projectCode={open.row?.project || open.project || lastProject(codes)}
           boardProjects={!open.row && scope.multi && codes.length > 1 ? codes : undefined}
           initialStatus={open.row?.status || 'todo'}
           initialDue={open.due ? toSpDate(open.due) : undefined}
@@ -333,10 +333,10 @@ export default function CalendarWeekPage({ projectCode, embedded, views, onView 
           onSaved={() => { writes.refresh(); setOpen(null) }}
         />
       )}
-      {open?.kind === 'entry' && p && (
+      {open?.kind === 'entry' && (open.entry || codes.length > 0) && p && (
         <EntryWindow project={project} projects={codes} date={open.date} entry={open.entry} seed={open.seed} tasks={p.tasks} milestones={p.milestones} onClose={() => setOpen(null)} />
       )}
-      {open?.kind === 'milestone' && p && (
+      {open?.kind === 'milestone' && (open.milestone || codes.length > 0) && p && (
         <MilestoneWindow project={project} projects={codes} milestone={open.milestone} tasks={p.tasks} date={open.date} onClose={() => setOpen(null)} />
       )}
     </CalendarShell>
@@ -350,7 +350,7 @@ function ColumnAdd({ project, projects, date, onTask, onOpen }: { project: strin
   const [on, setOn] = useState(false)
   if (!on) {
     return (
-      <button type="button" onClick={() => setOn(true)} title={t('Add a meeting, deadline, note, or /task on this day')} aria-label={t('Add on {date}', { date: shortDate(date) })}
+      <button type="button" disabled={!projects.length} onClick={() => setOn(true)} title={t('Add a meeting, deadline, note, or /task on this day')} aria-label={t('Add on {date}', { date: shortDate(date) })}
         className="w-full h-20 rounded-input text-10 font-mono text-tertiary opacity-60 hover:opacity-100 hover:bg-hover text-left px-4">
         + {t('add')}
       </button>

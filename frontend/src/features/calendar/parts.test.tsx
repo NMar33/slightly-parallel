@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { MonthPicker, QuickAdd } from './parts'
+import { EntryWindow, MonthPicker, QuickAdd } from './parts'
 
 function wrap(node: React.ReactElement) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -11,6 +11,24 @@ function wrap(node: React.ReactElement) {
 
 describe('QuickAdd under a scope', () => {
   beforeEach(() => localStorage.clear())
+
+  it('requires a connected project and enables quick add when one arrives', () => {
+    const onTask = vi.fn()
+    const line = (projects: string[]) => <QuickAdd project="all" projects={projects} date="2026-09-17" onTask={onTask} />
+    const { rerender } = render(wrap(line([])))
+    expect(screen.getByLabelText('Quick add')).toBeDisabled()
+    rerender(wrap(line(['alpha'])))
+    const input = screen.getByLabelText('Quick add')
+    expect(input).toBeEnabled()
+    fireEvent.change(input, { target: { value: '/task plan' } })
+    fireEvent.keyDown(input, { key: 'Enter' })
+    expect(onTask).toHaveBeenCalledWith('plan', '2026-09-17', 'alpha')
+  })
+
+  it('disables new entry writes for an empty scope', () => {
+    render(wrap(<EntryWindow project="all" projects={[]} date="2026-09-17" tasks={[]} milestones={[]} onClose={vi.fn()} />))
+    expect(screen.getByRole('button', { name: 'Add' })).toBeDisabled()
+  })
 
   it('starts over with the new scope\'s projects when keyed by the scope', () => {
     localStorage.setItem('sp-calendar-project', 'b')
