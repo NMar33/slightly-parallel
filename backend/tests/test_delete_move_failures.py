@@ -128,6 +128,23 @@ def _trash_mkdir_fails(m: pytest.MonkeyPatch) -> None:
     m.setattr(Path, "mkdir", mkdir)
 
 
+def _marker_write_and_cleanup_fail(m: pytest.MonkeyPatch) -> None:
+    touch, unlink = Path.touch, Path.unlink
+
+    def fail_after_touch(path, *args, **kwargs):
+        touch(path, *args, **kwargs)
+        if path.suffix == ".unfinished":
+            _boom()
+
+    def refuse_cleanup(path, *args, **kwargs):
+        if path.suffix == ".unfinished":
+            raise PermissionError(13, "Access is denied", str(path))
+        return unlink(path, *args, **kwargs)
+
+    m.setattr(Path, "touch", fail_after_touch)
+    m.setattr(Path, "unlink", refuse_cleanup)
+
+
 #: Each step after the first leave row, made to fail once.
 DELETE_STEPS = {
     "second-leave": _second_leave_fails,
@@ -138,6 +155,7 @@ DELETE_STEPS = {
     "first-rename": _nth_rename_crashes(1),
     "third-rename": _nth_rename_crashes(3),
     "marker": lambda m: m.setattr(project_admin, "_marker", _boom),
+    "marker-cleanup": _marker_write_and_cleanup_fail,
     "ledger-phase": lambda m: m.setattr(project_admin, "_delete_project_data", _boom),
 }
 

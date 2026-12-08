@@ -16,7 +16,7 @@ import logging
 import os
 import shutil
 import tempfile
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from itertools import zip_longest
 from pathlib import Path
 from typing import IO, Any, Callable, Iterable, Iterator, Sequence, cast
@@ -182,6 +182,7 @@ def append_if_absent(
     row: dict[str, Any],
     same: "Callable[[dict[str, str]], bool] | None" = None,
     *,
+    held: bool = False,
     replace_taken_id: "Callable[[set[str]], str] | None" = None,
     before_append: Callable[[], None] | None = None,
     after_append: Callable[[], None] | None = None,
@@ -197,12 +198,13 @@ def append_if_absent(
     whose proposed ID is taken. The allocator also runs under the lock.
     ``before_append`` writes any required companion file under the same lock.
     ``after_append`` runs only for the appended row, under the same lock.
+    With held=True the caller already holds the sidecar lock.
     If it fails, truncate the append back to its starting byte offset.
     """
     if same is None:
         rid = str(row.get("id") or "")
         same = lambda r: r.get("id") == rid  # noqa: E731
-    with acquire_flock(lock_path(csv_path), mode="a"):
+    with nullcontext() if held else acquire_flock(lock_path(csv_path), mode="a"):
         _set_torn_tail_aside(csv_path)
         _, stored = _read_for_write(csv_path)
         for r in stored:

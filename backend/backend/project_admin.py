@@ -27,13 +27,14 @@ import errno
 import os
 import re
 import shutil
+from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
 
 from . import chatstore
 from .integration_text import remove_bridge
-from .csvio import append_row, read_rows, rewrite_rows
+from .csvio import read_rows, rewrite_rows
 from .db import ViewStore
 from .docs_md import resolve_under
 from .entities import (
@@ -157,8 +158,7 @@ def _split_rows(
 ) -> int:
     """Move rows where ``belongs(row)`` into ``trash/<csv_name>``; return count."""
     csv_path = data_root / csv_name
-    if not csv_path.exists():
-        return 0
+    archived_path = trash / csv_name
     removed: list[dict[str, str]] = []
 
     def mutate(rows: list[dict[str, str]]) -> bool:
@@ -169,16 +169,60 @@ def _split_rows(
             return False
         # Into the trash first: a write that fails there raises before the
         # ledger is rewritten, so a row is never in neither place.
-        for r in removed:
-            append_row(trash / csv_name, columns, r)
+        _archive_rows(archived_path, columns, removed)
         rows[:] = keep
         return True
 
-    rewrite_rows(csv_path, columns, mutate)
-    if on_removed:
-        for r in removed:
-            on_removed(r)
+    if csv_path.exists():
+        rewrite_rows(csv_path, columns, mutate)
+    for row in read_rows(archived_path):
+        # Recover the owners of side records even when their live rows
+        # were removed before the process stopped.
+        if belongs(row) and on_removed is not None:
+            on_removed(row)
     return len(removed)
+
+
+def _archive_rows(path: Path, columns: tuple[str, ...], records: list[dict[str, str]]) -> None:
+    _copy_missing_rows(path, columns, records, reject_conflicts=True)
+
+
+def _copy_missing_rows(path: Path, columns: tuple[str, ...], records: list[dict[str, str]],
+                       *, reject_conflicts: bool) -> int:
+    if not records:
+        return 0
+
+    def key(row: dict[str, str]) -> tuple:
+        return tuple(sorted((name, value) for name, value in row.items() if name and value))
+
+    def identity(row: dict[str, str]) -> str:
+        return row.get("id") or row.get("event_id") or ""
+
+    missing: list[dict[str, str]] = []
+
+    def add_missing(rows: list[dict[str, str]]) -> bool:
+        archived = Counter(key(row) for row in rows)
+        by_id = {identity(row): row for row in rows if identity(row)}
+        for row in records:
+            rid = identity(row)
+            exact = key(row)
+            if rid:
+                previous = by_id.get(rid)
+                if previous is not None:
+                    if reject_conflicts and key(previous) != exact:
+                        raise DeleteRefused(409, f"{path.name}: {rid} changed after it was copied to {path.parent}; "
+                                            "the current row is still live.")
+                    continue
+                by_id[rid] = row
+            elif archived[exact]:
+                archived[exact] -= 1
+                continue
+            missing.append(row)
+        rows.extend(missing)
+        return bool(missing)
+
+    rewrite_rows(path, columns, add_missing)
+    return len(missing)
 
 
 def _header(path: Path) -> tuple[str, ...]:
@@ -522,6 +566,7 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
         candidates = members_from_elsewhere(data_root, code)
         unfinished: Path | None = None
         trash: Path | None = None
+        marker: Path | None = None
         made = False
         renames: _Renames | None = None
         try:
@@ -536,9 +581,13 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
             trash = unfinished or data_root / TRASH_DIR / f"{code}-{_stamp()}"
             made = not trash.exists()
             trash.mkdir(parents=True, exist_ok=True)
+            marker = _marker(trash)
+            marker.touch()
             renames = _Renames(trash, code)
             counts = _rename_all(data_root, code, renames)
         except DeleteRefused as refused:
+            if made and trash is not None and not trash.exists():
+                _discard_marker(marker)
             _gone, missed, unsure = _give_back(data_root, code, candidates)
             if missed:
                 refused.detail += f" {', '.join(missed)} left {code} and could not join it again."
@@ -564,6 +613,8 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
                     trash.rmdir()   # the empty folder this delete made
                 except OSError:
                     pass
+            if made and trash is not None and not trash.exists():
+                _discard_marker(marker)
             gone, missed, unsure = _give_back(data_root, code, candidates)
             kept = (trash if made and unfinished is None and trash is not None
                     and (trash.exists() or trash.is_symlink()) else None)
@@ -571,9 +622,9 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
                 raise
             raise DeleteRefused(500, _failed(code, e, back, kept, missed, unsure, unfinished, trash)) from e
         try:
-            marker = _marker(trash)
-            marker.touch()
             out = _delete_project_data(store, code, trash, counts)
+        except DeleteRefused:
+            raise
         except Exception as e:  # noqa: BLE001 - the files are in the trash: say what is where
             moved = sorted(p.stem for p in trash.glob("*.csv"))
             why = " ".join(f"{type(e).__name__}: {e}".split())
@@ -581,10 +632,7 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
                 f"Delete of {code} stopped after its files went to {trash}: moving its ledger rows "
                 f"failed ({why}). Rows already in that folder: {', '.join(moved) or 'none'}; "
                 f"the other rows of {code} are still live.")) from None
-        try:
-            marker.unlink()
-        except OSError:
-            pass
+        _discard_marker(marker)
     if left:
         out["left"] = left
     return out
@@ -675,17 +723,29 @@ def _holds(folder: Path, shown: int = 10) -> str:
 
 def _marker(trash: Path) -> Path:
     """Beside the trash folder (inside, a restore would copy it back): the
-    delete's ledger phase has begun and not finished."""
+    delete has begun and not finished."""
     return trash.with_name(trash.name + ".unfinished")
+
+
+def _discard_marker(marker: Path | None) -> None:
+    if marker is not None:
+        try:
+            marker.unlink(missing_ok=True)
+        except OSError:
+            pass  # Cleanup must not hide the delete outcome or interrupt rollback.
 
 
 def _unfinished(data_root: Path, code: str) -> Path | None:
     """The trash folder of a delete of ``code`` that stopped in its ledger
-    phase, the newest if several."""
+    or file phase, the newest if several."""
     found = sorted(m for m in (data_root / TRASH_DIR).glob(f"{code}-*.unfinished")
                    if m.with_suffix("").is_dir()
                    and re.fullmatch(r"\d{8}-\d{6}", m.with_suffix("").name[len(code) + 1:]))
     return found[-1].with_suffix("") if found else None
+
+
+def project_delete_pending(data_root: Path, code: str) -> bool:
+    return chatstore.is_code(code) and _unfinished(data_root, code) is not None
 
 
 #: The value of the join that undoes a leave of a delete that was refused.
@@ -859,6 +919,7 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
         nonlocal stripped
         changed = False
         keep = []
+        removed = []
         for r in rows:
             members = [p.strip() for p in str(r.get("projects") or "").split(",") if p.strip()]
             if code not in members:
@@ -871,14 +932,17 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
                 keep.append(r)
                 stripped += 1
             else:
-                append_row(trash / sprint.csv, sprint.columns, r)
-                keep_all(r)
-                moved["sprints"] = moved.get("sprints", 0) + 1
+                removed.append(r)
+        _archive_rows(trash / sprint.csv, sprint.columns, removed)
+        if removed:
+            moved["sprints"] = len(removed)
         rows[:] = keep
         return changed
 
     if (data_root / sprint.csv).exists():
         rewrite_rows(data_root / sprint.csv, sprint.columns, mutate_sprints)
+    for row in read_rows(trash / sprint.csv):
+        keep_all(row)
     if stripped:
         moved["sprints_membership_stripped"] = stripped
 
@@ -915,8 +979,6 @@ def restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
     import csv as _csv
     import tempfile
 
-    from .csvio import append_rows_raw
-
     data_root = store.data_root
     archive = Path(archive)
     rows_in: dict[str, int] = {}
@@ -933,18 +995,10 @@ def restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
                 rows = [r for r in reader if any(r)]
             if not header or not rows:
                 continue
-            dest = data_root / rel
-            if dest.exists() and dest.stat().st_size:
-                # Widen the ledger's header first, then append in its order.
-                from .csvio import _upgrade_header, acquire_flock, lock_path
-                with acquire_flock(lock_path(dest), mode="a"):
-                    order = _upgrade_header(dest, header)
-                at = {c: i for i, c in enumerate(header)}
-                ordered = [[r[at[c]] if c in at and at[c] < len(r) else "" for c in order] for r in rows]
-                append_rows_raw(dest, order, ordered)
-            else:
-                append_rows_raw(dest, header, rows)
-            rows_in[rel.name.removesuffix(".csv")] = len(rows)
+            records = [{key: value for key, value in zip(header, row)} for row in rows]
+            added = _copy_missing_rows(data_root / rel, tuple(header), records, reject_conflicts=False)
+            if added:
+                rows_in[rel.name.removesuffix(".csv")] = added
             continue
         dest = data_root / rel
         if dest.exists():

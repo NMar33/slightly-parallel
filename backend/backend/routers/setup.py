@@ -33,7 +33,8 @@ from ..config import Settings
 from ..csvio import append_if_absent, read_rows, rewrite_rows
 from ..memberships import LedgerUnreadable
 from ..project_admin import (
-    DeleteRefused, ProjectHeld, delete_project_data, known_projects, remove_block, strip_claude_bridge, strip_file,
+    DeleteRefused, ProjectHeld, delete_project_data, known_projects, project_delete_pending, remove_block,
+    strip_claude_bridge, strip_file,
 )
 from ..date_utils import today_yymm_dd
 from ..db import ViewStore
@@ -1036,7 +1037,9 @@ def delete_data(
         raise HTTPException(
             status_code=422, detail="confirm must repeat the project code"
         )
-    if project_code not in {p["code"] for p in known_projects(store)}:
+    if not project_delete_pending(store.data_root, project_code) and project_code not in {
+        p["code"] for p in known_projects(store)
+    }:
         raise HTTPException(status_code=404, detail=f"no data for project: {project_code}")
     try:
         return delete_project_data(store, project_code)
