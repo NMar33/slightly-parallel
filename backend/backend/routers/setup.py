@@ -28,12 +28,13 @@ from pathlib import Path
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from .. import example, ultralog
+from .. import example, storage_sync, ultralog
+from ..data_root import home_data_root
 from ..config import Settings
 from ..csvio import append_if_absent, read_rows, rewrite_rows
 from ..memberships import LedgerUnreadable
 from ..project_admin import (
-    DeleteRefused, ProjectHeld, delete_project_data, known_projects, project_delete_pending, remove_block,
+    DeleteRefused, ProjectHeld, delete_project_data, known_projects, project_delete_pending, project_delete_result, remove_block,
     strip_claude_bridge, strip_file,
 )
 from ..date_utils import today_yymm_dd
@@ -1050,6 +1051,9 @@ def delete_data(
     if not project_delete_pending(store.data_root, project_code) and project_code not in {
         p["code"] for p in known_projects(store)
     }:
+        completed = project_delete_result(store.data_root, project_code)
+        if completed is not None:
+            return completed
         raise HTTPException(status_code=404, detail=f"no data for project: {project_code}")
     try:
         return delete_project_data(store, project_code)
@@ -1116,11 +1120,17 @@ def _upsert_env_line(env_path: Path, key: str, value: str, *, replaces: str = ""
     write_in_place(env_path, "\n".join(lines).rstrip("\n") + "\n")
 
 
+@router.get("/api/setup/storage-safety")
+def setup_storage_safety(store: ViewStore = Depends(get_store)) -> dict:
+    state = store.storage_sync
+    return (state if state is not None else storage_sync.StorageSync(store.data_root)).report()
+
+
 @router.post("/api/setup/data-root")
 def setup_data_root(
     request: Request,
     body: dict = Body(...),
-) -> dict:
+) -> Any:
     """Switch the data root: persist to .env and hot-swap the running app.
 
     The target must be an existing absolute directory. Existing data is NOT
@@ -1137,6 +1147,12 @@ def setup_data_root(
             detail="path contains characters not allowed in .env",
         )
     p = _validated_dir(raw, label="path")
+    sync = storage_sync.synced_folder(p)
+    if sync and body.get("allow_sync") is not True:
+        local = home_data_root()
+        suggestion = str(local) if local.is_dir() and storage_sync.synced_folder(local) is None else None
+        return JSONResponse(status_code=409, content={"detail": "The selected folder is synchronized.",
+                                                     "sync": sync, "local": suggestion})
     # Slightly Parallel writes here from the first minute: say so now, not with a
     # crash later and a server left pointing at a folder it cannot use.
     try:

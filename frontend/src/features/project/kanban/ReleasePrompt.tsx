@@ -8,7 +8,7 @@ import { Modal } from '../../../components/Modal'
 import { OPERATOR_ACTOR } from '../types'
 import { type TaskRow } from './model'
 import { copyText, writeClipboard } from '../../../lib/useCopy'
-import { LABEL } from '../../promptlib/taskstyle'
+import { LABEL } from '../../../components/ui'
 import {
   PARTS, PART_HINT, PART_LABEL, RELEASE_TYPES, ago, cancelRequest, createRequest, deletePreset, listRequests,
   loadPresets, readChoices, readFocusDraft, requestBody, requestPrompt, savePreset, writeChoices, writeFocusDraft,

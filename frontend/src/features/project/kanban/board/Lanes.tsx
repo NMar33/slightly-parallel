@@ -6,7 +6,7 @@
 import { Fragment, useEffect, useState } from 'react'
 import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown } from 'lucide-react'
 import { Button } from '../../../../components/primitives'
-import { LABEL } from '../../../promptlib/taskstyle'
+import { LABEL } from '../../../../components/ui'
 import { STRIP_TONES, bulkPayload, foldStacks, isToday, taskLaneKey } from '../model'
 import type { SortMode } from '../model'
 import { TaskCard, StackCard, TodayCard } from './Card'

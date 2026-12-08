@@ -234,13 +234,6 @@ export function useLibraryWrites(id?: string) {
       },
       onSuccess: after,
     }),
-    rate: useMutation({
-      mutationFn: (v: { id?: string; session_id: string; turn: number } & Partial<Record<keyof Rating, unknown>>) => {
-        const { id: target, session_id, turn, ...fields } = v
-        return postJson(`${BASE}/${target ?? id}/runs/${session_id}/${turn}`, fields)
-      },
-      onSuccess: after,
-    }),
   }
 }
 

@@ -14,7 +14,7 @@ import { useEffect, useMemo } from 'react'
 import { Link } from 'react-router-dom'
 
 import { ErrorBanner } from '../components/states'
-import { LABEL } from '../features/promptlib/taskstyle'
+import { LABEL } from '../components/ui'
 import { RestoreExamplesButton, tourHref, useExamplesState } from '../features/tour/LiveTour'
 import { PRESETS, TOUR_PROJECT, duration, pageFor, shotUrl, walkable, type Script } from '../features/tour/script'
 import { bySection } from '../features/tour/sections'

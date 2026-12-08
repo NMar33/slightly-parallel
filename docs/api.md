@@ -1440,8 +1440,12 @@ not apply here because agents never call these.
   Codex status has `state` (`installed`, `foreign`, `absent` or
   `unreadable`) and `config` (the file path). An unreadable file also has
   an `error` naming it.
+- `GET /api/setup/storage-safety` — reports `sync` (detected client and root,
+  or null) and `conflicts` (paths of possible sync conflict copies).
 - `POST /api/setup/data-root` — switch the data root: persisted to `.env`
-  and hot-swapped in the running app. Body: `path`. Answers: `data_root`,
+  and hot-swapped in the running app. Body: `path` and optional `allow_sync`.
+  A detected sync folder answers 409 with `sync` and an available `local`
+  default unless `allow_sync` is true. Success returns `data_root`,
   `env_file`, `restart_required`.
 - `POST /api/setup/integrate` — write or refresh the integration block in a
   target project. Body: `project_code`, `project_dir`, `notes`, `dry_run`,

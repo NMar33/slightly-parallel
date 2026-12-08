@@ -13,7 +13,7 @@ import { Link } from 'react-router-dom'
 import { toast } from '../../components/primitives'
 import { FilterPill } from '../../components/FilterPill'
 import { Segmented } from '../../components/Segmented'
-import { FIELD, LABEL } from '../promptlib/taskstyle'
+import { FIELD, LABEL } from '../../components/ui'
 import { useCalendarWriteProject, useCalendarWrites } from './data'
 import {
   KIND_COLOR, KIND_GLYPH, LAYERS, LENSES, dayLabel, factLine, parseQuick, relativeDay, shortDate,

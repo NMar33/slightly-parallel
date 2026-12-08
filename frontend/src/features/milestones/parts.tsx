@@ -9,7 +9,8 @@ import { toast } from '../../components/primitives'
 import { Button } from '../../components/primitives/Button'
 import { isDone, isoToday, relativeDay, shortDate, type CalTask } from '../calendar/model'
 import { dragTask } from '../calendar/parts'
-import { FIELD, LABEL, PillGroup } from '../promptlib/taskstyle'
+import { FIELD, LABEL } from '../../components/ui'
+import { PillGroup } from '../../components/PillGroup'
 import {
   LADDERS, REASON_KINDS, distanceWord, useMilestoneWrites, useReason, useReasonWrite, type ReasonKind, type StepRead,
 } from './data'

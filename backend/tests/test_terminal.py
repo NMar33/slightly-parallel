@@ -848,8 +848,8 @@ def test_a_printed_path_opens_in_the_editor_where_the_shell_stands(env, monkeypa
     sid = c.post("/api/terminal/sessions", json={"kind": "shell", "project": "alpha"}).json()["session"]["id"]
     termlib.wait_for_prompt(root, sid)
     # The shell moves; a relative path it prints now means sub/…
-    termlib.type_into(root, termlib.get(root, sid), "cd sub", enter=True)
-    time.sleep(0.6)
+    termlib.type_into(root, termlib.get(root, sid), "cd sub && echo changed-$((3+4))", enter=True)
+    assert "changed-7" in _wait_screen(root, sid, "changed-7")
     got = c.post(f"/api/terminal/sessions/{sid}/open", json={"path": "app.ts", "line": 42, "col": 3})
     assert got.status_code == 200, got.text
     assert launched == [["/usr/bin/code", "-g", f"{(work / 'sub' / 'app.ts').resolve()}:42:3"]]
@@ -1053,8 +1053,8 @@ def _screen(root: Path, sid: str, *, ansi: bool = False) -> str:
 
 
 def _wait_screen(root: Path, sid: str, text: str, timeout: float = 5.0, *, ansi: bool = False) -> str:
-    end = time.time() + timeout
-    while time.time() < end:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
         got = _screen(root, sid, ansi=ansi)
         if text in got:
             return got
@@ -1197,8 +1197,10 @@ def test_a_plain_shell_wakes_empty(env) -> None:
     assert "once-6" in _wait_screen(root, s["id"], "once-6")
     assert c.post(f"/api/terminal/sessions/{s['id']}/sleep", json={}).json()["session"]["wake"] == ""
     c.post(f"/api/terminal/sessions/{s['id']}/wake", json={})
-    time.sleep(0.6)
-    assert "once-6" not in _screen(root, s["id"])
+    termlib.type_into(root, termlib.get(root, s["id"]), "echo awake-$((3+4))", enter=True)
+    screen = _wait_screen(root, s["id"], "awake-7")
+    assert "awake-7" in screen
+    assert "once-6" not in screen
     # The command it was opened with is still on its row.
     assert _row(c, s["id"])["command"] == "echo once-$((2*3))"
 

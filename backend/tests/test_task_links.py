@@ -125,3 +125,17 @@ def test_a_link_changes_kind_and_turns_around_under_the_same_rules(client: TestC
     assert client.post(f"/api/tasks/links/{rel}/update", json={"kind": "blocks"}).status_code == 422
     assert client.post("/api/tasks/links/lk_nope/update", json={"kind": "blocks"}).status_code == 404
     assert client.get("/api/tasks/links?project=alpha").json()["total"] == 3
+
+
+def test_link_body_defaults_and_legacy_json_coercions(client: TestClient) -> None:
+    a = _task(client, "Source")
+    b = _task(client, "Target", t="10:01")
+    create = f"/api/tasks/{a}/link"
+    assert client.post(create).status_code == 422
+    assert client.post(create, json=[]).status_code == 422
+    row = client.post(create, json={"to": b, "kind": " blocks ", "extra": 3}).json()["link"]
+    update = f"/api/tasks/links/{row['id']}/update"
+    assert client.post(update).json()["changed"] is False
+    flipped = client.post(update, json={"kind": 0, "reverse": "false"}).json()["link"]
+    assert (flipped["from_id"], flipped["to_id"], flipped["kind"]) == (b, a, "blocks")
+    assert client.post(f"/api/tasks/links/{flipped['id']}/delete").status_code == 200

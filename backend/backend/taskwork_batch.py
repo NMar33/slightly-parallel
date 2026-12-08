@@ -13,7 +13,7 @@ class BoardWork:
         self.store = store
         self.sessions = sessions_by_id
         self.session_order = {sid: i for i, sid in enumerate(sessions_by_id)}
-        self.links = taskwork._links(store)
+        self.links = taskwork.commit_links(store)
         self.tasks = {row["id"]: row for row in tasks}
         self.events = events
         self.bounds = defaultdict(list)

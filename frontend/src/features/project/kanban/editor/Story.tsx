@@ -28,7 +28,7 @@ import {
   writeDraft,
 } from '../notes'
 import type { NoteDraft, StoryNote } from '../notes'
-import { LABEL } from '../../../promptlib/taskstyle'
+import { LABEL } from '../../../../components/ui'
 import { t, tn } from '../../../../i18n/scope/project'
 
 /** GET /api/tasks/{id}/notes (routers/story.py `notes_of_task`), oldest first. */

@@ -20,22 +20,16 @@ from fastapi.testclient import TestClient
 
 from backend import donelib, taskevents
 from backend.server import create_app
-from tests.conftest import app_with_copied_data, moved_test_clock, prepared_test_data
+from tests.conftest import app_with_copied_data, make_chat, moved_test_clock, prepared_test_data
 
 AGENT = "cc-retry001"
 
 
 def _chat(root: Path, turns: list[str]) -> None:
-    d = root / "projects" / "alpha" / "chats" / AGENT
-    d.mkdir(parents=True, exist_ok=True)
-    (d / "meta.json").write_text(json.dumps({
-        "agent_id": AGENT, "agent_name": "lead", "project": "alpha",
-        "created_date": "2609-01", "last_active": "2026-09-01T11:00:00",
-    }), encoding="utf-8")
-    body = [f"# Chat log — {AGENT}\n"]
-    for i, user in enumerate(turns, start=1):
-        body.append(f"\n## Turn {i} · 2026-09-01T10:{i:02d}:00\n**User**: {user}\n**Agent**: ok\n")
-    (d / "chat.md").write_text("".join(body), encoding="utf-8")
+    make_chat(root, "alpha", AGENT, [
+        (f"2026-09-01T10:{i:02d}:00", user, "ok") for i, user in enumerate(turns, start=1)
+    ])
+
 
 
 class Faults:
@@ -427,11 +421,13 @@ def test_a_reopen_in_the_moves_second_after_a_late_history(env) -> None:
 def test_a_reopen_a_minute_after_the_failed_read(env, monkeypatch) -> None:
     # The same with the operator a minute later, as in real use.
     c, root, ids, faults = env
-    monkeypatch.setattr(donelib, "now_iso", lambda: (datetime.now() - timedelta(minutes=1))
-                        .strftime("%Y-%m-%dT%H:%M:%S"))
+    monkeypatch.setattr(donelib, "now_iso", lambda: "2026-09-01T12:00:00")
+    monkeypatch.setattr(taskevents, "history_timestamp", lambda: "2026-09-01T12:01:00")
     (t1,) = _scenario(root, ids, False)
     _fail_once(c, faults, ("task_events.csv", 1, "before"))
     c.post(f"/api/tasks/{t1}/update", json={"status": "doing", "actor": "operator"})
+    assert any(row["timestamp"] == "2026-09-01T12:01:00" and row["task_id"] == t1
+               and row["new_value"] == "doing" for row in _read(root / "task_events.csv"))
     _apply(c)
     assert _status(c, t1) == "doing"
     assert _outcome(root, [t1]) == {t1: (1, 1, 1)}

@@ -3,7 +3,7 @@ import { toast } from 'sonner'
 
 import { Button } from '../../components/primitives'
 import { fail } from '../../lib/getJson'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { stamp } from '../visions/time'
 import { ALL_PROJECTS, type FoundSkill, type SkillWrites, type UsageSummary } from './data'
 import { t, tn } from '../../i18n/scope/system'

@@ -92,6 +92,7 @@ def test_archive_restore_keeps_a_document_created_at_publication(tmp_path, monke
     name = "details.md"
     destination = data / name
     (archive / name).write_bytes(b"Archived copy.\n")
+    (archive / ".delete-complete.json").write_text("{}", encoding="utf-8")
     live = b"A live edit made during restore.\n"
     link, rename = os.link, Path.rename
 
@@ -109,6 +110,7 @@ def test_archive_restore_keeps_a_document_created_at_publication(tmp_path, monke
     restored = project_admin.restore_project_archive(ViewStore(data_root=data), archive)
     assert destination.read_bytes() == live
     assert (restored["already_there"], restored["files"]) == (1, 0)
+    assert not (data / ".delete-complete.json").exists()
 
 
 def tree(root: Path) -> dict[str, str]:
@@ -263,7 +265,7 @@ def change_ledger(src, dst, *args, **kwargs):
 
 os.rename = move_folder
 file_safety.replace_file = change_ledger
-project_admin._stamp = lambda: "20990101-000000"
+project_admin.trash_stamp = lambda: "20990101-000000"
 project_admin.delete_project_data(ViewStore(data_root=root), "ALPHA")
 """
     command = [sys.executable, "-c", interrupted, str(world), str(ready), boundary]
@@ -279,6 +281,7 @@ project_admin.delete_project_data(ViewStore(data_root=root), "ALPHA")
             process.communicate(timeout=10)
 
     [trash] = [folder for folder in (world / TRASH).glob("ALPHA-*") if folder.is_dir()]
+    assert trash.name == "ALPHA-20990101-000000"
     if boundary == "edited-ledger":
         def edit(rows):
             next(row for row in rows if row["id"] == "tk_alpha_doc")["title"] = "Changed after interruption"
@@ -354,7 +357,7 @@ def test_a_lock_held_open_inside_the_project_deletes_nothing(world: Path, monkey
     assert "projects/ALPHA" in err.detail and "nothing deleted" in err.detail  # type: ignore[attr-defined]
 
 
-@pytest.mark.parametrize("helper", ["_archive_folder", "_archive_file"])
+@pytest.mark.parametrize("helper", ["_archive_folder", "archive_file"])
 def test_the_archive_helpers_never_copy(world: Path, monkeypatch, helper: str) -> None:
     """A rename that fails leaves the folder or file whole where it is, and
     no copy in the trash."""
@@ -464,3 +467,93 @@ def test_a_ledger_phase_failure_names_the_trash_and_a_retry_finishes_into_it(wor
         assert {x["id"] for x in read_rows(folders[0] / "tasks.csv")} >= {"tk_alpha_auth", "tk_alpha_doc"}
         assert all(x["project"] != "ALPHA" for x in read_rows(world / "tasks.csv"))
         assert not list((world / TRASH).glob("*.unfinished"))
+
+
+@pytest.mark.parametrize("boundary", ["before-tasks", "after-tasks", "later-edit", "copied-root", "after-cores", "after-sprints"])
+def test_start_finishes_an_interrupted_published_delete(world: Path, tmp_path: Path, boundary: str) -> None:
+    ready = tmp_path / "published-delete"
+    if boundary == "after-cores":
+        append_row(world / "cores.csv", ("id", "project"), {"id": "co_test", "project": "ALPHA"})
+        append_row(world / "core_notes.csv", ("id", "core_id"), {"id": "cn_test", "core_id": "co_test"})
+    if boundary == "after-sprints":
+        sprint = ENTITIES["sprint"]
+        append_row(world / sprint.csv, sprint.columns, {"id": "sp_test", "projects": "ALPHA"})
+        append_row(world / sprint.csv, sprint.columns, {"id": "sp_shared", "projects": "ALPHA,BETA"})
+    (world / "OTHER-CLIENT-fixture.csv").write_text("id\nsynthetic\n", encoding="utf-8")
+    script = """
+import sys
+from pathlib import Path
+from backend import project_admin
+from backend.db import ViewStore
+
+root, ready, boundary = sys.argv[1:]
+root = Path(root)
+write = project_admin.rewrite_rows
+
+def pause(path, *args, **kwargs):
+    name = {'after-cores': 'cores.csv', 'after-sprints': 'sprints.csv'}.get(boundary, 'tasks.csv')
+    if Path(path) == root / name:
+        if boundary != 'before-tasks':
+            write(path, *args, **kwargs)
+        Path(ready).touch()
+        sys.stdin.buffer.read()
+        raise AssertionError('interrupted delete was released')
+    return write(path, *args, **kwargs)
+
+project_admin.rewrite_rows = pause
+project_admin.delete_project_data(ViewStore(root), 'ALPHA')
+"""
+    command = [sys.executable, "-c", script, str(world), str(ready), boundary]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while child.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and child.poll() is None
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+
+    archives = [p for p in (world / TRASH).glob("ALPHA-*") if p.is_dir()]
+    assert len(archives) == 1
+    from backend import backup
+    import tarfile
+
+    archive = backup.create(world, tmp_path / "backups")
+    with tarfile.open(archive.path) as contents:
+        marker = contents.extractfile(f"sp-data/{TRASH}/{archives[0].name}.unfinished")
+        assert marker is not None and b"OTHER-CLIENT" not in marker.read()
+    if boundary == "later-edit":
+        append_row(world / "tasks.csv", ENTITIES["task"].columns,
+                   {"id": "tk_late", "project": "ALPHA", "title": "Last edit"})
+        live = (world / "tasks.csv").read_bytes()
+    if boundary == "copied-root":
+        import shutil
+
+        copy = tmp_path / "different-root"
+        shutil.copytree(world, copy)
+        live = (copy / "tasks.csv").read_bytes()
+        create_app(data_root=copy, watch=False)
+        assert (copy / "tasks.csv").read_bytes() == live
+        assert project_admin.project_delete_pending(copy, "ALPHA")
+    create_app(data_root=world, watch=False)
+    assert [p for p in (world / TRASH).glob("ALPHA-*") if p.is_dir()] == archives
+    if boundary == "later-edit":
+        assert (world / "tasks.csv").read_bytes() == live
+        assert project_admin.project_delete_pending(world, "ALPHA")
+    else:
+        assert {row["id"] for row in read_rows(archives[0] / "tasks.csv")} >= {"tk_alpha_auth", "tk_alpha_doc"}
+        assert all(row["project"] != "ALPHA" for row in read_rows(world / "tasks.csv"))
+        assert not project_admin.project_delete_pending(world, "ALPHA")
+
+    if boundary == "after-cores":
+        assert [row["id"] for row in read_rows(archives[0] / "core_notes.csv")] == ["cn_test"]
+        assert not read_rows(world / "core_notes.csv")
+        result = project_admin.project_delete_result(world, "ALPHA")
+        assert result is not None and result["moved"]["cores"] == 1
+
+    if boundary == "after-sprints":
+        assert [row["id"] for row in read_rows(archives[0] / "sprints.csv")] == ["sp_test"]
+        result = project_admin.project_delete_result(world, "ALPHA")
+        assert result is not None and result["moved"]["sprints"] == 1
+        assert result["moved"]["sprints_membership_stripped"] == 1

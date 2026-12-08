@@ -149,7 +149,7 @@ def _marker_write_and_cleanup_fail(m: pytest.MonkeyPatch) -> None:
 DELETE_STEPS = {
     "second-leave": _second_leave_fails,
     "unfinished-lookup": lambda m: m.setattr(project_admin, "_unfinished", _boom),
-    "trash-stamp": lambda m: m.setattr(project_admin, "_stamp", _boom),
+    "trash-stamp": lambda m: m.setattr(project_admin, "trash_stamp", _boom),
     "trash-mkdir": _trash_mkdir_fails,
     "renames-init": lambda m: m.setattr(project_admin, "_Renames", _boom),
     "first-rename": _nth_rename_crashes(1),

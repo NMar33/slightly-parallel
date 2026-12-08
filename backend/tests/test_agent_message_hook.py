@@ -135,8 +135,8 @@ def test_a_real_marker_is_the_senders_turn_and_its_tags_do_nothing(root: Path) -
     cap.complete_turn("on it")
     user = _turns(root, WORKER)[-1].user_summary
     assert user.startswith(f'<sp-message from="{COORD}" id="{row["id"]}">') and prompt in user
-    from backend.sessions import _operator_text
-    assert _operator_text(_turns(root, WORKER)[-1]) == ""
+    from backend.sessions import operator_text
+    assert operator_text(_turns(root, WORKER)[-1]) == ""
     got = _reconciled_message(root, row["id"])
     assert got is not None and got["delivered_via"] == "terminal" and got["landed_at"] and got["landed_turn"] == "1"
 
@@ -395,8 +395,8 @@ def test_a_marker_typed_into_another_chats_terminal_is_a_stray_and_goes_back(roo
     other.complete_turn("noted")
     user = _turns(root, CODEX)[-1].user_summary
     assert user.startswith(f'<sp-message from="{COORD}" id="{row["id"]}" for="{WORKER}" stray="1">')
-    from backend.sessions import _operator_text
-    assert _operator_text(_turns(root, CODEX)[-1]) == ""
+    from backend.sessions import operator_text
+    assert operator_text(_turns(root, CODEX)[-1]) == ""
     left = _reconciled_message(root, row["id"])
     assert left is not None and left["delivered_via"] == "" and left["landed_at"] == ""
     assert left["strayed"].startswith(f"{CODEX} ") and left["strayed"].endswith("turn 1")
@@ -436,7 +436,7 @@ def test_a_pasted_marker_of_a_message_never_typed_stays_the_operators_text(root:
 
 
 def test_an_edited_notice_in_the_wrong_chat_preserves_the_operator_command(root: Path) -> None:
-    from backend.sessions import _operator_text
+    from backend.sessions import operator_text
 
     row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="recover")
     mid = row["id"]
@@ -452,7 +452,7 @@ def test_an_edited_notice_in_the_wrong_chat_preserves_the_operator_command(root:
 
     assert signals["message_stray"] is None
     assert "task" in signals["commands"]
-    assert _operator_text(_turns(root, CODEX)[-1]) == edited
+    assert operator_text(_turns(root, CODEX)[-1]) == edited
     saved = _reconciled_message(root, mid)
     assert saved is not None and saved["delivered_via"] == "hook" and not saved["strayed"]
 
@@ -464,7 +464,7 @@ def test_an_edited_notice_in_the_wrong_chat_preserves_the_operator_command(root:
     (CODEX, False),
 ])
 def test_a_mixed_late_notice_keeps_only_the_operator_text_and_tag_behavior(root, agent, muted):
-    from backend.sessions import _operator_text
+    from backend.sessions import operator_text
 
     row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="recover")
     mid = row["id"]
@@ -483,7 +483,7 @@ def test_a_mixed_late_notice_keeps_only_the_operator_text_and_tag_behavior(root,
 
     assert signals["message_in"] is None and signals["message_stray"] is None
     assert ("task" in signals["commands"]) is not muted
-    assert _operator_text(_turns(root, agent)[-1]) == said
+    assert operator_text(_turns(root, agent)[-1]) == said
     response = capture.format_signals(signals)
     assert f"message {mid} was already delivered" in response
     assert notice not in response

@@ -82,7 +82,7 @@ def test_board_work_reads_shared_inputs_once(client, data_root, monkeypatch):
         monkeypatch.setattr(obj, name, call)
     count(donelib, "rows", "done")
     count(nowlib, "card_turns", "starts")
-    count(taskwork, "_links", "links")
+    count(taskwork, "commit_links", "links")
     count(gitwork, "commits", "repo reads")
     count(gitwork, "dirty_claims", "claims")
     count(gitwork, "session_work", "sessions")

@@ -222,7 +222,10 @@ def _initialize(root):
                    "NOT NULL DEFAULT 0, pending BLOB NOT NULL DEFAULT X'', rewrite INTEGER NOT NULL DEFAULT 0, "
                    "removed INTEGER NOT NULL DEFAULT 0, cutoff TEXT NOT NULL DEFAULT '')")
         db.execute("CREATE INDEX IF NOT EXISTS complete_messages ON messages(read_at) WHERE exported=0 AND read_at!=''")
-        sources = [root / "messages.csv", *sorted((root / "messages-archive").glob("*.csv"))]
+        from .storage_sync import conflict_copy
+
+        archive = (root / "messages-archive").glob("*.csv")
+        sources = [root / "messages.csv", *sorted(path for path in archive if not conflict_copy(path))]
         retire = []
         for source in sources:
             if not source.exists():

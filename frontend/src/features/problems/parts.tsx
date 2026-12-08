@@ -6,7 +6,7 @@ import { Plus } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { Button } from '../../components/primitives'
-import { FIELD, LABEL } from '../promptlib/taskstyle'
+import { FIELD, LABEL } from '../../components/ui'
 import { cleanTitle, useRuleFromProblem, type Vision } from '../visions/data'
 import { InterpretationText } from '../visions/parts'
 import { t } from '../../i18n/scope/system'

@@ -7,6 +7,9 @@ import { describe, it, expect, afterEach, vi } from 'vitest'
 import { renderHook, waitFor } from '@testing-library/react'
 import { QueryClient, QueryClientProvider, QueryObserver } from '@tanstack/react-query'
 import type { ReactNode } from 'react'
+import { useOverviewData } from '../features/overview/data'
+import { useYear } from '../features/overview/home-data'
+import { qk } from './api'
 import { areasOf, useFreshness } from './settings'
 
 function client() {
@@ -106,4 +109,19 @@ describe('useFreshness', () => {
     expect(areasOf(['project', 'slightly-parallel'])).toBeNull()
     expect(areasOf(['lens', 'tasks', {}])).toEqual(['tasks', 'chats'])
   })
+})
+
+it('gives each Home query a freshness policy and limits the operator year to task changes', () => {
+  const qc = client()
+  qc.setDefaultOptions({ queries: { enabled: false } })
+  const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+  renderHook(() => {
+    useOverviewData()
+    useYear()
+  }, { wrapper })
+  const keys = qc.getQueryCache().getAll().map(query => query.queryKey)
+  const time = keys.find(([head, second]) => head === 'overview' && second === 'year-you')
+  expect(time).toBeDefined()
+  expect(areasOf(time!)).toEqual(['tasks'])
+  expect(keys.filter(key => areasOf(key) === null)).toEqual([qk.snapshot()])
 })

@@ -1184,21 +1184,7 @@
   },
   "{n} min of agent work": "{n} мин работы агента",
   "{n}-word reply": "ответ на {n} слов",
-  "score {n}": "оценка {n}",
-  "What worked and what did not; the next version starts from this": "Что сработало, а что нет; следующая версия начнётся отсюда",
-  "Run note": "Заметка о запуске",
-  "not rated": "без оценки",
-  "run {at}": "запуск {at}",
   "open chat": "открыть чат",
-  "{n} reworded sends · {rated} rated": "переформулированных отправок: {n} · оценено: {rated}",
-  "{n} send": {
-    "one": "{n} отправка",
-    "few": "{n} отправки",
-    "many": "{n} отправок"
-  },
-  "{n} rated": "оценено: {n}",
-  "median {n}/10": "медиана {n}/10",
-  "{n} follow-ups typical": "обычно уточнений: {n}",
   "commits": "коммитов",
   "tasks": "задач",
   "Quick note — {n} line written": {

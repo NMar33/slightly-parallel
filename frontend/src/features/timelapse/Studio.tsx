@@ -13,7 +13,7 @@
  * instead.
  */
 
-import { persistPref, removePref } from '../../lib/uiPrefs'
+import { useWindowPref } from '../../lib/uiPrefs'
 import { FilterPill } from '../../components/FilterPill'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
@@ -32,6 +32,9 @@ import { THEMES, themeById } from './theme'
 
 import { t, tn } from '../../i18n/scope/views'
 import { toast } from '../../components/primitives'
+
+const readLogo = (raw: string | null) => raw ?? ''
+const storeLogo = (url: string) => url || null
 
 const EXPORT_SAVED_NOTICE_DURATION_MS = 5000
 
@@ -120,9 +123,7 @@ export default function Studio({
   const [busyEnded, setBusyEnded] = useState(false)
   const [outScale, setOutScale] = useState<number>(1)
   const [supersample, setSupersample] = useState(true)
-  const [logoUrl, setLogoUrl] = useState(() => {
-    try { return localStorage.getItem(LOGO_KEY) ?? '' } catch { return '' }
-  })
+  const [logoUrl, setLogoUrl] = useWindowPref(LOGO_KEY, readLogo, storeLogo)
   const logo = useLogo(logoUrl)
   const canvas = useRef<HTMLCanvasElement>(null)
   const clock = useRef({ start: 0, from: 0 })
@@ -200,7 +201,6 @@ export default function Studio({
     r.onload = () => {
       const url = String(r.result ?? '')
       setLogoUrl(url)
-      persistPref(LOGO_KEY, url)
     }
     r.readAsDataURL(file)
   }
@@ -353,7 +353,7 @@ export default function Studio({
             {logoUrl ? (
               <button
                 type="button"
-                onClick={() => { setLogoUrl(''); removePref(LOGO_KEY) }}
+                onClick={() => setLogoUrl('')}
                 className="text-11 text-tertiary hover:text-error"
               >
                 {t('remove')}

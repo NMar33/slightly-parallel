@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { ChevronLeft, ChevronRight } from 'lucide-react'
 
-import { FIELD } from '../promptlib/taskstyle'
+import { FIELD } from '../../components/ui'
 import { isoToday, monthOf } from './model'
 
 import { t } from '../../i18n/scope/views'

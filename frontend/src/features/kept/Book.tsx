@@ -20,7 +20,8 @@ import { PageHeader } from '../../components/PageHeader'
 import { Button, Input } from '../../components/primitives'
 import { ErrorBanner, LoadingSkeleton } from '../../components/states'
 import { useHashState } from '../../hooks/useHashState'
-import { LABEL, PillGroup } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
+import { PillGroup } from '../../components/PillGroup'
 import { PageTourLink } from '../tour/PageTourLink'
 import {
   Changes, DOT, Words, anchor, chaptersOf, dropOnChapter, jump, landOn, matches, members, shortDate, useActiveSection,

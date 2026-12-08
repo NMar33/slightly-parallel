@@ -10,7 +10,7 @@ import { TakeQuickNote } from '../../../note/TakeQuickNote'
 import { Button } from '../../../../components/primitives'
 import { type Turn, turnRef } from '../../../tasks/turns'
 import { TurnHistory } from '../parts'
-import { LABEL } from '../../../promptlib/taskstyle'
+import { LABEL } from '../../../../components/ui'
 import { t } from '../../../../i18n/scope/project'
 
 export function DescriptionField({

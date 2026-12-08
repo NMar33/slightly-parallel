@@ -20,10 +20,10 @@ import { formatStamp } from '../../utils/dateUtils'
 import { resumeCommand } from './AgentDrill'
 import { Modal } from '../../components/Modal'
 import { getJson, refused } from '../../lib/getJson'
-import { persistPref, readPref } from '../../lib/uiPrefs'
+import { persistPref, readPref, useKeyedPref } from '../../lib/uiPrefs'
 import { Segmented } from '../../components/Segmented'
 import { Markdown } from '../../components/Markdown'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { t, tn } from '../../i18n/scope/project'
 
 /**
@@ -351,14 +351,10 @@ type Order = 'oldest' | 'newest'
 
 /** A remembered choice of one of a few words; the first is the default. */
 function usePick<T extends string>(key: string, choices: readonly T[]): [T, (v: T) => void] {
-  const [value, setValue] = useState<T>(() => {
-    const raw = readPref(key) as T | null
+  return useKeyedPref(key, (k) => {
+    const raw = readPref(k) as T | null
     return raw && choices.includes(raw) ? raw : choices[0]!
-  })
-  return [value, (v: T) => {
-    setValue(v)
-    try { persistPref(key, v) } catch { /* the choice still holds for this window */ }
-  }]
+  }, persistPref)
 }
 
 /** Earliest first or latest first, by the turn's time. */

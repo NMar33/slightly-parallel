@@ -1,6 +1,6 @@
 import { useState } from 'react'
 
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { isExample } from '../visions/data'
 import { awaitingDraft, hasErrors, isArchived, skillTitle, worstInstall, type Skill } from './data'
 import { filesLabel } from './files'

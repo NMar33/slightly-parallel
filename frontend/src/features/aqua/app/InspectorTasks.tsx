@@ -11,10 +11,10 @@ import {
   taskLaneName, laneUpdate, normalizeStatus, orderLanes, readStoredView, sortTasks, taskText, VIEW_COLUMNS, type TaskRow,
 } from '../../project/kanban/model'
 import { OPERATOR_ACTOR } from '../../project/types'
-import { projectTasksKey, useProjectTasks, type TaskAnswer } from '../../tasks/data'
+import { fetchTaskDetail, projectTasksKey, useProjectTasks, type TaskAnswer } from '../../tasks/data'
 
 interface Mention { task_id: string; at: string }
-type TaskDetail = TaskAnswer & { description?: string }
+
 type TaskPatch = Partial<Pick<TaskRow, 'status' | 'assignee' | 'lane'>>
 type Sort = 'created' | 'mentioned'
 type Scope = 'project' | 'chat'
@@ -81,7 +81,7 @@ function ProjectTasks({ project, agent, onAppend }: InspectorTasksProps) {
   const selected = shown.find((task) => task.id === open)
   const details = useQuery({
     queryKey: detailKey(open),
-    queryFn: ({ signal }) => getJson<TaskDetail>(endpoint(open), signal),
+    queryFn: ({ signal }) => fetchTaskDetail(open, signal),
     enabled: !!selected,
   })
   const move = useMutation({
@@ -92,7 +92,7 @@ function ProjectTasks({ project, agent, onAppend }: InspectorTasksProps) {
       await queryClient.cancelQueries(queries)
       queryClient.setQueryData<TaskRow[]>(projectTasksKey(project), (rows) =>
         rows?.map((task) => task.id === id ? { ...task, ...patch } : task))
-      queryClient.setQueryData<TaskDetail>(detailKey(id), (detail) => detail?.metadata
+      queryClient.setQueryData<TaskAnswer>(detailKey(id), (detail) => detail?.metadata
         ? { ...detail, metadata: { ...detail.metadata, ...patch } }
         : detail)
       await queryClient.invalidateQueries(queries)

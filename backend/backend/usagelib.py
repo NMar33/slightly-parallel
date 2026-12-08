@@ -56,15 +56,19 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
-    from . import chatstore
+    from . import chatstore, hookshared, usagecheckpoint
 else:
     try:
-        from . import chatstore
+        from . import chatstore, hookshared, usagecheckpoint
     except ImportError:  # loaded by path (the capture hook's #usage): no package
         import importlib.util as _ilu
         _spec = _ilu.spec_from_file_location("sp_chatstore_for_usagelib", Path(__file__).resolve().parent / "chatstore.py")
         chatstore = _ilu.module_from_spec(_spec)
         _spec.loader.exec_module(chatstore)
+        _spec = _ilu.spec_from_file_location("sp_hookshared", Path(__file__).resolve().parent / "hookshared.py")
+        hookshared = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(hookshared)
+        usagecheckpoint = hookshared.load_beside("usagecheckpoint")
 
 USAGE_FILE = "usage.jsonl"
 USAGE_DIR = ".usage"
@@ -352,14 +356,14 @@ class Unreadable(Exception):
     """A file that is there and cannot be read (permissions, a lock)."""
 
 
-def _stat_sig(path: Path) -> tuple[int, int, int] | None:
+def _stat_sig(path: Path) -> tuple[int, int, int, int, int] | None:
     try:
         st = path.stat()
     except FileNotFoundError:
         return None
     except OSError as exc:
         raise Unreadable(str(exc)) from exc
-    return (st.st_mtime_ns, st.st_size, st.st_ino)
+    return (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns, st.st_dev)
 
 
 def _json_lines(data: bytes) -> tuple[list[dict[str, Any]], int]:
@@ -666,8 +670,8 @@ def _point(r: dict[str, Any]) -> dict[str, Any]:
             "cache_write": r["cache_write"]}
 
 
-def _parse_usage(data: bytes, *, with_buckets: bool = True,
-                 book: dict[str, Any] | None = None) -> dict[str, Any]:
+def _parse_usage(data: bytes, *, with_buckets: bool = True, book: dict[str, Any] | None = None,
+                 checkpoint: dict[str, Any] | None = None) -> dict[str, Any]:
     """A chat's usage file, summed. Dedupe first (the last line of an id
     wins, at the first line's place), then sum; raw records are dropped.
 
@@ -678,12 +682,20 @@ def _parse_usage(data: bytes, *, with_buckets: bool = True,
     ``at`` (counted in their turn, on no day)."""
     book = _book if book is None else book
     raw, bad = _json_lines(data)
+    prior = checkpoint.get("usage", {}) if checkpoint is not None else {}
+    turns: dict[int, dict[str, Any]] = prior.get("turns", {})
+    last_turn = max(turns, default=None)
+    known: set[str] = checkpoint.get("ids", set()) if checkpoint is not None else set()
     by_id: dict[str, tuple[int, dict[str, Any]]] = {}
     plain: list[tuple[int, dict[str, Any]]] = []
     for i, r in enumerate(raw):
         rec = _record(r)
         if rec is None:
             continue
+        if last_turn is not None and (rec["turn"] <= last_turn or rec["id"] in known):
+            # An earlier turn or duplicate may change cache rebuilding and
+            # costs for subsequent records, even in a different turn.
+            raise usagecheckpoint.Replay
         if rec["id"]:
             first = by_id.get(rec["id"])
             by_id[rec["id"]] = (first[0] if first else i, rec)
@@ -691,17 +703,18 @@ def _parse_usage(data: bytes, *, with_buckets: bool = True,
             plain.append((i, rec))
     del raw
     merged = sorted([*by_id.values(), *plain], key=lambda p: p[0])
+    if checkpoint is not None:
+        known.update(by_id)
     del by_id, plain
     # By time; a line without one keeps its place after the timed ones of its turn.
     merged.sort(key=lambda p: (p[1]["turn"], p[1]["at"] == "", p[1]["at"], p[0]))
 
-    turns: dict[int, dict[str, Any]] = {}
     buckets: dict[tuple[int, str, str], dict[str, Any]] = {}
-    tools: list[str] = []
-    no_time = 0
+    tools: list[str] = prior.get("tools", [])
+    no_time = prior.get("no_time", 0)
     # What each agent of the chat (the main one, each helper) left cached.
-    left: dict[str, dict[str, Any]] = {}
-    slots: dict[tuple[str, str], int] = {}
+    left: dict[str, dict[str, Any]] = checkpoint.get("left", {}) if checkpoint is not None else {}
+    slots: dict[tuple[str, str], int] = prior.get("slots", {})
     for _pos, r in merged:
         n = r["turn"]
         # Rebuilt: the part of what the message before left cached that this
@@ -804,8 +817,11 @@ def _parse_usage(data: bytes, *, with_buckets: bool = True,
             m["helper_ids"].add(r["helper"])
         elif r["model"] and r["at"] >= b["model_at"]:
             b["model"], b["model_at"] = r["model"], r["at"]
-    return {"turns": turns, "buckets": buckets, "tools": tools, "bad": bad, "no_time": no_time,
-            "unreadable": False, "slots": slots}
+    result = {"turns": turns, "buckets": buckets, "tools": tools, "bad": prior.get("bad", 0) + bad,
+              "no_time": no_time, "unreadable": False, "slots": slots}
+    if checkpoint is not None:
+        checkpoint.update(usage=result, ids=known, left=left)
+    return result
 
 
 _EMPTY_USAGE: dict[str, Any] = {"turns": {}, "buckets": {}, "tools": [], "bad": 0, "no_time": 0,
@@ -872,6 +888,65 @@ def chat_usage(path: Path, *, with_buckets: bool = True,
         _usage[key] = (sig, parsed)
     _sweep()
     return parsed
+
+
+def _resume_usage(saved: dict[str, Any] | None, data: bytes, book: dict[str, Any]) -> dict[str, Any]:
+    state: dict[str, Any] = {}
+    if saved is not None:
+        turns = {int(n): dict(turn, helper_ids=set(turn["helper_ids"]))
+                 for n, turn in saved["turns"].items()}
+        state = {"usage": {"turns": turns, "tools": saved["tools"], "bad": saved["bad"],
+                           "no_time": saved["no_time"], "slots": {(at, model): cost for at, model, cost in saved["slots"]}},
+                 "ids": set(saved["ids"]), "left": saved["left"]}
+    _parse_usage(data, with_buckets=False, book=book, checkpoint=state)
+    return state
+
+
+def _save_usage(state: dict[str, Any]) -> dict[str, Any]:
+    usage = state["usage"]
+    return {"turns": {n: dict(t, helper_ids=sorted(t["helper_ids"])) for n, t in usage["turns"].items()},
+            "tools": usage["tools"], "bad": usage["bad"], "no_time": usage["no_time"],
+            "slots": [(at, model, cost) for (at, model), cost in usage["slots"].items()],
+            "ids": sorted(state["ids"]), "left": state["left"]}
+
+
+def _checkpoint_lock(path: Path):
+    return hookshared.locked(path, timeout_s=0)
+
+
+def _drop_obsolete_checkpoint(path: Path, *, missing: bool) -> None:
+    if usagecheckpoint.has_sidecar(path, include_pending=missing):
+        try:
+            with _checkpoint_lock(path) as held:
+                stamp = _stat_sig(path)
+                if held and (stamp is None or stamp[1] < usagecheckpoint.MIN_CHECKPOINT_SIZE):
+                    usagecheckpoint.discard(path)
+        except (OSError, Unreadable):
+            pass
+
+
+def _hook_chat_usage(path: Path, book: dict[str, Any]) -> dict[str, Any]:
+    try:
+        stamp = _stat_sig(path)
+        if stamp is None or stamp[1] < usagecheckpoint.MIN_CHECKPOINT_SIZE:
+            _drop_obsolete_checkpoint(path, missing=stamp is None)
+            return chat_usage(path, with_buckets=False, book=book)
+        sig = (*stamp, book["stamp"], "hook")
+        key = str(path)
+        with _lock:
+            hit = _usage.get(key)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+        prices = hashlib.sha256(book["stamp"].encode()).hexdigest()
+        state = usagecheckpoint.project(path, prices, lambda s, b: _resume_usage(s, b, book), _save_usage, _checkpoint_lock)
+        parsed = state["usage"]
+        parsed["sig"] = sig
+        with _lock:
+            _usage[key] = (sig, parsed)
+        _sweep()
+        return parsed
+    except (OSError, Unreadable, usagecheckpoint.Replay):
+        return chat_usage(path, with_buckets=False, book=book)
 
 
 def read_usage(path: Path) -> tuple[list[dict[str, Any]], int]:
@@ -986,44 +1061,47 @@ class _Limits:
             self.offset += len(chunk)
             self.tail = (self.tail + chunk)[-64:]
             self.mtime = st.st_mtime_ns
-            lines, bad = _json_lines(chunk)
-            self.bad += bad
-            for r in lines:
-                at = _moment(r.get("at"))
-                tool = str(r.get("tool") or "")
-                if at is None or not tool:
-                    self.bad += 1
-                    continue
-                line: dict[str, Any] = {"at": _iso(at), "tool": tool, "plan": str(r.get("plan") or ""),
-                                        "source": str(r.get("source") or ""),
-                                        "account": str(r.get("account") or ""), "model": str(r.get("model") or ""),
-                                        "session": str(r.get("session") or ""),
-                                        # A line from before readings named their account.
-                                        "named": "account" in r,
-                                        # The status line's heartbeat of a session's repeat.
-                                        "marked": r.get("repeat") is True}
-                sk = (tool, line["account"])
-                own: dict[str, str] = {}
-                line["repeat"] = {}
-                for w in WINDOWS:
-                    got = _window_line(r.get(w), w)
-                    if got is not None:
-                        line[w] = got
-                        own[w] = self._own(sk, line, w)
-                line["own"] = own
-                _place(self.keys.setdefault(tool, []), self.rows.setdefault(tool, []), line)
-                if line["model"]:
-                    self.models.setdefault(sk, set()).add(line["model"])
-                keys, rows, held = self.skeys.setdefault(sk, []), self.srows.setdefault(sk, []), self.held.setdefault(sk, [])
-                i = _place(keys, rows, line)
-                # What the series holds from this reading on (all of it
-                # again after one that came out of order).
-                del held[i:]
-                for j in range(i, len(rows)):
-                    win = dict(held[j - 1]) if j else {}
-                    _fold(win, rows[j])
-                    held.append(win)
-            self.version += 1
+            self.feed(chunk)
+
+    def feed(self, chunk: bytes) -> None:
+        lines, bad = _json_lines(chunk)
+        self.bad += bad
+        for r in lines:
+            at = _moment(r.get("at"))
+            tool = str(r.get("tool") or "")
+            if at is None or not tool:
+                self.bad += 1
+                continue
+            line: dict[str, Any] = {"at": _iso(at), "tool": tool, "plan": str(r.get("plan") or ""),
+                                    "source": str(r.get("source") or ""),
+                                    "account": str(r.get("account") or ""), "model": str(r.get("model") or ""),
+                                    "session": str(r.get("session") or ""),
+                                    # A line from before readings named their account.
+                                    "named": "account" in r,
+                                    # The status line's heartbeat of a session's repeat.
+                                    "marked": r.get("repeat") is True}
+            sk = (tool, line["account"])
+            own: dict[str, str] = {}
+            line["repeat"] = {}
+            for w in WINDOWS:
+                got = _window_line(r.get(w), w)
+                if got is not None:
+                    line[w] = got
+                    own[w] = self._own(sk, line, w)
+            line["own"] = own
+            _place(self.keys.setdefault(tool, []), self.rows.setdefault(tool, []), line)
+            if line["model"]:
+                self.models.setdefault(sk, set()).add(line["model"])
+            keys, rows, held = self.skeys.setdefault(sk, []), self.srows.setdefault(sk, []), self.held.setdefault(sk, [])
+            i = _place(keys, rows, line)
+            # What the series holds from this reading on (all of it
+            # again after one that came out of order).
+            del held[i:]
+            for j in range(i, len(rows)):
+                win = dict(held[j - 1]) if j else {}
+                _fold(win, rows[j])
+                held.append(win)
+        self.version += 1
 
     def _own(self, sk: tuple[str, str], line: dict[str, Any], w: str) -> str:
         """When a reading of window ``w`` was first shown (hookshared.limits_own_times,
@@ -1105,6 +1183,7 @@ def _place(keys: list[str], rows: list[dict[str, Any]], line: dict[str, Any]) ->
 
 
 _limits: dict[str, _Limits] = {}
+_hook_limits: dict[str, tuple[tuple[int, int, int, int, int], _Limits]] = {}
 
 
 def _limits_of(data_root: Path) -> _Limits:
@@ -1116,6 +1195,57 @@ def _limits_of(data_root: Path) -> _Limits:
             reader = _limits[key] = _Limits()
     reader.update(path)
     return reader
+
+
+def _resume_limits(saved: dict[str, Any] | None, data: bytes) -> _Limits:
+    reader = _Limits()
+    if saved is not None:
+        reader.bad = saved["bad"]
+        reader.shown = {((tool, account), session, window): ((used, reset), at)
+                        for tool, account, session, window, used, reset, at in saved["shown"]}
+        for tool, rows in saved["rows"].items():
+            reader.rows[tool] = rows
+            reader.keys[tool] = [line["at"] for line in rows]
+            for line in rows:
+                sk = (tool, line["account"])
+                reader.srows.setdefault(sk, []).append(line)
+                reader.skeys.setdefault(sk, []).append(line["at"])
+                previous = reader.held.setdefault(sk, [])
+                held = dict(previous[-1]) if previous else {}
+                _fold(held, line)
+                previous.append(held)
+                if line["model"]:
+                    reader.models.setdefault(sk, set()).add(line["model"])
+    complete = data.rfind(b"\n")
+    if complete >= 0:
+        reader.feed(data[:complete + 1])
+    return reader
+
+
+def _save_limits(reader: _Limits) -> dict[str, Any]:
+    return {"rows": reader.rows, "bad": reader.bad,
+            "shown": [(tool, account, session, window, used, reset, at)
+                      for ((tool, account), session, window), ((used, reset), at) in reader.shown.items()]}
+
+
+def _hook_limits_of(data_root: Path) -> _Limits:
+    path = data_root / USAGE_DIR / LIMITS_FILE
+    try:
+        stamp = _stat_sig(path)
+        if stamp is None or stamp[1] < usagecheckpoint.MIN_CHECKPOINT_SIZE:
+            _drop_obsolete_checkpoint(path, missing=stamp is None)
+            return _limits_of(data_root)
+        key = str(path)
+        with _lock:
+            hit = _hook_limits.get(key)
+        if hit is not None and hit[0] == stamp:
+            return hit[1]
+        reader = usagecheckpoint.project(path, "limits", _resume_limits, _save_limits, _checkpoint_lock)
+        with _lock:
+            _hook_limits[key] = (stamp, reader)
+        return reader
+    except (OSError, Unreadable, usagecheckpoint.Replay):
+        return _limits_of(data_root)
 
 
 def limit_history(data_root: Path) -> tuple[dict[str, list[dict[str, Any]]], int]:
@@ -1208,7 +1338,7 @@ def _series(lines: list[dict[str, Any]], ref: datetime) -> list[dict[str, Any]]:
     return out
 
 
-def limits(data_root: Path, at: datetime | None = None) -> dict[str, dict[str, Any]]:
+def limits(data_root: Path, at: datetime | None = None, *, for_hook: bool = False) -> dict[str, dict[str, Any]]:
     """The latest plan limits of each tool that sent one: ``{tool:
     {five_hour, seven_day, read_at, read_at_text, age_min, stale, expired,
     plan, source, series, accounts_n, models_n}}``. The limits are the
@@ -1229,7 +1359,7 @@ def limits(data_root: Path, at: datetime | None = None) -> dict[str, dict[str, A
     the windows still shown was read, the 5-hour one's on a tie. ``stale``:
     the reading is older than 15 minutes."""
     ref = at or now()
-    reader = _limits_of(data_root)
+    reader = _hook_limits_of(data_root) if for_hook else _limits_of(data_root)
     with reader.lock:
         latest: dict[str, list[dict[str, Any]]] = {}
         for sk, rows in reader.srows.items():
@@ -1468,7 +1598,7 @@ def hook_turn(folder: Path, data_root: Path, turn: int, *, with_line: bool = Fal
     """The Stop hook needs one derived turn and the raw summaries from the
     whole chat for warning context and cache gaps. Warnings skip per-turn
     limits. The usage line compares limits only when this turn shows one."""
-    cu = chat_usage(folder / USAGE_FILE, with_buckets=False, book=use_prices(data_root))
+    cu = _hook_chat_usage(folder / USAGE_FILE, use_prices(data_root))
     turns = cu["turns"]
     current = turns.get(turn)
     if current is None:
@@ -1483,7 +1613,7 @@ def hook_turn(folder: Path, data_root: Path, turn: int, *, with_line: bool = Fal
         if embedded or not t["at"] or not t["tool"]:
             return embedded
         if reader is None:
-            reader = _limits_of(data_root)
+            reader = _hook_limits_of(data_root)
             locks.enter_context(reader.lock)
         return _turn_limit(t, reader)
 

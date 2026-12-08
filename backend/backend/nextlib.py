@@ -49,7 +49,7 @@ from .csvio import append_row, read_rows, rewrite_rows
 from .date_utils import now_iso
 from .db import ViewStore
 from .hookshared import command_text, plain_text
-from .sessions import Turn, _operator_text, chat_path, helper_ids, parse_turns
+from .sessions import Turn, operator_text, chat_path, helper_ids, parse_turns
 from . import similarlib
 
 NEXT_CSV = "next_tasks.csv"
@@ -188,7 +188,7 @@ def _turns(store: ViewStore, agent_id: str) -> list[Turn]:
 
 
 def _said(t: Turn) -> str:
-    return _operator_text(t).strip()
+    return operator_text(t).strip()
 
 
 def _answer_turn(turns: list[Turn], after: int) -> Turn | None:

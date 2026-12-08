@@ -134,7 +134,7 @@ def test_a_report_on_a_missing_task_is_the_404(client: TestClient) -> None:
     assert r.status_code == 404
 
 
-def _set_archived(root: Path, tid: str, value: str) -> None:
+def set_archived(root: Path, tid: str, value: str) -> None:
     import csv
     path = root / "tasks.csv"
     with open(path, encoding="utf-8", newline="") as fh:
@@ -151,9 +151,9 @@ def _set_archived(root: Path, tid: str, value: str) -> None:
 def test_a_report_just_after_the_operator_unarchived_is_accepted(client: TestClient, data_root: Path) -> None:
     # The critic of 7ace3e1d: the archived check read the view, which can be
     # a moment behind the file; the check under the lock reads the file.
-    _set_archived(data_root, TASK, "2026-11-26T10:00:00")
+    set_archived(data_root, TASK, "2026-11-26T10:00:00")
     client.app.state.store.rebuild()
-    _set_archived(data_root, TASK, "")                       # the view still says archived
+    set_archived(data_root, TASK, "")                       # the view still says archived
     stale = client.app.state.store.query_one("SELECT archived_at FROM tasks_mutual WHERE id = ?", (TASK,))
     assert stale and stale["archived_at"]
     r = client.post(f"/api/tasks/{TASK}/report", json={"agent_id": AG, "summary": "done"})
@@ -165,7 +165,7 @@ def test_a_report_just_after_the_operator_unarchived_is_accepted(client: TestCli
 
 
 def test_a_report_on_an_archived_task_is_still_refused(client: TestClient, data_root: Path) -> None:
-    _set_archived(data_root, TASK, "2026-11-26T10:00:00")
+    set_archived(data_root, TASK, "2026-11-26T10:00:00")
     client.app.state.store.rebuild()
     before = tree(data_root)
     r = client.post(f"/api/tasks/{TASK}/report", json={"agent_id": AG, "summary": "done"})

@@ -7,7 +7,7 @@ import { toast } from 'sonner'
 import { fail } from '../../lib/getJson'
 import { Button } from '../../components/primitives/Button'
 import { Confirm } from '../../components/Confirm'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { Modal } from '../../components/Modal'
 import {
   ALL_RULES, useIntegrate, useIntegrateTargets, useIntegrations, useSets, useSyncAllRules,

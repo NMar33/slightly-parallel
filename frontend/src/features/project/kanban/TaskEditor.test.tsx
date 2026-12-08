@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import '@testing-library/jest-dom/vitest'
 
 import { TaskAddModal } from './TaskEditor'
+import { askToTrack, useAsk } from '../../../lib/timer'
 import type { TaskRow } from './model'
 
 function json(status: number, body: unknown) {
@@ -22,6 +23,26 @@ function renderEditor(task: TaskRow) {
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); localStorage.clear() })
 
 describe('TaskAddModal', () => {
+  it('offers tracking inside the task dialog alongside its status controls', async () => {
+    const task = { id: 'tk_reminder', title: 'Check the draft', status: 'todo', project: 'p' } as TaskRow
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/time/auto') return json(200, { modes: {}, default_mode: 'remind' })
+      if (url === '/api/time/running') return json(200, { running: [] })
+      return json(200, {})
+    }))
+    askToTrack({ project: 'p', title: 'Earlier terminal' })
+    const globalAsk = renderHook(useAsk)
+    expect(globalAsk.result.current?.title).toBe('Earlier terminal')
+    renderEditor(task)
+    const dialog = within(screen.getByRole('dialog'))
+    const reminder = await dialog.findByRole('status', { name: 'Track time' })
+    expect(globalAsk.result.current).toBeNull()
+    expect(reminder).toHaveTextContent(task.title!)
+    const done = dialog.getByRole('radio', { name: 'Done' })
+    fireEvent.click(done)
+    expect(done).toBeChecked()
+  })
+
   it('keeps the description read-only until its initial read arrives', async () => {
     const task = { id: 'tk_loading', title: 'Original title', status: 'todo', project: 'p' } as TaskRow
     let finishRead!: (response: Response) => void
@@ -300,7 +321,7 @@ describe('what a save sends', () => {
     const task = { id: 'tk_plain_move', title: 'Review this', status: 'review', project: 'p',
       agent_done_by: 'cc-a' } as TaskRow
     const posts = open(task, [])
-    fireEvent.click(screen.getByRole('button', { name: 'Doing' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Doing' }))
     expect(screen.queryByRole('dialog', { name: 'Send back' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /^Save/ }))
     await waitFor(() => expect(posts).toEqual([{
@@ -323,8 +344,8 @@ describe('what a save sends', () => {
   it('a task with no priority shows none and keeps none', async () => {
     const task = { id: 'tk_4', title: 'Plain', status: 'todo', project: 'p', priority: '' } as unknown as TaskRow
     open(task, [])
-    const select = await screen.findByLabelText('Priority') as HTMLSelectElement
-    expect(select.value).toBe('')
+    const group = await screen.findByRole('radiogroup', { name: 'Priority' })
+    expect(within(group).getByRole('radio', { name: 'none' })).toBeChecked()
   })
 })
 

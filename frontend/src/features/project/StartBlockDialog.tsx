@@ -8,7 +8,7 @@ import { Confirm } from '../../components/Confirm'
 import { Modal } from '../../components/Modal'
 import { Button } from '../../components/primitives'
 import { nowStamp, OPERATOR_ACTOR } from './types'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { t, tn, locale } from '../../i18n/scope/project'
 
 /**

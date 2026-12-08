@@ -9,7 +9,7 @@ import { CheckCircle2, CircleAlert, CircleX, Trash2, Unplug } from 'lucide-react
 import { CopyButton } from '../../components/CopyButton'
 import { Modal } from '../../components/Modal'
 import { Badge, Button, Input } from '../../components/primitives'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { TOOL_KEYS, TOOL_NAMES, type IntegrateResult, type Integration, type ToolKey } from './data'
 import { IMPORTABLE, ImportSessions } from '../capture/ImportSessions'
 import { t, tn } from '../../i18n/scope/system'

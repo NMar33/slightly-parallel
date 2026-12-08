@@ -25,7 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from . import capturewatch, chatstore
+from . import capturewatch, chatstore, usagecheckpoint
 from .db import ViewStore
 from .file_safety import acquire_flock, atomic_write, atomic_write_json, lock_path, replace_file
 from .hookshared import (
@@ -360,8 +360,15 @@ def _publish_existing_folder(staged: Path, folder: Path) -> str:
         # replaced by a directory rename. Keep it and publish meta last.
         for name in ("usage.jsonl", "chat.md", "meta.json"):
             path = staged / name
-            if path.exists():
-                replace_file(path, folder / name)
+            if not path.exists():
+                continue
+            target = folder / name
+            if name == "usage.jsonl":
+                with acquire_flock(lock_path(target), mode="a"):
+                    usagecheckpoint.discard(target)
+                    replace_file(path, target)
+            else:
+                replace_file(path, target)
     return ""
 
 

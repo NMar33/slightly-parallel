@@ -16,7 +16,8 @@ import { readLadder, useMilestoneWrites, useMilestones, type StepRead, useProjec
 import { Distance, ProofLine, ReasonLine, StepProgress, TaskLine, TemplateOffer } from '../features/milestones/parts'
 import { TaskAddModal } from '../features/project/kanban/TaskWindow'
 import type { TaskRow } from '../features/project/kanban/model'
-import { FIELD, LABEL, PillGroup } from '../features/promptlib/taskstyle'
+import { FIELD, LABEL } from '../components/ui'
+import { PillGroup } from '../components/PillGroup'
 import { t, tn } from '../i18n/scope/pages'
 import { letter } from '../lib/typing'
 

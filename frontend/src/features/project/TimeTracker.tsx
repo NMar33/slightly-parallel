@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { TH } from '../../components/ui'
+import { TH, LABEL } from '../../components/ui'
 import { StatTile, StatTiles } from '../../components/StatTile'
 import { getJson, postJson, refused } from '../../lib/getJson'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -9,7 +9,6 @@ import { Button, toast } from '../../components/primitives'
 import { ErrorBanner, LoadingSkeleton } from '../../components/states'
 import { OPERATOR_ACTOR } from './types'
 import { PunchDeck } from './PunchDeck'
-import { LABEL } from '../promptlib/taskstyle'
 
 /**
  * TimeTracker — the Broadsheet: numbers first.

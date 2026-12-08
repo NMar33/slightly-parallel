@@ -218,7 +218,7 @@ def context_window(lib: Any, data_root: Path, folder: Path, turns: dict[int, dic
 def _window(lib: Any, data_root: Path, cu: dict[str, Any], units: dict[str, Any] | None,
             ref: datetime) -> tuple[str, float] | None:
     """(the open 5-hour window's reset, percent of it this chat used)."""
-    got = (lib.limits(data_root, ref) or {}).get("claude-code") or {}
+    got = (lib.limits(data_root, ref, for_hook=True) or {}).get("claude-code") or {}
     five = got.get("five_hour") or {}
     resets = lib._moment(five.get("resets_at"))
     if resets is None or five.get("expired") or resets <= ref:

@@ -21,7 +21,7 @@ from .entities import ENTITIES
 from .entitylib import project_codes
 from .file_safety import FileSafetyError, acquire_flock, atomic_write_json, lock_path, read_with_windows_retry
 from .hookshared import standalone_operator_tag
-from .sessions import Turn, _operator_text, is_helper, parse_turns
+from .sessions import Turn, operator_text, is_helper, parse_turns
 from .taskevents import append_prepared_history
 
 STATE = "sudo.json"
@@ -93,7 +93,7 @@ def _read_captured_turns(path: Path, meta_path: Path, chat: Chat) -> tuple[list[
         if start < 1:
             return [], {}
         turns = [turn for turn in parse_turns(path)
-                 if turn.number >= start and turn.session_ref == chat.session_ref and _operator_text(turn).strip()]
+                 if turn.number >= start and turn.session_ref == chat.session_ref and operator_text(turn).strip()]
         return turns, meta
     except (OSError, ValueError, TypeError):
         return [], {}
@@ -107,7 +107,7 @@ def _turns(store: ViewStore, chat: Chat) -> list[Turn]:
 def _matches(turn: Turn, tag: str) -> bool:
     # Approval is a command on its own. A quote, explanation or pasted
     # transcript containing the word cannot approve a write.
-    return standalone_operator_tag(_operator_text(turn), tag)
+    return standalone_operator_tag(operator_text(turn), tag)
 
 
 def _summary(changes: list[sudoplan.Change]) -> list[dict]:

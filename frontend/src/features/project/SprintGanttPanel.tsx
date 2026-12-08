@@ -11,7 +11,7 @@ import { sprintsTimelineQuery, type SpanTask, type TimelineSprint } from './spri
 import { agentLabel } from '../../utils/agentLabel'
 import { AgentDrillById } from './AgentDrill'
 import { EmptyState, LoadingSkeleton } from '../../components/states'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { t, tn } from '../../i18n/scope/project'
 
 /**

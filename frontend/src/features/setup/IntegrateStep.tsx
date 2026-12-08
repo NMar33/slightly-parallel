@@ -10,7 +10,7 @@ import { toast } from 'sonner'
 
 import { Button, Input } from '../../components/primitives'
 import { postJson } from '../../lib/getJson'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { postIgnore, postIntegrate, SETUP_INFO_KEY, type HeldChat, type IntegrateResult, type Integration, type SetupInfo, type ToolKey } from './data'
 import { AdapterBadge, Checkbox, ConfirmDialog, Field, IntegrationRow, ResultPanel, StepCard } from './parts'
 import { IntegrateComputer } from './Computer'

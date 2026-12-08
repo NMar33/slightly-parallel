@@ -3,29 +3,8 @@ import { toast } from 'sonner'
 
 import { useLibraryWrites, type Rating, type Scales } from './data'
 import { PillGroup } from '../../components/PillGroup'
-import { LABEL } from '../../components/ui'
+import { FIELD, LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/system'
-
-/**
- * The prompt page in the task window's language.
- *
- * The task modal is the one editing surface the operator uses every day, so
- * its idiom is the house style for editing anything: a label in small
- * uppercase mono above a mono input on an elevated ground; enumerated fields
- * as a radiogroup of pills, brand-coloured when chosen, click again to
- * clear; tags as one comma-separated field. The prompt page had grown its
- * own idiom for the same jobs — chip editors, key/value widgets, coloured
- * steps — and two idioms for one job is one too many. These are the task
- * window's parts, rebuilt here rather than imported, because that file is
- * four and a half thousand lines and exports none of them.
- */
-
-// The shared label, and the shared value row, under the names this page's
-// importers already use.
-export { LABEL } from '../../components/ui'
-export { PillGroup } from '../../components/PillGroup'
-export const FIELD =
-  'bg-elevated text-primary border border-border-default rounded-input px-8 py-4 text-12 font-mono'
 
 // ---------------------------------------------------------------------------
 // The assessment of a run, as pill groups; and as chips when not editing
@@ -61,7 +40,7 @@ const HINTS: Record<string, string> = {
 }
 
 /** The judgement as the task card would show its value chips: small, mono, tinted only when it matters. */
-export function RunChips({ rating }: { rating: Rating | null }) {
+export function RunChips({ rating }: { rating: Partial<Rating> | null }) {
   if (!rating) return <span className="text-10 font-mono text-tertiary">{t('unrated')}</span>
   const good = (s: string) => s === 'one-shot' || s === 'better' || s === 'none'
   const bad = (s: string) => s === 'below' || s === 'serious' || s === 'lot'

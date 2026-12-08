@@ -1,0 +1,153 @@
+"""Disposable checkpoints for the short-lived Stop process's append-only logs."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import tempfile
+import zlib
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any, BinaryIO, ContextManager
+
+MIN_CHECKPOINT_SIZE = 256 * 1024
+REFRESH_BYTES = 128 * 1024
+ANCHOR_BYTES = 256
+FORMAT = 2
+
+
+class Replay(ValueError):
+    """A change within the indexed prefix requires running the full parser."""
+
+
+def _stamp(stat: os.stat_result) -> list[int]:
+    return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+
+def _anchor(source: BinaryIO, offset: int) -> str:
+    digest = hashlib.sha256()
+    for start in (0, offset // 2, max(0, offset - ANCHOR_BYTES)):
+        source.seek(start)
+        digest.update(source.read(min(offset - start, ANCHOR_BYTES)))
+    return digest.hexdigest()
+
+
+def _write(path: Path, data: bytes) -> None:
+    fd, name = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as target:
+            target.write(data)
+        os.replace(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _lineage_path(path: Path) -> Path:
+    return path.with_name("." + path.name + ".append-lineage")
+
+
+def _index_path(path: Path) -> Path:
+    return path.with_name("." + path.name + ".stop-index")
+
+
+def has_sidecar(path: Path, *, include_pending: bool = False) -> bool:
+    for sidecar in (_index_path(path), _lineage_path(path)):
+        if sidecar.exists() or (include_pending and next(path.parent.glob(sidecar.name + ".*"), None) is not None):
+            return True
+    return False
+
+
+def discard(path: Path) -> None:
+    """Clear materialized data before replacing the source, under its lock."""
+    for sidecar in (_index_path(path), _lineage_path(path)):
+        sidecar.unlink(missing_ok=True)
+        for pending in path.parent.glob(sidecar.name + ".*"):
+            pending.unlink(missing_ok=True)
+
+
+def _lineage(path: Path, stamp: list[int]) -> str:
+    marker = _lineage_path(path)
+    if marker.is_symlink():
+        return ""
+    try:
+        saved = json.loads(marker.read_bytes())
+        run = saved.get("run")
+        return run if saved.get("stamp") == stamp and isinstance(run, str) else ""
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
+def before_append(path: Path, size: int) -> tuple[str, int, int] | None:
+    """Stamp only appends to these journals, with the writer's lock held."""
+    try:
+        stamp = _stamp(path.stat())
+        if stamp[2] + size >= MIN_CHECKPOINT_SIZE and not path.is_symlink():
+            return _lineage(path, stamp) or os.urandom(16).hex(), stamp[0], stamp[1]
+    except OSError:
+        pass
+    return None
+
+
+def after_append(path: Path, previous: tuple[str, int, int] | None) -> None:
+    if previous is not None:
+        try:
+            run, device, inode = previous
+            stamp = _stamp(path.stat())
+            if stamp[:2] == [device, inode]:
+                data = json.dumps({"stamp": stamp, "run": run}).encode()
+                _write(_lineage_path(path), data)
+        except OSError:
+            pass  # A missing or stale marker asks the reader to replay.
+
+
+def project(path: Path, key: str, replay: Callable[[dict[str, Any] | None, bytes], Any],
+            save: Callable[[Any], dict[str, Any]], lock: Callable[[Path], ContextManager[bool]]) -> Any:
+    """Resume from a snapshot of complete lines, or build one from the source.
+
+    Checkpoints are optional. Replacements and truncations invalidate them;
+    journal writers append or publish a replacement with a different inode.
+    """
+    checkpoint = _index_path(path)
+    with path.open("rb") as source:
+        before = _stamp(os.fstat(source.fileno()))
+        size = before[2]
+        if size < MIN_CHECKPOINT_SIZE or path.is_symlink():
+            return replay(None, source.read())
+        run = _lineage(path, before)
+        try:
+            packed = json.loads(zlib.decompress(checkpoint.read_bytes())) if not checkpoint.is_symlink() else {}
+            old = packed["stamp"]
+            appended = (run and run == packed.get("run") and 0 <= old[2] < size
+                        and packed["anchor"] == _anchor(source, old[2]))
+            if (packed["format"] != FORMAT or packed["key"] != key or old[:2] != before[:2] or
+                    not (old == before or appended)):
+                raise Replay
+            source.seek(old[2])
+            tail = source.read(size - old[2])
+            saved = packed["state"]
+            if not isinstance(saved, dict) or not saved or (tail and not tail.endswith(b"\n")):
+                raise Replay
+            value = replay(saved, tail)
+            # Reuse the base while the tail is small. Writing a new index on
+            # every reply costs more than replaying this bounded tail.
+            if len(tail) < REFRESH_BYTES and before == _stamp(path.stat()):
+                return value
+        except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError, zlib.error):
+            source.seek(0)
+            data = source.read(size)
+            value = replay(None, data)
+            if not data.endswith(b"\n"):
+                return value
+        if before != _stamp(path.stat()):
+            raise Replay("journal changed while it was being read")
+        snapshot = {"format": FORMAT, "stamp": before, "anchor": _anchor(source, size), "run": run,
+                    "key": key, "state": save(value)}
+        try:
+            data = zlib.compress(json.dumps(snapshot, separators=(",", ":")).encode(), level=1)
+            with lock(path) as held:
+                if held and before == _stamp(path.stat()):
+                    _write(checkpoint, data)
+        except OSError:
+            pass  # Stop still returns the correct projection on read-only disks.
+        return value

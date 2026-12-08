@@ -6,7 +6,7 @@ import { useTerminalActions } from '../../lib/terminal'
 import { getJson, postJson } from '../../lib/getJson'
 import { TerminalPage } from '../terminal/Deck'
 import { OPERATOR_ACTOR, nowStamp } from './types'
-import { FIELD, LABEL } from '../promptlib/taskstyle'
+import { FIELD, LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/project'
 
 import { rich } from '../../i18n/rich'

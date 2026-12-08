@@ -1,6 +1,6 @@
 import { type ReactNode } from 'react'
 
-import { LABEL } from '../features/promptlib/taskstyle'
+import { LABEL } from './ui'
 
 /**
  * A long page read with a contents rail — the idiom /decisions and the

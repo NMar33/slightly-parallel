@@ -4,8 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import time
+from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
+
+from pydantic import BaseModel, BeforeValidator
 
 from ..csvio import append_if_absent, read_rows, rewrite_rows
 from ..db import ViewStore
@@ -121,19 +124,54 @@ def _link_refusal(rows: list[dict], a: str, b: str, kind: str, store: ViewStore)
     return None
 
 
+# These endpoints historically accept any JSON object and coerce individual
+# fields. Keep the wire schema in the dependencies and name the fields here.
+_LinkText = Annotated[str, BeforeValidator(lambda value: str(value or ""))]
+
+
+class LinkActor(BaseModel):
+    actor: object = None
+    agent_id: object = None
+
+    def writer(self) -> str:
+        return identity_of({"actor": self.actor, "agent_id": self.agent_id}) or _DEFAULT_ACTOR
+
+
+class CreateLink(LinkActor):
+    to: _LinkText = ""
+    kind: _LinkText = ""
+
+
+class UpdateLink(LinkActor):
+    kind: _LinkText = ""
+    reverse: Annotated[bool, BeforeValidator(bool)] = False
+
+
+def _create_link_body(body: dict = Body(...)) -> CreateLink:
+    return CreateLink.model_validate(body)
+
+
+def _update_link_body(body: dict = Body(default={})) -> UpdateLink:
+    return UpdateLink.model_validate(body)
+
+
+def _delete_link_body(body: dict = Body(default={})) -> LinkActor:
+    return LinkActor.model_validate(body)
+
+
 @router.post("/api/tasks/{task_id}/link", status_code=201)
 def tasks_link(
     task_id: str,
     response: Response,
-    body: dict = Body(...),
+    body: Annotated[CreateLink, Depends(_create_link_body)],
     store: ViewStore = Depends(get_store),
 ) -> dict:
     """``{to, kind, actor?}`` — kind ∈ blocks | relates | parent. From the
     caller's side: A blocks B, A relates B, A is parent of B. Idempotent on
     (from, to, kind); a `relates` link is stored once whichever end asks."""
-    to = str(body.get("to") or "").strip()
-    kind = str(body.get("kind") or "").strip()
-    actor = identity_of(body) or _DEFAULT_ACTOR
+    to = body.to.strip()
+    kind = body.kind.strip()
+    actor = body.writer()
     if not to or to == task_id:
         raise HTTPException(status_code=422, detail="to must be another task id")
     if kind not in TASK_LINK_KINDS:
@@ -174,7 +212,7 @@ def tasks_link(
 @router.post("/api/tasks/links/{link_id}/update")
 def tasks_link_update(
     link_id: str,
-    body: dict = Body(default={}),
+    body: Annotated[UpdateLink, Depends(_update_link_body)],
     store: ViewStore = Depends(get_store),
 ) -> dict:
     """``{kind?, reverse?, actor?}`` — change a link's kind, or turn it
@@ -190,11 +228,11 @@ def tasks_link_update(
         cur = next((r for r in rows if r.get("id") == link_id), None)
         if cur is None:
             return False
-        kind = str(body.get("kind") or cur["kind"]).strip()
+        kind = (body.kind or cur["kind"]).strip()
         if kind not in TASK_LINK_KINDS:
             raise HTTPException(status_code=422, detail=f"kind must be one of {', '.join(TASK_LINK_KINDS)}")
         a, b = cur["from_id"], cur["to_id"]
-        if body.get("reverse"):
+        if body.reverse:
             a, b = b, a
         if kind == "relates" and b < a:
             a, b = b, a
@@ -221,7 +259,7 @@ def tasks_link_update(
         raise not_found("link", link_id)
     if not out["changed"]:
         return {"link": out["link"], "changed": False}
-    actor = identity_of(body) or _DEFAULT_ACTOR
+    actor = body.writer()
     for tid in out["ends"]:
         _append_events(store, tid, actor, [("link", out["was"], out["now"])])
     store.rebuild()
@@ -231,7 +269,7 @@ def tasks_link_update(
 @router.post("/api/tasks/links/{link_id}/delete")
 def tasks_unlink(
     link_id: str,
-    body: dict = Body(default={}),
+    body: Annotated[LinkActor, Depends(_delete_link_body)],
     store: ViewStore = Depends(get_store),
 ) -> dict:
     csv_path = store.data_root / "task_links.csv"
@@ -250,7 +288,7 @@ def tasks_unlink(
     rewrite_rows(csv_path, TASK_LINK_COLUMNS, mutate)
     if not removed:
         raise not_found("link", link_id)
-    actor = identity_of(body) or _DEFAULT_ACTOR
+    actor = body.writer()
     r = removed[0]
     _append_events(store, r["from_id"], actor, [("link", f"{r['kind']} → {r['to_id']}", "")])
     _append_events(store, r["to_id"], actor, [("link", f"{r['kind']} ← {r['from_id']}", "")])

@@ -230,9 +230,10 @@ def notes_delete(note_id: str, store: ViewStore = Depends(get_store)) -> dict:
     def fn(rows, r):
         rows.remove(r)
         return True
-    _rewrite_note(store, note_id, fn)
-    from .story_release import drop_note_images
-    drop_note_images(store, note_id)
+    from .story_release import drop_note_images, guard_note_delete
+    with guard_note_delete(store, note_id):
+        _rewrite_note(store, note_id, fn)
+        drop_note_images(store, note_id)
     # Items pointing at the note lose their reference but keep their place.
     items_csv = store.data_root / "doc_items.csv"
     if items_csv.exists():

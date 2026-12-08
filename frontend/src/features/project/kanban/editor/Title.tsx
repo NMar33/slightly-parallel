@@ -6,7 +6,7 @@
 
 import type { RefObject } from 'react'
 import { Button } from '../../../../components/primitives'
-import { LABEL } from '../../../promptlib/taskstyle'
+import { LABEL } from '../../../../components/ui'
 import { t } from '../../../../i18n/scope/project'
 
 export function TitleField({ titleRef, title, setTitle, readOnly, onSave, showDraft, draftRestored, onDiscardDraft }: {

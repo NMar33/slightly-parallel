@@ -6,6 +6,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import time
+import zlib
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -13,7 +15,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import app_settings, mcp, usagelib, usagewarn
+from backend import app_settings, hookshared, mcp, usagelib, usagewarn
 from tests.conftest import make_chat
 
 AGENT = "cc-usage001"
@@ -180,6 +182,159 @@ def test_stop_reads_limit_history_only_when_needed(tmp_path: Path, monkeypatch: 
     line, _ = usagelib.hook_turn(folder, tmp_path, 3, with_line=True)
     assert line is not None and line["line"].endswith("· 5-hour 82%")
     assert loads == [tmp_path]
+
+
+def test_stop_indexes_append_and_replays_a_late_usage_correction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = _chat(tmp_path, [_rec(1, T0, "first", cache=350_000)])
+    path = folder / "usage.jsonl"
+    monkeypatch.setattr(usagelib.usagecheckpoint, "MIN_CHECKPOINT_SIZE", 1)
+    monkeypatch.setattr(hookshared, "_usage_checkpoint", lambda: usagelib.usagecheckpoint)
+    original = usagelib._parse_usage
+    projected = []
+
+    def capture_parse(data, **kwargs):
+        if kwargs.get("checkpoint") is not None:
+            projected.append(len(data))
+        return original(data, **kwargs)
+
+    def appended(rec):
+        data = json.dumps(rec) + "\n"
+        hookshared.append_locked(path, data)
+        usagelib._usage.clear()
+        projected.clear()
+        return len(data.encode())
+
+    monkeypatch.setattr(usagelib, "_parse_usage", capture_parse)
+    appended(_rec(2, T0 + timedelta(minutes=5), "second", cache=100_000))
+    first, _ = usagelib.hook_turn(folder, tmp_path, 2, with_line=True)
+    assert first == usagelib.turns_in(folder, tmp_path)[2]
+    assert projected == [path.stat().st_size]
+
+    checkpoint = path.with_name(".usage.jsonl.stop-index")
+    wrong = json.loads(zlib.decompress(checkpoint.read_bytes()))
+    for state in ({**wrong["state"], "turns": []}, {}):
+        checkpoint.write_bytes(zlib.compress(json.dumps({**wrong, "state": state}).encode()))
+        usagelib._usage.clear()
+        projected.clear()
+        recovered, _ = usagelib.hook_turn(folder, tmp_path, 2, with_line=True)
+        assert recovered == first and projected == [path.stat().st_size]
+
+    delta = appended(_rec(3, T0 + timedelta(minutes=6), "third", cache=150_000))
+    next_turn, usage = usagelib.hook_turn(folder, tmp_path, 3, with_line=True)
+    assert next_turn == usagelib.turns_in(folder, tmp_path)[3]
+    assert usage["turns"][1]["last"]["cache"] == 350_000
+    assert projected == [delta]
+
+    correction = appended(_rec(1, T0, "first", cache=60_000, output=800))
+    corrected, usage = usagelib.hook_turn(folder, tmp_path, 3, with_line=True)
+    assert corrected == usagelib.turns_in(folder, tmp_path)[3]
+    assert usage["turns"][1]["last"]["cache"] == 60_000
+    assert projected == [delta + correction, path.stat().st_size]
+
+    body = path.read_text(encoding="utf-8").replace("60000", "90000")
+    path.write_text(body + json.dumps(_rec(4, T0, "added")) + "\n", encoding="utf-8")
+    usagelib._usage.clear()
+    projected.clear()
+    _, rewritten = usagelib.hook_turn(folder, tmp_path, 4)
+    assert rewritten["turns"][1]["last"]["cache"] == 90_000
+    assert projected == [path.stat().st_size]
+
+    replacement = path.with_suffix(".replaced")
+    _write(replacement, [_rec(3, T0 + timedelta(minutes=6), "current", cache=20_000)])
+    replacement.replace(path)
+    usagelib._usage.clear()
+    projected.clear()
+    _, rotated = usagelib.hook_turn(folder, tmp_path, 3)
+    assert list(rotated["turns"]) == [3] and projected == [path.stat().st_size]
+
+
+def test_stop_falls_back_after_a_usage_append_without_the_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = _chat(tmp_path, [_rec(1, T0, "first")])
+    path = folder / "usage.jsonl"
+    journal = usagelib.usagecheckpoint
+    monkeypatch.setattr(journal, "MIN_CHECKPOINT_SIZE", 1)
+    monkeypatch.setattr(hookshared, "_usage_checkpoint", lambda: journal)
+    hookshared.usage_append(path, [_rec(2, T0, "confirmed")])
+    marker = path.with_name(".usage.jsonl.append-lineage")
+    before = marker.read_bytes()
+    usagelib.hook_turn(folder, tmp_path, 2)
+
+    with monkeypatch.context() as busy:
+        busy.setattr(hookshared, "locked", lambda path: nullcontext(False))
+        assert hookshared.usage_append(path, [_rec(3, T0, "unconfirmed")])
+
+    current, usage = usagelib.hook_turn(folder, tmp_path, 3)
+    assert current is not None and list(usage["turns"]) == [1, 2, 3]
+    assert marker.read_bytes() == before
+
+
+def test_stop_indexes_limits_and_preserves_late_readings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def reading(minutes, pct, session="one"):
+        return {"tool": "claude-code", "at": (T0 + timedelta(minutes=minutes)).isoformat(), "session": session,
+                "five_hour": {"used": pct, "resets_at": (T0 + timedelta(hours=4)).isoformat()}}
+
+    path = tmp_path / ".usage" / "limits.jsonl"
+    _write(path, [reading(0, 59), reading(2, 72)])
+    monkeypatch.setattr(usagelib.usagecheckpoint, "MIN_CHECKPOINT_SIZE", 1)
+    monkeypatch.setattr(hookshared, "_usage_checkpoint", lambda: usagelib.usagecheckpoint)
+    hookshared.append_locked(path, json.dumps(reading(1, 45, "other")) + "\n")
+    ref = T0 + timedelta(minutes=3)
+    want = usagelib.limits(tmp_path, ref)
+    assert usagelib.limits(tmp_path, ref, for_hook=True) == want
+    checkpoint = path.with_name(".limits.jsonl.stop-index")
+    wrong = json.loads(zlib.decompress(checkpoint.read_bytes()))
+    for state in ({**wrong["state"], "rows": []}, {}):
+        checkpoint.write_bytes(zlib.compress(json.dumps({**wrong, "state": state}).encode()))
+        usagelib._hook_limits.clear()
+        assert usagelib.limits(tmp_path, ref, for_hook=True) == want
+    original = usagelib._Limits.feed
+    sizes = []
+
+    def observe(self, chunk):
+        sizes.append(len(chunk))
+        original(self, chunk)
+
+    monkeypatch.setattr(usagelib._Limits, "feed", observe)
+    delta = (json.dumps(reading(1, 30, "one")) + "\n").encode()
+    hookshared.append_locked(path, delta.decode())
+    usagelib._hook_limits.clear()
+    indexed = usagelib._hook_limits_of(tmp_path)
+    assert sizes == [len(delta)]
+    assert usagelib.limits(tmp_path, ref, for_hook=True) == usagelib.limits(tmp_path, ref)
+    full = usagelib._limits_of(tmp_path)
+    for minute in range(4):
+        at = (T0 + timedelta(minutes=minute)).isoformat()
+        assert usagelib._limit_at(indexed, "claude-code", at) == usagelib._limit_at(full, "claude-code", at)
+
+
+def test_trimming_limits_removes_the_stop_index_before_replacing_history(tmp_path: Path,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+    path = tmp_path / ".usage" / "limits.jsonl"
+    old = {"tool": "claude-code", "at": T0.isoformat(), "session": "old-session-marker"}
+    latest = {"tool": "claude-code", "at": (T0 + timedelta(minutes=1)).isoformat(), "session": "new"}
+    _write(path, [old, latest])
+    journal = usagelib.usagecheckpoint
+    monkeypatch.setattr(journal, "MIN_CHECKPOINT_SIZE", 1)
+    monkeypatch.setattr(hookshared, "_usage_checkpoint", lambda: journal)
+    hookshared.append_locked(path, json.dumps(latest) + "\n")
+    usagelib._hook_limits_of(tmp_path)
+    checkpoint, marker = path.parent / ".limits.jsonl.stop-index", path.parent / ".limits.jsonl.append-lineage"
+    pending = checkpoint.with_name(checkpoint.name + ".abandoned")
+    pending.write_bytes(checkpoint.read_bytes())
+    assert marker.exists() and b"old-session-marker" in zlib.decompress(checkpoint.read_bytes())
+    record = json.dumps(latest) + "\n"
+    monkeypatch.setattr(hookshared, "limits_history_sizes", lambda root: (path.stat().st_size, len(record)))
+
+    with hookshared.locked(path):
+        hookshared._append_limits_reading(path, record)
+
+    assert path.read_text(encoding="utf-8") == record
+    assert not (checkpoint.exists() or marker.exists() or pending.exists())
+
+    pending.write_text("old-session-marker", encoding="utf-8")
+    path.unlink()
+    usagelib._hook_limits_of(tmp_path)
+    assert not pending.exists()
 
 
 def test_claude_codes_own_miss_cause_wins_within_two_minutes(tmp_path: Path) -> None:

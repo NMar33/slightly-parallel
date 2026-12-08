@@ -23,6 +23,24 @@ pytestmark = pytest.mark.skipif(os.environ.get("SP_REAL_INTERACTIVE") != "1",
                                 reason="the pinned interactive CLI CI job owns this check")
 
 
+@pytest.fixture(autouse=True)
+def prepared_opencode_sdk(cli: str, monkeypatch) -> Path | None:
+    """Setup installs the pinned SDK before these offline CLI tests run."""
+    if cli not in {"opencode", "opencode-run"}:
+        return None
+    seed = os.environ.get("SP_OPENCODE_SDK_SEED")
+    if not seed or not Path(seed).is_dir():
+        pytest.skip("offline OpenCode test needs a prepared SDK directory in SP_OPENCODE_SDK_SEED")
+    monkeypatch.syspath_prepend(str(REPO / "scripts" / "fresh_user"))
+    from agents import OpenCodeSDKError, tools, validate_opencode_sdk
+
+    try:
+        validate_opencode_sdk(Path(seed), tools()["opencode"].version())
+    except OpenCodeSDKError as exc:
+        pytest.skip(f"offline OpenCode test needs a prepared SP_OPENCODE_SDK_SEED: {exc}")
+    return Path(seed)
+
+
 def _serve(stack, server):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -32,7 +50,7 @@ def _serve(stack, server):
 
 
 @pytest.mark.parametrize("cli", ["claude-code", "codex", "opencode", "opencode-run"])
-def test_interactive_cli_captures_turns_and_board_commands(cli, monkeypatch, tmp_path):
+def test_interactive_cli_captures_turns_and_board_commands(cli, prepared_opencode_sdk, monkeypatch, tmp_path):
     for folder in (REPO / "scripts" / "ci", REPO / "scripts" / "fresh_user"):
         monkeypatch.syspath_prepend(str(folder))
     import stub_agent_turn as plan
@@ -92,7 +110,7 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, monkeypatch, tmp
                                                 "write_claude_statusline": False})
         env = space.env()
         env.update(HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9", ALL_PROXY="http://127.0.0.1:9",
-                   NO_PROXY="127.0.0.1,localhost,registry.npmjs.org")
+                   NO_PROXY="127.0.0.1,localhost")
         args = [binary]
         if cli == "codex":
             codex_config.parent.mkdir(exist_ok=True)
@@ -121,8 +139,7 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, monkeypatch, tmp
             args += ["--session-id", tool.session, "--mcp-config", ".mcp.json", "--permission-mode", "default",
                      "--allowedTools", "mcp__slightly-parallel"]
         else:
-            sdk_seed = os.environ.get("SP_OPENCODE_SDK_SEED")
-            tool.prepare_interactive(space, space.sample, env, sdk_seed=Path(sdk_seed) if sdk_seed else None)
+            tool.prepare_interactive(space, space.sample, env, sdk_seed=prepared_opencode_sdk)
             if not headless:
                 version = skilllib.read_version(app.state.store, skilllib.builtin_id("write-a-task"))
                 assert version is not None, "the shipped write-a-task skill was not seeded"

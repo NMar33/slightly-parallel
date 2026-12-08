@@ -16,7 +16,7 @@ import { TaskTablePage } from '../tasktable/TaskTable'
 import { ProjectAnalytics } from '../analytics/PipelineNext'
 import { Days } from './taskVizProduct'
 import { TaskAddModal } from './kanban/TaskWindow'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/project'
 
 /**

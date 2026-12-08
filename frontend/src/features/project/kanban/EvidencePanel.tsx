@@ -14,7 +14,7 @@ import {
   EVIDENCE_PROMPTS_KEY, useEvidencePrompts,
   type EvidencePrompt as Prompt, type EvidencePromptStore as PromptStore,
 } from './boardData'
-import { LABEL } from '../../promptlib/taskstyle'
+import { LABEL } from '../../../components/ui'
 import {
   ChangeItem, FilesItem, ItemCard, MissingFiles, UnattributedFiles, summarise,
   type EvidenceItem, type WorkFile,

@@ -270,12 +270,26 @@ def _open_store(root: Path) -> ViewStore:
     the first answer, as before. Never from disk for the repository's
     fixtures."""
     from . import disk_catalogue
+    from .storage_sync import StorageSync
 
+    storage = StorageSync(root)
     store = ViewStore(data_root=root, build=False)
-    if root.resolve() != FIXTURES.resolve() and disk_catalogue.load(store):
+    store.storage_sync = storage
+    from .routers.evidence import resume_evidence_writes
+    from .routers.story_release import resume_story_writes
+
+    recovered = False
+    if root.resolve() != FIXTURES.resolve():
+        recovered_evidence = resume_evidence_writes(store)
+        recovered_story = resume_story_writes(store)
+        recovered = recovered_evidence or recovered_story
+    if not recovered and root.resolve() != FIXTURES.resolve() and disk_catalogue.load(store):
         disk_catalogue.warm_in_background(store)
     else:
         store.rebuild()
+    if root.resolve() != FIXTURES.resolve():
+        from .project_admin import resume_published_deletes
+        resume_published_deletes(store)
     return store
 
 
@@ -421,6 +435,14 @@ async def _full_walk_loop(app: FastAPI) -> None:
         store = app.state.store
         try:
             if store.full_walk_due():
+                from .project_admin import resume_published_deletes
+                await asyncio.to_thread(resume_published_deletes, store)
+                if store.storage_sync is not None:
+                    await asyncio.to_thread(store.storage_sync.refresh)
+                from .routers.evidence import resume_evidence_writes
+                from .routers.story_release import resume_story_writes
+                await asyncio.to_thread(resume_evidence_writes, store)
+                await asyncio.to_thread(resume_story_writes, store)
                 await asyncio.to_thread(store.rebuild)
         except Exception:
             log.exception("full walk of the data root failed")
@@ -1368,6 +1390,503 @@ class _ProfiledApp(FastAPI):
         return request_profile.RequestProfile(super().build_middleware_stack(), owner=self)
 
 
+def _register_exception_handlers(app: FastAPI) -> None:
+    @app.exception_handler(ValueError)
+    def _bad_value(request: Request, exc: ValueError) -> JSONResponse:
+        """A ``ValueError`` is the caller's mistake, not a server fault.
+
+        Eighteen routers already catch one and answer 422 with its own
+        sentence. The ones that do not — a date parser deep in a helper, a
+        validator in a library — handed it to the catch-all below, and a
+        malformed date came back as an opaque ``error_id`` and a 500. This
+        handler is the floor under all of them: the same 422 and the same
+        ``detail`` key, so nothing a library raises is ever a 500 again.
+        A router that wants a different status still catches it itself.
+        """
+        log.info(
+            "invalid value: %s %s: %s", request.method, request.url.path, exc,
+            extra={"method": request.method, "path": request.url.path,
+                   "status": 422, "client": request.client.host if request.client else None},
+        )
+        return refusal_response(str(exc) or f"invalid value in {request.method} {request.url.path}", 422)
+
+    @app.exception_handler(msgledger.LedgerDamaged)
+    @app.exception_handler(DamagedFile)
+    def _damaged(request: Request, exc: DamagedFile | msgledger.LedgerDamaged) -> JSONResponse:
+        log.warning("refused: %s", exc, extra={"method": request.method, "path": request.url.path, "status": 409})
+        return refusal_response(str(exc), 409)
+
+    @app.exception_handler(msgledger.LedgerReadUnavailable)
+    @app.exception_handler(CsvReadUnavailable)
+    def _read_unavailable(request: Request, exc: CsvReadUnavailable | msgledger.LedgerReadUnavailable) -> JSONResponse:
+        log.warning("refused: %s", exc, extra={"method": request.method, "path": request.url.path, "status": 503})
+        return refusal_response(str(exc), 503)
+
+    @app.exception_handler(Refused)
+    def _refused(request: Request, exc: Refused) -> JSONResponse:
+        """Every reason of a refusal (refusals.py): ``detail`` as always, plus
+        ``reasons``, one object each."""
+        return refused_response(exc)
+
+    @app.exception_handler(StarletteHTTPException)
+    async def _http_refusal(request: Request, exc: StarletteHTTPException) -> Response:
+        if 400 <= exc.status_code < 500:
+            detail = exc.detail if isinstance(exc.detail, str) and exc.detail else "Request refused."
+            headers = dict(exc.headers) if exc.headers is not None else None
+            return refusal_response(detail, exc.status_code, headers=headers)
+        return await http_exception_handler(request, exc)
+
+    @app.exception_handler(RequestValidationError)
+    def _invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
+        reasons = Reasons()
+        for error in exc.errors():
+            loc = error["loc"]
+            field = ".".join(map(str, loc[1:] or loc))
+            reasons.add(f"{field} — {error['msg']}", code=error["type"], field=field)
+        return reasons.as_response()
+
+    # The disk or the folder refuses a write: what to do, not an error id.
+    # Atomic writes leave the old file as it was.
+    _DISK = {errno.ENOSPC: (507, "The disk is full: nothing was written. Free some space and try again."),
+             errno.EROFS: (503, "The data folder is read-only: nothing was written. Check where it is mounted."),
+             errno.EACCES: (503, "The data folder cannot be written (permission denied): nothing was written. Check its permissions."),
+             errno.EPERM: (503, "The data folder cannot be written (not permitted): nothing was written. Check its permissions.")}
+    if hasattr(errno, "EDQUOT"):
+        _DISK[errno.EDQUOT] = (507, "The disk quota is used up: nothing was written. Free some space and try again.")
+
+    @app.exception_handler(OSError)
+    def _os_error(request: Request, exc: OSError) -> JSONResponse:
+        known = _DISK.get(exc.errno or -1)
+        if known is None and not isinstance(exc, PartialWrite):
+            raise exc               # any other OSError is a bug: the catch-all below takes it
+        status, detail = known or (500, "")
+        if isinstance(exc, PartialWrite):
+            detail = exc.detail
+        log.warning("write refused by the system: %s %s: %s", request.method, request.url.path, exc,
+                    extra={"method": request.method, "path": request.url.path, "status": status})
+        return JSONResponse(status_code=status, content={"detail": detail})
+
+    @app.exception_handler(Exception)
+    def _unhandled(request: Request, exc: Exception) -> JSONResponse:
+        """Any bug becomes a traceable JSON error, never a bare 500.
+
+        The id ties what the user sees to the full traceback in the log, so
+        "the page broke" is diagnosable from either end.
+        """
+        error_id = uuid4().hex[:8]
+        log.error(
+            "unhandled error %s: %s %s",
+            error_id, request.method, request.url.path,
+            exc_info=exc,
+            extra={"method": request.method, "path": request.url.path,
+                   "status": 500, "client": request.client.host if request.client else None},
+        )
+        return JSONResponse(
+            status_code=500,
+            content={
+                "detail": f"internal error — id {error_id} (see server log)",
+                "error_id": error_id,
+            },
+        )
+
+
+def _register_routers(app: FastAPI) -> None:
+    # Order matters: specific routes (files/heatmap, tasks/{id}/events)
+    # must register before the generic /api/<base>/{id} lens routes.
+    app.include_router(core.router)
+    app.include_router(doctor.router)
+    app.include_router(schema_api.router)
+    app.include_router(logs.router)
+    app.include_router(marks.router)
+    app.include_router(pins.router)
+    app.include_router(messages_routes.router)
+    app.include_router(programs_routes.router)
+    app.include_router(done.router)
+    app.include_router(sudo.router)
+    app.include_router(undo.router)
+    app.include_router(stats.router)
+    app.include_router(analytics.router)
+    app.include_router(monitor.router)
+    app.include_router(settings_api.router)
+    app.include_router(setup.router)
+    app.include_router(scans.router)
+    app.include_router(sessions_api.router)
+    app.include_router(time_tracking.router)
+    app.include_router(files_extra.router)
+    app.include_router(architecture.router)
+    app.include_router(prompts.router)
+    app.include_router(promptlib.router)
+    app.include_router(tasks_extra.router)
+    app.include_router(task_mentions.router)
+    app.include_router(task_links.router)
+    app.include_router(sprints.router)
+    app.include_router(sprint_deck.router)
+    app.include_router(evidence.router)
+    app.include_router(agents_extra.router)
+    app.include_router(memberships_routes.router)
+    app.include_router(boards.router)
+    app.include_router(sets.router)
+    app.include_router(integrate.router)
+    app.include_router(prefs.router)
+    app.include_router(story.router)
+    app.include_router(story_release.router)
+    app.include_router(calendar.router)
+    app.include_router(agent_roles.router)
+    app.include_router(cores.router)
+    app.include_router(publish.router)
+    app.include_router(usage.router)
+    app.include_router(snippets_extra.router)
+    app.include_router(tasks_extra.detail_router)
+    app.include_router(keep.router)
+    app.include_router(entrypoints.router)  # before the lens router: /api/entrypoints/desk
+    app.include_router(notes.router)  # before the lens router: /api/notes/feed, /api/notes/write
+    app.include_router(standups.router)  # before the lens router: /api/standups/material
+    app.include_router(skills.router)
+    app.include_router(artifacts.router)
+    app.include_router(lenses.router)
+    app.include_router(timelapse.router)
+    app.include_router(tour.router)
+    app.include_router(backup_router.router)
+
+    # The terminal is always routed and answers only while it is switched on
+    # (setting terminal.enabled, or SP_ENABLE_TERMINAL); the token is
+    # made here and handed to Slightly Parallel's own pages (routers/terminal.py).
+    app.include_router(terminal.build_router(app))
+    # The terminal's own log (termlog.py): answers whether the terminal is on or not.
+    app.include_router(termlog_routes.router)
+    # The window's tab strip (termwin.py): titles, chat facts, the "+" menu's reads.
+    app.include_router(termwin_routes.router)
+
+
+@asynccontextmanager
+async def _running_app(
+    app: FastAPI, *, watch: bool, run_monitor: bool,
+    install_builtin_skills: Callable[[], None], offer_example: Callable[[], None],
+) -> AsyncIterator[None]:
+    # An embedded Uvicorn may configure its handlers after app import.
+    logbook.protect_uvicorn_logs()
+    data_root = app.state.store.data_root
+    app.state.message_storage_stopped = False
+    start_settings = app_settings.load(data_root)
+    ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
+    # Terminals kept by tmux from before this start wear the scheme in force now.
+    from . import termlib
+    termlib.apply_scheme_at_start(data_root, start_settings)
+    background_stop = asyncio.Event()
+    git_warm_stop = threading.Event()
+    git_warm_done = threading.Event()
+    resurface_task = None
+    usage_units_task = None
+    install_builtin_skills()
+    offer_example()
+    if watch:
+        held = hold_data_root(app.state.settings.data_root)
+        if held is None:
+            log.error(ROOT_TAKEN.format(root=app.state.settings.data_root))
+            raise RuntimeError(ROOT_TAKEN.format(root=app.state.settings.data_root))
+        app.state.root_lock = held
+    try:
+        if data_root.resolve() != FIXTURES.resolve():
+            msgledger.messagedb.initialize(data_root)
+            msgledger.reconcile(data_root)
+            app.state.message_wal.point_at(data_root)
+    except BaseException:
+        if watch:
+            app.state.root_lock.close()
+        raise
+    if watch:
+        app.state.watchers = _start_watchers(
+            app.state.settings.data_root, app.state.store, _watch_commands(app.state.store)
+        )
+        _start_disk_catalogue(app.state.store)
+        app.state.backup_task = asyncio.create_task(_backup_loop(app))
+        app.state.memory_task = asyncio.create_task(_memory_loop(app))
+        # Freed heap pages go back to the system once the rebuilds stop
+        # (memtrim.py; Linux with glibc only).
+        app.state.trim_task = asyncio.create_task(_trim_loop(app))
+        app.state.walk_task = asyncio.create_task(_full_walk_loop(app))
+        # Messages between agents that wait for their chat's terminal
+        # (msgdeliver.py): tried again every few seconds.
+        app.state.message_task = asyncio.create_task(_message_loop(app))
+        app.state.ping_task = asyncio.create_task(_ping_loop(app))
+        app.state.archive_task = asyncio.create_task(_archive_loop(app))
+        resurface_task = asyncio.create_task(_resurface_loop(app, background_stop))
+        usage_units_task = asyncio.create_task(_usage_units_loop(app, background_stop))
+        # The system monitor samples the machine in the background; it
+        # reads its own settings and idles while they say off.
+        try:
+            if not run_monitor:
+                raise RuntimeError("off for this server (SP_SANDBOX)")
+            from .sysmon import Monitor
+            app.state.monitor = Monitor(app.state.settings.data_root)
+            app.state.monitor.start()
+        except Exception as exc:  # noqa: BLE001 — no psutil, no monitor; the rest runs
+            log.warning("system monitor not started: %s", exc)
+        # The smart timer reads the operator's idle time and pauses their
+        # timers: the served app only, never a sandbox's demo data — but
+        # SP_SMART_TIMER=1 runs it on a sandbox too (the terminal window's
+        # end-to-end suite checks that typing there counts).
+        if run_monitor or os.environ.get("SP_SMART_TIMER") == "1":
+            from . import timeauto
+            timeauto.of(app).start()
+        if run_monitor:
+            # Old Claude Code chats get their answers' ends from the
+            # transcripts, once, off the request path (turntimes.py);
+            # then old chats their tokens, once each (usagebackfill.py).
+            threading.Thread(target=_backfill_from_logs, args=(app.state.settings.data_root,), daemon=True).start()
+            # A folder connected before the status line existed gets it
+            # now, beside its hooks: Claude Code's plan limits need it.
+            from .routers.setup import ensure_statuslines
+            threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), daemon=True).start()
+            # Codex's plan limits, read on a schedule through codex
+            # app-server (no chat, no tokens): the Usage page's Codex row.
+            from . import toolwaits
+            if toolwaits.enabled():
+                try:
+                    collector = toolwaits.Collector(app.state.settings.data_root)
+                    collector.start()
+                    app.state.wait_collector = collector
+                except (OSError, RuntimeError) as exc:
+                    log.warning("tool wait collection unavailable: %s", exc)
+            from .codexlimits import Poller
+            app.state.codex_poller = Poller(app.state.settings.data_root)
+            app.state.codex_poller.start()
+    app.state.tab_rhythm.start()
+    if watch:
+        gitwork.begin_history_discovery(git_warm_stop)
+        threading.Thread(
+            target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done), daemon=True,
+        ).start()
+    try:
+        yield
+    finally:
+        background_stop.set()
+        git_warm_stop.set()
+        if watch:
+            await asyncio.to_thread(git_warm_done.wait)
+        await asyncio.to_thread(app.state.tab_rhythm.stop)
+        # The threads must finish writing before we release the data-root lock.
+        for task in (resurface_task, usage_units_task):
+            if task is not None:
+                await task
+        collector = getattr(app.state, "wait_collector", None)
+        if collector is not None:
+            collector.stop()
+        for w in app.state.watchers:
+            w.stop()
+        mon = getattr(app.state, "monitor", None)
+        if mon is not None:
+            mon.stop()
+        poller = getattr(app.state, "codex_poller", None)
+        if poller is not None:
+            poller.stop()
+        timer = getattr(app.state, "timer", None)
+        if timer is not None:
+            timer.stop()
+        await app.state.terminal_hub.finish_opened()
+        app.state.close_terminals()
+        held = getattr(app.state, "root_lock", None)
+        _stop_disk_catalogue(app.state.store, catch_up=True)
+        if held is not None:
+            try:
+                await asyncio.to_thread(_final_message_export, app)
+            except Exception:
+                log.exception("could not finish project message exports")
+            held.close()
+            app.state.root_lock = None
+        for name in ("backup_task", "memory_task", "trim_task", "message_task", "ping_task", "archive_task",
+                     "walk_task"):
+            task = getattr(app.state, name, None)
+            if task is not None:
+                task.cancel()
+        await asyncio.to_thread(ultralog.shutdown)
+
+def _register_middleware(app: FastAPI, settings: Settings) -> None:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(settings.cors_origins),
+        allow_credentials=False,
+        allow_methods=["GET", "HEAD", "POST", "OPTIONS"],
+        allow_headers=["*"],
+        expose_headers=["ETag"],
+    )
+    app.add_middleware(AgentsViaMcp, app_ref=app)
+    app.add_middleware(OperatorCookie, app_ref=app)
+    # The whole-history chat view is 3.6 MB of text in one answer and the
+    # sessions list 170 KB; both go down to a fifth. Small answers are left
+    # as they are.
+    app.add_middleware(GZipMiddleware, minimum_size=MIN_GZIP_BODY_BYTES)
+    # Added last, so it is asked first.
+    app.add_middleware(OwnPagesOnly, app_ref=app)
+    # Before it: a program's key is checked, and every call of a program
+    # logged, whoever refuses it after (programs.py).
+    app.add_middleware(ProgramGate, app_ref=app)
+
+    class PublishedViewRequests:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http" and scope["path"].startswith("/api/"):
+                with app.state.store.read_request():
+                    if scope["method"] == "GET":
+                        with gitwork.history_request():
+                            await self.app(scope, receive, send)
+                    else:
+                        await self.app(scope, receive, send)
+            else:
+                await self.app(scope, receive, send)
+
+    app.add_middleware(PublishedViewRequests)
+
+    @app.middleware("http")
+    async def _access_log(request: Request, call_next):  # type: ignore[override]
+        t0 = time.perf_counter()
+        try:
+            resp = await call_next(request)
+            status = resp.status_code
+        except Exception:
+            log.exception(
+                "request failed",
+                extra={
+                    "method": request.method,
+                    "path": request.url.path,
+                    "status": 500,
+                    "client": request.client.host if request.client else None,
+                },
+            )
+            raise
+        ms = int((time.perf_counter() - t0) * 1000)
+        # A slow one is named, so the health page and the file say so
+        # without anyone summing the numbers.
+        log.log(
+            logging.WARNING if ms >= logbook.SLOW_REQUEST_MS else logging.INFO,
+            "req",
+            extra={
+                "method": request.method,
+                "path": request.url.path,
+                "status": status,
+                "ms": ms,
+                "client": request.client.host if request.client else None,
+                **({"why": "slow"} if ms >= logbook.SLOW_REQUEST_MS else {}),
+            },
+        )
+        return resp
+
+
+def _configure_root_switch(
+    app: FastAPI, *, watch: bool, install_builtin_skills: Callable[[], None], offer_example: Callable[[], None],
+) -> None:
+    from .tasklib import migrate_legacy_board_lanes
+
+    app.state.data_root_swap_lock = threading.Lock()
+
+    def swap_data_root(new_root: Path) -> None:
+        # A pass must finish before the old data-root lock is released.
+        with app.state.data_root_swap_lock:
+            install_data_root(new_root)
+
+    def install_data_root(new_root: Path) -> None:
+        """Re-point the running app at another data root, no restart needed.
+
+        Stops the old watchers, materialises a fresh ViewStore, swaps
+        ``app.state``, and starts watchers on the new root. Requests only
+        ever read the store/settings through ``app.state``, so the swap is
+        visible immediately.
+        """
+        held = None
+        if watch:
+            held = hold_data_root(new_root)
+            if held is None:
+                raise ValueError(ROOT_TAKEN.format(root=new_root))
+        try:
+            backup_engine.resume_pending_restore(new_root)
+            if new_root.resolve() != FIXTURES.resolve():
+                msgledger.messagedb.initialize(new_root)
+                msgledger.reconcile(new_root)
+        except BaseException:
+            if held is not None:
+                held.close()
+            raise
+        for w in app.state.watchers:
+            w.stop()
+        if held is not None:
+            old = getattr(app.state, "root_lock", None)
+            app.state.root_lock = held
+            if old is not None:
+                old.close()
+        new_store = _open_store(new_root)
+        if new_root.resolve() != FIXTURES.resolve():
+            try:
+                migrate_legacy_board_lanes(new_store)
+            except OSError as exc:
+                log.warning("board lane migration skipped on swap: %s", exc)
+        cfg = app_settings.load(new_root)
+        app.state.profile_requests = bool(cfg[request_profile.KEY])
+        ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
+        app.state.tab_rhythm.reset(new_store)
+        _stop_disk_catalogue(app.state.store)
+        if getattr(app.state, "message_wal", None) is not None:
+            app.state.message_wal.point_at(None if new_root.resolve() == FIXTURES.resolve() else new_root)
+        app.state.store = new_store
+        app.state.settings = dataclasses.replace(
+            app.state.settings, data_root=new_root
+        )
+        app.state.watchers = (
+            _start_watchers(new_root, new_store, _watch_commands(new_store)) if watch else []
+        )
+        if watch:
+            _start_disk_catalogue(new_store)
+        # A root switched into at runtime gets what a root started on gets,
+        # in create_app's order: its example entries, then the skills
+        # Slightly Parallel ships with — now, not at the next restart.
+        if os.environ.get("SP_EXAMPLES", "1") != "0":
+            try:
+                from .examples import seed as seed_examples
+                seed_examples(new_store)
+            except OSError as exc:
+                log.warning("examples skipped on swap: %s", exc)
+        try:
+            from .skilllib import seed_builtin_skills
+            seed_builtin_skills(new_store)
+        except (OSError, ValueError) as exc:
+            log.warning("built-in skills skipped on swap: %s", exc)
+        install_builtin_skills()
+        offer_example()
+        # The monitor keeps its record in the data root: follow it there.
+        old_mon = getattr(app.state, "monitor", None)
+        if old_mon is not None:
+            old_mon.stop()
+            from .sysmon import Monitor
+            app.state.monitor = Monitor(new_root)
+            app.state.monitor.start()
+        # So does the smart timer: it held the old store and the old root,
+        # and went on pausing and writing entries there until a restart.
+        old_timer = getattr(app.state, "timer", None)
+        if old_timer is not None:
+            was_running = getattr(old_timer, "_thread", None) is not None
+            old_timer.stop()
+            from . import timeauto
+            app.state.timer = None
+            new_timer = timeauto.of(app)
+            if was_running:
+                new_timer.start()
+        # Four module caches are keyed on the old root's facts and one
+        # repo's HEAD; each has a ``forget()`` written for exactly this
+        # moment (the search index held the old root's text until now).
+        try:
+            from . import gitwork, projectfacts, repomap, searchlib
+            gitwork.forget()
+            projectfacts.forget()
+            repomap.forget()
+            searchlib.forget()
+        except OSError as exc:  # pragma: no cover — a cache that will not clear
+            log.warning("caches not cleared on swap: %s", exc)
+        log.info("data root swapped to %s", new_root)
+
+    app.state.swap_data_root = swap_data_root
+
+
 def create_app(
     data_root: Path | None = None, *, watch: bool = True, prompt_root: Path | None = None,
     autoinstall_skills: bool = False,
@@ -1377,6 +1896,7 @@ def create_app(
     if data_root is not None:
         settings = dataclasses.replace(settings, data_root=Path(data_root))
     root = settings.data_root
+    backup_engine.resume_pending_restore(root)
     # Task documents written in the old L2-with-markers shape are rewritten
     # into Description/Turn sections once, before the store reads anything.
     try:
@@ -1477,150 +1997,11 @@ def create_app(
         with msgledger.messagedb.server_session() as session:
             app.state.message_wal = session
             try:
-                async with running(_app):
+                async with _running_app(app, watch=watch, run_monitor=run_monitor,
+                                        install_builtin_skills=install_builtin_skills, offer_example=offer_example):
                     yield
             finally:
                 app.state.message_wal = None
-
-    @asynccontextmanager
-    async def running(_app: FastAPI) -> AsyncIterator[None]:
-        # An embedded Uvicorn may configure its handlers after app import.
-        logbook.protect_uvicorn_logs()
-        data_root = app.state.store.data_root
-        app.state.message_storage_stopped = False
-        start_settings = app_settings.load(data_root)
-        ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
-        # Terminals kept by tmux from before this start wear the scheme in force now.
-        from . import termlib
-        termlib.apply_scheme_at_start(data_root, start_settings)
-        background_stop = asyncio.Event()
-        git_warm_stop = threading.Event()
-        git_warm_done = threading.Event()
-        resurface_task = None
-        usage_units_task = None
-        install_builtin_skills()
-        offer_example()
-        if watch:
-            held = hold_data_root(app.state.settings.data_root)
-            if held is None:
-                log.error(ROOT_TAKEN.format(root=app.state.settings.data_root))
-                raise RuntimeError(ROOT_TAKEN.format(root=app.state.settings.data_root))
-            app.state.root_lock = held
-        try:
-            if data_root.resolve() != FIXTURES.resolve():
-                msgledger.messagedb.initialize(data_root)
-                msgledger.reconcile(data_root)
-                app.state.message_wal.point_at(data_root)
-        except BaseException:
-            if watch:
-                app.state.root_lock.close()
-            raise
-        if watch:
-            app.state.watchers = _start_watchers(
-                app.state.settings.data_root, app.state.store, _watch_commands(app.state.store)
-            )
-            _start_disk_catalogue(app.state.store)
-            app.state.backup_task = asyncio.create_task(_backup_loop(app))
-            app.state.memory_task = asyncio.create_task(_memory_loop(app))
-            # Freed heap pages go back to the system once the rebuilds stop
-            # (memtrim.py; Linux with glibc only).
-            app.state.trim_task = asyncio.create_task(_trim_loop(app))
-            app.state.walk_task = asyncio.create_task(_full_walk_loop(app))
-            # Messages between agents that wait for their chat's terminal
-            # (msgdeliver.py): tried again every few seconds.
-            app.state.message_task = asyncio.create_task(_message_loop(app))
-            app.state.ping_task = asyncio.create_task(_ping_loop(app))
-            app.state.archive_task = asyncio.create_task(_archive_loop(app))
-            resurface_task = asyncio.create_task(_resurface_loop(app, background_stop))
-            usage_units_task = asyncio.create_task(_usage_units_loop(app, background_stop))
-            # The system monitor samples the machine in the background; it
-            # reads its own settings and idles while they say off.
-            try:
-                if not run_monitor:
-                    raise RuntimeError("off for this server (SP_SANDBOX)")
-                from .sysmon import Monitor
-                app.state.monitor = Monitor(app.state.settings.data_root)
-                app.state.monitor.start()
-            except Exception as exc:  # noqa: BLE001 — no psutil, no monitor; the rest runs
-                log.warning("system monitor not started: %s", exc)
-            # The smart timer reads the operator's idle time and pauses their
-            # timers: the served app only, never a sandbox's demo data — but
-            # SP_SMART_TIMER=1 runs it on a sandbox too (the terminal window's
-            # end-to-end suite checks that typing there counts).
-            if run_monitor or os.environ.get("SP_SMART_TIMER") == "1":
-                from . import timeauto
-                timeauto.of(app).start()
-            if run_monitor:
-                # Old Claude Code chats get their answers' ends from the
-                # transcripts, once, off the request path (turntimes.py);
-                # then old chats their tokens, once each (usagebackfill.py).
-                threading.Thread(target=_backfill_from_logs, args=(app.state.settings.data_root,), daemon=True).start()
-                # A folder connected before the status line existed gets it
-                # now, beside its hooks: Claude Code's plan limits need it.
-                from .routers.setup import ensure_statuslines
-                threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), daemon=True).start()
-                # Codex's plan limits, read on a schedule through codex
-                # app-server (no chat, no tokens): the Usage page's Codex row.
-                from . import toolwaits
-                if toolwaits.enabled():
-                    try:
-                        collector = toolwaits.Collector(app.state.settings.data_root)
-                        collector.start()
-                        app.state.wait_collector = collector
-                    except (OSError, RuntimeError) as exc:
-                        log.warning("tool wait collection unavailable: %s", exc)
-                from .codexlimits import Poller
-                app.state.codex_poller = Poller(app.state.settings.data_root)
-                app.state.codex_poller.start()
-        app.state.tab_rhythm.start()
-        if watch:
-            gitwork.begin_history_discovery(git_warm_stop)
-            threading.Thread(
-                target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done), daemon=True,
-            ).start()
-        try:
-            yield
-        finally:
-            background_stop.set()
-            git_warm_stop.set()
-            if watch:
-                await asyncio.to_thread(git_warm_done.wait)
-            await asyncio.to_thread(app.state.tab_rhythm.stop)
-            # The threads must finish writing before we release the data-root lock.
-            for task in (resurface_task, usage_units_task):
-                if task is not None:
-                    await task
-            collector = getattr(app.state, "wait_collector", None)
-            if collector is not None:
-                collector.stop()
-            for w in app.state.watchers:
-                w.stop()
-            mon = getattr(app.state, "monitor", None)
-            if mon is not None:
-                mon.stop()
-            poller = getattr(app.state, "codex_poller", None)
-            if poller is not None:
-                poller.stop()
-            timer = getattr(app.state, "timer", None)
-            if timer is not None:
-                timer.stop()
-            await app.state.terminal_hub.finish_opened()
-            app.state.close_terminals()
-            held = getattr(app.state, "root_lock", None)
-            _stop_disk_catalogue(app.state.store, catch_up=True)
-            if held is not None:
-                try:
-                    await asyncio.to_thread(_final_message_export, app)
-                except Exception:
-                    log.exception("could not finish project message exports")
-                held.close()
-                app.state.root_lock = None
-            for name in ("backup_task", "memory_task", "trim_task", "message_task", "ping_task", "archive_task",
-                         "walk_task"):
-                task = getattr(app.state, name, None)
-                if task is not None:
-                    task.cancel()
-            await asyncio.to_thread(ultralog.shutdown)
 
     app = _ProfiledApp(
         title="Slightly Parallel API",
@@ -1648,347 +2029,11 @@ def create_app(
     app.state.watchers = []
     app.state.backup_task = None
 
-    @app.exception_handler(ValueError)
-    def _bad_value(request: Request, exc: ValueError) -> JSONResponse:
-        """A ``ValueError`` is the caller's mistake, not a server fault.
+    _register_exception_handlers(app)
 
-        Eighteen routers already catch one and answer 422 with its own
-        sentence. The ones that do not — a date parser deep in a helper, a
-        validator in a library — handed it to the catch-all below, and a
-        malformed date came back as an opaque ``error_id`` and a 500. This
-        handler is the floor under all of them: the same 422 and the same
-        ``detail`` key, so nothing a library raises is ever a 500 again.
-        A router that wants a different status still catches it itself.
-        """
-        log.info(
-            "invalid value: %s %s: %s", request.method, request.url.path, exc,
-            extra={"method": request.method, "path": request.url.path,
-                   "status": 422, "client": request.client.host if request.client else None},
-        )
-        return refusal_response(str(exc) or f"invalid value in {request.method} {request.url.path}", 422)
-
-    @app.exception_handler(msgledger.LedgerDamaged)
-    @app.exception_handler(DamagedFile)
-    def _damaged(request: Request, exc: DamagedFile | msgledger.LedgerDamaged) -> JSONResponse:
-        log.warning("refused: %s", exc, extra={"method": request.method, "path": request.url.path, "status": 409})
-        return refusal_response(str(exc), 409)
-
-    @app.exception_handler(msgledger.LedgerReadUnavailable)
-    @app.exception_handler(CsvReadUnavailable)
-    def _read_unavailable(request: Request, exc: CsvReadUnavailable | msgledger.LedgerReadUnavailable) -> JSONResponse:
-        log.warning("refused: %s", exc, extra={"method": request.method, "path": request.url.path, "status": 503})
-        return refusal_response(str(exc), 503)
-
-    @app.exception_handler(Refused)
-    def _refused(request: Request, exc: Refused) -> JSONResponse:
-        """Every reason of a refusal (refusals.py): ``detail`` as always, plus
-        ``reasons``, one object each."""
-        return refused_response(exc)
-
-    @app.exception_handler(StarletteHTTPException)
-    async def _http_refusal(request: Request, exc: StarletteHTTPException) -> Response:
-        if 400 <= exc.status_code < 500:
-            detail = exc.detail if isinstance(exc.detail, str) and exc.detail else "Request refused."
-            headers = dict(exc.headers) if exc.headers is not None else None
-            return refusal_response(detail, exc.status_code, headers=headers)
-        return await http_exception_handler(request, exc)
-
-    @app.exception_handler(RequestValidationError)
-    def _invalid_request(_request: Request, exc: RequestValidationError) -> JSONResponse:
-        reasons = Reasons()
-        for error in exc.errors():
-            loc = error["loc"]
-            field = ".".join(map(str, loc[1:] or loc))
-            reasons.add(f"{field} — {error['msg']}", code=error["type"], field=field)
-        return reasons.as_response()
-
-    # The disk or the folder refuses a write: what to do, not an error id.
-    # Atomic writes leave the old file as it was.
-    _DISK = {errno.ENOSPC: (507, "The disk is full: nothing was written. Free some space and try again."),
-             errno.EROFS: (503, "The data folder is read-only: nothing was written. Check where it is mounted."),
-             errno.EACCES: (503, "The data folder cannot be written (permission denied): nothing was written. Check its permissions."),
-             errno.EPERM: (503, "The data folder cannot be written (not permitted): nothing was written. Check its permissions.")}
-    if hasattr(errno, "EDQUOT"):
-        _DISK[errno.EDQUOT] = (507, "The disk quota is used up: nothing was written. Free some space and try again.")
-
-    @app.exception_handler(OSError)
-    def _os_error(request: Request, exc: OSError) -> JSONResponse:
-        known = _DISK.get(exc.errno or -1)
-        if known is None and not isinstance(exc, PartialWrite):
-            raise exc               # any other OSError is a bug: the catch-all below takes it
-        status, detail = known or (500, "")
-        if isinstance(exc, PartialWrite):
-            detail = exc.detail
-        log.warning("write refused by the system: %s %s: %s", request.method, request.url.path, exc,
-                    extra={"method": request.method, "path": request.url.path, "status": status})
-        return JSONResponse(status_code=status, content={"detail": detail})
-
-    @app.exception_handler(Exception)
-    def _unhandled(request: Request, exc: Exception) -> JSONResponse:
-        """Any bug becomes a traceable JSON error, never a bare 500.
-
-        The id ties what the user sees to the full traceback in the log, so
-        "the page broke" is diagnosable from either end.
-        """
-        error_id = uuid4().hex[:8]
-        log.error(
-            "unhandled error %s: %s %s",
-            error_id, request.method, request.url.path,
-            exc_info=exc,
-            extra={"method": request.method, "path": request.url.path,
-                   "status": 500, "client": request.client.host if request.client else None},
-        )
-        return JSONResponse(
-            status_code=500,
-            content={
-                "detail": f"internal error — id {error_id} (see server log)",
-                "error_id": error_id,
-            },
-        )
-
-    app.state.data_root_swap_lock = threading.Lock()
-
-    def swap_data_root(new_root: Path) -> None:
-        # A pass must finish before the old data-root lock is released.
-        with app.state.data_root_swap_lock:
-            install_data_root(new_root)
-
-    def install_data_root(new_root: Path) -> None:
-        """Re-point the running app at another data root, no restart needed.
-
-        Stops the old watchers, materialises a fresh ViewStore, swaps
-        ``app.state``, and starts watchers on the new root. Requests only
-        ever read the store/settings through ``app.state``, so the swap is
-        visible immediately.
-        """
-        held = None
-        if watch:
-            held = hold_data_root(new_root)
-            if held is None:
-                raise ValueError(ROOT_TAKEN.format(root=new_root))
-        try:
-            if new_root.resolve() != FIXTURES.resolve():
-                msgledger.messagedb.initialize(new_root)
-                msgledger.reconcile(new_root)
-        except BaseException:
-            if held is not None:
-                held.close()
-            raise
-        for w in app.state.watchers:
-            w.stop()
-        if held is not None:
-            old = getattr(app.state, "root_lock", None)
-            app.state.root_lock = held
-            if old is not None:
-                old.close()
-        new_store = _open_store(new_root)
-        if new_root.resolve() != FIXTURES.resolve():
-            try:
-                migrate_legacy_board_lanes(new_store)
-            except OSError as exc:
-                log.warning("board lane migration skipped on swap: %s", exc)
-        cfg = app_settings.load(new_root)
-        app.state.profile_requests = bool(cfg[request_profile.KEY])
-        ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
-        app.state.tab_rhythm.reset(new_store)
-        _stop_disk_catalogue(app.state.store)
-        if getattr(app.state, "message_wal", None) is not None:
-            app.state.message_wal.point_at(None if new_root.resolve() == FIXTURES.resolve() else new_root)
-        app.state.store = new_store
-        app.state.settings = dataclasses.replace(
-            app.state.settings, data_root=new_root
-        )
-        app.state.watchers = (
-            _start_watchers(new_root, new_store, _watch_commands(new_store)) if watch else []
-        )
-        if watch:
-            _start_disk_catalogue(new_store)
-        # A root switched into at runtime gets what a root started on gets,
-        # in create_app's order: its example entries, then the skills
-        # Slightly Parallel ships with — now, not at the next restart.
-        if os.environ.get("SP_EXAMPLES", "1") != "0":
-            try:
-                from .examples import seed as seed_examples
-                seed_examples(new_store)
-            except OSError as exc:
-                log.warning("examples skipped on swap: %s", exc)
-        try:
-            from .skilllib import seed_builtin_skills
-            seed_builtin_skills(new_store)
-        except (OSError, ValueError) as exc:
-            log.warning("built-in skills skipped on swap: %s", exc)
-        install_builtin_skills()
-        offer_example()
-        # The monitor keeps its record in the data root: follow it there.
-        old_mon = getattr(app.state, "monitor", None)
-        if old_mon is not None:
-            old_mon.stop()
-            from .sysmon import Monitor
-            app.state.monitor = Monitor(new_root)
-            app.state.monitor.start()
-        # So does the smart timer: it held the old store and the old root,
-        # and went on pausing and writing entries there until a restart.
-        old_timer = getattr(app.state, "timer", None)
-        if old_timer is not None:
-            was_running = getattr(old_timer, "_thread", None) is not None
-            old_timer.stop()
-            from . import timeauto
-            app.state.timer = None
-            new_timer = timeauto.of(app)
-            if was_running:
-                new_timer.start()
-        # Four module caches are keyed on the old root's facts and one
-        # repo's HEAD; each has a ``forget()`` written for exactly this
-        # moment (the search index held the old root's text until now).
-        try:
-            from . import gitwork, projectfacts, repomap, searchlib
-            gitwork.forget()
-            projectfacts.forget()
-            repomap.forget()
-            searchlib.forget()
-        except OSError as exc:  # pragma: no cover — a cache that will not clear
-            log.warning("caches not cleared on swap: %s", exc)
-        log.info("data root swapped to %s", new_root)
-
-    app.state.swap_data_root = swap_data_root
-
-    app.add_middleware(
-        CORSMiddleware,
-        allow_origins=list(settings.cors_origins),
-        allow_credentials=False,
-        allow_methods=["GET", "HEAD", "POST", "OPTIONS"],
-        allow_headers=["*"],
-        expose_headers=["ETag"],
-    )
-    app.add_middleware(AgentsViaMcp, app_ref=app)
-    app.add_middleware(OperatorCookie, app_ref=app)
-    # The whole-history chat view is 3.6 MB of text in one answer and the
-    # sessions list 170 KB; both go down to a fifth. Small answers are left
-    # as they are.
-    app.add_middleware(GZipMiddleware, minimum_size=MIN_GZIP_BODY_BYTES)
-    # Added last, so it is asked first.
-    app.add_middleware(OwnPagesOnly, app_ref=app)
-    # Before it: a program's key is checked, and every call of a program
-    # logged, whoever refuses it after (programs.py).
-    app.add_middleware(ProgramGate, app_ref=app)
-
-    class PublishedViewRequests:
-        def __init__(self, app):
-            self.app = app
-
-        async def __call__(self, scope, receive, send):
-            if scope["type"] == "http" and scope["path"].startswith("/api/"):
-                with app.state.store.read_request():
-                    if scope["method"] == "GET":
-                        with gitwork.history_request():
-                            await self.app(scope, receive, send)
-                    else:
-                        await self.app(scope, receive, send)
-            else:
-                await self.app(scope, receive, send)
-
-    app.add_middleware(PublishedViewRequests)
-
-    @app.middleware("http")
-    async def _access_log(request: Request, call_next):  # type: ignore[override]
-        t0 = time.perf_counter()
-        try:
-            resp = await call_next(request)
-            status = resp.status_code
-        except Exception:
-            log.exception(
-                "request failed",
-                extra={
-                    "method": request.method,
-                    "path": request.url.path,
-                    "status": 500,
-                    "client": request.client.host if request.client else None,
-                },
-            )
-            raise
-        ms = int((time.perf_counter() - t0) * 1000)
-        # A slow one is named, so the health page and the file say so
-        # without anyone summing the numbers.
-        log.log(
-            logging.WARNING if ms >= logbook.SLOW_REQUEST_MS else logging.INFO,
-            "req",
-            extra={
-                "method": request.method,
-                "path": request.url.path,
-                "status": status,
-                "ms": ms,
-                "client": request.client.host if request.client else None,
-                **({"why": "slow"} if ms >= logbook.SLOW_REQUEST_MS else {}),
-            },
-        )
-        return resp
-
-    # Order matters: specific routes (files/heatmap, tasks/{id}/events)
-    # must register before the generic /api/<base>/{id} lens routes.
-    app.include_router(core.router)
-    app.include_router(doctor.router)
-    app.include_router(schema_api.router)
-    app.include_router(logs.router)
-    app.include_router(marks.router)
-    app.include_router(pins.router)
-    app.include_router(messages_routes.router)
-    app.include_router(programs_routes.router)
-    app.include_router(done.router)
-    app.include_router(sudo.router)
-    app.include_router(undo.router)
-    app.include_router(stats.router)
-    app.include_router(analytics.router)
-    app.include_router(monitor.router)
-    app.include_router(settings_api.router)
-    app.include_router(setup.router)
-    app.include_router(scans.router)
-    app.include_router(sessions_api.router)
-    app.include_router(time_tracking.router)
-    app.include_router(files_extra.router)
-    app.include_router(architecture.router)
-    app.include_router(prompts.router)
-    app.include_router(promptlib.router)
-    app.include_router(tasks_extra.router)
-    app.include_router(task_mentions.router)
-    app.include_router(task_links.router)
-    app.include_router(sprints.router)
-    app.include_router(sprint_deck.router)
-    app.include_router(evidence.router)
-    app.include_router(agents_extra.router)
-    app.include_router(memberships_routes.router)
-    app.include_router(boards.router)
-    app.include_router(sets.router)
-    app.include_router(integrate.router)
-    app.include_router(prefs.router)
-    app.include_router(story.router)
-    app.include_router(story_release.router)
-    app.include_router(calendar.router)
-    app.include_router(agent_roles.router)
-    app.include_router(cores.router)
-    app.include_router(publish.router)
-    app.include_router(usage.router)
-    app.include_router(snippets_extra.router)
-    app.include_router(tasks_extra.detail_router)
-    app.include_router(keep.router)
-    app.include_router(entrypoints.router)  # before the lens router: /api/entrypoints/desk
-    app.include_router(notes.router)  # before the lens router: /api/notes/feed, /api/notes/write
-    app.include_router(standups.router)  # before the lens router: /api/standups/material
-    app.include_router(skills.router)
-    app.include_router(artifacts.router)
-    app.include_router(lenses.router)
-    app.include_router(timelapse.router)
-    app.include_router(tour.router)
-    app.include_router(backup_router.router)
-
-    # The terminal is always routed and answers only while it is switched on
-    # (setting terminal.enabled, or SP_ENABLE_TERMINAL); the token is
-    # made here and handed to Slightly Parallel's own pages (routers/terminal.py).
-    app.include_router(terminal.build_router(app))
-    # The terminal's own log (termlog.py): answers whether the terminal is on or not.
-    app.include_router(termlog_routes.router)
-    # The window's tab strip (termwin.py): titles, chat facts, the "+" menu's reads.
-    app.include_router(termwin_routes.router)
-
+    _configure_root_switch(app, watch=watch, install_builtin_skills=install_builtin_skills, offer_example=offer_example)
+    _register_middleware(app, settings)
+    _register_routers(app)
     _mount_frontend(app)
     return app
 

@@ -1,7 +1,7 @@
 import { Link } from 'react-router-dom'
 import { ExampleSource } from '../../example/example'
 import { Markdown } from '../../../components/Markdown'
-import { LABEL } from '../../promptlib/taskstyle'
+import { LABEL } from '../../../components/ui'
 import { splitTasks, useDayRecord, type DayRecord, type Standup } from '../data'
 import { ResumeButton } from '../../project/mentions'
 import { hMin } from '../../../utils/format'

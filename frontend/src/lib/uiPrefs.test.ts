@@ -1,5 +1,6 @@
+import { act, renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { adoptOldKeys, flushPrefs, hydratePrefs, isSyncable, readPref } from './uiPrefs'
+import { adoptOldKeys, flushPrefs, hydratePrefs, isSyncable, readPref, useWindowPref } from './uiPrefs'
 
 describe('isSyncable — what reaches the server', () => {
   it('syncs view preferences', () => {
@@ -182,4 +183,23 @@ it('deletes both server spellings of the old logo and keeps the authoritative sh
     expect(readPref('sp-usage-unit')).toBe('tokens')
     expect(server['sp-usage-unit']).toBe('tokens')
   } finally { vi.unstubAllGlobals(); localStorage.clear() }
+})
+
+it('loads a legacy logo, follows a change from another window and removes the stored key on clear', () => {
+  const key = 'sp-timelapse-logo'
+  localStorage.setItem('merkhet-timelapse-logo', 'first-logo')
+  localStorage.setItem('merkhet.timelapse.logo', 'older-logo')
+  const { result, unmount } = renderHook(() => useWindowPref(key, (raw) => raw ?? '', (url) => url || null))
+  expect(result.current[0]).toBe('first-logo')
+  act(() => {
+    localStorage.setItem(key, 'second-logo')
+    window.dispatchEvent(new StorageEvent('storage', { key, newValue: 'second-logo' }))
+  })
+  expect(result.current[0]).toBe('second-logo')
+  act(() => result.current[1](''))
+  expect(localStorage.getItem(key)).toBeNull()
+  expect(result.current[0]).toBe('')
+  unmount()
+  adoptOldKeys()
+  expect(readPref(key)).toBeNull()
 })

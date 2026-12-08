@@ -22,6 +22,7 @@ from typing import Any
 
 import duckdb
 
+from .hookshared import pasted_content_patterns
 from . import gitwork, statslib
 from .db import ViewStore
 from .task_refs import task_ids
@@ -41,7 +42,7 @@ SAFETY: list[str] = [
 TIMEOUT_S = 10.0
 _COMMAND = re.compile(r"(?<![\w#])#([a-z][a-z-]{1,24})\b", re.IGNORECASE)
 _WORDS = re.compile(r"\S+")
-_PASTED = re.compile(r"<pasted_content[^>]*>([\s\S]*?)</pasted_content[^>]*>")
+_PASTED, _ = pasted_content_patterns(exact_name=False)
 
 # name → (description, [(column, type, what it holds)])
 SCHEMA: dict[str, tuple[str, list[tuple[str, str, str]]]] = {

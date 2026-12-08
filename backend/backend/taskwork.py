@@ -138,8 +138,6 @@ def task_work(store: ViewStore, task_id: str, batch=None) -> dict[str, Any]:
     chats are not in a repository.
     """
 
-    empty: dict[str, Any] = {"files": [], "commits": 0, "add": 0, "del": 0, "sessions": 0,
-                             "commit_list": [], "signed": 0, "chat": 0}
     per_path: dict[str, dict[str, Any]] = {}
     listed: dict[str, dict[str, Any]] = {}
     owned_turns: dict[Path, set[tuple[Path, int]]] = {}
@@ -155,10 +153,10 @@ def task_work(store: ViewStore, task_id: str, batch=None) -> dict[str, Any]:
             _add(per_path, str(f.get("path") or ""), int(f.get("add") or 0), int(f.get("del") or 0), committed=True)
 
     # The agent's word first: commits signed or linked for this task.
-    links = _links(store) if batch is None else batch.links
+    links = commit_links(store) if batch is None else batch.links
     mine_linked = {sha for sha, tasks in links.items() if task_id in tasks}
     others = {sha for sha, tasks in links.items() if task_id not in tasks}
-    for c in (_repo_log(store, task_id) if batch is None else batch.repo_log(task_id)):
+    for c in (task_commits(store, task_id) if batch is None else batch.repo_log(task_id)):
         short = c.sha[:7]
         if task_id in c.tasks:
             take(c.as_dict(), "signed")
@@ -172,6 +170,17 @@ def task_work(store: ViewStore, task_id: str, batch=None) -> dict[str, Any]:
     else:
         spans, session_rows = batch.work_sessions(task_id), batch.sessions
 
+    for commit in _stretch_rows(store, spans, session_rows, owned_turns, others, batch):
+        take(commit, "chat")
+    attributable, unattributed = _dirty_paths(store, owned_turns, batch)
+    for (_repo, path), item in attributable.items():
+        _add(per_path, path, item.add, item.deleted, committed=False)
+
+    return _aggregate(listed, per_path, unattributed, len(spans))
+
+
+def _stretch_rows(store, spans, session_rows, owned_turns, others, batch):
+    """Collect owned turns and yield their commits in session order."""
     for sid, ranges in spans.items():
         row = session_rows.get(sid) or store.query_one("SELECT * FROM sessions WHERE id = ?", (sid,))
         if row is None:
@@ -211,13 +220,10 @@ def task_work(store: ViewStore, task_id: str, batch=None) -> dict[str, Any]:
                     # for another it is that task's, never this stretch's.
                     continue
                 # Found by the chat: the chat's agent made it, unless the line says otherwise.
-                take({**commit, "agent": commit.get("agent") or str(row.get("agent_id") or "")}, "chat")
-    attributable, unattributed = _dirty_paths(store, owned_turns, batch)
-    for (_repo, path), item in attributable.items():
-        _add(per_path, path, item.add, item.deleted, committed=False)
+                yield {**commit, "agent": commit.get("agent") or str(row.get("agent_id") or "")}
 
-    if not listed and not per_path and not unattributed:
-        return {**empty, "sessions": len(spans)}
+
+def _aggregate(listed, per_path, unattributed, session_count):
     for rec in per_path.values():
         dirty_add, dirty_del = rec.pop("_dirty")
         rec["lines_add"] += dirty_add
@@ -233,7 +239,7 @@ def task_work(store: ViewStore, task_id: str, batch=None) -> dict[str, Any]:
         "commits": len(commit_list),
         "add": sum(f["lines_add"] for f in files),
         "del": sum(f["lines_del"] for f in files),
-        "sessions": len(spans),
+        "sessions": session_count,
         "commit_list": commit_list,
         "signed": sum(1 for c in commit_list if c["how"] in ("signed", "linked")),
         "chat": sum(1 for c in commit_list if c["how"] == "chat"),
@@ -320,7 +326,7 @@ def _filing_numbers(turns):
     return out
 
 
-def _links(store: ViewStore) -> dict[str, set[str]]:
+def commit_links(store: ViewStore) -> dict[str, set[str]]:
     """sha (its first 7 hex, as every list here shows it) → the tasks an agent linked it to."""
     out: dict[str, set[str]] = {}
     for r in read_rows(store.data_root / LINKS_FILE):
@@ -382,7 +388,7 @@ def task_repo_log(store: ViewStore, task_id: str, *, retry_once: bool = False) -
     return sorted(seen.values(), key=lambda cr: cr[0].at, reverse=True)
 
 
-def _repo_log(store: ViewStore, task_id: str) -> list[gitwork.Commit]:
+def task_commits(store: ViewStore, task_id: str) -> list[gitwork.Commit]:
     """The commits of the task's repositories (task_repo_log), newest first."""
     return [c for c, _repo in task_repo_log(store, task_id, retry_once=True)]
 

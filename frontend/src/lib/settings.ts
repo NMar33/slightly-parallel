@@ -176,6 +176,7 @@ export function areasOf(key: readonly unknown[]): string[] | null {
   // The home page's year of chats (up to 5000 rows) asks again every
   // minute by itself; a chat moving every few seconds must not re-read it.
   if (head === 'overview' && second === 'year') return []
+  if (head === 'overview' && second === 'year-you') return ['tasks']
   if (head === 'overview' && second === 'standups') return ['rest']
   // A film is read once per project; a reload mid-film would restart it.
   if (head === 'timelapse') return []
