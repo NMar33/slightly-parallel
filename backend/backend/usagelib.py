@@ -938,7 +938,8 @@ def _hook_chat_usage(path: Path, book: dict[str, Any]) -> dict[str, Any]:
         if hit is not None and hit[0] == sig:
             return hit[1]
         prices = hashlib.sha256(book["stamp"].encode()).hexdigest()
-        state = usagecheckpoint.project(path, prices, lambda s, b: _resume_usage(s, b, book), _save_usage, _checkpoint_lock)
+        state = usagecheckpoint.project(path, prices, lambda s, b: _resume_usage(s, b, book),
+                                        _save_usage, _checkpoint_lock, hookshared.replace_file)
         parsed = state["usage"]
         parsed["sig"] = sig
         with _lock:
@@ -1240,7 +1241,8 @@ def _hook_limits_of(data_root: Path) -> _Limits:
             hit = _hook_limits.get(key)
         if hit is not None and hit[0] == stamp:
             return hit[1]
-        reader = usagecheckpoint.project(path, "limits", _resume_limits, _save_limits, _checkpoint_lock)
+        reader = usagecheckpoint.project(path, "limits", _resume_limits, _save_limits,
+                                         _checkpoint_lock, hookshared.replace_file)
         with _lock:
             _hook_limits[key] = (stamp, reader)
         return reader

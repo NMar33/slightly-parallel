@@ -33,12 +33,12 @@ def _anchor(source: BinaryIO, offset: int) -> str:
     return digest.hexdigest()
 
 
-def _write(path: Path, data: bytes) -> None:
+def _write(path: Path, data: bytes, replace: Callable[[str, Path], None]) -> None:
     fd, name = tempfile.mkstemp(prefix=path.name + ".", dir=path.parent)
     try:
         with os.fdopen(fd, "wb") as target:
             target.write(data)
-        os.replace(name, path)
+        replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -89,20 +89,21 @@ def before_append(path: Path, size: int) -> tuple[str, int, int] | None:
     return None
 
 
-def after_append(path: Path, previous: tuple[str, int, int] | None) -> None:
+def after_append(path: Path, previous: tuple[str, int, int] | None, replace: Callable[[str, Path], None]) -> None:
     if previous is not None:
         try:
             run, device, inode = previous
             stamp = _stamp(path.stat())
             if stamp[:2] == [device, inode]:
                 data = json.dumps({"stamp": stamp, "run": run}).encode()
-                _write(_lineage_path(path), data)
+                _write(_lineage_path(path), data, replace)
         except OSError:
             pass  # A missing or stale marker asks the reader to replay.
 
 
 def project(path: Path, key: str, replay: Callable[[dict[str, Any] | None, bytes], Any],
-            save: Callable[[Any], dict[str, Any]], lock: Callable[[Path], ContextManager[bool]]) -> Any:
+            save: Callable[[Any], dict[str, Any]], lock: Callable[[Path], ContextManager[bool]],
+            replace: Callable[[str, Path], None]) -> Any:
     """Resume from a snapshot of complete lines, or build one from the source.
 
     Checkpoints are optional. Replacements and truncations invalidate them;
@@ -147,7 +148,7 @@ def project(path: Path, key: str, replay: Callable[[dict[str, Any] | None, bytes
             data = zlib.compress(json.dumps(snapshot, separators=(",", ":")).encode(), level=1)
             with lock(path) as held:
                 if held and before == _stamp(path.stat()):
-                    _write(checkpoint, data)
+                    _write(checkpoint, data, replace)
         except OSError:
             pass  # Stop still returns the correct projection on read-only disks.
         return value

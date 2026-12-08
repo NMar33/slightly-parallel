@@ -1543,6 +1543,9 @@ Every backup endpoint requires the operator’s authenticated page.
   named `diagnostics` in any letter case can contain ordinary data.
   Restore refuses an empty or snapshots-only diagnostics folder. It omits
   capture files from a mixed diagnostics wrapper and keeps the local snapshots.
+  Add `?metadata=true` to download the matching `<name>.json` with the
+  original checksum and file count. Keep both downloads together when
+  transferring a backup to another data folder.
 - `POST /api/backup/{name}/trial` — a trial restore: verify, then unpack into
   a temporary folder and read it as the dashboard would (every file loads,
   the data check finds no error, each ledger's rows all readable). Answers

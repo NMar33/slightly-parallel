@@ -283,7 +283,9 @@ def test_story_post_on_a_request_cancelled_meanwhile_writes_nothing(client: Test
     assert [x["status"] for x in _rows(root / "story_requests.csv")] == ["cancelled"]
 
 
-def test_story_post_fulfils_once_and_a_failed_write_reopens(client: TestClient, root: Path, monkeypatch) -> None:
+def test_story_post_fulfils_once_and_a_failed_publish_leaves_the_request_open(
+    client: TestClient, root: Path, monkeypatch,
+) -> None:
     from backend.routers import story_release
 
     tid = make_task(client, "story")
@@ -294,13 +296,18 @@ def test_story_post_fulfils_once_and_a_failed_write_reopens(client: TestClient, 
         raise OSError("disk full")
 
     with monkeypatch.context() as mp:
-        mp.setattr(story_release, "_write_story", boom)
+        mp.setattr(story_release.writepackages, "publish", boom)
         with pytest.raises(OSError):
             client.post(f"/api/tasks/{tid}/story", json=body)
     assert [x["status"] for x in _rows(root / "story_requests.csv")] == ["open"]
+    assert _rows(root / "task_notes.csv") == []
 
-    assert client.post(f"/api/tasks/{tid}/story", json=body).status_code == 201
-    assert client.post(f"/api/tasks/{tid}/story", json=body).status_code == 409
+    created = client.post(f"/api/tasks/{tid}/story", json=body)
+    assert created.status_code == 201
+    repeated = client.post(f"/api/tasks/{tid}/story", json=body)
+    assert repeated.status_code == 200 and repeated.json()["existing"] is True
+    assert repeated.json()["note"]["id"] == created.json()["note"]["id"]
+    assert client.post(f"/api/tasks/{tid}/story", json={**body, "body": "different"}).status_code == 409
     assert len(_rows(root / "task_notes.csv")) == 1
 
 

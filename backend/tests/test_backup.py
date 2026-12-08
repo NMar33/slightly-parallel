@@ -882,6 +882,34 @@ def test_restore_over_the_api_demands_the_name_and_leaves_a_way_back(client, dat
     assert client.get("/api/tasks").json(), "the views were rebuilt after the restore"
 
 
+def test_downloaded_metadata_allows_a_verified_restore_on_another_root(client, tmp_path):
+    made = client.post("/api/backup/run", json={"label": "portable backup"}).json()["archive"]
+    name = made["name"]
+    url = f"/api/backup/{name}/download"
+    archive = client.get(url)
+    metadata = client.get(url, params={"metadata": True})
+    assert archive.status_code == metadata.status_code == 200
+    assert metadata.headers["cache-control"] == "no-store"
+    assert metadata.headers["content-disposition"] == f'attachment; filename="{name}.json"'
+    assert metadata.json()["sha256"] == made["sha256"]
+    assert metadata.json()["files"] == made["files"]
+
+    shelf = tmp_path / "portable backups"
+    shelf.mkdir()
+    copied = shelf / f"{name}.tar.gz"
+    copied.write_bytes(archive.content)
+    assert not backup.verify(shelf, name)["ok"], "the SQLite snapshot needs the original checksum"
+    (shelf / f"{name}.json").write_bytes(metadata.content)
+    restored = tmp_path / "portable data"
+    backup.restore(shelf, name, restored)
+    assert (restored / "sp.sqlite").is_file()
+    assert "tk_alpha_auth" in (restored / "tasks.csv").read_text(encoding="utf-8")
+
+    with copied.open("ab") as target:
+        target.write(b"changed")
+    assert any("checksum changed" in problem for problem in backup.verify(shelf, name)["problems"])
+
+
 def test_restore_waits_for_an_example_build_before_renaming_its_directory(client, data_root, monkeypatch):
     name = client.post("/api/backup/run", json={"label": "before example"}).json()["archive"]["name"]
     started, release, waiting_or_done = Event(), Event(), Event()

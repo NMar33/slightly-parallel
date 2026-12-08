@@ -553,7 +553,9 @@ def backup_restore(space: Space, report: Report, code: str) -> None:
     shelf = fresh.parent / f"{fresh.name}-backups"
     shelf.mkdir()
     archive = fetch_bytes(f"{space.url}/api/backup/{urllib.parse.quote(name)}/download")
+    metadata = fetch_bytes(f"{space.url}/api/backup/{urllib.parse.quote(name)}/download?metadata=true")
     (shelf / f"{name}.tar.gz").write_bytes(archive)
+    (shelf / f"{name}.json").write_bytes(metadata)
     report.add(s, f"the archive downloads ({len(archive) // 1024} KB)", len(archive) > 1024)
     try:
         http(space.url + "/api/setup/data-root", {"path": str(fresh)})

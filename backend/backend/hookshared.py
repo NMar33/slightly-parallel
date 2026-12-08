@@ -1014,7 +1014,7 @@ def _append_bytes(p: Path, text: str, *, lock_held: bool = True) -> None:
         fh.flush()
         os.fsync(fh.fileno())
     if journal is not None:
-        journal.after_append(p, previous)
+        journal.after_append(p, previous, replace_file)
 
 
 @cache

@@ -21,8 +21,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse
 
 from .. import app_settings, backup, example, limits
 from ..db import ViewStore
@@ -99,13 +99,20 @@ async def backup_state(store: ViewStore = Depends(get_read_store)) -> dict:
 
 
 @router.get("/api/backup/{name}/download")
-def backup_download(name: str, store: ViewStore = Depends(get_read_store)) -> FileResponse:
-    """The archive itself — the answer to "the backups are on the same disk"."""
+def backup_download(name: str, metadata: bool = False, store: ViewStore = Depends(get_read_store)) -> Response:
+    """Download the archive or its checksum and count for a portable restore."""
     _archive_name(name)
     _, backup_root = _roots(store)
     archive = backup.find(backup_root, name)
     if archive is None or archive.path is None:
         raise not_found("backup", name)
+    if metadata:
+        if archive.sidecar_state != "ok" or not archive.sha256 or not archive.files:
+            raise HTTPException(status_code=409, detail="The backup checksum or file count is unavailable")
+        return JSONResponse(archive.as_dict(), headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="{name}{backup.SIDECAR_SUFFIX}"',
+        })
     return FileResponse(
         archive.path, media_type="application/gzip",
         filename=name + backup.ARCHIVE_SUFFIX,
