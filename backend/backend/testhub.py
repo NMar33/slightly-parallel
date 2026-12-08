@@ -10,8 +10,6 @@ import sys
 import time
 import uuid
 
-from .hookshared import replace_file
-
 
 def directory() -> Path:
     return Path.home() / ".slightly-parallel" / "test-hub"
@@ -22,7 +20,7 @@ def update(path: Path, **fields) -> None:
     row.update(fields)
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(row), encoding="utf-8")
-    replace_file(tmp, path)
+    tmp.replace(path)
 
 
 LOG_NAME = "log.jsonl"

@@ -515,7 +515,7 @@ class Helpers:
         tmp = self._pos_path.with_name(f"{self._pos_path.name}.{os.getpid()}.tmp")
         try:
             tmp.write_text(json.dumps(self._pos), encoding="utf-8")
-            shared.replace_file(tmp, self._pos_path)
+            os.replace(tmp, self._pos_path)
         except OSError:
             try:
                 tmp.unlink()

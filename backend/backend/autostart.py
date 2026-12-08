@@ -30,8 +30,6 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from .hookshared import replace_file
-
 NAME = "Slightly Parallel"
 SLUG = "slightly-parallel"
 LABEL = "dev.slightly-parallel.server"
@@ -93,7 +91,7 @@ def _write(root: Path, record: dict[str, list[str]]) -> None:
             source.write(json.dumps(record, indent=2) + "\n")
             source.flush()
             os.fsync(source.fileno())
-        replace_file(name, path)
+        os.replace(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
 

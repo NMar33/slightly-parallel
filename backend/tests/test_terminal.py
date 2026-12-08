@@ -2390,6 +2390,28 @@ def test_terminals_from_before_a_server_start_are_told_the_scheme_in_force(env) 
     assert "told-after text=rgb:d3d3/d9d9/d6d6 ground=rgb:1717/1b1b/1e1e" in got, got
 
 
+def test_legacy_tmux_socket_when_python_has_a_private_tmpdir(tmp_path, monkeypatch):
+    import tempfile
+
+    monkeypatch.delenv("TMUX_TMPDIR", raising=False)
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(os, "getuid", lambda: 501, raising=False)
+    present = set()
+    monkeypatch.setattr(Path, "exists", lambda path: path in present)
+    new = termlib.socket_of(tmp_path)
+    old = new.replace(termlib.SOCKET, termlib.OLD_SOCKET, 1)
+    directory = Path("/tmp/tmux-501")
+    present.add(directory / old)
+    assert termlib.socket_of(tmp_path) == old
+    assert termlib._tmux_socket_exists(tmp_path)
+    present.add(directory / new)
+    assert termlib.socket_of(tmp_path) == new
+    monkeypatch.setenv("TMUX_TMPDIR", str(tmp_path))
+    assert not termlib._tmux_socket_exists(tmp_path)
+    present.add(tmp_path / "tmux-501" / old)
+    assert termlib.socket_of(tmp_path) == old
+
+
 def test_a_server_start_with_no_tmux_socket_runs_no_tmux(env, monkeypatch) -> None:
     c, root, _ = env
     calls = []

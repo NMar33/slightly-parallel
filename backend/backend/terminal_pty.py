@@ -40,6 +40,7 @@ class PtySession:
         # Built before the fork: the child of a threaded server only chdirs
         # and execs, it does not touch os.environ.
         full_env = {**os.environ, **env}
+        fd_limit = os.sysconf("SC_OPEN_MAX")
         pid, fd = pty.fork()
         if pid == 0:  # child
             try:
@@ -48,6 +49,9 @@ class PtySession:
                 if strict_cwd:
                     os._exit(126)
             try:
+                # Only stdin, stdout and stderr belong to the terminal. In
+                # particular, watchdog's native inotify fd is inheritable.
+                os.closerange(3, fd_limit)
                 os.execvpe(argv[0], argv, full_env)
             finally:
                 # The exec failed (no such shell, no tmux): this child is a copy

@@ -113,7 +113,7 @@ def _timed_hook(main, tool: str):
                 json.dump(events, out)
                 out.flush()
                 os.fsync(out.fileno())
-            shared.replace_file(temporary, temporary.with_suffix(".json"))
+            temporary.replace(temporary.with_suffix(".json"))
         except OSError as exc:
             if temporary is not None:
                 try:
@@ -1708,8 +1708,7 @@ class TurnCapture:
         if commit_calls is not None:
             stamp["commit_calls"] = [[str(a), str(b)] for a, b in commit_calls]
         try:
-            with open(self.folder / "work.jsonl", "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(stamp, ensure_ascii=False) + "\n")
+            shared.append_locked(self.folder / "work.jsonl", json.dumps(stamp, ensure_ascii=False) + "\n")
         except OSError as exc:
             self._lost("work stamp not kept", exc)
         return [str(c) for c in stamp.get("commits") or []]
@@ -2117,8 +2116,7 @@ class TurnCapture:
         line = {"turn": int(turn), "at": now_iso(), "appended": appended, "tools": tools, "warnings": warnings,
                 "effort": effort}
         try:
-            with open(self.folder / "facts.jsonl", "a", encoding="utf-8") as fh:
-                fh.write(json.dumps(line, ensure_ascii=False) + "\n")
+            shared.append_locked(self.folder / "facts.jsonl", json.dumps(line, ensure_ascii=False) + "\n")
         except OSError as exc:
             self._lost("facts not kept", exc)
 

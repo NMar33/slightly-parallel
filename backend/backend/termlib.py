@@ -295,11 +295,15 @@ def tmux_version() -> str:
         return ""
 
 
-def _socket_dir() -> Path:
-    """Where tmux keeps its sockets: $TMUX_TMPDIR or /tmp, then tmux-<uid>."""
-    base = Path(os.environ.get("TMUX_TMPDIR") or tempfile.gettempdir())
+def _tmux_user_dir(fallback: str) -> Path:
+    base = Path(os.environ.get("TMUX_TMPDIR") or fallback)
     uid = os.getuid() if hasattr(os, "getuid") else 0
     return base / f"tmux-{uid}"
+
+
+def _socket_dir() -> Path:
+    """Keep draft-editor launchers at the paths inherited by existing sessions."""
+    return _tmux_user_dir(tempfile.gettempdir())
 
 
 def socket_of(data_root: Path) -> str:
@@ -308,7 +312,7 @@ def socket_of(data_root: Path) -> str:
     rename) is kept talking to until it is gone, so no session is lost."""
     tail = hashlib.sha1(str(Path(data_root).resolve()).encode()).hexdigest()[:8]
     new, old = f"{SOCKET}-{tail}", f"{OLD_SOCKET}-{tail}"
-    sockets = _socket_dir()
+    sockets = _tmux_user_dir("/tmp")
     if (sockets / old).exists() and not (sockets / new).exists():
         return old
     return new
@@ -512,12 +516,8 @@ def window_style(settings: dict[str, Any]) -> str:
 def _tmux_socket_exists(data_root: Path) -> bool:
     """Whether this data root has a tmux socket: a tmux server ran for it and
     may still run. tmux keeps its sockets under $TMUX_TMPDIR, else /tmp —
-    never under $TMPDIR, which is where Python's temp folder is on macOS; the
-    folder `_socket_dir` names is looked at too."""
-    uid = os.getuid() if hasattr(os, "getuid") else 0
-    name = socket_of(data_root)
-    folders = {Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{uid}", _socket_dir()}
-    return any((folder / name).exists() for folder in folders)
+    never under $TMPDIR, which is where Python's temp folder is on macOS."""
+    return (_tmux_user_dir("/tmp") / socket_of(data_root)).exists()
 
 
 def apply_scheme_at_start(data_root: Path, settings: dict[str, Any]) -> None:
