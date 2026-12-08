@@ -1046,6 +1046,7 @@ def _clear_runner_env(monkeypatch):
 
 @pytest.mark.parametrize(("area", "command", "kind", "args", "redirect"), [
     ("backend", ["python3", "-m", "pytest", "-n2", "tests"], "pytest", ["-n2", "tests"], True),
+    ("backend", [str(ROOT / "backend/.venv/Scripts/python.exe"), "-m", "pytest", "-q"], "pytest", ["-q"], True),
     ("backend", ["pytest", "--junitxml=report.xml"], "pytest", ["--junitxml=report.xml"], False),
     ("frontend", ["npm", "test", "--", "one.test.ts"], "vitest", ["run", "one.test.ts"], True),
     ("frontend", ["npx", "playwright", "test"], "playwright", ["test"], True),

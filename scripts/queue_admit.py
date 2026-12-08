@@ -85,7 +85,7 @@ def suite(command: list[str], root: Path) -> Suite | None:
         if args[:1] not in (["vitest"], ["playwright"], ["vite"]):
             return None
         name, args = args[0], args[1:]
-    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?", name) and args[:2] == ["-m", "pytest"]:
+    if re.fullmatch(r"python(?:\d+(?:\.\d+)?)?(?:\.exe)?", name) and args[:2] == ["-m", "pytest"]:
         name, args = "pytest", args[2:]
     redirect = True
     if name == "npm":
