@@ -12,10 +12,10 @@ describe('month labels', () => {
     expect(dayMonth(d)).toBe('14 Sep')
   })
 
-  it('leave Russian to Intl', () => {
+  it('uses the Russian nominative for May and the genitive after a day', () => {
     setLangForTests('ru')
-    const d = new Date(2026, 8, 14)
-    expect(monthLabel(d)).toBe(d.toLocaleDateString('ru-RU', { month: 'short' }))
-    expect(dayMonth(d)).toBe(d.toLocaleDateString('ru-RU', { day: 'numeric', month: 'short' }))
+    const d = new Date(2026, 4, 14)
+    expect(monthLabel(d)).toBe('май')
+    expect(dayMonth(d)).toBe('14 мая')
   })
 })

@@ -39,10 +39,14 @@ class _Answers(http.server.BaseHTTPRequestHandler):
 
 @pytest.fixture()
 def other_server():
-    srv = http.server.HTTPServer(("127.0.0.1", 0), _Answers)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{srv.server_address[1]}"
-    srv.shutdown()
+    with http.server.HTTPServer(("127.0.0.1", 0), _Answers) as srv:
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{srv.server_address[1]}"
+        finally:
+            srv.shutdown()
+            thread.join()
 
 
 def test_a_refusal_carries_the_servers_own_words(other_server) -> None:

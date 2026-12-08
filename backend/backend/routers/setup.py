@@ -410,6 +410,16 @@ def _cursor_hook_command(project_code: str, data_root: Path) -> str:
     """The Cursor hook line: its own adapter, which answers the JSON Cursor
     reads on stdout. The same ``|| exit 0`` tail as the other hooks: Cursor
     reads exit 2 as "block", and a moved repository must never block a prompt."""
+    if _windows():
+        # The desktop client pipes JSON to this command in PowerShell.
+        def quoted(path: Path) -> str:
+            escaped = re.sub(r'([`$“”„])', r'`\1', _arg(path))
+            return f'"{escaped}"'
+
+        python = _venv_python()
+        interpreter = quoted(python) if python.exists() else "py -3"
+        return (f'& {interpreter} {quoted(_CURSOR_SCRIPT)} '
+                f'--data-root {quoted(data_root)} --project {project_code}; exit 0')
     return (
         f'{_hook_python()} {_q(_CURSOR_SCRIPT)} '
         f'--data-root {_q(data_root)} --project {project_code} || exit 0'

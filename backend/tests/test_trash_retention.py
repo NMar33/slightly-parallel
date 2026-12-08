@@ -52,6 +52,7 @@ def test_nested_mount_stops_cleanup(tmp_path, monkeypatch):
 
 def test_archive_loop_continues_after_each_failed_job(tmp_path, monkeypatch):
     import asyncio
+    from threading import Lock
     from types import SimpleNamespace
     from unittest.mock import Mock
 
@@ -59,9 +60,9 @@ def test_archive_loop_continues_after_each_failed_job(tmp_path, monkeypatch):
 
     from backend import msgarchive, server, trash_retention, typing_retention, writekeys
 
-    jobs = [(typing_retention, "maintain"), (trash_retention, "maintain"),
-            (msgarchive, "move"), (writekeys, "maintain")]
-    calls = [Mock() for _ in jobs]
+    jobs = [(msgarchive, "export_completed"), (msgarchive, "prune_database"), (msgarchive, "move"),
+            (typing_retention, "maintain"), (trash_retention, "maintain"), (writekeys, "maintain")]
+    calls = [Mock(__name__=name) for _, name in jobs]
     for (module, name), call in zip(jobs, calls, strict=True):
         monkeypatch.setattr(module, name, call)
     monkeypatch.setattr(msgarchive, "AUTOMATIC", True)
@@ -71,7 +72,8 @@ def test_archive_loop_continues_after_each_failed_job(tmp_path, monkeypatch):
             raise asyncio.CancelledError
 
     monkeypatch.setattr(server.asyncio, "sleep", one_round)
-    app = SimpleNamespace(state=SimpleNamespace(store=SimpleNamespace(data_root=tmp_path)))
+    app = SimpleNamespace(state=SimpleNamespace(store=SimpleNamespace(data_root=tmp_path),
+                                                data_root_swap_lock=Lock(), message_storage_stopped=False))
     for failing in calls:
         failing.side_effect = OSError("test failure")
         with pytest.raises(asyncio.CancelledError):
@@ -79,3 +81,14 @@ def test_archive_loop_continues_after_each_failed_job(tmp_path, monkeypatch):
         for call in calls:
             call.assert_called_once_with(tmp_path)
             call.reset_mock(side_effect=True)
+
+    monkeypatch.setattr(msgarchive, "AUTOMATIC", False)
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(server._archive_loop(app))
+    for (_, name), call in zip(jobs, calls, strict=True):
+        assert call.call_count == int(name != "move")
+        call.reset_mock()
+    app.state.message_storage_stopped = True
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(server._archive_loop(app))
+    assert all(not call.called for call in calls)

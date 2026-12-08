@@ -351,7 +351,7 @@ function DayCell({
           {sprints.map((s) => (
             <span
               key={s.sprint.id}
-              title={`${s.sprint.name} · sprint`}
+              title={t("{name} · sprint", { name: s.sprint.name })}
               className="block h-2"
               style={{
                 backgroundColor: s.color,

@@ -13,7 +13,7 @@ import {
   type BlockDef, type TimeEntry,
 } from './timeEntry'
 import { OPERATOR_ACTOR } from './types'
-import { t } from '../../i18n/scope/project'
+import { t, tn } from '../../i18n/scope/project'
 
 /**
  * PunchDeck — a project's blocks as tiles: punch to clock in or out, the
@@ -135,7 +135,7 @@ export function PunchDeck({ projectCode }: { projectCode: string }) {
                 <span className="text-10 font-mono text-tertiary">{on ? t('click to clock out') : t('today · click to clock in')}</span>
               </button>
               <label className="flex items-center gap-6 text-10 font-mono text-tertiary">
-                <input type="range" min={10} max={100} step={10} value={share} onChange={(e) => setShareFor(b.key, Number(e.target.value))} aria-label={`${b.name} share`} className="flex-1 accent-[var(--brand)]" />
+                <input type="range" min={10} max={100} step={10} value={share} onChange={(e) => setShareFor(b.key, Number(e.target.value))} aria-label={t("{name} share", { name: b.name })} className="flex-1 accent-[var(--brand)]" />
                 <span className={`w-[32px] text-right ${share < 100 ? 'text-status-amber' : 'text-secondary'}`}>{share}%</span>
               </label>
               {on && share < 100 && <span className="text-10 font-mono text-status-amber">{t('booking')} <Live on={ticking}>{(now) => formatClock(Math.round(live(now) * share / 100))}</Live></span>}
@@ -175,7 +175,7 @@ export function PunchDeck({ projectCode }: { projectCode: string }) {
             title={t('Start a block of work. It shows here and as a sprint on the board.')}
           >
             <span className="text-13 font-semibold text-tertiary group-hover:text-brand inline-flex items-center gap-6"><Plus size={13} aria-hidden /> {t('start a block')}</span>
-            <span className="text-10 font-mono text-tertiary">{3 - (sprints.data?.length ?? 0)} {t('slot')}{3 - (sprints.data?.length ?? 0) === 1 ? '' : 's'} {t('free · planned days and an hour budget')}</span>
+            <span className="text-10 font-mono text-tertiary">{tn(3 - (sprints.data?.length ?? 0), '{n} slot', '{n} slots')} {t('free · planned days and an hour budget')}</span>
           </button>
         )}
       </div>
@@ -223,7 +223,7 @@ export function PunchDeck({ projectCode }: { projectCode: string }) {
               onKeyDown={(e) => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); commit(); setNoteOpen(null) } if (e.key === 'Escape') setNoteOpen(null) }}
               onBlur={commit}
               placeholder={on ? t('What you are working on. Shift+Enter for a new line') : t('What the next punch is for')}
-              aria-label={`${b.name} note`}
+              aria-label={t("{name} note", { name: b.name })}
               className="bg-surface border border-border-subtle rounded-input px-10 py-8 text-13 text-primary outline-none focus:border-brand leading-relaxed"
             />
           </div>

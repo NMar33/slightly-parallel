@@ -23,7 +23,10 @@ first, and the delete is refused in one line naming the path and the state
 
 from __future__ import annotations
 
+import csv
 import errno
+import io
+import json
 import os
 import re
 import shutil
@@ -43,7 +46,7 @@ from .entities import (
     STORY_IMAGE_COLUMNS, STORY_REQUEST_COLUMNS, TASK_EVENT_COLUMNS, TASK_EVIDENCE_COLUMNS,
     TASK_LINK_COLUMNS, TASK_NOTE_COLUMNS,
 )
-from .file_safety import DURABLE, write_in_place
+from .file_safety import DURABLE, atomic_write, write_in_place
 from .keeplib import VERSIONS_DIR
 
 _SCAN_COLUMNS = (
@@ -343,6 +346,9 @@ def _rename_all(data_root: Path, code: str, r: _Renames) -> dict[str, int]:
         if (data_root / rel).is_dir() and r.move(data_root / rel, rel):
             bump(key)
 
+    from . import msgarchive
+    copy = Path("message-exports") / msgarchive.export_filename(code)
+    r.move(data_root / copy, copy.as_posix())
     if r.move(data_root / "projects" / code, f"projects/{code}"):
         bump("projects_folder")
     for row in read_rows(data_root / "scans.csv"):
@@ -431,14 +437,38 @@ def _sweep_side_ledgers(data_root: Path, trash: Path, code: str, owned: dict[str
         ("core_events.csv", by("core_id", cores)),
         ("commit_links.csv", by("task_id", task_ids)),
         ("carry_briefs.csv", is_project),
-        ("messages.csv", is_project),
         ("task_titles.csv", by("task_id", task_ids)),
         ("now.csv", is_project),
         ("next_tasks.csv", is_project),
     ]
-    # The project's messages that moved to the archive (msgarchive.py) go too.
     from . import msgledger
-    plan += [(f"{msgledger.ARCHIVE_DIR}/{p.name}", is_project) for p in msgledger.archive_paths(data_root)]
+    if msgledger.ledger_path(data_root).exists():
+        with msgledger.transaction(data_root) as db:
+            records = [dict(row) for row in db.execute("SELECT * FROM messages WHERE project=?", (code,))]
+            if records:
+                trash.mkdir(parents=True, exist_ok=True)
+                # Preserve attempt and archive metadata for a later project restore.
+                destination = trash / "messages.csv"
+                # A failed or interrupted deletion may already have preserved a
+                # batch here. Merge it by ID before removing the live rows.
+                preserved = {}
+                if destination.exists():
+                    with destination.open(encoding="utf-8", newline="") as fh:
+                        preserved = {row["id"]: row for row in csv.DictReader(fh, strict=True)}
+                preserved.update((row["id"], row) for row in records)
+                buf = io.StringIO(newline="")
+                writer = csv.DictWriter(buf, fieldnames=list(records[0]))
+                writer.writeheader()
+                writer.writerows(preserved.values())
+                atomic_write(destination, buf.getvalue(), mode=0o600)
+                db.execute("DELETE FROM messages WHERE project=?", (code,))
+                moved["messages"] = len(records)
+            state = db.execute("SELECT * FROM csv_exports WHERE project=?", (code,)).fetchone()
+            if state:
+                metadata = dict(state)
+                metadata["pending"] = metadata["pending"].hex()
+                atomic_write(trash / "message-export-state.json", json.dumps(metadata), mode=0o600)
+                db.execute("DELETE FROM csv_exports WHERE project=?", (code,))
     for name, belongs in plan:
         cols = _header(data_root / name)
         if not cols:
@@ -558,7 +588,8 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
     from . import membership_fold as mf
     from . import memberships
     data_root = store.data_root
-    with memberships.locked(data_root):
+    from . import backup
+    with backup.BUSY, memberships.locked(data_root):
         held = held_elsewhere(data_root, code)
         if held:
             raise ProjectHeld(code, held)
@@ -976,6 +1007,12 @@ def restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
     project is built this way: played in a folder of its own, archived
     there, and restored here.
     """
+    from . import backup
+    with backup.BUSY:
+        return _restore_project_archive(store, archive)
+
+
+def _restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
     import csv as _csv
     import tempfile
 
@@ -988,6 +1025,28 @@ def restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
         if not path.is_file() or path.suffix == ".lock":
             continue
         rel = path.relative_to(archive)
+        if rel.as_posix() == "message-export-state.json":
+            from . import msgledger
+            state = json.loads(path.read_text(encoding="utf-8"))
+            with msgledger.transaction(data_root) as db:
+                db.execute("INSERT OR IGNORE INTO csv_exports(project,written,pending,rewrite,removed,cutoff) "
+                           "VALUES (?,?,?,?,?,?)", (state["project"], state["written"], bytes.fromhex(state["pending"]),
+                                                    state["rewrite"], state["removed"], state["cutoff"]))
+            continue
+        if rel.as_posix() == "messages.csv" or (rel.parts[0] == "messages-archive" and path.suffix == ".csv"):
+            from . import msgledger
+            with msgledger.transaction(data_root) as db, path.open(encoding="utf-8-sig", newline="") as fh:
+                count = 0
+                for record in _csv.DictReader(fh, strict=True):
+                    added = db.execute(msgledger.messagedb.INSERT + " ON CONFLICT(id) DO NOTHING",
+                                       tuple(record.get(key, "") for key in msgledger._STORAGE_COLUMNS))
+                    if added.rowcount:
+                        db.execute("UPDATE messages SET attempt=?, archived=?, exported=? WHERE id=?",
+                                   (int(record.get("attempt", 0)), int(record.get("archived", len(rel.parts) > 1)),
+                                    int(record.get("exported", 0)), record["id"]))
+                        count += 1
+                rows_in["messages"] = rows_in.get("messages", 0) + count
+            continue
         if len(rel.parts) == 1 and path.suffix == ".csv":
             with open(path, encoding="utf-8-sig", newline="") as fh:
                 reader = _csv.reader(fh)

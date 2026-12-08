@@ -588,8 +588,59 @@ def test_typed_text_keeps_its_semicolons_and_dashes(env) -> None:
     while time.time() < deadline and "mkok" not in termlib.tmux(root, "capture-pane", "-p", "-t", termlib.PREFIX + sid).stdout:
         time.sleep(0.1)
     assert "mkok" in termlib.tmux(root, "capture-pane", "-p", "-t", termlib.PREFIX + sid).stdout
+    last = c.post(f"/api/terminal/sessions/{sid}/capture", json={"mode": "last"})
+    assert last.status_code == 200 and last.json()["text"].startswith("mkok")
     c.post(f"/api/terminal/sessions/{sid}/close", json={})
     assert c.post(f"/api/terminal/sessions/{sid}/type", json={"text": "x"}).status_code == 404
+
+
+@pytest.mark.skipif(not TMUX, reason="tmux is not installed")
+def test_rejected_http_enter_keeps_the_last_successful_anchor(env, monkeypatch):
+    import subprocess
+
+    client, root, _ = env
+    _on(client)
+    sid = _open(client)['id']
+    termlib.wait_for_prompt(root, sid)
+    path = f'/api/terminal/sessions/{sid}'
+    assert client.post(path + '/type', json={'text': 'printf "%s\\n" first-output', 'enter': True}).status_code == 200
+    assert '\nfirst-output\n' in _wait_screen(root, sid, '\nfirst-output\n')
+    hub = client.app.state.terminal_hub
+    initial = hub.last_enter[sid]
+    original_tmux = termlib.tmux
+
+    def reject_enter(root, *args, **kwargs):
+        if args[0] == 'send-keys' and args[-1] == 'Enter':
+            return subprocess.CompletedProcess(args, 1, '', 'failed to deliver Enter')
+        return original_tmux(root, *args, **kwargs)
+
+    monkeypatch.setattr(termlib, 'tmux', reject_enter)
+    assert client.post(path + '/type', json={'text': 'true', 'enter': True}).status_code == 409
+    assert hub.last_enter[sid] == initial
+    assert client.post(path + '/capture', json={'mode': 'last'}).json()['text'].startswith('first-output')
+
+
+@pytest.mark.skipif(not TMUX, reason="tmux is not installed")
+def test_http_enter_without_a_pane_position_falls_back_to_screen(env, monkeypatch):
+    c, root, _ = env
+    _on(c)
+    sid = _open(c)["id"]
+    termlib.wait_for_prompt(root, sid)
+    path = f"/api/terminal/sessions/{sid}"
+    hub = c.app.state.terminal_hub
+    hub.last_enter[sid] = 2
+    import subprocess
+
+    real_read = termlib.tmux_read
+
+    def no_position(root, *args, **kwargs):
+        if args[0] == "display-message":
+            return subprocess.CompletedProcess(args, 1, "", "")
+        return real_read(root, *args, **kwargs)
+    with monkeypatch.context() as patch:
+        patch.setattr(termlib, "tmux_read", no_position)
+        assert c.post(path + "/type", json={"text": "true", "enter": True}).status_code == 200
+    assert c.post(path + "/capture", json={"mode": "last"}).json()["mode"] == "screen"
 
 
 def _pane_state(root: Path, sid: str, log: Path) -> str:

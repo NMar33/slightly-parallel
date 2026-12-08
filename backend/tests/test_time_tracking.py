@@ -82,7 +82,9 @@ def test_runaway_flag_after_eight_hours() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_start_pause_resume_stop_roundtrip(client: TestClient) -> None:
+def test_start_pause_resume_stop_roundtrip(client: TestClient, monkeypatch) -> None:
+    now = NOW.astimezone()
+    monkeypatch.setattr(tt, "_now", lambda: now)
     started = client.post(
         "/api/time/start",
         json={"project": "alpha", "note": "wiring the tracker", "share_pct": 60},
@@ -98,9 +100,10 @@ def test_start_pause_resume_stop_roundtrip(client: TestClient) -> None:
     # Pausing twice is a no-op, not an error.
     assert client.post(f"/api/time/{eid}/pause").json()["status"] == "paused"
 
+    now += timedelta(seconds=37)
     resumed = client.post(f"/api/time/{eid}/resume").json()
     assert resumed["status"] == "running"
-    assert resumed["paused_total_sec"] >= 0
+    assert resumed["paused_total_sec"] == 37
 
     stopped = client.post(f"/api/time/{eid}/stop", json={"note": "done"}).json()
     assert stopped["status"] == "done"

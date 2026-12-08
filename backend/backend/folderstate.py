@@ -41,8 +41,12 @@ def missing_hook_scripts(path_raw: str) -> list[str]:
             for e in entries if isinstance(entries, list) else []:
                 for command in _hook_commands(e):
                     m = HOOK_SCRIPT_RE.search(command)
-                    if m and m.group(1) not in missing and not Path(m.group(1)).is_file():
-                        missing.append(m.group(1))
+                    if m:
+                        script = m.group(1)
+                        if rel.parts[0] == ".cursor" and command.startswith("& "):
+                            script = re.sub(r'`([`$“”„])', r'\1', script)
+                        if script not in missing and not Path(script).is_file():
+                            missing.append(script)
     return missing
 
 

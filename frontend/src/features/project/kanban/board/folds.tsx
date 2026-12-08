@@ -40,7 +40,7 @@ export function FoldColumn({
           <div className="flex items-baseline gap-6 pb-3 border-b-2 border-border-default">
             <span className="text-11 uppercase tracking-wide font-mono font-bold" style={{ color: tone ?? 'var(--text-tertiary)' }}>{label}</span>
             <span className="text-10 text-tertiary font-mono">{n}</span>
-            <Button variant="text" size="bare" onClick={onToggle} className="ml-auto" aria-label={`Fold the ${label} column`} title={t('Fold')}>›</Button>
+            <Button variant="text" size="bare" onClick={onToggle} className="ml-auto" aria-label={t("Fold the {label} column", { label })} title={t('Fold')}>›</Button>
           </div>
           {n === 0 && <div className="text-11 text-tertiary italic py-2">{hint}</div>}
           {children}
@@ -48,7 +48,7 @@ export function FoldColumn({
         </>
       ) : (
         <>
-          <Button variant="text" size="bare" onClick={onToggle} className="leading-none" aria-label={t('Unfold the {label} column', { label })} title={`${label} · ${n} · open`}>‹</Button>
+          <Button variant="text" size="bare" onClick={onToggle} className="leading-none" aria-label={t('Unfold the {label} column', { label })} title={t("{label} · {count} · open", { label, count: n })}>‹</Button>
           {/* The name runs down the whole strip — the column IS the label. */}
           <span
             className="flex-1 flex items-center uppercase font-mono select-none"
@@ -71,13 +71,13 @@ export function FoldHeader({ label, n, open, onToggle, tone }: { label: string; 
         <>
           <span style={{ color: tone ?? 'var(--text-tertiary)' }}>{label}</span>
           <span className="text-tertiary">{n}</span>
-          <Button variant="text" size="bare" onClick={onToggle} className="ml-auto" aria-label={`Fold the ${label} column`} title={t('Fold')}>›</Button>
+          <Button variant="text" size="bare" onClick={onToggle} className="ml-auto" aria-label={t("Fold the {label} column", { label })} title={t('Fold')}>›</Button>
         </>
       ) : (
         // Just the unfold control: any vertical text here stretches the whole
         // header row and shoves every lane down — the strip stays anonymous
         // in swim lanes (tooltip carries the name) rather than broken.
-        <Button variant="text" size="bare" onClick={onToggle} className="leading-none" aria-label={t('Unfold the {label} column', { label })} title={`${label} · ${n} · open`}>‹</Button>
+        <Button variant="text" size="bare" onClick={onToggle} className="leading-none" aria-label={t('Unfold the {label} column', { label })} title={t("{label} · {count} · open", { label, count: n })}>‹</Button>
       )}
     </div>
   )

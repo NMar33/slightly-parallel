@@ -1804,7 +1804,7 @@ def write_operator(data_root: Path, sid: str, write: Callable[[bytes], InputWrit
 
 
 def type_into(data_root: Path, row: dict[str, Any], text: str, *, enter: bool,
-              delay: float = 0.0, operator: bool = True) -> bool:
+              delay: float = 0.0, operator: bool = True, on_enter: Callable[[dict[str, int]], None] | None = None) -> bool:
     """Type into a tmux terminal as if at the keyboard (a plain one: routers/terminal.py)."""
     if row.get("backend") != "tmux":
         return False
@@ -1814,12 +1814,12 @@ def type_into(data_root: Path, row: dict[str, Any], text: str, *, enter: bool,
     with operator_intent(data_root, sid, typed=operator and bool(text or enter)):
         try:
             with acquire_flock(input_lock(data_root, sid), timeout_s=float("inf")):
-                return _type_into_locked(data_root, sid, text, enter)
+                return _type_into_locked(data_root, sid, text, enter, on_enter)
         except FileSafetyError as exc:
             raise TmuxError("terminal input is busy") from exc
 
 
-def _type_into_locked(data_root: Path, sid: str, text: str, enter: bool) -> bool:
+def _type_into_locked(data_root: Path, sid: str, text: str, enter: bool, on_enter: Callable[[dict[str, int]], None] | None = None) -> bool:
     target = PREFIX + sid
     # Through a paste buffer, not send-keys: tmux reads a trailing ";" in an
     # argument as a command separator and a leading "-" as an option.
@@ -1830,7 +1830,11 @@ def _type_into_locked(data_root: Path, sid: str, text: str, enter: bool) -> bool
     if tmux(data_root, "paste-buffer", "-d", "-b", buf, "-t", target).returncode != 0:
         return False
     if enter:
-        return tmux(data_root, "send-keys", "-t", target, "Enter").returncode == 0
+        pos = pane_pos(data_root, sid) if on_enter is not None else None
+        sent = tmux(data_root, "send-keys", "-t", target, "Enter").returncode == 0
+        if sent and pos is not None and on_enter is not None:
+            on_enter(pos)
+        return sent
     return True
 
 

@@ -185,7 +185,7 @@ export function TerminalsTab({ projectCode }: { projectCode: string }) {
                   onClick={() => setConfirmingDeleteId(s.id)}
                   className="opacity-0 group-hover:opacity-100 text-tertiary hover:text-error px-2 text-11"
                   title={t('Delete snippet')}
-                  aria-label={`Delete snippet ${s.label ?? s.id}`}
+                  aria-label={t("Delete snippet {name}", { name: s.label ?? s.id })}
                 >
                   ×
                 </button>

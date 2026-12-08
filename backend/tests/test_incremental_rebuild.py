@@ -62,7 +62,7 @@ def test_readers_see_whole_builds(tmp_path: Path) -> None:
     for _ in range(3):
         (st.data_root / "tasks.csv").touch()
         st.rebuild()
-        assert st.query("SELECT COUNT(*) AS n FROM time_blocks")[0]["n"] >= 0
+        assert st.query("SELECT COUNT(*) AS n FROM time_blocks")[0]["n"] == 0
         assert st.query("SELECT COUNT(*) AS n FROM scans_mutual")[0]["n"] == 0
 
 

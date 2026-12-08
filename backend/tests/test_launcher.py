@@ -641,3 +641,80 @@ def test_sp_sh_skips_an_interpreter_that_does_not_run(tmp_path: Path) -> None:
     got = subprocess.run(["/bin/bash", str(tmp_path / "sp.sh")], env={"PATH": str(bin_)},
                          capture_output=True, text=True, timeout=10)
     assert got.stdout.strip() == "python3.12" and got.returncode == 0
+
+
+@pytest.mark.parametrize(("mode", "expected"), [("dev", ["--dev"]), ("prod", []), (None, [])])
+def test_restart_checks_prerequisites_and_restores_mode(launcher, tmp_path, monkeypatch, mode, expected):
+    mode_file = tmp_path / "mode"
+    if mode:
+        mode_file.write_text(mode, encoding="utf-8")
+    monkeypatch.setattr(launcher, "MODE_FILE", mode_file)
+    calls = []
+    monkeypatch.setattr(launcher, "check_python_prerequisites", lambda: calls.append("check"))
+
+    def stop():
+        calls.append("down")
+        mode_file.unlink(missing_ok=True)
+
+    monkeypatch.setattr(launcher, "cmd_down", stop)
+    monkeypatch.setattr(launcher.time, "sleep", lambda _: None)
+    monkeypatch.setattr(launcher, "cmd_up", lambda args: calls.append(("up", args)))
+    launcher.main(["restart"])
+    assert calls == ["check", "down", ("up", expected)]
+
+
+def test_logs_tail_and_follow_close_the_files(launcher, tmp_path, monkeypatch, capsys):
+    app, supervisor = tmp_path / "app.log", tmp_path / "supervisor.log"
+    app.write_text("old line\n" + "recent line\n" * 50, encoding="utf-8")
+    supervisor.write_text("started\n", encoding="utf-8")
+    monkeypatch.setattr(launcher, "ROOT", tmp_path)
+    monkeypatch.setattr(launcher, "APP_LOG", app)
+    monkeypatch.setattr(launcher, "LOG_FILE", supervisor)
+    monkeypatch.setattr(launcher, "record_launcher_python", lambda: None)
+    handles = []
+
+    def track(*args, **kwargs):
+        handle = open(*args, **kwargs)
+        handles.append(handle)
+        return handle
+
+    def next_poll(_):
+        if app.stat().st_size != initial_size:
+            raise KeyboardInterrupt
+        with app.open("a", encoding="utf-8") as handle:
+            handle.write("new line\n")
+
+    initial_size = app.stat().st_size
+    monkeypatch.setattr(launcher, "open", track, raising=False)
+    monkeypatch.setattr(launcher.time, "sleep", next_poll)
+    launcher.main(["logs"])
+    output = capsys.readouterr().out
+    assert "old line" not in output and output.count("recent line") == 50
+    assert output.count("new line") == 1 and "started" in output
+    assert len(handles) == 2 and all(handle.closed for handle in handles)
+
+
+@pytest.mark.parametrize("setting", ["on", "off"])
+def test_terminal_command_sends_the_setting_and_closes_the_response(launcher, monkeypatch, setting):
+    import io
+    import json
+
+    reply = io.BytesIO(b"{}")
+    requests = []
+    monkeypatch.setattr(launcher, "record_launcher_python", lambda: None)
+    monkeypatch.setattr(launcher, "running", lambda: True)
+    monkeypatch.setattr(launcher, "base_url", lambda: "http://example.invalid")
+    monkeypatch.setattr(launcher, "operator_cookie", lambda: "session=test")
+    monkeypatch.setattr(launcher, "settings", dict)
+
+    def send(req, timeout):
+        requests.append(req)
+        return reply
+
+    monkeypatch.setattr(launcher.urllib.request, "urlopen", send)
+    launcher.main(["terminal", setting])
+    req, = requests
+    assert (req.get_method(), req.full_url) == ("POST", "http://example.invalid/api/settings")
+    assert req.get_header("Cookie") == "session=test"
+    assert json.loads(req.data) == {"values": {"terminal.enabled": setting == "on"}}
+    assert reply.closed

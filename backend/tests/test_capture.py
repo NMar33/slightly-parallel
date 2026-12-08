@@ -34,6 +34,177 @@ def root(tmp_path: Path) -> Path:
     return tmp_path / "data"
 
 
+@pytest.mark.parametrize(("stamp", "log"), [("_stamp_time", "turns.jsonl"), ("_stamp_work", "work.jsonl")])
+def test_killed_stop_reports_the_missing_journal_on_the_next_prompt(root, tmp_path, stamp, log):
+    cap = capture.TurnCapture(root, "alpha", "cc-crash")
+    cap.open_turn("Change one file", quiet=True, snapshot_work=False)
+    ready = tmp_path / "before-turn-stamp"
+    interrupted = """
+import sys
+from pathlib import Path
+
+hooks, root, ready, stamp = sys.argv[1:]
+sys.path.insert(0, hooks)
+import capture
+
+
+def pause(self, *args, **kwargs):
+    Path(ready).touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted Stop was released")
+
+
+setattr(capture.TurnCapture, stamp, pause)
+capture.TurnCapture(Path(root), "alpha", "cc-crash").complete_turn("Changed it", touched=["src/main.py"])
+"""
+    argv = [sys.executable, "-c", interrupted, str(_HOOKS), str(root), str(ready), stamp]
+    with subprocess.Popen(argv, stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while process.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert process.poll() is None and ready.exists()
+            assert "pending_turn" not in json.loads(cap.meta_path.read_text(encoding="utf-8"))
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+
+    cap.complete_turn("Changed it", touched=["src/main.py"])
+
+    history = cap.chat_path.read_text(encoding="utf-8")
+    assert history.count("**Agent**: Changed it\n") == 1
+    assert capture.shared.last_json(cap.folder / log, "turn") is None
+    notice = capture.format_signals(cap.open_turn("continue"))
+    assert "Turn 1:" in notice and log in notice and "unconfirmed" in notice
+    assert "unconfirmed" not in capture.format_signals(cap.open_turn("again"))
+    errors = (root / ".capture" / "errors.jsonl").read_text(encoding="utf-8").splitlines()
+    assert sum(log in json.loads(line)["error"] for line in errors) == 1
+
+
+_CUT_CAPTURE_META = """
+import builtins
+import sys
+from contextlib import contextmanager
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import capture
+
+cap = capture.TurnCapture(Path(sys.argv[2]), "alpha", "cc-crash")
+save_json = capture._atomic_write_json
+ready = Path(sys.argv[5])
+
+
+def wait_to_be_killed():
+    ready.touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("the process should have been killed")
+
+
+def stop_before_publish(path, value):
+    if path == cap.meta_path and cap.chat_path.exists():
+        wait_to_be_killed()
+    save_json(path, value)
+
+
+class CutWrite:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, data):
+        self.stream.write(data[:len(data) // 2])
+        self.stream.flush()
+        wait_to_be_killed()
+
+
+@contextmanager
+def cut_chat(path, mode, *args, **kwargs):
+    with builtins.open(path, mode, *args, **kwargs) as stream:
+        yield CutWrite(stream)
+
+
+def open_chat(path, mode, *args, **kwargs):
+    if Path(path) == cap.chat_path and mode.startswith("a"):
+        return cut_chat(path, mode, *args, **kwargs)
+    return builtins.open(path, mode, *args, **kwargs)
+
+
+if sys.argv[4] == "mid-append":
+    capture.open = open_chat
+else:
+    capture._atomic_write_json = stop_before_publish
+if sys.argv[3] == "prompt":
+    cap.open_turn("next question", quiet=True, snapshot_work=False)
+else:
+    cap.complete_turn("next answer")
+"""
+
+
+@pytest.mark.parametrize("event", ["prompt", "stop"])
+@pytest.mark.parametrize("cut", ["mid-append", "before-meta"])
+def test_retry_after_interrupted_chat_append_keeps_one_complete_turn(
+    root: Path, tmp_path: Path, event: str, cut: str,
+) -> None:
+    cap = capture.TurnCapture(root, "alpha", "cc-crash")
+    cap.open_turn("previous question", quiet=True, snapshot_work=False)
+    cap.complete_turn("previous answer")
+    if event == "stop":
+        cap.open_turn("next question", quiet=True, snapshot_work=False)
+    prior_chat = cap.chat_path.read_bytes()
+    prior_meta = cap.meta_path.read_bytes()
+    ready = tmp_path / "crash-point"
+    command = [sys.executable, "-c", _CUT_CAPTURE_META, str(_HOOKS), str(root), event, cut, str(ready)]
+    with subprocess.Popen(command, stdin=subprocess.PIPE) as writer:
+        try:
+            deadline = time.monotonic() + 10
+            while writer.poll() is None and not ready.exists():
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+            assert writer.poll() is None and ready.exists()
+            assert cap.chat_path.stat().st_size > len(prior_chat)
+            assert cap.meta_path.read_bytes() == prior_meta
+        finally:
+            writer.kill()
+            writer.communicate(timeout=10)
+
+    if event == "prompt":
+        cap.open_turn("next question", quiet=True, snapshot_work=False)
+    cap.complete_turn("next answer")
+    history = cap.chat_path.read_bytes()
+    assert history.startswith(prior_chat)
+    assert history.count(b"## Turn 2 ") == 1
+    assert history.replace(b"\r\n", b"\n").splitlines()[-2:] == [
+        b"**User**: next question", b"**Agent**: next answer",
+    ]
+    assert "pending_turn" not in json.loads(cap.meta_path.read_bytes())
+
+
+@pytest.mark.parametrize("has_origin", [False, True])
+def test_first_prompt_retry_after_kill_keeps_one_turn(root: Path, tmp_path: Path, has_origin: bool) -> None:
+    cap = capture.TurnCapture(root, "alpha", "cc-crash")
+    if has_origin:
+        cap.note_origin(tool="claude-code")
+    ready = tmp_path / "first-prompt-written"
+    cmd = [sys.executable, "-c", _CUT_CAPTURE_META, str(_HOOKS), str(root), "prompt", "before-meta", str(ready)]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE) as writer:
+        try:
+            deadline = time.monotonic() + 10
+            while not ready.exists() and writer.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists()
+            assert cap.chat_path.read_bytes().count(b"## Turn 1 ") == 1
+            assert cap._load_meta()["chat_bytes"] == 0
+        finally:
+            writer.kill()
+            writer.communicate(timeout=10)
+    cap.open_turn("next question", quiet=True, snapshot_work=False)
+    cap.complete_turn("next answer")
+    history = cap.chat_path.read_text(encoding="utf-8")
+    assert history.count("## Turn 1 ") == 1
+    assert history.endswith("**User**: next question\n**Agent**: next answer\n")
+
+
 _CUT_CAPTURE_APPEND = """
 import builtins
 import sys
@@ -1410,3 +1581,81 @@ def test_codex_reused_turn_id_closes_only_the_answer_to_the_pending_prompt(root,
     assert cap._load_meta().get("pending_turn") is None
     cap.complete_turn("new answer", transcript=str(transcript), codex_turn_id="run")
     assert cap.chat_path.read_text().count("**Agent**: new answer") == 1
+
+
+def test_large_torn_answer_stays_in_place_and_the_next_prompt_warns(root: Path) -> None:
+    cap = capture.TurnCapture(root, "alpha", "cc-long")
+    cap.open_turn("question")
+    with cap.chat_path.open("ab") as fh:
+        fh.write(b"**Agent**: " + b"x" * 65536)
+    disputed = cap.chat_path.read_bytes()
+    cap.complete_turn("x" * 131072)
+    signal = cap.open_turn("next question")
+    assert "Turn 1: chat.md unconfirmed" in capture.format_signals(signal)
+    assert cap.chat_path.read_bytes().startswith(disputed + b"\n") or cap.chat_path.read_bytes().startswith(disputed + b"\r\n")
+    cap.complete_turn("new answer")
+    assert cap.chat_path.read_text(encoding="utf-8").endswith("**User**: next question\n**Agent**: new answer\n")
+    assert "unconfirmed" not in capture.format_signals(cap.open_turn("another question"))
+
+
+def test_meta_ahead_of_markdown_warns_on_the_retried_prompt(root: Path) -> None:
+    cap = capture.TurnCapture(root, "alpha", "cc-short")
+    cap.open_turn("question")
+    cap.chat_path.write_bytes(cap.chat_path.read_bytes()[:-5])
+    damaged = cap.chat_path.read_bytes()
+    assert "file shorter" in capture.format_signals(cap.open_turn("question"))
+    cap.complete_turn("answer")
+    assert cap.chat_path.read_bytes() == damaged
+    assert "unconfirmed" not in capture.format_signals(cap.open_turn("new prompt"))
+
+
+def test_meta_timeout_preserves_both_files(root: Path) -> None:
+    cap = capture.TurnCapture(root, "alpha", "cc-busy")
+    cap.open_turn("question")
+    before = cap.meta_path.read_bytes(), cap.chat_path.read_bytes()
+    with capture.shared.locked(cap.meta_path) as held:
+        assert held
+        with pytest.raises(TimeoutError):
+            cap.complete_turn("answer")
+    assert before == (cap.meta_path.read_bytes(), cap.chat_path.read_bytes())
+
+
+def test_retry_of_answer_with_a_deferred_usage_exchange(root, monkeypatch):
+    cap = capture.TurnCapture(root, "alpha", "cc-deferred")
+    cap.open_turn("question", quiet=True, snapshot_work=False)
+    cap._keep_deferred("#usage", "current usage", "")
+    write_meta = capture._atomic_write_json
+
+    def crash_before_checkpoint(path, value):
+        if path == cap.meta_path:
+            raise OSError("crash before metadata checkpoint")
+        write_meta(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture, "_atomic_write_json", crash_before_checkpoint)
+        with pytest.raises(OSError, match="crash before metadata checkpoint"):
+            cap.complete_turn("answer")
+    cap.complete_turn("answer")
+    history = cap.chat_path.read_text(encoding="utf-8")
+    assert history.count("## Turn 2 ") == 1
+    assert history.count("**Agent**: current usage") == 1
+
+
+def test_old_chat_checkpoints_its_first_stop_then_protects_the_next_turn(root: Path) -> None:
+    cap = capture.TurnCapture(root, "alpha", "cc-legacy")
+    question = "old question\n" * 1200
+    cap.open_turn(question, snapshot_work=False)
+    meta = cap._load_meta()
+    del meta["chat_bytes"]
+    capture._atomic_write_json(cap.meta_path, meta)
+    cap.complete_turn("valid answer")
+    assert cap.chat_path.read_text(encoding="utf-8").endswith(
+        "**User**: " + question.rstrip() + "\n**Agent**: valid answer\n"
+    )
+    assert cap._load_meta()["chat_bytes"] == cap.chat_path.stat().st_size
+    cap.open_turn("next prompt", snapshot_work=False)
+    with cap.chat_path.open("ab") as stream:
+        stream.write(b"**Agent**: next an")
+    cap.complete_turn("next answer")
+    assert cap.chat_path.read_bytes().count(b"**Agent**: next an") == 1
+    assert cap.chat_path.read_text(encoding="utf-8").endswith("**Agent**: next answer\n")

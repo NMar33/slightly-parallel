@@ -35,6 +35,11 @@ export default tseslint.config(
         'close', 'open', 'name', 'status', 'event', 'origin', 'parent', 'self', 'top',
         'print', 'stop', 'find', 'blur', 'focus', 'scroll', 'length', 'closed', 'opener',
         'confirm', 'alert', 'prompt', 'history', 'location', 'screen', 'external', 'frames'],
+      // English prose in an interpolated accessible label bypasses the translation catalogue.
+      'no-restricted-syntax': ['error', {
+        selector: 'JSXAttribute[name.name=/^(aria-label|title)$/] > JSXExpressionContainer > TemplateLiteral > TemplateElement[value.raw=/[A-Za-z]{2,} [A-Za-z]{2,}/]',
+        message: 'Translate the label with t() and named placeholders.',
+      }],
       'no-unused-vars': 'off',
       '@typescript-eslint/no-unused-vars': ['error', {
         argsIgnorePattern: '^_',

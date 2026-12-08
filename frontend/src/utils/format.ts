@@ -65,9 +65,6 @@ export function duration(seconds: number): string {
   return t('{n} days', { n: Math.round(h / 24) })
 }
 
-/** A count with its noun: `1 task`, `3 tasks`. */
-export const plural = (n: number, noun: string): string => `${n} ${noun}${n === 1 ? '' : 's'}`
-
 /**
  * How long ago, from the milliseconds gone by: `just now`, `12m ago`,
  * `5h ago`, `3d ago`. Hours turn to days at `daysFromHours` (a day by

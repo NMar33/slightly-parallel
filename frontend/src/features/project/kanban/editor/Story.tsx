@@ -29,7 +29,7 @@ import {
 } from '../notes'
 import type { NoteDraft, StoryNote } from '../notes'
 import { LABEL } from '../../../promptlib/taskstyle'
-import { t } from '../../../../i18n/scope/project'
+import { t, tn } from '../../../../i18n/scope/project'
 
 /** GET /api/tasks/{id}/notes (routers/story.py `notes_of_task`), oldest first. */
 type NotesAnswer = { total: number; notes: StoryNote[] }
@@ -121,7 +121,7 @@ export function TaskStory({ taskId }: { taskId: string }) {
   return (
     <details className="border-t border-border-subtle pt-8" open={rows.length > 0 || !!adding}>
       <summary className={`${LABEL} cursor-pointer hover:text-brand`}>
-        {t('Story')} <span className="text-tertiary/70">— {notes.isError ? t('The notes could not be read') : rows.length === 0 ? t('No notes yet') : `${rows.length} note${rows.length === 1 ? '' : 's'}`}</span>
+        {t('Story')} <span className="text-tertiary/70">— {notes.isError ? t('The notes could not be read') : rows.length === 0 ? t('No notes yet') : tn(rows.length, '{n} note', '{n} notes')}</span>
         {adding && adding.body.trim() && <span className="ml-6 text-status-amber normal-case tracking-normal">{t('· unsaved draft')}</span>}
         {requests.some((r) => r.status === 'open') && <span className="ml-6 text-status-amber normal-case tracking-normal">{t('· release requested')}</span>}
       </summary>
@@ -146,8 +146,8 @@ export function TaskStory({ taskId }: { taskId: string }) {
               <span className={`uppercase tracking-wide font-semibold ${NOTE_TONE[n.type] ?? 'text-tertiary'}`}>{n.type}</span>
               <span className="text-tertiary">{formatStamp(n.created_at)} · {n.actor}</span>
               {isRequestNote(n.template) && (
-                <span className="text-tertiary border border-border-subtle rounded-pill px-6" title={`Written by the agent under request ${n.template}`}>
-                  {t('press release ·')} {n.template}{images.some((i) => i.note_id === n.id) ? ` · ${images.filter((i) => i.note_id === n.id).length} shot${images.filter((i) => i.note_id === n.id).length === 1 ? '' : 's'}` : ''}
+                <span className="text-tertiary border border-border-subtle rounded-pill px-6" title={t("Written by the agent under request {request}", { request: n.template })}>
+                  {t('press release ·')} {n.template}{images.some((i) => i.note_id === n.id) ? ' · ' + tn(images.filter((i) => i.note_id === n.id).length, '{n} shot', '{n} shots') : ''}
                 </span>
               )}
               <span className="ml-auto flex items-center gap-6">

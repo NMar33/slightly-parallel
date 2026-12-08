@@ -11,7 +11,6 @@ import { FIELD, LABEL } from '../promptlib/taskstyle'
 import { cleanTitle, tagsOf, visionText, type KeptSet, type SetWrites, type Vision } from '../visions/data'
 import { DRAG_TYPE } from './tags'
 import { t, tn } from '../../i18n/scope/system'
-import { plural } from '../../utils/format'
 
 /** A count of a kept kind, in the interface language: "3 visions". */
 const KIND_N: Record<string, (n: number) => string> = {
@@ -20,7 +19,7 @@ const KIND_N: Record<string, (n: number) => string> = {
   problem: (n) => tn(n, '{n} problem', '{n} problems'),
   entrypoint: (n) => tn(n, '{n} entry point', '{n} entry points'),
 }
-export const kindN = (n: number, kind: string) => KIND_N[kind]?.(n) ?? plural(n, kind)
+export const kindN = (n: number, kind: string) => KIND_N[kind]?.(n) ?? tn(n, '{n} item', '{n} items')
 
 /**
  * Saved sets of visions, rules or problems: the panel that makes, renames,

@@ -116,7 +116,7 @@ export function SprintStrip({
             className={`inline-flex items-center gap-6 h-24 pl-10 pr-6 rounded-pill border text-11 font-mono transition-colors ${
               active ? 'border-brand bg-brand text-on-brand' : 'border-border-default text-secondary hover:border-brand'
             }`}
-            title={`planned ${s.bet_days ?? '—'}d · budget ${s.budget_h ?? '—'}h · agent time counts the chats that mention this sprint's tasks · drop a card here to add it`}
+            title={t("planned {days}d · budget {hours}h · agent time counts the chats that mention this sprint's tasks · drop a card here to add it", { days: s.bet_days ?? '—', hours: s.budget_h ?? '—' })}
           >
             <button type="button" onClick={() => onFilter(active ? null : s.id)} className="inline-flex items-center gap-6">
               <span className="font-semibold">{s.name}</span>
@@ -132,7 +132,7 @@ export function SprintStrip({
             <button
               type="button"
               onClick={() => setEnding(s)}
-              aria-label={`Finish sprint ${s.name}`}
+              aria-label={t("Finish sprint {name}", { name: s.name })}
               title={t('Finish (a retro is required)')}
               className={`h-14 w-14 inline-flex items-center justify-center rounded-pill text-10 ${active ? 'hover:bg-base/20' : 'text-tertiary hover:text-primary hover:bg-hover'}`}
             >

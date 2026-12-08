@@ -58,7 +58,7 @@ export function SprintPicker({ homeProject, isExisting, sprint }: {
     <div className="flex items-center gap-6 flex-wrap">
       <span
         className={`${LABEL} w-[52px] cursor-help`}
-        title={`The block of work this task belongs to. A pinned block is the default for new tasks in ${homeProject}.`}
+        title={t("The block of work this task belongs to. A pinned block is the default for new tasks in {project}.", { project: homeProject })}
       >
         {t('Sprint')}
       </span>

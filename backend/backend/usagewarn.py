@@ -240,7 +240,7 @@ def due(lib: Any, data_root: Path, folder: Path, turn: int, state: dict[str, Any
     shown is written into it, so nothing repeats; the caller saves it."""
     # The prices the server counts with (an update in .usage/api-prices.jsonl),
     # not the built-in ones: the same dollars as units.json's.
-    tu, usage = lib.hook_turn(folder, data_root, turn)
+    tu, usage = lib.hook_turn(folder, data_root, turn, with_limit=False)
     if not tu or str(tu.get("tool") or "claude-code") != "claude-code":
         return None
     units = read_units(data_root)

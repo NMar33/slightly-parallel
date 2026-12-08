@@ -139,7 +139,7 @@ export function TimeTracker({ projectCode }: { projectCode: string }) {
           ['today', formatDuration(weightedSec(todays, nowMs)), opens.length ? `● ${opens.map((o) => nameOf(keyOf(o))).join(' + ')} running` : 'idle'],
           [t('this week'), formatDuration(weekMin * 60), `${formatDuration((weekMin / 7) * 60)} a day`],
           ['top block', top && top.min > 0 ? top.b.name : '—', top && top.min > 0 ? `${formatDuration(top.min * 60)} this week` : t('nothing logged this week')],
-          ['streak', `${streak} day${streak === 1 ? '' : 's'}`, t('with logged time')],
+          ['streak', tn(streak, '{n} day', '{n} days'), t('with logged time')],
         ].map(([k, v, sub]) => <StatTile key={k} label={k} value={v} sub={sub} />)}
       </StatTiles>
 

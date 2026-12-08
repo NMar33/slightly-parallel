@@ -41,10 +41,31 @@ def test_get_settings_returns_grouped_schema_with_defaults(env) -> None:
     groups = {g["name"]: g["settings"] for g in body["groups"]}
     assert "Agent signals" in groups and "Dashboard" in groups
     by_key = {s["key"]: s for g in body["groups"] for s in g["settings"]}
+    assert {s["key"]: s["value"] for s in groups["Storage"] if s["key"].startswith("storage.message_")} == {
+        "storage.message_csv": True, "storage.message_csv_limit_mb": 50,
+        "storage.message_db_limit_mb": 100, "storage.message_protected_workdays": 90}
     spec = by_key["agent.contract_refresh_turns"]
     assert spec["value"] == spec["default"] == 25
     assert spec["minimum"] == 0 and spec["maximum"] == 500
     assert by_key["ui.poll_seconds"]["value"] == 5
+
+
+def test_retention_settings_and_protected_typing_size(env):
+    client, root = env
+    body = client.get("/api/settings").json()
+    values = {s["key"]: s["value"] for g in body["groups"] if g["name"] == "Storage" for s in g["settings"]}
+    assert (values["storage.limits_high_mb"], values["storage.limits_low_mb"]) == (36, 24)
+    assert (values["storage.typing_high_mb"], values["storage.typing_low_mb"], values["storage.typing_months"]) == (200, 150, 14)
+    assert (values["storage.trash_days"], values["storage.trash_floor_mb"], values["storage.write_request_hours"]) == (31, 64, 24)
+    assert client.post("/api/settings", json={"values": {"storage.typing_months": 13}}).status_code == 422
+    assert client.post("/api/settings", json={"values": {"storage.limits_low_mb": 36}}).status_code == 422
+    updates = {"storage.typing_high_mb": 3, "storage.typing_low_mb": 2}
+    assert client.post("/api/settings", json={"values": updates}).status_code == 200
+    path = root / "terminal" / "typing.csv"
+    path.parent.mkdir(exist_ok=True)
+    with path.open("wb") as stream:
+        stream.truncate(3 * 1024**2 + 1)
+    assert client.get("/api/settings").json()["typing_history_bytes"] == path.stat().st_size
 
 
 def test_update_persists_and_round_trips(env) -> None:

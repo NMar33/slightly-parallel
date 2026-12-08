@@ -81,7 +81,7 @@ export function DayBar({ day }: { day: DayPlan }) {
             onClick={() => void day.todayAllDone()}
             disabled={dayBusy}
             className="h-20 px-8 rounded-pill border border-border-default text-tertiary hover:text-status-green hover:border-status-green disabled:opacity-40"
-            title={`Move the ${day.unfinished.length} unfinished cards planned for today to Done. Can be undone.`}
+            title={t("Move the {count} unfinished cards planned for today to Done. Can be undone.", { count: day.unfinished.length })}
           >
             {dayBusy ? '…' : t('✓ all done')}
           </button>

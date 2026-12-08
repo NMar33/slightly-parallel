@@ -427,30 +427,44 @@ def _load_capture():
     return mod
 
 
-def test_a_hook_writing_during_the_copy_refuses_the_move(root: Path, monkeypatch) -> None:
-    """The real TurnCapture, one instance alive across the copy: it writes a
-    turn while the move holds the chat's locks (the hook goes ahead without
-    them after its timeout). The move is refused at its second look, the
-    original holds every turn, no copy is left behind."""
+def test_a_hook_cannot_write_while_the_move_holds_its_lock(root: Path, monkeypatch) -> None:
     capture = _load_capture()
     memberships.write(root, A, "join", "BETA")
     tc = capture.TurnCapture(root, "ALPHA", A)
-    src = chatstore.folder(root, "ALPHA", A)
     real_copy = shutil.copytree
-    wrote: dict[str, object] = {}
 
     def copy_then_hook(a, b, **kw):
         out = real_copy(a, b, **kw)
-        t = threading.Thread(target=lambda: wrote.setdefault("turn", tc.full_turn("a turn during the move", "ok")))
-        t.start()
-        t.join(60)
+        with pytest.raises(TimeoutError, match="could not lock meta.json"):
+            tc.full_turn("a turn during the move", "ok")
         return out
 
     monkeypatch.setattr(chatmove.shutil, "copytree", copy_then_hook)
+    chatmove.move(root, A, "BETA")
+    moved = chatstore.folder(root, "BETA", A)
+    text = (moved / "chat.md").read_text(encoding="utf-8")
+    assert "a turn during the move" not in text and text.count("## Turn") == 2
+    assert not chatstore.folder(root, "ALPHA", A).exists()
+    replay = capture.TurnCapture(root, "BETA", A)
+    replay.full_turn("a turn during the move", "ok")
+    assert (moved / "chat.md").read_text(encoding="utf-8").count("a turn during the move") == 1
+
+
+def test_a_write_outside_the_hook_lock_during_copy_refuses_the_move(root: Path, monkeypatch) -> None:
+    memberships.write(root, A, "join", "BETA")
+    src = chatstore.folder(root, "ALPHA", A)
+    real_copy = shutil.copytree
+
+    def copy_then_write(a, b, **kw):
+        out = real_copy(a, b, **kw)
+        with (src / "chat.md").open("a", encoding="utf-8") as chat:
+            chat.write("\n## Turn 3 · a turn during the move\n")
+        return out
+
+    monkeypatch.setattr(chatmove.shutil, "copytree", copy_then_write)
     with pytest.raises(chatmove.MoveRefused) as got:
         chatmove.move(root, A, "BETA")
     assert got.value.detail == chatmove.WROTE_DURING
-    assert "turn" in wrote
     text = (src / "chat.md").read_text(encoding="utf-8")
     assert "a turn during the move" in text and text.count("## Turn") == 3
     assert json.loads((src / "meta.json").read_text(encoding="utf-8")).get("project") == "ALPHA"

@@ -136,7 +136,8 @@ def test_the_demo_data_holds_every_built_in_skill_as_it_is_now() -> None:
     from backend import skilllib
 
     repo = Path(__file__).resolve().parents[2]
-    rows = {r["name"]: r for r in csv.DictReader(open(repo / "fixtures" / "skills.csv", encoding="utf-8"))}
+    with (repo / "fixtures" / "skills.csv").open(encoding="utf-8") as rows_file:
+        rows = {r["name"]: r for r in csv.DictReader(rows_file)}
     for folder in sorted(p for p in skilllib.BUILTIN_DIR.iterdir() if (p / "SKILL.md").is_file()):
         assert folder.name in rows, f"fixtures/skills.csv lacks the built-in skill {folder.name}"
         kid = rows[folder.name]["id"]

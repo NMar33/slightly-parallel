@@ -123,6 +123,12 @@ def this_chat(store: ViewStore, agent_id: str, now: float, identity: str = "give
         return finding("chat:unreadable", "capture", CONCERN, "This chat's record cannot be read", str(exc))
     if not turns:
         return finding("chat:empty", "capture", CONCERN, "This chat has no recorded messages", str(path.name))
+    from .capturewatch import errors_since
+    gaps = [row for row in errors_since(store.data_root, now - 86400)
+            if row.get("kind") == "capture_gap" and row.get("agent_id") == agent_id]
+    if gaps:
+        return finding("chat:capture_gap", "capture", CONCERN, f"Capture gap in {agent_id}",
+                       str(gaps[-1]["error"]), "Monitor › Capture lists the affected turns")
     last = turns[-1].at.timestamp()
     age = now - last
     if age > CAPTURE_GRACE_S:

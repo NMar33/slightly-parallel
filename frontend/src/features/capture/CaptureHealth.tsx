@@ -114,7 +114,7 @@ export function CaptureSection() {
       )}
       {d && d.errors_n > 0 && (
         <div className="rounded-card border border-status-red/40 bg-surface p-12 flex flex-col gap-4">
-          <p className="text-13 text-primary">{d.errors_n} hook failure{d.errors_n === 1 ? '' : 's'} in the last day. Those turns were not recorded.</p>
+          <p className="text-13 text-primary">{tn(d.errors_n, '{n} hook failure in the last day. Those turns were not recorded.', '{n} hook failures in the last day. Those turns were not recorded.')}</p>
           {d.errors.slice(-8).reverse().map((e, i) => (
             <div key={i} className="text-12 font-mono text-secondary break-all">{e.at.slice(11, 16)} · {e.project} · {e.agent_id} · {e.error}</div>
           ))}

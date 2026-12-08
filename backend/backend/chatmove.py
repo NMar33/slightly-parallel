@@ -75,8 +75,8 @@ EFFECTS = (
     "commit ownership for its turns moves to {to}'s chats",
     "pins and marks point at agent#turn, which does not change",
     # The hook builds its folder from the folder the agent runs in
-    # (capture.py TurnCapture) and writes without the lock after 2 s
-    # (hookshared.locked): an agent still running there writes a new folder.
+    # (capture.py TurnCapture). A hook started after the move can create
+    # another chat folder at the old location.
     "close the agent first; if it is started again from the old folder, it starts a new chat folder there",
     # POSIX: a file opened before the rename keeps its handle on the
     # original, which went to the trash; the look before the rename cannot

@@ -1,6 +1,7 @@
 import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 
+import { Segmented } from './Segmented'
 import { PillRow } from './PillRow'
 
 const OPTIONS = [['a', 'Alpha'], ['b', 'Beta', 'the second']] as const
@@ -30,5 +31,27 @@ describe('PillRow', () => {
     rerender(<PillRow label="Pick one" value="a" onChange={onChange} options={[...OPTIONS]} />)
     fireEvent.click(screen.getByRole('radio', { name: 'Alpha' }))
     expect(onChange).toHaveBeenLastCalledWith('a')
+  })
+})
+
+describe.each([PillRow, Segmented])('keyboard selection', (Group) => {
+  it('gives the group one tab stop and wraps the selection with arrows', () => {
+    const change = vi.fn()
+    const pageKey = vi.fn()
+    const view = (value: string) => <div onKeyDown={pageKey}>
+      <Group label="Pick" value={value} options={[...OPTIONS]} onChange={change} />
+    </div>
+    const { rerender } = render(view(''))
+    const [a, b] = screen.getAllByRole('radio')
+    expect([a.tabIndex, b.tabIndex]).toEqual([0, -1])
+    fireEvent.keyDown(a, { key: 'ArrowLeft' })
+    expect(pageKey).not.toHaveBeenCalled()
+    expect(b).toHaveFocus()
+    expect(change).toHaveBeenLastCalledWith('b')
+    rerender(view('b'))
+    expect([a.tabIndex, b.tabIndex]).toEqual([-1, 0])
+    fireEvent.keyDown(b, { key: 'ArrowDown' })
+    expect(a).toHaveFocus()
+    expect(change).toHaveBeenLastCalledWith('a')
   })
 })

@@ -100,7 +100,7 @@ export function TaskTimelinePanel({ projectCode }: { projectCode: string }) {
           <ErrorBanner title={t('Could not load the task timeline')} message={err} onRetry={() => void read.refetch()} />
         ) : !data || data.tasks.length === 0 ? (
           <EmptyState
-            title={`Nothing moved in the last ${prefs.window}`}
+            title={t("Nothing moved in the last {window}", { window: prefs.window })}
             subtitle={t('A task appears here when it is created, edited, moved or mentioned in a chat.')}
           />
         ) : (

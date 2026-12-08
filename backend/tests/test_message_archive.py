@@ -229,7 +229,8 @@ from backend import msgledger  # noqa: E402
 def _ledger(root: Path, rows: list[dict[str, str]]) -> None:
     root.mkdir(parents=True, exist_ok=True)
     full = [{c: r.get(c, "") for c in msgledger._STORAGE_COLUMNS} for r in rows]
-    msgledger._write_rows(msgledger.ledger_path(root), full)
+    with msgledger.editing(root) as live:
+        live.extend(full)
 
 
 def _random_ledger(seed: int, n: int = 400) -> list[dict[str, str]]:
@@ -265,10 +266,10 @@ def test_a_move_loses_nothing_repeats_nothing_and_a_second_run_writes_nothing(tm
     _ledger(root, rows)
     before = _public(rows)
     planned = msgarchive.move(root, now=NOW, dry_run=True)
-    assert sorted(p.name for p in root.iterdir()) == ["messages.csv", "messages.csv.lock"], "a dry run wrote"
+    assert not msgledger.archived_rows(root), "a dry run archived messages"
     report = msgarchive.move(root, now=NOW)
     assert {k: report[k] for k in ("moved", "by_month", "stay")} == {k: planned[k] for k in ("moved", "by_month", "stay")}
-    assert report["moved"] > 0 and report["first_copy"]
+    assert report["moved"] > 0 and not report["first_copy"]
     assert _snapshot(root) == before
     working = {r["id"] for r in msgledger.read_rows(root)}
     archived = {r["id"] for r in msgledger.archived_rows(root)}
@@ -280,57 +281,22 @@ def test_a_move_loses_nothing_repeats_nothing_and_a_second_run_writes_nothing(tm
     assert {p: p.stat().st_mtime_ns for p in root.rglob("*.csv")} == files
 
 
-def test_the_first_copy_is_made_once_and_never_written_over(tmp_path):
-    root = tmp_path / "data"
-    rows = _random_ledger(1)
-    _ledger(root, rows)
-    original = msgledger.ledger_path(root).read_bytes()
-    assert msgarchive.move(root, now=NOW)["first_copy"]
-    assert (root / msgarchive.FIRST_COPY).read_bytes() == original
-    later = _random_ledger(2)
-    with msgledger.editing(root) as live:
-        live.extend({c: r.get(c, "") for c in msgledger._STORAGE_COLUMNS} for r in later)
-    assert not msgarchive.move(root, now=NOW + timedelta(days=30))["first_copy"]
-    assert (root / msgarchive.FIRST_COPY).read_bytes() == original
-
-
-@pytest.mark.parametrize("cut", ["after the archive", "between months"])
-def test_a_move_cut_off_half_way_shows_each_message_once_and_the_next_run_finishes(tmp_path, monkeypatch, cut):
-    root = tmp_path / "data"
+def test_a_failed_archive_transaction_keeps_the_entire_working_set(tmp_path):
+    import sqlite3
     rows = _random_ledger(3)
-    _ledger(root, rows)
-    before = _public(rows)
-    ledger_bytes = msgledger.ledger_path(root).read_bytes()
-
-    class Cut(Exception):
-        pass
-
-    if cut == "after the archive":
-        def no_ledger(*_a, **_k):
-            raise Cut
-        monkeypatch.setattr(msgledger, "_write_rows", no_ledger)
-    else:
-        real = msgarchive._write_synced
-        calls = []
-
-        def second_month_fails(path, text):
-            calls.append(path)
-            if path.parent.name == msgledger.ARCHIVE_DIR and len([c for c in calls if c.parent.name == msgledger.ARCHIVE_DIR]) == 2:
-                raise Cut
-            real(path, text)
-        monkeypatch.setattr(msgarchive, "_write_synced", second_month_fails)
-    with pytest.raises(Cut):
-        msgarchive.move(root, now=NOW)
-    monkeypatch.undo()
-    # The ledger is untouched; what reached the archive is also in the ledger.
-    assert msgledger.ledger_path(root).read_bytes() == ledger_bytes
-    assert msgledger.archived_rows(root), "nothing reached the archive: the cut came too early to test"
-    assert _snapshot(root) == before
-    msgarchive.move(root, now=NOW)
-    assert _snapshot(root) == before
-    working = {r["id"] for r in msgledger.read_rows(root)}
-    archived = [r["id"] for r in msgledger.archived_rows(root)]
-    assert len(archived) == len(set(archived)) and not working & set(archived)
+    _ledger(tmp_path, rows)
+    with msgledger.transaction(tmp_path) as db:
+        db.execute("CREATE TRIGGER interrupt BEFORE UPDATE OF archived ON messages "
+                   "WHEN (SELECT count(*) FROM messages WHERE archived=1)>1 "
+                   "BEGIN SELECT RAISE(ABORT, 'interrupted'); END")
+    with pytest.raises(sqlite3.IntegrityError, match="interrupted"):
+        msgarchive.move(tmp_path, now=NOW)
+    assert _snapshot(tmp_path) == _public(rows)
+    assert not msgledger.archived_rows(tmp_path)
+    with msgledger.transaction(tmp_path) as db:
+        db.execute("DROP TRIGGER interrupt")
+    assert msgarchive.move(tmp_path, now=NOW)["moved"] > 0
+    assert _snapshot(tmp_path) == _public(rows)
 
 
 def test_edits_of_the_ledger_never_bring_a_moved_message_back(tmp_path):
@@ -449,71 +415,12 @@ def test_deleting_a_project_takes_its_archived_messages_too(tmp_path):
     assert "msg_0000b001" not in left and set(left.values()) == {"alpha"}
 
 
-def test_a_message_changed_in_the_ledger_after_a_cut_off_move_is_archived_as_changed(tmp_path, monkeypatch):
-    """Cut off after the month was written: the message stays in both. It is
-    read in the ledger before the next move; that move writes the read copy."""
-    root = tmp_path / "data"
-    rows = _random_ledger(6)
-    _ledger(root, rows)
-
-    class Cut(Exception):
-        pass
-
-    def no_ledger(*_a, **_k):
-        raise Cut
-    monkeypatch.setattr(msgledger, "_write_rows", no_ledger)
-    with pytest.raises(Cut):
-        msgarchive.move(root, now=NOW)
-    monkeypatch.undo()
-    in_both = sorted({r["id"] for r in msgledger.archived_rows(root)} & {r["id"] for r in msgledger.read_rows(root)})
-    target = in_both[0]
-    with msgledger.editing(root) as live:
-        next(r for r in live if r["id"] == target)["read_at"] = "2026-12-06T09:59:59"
-    msgarchive.move(root, now=NOW)
-    archived = {r["id"]: r for r in msgledger.archived_rows(root)}
-    assert archived[target]["read_at"] == "2026-12-06T09:59:59"
-    assert target not in {r["id"] for r in msgledger.read_rows(root)}
-
-
-def test_a_send_looks_at_the_archive_under_the_ledgers_lock(tmp_path, monkeypatch):
-    root = tmp_path / "data"
-    _ledger(root, _random_ledger(7))
-    msgarchive.move(root, now=NOW)
-    seen: list[bool] = []
-    real = msgledger.archive_months
-
-    def months(data_root):
-        with msgledger._shared.locked(msgledger.ledger_path(data_root), timeout_s=0) as held:
-            seen.append(not held)
-        return real(data_root)
-    monkeypatch.setattr(msgledger, "archive_months", months)
-    msgledger.record(root, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="x",
-                     return_key="request:k")
-    assert seen and all(seen), "the archive was read without the ledger's lock"
-
-
-def test_the_list_and_a_thread_read_only_the_months_they_need(tmp_path, monkeypatch):
-    root = tmp_path / "data"
-    _ledger(root, _random_ledger(8, n=800))
-    msgarchive.move(root, now=NOW)
-    assert len(msgledger.archive_paths(root)) >= 1
-    opened: list[str] = []
-    real = msgledger._month_rows
-    monkeypatch.setattr(msgledger, "_month_rows", lambda m, ids: (opened.append(m.path.name), real(m, ids))[1])
-    total, page = msgledger.listing(root, lambda *_: True, 20)
-    assert total == len(msgledger.read_all_rows(root)) and len(page) == 20
-    assert opened == [], "the newest twenty are all in the ledger: no month needs reading"
-    everything = sorted(msgledger.read_all_rows(root), key=lambda r: (r["sent_at"], r["id"]), reverse=True)
-    total, page = msgledger.listing(root, lambda *_: True, len(everything))
-    assert [r["id"] for r in page] == [r["id"] for r in everything]
-
-
 @pytest.mark.parametrize("limit", [1, 5, 20, 100, 10_000])
 def test_the_unfiltered_list_counted_by_month_equals_the_filtered_one(tmp_path, limit):
     root = tmp_path / "data"
     _ledger(root, _random_ledger(9, n=900))
     msgarchive.move(root, now=NOW)
-    assert msgledger.archive_paths(root)
+    assert msgledger.archived_rows(root)
     everything = sorted(msgledger.read_all_rows(root), key=lambda r: (r["sent_at"], r["id"]), reverse=True)
     assert msgledger.listing(root, None, limit) == msgledger.listing(root, lambda *_: True, limit)
     total, page = msgledger.listing(root, None, limit)

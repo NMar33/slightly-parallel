@@ -940,7 +940,7 @@ def main() -> int:
                 incoming = ""
                 if not ping and not (cc and msgs.stop_waiting(args.data_root, agent)
                                      and terminal_types(args.data_root, agent, cap.meta_path)):
-                    incoming = msgs.stop_notice(args.data_root, agent, opening=cc)
+                    incoming = msgs.stop_notice(args.data_root, agent, opening=cc, folder=cap.folder)
                 reasons = [incoming] if incoming else []
                 # A Codex incoming wake must remain the exact prompt marker.
                 # Its next prompt can carry any outgoing reminders instead.

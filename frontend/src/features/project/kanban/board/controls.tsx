@@ -69,7 +69,7 @@ export function ColumnActions({ label, mode, onSort, onAdd }: {
         type="button"
         onClick={onAdd}
         className="text-11 text-brand hover:text-brand-hover font-mono"
-        aria-label={`Add task to ${label}`}
+        aria-label={t("Add task to {label}", { label })}
       >
         +
       </button>
@@ -125,7 +125,7 @@ export function BatchTools({
       <span
         draggable
         title={tn(items.length, 'Drag to move the {n} task out of {column}', 'Drag to move all {n} tasks out of {column}', { column: label })}
-        aria-label={`Move all tasks out of ${label}`}
+        aria-label={t("Move all tasks out of {label}", { label })}
         onDragStart={(e) => {
           e.dataTransfer.effectAllowed = 'move'
           e.dataTransfer.setData('text/plain', dragPayload)

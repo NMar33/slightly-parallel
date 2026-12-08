@@ -50,6 +50,7 @@ import statistics
 import threading
 import time
 from bisect import bisect_right, insort
+from contextlib import ExitStack
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1462,10 +1463,11 @@ def _derive(cu: dict[str, Any], session: dict[str, Any], reader: _Limits | None)
     return out
 
 
-def hook_turn(folder: Path, data_root: Path, turn: int, *, with_line: bool = False
+def hook_turn(folder: Path, data_root: Path, turn: int, *, with_line: bool = False, with_limit: bool = True
               ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """The Stop hook needs one derived turn and the raw summaries from the
-    whole chat for warning context, cache gaps and limits."""
+    whole chat for warning context and cache gaps. Warnings skip per-turn
+    limits. The usage line compares limits only when this turn shows one."""
     cu = chat_usage(folder / USAGE_FILE, with_buckets=False, book=use_prices(data_root))
     turns = cu["turns"]
     current = turns.get(turn)
@@ -1473,11 +1475,24 @@ def hook_turn(folder: Path, data_root: Path, turn: int, *, with_line: bool = Fal
         return None, cu
     meta = chat_meta(folder)
     state = session_state(data_root, _chat_tool(meta, cu), str(meta.get("session_ref") or ""))
-    reader = _limits_of(data_root)
+    reader: _Limits | None = None
+
+    def limit_of(t: dict[str, Any], locks: ExitStack) -> dict[str, float] | None:
+        nonlocal reader
+        embedded = _turn_limit(t, None)
+        if embedded or not t["at"] or not t["tool"]:
+            return embedded
+        if reader is None:
+            reader = _limits_of(data_root)
+            locks.enter_context(reader.lock)
+        return _turn_limit(t, reader)
+
     prev: dict[str, Any] | None = None
     before: dict[str, float] | None = None
     ttl = ""
-    with reader.lock:
+    with ExitStack() as locks:
+        limit = limit_of(current, locks) if with_line or with_limit else None
+        compare_limit = with_line and _finite((limit or {}).get("five_hour")) is not None
         for n in sorted(turns, reverse=True):
             if n >= turn:
                 continue
@@ -1485,11 +1500,11 @@ def hook_turn(folder: Path, data_root: Path, turn: int, *, with_line: bool = Fal
             if prev is None and prior["last"] is not None:
                 prev = prior
             ttl = ttl or prior["last_ttl"]
-            if with_line and before is None:
-                before = _turn_limit(prior, reader)
-            if prev is not None and ttl and (not with_line or before is not None):
+            if compare_limit and before is None:
+                before = limit_of(prior, locks)
+            if prev is not None and ttl and (not compare_limit or before is not None):
                 break
-        current = _derive_turn(turn, current, prev, ttl, _turn_limit(current, reader), state)
+    current = _derive_turn(turn, current, prev, ttl, limit, state)
     if with_line:
         current["line"] = turn_line(current, {"limit": before})
     return current, cu

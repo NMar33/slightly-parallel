@@ -154,6 +154,34 @@ def test_stop_keeps_sparse_history_and_reads_rotated_usage(tmp_path: Path) -> No
     )
 
 
+def test_stop_reads_limit_history_only_when_needed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    folder = _chat(tmp_path, [
+        _rec(1, T0, "old", limit={"five_hour": 59}),
+        _rec(2, T0 + timedelta(minutes=1), "current", cache=150_000, limit={"five_hour": 71}),
+        _rec(3, T0 + timedelta(minutes=2), "no_inline_limit"),
+    ])
+    original = usagelib._limits_of
+    loads = []
+
+    def limits_of(root):
+        loads.append(root)
+        return original(root)
+
+    monkeypatch.setattr(usagelib, "_limits_of", limits_of)
+    line, _ = usagelib.hook_turn(folder, tmp_path, 2, with_line=True)
+    assert line is not None and line["line"].endswith("· 5-hour 71%")
+    assert usagewarn.due(usagelib, tmp_path, folder, 2, {})[0] == "compact"
+    assert not loads
+
+    _write(tmp_path / ".usage" / "limits.jsonl", [{
+        "tool": "claude-code", "at": (T0 + timedelta(minutes=2)).isoformat(),
+        "five_hour": {"used": 82, "resets_at": (T0 + timedelta(hours=3)).isoformat()},
+    }])
+    line, _ = usagelib.hook_turn(folder, tmp_path, 3, with_line=True)
+    assert line is not None and line["line"].endswith("· 5-hour 82%")
+    assert loads == [tmp_path]
+
+
 def test_claude_codes_own_miss_cause_wins_within_two_minutes(tmp_path: Path) -> None:
     _chat(tmp_path, [
         _rec(1, T0, "a", new=500, cache=100_000, output=100),

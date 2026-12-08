@@ -4,6 +4,7 @@
  * line under them. Moved out of TaskEditor.tsx; the window owns the state.
  */
 
+import { PillGroup } from '../../../../components/PillGroup'
 import { formatStamp } from '../../../../utils/dateUtils'
 import type { TaskRow } from '../model'
 import { t } from '../../../../i18n/scope/project'
@@ -32,21 +33,8 @@ export function StatusRow({ status, setStatus, autoManage, setAutoManage, eviden
 }) {
   return (
     <div className="flex flex-wrap gap-4">
-      {STATUS_OPTS.map((s) => (
-        <button
-          key={s.k}
-          type="button"
-          aria-pressed={status === s.k}
-          onClick={() => setStatus(s.k)}
-          className={`px-8 py-4 rounded-input border font-mono text-11 transition-colors ${
-            status === s.k
-              ? 'bg-brand/16 text-brand border-brand'
-              : 'bg-elevated text-secondary border-border-default hover:text-primary'
-          }`}
-        >
-          {s.label}
-        </button>
-      ))}
+      <PillGroup label={t('Status')} value={status} onChange={setStatus}
+        options={STATUS_OPTS.map(({ k, label }) => [k, label])} clearable={false} wrap />
       <span className="mx-4 w-px self-stretch bg-border-subtle" aria-hidden />
       <label className="inline-flex items-center gap-4 px-6 text-11 font-mono text-secondary cursor-pointer" title={t('When an agent reports done: move to Review. When off: show a badge.')}>
         <input type="checkbox" checked={autoManage} onChange={(e) => setAutoManage(e.target.checked)} className="accent-[var(--brand)]" />

@@ -30,13 +30,14 @@ export function PillRow<T extends string>({
 }) {
   // Written out: Tailwind reads the class names, so they cannot be composed.
   const dims = size === 'sm' ? 'h-20 px-8 text-10' : 'h-24 px-10 text-11'
+  const tabStop = Math.max(0, options.findIndex(([key]) => key === value))
   return (
     <div role="radiogroup" aria-label={label} className={`flex items-center flex-wrap ${gap === 6 ? 'gap-6' : 'gap-4'} ${className}`}>
-      {options.map(([v, text, hint]) => {
+      {options.map(([v, text, hint], index) => {
         const picked = value === v
         return (
           <RadioOption key={v || 'all'} value={v} label={text} hint={hint}
-            picked={picked} clearable={clearable} onChange={onChange}
+            picked={picked} tabStop={index === tabStop} clearable={clearable} onChange={onChange}
             className={`${dims} rounded-pill border font-mono whitespace-nowrap ${
               picked ? 'border-brand bg-brand text-on-brand' : 'border-border-default text-secondary hover:border-brand'
             }`}

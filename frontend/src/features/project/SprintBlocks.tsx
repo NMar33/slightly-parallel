@@ -101,7 +101,7 @@ export function BlocksView({
                   key={colKey(c.id)}
                   role="button"
                   tabIndex={0}
-                  aria-label={`Open ${c.name}`}
+                  aria-label={t("Open {name}", { name: c.name })}
                   title={t('{name} · {tasks}. Click to open, drop a card to assign.', { name: c.name, tasks: tn(ts.length, '{n} task', '{n} tasks') })}
                   onClick={() => expand(c.id)}
                   onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') expand(c.id) }}

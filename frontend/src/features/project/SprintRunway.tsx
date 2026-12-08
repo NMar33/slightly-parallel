@@ -75,13 +75,13 @@ export function RunwayView({
                       }}
                     />
                   )}
-                  {ts.map((t, i) => (
+                  {ts.map((task, i) => (
                     <button
-                      key={t.id}
+                      key={task.id}
                       type="button"
-                      onClick={() => onOpen(t)}
-                      title={`${t.title} — ${t.status} · click to open`}
-                      className={`absolute top-0 h-20 w-6 rounded-bar border ${groupOf(t.status) === 'done' ? 'bg-status-green border-status-green' : groupOf(t.status) === 'doing' ? 'bg-brand border-brand' : 'bg-surface border-border-strong'}`}
+                      onClick={() => onOpen(task)}
+                      title={t("{title} — {status} · click to open", { title: task.title ?? task.id, status: task.status ?? '' })}
+                      className={`absolute top-0 h-20 w-6 rounded-bar border ${groupOf(task.status) === 'done' ? 'bg-status-green border-status-green' : groupOf(task.status) === 'doing' ? 'bg-brand border-brand' : 'bg-surface border-border-strong'}`}
                       style={{ left: `calc(${x(((i + 1) / (ts.length + 1)) * (bet || horizon))} - 3px)` }}
                     />
                   ))}

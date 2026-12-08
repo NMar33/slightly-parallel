@@ -172,7 +172,7 @@ export default function CalendarWeekPage({ projectCode, embedded, views, onView 
               {strip.weeks.map((monday) => {
                 const current = monday === week
                 return (
-                  <div key={monday} className={`grid gap-1 rounded-input px-2 py-2 border ${current ? 'border-brand bg-brand-glow' : 'border-transparent'}`} style={{ gridTemplateColumns: 'repeat(7, minmax(0, 1fr))' }} title={`week of ${shortDate(monday)}`}>
+                  <div key={monday} className={`grid gap-1 rounded-input px-2 py-2 border ${current ? 'border-brand bg-brand-glow' : 'border-transparent'}`} style={{ gridTemplateColumns: 'repeat(7, minmax(0, 1fr))' }} title={t("week of {date}", { date: shortDate(monday) })}>
                     {eachDay(monday, addDays(monday, 6)).map((d) => {
                       const f = p.days[d] ?? EMPTY_FACTS
                       const isToday = d === today
@@ -216,7 +216,7 @@ export default function CalendarWeekPage({ projectCode, embedded, views, onView 
                       className={`flex flex-col min-h-0 min-w-0 rounded-card border bg-surface ${picked ? 'border-brand' : isToday ? 'border-border-strong' : 'border-border-subtle'} `}
                       style={i >= 5 ? { backgroundColor: 'color-mix(in srgb, var(--bg-elevated) 45%, var(--bg-surface))' } : undefined}
                     >
-                      <button type="button" onClick={() => pick(d)} className="flex flex-col gap-1 px-8 pt-6 pb-4 text-left hover:bg-hover rounded-t-card" title={`${rel} · pick ${shortDate(d)}`}>
+                      <button type="button" onClick={() => pick(d)} className="flex flex-col gap-1 px-8 pt-6 pb-4 text-left hover:bg-hover rounded-t-card" title={t("{day} · pick {date}", { day: rel, date: shortDate(d) })}>
                         <div className="flex items-baseline gap-6 min-w-0 w-full whitespace-nowrap">
                           <span className={`text-12 font-semibold shrink-0 ${isToday ? 'text-brand' : 'text-primary'}`}>{WEEKDAYS[i]} {dateOf(d).getDate()}</span>
                           {rel === 'today' && <span className="text-10 font-mono text-brand">{rel}</span>}
@@ -227,11 +227,11 @@ export default function CalendarWeekPage({ projectCode, embedded, views, onView 
                       {band.length > 0 && (
                         <div className="flex flex-col gap-1 px-4">
                           {band.map((s) => (
-                            <div key={s.sprint.id} className="h-4 rounded-pill" style={{ backgroundColor: 'var(--brand)', opacity: s.open ? 0.7 : 0.4 }} title={`sprint · ${s.sprint.name} · ${s.sprint.status}`} />
+                            <div key={s.sprint.id} className="h-4 rounded-pill" style={{ backgroundColor: 'var(--brand)', opacity: s.open ? 0.7 : 0.4 }} title={t("sprint · {name} · {status}", { name: s.sprint.name, status: s.sprint.status })} />
                           ))}
                         </div>
                       )}
-                      <ol className="flex-1 min-h-0 overflow-y-auto px-4 py-4 flex flex-col gap-1" aria-label={`${shortDate(d)} items`}>
+                      <ol className="flex-1 min-h-0 overflow-y-auto px-4 py-4 flex flex-col gap-1" aria-label={t("{date} items", { date: shortDate(d) })}>
                         {items.map((it) => (
                           <li key={`${it.kind}:${it.id}`}><ItemPill item={it} dense {...pillHandlers} /></li>
                         ))}

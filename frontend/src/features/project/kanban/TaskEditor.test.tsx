@@ -300,7 +300,7 @@ describe('what a save sends', () => {
     const task = { id: 'tk_plain_move', title: 'Review this', status: 'review', project: 'p',
       agent_done_by: 'cc-a' } as TaskRow
     const posts = open(task, [])
-    fireEvent.click(screen.getByRole('button', { name: 'Doing' }))
+    fireEvent.click(screen.getByRole('radio', { name: 'Doing' }))
     expect(screen.queryByRole('dialog', { name: 'Send back' })).toBeNull()
     fireEvent.click(screen.getByRole('button', { name: /^Save/ }))
     await waitFor(() => expect(posts).toEqual([{
@@ -323,8 +323,8 @@ describe('what a save sends', () => {
   it('a task with no priority shows none and keeps none', async () => {
     const task = { id: 'tk_4', title: 'Plain', status: 'todo', project: 'p', priority: '' } as unknown as TaskRow
     open(task, [])
-    const select = await screen.findByLabelText('Priority') as HTMLSelectElement
-    expect(select.value).toBe('')
+    const group = await screen.findByRole('radiogroup', { name: 'Priority' })
+    expect(within(group).getByRole('radio', { name: 'none' })).toBeChecked()
   })
 })
 

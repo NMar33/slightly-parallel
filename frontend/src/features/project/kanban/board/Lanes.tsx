@@ -238,7 +238,7 @@ export function LanesGrid(props: LanesGridProps) {
           key={col.key}
           onDropTask={(id) => handleDrop(id, col.key)}
           className={`text-11 uppercase tracking-wide font-mono px-6 pb-4 border-b-2 border-border-default ${col.className === 'state-doing' ? '!border-b-brand' : col.className === 'state-done' ? '!border-b-status-green' : col.className === 'state-review' ? '!border-b-status-purple' : col.className === 'state-todo' ? '!border-b-status-amber' : ''} flex items-baseline gap-6`}
-          title={`Drop here to move cards to ${col.label} in their own lanes`}
+          title={t("Drop here to move cards to {column} in their own lanes", { column: col.label })}
           hint={t('keeps lanes')}
         >
           <span>{col.label}</span>
@@ -353,7 +353,7 @@ export function LanesGrid(props: LanesGridProps) {
                     type="button"
                     onClick={() => { setAddingLaneTarget(row); setAddingStatus(col.key) }}
                     className="ml-auto text-11 text-brand hover:text-brand-hover font-mono opacity-0 group-hover/cell:opacity-100 focus:opacity-100"
-                    aria-label={`Add task to ${col.label} in lane ${lane}`}
+                    aria-label={t("Add task to {column} in lane {lane}", { column: col.label, lane })}
                   >
                     +
                   </button>
@@ -378,7 +378,7 @@ export function LanesGrid(props: LanesGridProps) {
                     type="button"
                     onClick={() => { setAddingLaneTarget(row); setAddingStatus(col.key) }}
                     className="text-11 leading-none text-brand hover:text-brand-hover font-mono opacity-0 group-hover/cell:opacity-100 focus:opacity-100 transition-opacity"
-                    aria-label={`Add task to ${col.label} in lane ${lane}`}
+                    aria-label={t("Add task to {column} in lane {lane}", { column: col.label, lane })}
                     title={t('Add task · {column} · {lane}', { column: col.label, lane })}
                   >
                     +

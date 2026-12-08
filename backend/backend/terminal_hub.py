@@ -748,12 +748,17 @@ class TerminalHub:
 
     def stamp_enter(self, root: Path, sid: str) -> None:
         try:
-            pos = termlib.pane_pos(root, sid)
-            self.last_enter[sid] = pos["history"] - pos["scroll"] + pos["cursor"]
-            if len(self.last_enter) > 256:
-                self.last_enter.pop(next(iter(self.last_enter)))
+            self.remember_enter(sid, termlib.pane_pos(root, sid))
         except Exception:  # noqa: BLE001 — a missed stamp only weakens a button
             pass
+
+    def remember_enter(self, sid: str, pos: dict[str, int]) -> None:
+        if not pos["rows"]:
+            self.last_enter.pop(sid, None)
+            return
+        self.last_enter[sid] = pos["history"] - pos["scroll"] + pos["cursor"]
+        if len(self.last_enter) > 256:
+            self.last_enter.pop(next(iter(self.last_enter)))
 
     def listed(self, root: Path, sid: str, *, fresh_links: bool = False) -> dict[str, Any]:
         row = next((r for r in self.listing(root, fresh_links=fresh_links) if r["id"] == sid), None)

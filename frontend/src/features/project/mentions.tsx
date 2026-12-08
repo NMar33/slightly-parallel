@@ -24,7 +24,7 @@ import { persistPref, readPref } from '../../lib/uiPrefs'
 import { Segmented } from '../../components/Segmented'
 import { Markdown } from '../../components/Markdown'
 import { LABEL } from '../promptlib/taskstyle'
-import { t } from '../../i18n/scope/project'
+import { t, tn } from '../../i18n/scope/project'
 
 /**
  * Chat mentions of a task — one component for every place that draws them.
@@ -155,12 +155,12 @@ export function MentionRow({ m, onOpen }: { m: Mention; onOpen: () => void }) {
         {user ? t('◆ sent to') : t('◇ reply from')}
       </span>
       <DashboardAgentMention agent={m.agent_id} label={label} className="text-secondary shrink-0 max-w-[160px] truncate"
-        fallback={<CopyWord text={label} title={`Copy ${label}`} className="text-secondary shrink-0 max-w-[160px]" />}
+        fallback={<CopyWord text={label} title={t("Copy {name}", { name: label })} className="text-secondary shrink-0 max-w-[160px]" />}
         extra={<button type="button" role="menuitem" className="w-full rounded-input px-8 py-4 text-left hover:bg-hover"
           onClick={() => void writeClipboard(label)}>{t('Copy the name')}</button>} />
       {label !== m.agent_id && (
         <DashboardAgentMention agent={m.agent_id} label={m.agent_id} className="text-tertiary shrink-0"
-          fallback={<CopyWord text={m.agent_id} title={`Copy ${m.agent_id}`} className="text-tertiary shrink-0" />}
+          fallback={<CopyWord text={m.agent_id} title={t("Copy {name}", { name: m.agent_id })} className="text-tertiary shrink-0" />}
           extra={<button type="button" role="menuitem" className="w-full rounded-input px-8 py-4 text-left hover:bg-hover"
             onClick={() => void writeClipboard(m.agent_id)}>{t('Copy the id')}</button>} />
       )}
@@ -281,9 +281,9 @@ function MentionTurnCard({ m, onOpen }: { m: MentionTurn; onOpen: () => void }) 
     <article className="rounded-input border border-border-subtle bg-base px-12 py-8 flex flex-col gap-6 min-w-0">
       <header className="flex flex-col gap-2 text-11 font-mono min-w-0">
         <div className="flex items-baseline gap-8 min-w-0">
-          <CopyWord text={label} title={`Copy ${label}`} className="text-secondary shrink-0 max-w-[200px]" />
+          <CopyWord text={label} title={t("Copy {name}", { name: label })} className="text-secondary shrink-0 max-w-[200px]" />
           {label !== m.agent_id && (
-            <CopyWord text={m.agent_id} title={`Copy ${m.agent_id}`} className="text-tertiary shrink-0" />
+            <CopyWord text={m.agent_id} title={t("Copy {name}", { name: m.agent_id })} className="text-tertiary shrink-0" />
           )}
           <span className="ml-auto shrink-0"><ResumeButton agent={m.agent} /></span>
         </div>
@@ -400,7 +400,7 @@ export function MentionsPanel({ taskId }: { taskId: string }) {
   const any = rows.length > 0 || all.length > 0
   const said = read.isError ? t('The mentions could not be read.')
     : !any ? t('No chats mention this task.')
-    : [`${rows.length} mention${rows.length === 1 ? '' : 's'}`,
+    : [tn(rows.length, '{n} mention', '{n} mentions'),
        extra.length ? t('{n} more turns of its work', { n: extra.length }) : ''].filter(Boolean).join(' · ')
   // Collapsed: the mention lines as before, and a line for each turn a switch adds.
   const lines: Array<{ at: string; key: string; node: ReactNode }> = [

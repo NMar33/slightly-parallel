@@ -31,9 +31,11 @@ from __future__ import annotations
 import json
 import re
 from secrets import compare_digest
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+
+from pydantic import BaseModel, BeforeValidator
 
 from .. import chatstore, mcp_args, msgdeliver, msgledger, programs, writekeys
 from ..actors import identity_of, is_agent, refuse_agent
@@ -49,8 +51,36 @@ def _ledger_busy(exc: msgledger.LedgerBusy) -> HTTPException:
     return HTTPException(status_code=503, detail=f"{exc}. Retry in 1 second.", headers={"Retry-After": "1"})
 
 
+# Existing clients can send any JSON object. Keep that published schema and
+# the original string conversion while naming the fields the server consumes.
+_MessageString = Annotated[str, BeforeValidator(lambda value: str(value or ""))]
+
+
+class InboxBody(BaseModel):
+    actor: _MessageString = ""
+    agent_id: _MessageString = ""
+
+    def sender(self) -> str:
+        return identity_of({"actor": self.actor, "agent_id": self.agent_id})
+
+
+class SendBody(InboxBody):
+    to: _MessageString = ""
+    text: _MessageString = ""
+    reply_to: _MessageString = ""
+    request_id: object = None
+
+
+def _send_body(body: dict) -> SendBody:
+    return SendBody.model_validate(body)
+
+
+def _inbox_body(body: dict) -> InboxBody:
+    return InboxBody.model_validate(body)
+
+
 @router.post("/api/messages", status_code=201)
-def send(request: Request, response: Response, body: dict = Body(...)) -> dict[str, Any]:
+def send(request: Request, response: Response, body: Annotated[SendBody, Depends(_send_body)]) -> dict[str, Any]:
     """``{to, text, reply_to?, agent_id?}`` — a message to a chat."""
     try:
         out = send_message(request, body)
@@ -61,15 +91,17 @@ def send(request: Request, response: Response, body: dict = Body(...)) -> dict[s
         raise _ledger_busy(exc) from exc
 
 
-def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[str, Any]:
+def send_message(request: Request, body: SendBody | dict, *, return_key: str = "") -> dict[str, Any]:
     """Send through the ordinary message path, with an optional server-assigned return key."""
     root = _root(request)
-    sender = identity_of(body) or msgledger.OPERATOR
+    if isinstance(body, dict):
+        body = SendBody.model_validate(body)
+    sender = body.sender() or msgledger.OPERATOR
     if sender != msgledger.OPERATOR and not is_agent(sender):
         sender = msgledger.OPERATOR
-    to = str(body.get("to") or "").strip()
-    text = msgledger.clean_text(str(body.get("text") or ""))
-    reply_to = str(body.get("reply_to") or "").strip()
+    to = body.to.strip()
+    text = msgledger.clean_text(body.text)
+    reply_to = body.reply_to.strip()
     program = programs.is_program(sender)
     if program:
         if getattr(request.state, "sp_program", "") != sender:
@@ -81,12 +113,13 @@ def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[
             raise HTTPException(status_code=exc.status, detail=exc.reason) from None
     if not to:
         raise HTTPException(status_code=422, detail="to is the agent_id of the chat the message is for")
-    key = writekeys.key(body, sender)
+    key_fields = {"request_id": body.request_id} if "request_id" in body.model_fields_set else {}
+    key = writekeys.key(key_fields, sender)
     if key and not return_key:
         return_key = "request:" + key
 
-    def limits(rows: list[dict[str, str]], months: list[Any]) -> str:
-        return programs.limit_refusal(msgledger.sent_by(rows, months, sender), reply_to)
+    def limits(history: list[tuple[str, str]]) -> str:
+        return programs.limit_refusal(history, reply_to)
 
     def record(project: str) -> tuple[dict[str, str], bool]:
         try:
@@ -122,8 +155,7 @@ def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[
             "put the long part in a note (note_write) and send its id"))
     if reply_to:
         if not msgledger.ID_RE.match(reply_to) or (
-                msgledger.find(root, reply_to, for_write=True) is None
-                and msgledger.find_archived(root, reply_to) is None):
+                msgledger.find(root, reply_to, for_write=True) is None):
             raise HTTPException(status_code=404, detail=f"reply_to {reply_to!r} is no message (msg_…)")
     # A message is filed in the sender's home, never where the body says
     # (tk_d1d25a4d step 3, note nt_258a7ed7 §7); the operator's in the target's.
@@ -177,10 +209,10 @@ def _send_result(row: dict[str, str], typed: bool, why: str, *, replay: bool = F
 
 
 @router.post("/api/messages/inbox")
-def inbox(request: Request, body: dict = Body(...),
+def inbox(request: Request, body: Annotated[InboxBody, Depends(_inbox_body)],
           recent: int = Query(10, ge=0, le=mcp_args.MESSAGES_RECENT_LIMIT)) -> dict[str, Any]:
     """``{agent_id}`` — the chat's unread messages (marked read now), then its newest read ones."""
-    who = identity_of(body)
+    who = body.sender()
     if not is_agent(who):
         refuse_agent("An inbox is a chat's", "the operator reads the messages on GET /api/messages")
     if programs.is_program(who) and getattr(request.state, "sp_program", "") != who:

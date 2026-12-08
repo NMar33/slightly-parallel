@@ -554,7 +554,7 @@ def build_router(app: FastAPI) -> APIRouter:
         text, enter = str(body.get("text") or ""), bool(body.get("enter"))
         if row.get("backend") == "tmux":
             try:
-                typed = termlib.type_into(root, row, text, enter=enter)
+                typed = termlib.type_into(root, row, text, enter=enter, on_enter=lambda pos: hub.remember_enter(sid, pos))
             except termlib.TmuxError as exc:
                 raise _tmux_503(exc, "the text may not have been typed.") from None
             if not typed:

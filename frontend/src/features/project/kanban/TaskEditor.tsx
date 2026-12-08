@@ -11,9 +11,9 @@ import { DoneInChat } from './DoneInChat'
 import { EvidencePanel } from './EvidencePanel'
 import { EasyTaskControls } from './EasyTaskControls'
 import { OPERATOR_ACTOR, nowStamp } from '../types'
-import { ApiError, fail, getJson, postJson } from '../../../lib/getJson'
+import { ApiError, fail, postJson } from '../../../lib/getJson'
 import { projectCodes } from '../../../lib/projectCodes'
-import type { TaskAnswer } from '../../tasks/data'
+import { fetchTaskDetail } from '../../tasks/data'
 import { type Turn, replaceLast } from '../../tasks/turns'
 import {
   MODAL_DESC_PX,
@@ -216,7 +216,7 @@ export function TaskAddModal({
     if (!isEdit || bodyLoaded || !existingTask?.id) return
     // Read once into the box (it is then the operator's text), not a live query.
     const stop = new AbortController()
-    getJson<TaskAnswer>(`/api/tasks/${encodeURIComponent(existingTask.id)}`, stop.signal)
+    fetchTaskDetail(existingTask.id, stop.signal)
       .then((d) => {
         if (stop.signal.aborted || !d) return
         const ts: Turn[] = Array.isArray(d.turns) ? d.turns : []
@@ -229,7 +229,7 @@ export function TaskAddModal({
       .catch(() => {
         // The body stays unloaded: a save then leaves the stored text alone.
         if (stop.signal.aborted) return
-        setReadErr('The description could not be read. Saving keeps it as it is.')
+        setReadErr(t('The description could not be read. Saving keeps it as it is.'))
       })
     return () => stop.abort()
   }, [isEdit, bodyLoaded, existingTask?.id])

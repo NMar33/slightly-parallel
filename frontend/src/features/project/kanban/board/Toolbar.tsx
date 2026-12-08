@@ -111,7 +111,7 @@ export function BoardToolbar({ sw, linksMode, toggleLinks, tasksN, todayN, proje
       <Link
         to={`/timelapse#project=${encodeURIComponent(projectCode)}`}
         aria-label={t('Timelapse')}
-        title={`Replay ${projectCode} as a film`}
+        title={t("Replay {project} as a film", { project: projectCode })}
         className="h-20 w-20 inline-flex items-center justify-center rounded-pill text-tertiary hover:text-primary hover:bg-hover transition-colors"
       >
         <Clapperboard size={13} aria-hidden />

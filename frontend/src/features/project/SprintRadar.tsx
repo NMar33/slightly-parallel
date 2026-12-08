@@ -73,7 +73,7 @@ export function RadarPanel({ sprints }: { sprints: SprintRow[] }) {
           const tone = RADAR_TONES[bi % RADAR_TONES.length]!
           return (
             <div key={sp.id} className="flex flex-col items-center">
-              <svg viewBox={`0 0 ${SZ} ${SZ}`} width={SZ} height={SZ} role="img" aria-label={`${sp.name} radar`}>
+              <svg viewBox={`0 0 ${SZ} ${SZ}`} width={SZ} height={SZ} role="img" aria-label={t("{name} radar", { name: sp.name })}>
                 {[0.5, 1].map((ring) => (
                   <polygon key={ring} points={RADAR_AXES.map((_, i) => radarPt(C, R, i, ring).join(',')).join(' ')} fill="none" stroke="var(--border-subtle)" />
                 ))}
