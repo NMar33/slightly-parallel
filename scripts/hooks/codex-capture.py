@@ -42,7 +42,7 @@ def resolve_project(data_root: Path, cwd: str) -> str:
         return ""
     try:
         cwd_path = Path(cwd).resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return ""
     best_code, best_len = "", -1
     try:
@@ -57,7 +57,10 @@ def resolve_project(data_root: Path, cwd: str) -> str:
                 code = (row.get("project") or "").strip()
                 if not raw or not code:
                     continue
-                folder = Path(raw)
+                try:
+                    folder = Path(raw).resolve()
+                except (OSError, RuntimeError, ValueError):
+                    continue
                 if (
                     cwd_path == folder or folder in cwd_path.parents
                 ) and len(str(folder)) > best_len:

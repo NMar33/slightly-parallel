@@ -30,6 +30,17 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+try:
+    from .hookshared import replace_file
+except ImportError:  # loaded by path (sp.py autostart_module): no package
+    import importlib.util as _ilu
+
+    _spec = _ilu.spec_from_file_location("sp_hookshared_for_autostart", Path(__file__).with_name("hookshared.py"))
+    assert _spec is not None and _spec.loader is not None
+    _hookshared = _ilu.module_from_spec(_spec)
+    _spec.loader.exec_module(_hookshared)
+    replace_file = _hookshared.replace_file
+
 NAME = "Slightly Parallel"
 SLUG = "slightly-parallel"
 LABEL = "dev.slightly-parallel.server"
@@ -91,7 +102,7 @@ def _write(root: Path, record: dict[str, list[str]]) -> None:
             source.write(json.dumps(record, indent=2) + "\n")
             source.flush()
             os.fsync(source.fileno())
-        os.replace(name, path)
+        replace_file(name, path)
     finally:
         Path(name).unlink(missing_ok=True)
 

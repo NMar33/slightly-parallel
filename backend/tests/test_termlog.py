@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -52,6 +54,72 @@ def _row(t: float | None = None, **extra) -> dict:
 
 def _light(root: Path) -> Path:
     return termlog.log_dir(root) / f"light-{datetime.now().strftime('%Y-%m-%d')}.jsonl"
+
+
+@pytest.mark.parametrize("mode", ["light", "full"])
+def test_a_retried_terminal_batch_does_not_join_an_interrupted_record(root, tmp_path, mode):
+    now = time.time()
+    termlog.set_mode(root, mode, now=now)
+    batch = {"page": "w1", "rows": [_row(now)], "events": [[1, "frame", "t-1", 16.6, None]]}
+    ready = tmp_path / "record-cut"
+    interrupted = """
+import builtins
+import json
+import sys
+from pathlib import Path
+
+from backend import hookshared, termlog
+
+root, ready, mode, now, batch = sys.argv[1:]
+root, ready = Path(root), Path(ready)
+
+
+class CutWrite:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.stream.close()
+
+    def __getattr__(self, key):
+        return getattr(self.stream, key)
+
+    def write(self, data):
+        self.stream.write(data[:len(data) // 2])
+        self.stream.flush()
+        ready.touch()
+        sys.stdin.buffer.read()
+        raise AssertionError("interrupted terminal log writer was released")
+
+
+def open_log(path, file_mode="r", *args, **kwargs):
+    stream = builtins.open(path, file_mode, *args, **kwargs)
+    if file_mode.startswith("a") and Path(path).name.startswith(f"{mode}-") and Path(path).suffix == ".jsonl":
+        return CutWrite(stream)
+    return stream
+
+
+termlog.open = hookshared.open = open_log
+termlog.accept(root, json.loads(batch), float(now))
+"""
+    command = [sys.executable, "-c", interrupted, str(root), str(ready), mode, str(now), json.dumps(batch)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while process.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert process.poll() is None and ready.exists()
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+
+    termlog.accept(root, batch, now)
+    [path] = sorted(termlog.log_dir(root).glob(f"{mode}-*.jsonl"))
+    lines = termlog._read_rows(path)
+    assert len(lines) == 1 and lines[0]["page"] == "w1"
 
 
 def test_light_is_the_default_and_a_batch_is_one_line_a_row(client, root) -> None:

@@ -123,68 +123,15 @@ async function withWindow(use: (w: Win) => Promise<void>) {
     await catchLinksOut(app)
     const page = await mainTerminalPage(app)
     await page.waitForLoadState('domcontentloaded')
-    // Headless Ozone has a display of 1×1 px and Chromium opens the window at
-    // its minimum, 420×240: 36 columns and 6 rows of the default 19 px text,
-    // a window nobody gets. It is given the size it opens at on a real
-    // display (lib.js: 1000×640). A spec about a small window sets its own.
-    if (HEADLESS) {
-      await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setSize(1000, 640) })
-      await expect.poll(() => page.evaluate(() => innerHeight), { message: 'the window at 1000×640' }).toBeGreaterThan(600)
-    }
     await use({ app, page, userData })
     expect(pageErrors, 'uncaught errors in Electron renderers').toEqual([])
     for (const window of context.pages()) {
       await expectTerminalAncestorsUnscrolled(window)
     }
   } finally {
-    await attachTerminalRows(context.pages()).catch(() => {})
     await app.close().catch(() => {})
     fs.rmSync(userData, { recursive: true, force: true })
-    settingsAsStarted()
   }
-}
-
-/** The settings file as the run started it (playwright.config.ts): what a test chose does not reach the next. */
-function settingsAsStarted() {
-  const start = path.join(ROOT, 'settings.start.json')
-  const file = path.join(ROOT, 'data', 'settings.json')
-  if (!fs.existsSync(start)) return
-  const kept = fs.readFileSync(start, 'utf-8')
-  if (!fs.existsSync(file) || fs.readFileSync(file, 'utf-8') !== kept) fs.writeFileSync(file, kept)
-}
-
-/**
- * After a test that failed: the terminal's rows as each window drew them,
- * and its size in columns and rows. The page snapshot Playwright keeps has
- * no terminal text in it (the rows are hidden from the accessibility tree),
- * so a failed wait for a line said nothing of what the screen showed.
- */
-async function attachTerminalRows(pages: Page[]) {
-  const info = test.info()
-  if (info.status === info.expectedStatus) return
-  const seen: unknown[] = []
-  for (const page of pages) {
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const stuck = new Promise<{ unreadable: string }>((resolve) => {
-      timer = setTimeout(() => resolve({ unreadable: `the page did not answer in ${WINDOW_STATE_TIMEOUT_MS} ms` }), WINDOW_STATE_TIMEOUT_MS)
-    })
-    seen.push(await Promise.race([page.evaluate(() => {
-      const screen = document.querySelector('.aqua-screen')
-      const rows = [...document.querySelectorAll('.aqua-screen .xterm-rows > div')]
-      const text = rows.map((row) => (row.textContent ?? '').replace(/\u00a0/g, ' ').trimEnd())
-      const first = rows[0]?.getBoundingClientRect()
-      return {
-        url: location.href, window: [window.innerWidth, window.innerHeight],
-        screen: screen ? [Math.round(screen.getBoundingClientRect().width), Math.round(screen.getBoundingClientRect().height)] : null,
-        rows: rows.length, columns: Math.max(0, ...text.map((line) => line.length)),
-        row_px: first ? Math.round(first.height * 10) / 10 : null,
-        font: rows[0] ? getComputedStyle(rows[0].parentElement!).fontSize : null,
-        text,
-      }
-    }).catch((failure: unknown) => ({ unreadable: String(failure) })), stuck]))
-    clearTimeout(timer)
-  }
-  await info.attach('terminal rows when the test failed', { body: JSON.stringify(seen, null, 2), contentType: 'application/json' })
 }
 
 /** xterm can scroll inside its host. The layout outside that host must stay put. */
@@ -359,11 +306,12 @@ export async function ready(page: Page) {
 }
 
 /**
- * The window at the size it opens at on a real display (lib.js: 1000×640),
- * and the terminal at that size. A headless window is given it when it
- * opens (withWindow); a spec calls this to come back to it after a size of
- * its own, or to wait for the terminal before it prints a conversation
- * drawn for a wide terminal. Elsewhere it does nothing.
+ * Headless Ozone (SP_E2E_HEADLESS=1) has a display of 1×1 px, and Chromium
+ * opens the window at its minimum, 420×240: a terminal of 10 rows and about
+ * 50 columns. A spec that prints a conversation drawn for a wider terminal,
+ * or opens a tall menu, gives the window the size it opens at on a real
+ * display (main.js: 1000×640) and waits for the terminal to take it.
+ * Elsewhere it does nothing.
  */
 export async function fullSize(app: ElectronApplication, page: Page) {
   if (!HEADLESS) return

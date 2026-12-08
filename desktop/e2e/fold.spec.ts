@@ -206,9 +206,7 @@ test.describe('collapsing a message', () => {
         const scr = (await page.locator('.aqua-screen .xterm-screen').first().boundingBox())!
         await page.mouse.click(scr.x + 40, at.top + at.h / 2)
       }
-      // A row that was on view before the collapse (the click was on it): the
-      // reply is 29 rows, more than a window of 19 px text shows below its start.
-      return !!(await rowOf(page, 'r1-row-14'))
+      return !!(await rowOf(page, 'r1-after-the-long-line'))
     }, { intervals: [300], message: 'the reply\'s rows back' }).toBe(true)
     expect(await rowOf(page, LABEL)).toBeNull()
 

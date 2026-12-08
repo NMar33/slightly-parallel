@@ -239,51 +239,47 @@ def write_version(
     empty object is the way to remove them all.
     """
     kid = str(row["id"])
-    if files is None:
-        last = read_version(store, kid)
-        files = last["files"] if last else {}
-    text, clean, name, description = _validate(store, kid, skill_md, files)
-    # The same content as the current version writes nothing — asked first,
-    # without the lock: every start asks it of each built-in skill.
-    last = read_version(store, kid)
-    if last is not None and last["hash"] == content_hash(text, clean):
-        return last
     history = store.data_root / keeplib.versions_ref(kid)
     history.parent.mkdir(parents=True, exist_ok=True)
-    # Read, number and write under one lock: an agent's draft and an edit
-    # on the page at the same moment were both version n+1, and one was lost.
     with acquire_flock(lock_path(history)):
         versions = keeplib.read_versions(store, kid)
-        if versions:
-            last = read_version(store, kid)
-            if last is not None and last["hash"] == content_hash(text, clean):
+        last = read_version(store, kid) if versions else None
+        if files is None:
+            files = last["files"] if last else {}
+        text, clean, name, description = _validate(store, kid, skill_md, files)
+        if rebuild:
+            row = store.query_one(f"SELECT * FROM {_view()} WHERE id = ?", (kid,)) or row
+        if last is not None and last["hash"] == content_hash(text, clean):
+            n = last["n"]
+            if str(row.get("versions_n") or "") == str(n):
                 return last
-        at = now or datetime.now()
-        n = versions[-1].n + 1 if versions else 1
-        versions.append(Version(
-            n, f"{at.year % 100:02d}{at.month:02d}-{at.day:02d} {at:%H:%M}", how,
-            (note or "").strip()[:keeplib.MAX_NOTE], text,
-        ))
-        atomic_write(history, render_doc(f"---\nid: {kid}\nkind: skill\n---\n", versions))
-        root = _version_dir(store, kid, n)
-        for rel, body in clean.items():
-            dest = root / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            atomic_write(dest, body)
-    fields: dict[str, Any] = {"name": name, "description": description[:2000], "versions_n": n}
-    if str(row.get("source") or "") != "captured" or not str(row.get("l1") or "").strip():
-        fields["l1"] = name
-    _set_fields(store, kid, fields, rebuild=rebuild)
-    # The entry's L2 is the description, so every reader of skills sees it.
-    md_ref = str(row.get("md_ref") or "")
-    doc = resolve_under(store.data_root, md_ref)
-    if doc is not None:
-        _l2, l3, l4 = read_detail(store.data_root, md_ref)
-        fresh = (store.query_one(f"SELECT * FROM {_view()} WHERE id = ?", (kid,)) if rebuild else None) or {**row, **fields}
-        base = {k: v for k, v in fresh.items() if k != "id" and v not in (None, "")}
-        doc.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(doc, build_detail({**base, "l2": description, "l3": l3, "l4": l4}, kid))
-    return read_version(store, kid, n) or {}
+        else:
+            at = now or datetime.now()
+            n = versions[-1].n + 1 if versions else 1
+            versions.append(Version(
+                n, f"{at.year % 100:02d}{at.month:02d}-{at.day:02d} {at:%H:%M}", how,
+                (note or "").strip()[:keeplib.MAX_NOTE], text,
+            ))
+            root = _version_dir(store, kid, n)
+            # The history publishes a version. A directory without its history
+            # entry is left by an interrupted write and can contain older files.
+            if root.exists():
+                shutil.rmtree(root)
+            for rel, body in clean.items():
+                atomic_write(root / rel, body)
+            atomic_write(history, render_doc(f"---\nid: {kid}\nkind: skill\n---\n", versions))
+        fields: dict[str, Any] = {"name": name, "description": description[:2000], "versions_n": n}
+        if str(row.get("source") or "") != "captured" or not str(row.get("l1") or "").strip():
+            fields["l1"] = name
+        md_ref = str(row.get("md_ref") or "")
+        doc = resolve_under(store.data_root, md_ref)
+        if doc is not None:
+            _l2, l3, l4 = read_detail(store.data_root, md_ref)
+            base = {k: v for k, v in {**row, **fields}.items() if k != "id" and v not in (None, "")}
+            atomic_write(doc, build_detail({**base, "l2": description, "l3": l3, "l4": l4}, kid))
+        # Publish the version number last so an identical retry repairs the detail.
+        _set_fields(store, kid, fields, rebuild=rebuild)
+        return read_version(store, kid, n) or {}
 
 
 def create_written(
@@ -860,9 +856,8 @@ def seed_builtin_skills(store: ViewStore, templates: Path | None = None) -> list
             append_row(store.data_root / ent.csv, ent.columns, {"id": kid, **row})
             created = True          # one rebuild for all of them, below: seven skills
             row = {"id": kid, **row}  # were seven rebuilds on every start and every test
-        before = read_version(store, kid)
         version = write_version(store, row, skill_md, files, how="edited", note="Built into Slightly Parallel", rebuild=False)
-        if before is None or version.get("n") != before.get("n"):
+        if str(row.get("versions_n") or "") != str(version.get("n")):
             touched.append(kid)
     retired = _retire_builtins(store, base)
     if created or touched or retired:

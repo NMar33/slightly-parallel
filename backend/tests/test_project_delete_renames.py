@@ -14,19 +14,101 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
 from backend import project_admin
-from backend.csvio import append_row, read_rows
+from backend.csvio import append_row, read_rows, rewrite_rows
 from backend.db import ViewStore
-from backend.entities import ENTITIES
+from backend.entities import ENTITIES, TASK_EVENT_COLUMNS
 from backend.server import create_app
 
 TRASH = project_admin.TRASH_DIR
 Refused = getattr(project_admin, "DeleteRefused", Exception)
+
+
+def test_killed_project_archive_copy_never_publishes_a_partial_document(tmp_path, monkeypatch):
+    data, archive = tmp_path / "data", tmp_path / "archive"
+    data.mkdir()
+    relative = Path("versions/ALPHA/log.md")
+    document = archive / relative
+    document.parent.mkdir(parents=True)
+    document.write_bytes(b"A complete project document.\n")
+    os.utime(document, (1_700_000_000, 1_700_000_000))
+    document.chmod(0o440)
+    ready = tmp_path / "copy-started"
+    interrupted = """
+import shutil
+import sys
+from pathlib import Path
+
+from backend import project_admin
+from backend.db import ViewStore
+
+data, archive, ready = map(Path, sys.argv[1:])
+
+def copy_prefix(source, destination, **kwargs):
+    Path(destination).write_bytes(Path(source).read_bytes()[:8])
+    ready.touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted copy was released")
+
+shutil.copyfile = copy_prefix
+project_admin.restore_project_archive(ViewStore(data_root=data), archive)
+"""
+    command = [sys.executable, "-c", interrupted, str(data), str(archive), str(ready)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while process.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert process.poll() is None and ready.exists()
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+
+    destination = data / relative
+    assert not destination.exists()
+    monkeypatch.setattr(project_admin, "DURABLE", True)
+    project_admin.restore_project_archive(ViewStore(data_root=data), archive)
+    assert destination.read_bytes() == document.read_bytes()
+    assert destination.stat().st_mtime_ns == document.stat().st_mtime_ns
+    assert destination.stat().st_mode == document.stat().st_mode
+    destination.chmod(0o640)
+    destination.write_bytes(b"An edit made outside restore.\n")
+    project_admin.restore_project_archive(ViewStore(data_root=data), archive)
+    assert destination.read_bytes() == b"An edit made outside restore.\n"
+
+
+def test_archive_restore_keeps_a_document_created_at_publication(tmp_path, monkeypatch):
+    data, archive = tmp_path / "data", tmp_path / "archive"
+    data.mkdir()
+    archive.mkdir()
+    name = "details.md"
+    destination = data / name
+    (archive / name).write_bytes(b"Archived copy.\n")
+    live = b"A live edit made during restore.\n"
+    link, rename = os.link, Path.rename
+
+    def create_live_before(publish):
+        def publish_after_creation(source, target, *args, **kwargs):
+            if Path(target) == destination:
+                destination.write_bytes(live)
+            return publish(source, target, *args, **kwargs)
+
+        return publish_after_creation
+
+    monkeypatch.setattr(project_admin, "replace_file", create_live_before(os.replace), raising=False)
+    monkeypatch.setattr(os, "link", create_live_before(link))
+    monkeypatch.setattr(Path, "rename", create_live_before(rename))
+    restored = project_admin.restore_project_archive(ViewStore(data_root=data), archive)
+    assert destination.read_bytes() == live
+    assert (restored["already_there"], restored["files"]) == (1, 0)
 
 
 def tree(root: Path) -> dict[str, str]:
@@ -134,6 +216,98 @@ def test_every_rename_of_a_delete_is_one_rename_into_the_trash(world: Path, monk
             "note_details/nt_alpha0001", "note_images/nt_alpha0001", "task_story/tk_x/si_x.png"} <= moved
     assert out is not None and out["moved"]["projects_folder"] == 1
     assert (world / "task_details/tk_beta_x.md").exists()
+
+
+@pytest.mark.parametrize("boundary", ["folder", "before-ledger", "after-ledger", "edited-ledger"])
+def test_repeated_project_delete_finishes_in_the_same_trash_folder(world, tmp_path, boundary):
+    append_row(world / "task_events.csv", TASK_EVENT_COLUMNS, {
+        "event_id": "ev_before", "task_id": "tk_alpha_doc", "field": "status",
+        "old_value": "todo", "new_value": "doing",
+    })
+    ready = tmp_path / boundary
+    interrupted = """
+import os
+import sys
+from pathlib import Path
+
+from backend import file_safety, project_admin
+from backend.db import ViewStore
+
+root, ready, boundary = sys.argv[1:]
+root, ready = Path(root), Path(ready)
+rename, replace = os.rename, file_safety.replace_file
+
+
+def pause():
+    ready.touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted delete was released")
+
+
+def move_folder(src, dst, *args, **kwargs):
+    result = rename(src, dst, *args, **kwargs)
+    if boundary == "folder" and Path(src) == root / "projects" / "ALPHA":
+        pause()
+    return result
+
+
+def change_ledger(src, dst, *args, **kwargs):
+    selected = Path(dst) == root / "tasks.csv"
+    if selected and boundary in {"before-ledger", "edited-ledger"}:
+        pause()
+    result = replace(src, dst, *args, **kwargs)
+    if selected and boundary == "after-ledger":
+        pause()
+    return result
+
+
+os.rename = move_folder
+file_safety.replace_file = change_ledger
+project_admin._stamp = lambda: "20990101-000000"
+project_admin.delete_project_data(ViewStore(data_root=root), "ALPHA")
+"""
+    command = [sys.executable, "-c", interrupted, str(world), str(ready), boundary]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1],
+                          stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while process.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert process.poll() is None and ready.exists()
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+
+    [trash] = [folder for folder in (world / TRASH).glob("ALPHA-*") if folder.is_dir()]
+    if boundary == "edited-ledger":
+        def edit(rows):
+            next(row for row in rows if row["id"] == "tk_alpha_doc")["title"] = "Changed after interruption"
+            return True
+
+        task = ENTITIES["task"]
+        rewrite_rows(world / task.csv, task.columns, edit)
+    with TestClient(create_app(data_root=world, watch=False)) as client:
+        result = client.post("/api/setup/delete-data", json={"project_code": "ALPHA", "confirm": "ALPHA"})
+    if boundary == "edited-ledger":
+        assert result.status_code == 409 and "tk_alpha_doc changed" in result.text
+        assert [row["title"] for row in read_rows(trash / "tasks.csv") if row["id"] == "tk_alpha_doc"] == [
+            "With a document",
+        ]
+        project_admin.restore_project_archive(ViewStore(data_root=world), trash)
+        assert [row["title"] for row in read_rows(world / "tasks.csv") if row["id"] == "tk_alpha_doc"] == [
+            "Changed after interruption",
+        ]
+        assert [row["title"] for row in read_rows(trash / "tasks.csv") if row["id"] == "tk_alpha_doc"] == [
+            "With a document",
+        ]
+        return
+    assert result.status_code == 200, result.text
+    assert [folder for folder in (world / TRASH).glob("ALPHA-*") if folder.is_dir()] == [trash]
+    assert (trash / "projects/ALPHA").is_dir()
+    titles = [row["title"] for row in read_rows(trash / "tasks.csv") if row["id"] == "tk_alpha_doc"]
+    assert titles == ["With a document"]
+    assert any(row["event_id"] == "ev_before" for row in read_rows(trash / "task_events.csv"))
+    assert not any(row["event_id"] == "ev_before" for row in read_rows(world / "task_events.csv"))
 
 
 def test_a_rename_failing_at_any_step_leaves_the_project_whole(world: Path, tmp_path: Path,

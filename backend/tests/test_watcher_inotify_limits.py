@@ -131,6 +131,30 @@ def _fd_count() -> int:
     return len(os.listdir("/proc/self/fd"))
 
 
+@linux_only
+def test_terminal_child_releases_server_inotify_watches(tmp_path):
+    from backend.terminal_pty import PtySession
+
+    watcher = Watcher(tmp_path, on_change=lambda: None)
+    watcher.start()
+    try:
+        assert not isinstance(watcher._observer, PollingObserver)
+        # Observe the executed program's own descriptors. An inherited
+        # inotify instance keeps the watches alive after the server exits.
+        check = ("import sys; from pathlib import Path; "
+                 "inherited = any('inotify wd:' in f.read_text() for f in "
+                 "Path('/proc/self/fdinfo').iterdir() if f.exists()); "
+                 "sys.exit(42 if inherited else 0)")
+        session = PtySession("watch-check", [sys.executable, "-c", check], str(tmp_path), 80, 24, {})
+        try:
+            _, status = os.waitpid(session.pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0
+        finally:
+            session.release()
+    finally:
+        watcher.stop()
+
+
 def _fail_add_watch(monkeypatch, fail_on, code: int = errno.ENOSPC) -> None:
     """inotify_add_watch fails for the path ``fail_on`` picks; every other call is the real one."""
     from watchdog.observers import inotify_c

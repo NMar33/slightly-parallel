@@ -43,7 +43,7 @@ import duckdb
 
 from . import request_profile
 from .file_safety import atomic_write_json
-from .hookshared import try_lock
+from .hookshared import replace_file, try_lock
 
 log = logging.getLogger("sp.catalogue")
 
@@ -401,7 +401,7 @@ class DiskCatalogue:
             cur.execute("COMMIT")
             atomic_write_json(tmp / MANIFEST, manifest)
             final = self.base / _name(number)
-            os.replace(tmp, final)
+            replace_file(tmp, final)
             atomic_write_json(self.base / POINTER, {"format": FORMAT, "version": number})
             self.written += 1
             self._written_at = time.monotonic()

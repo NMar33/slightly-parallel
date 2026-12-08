@@ -37,6 +37,7 @@ from typing import Any
 
 from . import app_settings
 from .file_safety import atomic_write_json, safe_read_json
+from .hookshared import _append_bytes
 
 MODES = ("off", "light", "full")
 LIGHT_KEEP_DAYS = 14
@@ -255,8 +256,8 @@ def _append(path: Path, lines: list[str]) -> None:
     if not lines:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with _lock, open(path, "a", encoding="utf-8") as f:
-        f.write("".join(line + "\n" for line in lines))
+    with _lock:
+        _append_bytes(path, "".join(line + "\n" for line in lines))
 
 
 def _full_file(data_root: Path, now: float) -> Path:

@@ -6,6 +6,10 @@ from __future__ import annotations
 
 import base64
 import json
+import subprocess
+import sys
+import time
+from pathlib import Path
 
 import pytest
 
@@ -188,6 +192,95 @@ def test_operator_verdict_clears_the_report_stamps(client: TestClient) -> None:
 
 
 # -------------------------------------------------------------- evidence ---
+
+_CUT_EVIDENCE_IMAGE = """
+import base64
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi import Response
+from backend import file_safety
+from backend.routers import evidence
+
+root, task_id, signals = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
+body = json.loads(sys.argv[4])
+image = base64.b64decode(body["items"][0]["data_base64"])
+destination = root / evidence.EVIDENCE_DIR / task_id
+write_bytes, read_rows = Path.write_bytes, evidence.read_rows
+mkstemp = file_safety.tempfile.mkstemp
+
+
+def checkpoint(name):
+    (signals / name).touch()
+    if not sys.stdin.readline():
+        raise AssertionError("interrupted worker was released")
+
+
+def read_before_other_writer(path):
+    rows = read_rows(path)
+    checkpoint("snapshot")
+    return rows
+
+
+def cut_final_write(path, raw):
+    if path.parent == destination:
+        write_bytes(path, raw[:len(raw) // 2])
+        checkpoint("partial")
+    return write_bytes(path, raw)
+
+
+def cut_temporary_write(*args, **kwargs):
+    fd, name = mkstemp(*args, **kwargs)
+    if Path(name).parent == destination:
+        os.write(fd, image[:len(image) // 2])
+        checkpoint("partial")
+    return fd, name
+
+
+evidence._task = lambda store, tid: {"id": tid, "project": "ALPHA"}
+evidence.read_rows = read_before_other_writer
+Path.write_bytes = cut_final_write
+file_safety.tempfile.mkstemp = cut_temporary_write
+evidence.evidence_add(task_id, Response(), body, SimpleNamespace(data_root=root, rebuild=lambda: None))
+"""
+
+
+def test_killed_repeated_evidence_upload_preserves_the_published_image(client, data_root, tmp_path):
+    tid = _mk_task(client, "Crash during an overlapping image upload")
+    endpoint = f"/api/tasks/{tid}/evidence"
+    body = {
+        "agent_id": "cc-test",
+        "items": [{"kind": "image", "title": "after", "data_base64": PNG, "ext": "png"}],
+    }
+    command = [sys.executable, "-c", _CUT_EVIDENCE_IMAGE, str(data_root), tid, str(tmp_path), json.dumps(body)]
+
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1],
+                          stdin=subprocess.PIPE, text=True) as writer:
+        def wait_for(name):
+            target = tmp_path / name
+            deadline = time.monotonic() + 15
+            while writer.poll() is None and not target.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert target.exists() and writer.poll() is None
+
+        try:
+            wait_for("snapshot")
+            assert client.post(endpoint, json=body).status_code == 201
+            assert writer.stdin is not None
+            writer.stdin.write("published\n")
+            writer.stdin.flush()
+            wait_for("partial")
+        finally:
+            writer.kill()
+            writer.communicate(timeout=10)
+
+    assert client.post(endpoint, json=body).status_code == 200
+    listing = client.get(endpoint).json()["evidence"]
+    assert len(listing) == 1
+    assert client.get(listing[0]["url"]).content == base64.b64decode(PNG)
 
 
 def test_evidence_text_and_image_round_trip(client: TestClient, data_root) -> None:

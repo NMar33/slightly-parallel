@@ -12,9 +12,9 @@ const innerW = (page: Page) => page.evaluate(() => window.innerWidth)
 test.describe('sidebars', () => {
   test('closing the outward right sidebar preserves the live grid while native resize is pending', async ({ win }) => {
     const { app, page } = win
+    await ready(page)
     await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setSize(640, 500) })
     await expect.poll(() => innerW(page)).toBe(640)
-    await ready(page)
     await expect.poll(async () => (await termWidth(page)).frame).toBe(640)
     const start = await termWidth(page)
     const tty = await ptySize(page)

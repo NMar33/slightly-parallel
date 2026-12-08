@@ -24,6 +24,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from .hookshared import replace_file
 from .logbook import redact
 
 KEY = "monitor.ultra_log"
@@ -115,7 +116,7 @@ def _compress(path: Path) -> None:
             target.flush()
             os.fsync(target.fileno())
         shutil.copystat(path, temp)
-        os.replace(temp, out)
+        replace_file(temp, out)
         _sync_directory(path.parent)
         path.unlink()
     finally:

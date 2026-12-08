@@ -186,9 +186,9 @@ test.describe('tab strip', () => {
 
   test('Alt+N, Alt+/ and Ctrl+Shift+T open the controls and leave a working shell', async ({ win, shell, server }) => {
     const { app, page } = win
+    await ready(page)
     await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setSize(640, 500) })
     await expect.poll(() => page.evaluate(() => innerWidth)).toBe(640)
-    await ready(page)
     const input = page.getByRole('textbox', { name: 'Terminal input' })
     await input.focus()
     await page.keyboard.press('Alt+KeyN')

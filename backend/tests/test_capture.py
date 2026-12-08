@@ -34,6 +34,86 @@ def root(tmp_path: Path) -> Path:
     return tmp_path / "data"
 
 
+_CUT_CAPTURE_APPEND = """
+import builtins
+import sys
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[1])
+import capture
+
+root, log = Path(sys.argv[2]), sys.argv[3]
+cap = capture.TurnCapture(root, "alpha", "cc-crash")
+
+
+class CutWrite:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.stream.close()
+
+    def tell(self):
+        return self.stream.tell()
+
+    def write(self, data):
+        self.stream.write(data[:len(data) // 2])
+        self.stream.flush()
+        sys.stdin.buffer.read()
+        raise AssertionError("the process should have been killed")
+
+
+def open_log(path, mode, *args, **kwargs):
+    stream = builtins.open(path, mode, *args, **kwargs)
+    if Path(path) == cap.folder / log and mode.startswith("a"):
+        return CutWrite(stream)
+    return stream
+
+
+if sys.argv[4] == "cut":
+    capture.open = capture.shared.open = open_log
+if log == "work.jsonl":
+    cap._stamp_work(2, "", touched=["src/main.py"])
+else:
+    cap.record_facts(2, {"user": 12}, {"Read": 1}, [])
+"""
+
+
+@pytest.mark.parametrize("log", ["work.jsonl", "facts.jsonl"])
+def test_killed_log_append_can_retry_the_same_turn(root: Path, log: str) -> None:
+    cap = capture.TurnCapture(root, "alpha", "cc-crash")
+    cap.folder.mkdir(parents=True)
+    path = cap.folder / log
+    path.write_text('{"turn": 1}\n', encoding="utf-8")
+    original_size = path.stat().st_size
+    command = [sys.executable, "-c", _CUT_CAPTURE_APPEND, str(_HOOKS), str(root), log]
+    with subprocess.Popen([*command, "cut"], stdin=subprocess.PIPE) as writer:
+        try:
+            deadline = time.monotonic() + 10
+            while writer.poll() is None and path.stat().st_size == original_size:
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+            assert writer.poll() is None
+            assert path.read_bytes().count(b"\n") == 1
+            assert path.stat().st_size > original_size
+        finally:
+            writer.kill()
+            writer.communicate(timeout=10)
+
+    subprocess.run([*command, "retry"], check=True, timeout=10)
+
+    from backend import hookshared
+
+    assert hookshared.last_json(path, "turn") == 2
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert json.loads(lines[0]) == {"turn": 1}
+    assert json.loads(lines[-1])["turn"] == 2
+
+
 def test_stop_records_the_answer_when_another_process_holds_the_skill_log(root: Path, tmp_path: Path) -> None:
     session = "skills1a-0000"
     transcript = tmp_path / "transcript.jsonl"
@@ -226,6 +306,27 @@ def test_codex_project_resolution(root: Path, tmp_path: Path) -> None:
     assert codex.resolve_project(root, str(inner / "src")) == "my-app"
     assert codex.resolve_project(root, str(outer)) == "outer"
     assert codex.resolve_project(root, str(tmp_path / "elsewhere")) == ""
+
+
+def test_codex_capture_and_lost_check_agree_on_a_linked_project(root: Path, tmp_path: Path) -> None:
+    from backend import capturewatch
+    from tests.conftest import symlink_or_need
+
+    codex = _load("sp_codex", "codex-capture.py")
+    outer = tmp_path / "outer"
+    inner = outer / "nested"
+    inner.mkdir(parents=True)
+    link = tmp_path / "linked"
+    symlink_or_need(link, inner)
+    rows = [("outer", outer), ("nested", link)]
+    (root / "integrations.csv").write_text(
+        "project,path\n" + "".join(f"{code},{folder}\n" for code, folder in rows), encoding="utf-8",
+    )
+    folders = [(index, capturewatch._norm(str(folder))) for index, (_, folder) in enumerate(rows)]
+    for cwd in (inner / "src", link / "src"):
+        owner = capturewatch._owner(str(cwd), folders)
+        assert owner == 1
+        assert codex.resolve_project(root, str(cwd)) == rows[owner][0]
 
 
 @pytest.mark.parametrize("header,line", [

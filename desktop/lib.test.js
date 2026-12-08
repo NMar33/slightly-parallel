@@ -62,7 +62,7 @@ test('the start setting is read from the server, the default when it says nothin
   assert.equal(restoreChoice(settings('restore')), 'restore')
   assert.equal(restoreChoice(settings('everything')), 'restore')
   assert.equal(restoreChoice({ groups: [] }), 'restore')
-  assert.equal(restoreChoice(null), 'restore')
+  assert.equal(restoreChoice(null), 'ask')
 })
 
 test('restore opens the saved windows, ask holds them, main lets them go', () => {

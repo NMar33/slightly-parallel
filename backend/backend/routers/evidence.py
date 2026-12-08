@@ -37,7 +37,7 @@ from ..csvio import append_if_absent, read_rows, rewrite_rows
 from ..db import ViewStore
 from ..docs_md import resolve_under
 from ..entities import COMMIT_LINK_COLUMNS, TASK_EVIDENCE_COLUMNS, TASK_EVIDENCE_KINDS, is_done
-from ..file_safety import edit_json, safe_read_json
+from ..file_safety import atomic_write, edit_json, safe_read_json
 from ..refusals import Reasons
 from .deps import create_answer, get_store, identity_of, not_found, operator_only
 
@@ -531,9 +531,7 @@ def evidence_add(
                 continue
             if raw is not None:
                 rel = f"{EVIDENCE_DIR}/{task_id}/{eid}.{ext}"
-                path = store.data_root / rel
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(raw)
+                atomic_write(store.data_root / rel, raw, mode=0o600)
                 stored = rel
             else:
                 stored = text_or_digest

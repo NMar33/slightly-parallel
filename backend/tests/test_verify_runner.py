@@ -915,7 +915,9 @@ def test_the_light_lane_declares_its_own_need_and_verify_hub_0_skips_the_hub(mon
     monkeypatch.setenv("VERIFY_NEED_CPUS", "6")
     monkeypatch.setenv("VERIFY_NEED_MIB", "6144")
     assert runner.queue_command(command, 60) == 0
-    assert (hub.calls[-2][1]["cpu"], hub.calls[-2][1]["mem_mib"]) == (6.0, 6144)
+    # The last request (heartbeats of the running job may come after it).
+    asked = [body for path, body in hub.calls if path == "/api/slots/request"][-1]
+    assert (asked["cpu"], asked["mem_mib"]) == (6.0, 6144)
     before = len(hub.calls)
     monkeypatch.setenv("VERIFY_HUB", "0")
     assert runner.queue_command(command, 60) == 0 and len(hub.calls) == before
