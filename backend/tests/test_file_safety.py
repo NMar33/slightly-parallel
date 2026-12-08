@@ -448,3 +448,28 @@ def test_safe_read_json_tries_again_when_windows_refuses_the_open(tmp_path, monk
         return real(path, *a, **k)
     monkeypatch.setattr(builtins, "open", once)
     assert safe_read_json(p, retries=1, retry_delay_s=0) == {"agent": "a"} and refused
+
+
+def test_edit_json_leaves_the_file_alone_when_nothing_changed(tmp_path, monkeypatch) -> None:
+    """tk_b78bc843: a terminal attach or a settings save rewrote its JSON
+    file with an fsync even when the change set what was already there."""
+    from backend import file_safety
+    path = tmp_path / "sessions.json"
+    path.write_text('{"a": {"typed": 1}, "b": true}\n', encoding="utf-8")
+    writes: list[object] = []
+    real = file_safety.atomic_write_json
+    monkeypatch.setattr(file_safety, "atomic_write_json", lambda p, obj, **k: (writes.append(obj), real(p, obj, **k)))
+    before = path.stat().st_mtime_ns, path.read_bytes()
+    file_safety.edit_json(path, lambda d: d["a"].update(typed=1))           # the same value
+    file_safety.edit_json(path, lambda d: dict(d))                           # an equal new document
+    assert writes == [] and (path.stat().st_mtime_ns, path.read_bytes()) == before
+    file_safety.edit_json(path, lambda d: d["a"].update(typed=True))        # 1 → true: equal in Python, not on disk
+    file_safety.edit_json(path, lambda d: d.update(c=2))
+    assert len(writes) == 2 and safe_read_json(path) == {"a": {"typed": True}, "b": True, "c": 2}
+
+
+def test_edit_json_still_creates_a_missing_file(tmp_path) -> None:
+    from backend import file_safety
+    path = tmp_path / "new.json"
+    file_safety.edit_json(path, lambda d: None)
+    assert safe_read_json(path) == {}
