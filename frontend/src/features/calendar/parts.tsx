@@ -14,7 +14,7 @@ import { toast } from '../../components/primitives'
 import { FilterPill } from '../../components/FilterPill'
 import { Segmented } from '../../components/Segmented'
 import { FIELD, LABEL } from '../promptlib/taskstyle'
-import { lastProject, useCalendarWrites } from './data'
+import { useCalendarWriteProject, useCalendarWrites } from './data'
 import {
   KIND_COLOR, KIND_GLYPH, LAYERS, LENSES, dayLabel, factLine, parseQuick, relativeDay, shortDate,
   type CalSession, type DayFacts, type Layer, type Lens, type Quick,
@@ -76,11 +76,10 @@ export function QuickAdd({ project, date, onTask, onOpen, autoFocus = false, cla
 }) {
   const w = useCalendarWrites(project)
   const [text, setText] = useState('')
-  const choices = projects && projects.length > 0 ? projects : [project]
-  const [proj, setProj] = useState(lastProject(choices, project))
+  const { choices, proj, setProj } = useCalendarWriteProject(project, projects)
   const parsed = useMemo(() => (text.trim() ? parseQuick(text, date) : null), [text, date])
   const submit = async () => {
-    if (!parsed || !parsed.title) return
+    if (!proj || !parsed || !parsed.title) return
     if (parsed.kind === 'task') { onTask(parsed.title, parsed.date, proj); setText(''); return }
     try {
       await w.createEntry.mutateAsync({ project: proj, kind: parsed.kind, title: parsed.title, date: parsed.date, time: parsed.time, end_time: parsed.end_time })
@@ -100,10 +99,11 @@ export function QuickAdd({ project, date, onTask, onOpen, autoFocus = false, cla
       )}
       <input
         value={text}
+        disabled={!proj}
         autoFocus={autoFocus}
         onChange={(e) => setText(e.target.value)}
         onKeyDown={(e) => {
-          if (e.key === 'Enter' && e.shiftKey && parsed && onOpen) { e.preventDefault(); onOpen(parsed); setText(''); return }
+          if (e.key === 'Enter' && e.shiftKey && proj && parsed && onOpen) { e.preventDefault(); onOpen(parsed); setText(''); return }
           if (e.key === 'Enter') { e.preventDefault(); void submit() }
         }}
         aria-label={t('Quick add')}

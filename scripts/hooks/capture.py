@@ -32,15 +32,6 @@ from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover — not a POSIX platform
-    fcntl = None  # type: ignore[assignment]
-try:
-    import msvcrt  # Windows: the same advisory lock, on the first byte
-except ImportError:  # pragma: no cover
-    msvcrt = None  # type: ignore[assignment]
-
 # The tools send and read UTF-8 (JSON on stdin and stdout). Windows would
 # use its own code page here: a Cyrillic prompt was stored garbled and the
 # "·" in a notice broke the reader. Every hook imports this module first.
@@ -54,7 +45,11 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
 def timed_hook(main, tool: str):
     """Run a hook; then tell the server which chats it wrote (signal_changed_chats)."""
     try:
-        return _timed_hook(main, tool)
+        deadline = time.monotonic() + META_LOCK_TIMEOUT_S
+        # Standalone hook modules each load hookshared by path.
+        with (shared.hook_lock_budget(deadline), msgs._shared.hook_lock_budget(deadline),
+              pings.shared.hook_lock_budget(deadline)):
+            return _timed_hook(main, tool)
     finally:
         signal_changed_chats()
 
@@ -123,7 +118,7 @@ def _timed_hook(main, tool: str):
             print(f"[slightly-parallel] ultra-log hook timing could not be written: {exc}", file=sys.stderr)
 
 
-def record_failure(data_root: str | Path, project: str, agent: str, tool: str, error: str) -> None:
+def record_failure(data_root: str | Path, project: str, agent: str, tool: str, error: str, *, gap: bool = False) -> None:
     """Keep a hook's failure where the dashboard reads it (backend
     capturewatch.py): <data root>/.capture/errors.jsonl, one line each, the
     older half dropped past 256 KB. Never raises: this runs because
@@ -131,9 +126,24 @@ def record_failure(data_root: str | Path, project: str, agent: str, tool: str, e
     try:
         path = Path(data_root) / ".capture" / "errors.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
+        row = {"at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "project": project,
+               "agent_id": agent, "tool": tool, "error": error[:500]}
+        if gap:
+            row["kind"] = "capture_gap"
+            # The chat meta lock serializes retries. A diagnostic may
+            # already be durable if the process died before replacing meta.
+            for line in reversed(shared.tail_lines(path, 256 * 1024)):
+                try:
+                    old = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(old, dict) and all(old.get(k) == v for k, v in row.items() if k != "at"):
+                    return
         with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({"at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "project": project,
-                                 "agent_id": agent, "tool": tool, "error": error[:500]}, ensure_ascii=False) + "\n")
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            if gap:
+                fh.flush()
+                os.fsync(fh.fileno())
         if path.stat().st_size > 256 * 1024:
             # At the newline only: an error text may hold U+2028 unescaped.
             lines = [ln for ln in path.read_text(encoding="utf-8", errors="replace").split("\n") if ln]
@@ -183,8 +193,9 @@ def _fallback_folder(root: Path, project: str, agent: str) -> Path:
 
 
 META_LOCK = "meta.json.lock"
-META_LOCK_TIMEOUT_S = 5.0
-META_LOCK_POLL_S = 0.01
+# Keep 5 ms of the 75 ms lock budget for scheduler wakeup and cleanup.
+META_LOCK_TIMEOUT_S = 0.070
+CHAT_TAIL_BYTES = 8192
 DONE_LOOKUP_TIMEOUT_S = 2
 
 
@@ -194,6 +205,8 @@ def _with_meta_lock(fn):
     landing mid-turn reverts pending_turn and the reply is dropped."""
     @functools.wraps(fn)
     def wrapper(self, *args, **kwargs):
+        if fn.__name__ in ("open_turn", "note_origin"):
+            self._ensure_folder()
         with self._meta_lock():
             return fn(self, *args, **kwargs)
     return wrapper
@@ -722,7 +735,10 @@ def _atomic_write_json(path: Path, obj: dict) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(obj, fh, indent=2, ensure_ascii=False)
             fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
         _replace(tmp, str(path))
+        shared.sync_directory(path.parent)
     except BaseException:
         try:
             os.unlink(tmp)
@@ -863,6 +879,7 @@ class TurnCapture:
 
     def __init__(self, data_root: str | Path, project: str, agent_name: str):
         self.data_root = Path(data_root).expanduser()
+        self._lock_deadline = time.monotonic() + META_LOCK_TIMEOUT_S
         self.project = project
         self.agent_name = agent_name
         if chatstore is not None:
@@ -949,44 +966,28 @@ class TurnCapture:
 
     # -- meta ---------------------------------------------------------------
 
+    def _ensure_folder(self) -> None:
+        missing = []
+        folder = self.folder
+        while not folder.exists():
+            missing.append(folder)
+            folder = folder.parent
+        self.folder.mkdir(parents=True, exist_ok=True)
+        for folder in reversed(missing):
+            shared.sync_directory(folder.parent)
+
+    def _lock_timeout(self) -> float:
+        return max(0.0, self._lock_deadline - time.monotonic())
+
     @contextmanager
     def _meta_lock(self, timeout_s: float = META_LOCK_TIMEOUT_S):
-        """The lock is advisory and must never hang the session it observes:
-        after ``timeout_s`` the write goes ahead without it."""
-        if (fcntl is None and msvcrt is None) or not self.folder.is_dir():
-            # Nothing to race over until the first turn has made the folder;
-            # a note on a session that never wrote must not create one.
+        if not self.folder.is_dir():
             yield
             return
-        fh = open(self.folder / META_LOCK, "a", encoding="utf-8")
-        held = False
-        deadline = time.monotonic() + timeout_s
-        try:
-            while True:
-                try:
-                    if fcntl is not None:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    else:
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)  # pyright: ignore[reportAttributeAccessIssue] — Windows only
-                    held = True
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        break
-                    time.sleep(META_LOCK_POLL_S)
+        with shared.locked(self.meta_path, min(timeout_s, self._lock_timeout())) as held:
+            if not held:
+                raise TimeoutError("capture could not lock meta.json")
             yield
-        finally:
-            if held:
-                try:
-                    if fcntl is not None:
-                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                    else:
-                        fh.seek(0)
-                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)  # pyright: ignore[reportAttributeAccessIssue] — Windows only
-                except OSError:
-                    pass
-            fh.close()
 
     def _load_meta(self) -> dict:
         try:
@@ -1007,30 +1008,123 @@ class TurnCapture:
 
     # -- chat.md ------------------------------------------------------------
 
-    def _append(self, text: str) -> None:
-        self.folder.mkdir(parents=True, exist_ok=True)
-        fresh = not self.chat_path.exists()
-        with open(self.chat_path, "a", encoding="utf-8") as fh:
-            if fresh:
-                fh.write(
-                    f"# Chat log — {self.agent_name}\n"
-                    f"*Started {now_iso()}. Verbatim captured turns.*\n\n---\n"
-                )
-            fh.write(text)
+    def _chat_size(self) -> int:
+        try:
+            return self.chat_path.stat().st_size
+        except FileNotFoundError:
+            return 0
 
-    def _append_prompt(self, turn: int, started: str, user: str, ordered: bool, session_ref: str) -> None:
+    def _gap(self, meta: dict, turn: int, part: str, reason: str) -> None:
+        message = f"Turn {turn}: {part} unconfirmed ({reason})."
+        warnings = meta.setdefault("capture_warnings", [])
+        if message not in warnings:
+            warnings.append(message)
+            record_failure(self.data_root, self.project, self.agent_name, "capture", message, gap=True)
+
+    def _check_stamps(self, meta: dict) -> None:
+        expected = meta.get("capture_stamps")
+        if not expected:
+            return
+        # A concurrent Stop still owns these measurements. The next prompt
+        # can check them without holding meta while waiting for git.
+        with shared.locked(self.folder / "capture-stamps", 0) as held:
+            if not held:
+                return
+            missing: dict[int, list[str]] = {}
+            for name, fields in (("turns", ("start", "end", "source")),
+                                 ("work", ("at", "head", "touched", "commits"))):
+                turns = {row["turn"] for row in expected if name in row["logs"]}
+                if not turns:
+                    continue
+                for line in reversed(shared.tail_lines(self.folder / f"{name}.jsonl")):
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(row, dict) and all(key in row for key in fields):
+                        turns.discard(row.get("turn"))
+                    if not turns:
+                        break
+                for turn in sorted(turns):
+                    missing.setdefault(turn, []).append(name + ".jsonl")
+            for turn, journals in missing.items():
+                self._gap(meta, turn, ", ".join(journals), "Stop ended before journal confirmation")
+            del meta["capture_stamps"]
+
+    def _append(self, meta: dict, turn: int, text: str, *, following: bool = False) -> str | None:
+        """Under the meta lock, finish only an exact replay at the committed boundary."""
+        size = self._chat_size()
+        offset = max(0, size - CHAT_TAIL_BYTES)
+        tail = b""
+        if size and "chat_bytes" in meta:
+            with open(self.chat_path, "rb") as fh:
+                fh.seek(offset)
+                tail = fh.read(CHAT_TAIL_BYTES)
+        newline = os.linesep.encode()
+        heading = f"## Turn {turn} · ".encode()
+        prompt = text.startswith("\n## Turn ")
+        header_stamp = re.match(r"\n## Turn \d+ · ([0-9:T-]{19})", text)
+        stamp = header_stamp[1] if header_stamp else now_iso()
+        boundary = meta.get("chat_bytes")
+        if boundary is None:
+            # The first write after upgrading an existing chat uses its
+            # ordinary append, then checkpoints the resulting byte count.
+            boundary = size
+        extra = size - boundary
+        existing = tail[boundary - offset:] if offset <= boundary <= size else b""
+        header = f"# Chat log — {self.agent_name}\n*Started {stamp}. Verbatim captured turns.*\n\n---\n"
+        payload = ((header if boundary == 0 else "") + text).replace("\n", os.linesep).encode("utf-8")
+        if existing and header_stamp:
+            # Only server-generated fields before the first User marker
+            # vary across a retry; all user and agent bytes must match.
+            old_header = existing.partition(b"**User**:")[0]
+            new_header = payload.partition(b"**User**:")[0]
+            timestamp = rb"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)"
+            turn_field = rb"\n" + re.escape(heading) + timestamp
+            for pattern in (rb"^# Chat log [^\n]+\n\*Started " + timestamp, turn_field,
+                            rb"\n<!-- " + re.escape(shared.EASY_ORDER_MARKER.encode()) + rb"=(\d+) -->"):
+                old, new = re.search(pattern, old_header), re.search(pattern, new_header)
+                if old and new:
+                    new_header = new_header[:new.start(1)] + old[1] + new_header[new.end(1):]
+                    if pattern == turn_field:
+                        stamp = old[1].decode()
+            payload = new_header + payload[len(payload.partition(b"**User**:")[0]):]
+        if following and existing.startswith(payload):
+            # More than one exchange can precede the same meta replacement.
+            # Advance only past this one; the next call checks its own bytes.
+            with open(self.chat_path, "ab") as fh:
+                os.fsync(fh.fileno())
+            meta["chat_bytes"] = boundary + len(payload)
+            return stamp
+        incomplete_heading = existing and prompt and newline + heading not in existing
+        if incomplete_heading or extra < 0 or extra > len(tail) or not payload.startswith(existing):
+            self._gap(meta, turn, "chat.md", "file length or replay differs at the last confirmed byte")
+            # Preserve disputed bytes in place. A fresh heading separates
+            # the next question; an uncertain answer cannot safely be added.
+            meta["chat_bytes"] = size
+            if text.startswith("\n## Turn "):
+                meta["pending_chat_gap"] = True
+            return None
+        with open(self.chat_path, "ab") as fh:
+            if len(existing) < len(payload):
+                fh.write(payload[len(existing):])
+            fh.flush()
+            os.fsync(fh.fileno())
+            meta["chat_bytes"] = fh.tell()
+        return stamp
+
+    def _append_prompt(self, meta: dict, turn: int, started: str, user: str, ordered: bool, session_ref: str) -> str:
         header = f"\n## Turn {turn} · {started}\n"
         text = shared.turn_session_marker(session_ref) + f"**User**: {escape_content(user.rstrip())}\n"
         if not ordered:
-            self._append(header + text)
-            return
+            return self._append(meta, turn, header + text) or started
         order_file = self.data_root / ".easy-capture-order"
         # Keep allocation and the append in one lock so close captures in
         # separate chats have a single order, even if their clock repeats.
         with ExitStack() as stack:
             marker = ""
             try:
-                if not stack.enter_context(shared.locked(order_file)):
+                if not stack.enter_context(shared.locked(order_file, self._lock_timeout())):
                     raise TimeoutError("could not lock the command capture sequence")
                 try:
                     previous = int(json.loads(order_file.read_text(encoding="utf-8"))["order"])
@@ -1041,7 +1135,7 @@ class TurnCapture:
                 marker = f"<!-- {shared.EASY_ORDER_MARKER}={sequence} -->\n"
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 self._lost("Command capture sequence not recorded", exc)
-            self._append(header + marker + text)
+            return self._append(meta, turn, header + marker + text) or started
 
     def _ping_commands(self, said: str) -> list[str]:
         results = []
@@ -1080,7 +1174,7 @@ class TurnCapture:
     def _open_ping(self, meta: dict, text: str, session_ref: str) -> dict:
         turn = int(meta.get("message_count", 0)) + 1
         started = now_iso()
-        self._append(f"\n## Turn {turn} · {started}{pings.HEADER_SUFFIX}\n**User**: {text}\n")
+        started = self._append(meta, turn, f"\n## Turn {turn} · {started}{pings.HEADER_SUFFIX}\n**User**: {text}\n") or started
         meta.update(message_count=turn, pending_turn=turn, pending_ping=True,
                     pending_started=started, pending_user_text=text, pending_session_ref=session_ref)
         self._note_turn(meta, turn, shared.now_epoch())
@@ -1091,7 +1185,7 @@ class TurnCapture:
 
     def outgoing_wait_notices(self) -> list[str]:
         try:
-            return [msgs.wait_notice(row) for row in msgs.claim_wait_notices(self.data_root, self.agent_name, folder=self.folder)]
+            return [msgs.wait_notice(row) for row in msgs.claim_wait_notices(self.data_root, self.agent_name)]
         except Exception as exc:  # noqa: BLE001 — a notice must not interrupt capture
             self._lost("outgoing waiting messages not reported", exc)
             return []
@@ -1117,6 +1211,11 @@ class TurnCapture:
         # UTF-8: meta.json and chat.md both refused it, and the turn was lost.
         user_text = (user_text or "").encode("utf-8", "replace").decode("utf-8")
         meta = self._load_meta()
+        if "chat_bytes" not in meta and not meta.get("message_count") and not self.chat_path.exists():
+            # An empty capture has a known boundary. Publish it before the
+            # first Markdown bytes so even that first prompt can be retried.
+            meta["chat_bytes"] = 0
+            _atomic_write_json(self.meta_path, meta)
         # The same message delivered twice while the previous turn is still
         # unanswered (interrupt + resend, or a retried hook event) is one
         # turn, not two — answered before any ledger is read for it.
@@ -1125,6 +1224,12 @@ class TurnCapture:
         # chat log does. A keep-alive hook retry must match the whole prompt.
         text_key = user_text.rstrip()
         session_ref = session_ref.strip().encode("utf-8", "replace").decode("utf-8")
+        if "chat_bytes" in meta and (size := self._chat_size()) < meta["chat_bytes"]:
+            self._gap(meta, int(meta.get("message_count") or 0), "chat.md", "file shorter than the confirmed length")
+            meta["chat_bytes"] = size
+            if meta.get("pending_turn"):
+                meta["pending_chat_gap"] = True
+            _atomic_write_json(self.meta_path, meta)
         if codex_notify is not None and self._codex_notify_seen(meta, text_key, *codex_notify):
             return {"codex_duplicate": True}
         pending_key = user_text if meta.get("pending_ping") else text_key
@@ -1134,10 +1239,14 @@ class TurnCapture:
             and (meta.get("pending_session_ref", "") == session_ref
                  or (codex_notify is not None and not meta.get("pending_session_ref")))
         ):
+            warnings = meta.pop("capture_warnings", []) if not quiet else []
+            if warnings:
+                _atomic_write_json(self.meta_path, meta)
             if meta.get("pending_ping"):
-                return {"turn_number": int(meta["pending_turn"]), "ping": True}
+                return {"turn_number": int(meta["pending_turn"]), "ping": True, "capture_warnings": warnings}
             return {
                 "turn_number": int(meta["pending_turn"]),
+                "capture_warnings": warnings,
                 "standup_due": False,
                 "decision_hint": None,
                 "contract_refresh_due": False,
@@ -1146,9 +1255,11 @@ class TurnCapture:
                 "kept": [],
                 "identity": None,
             }
+        self._check_stamps(meta)
+        warnings = meta.pop("capture_warnings", []) if not quiet else []
         # A #usage answered while the turn before was still open is written
         # now, after it (answer_usage).
-        self._flush_deferred(meta)
+        self._flush_deferred(meta, following=True)
         terminal = os.environ.get("SP_TERMINAL", "")
         if (terminal and terminal == meta.get("terminal") and not quiet
                 and not meta.get("helper") and meta.get("pending_turn") is None):
@@ -1161,6 +1272,8 @@ class TurnCapture:
                     signals = self._open_ping(meta, user_text, session_ref)
                     if deliver:
                         signals["outgoing_wait_notices"] = self.outgoing_wait_notices()
+                    if warnings:
+                        signals["capture_warnings"] = warnings
                     return signals
         meta.pop("pending_ping", None)
         # A message another agent sent, typed into this chat's terminal by
@@ -1173,7 +1286,7 @@ class TurnCapture:
         if not quiet:
             try:
                 message_in = msgs.take_marker(self.data_root, self.agent_name, user_text,
-                                              int(meta.get("message_count", 0)) + 1, folder=self.folder)
+                                              int(meta.get("message_count", 0)) + 1)
             except Exception as exc:  # noqa: BLE001 — the turn is recorded either way
                 self._lost("message marker not read", exc)
             if message_in is not None:
@@ -1186,7 +1299,7 @@ class TurnCapture:
         if not quiet and message_in is None:
             try:
                 message_stray = msgs.take_stray(self.data_root, self.agent_name, user_text,
-                                                int(meta.get("message_count", 0)) + 1, folder=self.folder)
+                                                int(meta.get("message_count", 0)) + 1)
             except Exception as exc:  # noqa: BLE001 — the turn is recorded either way
                 self._lost("message marker not read", exc)
             if message_stray is not None:
@@ -1197,7 +1310,7 @@ class TurnCapture:
         elif not quiet and message_in is None and message_stray is None:
             try:
                 user_text, late_notice = msgs.strip_late_notice(
-                    self.data_root, self.agent_name, user_text, int(meta.get("message_count", 0)) + 1, folder=self.folder,
+                    self.data_root, self.agent_name, user_text, int(meta.get("message_count", 0)) + 1,
                 )
             except Exception as exc:  # noqa: BLE001 — keep the operator's prompt
                 self._lost("late message marker not read", exc)
@@ -1257,7 +1370,8 @@ class TurnCapture:
         easy = shared.easy_targets(said) if "#easy" in said.lower() else {}
         think = shared.think_targets(said) if "#think" in said.lower() else {}
         ordered = any(easy.values()) or any(think.values())
-        self._append_prompt(turn, started, user_text, ordered, session_ref if not helper else "")
+        meta.pop("pending_chat_gap", None)
+        started = self._append_prompt(meta, turn, started, user_text, ordered, session_ref if not helper else "")
 
         # A task id in a text nobody typed (a helper's brief, a notification)
         # is not the task the operator's next #evidence means.
@@ -1345,7 +1459,7 @@ class TurnCapture:
         waiting: list[dict] = []
         if deliver and not quiet:
             try:
-                waiting = msgs.claim_for_hook(self.data_root, self.agent_name, folder=self.folder)
+                waiting = msgs.claim_for_hook(self.data_root, self.agent_name)
             except Exception as exc:  # noqa: BLE001
                 self._lost("waiting messages not handed over", exc)
 
@@ -1354,6 +1468,7 @@ class TurnCapture:
         return {
             "turn_number": turn,
             "outgoing_wait_notices": self.outgoing_wait_notices() if deliver and not quiet else [],
+            "capture_warnings": warnings,
             "standup_due": standup_due,
             "decision_hint": hint.group(0) if hint else None,
             "contract_refresh_due": refresh_due,
@@ -1469,26 +1584,32 @@ class TurnCapture:
         the turn really began, from a tool that reports the turn only at its
         end (Codex): its stamp then carries the true window.
         """
-        closed = self._close_turn(agent_text, close_if_missing=close_if_missing,
-                                  continuation=continuation, codex_turn_id=codex_turn_id,
-                                  transcript=transcript, recover_session=recover_session)
-        if closed is None:
+        if not self.folder.is_dir():
             return False
-        # The stamps read a transcript and ask git — seconds, on a long chat
-        # in a large repository. Outside the meta lock: the dashboard's
-        # rename waits on it, and gives up after five seconds.
-        turn, started, ended, cwd, ping, before = closed
-        if ping:
-            self._stamp_time(turn, started, ended, ping=True)
-            return True
-        self._stamp_time(turn, started, ended, transcript, times, points)
-        commits = self._stamp_work(turn, cwd, touched, started, commit_calls, turn_started, before)
-        # A tool that tells (Claude Code) said whether this turn ran a git
-        # commit; without that word every new commit is checked, and the
-        # notice says "if you made it".
-        if commits and committed is not False:
-            self._note_unsigned(cwd, commits, sure=committed is True)
-        return False
+        with shared.locked(self.folder / "capture-stamps", self._lock_timeout()) as held:
+            if not held:
+                raise TimeoutError("capture measurements are in progress")
+            closed = self._close_turn(agent_text, close_if_missing=close_if_missing,
+                                      continuation=continuation, codex_turn_id=codex_turn_id,
+                                      transcript=transcript, recover_session=recover_session,
+                                      touched_work=bool(touched))
+            if closed is None:
+                return False
+            # The stamps read a transcript and ask git — seconds, on a long chat
+            # in a large repository. Outside the meta lock: the dashboard's
+            # rename waits on it, and gives up after five seconds.
+            turn, started, ended, cwd, ping, before = closed
+            if ping:
+                self._stamp_time(turn, started, ended, ping=True)
+                return True
+            self._stamp_time(turn, started, ended, transcript, times, points)
+            commits = self._stamp_work(turn, cwd, touched, started, commit_calls, turn_started, before)
+            # A tool that tells (Claude Code) said whether this turn ran a git
+            # commit; without that word every new commit is checked, and the
+            # notice says "if you made it".
+            if commits and committed is not False:
+                self._note_unsigned(cwd, commits, sure=committed is True)
+            return False
 
     def _note_unsigned(self, cwd: str, commits: list[str], *, sure: bool) -> None:
         """The turn's commits that say no task (no ``Task:`` line) and no
@@ -1525,7 +1646,7 @@ class TurnCapture:
     @_with_meta_lock
     def _close_turn(self, agent_text: str, *, close_if_missing: bool,
                     continuation: bool = False, codex_turn_id: str | None = None,
-                    transcript: str | None = None, recover_session: str = ""
+                    transcript: str | None = None, recover_session: str = "", touched_work: bool = False
                     ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         """The answer into chat.md and the turn out of meta.json, under the
         lock. Answers what the stamps need, or None when nothing closed."""
@@ -1559,7 +1680,11 @@ class TurnCapture:
         before = meta.pop("pending_dirty", None)
         ping = bool(meta.pop("pending_ping", False))
         quiet = bool(meta.pop("pending_quiet", False))
-        self._append(f"**Agent**: {escape_content(agent_text.rstrip())}\n")
+        if not meta.pop("pending_chat_gap", False):
+            wrote = self._append(meta, turn, f"**Agent**: {escape_content(agent_text.rstrip())}\n",
+                                 following=bool(meta.get("usage_deferred")))
+            if wrote is None and meta.pop("usage_deferred", None):
+                self._gap(meta, turn, "deferred exchanges", "answer boundary is ambiguous")
         if codex_turn_id:
             _remember_codex_turn(meta, codex_turn_id)
         elif codex_turn_id == "" and agent_text != REPLY_MISSING:
@@ -1575,6 +1700,10 @@ class TurnCapture:
             meta["last_ping_turn"] = turn
         else:
             meta["last_active"] = ended
+        logs = ["turns"]
+        if not ping and (meta.get("cwd") or touched_work):
+            logs.append("work")
+        meta.setdefault("capture_stamps", []).append({"turn": turn, "logs": logs})
         _atomic_write_json(self.meta_path, meta)
         return int(turn), started, ended, str(meta.get("cwd") or ""), ping, before
 
@@ -1590,7 +1719,7 @@ class TurnCapture:
             return None
         ping = turn == meta.get("last_ping_turn")
         started = str(meta.get("last_answer_at") or meta.get("last_active") or "") or None
-        self._append(f"\n{escape_content(agent_text.rstrip())}\n")
+        self._append(meta, turn, f"\n{escape_content(agent_text.rstrip())}\n")
         ended = now_iso()
         meta["continued_fp"] = fp
         meta["last_answer_at"] = ended
@@ -1619,7 +1748,7 @@ class TurnCapture:
                 {"turn": turn, "at": str(use.get("at") or now_iso()), "skill": use["skill"],
                  "how": use.get("how") or "auto"}
                 for use in uses
-            ), timeout_s=shared.HOOK_LOCK_TIMEOUT_S)
+            ), timeout_s=self._lock_timeout())
         except OSError as exc:
             self._lost("skill uses not kept", exc)
 
@@ -1652,7 +1781,7 @@ class TurnCapture:
                 self._lost("turn timing not measured", exc)
         try:
             # Under the lock the server's backfill rewrites the file with.
-            shared.append_locked(self.folder / "turns.jsonl", json.dumps(line) + "\n")
+            shared.append_locked(self.folder / "turns.jsonl", json.dumps(line) + "\n", timeout_s=self._lock_timeout())
         except OSError as exc:
             self._lost("turn times not kept", exc)
 
@@ -1695,7 +1824,7 @@ class TurnCapture:
                     except Exception as exc:  # noqa: BLE001 — capture must never break the tool
                         self._lost("changed files not found", exc)
                         changed, capped = [], False
-            elif not files:
+            elif not files and not cwd:
                 return []
             stamp = {"head": "", "commits": [], "dirty": None, "changed": changed}
             if capped:
@@ -1708,7 +1837,7 @@ class TurnCapture:
         if commit_calls is not None:
             stamp["commit_calls"] = [[str(a), str(b)] for a, b in commit_calls]
         try:
-            shared.append_locked(self.folder / "work.jsonl", json.dumps(stamp, ensure_ascii=False) + "\n")
+            shared.append_locked(self.folder / "work.jsonl", json.dumps(stamp, ensure_ascii=False) + "\n", timeout_s=self._lock_timeout())
         except OSError as exc:
             self._lost("work stamp not kept", exc)
         return [str(c) for c in stamp.get("commits") or []]
@@ -1876,7 +2005,8 @@ class TurnCapture:
         rec = {"at": now_iso(), "at_epoch": shared.now_epoch(), "via": via,
                "compact_at": compact_at, "given": given, "left_out": left, "chars": len(text)}
         try:
-            shared.append_locked(self.folder / shared.CARRIED_FILE, json.dumps(rec, ensure_ascii=False) + "\n")
+            shared.append_locked(self.folder / shared.CARRIED_FILE, json.dumps(rec, ensure_ascii=False) + "\n",
+                                 timeout_s=self._lock_timeout())
         except OSError as exc:
             self._lost("carried messages not recorded", exc)
         return text
@@ -1946,17 +2076,19 @@ class TurnCapture:
             hist = [[int(hist[0][0]) - 1, 0.0, False], *hist]
         return hist
 
-    def _flush_deferred(self, meta: dict) -> None:
+    def _flush_deferred(self, meta: dict, *, following: bool = False) -> None:
         """Write the #usage exchanges answered while a turn was open, each as
         a quiet turn of its own (the caller holds the lock and saves meta)."""
-        for d in meta.pop("usage_deferred", None) or []:
-            if not isinstance(d, dict):
-                continue
+        queued = [d for d in meta.pop("usage_deferred", []) if isinstance(d, dict)]
+        for index, d in enumerate(queued):
             n = int(meta.get("message_count") or 0) + 1
             session = shared.turn_session_marker(str(d.get("session_ref") or ""))
-            self._append(f"\n## Turn {n} · {d.get('at') or now_iso()}\n{session}"
-                         f"**User**: {escape_content(str(d.get('user') or '').rstrip())}\n"
-                         f"**Agent**: {escape_content(str(d.get('answer') or REPLY_MISSING).rstrip())}\n")
+            text = (f"\n## Turn {n} · {d.get('at') or now_iso()}\n{session}"
+                    f"**User**: {escape_content(str(d.get('user') or '').rstrip())}\n"
+                    f"**Agent**: {escape_content(str(d.get('answer') or REPLY_MISSING).rstrip())}\n")
+            wrote = self._append(meta, n, text, following=following or index + 1 < len(queued))
+            if wrote is None:
+                return
             meta["message_count"] = n
             self._note_turn(meta, n, float(d.get("t") or shared.now_epoch()), quiet=True)
 
@@ -2116,7 +2248,7 @@ class TurnCapture:
         line = {"turn": int(turn), "at": now_iso(), "appended": appended, "tools": tools, "warnings": warnings,
                 "effort": effort}
         try:
-            shared.append_locked(self.folder / "facts.jsonl", json.dumps(line, ensure_ascii=False) + "\n")
+            shared.append_locked(self.folder / "facts.jsonl", json.dumps(line, ensure_ascii=False) + "\n", timeout_s=self._lock_timeout())
         except OSError as exc:
             self._lost("facts not kept", exc)
 
@@ -2916,7 +3048,7 @@ def _think_notice(name: str, ids: list[str], creates: bool, doing: bool = False,
 def format_signals(signals: dict, tool: str = "claude-code") -> str:
     """Human-readable context notice; empty when nothing is due. ``tool``:
     the one the notice is for, so a helper is offered the way it starts one."""
-    notes = []
+    notes = ["[slightly-parallel] " + " ".join(signals["capture_warnings"])] if signals.get("capture_warnings") else []
     models = signals.get("helper_models") or {}
     def offer(job: str, fallback: str) -> tuple[str, str]:
         return helper_offer(tool, job, (models.get(job) or {}).get(_tool_key(tool)) or fallback)

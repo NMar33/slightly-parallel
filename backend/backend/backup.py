@@ -47,7 +47,6 @@ import math
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -59,7 +58,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
-from . import limits, messagedb
+from . import limits
 from .file_safety import atomic_write_json, replace_file
 from .terminal_diagnostic_name import is_snapshot_filename
 
@@ -311,7 +310,7 @@ def walk_source(data_root: Path) -> Iterator[tuple[Path, str]]:
         if not path.is_file() or path.is_symlink():
             continue
         rel = path.relative_to(data_root)
-        if _excluded(rel) or rel.as_posix() in ("sp.sqlite-wal", "sp.sqlite-shm", "sp.sqlite-journal"):
+        if _excluded(rel):
             continue
         yield path, f"{ARCHIVE_ROOT}/{rel.as_posix()}"
 
@@ -342,13 +341,6 @@ def skipped_links(data_root: Path) -> list[str]:
     return out
 
 
-def _message_mtime(path: Path, default: float) -> float:
-    try:
-        return max(default, path.with_name("sp.sqlite-wal").stat().st_mtime)
-    except FileNotFoundError:
-        return default
-
-
 def source_stats(data_root: Path) -> tuple[int, int, float]:
     """(files, bytes, newest mtime) over what would go into an archive."""
     files = 0
@@ -361,8 +353,7 @@ def source_stats(data_root: Path) -> tuple[int, int, float]:
             continue
         files += 1
         total += st.st_size
-        mtime = _message_mtime(path, st.st_mtime) if path == data_root / "sp.sqlite" else st.st_mtime
-        newest = max(newest, mtime)
+        newest = max(newest, st.st_mtime)
     return files, total, newest
 
 
@@ -685,19 +676,10 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
                     log.warning("skipping %s: %s", path, exc)
             for path, arcname in walk_source(data_root):
                 try:
-                    if path == data_root / "sp.sqlite":
-                        with tempfile.TemporaryDirectory() as temp:
-                            snapshot = Path(temp) / messagedb.NAME
-                            mtime = _message_mtime(path, path.stat().st_mtime)
-                            messagedb.backup(path, snapshot)
-                            size, _ = _add_whole(tar, snapshot, arcname)
-                    else:
-                        size, mtime = _add_whole(tar, path, arcname)
+                    size, mtime = _add_whole(tar, path, arcname)
+                except FileNotFoundError:
+                    continue    # deleted mid-walk: normal on a live root
                 except OSError as exc:
-                    if path == data_root / "sp.sqlite":
-                        raise
-                    if isinstance(exc, FileNotFoundError):
-                        continue    # deleted mid-walk: normal on a live root
                     # A file that cannot be read is worth a line in the log.
                     log.warning("skipping %s: %s", path, exc)
                     unreadable.append(f"{arcname} ({exc.strerror or exc})")
@@ -707,7 +689,7 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
                 newest = max(newest, mtime)
         digest = _sha256(part)
         size = part.stat().st_size
-    except (OSError, sqlite3.Error, messagedb.LedgerDamaged) as exc:
+    except OSError as exc:
         part.unlink(missing_ok=True)
         raise BackupError(f"could not write the archive: {exc}") from exc
     if whole and unreadable:
@@ -977,13 +959,6 @@ def restore(backup_root: Path, name: str, data_root: Path) -> dict[str, Any]:
 
 
 def _restore(backup_root: Path, name: str, data_root: Path) -> dict[str, Any]:
-    from . import msgledger
-    data_root.mkdir(parents=True, exist_ok=True)
-    with msgledger.hook_restore_lock(data_root, timeout=None), messagedb.restoring():
-        return _swap_restore(backup_root, name, data_root)
-
-
-def _swap_restore(backup_root: Path, name: str, data_root: Path) -> dict[str, Any]:
     if not hasattr(tarfile, "data_filter"):
         raise BackupError(NO_FILTER)
     check_roots(data_root, backup_root)
@@ -1002,8 +977,6 @@ def _swap_restore(backup_root: Path, name: str, data_root: Path) -> dict[str, An
     staged = Path(tempfile.mkdtemp(prefix=f"{prefix}restore-", dir=work))
     try:
         source = _extract(archive.path, staged)
-        if (source / "messages.csv").is_file() or (source / "messages-archive").is_dir():
-            messagedb.initialize(source)
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)   # nothing of the data was touched
         raise

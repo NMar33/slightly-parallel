@@ -3,6 +3,7 @@
  * switch between its views. The views draw inside it.
  */
 import { useEffect, useMemo, type ReactNode } from 'react'
+import { Link } from 'react-router-dom'
 import { CalendarDays } from 'lucide-react'
 
 import { PageHeader } from '../../components/PageHeader'
@@ -10,7 +11,7 @@ import { ProjectPills, type ProjectPillOption } from '../../components/ProjectPi
 import { Segmented } from '../../components/Segmented'
 import { CALENDAR_GUIDE } from '../visions/guides'
 import { PageGuide } from '../visions/parts'
-import { useBoards, useProjectCodes, type Scope } from './data'
+import { useBoardsQuery, useProjectCodesQuery, type Scope } from './data'
 import { ProjectDot } from './pills'
 
 import { t } from '../../i18n/scope/views'
@@ -41,13 +42,13 @@ export function CalendarShell({ view, scope, onScope, right, children, tally, em
   views: CalendarView[]
   onView: (key: string) => void
 }) {
-  const known = useProjectCodes()
-  const boards = useBoards()
+  const known = useProjectCodesQuery().data
+  const boards = useBoardsQuery().data?.boards
   // Every code the picker should offer: the project folders, plus codes a
   // standalone board writes under before its folder exists.
   const codes = useMemo(() => {
-    const out = [...known]
-    for (const b of boards) for (const c of b.projects) if (!out.includes(c)) out.push(c)
+    const out = [...(known ?? [])]
+    for (const b of boards ?? []) for (const c of b.projects) if (!out.includes(c)) out.push(c)
     for (const c of scope.codes) if (!out.includes(c)) out.push(c)
     return out.sort()
   }, [known, boards, scope.codes])
@@ -58,6 +59,9 @@ export function CalendarShell({ view, scope, onScope, right, children, tally, em
     <Segmented label={t('View')} value={view} onChange={onView} options={views.map((v) => [v.key, v.label, v.hint] as const)} />
   )
   const tallyText = tally && <span className="text-11 font-mono text-tertiary tabular whitespace-nowrap">{tally}</span>
+  const setupLink = known && boards && codes.length === 0 && (
+    <Link className="self-start text-11 text-brand hover:underline" to="/setup">{t('Connect a project in Setup to add calendar entries.')}</Link>
+  )
   if (embedded) {
     return (
       <div className="flex flex-col gap-12 min-w-0">
@@ -66,13 +70,14 @@ export function CalendarShell({ view, scope, onScope, right, children, tally, em
           {tallyText}
           <div className="ml-auto flex items-center gap-8 min-w-0">{right}</div>
         </div>
+        {setupLink}
         {children}
       </div>
     )
   }
   // The scope: every project, one project, or a saved board.
-  const savedBoards = boards.filter((b) => !b.standalone)
-  const listed = ['', ...codes, ...boards.map((b) => `board:${b.id}`)]
+  const savedBoards = (boards ?? []).filter((b) => !b.standalone)
+  const listed = ['', ...codes, ...(boards ?? []).map((b) => `board:${b.id}`)]
   const scopeOptions: ProjectPillOption[] = [
     ...codes.map((c) => ({ code: c })),
     ...savedBoards.map((b) => ({ code: `board:${b.id}`, text: b.name, count: b.projects.length, noDot: true, hint: t('Saved board: {v}', { v: b.projects.join(', ') }) })),
@@ -97,6 +102,7 @@ export function CalendarShell({ view, scope, onScope, right, children, tally, em
       >
         {viewSwitch}
       </PageHeader>
+      {setupLink}
       <PageGuide id="calendar" guide={CALENDAR_GUIDE} examples={0} />
       {children}
     </div>

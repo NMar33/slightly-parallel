@@ -5,7 +5,7 @@ tmux). The hook that reads the marker: test_agent_message_hook.py."""
 from __future__ import annotations
 
 import subprocess
-import sqlite3
+import csv
 import errno
 import json
 import shlex
@@ -221,32 +221,40 @@ def test_text_with_commas_quotes_and_lines_survives_the_ledger(root: Path) -> No
 
 
 def test_a_ledger_that_cannot_be_read_is_not_written_over(root: Path) -> None:
+    # A field past the csv module's limit: the reader raises csv.Error.
     path = msgledger.ledger_path(root)
-    damaged = b"This database has a damaged header" * 10
-    path.write_bytes(damaged)
-    with pytest.raises(msgledger.LedgerDamaged):
+    damaged = "id,text\nmsg_00000001," + "x" * 200_000 + "\n"
+    path.write_text(damaged, encoding="utf-8")
+    with pytest.raises(csv.Error):
         msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="x")
-    assert path.read_bytes() == damaged
+    assert path.read_text(encoding="utf-8") == damaged
 
 
-@pytest.mark.parametrize("fault", ["corrupt", "io"])
+@pytest.mark.parametrize("fault", ["encoding", "broken-quote", "io"])
 @pytest.mark.parametrize("reply", [False, True])
 def test_send_classifies_message_ledger_read_failures(client, root, monkeypatch, fault, reply):
     row = msgledger.add(root, project="alpha", from_agent=WORKER, to_agent=COORD, text="earlier")
     path = msgledger.ledger_path(root)
-    if fault == "corrupt":
-        path.write_bytes(b"invalid database header" * 10)
+    if fault == "encoding":
+        path.write_bytes(path.read_bytes() + b"\xff\n")
+    elif fault == "broken-quote":
+        path.write_bytes(path.read_bytes() + b'"not closed')
     else:
-        def read_fault(*args, **kwargs):
-            exc = sqlite3.OperationalError("injected disk failure")
-            exc.sqlite_errorcode = sqlite3.SQLITE_IOERR
-            raise exc
-        monkeypatch.setattr(sqlite3, "connect", read_fault)
+        def read_fault(target, *args, **kwargs):
+            if target == path:
+                raise OSError(errno.EIO, "injected read error")
+            return open(target, *args, **kwargs)
+
+        monkeypatch.setattr(msgledger, "open", read_fault, raising=False)
     before = path.read_bytes()
+
     response = _send(client, COORD, WORKER, "new message", **({"reply_to": row["id"]} if reply else {}))
+
     assert response.status_code == (503 if fault == "io" else 409), response.text
     detail = response.json()["detail"]
-    assert path.name in detail and "injected" not in detail
+    assert path.name in detail
+    assert {"encoding": "invalid UTF-8", "broken-quote": "cannot be parsed", "io": "cannot be read"}[fault] in detail
+    assert "codec" not in detail and "injected" not in detail
     assert path.read_bytes() == before
 
 
@@ -285,7 +293,7 @@ def test_refusals_write_nothing(client: TestClient, root: Path) -> None:
     assert _send(client, COORD, WORKER, "x" * (msgledger.TEXT_MAX + 1)).status_code == 422
     assert _send(client, COORD, WORKER, "x", reply_to="msg_00000000").status_code == 404
     assert _send(client, COORD, "", "x").status_code == 422
-    assert msgledger.read_all_rows(root) == []
+    assert not msgledger.ledger_path(root).exists()
 
 
 def test_a_reply_names_the_message_it_answers(client: TestClient) -> None:
@@ -788,6 +796,11 @@ def test_two_chats_in_one_program_the_newer_one_holds_the_pane(root: Path) -> No
 
 
 def test_ledger_reads_see_every_change_and_hand_out_their_own_rows(tmp_path):
+    """The parsed ledger is reused only for the same bytes: a rewrite of the
+    same size and modification time is still read, and a caller changing
+    its rows changes nothing for the next reader."""
+    import os
+
     row = msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="first")
     path = msgledger.ledger_path(tmp_path)
     got = msgledger.read_rows(tmp_path)
@@ -796,26 +809,33 @@ def test_ledger_reads_see_every_change_and_hand_out_their_own_rows(tmp_path):
     got.append({"id": "msg_extra"})
     assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["first"]
 
-    with msgledger.editing(tmp_path) as rows:
-        rows[0]["text"] = "secnd"
+    st = path.stat()
+    raw = path.read_bytes()
+    path.write_bytes(raw.replace(b"first", b"secnd"))
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert path.stat().st_size == st.st_size and path.stat().st_mtime_ns == st.st_mtime_ns
     assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["secnd"]
     assert msgledger.find(tmp_path, row["id"])["text"] == "secnd"
     path.unlink()
     assert msgledger.read_rows(tmp_path) == []
 
 
-def test_a_damaged_ledger_refuses_edits_and_recovers_after_restore(tmp_path):
-    msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent=WORKER, text="kept")
+def test_a_damaged_ledger_refuses_every_edit_while_reads_still_list_it(tmp_path):
+    """The parse is reused for the same bytes, the damage with it: each
+    edit is refused, not only the first, and a repaired file is read."""
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="kept")
     path = msgledger.ledger_path(tmp_path)
     good = path.read_bytes()
-    path.write_bytes(b"bad header" * 50)
+    path.write_bytes(good + b'msg_0000dead,alpha,"broken\n')
     for _ in range(2):
         with pytest.raises(msgledger.LedgerDamaged):
-            msgledger.add(tmp_path, project="alpha", from_agent=COORD, to_agent=WORKER, text="refused")
+            msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="refused")
         with pytest.raises(msgledger.LedgerDamaged):
             msgledger.find(tmp_path, "msg_0000dead", for_write=True)
+    assert "kept" in [r["text"] for r in msgledger.read_rows(tmp_path)]
     path.write_bytes(good)
-    assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["kept"]
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="after repair")
+    assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["kept", "after repair"]
 
 
 def test_a_chat_with_nothing_overdue_reads_the_wait_notices_without_the_ledger_lock(root, monkeypatch):
@@ -841,8 +861,13 @@ def test_a_chat_with_nothing_overdue_reads_the_wait_notices_without_the_ledger_l
 
 
 def test_a_damaged_ledger_is_still_reported_to_a_chat_with_nothing_overdue(root, monkeypatch):
-    msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="body")
-    msgledger.ledger_path(root).write_bytes(b"invalid database header" * 100)
+    """A record wider than the header: the lenient read takes it, the
+    strict one refuses it. With nothing due the hook still hears of it."""
+    monkeypatch.setenv("SP_NOW", "2026-11-28T10:00:00")
+    msgledger.add(root, project="alpha", from_agent=COORD, to_agent="cc-bbbb0002", text="body")
+    path = msgledger.ledger_path(root)
+    path.write_bytes(path.read_bytes() + b"msg_0000wide" + b",x" * (len(msgledger.COLUMNS) + 2) + b"\n")
+    assert msgledger.read_rows(root)
     with pytest.raises(msgledger.LedgerDamaged):
         msgledger.claim_wait_notices(root, COORD)
 
@@ -865,6 +890,47 @@ def test_the_delivery_measurement_names_the_reason_of_the_recipients_kind(tmp_pa
     monkeypatch.setattr(msgdeliver.codexdelivery, "try_delivery", lambda *_: (False, why))
     assert msgdeliver.try_delivery(tmp_path, row["id"]) == (False, why)
     assert [(e["kind"], e["delivered"], e["reason"]) for e in events] == [("delivery", False, reason)]
+
+
+def test_a_ledger_over_the_cache_limit_is_read_every_time_and_not_kept(tmp_path, monkeypatch, caplog):
+    """Memory stays bounded as the ledger grows: over the limit nothing is
+    kept, and reads and edits still see every change."""
+    monkeypatch.setattr(msgledger, "_PARSED", {})
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="first")
+    assert msgledger.read_rows(tmp_path) and msgledger._PARSED
+    monkeypatch.setattr(msgledger, "_PARSED_MAX_BYTES", 10)
+    monkeypatch.setattr(msgledger, "_OVER_LIMIT_WARNED", set())
+    with caplog.at_level("WARNING", logger=msgledger.log.name):
+        assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["first"]
+        msgledger.read_rows(tmp_path)
+    assert [r.getMessage() for r in caplog.records].count(caplog.records[0].getMessage()) == 1
+    assert "over the" in caplog.records[0].getMessage()
+    assert msgledger._PARSED == {}
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="second")
+    assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["first", "second"]
+    assert msgledger._PARSED == {}
+
+
+def test_a_process_without_a_log_says_nothing_when_the_ledger_is_over_the_limit(tmp_path, monkeypatch, capfd):
+    """A hook or MCP process sets up no log: Python's last-resort handler
+    would print the warning on its stderr on every run. Nothing is printed,
+    and reads still see every change."""
+    import logging
+
+    bare = logging.Logger("sp-test-bare-msgledger")
+    bare.propagate = False
+    monkeypatch.setattr(msgledger, "log", bare)
+    monkeypatch.setattr(msgledger, "_PARSED", {})
+    monkeypatch.setattr(msgledger, "_OVER_LIMIT_WARNED", set())
+    monkeypatch.setattr(msgledger, "_PARSED_MAX_BYTES", 10)
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="first")
+    capfd.readouterr()
+    assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["first"]
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="second")
+    assert [r["text"] for r in msgledger.read_rows(tmp_path)] == ["first", "second"]
+    out, err = capfd.readouterr()
+    assert (out, err) == ("", "")
+    assert msgledger._PARSED == {}
 
 
 def test_a_delivery_attempt_says_where_its_time_went(tmp_path, monkeypatch):
@@ -944,13 +1010,12 @@ class _PaneDelivery:
         self.root = root
         self.steps: list[str] = []
         self.row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="body")
-        real_write = msgledger._update
+        real_write = msgledger._write_rows
 
-        def write(db, mine, changes):
-            if not changes:
-                return
+        def write(path, rows):
+            mine = next(r for r in rows if r["id"] == self.row["id"])
             self.steps.append(f"write:{mine['terminal_state'] or mine['delivered_via'] or '-'}")
-            real_write(db, mine, changes)
+            real_write(path, rows)
 
         def tmux(_root, op, *args, **_kw):
             self.steps.append(op)
@@ -961,7 +1026,7 @@ class _PaneDelivery:
             return self.submit_result()
         self.fail_op = ""
         self.submit_result: Any = lambda: (True, "")
-        monkeypatch.setattr(msgledger, "_update", write)
+        monkeypatch.setattr(msgledger, "_write_rows", write)
         monkeypatch.setattr(termlib, "tmux", tmux)
         monkeypatch.setattr(msgdeliver, "_check", lambda *_, **__: (self.SID, self.PANE, ""))
         monkeypatch.setattr(msgdeliver, "_submit_checked", submit)
@@ -1084,6 +1149,7 @@ def test_an_old_failure_streak_does_not_hold_back_a_new_message(tmp_path, monkey
     clock = [1000.0]
     monkeypatch.setattr(msgdeliver.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(msgdeliver, "_backoff", {})
+    monkeypatch.setattr(msgdeliver, "_last_seen", {})
     monkeypatch.setattr(msgdeliver.draftdelivery, "awaiting_automatic_restore", lambda *_: [])
     tries = []
     outcome = [(False, msgdeliver.WHY_WORKING)]
@@ -1104,6 +1170,18 @@ def test_an_old_failure_streak_does_not_hold_back_a_new_message(tmp_path, monkey
         msgdeliver.retry_waiting(tmp_path)
         clock[0] += 3
     assert len(tries) == 5
+
+
+def test_clearing_an_old_streak_keeps_the_ledger_snapshot_key(tmp_path, monkeypatch):
+    """Dropping a stale back-off entry must not change the key the round
+    stores its ledger snapshot under: the next quiet round is skipped."""
+    monkeypatch.setattr(msgdeliver, "_backoff", {(str(tmp_path), "cc-gone0003"): msgdeliver._Backoff("unsafe", 5, 0.0)})
+    monkeypatch.setattr(msgdeliver, "_last_seen", {})
+    monkeypatch.setattr(msgdeliver.draftdelivery, "awaiting_automatic_restore", lambda *_: [])
+    monkeypatch.setattr(msgdeliver, "try_delivery", lambda root, mid: (True, ""))
+    msgledger.add(tmp_path, project="alpha", from_agent="cc-aaaa0001", to_agent="cc-bbbb0002", text="one")
+    msgdeliver.retry_waiting(tmp_path)
+    assert set(msgdeliver._last_seen) == {str(msgledger.ledger_path(tmp_path))}
 
 
 @pytest.mark.parametrize("why", [msgdeliver.WHY_INPUT, msgdeliver.WHY_COPY_MODE])
@@ -1324,28 +1402,3 @@ def test_a_run_that_held_nobody_ends_without_a_log_event(tmp_path, monkeypatch, 
     msgdeliver.retry_waiting(tmp_path)
     assert (str(tmp_path), "cc-bbbb0002") not in msgdeliver._backoff
     assert [e for e in events if e["kind"] == "backoff"] == []
-
-
-def test_retry_after_retention_acknowledges_original_send_without_recreating_it(client, root, monkeypatch):
-    from backend import app_settings, msgarchive
-    monkeypatch.setenv("SP_NOW", "2025-01-01T12:00:00")
-    body = {"request_id": "synthetic-retry-1"}
-    first = _send(client, COORD, WORKER, "only send once", **body)
-    assert first.status_code == 201
-    mid = first.json()["message"]["id"]
-    msgledger.inbox(root, WORKER)
-    monkeypatch.setenv("SP_NOW", "2026-12-01T12:00:00")
-    with msgledger.transaction(root) as db:
-        db.executemany("INSERT INTO messages(id,sent_at) VALUES(?,?)",
-                       [(f"busy-{i}", "2026-12-01T01:00:00") for i in range(msgarchive.ACTIVE_DAY_MIN)])
-    app_settings.save(root, {app_settings.MESSAGE_DB_MB: 1, app_settings.MESSAGE_PROTECTED_DAYS: 1})
-    monkeypatch.setattr(msgarchive, "CSV_MB", 1)
-    assert msgarchive.prune_database(root) == 1
-    assert msgledger.find(root, mid) is None
-    again = _send(client, COORD, WORKER, "only send once", **body)
-    assert again.status_code == 200
-    assert again.json()["existing"] and again.json()["message"]["id"] == mid
-    assert not again.json()["typed"] and not again.json()["waiting"]
-    assert _send(client, COORD, WORKER, "different payload", **body).status_code == 409
-    assert not msgledger.inbox(root, WORKER)["unread"]
-    assert msgledger.find(root, mid) is None

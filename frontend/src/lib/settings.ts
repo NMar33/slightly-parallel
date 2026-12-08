@@ -26,7 +26,6 @@ interface EnvEntry {
 }
 
 interface SettingsPayload {
-  typing_history_bytes?: number | null
   groups: Array<{ name: string; settings: SettingSpec[] }>
   environment: EnvEntry[]
   file: string

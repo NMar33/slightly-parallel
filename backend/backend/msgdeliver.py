@@ -1212,6 +1212,8 @@ def track_waiting(data_root: Path, reasons: dict[str, str]) -> None:
         log.exception("waiting message reasons not recorded")
 
 
+_last_seen: dict[str, tuple[float, int, bool]] = {}
+
 #: A recipient whose waiting messages failed this many rounds in a row for
 #: the same reason is tried at most once per BACKOFF_SECONDS by the loop.
 #: A success or another reason ends it; a new message is still tried at
@@ -1296,14 +1298,24 @@ def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float
 
 @ultralog.measured("loop", "retry_messages")
 def retry_waiting(data_root: Path) -> int:
-    """Import hook observations before attempting pending terminal deliveries."""
+    """One round of the server's loop: each waiting message tried in its
+    terminal. Nothing read past a stat when the ledger has not changed since
+    a round that found nothing waiting."""
     for sid, automatic in draftdelivery.awaiting_automatic_restore(data_root):
         try:
             with acquire_flock(termlib.delivery_lock(data_root, sid), timeout_s=0):
                 restore_draft(data_root, sid, automatic=automatic)
         except FileSafetyError:
             continue
-    msgledger.reconcile(data_root)
+    path = msgledger.ledger_path(data_root)
+    try:
+        st = path.stat()
+    except OSError:
+        return 0
+    key = str(path)
+    seen = _last_seen.get(key)
+    if seen is not None and seen[0] == st.st_mtime and seen[1] == st.st_size and not seen[2]:
+        return 0
     rows = msgledger.waiting(data_root)
     typed = 0
     reasons: dict[str, str] = {}
@@ -1337,6 +1349,9 @@ def retry_waiting(data_root: Path) -> int:
     for gone in [k for k in _failing if k[0] == str(data_root) and k[1] not in waiting_ids]:
         del _failing[gone]
     track_waiting(data_root, reasons)
+    # Cache the snapshot we inspected. A concurrent arrival after waiting()
+    # must be picked up next round, even when all earlier rows were delivered.
+    _last_seen[key] = (st.st_mtime, st.st_size, len(rows) > typed)
     return typed
 
 

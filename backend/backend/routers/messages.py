@@ -85,8 +85,8 @@ def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[
     if key and not return_key:
         return_key = "request:" + key
 
-    def limits(history: list[tuple[str, str]]) -> str:
-        return programs.limit_refusal(history, reply_to)
+    def limits(rows: list[dict[str, str]], months: list[Any]) -> str:
+        return programs.limit_refusal(msgledger.sent_by(rows, months, sender), reply_to)
 
     def record(project: str) -> tuple[dict[str, str], bool]:
         try:
@@ -122,7 +122,8 @@ def send_message(request: Request, body: dict, *, return_key: str = "") -> dict[
             "put the long part in a note (note_write) and send its id"))
     if reply_to:
         if not msgledger.ID_RE.match(reply_to) or (
-                msgledger.find(root, reply_to, for_write=True) is None):
+                msgledger.find(root, reply_to, for_write=True) is None
+                and msgledger.find_archived(root, reply_to) is None):
             raise HTTPException(status_code=404, detail=f"reply_to {reply_to!r} is no message (msg_…)")
     # A message is filed in the sender's home, never where the body says
     # (tk_d1d25a4d step 3, note nt_258a7ed7 §7); the operator's in the target's.

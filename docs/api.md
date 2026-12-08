@@ -756,29 +756,12 @@ skill and the contract have one source. Built-in skills: `make-a-scan`,
 
 ## Messages between agents
 
-The server stores messages in `<data root>/sp.sqlite`. Each message has `id` (`msg_…`), `project`,
+One ledger, `<data root>/messages.csv`: `id` (`msg_…`), `project`,
 `from_agent` (an agent id, or `operator`), `to_agent`, `text`, `sent_at`,
 `reply_to`, `delivered_at`, `delivered_via` (`codex`, `terminal`, `stop`, `hook`, `inbox`,
 `program` — kept in a program's mailbox, see Programs below),
 `landed_at` and `landed_turn` (the prompt the marker came in as),
 `read_at`. Each message is taken once, by the first way that reaches it.
-
-On first startup the server imports the old ledger and its monthly archives,
-checks the row counts, and renames the source files to `*.csv.imported`.
-Capture hooks leave delivery receipts beside their chat for the server to
-apply. Once a day and on clean shutdown, the server appends newly completed
-messages to a CSV per project under `message-exports/`. Settings → Storage
-controls the copy and its per-project limit (50 MB by default, 0 for unlimited).
-When a copy exceeds the limit, the server removes its oldest completed messages
-and logs the count and cutoff date. Above the database limit (100 MB by default),
-daily cleanup removes the oldest eligible read dates until the compacted database
-fits. Messages are protected for 90 working days after reading by default. A day
-counts when the system sent at least 20 messages. Pending, unread and disputed
-deliveries stay. Both limits are in Settings → Storage. Deletion from SQLite is
-permanent and the CSV copy has its own retention. A retry with the original
-request ID and payload acknowledges the same message ID without storing or
-delivering its text again. A changed payload with that key still returns 409.
-To export the current ledger, run `python3 sp.py export messages > export.csv`.
 
 - `POST /api/messages` — `{to, text, reply_to?, request_id?}`; an agent's through the MCP
   tool `message` (`agent_id` stamped), the operator's from the page (no
@@ -1410,10 +1393,9 @@ The judgments are also a lens: `GET /api/prompt-runs`,
 `POST /api/prompt-runs/{item_id}/update`.
 
 The `prompt` lens itself (`POST /api/prompts`,
-`POST /api/prompts/{item_id}/update`) writes the harvested rows. Its list
-and detail routes are **shadowed** by the contract-part routes above, which
-are registered first and answer `/api/prompts` and `/api/prompts/{key}`;
-read the harvested prompts at `/api/prompt-library`.
+`POST /api/prompts/{item_id}/update`) writes the harvested rows. Read the harvested rows at
+`GET /api/prompt-library` and `GET /api/prompt-library/{prompt_id}`. The
+Settings prompt files use `GET /api/prompts` and `GET /api/prompts/{key}`.
 
 ---
 

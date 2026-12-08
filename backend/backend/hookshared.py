@@ -29,6 +29,7 @@ import threading
 import sys
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -931,6 +932,18 @@ def lock_path(path: Any) -> Path:
     return p.with_name(p.name + ".lock")
 
 
+_hook_deadline: ContextVar[float | None] = ContextVar("capture_lock_deadline", default=None)
+
+
+@contextmanager
+def hook_lock_budget(deadline: float):
+    token = _hook_deadline.set(deadline)
+    try:
+        yield
+    finally:
+        _hook_deadline.reset(token)
+
+
 @contextmanager
 def lock_file(path: Any, *, mode: str = "a", timeout_s: float | None = HOOK_LOCK_TIMEOUT_S,
               poll_s: float = HOOK_LOCK_POLL_INTERVAL_S):
@@ -939,6 +952,9 @@ def lock_file(path: Any, *, mode: str = "a", timeout_s: float | None = HOOK_LOCK
         raise OSError("file locking is unavailable")
     with open(path, mode, encoding="utf-8") as lock:
         deadline = None if timeout_s is None else time.monotonic() + timeout_s
+        hook_deadline = _hook_deadline.get()
+        if hook_deadline is not None:
+            deadline = hook_deadline if deadline is None else min(deadline, hook_deadline)
         # On Windows use a finite synchronization wait even when a deadline
         # is set. Contended writes have stalled in time.sleep there.
         wait = time.sleep if fcntl is not None else threading.Event().wait
@@ -963,6 +979,17 @@ def locked(path: Any, timeout_s: float | None = HOOK_LOCK_TIMEOUT_S):
         yield held
 
 
+def sync_directory(path: Path) -> None:
+    """Persist directory entries on systems supporting directory fsync."""
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _append_bytes(p: Path, text: str) -> None:
     """The append itself; the caller holds the lock."""
     with open(p, "ab") as fh:
@@ -972,14 +999,21 @@ def _append_bytes(p: Path, text: str) -> None:
         if fh.tell() and not _ends_with_newline(p):
             fh.write(b"\n")
         fh.write(text.encode("utf-8"))
+        fh.flush()
+        os.fsync(fh.fileno())
 
 
 def append_locked(path: Any, text: str, timeout_s: float = HOOK_LOCK_TIMEOUT_S) -> None:
     """Append ``text`` to ``path`` under the lock beside it, so a server
     rewriting the file meanwhile does not drop the line (see ``locked``)."""
     p = Path(path)
-    with locked(p, timeout_s):
+    with locked(p, timeout_s) as held:
+        if not held:
+            raise TimeoutError(f"could not lock {p.name}")
+        fresh = not p.exists()
         _append_bytes(p, text)
+        if fresh:
+            sync_directory(p.parent)
 
 
 def append_skill_uses(path: Path, uses: Iterable[dict], *, whole_history: bool = False,

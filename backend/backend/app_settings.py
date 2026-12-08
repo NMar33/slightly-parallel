@@ -24,10 +24,6 @@ from .file_safety import edit_json, safe_read_json
 
 log = logging.getLogger("sp.settings")
 
-MESSAGE_CSV = "storage.message_csv"
-MESSAGE_CSV_MB = "storage.message_csv_limit_mb"
-MESSAGE_DB_MB = "storage.message_db_limit_mb"
-MESSAGE_PROTECTED_DAYS = "storage.message_protected_workdays"
 SETTINGS_FILENAME = "settings.json"
 DRAFT_IDLE_DEFAULT_SECONDS = 30
 TERMINAL_SESSION_LIMIT = "terminal.max_sessions"
@@ -70,66 +66,6 @@ SPECS: tuple[SettingSpec, ...] = (
         label="Keep-alive quiet hours",
         description="Local time, HH:MM-HH:MM. Leave blank to send keep-alives around the clock.",
         type="text", default=pingstate.QUIET_HOURS_DEFAULT, group="Keep-alive",
-    ),
-    SettingSpec(
-        key=MESSAGE_CSV, label="Keep a CSV copy of messages",
-        description="Append completed messages to a CSV file for each project daily and on shutdown.",
-        type="bool", default=True, group="Storage",
-    ),
-    SettingSpec(
-        key=MESSAGE_CSV_MB, label="Message CSV limit per project",
-        description="Remove the oldest messages from each CSV copy above this size. Use 0 for unlimited.",
-        type="int", default=50, group="Storage", unit="MB", minimum=0,
-    ),
-    SettingSpec(
-        key=MESSAGE_DB_MB, label="Message database limit",
-        description="Old messages removed above this limit are permanently deleted. Their text survives only while the CSV copy retains it.",
-        type="int", default=100, group="Storage", unit="MB", minimum=1,
-    ),
-    SettingSpec(
-        key=MESSAGE_PROTECTED_DAYS, label="Protected working days after reading",
-        description="A working day counts when the system sends at least 20 messages. Unread or disputed messages stay.",
-        type="int", default=90, group="Storage", minimum=1,
-    ),
-    SettingSpec(
-        key="storage.typing_months", label="Protected work history",
-        description="Keep every active minute within this many calendar months, even above the size limit.",
-        type="int", default=14, group="Storage", unit="months", minimum=14, maximum=240,
-    ),
-    SettingSpec(
-        key="storage.typing_high_mb", label="Compact work history above",
-        description="Combine reports from the same minute when the work history exceeds this size.",
-        type="int", default=200, group="Storage", unit="MiB", minimum=2,
-    ),
-    SettingSpec(
-        key="storage.typing_low_mb", label="Work history target",
-        description="After compaction, remove the oldest unprotected minutes until the history fits.",
-        type="int", default=150, group="Storage", unit="MiB", minimum=1,
-    ),
-    SettingSpec(
-        key="storage.trash_days", label="Keep deleted items for",
-        description="Keep each completed trash entry for at least this many days.",
-        type="int", default=31, group="Storage", unit="days", minimum=31,
-    ),
-    SettingSpec(
-        key="storage.trash_floor_mb", label="Keep in the trash",
-        description="Keep at least this much data when expiring old trash entries.",
-        type="int", default=64, group="Storage", unit="MiB", minimum=64,
-    ),
-    SettingSpec(
-        key="storage.limits_high_mb", label="Trim plan limit history above",
-        description="Trim the history when plan limit readings exceed this size.",
-        type="int", default=36, group="Storage", unit="MiB", minimum=2,
-    ),
-    SettingSpec(
-        key="storage.limits_low_mb", label="Plan limit history target",
-        description="Keep the newest complete readings that fit within this size.",
-        type="int", default=24, group="Storage", unit="MiB", minimum=1,
-    ),
-    SettingSpec(
-        key="storage.write_request_hours", label="Keep write receipts for",
-        description="Recognize repeated writes for at least this many hours.",
-        type="int", default=24, group="Storage", unit="hours", minimum=1,
     ),
     # ------------------------------------------------------------- agent ---
     SettingSpec(
@@ -826,7 +762,7 @@ def coerce(key: str, value: Any) -> Any:
     return v
 
 
-def _merged(stored_raw: Any, *, updated: tuple[str, ...] = ()) -> dict[str, Any]:
+def _merged(stored_raw: Any, *, validate_resource_order: bool = False) -> dict[str, Any]:
     """Defaults with the stored document laid over them, key by key.
 
     An unknown key is tolerated (an older or newer version wrote it) and a
@@ -844,17 +780,11 @@ def _merged(stored_raw: Any, *, updated: tuple[str, ...] = ()) -> dict[str, Any]
         except ValueError as exc:
             log.warning("settings.json: %s — using default", exc)
     if values[RESOURCE_YELLOW] >= values[RESOURCE_RED]:
-        if RESOURCE_YELLOW in updated or RESOURCE_RED in updated:
+        if validate_resource_order:
             raise ValueError("The yellow resource threshold must be below the red threshold.")
         log.warning("settings.json: yellow resource threshold must be below red — using defaults")
         for key in (RESOURCE_YELLOW, RESOURCE_RED):
             values[key] = _SPEC_BY_KEY[key].default
-    for history in ("typing", "limits"):
-        low, high = f"storage.{history}_low_mb", f"storage.{history}_high_mb"
-        if values[low] >= values[high]:
-            if low in updated or high in updated:
-                raise ValueError(f"{low} must be below {high}")
-            values[low], values[high] = _SPEC_BY_KEY[low].default, _SPEC_BY_KEY[high].default
     return values
 
 
@@ -879,13 +809,14 @@ def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
     first one's key at its old value.
     """
     patch = _nest({key: coerce(key, value) for key, value in updates.items()})
+    validate_resource_order = RESOURCE_YELLOW in updates or RESOURCE_RED in updates
     saved: list[dict[str, Any]] = []
 
     def change(stored_raw: dict) -> dict:
         for section, fields in patch.items():
             current = stored_raw.get(section)
             stored_raw[section] = {**(current if isinstance(current, dict) else {}), **fields}
-        saved.append(_merged(stored_raw, updated=tuple(updates)))
+        saved.append(_merged(stored_raw, validate_resource_order=validate_resource_order))
         return stored_raw
 
     edit_json(data_root / SETTINGS_FILENAME, change)
@@ -900,12 +831,7 @@ def describe(data_root: Path) -> dict[str, Any]:
         entry = asdict(spec)
         entry["value"] = values[spec.key]
         groups.setdefault(spec.group, []).append(entry)
-    try:
-        history_bytes = (data_root / "terminal" / "typing.csv").stat().st_size
-    except OSError:
-        history_bytes = None
     return {
-        "typing_history_bytes": history_bytes,
         "groups": [
             {"name": name, "settings": entries}
             for name, entries in groups.items()

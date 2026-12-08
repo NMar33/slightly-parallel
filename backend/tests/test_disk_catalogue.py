@@ -10,7 +10,7 @@ from pathlib import Path
 import duckdb
 import pytest
 
-from backend import disk_catalogue as dc
+from backend import disk_catalogue as dc, searchlib
 from backend.db import ViewStore
 from tests.conftest import make_chat
 
@@ -277,13 +277,41 @@ def test_moved_chats_and_csvs_are_loaded_and_rebuilt_before_the_first_answer(
     loaded = _fresh(data_root)
     assert dc.load(loaded), "loaded, with what moved built"
     assert loaded.loaded_version == 1
-    parsed = {x.agent_id for x in loaded.parsed_sessions()}
+    parsed = {Path(path).parent.name for path in loaded._chat_cache}
     assert parsed == ({"cc-00000001"} | ({"cc-00000002"} if move == "two chats" else set())
                       if "chat" in move else set()), "only the moved chats were parsed"
     cold = ViewStore(data_root)
     _equal_but_labels(loaded, cold)
     loaded.warm()
     assert _catalogue(loaded._con) == _catalogue(cold._con), "after the warm build, labels too"
+
+
+def test_searches_after_splicing_three_chats_match_a_full_build(store, writer, data_root: Path) -> None:
+    moved = ["cc-00000011", "cc-00000012", "cc-00000013"]
+    unchanged = ["cc-00000014", "cc-00000015"]
+    for agent_id in moved + unchanged:
+        make_chat(data_root, "ALPHA", agent_id, _turns(1, "build"))
+    store.rebuild()
+    assert writer.write() == 1
+
+    for agent_id in moved:
+        make_chat(data_root, "ALPHA", agent_id, _turns(2, "build"))
+
+    loaded = _fresh(data_root)
+    assert dc.load(loaded)
+    assert loaded.loaded_version == 1
+    assert {Path(path).parent.name for path in loaded._chat_cache} == set(moved)
+
+    def matching_turns(source: ViewStore) -> set[tuple[str, str, str]]:
+        searchlib.forget()  # The stores share a root and the index's cache key.
+        return {(hit.id, hit.meta["session_id"], hit.snippet)
+                for hit in searchlib.search(source, "build", kinds={"turn"})}
+
+    before_warm = matching_turns(loaded)
+    cold = ViewStore(data_root)
+    expected = matching_turns(cold)
+    assert len(expected) == 8
+    assert before_warm == expected
 
 
 def test_a_version_written_by_other_code_is_not_loaded(store, writer, data_root: Path, monkeypatch) -> None:

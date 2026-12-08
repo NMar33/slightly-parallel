@@ -875,8 +875,7 @@ def test_a_terminal_gets_its_environment_without_the_server_changing_its_own() -
         if not chunk:
             break
         seen += chunk
-    os.waitpid(s.pid, 0)
-    os.close(s.fd)
+    s.close()
     assert f"got-tq-env-{os.environ.get('HOME', '')}".encode() in seen
     assert os.environ.get("SP_TERMINAL") != "tq-env"
 
@@ -918,9 +917,7 @@ def test_the_foreground_program_is_named_without_proc(monkeypatch) -> None:
         monkeypatch.setattr(termlib, "_PROC", "/nonexistent-proc")
         assert termlib.foreground_of_fd(s.fd) == "sleep"
     finally:
-        os.kill(s.pid, 9)
-        os.waitpid(s.pid, 0)
-        os.close(s.fd)
+        s.close()
 
 
 @pytest.mark.skipif(not TMUX, reason="tmux is not installed")
@@ -4484,3 +4481,23 @@ def test_restore_uses_proof_of_exit_after_verifying_the_agent(env, monkeypatch, 
         assert "❯" in _screen(root, sid)
         windows = termlib.tmux_read(root, "list-windows", "-t", target, "-F", "#{window_id}").stdout.splitlines()
         assert len(windows) == 1
+
+
+@unix_pty
+def test_plain_session_starts_with_a_controlling_tty_without_pty_fork(monkeypatch):
+    import pty
+    import select
+    import sys
+    from backend.terminal_pty import PtySession
+
+    def refuse_fork():
+        pytest.fail("pty.fork runs Python in a copy of the threaded server")
+
+    monkeypatch.setattr(pty, "fork", refuse_fork)
+    probe = "import os; print(os.tcgetpgrp(0) == os.getpid(), os.get_terminal_size(0).columns)"
+    session = PtySession("tty-probe", [sys.executable, "-c", probe], "/", 93, 24, {})
+    try:
+        assert select.select([session.fd], [], [], 5)[0]
+        assert session.read_chunk().strip() == b"True 93"
+    finally:
+        session.close()

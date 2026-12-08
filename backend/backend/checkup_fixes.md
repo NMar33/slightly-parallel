@@ -76,6 +76,14 @@ Rules for every recipe:
 - **Steps:** send one more message and run `#sp` again; if still empty, follow `chat.not_recorded`.
 - **Verify:** "This chat is recorded".
 
+## chat.capture_gap
+
+- **Applies:** the hook reported an unconfirmed turn or journal entry for this chat in the last day.
+- **Confirm:** Monitor › Capture shows the chat, the turn and the affected file.
+- **Who:** agent.
+- **Steps:** report which part was unconfirmed and the reason shown.
+- **Verify:** the next prompt and answer appear as a complete turn.
+
 ## chat.capture_stale
 
 - **Applies:** the chat is known for sure, and nothing was recorded in it for longer than the grace period.

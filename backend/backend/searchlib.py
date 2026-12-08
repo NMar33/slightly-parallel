@@ -148,8 +148,9 @@ def _chats_stamp(root: Path) -> float:
 def _sessions_with_turns(store: ViewStore) -> Iterator[tuple[dict[str, Any], list[dict[str, Any]]]]:
     """Each session with its turns. The store's own parsed sessions first:
     their texts are the strings it already holds, so the index keeps no
-    second copy of every chat (about the size of all turns). A store
-    without them (none built yet) is read from the sessions table."""
+    second copy of every chat (about the size of all turns). During startup
+    from disk, the sessions table includes the unchanged chats and the
+    replacements for the chats that changed."""
     parsed = store.parsed_sessions()
     if parsed:
         for s in parsed:

@@ -6,6 +6,7 @@
  * one beside it. Writes go through `useCalendarWrites` so the cache is
  * refreshed the same way whichever page made the change.
  */
+import { useState } from 'react'
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { api, qk } from '../../lib/api'
@@ -28,33 +29,43 @@ export function useCalendar(project: string, from: string, to: string) {
 }
 
 /** The project codes the dashboard knows, for the picker. */
+export function useProjectCodesQuery() {
+  return useQuery({
+    queryKey: qk.snapshot(),
+    queryFn: ({ signal }) => api.snapshot(signal),
+    select: (snapshot) => snapshot.projects.map((p) => p.code),
+  })
+}
 export function useProjectCodes(): string[] {
-  const { data } = useQuery({ queryKey: qk.snapshot(), queryFn: ({ signal }) => api.snapshot(signal) })
-  return (data?.projects ?? []).map((p) => p.code)
+  return useProjectCodesQuery().data ?? []
 }
 
 /** A saved Kanban board: a name over member projects, or a standalone
  *  board whose tasks live under its own data-only code. */
 interface SavedBoard { id: string; name: string; projects: string[]; standalone?: boolean }
 
-function useBoardsQuery() {
+export function useBoardsQuery() {
   return useQuery({
     queryKey: ['boards'],
     queryFn: ({ signal }) => getJson<{ boards: SavedBoard[] }>('/api/boards', signal),
     staleTime: 30_000,
   })
 }
-export function useBoards(): SavedBoard[] {
-  return useBoardsQuery().data?.boards ?? []
-}
 
 /** The project the operator last wrote under from the calendar — the
  *  default when the scope is wide, instead of whichever code sorts first. */
 const LAST_PROJECT_PREF = 'sp-calendar-project'
-export function lastProject(choices: string[], fallback = ''): string {
+export function lastProject(choices: string[]): string {
   const last = readPref(LAST_PROJECT_PREF) ?? ''
   if (last && choices.includes(last)) return last
-  return choices[0] ?? fallback
+  return choices[0] ?? ''
+}
+/** Writes need a concrete project even when the calendar reads a wider scope. */
+export function useCalendarWriteProject(project: string, projects?: string[], existing?: string) {
+  const choices = projects ?? (project && project !== 'all' && !project.includes(',') ? [project] : [])
+  const [picked, setProj] = useState('')
+  const proj = existing || (choices.includes(picked) ? picked : lastProject(choices))
+  return { choices, proj, setProj }
 }
 export function rememberProject(code: string): void {
   if (code) persistPref(LAST_PROJECT_PREF, code)
@@ -68,8 +79,12 @@ export function rememberProject(code: string): void {
 export interface Scope { key: string; codes: string[]; multi: boolean; value: string; label: string }
 
 export function useScope(hash: Record<string, string>, projectCode?: string): Scope {
+  const registered = useProjectCodes()
   const boardsQ = useBoardsQuery()
   const boards = boardsQ.data?.boards ?? []
+  // Setup refreshes the registry. A saved URL or a cached calendar range
+  // can still name a removed project, while a standalone board owns its code.
+  const available = [...new Set([...registered, ...boards.flatMap(board => board.projects)])]
   if (projectCode) return { key: projectCode, codes: [projectCode], multi: false, value: projectCode, label: projectCode }
   const boardId = hash.board ?? ''
   if (boardId) {
@@ -81,9 +96,10 @@ export function useScope(hash: Record<string, string>, projectCode?: string): Sc
     return { key, codes, multi: codes.length !== 1, value: `board:${boardId}`, label: b?.name ?? 'board' }
   }
   const raw = (hash.project ?? 'all').trim() || 'all'
-  if (raw === 'all') return { key: 'all', codes: [], multi: true, value: 'all', label: t('all projects') }
+  if (raw === 'all') return { key: 'all', codes: available, multi: true, value: 'all', label: t('all projects') }
   const codes = raw.split(',').map((c) => c.trim()).filter(Boolean)
-  return { key: codes.join(','), codes, multi: codes.length !== 1, value: codes.length === 1 ? codes[0]! : raw, label: codes.join(', ') }
+  return { key: codes.join(','), codes: codes.filter(code => available.includes(code)), multi: codes.length !== 1,
+    value: codes.length === 1 ? codes[0]! : raw, label: codes.join(', ') }
 }
 
 /** The hash patch for a picker choice. */

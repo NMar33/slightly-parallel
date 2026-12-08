@@ -21,14 +21,15 @@ whether or not a plan ran yesterday.
 
 from __future__ import annotations
 
-import logging
 import csv
 import io
+import logging
 import os
-from pathlib import Path
+import tempfile
 from collections import Counter
 from datetime import date, datetime
-from typing import Collection, Iterable
+from pathlib import Path
+from typing import Any, Collection, Iterable
 
 from . import msgledger
 
@@ -127,208 +128,122 @@ def plan(rows: Iterable[dict[str, str]], now: datetime,
 #: by hand and with --dry-run it runs.
 AUTOMATIC = False
 
-def move(data_root, *, now=None, dry_run=False):
-    """Keep historical rows in the same database and outside the active inbox."""
-    report = {"moved": 0, "by_month": {}, "stay": 0, "first_copy": False, "dry_run": dry_run}
-    if not msgledger.ledger_path(data_root).exists():
-        return report
-    with msgledger.messagedb.connection(data_root, write=not dry_run) as db:
-        rows = list(db.execute("SELECT * FROM messages"))
-        eligible = plan([dict(row) for row in rows], now or msgledger._shared.now_dt())
-        going = [row for row in rows if not row["archived"] and row["id"] in eligible]
-        report.update(moved=len(going), stay=sum(not row["archived"] for row in rows) - len(going),
-                      by_month=dict(Counter(row["sent_at"][:7] for row in going)))
-        if not dry_run:
-            db.executemany("UPDATE messages SET archived=1 WHERE id=?", [(row["id"],) for row in going])
-    return report
+#: A copy of the ledger made once, before the first move ever takes ~4500
+#: messages out of it; never written over.
+FIRST_COPY = "messages.csv.before-archive"
 
 
-CSV_MB = 1_000_000
+def _month(row: dict[str, str]) -> str:
+    return row["sent_at"][:7]
 
 
-def _database_bytes(db):
-    # page_count includes committed WAL pages, even before checkpoint.
-    return db.execute("PRAGMA page_count").fetchone()[0] * db.execute("PRAGMA page_size").fetchone()[0]
-
-
-def prune_database(data_root):
-    """Remove the oldest eligible read dates until the compacted database fits."""
-    from . import app_settings, backup
-    root = Path(data_root)
-    with backup.BUSY, msgledger.messagedb.connection(root, write=True) as db:
-        settings = app_settings.load(root)
-        limit = settings[app_settings.MESSAGE_DB_MB] * CSV_MB
-        if _database_bytes(db) <= limit:
-            return 0
-        db.commit()
-        # Page fragmentation alone can put a database over its limit.
-        db.execute("VACUUM")
-        if _database_bytes(db) <= limit:
-            db.execute("PRAGMA wal_checkpoint(PASSIVE)")
-            return 0
-        db.execute("CREATE TABLE IF NOT EXISTS removed_message_days (day TEXT PRIMARY KEY, sent INTEGER NOT NULL)")
-        cutoff = db.execute(
-            "SELECT day FROM (SELECT substr(sent_at,1,10) AS day,count(*) AS sent FROM messages "
-            "WHERE datetime(sent_at) IS NOT NULL GROUP BY day UNION ALL SELECT day,sent FROM removed_message_days) "
-            "WHERE day<=? GROUP BY day HAVING sum(sent)>=? ORDER BY day DESC LIMIT 1 OFFSET ?",
-            (msgledger._shared.now_dt().date().isoformat(), ACTIVE_DAY_MIN, settings[app_settings.MESSAGE_PROTECTED_DAYS] - 1),
-        ).fetchone()
-        if cutoff is None:
-            return 0
-        # Recheck delivery and read state under the write lock for each date.
-        # The view contains only established transport names from the ledger schema.
-        vias = ",".join(f"'{via}'" for via in msgledger.VIAS)
-        db.execute("CREATE TEMP VIEW eligible AS SELECT id,substr(read_at,1,10) AS day FROM messages "
-                   "WHERE datetime(read_at) IS NOT NULL AND datetime(delivered_at) IS NOT NULL "
-                   f"AND delivered_via IN ({vias}) "
-                   "AND terminal_state='' AND terminal_sid='' AND codex_thread='' AND strayed='' AND wait_reason=''")
-        db.execute("CREATE TEMP TABLE retiring (id TEXT PRIMARY KEY)")
-        deleted = 0
-        while _database_bytes(db) > limit:
-            db.execute("BEGIN IMMEDIATE")
-            day = db.execute("SELECT min(day) FROM eligible WHERE day<?", (cutoff[0],)).fetchone()[0]
-            if day is None:
-                db.commit()
-                break
-            db.execute("DELETE FROM retiring")
-            count = db.execute("INSERT INTO retiring SELECT id FROM eligible WHERE day=?", (day,)).rowcount
-            db.execute("INSERT INTO removed_message_days SELECT substr(sent_at,1,10),count(*) FROM messages "
-                       "WHERE id IN (SELECT id FROM retiring) AND datetime(sent_at) IS NOT NULL GROUP BY substr(sent_at,1,10) "
-                       "ON CONFLICT(day) DO UPDATE SET sent=sent+excluded.sent")
-            log.warning("Deleting %d messages from SQLite, read dates %s through %s", count, day, day)
-            msgledger.remember_retired_requests(db)
-            db.execute("DELETE FROM receipts WHERE id IN (SELECT id FROM retiring)")
-            db.execute("DELETE FROM messages WHERE id IN (SELECT id FROM retiring)")
-            db.commit()
-            deleted += count
-            db.execute("VACUUM")
-        db.execute("PRAGMA wal_checkpoint(PASSIVE)")
-        return deleted
-
-
-def export_filename(project):
-    # Encode capital letters as well: project names stay distinct on Windows.
-    name = "".join(chr(byte) if chr(byte) in "abcdefghijklmnopqrstuvwxyz0123456789-_."
-                   else f"%{byte:02X}" for byte in project.encode("utf-8"))
-    return f"project-{name}.csv"
-
-
-def _csv_bytes(rows, header=False):
-    buf = io.StringIO(newline="")
-    writer = csv.writer(buf, lineterminator="\n")
-    if header:
-        writer.writerow(msgledger.COLUMNS)
-    writer.writerows([row[field] for field in msgledger.COLUMNS] for row in rows)
-    return buf.getvalue().encode("utf-8")
-
-
-def _plan_export(db, project, cap, root):
-    db.execute("INSERT OR IGNORE INTO csv_exports(project) VALUES (?)", (project,))
-    state = db.execute("SELECT * FROM csv_exports WHERE project=?", (project,)).fetchone()
-    rows = list(db.execute("SELECT * FROM messages WHERE project=? AND exported=0 AND read_at!='' "
-                           "AND delivered_via!='' AND terminal_state NOT IN ('reserved','sending') "
-                           "AND codex_thread='' ORDER BY read_at,id", (project,)))
-    payload = _csv_bytes(rows, header=not state["written"]) if rows else b""
-    db.executemany("UPDATE messages SET exported=2 WHERE id=?", [(r["id"],) for r in rows])
-    replace = bool(cap and state["written"] + len(payload) > cap)
-    removed = 0
-    cutoff = ""
-    if replace:
-        # The copy contains only rows marked 2. Legacy and previously
-        # trimmed messages stay in SQLite and remain available to full export.
-        header = _csv_bytes([], header=True)
-        size = len(header)
-        keep = []
-        # A retained CSV can outlive a message deleted by database retention.
-        # Preserve those rows until the copy reaches its own limit.
-        copied = {}
-        target = root / "message-exports" / export_filename(project)
-        if target.exists():
-            with target.open(encoding="utf-8", newline="") as fh:
-                copied.update((row["id"], row) for row in csv.DictReader(fh))
-        for row in db.execute("SELECT * FROM messages WHERE project=? AND exported=2", (project,)):
-            copied[row["id"]] = row
-        for row in sorted(copied.values(), key=lambda row: (row["sent_at"], row["id"]), reverse=True):
-            line = _csv_bytes([row])
-            if removed or size + len(line) > cap:
-                if not removed:
-                    cutoff = row["sent_at"]
-                    last_id = row["id"]
-                removed += 1
-            else:
-                size += len(line)
-                keep.append(line)
-        if removed:
-            db.execute("UPDATE messages SET exported=3 WHERE project=? AND exported=2 AND (sent_at,id)<=(?,?)",
-                       (project, cutoff, last_id))
-        payload = header + b"".join(reversed(keep))
-    if payload:
-        db.execute("UPDATE csv_exports SET pending=?, rewrite=?, removed=?, cutoff=? WHERE project=?",
-                   (payload, replace, removed, cutoff, project))
-
-
-def _flush_export(root, state):
-    project, offset, payload = state["project"], state["written"], state["pending"]
-    target = root / "message-exports" / export_filename(project)
-    target.parent.mkdir(exist_ok=True)
-    if state["rewrite"]:
-        from .file_safety import atomic_write
-        atomic_write(target, payload, mode=0o600)
-        end = len(payload)
-    else:
-        fd = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
-        with os.fdopen(fd, "ab") as fh:
-            size = os.fstat(fh.fileno()).st_size
-            if not offset <= size <= offset + len(payload):
-                raise ValueError(f"{target.name}: unexpected length during message export")
-            fh.write(payload[size - offset:])
+def _write_synced(path: Path, text: str) -> None:
+    """The whole file anew: a temp file flushed to disk, then renamed over."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=f".{path.name}-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
-        end = offset + len(payload)
-    with msgledger.transaction(root) as db:
-        db.execute("UPDATE csv_exports SET written=?, pending=X'', rewrite=0, removed=0, cutoff='' WHERE project=?",
-                   (end, project))
-    if state["removed"]:
-        log.info("Trimmed %s: removed %d messages through %s", target.name, state["removed"], state["cutoff"])
+        msgledger._shared.replace_file(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    _sync_dir(path.parent)
 
 
-def export_completed(data_root):
-    """Commit the bytes and offset before appending to the human-readable copy."""
-    from . import app_settings, backup
+def _sync_dir(folder: Path) -> None:
+    """The rename itself on disk too, where the system lets a folder be synced."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
+
+def _csv_text(rows: list[dict[str, str]]) -> str:
+    buf = io.StringIO()
+    w = csv.DictWriter(buf, fieldnames=[str(c) for c in msgledger._STORAGE_COLUMNS], extrasaction="ignore",
+                       lineterminator="\n")
+    w.writeheader()
+    w.writerows(rows)
+    return buf.getvalue()
+
+
+def _month_rows(path: Path) -> list[dict[str, str]]:
+    """A month file's rows, read strictly: a damaged month is never written over."""
+    if not path.exists():
+        return []
+    try:
+        return msgledger._read(path, strict=True)
+    except (csv.Error, UnicodeDecodeError) as exc:
+        raise msgledger.LedgerDamaged(f"{msgledger.ARCHIVE_DIR}/{path.name} is damaged: the CSV cannot be parsed. "
+                                      "Fix the file or restore it from a backup.") from exc
+
+
+def move(data_root: Any, *, now: datetime | None = None, dry_run: bool = False) -> dict[str, Any]:
+    """Move what the rule lets go from the ledger to the archive.
+
+    Under the ledger's lock: the month files are written first (each flushed
+    to disk), the ledger last. Cut off between the two, a message is in
+    both; reads take the ledger's copy, and the next run finds it already
+    archived and only takes it out of the ledger. ``dry_run`` writes
+    nothing and says the same numbers. Nothing to move: nothing is written.
+    """
     root = Path(data_root)
-    with backup.BUSY:
-        settings = app_settings.load(root)
-        if not settings[app_settings.MESSAGE_CSV]:
-            return
-        cap = settings[app_settings.MESSAGE_CSV_MB] * CSV_MB
-        with msgledger.transaction(root) as db:
-            for state in db.execute("SELECT project,written,length(pending) AS extra FROM csv_exports WHERE rewrite=0"):
-                project = state["project"]
-                target = root / "message-exports" / export_filename(project)
-                try:
-                    size = target.stat().st_size
-                except FileNotFoundError:
-                    size = 0
-                if state["written"] <= size <= state["written"] + state["extra"]:
-                    continue
-                rows = db.execute("SELECT * FROM messages WHERE project=? AND exported=2 ORDER BY read_at,id",
-                                  (project,))
-                db.execute("UPDATE csv_exports SET rewrite=1,pending=? WHERE project=?",
-                           (_csv_bytes(rows, header=True), project))
-            pending = list(db.execute("SELECT * FROM csv_exports WHERE length(pending)>0"))
-        for state in pending:
-            _flush_export(root, state)
-        with msgledger.transaction(root) as db:
-            projects = db.execute("SELECT DISTINCT project FROM messages WHERE exported=0 AND read_at!='' "
-                                  "AND delivered_via!='' AND terminal_state NOT IN ('reserved','sending') "
-                                  "AND codex_thread='' UNION SELECT project FROM csv_exports WHERE ?>0 AND written>?",
-                                  (cap, cap)).fetchall()
-            for item in projects:
-                _plan_export(db, item["project"], cap, root)
-            pending = list(db.execute("SELECT * FROM csv_exports WHERE length(pending)>0"))
-        for state in pending:
-            _flush_export(root, state)
+    path = msgledger.ledger_path(root)
+    report: dict[str, Any] = {"moved": 0, "by_month": {}, "stay": 0, "first_copy": False, "dry_run": dry_run}
+    if not path.exists():
+        return report
+    now = now or msgledger._shared.now_dt()
+    with msgledger.editing(root) as rows:
+        working_ids = {r["id"] for r in rows}
+        # What the plan needs of an archived message: when it was sent and
+        # to whom (it counts in ranks and working days); it is received.
+        archived = [{"id": t[msgledger._I_ID], "sent_at": t[msgledger._I_SENT],
+                     "to_agent": t[msgledger._I_TO], "delivered_via": "archive", "read_at": "archive"}
+                    for m in msgledger.archive_months(root) for t in m.index]
+        everything = rows + [r for r in archived if r["id"] not in working_ids]
+        leave = plan(everything, now) & working_ids
+        going = sorted((r for r in rows if r["id"] in leave), key=lambda r: (r["sent_at"], r["id"]))
+        by_month: dict[str, list[dict[str, str]]] = {}
+        for row in going:
+            by_month.setdefault(_month(row), []).append(row)
+        report.update(moved=len(going), by_month={m: len(v) for m, v in sorted(by_month.items())},
+                      stay=len(rows) - len(going))
+        if not going or dry_run:
+            return report
+        first = root / FIRST_COPY
+        if not first.exists() and not msgledger.archive_paths(root):
+            _write_synced(first, path.read_bytes().decode("utf-8"))
+            report["first_copy"] = True
+        folder = msgledger.archive_dir(root)
+        for month, moving in sorted(by_month.items()):
+            target = folder / f"{month}.csv"
+            merged = {r["id"]: r for r in _month_rows(target)}
+            # The ledger's copy wins: a message left in both by a cut-off
+            # move may have changed in the ledger since (read, landed).
+            changed = [r for r in moving if merged.get(r["id"]) != r]
+            if changed:
+                merged.update((r["id"], r) for r in changed)
+                _write_synced(target, _csv_text(sorted(merged.values(), key=lambda r: (r["sent_at"], r["id"]))))
+        # The ledger last: the editing block writes it back without them.
+        rows[:] = [r for r in rows if r["id"] not in leave]
+    log.info("message archive: moved %d messages (%s), %d stay in the ledger%s",
+             report["moved"], ", ".join(f"{m}: {n}" for m, n in report["by_month"].items()),
+             report["stay"], "; first copy kept as " + FIRST_COPY if report["first_copy"] else "")
+    return report
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -339,8 +254,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--data-root", required=True, type=Path)
     parser.add_argument("--dry-run", action="store_true", help="say what would move; write nothing")
     args = parser.parse_args(argv)
-    if not args.dry_run:
-        parser.error("message history is now retained in sp.sqlite; use --dry-run to inspect retention")
     print(json.dumps(move(args.data_root, dry_run=args.dry_run), indent=2))
     return 0
 

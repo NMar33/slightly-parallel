@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import os
-import signal
 import struct
+import subprocess
+import sys
 import threading
 import time
 from typing import Any, Callable
@@ -16,7 +17,6 @@ from . import conpty, termlib
 
 if os.name != "nt":
     import fcntl
-    import pty
     import termios
 
 
@@ -28,6 +28,24 @@ def _size(cols: int, rows: int) -> tuple[int, int]:
     return min(max(cols, 1), _MAX_COLS), min(max(rows, 1), _MAX_ROWS)
 
 
+# Run terminal setup in a fresh interpreter. start_new_session makes it a
+# session leader before it claims the slave as its controlling terminal.
+_PTY_EXEC = """
+import fcntl, os, sys, termios
+fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+cwd, strict, *argv = sys.argv[1:]
+try:
+    os.chdir(cwd)
+except OSError:
+    if strict == "1":
+        sys.exit(126)
+try:
+    os.execvp(argv[0], argv)
+except OSError:
+    sys.exit(127)
+"""
+
+
 class PtySession:
     """One pty the server holds: a shell (plain) or a tmux client (tmux)."""
 
@@ -37,32 +55,22 @@ class PtySession:
     def __init__(self, session_id: str, argv: list[str], cwd: str, cols: int, rows: int, env: dict[str, str], *,
                  strict_cwd: bool = False):
         self.session_id = session_id
-        # Built before the fork: the child of a threaded server only chdirs
-        # and execs, it does not touch os.environ.
-        full_env = {**os.environ, **env}
-        fd_limit = os.sysconf("SC_OPEN_MAX")
-        pid, fd = pty.fork()
-        if pid == 0:  # child
-            try:
-                os.chdir(cwd)
-            except OSError:
-                if strict_cwd:
-                    os._exit(126)
-            try:
-                # Only stdin, stdout and stderr belong to the terminal. In
-                # particular, watchdog's native inotify fd is inheritable.
-                os.closerange(3, fd_limit)
-                os.execvpe(argv[0], argv, full_env)
-            finally:
-                # The exec failed (no such shell, no tmux): this child is a copy
-                # of the server and must end here, whatever happened.
-                os._exit(127)
-        self.pid = pid
-        self._child_status: int | None = None
+        self.fd, slave = os.openpty()
+        try:
+            self.resize(cols, rows)
+            self._process = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", _PTY_EXEC, cwd, str(int(strict_cwd)), *argv],
+                stdin=slave, stdout=slave, stderr=slave, start_new_session=True,
+                close_fds=True, env={**os.environ, **env},
+            )
+        except BaseException:
+            os.close(self.fd)
+            raise
+        finally:
+            os.close(slave)
+        self.pid = self._process.pid
         self.release_client: Callable[[], None] | None = None
-        self.fd = fd
         self._fd_lock = threading.Lock()
-        self.resize(cols, rows)
         self.buffer = bytearray()  # recent output, replayed on reconnect
         self.subscribers: set[WebSocket] = set()
         self.pump_task: asyncio.Task | None = None
@@ -119,22 +127,9 @@ class PtySession:
             return "written"
         return "uncertain" if written else "failed"
 
-    def _child_alive_locked(self) -> bool:
-        if self._child_status is not None:
-            return False
-        try:
-            pid, status = os.waitpid(self.pid, os.WNOHANG)
-        except ChildProcessError:
-            self._child_status = -1  # no child remains to report its status
-            return False
-        if not pid:
-            return True
-        self._child_status = status
-        return False
-
     def alive(self) -> bool:
         with self._fd_lock:
-            return not self.closed and self._child_alive_locked()
+            return not self.closed and self._process.poll() is None
 
     def close(self) -> None:
         """Once only. Kill the child and reap it (off this thread: a zombie per
@@ -147,22 +142,17 @@ class PtySession:
             self.closed = True
             # Keep the ownership check and signal together. An alive() call
             # must never reap the child and free its PID between them.
-            needs_reap = self._child_alive_locked()
+            needs_reap = self._process.poll() is None
             if needs_reap:
                 try:
-                    os.kill(self.pid, signal.SIGKILL)
+                    self._process.kill()
                 except OSError:
                     pass
         if self.release_client is not None:
             self.release_client()
 
         if needs_reap:
-            def reap() -> None:
-                try:
-                    os.waitpid(self.pid, 0)
-                except ChildProcessError:
-                    pass
-            threading.Thread(target=reap, daemon=True).start()
+            threading.Thread(target=self._process.wait, daemon=True).start()
         if self.pump_task is None or self.pump_task.done():
             self.release()
 

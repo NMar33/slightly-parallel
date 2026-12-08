@@ -57,7 +57,7 @@ export default function CalendarMonthPage({ projectCode, embedded, views, onView
   const cal = useCalendar(project, first, last)
   const writes = useCalendarWrites(project)
   const data = cal.data
-  const codes = data?.projects?.length ? data.projects : scope.codes
+  const codes = scope.codes
 
   // Windows. The board's lesson applies: state lives up here, not in a cell.
   const [editingTask, setEditingTask] = useState<TaskRow | null>(null)
@@ -155,7 +155,7 @@ export default function CalendarMonthPage({ projectCode, embedded, views, onView
   )
 
   return (
-    <CalendarShell view="month" scope={{ ...scope, codes }} onScope={(v) => setHash({ ...scopePatch(v), sel: '' })} right={find} tally={tally} embedded={embedded} views={views} onView={onView}>
+    <CalendarShell view="month" scope={scope} onScope={(v) => setHash({ ...scopePatch(v), sel: '' })} right={find} tally={tally} embedded={embedded} views={views} onView={onView}>
       <div className="flex items-center gap-12 flex-wrap">
         {nav}
         <LayerChips on={layers} onToggle={toggleLayer} />
@@ -272,9 +272,9 @@ export default function CalendarMonthPage({ projectCode, embedded, views, onView
           onSaved={() => { writes.refresh(); setEditingTask(null) }}
         />
       )}
-      {newTask && (
+      {newTask && codes.length > 0 && (
         <TaskAddModal
-          projectCode={newTask.project || lastProject(codes, project)}
+          projectCode={newTask.project || lastProject(codes)}
           boardProjects={scope.multi && codes.length > 1 ? codes : undefined}
           initialStatus="todo"
           initialDue={toSpDate(newTask.date)}
@@ -283,10 +283,10 @@ export default function CalendarMonthPage({ projectCode, embedded, views, onView
           onSaved={(o) => { writes.refresh(); if (!o?.keepOpen) setNewTask(null) }}
         />
       )}
-      {entryWin && data && (
+      {entryWin && data && (entryWin.entry || codes.length > 0) && (
         <EntryWindow project={project} projects={codes} date={entryWin.date} entry={entryWin.entry} seed={entryWin.seed} tasks={data.tasks} milestones={data.milestones} onClose={() => setEntryWin(null)} />
       )}
-      {msWin && data && (
+      {msWin && data && (msWin.milestone || codes.length > 0) && (
         <MilestoneWindow project={project} projects={codes} milestone={msWin.milestone} date={msWin.date} tasks={data.tasks} onClose={() => setMsWin(null)} />
       )}
     </CalendarShell>
@@ -417,9 +417,9 @@ function DayPanel({
       {/* Keyed by the scope: a new board means a new default project for the line. */}
       <QuickAdd key={project} project={project} projects={projects} date={day} onTask={(title, date, proj) => onNewTask(date, title, proj)} onOpen={(qk) => onNewEntry(day, qk)} autoFocus />
       <div className="flex items-center gap-6 flex-wrap text-11 font-mono">
-        <button type="button" onClick={() => onNewTask(day)} className="h-20 px-8 rounded-pill border border-border-default text-tertiary hover:text-primary hover:border-border-strong inline-flex items-center gap-4" title={t('A task due this day')}><Plus size={11} aria-hidden /> {t('task')}</button>
-        <button type="button" onClick={() => onNewEntry(day)} className="h-20 px-8 rounded-pill border border-border-default text-tertiary hover:text-primary hover:border-border-strong inline-flex items-center gap-4" title={t('A meeting, deadline, reminder or note on this day')}><Plus size={11} aria-hidden /> {t('entry')}</button>
-        <button type="button" onClick={() => onNewMilestone(day)} className="h-20 px-8 rounded-pill border border-border-default text-tertiary hover:text-primary hover:border-border-strong inline-flex items-center gap-4" title={t('A milestone with this target day')}><Flag size={11} aria-hidden /> {t('milestone')}</button>
+        <button type="button" disabled={!projects.length} onClick={() => onNewTask(day)} className="h-20 px-8 rounded-pill border border-border-default text-tertiary hover:text-primary hover:border-border-strong inline-flex items-center gap-4" title={t('A task due this day')}><Plus size={11} aria-hidden /> {t('task')}</button>
+        <button type="button" disabled={!projects.length} onClick={() => onNewEntry(day)} className="h-20 px-8 rounded-pill border border-border-default text-tertiary hover:text-primary hover:border-border-strong inline-flex items-center gap-4" title={t('A meeting, deadline, reminder or note on this day')}><Plus size={11} aria-hidden /> {t('entry')}</button>
+        <button type="button" disabled={!projects.length} onClick={() => onNewMilestone(day)} className="h-20 px-8 rounded-pill border border-border-default text-tertiary hover:text-primary hover:border-border-strong inline-flex items-center gap-4" title={t('A milestone with this target day')}><Flag size={11} aria-hidden /> {t('milestone')}</button>
       </div>
       <div className="flex flex-col gap-2">
         <span className={LABEL}>{t('on this day')} <span className="normal-case tracking-normal tabular">{items.length}</span></span>

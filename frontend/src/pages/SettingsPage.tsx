@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { RotateCcw, SlidersHorizontal } from 'lucide-react'
 import { toast } from 'sonner'
@@ -62,7 +62,6 @@ export default function SettingsPage() {
     onError: (e: Error) => toast.error(e.message),
   })
 
-  const historyBytes = query.data?.typing_history_bytes ?? 0
   const valueOf = (s: SettingSpec) => draft[s.key] ?? s.value
 
   return (
@@ -117,26 +116,16 @@ export default function SettingsPage() {
               className="rounded-card border border-border-subtle bg-surface p-24 flex flex-col gap-16 scroll-mt-16"
             >
               <h2 className="text-16 font-semibold text-primary">{t(group.name)}</h2>
-              {group.name === 'Storage' && <h3>{t('Messages, work history and trash')}</h3>}
               {group.settings.map((s) => s.key === SCOPE_KEY ? null : s.key === SCHEME_KEY ? (
                 // The terminal's colour scheme: a grid of previews that applies at once.
                 <SchemeSetting key={s.key} label={t(s.label)} name={s.key} description={t(s.description)} />
               ) : (
-                <Fragment key={s.key}>
-                  {s.key === 'storage.limits_high_mb' && <h3>{t('Service records')}</h3>}
-                  <SettingRow
-                    spec={s}
-                    value={valueOf(s)}
-                    onChange={(v) => setDraft((d) => ({ ...d, [s.key]: v }))}
-                  />
-                  {s.key === 'storage.typing_high_mb' && historyBytes > Number(s.value) * 1024 ** 2 && (
-                    <p className="text-13 text-secondary">
-                      {t('Work history exceeds the limit ({size} MiB). Protected minutes are kept.', {
-                        size: (historyBytes / 1024 ** 2).toLocaleString(undefined, { maximumFractionDigits: 2 }),
-                      })}
-                    </p>
-                  )}
-                </Fragment>
+                <SettingRow
+                  key={s.key}
+                  spec={s}
+                  value={valueOf(s)}
+                  onChange={(v) => setDraft((d) => ({ ...d, [s.key]: v }))}
+                />
               ))}
             </section>
           ))}

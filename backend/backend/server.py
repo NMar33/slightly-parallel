@@ -430,31 +430,15 @@ async def _full_walk_loop(app: FastAPI) -> None:
 MESSAGE_TICK_SECONDS = 3.0
 
 
-def _run_storage_job(app, job):
-    with app.state.data_root_swap_lock:
-        if not app.state.message_storage_stopped:
-            job(app.state.store.data_root)
-
-
-def _final_message_export(app):
-    from . import msgarchive
-    with app.state.data_root_swap_lock:
-        app.state.message_storage_stopped = True
-        root = app.state.store.data_root
-        if msgledger.ledger_path(root).exists():
-            msgledger.reconcile(root)
-            msgarchive.export_completed(root)
-
-
 async def _message_loop(app: FastAPI) -> None:
     """Messages between agents that could not be typed into their chat's
     terminal (the operator was typing, the agent showed a menu): tried
-    again, off the request path."""
+    again, off the request path. A round with nothing waiting is a stat."""
     from . import msgdeliver
     while True:
         await asyncio.sleep(MESSAGE_TICK_SECONDS)
         try:
-            await asyncio.to_thread(_run_storage_job, app, msgdeliver.retry_waiting)
+            await asyncio.to_thread(msgdeliver.retry_waiting, app.state.store.data_root)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — one failed round must not end the loop
@@ -467,22 +451,31 @@ ARCHIVE_EVERY_SECONDS = 24 * 3600.0
 
 
 async def _archive_loop(app: FastAPI) -> None:
-    """Run daily storage maintenance for the active data folder."""
+    """Move old messages between agents out of the working ledger, off the
+    request path. A failed round keeps everything where it was."""
     from . import msgarchive, trash_retention, typing_retention, writekeys
 
     await asyncio.sleep(ARCHIVE_FIRST_SECONDS)
     while True:
-        jobs = [msgarchive.export_completed, msgarchive.prune_database]
-        if msgarchive.AUTOMATIC:
-            jobs.append(msgarchive.move)
-        jobs.extend([typing_retention.maintain, trash_retention.maintain, writekeys.maintain])
-        for job in jobs:
-            try:
-                await asyncio.to_thread(_run_storage_job, app, job)
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001 — each job is independently retryable
-                log.exception("storage job %s.%s failed", job.__module__, job.__name__)
+        try:
+            await asyncio.to_thread(typing_retention.maintain, app.state.store.data_root)
+        except Exception:
+            log.exception("typing history not compacted")
+        try:
+            await asyncio.to_thread(trash_retention.maintain, app.state.store.data_root)
+        except Exception:
+            log.exception("old trash entries not removed")
+        try:
+            if msgarchive.AUTOMATIC:
+                await asyncio.to_thread(msgarchive.move, app.state.store.data_root)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — the ledger stays as it was; the next day tries again
+            log.exception("message archive not moved")
+        try:
+            await asyncio.to_thread(writekeys.maintain, app.state.store.data_root)
+        except Exception:
+            log.exception("expired write receipts not removed")
         await asyncio.sleep(ARCHIVE_EVERY_SECONDS)
 
 
@@ -1477,7 +1470,6 @@ def create_app(
         # An embedded Uvicorn may configure its handlers after app import.
         logbook.protect_uvicorn_logs()
         data_root = app.state.store.data_root
-        app.state.message_storage_stopped = False
         start_settings = app_settings.load(data_root)
         ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
         # Terminals kept by tmux from before this start wear the scheme in force now.
@@ -1496,15 +1488,6 @@ def create_app(
                 log.error(ROOT_TAKEN.format(root=app.state.settings.data_root))
                 raise RuntimeError(ROOT_TAKEN.format(root=app.state.settings.data_root))
             app.state.root_lock = held
-        try:
-            if data_root.resolve() != FIXTURES.resolve():
-                msgledger.messagedb.initialize(data_root)
-                msgledger.reconcile(data_root)
-        except BaseException:
-            if watch:
-                app.state.root_lock.close()
-            raise
-        if watch:
             app.state.watchers = _start_watchers(
                 app.state.settings.data_root, app.state.store, _watch_commands(app.state.store)
             )
@@ -1598,10 +1581,6 @@ def create_app(
             held = getattr(app.state, "root_lock", None)
             _stop_disk_catalogue(app.state.store, catch_up=True)
             if held is not None:
-                try:
-                    await asyncio.to_thread(_final_message_export, app)
-                except Exception:
-                    log.exception("could not finish project message exports")
                 held.close()
                 app.state.root_lock = None
             for name in ("backup_task", "memory_task", "trim_task", "message_task", "ping_task", "archive_task",
@@ -1755,14 +1734,6 @@ def create_app(
             held = hold_data_root(new_root)
             if held is None:
                 raise ValueError(ROOT_TAKEN.format(root=new_root))
-        try:
-            if new_root.resolve() != FIXTURES.resolve():
-                msgledger.messagedb.initialize(new_root)
-                msgledger.reconcile(new_root)
-        except BaseException:
-            if held is not None:
-                held.close()
-            raise
         for w in app.state.watchers:
             w.stop()
         if held is not None:
