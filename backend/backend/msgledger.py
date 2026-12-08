@@ -70,6 +70,7 @@ STOP_PROOF_HEADER = "X-SP-Stop-Proof"
 
 MESSAGE_LEDGER_LOCK_TIMEOUT_S = messagedb.LOCK_TIMEOUT_S
 HOOK_CLAIM_TIMEOUT_S = 0.2
+RECEIPT_BATCH_ROWS = 64
 WAIT_MINUTES_DEFAULT = 5
 WAIT_MINUTES_MAX = 1440
 WAIT_REMINDER_S = 30 * 60
@@ -578,7 +579,7 @@ def _observation(root, folder, where, args, kind):
 
 
 def reconcile(root, *, actor=None):
-    """Apply observations atomically and acknowledge only committed receipts."""
+    """Apply observations in order and acknowledge only committed receipts."""
     with messagedb.access():
         _reconcile(root, actor)
 
@@ -589,19 +590,35 @@ def _reconcile(root, actor):
         (agent, folder) for _, agent, folder in chatstore.iter_chats(root, has="message-receipts", sort=False))
     files = sorted(((path, agent) for agent, folder in folders
                     for path in (folder / "message-receipts").glob("*.json")), key=lambda pair: pair[0].name)
-    if not files:
+    # The only SQLite writer must not wait on reading receipt files. Bound
+    # both the decoded batch and the number of updates in each transaction.
+    for offset in range(0, len(files), RECEIPT_BATCH_ROWS):
+        _apply_receipts(root, files[offset:offset + RECEIPT_BATCH_ROWS])
+
+
+def _apply_receipts(root, files):
+    pending = []
+    for path, actor in files:
+        try:
+            receipt = json.loads(path.read_text(encoding="utf-8"))
+            mid, attempt, kind = (receipt[key] for key in ("id", "attempt", "kind"))
+            changes = receipt["changes"]
+            if not isinstance(changes, dict) or not changes.keys() <= _HOOK_FIELDS:
+                raise ValueError("unknown observation fields")
+            if not isinstance(mid, str) or not ID_RE.fullmatch(mid) or type(attempt) is not int or not isinstance(kind, str):
+                raise ValueError("invalid message or attempt")
+            pending.append((path, actor, mid, attempt, kind, changes))
+        except FileNotFoundError:
+            continue
+        except (KeyError, TypeError, ValueError) as exc:
+            log.warning("invalid message receipt %s: %s", path, exc)
+
+    if not pending:
         return
     applied = []
     with transaction(root) as db:
-        for path, actor in files:
+        for path, actor, mid, attempt, kind, changes in pending:
             try:
-                receipt = json.loads(path.read_text(encoding="utf-8"))
-                mid, attempt, kind = (receipt[key] for key in ("id", "attempt", "kind"))
-                changes = receipt["changes"]
-                if not isinstance(changes, dict) or not changes.keys() <= _HOOK_FIELDS:
-                    raise ValueError("unknown observation fields")
-                if not isinstance(mid, str) or not ID_RE.fullmatch(mid) or type(attempt) is not int or not isinstance(kind, str):
-                    raise ValueError("invalid message or attempt")
                 row = db.execute("SELECT * FROM messages WHERE id=?", (mid,)).fetchone()
                 if row is None or row["attempt"] != attempt:
                     log.warning("unmatched message receipt %s", path)
@@ -629,8 +646,6 @@ def _reconcile(root, actor):
                 if first.rowcount:
                     _update(db, row, _merge_observation(row, changes))
                 applied.append(path)
-            except FileNotFoundError:
-                continue
             except (KeyError, TypeError, ValueError) as exc:
                 log.warning("invalid message receipt %s: %s", path, exc)
     for path in applied:
@@ -919,13 +934,12 @@ def waiting_messages(data_root: Any) -> list[dict[str, str | int]]:
 
 
 def remember_waiting(data_root: Any, reasons: dict[str, str]) -> None:
-    if not reasons:
+    changes = [{"id": mid, "reason": code} for mid, code in reasons.items() if code in WAIT_REASONS]
+    if not changes:
         return
-    with editing(data_root) as rows:
-        for row in rows:
-            code = reasons.get(row["id"])
-            if code in WAIT_REASONS and not row["delivered_via"]:
-                row["wait_reason"] = code
+    with transaction(data_root) as db:
+        db.executemany("UPDATE messages SET wait_reason=:reason "
+                       "WHERE id=:id AND archived=0 AND delivered_via='' AND wait_reason<>:reason", changes)
 
 
 def claim_wait_notices(data_root: Any, sender: str, folder=None) -> list[dict[str, str]]:

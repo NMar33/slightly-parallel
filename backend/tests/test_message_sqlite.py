@@ -3,6 +3,9 @@ import csv
 import json
 import multiprocessing
 import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -81,6 +84,50 @@ def test_hook_leaves_a_receipt_offline_and_late_send_cannot_replace_landing(tmp_
     receipt.write_text(json.dumps({**json.loads(saved), "attempt": 5}))
     msgledger.reconcile(root)
     assert receipt.exists()
+
+
+def test_reading_a_hook_receipt_does_not_block_an_unrelated_send(tmp_path, monkeypatch):
+    folder = tmp_path / "projects/sample/chats/reader"
+    folder.mkdir(parents=True)
+    msg = _message(tmp_path)
+    assert msgledger.claim_for_hook(tmp_path, "reader", folder=folder)
+    receipt, = (folder / "message-receipts").glob("*.json")
+    reading, release = Event(), Event()
+    read_text = Path.read_text
+
+    def pause_receipt(path, *args, **kwargs):
+        if path == receipt:
+            reading.set()
+            assert release.wait(10)
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", pause_receipt)
+    monkeypatch.setattr(msgledger, "MESSAGE_LEDGER_LOCK_TIMEOUT_S", 0.1)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        application = workers.submit(msgledger.reconcile, tmp_path)
+        try:
+            assert reading.wait(10)
+            sent = msgledger.add(tmp_path, project="sample", from_agent="sender", to_agent="other", text="separate")
+        finally:
+            release.set()
+        application.result(timeout=10)
+    assert msgledger.find(tmp_path, sent["id"]) == sent
+    assert msgledger.find(tmp_path, msg["id"])["delivered_via"] == "hook"
+    assert not receipt.exists()
+
+
+def test_waiting_reasons_only_touch_named_pending_messages(tmp_path):
+    pending, unrelated, archived, delivered, invalid = [_message(tmp_path) for _ in range(5)]
+    with messagedb.connection(tmp_path, write=True) as db:
+        db.execute("UPDATE messages SET archived=1 WHERE id=?", (archived["id"],))
+        db.execute("UPDATE messages SET delivered_via='hook' WHERE id=?", (delivered["id"],))
+    msgledger.remember_waiting(tmp_path, {
+        pending["id"]: "draft", archived["id"]: "draft", delivered["id"]: "draft", invalid["id"]: "invalid",
+    })
+
+    assert msgledger.find(tmp_path, pending["id"])["wait_reason"] == "draft"
+    for row in (unrelated, archived, delivered, invalid):
+        assert msgledger.find(tmp_path, row["id"])["wait_reason"] == ""
 
 
 def test_import_current_and_archive_then_reopen_and_export(tmp_path):
