@@ -21,6 +21,7 @@ import json
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -2545,6 +2546,65 @@ def _finite_or_none(v: Any) -> float | None:
     return float(v)
 
 
+def limits_history_sizes(root: Path) -> tuple[int, int]:
+    """High and low watermarks in bytes; hooks run without the backend package."""
+    try:
+        settings = json.loads((root / "settings.json").read_text(encoding="utf-8-sig"))
+    except FileNotFoundError:
+        settings = {}
+    storage = settings.get("storage", {})
+    high = storage.get("limits_high_mb", 36)
+    low = storage.get("limits_low_mb", 24)
+    if not (type(high) is int and type(low) is int and 1 <= low < high):
+        raise ValueError("invalid limits history watermarks")
+    return high * 1024**2, low * 1024**2
+
+
+def _append_limits_reading(path: Path, text: str) -> None:
+    """Caller holds the sidecar. Replace at the cap, keeping complete records."""
+    try:
+        high, low = limits_history_sizes(path.parent.parent)
+    except (OSError, ValueError, AttributeError):
+        # A temporarily unreadable setting must not discard history.
+        _append_bytes(path, text)
+        return
+    new = text.encode("utf-8")
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        size = 0
+    if not size or size + len(new) < high:
+        _append_bytes(path, text)
+        return
+    separator = b"" if _ends_with_newline(path) else b"\n"
+    start = max(0, size - max(0, low - len(new) - len(separator)))
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        pending = Path(tmp.name)
+    try:
+        with path.open("rb") as old, pending.open("wb") as out:
+            if start:
+                old.seek(start - 1)
+                if old.read(1) != b"\n":
+                    old.readline()
+            if old.tell() < size:
+                shutil.copyfileobj(old, out)
+                out.write(separator)
+            out.write(new)
+            out.flush()
+            os.fsync(out.fileno())
+        replace_file(pending, path)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def capture_limits(data_root: Any, line: dict[str, Any] | None) -> None:
+    """An unavailable auxiliary history must not interrupt recording the turn."""
+    try:
+        limits_append(data_root, line)
+    except OSError as exc:
+        print(f"Could not record plan limits: {exc}", file=sys.stderr)
+
+
 def limits_append(data_root: Any, line: dict[str, Any] | None, now: float | None = None,
                   repeat: bool = False) -> bool:
     """Append a plan-limits reading to ``<data root>/.usage/limits.jsonl``
@@ -2571,7 +2631,9 @@ def limits_append(data_root: Any, line: dict[str, Any] | None, now: float | None
     key = limits_series_key(line)
     if repeat:
         line = {**line, "repeat": True}
-    with locked(path):
+    with locked(path) as held:
+        if not held:
+            raise TimeoutError("could not acquire limits.jsonl.lock")
         seen: list[dict[str, Any]] = []
         for raw in tail_lines(path, max_bytes=64 * 1024):
             try:
@@ -2589,7 +2651,7 @@ def limits_append(data_root: Any, line: dict[str, Any] | None, now: float | None
             if age < LIMITS_REFRESH_S and last.get("plan") == line.get("plan") \
                     and (repeat or not _limits_news(seen, line)):
                 return False
-        _append_bytes(path, json.dumps(line, ensure_ascii=False) + "\n")
+        _append_limits_reading(path, json.dumps(line, ensure_ascii=False) + "\n")
     return True
 
 

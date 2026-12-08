@@ -5,7 +5,9 @@ from __future__ import annotations
 import importlib.util
 import json
 import runpy
+import subprocess
 import sys
+import time
 from pathlib import Path
 from shutil import copytree
 
@@ -110,6 +112,68 @@ def test_a_kept_skill_gets_a_draft_and_versions_and_names_stay_unique(client):
     clash = client.post("/api/skills/new", json={"actor": "operator", "skill_md": GOOD, "files": {"checklist.md": "x"}})
     assert clash.status_code == 422 and "already named" in clash.text
     assert client.post("/api/skills/new", json={"agent_id": "cc-x", "skill_md": GOOD}).status_code == 422
+
+
+@pytest.mark.parametrize("phase", ["before_files", "before_files_other_content", "before_metadata"])
+def test_a_killed_version_write_retries_without_leaving_partial_history(client, tmp_path, phase):
+    store = client.app.state.store
+    kid = _new(client)
+    ready = tmp_path / "ready"
+    skill_md = GOOD.replace("Tag the commit", "Tag the release commit")
+    files = {"checklist.md": "- sign the release\n"}
+    interrupted_files = {"abandoned.md": "- draft text\n", **files} if phase == "before_files_other_content" else files
+    child_code = """
+import json
+import sys
+import time
+from pathlib import Path
+
+from backend import skilllib
+from backend.db import ViewStore
+
+root, kid, ready, phase, skill_md, encoded_files = sys.argv[1:]
+store = ViewStore(Path(root))
+row = store.query_one(f"SELECT * FROM {skilllib._view()} WHERE id = ?", (kid,))
+assert row is not None
+write = skilllib.atomic_write
+
+def pause():
+    Path(ready).touch()
+    time.sleep(60)
+
+def stop_before_file(path, content):
+    if path.parent.name == "v2" and path.name == "checklist.md":
+        pause()
+    write(path, content)
+
+if phase.startswith("before_files"):
+    skilllib.atomic_write = stop_before_file
+else:
+    skilllib._set_fields = lambda *args, **kwargs: pause()
+skilllib.write_version(store, row, skill_md, json.loads(encoded_files), how="edited")
+"""
+    with subprocess.Popen(
+        [sys.executable, "-c", child_code, str(store.data_root), kid, str(ready), phase,
+         skill_md, json.dumps(interrupted_files)],
+        cwd=Path(__file__).resolve().parents[1],
+    ) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), (phase, child.poll())
+        finally:
+            child.kill()
+            child.wait(timeout=5)
+
+    retry = client.post(f"/api/skills/{kid}/draft", json={
+        "actor": "operator", "skill_md": skill_md, "files": files,
+    })
+    assert retry.status_code == 200, retry.text
+    versions = keeplib.read_versions(store, kid)
+    current = retry.json()["metadata"]
+    actual = [len(versions), current["versions_n"], skilllib.read_version(store, kid, 2)["files"]]
+    assert actual == [2, 2, files]
 
 
 def test_installed_copies_are_written_watched_and_taken_back(client, tmp_path):

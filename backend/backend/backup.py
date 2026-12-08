@@ -59,7 +59,7 @@ from pathlib import Path
 from typing import Any, Iterator, Literal
 
 from . import limits
-from .file_safety import atomic_write_json
+from .file_safety import atomic_write_json, replace_file
 from .terminal_diagnostic_name import is_snapshot_filename
 
 log = logging.getLogger("sp.backup")
@@ -704,7 +704,7 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
         sha256=digest, source_bytes=total, source_files=files,
         source_mtime=newest, skipped_links=len(skipped_links(data_root)), path=final,
     )
-    part.replace(final)
+    replace_file(part, final)
     _write_sidecar(backup_root, archive)
     log.info("backup %s — %d files, %d bytes", name, files, size)
     return archive
@@ -716,7 +716,7 @@ def _write_sidecar(backup_root: Path, archive: Archive) -> None:
     payload.pop("sidecar_state", None)
     tmp = backup_root / (archive.name + SIDECAR_SUFFIX + PART_SUFFIX)
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    tmp.replace(backup_root / (archive.name + SIDECAR_SUFFIX))
+    replace_file(tmp, backup_root / (archive.name + SIDECAR_SUFFIX))
 
 
 def set_pinned(backup_root: Path, name: str, pinned: bool) -> Archive:

@@ -312,7 +312,8 @@ def _write_side(side: tuple[Path, dict] | None) -> None:
         atomic_write_json(side[0], side[1])
 
 
-def _statusline_restore(text: str, data_root: Path) -> tuple[dict | None, Path | None]:
+def _statusline_restore(text: str, data_root: Path, *, project_dir: Path | None = None
+                       ) -> tuple[dict | None, Path | None]:
     """(the operator's own entry to put back, our side file) for the status
     line of ours in a folder's local settings text."""
     try:
@@ -320,6 +321,13 @@ def _statusline_restore(text: str, data_root: Path) -> tuple[dict | None, Path |
     except (ValueError, AttributeError):
         return None, None
     if not is_sp_statusline(entry):
+        if project_dir is not None:
+            # A previous disable may have restored the original line
+            # before it could remove the service file.
+            key = statusline_key(project_dir)
+            record = read_statusline_then(data_root, key)
+            if record and record.get("folder") == str(project_dir):
+                return None, statusline_then_path(data_root, key)
         return None, None
     key = statusline_key_of(str(entry.get("command", "")))
     if not key:
@@ -705,7 +713,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             if action == "unchanged" and sl_action != "unchanged":
                 action = "updated"
         elif statusline_off:
-            restore, side_drop = _statusline_restore(new_text, data_root)
+            restore, side_drop = _statusline_restore(new_text, data_root, project_dir=project_dir)
             new_text, sl_action = _remove_statusline(new_text, windows=_windows(), restore=restore)
             if action == "unchanged" and sl_action != "unchanged":
                 action = "updated"

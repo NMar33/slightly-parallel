@@ -453,10 +453,18 @@ ARCHIVE_EVERY_SECONDS = 24 * 3600.0
 async def _archive_loop(app: FastAPI) -> None:
     """Move old messages between agents out of the working ledger, off the
     request path. A failed round keeps everything where it was."""
-    from . import msgarchive
+    from . import msgarchive, trash_retention, typing_retention, writekeys
 
     await asyncio.sleep(ARCHIVE_FIRST_SECONDS)
     while True:
+        try:
+            await asyncio.to_thread(typing_retention.maintain, app.state.store.data_root)
+        except Exception:
+            log.exception("typing history not compacted")
+        try:
+            await asyncio.to_thread(trash_retention.maintain, app.state.store.data_root)
+        except Exception:
+            log.exception("old trash entries not removed")
         try:
             if msgarchive.AUTOMATIC:
                 await asyncio.to_thread(msgarchive.move, app.state.store.data_root)
@@ -464,6 +472,10 @@ async def _archive_loop(app: FastAPI) -> None:
             raise
         except Exception:  # noqa: BLE001 — the ledger stays as it was; the next day tries again
             log.exception("message archive not moved")
+        try:
+            await asyncio.to_thread(writekeys.maintain, app.state.store.data_root)
+        except Exception:
+            log.exception("expired write receipts not removed")
         await asyncio.sleep(ARCHIVE_EVERY_SECONDS)
 
 

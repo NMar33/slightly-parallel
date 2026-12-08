@@ -65,6 +65,7 @@ const sidebarGrowth = new WeakMap()
 let mainWin = null
 let dashboard = null
 let startupSettings
+const startupSettingsReads = []
 /** The app is closing: windows closing now stay in the saved set. */
 let quitting = false
 /** window id → { win, url }: every window besides the main one, in opening order. */
@@ -149,12 +150,30 @@ function readStartupSettings() {
 }
 
 async function fetchSettings() {
+  const started = performance.now()
   const ctl = new AbortController()
   const timer = setTimeout(() => ctl.abort(), STARTUP_SETTINGS_TIMEOUT_MS)
+  let outcome
   try {
-    const r = await net.fetch(args.url + '/api/settings', { signal: ctl.signal })
-    return r.ok ? await r.json() : null
-  } catch { return null } finally { clearTimeout(timer) }
+    const response = await net.fetch(args.url + '/api/settings', { signal: ctl.signal })
+    outcome = `HTTP ${response.status}`
+    if (!response.ok) return null
+    const settings = await response.json()
+    if (!Array.isArray(settings?.groups)) {
+      outcome += ', invalid settings response'
+      return null
+    }
+    outcome += `, restore policy ${restoreChoice(settings)}`
+    return settings
+  } catch (error) {
+    outcome = ctl.signal.aborted ? 'timeout' : error.name + ': ' + error.message
+    return null
+  } finally {
+    clearTimeout(timer)
+    const line = `${new Date().toISOString()} startup settings read ${startupSettingsReads.length + 1}: ${outcome} (${Math.round(performance.now() - started)} ms)`
+    startupSettingsReads.push(line)
+    process.stderr.write(line + '\n')
+  }
 }
 
 /** After the main window: the saved windows, as the setting says. */
@@ -167,6 +186,7 @@ async function restoreAtStart() {
   const settings = saved.length ? await readStartupSettings() : null
   if (quitting) return
   const choice = restoreChoice(settings)
+  if (saved.length && !settings) process.stderr.write('Startup settings unavailable after two reads; asking before restoring windows.\n')
   const plan = startPlan(choice, saved)
   pending = plan.open.concat(plan.ask)
   if (plan.open.length) {
@@ -182,6 +202,7 @@ async function restoreAtStart() {
   askingToRestore = plan.ask.length > 0
   saveNow()
   // For the suite (desktop/e2e/restore.spec.ts): what the start decided.
+  globalThis.__spStartupSettingsReads = startupSettingsReads
   globalThis.__spRestore = { choice, saved: saved.length, opened: plan.open.length, asked: plan.ask.length }
   decide(pending.length)
 }

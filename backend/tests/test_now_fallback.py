@@ -68,10 +68,38 @@ def test_the_server_writes_the_card_the_agent_left_out(env) -> None:
     assert len(_cards(c)) == 1                                     # once, on every later read
 
 
+def test_restored_earlier_turn_is_adopted_once(env):
+    c, root = env
+    turns = [(_at(-4), "#now one", "done"), (_at(-2), "#now two", "done")]
+    _chat(root, turns[1:])
+    chat = root / "projects" / "alpha" / "chats" / AGENT / "chat.md"
+    chat.write_text(chat.read_text().replace("## Turn 1", "## Turn 2"))
+    assert [card["title"] for card in _cards(c)] == ["two"]
+    _chat(root, turns)
+    for _ in range(2):
+        assert sorted(card["title"] for card in _cards(c)) == ["one", "two"]
+
+
 def test_a_turn_still_running_is_left_to_the_agent(env) -> None:
     c, root = env
     _chat(root, [(_at(-1), "#now build the export", "")])
     assert _cards(c) == []
+
+
+def test_now_cursor_migrates_seen_turns_without_skipping_a_gap(env):
+    from backend import nowlib
+
+    c, root = env
+    old = root / "now_settled.json"
+    old.write_text(json.dumps([nowlib._id(AGENT, 1), nowlib._id(AGENT, 3)]), encoding="utf-8")
+    _chat(root, [(_at(-4), "#now one", "done"), (_at(-3), "#now two", "done"),
+                 (_at(-2), "#now three", "done"), (_at(-1), "#now four", "")])
+    assert [card["title"] for card in _cards(c)] == ["two"]
+    assert not old.exists()
+    saved = json.loads((root / "now_progress.json").read_text(encoding="utf-8"))
+    assert saved["through"][AGENT] == 3
+    assert not saved["legacy"]
+    assert [card["title"] for card in _cards(c)] == ["two"]
 
 
 def test_a_message_sent_while_the_agent_works_is_not_the_end_of_its_turn(env) -> None:
@@ -442,24 +470,29 @@ def test_a_write_that_failed_is_tried_again_and_the_done_after_it_applies(env, m
     assert card["status"] == "done", card
 
 
-def test_an_agents_card_the_operator_deleted_does_not_come_back_after_a_restart(env) -> None:
+@pytest.mark.parametrize("number", [1, 2])
+def test_an_agents_card_the_operator_deleted_does_not_come_back_after_a_restart(env, number) -> None:
     from backend import nowlib
     from backend.routers import deps
     c, root = env
     head = [(_at(-20), "#now build the export", "")]
-    _chat(root, head)
+    def write_chat(turns):
+        _chat(root, turns)
+        chat = root / "projects" / "alpha" / "chats" / AGENT / "chat.md"
+        chat.write_text(chat.read_text().replace("## Turn 1", f"## Turn {number}"))
+
+    write_chat(head)
     c.app.state.store.rebuild()
     tid = c.post("/api/tasks", json={"created_date": "2609-01", "created_time": "10:00", "project": "alpha",
                                      "agent_id": AGENT, "title": "Build the export", "tags": "ag_idea"}).json()["metadata"]["id"]
-    _chat(root, [(head[0][0], head[0][1], "done")])
+    write_chat([(head[0][0], head[0][1], "done")])
     assert [x["id"] for x in _cards(c)] == [tid]
     assert c.post(f"/api/tasks/{tid}/delete", json={"agent_id": "operator"}).status_code == 200
     assert _cards(c) == []
-    # A restart forgets what was settled in memory; the file remembers it.
-    nowlib._settled.clear()
+    # A new pass reloads the last settled turn from disk.
     c.app.state.store.__dict__.pop("_adopted_on", None)
     assert _cards(c) == []
-    assert (root / nowlib.SETTLED).exists()
+    assert (root / nowlib.PROGRESS).exists()
     assert deps  # the module stays imported for the restart line above
 
 

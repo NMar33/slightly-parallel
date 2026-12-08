@@ -308,6 +308,27 @@ def test_codex_project_resolution(root: Path, tmp_path: Path) -> None:
     assert codex.resolve_project(root, str(tmp_path / "elsewhere")) == ""
 
 
+def test_codex_capture_and_lost_check_agree_on_a_linked_project(root: Path, tmp_path: Path) -> None:
+    from backend import capturewatch
+    from tests.conftest import symlink_or_need
+
+    codex = _load("sp_codex", "codex-capture.py")
+    outer = tmp_path / "outer"
+    inner = outer / "nested"
+    inner.mkdir(parents=True)
+    link = tmp_path / "linked"
+    symlink_or_need(link, inner)
+    rows = [("outer", outer), ("nested", link)]
+    (root / "integrations.csv").write_text(
+        "project,path\n" + "".join(f"{code},{folder}\n" for code, folder in rows), encoding="utf-8",
+    )
+    folders = [(index, capturewatch._norm(str(folder))) for index, (_, folder) in enumerate(rows)]
+    for cwd in (inner / "src", link / "src"):
+        owner = capturewatch._owner(str(cwd), folders)
+        assert owner == 1
+        assert codex.resolve_project(root, str(cwd)) == rows[owner][0]
+
+
 @pytest.mark.parametrize("header,line", [
     # Saved by an editor that writes a UTF-8 BOM (Excel, Notepad).
     ("\ufeffproject,path,created_date", "my-app,{inner},2608-14"),

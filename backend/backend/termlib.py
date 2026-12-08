@@ -2173,12 +2173,14 @@ def note_typing(data_root: Path, row: dict[str, Any], keys: int) -> None:
     """One line per report: when the operator typed into which terminal, and
     how many keys. Counts only — what was typed is never kept."""
     p = folder(data_root) / TYPING
-    new = not p.exists()
-    with p.open("a", encoding="utf-8", newline="") as f:
-        if new:
-            f.write("at,terminal,project,agent_id,keys\n")
-        f.write(",".join([time.strftime("%Y-%m-%dT%H:%M:%S"), str(row.get("id") or ""),
-                          str(row.get("project") or ""), str(row.get("agent_id") or ""), str(keys)]) + "\n")
+    from .typing_retention import HEADER, repair_tail
+    with acquire_flock(lock_path(p), mode="a"), p.open("a+b") as f:
+        repair_tail(p, f)
+        if not f.tell():
+            f.write(HEADER)
+        line = ",".join([time.strftime("%Y-%m-%dT%H:%M:%S"), str(row.get("id") or ""),
+                         str(row.get("project") or ""), str(row.get("agent_id") or ""), str(keys)])
+        f.write((line + "\n").encode())
 
 
 @dataclass

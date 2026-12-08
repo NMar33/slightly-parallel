@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 
+from backend.csvio import read_rows
+from backend.hookshared import statusline_key
 from backend.routers.setup import BEGIN_MARK, BRIDGE_LINE, END_MARK
 from backend.server import create_app
 
@@ -208,6 +213,78 @@ def test_reintegrate_identical_is_unchanged(env) -> None:
     _integrate(client, project_dir)
     out = _integrate(client, project_dir)
     assert all(r["action"] == "unchanged" for r in out["results"])
+
+
+@pytest.mark.parametrize("boundary", ["registry", "statusline-sidecar"])
+def test_setup_can_retry_after_project_files_were_published(env, tmp_path, boundary):
+    client, data_root, project_dir = env
+    settings_path = project_dir / ".claude/settings.local.json"
+    own = {"type": "command", "command": "echo local status"}
+    side = data_root / ".usage/statusline-then" / f"{statusline_key(project_dir)}.json"
+    if boundary == "statusline-sidecar":
+        settings_path.parent.mkdir()
+        settings_path.write_text(json.dumps({"statusLine": own}), encoding="utf-8")
+        _integrate(client, project_dir)
+        assert side.is_file()
+    ready = tmp_path / "after-project-files"
+    settings = client.app.state.settings
+    interrupted = """
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from backend.db import ViewStore
+from backend.routers import setup
+
+root, project, ready, boundary, side, host, port = sys.argv[1:]
+root, ready, side = Path(root), Path(ready), Path(side)
+append, unlink = setup.append_if_absent, Path.unlink
+
+
+def pause():
+    ready.touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted setup was released")
+
+
+def stop_before_registry(path, *args, **kwargs):
+    if boundary == "registry" and path.name == "integrations.csv":
+        pause()
+    return append(path, *args, **kwargs)
+
+
+def stop_before_unlink(path, *args, **kwargs):
+    if boundary == "statusline-sidecar" and path == side:
+        pause()
+    return unlink(path, *args, **kwargs)
+
+
+setup.append_if_absent = stop_before_registry
+Path.unlink = stop_before_unlink
+settings = SimpleNamespace(data_root=root, host=host, port=int(port))
+request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(settings=settings)))
+setup.integrate(request, {"project_code": "my-app", "project_dir": project,
+                          "write_claude_statusline": False}, ViewStore(data_root=root))
+"""
+    command = [sys.executable, "-c", interrupted, str(data_root), str(project_dir),
+               str(ready), boundary, str(side), settings.host, str(settings.port)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while process.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and process.poll() is None
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+
+    _integrate(client, project_dir, write_claude_statusline=False)
+    assert (project_dir / "AGENTS.md").read_text(encoding="utf-8").count(BEGIN_MARK) == 1
+    assert (project_dir / "CLAUDE.md").read_text(encoding="utf-8").count(BRIDGE_LINE) == 1
+    assert [row["statusline"] for row in read_rows(data_root / "integrations.csv")] == ["off"]
+    if boundary == "statusline-sidecar":
+        assert json.loads(settings_path.read_text(encoding="utf-8"))["statusLine"] == own
+        assert not side.exists()
 
 
 def test_dry_run_touches_nothing(env) -> None:

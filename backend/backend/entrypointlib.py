@@ -855,8 +855,6 @@ def add_shot(store: ViewStore, ep_id: str, body: Any) -> dict[str, Any]:
         raise EntryRefused(f"{way_id} is not a way in of {ep_id}")
     caption = _text(body, "caption", CAPTION_MAX)
     replaces = _text(body, "replaces", 40)
-    if replaces and not any(s.get("id") == replaces for s in shots_of(store, ep_id)):
-        raise EntryRefused(f"{replaces} is not a screenshot of {ep_id}")
     data = body.get("data_base64")
     if not isinstance(data, str) or not data.strip():
         raise EntryRefused("data_base64 is the image, base64 text")
@@ -874,8 +872,18 @@ def add_shot(store: ViewStore, ep_id: str, body: Any) -> dict[str, Any]:
     w, h = dimensions(raw)
     digest = hashlib.sha256(raw).hexdigest()
     sid = _mint("eh_", ep_id, way_id, digest)
-    known = next((s for s in _rows(store, SHOTS_FILE) if s.get("id") == sid), None)
-    if known is not None and _live(known):
+    shots = {s["id"]: s for s in _rows(store, SHOTS_FILE) if s.get("id") and s.get("entrypoint_id") == ep_id}
+    known = shots.get(sid)
+    active = known is not None and _live(known)
+    if replaces:
+        previous = shots.get(replaces)
+        # A retry of a committed replacement names its already retired predecessor.
+        same_replacement = active and known is not None and known.get("replaces") == replaces
+        if previous is None or (not _live(previous) and not same_replacement):
+            raise EntryRefused(f"{replaces} is not a screenshot of {ep_id}")
+        if active and _live(previous):
+            raise EntryRefused(f"{sid} is already active and did not replace {replaces}")
+    if active:
         return {"shot": known, "existing": True}
     rel = f"{SHOTS_DIR}/{ep_id}/{sid}.{ext}"
     path = store.data_root / rel
@@ -886,19 +894,25 @@ def add_shot(store: ViewStore, ep_id: str, body: Any) -> dict[str, Any]:
            "at": now_iso(), "author": who if is_agent(who) else "operator", "agent_id": agent,
            "replaces": replaces, "removed_at": "", "width": str(w or ""), "height": str(h or ""),
            "turn": str(_last_turn(store, agent) or "") if agent else ""}
-    if known is not None:
-        # The same picture again after it was replaced: back in the series.
-        def back(rows: list[dict[str, str]]) -> bool:
-            for r in rows:
-                if r.get("id") == sid:
-                    r.update(rec)
-                    return True
-            return False
-        rewrite_rows(store.data_root / SHOTS_FILE, ENTRYPOINT_SHOT_COLUMNS, back)
-    else:
-        append_row(store.data_root / SHOTS_FILE, ENTRYPOINT_SHOT_COLUMNS, rec)
-    if replaces:
-        _mark_removed(store, SHOTS_FILE, ENTRYPOINT_SHOT_COLUMNS, ep_id, replaces)
+    ledger = store.data_root / SHOTS_FILE
+    if known is None and not replaces:
+        append_row(ledger, ENTRYPOINT_SHOT_COLUMNS, rec)
+        return {"shot": rec, "existing": False}
+
+    def update_shots(rows: list[dict[str, str]]) -> bool:
+        # Publishing one row and retiring its predecessor are one ledger write.
+        reactivated = False
+        for shot in rows:
+            if shot.get("id") == sid and not reactivated:
+                shot.update(rec)
+                reactivated = True
+            if replaces and shot.get("id") == replaces and shot.get("entrypoint_id") == ep_id and _live(shot):
+                shot["removed_at"] = rec["at"]
+        if not reactivated:
+            rows.append(rec)
+        return True
+
+    rewrite_rows(ledger, ENTRYPOINT_SHOT_COLUMNS, update_shots)
     return {"shot": rec, "existing": False}
 
 

@@ -876,8 +876,74 @@ def hub_command(command: list[str], timeout: float, priority: str, lane: str, de
                 testhub.log("end", **job, exit=None, handed_to="lock")
 
 
+# How far up the process tree a nested queue call looks for its queued job.
+ANCESTRY_MAX_DEPTH = 64
+
+
+def queued_parent() -> bool:
+    """This process runs inside a queued job: VERIFY_HUB_SLOT is what the
+    queue sets for its job (release.sh, test-hub-guard.cjs and the backend's
+    conftest read it so too). A number is the queue's own process and must be
+    a live ancestor of this one; any other value (a hub lease, a test
+    harness) counts as set."""
+    slot = os.environ.get("VERIFY_HUB_SLOT", "")
+    if not slot:
+        return False
+    if not slot.isdigit():
+        return True
+    if sys.platform != "linux":
+        return True
+    pid, wanted = os.getppid(), int(slot)
+    for _ in range(ANCESTRY_MAX_DEPTH):
+        if pid == wanted:
+            return bool(process_started(pid))
+        if pid <= 1:
+            return False
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1].split()[1])
+        except (OSError, IndexError, ValueError):
+            return False
+    return False
+
+
+def nested_command(command: list[str], timeout: float) -> int:
+    """A job queued from inside a queued job runs at once, in the parent's
+    slot and scope: queuing again would wait for what the parent holds."""
+    print("Inside a queued job: running in its slot", flush=True)
+    testhub.log("nested", parent=os.environ.get("VERIFY_HUB_SLOT", ""), **testhub.describe(command))
+    # Only this wrapper owns the write end. Its death wakes the supervisor,
+    # even when an outer timeout kills the wrapper before it can run finally.
+    reader, writer = os.pipe()
+    try:
+        token = reader
+        options: dict[str, Any] = {"start_new_session": True, "pass_fds": (reader,)}
+        if sys.platform == "win32":
+            import msvcrt
+            token = msvcrt.get_osfhandle(reader)
+            os.set_inheritable(reader, True)
+            startup = subprocess.STARTUPINFO(lpAttributeList={"handle_list": [token]})
+            options = {"startupinfo": startup, "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+        launch = [sys.executable, str(REPO / "scripts/docker_slot.py"), "--nested", str(token), str(timeout),
+                  shutil.which(command[0]) or command[0], *command[1:]]
+        supervisor = subprocess.Popen(launch, env=queued_env(command, timeout), **options)
+    except BaseException:
+        os.close(writer)
+        raise
+    finally:
+        os.close(reader)
+    try:
+        return supervisor.wait()
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        os.close(writer)
+        supervisor.wait()
+
+
 def queue_command(command: list[str], timeout: float = QUEUE_TIMEOUT_S, priority: str = "normal",
                   lane: str = "heavy") -> int:
+    if queued_parent():
+        return nested_command(command, timeout)
     print("Waiting for the machine test queue", flush=True)
     deadline = time.monotonic() + setting("WAIT_SECONDS", 2700)
     scoped = local_linux()

@@ -14,6 +14,9 @@ from __future__ import annotations
 import hashlib
 import os
 import shutil
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -27,6 +30,85 @@ from backend.server import create_app
 
 TRASH = project_admin.TRASH_DIR
 Refused = getattr(project_admin, "DeleteRefused", Exception)
+
+
+def test_killed_project_archive_copy_never_publishes_a_partial_document(tmp_path, monkeypatch):
+    data, archive = tmp_path / "data", tmp_path / "archive"
+    data.mkdir()
+    relative = Path("versions/ALPHA/log.md")
+    document = archive / relative
+    document.parent.mkdir(parents=True)
+    document.write_bytes(b"A complete project document.\n")
+    os.utime(document, (1_700_000_000, 1_700_000_000))
+    document.chmod(0o440)
+    ready = tmp_path / "copy-started"
+    interrupted = """
+import shutil
+import sys
+from pathlib import Path
+
+from backend import project_admin
+from backend.db import ViewStore
+
+data, archive, ready = map(Path, sys.argv[1:])
+
+def copy_prefix(source, destination, **kwargs):
+    Path(destination).write_bytes(Path(source).read_bytes()[:8])
+    ready.touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted copy was released")
+
+shutil.copyfile = copy_prefix
+project_admin.restore_project_archive(ViewStore(data_root=data), archive)
+"""
+    command = [sys.executable, "-c", interrupted, str(data), str(archive), str(ready)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while process.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert process.poll() is None and ready.exists()
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+
+    destination = data / relative
+    assert not destination.exists()
+    monkeypatch.setattr(project_admin, "DURABLE", True)
+    project_admin.restore_project_archive(ViewStore(data_root=data), archive)
+    assert destination.read_bytes() == document.read_bytes()
+    assert destination.stat().st_mtime_ns == document.stat().st_mtime_ns
+    assert destination.stat().st_mode == document.stat().st_mode
+    destination.chmod(0o640)
+    destination.write_bytes(b"An edit made outside restore.\n")
+    project_admin.restore_project_archive(ViewStore(data_root=data), archive)
+    assert destination.read_bytes() == b"An edit made outside restore.\n"
+
+
+def test_archive_restore_keeps_a_document_created_at_publication(tmp_path, monkeypatch):
+    data, archive = tmp_path / "data", tmp_path / "archive"
+    data.mkdir()
+    archive.mkdir()
+    name = "details.md"
+    destination = data / name
+    (archive / name).write_bytes(b"Archived copy.\n")
+    live = b"A live edit made during restore.\n"
+    link, rename = os.link, Path.rename
+
+    def create_live_before(publish):
+        def publish_after_creation(source, target, *args, **kwargs):
+            if Path(target) == destination:
+                destination.write_bytes(live)
+            return publish(source, target, *args, **kwargs)
+
+        return publish_after_creation
+
+    monkeypatch.setattr(project_admin, "replace_file", create_live_before(os.replace), raising=False)
+    monkeypatch.setattr(os, "link", create_live_before(link))
+    monkeypatch.setattr(Path, "rename", create_live_before(rename))
+    restored = project_admin.restore_project_archive(ViewStore(data_root=data), archive)
+    assert destination.read_bytes() == live
+    assert (restored["already_there"], restored["files"]) == (1, 0)
 
 
 def tree(root: Path) -> dict[str, str]:

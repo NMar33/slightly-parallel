@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import subprocess
+import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -129,6 +131,96 @@ def test_a_session_active_in_the_last_hour_is_left_to_the_hook(tmp_path: Path) -
     st, work, claude, codex = _space(tmp_path)
     _codex_log(codex, work, "01a14400-0000-7000-8000-00000000c0de", time.time() - 300)
     assert sessionimport.preview(st, "app", "codex", claude_root=claude, codex_root=codex) == []
+
+
+def test_import_can_publish_into_a_folder_with_only_a_capture_lock(tmp_path):
+    st, work, claude, codex = _space(tmp_path)
+    session = "aaaa1111-0000-4000-8000-000000000001"
+    _claude_log(claude, work, session, time.time() - 7200)
+    folder = st.data_root / "projects/app/chats/cc-aaaa1111"
+    folder.mkdir(parents=True)
+    lock = folder / "meta.json.lock"
+    lock.touch()
+
+    result = sessionimport.run(st, "app", "claude", claude_root=claude, codex_root=codex)
+
+    assert [row["session"] for row in result["imported"]] == [session]
+    assert lock.is_file()
+    assert "Fix the login timeout." in (folder / "chat.md").read_text(encoding="utf-8")
+    assert json.loads((folder / "meta.json").read_text(encoding="utf-8"))["capture"] == "import"
+
+
+@pytest.mark.parametrize("boundary", ["meta.json", "usage.jsonl", "existing-folder-commit"])
+def test_an_interrupted_import_can_retry_the_same_session(tmp_path, monkeypatch, boundary):
+    st, work, claude, codex = _space(tmp_path)
+    session = "aaaa1111-0000-4000-8000-000000000001"
+    _claude_log(claude, work, session, time.time() - 7200)
+    ready = tmp_path / "unpublished-file"
+    sample = {"id": "usage-1", "new": 12, "turn": 1}
+    folder = st.data_root / "projects/app/chats/cc-aaaa1111"
+    if boundary == "existing-folder-commit":
+        folder.mkdir(parents=True)
+        (folder / "meta.json.lock").touch()
+    interrupted = """
+import json
+import sys
+from pathlib import Path
+
+from backend import sessionimport
+from backend.db import ViewStore
+
+root, logs, ready, boundary, usage = sys.argv[1:]
+ready = Path(ready)
+metadata = Path(root) / "projects/app/chats/cc-aaaa1111/meta.json"
+
+
+def pause():
+    ready.touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted import was released")
+
+
+def pause_at_boundary(write):
+    def wrapped(path, *args, **kwargs):
+        if path.name == boundary or (boundary == "existing-folder-commit" and path == metadata):
+            pause()
+        return write(path, *args, **kwargs)
+    return wrapped
+
+
+if hasattr(sessionimport, "replace_file"):
+    publish = sessionimport.replace_file
+
+    def publish_file(src, dest):
+        if boundary == "existing-folder-commit" and dest == metadata:
+            pause()
+        return publish(src, dest)
+
+    sessionimport.replace_file = publish_file
+sessionimport.atomic_write_json = pause_at_boundary(sessionimport.atomic_write_json)
+sessionimport.atomic_write = pause_at_boundary(sessionimport.atomic_write)
+sessionimport._USAGE["claude"] = lambda *_: [json.loads(usage)]
+sessionimport.run(ViewStore(Path(root)), "app", "claude", claude_root=Path(logs))
+"""
+    command = [sys.executable, "-c", interrupted, str(st.data_root), str(claude), str(ready),
+               boundary, json.dumps(sample)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1],
+                          stdin=subprocess.PIPE) as importer:
+        try:
+            deadline = time.monotonic() + 15
+            while importer.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert importer.poll() is None and ready.exists()
+        finally:
+            importer.kill()
+            importer.communicate(timeout=10)
+
+    monkeypatch.setitem(sessionimport._USAGE, "claude", lambda *_: [sample])
+    result = sessionimport.run(st, "app", "claude", claude_root=claude, codex_root=codex)
+    assert [row["session"] for row in result["imported"]] == [session]
+    assert json.loads((folder / "meta.json").read_text(encoding="utf-8"))["message_count"] == 2
+    assert json.loads((folder / "usage.jsonl").read_text(encoding="utf-8")) == sample
+    assert sessionimport.run(st, "app", "claude", claude_root=claude, codex_root=codex)["imported"] == []
 
 
 def test_the_hook_continues_an_imported_chat_instead_of_starting_a_second(tmp_path: Path) -> None:

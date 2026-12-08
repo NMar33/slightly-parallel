@@ -88,6 +88,7 @@ function settingChoice(payload, key, choices) {
 }
 
 function restoreChoice(payload) {
+  if (!payload || !Array.isArray(payload.groups)) return 'ask'
   return settingChoice(payload, RESTORE_KEY, RESTORE_CHOICES) ?? 'restore'
 }
 

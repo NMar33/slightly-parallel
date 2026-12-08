@@ -515,7 +515,7 @@ class Helpers:
         tmp = self._pos_path.with_name(f"{self._pos_path.name}.{os.getpid()}.tmp")
         try:
             tmp.write_text(json.dumps(self._pos), encoding="utf-8")
-            os.replace(tmp, self._pos_path)
+            shared.replace_file(tmp, self._pos_path)
         except OSError:
             try:
                 tmp.unlink()
@@ -872,7 +872,7 @@ def main() -> int:
             # moves until they are kept.
             if args.tool == "codex":
                 lines, limits = codex_usage(payload, session_id, cap.codex_read_at())
-                shared.limits_append(args.data_root, limits)
+                shared.capture_limits(args.data_root, limits)
                 turn, _ = cap.record_usage(lines)
                 if not cap.usage_failed:
                     cap.note_codex_read(lines)

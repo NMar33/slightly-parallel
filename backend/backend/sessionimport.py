@@ -19,6 +19,7 @@ versions. What cannot be read is skipped and said so, never guessed.
 from __future__ import annotations
 
 import json
+import tempfile
 import time
 from datetime import datetime
 from pathlib import Path
@@ -26,7 +27,7 @@ from typing import Any, Callable
 
 from . import capturewatch, chatstore
 from .db import ViewStore
-from .file_safety import atomic_write, atomic_write_json
+from .file_safety import acquire_flock, atomic_write, atomic_write_json, lock_path, replace_file
 from .hookshared import (
     HISTORY_SLACK_S, assign_turns, claude_entrypoint, claude_helper_kind,
     codex_helper_kind, codex_home, codex_session_meta, epoch_of, escape_content, helper_starts, is_claude_transcript_prompt, is_compact, local_iso, prompt_record, session_key, usage_line_claude, usage_records_claude,
@@ -336,9 +337,37 @@ def _helper_kind(tool: str, path: Path) -> tuple[str, str]:
         return "", ""
 
 
+def _recorded(folder: Path) -> bool:
+    if (folder / "meta.json").exists():
+        return True
+    try:
+        with (folder / "chat.md").open(encoding="utf-8", errors="replace") as chat:
+            chat.readline()
+            header = chat.readline()
+    except FileNotFoundError:
+        return False
+    # The import header predates this writer. It identifies a document
+    # left before an import could publish metadata.
+    return not (header.startswith("*Started ") and "these turns were not recorded while they happened.*" in header)
+
+
+def _publish_existing_folder(staged: Path, folder: Path) -> str:
+    meta = folder / "meta.json"
+    with acquire_flock(lock_path(meta), mode="a"):
+        if _recorded(folder):
+            return "recorded already"
+        # A folder containing only lock/other sidecar files cannot be
+        # replaced by a directory rename. Keep it and publish meta last.
+        for name in ("usage.jsonl", "chat.md", "meta.json"):
+            path = staged / name
+            if path.exists():
+                replace_file(path, folder / name)
+    return ""
+
+
 def _write(store: ViewStore, project: str, tool: str, c: dict[str, Any]) -> str:
     folder = chatstore.folder(store.data_root, project, c["agent_id"])
-    if (folder / "meta.json").exists() or (folder / "chat.md").exists():
+    if _recorded(folder):
         return "recorded already"
     turns = c["turns"]
     now = datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
@@ -366,17 +395,28 @@ def _write(store: ViewStore, project: str, tool: str, c: dict[str, Any]) -> str:
         meta.update({"helper": True, "helper_kind": kind, "helper_of": parent})
         if parent:
             meta["helper_of_by"] = "session"
-    folder.mkdir(parents=True, exist_ok=True)
-    atomic_write(folder / "chat.md", "".join(parts))
-    atomic_write_json(folder / "meta.json", meta)
     # The tokens of each turn, from the same log (the Usage page). A log
     # whose usage cannot be read leaves the chat without it.
     try:
         usage = _USAGE[tool](Path(c["file"]), str(c["session"]))
     except (OSError, ValueError):
         usage = []
-    if usage:
-        atomic_write(folder / "usage.jsonl", "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in usage))
+    folder.parent.mkdir(parents=True, exist_ok=True)
+    # The chat directory becomes visible only after all its files exist.
+    # Chat discovery already ignores incoming directories.
+    with tempfile.TemporaryDirectory(prefix=f"{chatstore.INCOMING}import-", dir=folder.parent) as temporary:
+        staged = Path(temporary) / "chat"
+        staged.mkdir()
+        atomic_write(staged / "chat.md", "".join(parts))
+        atomic_write_json(staged / "meta.json", meta)
+        if usage:
+            atomic_write(staged / "usage.jsonl", "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in usage))
+        try:
+            staged.rename(folder)
+        except OSError:
+            if folder.is_dir() and not folder.is_symlink():
+                return _publish_existing_folder(staged, folder)
+            raise
     return ""
 
 

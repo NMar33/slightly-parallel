@@ -42,7 +42,7 @@ from .entities import (
     STORY_IMAGE_COLUMNS, STORY_REQUEST_COLUMNS, TASK_EVENT_COLUMNS, TASK_EVIDENCE_COLUMNS,
     TASK_LINK_COLUMNS, TASK_NOTE_COLUMNS,
 )
-from .file_safety import write_in_place
+from .file_safety import DURABLE, write_in_place
 from .keeplib import VERSIONS_DIR
 
 _SCAN_COLUMNS = (
@@ -913,6 +913,7 @@ def restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
     there, and restored here.
     """
     import csv as _csv
+    import tempfile
 
     from .csvio import append_rows_raw
 
@@ -950,7 +951,24 @@ def restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
             kept += 1
             continue
         dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(path, dest)
+        # An interrupted copy must never appear to be an existing live file.
+        with tempfile.TemporaryDirectory(prefix=".restore-", dir=dest.parent) as stage:
+            staged = Path(stage) / dest.name
+            shutil.copyfile(path, staged)
+            if DURABLE:
+                with staged.open("r+b") as copied:
+                    os.fsync(copied.fileno())
+            shutil.copystat(path, staged)
+            try:
+                # Windows rename refuses an existing destination. On POSIX,
+                # publishing by hard link has the same no-overwrite guarantee.
+                if os.name == "nt":
+                    staged.rename(dest)
+                else:
+                    os.link(staged, dest)
+            except FileExistsError:
+                kept += 1
+                continue
         files += 1
     store.rebuild()
     return {"rows": rows_in, "files": files, "already_there": kept}

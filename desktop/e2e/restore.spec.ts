@@ -51,6 +51,8 @@ const decided = async (app: ElectronApplication) => {
     got = await app.evaluate(() => (globalThis as unknown as { __spRestore?: typeof got }).__spRestore ?? null)
     return got !== null
   }, { timeout: 15_000, message: 'the start decided about the saved windows' }).toBe(true)
+  const reads = await app.evaluate(() => (globalThis as unknown as { __spStartupSettingsReads: string[] }).__spStartupSettingsReads)
+  await test.info().attach('Startup settings reads', { body: reads.join('\n'), contentType: 'text/plain' })
   return got!
 }
 
@@ -290,29 +292,33 @@ test.describe('windows after a restart', () => {
   })
 
 
-  test('ask survives one failed startup settings fetch', async ({ server, shell }) => {
-    const chatUrl = `${server.url}/term?detached=${shell.id}`
-    fs.writeFileSync(path.join(userData, 'windows.json'), JSON.stringify({
-      version: 1, windows: [{ url: chatUrl, width: 700, height: 500 }],
-    }))
-    await onStart(server.api, 'ask')
-    const entry = path.join(userData, 'one-settings-failure.cjs')
-    fs.writeFileSync(entry, `
-      const { net } = require('electron')
-      const fetch = net.fetch.bind(net)
-      let failed = false
-      net.fetch = (url, options) => {
-        if (!failed && url === ${JSON.stringify(server.url + '/api/settings')}) {
-          failed = true
-          return Promise.reject(new Error('Temporary startup settings failure'))
+  for (const [failures, policy] of [[1, 'ask'], [1, 'main'], [2, 'restore']] as const) {
+    test(`saved policy ${policy} after ${failures} failed startup settings reads`, async ({ server, shell }) => {
+      const chatUrl = `${server.url}/term?detached=${shell.id}`
+      fs.writeFileSync(path.join(userData, 'windows.json'), JSON.stringify({
+        version: 1, windows: [{ url: chatUrl, width: 700, height: 500 }],
+      }))
+      await onStart(server.api, policy)
+      const entry = path.join(userData, 'settings-failure.cjs')
+      fs.writeFileSync(entry, `
+        const { net } = require('electron')
+        const fetch = net.fetch.bind(net)
+        let reads = 0
+        net.fetch = (url, options) => {
+          if (url === ${JSON.stringify(server.url + '/api/settings')} && ++reads <= ${failures}) {
+            return Promise.reject(new Error('Temporary startup settings failure'))
+          }
+          return fetch(url, options)
         }
-        return fetch(url, options)
+        require(${JSON.stringify(path.join(DESKTOP, 'main.js'))})
+      `)
+      const { app, page } = await launch(entry)
+      if (policy === 'main') {
+        expect(await decided(app)).toEqual({ choice: 'main', saved: 1, opened: 0, asked: 0 })
+      } else {
+        expect(await decided(app)).toEqual({ choice: 'ask', saved: 1, opened: 0, asked: 1 })
+        await expect(page.getByRole('alertdialog', { name: 'Windows of last time' })).toBeVisible()
       }
-      require(${JSON.stringify(path.join(DESKTOP, 'main.js'))})
-    `)
-    const { app, page } = await launch(entry)
-    expect(await decided(app)).toEqual({ choice: 'ask', saved: 1, opened: 0, asked: 1 })
-    await expect(page.getByRole('alertdialog', { name: 'Windows of last time' })).toBeVisible()
-  })
-
+    })
+  }
 })

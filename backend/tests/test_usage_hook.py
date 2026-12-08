@@ -169,6 +169,21 @@ def test_opencode_reasoning_is_counted_inside_output() -> None:
     assert len(lines) == 1 and (lines[0]["new"], lines[0]["output"], lines[0]["thinking"], lines[0]["cache"]) == (216, 49, 40, 9216)
 
 
+def test_limits_history_keeps_whole_recent_readings_at_the_cap(root: Path, monkeypatch) -> None:
+    def reading(index: int) -> dict:
+        return {"tool": "codex", "plan": f"тест-{index}", "five_hour": {"used": index}}
+
+    rows = [(json.dumps(reading(i), ensure_ascii=False) + "\n").encode() for i in range(4)]
+    monkeypatch.setattr(hookshared, "limits_history_sizes", lambda root: (sum(map(len, rows)), len(rows[-1]) * 2),
+                        raising=False)
+    path = root / ".usage" / "limits.jsonl"
+    for i in range(3):
+        assert hookshared.limits_append(root, reading(i))
+    assert path.read_bytes() == b"".join(rows[:3])
+    assert hookshared.limits_append(root, reading(3))
+    assert path.read_bytes() == b"".join(rows[-2:])
+
+
 def test_limits_are_appended_only_on_a_change_or_after_five_minutes(root: Path) -> None:
     def line(used: float, at: str) -> dict:
         return {"at": at, "tool": "codex", "five_hour": {"used": used, "resets_at": ""}, "source": "rollout"}
@@ -324,6 +339,39 @@ def test_codex_stop_records_tokens_and_limits_from_the_rollout(root: Path, tmp_p
     assert [(x["model"], x["turn"]) for x in lines] == [("gpt-a", 1), ("gpt-b", 1)]
     limits = [json.loads(x) for x in (root / ".usage" / "limits.jsonl").read_text(encoding="utf-8").splitlines()]
     assert limits[-1]["tool"] == "codex" and limits[-1]["five_hour"]["used"] == 12.0
+
+
+@pytest.mark.parametrize("mode", ["stop", "notify"])
+def test_busy_limits_history_preserves_the_answer_and_tokens(root, tmp_path, monkeypatch, mode):
+    home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    session = "0199-thread-abcdef12"
+    sessions = home / "sessions" / "2026" / "12" / "01"
+    sessions.mkdir(parents=True)
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    (root / "integrations.csv").write_text(f'project,path\nalpha,"{cwd}"\n', encoding="utf-8")
+    base = {"session_id": session, "cwd": str(cwd)}
+    if mode == "stop":
+        _hook(root, {**base, "hook_event_name": "UserPromptSubmit", "prompt": "hello"}, tool="codex")
+    rollout = _codex_rollout(sessions / f"rollout-test-{session}.jsonl", datetime.now().astimezone() + timedelta(seconds=1))
+    path = root / ".usage" / "limits.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    with hookshared.locked(path) as held:
+        assert held
+        if mode == "stop":
+            got = _hook(root, {**base, "hook_event_name": "Stop", "transcript_path": str(rollout),
+                               "last_assistant_message": "saved answer"}, tool="codex")
+        else:
+            event = {"type": "agent-turn-complete", "thread-id": session, "turn-id": "t2", "cwd": str(cwd),
+                     "input-messages": ["hello"], "last-assistant-message": "saved answer"}
+            got = subprocess.run([sys.executable, str(_HOOKS / "codex-capture.py"), "--data-root", str(root),
+                                  json.dumps(event)], capture_output=True, timeout=60)
+    assert got.returncode == 0
+    assert not path.exists()
+    chat = root / "projects/alpha/chats/codex-abcdef12/chat.md"
+    assert "saved answer" in chat.read_text(encoding="utf-8")
+    assert any(row["model"] == "gpt-b" and row["output"] == 50 for row in _usage(root, "codex-abcdef12"))
 
 
 @pytest.mark.parametrize("stop_mode", ["legacy", "legacy-delayed", "with-id", "notify-only"])

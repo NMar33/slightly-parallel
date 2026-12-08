@@ -42,7 +42,7 @@ def resolve_project(data_root: Path, cwd: str) -> str:
         return ""
     try:
         cwd_path = Path(cwd).resolve()
-    except OSError:
+    except (OSError, RuntimeError, ValueError):
         return ""
     best_code, best_len = "", -1
     try:
@@ -57,7 +57,10 @@ def resolve_project(data_root: Path, cwd: str) -> str:
                 code = (row.get("project") or "").strip()
                 if not raw or not code:
                     continue
-                folder = Path(raw)
+                try:
+                    folder = Path(raw).resolve()
+                except (OSError, RuntimeError, ValueError):
+                    continue
                 if (
                     cwd_path == folder or folder in cwd_path.parents
                 ) and len(str(folder)) > best_len:
@@ -132,7 +135,7 @@ def main() -> int:
         started, calls = shared.codex_last_turn(rollout, turn_id) if rollout else ("", None)
         # The turn's tokens and the plan limits Codex reported with them.
         usage, limits = shared.codex_turn_usage(rollout, turn_id) if rollout else ([], None)
-        shared.limits_append(data_root, limits)
+        shared.capture_limits(data_root, limits)
         cap.full_turn(user_text, agent_text, turn_started=started or None,
                       commit_calls=calls if rollout else None, usage=usage, session_ref=session_ref, codex_notify_id=turn_id)
     except Exception as exc:  # noqa: BLE001 — capture must never break the host tool

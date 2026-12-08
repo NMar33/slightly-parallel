@@ -59,16 +59,10 @@ log = logging.getLogger("sp.now")
 card_writes = threading.Lock()
 _stamp_warning_lock = threading.Lock()
 _warned_stamps: dict[Path, tuple[int, int]] = {}
-# Tags found to need no card — the agent wrote it, or the message is about a
-# task already on the board — per data root. They get no row in now.csv
-# (its rows are the server's cards, which the task thread and the late-write
-# refusal read), so without this they were looked at again on every read.
-# In memory: after a restart each is checked once more.
-_settled: dict[str, set[str]] = {}
-#: The settled tags, kept across restarts (now_settled.json): a card the agent
-#: wrote and the operator then deleted would otherwise come back as the
-#: server's card, since nothing else remembers the agent wrote it.
+# Older versions kept a hash for every settled tag. An unreadable legacy
+# file must stop migration: guessing could recreate a deliberately deleted card.
 SETTLED = "now_settled.json"
+PROGRESS = "now_progress.json"
 #: (agent, turn) of the #now cards whose write failed on the last pass and
 #: will be tried again: a #done after one of them waits for the card
 #: (donelib), or it would record "unnamed" for good.
@@ -80,25 +74,29 @@ def pending(data_root: Path, agent: str) -> set[int]:
     return {t for a, t in _pending.get(str(data_root), set()) if a == agent}
 
 
-def _settled_for(data_root: Path) -> set[str]:
-    key = str(data_root)
-    if key not in _settled:
-        try:
-            got = json.loads((data_root / SETTLED).read_text(encoding="utf-8-sig"))
-            _settled[key] = {str(x) for x in got} if isinstance(got, list) else set()
-        except FileNotFoundError:
-            _settled[key] = set()
-        except (OSError, ValueError) as exc:
-            log.warning("%s unreadable (%s); settled tags are checked again", SETTLED, exc)
-            _settled[key] = set()
-    return _settled[key]
-
-
-def _keep_settled(data_root: Path, settled: set[str]) -> None:
+def _progress(root: Path) -> tuple[dict[str, int], set[str], dict[str, list[list[int]]]]:
     try:
-        atomic_write_json(data_root / SETTLED, sorted(settled), indent=0)
-    except OSError as exc:
-        log.warning("%s not written (%s); settled tags are checked again after a restart", SETTLED, exc)
+        saved = safe_read_json(root / PROGRESS, retries=0)
+    except FileNotFoundError:
+        try:
+            legacy = safe_read_json(root / SETTLED, retries=0)
+        except FileNotFoundError:
+            legacy = []
+        saved = {"through": {}, "legacy": legacy}
+    through, legacy = saved["through"], saved["legacy"]
+    if not isinstance(through, dict) or not all(type(n) is int and n >= 0 for n in through.values()):
+        raise ValueError("invalid #now chat position")
+    if not isinstance(legacy, list) or not all(isinstance(item, str) for item in legacy):
+        raise ValueError("invalid legacy #now receipts")
+    spans = saved.get("spans", {})
+    if not isinstance(spans, dict) or not all(
+        isinstance(parts, list) and all(isinstance(pair, list) and len(pair) == 2
+        and all(type(n) is int for n in pair) and 0 < pair[0] <= pair[1] for pair in parts)
+        for parts in spans.values()
+    ):
+        raise ValueError("invalid #now turn ranges")
+    return through, set(legacy), spans
+
 
 #: The chat commands whose tags count from a moment on (their since-stamps).
 def stamps() -> tuple[tuple[str, str], ...]:
@@ -266,35 +264,58 @@ def _adopt_locked(store: ViewStore) -> list[dict[str, str]]:
     start = since(store)
     if start is None:
         return []
+    root = store.data_root
+    through, legacy, spans = _progress(root)
+    ranges = [(agent, lo, hi) for agent, runs in spans.items() for lo, hi in runs]
     tags = store.query(
+        "WITH cursors AS (SELECT unnest(?::VARCHAR[]) AS agent_id, unnest(?::BIGINT[]) AS seen), "
+        "ranges AS (SELECT unnest(?::VARCHAR[]) AS agent_id, unnest(?::BIGINT[]) AS lo, unnest(?::BIGINT[]) AS hi) "
         "SELECT project, agent_id, session_id, turn, at_ts, column_, lane, answered, body "
-        "FROM now_tags WHERE at_ts >= ? ORDER BY agent_id, turn", (start,))
+        "FROM now_tags LEFT JOIN cursors USING (agent_id) "
+        "WHERE at_ts >= ? AND turn > coalesce(seen, 0) AND NOT EXISTS "
+        "(SELECT 1 FROM ranges r WHERE r.agent_id = now_tags.agent_id AND now_tags.turn BETWEEN r.lo AND r.hi) "
+        "ORDER BY agent_id, turn",
+        (list(through), list(through.values()), [a for a, _, _ in ranges],
+         [lo for _, lo, _ in ranges], [hi for _, _, hi in ranges], start))
     if not tags:
-        _pending.pop(str(store.data_root), None)
+        _pending.pop(str(root), None)
         return []
-    path = store.data_root / NOW_CSV
-    settled = _settled_for(store.data_root)
-    known = {r.get("id") for r in read_rows(path)} | settled
-    settled_before = set(settled)
-    # The agent's chance is over once it answered this turn or a later one.
-    open_ = [t for t in tags if str(t["answered"] or "")
-             and _id(str(t["agent_id"] or ""), int(t["turn"] or 0)) not in known]
-    if not open_:
-        return []
-    written = {(a, n) for a, n, _ in card_turns(store, {str(t["agent_id"] or "") for t in open_}, skip_server=True)}
+    before = (through.copy(), spans.copy(), legacy.copy())
+    settled: dict[str, int] = {}
+    path = root / NOW_CSV
+    known = {r.get("id") for r in read_rows(path)}
+    agents = {str(t["agent_id"]) for t in tags}
+    # Restoring a partial chat can introduce earlier turns. Only advance the
+    # cursor across numbers actually present, including ordinary untagged turns.
+    # Keep runs above holes as ranges, so a removed card stays removed even
+    # if the preceding part of an imported chat is still missing.
+    present: dict[str, list[list[int]]] = {}
+    for row in store.query(
+        "WITH turns AS (SELECT DISTINCT agent_id, unnest(json_extract(turns_json, '$[*].n')::BIGINT[]) AS n "
+        "FROM sessions WHERE agent_id IN (SELECT unnest(?::VARCHAR[]))), "
+        "runs AS (SELECT *, n - row_number() OVER (PARTITION BY agent_id ORDER BY n) AS run FROM turns) "
+        "SELECT agent_id, min(n) AS lo, max(n) AS hi FROM runs GROUP BY agent_id, run ORDER BY agent_id, lo",
+        (sorted(agents),)
+    ):
+        present.setdefault(str(row["agent_id"]), []).append([int(row["lo"]), int(row["hi"])])
+    written = {(a, n) for a, n, _ in card_turns(store, agents, skip_server=True)}
     tasks = {str(r["id"]) for r in store.query("SELECT id FROM tasks_mutual")}
     added: list[dict[str, str]] = []
     failed: set[tuple[str, int]] = set()
-    for tag in open_:
-        agent, turn = str(tag["agent_id"] or ""), int(tag["turn"] or 0)
-        rid = _id(agent, turn)
-        if (agent, turn) in written:
-            settled.add(rid)
+    blocked: set[str] = set()
+    for tag in tags:
+        agent, turn = str(tag["agent_id"]), int(tag["turn"])
+        if agent in blocked or not tag["answered"]:
+            blocked.add(agent)
+            if tag["answered"]:
+                failed.add((agent, turn))
             continue
-        # A message that names a task already on the board is about that task
-        # (a card pasted back to talk about it): a second card would copy it.
-        if any(tid in tasks for tid in task_ids(str(tag["body"] or ""), include_documents=True)):
-            settled.add(rid)
+        rid = _id(agent, turn)
+        if rid in known or rid in legacy or (agent, turn) in written or any(
+            tid in tasks for tid in task_ids(str(tag["body"] or ""), include_documents=True)
+        ):
+            legacy.discard(rid)
+            settled[agent] = turn
             continue
         try:
             task_id = _write_card(store, tag)
@@ -307,22 +328,39 @@ def _adopt_locked(store: ViewStore) -> list[dict[str, str]]:
             # Refused for good (the lane, the title, the project): looked at
             # once. The chat keeps the message; the lists this runs under answer.
             log.warning("#now card for %s#%s refused: %s", agent, turn, exc.detail)
-            settled.add(rid)
+            settled[agent] = turn
             continue
         except Exception:
             # A write that failed (a lock held, a disk, a replace on Windows)
             # is tried again on the next change, so the card still arrives.
             log.warning("#now card for %s#%s not written this time", agent, turn, exc_info=True)
             failed.add((agent, turn))
+            blocked.add(agent)
             continue
+        settled[agent] = turn
         if not task_id:
-            settled.add(rid)             # no card to write (the braces refused)
             continue
         known.add(rid)
         added.append({"id": rid, "task_id": task_id, "agent_id": agent, "turn": str(turn)})
     _pending[str(store.data_root)] = failed
-    if settled != settled_before:
-        _keep_settled(store.data_root, settled)
+    for agent, last in settled.items():
+        runs = spans.get(agent, []) + [[lo, min(hi, last)] for lo, hi in present[agent] if lo <= last]
+        merged = [[0, through.get(agent, 0)]]
+        for lo, hi in sorted(runs):
+            if lo <= merged[-1][1] + 1:
+                merged[-1][1] = max(merged[-1][1], hi)
+            else:
+                merged.append([lo, hi])
+        through[agent] = merged[0][1]
+        if len(merged) > 1:
+            spans[agent] = merged[1:]
+        else:
+            spans.pop(agent, None)
+    if before != (through, spans, legacy) or (root / SETTLED).exists():
+        # Hashes for unavailable imported chats cannot be reversed; retain only
+        # those old hashes until the matching chat is visible again.
+        atomic_write_json(root / PROGRESS, {"through": through, "spans": spans, "legacy": sorted(legacy)}, indent=0)
+        (root / SETTLED).unlink(missing_ok=True)
     if added:
         store.rebuild()
     return added
