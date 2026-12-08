@@ -84,7 +84,7 @@ def adopt(store: ViewStore, since: str) -> bool:
         return path.is_file() and rewrite_rows(path, ent.columns, apply)
 
 
-def after_watch(store: ViewStore) -> Callable[[], None] | None:
+def after_watch(store: ViewStore) -> Callable[..., None] | None:
     """Build the views and apply new operator commands outside HTTP reads."""
     if store.data_root.resolve() == FIXTURES.resolve():
         return None
@@ -92,10 +92,14 @@ def after_watch(store: ViewStore) -> Callable[[], None] | None:
     start = since_stamp(path, "#easy")
     seen: float | None = None
 
-    def sync() -> None:
+    def sync(*, build: bool = True) -> None:
+        """``build=False``: the published catalogue is current already (a
+        start that loaded it from disk with nothing moved): apply the
+        commands it holds without asking for a build first."""
         nonlocal start, seen
         # The watcher's own build: the changes it noted are all there is.
-        store.rebuild(partial_ok=True)
+        if build:
+            store.rebuild(partial_ok=True)
         if start is None:
             start = since_stamp(path, "#easy")
         stamp = store.stamps.get("chats", 0.0)
@@ -103,7 +107,10 @@ def after_watch(store: ViewStore) -> Callable[[], None] | None:
             return
         try:
             if adopt(store, start):
-                store.rebuild()
+                # adopt rewrites only the task file: its tables publish on
+                # their own, without waiting for a chat build (a start's
+                # warm build would hold it otherwise).
+                store.rebuild_tasks()
         except Exception:  # noqa: BLE001 — retry on the next watcher event
             log.warning("Could not apply captured #easy commands", exc_info=True)
         else:

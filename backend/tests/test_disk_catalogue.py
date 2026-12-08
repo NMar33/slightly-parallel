@@ -19,6 +19,13 @@ def _turns(n: int, word: str = "question"):
     return [(f"2026-11-0{1 + i % 6}T{9 + i:02d}:00:00", f"#important the {word} {i}", f"answer {i}") for i in range(n)]
 
 
+@pytest.fixture(autouse=True)
+def _warm_at_once(monkeypatch) -> None:
+    """The warm build waits WARM_DELAY_S after a load (the start's own work
+    first); the tests read its result at once."""
+    monkeypatch.setattr(dc, "WARM_DELAY_S", 0.0)
+
+
 @pytest.fixture
 def store(data_root: Path):
     make_chat(data_root, "ALPHA", "cc-00000001", _turns(3))
@@ -220,22 +227,63 @@ def test_a_start_loads_what_was_written_when_nothing_moved(store, writer, data_r
     assert loaded.query("SELECT count(*) AS n FROM sessions") == store.query("SELECT count(*) AS n FROM sessions")
 
 
-@pytest.mark.parametrize("move", ["a chat", "a csv", "a new chat"])
-def test_anything_moved_means_a_build(store, writer, data_root: Path, move: str) -> None:
+def _equal_but_labels(a: ViewStore, b: ViewStore) -> None:
+    """Table by table equal, turn_prints compared without its cluster
+    label (a spliced chat's prints are clustered among themselves until
+    the warm build)."""
+    left, right = _catalogue(a._con), _catalogue(b._con)
+    assert set(left) == set(right)
+    for name in left:
+        if name == "turn_prints":
+            cols = [c for c, _t in left[name][0] if c != "cluster"]
+            q = "SELECT " + ", ".join(f'"{c}"' for c in cols) + " FROM turn_prints"
+            assert _rows(a._con, q) == _rows(b._con, q), name
+        else:
+            assert left[name] == right[name], name
+
+
+@pytest.mark.parametrize("move", ["a new chat", "the gap setting"])
+def test_a_chat_that_came_or_a_gap_change_means_a_build(store, writer, data_root: Path, move: str) -> None:
     writer.write()
-    if move == "a chat":
-        make_chat(data_root, "ALPHA", "cc-00000001", _turns(4))
-    elif move == "a new chat":
+    if move == "a new chat":
         make_chat(data_root, "ALPHA", "cc-00000009", _turns(1))
     else:
-        scans = store._scans_csv()
-        scans.parent.mkdir(parents=True, exist_ok=True)
-        with open(scans, "a", encoding="utf-8") as fh:
-            fh.write("")
-        os.utime(scans, ns=(1, 1))
+        from backend import app_settings
+        app_settings.save(data_root, {"sessions.gap_minutes": 45})
     loaded = _fresh(data_root)
     assert not dc.load(loaded)
     assert loaded._published.revision == 0, "nothing published: the caller builds"
+
+
+@pytest.mark.parametrize("move", ["one chat", "two chats", "a csv", "a chat and a csv"])
+def test_moved_chats_and_csvs_are_loaded_and_rebuilt_before_the_first_answer(
+        store, writer, data_root: Path, move: str) -> None:
+    """The hooks write while the server is away: a start loads the version,
+    parses only the chats that moved, replaces their rows, rebuilds the CSV
+    tables that moved — and equals a cold build (labels: after the warm
+    build)."""
+    writer.write()
+    if "chat" in move:
+        make_chat(data_root, "ALPHA", "cc-00000001", _turns(5, "moved"))
+    if move == "two chats":
+        make_chat(data_root, "BETA", "cc-00000002", _turns(4, "also"))
+    if "csv" in move:
+        scans = store._scans_csv()
+        if scans.exists():
+            with open(scans, "a", encoding="utf-8") as fh:
+                fh.write("")
+        os.utime(store._mutual_csv_path(__import__("backend.entities", fromlist=["ENTITIES"]).ENTITIES["task"]),
+                 ns=(10**18, 10**18))
+    loaded = _fresh(data_root)
+    assert dc.load(loaded), "loaded, with what moved built"
+    assert loaded.loaded_version == 1
+    parsed = {x.agent_id for x in loaded.parsed_sessions()}
+    assert parsed == ({"cc-00000001"} | ({"cc-00000002"} if move == "two chats" else set())
+                      if "chat" in move else set()), "only the moved chats were parsed"
+    cold = ViewStore(data_root)
+    _equal_but_labels(loaded, cold)
+    loaded.warm()
+    assert _catalogue(loaded._con) == _catalogue(cold._con), "after the warm build, labels too"
 
 
 def test_a_version_written_by_other_code_is_not_loaded(store, writer, data_root: Path, monkeypatch) -> None:
@@ -381,3 +429,306 @@ def test_the_process_ends_cleanly_while_a_version_is_written(data_root: Path) ->
                        capture_output=True, text=True, timeout=300)
     assert r.returncode == 0, (r.returncode, r.stderr[-1500:])
     assert dc.pointed(data_root) == 1, "the stop's version was finished, not cut"
+
+
+def test_a_start_from_disk_answers_before_the_warm_build_ends(store, writer, data_root: Path, monkeypatch) -> None:
+    """The first watcher sync asked for a build, which waited for the warm
+    build: a start from disk answered only when a full build would have
+    (perf-terminal on his data: loaded in 1.3 s, first answer at 14 s). The
+    warm build here waits for the test: the start must answer before it is
+    let go."""
+    import threading
+
+    from fastapi.testclient import TestClient
+
+    from backend import server
+
+    writer.stop()
+    # A first start (examples seeded, the start's own writes) and a clean stop
+    # that writes the newest version; then the restart under test.
+    with TestClient(server.create_app(data_root=data_root, watch=True, run_monitor=False)) as client:
+        assert client.get("/api/health").status_code == 200
+    assert dc.pointed(data_root) is not None
+    release, gave_up = threading.Event(), []
+    real = ViewStore._derive
+
+    def held_derive(self, agents):
+        if not release.wait(WARM_HOLD_S):   # the warm build of a big data root, held
+            gave_up.append(1)
+        return real(self, agents)
+
+    monkeypatch.setattr(ViewStore, "_derive", held_derive)
+    syncs: list[bool] = []
+    real_commands = server._watch_commands
+
+    def watch_commands(store):
+        sync = real_commands(store)
+
+        def spy(*, build: bool = True) -> None:
+            syncs.append(build)
+            if sync is not None:
+                sync(build=build)
+        return spy
+
+    monkeypatch.setattr(server, "_watch_commands", watch_commands)
+    app = server.create_app(data_root=data_root, watch=True, run_monitor=False)
+    with TestClient(app) as client:
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/tasks").status_code == 200
+        assert not gave_up, "the start waited for the held warm build"
+        assert app.state.store.loaded_version == dc.pointed(data_root), "nothing moved: loaded"
+        assert syncs[:1] == [False], "the commands were applied at the start, without a build"
+        release.set()
+        for thread in [t for t in threading.enumerate() if t.name == "sp-catalogue-warm"]:
+            thread.join(60)
+
+
+#: How long the held warm build waits before giving up (a start that waits
+#: for it answers only then, and the test fails on gave_up).
+WARM_HOLD_S = 30.0
+
+
+def test_the_warm_build_waits_for_the_start(store, writer, data_root: Path, monkeypatch) -> None:
+    """It parses every chat: begun at once it shared the processor with the
+    start's first answers (2.4–3.8 s instead of 1.2–1.5 s on his data)."""
+    import threading
+
+    gate, waiting = threading.Event(), threading.Event()
+
+    def held_delay() -> bool:
+        waiting.set()
+        gate.wait(30)
+        return False
+
+    monkeypatch.setattr(dc, "_warm_delay", held_delay)
+    writer.write()
+    loaded = _fresh(data_root)
+    assert dc.load(loaded)
+    thread = dc.warm_in_background(loaded)
+    assert waiting.wait(30)
+    assert loaded.parsed_sessions() == [], "nothing parsed inside the delay"
+    gate.set()
+    thread.join(30)
+    assert loaded.parsed_sessions()
+
+
+def test_a_change_not_yet_built_at_a_clean_stop_is_in_the_next_start(store, writer, data_root: Path,
+                                                                      monkeypatch) -> None:
+    """perf-terminal on his data: the start's backfills changed files after
+    the last build and the server stopped; the version written at the stop
+    was older than the files, so the next start built (a correct refusal,
+    at full cost). A clean stop builds what moved first."""
+    from fastapi.testclient import TestClient
+
+    from backend import server
+
+    writer.stop()
+    with TestClient(server.create_app(data_root=data_root, watch=True, run_monitor=False)):
+        pass
+    # A life whose change no watcher builds (as a write landing just before
+    # the stop): only the stop can take it in.
+    monkeypatch.setattr(server, "_start_watchers", lambda *a, **k: [])
+    with TestClient(server.create_app(data_root=data_root, watch=True, run_monitor=False)) as client:
+        assert client.get("/api/health").status_code == 200
+        make_chat(data_root, "ALPHA", "cc-00000001", _turns(7))
+    monkeypatch.undo()
+    monkeypatch.setattr(dc, "WARM_DELAY_S", 0.0)
+    app = server.create_app(data_root=data_root, watch=True, run_monitor=False)
+    with TestClient(app):
+        assert app.state.store.loaded_version == dc.pointed(data_root), "the stop's version matched the files"
+        assert app.state.store.query("SELECT count(*) AS n FROM important_tags")[0]["n"] == 9
+
+
+def test_a_store_let_go_is_not_warmed(store, writer, data_root: Path, monkeypatch) -> None:
+    """After another data folder (or a stop) the old store's warm build,
+    still inside its delay, is skipped."""
+    import threading
+
+    gate = threading.Event()
+
+    def held_delay() -> bool:
+        gate.wait(30)
+        return False
+
+    monkeypatch.setattr(dc, "_warm_delay", held_delay)
+    writer.write()
+    loaded = _fresh(data_root)
+    assert dc.load(loaded)
+    thread = dc.warm_in_background(loaded)
+    loaded.closed = True
+    gate.set()
+    thread.join(30)
+    assert loaded.parsed_sessions() == []
+
+
+def test_the_warm_build_rests_after_each_chat_while_no_build_waits(store, writer, data_root: Path,
+                                                                    monkeypatch) -> None:
+    """Its parse held the interpreter beside the requests: pages ~4x slower
+    for ~35 s after a start (8 Dec). It rests after each chat, and the
+    interpreter hands over more often while it runs; both end with it."""
+    import sys
+
+    from backend import db
+
+    rests: list[float] = []
+    monkeypatch.setattr(ViewStore, "_rest", lambda self, s: rests.append(s))
+    before = sys.getswitchinterval()
+    seen = []
+    real = ViewStore._derive
+
+    def derive(self, agents):
+        seen.append(sys.getswitchinterval())
+        return real(self, agents)
+
+    monkeypatch.setattr(ViewStore, "_derive", derive)
+    writer.write()
+    store = _fresh(data_root)
+    assert dc.load(store)
+    store.warm()
+    assert seen == [db.WARM_SWITCH_INTERVAL_S]
+    assert sys.getswitchinterval() == before
+    assert len(rests) >= 2, "a rest after each chat parsed"
+    assert all(0 <= r <= db.WARM_REST_MAX_S for r in rests)
+    rests.clear()
+    store.rebuild()
+    assert rests == [], "only the warm build rests"
+
+
+def test_the_warm_build_stops_resting_when_a_build_waits(store, writer, data_root: Path, monkeypatch) -> None:
+    """A turn written during the warm build waits for it (one build at a
+    time): it must not wait for its rests too."""
+    rests: list[float] = []
+
+    def rest(self, s: float) -> None:
+        rests.append(s)
+        with self._build_cv:
+            self._requested += 1   # a build asked for meanwhile
+
+    writer.write()
+    store = _fresh(data_root)
+    assert dc.load(store)
+    monkeypatch.setattr(ViewStore, "_rest", rest)
+    store.warm()
+    assert len(rests) == 1, "no rest once a build waits"
+
+
+def test_overlapping_warm_builds_leave_the_default_switch_interval(store, writer, data_root: Path,
+                                                                  monkeypatch) -> None:
+    """The interval is the process's: A in, B in, A out, B out must end at
+    the default, not at the short interval B found when it came in."""
+    import sys
+    import threading
+
+    from backend import db
+
+    default = sys.getswitchinterval()
+    writer.write()
+    first, second = _fresh(data_root), _fresh(data_root)
+    assert dc.load(first) and dc.load(second)
+    inside, release = threading.Event(), threading.Event()
+    calls = []
+
+    def rest(self, s: float) -> None:
+        if self is first and not calls:
+            calls.append(1)
+            inside.set()
+            release.wait(30)   # A rests while B runs whole
+
+    monkeypatch.setattr(ViewStore, "_rest", rest)
+    a = threading.Thread(target=first.warm)
+    a.start()
+    assert inside.wait(30)
+    assert sys.getswitchinterval() == db.WARM_SWITCH_INTERVAL_S
+    second.warm()                      # B in and out while A runs
+    assert sys.getswitchinterval() == db.WARM_SWITCH_INTERVAL_S, "A still runs"
+    release.set()
+    a.join(30)
+    assert sys.getswitchinterval() == default
+
+
+def test_a_build_asked_for_ends_the_warm_builds_rest(store, writer, data_root: Path) -> None:
+    """A rest ends when rebuild() is called during a build, not after its
+    full length (≤ 1 s)."""
+    import threading
+
+    writer.write()
+    loaded = _fresh(data_root)
+    assert dc.load(loaded)
+    loaded._building = True            # the warm build runs and rests …
+    ended = threading.Event()
+    resting = threading.Thread(target=lambda: (loaded._rest(30), ended.set()))
+    resting.start()
+    asker = threading.Thread(target=loaded.rebuild)   # … and a build is asked for
+    asker.start()
+    assert ended.wait(10), "the rest ended when a build was asked for"
+    with loaded._build_cv:             # let the asker go (no build runs here)
+        loaded._completed = loaded._requested
+        loaded._build_cv.notify_all()
+    asker.join(10)
+    resting.join(10)
+
+
+def test_a_spliced_chat_keeps_its_prints_groups_and_an_exact_repeat_joins_its_group(
+        store, writer, data_root: Path) -> None:
+    """The moved chat's prints that the version held keep their labels, and
+    a new prompt identical to one in another chat takes that one's label:
+    only a new prompt merely similar to others waits for the warm build."""
+    long = ("please run the full store series on the candidate branch tonight and send me the report "
+            "with the numbers for every fault and the memory of the server at the end")
+    make_chat(data_root, "ALPHA", "cc-00000001", [("2026-11-01T09:00:00", long, "ok")])
+    make_chat(data_root, "BETA", "cc-00000002", [("2026-11-02T09:00:00", long + " please", "ok")])
+    store.rebuild()
+    q = "SELECT agent_id, at_ts, print, cluster FROM turn_prints"
+    labels = {r[2]: r[3] for r in store._con.execute(q).fetchall()}
+    assert len(set(labels.values()) - {""}) == 1, "the two prompts are one group"
+    writer.write()
+    make_chat(data_root, "BETA", "cc-00000002", [("2026-11-02T09:00:00", long + " please", "ok"),
+                                                 ("2026-11-07T09:00:00", long, "again")])
+    loaded = _fresh(data_root)
+    assert dc.load(loaded)
+    cold = ViewStore(data_root)
+    assert _rows(loaded._con, q) == _rows(cold._con, q)
+
+
+def test_a_command_typed_while_the_server_was_away_applies_at_the_start(store, writer, data_root: Path,
+                                                                        monkeypatch) -> None:
+    """The operator's case: a #easy typed in a chat while the server was
+    down is applied when the restarted server first answers — the chat is
+    spliced into the loaded version, not built with every other chat (the
+    warm build is held here and never let go before the check)."""
+    import threading
+    from datetime import datetime, timedelta
+
+    from fastapi.testclient import TestClient
+
+    from backend import server
+    from tests.conftest import make_task
+
+    writer.stop()
+    with TestClient(server.create_app(data_root=data_root, watch=True, run_monitor=False)) as client:
+        task = make_task(client, "Typed while away", project="ALPHA")
+    assert dc.pointed(data_root) is not None
+    at = (datetime.now() + timedelta(seconds=2)).replace(microsecond=0).isoformat()
+    make_chat(data_root, "ALPHA", "cc-00000001", [*_turns(3), (at, f"#easy {task}", "noted")])
+    release, gave_up = threading.Event(), []
+    real = ViewStore._derive
+
+    def held(self, agents):
+        if len(agents) > 1 and not release.wait(WARM_HOLD_S):   # the warm build: every chat
+            gave_up.append(1)
+        return real(self, agents)
+
+    monkeypatch.setattr(ViewStore, "_derive", held)
+    # The shipped delay: the start's command pass runs before the warm build
+    # begins. A start that parsed every chat itself would block on the hold.
+    monkeypatch.setattr(dc, "WARM_DELAY_S", 10.0)
+    app = server.create_app(data_root=data_root, watch=True, run_monitor=False)
+    try:
+        with TestClient(app) as client:
+            assert app.state.store.loaded_version is not None, "loaded, the chat spliced"
+            listed = client.get("/api/tasks/easy", params={"project": "ALPHA"}).json()["tasks"]
+            assert task in {row["id"] for row in listed}, "applied at the first answer"
+            assert not gave_up
+            release.set()
+    finally:
+        release.set()

@@ -113,7 +113,7 @@ def _timed_hook(main, tool: str):
                 json.dump(events, out)
                 out.flush()
                 os.fsync(out.fileno())
-            temporary.replace(temporary.with_suffix(".json"))
+            shared.replace_file(temporary, temporary.with_suffix(".json"))
         except OSError as exc:
             if temporary is not None:
                 try:

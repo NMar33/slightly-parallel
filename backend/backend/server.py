@@ -247,13 +247,13 @@ def _backfill_from_logs(root: Path) -> None:
     log.info("start backfills finished", extra={"ms": int((time.perf_counter() - t0) * 1000)})
 
 
-def _watch_commands(store: ViewStore) -> Callable[[], None] | None:
+def _watch_commands(store: ViewStore) -> Callable[..., None] | None:
     easy_sync = after_watch(store)
     if easy_sync is None:
         return None
 
-    def sync() -> None:
-        easy_sync()
+    def sync(*, build: bool = True) -> None:
+        easy_sync(build=build)
         try:
             sudolib.reconcile(store)
         except Exception:  # noqa: BLE001 — retry on the next watcher event
@@ -292,14 +292,22 @@ def _start_disk_catalogue(store: ViewStore) -> None:
         writer.wake()
 
 
-def _stop_disk_catalogue(store: ViewStore) -> None:
+def _stop_disk_catalogue(store: ViewStore, *, catch_up: bool = False) -> None:
+    """Stop the writer; it writes the newest catalogue once more. With
+    ``catch_up`` (the server's own stop, its watchers already stopped) what
+    moved since the last build is built first, so the next start loads it."""
+    from .disk_catalogue import catch_up as build_what_moved
+
+    if catch_up and store.disk_catalogue is not None:
+        build_what_moved(store)
+    store.closed = True
     writer, store.disk_catalogue = store.disk_catalogue, None
     if writer is not None:
         writer.stop()
 
 
 def _start_watchers(
-    root: Path, store: ViewStore, on_change: Callable[[], None] | None = None,
+    root: Path, store: ViewStore, on_change: Callable[..., None] | None = None,
 ) -> list[Watcher]:
     """Watch a data root: one recursive watcher on the root itself.
 
@@ -314,7 +322,15 @@ def _start_watchers(
     for w in watchers:
         w.start()
     if on_change is not None:
-        on_change()
+        # The first sync: the commands captured while the server was away.
+        # After a load from disk the published catalogue is the files
+        # (nothing moved), so it applies them at once without a build — a
+        # build would wait for the warm build (~10 s on his data) and hold
+        # the start. Otherwise it builds first, as always.
+        if store.loaded_version is not None:
+            on_change(build=False)
+        else:
+            on_change()
     return watchers
 
 
@@ -1551,7 +1567,7 @@ def create_app(
             await app.state.terminal_hub.finish_opened()
             app.state.close_terminals()
             held = getattr(app.state, "root_lock", None)
-            _stop_disk_catalogue(app.state.store)
+            _stop_disk_catalogue(app.state.store, catch_up=True)
             if held is not None:
                 held.close()
                 app.state.root_lock = None

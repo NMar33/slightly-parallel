@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -43,6 +44,36 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # A rebuild over this is named slow in the log (logbook.py has the request bar).
 SLOW_REBUILD_MS = 2000
+#: The warm build (ViewStore.warm) hands the interpreter to the request
+#: threads this often (Python's default is 5 ms) …
+WARM_SWITCH_INTERVAL_S = 0.0005
+#: … and rests after each chat this many times as long as its parse took …
+WARM_REST_RATIO = 3.0
+#: … at most this long.
+WARM_REST_MAX_S = 1.0
+# The switch interval is the process's: warm builds may overlap (a folder
+# switch while the old store's warm build runs). The first one in sets the
+# short interval and keeps the default; the last one out restores it.
+_GENTLE_LOCK = threading.Lock()
+_gentle_runs = 0
+_gentle_default = 0.0
+
+
+def _gentle_enter() -> None:
+    global _gentle_runs, _gentle_default
+    with _GENTLE_LOCK:
+        if _gentle_runs == 0:
+            _gentle_default = sys.getswitchinterval()
+            sys.setswitchinterval(WARM_SWITCH_INTERVAL_S)
+        _gentle_runs += 1
+
+
+def _gentle_leave() -> None:
+    global _gentle_runs
+    with _GENTLE_LOCK:
+        _gentle_runs -= 1
+        if _gentle_runs == 0:
+            sys.setswitchinterval(_gentle_default)
 # A project move may update any of these alongside the task and its history.
 _TASK_LEDGERS = tuple(entry for entry in LEDGERS if entry[1] in {
     "task_events.csv", "task_notes.csv", "task_evidence.csv", "story_requests.csv",
@@ -547,8 +578,15 @@ class ViewStore:
         # not move: set by warm() after a catalogue was loaded from disk,
         # whose tables came without the parse behind them.
         self._rederive = False
+        # The build under way is the warm build: it rests between chats (warm()).
+        self._gentle = False
+        self._building_for = 0
+        self._warm_wake = threading.Event()
         # The catalogue version a start loaded from disk; None: built.
         self.loaded_version: int | None = None
+        # Set by the server when it lets this store go (a stop, another data
+        # folder): a warm build not yet begun, and what waits for it, is skipped.
+        self.closed = False
         if build:
             self.rebuild()
 
@@ -894,6 +932,8 @@ class ViewStore:
         with self._build_cv:
             self._requested += 1
             want = self._requested
+            if self._building:
+                self._warm_wake.set()   # a build waits: a warm build resting ends its rest
             if not partial_ok:
                 self._full_wanted = True
             if self._building:
@@ -905,6 +945,7 @@ class ViewStore:
             while True:
                 with self._build_cv:
                     target = self._requested
+                    self._building_for = target
                     full, self._full_wanted = self._full_wanted, False
                 with self.source_files_lock:
                     self._next_build_full = full
@@ -1365,12 +1406,110 @@ class ViewStore:
             self._build_done_at = time.monotonic()
             self._build_cv.notify_all()
 
+    def chat_entries(self) -> dict[str, list[Any]] | None:
+        """Each signed chat file behind the published chat tables — {key:
+        [project, agent, file name, path, mtime, size]} — or None when the
+        last walk's entries are not the ones the published tables were built
+        from (a build under way). Read under the view lock (the disk
+        catalogue writes it beside each version)."""
+        entries = dict(self._sig_entries)
+        published = self._chats_sig
+        if published is None:
+            return None
+        if (tuple(entry for _, entry in sorted(entries.values())), published[1]) != published:
+            return None
+        return {key: [*meta, *entry] for key, (meta, entry) in entries.items()}
+
+    def splice_chats(self, folders: set[Path]) -> int:
+        """After a load from disk whose version predates these chats' files:
+        parse only them and replace their rows in the chat tables, in one
+        transaction (each row of those tables belongs to one chat). Their new
+        prompt prints are clustered among themselves only, until the warm
+        build clusters every print again. Returns the chats spliced; raises
+        when a folder has no chat in the agents list (a new chat: the caller
+        builds in full)."""
+        agents = self._published.agents or []
+        subset = [a for a in agents
+                  if (p := given_path(a.get("_chat_path"))) is not None and p.parent in folders]
+        found = {given_path(a.get("_chat_path")).parent for a in subset}  # type: ignore[union-attr]
+        if found != folders:
+            raise ValueError(f"{len(folders - found)} moved chat folder(s) have no chat")
+        derived = self._derive(subset)
+        self._turn_clusters = None      # the subset's clusters are not the whole one
+        ids = sorted({str(a.get("agent_id") or "") for a in subset})
+        con = self._con.cursor()
+        try:
+            self._chat_layout = None
+            self._materialize_sessions(con, derived)
+            with request_profile.view_lock(self._lock):
+                publication = replace(self._published, revision=self._published.revision + 1)
+                marks = ", ".join("?" for _ in ids)
+                self._con.execute("BEGIN TRANSACTION")
+                try:
+                    # The labels of these chats' prints before: a print the
+                    # version held keeps its group (the subset's own
+                    # clustering knows only the moved chats).
+                    self._con.execute(
+                        "CREATE OR REPLACE TEMP TABLE _sp_splice_old AS SELECT agent_id, at_ts, print, cluster "
+                        f"FROM turn_prints WHERE agent_id IN ({marks})", ids)
+                    for table in self._DERIVED_TABLES:
+                        self._con.execute(f"DELETE FROM {table} WHERE agent_id IN ({marks})", ids)
+                        self._con.execute(f"INSERT INTO {table} SELECT * FROM {table}__n")
+                    self._con.execute(
+                        "UPDATE turn_prints AS t SET cluster = o.cluster FROM _sp_splice_old AS o "
+                        "WHERE t.agent_id = o.agent_id AND t.at_ts = o.at_ts AND t.print = o.print")
+                    # A new print the same as one elsewhere joins that one's group.
+                    self._con.execute(
+                        "UPDATE turn_prints AS t SET cluster = e.cluster FROM "
+                        f"(SELECT print, min(cluster) AS cluster FROM turn_prints WHERE agent_id NOT IN ({marks}) "
+                        "AND cluster <> '' GROUP BY print) AS e "
+                        f"WHERE t.print = e.print AND t.agent_id IN ({marks}) AND NOT EXISTS "
+                        "(SELECT 1 FROM _sp_splice_old o WHERE o.agent_id = t.agent_id AND o.at_ts = t.at_ts "
+                        "AND o.print = t.print)", [*ids, *ids])
+                    self._con.execute("DROP TABLE _sp_splice_old")
+                    self._con.execute("UPDATE _sp_publication SET revision = ?", (publication.revision,))
+                    self._publishing = publication
+                    self._con.execute("COMMIT")
+                    self._published = publication
+                except BaseException:
+                    self._con.execute("ROLLBACK")
+                    raise
+                finally:
+                    self._publishing = None
+        finally:
+            for table in self._DERIVED_TABLES:
+                con.execute(f"DROP TABLE IF EXISTS {table}__n")
+            con.close()
+            self._chat_layout = None
+            self._staged_layout = None
+        return len(subset)
+
     def warm(self) -> None:
         """After a load from disk: parse every chat once, as a full build
         does, so later builds read only what moved; its tables equal the
-        loaded ones over the same files."""
+        loaded ones over the same files.
+
+        Gently: it parses beside the server's requests in one interpreter,
+        and its pure-Python parse held the interpreter lock long enough to
+        make pages ~4x slower for ~35 s after a start (8 Dec, his data). So
+        the interpreter hands over more often while it runs
+        (WARM_SWITCH_INTERVAL_S), and it rests after each chat as long as
+        that chat's parse took (WARM_REST_RATIO). It takes longer; nothing
+        waits for it."""
         self._rederive = True
-        self.rebuild()
+        self._gentle = True
+        self._warm_wake.clear()
+        _gentle_enter()
+        try:
+            self.rebuild()
+        finally:
+            self._gentle = False
+            _gentle_leave()
+
+    def _rest(self, seconds: float) -> None:
+        """The warm build's rest after a chat; a build asked for meanwhile
+        ends it at once (rebuild() sets _warm_wake)."""
+        self._warm_wake.wait(seconds)
 
     def _derive(self, agents: list[dict[str, Any]]) -> dict[str, Any]:
         """Everything the chat logs say, parsed once: ``_blocks`` (each chat
@@ -1431,7 +1570,13 @@ class ViewStore:
             sig = (st.st_mtime_ns, st.st_size, gap, project, agent_id, turntimes.signature(chat_path.parent))
             hit = self._chat_cache.get(key)
             if hit is None or hit[0] != sig:
+                parsed_at = time.perf_counter()
                 hit = (sig, derive_sessions([(project, agent_id, chat_path)], gap_minutes=gap))
+                if self._gentle and self._requested == self._building_for:
+                    # The warm build gives the interpreter back to the
+                    # requests after each chat — only while no build waits
+                    # behind it (a turn must not wait for its rests).
+                    self._rest(min(WARM_REST_MAX_S, (time.perf_counter() - parsed_at) * WARM_REST_RATIO))
             kept[key] = hit
             blocks.append((key, hit, muted.get(agent_id, 0)))
             rows.extend(hit[1])

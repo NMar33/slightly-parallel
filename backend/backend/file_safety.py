@@ -267,7 +267,8 @@ def edit_json(path: PathLike, change: Any, *, default: Any = None) -> Any:
     document with everything else dropped.
 
     This is the one cycle: the lock beside the file, ``safe_read_json``'s
-    retry, the caller's change, and an atomic write. ``change(data)`` may
+    retry, the caller's change, and an atomic write — skipped when the file
+    was read whole and the change left it equal. ``change(data)`` may
     mutate ``data`` in place and return ``None``, or return the document to
     write instead. Returns what was written.
 
@@ -291,12 +292,18 @@ def edit_json(path: PathLike, change: Any, *, default: Any = None) -> Any:
         if data is not None and not isinstance(data, type(base)):
             _set_aside(p)
             data = None
+        # What was on disk, to leave the file alone when the change changed
+        # nothing (tk_b78bc843): terminal attaches, settings saves and prefs
+        # rewrote their file, with an fsync, on every call.
+        read = copy.deepcopy(data) if data is not None else None
         if data is None:
             data = copy.deepcopy(base)
         out = change(data)
         if out is None:
             out = data
-        atomic_write_json(p, out)
+        # Compared as written: 1 == True and 1 == 1.0 in Python, not on disk.
+        if read is None or json.dumps(out, ensure_ascii=False) != json.dumps(read, ensure_ascii=False):
+            atomic_write_json(p, out)
     return out
 
 

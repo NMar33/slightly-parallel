@@ -16,7 +16,7 @@ from typing import Any, Callable
 import psutil
 
 from . import termlib
-from .file_safety import atomic_write
+from .file_safety import atomic_write, replace_file
 
 HANDOFF_TIMEOUT_SECONDS = 2.0
 HANDOFF_POLL_SECONDS = 0.02
@@ -200,8 +200,8 @@ def transfer(folder: Path, token: str, operation: str, text: str,
                 if time.monotonic() >= deadline:
                     return False
                 if publish is None:
-                    os.replace(pending_grant, grant)
-                elif not publish(lambda: os.replace(pending_grant, grant)):
+                    replace_file(pending_grant, grant)
+                elif not publish(lambda: replace_file(pending_grant, grant)):
                     return False
                 while time.monotonic() < deadline:
                     result = load(prepared)
