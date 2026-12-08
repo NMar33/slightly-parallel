@@ -117,6 +117,8 @@ def _fsync(path: Path) -> None:
 _CLOSING = threading.Event()
 _WRITERS: weakref.WeakSet[DiskCatalogue] = weakref.WeakSet()
 _WARMING: set[threading.Thread] = set()
+#: How long after a load from disk the warm build waits.
+WARM_DELAY_S = 10.0
 #: The longest the exit waits for a write or a warm build under way.
 EXIT_WAIT_S = 120.0
 
@@ -132,11 +134,21 @@ def _at_exit() -> None:
 atexit.register(_at_exit)
 
 
+
+
+def _warm_delay() -> bool:
+    """Wait out WARM_DELAY_S; True when the process is closing meanwhile."""
+    return _CLOSING.wait(WARM_DELAY_S)
+
+
 def warm_in_background(store: Any) -> threading.Thread:
     """store.warm() on a daemon thread the exit waits for."""
     def run() -> None:
         try:
-            if not _CLOSING.is_set():
+            # The start's own work first (the first answers, the backfills):
+            # the warm build parses every chat and would share the processor
+            # with it; it serves nobody until a chat moves.
+            if not _warm_delay() and not getattr(store, "closed", False):
                 store.warm()
         finally:
             _WARMING.discard(thread)
@@ -144,6 +156,42 @@ def warm_in_background(store: Any) -> threading.Thread:
     _WARMING.add(thread)
     thread.start()
     return thread
+
+
+#: At a clean stop, the longest the build of what moved may take before the
+#: last version is written. sp.py's stop (cmd_down) waits 10 s after SIGTERM,
+#: then kills the group: this wait and the last write must end before that.
+#: (Windows: sp.py stops with taskkill /F, so no stop work runs there; the
+#: next start builds when files moved.)
+STOP_BUILD_S = 6.0
+
+
+def catch_up(store: Any) -> bool:
+    """Before a clean stop's last version: build what moved since the last
+    build (the start's backfills, a write the watcher had not built yet), so
+    the version matches the files and the next start loads it. Waits at
+    most STOP_BUILD_S; a build still running then goes on (the exit waits
+    for it) and the version written is the older one, which the next start
+    refuses and builds — as before. True when the build was in."""
+    if _CLOSING.is_set():
+        return False
+
+    def run() -> None:
+        try:
+            store.rebuild()
+        except Exception:  # noqa: BLE001 — a stop goes on; the next start builds
+            log.exception("build before the last catalogue version failed")
+        finally:
+            _WARMING.discard(thread)
+    thread = threading.Thread(target=run, name="sp-catalogue-stop-build", daemon=True)
+    _WARMING.add(thread)
+    thread.start()
+    thread.join(STOP_BUILD_S)
+    if thread.is_alive():
+        log.info("catalogue: the build before the stop took over %.0f s; the last version is the older one",
+                 STOP_BUILD_S)
+        return False
+    return True
 
 
 _CODE: str | None = None
@@ -299,6 +347,8 @@ class DiskCatalogue:
             with request_profile.view_lock(store._lock):
                 sigs = {name: _sig_hash(sig) for name, sig in store._sigs.items()}
                 view_errors = {name: list(errs) for name, errs in store._view_errors.items() if errs}
+                chats = store.chat_entries()
+                gap = store._chats_sig[1] if store._chats_sig is not None else None
                 published = store._published
                 cur.execute("BEGIN TRANSACTION")
                 cur.execute("SELECT revision FROM _sp_publication").fetchall()
@@ -317,6 +367,9 @@ class DiskCatalogue:
                 "code": code_fingerprint(),
                 "revision": published.revision, "stamps": dict(published.stamps),
                 "errors": list(published.errors),
+                # Each chat file behind the chat tables: a start re-parses
+                # only the chats whose files moved since (load).
+                "chats": chats, "gap": gap,
                 "tables": {}, "rows": {}, "sizes": {}, "sigs": {}, "view_errors": {},
             }
             linked = written = 0
@@ -417,16 +470,42 @@ def _usable(manifest: Any, version: Path) -> str:
     return ""
 
 
+def _moved_chats(manifest: dict[str, Any], store: Any, chats_sig: tuple) -> set[Path] | None:
+    """The chat folders whose signed files moved since the version, or None
+    when that cannot be told or a chat came or went (a full build)."""
+    old = manifest.get("chats")
+    if not isinstance(old, dict) or manifest.get("gap") != chats_sig[1]:
+        return None
+    new = {key: [*meta, *entry] for key, (meta, entry) in store._sig_entries.items()}
+
+    def folders(entries: dict[str, Any]) -> set[str]:
+        return {os.path.dirname(str(e[3])) for e in entries.values()}
+
+    if folders(old) != folders(new):
+        return None
+    return {Path(os.path.dirname(str((new.get(k) or old.get(k))[3])))
+            for k in set(old) | set(new) if old.get(k) != new.get(k)}
+
+
+#: A table whose files moved since the version: the start's build restages it.
+_MOVED = ("moved since the catalogue version",)
+
+
 def load(store: Any) -> bool:
-    """Publish the pointed version as the store's first catalogue, when the
-    files have not moved since it was written: True when loaded; False (and
-    the store untouched) when the caller must build as before.
+    """Publish the pointed version as the store's first catalogue: True when
+    loaded; False (and the store untouched) when the caller must build as
+    before.
 
     The check is the store's own: each table's signature (the stat of the
-    files it is built from) as a build would record it now must equal the
-    one the version was written under, for every table and no other. A
-    version this code cannot read, a file of another size, or anything
-    moved means a build; the reason is logged once."""
+    files it is built from) as a build would record it now, against the one
+    the version was written under. When every one is equal the version is
+    published as it is. When only chats moved (a turn, a meta, its turn
+    times — the hooks write while the server is away), the version is
+    published, those chats alone are parsed again and their rows replaced
+    (splice_chats), and a table over CSV files that moved is built again
+    (milliseconds): all before the first answer. A chat that came or went,
+    the gap setting moved, a version this code cannot read or a file of
+    another size means a build; the reason is logged once."""
     t0 = time.perf_counter()
     root = Path(store.data_root)
     number = pointed(root)
@@ -441,26 +520,51 @@ def load(store: Any) -> bool:
     if why := _usable(manifest, version):
         log.info("catalogue on disk not loaded: %s", why)
         return False
+    spliced = 0
     try:
         projects = store._discover_projects()
         sigs, chats_sig = store.source_sigs(projects)
         now = {name: _sig_hash(sig) for name, sig in sigs.items()}
         stored = manifest["sigs"]
-        if set(manifest["tables"]) != set(now) or now != stored:
-            moved = sorted(n for n in set(now) | set(stored) if now.get(n) != stored.get(n))
-            log.info("catalogue on disk not loaded: moved since version %d: %s", number,
-                     ", ".join(moved[:8]) + (" …" if len(moved) > 8 else ""))
+        moved = {n for n in set(now) | set(stored) if now.get(n) != stored.get(n)}
+        derived = set(store._DERIVED_TABLES)
+        chats: set[Path] = set()
+        if set(manifest["tables"]) != set(now):
+            why = "tables of another set"
+        elif moved & derived and (found := _moved_chats(manifest, store, chats_sig)) is None:
+            why = "a chat came or went, or the gap setting moved"
+        else:
+            why = ""
+            chats = found if moved & derived else set()
+        if why:
+            log.info("catalogue on disk not loaded: %s since version %d (%s)", why, number,
+                     ", ".join(sorted(moved)[:8]) + (" …" if len(moved) > 8 else ""))
             return False
         stamps = store._collect_stamps(projects)
         agents = store._load_agents(projects)
+        if not chats <= {Path(str(a["_chat_path"])).parent for a in agents if a.get("_chat_path")}:
+            log.info("catalogue on disk not loaded: a moved chat folder has no chat")
+            return False
         store.publish_loaded(
             {name: version / str(file) for name, file in manifest["tables"].items()},
-            sigs, chats_sig, projects, agents, stamps,
+            {name: (_MOVED if name in moved - derived else sig) for name, sig in sigs.items()},
+            chats_sig, projects, agents, stamps,
             list(manifest.get("errors") or []), dict(manifest.get("view_errors") or {}))
     except Exception:  # noqa: BLE001 — the files stay the truth: build instead
         log.exception("catalogue on disk not loaded")
         return False
+    try:
+        if chats:
+            spliced = store.splice_chats(chats)
+        if moved - derived:
+            store.rebuild()             # the CSV tables that moved: milliseconds
+    except Exception:  # noqa: BLE001 — published already: build every chat again, before the first answer
+        log.exception("catalogue on disk: the moved chats could not be spliced — building in full")
+        store._chats_sig = None
+        store.rebuild()
     store.loaded_version = number
     log.info("catalogue loaded from disk", extra={
-        "ms": int((time.perf_counter() - t0) * 1000), "profile": {"version": number, "tables": len(sigs)}})
+        "ms": int((time.perf_counter() - t0) * 1000),
+        "profile": {"version": number, "tables": len(sigs), "chats_spliced": spliced,
+                    "tables_rebuilt": len(moved - derived)}})
     return True
