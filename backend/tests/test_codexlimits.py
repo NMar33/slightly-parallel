@@ -447,9 +447,9 @@ def test_find_program_finds_agents_under_nvm_and_local_bin_outside_path(
     _make_exe(tmp_path / ".local" / "bin", "agy")
     for name in ("claude", "codex", "opencode"):
         found = codexlimits.find_program(name)
-        assert "v24.15.0" in found and Path(found).stem == name
+        assert "v24.15.0" in found and Path(found).stem.lower() == name
     found_agy = codexlimits.find_program("agy")
-    assert ".local" in found_agy and Path(found_agy).stem == "agy"
+    assert ".local" in found_agy and Path(found_agy).stem.lower() == "agy"
 
 
 def test_antigravity_resume_start_and_running_refs(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -531,11 +531,13 @@ def test_start_restored_resolves_nvm_and_local_agents_with_path(
         status, reason = termlib._start_restored(tmp_path, "t12345678", ["new-session"], command, agent_id)
         assert (status, reason) == ("restored", "")
         assert seen["tool"] == expected_tool
-        assert seen["argv"][0] == str(expected_exe)
+        assert os.path.normcase(seen["argv"][0]) == os.path.normcase(str(expected_exe))
         tmux_args = list(seen["tmux"])
         env_idx = tmux_args.index("/usr/bin/env")
-        assert tmux_args[env_idx + 1].startswith(f"PATH={expected_exe.parent}{os.pathsep}")
-        assert tmux_args[env_idx + 2] == str(expected_exe)
+        assert os.path.normcase(tmux_args[env_idx + 1]).startswith(
+            os.path.normcase(f"PATH={expected_exe.parent}{os.pathsep}")
+        )
+        assert os.path.normcase(tmux_args[env_idx + 2]) == os.path.normcase(str(expected_exe))
 
     # Empty PATH must not gain a trailing pathsep (which means "." in POSIX PATH).
     monkeypatch.setenv("PATH", "")
@@ -544,7 +546,7 @@ def test_start_restored_resolves_nvm_and_local_agents_with_path(
     assert (status, reason) == ("restored", "")
     tmux_args = list(seen["tmux"])
     env_idx = tmux_args.index("/usr/bin/env")
-    assert tmux_args[env_idx + 1] == f"PATH={exes['agy'].parent}"
+    assert os.path.normcase(tmux_args[env_idx + 1]) == os.path.normcase(f"PATH={exes['agy'].parent}")
 
     # Missing executable raises a clear TmuxError naming the agent.
     exes["agy"].unlink()
