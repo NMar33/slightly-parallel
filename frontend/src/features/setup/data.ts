@@ -8,9 +8,9 @@ import { getJson, postJson } from '../../lib/getJson'
 import type { ExampleState } from '../example/example'
 
 /** The tools Setup can wire a project to. */
-export type ToolKey = 'claude' | 'codex' | 'opencode' | 'cursor'
-export const TOOL_KEYS: ToolKey[] = ['claude', 'codex', 'opencode', 'cursor']
-export const TOOL_NAMES: Record<ToolKey, string> = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', cursor: 'Cursor' }
+export type ToolKey = 'claude' | 'codex' | 'opencode' | 'cursor' | 'antigravity'
+export const TOOL_KEYS: ToolKey[] = ['claude', 'codex', 'opencode', 'cursor', 'antigravity']
+export const TOOL_NAMES: Record<ToolKey, string> = { claude: 'Claude Code', codex: 'Codex', opencode: 'OpenCode', cursor: 'Cursor', antigravity: 'Antigravity CLI / IDE' }
 
 export interface ComputerState {
   autostart: { on: boolean; paths: string[] }

@@ -2346,6 +2346,8 @@ breadcrumbs per working directory, so local tools stamp `agent_id` and
 `project`, `session_id`, `age_min`, and the chat's projects: `home` (where a
 write that names no project goes), `members`, `level` (task rights, 1–3).
 
+The Antigravity CLI / IDE adapter sends `tool=antigravity` and its process ancestry. A call without an identifiable chat in the configured workspace returns 409.
+
 Agents write in their member projects only (tk_d1d25a4d step 3). Every agent
 write, through the MCP or over HTTP with `agents.mcp_only` off, is checked at
 the gate: a body's `project` and every code in `projects` must be one of the

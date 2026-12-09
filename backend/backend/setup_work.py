@@ -12,10 +12,11 @@ from string import Template
 # These names are the files Setup installs in a project. A name alone is
 # insufficient: users can write their own instructions and tool settings.
 _MCP_FILES = {(".mcp.json",): "mcpServers", (".cursor", "mcp.json"): "mcpServers",
+              (".agents", "mcp_config.json"): "mcpServers",
               ("opencode.json",): "mcp"}
 _HOOK_FILES = {(".claude", "settings.local.json"): "claude-code-capture.py",
                (".codex", "hooks.json"): "claude-code-capture.py",
-               (".cursor", "hooks.json"): "cursor-capture.py"}
+               (".cursor", "hooks.json"): "cursor-capture.py", (".agents", "hooks.json"): "antigravity_capture.py"}
 _PLUGIN = (".opencode", "plugin", "slightly-parallel.js")
 BRIDGE_LINE = "@AGENTS.md"
 BRIDGE_CREATED_MARK = "<!-- slightly-parallel: Setup created this CLAUDE.md and added the next line -->"
@@ -62,7 +63,7 @@ def is_setup_artifact(root: Path, relative: str) -> bool:
     if not isinstance(obj, dict):
         return False
     if mcp_key:
-        return _mcp_settings(obj, mcp_key)
+        return _mcp_settings(obj, mcp_key, root if suffix == (".agents", "mcp_config.json") else None)
     return bool(hook and _hook_settings(obj, hook, suffix[0]))
 
 
@@ -97,16 +98,22 @@ def _installed_agents(content: str) -> bool:
     return re.fullmatch("".join(parts), content[len(begin):-len(end)]) is not None
 
 
-def _mcp_settings(obj: dict, key: str) -> bool:
+def _mcp_settings(obj: dict, key: str, workspace: Path | None = None) -> bool:
     open_code = key == "mcp"
     servers = obj.get(key)
     if not isinstance(servers, dict) or set(servers) != {"slightly-parallel"}:
         return False
     server = servers["slightly-parallel"]
     keys = {"type", "command", "environment", "enabled"} if open_code else {"command", "args", "env"}
+    if workspace is not None:
+        keys.add("cwd")
+        if not isinstance(server, dict) or server.get("cwd") != str(workspace):
+            return False
     if not isinstance(server, dict) or server.keys() != keys:
         return False
     env = server.get("environment" if open_code else "env")
+    if workspace is not None and isinstance(env, dict) and env.get("SP_MCP_TOOL") == "antigravity":
+        env = {k: v for k, v in env.items() if k != "SP_MCP_TOOL"}
     if not isinstance(env, dict) or env.keys() != {"SP_API", "PYTHONPATH", "PYTHONUTF8"}:
         return False
     path = str(env.get("PYTHONPATH", "")).replace("\\", "/")
@@ -147,6 +154,9 @@ def _script_args(command: object, script: str) -> list[str]:
 def _hook_entry(entry: object, script: str, tool: str, event: str) -> bool:
     if not isinstance(entry, dict):
         return False
+    if tool == ".agents":
+        args = _script_args(entry.get("command"), script)
+        return entry.keys() == {"command", "type"} and entry["type"] == "command" and len(args) == 4 and args[::2] == ["--data-root", "--project"]
     if tool == ".cursor":
         args = _script_args(entry.get("command"), script)
         return entry.keys() == {"command"} and len(args) == 4 and args[::2] == ["--data-root", "--project"]
@@ -184,7 +194,9 @@ def _hook_settings(obj: dict, script: str, tool: str) -> bool:
             args = _script_args(status["command"], "statusline.py")
             if len(args) != 4 or args[::2] != ["--data-root", "--then-key"]:
                 return False
-    hooks = obj.get("hooks")
+    if tool == ".agents":
+        events, keys = {"SessionStart", "PreInvocation", "Stop"}, {"slightly-parallel"}
+    hooks = obj.get("slightly-parallel" if tool == ".agents" else "hooks")
     if obj.keys() != keys or not isinstance(hooks, dict) or not hooks or hooks.keys() - events:
         return False
     return all(isinstance(entries, list) and len(entries) == 1 and _hook_entry(entries[0], script, tool, event)

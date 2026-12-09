@@ -203,7 +203,7 @@ def _raw_breadcrumb_path(data_root: Path, cwd: str) -> Path:
 OWN_TOOL_DEPTH = 1
 
 
-def _crumb_by_process(folder: Path, pids: str, everywhere: bool = False) -> tuple[dict | None, str]:
+def _crumb_by_process(folder: Path, pids: str, everywhere: bool = False, antigravity: bool = False) -> tuple[dict | None, str]:
     """The chat in this folder that shares a parent process with the client,
     and how sure that is: ``process`` when the shared process is near both
     (the chat's own tool), ``shared-parent`` when it is only a common
@@ -231,6 +231,8 @@ def _crumb_by_process(folder: Path, pids: str, everywhere: bool = False) -> tupl
     for file in folder.glob("*/*.json" if everywhere else "*.json"):
         try:
             crumb = json.loads(file.read_text(encoding="utf-8"))
+            if antigravity and not str(crumb.get("agent_id", "")).startswith("ag-"):
+                continue
             theirs = [int(p) for p in crumb.get("pids") or []]
         except (OSError, ValueError, TypeError):
             continue
@@ -249,14 +251,14 @@ def _crumb_by_process(folder: Path, pids: str, everywhere: bool = False) -> tupl
     if best is None:
         return None, ""
     agent = str(best[1].get("agent_id") or "")
-    if agent.startswith("codex-"):
+    if antigravity or agent.startswith("codex-"):
         # Codex's shared app-server daemon is above the hook and the MCP
         # server of every Codex chat: a process two Codex chats share names
         # neither (a Codex that sends no thread id, an MCP server started
         # before the fix).
         pid = chain[best[0][1]]
         rivals = {str(c.get("agent_id") or "") for c, theirs in matches if pid in theirs and not reused(pid, c)}
-        if len({a for a in rivals if a.startswith("codex-")}) > 1:
+        if len({a for a in rivals if antigravity or a.startswith("codex-")}) > 1:
             return None, "ambiguous"
     return best[1], "process" if best[2] else "shared-parent"
 
@@ -295,6 +297,7 @@ def whoami(
     request: Request,
     cwd: str = Query(..., description="the client's working directory"),
     pids: str = Query("", description="the client's parent processes, nearest first"),
+    tool: str = Query("", description="the capture adapter of a project-scoped MCP server"),
     thread: str = Query("", description="the Codex thread the call came from (its _meta)"),
     store: ViewStore = Depends(get_store),
 ) -> dict:
@@ -332,6 +335,12 @@ def whoami(
                 "chat (its first message not recorded yet, or capture not set up here). "
                 "Tell the user, and write nothing as an agent."))
         return _with_membership(store, _identity(crumb, "thread"))
+    if tool == "antigravity":
+        folder = breadcrumb_path(store.data_root, cwd).with_suffix("")
+        crumb, source = _crumb_by_process(folder, pids, antigravity=True)
+        if not crumb:
+            raise HTTPException(status_code=409, detail="Cannot identify one Antigravity chat for this MCP call.")
+        return _with_membership(store, _identity(crumb, source))
     crumb, source = None, ""
     for path in dict.fromkeys((breadcrumb_path(store.data_root, cwd), _raw_breadcrumb_path(store.data_root, cwd))):
         crumb, source = _crumb_by_process(path.with_suffix(""), pids)

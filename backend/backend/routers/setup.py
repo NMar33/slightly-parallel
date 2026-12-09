@@ -46,7 +46,7 @@ from ..hookshared import (
 )
 from ..integration_text import (
     BEGIN_MARK, BRIDGE_LINE, CLAUDE_EVENTS, CODEX_EVENTS, END_MARK, MCP_SERVER, _CODEX_MCP_RE, _TOML_TABLE_RE, _drop_json_key,
-    _insert_top_level, _marks_in, _ours, _remove_cursor_hooks,
+    antigravity_hooks, _insert_top_level, _marks_in, _ours, _remove_cursor_hooks,
     _remove_hooks, _upsert_block, _upsert_bridge, _upsert_codex_mcp, _upsert_cursor_hooks,
     _upsert_hooks, _upsert_json_key, _remove_statusline, _upsert_statusline, our_hook_command,
     remove_bridge, remove_shared_agents, shared_instructions, statusline_key_of, upsert_shared_agents,
@@ -407,7 +407,7 @@ def ensure_statuslines(data_root: Path) -> list[str]:
 _CURSOR_SCRIPT = _REPO_ROOT / "scripts" / "hooks" / "cursor-capture.py"
 
 
-def _cursor_hook_command(project_code: str, data_root: Path) -> str:
+def _cursor_hook_command(project_code: str, data_root: Path, *, script: Path = _CURSOR_SCRIPT) -> str:
     """The Cursor hook line: its own adapter, which answers the JSON Cursor
     reads on stdout. The same ``|| exit 0`` tail as the other hooks: Cursor
     reads exit 2 as "block", and a moved repository must never block a prompt."""
@@ -419,10 +419,10 @@ def _cursor_hook_command(project_code: str, data_root: Path) -> str:
 
         python = _venv_python()
         interpreter = quoted(python) if python.exists() else "py -3"
-        return (f'& {interpreter} {quoted(_CURSOR_SCRIPT)} '
+        return (f'& {interpreter} {quoted(script)} '
                 f'--data-root {quoted(data_root)} --project {project_code}; exit 0')
     return (
-        f'{_hook_python()} {_q(_CURSOR_SCRIPT)} '
+        f'{_hook_python()} {_q(script)} '
         f'--data-root {_q(data_root)} --project {project_code} || exit 0'
     )
 
@@ -483,6 +483,7 @@ def tools_installed(home: Path | None = None) -> dict[str, bool]:
         # Not ~/.codex itself: Setup writes the MCP server there for everyone.
         "codex": (("codex",), (".codex/sessions", ".codex/auth.json")),
         "opencode": (("opencode",), (".config/opencode", ".local/share/opencode")),
+        "antigravity": (("agy", "antigravity"), (".gemini/antigravity-cli", ".gemini/antigravity-ide")),
         "cursor": (("cursor", "cursor-agent"), (".cursor",)),
     }
     return {
@@ -646,6 +647,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     side_drop: Path | None = None
     write_opencode = bool(body.get("write_opencode_plugin", False))
     write_codex = bool(body.get("write_codex_hooks", False))
+    write_antigravity = bool(body.get("write_antigravity_hooks", False))
     write_cursor = bool(body.get("write_cursor_hooks", False))
     write_mcp = bool(body.get("write_mcp", True))
     # A damaged global config blocks Codex re-wiring before project files
@@ -775,6 +777,23 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             result["notice"] = "Legacy Codex notify is still configured globally. Project hooks capture this folder when available."
         results.append(result)
 
+    if write_antigravity:
+        directory = project_dir / ".agents"
+        if directory.is_symlink() or any((directory / name).is_symlink() for name in ("hooks.json", "mcp_config.json")):
+            raise HTTPException(status_code=422, detail="Antigravity project settings must be local files")
+        hooks_path = directory / "hooks.json"
+        command = _cursor_hook_command(project_code, request.app.state.settings.data_root,
+                                       script=_CURSOR_SCRIPT.with_name("antigravity_capture.py"))
+        try:
+            existing = hooks_path.read_text(encoding="utf-8") if hooks_path.exists() else ""
+            new_text, action = antigravity_hooks(existing, command)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"cannot update {hooks_path}: {exc}")
+        if not dry_run and action != "unchanged":
+            hooks_path.parent.mkdir(parents=True, exist_ok=True)
+            write_in_place(hooks_path, new_text)
+        results.append({"file": str(hooks_path), "action": action, "content": new_text})
+
     if write_cursor:
         # Cursor hooks: per project, three events in Cursor's own shape.
         cursor_path = project_dir / ".cursor" / "hooks.json"
@@ -829,6 +848,9 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         # (POST /api/setup/codex).
         entry = mcp_server_entry(_api_url(request))
         results.append(_write_mcp_file(project_dir / ".mcp.json", "mcpServers", entry, dry_run=dry_run))
+        if write_antigravity:
+            ag_entry = {**entry, "cwd": str(project_dir), "env": {**entry["env"], "SP_MCP_TOOL": "antigravity"}}
+            results.append(_write_mcp_file(project_dir / ".agents" / "mcp_config.json", "mcpServers", ag_entry, dry_run=dry_run))
         if write_cursor:
             results.append(_write_mcp_file(project_dir / ".cursor" / "mcp.json", "mcpServers", entry, dry_run=dry_run))
         if write_opencode:
@@ -965,11 +987,16 @@ def _forget(body: dict, store: ViewStore) -> dict:
     hooks_action = "unchanged"
     for rel in _HOOK_FILES:
         hooks_path = Path(path) / rel
+        if rel.parts[0] == ".agents" and (hooks_path.is_symlink() or hooks_path.parent.is_symlink()):
+            continue
         remove = _remove_cursor_hooks if rel.parts[0] == ".cursor" else _remove_hooks
         try:
             if hooks_path.exists():
                 text = hooks_path.read_text(encoding="utf-8")
-                new_text, action = remove(text)
+                if rel.parts[0] == ".agents":
+                    new_text, action = antigravity_hooks(text, None)
+                else:
+                    new_text, action = remove(text)
                 side: Path | None = None
                 if rel.parts[0] == ".claude":
                     # Our status line goes too; the one it wrapped comes back.
@@ -982,7 +1009,7 @@ def _forget(body: dict, store: ViewStore) -> dict:
                     _rmdir_if_empty(hooks_path.parent)
                 if side is not None:
                     side.unlink(missing_ok=True)
-        except (OSError, UnicodeDecodeError):
+        except (OSError, ValueError):
             hooks_action = "unreadable"
 
     # And the MCP server Setup wired in: .mcp.json for Claude Code,
@@ -992,9 +1019,12 @@ def _forget(body: dict, store: ViewStore) -> dict:
     for mcp_path, top in (
         (Path(path) / ".mcp.json", "mcpServers"),
         (Path(path) / ".cursor" / "mcp.json", "mcpServers"),
+        (Path(path) / ".agents" / "mcp_config.json", "mcpServers"),
         (Path(path) / "opencode.json", "mcp"),
     ):
         try:
+            if mcp_path.parent.name == ".agents" and (mcp_path.is_symlink() or mcp_path.parent.is_symlink()):
+                continue
             if mcp_path.exists():
                 new_text, action = _drop_json_key(mcp_path.read_text(encoding="utf-8"), top, MCP_SERVER)
                 if top == "mcp":

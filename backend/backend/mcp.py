@@ -601,7 +601,8 @@ class Translator:
         # The processes above this server: two chats in one folder are told
         # apart by the tool process each one's hook and MCP server share.
         pids = ",".join(str(p) for p in ancestors())
-        return self.api.get(f"/api/whoami?cwd={q}" + (f"&pids={pids}" if pids else ""))
+        tool = "&tool=antigravity" if os.environ.get("SP_MCP_TOOL") == "antigravity" else ""
+        return self.api.get(f"/api/whoami?cwd={q}{tool}" + (f"&pids={pids}" if pids else ""))
 
     def _approval_identity(self) -> dict[str, str]:
         who = self.identity()

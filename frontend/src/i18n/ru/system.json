@@ -1020,6 +1020,7 @@
   "OpenCode plugin: records OpenCode chats": "Плагин OpenCode: записывает чаты OpenCode",
   "Codex hooks: record Codex chats": "Хуки Codex: записывать чаты Codex",
   "Codex must trust the folder": "Codex должен доверять папке",
+  "Antigravity CLI / IDE hooks: record chats": "Хуки Antigravity CLI / IDE: записывать чаты",
   "Cursor hooks: record Cursor chats": "Хуки Cursor: записывать чаты Cursor",
   "Preview": "Предпросмотр",
   "Integrate": "Подключить",

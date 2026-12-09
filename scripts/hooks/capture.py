@@ -1603,7 +1603,7 @@ class TurnCapture:
                       committed: bool | None = None, commit_calls: list | None = None,
                       turn_started: str | None = None, continuation: bool = False,
                       codex_turn_id: str | None = None, recover_session: str = "",
-                      stop_observation: dict | None = None) -> bool:
+                      stop_observation: dict | None = None, transcript_checkpoint: dict | None = None) -> bool:
         """Attach the final answer and return whether it belonged to a ping.
 
         Without a pending turn (the prompt event was skipped or lost) the
@@ -1639,7 +1639,8 @@ class TurnCapture:
             closed = self._close_turn(agent_text, close_if_missing=close_if_missing,
                                       continuation=continuation, codex_turn_id=codex_turn_id,
                                       transcript=transcript, recover_session=recover_session,
-                                      touched_work=bool(touched), stop_observation=stop_observation)
+                                      touched_work=bool(touched), stop_observation=stop_observation,
+                                      transcript_checkpoint=transcript_checkpoint)
             if closed is None:
                 return False
             # The stamps read a transcript and ask git — seconds, on a long chat
@@ -1694,7 +1695,7 @@ class TurnCapture:
     def _close_turn(self, agent_text: str, *, close_if_missing: bool,
                     continuation: bool = False, codex_turn_id: str | None = None,
                     transcript: str | None = None, recover_session: str = "", touched_work: bool = False,
-                    stop_observation: dict | None = None,
+                    stop_observation: dict | None = None, transcript_checkpoint: dict | None = None,
                     ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         """The answer into chat.md and the turn out of meta.json, under the
         lock. Answers what the stamps need, or None when nothing closed."""
@@ -1725,6 +1726,10 @@ class TurnCapture:
             if stop_observation["at"] >= previous_at:
                 meta["last_stop"] = stop_observation
                 observed = True
+        # Commit the source cursor with the Markdown boundary; a rejected
+        # or interrupted write leaves both at the last acknowledged turn.
+        if transcript_checkpoint is not None:
+            meta["transcript_pos"] = transcript_checkpoint
         turn = meta.pop("pending_turn", None)
         if turn is None:
             continued = self._continue_turn(agent_text, meta) if continuation and agent_text != REPLY_MISSING else None
