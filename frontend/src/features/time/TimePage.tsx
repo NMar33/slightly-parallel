@@ -11,6 +11,8 @@ import { useEffect, useMemo, useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Timer } from 'lucide-react'
 
+import { TabBar } from '../../components/TabBar'
+import { useTabFromHash } from '../../hooks/useTabFromHash'
 import { PageHeader } from '../../components/PageHeader'
 
 import { toast } from '../../components/primitives'
@@ -28,14 +30,19 @@ import type { Block, TimeCtx } from './parts'
 import { TIMER_GUIDE } from '../visions/guides'
 import { PageGuide } from '../visions/parts'
 import { formatDuration } from '../project/timeEntry'
+import { HealthTab } from './HealthTab'
 import { Head } from './Head'
 import { Ledger } from './Ledger'
 
-import { t, tn } from '../../i18n/scope/views'
+import { t, tc, tn } from '../../i18n/scope/views'
 const ENTRIES_KEY = ['time-entries-all'] as const
 const NO_ENTRIES: TimeEntry[] = []
 
+type TimerTab = 'time' | 'health'
+const isTimerTab = (value: string): value is TimerTab => value === 'time' || value === 'health'
+
 export function TimePage() {
+  const [tab, selectTab] = useTabFromHash(isTimerTab, 'time')
   useEffect(() => { document.title = t('Timer — Slightly Parallel') }, [])
   const qc = useQueryClient()
   const [period, setPeriod] = useState<Period>('30')
@@ -101,25 +108,34 @@ export function TimePage() {
         variant="tool"
         title={t('Timer')}
         sub={entries.data ? `${tn(m.projects.length, '{n} project', '{n} projects')} · ${t('{duration} today', { duration: formatDuration(m.todaySec) })} · ${t('{duration} this week', { duration: formatDuration(m.weekSec) })}` : undefined}
-        actions={(
+        actions={tab === 'time' && (
           <Segmented label={t('Period')} shape="pill" height={20} value={period} onChange={setPeriod}
             options={[['7', t('7 days')], ['30', t('30 days')], ['90', t('90 days')]] as const} />
         )}
       />
-      <PageGuide id="timer" guide={TIMER_GUIDE} examples={0} />
+      <TabBar tabs={[{ id: 'time', label: t('Time') }, { id: 'health', label: tc('wellbeing', 'Health') }]}
+        active={tab} onSelect={selectTab} ariaLabel={t('Timer')} />
+      <section role="tabpanel" id={`tabpanel-${tab}`} aria-labelledby={`tab-${tab}`} className="flex flex-col gap-16 min-w-0">
+        {tab === 'health' ? <HealthTab entries={entries.data?.time_entries} nowMs={nowMs}
+          timeError={entries.isError} retryTime={() => void entries.refetch()} /> : (
+          <>
+            <PageGuide id="timer" guide={TIMER_GUIDE} examples={0} />
 
-      {entries.isLoading && <LoadingSkeleton variant="row" count={6} />}
-      {entries.isError && <ErrorBanner title={t('The time entries could not be read')} onRetry={() => void entries.refetch()} hideDismiss />}
-      {entries.data && m.projects.length === 0 && (
-        <EmptyState icon={<Timer size={24} aria-hidden />} title={t('There are no projects yet.')}
-          subtitle={t('Add a project in Setup. Its timer appears here.')} />
-      )}
-      {entries.data && m.projects.length > 0 && (
-        <>
-          <Head c={c} />
-          <Ledger c={c} />
-        </>
-      )}
+            {entries.isLoading && <LoadingSkeleton variant="row" count={6} />}
+            {entries.isError && <ErrorBanner title={t('The time entries could not be read')} onRetry={() => void entries.refetch()} hideDismiss />}
+            {entries.data && m.projects.length === 0 && (
+              <EmptyState icon={<Timer size={24} aria-hidden />} title={t('There are no projects yet.')}
+                subtitle={t('Add a project in Setup. Its timer appears here.')} />
+            )}
+            {entries.data && m.projects.length > 0 && (
+              <>
+                <Head c={c} />
+                <Ledger c={c} />
+              </>
+            )}
+          </>
+        )}
+      </section>
     </div>
   )
 }

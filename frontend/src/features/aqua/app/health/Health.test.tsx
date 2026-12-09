@@ -9,7 +9,8 @@ vi.mock('../../../../lib/getJson', () => ({
 }))
 vi.mock('../../../../lib/uiPrefs', () => ({ persistPref: vi.fn((k: string, v: string) => localStorage.setItem(k, v)) }))
 
-import { HealthLayer, HealthSettings, HealthTint, HealthTitle, useHealthEdge } from '.'
+import { HealthLayer, HealthSettings, HealthTint, useHealthEdge } from '.'
+import { HealthDay, HealthTitle } from './Health'
 import { getHealth, resetHealthStore, setHealthSettings, tick } from './healthModel'
 
 const T0 = new Date(2026, 10, 18, 9, 0, 0).getTime()
@@ -36,21 +37,19 @@ describe('the window parts', () => {
     expect(screen.getByTestId('edge').textContent).toContain('color-mix')
   })
 
-  it('the suggestion and its buttons show only on hover', () => {
+  it('the day\'s health shows the suggestion and its buttons', () => {
     workTo(95)
-    const { container } = wrap(<HealthTitle folded={false} />)
-    expect(container.querySelector('[data-health-hover]')).toBeNull()
-    fireEvent.mouseEnter(container.querySelector('[data-health-label]')!.parentElement!)
+    const { container } = wrap(<HealthDay project="alpha" onSettings={() => {}} />)
     expect(container.querySelector('[data-health-suggestion="yellow"]')).not.toBeNull()
     expect(container.querySelector('[data-health-did]')).not.toBeNull()
   })
 
-  it('a click on the label opens the day card with the server\'s minutes; a break shows its window', async () => {
+  it('the day\'s health starts a break, and a break shows its window and the folded label says so', async () => {
     workTo(20)
-    const { container } = wrap(<><HealthTitle folded={false} /><HealthLayer top={30} project="alpha" /></>)
-    fireEvent.click(container.querySelector('[data-health-label]')!)
-    expect(await screen.findByText('3:10')).toBeTruthy()
-    expect(await screen.findByText('1:15')).toBeTruthy()
+    const onSettings = vi.fn()
+    const { container } = wrap(<><HealthTitle folded /><HealthDay project="alpha" onSettings={onSettings} /><HealthLayer top={30} /></>)
+    fireEvent.click(container.querySelector('[data-health-gear]')!)
+    expect(onSettings).toHaveBeenCalled()
     fireEvent.click(container.querySelector('[data-health-start]')!)
     expect(getHealth().d.away).not.toBeNull()
     expect(container.querySelector('[data-health-break]')).not.toBeNull()
@@ -62,7 +61,7 @@ describe('the window parts', () => {
   it('off: nothing is drawn', () => {
     workTo(160)
     act(() => setHealthSettings({ on: false }))
-    const { container } = wrap(<><HealthTint /><HealthTitle folded={false} /><HealthLayer top={0} project="alpha" /><Edge /></>)
+    const { container } = wrap(<><HealthTint /><HealthTitle folded /><HealthLayer top={0} /><Edge /></>)
     expect(container.querySelector('[data-health-label]')).toBeNull()
     expect(container.querySelector('[data-health-tint]')).toBeNull()
     expect(screen.getByTestId('edge').textContent).toBe('none')

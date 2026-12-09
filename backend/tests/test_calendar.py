@@ -229,3 +229,56 @@ def test_links_move_in_one_pass(client: TestClient) -> None:
     r = client.post(f"/api/milestones/{m2['id']}/tasks", json={"add": [b, a]})
     assert sorted(r.json()["milestone"]["tasks"]) == sorted([a, b])
     assert client.get("/api/milestones", params={"project": "alpha"}).json()["milestones"][0]["tasks"] == []
+
+
+def test_a_days_hours_split_by_project_sum_to_its_hours(root: Path) -> None:
+    from backend.entities import ENTITIES
+
+    (root / "projects" / "beta").mkdir(parents=True)
+    ent = ENTITIES["time_entry"]
+
+    def row(eid: str, project: str, day: str, minutes: int, share: int) -> str:
+        cells = {
+            "id": eid, "created_date": f"26{day[5:7]}-{day[8:]}", "created_time": "09:00", "project": project,
+            "agent_id": "operator", "started_at": f"{day}T09:00:00+00:00", "ended_at": f"{day}T10:00:00+00:00",
+            "paused_total_sec": "0", "duration_min": str(minutes), "share_pct": str(share),
+        }
+        return ",".join(cells.get(c, "") for c in ent.columns)
+
+    # Shares that leave fractions of a minute: each row is rounded once.
+    rows = [
+        row("tm_a0000001", "alpha", "2026-09-15", 10, 33),   # 198 s → 3 min
+        row("tm_a0000002", "alpha", "2026-09-15", 7, 50),    # 210 s → 4 min
+        row("tm_b0000001", "beta", "2026-09-15", 25, 100),   # 25 min
+        row("tm_b0000002", "beta", "2026-09-15", 1, 10),     # 6 s → 0 min
+        row("tm_b0000003", "beta", "2026-09-16", 40, 100),
+        row("tm_c0000001", "gamma", "2026-09-15", 60, 100),  # out of scope
+    ]
+    (root / ent.csv).write_text(",".join(ent.columns) + "\n" + "\n".join(rows) + "\n", encoding="utf-8")
+    with TestClient(create_app(data_root=root, watch=False)) as c:
+        c.post("/api/calendar/entries", json={"project": "alpha", "kind": "note", "date": "2026-09-20", "title": "no hours"})
+        d = c.get("/api/calendar", params={"project": "alpha,beta", "from": "2026-09-01", "to": "2026-09-30"}).json()
+        one = c.get("/api/calendar", params={"project": "alpha", "from": "2026-09-01", "to": "2026-09-30"}).json()
+    days = d["days"]
+    assert days["2026-09-15"]["hours_by_project"] == {"alpha": 7, "beta": 25}
+    assert days["2026-09-16"]["hours_by_project"] == {"beta": 40}
+    assert one["days"]["2026-09-15"]["hours_by_project"] == {"alpha": 7}
+    for payload in (d, one):
+        for facts in payload["days"].values():
+            assert sum(facts["hours_by_project"].values()) == facts["hours_min"]
+    # A day with no hours has an empty split, beside the keys it always had.
+    quiet = days["2026-09-20"]
+    assert quiet["entries"] == 1 and quiet["hours_min"] == 0 and quiet["hours_by_project"] == {}
+
+
+def test_a_task_carries_its_repeat(client: TestClient) -> None:
+    weekly = _task(client, "Weekly review", resurface_every_days="7")
+    once = _task(client, "Once")
+    vague = _task(client, "Vague", resurface_every_days="soon")
+    d = client.get("/api/calendar", params={"project": "alpha", "from": "2026-09-01", "to": "2026-09-30"}).json()
+    by = {t["id"]: t for t in d["tasks"]}
+    assert by[weekly]["resurface_every_days"] == 7
+    assert by[once]["resurface_every_days"] is None
+    assert by[vague]["resurface_every_days"] is None
+    # Additive: every key the task had before is still there.
+    assert {"id", "title", "status", "project", "created", "due", "planned", "resurface", "done", "archived"} <= set(by[weekly])

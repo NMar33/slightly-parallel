@@ -1,4 +1,4 @@
-import { hm } from '../../utils/format'
+import { hMin } from '../../utils/format'
 import { t, tn } from '../../i18n/scope/views'
 import { monthLong, monthShort, weekdayShort } from '../../lib/months'
 /**
@@ -26,6 +26,10 @@ export interface DayFacts {
   add: number
   del: number
   hours_min: number
+  /** hours_min split by project code, codes with time only; the values sum
+   *  to it exactly. Optional only so facts built by hand need not name it;
+   *  the server always sends it. */
+  hours_by_project?: Record<string, number>
   standups: number
   decisions: number
   scans: number
@@ -44,6 +48,9 @@ export interface CalTask {
   due: string
   planned: string
   resurface: string
+  /** The repeat in days the task comes back after, null when none. Optional
+   *  only so rows built by hand need not name it; the server always sends it. */
+  resurface_every_days?: number | null
   done: string
   archived: boolean
   sprint_id: string
@@ -360,6 +367,30 @@ export function itemsByDay(p: Pick<CalendarPayload, 'tasks' | 'entries' | 'miles
   return out
 }
 
+/**
+ * A repeating task drawn ahead: one that comes back every N days
+ * (`resurface_every_days`) shows again on each later return inside the
+ * range, counted from its next return (`resurface`), as a «comes back»
+ * line. The day it is on already keeps one line; done and archived tasks
+ * do not come back; a task without the repeat (an older server) is left
+ * as it is.
+ */
+export function withRepeats(byDay: Map<string, DayItem[]>, tasks: CalTask[], from: string, to: string): Map<string, DayItem[]> {
+  const out = new Map(byDay)
+  for (const task of tasks) {
+    const every = task.resurface_every_days
+    if (!every || every < 1 || !task.resurface || isDone(task) || task.archived) continue
+    let day = addDays(task.resurface, every)
+    if (day < from) day = addDays(day, Math.ceil(daysBetween(day, from) / every) * every)
+    for (; day <= to; day = addDays(day, every)) {
+      const items = out.get(day) ?? []
+      if (items.some((it) => it.kind === 'task' && it.id === task.id)) continue
+      out.set(day, [...items, { kind: 'task', why: 'resurface', task, id: task.id, title: task.title }])
+    }
+  }
+  return out
+}
+
 /** Sprints as spans clipped to the range; an open sprint runs to `to`. */
 export function sprintSpans(sprints: CalSprint[], from: string, to: string): Array<{ sprint: CalSprint; from: string; to: string; open: boolean }> {
   const out: Array<{ sprint: CalSprint; from: string; to: string; open: boolean }> = []
@@ -380,7 +411,7 @@ export function factLine(f: DayFacts): string {
   if (f.turns) parts.push(tn(f.turns, '{n} turn', '{n} turns'))
   if (f.commits) parts.push(tn(f.commits, '{n} commit', '{n} commits'))
   if (f.add || f.del) parts.push(`+${f.add} −${f.del}`)
-  if (f.hours_min) parts.push(t('{time} logged', { time: hm(f.hours_min) }))
+  if (f.hours_min) parts.push(t('{time} logged', { time: hMin(f.hours_min) }))
   if (f.tasks_done) parts.push(t('{n} done', { n: f.tasks_done }))
   if (f.tasks_created) parts.push(t('{n} written', { n: f.tasks_created }))
   const checks = f.standups + f.decisions + f.scans

@@ -1,7 +1,8 @@
 /**
  * What every monitor page shares: the measures and how each is worded and
- * drawn, the events list and one event opened, the heaviest processes, the
- * on/off switch, and the settings.
+ * drawn, the tiles of the reading now and the span picker (the Monitor page
+ * and the terminal window's resources panel), the events list and one event
+ * opened, the heaviest processes, the on/off switch, and the settings.
  */
 
 import { Switch } from '../../components/Switch'
@@ -11,14 +12,15 @@ import { useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 
 import { Segmented } from '../../components/Segmented'
+import { StatTile } from '../../components/StatTile'
 import { Confirm } from '../../components/Confirm'
 import { postJson } from '../../lib/getJson'
 import {
-  HUE, SEVERITY_COLOR, bytes, clock, duration, ms, pct, rate,
+  HUE, RANGES, SEVERITY_COLOR, bytes, clock, duration, ms, pct, rate,
   useMonitorEvent, useMonitorProcesses, useMonitorSettings, useMonitorStorage,
-  type MonitorEvent, type Series,
+  type MonitorEvent, type MonitorNow, type Range, type Series,
 } from '../../lib/monitor'
-import { Strip, type Line } from './charts'
+import { Spark, Strip, type Line } from './charts'
 import { locale, t, tn } from '../../i18n/scope/system'
 
 /* ---------------------------------------------------------------- measures */
@@ -89,6 +91,60 @@ export function StripFor({ m, series, cursor, onCursor, onEvent, height, dense, 
       events={events}
       cursor={cursor} onCursor={onCursor} onEvent={onEvent} height={height} dense={dense} />
   )
+}
+
+/* ------------------------------------------------------------- tiles, span */
+
+const RANGE_WORDS: Record<Range, string> = {
+  '15m': t('15 min'), '1h': t('1 hour'), '6h': t('6 hours'), '24h': t('24 hours'), '7d': t('7 days'), '30d': t('30 days'), '90d': t('90 days'), '1y': t('1 year'),
+}
+
+function Tile({ label, value, sub, spark, color, max, hot }: {
+  label: string; value: string; sub?: string; spark: Array<number | null | undefined>; color: string; max?: number; hot?: boolean
+}) {
+  return (
+    <StatTile label={label} value={value} sub={sub} hot={hot}>
+      <span className="my-4 block"><Spark values={spark} color={color} width={160} height={24} max={max} /></span>
+    </StatTile>
+  )
+}
+
+/** The tiles' grid on the Monitor page: as many as fit, at least 160 px each. */
+const TILE_GRID = 'grid gap-10 grid-cols-[repeat(auto-fit,minmax(160px,1fr))]'
+
+/**
+ * A tile per measure: the reading now over its last minutes, hot past the
+ * alert the operator set. `grid` lays them out (a narrower host sets fixed
+ * columns, so a row never ends with one tile alone).
+ */
+export function Tiles({ now, grid = TILE_GRID }: { now: MonitorNow; grid?: string }) {
+  // The alerts the operator set, as the top bar reads them.
+  const { values } = useMonitorSettings()
+  const cpuAlert = Number(values?.['monitor.cpu_alert_pct'] ?? 90)
+  const memAlert = Number(values?.['monitor.memory_alert_pct'] ?? 90)
+  const s = now.sample ?? { ts: 0 }
+  const sp = now.spark
+  const disk = (s.disks ?? []).slice().sort((a, b) => b.used / b.total - a.used / a.total)[0]
+  return (
+    <div className={grid}>
+      <Tile label={t('CPU')} value={pct(s.cpu)} sub={s.load1 != null ? t('load {n}', { n: s.load1.toFixed(2) }) : undefined} spark={sp.map((x) => x.cpu)} color={HUE.cpu} max={100} hot={(s.cpu ?? 0) >= cpuAlert} />
+      <Tile label={t('Memory')} value={pct(s.mem_pct)} sub={`${t('{a} of {b}', { a: bytes(s.mem_used), b: bytes(s.mem_total) })}${s.swap_used ? ` · ${t('swap {size}', { size: bytes(s.swap_used) })}` : ''}`} spark={sp.map((x) => x.mem_pct)} color={HUE.mem} max={100} hot={(s.mem_pct ?? 0) >= memAlert} />
+      <Tile label={t('Disk')} value={disk ? t('{size} free', { size: bytes(disk.total - disk.used, 0) }) : '—'} sub={disk ? `${disk.mount} · ${t('{pct} used', { pct: pct((100 * disk.used) / disk.total) })}` : undefined} spark={sp.map((x) => (x.disk_read ?? 0) + (x.disk_write ?? 0))} color={HUE.disk} />
+      <Tile label={t('Download')} value={rate(s.net_rx)} sub={t('up {rate}', { rate: rate(s.net_tx) })} spark={sp.map((x) => x.net_rx)} color={HUE.rx} />
+      <Tile label={t('Connection')} value={now.ping ? (now.ping.ok ? ms(now.ping.ms) : t('no answer')) : '—'} sub={now.ping?.host} spark={sp.map((x) => x.ping_ms)} color={HUE.ping} hot={now.ping ? !now.ping.ok : false} />
+      {/* macOS and Windows give no temperature to a program: the battery stands in, or nothing. */}
+      {s.temp_c != null ? (
+        <Tile label={t('Temperature')} value={`${Math.round(s.temp_c)} °C`} sub={s.battery != null ? (s.plugged ? t('battery {pct}, plugged in', { pct: pct(s.battery) }) : t('battery {pct}', { pct: pct(s.battery) })) : undefined} spark={sp.map((x) => x.temp_c)} color={HUE.temp} />
+      ) : s.battery != null ? (
+        <Tile label={t('Battery')} value={pct(s.battery)} sub={s.plugged ? t('plugged in') : t('on battery')} spark={[]} color={HUE.temp} max={100} />
+      ) : null}
+    </div>
+  )
+}
+
+/** The span the charts cover. */
+export function RangePicker({ range, onRange }: { range: Range; onRange: (r: Range) => void }) {
+  return <Segmented label={t('Span')} shape="pill" height={20} value={range} onChange={onRange} options={RANGES.map((r) => [r, r, RANGE_WORDS[r]] as const)} />
 }
 
 /* ------------------------------------------------------------------ events */

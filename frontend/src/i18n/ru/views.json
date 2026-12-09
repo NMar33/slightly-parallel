@@ -1,4 +1,21 @@
 {
+  "No data in these weeks": "За эти недели нет данных",
+  "Breaks within one day, up to three hours each": "Перерывы в пределах одного дня длительностью до трёх часов каждый",
+  "Time worked": "Отработано",
+  "Yellow and red zones": "Жёлтая и красная зоны",
+  "Daily goal": "Цель на день",
+  "Work time": "Время работы",
+  "Physical activity": "Физическая активность",
+  "Days with health history: {count} of 7": "Дней с историей здоровья: {count} из 7",
+  "Work and breaks": "Работа и перерывы",
+  "Last 4 weeks": "Последние 4 недели",
+  "The health history could not be read": "Не удалось загрузить историю здоровья",
+  "Breaks": "Перерывы",
+  "Average stretch": "Средний отрезок без перерыва",
+  "Longest stretch": "Максимум без перерыва",
+  "Activity units": "Единицы активности",
+  "Last 7 days": "Последние 7 дней",
+  "wellbeing|Health": "Здоровье",
   "Connect a project in Setup to add calendar entries.": "Чтобы добавить запись в календарь, подключите проект в настройках.",
   "Open the chat in Slightly Parallel": "Открыть чат в Slightly Parallel",
   "choosing colours": "подбор цветов",
@@ -1128,5 +1145,6 @@
   "home only": "только дом",
   "picks by context": "выбирает по контексту",
   "moves tasks": "переносит задачи",
-  "1: home only · 2: picks the project by context · 3: also moves tasks": "1: только дом · 2: проект по контексту · 3: ещё и переносит задачи"
+  "1: home only · 2: picks the project by context · 3: also moves tasks": "1: только дом · 2: проект по контексту · 3: ещё и переносит задачи",
+  "time by project": "время по проектам"
 }

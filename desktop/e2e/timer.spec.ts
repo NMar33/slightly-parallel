@@ -89,13 +89,15 @@ test.describe('smart timer', () => {
     // Still the same span: the typing kept it open.
     expect((await auto()).working.find((w) => w.project === PROJECT)?.entry_id).toBe(entryId)
 
-    // The timers live above the tabs; a click opens the Timer page in the browser.
-    const chip = page.locator('[data-window-title] [data-timer-kind="project"]')
-    await expect(chip).toHaveAttribute('data-timer', 'counting', { timeout: 40_000 })
-    await expect(chip).toHaveText(/^\d+:\d{2}$/)
-    await expect(chip).toHaveAccessibleName(new RegExp(PROJECT))
-    await expect(page.locator('[data-timer-group] [data-timer-kind="total"]')).toHaveText(/^Σ\d+:\d{2}$/)
-    await chip.click()
+    // The time square lives in the title row, after the clock: the day's total over the project's time.
+    // Its card (on hover; the click opens the time panel) names the projects, and the card's button opens the Timer page in the browser.
+    const square = page.locator('[data-window-title] [data-time-square] button').first()
+    await expect(square).toHaveAttribute('data-timer', 'counting', { timeout: 40_000 })
+    await expect(square.locator('[data-timer-kind="total"]')).toHaveText(/^Σ \d+:\d{2}$/)
+    await expect(square.locator('[data-timer-kind="project"]')).toHaveText(/^\d+:\d{2}$/)
+    await expect(square).toHaveAccessibleName(new RegExp(`^Total today \\d+:\\d{2}, ${PROJECT} \\d+:\\d{2}, counting$`))
+    await square.hover()
+    await page.getByRole('group', { name: 'Time by project' }).getByRole('button', { name: 'Open the Timer page' }).click()
     await expect.poll(() => linksOut(win.app)).toContain(`${server.url}/time`)
     await expect(page.locator('[data-window-tabs] [data-timer]')).toHaveCount(0)
 
@@ -103,29 +105,23 @@ test.describe('smart timer', () => {
   })
 })
 
-test('the terminal title timers keep their chosen order and sources after reloading the window', async ({ win }) => {
+test('the time square keeps the sources chosen for its two lines after reloading the window', async ({ win }) => {
   const { page, app } = win
   await fullSize(app, page)
   await ready(page)
-  const group = page.locator('[data-timer-group]')
-  const kinds = () => group.locator('[data-timer-kind]').evaluateAll((nodes) => nodes.map((node) => node.getAttribute('data-timer-kind')))
-  await expect.poll(kinds).toEqual(['session', 'project', 'total'])
-  await expect(group.locator('[data-timer-kind="project"]')).toHaveText(/^\d+:\d{2}$/)
-  await expect(group.locator('[data-timer-kind="total"]')).toHaveText(/^Σ\d+:\d{2}$/)
+  const square = page.locator('[data-time-square]')
+  await expect(square.locator('[data-timer-kind="total"]')).toHaveText(/^Σ \d+:\d{2}$/)
+  await expect(square.locator('[data-timer-kind="project"]')).toHaveText(/^\d+:\d{2}$/)
   await page.getByRole('button', { name: 'Window settings' }).click()
   const settings = page.getByRole('complementary', { name: 'Window settings' })
   await settings.getByText('Timers', { exact: true }).click()
-  const move = settings.getByRole('button', { name: 'Move Total timer up' })
-  await move.click()
-  await move.click()
-  await expect.poll(kinds).toEqual(['total', 'session', 'project'])
   await settings.getByRole('combobox', { name: 'Project timer', exact: true }).selectOption('agents')
   await settings.getByRole('combobox', { name: 'Total timer', exact: true }).selectOption('agents')
   await settings.getByRole('checkbox', { name: 'Session timer' }).uncheck()
-  await expect.poll(kinds).toEqual(['total', 'project'])
   await settings.getByRole('button', { name: 'Close window settings' }).click()
-  for (const kind of ['total', 'project']) await expect(group.locator(`[data-timer-kind="${kind}"]`)).toHaveAttribute('data-timer-source', 'agents')
+  for (const kind of ['total', 'project']) await expect(square.locator(`[data-timer-kind="${kind}"]`)).toHaveAttribute('data-timer-source', 'agents')
+  await expect(page.locator('[data-window-title-grid] [data-timer-modes]')).toHaveCount(0)
   await page.reload()
-  await expect.poll(kinds).toEqual(['total', 'project'])
-  for (const kind of ['total', 'project']) await expect(group.locator(`[data-timer-kind="${kind}"]`)).toHaveAttribute('data-timer-source', 'agents')
+  for (const kind of ['total', 'project']) await expect(square.locator(`[data-timer-kind="${kind}"]`)).toHaveAttribute('data-timer-source', 'agents')
+  await expect(page.locator('[data-window-title-grid] [data-timer-modes]')).toHaveCount(0)
 })

@@ -957,6 +957,60 @@ def test_windows_limit_reads_one_process_snapshot_for_a_plain_terminal(plain, mo
     assert scans == 1
 
 
+def test_windows_usage_walks_a_plain_terminal_from_the_pid_the_server_holds(plain, monkeypatch):
+    """No tmux on Windows: a tab's tree starts from the pid of the pty the
+    server holds, read from psutil's one-call table. Invented children."""
+    c, _, _ = plain
+    monkeypatch.setattr(termlib, "WINDOWS", True)
+    monkeypatch.setattr(terminal, "open_pty", lambda sid, argv, cwd, cols, rows, env:
+                        terminal.WinPtySession(sid, argv, cwd, cols, rows, env, module=FAKE))
+    sid = c.post("/api/terminal/sessions", json={"kind": "shell", "project": "alpha"}).json()["session"]["id"]
+    shell = c.app.state.terminal_hub.plain_pids()[sid]
+    child, grandchild, ended = 9_000_001, 9_000_002, 9_000_003
+    rss = {shell: 100, child: 40, grandchild: 2}
+    real = psutil.Process
+
+    class Process(real):
+        """The invented children exist only here; the shell is real but for its RSS."""
+
+        def __init__(self, pid=None):
+            if pid in (child, grandchild):
+                self._pid, self._ident = pid, (pid, float(pid))
+                return
+            super().__init__(pid)
+
+        def memory_info(self):
+            return SimpleNamespace(rss=rss[self.pid]) if self.pid in rss else super().memory_info()
+
+        def name(self):
+            return "python.exe" if self.pid in (child, grandchild) else super().name()
+
+        def create_time(self):
+            return float(self.pid) if self.pid in (child, grandchild) else super().create_time()
+
+    table = getattr(psutil, "_ppid_map")()  # noqa: B009 — private, unknown to the type stubs
+    scans = 0
+
+    def snapshot():
+        nonlocal scans
+        scans += 1
+        return {**table, child: shell, grandchild: child}
+
+    scan = {shell: 0.25, child: 3.0, grandchild: 1.0, ended: 20.0}
+    if (running := getattr(c.app.state, "monitor", None)) is not None:
+        running.stop()
+    c.app.state.monitor = SimpleNamespace(process_cpu=lambda: (scan, 50.0), server_memory=lambda: None,
+                                          stop=lambda *_, **__: None)
+    monkeypatch.setattr(psutil, "_ppid_map", snapshot)
+    monkeypatch.setattr(psutil, "Process", Process)
+    reply = c.get("/api/terminal/usage")
+    assert reply.status_code == 200, reply.text
+    (row,) = [row for row in reply.json()["sessions"] if row["id"] == sid]
+    assert (row["memory_bytes"], row["cpu_pct"], row["procs_n"]) == (142, 4.25, 3)
+    assert reply.json()["cpu_measured_at"] == 50.0
+    assert scans == 1
+
+
 def test_reconnected_plain_terminal_returns_resources_after_close(plain):
     import asyncio
     import gc

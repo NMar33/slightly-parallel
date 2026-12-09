@@ -90,13 +90,15 @@ test('the yellow timer keeps compositor clicks and short bidirectional scroll ge
     await pointer(x, y, action, deltas)
   }
   const shell = page.locator('.aqua-screen')
-  const label = page.locator('[data-health-label="yellow"]')
-  const today = page.getByRole('dialog', { name: 'Time today' })
-  await expect(label).toBeVisible()
-  await at(label, 'click')
-  await expect(today).toBeVisible()
-  await at(today.getByRole('button', { name: 'Close' }), 'click')
-  await expect(today).toHaveCount(0)
+  // The session-timer square in the yellow zone: a native click pins its card open, a second one closes it.
+  const square = page.locator('[data-timer-modes-switch][data-health-zone="yellow"]')
+  const card = page.getByRole('group', { name: 'Title-row timer' })
+  await expect(square).toBeVisible()
+  await at(square, 'click')
+  await expect(card).toBeVisible()
+  await expect(square).toHaveAttribute('aria-expanded', 'true')
+  await at(square, 'click')
+  await expect(card).toHaveCount(0)
 
   await at(page.getByRole('button', { name: 'Window settings' }), 'click')
   const settings = page.getByRole('complementary', { name: 'Window settings' })

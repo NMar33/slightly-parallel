@@ -2994,6 +2994,118 @@ def test_terminal_limit_memory_counts_live_process_trees_without_writing(env, mo
     assert (registry.read_bytes(), registry.stat().st_mtime_ns) == before
 
 
+def _usage_machine(c, root, monkeypatch, monitor):
+    """Four live tabs on an invented process table, and the monitor given.
+
+    claude 11 → 12 → 13; nested 31 (a tab started inside claude's tree, under
+    12) → 32; shell 21; gone 41 (its shell has exited). 14 was 12's child at
+    the monitor's last scan and has exited since."""
+    from types import SimpleNamespace
+
+    import psutil
+
+    now = time.time()
+    termlib.put(root, {"id": "claude", "label": "Review", "project": "alpha", "backend": "tmux",
+                       "kind": "start", "agent_id": "cc-aaaa1111"})
+    termlib.put(root, {"id": "nested", "label": "Build", "project": "alpha", "backend": "tmux", "kind": "shell"})
+    termlib.put(root, {"id": "shell", "label": "Shell", "project": "beta", "backend": "tmux", "kind": "shell"})
+    termlib.put(root, {"id": "gone", "backend": "tmux", "kind": "shell"})
+    termlib.put(root, {"id": "sleep", "backend": "tmux", "asleep": True})
+    monkeypatch.setattr(termlib, "tmux_panes", lambda _root: {
+        sid: {"pid": pid, "fg": "sh", "activity": now - 1, "dead": False}
+        for sid, pid in (("claude", "11"), ("nested", "31"), ("shell", "21"), ("gone", "41"))
+    })
+    monkeypatch.setattr(termlib, "agent_links", lambda _root, **_: {})
+    rss = {11: 100, 12: 50, 13: 10, 21: 5, 31: 1000, 32: 7}
+
+    class Process:
+        def __init__(self, pid):
+            if pid not in rss:
+                raise psutil.NoSuchProcess(pid)
+            self.pid = pid
+
+        def memory_info(self):
+            return SimpleNamespace(rss=rss[self.pid])
+
+    monkeypatch.setattr(psutil, "Process", Process)
+    monkeypatch.setattr(psutil, "_ppid_map", lambda: {11: 1, 12: 11, 13: 12, 31: 12, 32: 31, 21: 1}, raising=False)
+    # The app's own monitor stops now: the server's shutdown sees the fake.
+    if (running := getattr(c.app.state, "monitor", None)) is not None:
+        running.stop()
+    c.app.state.monitor = monitor
+
+
+def _fake_monitor(scan, at, server=None):
+    from types import SimpleNamespace
+
+    return SimpleNamespace(process_cpu=lambda: (scan, at) if scan is not None else None,
+                           server_memory=lambda: server, stop=lambda *_, **__: None)
+
+
+def test_terminal_usage_sums_each_tab_tree_once_from_the_last_scan(env, monkeypatch) -> None:
+    c, root, _work = env
+    scan = {11: 1.0, 12: 2.0, 13: 3.0, 14: 50.0, 21: 0.5, 31: 4.0, 32: 1.0, 99: 70.0}
+    server = {"self_rss": 300.0, "self_cpu": 1.5, "measured_at": 1234.0}
+    _usage_machine(c, root, monkeypatch, _fake_monitor(scan, 1200.0, server))
+    registry = termlib.registry_path(root)
+    before = registry.read_bytes(), registry.stat().st_mtime_ns
+    started = time.time()
+    reply = c.get("/api/terminal/usage")
+    assert reply.status_code == 200, reply.text
+    assert reply.headers["cache-control"] == "no-store"
+    data = reply.json()
+    assert set(data) == {"sessions", "measured_at", "cpu_measured_at", "server"}
+    assert started <= data["measured_at"] <= time.time()
+    assert data["cpu_measured_at"] == 1200.0
+    assert data["server"] == server
+    rows = data["sessions"]
+    # Heaviest first; the asleep tab is not live; a tab nothing could be read for is last.
+    assert [row["id"] for row in rows] == ["nested", "claude", "shell", "gone"]
+    by_id = {row["id"]: row for row in rows}
+    assert set(by_id["claude"]) == {"id", "label", "project", "agent_id", "role", "state",
+                                    "memory_bytes", "cpu_pct", "procs_n"}
+    assert (by_id["claude"]["label"], by_id["claude"]["project"], by_id["claude"]["agent_id"]) == \
+        ("Review", "alpha", "cc-aaaa1111")
+    assert by_id["shell"]["agent_id"] == ""
+    # The nested tab is its own: neither its memory nor its CPU is claude's too,
+    # and 14, gone since the scan, is nobody's.
+    got = {sid: (row["memory_bytes"], row["cpu_pct"], row["procs_n"]) for sid, row in by_id.items()}
+    # A tab none of whose processes the scan saw has no CPU yet: unknown, not 0.
+    assert got == {"claude": (160, 6.0, 3), "nested": (1007, 5.0, 2), "shell": (5, 0.5, 1), "gone": (None, None, 0)}
+    # The same numbers /api/terminal/limit gives.
+    limit = {row["id"]: row["memory_bytes"] for row in c.get("/api/terminal/limit").json()["sessions"]}
+    assert limit == {sid: row["memory_bytes"] for sid, row in by_id.items()}
+    assert (registry.read_bytes(), registry.stat().st_mtime_ns) == before
+
+
+def test_tree_cpu_tells_a_tree_the_scan_never_saw_from_one_at_rest() -> None:
+    from backend import terminal_limit
+
+    trees = {"idle": [1, 2], "busy": [3, 4], "new": [5, 6], "empty": []}
+    # 1 and 2 were scanned at rest; 4 started after the scan; 5 and 6 belong to a tab opened since.
+    scan = {1: 0.0, 2: 0.0, 3: 12.5}
+    assert terminal_limit.tree_cpu(trees, scan) == {"idle": 0.0, "busy": 12.5, "new": None, "empty": None}
+    assert terminal_limit.tree_cpu(trees, None) == dict.fromkeys(trees)
+
+
+@pytest.mark.parametrize("monitor", ["off", "no_scan"])
+def test_terminal_usage_cpu_is_null_without_a_monitor_scan(env, monkeypatch, monitor) -> None:
+    c, root, _work = env
+    _usage_machine(c, root, monkeypatch, None if monitor == "off" else _fake_monitor(None, 0.0))
+    data = c.get("/api/terminal/usage").json()
+    assert data["cpu_measured_at"] is None and data["server"] is None
+    assert [(row["id"], row["memory_bytes"], row["cpu_pct"]) for row in data["sessions"]] == [
+        ("nested", 1007, None), ("claude", 160, None), ("shell", 5, None), ("gone", None, None)]
+
+
+def test_terminal_usage_refuses_other_sites(env) -> None:
+    c, root, _work = env
+    termlib.put(root, {"id": "private", "label": "Private terminal", "backend": "plain"})
+    refused = c.get("/api/terminal/usage", headers={"Origin": "https://evil.example"})
+    assert refused.status_code == 403
+    assert "Private terminal" not in refused.text
+
+
 def test_terminal_limit_excerpts_are_read_only(env, monkeypatch) -> None:
     from tests.conftest import make_chat
 
@@ -3027,7 +3139,7 @@ def test_terminal_limit_excerpts_are_read_only(env, monkeypatch) -> None:
     assert tree() == before
 
 
-@pytest.mark.parametrize("path", ["/api/terminal/limit", "/api/terminal/sessions/private/excerpts", "/api/terminal/sessions/private/input-line"])
+@pytest.mark.parametrize("path", ["/api/terminal/limit", "/api/terminal/usage", "/api/terminal/sessions/private/excerpts", "/api/terminal/sessions/private/input-line"])
 def test_terminal_recovery_reads_require_the_operator_cookie(env, path) -> None:
     c, root, _work = env
     termlib.put(root, {"id": "private", "label": "Private terminal", "backend": "plain"})
@@ -3158,7 +3270,7 @@ def test_saved_draft_is_available_to_the_operator_after_its_tab_closes(env):
     assert text not in refused.text
 
 
-@pytest.mark.parametrize("path", ["/api/terminal/limit", "/api/terminal/sessions/idle/excerpts", "/api/terminal/sessions/idle/input-line"])
+@pytest.mark.parametrize("path", ["/api/terminal/limit", "/api/terminal/usage", "/api/terminal/sessions/idle/excerpts", "/api/terminal/sessions/idle/input-line"])
 def test_terminal_recovery_reads_leave_due_tasks_untouched(env, path) -> None:
     from backend import csvio
     from backend.entities import ENTITIES

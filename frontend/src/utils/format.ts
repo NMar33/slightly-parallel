@@ -45,7 +45,7 @@ export function hm(min: number): string {
 
 /** Minutes on a clock: `45m`, `1h 05m` — never fractional hours. `empty` for none. */
 export function hMin(min: number, empty = '—'): string {
-  if (!min || min <= 0) return empty
+  if (!min || min <= 0) return empty === '0m' ? t('{n}m', { n: 0 }) : empty
   // Rounded to a whole minute first: split and then rounded, 59.6 read "60m"
   // and 119.7 read "1h 60m".
   const whole = Math.round(min)

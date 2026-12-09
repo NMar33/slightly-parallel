@@ -12,6 +12,7 @@ import { toast } from 'sonner'
 
 import { Confirm } from '../../../components/Confirm'
 import { CopyButton } from '../../../components/CopyButton'
+import { useFormValidation } from '../../../hooks/useFormValidation'
 import { Segmented } from '../../../components/Segmented'
 import { Button } from '../../../components/primitives/Button'
 import { IconButton } from '../../../components/primitives/IconButton'
@@ -177,6 +178,7 @@ const INPUT = `${FIELD} w-full min-w-0 placeholder:text-tertiary focus:outline-n
 
 /** Add a way in, or change one: labelled mono fields, as the task window edits. */
 export function WayForm({ topic, way, onDone }: { topic: Topic; way?: Way; onDone: () => void }) {
+  const validation = useFormValidation()
   const writes = useEntryWrites(topic.id)
   const [v, setV] = useState({
     name: way?.name ?? '', kind: way?.kind ?? 'page', url: way?.url ?? '', path: way?.path ?? '',
@@ -202,8 +204,11 @@ export function WayForm({ topic, way, onDone }: { topic: Topic; way?: Way; onDon
   )
   return (
     <form data-testid="ep-way-form" className="grid gap-10 min-w-0 sm:grid-cols-2 rounded-input border border-border-subtle bg-surface px-10 py-10 lg:col-span-2"
-      onSubmit={(e) => { e.preventDefault(); save() }}>
-      {field(t('name'), <input className={INPUT} value={v.name} onChange={set('name')} placeholder={t('What you call it')} required />)}
+      noValidate onChange={validation.clear} onSubmit={(e) => { e.preventDefault(); if (validation.validate(e.currentTarget) && v.name.trim()) save() }}>
+      <div className="min-w-0">
+        {field(t('name'), <input {...validation.field('name')} className={INPUT} value={v.name} onChange={set('name')} placeholder={t('What you call it')} required />)}
+        {validation.errorFor('name')}
+      </div>
       <div className="flex flex-col gap-4 min-w-0">
         <span className={LABEL}>{t('kind')}</span>
         <Segmented label={t('kind')} value={v.kind} onChange={(k) => setV((o) => ({ ...o, kind: k }))} options={kinds} className="flex-wrap self-start" />

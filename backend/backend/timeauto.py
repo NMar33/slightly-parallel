@@ -528,15 +528,25 @@ class AutoTimer:
     def stop(self) -> None:
         self._stop.set()
         with self._lock:
+            closed = False
             for project, span in list(self.spans.items()):
                 self._close(project, _parse(span.last) or clocktime.now())
-            self._save()
+                closed = True
+            if closed or self._thread is not None:
+                self._save()
+
+
+_of_lock = threading.Lock()
 
 
 def of(app: Any) -> AutoTimer:
-    """The app's timer, made on first use (a test app gets one with no thread)."""
+    """The app's shared timer (create_app makes it before the first request;
+    the lock keeps concurrent first asks on a reset app from making two)."""
     timer = getattr(app.state, "timer", None)
     if timer is None:
-        timer = AutoTimer(app.state.store)
-        app.state.timer = timer
+        with _of_lock:
+            timer = getattr(app.state, "timer", None)
+            if timer is None:
+                timer = AutoTimer(app.state.store)
+                app.state.timer = timer
     return timer
