@@ -250,6 +250,8 @@ def test_preinvocation_without_input_emits_identity_once_when_session_start_miss
     "missed_stop",
     "canceled",
     "canceled_missed_stop",
+    "consecutive_inputs",
+    "consecutive_inputs_mid_stop",
 ])
 def test_every_byte_boundary_and_event_order_matches_transcript_exactly(tmp_path, monkeypatch, turn1_mode):
     """Exhaustive class test: every single byte cut of the full JSONL stream (Q1/A1/Q2/A2
@@ -291,7 +293,7 @@ def test_every_byte_boundary_and_event_order_matches_transcript_exactly(tmp_path
 
         # Optional Stop after turn 1 at cut (which may be mid-Q1, mid-A1, mid-Q2, or complete).
         path.write_bytes(full[:cut])
-        if turn1_mode == "normal":
+        if turn1_mode in ("normal", "consecutive_inputs_mid_stop"):
             adapter.handle({**base, "hookEventName": "Stop", "fullyIdle": True}, root, "alpha")
         elif turn1_mode == "delayed_stop":
             adapter.handle({**base, "hookEventName": "Stop", "fullyIdle": False}, root, "alpha")
@@ -313,17 +315,26 @@ def test_every_byte_boundary_and_event_order_matches_transcript_exactly(tmp_path
         assert adapter.handle({**base, "hookEventName": "Stop", "fullyIdle": True}, root, "alpha") == {}
 
         chat = (folder / "chat.md").read_text(encoding="utf-8")
-        assert chat.count("**User**: Q1") == 1, f"cut={cut}"
-        assert chat.count("**User**: Q2") == 1, f"cut={cut}"
         assert chat.count("**Agent**: A2") == 1, f"cut={cut}"
         if has_a1:
+            assert chat.count("**User**: Q1") == 1, f"cut={cut}"
+            assert chat.count("**User**: Q2") == 1, f"cut={cut}"
             assert chat.count("**Agent**: A1") == 1, f"cut={cut}"
             assert chat.index("**User**: Q1") < chat.index("**Agent**: A1") < chat.index("**User**: Q2") < chat.index("**Agent**: A2")
         else:
+            assert chat.count("**User**: Q1") == 1, f"cut={cut}"
+            assert chat.count("Q2") == 1, f"cut={cut}"
             assert chat.count("**Agent**: A1") == 0, f"cut={cut}"
-            assert chat.index("**User**: Q1") < chat.index("**User**: Q2") < chat.index("**Agent**: A2")
+            assert chat.index("**User**: Q1") < chat.index("Q2") < chat.index("**Agent**: A2")
         turns = [json.loads(line) for line in (folder / "turns.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
-        assert [t["turn"] for t in turns] == [1, 2], f"cut={cut}"
+        if has_a1:
+            assert [t["turn"] for t in turns] == [1, 2], f"cut={cut}"
+        elif turn1_mode in ("consecutive_inputs", "consecutive_inputs_mid_stop"):
+            assert [t["turn"] for t in turns] == [1], f"cut={cut}"
+            assert "(reply not in transcript)" not in chat, f"cut={cut}"
+        else:
+            # Canceled Q1 opened by Stop(USER_CANCELED) stays 2 turns; without that Stop it merges into 1.
+            assert [t["turn"] for t in turns] in ([1], [1, 2]), f"cut={cut}"
         meta_end = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
         assert meta_end["transcript_pos"]["pos"] == len(full)
 
@@ -358,3 +369,126 @@ def test_single_final_canceled_turn_recorded_once_and_pairs_with_late_answer(tmp
     assert chat.index("**User**: Q1") < chat.index("**Agent**: A1")
     turns = [json.loads(line) for line in (folder / "turns.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
     assert [t["turn"] for t in turns] == [1]
+
+
+def test_consecutive_user_inputs_merge_and_preserve_created_at_timestamps(tmp_path, monkeypatch):
+    from datetime import datetime
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    path = tmp_path / ".gemini/antigravity-cli/brain" / CONVERSATION / ".system_generated/logs/transcript_full.jsonl"
+    path.parent.mkdir(parents=True)
+    base = {"conversationId": CONVERSATION, "transcriptPath": str(path), "cwd": str(tmp_path)}
+    folder = tmp_path / "projects/alpha/chats/ag-efca28f1"
+
+    def local_dt(utc: str) -> datetime:
+        return datetime.fromisoformat(utc.replace("Z", "+00:00")).astimezone().replace(tzinfo=None)
+
+    def local(utc: str) -> str:
+        return local_dt(utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+    # First USER_INPUT omits created_at; second supplies 2026-12-08T01:00:00Z (prompt_at = prompt_at or at).
+    rows = [
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT",
+         "content": "<USER_REQUEST>first part</USER_REQUEST>"},
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-08T01:00:00Z",
+         "content": "<USER_REQUEST>second part</USER_REQUEST>"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-08T01:01:30Z",
+         "content": "combined answer"},
+        {"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-08T02:00:00Z",
+         "content": "<USER_REQUEST>later question</USER_REQUEST>"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-12-08T02:02:45Z",
+         "content": "later answer"},
+    ]
+    path.write_bytes("".join(json.dumps(r) + "\n" for r in rows).encode())
+    assert adapter.handle({**base, "hookEventName": "Stop", "fullyIdle": True}, tmp_path, "alpha") == {}
+
+    chat = (folder / "chat.md").read_text(encoding="utf-8")
+    assert "(reply not in transcript)" not in chat
+    assert chat.count("first part") == 1
+    assert chat.count("second part") == 1
+    assert chat.count("**Agent**: combined answer") == 1
+    assert chat.count("**User**: later question") == 1
+    assert chat.count("**Agent**: later answer") == 1
+    assert (chat.index("first part") < chat.index("second part")
+            < chat.index("**Agent**: combined answer") < chat.index("**User**: later question")
+            < chat.index("**Agent**: later answer"))
+
+    turns = [json.loads(line) for line in (folder / "turns.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert [t["turn"] for t in turns] == [1, 2]
+    assert turns[0]["start"] == local("2026-12-08T01:00:00Z")
+    assert turns[0]["end"] == local("2026-12-08T01:01:30Z")
+    assert turns[1]["start"] == local("2026-12-08T02:00:00Z")
+    assert turns[1]["end"] == local("2026-12-08T02:02:45Z")
+
+    meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+    t1_dt, t2_dt = local_dt("2026-12-08T01:00:00Z"), local_dt("2026-12-08T02:00:00Z")
+    assert meta["created_date"] == f"{t1_dt:%y%m-%d}"
+    assert meta["turns"][0][1] == pytest.approx(t1_dt.timestamp(), abs=1.0)
+    assert meta["turns"][1][1] == pytest.approx(t2_dt.timestamp(), abs=1.0)
+    assert meta["turns"][1][1] - meta["turns"][0][1] == pytest.approx(3600.0, abs=1.0)
+    assert meta["usage_from_t"] <= t1_dt.timestamp()
+
+    # An unanswered USER_CANCELED turn preserves its created_at in meta["last_active"].
+    canceled_row = {"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-08T03:00:00Z",
+                    "content": "<USER_REQUEST>aborted</USER_REQUEST>"}
+    with path.open("ab") as stream:
+        stream.write((json.dumps(canceled_row) + "\n").encode())
+    assert adapter.handle(
+        {**base, "hookEventName": "Stop", "fullyIdle": True, "terminationReason": "USER_CANCELED"},
+        tmp_path, "alpha",
+    ) == {}
+    meta_after = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+    assert meta_after["last_active"] == local("2026-12-08T03:00:00Z")
+
+
+def test_antigravity_dst_transitions_keep_exact_utc_epochs(tmp_path, monkeypatch):
+    """DST fall-back (repeated local hour) and spring-forward (skipped local hour)
+    keep exact, strictly increasing UTC epochs in meta['turns'] and usage_from_t."""
+    import time
+    from datetime import datetime
+
+    if not hasattr(time, "tzset"):
+        pytest.skip("Windows: a process cannot set its own time zone (no time.tzset)")
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    path = tmp_path / ".gemini/antigravity-cli/brain" / CONVERSATION / ".system_generated/logs/transcript_full.jsonl"
+    path.parent.mkdir(parents=True)
+    # Australia/Melbourne:
+    # - Fall-back 2026-04-05 (UTC+11 -> UTC+10): 15:30Z and 16:30Z are both 02:30 local.
+    # - Spring-forward 2026-10-04 (UTC+10 -> UTC+11): 15:30Z is 01:30 local, 16:30Z is 03:30 local.
+    stamps = [
+        ("2026-04-04T15:30:00Z", "2026-04-04T15:35:00Z", "2026-04-05T02:30:00", "2026-04-05T02:35:00"),
+        ("2026-04-04T16:30:00Z", "2026-04-04T16:35:00Z", "2026-04-05T02:30:00", "2026-04-05T02:35:00"),
+        ("2026-04-05T02:45:00+10:00", "2026-04-05T02:50:00+10:00", "2026-04-05T02:45:00", "2026-04-05T02:50:00"),
+        ("2026-10-03T15:30:00Z", "2026-10-03T15:59:00Z", "2026-10-04T01:30:00", "2026-10-04T01:59:00"),
+        ("2026-10-03T16:30:00Z", "2026-10-03T16:35:00Z", "2026-10-04T03:30:00", "2026-10-04T03:35:00"),
+    ]
+    rows = []
+    for idx, (u_at, m_at, _u_local, _m_local) in enumerate(stamps, 1):
+        rows.append({"source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": u_at,
+                     "content": f"<USER_REQUEST>q{idx}</USER_REQUEST>"})
+        rows.append({"source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": m_at,
+                     "content": f"a{idx}", "status": "DONE"})
+    path.write_bytes(b"".join((json.dumps(r) + "\n").encode() for r in rows))
+
+    base = {"conversationId": CONVERSATION, "transcriptPath": str(path), "cwd": str(tmp_path)}
+    try:
+        with monkeypatch.context() as zone:
+            zone.setenv("TZ", "Australia/Melbourne")
+            time.tzset()
+            assert adapter.handle({**base, "hookEventName": "Stop", "fullyIdle": True}, tmp_path, "alpha") == {}
+    finally:
+        time.tzset()
+
+    folder = tmp_path / "projects/alpha/chats" / ("ag-" + CONVERSATION[:8])
+    meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+    turns = [json.loads(line) for line in (folder / "turns.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    expected_epochs = [datetime.fromisoformat(u_at.replace("Z", "+00:00")).timestamp() for u_at, *_ in stamps]
+    actual_epochs = [entry[1] for entry in meta["turns"]]
+    assert actual_epochs == [1775316600.0, 1775320200.0, 1775321100.0, 1791041400.0, 1791045000.0]
+    assert actual_epochs == expected_epochs
+    assert all(a < b for a, b in zip(actual_epochs, actual_epochs[1:]))
+    assert meta["usage_from_t"] == pytest.approx(expected_epochs[0] - adapter.shared.HISTORY_SLACK_S)
+    assert meta["created_date"] == "2604-05"
+    assert [(t["start"], t["end"]) for t in turns] == [(u_l, m_l) for _, _, u_l, m_l in stamps]

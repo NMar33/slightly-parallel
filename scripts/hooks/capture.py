@@ -1238,7 +1238,8 @@ class TurnCapture:
     @_with_meta_lock
     def open_turn(self, user_text: str, *, quiet: bool = False, deliver: bool = False,
                   session_ref: str = "", snapshot_work: bool = True,
-                  codex_notify: tuple[str, str, str | None] | None = None) -> dict:
+                  codex_notify: tuple[str, str, str | None] | None = None,
+                  started_at: str | None = None) -> dict:
         """Record the user's message; the answer arrives via complete_turn.
 
         Returns the signals dict so context-capable adapters can surface it.
@@ -1411,7 +1412,8 @@ class TurnCapture:
             else None
         )
 
-        started = now_iso()
+        started_display, started_dt, started_epoch = _parse_stamp(started_at)
+        started = started_display or now_iso()
         said = "" if helper else shared.command_text(user_text or "")
         easy = shared.easy_targets(said) if "#easy" in said.lower() else {}
         think = shared.think_targets(said) if "#think" in said.lower() else {}
@@ -1445,6 +1447,8 @@ class TurnCapture:
         tell_identity = (not quiet and not meta.get("identity_told")) or refresh_due
         if tell_identity:
             meta["identity_told"] = True
+        if turn == 1 and started_dt is not None:
+            meta["created_date"] = _yymm_dd(started_dt)
         meta["message_count"] = turn
         if meta.get("capture") == "import" and not meta.get("live_from"):
             # A chat imported from the tool's log, resumed: its turns from
@@ -1456,7 +1460,7 @@ class TurnCapture:
             meta["pending_quiet"] = True
         else:
             meta.pop("pending_quiet", None)
-        meta["last_active"] = now_iso()
+        meta["last_active"] = started if started_display else now_iso()
         meta["pending_turn"] = turn
         meta.pop("pending_codex_pos", None)
         if meta.get("tool") == "codex" and meta.get("transcript_pos"):
@@ -1472,7 +1476,8 @@ class TurnCapture:
         # When each turn began (epoch, UTC): the tokens of an interrupted turn,
         # read at a later Stop, go to the turn whose window holds them, and
         # never to one the hook answered itself (quiet).
-        self._note_turn(meta, turn, shared.now_epoch(), quiet)
+        turn_epoch = started_epoch if started_epoch is not None else shared.now_epoch()
+        self._note_turn(meta, turn, turn_epoch, quiet)
         kept = [
             # An artifact is a folder the agent writes itself; the notice
             # names where, so the agent never guesses the data root.
@@ -1603,7 +1608,8 @@ class TurnCapture:
                       committed: bool | None = None, commit_calls: list | None = None,
                       turn_started: str | None = None, continuation: bool = False,
                       codex_turn_id: str | None = None, recover_session: str = "",
-                      stop_observation: dict | None = None, transcript_checkpoint: dict | None = None) -> bool:
+                      stop_observation: dict | None = None, transcript_checkpoint: dict | None = None,
+                      ended_at: str | None = None) -> bool:
         """Attach the final answer and return whether it belonged to a ping.
 
         Without a pending turn (the prompt event was skipped or lost) the
@@ -1640,7 +1646,8 @@ class TurnCapture:
                                       continuation=continuation, codex_turn_id=codex_turn_id,
                                       transcript=transcript, recover_session=recover_session,
                                       touched_work=bool(touched), stop_observation=stop_observation,
-                                      transcript_checkpoint=transcript_checkpoint)
+                                      transcript_checkpoint=transcript_checkpoint,
+                                      ended_at=ended_at)
             if closed is None:
                 return False
             # The stamps read a transcript and ask git — seconds, on a long chat
@@ -1696,6 +1703,7 @@ class TurnCapture:
                     continuation: bool = False, codex_turn_id: str | None = None,
                     transcript: str | None = None, recover_session: str = "", touched_work: bool = False,
                     stop_observation: dict | None = None, transcript_checkpoint: dict | None = None,
+                    ended_at: str | None = None,
                     ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         """The answer into chat.md and the turn out of meta.json, under the
         lock. Answers what the stamps need, or None when nothing closed."""
@@ -1732,7 +1740,10 @@ class TurnCapture:
             meta["transcript_pos"] = transcript_checkpoint
         turn = meta.pop("pending_turn", None)
         if turn is None:
-            continued = self._continue_turn(agent_text, meta) if continuation and agent_text != REPLY_MISSING else None
+            continued = (
+                self._continue_turn(agent_text, meta, ended_at=ended_at)
+                if continuation and agent_text != REPLY_MISSING else None
+            )
             if continued is None and observed:
                 self._write_stop_observation(meta)
             return continued
@@ -1756,7 +1767,8 @@ class TurnCapture:
             stops.append({"pair": _codex_turn_pair(user_text, agent_text), "at": now})
             meta["codex_stop_pairs"] = stops[-shared.TURN_HISTORY:]
         self._flush_deferred(meta)
-        ended = now_iso()
+        ended_display, _, _ = _parse_stamp(ended_at)
+        ended = ended_display or now_iso()
         if not quiet:
             meta["last_answer_at"] = ended
         if ping:
@@ -1770,7 +1782,9 @@ class TurnCapture:
         _atomic_write_json(self.meta_path, meta)
         return int(turn), started, ended, str(meta.get("cwd") or ""), ping, before
 
-    def _continue_turn(self, agent_text: str, meta: dict) -> tuple[int, str | None, str, str, bool, dict | None] | None:
+    def _continue_turn(
+        self, agent_text: str, meta: dict, *, ended_at: str | None = None,
+    ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         """The reply after the tool woke the agent (no prompt, no pending
         turn): appended to the last turn's answer in chat.md, once per text
         (a Stop that comes again for the same reply adds nothing)."""
@@ -1783,7 +1797,8 @@ class TurnCapture:
         ping = turn == meta.get("last_ping_turn")
         started = str(meta.get("last_answer_at") or meta.get("last_active") or "") or None
         self._append(meta, turn, f"\n{escape_content(agent_text.rstrip())}\n")
-        ended = now_iso()
+        ended_display, _, _ = _parse_stamp(ended_at)
+        ended = ended_display or now_iso()
         meta["continued_fp"] = fp
         meta["last_answer_at"] = ended
         if not ping:
@@ -2487,12 +2502,36 @@ def _git(cwd: str, *args: str) -> str | None:
     return shared.git_read(cwd, *args, timeout=_GIT_TIMEOUT)
 
 
-def _epoch(iso: str | None) -> float:
-    """A local ISO time as epoch seconds; 0 when there is none."""
+def _parse_stamp(raw: str | None) -> tuple[str, datetime | None, float | None]:
+    """Parse an ISO timestamp into ``(local_display_iso, local_dt, utc_epoch)``.
+
+    The UTC epoch is computed directly from the offset-aware datetime before
+    converting to local wall-clock time, so DST fall-back (repeated hour) and
+    spring-forward (skipped hour) keep distinct, strictly ordered epochs.
+    """
+    if not raw or not isinstance(raw, str) or not raw.strip():
+        return "", None, None
     try:
-        return datetime.fromisoformat(str(iso)[:19]).timestamp() if iso else 0.0
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
     except ValueError:
+        return "", None, None
+    epoch = dt.timestamp()
+    local = dt.astimezone() if dt.tzinfo is not None else dt
+    return local.strftime("%Y-%m-%dT%H:%M:%S"), local, epoch
+
+
+def _epoch(iso: str | None) -> float:
+    """An ISO time (offset-aware or local) as epoch seconds; 0 when there is none."""
+    if not iso:
         return 0.0
+    text = str(iso).strip()
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        try:
+            return datetime.fromisoformat(text[:19]).timestamp()
+        except ValueError:
+            return 0.0
 
 
 # Folders a walk for changed files never enters: tools' caches, dependencies,

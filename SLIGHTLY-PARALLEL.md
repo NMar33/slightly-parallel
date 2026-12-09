@@ -9,8 +9,9 @@ into every observed project. Its tools stamp your identity (project,
 agent id, date, time) and check the vocabulary before a request exists,
 so you never copy those values by hand. The server refuses a write that
 names an agent and did not come through the MCP tools, while the
-operator's setting `agents.mcp_only` is on (it is on by default). Some
-tools load MCP tools only when they are searched for (Codex): if
+operator's setting `agents.mcp_only` is on (it is on by default). Some tools
+load MCP tools only when they are searched for (Codex) or behind
+`call_mcp_tool` with `ServerName="slightly-parallel"` (Antigravity): if
 `write_entry` is not in your list, look for the `slightly-parallel` tools,
 or call its `doctor`. Only if that fails is the server not connected: then
 tell the user before writing anything; reading the dashboard over HTTP

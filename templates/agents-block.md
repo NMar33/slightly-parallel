@@ -12,8 +12,9 @@ Slightly Parallel MCP tools when the contract says so.
   The server lists its tools; `write_entry` writes one entry. Identity
   is stamped for you. Writes from an agent that bypass the MCP tools are
   refused by the server. Some tools load MCP tools only when they are
-  searched for (Codex): if `write_entry` is not in your list, look for the
-  `slightly-parallel` tools, or call its `doctor`. Only if that fails is the
+  searched for (Codex) or behind `call_mcp_tool` with
+  `ServerName="slightly-parallel"` (Antigravity): if `write_entry` is not in
+  your list, look for the `slightly-parallel` tools, or call its `doctor`. Only if that fails is the
   server not connected: then tell the user before writing anything.
 - Commits: end the message of every commit you make for a task with
   `Task: tk_…` (one line per task) and `Agent: <your agent_id>`, after a

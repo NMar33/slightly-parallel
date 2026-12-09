@@ -422,3 +422,242 @@ def test_read_takes_the_recorded_answer_through_the_protocol(tmp_path: Path) -> 
                            at="2026-11-10T16:20:00")
     assert got["ok"], got
     assert got["limits_line"]["seven_day"]["used"] == 64.0 and got["limits_line"]["plan"] == "plus"
+
+
+def _make_exe(folder: Path, name: str) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    target = folder / (f"{name}.cmd" if os.name == "nt" else name)
+    target.write_text("@echo off\r\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n", encoding="utf-8")
+    if os.name != "nt":
+        target.chmod(0o755)
+    return target
+
+
+def test_find_program_finds_agents_under_nvm_and_local_bin_outside_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.setattr(codexlimits.Path, "home", lambda: tmp_path)
+    for name in ("claude", "codex", "opencode", "agy"):
+        assert codexlimits.find_program(name) == ""
+    for version in ("v18.19.0", "v24.15.0"):
+        nvm_bin = tmp_path / ".nvm" / "versions" / "node" / version / "bin"
+        for name in ("claude", "codex", "opencode"):
+            _make_exe(nvm_bin, name)
+    _make_exe(tmp_path / ".local" / "bin", "agy")
+    for name in ("claude", "codex", "opencode"):
+        found = codexlimits.find_program(name)
+        assert "v24.15.0" in found and Path(found).stem == name
+    found_agy = codexlimits.find_program("agy")
+    assert ".local" in found_agy and Path(found_agy).stem == "agy"
+
+
+def test_antigravity_resume_start_and_running_refs(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+    import psutil
+    from backend import termlib
+
+    assert "agy" in termlib.AGENT_PROGRAMS
+    assert termlib.resume_command("antigravity", "00000000-0000-4000-8000-000000000001") == (
+        "agy --conversation 00000000-0000-4000-8000-000000000001"
+    )
+    assert termlib.resume_command("antigravity", "--dangerously-skip-permissions") == ""
+    assert termlib.resume_command("antigravity", "abc; rm -rf /") == ""
+    cmd = termlib.start_command("antigravity", {"id": "tk_1", "title": "Fix restore"}, "bash")
+    assert cmd.startswith("agy --prompt-interactive ") and "tk_1" in cmd
+
+    procs = [
+        SimpleNamespace(info={"cmdline": ["/home/u/.local/bin/agy", "--conversation", "ref-1"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["agy", "-r", "ref-2"], "status": "sleeping"}),
+        SimpleNamespace(info={"cmdline": ["agy", "--resume", "ref-3"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["agy", "--conversation=ref-eq1"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["claude", "--resume=ref-eq2"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["claude", "-r=ref-eq3"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["opencode", "--session", "ref-oc1"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["opencode", "-s", "ref-oc2"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["opencode", "--session=ref-oc3"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": [r"C:\Users\u\AppData\Roaming\npm\codex.cmd", "resume", "ref-win1"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": [r"C:\Tools\AGY.EXE", "--conversation", "ref-win2"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["/home/u/.nvm/versions/node/v24.15.0/bin/node", "/home/u/.nvm/versions/node/v24.15.0/bin/claude", "-r", "ref-node1"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["node.exe", r"C:\nvm\codex.js", "resume", "ref-node2"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["node", "/opt/opencode.mjs", "--session=ref-node3"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["node", "/opt/agy.cjs", "--conversation", "ref-node4"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["agy", "--conversation", "ref-z"], "status": psutil.STATUS_ZOMBIE}),
+        SimpleNamespace(info={"cmdline": ["python", "--resume", "ref-other"], "status": "running"}),
+        SimpleNamespace(info={"cmdline": ["node", "/opt/app.js", "--resume", "ref-other"], "status": "running"}),
+    ]
+    monkeypatch.setattr(psutil, "process_iter", lambda _attrs: procs)
+    wanted = {
+        "ref-1", "ref-2", "ref-3", "ref-eq1", "ref-eq2", "ref-eq3",
+        "ref-oc1", "ref-oc2", "ref-oc3", "ref-win1", "ref-win2",
+        "ref-node1", "ref-node2", "ref-node3", "ref-node4", "ref-z", "ref-other",
+    }
+    assert termlib.running_resume_refs(wanted) == wanted - {"ref-z", "ref-other"}
+
+
+def test_start_restored_resolves_nvm_and_local_agents_with_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend import drafteditor, termlib
+
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.setattr(codexlimits.Path, "home", lambda: tmp_path)
+    nvm_bin = tmp_path / ".nvm" / "versions" / "node" / "v24.15.0" / "bin"
+    local_bin = tmp_path / ".local" / "bin"
+    exes = {
+        "claude": _make_exe(nvm_bin, "claude"),
+        "opencode": _make_exe(nvm_bin, "opencode"),
+        "codex": _make_exe(nvm_bin, "codex"),
+        "agy": _make_exe(local_bin, "agy"),
+    }
+    monkeypatch.setattr(termlib, "_codex_has_no_daemon", lambda _exe: False)
+    monkeypatch.setattr(drafteditor, "for_restore", lambda *_a, **_kw: [])
+
+    cases = [
+        ("claude -r ses-1", "cc-11111111", "claude-code", exes["claude"]),
+        ("opencode --session ses-2", "oc-22222222", "opencode", exes["opencode"]),
+        ("agy --conversation ses-3", "ag-33333333", "antigravity", exes["agy"]),
+        ("codex resume ses-4", "codex-44444444", "codex", exes["codex"]),
+    ]
+    seen: dict[str, Any] = {}
+    monkeypatch.setattr(termlib, "tmux_starting", lambda _root, *args: seen.setdefault("tmux", args))
+    monkeypatch.setattr(termlib, "tmux", lambda _root, *args, **_kw: None)
+    monkeypatch.setattr(
+        termlib, "_verify_restored_agent",
+        lambda _root, _sid, argv, tool, service=False: (seen.update(argv=argv, tool=tool) or ("restored", "")),
+    )
+    for command, agent_id, expected_tool, expected_exe in cases:
+        seen.clear()
+        status, reason = termlib._start_restored(tmp_path, "t12345678", ["new-session"], command, agent_id)
+        assert (status, reason) == ("restored", "")
+        assert seen["tool"] == expected_tool
+        assert seen["argv"][0] == str(expected_exe)
+        tmux_args = list(seen["tmux"])
+        env_idx = tmux_args.index("/usr/bin/env")
+        assert tmux_args[env_idx + 1].startswith(f"PATH={expected_exe.parent}{os.pathsep}")
+        assert tmux_args[env_idx + 2] == str(expected_exe)
+
+    # Empty PATH must not gain a trailing pathsep (which means "." in POSIX PATH).
+    monkeypatch.setenv("PATH", "")
+    seen.clear()
+    status, reason = termlib._start_restored(tmp_path, "t12345678", ["new-session"], "agy --conversation ses-3", "ag-33333333")
+    assert (status, reason) == ("restored", "")
+    tmux_args = list(seen["tmux"])
+    env_idx = tmux_args.index("/usr/bin/env")
+    assert tmux_args[env_idx + 1] == f"PATH={exes['agy'].parent}"
+
+    # Missing executable raises a clear TmuxError naming the agent.
+    exes["agy"].unlink()
+    with pytest.raises(termlib.TmuxError, match="Antigravity could not be found for restore"):
+        termlib._start_restored(tmp_path, "t12345678", ["new-session"], "agy --conversation ses-3", "ag-33333333")
+
+
+def _real_node_binary() -> Path | None:
+    """Resolve the actual Node executable (skipping shell shims)."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node") or codexlimits.find_program("node")
+    if not node:
+        return None
+    got = subprocess.run([node, "-p", "process.execPath"], capture_output=True, text=True, timeout=5, check=False)
+    candidate = Path(got.stdout.strip()).resolve() if got.returncode == 0 and got.stdout.strip() else None
+    return candidate if candidate and candidate.is_file() and candidate.name == "node" else None
+
+
+def test_real_tmux_restore_and_resume_in_window_with_minimal_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Real tmux end-to-end check: both _start_restored (agy in ~/.local/bin)
+    and resume_in_window (nvm claude requiring its bin dir on PATH) pass
+    unmocked _verify_restored_agent on Linux and macOS when PATH is empty."""
+    from tempfile import TemporaryDirectory
+    from backend import termlib
+
+    real_tmux = termlib.tmux_path()
+    if os.name == "nt" or real_tmux is None:
+        pytest.skip("tmux is not installed")
+    real_node = _real_node_binary()
+    if real_node is None:
+        pytest.skip("node is not installed")
+
+    rule = "─" * 40
+    # Short /tmp dir + TMUX_TMPDIR stay within macOS's 104-byte AF_UNIX limit.
+    with TemporaryDirectory(prefix="sp-ag-res-", dir="/tmp") as directory:
+        scratch = Path(directory)
+        home = scratch / "home"
+        sockets = scratch / "sock"
+        data_root = scratch / "root"
+        work = scratch / "work"
+        local_bin = home / ".local" / "bin"
+        nvm_bin = home / ".nvm" / "versions" / "node" / "v24.15.0" / "bin"
+        for folder in (sockets, data_root, work, local_bin, nvm_bin):
+            folder.mkdir(parents=True, mode=0o700)
+
+        (local_bin / "node").symlink_to(real_node)
+        (nvm_bin / "node").symlink_to(real_node)
+
+        # Sentinel inside nvm's bin dir proves PATH injection reached the tmux pane.
+        sentinel = nvm_bin / "sp-nvm-node-sentinel"
+        sentinel.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        sentinel.chmod(0o755)
+
+        agy_composer = f"\x1b[H{rule}\n> \n{rule}\x1b[2;3H"
+        agy_exe = local_bin / "agy"
+        agy_exe.write_text(
+            "#!/usr/bin/env node\n"
+            f"if (process.env.PATH !== {json.dumps(str(local_bin))}) process.exit(43);\n"
+            f"process.stdout.write({json.dumps(agy_composer)});\n"
+            "setInterval(() => {}, 60000);\n",
+            encoding="utf-8",
+        )
+        agy_exe.chmod(0o755)
+
+        claude_composer = f"\x1b[H{rule}\n❯ \n{rule}\x1b[2;3H"
+        claude_exe = nvm_bin / "claude"
+        claude_exe.write_text(
+            "#!/usr/bin/env node\n"
+            "const { execFileSync } = require('child_process');\n"
+            f"if (process.env.PATH !== {json.dumps(str(nvm_bin))}) process.exit(43);\n"
+            "execFileSync('sp-nvm-node-sentinel');\n"
+            f"process.stdout.write({json.dumps(claude_composer)});\n"
+            "setInterval(() => {}, 60000);\n",
+            encoding="utf-8",
+        )
+        claude_exe.chmod(0o755)
+
+        monkeypatch.setenv("PATH", "")
+        monkeypatch.setenv("TMUX_TMPDIR", str(sockets))
+        monkeypatch.delenv("TMUX", raising=False)
+        monkeypatch.delenv("TMUX_PANE", raising=False)
+        monkeypatch.setattr(codexlimits.Path, "home", lambda: home)
+        monkeypatch.setattr(termlib, "tmux_path", lambda: real_tmux)
+
+        sid_restore = "tag000001"
+        sid_resume = "tcc000002"
+        try:
+            opening = [
+                "new-session", "-d", "-s", termlib.PREFIX + sid_restore,
+                "-x", "80", "-y", "24", "-c", str(work),
+            ]
+            status, reason = termlib._start_restored(
+                data_root, sid_restore, opening,
+                "agy --conversation 00000000-0000-4000-8000-000000000002", "ag-11111111",
+            )
+            assert (status, reason) == ("restored", "")
+
+            # Seed a live tmux tab, then open a resumed nvm agent in a new window.
+            seeded = termlib.tmux(
+                data_root, "new-session", "-d", "-s", termlib.PREFIX + sid_resume,
+                "-x", "80", "-y", "24", "-c", str(work),
+                "/bin/sh", "-c", "while IFS= read -r _; do :; done",
+            )
+            assert seeded.returncode == 0, seeded.stderr
+            row = {"id": sid_resume, "cwd": str(work)}
+            status2, reason2 = termlib.resume_in_window(
+                data_root, row,
+                "claude -r 00000000-0000-4000-8000-000000000003", "claude-code", "cc-22222222",
+            )
+            assert (status2, reason2) == ("restored", "")
+        finally:
+            termlib.tmux_read(data_root, "kill-server")
