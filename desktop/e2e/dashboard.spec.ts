@@ -6,7 +6,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { _electron, type APIRequestContext, type ElectronApplication, type Page } from '@playwright/test'
 import {
-  DESKTOP, ELECTRON, PROJECT, ROOT, catchLinksOut, dashboardPage, expect, expectLine, fullSize, launchArgs, launchEnv, mainTerminalPage, linksOut,
+  DESKTOP, ELECTRON, PROJECT, ROOT, WINDOWS, catchLinksOut, dashboardPage, expect, expectLine, fullSize, launchArgs, launchEnv, mainTerminalPage, linksOut,
   openShell, printFile, ready, sessionTab, test, typeLine,
 } from './fixtures'
 import { offsetNow, rowHeight, runPlan } from './scrollProbe'
@@ -58,6 +58,12 @@ test('the dashboard and terminal switch without reloading and keep both document
   await expect(sessionTab(page, other.id)).toHaveAttribute('aria-selected', 'true')
   // The fresh terminal's input comes online only after its socket attaches.
   await ready(page)
+  if (!WINDOWS) {
+    // Match a wide macOS CI hostname prompt (~72 columns) so the typed draft
+    // wraps across two rows at 19 px (87 columns) on Linux as well as macOS.
+    await typeLine(page, "PS1='long-macos-ci-hostname-wrapping-draft-at-19px-0123456789:shell runner$ '")
+    await expectLine(page, /^long-macos-ci-hostname-.*:shell runner\$$/)
+  }
   const file = path.join(ROOT, 'work', 'dashboard-scroll.txt')
   fs.writeFileSync(file, Array.from({ length: 240 }, (_, i) => 'L' + String(i + 1).padStart(5, '0') + ' terminal history').join('\n') + '\n')
   await typeLine(page, printFile(file))
@@ -65,6 +71,13 @@ test('the dashboard and terminal switch without reloading and keep both document
   await terminalInput(page).focus()
   const originalInput = await terminalInput(page).elementHandle()
   await page.keyboard.type('echo held-input-across-dashboard')
+  // Wait for the shell to echo the whole draft (including its wrap onto a
+  // second row at 19 px) before sampling `bottom`, so a late echo cannot shift
+  // `bottom` by one row height while the reader opens.
+  await expect.poll(async () =>
+    await page.locator('.aqua-screen .xterm-rows > div').evaluateAll((els) =>
+      els.map((e) => (e.textContent ?? '').replace(/\u00a0/g, ' ')).join('')),
+  ).toContain('held-input-across-dashboard')
   const bottom = await offsetNow(page)
   expect(bottom).not.toBeNull()
   const delta = 4 - await rowHeight(page)
