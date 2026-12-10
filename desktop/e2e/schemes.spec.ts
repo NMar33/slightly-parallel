@@ -52,6 +52,10 @@ async function pick(page: Page, api: { post: (u: string, o: { data: unknown }) =
 }
 
 test.describe('colour schemes', () => {
+  test.afterEach(async ({ server }) => {
+    await server.api.post('/api/settings', { data: { values: { 'terminal.scheme': 'sp-now', 'terminal.scheme_scope': 'terminal' } } })
+  })
+
   test('a scheme recolours the live terminal, the whole window its chrome, and sp-now brings back the old colours', async ({ win, server }) => {
     test.skip(WINDOWS, 'printf with escapes is sh')
     const { page } = win
@@ -59,9 +63,6 @@ test.describe('colour schemes', () => {
     await typeLine(page, "printf '\\033[31mschemered\\033[0m\\n'")
     await expectLine(page, 'schemered')
 
-    // The colours as they were before the schemes: sp-now on the terminal only.
-    await pick(page, server.api, { 'terminal.scheme': 'sp-now', 'terminal.scheme_scope': 'terminal' })
-    await expect.poll(async () => (await colours(page, 'schemered')).ground).toBe(rgb('#0E1013'))
     const before = await colours(page, 'schemered')
     const stripBefore = await strip(page)
     expect(before.ground).toBe(rgb('#0E1013'))
@@ -116,30 +117,29 @@ test.describe('colour schemes', () => {
         text: rows ? getComputedStyle(rows).fontSize : '',
       }
     })
-    // The settings file of someone who never chose a size, a scheme or where it applies
-    // (the suite's own: playwright.config.ts).
+    // The suite's own settings first (playwright.config.ts).
+    expect(await look()).toEqual({ scheme: 'sp-now', scope: 'terminal', ground: rgb('#0E1013'), text: '13px' })
+    const stripChosen = await strip(page)
+
+    // The settings file of someone who never chose a size, a scheme or where it applies.
     const file = path.join(ROOT, 'data', 'settings.json')
     const kept = fs.readFileSync(file, 'utf-8')
     const stored = JSON.parse(kept) as { terminal?: Record<string, unknown> }
-    expect(Object.keys(stored.terminal ?? {}).filter((key) => ['font_size', 'scheme', 'scheme_scope'].includes(key))).toEqual([])
-    expect(await look()).toEqual({ scheme: 'sp-graphite', scope: 'window', ground: rgb('#171B1E'), text: '19px' })
-    const stripDefault = await strip(page)
-    await shot(page, 'defaults')
-
-    // And of someone who chose: the choice is what the window wears, not the defaults.
+    const { font_size: _size, scheme: _scheme, scheme_scope: _scope, ...rest } = stored.terminal ?? {}
     try {
-      fs.writeFileSync(file, JSON.stringify({ ...stored, terminal: { ...stored.terminal, font_size: 13, scheme: 'sp-now', scheme_scope: 'terminal' } }))
+      fs.writeFileSync(file, JSON.stringify({ ...stored, terminal: rest }))
       await page.reload()
       await ready(page)
-      await expect.poll(look).toEqual({ scheme: 'sp-now', scope: 'terminal', ground: rgb('#0E1013'), text: '13px' })
-      // The terminal only: the tab strip is the skin's, not the scheme's.
-      expect(await strip(page)).not.toBe(stripDefault)
+      await expect.poll(look).toEqual({ scheme: 'sp-graphite', scope: 'window', ground: rgb('#171B1E'), text: '19px' })
+      // The whole window: the tab strip is the scheme's, not the skin's.
+      expect(await strip(page)).not.toBe(stripChosen)
+      await shot(page, 'defaults')
     } finally {
       fs.writeFileSync(file, kept)
     }
     await page.reload()
     await ready(page)
-    await expect.poll(look).toEqual({ scheme: 'sp-graphite', scope: 'window', ground: rgb('#171B1E'), text: '19px' })
+    await expect.poll(look).toEqual({ scheme: 'sp-now', scope: 'terminal', ground: rgb('#0E1013'), text: '13px' })
   })
 
   test('Settings › Terminal shows the twelve schemes; a pick there is saved', async ({ bare, server }) => {
@@ -147,7 +147,7 @@ test.describe('colour schemes', () => {
     await page.goto(`${server.url}/settings#terminal`)
     const grid = page.getByRole('radiogroup', { name: /^(Colour scheme|Цветовая схема)$/ })
     await expect(grid.getByRole('radio')).toHaveCount(12)
-    await expect(grid.locator('[data-scheme="sp-graphite"]')).toHaveAttribute('aria-checked', 'true')
+    await expect(grid.locator('[data-scheme="sp-now"]')).toHaveAttribute('aria-checked', 'true')
     await expect(grid.locator('[data-low]')).toHaveCount(1)
     await grid.locator('[data-scheme="sp-paper"]').scrollIntoViewIfNeeded()
     await shot(page, 'settings')

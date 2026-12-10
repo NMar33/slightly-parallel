@@ -40,15 +40,17 @@ function dataRoot(): string {
     recursive: true, filter: (src) => path.basename(src) !== 'operator.token',
   })
   fs.mkdirSync(path.join(root, 'work'))
-  // No size, scheme or scope chosen: the window a new user gets (19 px text,
-  // sp-graphite on the whole window). A spec that needs another look chooses
-  // it itself, and the window fixture puts this file back after each test
-  // (fixtures.ts settingsAsStarted), so the next one starts from the defaults.
+  // The suite's own terminal settings. Its checks measure rows, columns and
+  // colours and were written at 13 px text in sp-now on the terminal only:
+  // a path that fits one row, a wheel notch of so many pixels, the old
+  // ground. They are set here, so a new default does not move them
+  // (schemes.spec.ts looks at the window with nothing chosen).
   // SP_E2E_KEEP=plain: every terminal is a pty the server holds, as on
   // Windows (no tmux there), so most of what Windows does runs here too.
-  const settings = JSON.stringify({ terminal: process.env.SP_E2E_KEEP === 'plain' ? { keep: 'plain' } : {} })
-  fs.writeFileSync(path.join(root, 'data', 'settings.json'), settings)
-  fs.writeFileSync(path.join(root, 'settings.start.json'), settings)
+  fs.writeFileSync(path.join(root, 'data', 'settings.json'), JSON.stringify({ terminal: {
+    font_size: 13, scheme: 'sp-now', scheme_scope: 'terminal',
+    ...(process.env.SP_E2E_KEEP === 'plain' ? { keep: 'plain' } : {}),
+  } }))
   // tmux's sockets: a short path of their own (macOS's tmp is long, and a
   // socket's path may not pass 104 bytes there).
   const tmux = process.platform === 'win32' ? path.join(root, 'tmux') : fs.mkdtempSync('/tmp/sp-e2e-tmux-')
