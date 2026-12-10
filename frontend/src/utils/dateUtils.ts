@@ -210,7 +210,7 @@ export function daysAgo(
 
   const ms = todayMidnight.getTime() - d.getTime();
   // Use round to defuse DST off-by-one (spring-forward/fall-back).
-  return Math.round(ms / 86_400_000);
+  return Math.round(ms / DAY_MS);
 }
 
 /**
@@ -274,6 +274,10 @@ export function relativeTime(
 // ---------------------------------------------------------------------------
 // Internal helpers
 // ---------------------------------------------------------------------------
+
+/** A minute and a day, in ms: the app's one copy of each. */
+export const MINUTE_MS = 60_000;
+export const DAY_MS = 86_400_000;
 
 /** Two digits: 7 → "07". */
 export function pad2(n: number): string {

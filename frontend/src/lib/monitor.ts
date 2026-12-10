@@ -6,10 +6,10 @@
  * the tab is hidden. Everything else is read on demand.
  */
 
-import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { toast } from '../components/primitives'
+import { usePageVisible } from '../hooks/usePageVisible'
 import { getJson, postJson } from './getJson'
 import { SETTINGS_QUERY_KEY, saveSettings, useSettingsValues } from './settings'
 import { dayMonth } from './months'
@@ -107,18 +107,8 @@ export const SEVERITY_COLOR: Record<Severity, string> = {
   info: 'var(--text-tertiary)', warning: 'var(--status-amber)', critical: 'var(--status-red)',
 }
 
-function useVisible(): boolean {
-  const [v, setV] = useState(() => typeof document === 'undefined' || document.visibilityState !== 'hidden')
-  useEffect(() => {
-    const on = () => setV(document.visibilityState !== 'hidden')
-    document.addEventListener('visibilitychange', on)
-    return () => document.removeEventListener('visibilitychange', on)
-  }, [])
-  return v
-}
-
 export function useMonitorNow() {
-  const visible = useVisible()
+  const visible = usePageVisible()
   const q = useQuery({
     queryKey: ['monitor', 'now'],
     queryFn: ({ signal }) => getJson<MonitorNow>('/api/monitor/now', signal),
@@ -134,7 +124,7 @@ export function useMonitorNow() {
 }
 
 export function useMonitorSeries(range: Range | { from: number; to: number }, live = true) {
-  const visible = useVisible()
+  const visible = usePageVisible()
   const key = typeof range === 'string' ? range : `${Math.round(range.from)}-${Math.round(range.to)}`
   const url = typeof range === 'string' ? `/api/monitor/series?range=${range}` : `/api/monitor/series?from=${range.from}&to=${range.to}`
   const every = typeof range === 'string'
@@ -173,7 +163,7 @@ export function useMonitorEvent(id: number | null) {
 }
 
 export function useMonitorProcesses(sort: 'rss' | 'cpu') {
-  const visible = useVisible()
+  const visible = usePageVisible()
   return useQuery({
     queryKey: ['monitor', 'processes', sort],
     queryFn: ({ signal }) => getJson<{ at: number | null; count: number; processes: Array<{ pid: number; name: string; rss: number; cpu: number }>; programs: Array<{ name: string; rss: number; cpu: number; n: number }> }>(

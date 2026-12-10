@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState, type DragEvent } from 'react'
-import { ChevronLeft, ChevronRight, Flag, PanelLeft, Plus } from 'lucide-react'
+import { PanelLeft } from 'lucide-react'
 
 import { Input } from '../components/primitives'
 import { ErrorBanner, LoadingSkeleton } from '../components/states'
@@ -11,14 +11,15 @@ import { LABEL } from '../components/ui'
 import { lastProject, scopePatch, useCalendar, useCalendarWrites, useScope } from '../features/calendar/data'
 import { usePageKeys } from '../features/calendar/keys'
 import { openTaskRow } from '../features/calendar/tasks'
+import { DayPanel, MonthGrid, MonthNav } from '../features/calendar/month/parts'
 import {
-  LENSES, applyLens, isDone, isoToday, itemsByDay, monthGrid, monthLabel, monthOf, parseLayers,
-  serializeLayers, shiftMonth, sprintSpans, WEEKDAYS,
-  type CalEntry, type CalSession, type CalSprint, type CalTask, type DayFacts, type DayItem, type Layer, type Lens, type Milestone, type Quick, firstOfMonth, daysBetween, addDays, lastOfMonth, shortDate, toSpDate,
+  LENSES, applyLens, isDone, isoToday, itemsByDay, monthGrid, monthOf, parseLayers,
+  serializeLayers, shiftMonth, sprintSpans,
+  type CalEntry, type CalTask, type DayItem, type Layer, type Lens, type Milestone, type Quick, firstOfMonth, daysBetween, addDays, lastOfMonth, shortDate, toSpDate,
 } from '../features/calendar/model'
 import {
-  CalendarShell, DayHeading, DensityBar, EntryWindow, FactsLine, ItemPill, LayerChips, LensPills, MilestoneWindow,
-  MonthPicker, ProjectDot, QuickAdd, SessionsOfDay, densityMax, droppedEntry, droppedTask, dragTask,
+  CalendarShell, EntryWindow, LayerChips, LensPills, MilestoneWindow,
+  ProjectDot, densityMax, droppedEntry, droppedTask, dragTask,
   type CalendarPageProps,
 } from '../features/calendar/parts'
 import { t, tn } from '../i18n/scope/pages'
@@ -37,7 +38,6 @@ import { letter } from '../lib/typing'
  */
 
 const SPRINT_COLORS = ['var(--brand)', 'var(--status-purple)', 'var(--status-info)', 'var(--status-amber)']
-const MAX_PILLS = 4
 
 export default function CalendarMonthPage({ projectCode, embedded, views, onView }: CalendarPageProps) {
   const [hash, setHash] = useHashState()
@@ -81,6 +81,7 @@ export default function CalendarMonthPage({ projectCode, embedded, views, onView
     ;(data?.sprints ?? []).forEach((s, i) => m.set(s.id, SPRINT_COLORS[i % SPRINT_COLORS.length]!))
     return m
   }, [data?.sprints])
+  const bands = useMemo(() => spans.map((s) => ({ ...s, color: sprintColor.get(s.sprint.id)! })), [spans, sprintColor])
   const undated = useMemo(
     () => (data ? data.tasks.filter((t) => !isDone(t) && !t.archived && !t.due).sort((a, b) => (a.created < b.created ? 1 : -1)) : []),
     [data],
@@ -144,14 +145,8 @@ export default function CalendarMonthPage({ projectCode, embedded, views, onView
     <Input value={q} onChange={(e) => setHash({ q: e.target.value })} placeholder={t('Find in tasks')} aria-label={t('Find in tasks')} className="w-[200px] h-24 text-12" />
   )
   const nav = (
-    <div className="flex items-center gap-8">
-      <MonthPicker month={month} label={monthLabel(month)} today={monthOf(today)} onPick={(m) => setHash({ month: m === monthOf(today) ? '' : m, sel: m === monthOf(today) ? today : '' })} className="text-16 font-semibold text-primary tabular whitespace-nowrap min-w-[150px]" />
-      <div className="inline-flex items-center rounded-input border border-border-default overflow-hidden">
-        <button type="button" onClick={() => go(-1)} aria-label={t('Previous month')} title={t('Previous month (←)')} className="h-24 w-24 inline-flex items-center justify-center text-tertiary hover:text-primary hover:bg-hover"><ChevronLeft size={14} aria-hidden /></button>
-        <button type="button" onClick={goToday} title={t('This month, today picked (t)')} className="h-24 px-8 text-11 font-mono text-tertiary hover:text-primary hover:bg-hover border-x border-border-default">{t('today')}</button>
-        <button type="button" onClick={() => go(1)} aria-label={t('Next month')} title={t('Next month (→)')} className="h-24 w-24 inline-flex items-center justify-center text-tertiary hover:text-primary hover:bg-hover"><ChevronRight size={14} aria-hidden /></button>
-      </div>
-    </div>
+    <MonthNav month={month} today={today} hints onStep={go} onToday={goToday}
+      onPick={(m) => setHash({ month: m === monthOf(today) ? '' : m, sel: m === monthOf(today) ? today : '' })} />
   )
 
   return (
@@ -202,39 +197,23 @@ export default function CalendarMonthPage({ projectCode, embedded, views, onView
           )}
 
           <div className="flex-1 min-w-0 flex flex-col">
-            <div className="grid" style={{ gridTemplateColumns: 'repeat(7, minmax(0, 1fr))' }}>
-              {WEEKDAYS.map((w, i) => (
-                <div key={w} className={`px-6 pb-4 text-10 uppercase tracking-wider font-mono ${i >= 5 ? 'text-tertiary/70' : 'text-tertiary'}`}>{w}</div>
-              ))}
-            </div>
-            <div className="rounded-card border border-border-subtle overflow-hidden bg-surface">
-              {weeks.map((week, wi) => (
-                <div key={week[0]} className={`grid ${wi > 0 ? 'border-t border-border-subtle' : ''}`} style={{ gridTemplateColumns: 'repeat(7, minmax(0, 1fr))' }}>
-                  {week.map((day, di) => (
-                    <DayCell
-                      key={day}
-                      day={day}
-                      today={today}
-                      inMonth={monthOf(day) === month}
-                      weekend={di >= 5}
-                      first={di === 0}
-                      picked={sel === day}
-                      over={over === day}
-                      items={byDay.get(day) ?? []}
-                      facts={data.days[day]}
-                      max={max}
-                      showFacts={layers.includes('facts')}
-                      sprints={spans.filter((s) => s.from <= day && day <= s.to).map((s) => ({ ...s, color: sprintColor.get(s.sprint.id)! }))}
-                      onPick={() => setHash({ sel: sel === day ? '' : day })}
-                      onDragOver={(e) => { e.preventDefault(); if (over !== day) setOver(day) }}
-                      onDragLeave={() => setOver((cur) => (cur === day ? null : cur))}
-                      onDrop={(e) => void onDrop(e, day)}
-                      {...pillHandlers}
-                    />
-                  ))}
-                </div>
-              ))}
-            </div>
+            <MonthGrid
+              weeks={weeks}
+              month={month}
+              today={today}
+              sel={sel}
+              byDay={byDay}
+              days={data.days}
+              max={max}
+              showFacts={layers.includes('facts')}
+              sprints={bands}
+              onPick={(day) => setHash({ sel: sel === day ? '' : day })}
+              over={over}
+              onDragOver={(e, day) => { e.preventDefault(); if (over !== day) setOver(day) }}
+              onDragLeave={(day) => setOver((cur) => (cur === day ? null : cur))}
+              onDrop={(e, day) => void onDrop(e, day)}
+              {...pillHandlers}
+            />
             <div className="mt-6 flex items-center gap-12 text-10 font-mono text-tertiary flex-wrap">
               <span>{t('bars under each day: chats · commits · lines · hours')}</span>
               {spans.length > 0 && spans.map((s) => (
@@ -290,149 +269,5 @@ export default function CalendarMonthPage({ projectCode, embedded, views, onView
         <MilestoneWindow project={project} projects={codes} milestone={msWin.milestone} date={msWin.date} tasks={data.tasks} onClose={() => setMsWin(null)} />
       )}
     </CalendarShell>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// One day of the grid
-// ---------------------------------------------------------------------------
-
-type PillHandlers = {
-  showProject?: boolean
-  onTask: (t: CalTask) => void
-  onEntry: (e: CalEntry) => void
-  onMilestone: (m: Milestone) => void
-}
-
-function DayCell({
-  day, today, inMonth, weekend, first, picked, over, items, facts, max, showFacts, sprints,
-  onPick, onDragOver, onDragLeave, onDrop, onTask, onEntry, onMilestone, showProject,
-}: {
-  day: string
-  today: string
-  inMonth: boolean
-  weekend: boolean
-  first: boolean
-  picked: boolean
-  over: boolean
-  items: DayItem[]
-  facts: DayFacts | undefined
-  max: { sessions: number; commits: number; lines: number; hours: number }
-  showFacts: boolean
-  sprints: Array<{ sprint: CalSprint; from: string; to: string; open: boolean; color: string }>
-  onPick: () => void
-  onDragOver: (e: DragEvent) => void
-  onDragLeave: () => void
-  onDrop: (e: DragEvent) => void
-} & PillHandlers) {
-  const isToday = day === today
-  const past = day < today
-  const shown = items.slice(0, MAX_PILLS)
-  const more = items.length - shown.length
-  const num = Number(day.slice(8))
-  return (
-    <div
-      role="button"
-      tabIndex={0}
-      aria-label={`${day}${items.length ? `, ${tn(items.length, '{n} item', '{n} items')}` : ''}`}
-      aria-pressed={picked}
-      onClick={onPick}
-      onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); onPick() } }}
-      onDragOver={onDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={onDrop}
-      className={`relative min-w-0 min-h-[104px] flex flex-col gap-2 p-4 pt-6 cursor-pointer transition-colors ${first ? '' : 'border-l border-border-subtle'} ${
-        over ? 'bg-brand-glow' : picked ? 'bg-hover' : weekend ? 'bg-elevated/40 hover:bg-hover' : 'hover:bg-hover'
-      } ${inMonth ? '' : 'opacity-50'}`}
-    >
-      {/* Sprint strips: thin, at the very top, one per sprint that runs through the day. */}
-      {sprints.length > 0 && (
-        <div className="absolute left-0 right-0 top-0 flex flex-col gap-1" aria-hidden>
-          {sprints.map((s) => (
-            <span
-              key={s.sprint.id}
-              title={t("{name} · sprint", { name: s.sprint.name })}
-              className="block h-2"
-              style={{
-                backgroundColor: s.color,
-                opacity: 0.7,
-                marginLeft: s.sprint.started === day ? 4 : 0,
-                marginRight: s.to === day && !s.open ? 4 : 0,
-                borderRadius: `${s.sprint.started === day ? 2 : 0}px ${s.to === day && !s.open ? 2 : 0}px ${s.to === day && !s.open ? 2 : 0}px ${s.sprint.started === day ? 2 : 0}px`,
-              }}
-            />
-          ))}
-        </div>
-      )}
-      <div className="flex items-start justify-between gap-4 min-w-0">
-        <span
-          className={`inline-flex items-center justify-center min-w-[20px] h-20 px-4 rounded-pill text-11 tabular font-mono ${
-            isToday ? 'bg-brand text-on-brand font-semibold' : past ? 'text-tertiary' : 'text-secondary'
-          }`}
-          title={isToday ? t('today') : day}
-        >
-          {num}
-        </span>
-        {showFacts && facts && facts.sessions + facts.commits + facts.add + facts.del + facts.hours_min > 0 && <DensityBar facts={facts} max={max} height={14} className="shrink-0 pr-2" />}
-      </div>
-      <div className="flex flex-col gap-1 min-w-0" onClick={(e) => e.stopPropagation()}>
-        {shown.map((it) => (
-          <ItemPill key={`${it.kind}:${it.id}`} item={it} dense showProject={showProject} onTask={onTask} onEntry={onEntry} onMilestone={onMilestone} />
-        ))}
-        {more > 0 && (
-          <button type="button" onClick={onPick} className="text-left text-10 font-mono text-tertiary hover:text-primary px-4 h-16" title={t('Open the day')}>
-            {t('+{n} more', { n: more })}
-          </button>
-        )}
-      </div>
-    </div>
-  )
-}
-
-// ---------------------------------------------------------------------------
-// The picked day
-// ---------------------------------------------------------------------------
-
-function DayPanel({
-  day, today, project, projects, items, facts, sessions, onClose, onNewTask, onNewEntry, onNewMilestone, onTask, onEntry, onMilestone, showProject,
-}: {
-  day: string
-  today: string
-  project: string
-  projects: string[]
-  items: DayItem[]
-  facts: DayFacts | undefined
-  sessions: CalSession[]
-  onClose: () => void
-  onNewTask: (date: string, title?: string, project?: string) => void
-  onNewEntry: (date: string, seed?: Quick | null) => void
-  onNewMilestone: (date: string) => void
-} & PillHandlers) {
-  return (
-    <aside className="w-[320px] shrink-0 flex flex-col gap-10 rounded-card border border-brand/40 bg-surface p-12 max-h-[calc(100vh-220px)] overflow-y-auto" aria-label={t('Day {date}', { date: day })}>
-      <div className="flex items-start gap-8">
-        <DayHeading date={day} today={today} />
-        <button type="button" onClick={onClose} aria-label={t('Close the day')} title={t('Close (Esc)')} className="ml-auto text-10 font-mono text-tertiary hover:text-primary">× {t('close')}</button>
-      </div>
-      {/* Keyed by the scope: a new board means a new default project for the line. */}
-      <QuickAdd key={project} project={project} projects={projects} date={day} onTask={(title, date, proj) => onNewTask(date, title, proj)} onOpen={(qk) => onNewEntry(day, qk)} autoFocus />
-      <div className="flex items-center gap-6 flex-wrap text-11 font-mono">
-        <button type="button" disabled={!projects.length} onClick={() => onNewTask(day)} className="h-20 px-8 rounded-pill border border-border-default text-tertiary hover:text-primary hover:border-border-strong inline-flex items-center gap-4" title={t('A task due this day')}><Plus size={11} aria-hidden /> {t('task')}</button>
-        <button type="button" disabled={!projects.length} onClick={() => onNewEntry(day)} className="h-20 px-8 rounded-pill border border-border-default text-tertiary hover:text-primary hover:border-border-strong inline-flex items-center gap-4" title={t('A meeting, deadline, reminder or note on this day')}><Plus size={11} aria-hidden /> {t('entry')}</button>
-        <button type="button" disabled={!projects.length} onClick={() => onNewMilestone(day)} className="h-20 px-8 rounded-pill border border-border-default text-tertiary hover:text-primary hover:border-border-strong inline-flex items-center gap-4" title={t('A milestone with this target day')}><Flag size={11} aria-hidden /> {t('milestone')}</button>
-      </div>
-      <div className="flex flex-col gap-2">
-        <span className={LABEL}>{t('on this day')} <span className="normal-case tracking-normal tabular">{items.length}</span></span>
-        {items.length === 0 && <p className="text-11 text-tertiary">{t('Nothing planned.')}</p>}
-        {items.map((it) => (
-          <ItemPill key={`${it.kind}:${it.id}`} item={it} showWhy showProject={showProject} onTask={onTask} onEntry={onEntry} onMilestone={onMilestone} />
-        ))}
-      </div>
-      <div className="flex flex-col gap-4 border-t border-border-subtle pt-8">
-        <span className={LABEL}>{t('the work')}</span>
-        {facts ? <FactsLine facts={facts} /> : <p className="text-10 font-mono text-tertiary">{t('quiet')}</p>}
-        <SessionsOfDay sessions={sessions} date={day} />
-      </div>
-    </aside>
   )
 }

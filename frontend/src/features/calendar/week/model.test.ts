@@ -49,7 +49,7 @@ describe('the tally and the numbers', () => {
   it('lists only the numbers that are there', () => {
     expect(factRows()).toEqual([])
     expect(factRows({ tasks_created: 0, tasks_done: 2, sessions: 1, turns: 0, minutes: 0, commits: 3, files: 0, add: 10, del: 2, hours_min: 90, standups: 1, decisions: 0, scans: 0, problems: 0, entries: 0 }))
-      .toEqual([['chats', '1'], ['commits', '3'], ['lines', '+10 −2'], ['hours logged', '1.5h'], ['done', '2'], ['checkpoints', '1']])
+      .toEqual([['chats', '1'], ['commits', '3'], ['lines', '+10 −2'], ['hours logged', '1h 30m'], ['done', '2'], ['checkpoints', '1']])
   })
 })
 

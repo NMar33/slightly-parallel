@@ -13,6 +13,18 @@ const RU_LONG = ['Январь', 'Февраль', 'Март', 'Апрель', '
 /** "Sep" · "сен" — for a day and month: `14 Sep`. `i` is 0–11. */
 export const monthShort = (i: number): string => ((currentLang() === 'ru' ? RU_SHORT : EN_SHORT)[i] ?? '')
 
+// The month a date names: Russian takes the genitive ("7 декабря").
+const RU_OF = ['января', 'февраля', 'марта', 'апреля', 'мая', 'июня', 'июля', 'августа', 'сентября', 'октября', 'ноября', 'декабря']
+
+/** "December" · "декабря" — the month in a full date: `7 December 2026`. `i` is 0–11. */
+export const monthOf = (i: number): string => ((currentLang() === 'ru' ? RU_OF : EN_LONG)[i] ?? '')
+
+const EN_WD_LONG = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday']
+const RU_WD_LONG = ['понедельник', 'вторник', 'среда', 'четверг', 'пятница', 'суббота', 'воскресенье']
+
+/** "Monday" · "понедельник" — `i` is 0 (Monday) to 6 (Sunday). */
+export const weekdayLong = (i: number): string => ((currentLang() === 'ru' ? RU_WD_LONG : EN_WD_LONG)[i] ?? '')
+
 const EN_WD = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun']
 const RU_WD = ['пн', 'вт', 'ср', 'чт', 'пт', 'сб', 'вс']
 

@@ -3,6 +3,8 @@ import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { getJson, postJson } from '../../lib/getJson'
 
 const LIMITS_REFETCH_MS = 60_000
+/** After asking for Codex's limits now: when the new reading is likely written, to read the limits again. */
+export const LIMITS_REREAD_DELAY_MS = 3000
 
 /**
  * Usage: the tokens agents used, per turn, per chat, per task, and the plan
@@ -267,3 +269,9 @@ export function toolName(tool: string): string {
 
 /** The order tools are listed in. */
 export const TOOL_ORDER = ['claude-code', 'codex', 'opencode']
+
+/** A tool's place in TOOL_ORDER; a tool not named there comes after them. */
+export function toolOrder(tool: string): number {
+  const i = TOOL_ORDER.indexOf(tool)
+  return i < 0 ? TOOL_ORDER.length : i
+}

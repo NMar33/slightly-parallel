@@ -1867,8 +1867,8 @@ def _configure_root_switch(
             was_running = getattr(old_timer, "_thread", None) is not None
             old_timer.stop()
             from . import timeauto
-            app.state.timer = None
-            new_timer = timeauto.of(app)
+            new_timer = timeauto.AutoTimer(app.state.store)
+            app.state.timer = new_timer
             if was_running:
                 new_timer.start()
         # Four module caches are keyed on the old root's facts and one
@@ -2028,6 +2028,8 @@ def create_app(
     terminal.token_of(app)
     app.state.monitor = None
     app.state.timer = None
+    from . import timeauto
+    timeauto.of(app)
     # Where the agent prompt files live (the repo); tests point it elsewhere.
     app.state.prompt_root = Path(prompt_root) if prompt_root else None
     app.state.watchers = []

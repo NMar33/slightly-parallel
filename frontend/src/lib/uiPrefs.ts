@@ -47,6 +47,7 @@ const EXCLUDE_PREFIXES = [
   // first copy came back over the live one on every reload, and a new window
   // started from another window's day (tk_a9306fb1).
   'sp-term-health-day',
+  'sp-term-health-pending:', // unacknowledged reports from this window
   // Collapsed messages per terminal (features/terminal/foldStore.ts): a view
   // of one window's terminals. Synced, the server's first copy came back over
   // the live one on reload and the collapses made since were lost.

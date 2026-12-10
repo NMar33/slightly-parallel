@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
 import {
-  addDays, applyLens, dayLabel, daysBetween, factLine, itemsOn, monthGrid, parseLayers,
-  parseQuick, relativeDay, serializeLayers, sprintSpans, startOfWeek, toSpDate, type CalEntry, type CalTask, type Milestone,
+  addDays, applyLens, dayLabel, daysBetween, factLine, itemsByDay, itemsOn, monthGrid, parseLayers,
+  parseQuick, relativeDay, serializeLayers, sprintSpans, startOfWeek, toSpDate, withRepeats, type CalEntry, type CalTask, type Milestone,
 } from './model'
 
 const task = (id: string, over: Partial<CalTask> = {}): CalTask => ({
@@ -96,7 +96,7 @@ describe('what a day holds', () => {
   })
   it('writes the fact line from what is there', () => {
     const f = { tasks_created: 1, tasks_done: 2, sessions: 3, turns: 41, minutes: 120, commits: 12, files: 9, add: 812, del: 40, hours_min: 150, standups: 1, decisions: 0, scans: 1, problems: 0, entries: 0 }
-    expect(factLine(f)).toBe('3 chats · 41 turns · 12 commits · +812 −40 · 2.5h logged · 2 done · 1 written · 2 checkpoints')
+    expect(factLine(f)).toBe('3 chats · 41 turns · 12 commits · +812 −40 · 2h 30m logged · 2 done · 1 written · 2 checkpoints')
     expect(factLine({ ...f, sessions: 0, turns: 0, commits: 0, add: 0, del: 0, hours_min: 0, tasks_done: 0, tasks_created: 0, standups: 0, scans: 0 })).toBe('')
   })
 })
@@ -122,5 +122,40 @@ describe('quick add', () => {
     expect(parseQuick('meeting friday 09:30', base)).toEqual({ kind: 'meeting', title: 'meeting', date: '2026-09-11', time: '09:30', end_time: '' })
     expect(parseQuick('meeting 12.09 at 9:30', base)).toEqual({ kind: 'meeting', title: 'meeting at', date: '2026-09-12', time: '09:30', end_time: '' })
     expect(parseQuick('meeting: board review 09:00', base).title).toBe('board review')
+  })
+})
+
+describe('repeating tasks drawn ahead', () => {
+  const range = (tasks: CalTask[], from = '2026-12-01', to = '2026-12-31') =>
+    withRepeats(itemsByDay({ tasks, entries: [], milestones: [] }, from, to, ['resurface']), tasks, from, to)
+  const days = (map: Map<string, ReturnType<typeof itemsOn>>, id: string) =>
+    [...map].filter(([, items]) => items.some((it) => it.id === id)).map(([day]) => day)
+
+  it('shows a weekly task on its next return and every week after it, inside the range', () => {
+    const map = range([task('w', { resurface: '2026-12-03', resurface_every_days: 7 })])
+    expect(days(map, 'w')).toEqual(['2026-12-03', '2026-12-10', '2026-12-17', '2026-12-24', '2026-12-31'])
+    expect(map.get('2026-12-10')![0]).toMatchObject({ kind: 'task', why: 'resurface', id: 'w' })
+  })
+
+  it('starts inside the range when the next return lies before it', () => {
+    const map = range([task('w', { resurface: '2026-11-20', resurface_every_days: 10 })])
+    expect(days(map, 'w')).toEqual(['2026-12-10', '2026-12-20', '2026-12-30'])
+  })
+
+  it('leaves a task without a repeat, a done task and an archived one as they are', () => {
+    const map = range([
+      task('once', { resurface: '2026-12-05' }),
+      task('older', { resurface: '2026-12-05', resurface_every_days: undefined }),
+      task('done', { resurface: '2026-12-05', resurface_every_days: 3, status: 'done' }),
+      task('archived', { resurface: '2026-12-05', resurface_every_days: 3, archived: true }),
+    ])
+    for (const id of ['once', 'older', 'done', 'archived']) expect(days(map, id), id).toEqual(['2026-12-05'])
+  })
+
+  it('keeps one line on a day the task is on already, under its first reason', () => {
+    const tasks = [task('d', { resurface: '2026-12-01', resurface_every_days: 2, due: '2026-12-03' })]
+    const map = withRepeats(itemsByDay({ tasks, entries: [], milestones: [] }, '2026-12-01', '2026-12-05', ['due', 'resurface']), tasks, '2026-12-01', '2026-12-05')
+    expect(days(map, 'd')).toEqual(['2026-12-01', '2026-12-03', '2026-12-05'])
+    expect(map.get('2026-12-03')).toEqual([expect.objectContaining({ id: 'd', why: 'due' })])
   })
 })

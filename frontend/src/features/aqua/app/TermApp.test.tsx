@@ -66,7 +66,7 @@ interface World {
   services?: Array<{ id: string; label: string; kind: string; state: string; reason: string; terminal_fallback?: boolean }>
   restore?: { needed: number; sessions: Array<{ id: string; label: string }> } | null
   /** The time routes: absent (404) unless given. */
-  time?: { running: unknown[]; project: Record<string, number>; total: number; totalAgent?: number; working?: string[] }
+  time?: { running: unknown[]; project: Record<string, number>; total: number; totalAgent?: number; working?: string[]; perProject?: Record<string, { today: number; week: number }> }
   /** GET /api/terminal/tabs: absent (404) unless given. */
   tabs?: Record<string, { title: string; agent_id: string; chat: Record<string, unknown> | null }>
   agentProfile?: Record<string, unknown>
@@ -166,7 +166,7 @@ beforeEach(() => {
     if (path.startsWith('/api/pins') || path.startsWith('/api/carries') || path.startsWith('/api/forks')) return answer({ items: [] })
     if (path.startsWith('/api/sessions')) return answer({ sessions: [] })
     if (world.time && path === '/api/time/running') return answer({ running: world.time.running })
-    if (world.time && path === '/api/time/summary') return answer({ today_min: world.time.total })
+    if (world.time && path === '/api/time/summary') return answer({ today_min: world.time.total, week_min: world.time.total, per_project_min: world.time.perProject })
     if (world.time && path === '/api/time/summary?agent_work=true') return answer({ today_min: world.time.total, today_agent_min: world.time.totalAgent })
     if (world.time && path.startsWith('/api/time/summary?project=')) return answer({ today_min: world.time.project[new URL(path, 'http://x').searchParams.get('project')!] ?? 0 })
     if (world.time && path === '/api/time/auto') return answer({ working: (world.time.working ?? []).map((p) => ({ project: p, entry_id: 'tm_a', task_id: '', top: 100 })), away: [], modes: {}, default_mode: 'remind' })
@@ -624,6 +624,13 @@ describe('SP Aqua at /term', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Enter fullscreen' }))
     expect(sent).toContainEqual({ op: 'fullscreen' })
     expect(sent.some((m) => (m as { op: string }).op === 'title')).toBe(true)
+    // The window buttons stand outside the title row's controls, which leave them their room:
+    // the controls' container measures the same room as in a browser tab.
+    const close = screen.getByRole('button', { name: 'Close the window' })
+    expect(close.closest('[data-window-title-controls]')).toBeNull()
+    expect(close.closest('[data-window-buttons]')).not.toBeNull()
+    const controls = document.querySelector<HTMLElement>('[data-window-title-controls]')!
+    expect(parseFloat(controls.style.right) - parseFloat(document.querySelector<HTMLElement>('[data-window-buttons]')!.style.right)).toBe(76)
   })
 
   it('a sidebar opened and closed at once leaves the terminal its full width (no stale "the window never answered")', async () => {
@@ -890,8 +897,62 @@ describe('SP Aqua at /term', () => {
     expect(within(restore).getByText('The process is running in its tab.')).toBeVisible()
 
     fireEvent.click(within(restore).getByRole('button', { name: 'Close' }))
-    fireEvent.click(screen.getByRole('button', { name: 'Services' }))
-    expect(within(screen.getByRole('region', { name: 'Services' })).getByText('Codex app-server')).toBeVisible()
+    // Services stands on the left of the title row: after Window settings, before the resource meter.
+    const services = screen.getByRole('button', { name: 'Services' })
+    expect(services.closest('[data-window-actions]')).toBeNull()
+    const left = services.closest('[data-window-title-grid] > *')!
+    expect(left).toBe(services.closest('[data-window-title-grid]')!.firstElementChild)
+    expect(Array.from(left.querySelectorAll('button'), (b) => b.getAttribute('aria-label')?.split(/ · |, /)[0])).toEqual(['Window settings', 'Services', 'Clock', 'Auto'])
+    fireEvent.click(services)
+    const card = screen.getByRole('group', { name: 'Services' })
+    expect(within(card).getByText('Codex app-server')).toBeVisible()
+    // The card hangs under its own button, as the clock's card does.
+    expect(card.parentElement).toBe(services.parentElement)
+    expect(card.className).toMatch(/top-full left-0/)
+    // Escape closes it and gives the focus back to the button.
+    within(card).getByText('Codex app-server').closest('li')!.setAttribute('tabindex', '-1')
+    ;(within(card).getByText('Codex app-server').closest('li') as HTMLElement).focus()
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.queryByRole('group', { name: 'Services' })).toBeNull()
+    expect(document.activeElement).toBe(services)
+    // A click outside closes it.
+    fireEvent.click(services)
+    expect(screen.getByRole('group', { name: 'Services' })).toBeTruthy()
+    fireEvent.mouseDown(screen.getByTestId('screen'))
+    expect(screen.queryByRole('group', { name: 'Services' })).toBeNull()
+  })
+
+  it('opens one card of the title row at a time: Services, the clock, the time square', async () => {
+    world = { sessions: [row({})], services: [{ id: 'dev', label: 'dev-server', kind: 'server', state: 'up', reason: 'process_running' }],
+      time: { running: [], project: { harbor: 80 }, total: 185, perProject: { harbor: { today: 80, week: 80 } } } }
+    page()
+    const services = await screen.findByRole('button', { name: 'Services' })
+    fireEvent.click(services)
+    expect(screen.getByRole('group', { name: 'Services' })).toBeTruthy()
+    // The clock opens on the keyboard's focus too: Services closes.
+    fireEvent.focus(screen.getByRole('button', { name: /^Clock · / }))
+    expect(screen.getByRole('group', { name: 'Clock' })).toBeTruthy()
+    expect(screen.queryByRole('group', { name: 'Services' })).toBeNull()
+    fireEvent.mouseEnter(await screen.findByRole('button', { name: /^Total today/ }))
+    expect(screen.getByRole('group', { name: 'Time by project' })).toBeTruthy()
+    expect(screen.queryByRole('group', { name: 'Clock' })).toBeNull()
+    fireEvent.click(services)
+    expect(screen.getByRole('group', { name: 'Services' })).toBeTruthy()
+    expect(screen.queryByRole('group', { name: 'Time by project' })).toBeNull()
+  })
+
+  it('puts Services before the resource meter and the clock after it', async () => {
+    world = { sessions: [row({})], services: [{ id: 'dev', label: 'dev-server', kind: 'server', state: 'up', reason: 'process_running' }] }
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+    qc.setQueryData(['monitor', 'now'], { enabled: true, sample: { cpu: 10 }, spark: [] })
+    render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={['/term']}><TermApp /></MemoryRouter></QueryClientProvider>)
+    const services = await screen.findByRole('button', { name: 'Services' })
+    const left = services.closest('[data-window-title-grid] > *')!
+    // In the order Tab reaches them.
+    const labels = Array.from(left.querySelectorAll('button'), (b) => b.getAttribute('aria-label'))
+    expect(labels.slice(0, 3)).toEqual(['Window settings', 'Services', 'System resources'])
+    // The clock square follows the resource meter.
+    expect(labels[3]).toMatch(/^Clock · \d\d:\d\d · /)
   })
 
   it('keeps the restore offer visible when the request fails', async () => {
@@ -946,52 +1007,223 @@ describe('SP Aqua at /term', () => {
     expect(screen.getByRole('button', { name: 'Enter fullscreen' }).querySelector('svg')?.innerHTML).toBe(enterIcon)
   })
 
-  it('uses the session timer as the model for the project and day timers in the title row', async () => {
-    world = { sessions: [row({ label: 'api-limits' })], time: { running: [], project: { harbor: 80 }, total: 185, working: ['harbor'] } }
+  it('draws the time square after the clock: the day total over the project time, with the timer state for screen readers', async () => {
+    world = { sessions: [row({ label: 'api-limits' })], services: [{ id: 'dev', label: 'dev-server', kind: 'server', state: 'up', reason: 'process_running' }],
+      time: { running: [], project: { harbor: 80 }, total: 185, working: ['harbor'] } }
+    page()
+    const square = await screen.findByRole('button', { name: 'Total today 3:05, harbor 1:20, counting' })
+    const left = square.closest('[data-window-title-grid] > *')!
+    expect(left).toBe(square.closest('[data-window-title-grid]')!.firstElementChild)
+    const labels = Array.from(left.querySelectorAll('button'), (b) => b.getAttribute('aria-label')?.split(/ · |, /)[0])
+    // Then the session timer's square: the right end holds no timers.
+    expect(labels).toEqual(['Window settings', 'Services', 'Clock', 'Total today 3:05', 'Auto'])
+    expect(square.querySelector('[data-square-top]')?.textContent).toBe('Σ 3:05')
+    expect(square.querySelector('[data-square-small]')?.textContent).toBe('1:20')
+    expect(square.querySelector('[data-project-timer-dot]')).toBeTruthy()
+    expect(square.dataset.timer).toBe('counting')
+    expect(square.title).toMatch(/Total timer: My work time · Project timer: My work time/)
+    // The right group holds no time chips any more.
+    expect(document.querySelector('[data-window-actions] [data-timer-kind]')).toBeNull()
+  })
+
+  it('opens the time by project from the square, and the Timer page from the card', async () => {
+    world = { sessions: [row({ label: 'api-limits' })], time: { running: [], project: { harbor: 80 }, total: 185,
+      perProject: { harbor: { today: 80, week: 200 }, kelp: { today: 60, week: 60 }, lumen: { today: 30, week: 90 }, moss: { today: 10, week: 10 }, reed: { today: 5, week: 5 }, dust: { today: 0, week: 0 } } } }
     const sent: unknown[] = []
     ;(window as unknown as { spWindow: unknown }).spWindow = { postMessage: (m: unknown) => sent.push(m) }
     page()
-    const project = await screen.findByRole('button', { name: /Project timer.*harbor.*1:20/ })
-    const day = await screen.findByRole('button', { name: /Total timer.*3:05/ })
-    const group = project.closest('[data-timer-group]')!
-    expect(group.closest('[data-window-title]')).toBeTruthy()
-    expect(Array.from(group.children, (item) => item.getAttribute('data-timer-kind'))).toEqual(['session', 'project', 'total'])
-    expect(project.textContent).toBe('1:20')
-    expect(project.querySelector('[data-project-timer-dot]')).toBeTruthy()
-    expect(day.textContent).toBe('Σ3:05')
-    expect(project.dataset.timer).toBe('counting')
-    fireEvent.click(project)
+    fireEvent.mouseEnter(await screen.findByRole('button', { name: /^Total today 3:05/ }))
+    expect(sent).not.toContainEqual({ op: 'open', url: `${window.location.origin}/time` })
+    const card = screen.getByRole('group', { name: 'Time by project' })
+    const rows = Array.from(card.querySelectorAll('[data-timer-card-row]'), (r) => Array.from(r.children, (c) => c.textContent))
+    expect(rows[0]).toEqual(['harbor', '1:20', '3:20'])
+    // A project of a few seconds, 0:00 in both columns, is left out.
+    expect(rows).toHaveLength(5)
+    fireEvent.click(within(card).getByRole('button', { name: 'Open the Timer page' }))
     expect(sent).toContainEqual({ op: 'open', url: `${window.location.origin}/time` })
   })
 
-  it('draws no project or day timer when the server has no time routes', async () => {
+  it("shows the session's time in the time card as a value, not a second live slot", async () => {
+    localStorage.setItem('sp-term-health', JSON.stringify({ on: true }))
+    world = { sessions: [row({ label: 'api-limits' })], time: { running: [], project: { harbor: 80 }, total: 185, perProject: { harbor: { today: 80, week: 80 } } } }
+    page()
+    fireEvent.mouseEnter(await screen.findByRole('button', { name: /^Total today/ }))
+    const card = screen.getByRole('group', { name: 'Time by project' })
+    expect(card.querySelector('[data-health-title], [data-timer-modes]')).toBeNull()
+    expect(card.querySelector('[data-timer-card-session]')?.textContent).toMatch(/^Time without a break\d+:\d\d$/)
+  })
+
+  it('gives the focus back from the time card: to its square on Escape, to the terminal after a click on nothing', async () => {
+    world = { sessions: [row({ label: 'api-limits' })], time: { running: [], project: { harbor: 80 }, total: 185, perProject: { harbor: { today: 80, week: 80 } } } }
+    page()
+    const total = await screen.findByRole('button', { name: /^Total today/ })
+    fireEvent.mouseEnter(total)
+    act(() => within(screen.getByRole('group', { name: 'Time by project' })).getByRole('button', { name: 'Open the Timer page' }).focus())
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    expect(screen.queryByRole('group', { name: 'Time by project' })).toBeNull()
+    expect(document.activeElement).toBe(total)
+
+    fireEvent.mouseEnter(total)
+    const inside = within(screen.getByRole('group', { name: 'Time by project' })).getByRole('button', { name: 'Open the Timer page' })
+    act(() => inside.focus())
+    fireEvent.mouseDown(document.querySelector('[data-window-name]')!)
+    act(() => inside.blur())
+    expect(screen.queryByRole('group', { name: 'Time by project' })).toBeNull()
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId('xterm-input')))
+  })
+
+  it('closes every title-row card on Escape with the focus left in the terminal, and the terminal never gets the key', async () => {
+    localStorage.setItem('sp-term-health', JSON.stringify({ on: true }))
+    world = { sessions: [row({ label: 'api-limits' })], services: [{ id: 'dev', label: 'dev-server', kind: 'server', state: 'up', reason: 'process_running' }],
+      time: { running: [], project: { harbor: 80 }, total: 185, perProject: { harbor: { today: 80, week: 80 } } } }
+    page()
+    const terminal = await screen.findByTestId('xterm-input')
+    const keys: string[] = []
+    terminal.addEventListener('keydown', (event) => keys.push(event.key))
+    const opens: Array<[string, () => void]> = [
+      ['Services', () => fireEvent.click(screen.getByRole('button', { name: 'Services' }))],
+      ['Clock', () => fireEvent.mouseEnter(screen.getByRole('button', { name: /^Clock · / }))],
+      ['Time by project', () => fireEvent.mouseEnter(screen.getByRole('button', { name: /^Total today/ }))],
+    ]
+    const modes = document.querySelector<HTMLElement>('[data-timer-modes-switch]')
+    if (modes) opens.push(['Title-row timer', () => fireEvent.click(modes)])
+    await screen.findByRole('button', { name: /^Total today/ })
+    for (const [name, open] of opens) {
+      act(() => terminal.focus())
+      open()
+      expect(screen.getByRole('group', { name })).toBeTruthy()
+      expect(document.activeElement).toBe(terminal)
+      fireEvent.keyDown(terminal, { key: 'Escape' })
+      expect(screen.queryByRole('group', { name }), `${name} closes`).toBeNull()
+      fireEvent.mouseLeave(document.querySelector('[data-window-title-grid]')!.firstElementChild!)
+    }
+    expect(keys, 'no Escape reached the terminal').toEqual([])
+    // With no card open, Escape is the terminal's.
+    fireEvent.keyDown(terminal, { key: 'Escape' })
+    expect(keys).toEqual(['Escape'])
+  })
+
+  it('opens the resources panel over the terminal from the meter\'s click; Escape closes it to the meter and never reaches the terminal', async () => {
+    world = { sessions: [row({ label: 'api-limits' })] }
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } })
+    qc.setQueryData(['monitor', 'now'], { enabled: true, sample: { cpu: 10, load1: 0.5 }, spark: [] })
+    render(<QueryClientProvider client={qc}><MemoryRouter initialEntries={['/term']}><TermApp /></MemoryRouter></QueryClientProvider>)
+    const terminal = await screen.findByTestId('xterm-input')
+    const keys: string[] = []
+    terminal.addEventListener('keydown', (event) => keys.push(event.key))
+    const meter = screen.getByRole('button', { name: 'System resources' })
+    expect(qc.getQueryCache().findAll({ queryKey: ['monitor', 'series'] })).toEqual([])
+    act(() => meter.focus())
+    fireEvent.click(meter)
+    const sheet = screen.getByRole('dialog', { name: 'System resources' })
+    expect(meter).toHaveAttribute('aria-expanded', 'true')
+    expect(await within(sheet).findByText('load 0.50')).toBeTruthy()
+    // The terminal runs on behind it, out of the keyboard's reach.
+    expect(terminal.closest('[inert]')).toBeTruthy()
+    fireEvent.keyDown(document.activeElement!, { key: 'Escape' })
+    fireEvent.keyDown(terminal, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: 'System resources' })).toBeNull()
+    expect(document.activeElement).toBe(meter)
+    expect(terminal.closest('[inert]')).toBeNull()
+    expect(keys.filter((k) => k === 'Escape'), 'only the Escape sent after the close').toEqual(['Escape'])
+    expect(qc.getQueryCache().find({ queryKey: ['monitor', 'series', '1h'] })?.getObserversCount() ?? 0).toBe(0)
+  })
+
+  it('opens the clock\'s panel, named for the calendar and the zones it holds, from the clock\'s click', async () => {
+    world = { sessions: [row({ label: 'api-limits' })] }
+    // The month measures its width (jsdom has no layout, nor the observer).
+    vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+    page()
+    await screen.findByTestId('xterm-input')
+    fireEvent.click(screen.getByRole('button', { name: /^Clock · / }))
+    const sheet = screen.getByRole('dialog', { name: 'Calendar and time zones' })
+    expect(await within(sheet).findByRole('region', { name: 'Time zones' })).toBeTruthy()
+    fireEvent.click(within(sheet).getByRole('button', { name: 'Close' }))
+    expect(screen.queryByRole('dialog', { name: 'Calendar and time zones' })).toBeNull()
+  })
+
+  it('opens the time panel from the time square\'s click; hover keeps the card', async () => {
+    world = { sessions: [row({ label: 'api-limits' })], time: { running: [], project: { harbor: 80 }, total: 185, perProject: { harbor: { today: 80, week: 80 } } } }
+    page()
+    const square = await screen.findByRole('button', { name: /^Total today/ })
+    fireEvent.mouseEnter(square)
+    expect(screen.getByRole('group', { name: 'Time by project' })).toBeTruthy()
+    fireEvent.click(square)
+    expect(screen.queryByRole('group', { name: 'Time by project' })).toBeNull()
+    const sheet = screen.getByRole('dialog', { name: 'Time' })
+    expect(square).toHaveAttribute('aria-expanded', 'true')
+    expect(await within(sheet).findByRole('region', { name: 'The last 7 days' })).toBeTruthy()
+    fireEvent.click(square)
+    expect(screen.queryByRole('dialog', { name: 'Time' })).toBeNull()
+  })
+
+  it('lists the projects in the time card also when the total timer is off', async () => {
+    localStorage.setItem('sp-aqua-window-layout', JSON.stringify({ totalTimer: 'off' }))
+    world = { sessions: [row({ label: 'api-limits' })], time: { running: [], project: { harbor: 80 }, total: 185,
+      perProject: { harbor: { today: 80, week: 200 }, kelp: { today: 60, week: 60 } } } }
+    page()
+    const square = await screen.findByRole('button', { name: /^harbor 1:20/ })
+    fireEvent.mouseEnter(square)
+    const card = screen.getByRole('group', { name: 'Time by project' })
+    await waitFor(() => expect(card.querySelectorAll('[data-timer-card-row]')).toHaveLength(2))
+    expect(within(card).queryByText('No time in the last 7 days.')).toBeNull()
+    expect(within(card).getByText('Σ')).toBeTruthy()
+  })
+
+  it('draws no time square when the server has no time routes', async () => {
     world = { sessions: [row({ label: 'api-limits' })] }
     page()
     await screen.findAllByRole('tab')
-    expect(screen.queryByRole('button', { name: /^(Project|Total) timer/ })).toBeNull()
+    expect(document.querySelector('[data-time-square]')).toBeNull()
   })
 
-  it('persists timer order, visibility and work-time sources', async () => {
+  it('keeps the clock\'s time zones as a window preference, edited in Window settings or the clock\'s card', async () => {
+    world = { sessions: [row({ label: 'api-limits' })] }
+    const view = page()
+    await screen.findAllByRole('tab')
+    fireEvent.click(screen.getByRole('button', { name: 'Window settings' }))
+    const settings = screen.getByRole('complementary', { name: 'Window settings' })
+    fireEvent.click(within(settings).getByText('Clock'))
+    fireEvent.change(within(settings).getByLabelText('Add a time zone'), { target: { value: 'tokyo' } })
+    fireEvent.click(within(settings).getByRole('option', { name: /^Tokyo/ }))
+    expect(JSON.parse(localStorage.getItem('sp-aqua-window-layout')!).clockZones).toEqual(['Asia/Tokyo'])
+    view.unmount()
+    page()
+    await screen.findAllByRole('tab')
+    fireEvent.mouseEnter(screen.getByRole('button', { name: /^Clock · / }))
+    const card = screen.getByRole('group', { name: 'Clock' })
+    expect(within(card).getByText('Tokyo')).toBeTruthy()
+    fireEvent.click(within(card).getByRole('button', { name: 'Remove Tokyo' }))
+    expect(JSON.parse(localStorage.getItem('sp-aqua-window-layout')!).clockZones).toEqual([])
+  })
+
+  it('lets the timer settings choose what each line of the time square counts; off hides a line, both off the square', async () => {
+    localStorage.setItem('sp-aqua-window-layout', JSON.stringify({ timerOrder: ['total', 'session', 'project'], projectFolded: true }))
     world = { sessions: [row({ label: 'api-limits' })], time: { running: [], project: { harbor: 5 }, total: 12, totalAgent: 45 } }
     const view = page()
-    await screen.findByRole('button', { name: /Total timer.*0:12/ })
+    // Old stored keys from the chips and the bar are read past without a word.
+    await screen.findByRole('button', { name: /^Total today 0:12, harbor 0:05/ })
     fireEvent.click(screen.getByRole('button', { name: 'Window settings' }))
     const settings = screen.getByRole('complementary', { name: 'Window settings' })
     fireEvent.click(within(settings).getByText('Timers'))
-    fireEvent.click(within(settings).getByRole('button', { name: 'Move Total timer up' }))
-    fireEvent.click(within(settings).getByRole('button', { name: 'Move Total timer up' }))
-    const group = screen.getByRole('button', { name: /Total timer.*0:12/ }).closest('[data-timer-group]')!
-    expect(Array.from(group.children, (item) => item.getAttribute('data-timer-kind'))).toEqual(['total', 'session', 'project'])
+    expect(within(settings).queryByRole('button', { name: /^Move / })).toBeNull()
     fireEvent.change(within(settings).getByLabelText('Project timer'), { target: { value: 'off' } })
     fireEvent.change(within(settings).getByLabelText('Total timer'), { target: { value: 'agents' } })
-    fireEvent.click(within(settings).getByRole('checkbox', { name: 'Session timer' }))
-    const day = await screen.findByRole('button', { name: /Total timer.*0:45.*Agent work time/ })
-    expect(day.closest('[data-timer-group]')?.children).toHaveLength(1)
+    const agents = await screen.findByRole('button', { name: 'Total today 0:45, timer off' })
+    expect(agents.querySelector('[data-square-small]')).toBeNull()
+    expect(agents.title).toMatch(/Total timer: Agent work time/)
     view.unmount()
     page()
-    const restored = await screen.findByRole('button', { name: /Total timer.*0:45.*Agent work time/ })
-    expect(restored.closest('[data-timer-group]')?.children).toHaveLength(1)
-    expect(JSON.parse(localStorage.getItem('sp-aqua-window-layout')!).timerOrder).toEqual(['total', 'session', 'project'])
+    expect(await screen.findByRole('button', { name: /^Total today 0:45/ })).toBeTruthy()
+    const stored = JSON.parse(localStorage.getItem('sp-aqua-window-layout')!)
+    expect(stored).toMatchObject({ projectTimer: 'off', totalTimer: 'agents' })
+    expect(stored).not.toHaveProperty('timerOrder')
+    expect(stored).not.toHaveProperty('projectFolded')
+    fireEvent.click(screen.getByRole('button', { name: 'Window settings' }))
+    const again = screen.getByRole('complementary', { name: 'Window settings' })
+    fireEvent.click(within(again).getByText('Timers'))
+    fireEvent.change(within(again).getByLabelText('Total timer'), { target: { value: 'off' } })
+    await waitFor(() => expect(document.querySelector('[data-time-square]')).toBeNull())
   })
 
   it('shows sleep and wake only when the server knows sleep', async () => {
@@ -1433,11 +1665,12 @@ describe('switching workspaces (tk_f7a924a6)', () => {
 })
 
 describe('health and time in the window (tk_810245f2)', () => {
-  it('one small time label in the title row, also when the row is folded; only in the main window', async () => {
+  it('the work counter in the title row: the modes square, a small label when folded; only in the main window', async () => {
     world = { sessions: [row({ label: 'calendar-overlap' })], time: { running: [], project: { harbor: 10 }, total: 20 } }
     const { container, unmount } = page()
     await screen.findByRole('tablist', { name: 'Chats' })
-    await waitFor(() => expect(container.querySelector('[data-health-label]')).toBeTruthy())
+    // Unfolded, the counter is the modes square's value (Auto); folded, a small label.
+    await waitFor(() => expect(container.querySelector('[data-window-title-grid] [data-timer-modes="auto"]')).toBeTruthy())
     key('KeyT', { alt: true })
     await waitFor(() => expect(container.querySelector('[data-folded]')).toBeTruthy())
     expect(container.querySelector('[data-health-label]')).toBeTruthy()
@@ -1446,6 +1679,6 @@ describe('health and time in the window (tk_810245f2)', () => {
     world = { sessions: [a], time: { running: [], project: {}, total: 0 } }
     const other = page(`?detached=${a.id}`)
     await screen.findByTestId('screen')
-    expect(other.container.querySelector('[data-health-label]')).toBeNull()
+    expect(other.container.querySelector('[data-health-label], [data-timer-modes]')).toBeNull()
   })
 })

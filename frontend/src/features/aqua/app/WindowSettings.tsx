@@ -1,17 +1,21 @@
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { useEffect, useState, type ReactNode } from 'react'
-import { ArrowDown, ArrowUp, X } from 'lucide-react'
+import { X } from 'lucide-react'
 
 import { t } from '../../../i18n/scope/aqua'
+import { useFormValidation } from '../../../hooks/useFormValidation'
 import { saveSettings, SETTINGS_QUERY_KEY, useSettingsValues } from '../../../lib/settings'
 import { SchemePicker } from '../../terminal/SchemePicker'
 import { StripSettingsRows } from './tabs/Tab'
+import { isZone } from '../../../lib/zoneTime'
+import { MAX_ZONES, ZoneEditor } from './Clock'
 
 const SCALES = [1, 1.5, 2] as const
 type Scale = typeof SCALES[number]
 export type TimerSource = 'operator' | 'agents' | 'off'
-const TIMER_ORDER = ['session', 'project', 'total'] as const
-type TimerKind = typeof TIMER_ORDER[number]
+/** What the session-timer place shows (tk_79327ab4): the health counter, the countdown, the alarm, the pomodoro. */
+export const SESSION_TIMER_MODES = ['auto', 'timer', 'alarm', 'pomo', 'sport'] as const
+export type SessionTimerMode = typeof SESSION_TIMER_MODES[number]
 
 export type WindowPreferences = {
   titleScale: Scale
@@ -19,28 +23,39 @@ export type WindowPreferences = {
   projectTimer: TimerSource
   totalTimer: TimerSource
   showSessionTimer: boolean
-  timerOrder: readonly TimerKind[]
+  /** The extra time zones the title row's clock card lists (IANA names). */
+  clockZones: readonly string[]
+  sessionTimerMode: SessionTimerMode
+  /** A timer, alarm or pomodoro call plays a short sound. */
+  timerSound: boolean
 }
 
 const KEY = 'sp-aqua-window-layout'
-const defaults: WindowPreferences = { titleScale: 1, tabsScale: 1, projectTimer: 'operator', totalTimer: 'operator', showSessionTimer: true, timerOrder: TIMER_ORDER }
+const defaults: WindowPreferences = { titleScale: 1, tabsScale: 1, projectTimer: 'operator', totalTimer: 'operator', showSessionTimer: true, clockZones: [], sessionTimerMode: 'auto', timerSound: true }
 const isScale = (value: unknown): value is Scale => SCALES.some((scale) => scale === value)
 const isSource = (value: unknown): value is TimerSource => value === 'operator' || value === 'agents' || value === 'off'
+const isSessionMode = (value: unknown): value is SessionTimerMode => SESSION_TIMER_MODES.some((mode) => mode === value)
 
-function readPreferences(): WindowPreferences {
+/** Changes this page made that storage refused (private mode, quota): kept in memory on top of what is stored. */
+let unsaved: Partial<WindowPreferences> = {}
+
+/** The window's preferences now: what is stored, and this page's changes storage refused. */
+export function readPreferences(): WindowPreferences {
+  return { ...storedPreferences(), ...unsaved }
+}
+
+function storedPreferences(): WindowPreferences {
   try {
     const stored = JSON.parse(localStorage.getItem(KEY) ?? '{}') ?? {}
-    const order = Array.isArray(stored.timerOrder)
-      ? TIMER_ORDER.filter((kind) => stored.timerOrder.includes(kind))
-        .sort((a, b) => stored.timerOrder.indexOf(a) - stored.timerOrder.indexOf(b))
-      : []
     return {
       titleScale: isScale(stored.titleScale) ? stored.titleScale : defaults.titleScale,
       tabsScale: isScale(stored.tabsScale) ? stored.tabsScale : defaults.tabsScale,
       projectTimer: isSource(stored.projectTimer) ? stored.projectTimer : defaults.projectTimer,
       totalTimer: isSource(stored.totalTimer) ? stored.totalTimer : defaults.totalTimer,
       showSessionTimer: stored.showSessionTimer !== false,
-      timerOrder: order.length === TIMER_ORDER.length ? order : TIMER_ORDER,
+      clockZones: Array.isArray(stored.clockZones) ? [...new Set<string>(stored.clockZones.filter(isZone))].slice(0, MAX_ZONES) : defaults.clockZones,
+      sessionTimerMode: isSessionMode(stored.sessionTimerMode) ? stored.sessionTimerMode : defaults.sessionTimerMode,
+      timerSound: stored.timerSound !== false,
     }
   } catch { return defaults }
 }
@@ -52,10 +67,19 @@ export function useWindowPreferences() {
     window.addEventListener('storage', sync)
     return () => window.removeEventListener('storage', sync)
   }, [])
+  // Several parts of one window hold these (the title row's timer slot too): a change starts from what is
+  // stored, and the others in this page hear of it as other windows do, through a storage event.
   const update = (change: Partial<WindowPreferences>) => {
-    const next = { ...prefs, ...change }
+    const next = { ...readPreferences(), ...change }
+    try {
+      localStorage.setItem(KEY, JSON.stringify(next))
+      unsaved = {}
+    } catch {
+      // Private mode or a full quota: the change holds for this page.
+      unsaved = { ...unsaved, ...change }
+    }
     setPrefs(next)
-    try { localStorage.setItem(KEY, JSON.stringify(next)) } catch { /* private mode */ }
+    window.dispatchEvent(new StorageEvent('storage', { key: KEY }))
   }
   return { prefs, update }
 }
@@ -68,6 +92,7 @@ const resourceLevels = [
 ] as const
 
 function ResourceSettings() {
+  const validation = useFormValidation()
   const values = useSettingsValues()
   const client = useQueryClient()
   const [saving, setSaving] = useState(false)
@@ -101,19 +126,22 @@ function ResourceSettings() {
       {checkbox('terminal.resource_meter', t('Show system resources'))}
       {checkbox('terminal.resource_color', t('Show resource levels in colour'))}
       {resourceLevels.map(({ name, label }) => checkbox(`terminal.resource_${name}_enabled`, t(label)))}
-      <form className="grid gap-6" onSubmit={(event) => {
+      <form noValidate onChange={validation.clear} className="grid gap-6" onSubmit={(event) => {
         event.preventDefault()
+        if (!validation.validate(event.currentTarget)) return
         void update({ 'terminal.resource_yellow': Number(yellowInput), 'terminal.resource_red': Number(redInput) })
           .then((ok) => { if (ok) setThresholds(undefined) })
       }}>
         <label className="flex justify-between items-center gap-6">{t('Yellow threshold (%)')}
-          <input className="w-[56px] rounded-input bg-surface px-4" type="number" required min={0} max={Number(redInput) - 1} value={yellowInput}
+          <input {...validation.field('yellow')} className="w-[56px] rounded-input bg-surface px-4" type="number" required min={0} max={Number(redInput) - 1} value={yellowInput}
             onChange={(event) => setThresholds({ yellow: event.target.value, red: redInput })} />
         </label>
+        {validation.errorFor('yellow')}
         <label className="flex justify-between items-center gap-6">{t('Red threshold (%)')}
-          <input className="w-[56px] rounded-input bg-surface px-4" type="number" required min={Number(yellowInput) + 1} max={100} value={redInput}
+          <input {...validation.field('red')} className="w-[56px] rounded-input bg-surface px-4" type="number" required min={Number(yellowInput) + 1} max={100} value={redInput}
             onChange={(event) => setThresholds({ red: event.target.value, yellow: yellowInput })} />
         </label>
+        {validation.errorFor('red')}
         <button type="submit" className="aq-btn line self-start" disabled={!thresholds}>{t('Save thresholds')}</button>
       </form>
       {failed && <p role="alert" className="m-0">{t('Could not save settings.')}</p>}
@@ -154,31 +182,26 @@ function ClipboardSetting() {
   )
 }
 
+/** The session counter on the right, and what the time square's two lines count. */
 function TimerSettings({ prefs, update }: ReturnType<typeof useWindowPreferences>) {
-  const names = { session: t('Session timer'), project: t('Project timer'), total: t('Total timer') }
   const sources = [['operator', t('My work time')], ['agents', t('Agent work time')], ['off', t('off')]] as const
-  const move = (from: number, to: number) => {
-    const timerOrder = [...prefs.timerOrder]
-    ;[timerOrder[from], timerOrder[to]] = [timerOrder[to]!, timerOrder[from]!]
-    update({ timerOrder })
-  }
   return (
-    <ol className="grid gap-8 m-0 p-0 list-none">
-      {prefs.timerOrder.map((kind, index) => (
-        <li key={kind} className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-4">
-          {kind === 'session'
-            ? <label className="flex items-center gap-6"><input type="checkbox" checked={prefs.showSessionTimer} onChange={(event) => update({ showSessionTimer: event.target.checked })} />{names.session}</label>
-            : <Choice label={names[kind]} value={kind === 'project' ? prefs.projectTimer : prefs.totalTimer} options={sources}
-                onChange={(source) => update(kind === 'project' ? { projectTimer: source } : { totalTimer: source })} />}
-          <span className="flex gap-2">
-            <button type="button" className="aq-btn icon disabled:opacity-40" disabled={index === 0}
-              aria-label={t('Move {name} up', { name: names[kind] })} onClick={() => move(index, index - 1)}><ArrowUp size={12} /></button>
-            <button type="button" className="aq-btn icon disabled:opacity-40" disabled={index === prefs.timerOrder.length - 1}
-              aria-label={t('Move {name} down', { name: names[kind] })} onClick={() => move(index, index + 1)}><ArrowDown size={12} /></button>
-          </span>
-        </li>
-      ))}
-    </ol>
+    <div className="grid gap-8">
+      <label className="flex items-center gap-6"><input type="checkbox" checked={prefs.showSessionTimer} onChange={(event) => update({ showSessionTimer: event.target.checked })} />{t('Session timer')}</label>
+      <Choice label={t('Total timer')} value={prefs.totalTimer} options={sources} onChange={(totalTimer) => update({ totalTimer })} />
+      <Choice label={t('Project timer')} value={prefs.projectTimer} options={sources} onChange={(projectTimer) => update({ projectTimer })} />
+    </div>
+  )
+}
+
+/** What the session-timer place shows, and whether its calls sound (tk_79327ab4). */
+function SessionTimerSettings({ prefs, update }: ReturnType<typeof useWindowPreferences>) {
+  const modes = [['auto', t('Auto')], ['timer', t('Timer')], ['alarm', t('Alarm')], ['pomo', t('Pomodoro')], ['sport', t('Sport')]] as const
+  return (
+    <>
+      <Choice label={t('Session timer shows')} value={prefs.sessionTimerMode} options={modes} onChange={(sessionTimerMode) => update({ sessionTimerMode })} />
+      <label className="flex items-center gap-6"><input type="checkbox" checked={prefs.timerSound} onChange={(event) => update({ timerSound: event.target.checked })} />{t('Sound when a timer or alarm calls')}</label>
+    </>
   )
 }
 
@@ -209,8 +232,12 @@ export function WindowSettings({ prefs, update, instant, setInstant, mode, setMo
         <Section label={t('System resources')}><ResourceSettings /></Section>
         <Section label={t('Clipboard')}><ClipboardSetting /></Section>
         <Section label={t('Status strip on the tabs')}><StripSettingsRows /></Section>
+        <Section label={t('Clock')}>
+          <ZoneEditor zones={prefs.clockZones} onZones={(clockZones) => update({ clockZones })} />
+        </Section>
         <Section label={t('Timers')}>
           <TimerSettings prefs={prefs} update={update} />
+          <SessionTimerSettings prefs={prefs} update={update} />
         </Section>
       </div>
     </div>

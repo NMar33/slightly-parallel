@@ -8,7 +8,7 @@
  */
 
 import { persistPref } from '../../lib/uiPrefs'
-import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { Gauge } from 'lucide-react'
 
@@ -17,7 +17,6 @@ import { ProjectPills } from '../../components/ProjectPills'
 import { Segmented } from '../../components/Segmented'
 import { StatTile, StatTiles } from '../../components/StatTile'
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/states'
-import { Button } from '../../components/primitives'
 import { SubscriptionPrices } from './SubscriptionPrices'
 import { ModelOutcomes } from './ModelOutcomes'
 import { LimitsAnalysis } from './LimitsAnalysis'
@@ -30,16 +29,14 @@ import { VIEW_COLUMNS, normalizeStatus } from '../project/kanban/model'
 import { USAGE_GUIDE } from '../visions/guides'
 import { PageGuide } from '../visions/parts'
 import {
-  type CodexPoll,
-  refreshLimits,
-  TOOL_ORDER, helpersOf, toolColor, toolName, useUsage, useUsageLimits,
-  type CauseUsage, type ChatUsage, type LimitReading, type Limits, type LimitWindow, type TaskUsage, type ToolLimits, type UsageCounts, type UsageRange, type UsageSummary,
+  LIMITS_REREAD_DELAY_MS, refreshLimits,
+  helpersOf, toolColor, toolName, toolOrder, useUsage, useUsageLimits,
+  type CauseUsage, type ChatUsage, type TaskUsage, type UsageCounts, type UsageRange, type UsageSummary,
 } from './data'
-import { dollars, effortSplit, exactTokens, formatTokens, pct, pctValue, ratioTenths, sharePct, tenthsText } from './format'
-import { clock, dayWord, evenPace, isPast, resetText, shortDate, whenText } from './time'
+import { dollars, effortSplit, exactTokens, formatTokens, pct, ratioTenths, sharePct, tenthsText } from './format'
+import { LimitsBlock } from './LimitsBlock'
+import { dayWord, shortDate } from './time'
 import { locale, t, tn } from '../../i18n/scope/system'
-
-const POLLED_LIMITS_REFETCH_DELAY_MS = 3000
 
 const RANGES: Array<readonly [UsageRange, string]> = [
   ['today', t('Today')], ['7d', t('7 days')], ['30d', t('30 days')],
@@ -66,7 +63,7 @@ export function UsagePage() {
   useEffect(() => {
     if (!codexStale || nowMs - lastAsk.current < 15 * 60_000) return
     lastAsk.current = nowMs
-    void refreshLimits().then((r) => { if (r.refreshed) setTimeout(() => void live.refetch(), POLLED_LIMITS_REFETCH_DELAY_MS) }).catch(() => undefined)
+    void refreshLimits().then((r) => { if (r.refreshed) setTimeout(() => void live.refetch(), LIMITS_REREAD_DELAY_MS) }).catch(() => undefined)
   }, [codexStale, live, nowMs])
 
   return (
@@ -83,7 +80,7 @@ export function UsagePage() {
         <ErrorBanner title={t('Could not read the plan limits.')} message={live.error instanceof Error ? live.error.message : String(live.error)}
           onRetry={() => void live.refetch()} hideDismiss />
       )}
-      {limits ? <LimitsBlock limits={limits} now={now} codexPoll={codexPoll} onRefresh={() => refreshLimits().then((r) => { if (r.refreshed) setTimeout(() => void live.refetch(), POLLED_LIMITS_REFETCH_DELAY_MS) })} /> : null}
+      {limits ? <LimitsBlock limits={limits} now={now} codexPoll={codexPoll} onRefresh={() => refreshLimits().then((r) => { if (r.refreshed) setTimeout(() => void live.refetch(), LIMITS_REREAD_DELAY_MS) })} /> : null}
       <SubscriptionPrices limits={limits} />
       <ModelOutcomes project={project} range={range} />
       {q.isError && <ErrorBanner title={t('Could not load the usage.')} message={q.error instanceof Error ? q.error.message : String(q.error)} onRetry={() => void q.refetch()} hideDismiss />}
@@ -118,180 +115,6 @@ function ToolWaits({ waits }: { waits: NonNullable<UsageSummary['tool_waits']> }
       <p className="text-11 text-secondary">{t('Calls with conflicting clocks')}: {waits.clock} · {t('Updated')} {waits.updated.replace('T', ' ')}</p>
     </> : <p>{t('Waiting for the first tool wait report.')}</p>}
   </section>
-}
-
-/* ---------------------------------------------------------------- limits */
-
-const WINDOWS: Array<readonly ['five_hour' | 'seven_day', string]> = [
-  ['five_hour', t('5-hour limit')],
-  ['seven_day', t('weekly limit')],
-]
-
-/** The window's length when the server did not say it: Claude Code's are fixed; another tool's is not assumed. */
-function spanOf(tool: string, key: 'five_hour' | 'seven_day', w: LimitWindow): number | null {
-  if (w.span_s && w.span_s > 0) return w.span_s
-  if (tool !== 'claude-code') return null
-  return key === 'five_hour' ? 5 * 3600 : 7 * 86400
-}
-
-/** One block of bars: per tool with limits, its 5-hour and weekly windows. */
-export function LimitsBlock({ limits, now = new Date(), codexPoll, onRefresh }: {
-  limits: Limits; now?: Date; codexPoll?: CodexPoll; onRefresh?: () => Promise<unknown>
-}) {
-  const tools = Object.keys(limits).sort((a, b) => order(a) - order(b))
-  const claude = limits['claude-code']
-  return (
-    <section aria-label={t('Plan limits')} className="rounded-card border border-border-subtle bg-surface px-16 py-12 flex flex-col gap-10">
-      {!claude && (
-        <div className="flex flex-col gap-4">
-          <ToolLabel tool="claude-code" />
-          <p className="text-12 text-secondary">{t('No limits from Claude Code yet. They appear after the first reply in a chat, on Pro and Max plans.')}</p>
-        </div>
-      )}
-      {tools.map((tool) => (
-        <Fragment key={tool}>
-          <ToolSeries tool={tool} lim={limits[tool]!} now={now} />
-          {tool === 'codex' && codexPoll?.found && limits[tool]!.stale && <CodexRead poll={codexPoll} onRefresh={onRefresh} />}
-        </Fragment>
-      ))}
-      {!limits.codex && codexPoll?.found && (
-        <div data-testid="limits-codex-empty" className="flex flex-col gap-4">
-          <ToolLabel tool="codex" />
-          <CodexRead poll={codexPoll} onRefresh={onRefresh} first />
-        </div>
-      )}
-      {tools.length > 0 && (
-        <p className="text-11 text-secondary">{t('The mark on a bar is even pace: where the bar would be if the plan were used evenly over the window.')}</p>
-      )}
-    </section>
-  )
-}
-
-/**
- * Under Codex's row when it has no fresh reading: how it is read (before the
- * first one), why the last try failed, and the way to ask now. The last good
- * reading stays drawn above it.
- */
-function CodexRead({ poll, onRefresh, first = false }: { poll: CodexPoll; onRefresh?: () => Promise<unknown>; first?: boolean }) {
-  const [busy, setBusy] = useState(false)
-  const ask = () => {
-    if (!onRefresh) return
-    setBusy(true)
-    void onRefresh().finally(() => setBusy(false))
-  }
-  const how = !first ? '' : poll.enabled
-    ? tn(poll.every_hours, 'Codex is on this machine. Its limits are read every {n} hour.', 'Codex is on this machine. Its limits are read every {n} hours.')
-    : t('Codex is on this machine. Reading its limits in the background is off in Settings.')
-  const text = [how, poll.cause ? t('Could not read them: {cause}.', { cause: poll.cause }) : ''].filter(Boolean).join(' ')
-  return (
-    <div data-testid="limits-codex-read" className="flex flex-col gap-4">
-      {text && <p className="text-12 text-secondary">{text}</p>}
-      {onRefresh && (
-        <div>
-          <Button variant="secondary" size="sm" type="button" disabled={busy} onClick={ask}>{t('Read now')}</Button>
-        </div>
-      )}
-    </div>
-  )
-}
-
-function order(tool: string): number {
-  const i = TOOL_ORDER.indexOf(tool)
-  return i < 0 ? TOOL_ORDER.length : i
-}
-
-/** An account's name after the tool's: the first characters of its key. */
-export function seriesName(tool: string, account: string): string {
-  return `${toolName(tool)} · ${t('account {key}', { key: (account || '—').slice(0, 8) })}`
-}
-
-/**
- * A tool's limits: one group of rows, or — when it reports several accounts
- * (the limits are an account's, whatever the model) — one group per
- * account, newest first, each named after its account's key.
- */
-function ToolSeries({ tool, lim, now }: { tool: string; lim: ToolLimits; now: Date }) {
-  const series = lim.series ?? []
-  const accounts = lim.accounts_n ?? new Set(series.map((x) => x.account)).size
-  if (series.length <= 1 || accounts <= 1) return <ToolLimitRows tool={tool} lim={lim} now={now} />
-  return (
-    <div data-testid={`limits-${tool}`} className="flex flex-col gap-10">
-      {series.map((one) => (
-        <ToolLimitRows key={one.account} tool={tool} lim={one} now={now}
-          name={seriesName(tool, one.account)} id={`${tool}-${one.account || 'none'}`} />
-      ))}
-    </div>
-  )
-}
-
-function ToolLabel({ tool, aside, name }: { tool: string; aside?: string; name?: string }) {
-  return (
-    <div className="flex items-baseline justify-between gap-10 flex-wrap">
-      <span className="text-10 font-mono uppercase tracking-wider" style={{ color: toolColor(tool) }}>{name ?? toolName(tool)}</span>
-      {aside && <span className="text-10 font-mono uppercase tracking-wider text-secondary">{aside}</span>}
-    </div>
-  )
-}
-
-function ToolLimitRows({ tool, lim, now, name, id }: { tool: string; lim: LimitReading; now: Date; name?: string; id?: string }) {
-  // The server's words for the reading's time: the weekday when it was another day.
-  const time = lim.read_at_text || (lim.read_at ? clock(lim.read_at) : '')
-  const read = time
-    ? (lim.source === 'statusline' ? t('read {time}, from the open chat', { time })
-      : lim.source === 'app-server' ? t('read {time}, from app-server', { time }) : t('read {time}', { time }))
-    : ''
-  const windows = WINDOWS.filter(([k]) => lim[k])
-  return (
-    <div data-testid={`limits-${id ?? tool}`} className={`flex flex-col gap-6 ${lim.stale ? 'opacity-60' : ''}`}>
-      <ToolLabel tool={tool} aside={read} name={name} />
-      {windows.length === 0 ? (
-        <p className="text-12 text-secondary">{t('{tool}: no limits in its log. Its log format may have changed.', { tool: toolName(tool) })}</p>
-      ) : (
-        <div className="grid grid-cols-[96px_minmax(0,1fr)_44px] sm:grid-cols-[96px_minmax(0,2fr)_44px_minmax(0,1fr)] gap-x-14 gap-y-4 sm:gap-y-8 items-center text-12">
-          {windows.map(([k, word]) => <LimitRow key={k} word={word} w={lim[k]!} span={spanOf(tool, k, lim[k]!)} now={now} weekly={k === 'seven_day'} />)}
-        </div>
-      )}
-      {lim.stale && time && (
-        <p className="text-11 text-secondary">
-          {tool === 'claude-code'
-            ? t('Claude Code sends its limits only while a chat is open. Last reading {time}.', { time })
-            : t('Last reading {time}.', { time })}
-        </p>
-      )}
-    </div>
-  )
-}
-
-function LimitRow({ word, w, span, now, weekly }: { word: string; w: LimitWindow; span: number | null; now: Date; weekly: boolean }) {
-  // A reset that passed with no reading since: the bar is empty, not 0%.
-  const gone = !!w.expired || isPast(w.resets_at, now)
-  const shown = gone ? null : pctValue(w.used == null ? null : w.used / 100)
-  const used = shown == null ? 0 : Math.min(100, shown)
-  const fill = used >= 95 ? 'var(--status-red)' : used >= 80 ? 'var(--status-amber)' : 'var(--brand)'
-  const pace = gone || span == null ? null : evenPace(w.resets_at, span, now)
-  const paceText = pace == null ? '' : t('Even pace: {pct} of the window has passed', { pct: pct(pace) })
-  // The server's words when it sent them; the client's, in the same rule,
-  // for a reset that passed on this page's clock since the last answer.
-  const reset = gone
-    ? (w.expired && w.expired_text) || t('Reset at {time}. No reading since.', { time: clock(w.resets_at) })
-    : w.resets_at ? resetText(w.resets_at, now, locale(), w.in, w.resets_text || whenText(w.resets_at, now, locale(), weekly)) : '—'
-  return (
-    <>
-      <span className="text-secondary">{word}</span>
-      <div className="relative h-10" role="img" aria-label={[`${word} ${shown == null ? '—' : `${shown}%`}`, paceText, reset].filter(Boolean).join(', ')}>
-        <div className="absolute inset-0 rounded-bar bg-elevated overflow-hidden">
-          <div className="absolute inset-y-0 left-0 rounded-bar" style={{ width: `${used}%`, background: fill }} />
-        </div>
-        {pace != null && (
-          <span className="absolute -top-2 -bottom-2 w-2 rounded-pill" style={{ left: `calc(${pace * 100}% - 1px)`, background: 'var(--text-tertiary)' }}
-            title={paceText} />
-        )}
-      </div>
-      <span className="font-mono tabular text-right text-primary">{shown == null ? '—' : `${shown}%`}</span>
-      {/* Below sm the reset words take a row of their own and may wrap. */}
-      <span className="col-span-3 sm:col-span-1 text-secondary sm:truncate pb-4 sm:pb-0">{reset}</span>
-    </>
-  )
 }
 
 /* ------------------------------------------------------------------ body */
@@ -442,7 +265,7 @@ function ByToolNotes({ data, slice }: { data: UsageSummary; slice: Slice }) {
     [t('dollars'), t('This view shows each column in dollars at API prices. helpers shows what the helper agents cost, and total holds the whole row. It is not what a plan charges, and it is not the part of a limit they used.')],
   ]
   const prices = data.api_prices
-  const written = data.by_tool.slice().sort((a, b) => order(a.tool) - order(b.tool)).filter((x) => (x.cache_write ?? 0) > 0)
+  const written = data.by_tool.slice().sort((a, b) => toolOrder(a.tool) - toolOrder(b.tool)).filter((x) => (x.cache_write ?? 0) > 0)
   const rate = (n: number | null) => (n == null ? '—' : `$${n.toLocaleString(locale(), { maximumFractionDigits: 3 })}`)
   return (
     <section aria-label={t('What the table means')} className="flex flex-col gap-12">
@@ -757,7 +580,7 @@ function FilterButton({ on, onClick, label, children, className = '', style }: {
 }
 
 function ByTool({ data, filter, onFilter, unit }: { data: UsageSummary; filter: Filter | null; onFilter: (f: Filter | null) => void; unit: Unit }) {
-  const tools = data.by_tool.slice().sort((a, b) => order(a.tool) - order(b.tool))
+  const tools = data.by_tool.slice().sort((a, b) => toolOrder(a.tool) - toolOrder(b.tool))
   const pick = (f: Filter) => onFilter(sameFilter(filter, f) ? null : f)
   const tot = data.totals
   return (

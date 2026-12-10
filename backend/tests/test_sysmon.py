@@ -287,3 +287,36 @@ def test_a_record_from_before_the_server_memory_peak_gets_its_column_and_keeps_s
     m._rollup(200.0)
     row = con.execute("SELECT self_rss, self_rss_max FROM samples WHERE tier = 1").fetchone()
     assert row["self_rss_max"] == 2500e6 and row["self_rss"] < 1000e6
+
+
+def test_process_cpu_is_the_last_scan_with_a_window_and_only_while_sampling(tmp_path: Path) -> None:
+    import threading
+
+    m, fake = _monitor(tmp_path)
+    fake.procs = [{"pid": 11, "name": "claude", "rss": 1.0, "cpu": 0.0}]
+    t = 1_000_000.0
+    # Not sampling: no thread.
+    m.tick(t)
+    assert m.process_cpu() is None and m.server_memory() is None
+    stop = threading.Event()
+    m._thread = threading.Thread(target=stop.wait, daemon=True)
+    m._thread.start()
+    try:
+        # The first scan has no window: its CPU is 0 for everyone, not a reading.
+        assert m.process_cpu() is None
+        fake.procs = [{"pid": 11, "name": "claude", "rss": 1.0, "cpu": 12.5},
+                      {"pid": 12, "name": "node", "rss": 1.0, "cpu": 3.0}]
+        m.tick(t + 30)
+        assert m.process_cpu() == ({11: 12.5, 12: 3.0}, t + 30)
+        # Between scans the last one stands.
+        m.tick(t + 35)
+        assert m.process_cpu() == ({11: 12.5, 12: 3.0}, t + 30)
+        m.latest = {"ts": t + 35, "self_rss": 300.0, "self_cpu": 1.5}
+        assert m.server_memory() == {"self_rss": 300.0, "self_cpu": 1.5, "measured_at": t + 35}
+        # Off in its settings: the thread idles and the scan grows old.
+        m.cfg = {**m.cfg, "monitor.enabled": False}
+        assert m.process_cpu() is None
+    finally:
+        stop.set()
+        m._thread.join()
+    assert m.process_cpu() is None
