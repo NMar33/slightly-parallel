@@ -222,15 +222,18 @@ def _run_plain(session: PtySession, pending: str, *, enter: bool) -> None:
 def build_router(app: FastAPI) -> APIRouter:
     router = APIRouter()
     hub = TerminalHub(lambda *args, **kwargs: open_pty(*args, **kwargs), _run_plain)
-    # Input to connected views has its own bound. A burst from those views
-    # cannot use every worker needed to answer independent HTTP requests.
-    write_workers = CapacityLimiter(MAX_TERMINAL_VIEWS)
     app.state.terminal_hub = hub
     app.state.close_terminals = hub.close_all
-    restore_change = threading.Lock()
-    restoring: dict[str, Any] | None = None
+    _register_terminal_state(router, hub)
+    _register_terminal_sessions(router, hub)
+    _register_terminal_restore(router, hub)
+    _register_terminal_groups(router, hub)
+    _register_terminal_typing(router)
+    _register_terminal_socket(router, hub)
+    return router
 
-    # ---------------------------------------------------------------- state
+
+def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
     @router.get("/api/terminal/state")
     def terminal_state(request: Request, response: Response) -> dict[str, Any]:
         # The state carries a socket token that changes when the server restarts.
@@ -340,6 +343,32 @@ def build_router(app: FastAPI) -> APIRouter:
         return {"count": len(live), "limit": _cfg(root)[app_settings.TERMINAL_SESSION_LIMIT],
                 "maximum": app_settings.MAX_TERMINAL_SESSIONS, "memory": memory, "sessions": items}
 
+    @router.get("/api/terminal/usage")
+    def terminal_usage(request: Request, response: Response) -> dict[str, Any]:
+        """Memory and CPU per live terminal, heaviest first. Reads only: one
+        process table and each tree's RSS now; CPU from the monitor's last
+        scan, never read here."""
+        _private_read(request, response, "terminal usage")
+        root = request.app.state.settings.data_root
+        parents = terminal_limit._process_parents()
+        live = hub.live_sessions(root, parents)
+        trees = terminal_limit.process_trees(terminal_limit.terminal_roots(root, live, hub.plain_pids()), parents)
+        measured_at = time.time()
+        memory = terminal_limit.tree_memory(trees)
+        monitor = getattr(request.app.state, "monitor", None)
+        scan = monitor.process_cpu() if monitor is not None else None
+        cpu = terminal_limit.tree_cpu(trees, scan[0] if scan else None)
+        items = [{
+            "id": row["id"], "label": row.get("label") or row["id"], "project": row.get("project") or "",
+            "agent_id": row.get("agent_id") or "", "role": row.get("role") or "", "state": row["state"],
+            "memory_bytes": memory[row["id"]], "cpu_pct": cpu[row["id"]],
+            # Processes in the table now; the root alone when the table could not be read.
+            "procs_n": sum(pid in parents for pid in trees[row["id"]]) if parents else len(trees[row["id"]]),
+        } for row in live]
+        items.sort(key=lambda item: (item["memory_bytes"] is None, -(item["memory_bytes"] or 0), item["id"]))
+        return {"sessions": items, "measured_at": measured_at, "cpu_measured_at": scan[1] if scan else None,
+                "server": monitor.server_memory() if monitor is not None else None}
+
     @router.get("/api/terminal/sessions/{sid}/excerpts")
     def terminal_excerpts(sid: str, request: Request, response: Response,
                           store: ViewStore = Depends(get_read_store)) -> dict[str, Any]:
@@ -367,7 +396,8 @@ def build_router(app: FastAPI) -> APIRouter:
         except termlib.TmuxError as exc:
             raise _tmux_503(exc, "the input line was not read.") from None
 
-    # ---------------------------------------------------------------- open
+
+def _register_terminal_sessions(router: APIRouter, hub: TerminalHub) -> None:
 
 
     @router.get("/api/terminal/resume/{agent_id}")
@@ -554,7 +584,7 @@ def build_router(app: FastAPI) -> APIRouter:
         text, enter = str(body.get("text") or ""), bool(body.get("enter"))
         if row.get("backend") == "tmux":
             try:
-                typed = termlib.type_into(root, row, text, enter=enter)
+                typed = termlib.type_into(root, row, text, enter=enter, on_enter=lambda pos: hub.remember_enter(sid, pos))
             except termlib.TmuxError as exc:
                 raise _tmux_503(exc, "the text may not have been typed.") from None
             if not typed:
@@ -597,7 +627,11 @@ def build_router(app: FastAPI) -> APIRouter:
             raise _tmux_503(exc, "the terminal was not closed.") from None
         return {"closed": sid}
 
-    # ------------------------------------------------- sleep, wake, restore
+
+def _register_terminal_restore(router: APIRouter, hub: TerminalHub) -> None:
+    restore_change = threading.Lock()
+    restoring: dict[str, Any] | None = None
+
 
 
     @router.post("/api/terminal/sessions/{sid}/sleep")
@@ -757,7 +791,8 @@ def build_router(app: FastAPI) -> APIRouter:
                     batch["done"].set()
         return {"results": batch["results"], "restored": sum(r["status"] == "restored" for r in batch["results"])}
 
-    # ---------------------------------------------------------------- groups
+
+def _register_terminal_groups(router: APIRouter, hub: TerminalHub) -> None:
     @router.get("/api/terminal/groups")
     def terminal_groups(request: Request) -> dict[str, Any]:
         _guard(request)
@@ -857,7 +892,8 @@ def build_router(app: FastAPI) -> APIRouter:
                 raise not_found("terminal", sid) from None
         return {"session": hub.listed(root, sid)}
 
-    # ---------------------------------------------------------------- typing
+
+def _register_terminal_typing(router: APIRouter) -> None:
     @router.post("/api/terminal/typing")
     def terminal_typing(request: Request, body: dict = Body(default={})) -> dict[str, Any]:
         """The operator typed into a terminal: how many keys since the last
@@ -879,7 +915,12 @@ def build_router(app: FastAPI) -> APIRouter:
         minutes = termlib.typing_minutes(request.app.state.settings.data_root, day)
         return {"day": day, "minutes": minutes, "total": sum(minutes.values())}
 
-    # ------------------------------------------------------------ the screen
+
+def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
+    # Input to connected views has its own bound. A burst from those views
+    # cannot use every worker needed to answer independent HTTP requests.
+    write_workers = CapacityLimiter(MAX_TERMINAL_VIEWS)
+
     @router.websocket("/ws/terminal/{session_id}")
     async def terminal_ws(websocket: WebSocket, session_id: str) -> None:
         app = websocket.app
@@ -1086,8 +1127,6 @@ def build_router(app: FastAPI) -> APIRouter:
             pass
         finally:
             hub.detach(key, session, websocket, in_tmux=in_tmux)
-
-    return router
 
 
 async def _pump(session: PtySession, ready: asyncio.Event | None = None) -> None:

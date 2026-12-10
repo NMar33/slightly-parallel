@@ -23,11 +23,17 @@ first, and the delete is refused in one line naming the path and the state
 
 from __future__ import annotations
 
+import csv
 import errno
+import hashlib
+import io
+import json
+import logging
 import os
 import re
 import shutil
 from collections import Counter
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Any, NoReturn
@@ -43,7 +49,7 @@ from .entities import (
     STORY_IMAGE_COLUMNS, STORY_REQUEST_COLUMNS, TASK_EVENT_COLUMNS, TASK_EVIDENCE_COLUMNS,
     TASK_LINK_COLUMNS, TASK_NOTE_COLUMNS,
 )
-from .file_safety import DURABLE, write_in_place
+from .file_safety import DURABLE, atomic_write, write_in_place
 from .keeplib import VERSIONS_DIR
 
 _SCAN_COLUMNS = (
@@ -52,6 +58,10 @@ _SCAN_COLUMNS = (
     "scope", "md_ref",
 )
 TRASH_DIR = ".trash"
+_DELETE_COMPLETE = ".delete-complete.json"
+log = logging.getLogger(__name__)
+_DELETE_PROGRESS: ContextVar[tuple[Path, dict[str, Any]] | None] = ContextVar("delete_progress", default=None)
+_MESSAGE_STEP = "sqlite:messages"
 
 
 # ---------------------------------------------------------------------------
@@ -119,7 +129,7 @@ def strip_file(path: Path, transform) -> str:
 # Delete data (archive to trash)
 # ---------------------------------------------------------------------------
 
-def _stamp() -> str:
+def trash_stamp() -> str:
     return datetime.now().strftime("%Y%m%d-%H%M%S")
 
 
@@ -139,7 +149,7 @@ def _rename(src: Path, dst: Path) -> None:
     os.rename(src, dst)
 
 
-def _archive_file(data_root: Path, trash: Path, rel: str) -> bool:
+def archive_file(data_root: Path, trash: Path, rel: str) -> bool:
     """A file that arrived after the delete's renames (a row written in
     between): one rename, or it stays whole where it is."""
     src = resolve_under(data_root, rel)
@@ -152,7 +162,7 @@ def _archive_file(data_root: Path, trash: Path, rel: str) -> bool:
     return True
 
 
-def _split_rows(
+def split_rows(
     data_root: Path, trash: Path, csv_name: str, columns: tuple[str, ...],
     belongs, on_removed=None,
 ) -> int:
@@ -167,20 +177,23 @@ def _split_rows(
             (removed if belongs(r) else keep).append(r)
         if not removed:
             return False
+        _expect_delete_state(csv_name, rows)
         # Into the trash first: a write that fails there raises before the
         # ledger is rewritten, so a row is never in neither place.
         _archive_rows(archived_path, columns, removed)
+        _allow_delete_state(csv_name, keep)
         rows[:] = keep
         return True
 
     if csv_path.exists():
         rewrite_rows(csv_path, columns, mutate)
-    for row in read_rows(archived_path):
+    archived = read_rows(archived_path)
+    for row in archived:
         # Recover the owners of side records even when their live rows
         # were removed before the process stopped.
         if belongs(row) and on_removed is not None:
             on_removed(row)
-    return len(removed)
+    return len(archived)
 
 
 def _archive_rows(path: Path, columns: tuple[str, ...], records: list[dict[str, str]]) -> None:
@@ -235,7 +248,7 @@ def _header(path: Path) -> tuple[str, ...]:
 
 
 def _archive_folder(data_root: Path, trash: Path, rel: str) -> bool:
-    """``_archive_file`` for a folder."""
+    """``archive_file`` for a folder."""
     src = data_root / rel
     if not src.is_dir():
         return False
@@ -343,6 +356,9 @@ def _rename_all(data_root: Path, code: str, r: _Renames) -> dict[str, int]:
         if (data_root / rel).is_dir() and r.move(data_root / rel, rel):
             bump(key)
 
+    from . import msgarchive
+    copy = Path("message-exports") / msgarchive.export_filename(code)
+    r.move(data_root / copy, copy.as_posix())
     if r.move(data_root / "projects" / code, f"projects/{code}"):
         bump("projects_folder")
     for row in read_rows(data_root / "scans.csv"):
@@ -380,21 +396,14 @@ def _rename_all(data_root: Path, code: str, r: _Renames) -> dict[str, int]:
     return counts
 
 
-def _sweep_side_ledgers(data_root: Path, trash: Path, code: str, owned: dict[str, set[str]],
-                        task_ids: set[str], moved: dict[str, int]) -> None:
-    """The ledgers that hang off a note, an entry point, a publish card or
-    document, or a core, and the project's own rows of the newer ledgers,
-    go with the project: left behind, a restored archive (the example
-    project is built that way) lost every note's text and pictures, every
-    topic's ways in and stops, and a deleted project's rows stayed on disk.
-    The ledgers are read with their own header, so a column added later
-    travels too."""
+def _side_ledger_plan(data_root: Path, trash: Path, code: str, owned: dict[str, set[str]],
+                      task_ids: set[str]) -> list[tuple[str, Any]]:
     notes = owned.get("note", set())
     eps = owned.get("entrypoint", set())
     cards = owned.get("publish", set())
 
     def project_ids(name: str) -> set[str]:
-        return {str(r.get("id") or "") for r in read_rows(data_root / name)
+        return {str(r.get("id") or "") for folder in (data_root, trash) for r in read_rows(folder / name)
                 if str(r.get("project") or "") == code}
 
     publish_docs = project_ids("publish_docs.csv")
@@ -404,7 +413,7 @@ def _sweep_side_ledgers(data_root: Path, trash: Path, code: str, owned: dict[str
     def by(key: str, ids: set[str]):
         return lambda r: str(r.get(key) or "") in ids
 
-    plan: list[tuple[str, Any]] = [
+    return [
         ("note_versions.csv", by("note_id", notes)),
         ("note_images.csv", by("note_id", notes)),
         ("note_marks.csv", by("note_id", notes)),
@@ -431,19 +440,59 @@ def _sweep_side_ledgers(data_root: Path, trash: Path, code: str, owned: dict[str
         ("core_events.csv", by("core_id", cores)),
         ("commit_links.csv", by("task_id", task_ids)),
         ("carry_briefs.csv", is_project),
-        ("messages.csv", is_project),
         ("task_titles.csv", by("task_id", task_ids)),
         ("now.csv", is_project),
         ("next_tasks.csv", is_project),
     ]
-    # The project's messages that moved to the archive (msgarchive.py) go too.
+
+
+def _sweep_side_ledgers(data_root: Path, trash: Path, code: str, owned: dict[str, set[str]],
+                        task_ids: set[str], moved: dict[str, int]) -> None:
+    """The ledgers that hang off a note, an entry point, a publish card or
+    document, or a core, and the project's own rows of the newer ledgers,
+    go with the project: left behind, a restored archive (the example
+    project is built that way) lost every note's text and pictures, every
+    topic's ways in and stops, and a deleted project's rows stayed on disk.
+    The ledgers are read with their own header, so a column added later
+    travels too."""
+    notes = owned.get("note", set())
+    eps = owned.get("entrypoint", set())
+    cards = owned.get("publish", set())
+    plan = _side_ledger_plan(data_root, trash, code, owned, task_ids)
     from . import msgledger
-    plan += [(f"{msgledger.ARCHIVE_DIR}/{p.name}", is_project) for p in msgledger.archive_paths(data_root)]
+    if msgledger.ledger_path(data_root).exists():
+        with msgledger.transaction(data_root) as db:
+            records, state = _message_rows(db, code)
+            _expect_delete_state(_MESSAGE_STEP, (records, state))
+            if records:
+                trash.mkdir(parents=True, exist_ok=True)
+                # Preserve attempt and archive metadata for a later project restore.
+                destination = trash / "messages.csv"
+                # A failed or interrupted deletion may already have preserved a
+                # batch here. Merge it by ID before removing the live rows.
+                preserved = {}
+                if destination.exists():
+                    with destination.open(encoding="utf-8", newline="") as fh:
+                        preserved = {row["id"]: row for row in csv.DictReader(fh, strict=True)}
+                preserved.update((row["id"], row) for row in records)
+                buf = io.StringIO(newline="")
+                writer = csv.DictWriter(buf, fieldnames=list(records[0]))
+                writer.writeheader()
+                writer.writerows(preserved.values())
+                atomic_write(destination, buf.getvalue(), mode=0o600)
+                db.execute("DELETE FROM messages WHERE project=?", (code,))
+                moved["messages"] = len(records)
+            if state:
+                metadata = dict(state)
+                metadata["pending"] = metadata["pending"].hex()
+                atomic_write(trash / "message-export-state.json", json.dumps(metadata), mode=0o600)
+                db.execute("DELETE FROM csv_exports WHERE project=?", (code,))
+            _allow_delete_state(_MESSAGE_STEP, ([], None))
     for name, belongs in plan:
         cols = _header(data_root / name)
         if not cols:
             continue
-        n = _split_rows(data_root, trash, name, cols, belongs)
+        n = split_rows(data_root, trash, name, cols, belongs)
         if n:
             moved[name.removesuffix(".csv")] = n
     folders = 0
@@ -558,7 +607,14 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
     from . import membership_fold as mf
     from . import memberships
     data_root = store.data_root
-    with memberships.locked(data_root):
+    from . import backup
+    with backup.BUSY, memberships.locked(data_root):
+        try:
+            previous = _unfinished(data_root, code)
+        except (OSError, RuntimeError) as exc:
+            raise DeleteRefused(500, _failed(code, exc, [], None, [], [], None, None)) from exc
+        if previous is not None and (progress := _published_delete(previous, code)) is not None:
+            return _finish_published_delete(store, code, previous, progress)
         held = held_elsewhere(data_root, code)
         if held:
             raise ProjectHeld(code, held)
@@ -578,13 +634,15 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
             # A delete that stopped in its ledger phase is finished into its own
             # folder: one archive holds the whole project.
             unfinished = _unfinished(data_root, code)
-            trash = unfinished or data_root / TRASH_DIR / f"{code}-{_stamp()}"
+            trash = unfinished or data_root / TRASH_DIR / f"{code}-{trash_stamp()}"
             made = not trash.exists()
             trash.mkdir(parents=True, exist_ok=True)
             marker = _marker(trash)
             marker.touch()
             renames = _Renames(trash, code)
             counts = _rename_all(data_root, code, renames)
+            progress = _prepare_delete(data_root, code, counts)
+            _write_delete_progress(marker, progress)
         except DeleteRefused as refused:
             if made and trash is not None and not trash.exists():
                 _discard_marker(marker)
@@ -622,7 +680,7 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
                 raise
             raise DeleteRefused(500, _failed(code, e, back, kept, missed, unsure, unfinished, trash)) from e
         try:
-            out = _delete_project_data(store, code, trash, counts)
+            out = _finish_published_delete(store, code, trash, progress)
         except DeleteRefused:
             raise
         except Exception as e:  # noqa: BLE001 - the files are in the trash: say what is where
@@ -748,6 +806,171 @@ def project_delete_pending(data_root: Path, code: str) -> bool:
     return chatstore.is_code(code) and _unfinished(data_root, code) is not None
 
 
+def project_delete_result(data_root: Path, code: str) -> dict[str, Any] | None:
+    if not chatstore.is_code(code):
+        return None
+    for folder in sorted((data_root / TRASH_DIR).glob(f"{code}-*"), reverse=True):
+        if folder.is_symlink() or not re.fullmatch(r"\d{8}-\d{6}", folder.name[len(code) + 1:]):
+            continue
+        if report := _completed_delete(folder, code):
+            return report
+    return None
+
+
+def _completed_delete(folder: Path, code: str) -> dict[str, Any] | None:
+    receipt = folder / _DELETE_COMPLETE
+    if receipt.is_symlink():
+        return None
+    try:
+        report = json.loads(receipt.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if isinstance(report, dict) and report.get("project") == code and isinstance(report.get("moved"), dict):
+        return {**report, "trash": str(folder)}
+    return None
+
+
+def _root_identity(root: Path) -> str:
+    stat = root.stat()
+    return _row_digest((str(root.resolve()), stat.st_dev, stat.st_ino))
+
+
+def _row_digest(rows: Any) -> str:
+    data = json.dumps(rows, sort_keys=True, ensure_ascii=True, default=lambda value: value.hex()).encode()
+    return hashlib.sha256(data).hexdigest()
+
+
+def _write_delete_progress(marker: Path, progress: dict[str, Any]) -> None:
+    atomic_write(marker, json.dumps(progress, ensure_ascii=True) + "\n", mode=0o600)
+
+
+def _published_delete(trash: Path, code: str) -> dict[str, Any] | None:
+    marker = _marker(trash)
+    if marker.is_symlink() or trash.is_symlink():
+        return None
+    try:
+        text = marker.read_text(encoding="utf-8")
+        progress = json.loads(text) if text else None
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(progress, dict) or progress.get("version") != 1 or progress.get("project") != code
+            or not isinstance(progress.get("counts"), dict) or not isinstance(progress.get("ledgers"), dict)
+            or progress.get("root") != _root_identity(trash.parent.parent)):
+        return None
+    return progress
+
+
+def _message_rows(db, code: str) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    rows = [dict(row) for row in db.execute("SELECT * FROM messages WHERE project=? ORDER BY id", (code,))]
+    export = db.execute("SELECT * FROM csv_exports WHERE project=?", (code,)).fetchone()
+    return rows, dict(export) if export else None
+
+
+def _prepare_delete(data_root: Path, code: str, counts: dict[str, int]) -> dict[str, Any]:
+    from . import msgledger
+
+    from .donelib import DONE_CSV
+    from .marklib import MARKS_CSV
+    from .thinklib import THINK_CSV
+
+    names = {
+        "scans.csv", "task_events.csv", "task_links.csv", "task_notes.csv", "task_evidence.csv",
+        "calendar_entries.csv", "agent_links.csv", "story_requests.csv", "docs.csv", "milestones.csv",
+        "doc_items.csv", "doc_versions.csv", "milestone_tasks.csv", "story_images.csv",
+        DONE_CSV, MARKS_CSV, THINK_CSV,
+        *(entity.csv for entity in ENTITIES.values()),
+        *(name for name, _ in _side_ledger_plan(data_root, data_root, code, {}, set())),
+    }
+    ledgers = {name: [_row_digest(read_rows(data_root / name))] for name in sorted(names)
+               if (data_root / name).is_file()}
+    ledgers[_MESSAGE_STEP] = [_row_digest(([], None))]
+    if msgledger.ledger_path(data_root).is_file():
+        with msgledger.transaction(data_root) as db:
+            ledgers[_MESSAGE_STEP] = [_row_digest(_message_rows(db, code))]
+    sprints = read_rows(data_root / ENTITIES["sprint"].csv)
+    shared_sprints = 0
+    for sprint in sprints:
+        members = {part.strip() for part in sprint.get("projects", "").split(",")} - {""}
+        if code in members and len(members) > 1:
+            shared_sprints += 1
+    return {"version": 1, "project": code, "root": _root_identity(data_root),
+            "counts": counts, "ledgers": ledgers, "shared_sprints": shared_sprints}
+
+
+def _expect_delete_state(name: str, rows: Any) -> None:
+    pending = _DELETE_PROGRESS.get()
+    if pending is not None:
+        marker, progress = pending
+        if _row_digest(rows) not in progress["ledgers"].get(name, ()):
+            archive = marker.with_suffix("")
+            changed = ""
+            if isinstance(rows, list):
+                originals = {r.get("id"): r for r in read_rows(archive / name) if r.get("id")}
+                for row in rows:
+                    old = originals.get(row.get("id"))
+                    if old is not None and old != row:
+                        changed = f"{row['id']} changed. "
+                        break
+            raise DeleteRefused(409, f"{changed}{name} changed after the project delete was published; "
+                                f"live rows were kept. The unfinished archive is at {archive}.")
+
+
+def _allow_delete_state(name: str, rows: Any) -> None:
+    pending = _DELETE_PROGRESS.get()
+    if pending is not None:
+        marker, progress = pending
+        permitted = progress["ledgers"][name]
+        digest = _row_digest(rows)
+        if digest not in permitted:
+            permitted.append(digest)
+            _write_delete_progress(marker, progress)
+
+
+def _finish_published_delete(store: ViewStore, code: str, trash: Path, progress: dict[str, Any]) -> dict[str, Any]:
+    data_root = store.data_root
+    if (data_root / "projects" / code).exists():
+        raise DeleteRefused(409, f"{code} has live files again; the unfinished archive at {trash} was kept")
+    if result := _completed_delete(trash, code):
+        _discard_marker(_marker(trash))
+        return result
+    token = _DELETE_PROGRESS.set((_marker(trash), progress))
+    try:
+        for name in progress["ledgers"]:
+            if name == _MESSAGE_STEP:
+                continue
+            if Path(name).name != name or not name.endswith(".csv"):
+                raise DeleteRefused(409, f"invalid ledger in the unfinished archive at {trash}")
+            _expect_delete_state(name, read_rows(data_root / name))
+        result = _delete_project_data(store, code, trash, progress["counts"])
+        if progress.get("shared_sprints"):
+            result["moved"]["sprints_membership_stripped"] = progress["shared_sprints"]
+    finally:
+        _DELETE_PROGRESS.reset(token)
+    _write_delete_progress(trash / _DELETE_COMPLETE, {k: v for k, v in result.items() if k != "trash"})
+    _discard_marker(_marker(trash))
+    return result
+
+
+def resume_published_deletes(store: ViewStore) -> None:
+    from . import backup, memberships
+
+    root = store.data_root
+    directory = root / TRASH_DIR
+    if not directory.is_dir() or directory.is_symlink():
+        return
+    for marker in sorted(directory.glob("*.unfinished")):
+        match = re.fullmatch(r"(.+)-\d{8}-\d{6}\.unfinished", marker.name)
+        if not match or not chatstore.is_code(match[1]):
+            continue
+        code, trash = match[1], marker.with_suffix("")
+        try:
+            with backup.BUSY, memberships.locked(root):
+                if progress := _published_delete(trash, code):
+                    _finish_published_delete(store, code, trash, progress)
+        except (DeleteRefused, OSError):
+            log.warning("a published project delete needs review in Setup")
+
+
 #: The value of the join that undoes a leave of a delete that was refused.
 REJOINED = "project delete refused"
 
@@ -780,7 +1003,7 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
 
     def keep_doc(row: dict[str, str]) -> None:
         nonlocal docs
-        if _archive_file(data_root, trash, str(row.get("md_ref") or "")):
+        if archive_file(data_root, trash, str(row.get("md_ref") or "")):
             docs += 1
 
     is_project = lambda r: str(r.get("project") or "") == code  # noqa: E731
@@ -798,7 +1021,7 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
         rid = str(row.get("id") or "")
         if not rid:
             return
-        if _archive_file(data_root, trash, f"{VERSIONS_DIR}/{rid}.md"):
+        if archive_file(data_root, trash, f"{VERSIONS_DIR}/{rid}.md"):
             versions += 1
         if _archive_folder(data_root, trash, f"{VERSIONS_DIR}/{rid}"):
             versions += 1
@@ -810,7 +1033,7 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
     # The chats folder — capture's home — went first, in _rename_all.
 
     # Scans have their own ledger and detail folder.
-    moved["scans"] = _split_rows(
+    moved["scans"] = split_rows(
         data_root, trash, "scans.csv", _SCAN_COLUMNS, is_project, keep_doc
     )
 
@@ -828,26 +1051,26 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
                     task_ids.add(str(r.get("id") or ""))
             return is_project(r)
 
-        n = _split_rows(data_root, trash, ent.csv, ent.columns, belongs, keep_all)
+        n = split_rows(data_root, trash, ent.csv, ent.columns, belongs, keep_all)
         if n:
             moved[ent.list_key] = n
 
     if task_ids:
-        moved["task_events"] = _split_rows(
+        moved["task_events"] = split_rows(
             data_root, trash, "task_events.csv", TASK_EVENT_COLUMNS,
             lambda r: str(r.get("task_id") or "") in task_ids,
         )
         # Everything else that hangs off a task goes with it: links either
         # way, notes, and evidence rows with their image files.
-        moved["task_links"] = _split_rows(
+        moved["task_links"] = split_rows(
             data_root, trash, "task_links.csv", TASK_LINK_COLUMNS,
             lambda r: str(r.get("from_id") or "") in task_ids or str(r.get("to_id") or "") in task_ids,
         )
-        moved["task_notes"] = _split_rows(
+        moved["task_notes"] = split_rows(
             data_root, trash, "task_notes.csv", TASK_NOTE_COLUMNS,
             lambda r: str(r.get("task_id") or "") in task_ids,
         )
-        moved["task_evidence"] = _split_rows(
+        moved["task_evidence"] = split_rows(
             data_root, trash, "task_evidence.csv", TASK_EVIDENCE_COLUMNS,
             lambda r: str(r.get("task_id") or "") in task_ids,
         )
@@ -867,7 +1090,7 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
     for name, cols in (("calendar_entries.csv", CALENDAR_ENTRY_COLUMNS),
                        ("agent_links.csv", AGENT_LINK_COLUMNS),
                        ("story_requests.csv", STORY_REQUEST_COLUMNS)):
-        n = _split_rows(data_root, trash, name, cols, is_project)
+        n = split_rows(data_root, trash, name, cols, is_project)
         if n:
             moved[name.removesuffix(".csv")] = n
     doc_ids: set[str] = set()
@@ -883,14 +1106,14 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
 
     for name, cols, ids in (("docs.csv", DOC_COLUMNS, doc_ids),
                             ("milestones.csv", MILESTONE_COLUMNS, milestone_ids)):
-        n = _split_rows(data_root, trash, name, cols, owned(ids))
+        n = split_rows(data_root, trash, name, cols, owned(ids))
         if n:
             moved[name.removesuffix(".csv")] = n
     for name, cols in (("doc_items.csv", DOC_ITEM_COLUMNS), ("doc_versions.csv", DOC_VERSION_COLUMNS)):
         if doc_ids:
-            _split_rows(data_root, trash, name, cols, lambda r: str(r.get("doc_id") or "") in doc_ids)
+            split_rows(data_root, trash, name, cols, lambda r: str(r.get("doc_id") or "") in doc_ids)
     if milestone_ids or task_ids:
-        _split_rows(data_root, trash, "milestone_tasks.csv", MILESTONE_TASK_COLUMNS,
+        split_rows(data_root, trash, "milestone_tasks.csv", MILESTONE_TASK_COLUMNS,
                     lambda r: str(r.get("milestone_id") or "") in milestone_ids
                     or str(r.get("task_id") or "") in task_ids)
 
@@ -901,10 +1124,10 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
 
     def keep_image(row: dict[str, str]) -> None:
         nonlocal images
-        if _archive_file(data_root, trash, str(row.get("path") or "")):
+        if archive_file(data_root, trash, str(row.get("path") or "")):
             images += 1
 
-    moved["story_images"] = _split_rows(
+    moved["story_images"] = split_rows(
         data_root, trash, "story_images.csv", STORY_IMAGE_COLUMNS, is_project, keep_image
     )
     if images:
@@ -917,6 +1140,7 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
 
     def mutate_sprints(rows: list[dict[str, str]]) -> bool:
         nonlocal stripped
+        original = [dict(row) for row in rows]
         changed = False
         keep = []
         removed = []
@@ -933,16 +1157,21 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
                 stripped += 1
             else:
                 removed.append(r)
+        if changed:
+            _expect_delete_state(sprint.csv, original)
         _archive_rows(trash / sprint.csv, sprint.columns, removed)
-        if removed:
-            moved["sprints"] = len(removed)
+        if changed:
+            _allow_delete_state(sprint.csv, keep)
         rows[:] = keep
         return changed
 
     if (data_root / sprint.csv).exists():
         rewrite_rows(data_root / sprint.csv, sprint.columns, mutate_sprints)
-    for row in read_rows(trash / sprint.csv):
+    archived_sprints = read_rows(trash / sprint.csv)
+    for row in archived_sprints:
         keep_all(row)
+    if archived_sprints:
+        moved["sprints"] = len(archived_sprints)
     if stripped:
         moved["sprints_membership_stripped"] = stripped
 
@@ -952,7 +1181,7 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
     from .marklib import MARK_COLUMNS, MARKS_CSV
     from .thinklib import THINK_COLUMNS, THINK_CSV
     for name, cols in ((MARKS_CSV, MARK_COLUMNS), (DONE_CSV, DONE_COLUMNS), (THINK_CSV, THINK_COLUMNS)):
-        n = _split_rows(data_root, trash, name, cols, is_project)
+        n = split_rows(data_root, trash, name, cols, is_project)
         if n:
             moved[name.removesuffix(".csv")] = n
 
@@ -976,6 +1205,12 @@ def restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
     project is built this way: played in a folder of its own, archived
     there, and restored here.
     """
+    from . import backup
+    with backup.BUSY:
+        return _restore_project_archive(store, archive)
+
+
+def _restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
     import csv as _csv
     import tempfile
 
@@ -988,6 +1223,30 @@ def restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
         if not path.is_file() or path.suffix == ".lock":
             continue
         rel = path.relative_to(archive)
+        if len(rel.parts) == 1 and (rel.name == _DELETE_COMPLETE or rel.match(f".{_DELETE_COMPLETE}.*.tmp")):
+            continue
+        if rel.as_posix() == "message-export-state.json":
+            from . import msgledger
+            state = json.loads(path.read_text(encoding="utf-8"))
+            with msgledger.transaction(data_root) as db:
+                db.execute("INSERT OR IGNORE INTO csv_exports(project,written,pending,rewrite,removed,cutoff) "
+                           "VALUES (?,?,?,?,?,?)", (state["project"], state["written"], bytes.fromhex(state["pending"]),
+                                                    state["rewrite"], state["removed"], state["cutoff"]))
+            continue
+        if rel.as_posix() == "messages.csv" or (rel.parts[0] == "messages-archive" and path.suffix == ".csv"):
+            from . import msgledger
+            with msgledger.transaction(data_root) as db, path.open(encoding="utf-8-sig", newline="") as fh:
+                count = 0
+                for record in _csv.DictReader(fh, strict=True):
+                    added = db.execute(msgledger.messagedb.INSERT + " ON CONFLICT(id) DO NOTHING",
+                                       tuple(record.get(key, "") for key in msgledger._STORAGE_COLUMNS))
+                    if added.rowcount:
+                        db.execute("UPDATE messages SET attempt=?, archived=?, exported=? WHERE id=?",
+                                   (int(record.get("attempt", 0)), int(record.get("archived", len(rel.parts) > 1)),
+                                    int(record.get("exported", 0)), record["id"]))
+                        count += 1
+                rows_in["messages"] = rows_in.get("messages", 0) + count
+            continue
         if len(rel.parts) == 1 and path.suffix == ".csv":
             with open(path, encoding="utf-8-sig", newline="") as fh:
                 reader = _csv.reader(fh)

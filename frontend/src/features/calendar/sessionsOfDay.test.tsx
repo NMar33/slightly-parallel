@@ -1,6 +1,6 @@
-import { render, screen, within } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { SessionsOfDay } from './parts'
 import type { CalSession } from './model'
@@ -35,5 +35,22 @@ describe('the chats of a day with a member', () => {
     render(<MemoryRouter><SessionsOfDay date="2026-11-20" sessions={[ses('mem1', { from: 'alpha' })]} /></MemoryRouter>)
     expect(screen.getByText('No chats of this project that day.')).toBeInTheDocument()
     expect(screen.getByText('from alpha')).toBeInTheDocument()
+  })
+})
+
+describe('a chat of the day, picked', () => {
+  it('is a link to the chat\'s page by default', () => {
+    render(<MemoryRouter><SessionsOfDay date="2026-11-20" sessions={[ses('own1')]} /></MemoryRouter>)
+    expect(screen.getByRole('link', { name: /chat own1/ })).toHaveAttribute('href', '/sessions#sel=own1')
+    expect(screen.queryByRole('button')).toBeNull()
+  })
+
+  it('is a button that hands the chat to the host when the host takes it', () => {
+    const onSession = vi.fn()
+    render(<MemoryRouter><SessionsOfDay date="2026-11-20" sessions={[ses('own1'), ses('mem1', { from: 'alpha' })]} onSession={onSession} /></MemoryRouter>)
+    expect(screen.queryByRole('link')).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: /chat mem1/ }))
+    expect(onSession).toHaveBeenCalledWith(expect.objectContaining({ id: 'mem1', from: 'alpha' }))
+    expect(screen.getAllByRole('button')).toHaveLength(2)
   })
 })

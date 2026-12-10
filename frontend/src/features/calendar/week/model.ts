@@ -4,6 +4,7 @@
  * without a browser; the page is layout.
  */
 import { addDays, daysBetween, eachDay, startOfWeek, type CalendarPayload, type DayItem, type DayFacts, EMPTY_FACTS } from '../model'
+import { hMin } from '../../../utils/format'
 
 import { t } from '../../../i18n/scope/views'
 /** Eight Monday-first weeks: six before the shown week, the week, the next. */
@@ -48,7 +49,7 @@ export function weekTally(p: Pick<CalendarPayload, 'days' | 'tasks' | 'entries'>
 export function factRows(f: DayFacts = EMPTY_FACTS): Array<[string, string]> {
   const rows: Array<[string, number | string]> = [
     ['chats', f.sessions], ['turns', f.turns], ['minutes', f.minutes], ['commits', f.commits],
-    ['lines', f.add || f.del ? `+${f.add} −${f.del}` : 0], [t('hours logged'), f.hours_min ? `${Math.round(f.hours_min / 6) / 10}h` : 0],
+    ['lines', f.add || f.del ? `+${f.add} −${f.del}` : 0], [t('hours logged'), f.hours_min ? hMin(f.hours_min) : 0],
     ['done', f.tasks_done], ['written', f.tasks_created], ['checkpoints', f.standups + f.decisions + f.scans],
     ['problems', f.problems],
   ]

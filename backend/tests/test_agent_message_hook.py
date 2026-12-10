@@ -24,6 +24,11 @@ WORKER = "cc-w0rker01"
 CODEX = "codex-0c0dex01"
 
 
+def _reconciled_message(root, message_id):
+    msgledger.reconcile(root)
+    return msgledger.find(root, message_id)
+
+
 def _load(name: str, filename: str):
     spec = importlib.util.spec_from_file_location(name, _HOOKS / filename)
     mod = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
@@ -130,9 +135,9 @@ def test_a_real_marker_is_the_senders_turn_and_its_tags_do_nothing(root: Path) -
     cap.complete_turn("on it")
     user = _turns(root, WORKER)[-1].user_summary
     assert user.startswith(f'<sp-message from="{COORD}" id="{row["id"]}">') and prompt in user
-    from backend.sessions import _operator_text
-    assert _operator_text(_turns(root, WORKER)[-1]) == ""
-    got = msgledger.find(root, row["id"])
+    from backend.sessions import operator_text
+    assert operator_text(_turns(root, WORKER)[-1]) == ""
+    got = _reconciled_message(root, row["id"])
     assert got is not None and got["delivered_via"] == "terminal" and got["landed_at"] and got["landed_turn"] == "1"
 
 
@@ -150,7 +155,7 @@ def test_a_marker_naming_another_sender_is_forged(root: Path) -> None:
     cap = capture.TurnCapture(root, "alpha", WORKER)
     sig = cap.open_turn(f"[SP · from {CODEX} · {row['id']}] x")
     assert sig["message_in"] is None
-    assert msgledger.find(root, row["id"])["landed_at"] == ""  # type: ignore[index]
+    assert _reconciled_message(root, row["id"])["landed_at"] == ""  # type: ignore[index]
 
 
 def test_a_marker_for_another_chat_is_not_taken(root: Path) -> None:
@@ -158,7 +163,7 @@ def test_a_marker_for_another_chat_is_not_taken(root: Path) -> None:
     other = capture.TurnCapture(root, "alpha", CODEX)
     sig = other.open_turn(msgledger.terminal_text(row) + " #task", deliver=True)
     assert sig["message_in"] is None and "task" in sig["commands"]
-    left = msgledger.find(root, row["id"])
+    left = _reconciled_message(root, row["id"])
     assert left is not None and left["landed_at"] == "" and left["delivered_via"] == ""
 
 
@@ -172,7 +177,7 @@ def test_a_waiting_message_comes_with_the_next_prompt_once(root: Path) -> None:
     assert "done" not in sig["commands"]
     cap.complete_turn("ok")
     assert cap.open_turn("and now?", deliver=True)["messages"] == []
-    got = msgledger.find(root, row["id"])
+    got = _reconciled_message(root, row["id"])
     assert got is not None and got["delivered_via"] == "hook" and not got["read_at"]
     # Taken by the hook: the terminal and a marker no longer take it.
     assert _confirmed_terminal(root, row["id"]) is None
@@ -245,13 +250,13 @@ def test_claude_submit_after_an_indented_quote_records_the_real_notice(root: Pat
 
     first = _run_hook(root, "claude-code", session, f"    {notice}")
     assert "already delivered" not in first
-    saved = msgledger.find(root, mid)
+    saved = _reconciled_message(root, mid)
     assert saved is not None and saved["terminal_state"] == "uncertain" and not saved["landed_at"]
 
     # The actual terminal wake follows before the earlier prompt has a Stop.
     second = _run_hook(root, "claude-code", session, notice)
     assert f"message {mid} was already delivered" in second
-    saved = msgledger.find(root, mid)
+    saved = _reconciled_message(root, mid)
     assert saved is not None and saved["delivered_via"] == "hook" and saved["landed_turn"] == "2"
     assert len(_turns(root, WORKER)) == 2
 
@@ -269,6 +274,7 @@ def test_the_prompt_hooks_of_claude_code_and_codex(root: Path, tool: str, sessio
         out = json.loads(out.strip().splitlines()[-1])["hookSpecificOutput"]["additionalContext"]
     assert f"message {row['id']}" in out and msgledger.wake_text(waiting) in out
     assert "the second one" not in out
+    msgledger.reconcile(root)
     got = {r["id"]: r for r in msgledger.read_rows(root)}
     assert got[row["id"]]["landed_at"] and got[waiting["id"]]["delivered_via"] == "hook"
     user = _turns(root, agent)[-1].user_summary
@@ -314,7 +320,7 @@ def test_an_active_stop_leaves_a_wait_notice_for_the_next_agent_prompt(root, mon
 
     result = _run_stop_hook(root, "claude-code", session, active=True)
     assert row["id"] not in json.dumps(result)
-    assert not msgledger.find(root, row["id"])["wait_reported_at"]
+    assert not _reconciled_message(root, row["id"])["wait_reported_at"]
     assert row["id"] in _run_hook(root, "claude-code", session, "next operator request")
     assert not _run_stop_hook(root, "claude-code", session).get("reason")
 
@@ -329,7 +335,7 @@ def test_codex_stop_preserves_an_exact_incoming_marker_and_keeps_the_outgoing_no
 
     result = _run_stop_hook(root, "codex", session)
     assert result == {"decision": "block", "reason": msgledger.wake_text(incoming)}
-    assert not msgledger.find(root, outgoing["id"])["wait_reported_at"]
+    assert not _reconciled_message(root, outgoing["id"])["wait_reported_at"]
     context = _prompt_context(_run_hook(root, "codex", session, result["reason"]), "codex")
     assert outgoing["id"] in context and incoming["id"] in context
     assert "outgoing body" not in context and "incoming body" not in context
@@ -389,9 +395,9 @@ def test_a_marker_typed_into_another_chats_terminal_is_a_stray_and_goes_back(roo
     other.complete_turn("noted")
     user = _turns(root, CODEX)[-1].user_summary
     assert user.startswith(f'<sp-message from="{COORD}" id="{row["id"]}" for="{WORKER}" stray="1">')
-    from backend.sessions import _operator_text
-    assert _operator_text(_turns(root, CODEX)[-1]) == ""
-    left = msgledger.find(root, row["id"])
+    from backend.sessions import operator_text
+    assert operator_text(_turns(root, CODEX)[-1]) == ""
+    left = _reconciled_message(root, row["id"])
     assert left is not None and left["delivered_via"] == "" and left["landed_at"] == ""
     assert left["strayed"].startswith(f"{CODEX} ") and left["strayed"].endswith("turn 1")
     # The terminal is not tried for it again; its own chat's hook takes it, once.
@@ -415,7 +421,7 @@ def test_read_during_pending_terminal_notice_never_requeues_the_body(root: Path,
         msgledger.finish_terminal(root, row["id"])
     else:
         msgledger.take_stray(root, CODEX, msgledger.terminal_text(row), 3)
-    assert msgledger.find(root, row["id"])["delivered_via"] == "inbox"  # type: ignore[index]
+    assert _reconciled_message(root, row["id"])["delivered_via"] == "inbox"  # type: ignore[index]
     assert msgledger.inbox(root, WORKER)["unread"] == []
     assert msgledger.claim_for_hook(root, WORKER) == []
     assert msgledger.waiting(root) == []
@@ -426,11 +432,11 @@ def test_a_pasted_marker_of_a_message_never_typed_stays_the_operators_text(root:
     msgledger.claim_for_hook(root, WORKER)  # handed over by the hook, then pasted elsewhere
     sig = capture.TurnCapture(root, "alpha", CODEX).open_turn(msgledger.terminal_text(row) + " #task", deliver=True)
     assert sig["message_stray"] is None and "task" in sig["commands"]
-    assert msgledger.find(root, row["id"])["strayed"] == ""  # type: ignore[index]
+    assert _reconciled_message(root, row["id"])["strayed"] == ""  # type: ignore[index]
 
 
 def test_an_edited_notice_in_the_wrong_chat_preserves_the_operator_command(root: Path) -> None:
-    from backend.sessions import _operator_text
+    from backend.sessions import operator_text
 
     row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="recover")
     mid = row["id"]
@@ -446,8 +452,8 @@ def test_an_edited_notice_in_the_wrong_chat_preserves_the_operator_command(root:
 
     assert signals["message_stray"] is None
     assert "task" in signals["commands"]
-    assert _operator_text(_turns(root, CODEX)[-1]) == edited
-    saved = msgledger.find(root, mid)
+    assert operator_text(_turns(root, CODEX)[-1]) == edited
+    saved = _reconciled_message(root, mid)
     assert saved is not None and saved["delivered_via"] == "hook" and not saved["strayed"]
 
 
@@ -458,7 +464,7 @@ def test_an_edited_notice_in_the_wrong_chat_preserves_the_operator_command(root:
     (CODEX, False),
 ])
 def test_a_mixed_late_notice_keeps_only_the_operator_text_and_tag_behavior(root, agent, muted):
-    from backend.sessions import _operator_text
+    from backend.sessions import operator_text
 
     row = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=WORKER, text="recover")
     mid = row["id"]
@@ -477,11 +483,11 @@ def test_a_mixed_late_notice_keeps_only_the_operator_text_and_tag_behavior(root,
 
     assert signals["message_in"] is None and signals["message_stray"] is None
     assert ("task" in signals["commands"]) is not muted
-    assert _operator_text(_turns(root, agent)[-1]) == said
+    assert operator_text(_turns(root, agent)[-1]) == said
     response = capture.format_signals(signals)
     assert f"message {mid} was already delivered" in response
     assert notice not in response
-    saved = msgledger.find(root, mid)
+    saved = _reconciled_message(root, mid)
     assert saved is not None and saved["delivered_via"] == "hook" and not saved["strayed"]
 
 
@@ -521,13 +527,13 @@ def test_a_quoted_late_notice_stays_in_history_and_does_not_spend_the_real_marke
     cap.complete_turn("noted")
     assert _turns(root, agent)[-1].user_summary == quoted.strip()
     assert "already delivered" not in capture.format_signals(signals)
-    saved = msgledger.find(root, mid)
+    saved = _reconciled_message(root, mid)
     assert saved is not None and saved["terminal_state"] == "uncertain" and not saved["landed_at"]
 
     recipient = capture.TurnCapture(root, "alpha", WORKER)
     late = recipient.open_turn(notice, deliver=True)
     assert f"message {mid} was already delivered" in capture.format_signals(late)
-    saved = msgledger.find(root, mid)
+    saved = _reconciled_message(root, mid)
     assert saved is not None and saved["delivered_via"] == via and saved["landed_at"]
 
 
@@ -591,7 +597,7 @@ process.exit(0)
     assert proc.returncode == 0, proc.stderr
     chat = root / "projects" / "alpha" / "chats" / agent / "chat.md"
     assert f"**User**: {quoted}\n" in chat.read_text(encoding="utf-8")
-    saved = msgledger.find(root, mid)
+    saved = _reconciled_message(root, mid)
     assert saved is not None and not saved["strayed"] and saved["terminal_state"] == "uncertain"
 
 
@@ -625,7 +631,7 @@ def test_stop_wakes_once_without_running_tags(root, tool, session, agent, monkey
     _run_hook(root, tool, session, notice)
     errors = root / ".capture" / "errors.jsonl"
     assert _turns(root, agent)[-1].user_summary.startswith("<sp-message"), (
-        f"reason {result['reason']!r}; ledger row {msgledger.find(root, row['id'])}; "
+        f"reason {result['reason']!r}; ledger row {_reconciled_message(root, row['id'])}; "
         f"hook errors {errors.read_text(encoding='utf-8') if errors.is_file() else 'none'}")
     later = msgledger.add(root, project="alpha", from_agent=COORD, to_agent=agent, text="later")
     assert "decision" not in stop(True)

@@ -11,7 +11,7 @@ import { useElementWidth } from '../../hooks/useElementWidth'
 import { SEVERITY_COLOR, clock, type MonitorEvent } from '../../lib/monitor'
 import { dayMonth } from '../../lib/months'
 
-export function Spark({ values, color, width = 48, height = 14, max, fill = true, label }: {
+export function Spark({ values, color, width = 48, height = 14, max, fill = true, label, points = false }: {
   values: Array<number | null | undefined>
   color: string
   width?: number
@@ -20,6 +20,7 @@ export function Spark({ values, color, width = 48, height = 14, max, fill = true
   max?: number
   fill?: boolean
   label?: string
+  points?: boolean
 }) {
   const pts = values.map((v) => (v == null || !Number.isFinite(v) ? null : v))
   const top = max ?? Math.max(1e-9, ...pts.filter((v): v is number => v != null))
@@ -42,6 +43,7 @@ export function Spark({ values, color, width = 48, height = 14, max, fill = true
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} role={label ? 'img' : undefined} aria-label={label} aria-hidden={label ? undefined : true} className="shrink-0 overflow-visible">
       {fill && <path d={area} fill={color} opacity={0.14} />}
       <path d={d} fill="none" stroke={color} strokeWidth={1.25} strokeLinejoin="round" strokeLinecap="round" />
+      {points && xy.map((p, i) => p && <circle key={i} cx={p[0]} cy={p[1]} r={1.25} fill={color} />)}
       {last && <circle cx={last[0]} cy={last[1]} r={1.6} fill={color} />}
     </svg>
   )
@@ -58,6 +60,11 @@ export interface Line {
   /** Peaks drawn as a faint band above the average line. */
   peaks?: Array<number | null>
   name: string
+  /** Daily samples remain visible even when a neighbouring day is missing. */
+  points?: boolean
+  /** Draw a ring around the marked samples, for example a personal record. */
+  marked?: boolean[]
+  dashed?: boolean
 }
 
 /**
@@ -66,7 +73,7 @@ export interface Line {
  * `onCursor`); clicking an unusual span calls `onEvent`.
  */
 export function Strip({
-  t, lines, from, to, format, max, height = 64, events = [], gaps = NO_GAPS, cursor, onCursor, onEvent, title, now, dense = false, bare = false,
+  t, lines, from, to, format, max, height = 64, events = [], gaps = NO_GAPS, cursor, onCursor, onEvent, title, now, dense = false, bare = false, plotOnly = false,
 }: {
   t: number[]
   lines: Line[]
@@ -86,6 +93,8 @@ export function Strip({
   dense?: boolean
   /** Leave out the title row (the value under the cursor moves into a tooltip). */
   bare?: boolean
+  /** The parent supplies an axis and an accessible legend with cursor values. */
+  plotOnly?: boolean
 }) {
   const [ref, width] = useElementWidth<HTMLDivElement>(MONITOR_CHART_INITIAL_WIDTH_PX)
   const span = Math.max(1, to - from)
@@ -124,7 +133,8 @@ export function Strip({
       }
       if (up.length > 1) band = `M${up.join('L')}L${down.join('L')}Z`
     }
-    return { d, band }
+    const dots = l.points ? l.values.flatMap((v, i) => v == null ? [] : [{ at: t[i]!, x: x(t[i]!), y: y(v), marked: l.marked?.[i] }]) : []
+    return { d, band, dots }
   }), [lines, t, x, y, gaps])
 
   const at = cursor != null && cursor >= from && cursor <= to ? cursor : null
@@ -137,7 +147,7 @@ export function Strip({
 
   return (
     <div className="flex flex-col gap-2 min-w-0">
-      {!bare && <div className="flex items-baseline gap-8 min-w-0">
+      {!bare && !plotOnly && <div className="flex items-baseline gap-8 min-w-0">
         <span className="text-11 font-mono uppercase tracking-wide text-tertiary">{title}</span>
         {idx >= 0 ? (
           <span className="text-11 font-mono tabular-nums text-secondary">
@@ -171,7 +181,10 @@ export function Strip({
           {paths.map((p, i) => (
             <g key={i}>
               {p.band && <path d={p.band} fill={lines[i]!.color} opacity={0.12} />}
-              <path d={p.d} fill="none" stroke={lines[i]!.color} strokeWidth={1.5} strokeLinejoin="round" />
+              <path d={p.d} fill="none" stroke={lines[i]!.color} strokeWidth={1.5} strokeLinejoin="round"
+                strokeDasharray={lines[i]!.dashed ? '4 3' : undefined} />
+              {p.dots.map(dot => <circle key={dot.at} cx={dot.x} cy={dot.y} r={dot.marked ? 3.5 : 2}
+                fill={dot.marked ? 'var(--bg-base)' : lines[i]!.color} stroke={dot.marked ? lines[i]!.color : undefined} />)}
             </g>
           ))}
           {bare && idx >= 0 && (
@@ -195,7 +208,7 @@ export function Strip({
 }
 
 /** Time ticks for the bottom of a stack of strips. */
-export function TimeAxis({ from, to }: { from: number; to: number }) {
+export function TimeAxis({ from, to, marks }: { from: number; to: number; marks?: number[] }) {
   const [ref, width] = useElementWidth<HTMLDivElement>(MONITOR_CHART_INITIAL_WIDTH_PX)
   const span = to - from
   const steps = [60, 300, 900, 1800, 3600, 3 * 3600, 6 * 3600, 12 * 3600, 86400, 2 * 86400, 7 * 86400, 30 * 86400]
@@ -206,8 +219,8 @@ export function TimeAxis({ from, to }: { from: number; to: number }) {
   const long = span > 2 * 86400
   return (
     <div ref={ref} className="relative h-16 text-10 font-mono text-tertiary tabular-nums">
-      {ticks.map((v) => (
-        <span key={v} className="absolute -translate-x-1/2 whitespace-nowrap" style={{ left: ((v - from) / span) * width }}>
+      {(marks ?? ticks).map((v) => (
+        <span key={v} className={`absolute whitespace-nowrap ${marks && v === from ? '' : marks && v === to ? '-translate-x-full' : '-translate-x-1/2'}`} style={{ left: ((v - from) / span) * width }}>
           {long ? dayMonth(new Date(v * 1000)) : clock(v)}
         </span>
       ))}

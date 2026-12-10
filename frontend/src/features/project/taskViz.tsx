@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/project'
 import { dayMonth } from '../../lib/months'
 

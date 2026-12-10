@@ -12,7 +12,7 @@ import { getJson, postJson, refused } from '../../../../lib/getJson'
 import { displayStatus, isOpenBlocker, normalizeStatus } from '../model'
 import type { LinkKind, TaskLink } from '../model'
 import { useProjectTasks, type TaskLinksAnswer } from '../../../tasks/data'
-import { LABEL } from '../../../promptlib/taskstyle'
+import { LABEL } from '../../../../components/ui'
 import { t } from '../../../../i18n/scope/project'
 
 /** Links of one task inside the editor: list, remove, add by searching a

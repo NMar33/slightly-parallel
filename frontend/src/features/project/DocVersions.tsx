@@ -12,7 +12,7 @@ import { Segmented } from '../../components/Segmented'
 import { Button } from '../../components/primitives'
 import { formatStamp } from '../../utils/dateUtils'
 import { Changes } from '../visions/chapters'
-import { FIELD, LABEL } from '../promptlib/taskstyle'
+import { FIELD, LABEL } from '../../components/ui'
 import { clearDraft, readDraft, writeDraft } from './TasksKanban'
 import { t, tn } from '../../i18n/scope/project'
 

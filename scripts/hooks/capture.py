@@ -692,6 +692,11 @@ def now_iso() -> str:
     return shared.now_dt().strftime("%Y-%m-%dT%H:%M:%S")
 
 
+def describe_stop(payload_keys: list[str], found_text: bool) -> dict:
+    return {"at": shared.now_dt().isoformat(timespec="microseconds"),
+            "keys": list(payload_keys), "found_text": bool(found_text)}
+
+
 # One escape for the chat format, shared with the server's import (hookshared.py).
 escape_content = shared.escape_content
 
@@ -1051,6 +1056,46 @@ class TurnCapture:
                 self._gap(meta, turn, ", ".join(journals), "Stop ended before journal confirmation")
             del meta["capture_stamps"]
 
+    def _recover_interrupted_prompt(self, meta: dict, user_text: str) -> None:
+        """Reserve the number of a different prompt written before its meta checkpoint."""
+        boundary = meta.get("chat_bytes")
+        if boundary is None or (size := self._chat_size()) <= boundary:
+            return
+        if meta.get("usage_deferred"):
+            return
+        turn = int(meta.get("message_count") or 0) + 1
+        with self.chat_path.open("rb") as stream:
+            stream.seek(boundary)
+            header, marker, body = stream.read(CHAT_TAIL_BYTES).partition(b"\n**User**: ")
+            if not marker or f"\n## Turn {turn} · ".encode() not in header:
+                return
+            # A hook can be killed after landing a terminal message. Compare
+            # its stored wrapper only when the ledger confirms the sender.
+            marker_match = msgs.MARKER_RE.match(user_text)
+            try:
+                row = msgs.find(self.data_root, marker_match[2]) if marker_match else None
+            except Exception as exc:  # noqa: BLE001 — keep the prompt even if the message store is unavailable
+                self._lost("message marker not read during capture recovery", exc)
+                row = None
+            if marker_match and row and row["from_agent"] == marker_match[1]:
+                if body.startswith(msgs.WRAP_OPEN.encode()):
+                    wrap = msgs.wrap if row["to_agent"] == self.agent_name else msgs.wrap_stray
+                    user_text = wrap(row, user_text)
+                elif (row["to_agent"] == self.agent_name and row["landed_turn"] == str(turn)
+                      and (wake := msgs.wake_text(row)) and user_text.startswith(wake) and user_text[len(wake):].strip()):
+                    user_text = user_text[len(wake):].lstrip()
+            expected = (escape_content(user_text.rstrip()) + "\n").replace("\n", os.linesep).encode()
+            compared = 0
+            while expected.startswith(body, compared):
+                compared += len(body)
+                body = stream.read(CHAT_TAIL_BYTES)
+                if not body:
+                    return  # The exact/prefix replay check owns this case.
+        self._gap(meta, turn, "chat.md", "different prompt arrived before the metadata checkpoint")
+        meta.update(chat_bytes=size, message_count=turn)
+        meta.pop("pending_turn", None)
+        _atomic_write_json(self.meta_path, meta)
+
     def _append(self, meta: dict, turn: int, text: str, *, following: bool = False) -> str | None:
         """Under the meta lock, finish only an exact replay at the committed boundary."""
         size = self._chat_size()
@@ -1185,7 +1230,7 @@ class TurnCapture:
 
     def outgoing_wait_notices(self) -> list[str]:
         try:
-            return [msgs.wait_notice(row) for row in msgs.claim_wait_notices(self.data_root, self.agent_name)]
+            return [msgs.wait_notice(row) for row in msgs.claim_wait_notices(self.data_root, self.agent_name, folder=self.folder)]
         except Exception as exc:  # noqa: BLE001 — a notice must not interrupt capture
             self._lost("outgoing waiting messages not reported", exc)
             return []
@@ -1193,7 +1238,8 @@ class TurnCapture:
     @_with_meta_lock
     def open_turn(self, user_text: str, *, quiet: bool = False, deliver: bool = False,
                   session_ref: str = "", snapshot_work: bool = True,
-                  codex_notify: tuple[str, str, str | None] | None = None) -> dict:
+                  codex_notify: tuple[str, str, str | None] | None = None,
+                  started_at: str | None = None) -> dict:
         """Record the user's message; the answer arrives via complete_turn.
 
         Returns the signals dict so context-capable adapters can surface it.
@@ -1255,6 +1301,7 @@ class TurnCapture:
                 "kept": [],
                 "identity": None,
             }
+        self._recover_interrupted_prompt(meta, user_text)
         self._check_stamps(meta)
         warnings = meta.pop("capture_warnings", []) if not quiet else []
         # A #usage answered while the turn before was still open is written
@@ -1286,7 +1333,7 @@ class TurnCapture:
         if not quiet:
             try:
                 message_in = msgs.take_marker(self.data_root, self.agent_name, user_text,
-                                              int(meta.get("message_count", 0)) + 1)
+                                              int(meta.get("message_count", 0)) + 1, folder=self.folder)
             except Exception as exc:  # noqa: BLE001 — the turn is recorded either way
                 self._lost("message marker not read", exc)
             if message_in is not None:
@@ -1299,7 +1346,7 @@ class TurnCapture:
         if not quiet and message_in is None:
             try:
                 message_stray = msgs.take_stray(self.data_root, self.agent_name, user_text,
-                                                int(meta.get("message_count", 0)) + 1)
+                                                int(meta.get("message_count", 0)) + 1, folder=self.folder)
             except Exception as exc:  # noqa: BLE001 — the turn is recorded either way
                 self._lost("message marker not read", exc)
             if message_stray is not None:
@@ -1310,7 +1357,7 @@ class TurnCapture:
         elif not quiet and message_in is None and message_stray is None:
             try:
                 user_text, late_notice = msgs.strip_late_notice(
-                    self.data_root, self.agent_name, user_text, int(meta.get("message_count", 0)) + 1,
+                    self.data_root, self.agent_name, user_text, int(meta.get("message_count", 0)) + 1, folder=self.folder,
                 )
             except Exception as exc:  # noqa: BLE001 — keep the operator's prompt
                 self._lost("late message marker not read", exc)
@@ -1365,7 +1412,8 @@ class TurnCapture:
             else None
         )
 
-        started = now_iso()
+        started_display, started_dt, started_epoch = _parse_stamp(started_at)
+        started = started_display or now_iso()
         said = "" if helper else shared.command_text(user_text or "")
         easy = shared.easy_targets(said) if "#easy" in said.lower() else {}
         think = shared.think_targets(said) if "#think" in said.lower() else {}
@@ -1399,6 +1447,8 @@ class TurnCapture:
         tell_identity = (not quiet and not meta.get("identity_told")) or refresh_due
         if tell_identity:
             meta["identity_told"] = True
+        if turn == 1 and started_dt is not None:
+            meta["created_date"] = _yymm_dd(started_dt)
         meta["message_count"] = turn
         if meta.get("capture") == "import" and not meta.get("live_from"):
             # A chat imported from the tool's log, resumed: its turns from
@@ -1410,7 +1460,7 @@ class TurnCapture:
             meta["pending_quiet"] = True
         else:
             meta.pop("pending_quiet", None)
-        meta["last_active"] = now_iso()
+        meta["last_active"] = started if started_display else now_iso()
         meta["pending_turn"] = turn
         meta.pop("pending_codex_pos", None)
         if meta.get("tool") == "codex" and meta.get("transcript_pos"):
@@ -1426,7 +1476,8 @@ class TurnCapture:
         # When each turn began (epoch, UTC): the tokens of an interrupted turn,
         # read at a later Stop, go to the turn whose window holds them, and
         # never to one the hook answered itself (quiet).
-        self._note_turn(meta, turn, shared.now_epoch(), quiet)
+        turn_epoch = started_epoch if started_epoch is not None else shared.now_epoch()
+        self._note_turn(meta, turn, turn_epoch, quiet)
         kept = [
             # An artifact is a folder the agent writes itself; the notice
             # names where, so the agent never guesses the data root.
@@ -1459,7 +1510,7 @@ class TurnCapture:
         waiting: list[dict] = []
         if deliver and not quiet:
             try:
-                waiting = msgs.claim_for_hook(self.data_root, self.agent_name)
+                waiting = msgs.claim_for_hook(self.data_root, self.agent_name, folder=self.folder)
             except Exception as exc:  # noqa: BLE001
                 self._lost("waiting messages not handed over", exc)
 
@@ -1556,7 +1607,9 @@ class TurnCapture:
                       points: list | None = None, touched: list[str] | None = None,
                       committed: bool | None = None, commit_calls: list | None = None,
                       turn_started: str | None = None, continuation: bool = False,
-                      codex_turn_id: str | None = None, recover_session: str = "") -> bool:
+                      codex_turn_id: str | None = None, recover_session: str = "",
+                      stop_observation: dict | None = None, transcript_checkpoint: dict | None = None,
+                      ended_at: str | None = None) -> bool:
         """Attach the final answer and return whether it belonged to a ping.
 
         Without a pending turn (the prompt event was skipped or lost) the
@@ -1592,7 +1645,9 @@ class TurnCapture:
             closed = self._close_turn(agent_text, close_if_missing=close_if_missing,
                                       continuation=continuation, codex_turn_id=codex_turn_id,
                                       transcript=transcript, recover_session=recover_session,
-                                      touched_work=bool(touched))
+                                      touched_work=bool(touched), stop_observation=stop_observation,
+                                      transcript_checkpoint=transcript_checkpoint,
+                                      ended_at=ended_at)
             if closed is None:
                 return False
             # The stamps read a transcript and ask git — seconds, on a long chat
@@ -1646,7 +1701,9 @@ class TurnCapture:
     @_with_meta_lock
     def _close_turn(self, agent_text: str, *, close_if_missing: bool,
                     continuation: bool = False, codex_turn_id: str | None = None,
-                    transcript: str | None = None, recover_session: str = "", touched_work: bool = False
+                    transcript: str | None = None, recover_session: str = "", touched_work: bool = False,
+                    stop_observation: dict | None = None, transcript_checkpoint: dict | None = None,
+                    ended_at: str | None = None,
                     ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         """The answer into chat.md and the turn out of meta.json, under the
         lock. Answers what the stamps need, or None when nothing closed."""
@@ -1670,9 +1727,26 @@ class TurnCapture:
             if not close_if_missing:
                 return None
             agent_text = REPLY_MISSING
+        observed = False
+        if stop_observation is not None and self.meta_path.exists():
+            previous = meta.get("last_stop")
+            previous_at = str(previous.get("at") or "") if isinstance(previous, dict) else ""
+            if stop_observation["at"] >= previous_at:
+                meta["last_stop"] = stop_observation
+                observed = True
+        # Commit the source cursor with the Markdown boundary; a rejected
+        # or interrupted write leaves both at the last acknowledged turn.
+        if transcript_checkpoint is not None:
+            meta["transcript_pos"] = transcript_checkpoint
         turn = meta.pop("pending_turn", None)
         if turn is None:
-            return self._continue_turn(agent_text, meta) if continuation and agent_text != REPLY_MISSING else None
+            continued = (
+                self._continue_turn(agent_text, meta, ended_at=ended_at)
+                if continuation and agent_text != REPLY_MISSING else None
+            )
+            if continued is None and observed:
+                self._write_stop_observation(meta)
+            return continued
         user_text = str(meta.pop("pending_user_text", None) or "")
         meta.pop("pending_session_ref", None)
         meta.pop("pending_codex_pos", None)
@@ -1693,7 +1767,8 @@ class TurnCapture:
             stops.append({"pair": _codex_turn_pair(user_text, agent_text), "at": now})
             meta["codex_stop_pairs"] = stops[-shared.TURN_HISTORY:]
         self._flush_deferred(meta)
-        ended = now_iso()
+        ended_display, _, _ = _parse_stamp(ended_at)
+        ended = ended_display or now_iso()
         if not quiet:
             meta["last_answer_at"] = ended
         if ping:
@@ -1707,7 +1782,9 @@ class TurnCapture:
         _atomic_write_json(self.meta_path, meta)
         return int(turn), started, ended, str(meta.get("cwd") or ""), ping, before
 
-    def _continue_turn(self, agent_text: str, meta: dict) -> tuple[int, str | None, str, str, bool, dict | None] | None:
+    def _continue_turn(
+        self, agent_text: str, meta: dict, *, ended_at: str | None = None,
+    ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         """The reply after the tool woke the agent (no prompt, no pending
         turn): appended to the last turn's answer in chat.md, once per text
         (a Stop that comes again for the same reply adds nothing)."""
@@ -1720,7 +1797,8 @@ class TurnCapture:
         ping = turn == meta.get("last_ping_turn")
         started = str(meta.get("last_answer_at") or meta.get("last_active") or "") or None
         self._append(meta, turn, f"\n{escape_content(agent_text.rstrip())}\n")
-        ended = now_iso()
+        ended_display, _, _ = _parse_stamp(ended_at)
+        ended = ended_display or now_iso()
         meta["continued_fp"] = fp
         meta["last_answer_at"] = ended
         if not ping:
@@ -1820,7 +1898,7 @@ class TurnCapture:
                 since = _epoch(self._last_stamp_at()) or _epoch(started)
                 if since:
                     try:
-                        changed, capped = changed_since(cwd, since)
+                        changed, capped = changed_since(cwd, since, exclude=self.data_root)
                     except Exception as exc:  # noqa: BLE001 — capture must never break the tool
                         self._lost("changed files not found", exc)
                         changed, capped = [], False
@@ -1906,6 +1984,10 @@ class TurnCapture:
             v = str(val or "").strip()
             if v and meta.get(key) != v:
                 updates[key] = v
+        if prompt_hook and "chat_bytes" not in meta and not meta.get("message_count") and not self.chat_path.exists():
+            # This publication precedes the first Markdown bytes, so the
+            # first prompt already has its durable empty boundary.
+            updates["chat_bytes"] = 0
         if not updates:
             return
         meta.update(updates)
@@ -1922,11 +2004,16 @@ class TurnCapture:
             return  # no chat here yet — a Stop with no turn behind it leaves no trace
         try:
             meta = self._load_meta()
-            meta["last_stop"] = {
-                "at": now_iso(), "keys": list(payload_keys), "found_text": bool(found_text),
-            }
+            meta["last_stop"] = describe_stop(payload_keys, found_text)
             if transcript is not None:
                 meta["transcript_pos"] = {"path": str(transcript[0]), "pos": int(transcript[1])}
+        except OSError as exc:
+            self._lost("transcript position not kept", exc)
+            return
+        self._write_stop_observation(meta)
+
+    def _write_stop_observation(self, meta: dict) -> None:
+        try:
             _atomic_write_json(self.meta_path, meta)
         except OSError as exc:
             self._lost("transcript position not kept", exc)
@@ -2055,8 +2142,11 @@ class TurnCapture:
         epoch, quiet], the last TURN_HISTORY of them)."""
         hist = [h for h in (meta.get("turns") or []) if isinstance(h, list) and len(h) >= 2]
         hist = [h for h in hist if h[0] != turn]
-        hist.append([int(turn), round(float(started), 3), bool(quiet)])
+        started_at = round(float(started), 3)
+        hist.append([int(turn), started_at, bool(quiet)])
         meta["turns"] = hist[-shared.TURN_HISTORY:]
+        if turn == 1 and started_at > 0 and "usage_from_t" not in meta and not _epoch(meta.get("usage_from")):
+            meta["usage_from_t"] = started_at - shared.HISTORY_SLACK_S
 
     @staticmethod
     def _history(meta: dict) -> list:
@@ -2412,12 +2502,36 @@ def _git(cwd: str, *args: str) -> str | None:
     return shared.git_read(cwd, *args, timeout=_GIT_TIMEOUT)
 
 
-def _epoch(iso: str | None) -> float:
-    """A local ISO time as epoch seconds; 0 when there is none."""
+def _parse_stamp(raw: str | None) -> tuple[str, datetime | None, float | None]:
+    """Parse an ISO timestamp into ``(local_display_iso, local_dt, utc_epoch)``.
+
+    The UTC epoch is computed directly from the offset-aware datetime before
+    converting to local wall-clock time, so DST fall-back (repeated hour) and
+    spring-forward (skipped hour) keep distinct, strictly ordered epochs.
+    """
+    if not raw or not isinstance(raw, str) or not raw.strip():
+        return "", None, None
     try:
-        return datetime.fromisoformat(str(iso)[:19]).timestamp() if iso else 0.0
+        dt = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
     except ValueError:
+        return "", None, None
+    epoch = dt.timestamp()
+    local = dt.astimezone() if dt.tzinfo is not None else dt
+    return local.strftime("%Y-%m-%dT%H:%M:%S"), local, epoch
+
+
+def _epoch(iso: str | None) -> float:
+    """An ISO time (offset-aware or local) as epoch seconds; 0 when there is none."""
+    if not iso:
         return 0.0
+    text = str(iso).strip()
+    try:
+        return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        try:
+            return datetime.fromisoformat(text[:19]).timestamp()
+        except ValueError:
+            return 0.0
 
 
 # Folders a walk for changed files never enters: tools' caches, dependencies,
@@ -2428,12 +2542,14 @@ _WALK_MAX_SECONDS = 1.0
 _WALK_MAX_LISTED = 200
 
 
-def changed_since(cwd: str, since: float) -> tuple[list[str], bool]:
+def changed_since(cwd: str, since: float, *, exclude: Path | None = None) -> tuple[list[str], bool]:
     """Files under ``cwd`` modified after ``since`` (epoch seconds), relative
     and newest first — the folder's own record of a turn where there is no
     git. Hidden folders and dependency folders are skipped; the walk stops
-    at a number of entries or a time budget, and says it was capped."""
+    at a number of entries or a time budget, and says it was capped.
+    A nested capture directory is skipped because the hook writes it."""
     root = os.path.abspath(cwd)
+    excluded = os.path.abspath(exclude) if exclude is not None else None
     found: list[tuple[float, str]] = []
     stack, seen, t0, capped = [root], 0, time.monotonic(), False
     while stack:
@@ -2450,7 +2566,7 @@ def changed_since(cwd: str, since: float) -> tuple[list[str], bool]:
             name = e.name
             try:
                 if e.is_dir(follow_symlinks=False):
-                    if not name.startswith(".") and name not in _WALK_SKIP:
+                    if e.path != excluded and not name.startswith(".") and name not in _WALK_SKIP:
                         stack.append(e.path)
                 elif e.is_file(follow_symlinks=False):
                     m = e.stat(follow_symlinks=False).st_mtime
@@ -2629,6 +2745,82 @@ STANDUP_STATE = "standup_state.json"
 STANDUP_CLAIM_S = 45 * 60   # mirrors backend/backend/standuplib.py
 
 
+def _standup_chat_counts(data_root: Path, project: str, day: datetime) -> tuple[int, int, int]:
+    """Count yesterday's turns. Reuse observations only for the same file version."""
+    date = day.strftime("%Y-%m-%d")
+    boundary = datetime(day.year, day.month, day.day).timestamp()
+    stamp = re.compile(rf"^## Turn \d+ · {date}T", re.MULTILINE)
+    # Windows st_ctime is the creation time. A same-size rewrite that
+    # restores the mtime would otherwise look like the old file.
+    can_cache = sys.platform != "win32" and chatstore.is_code(project)
+    cache = data_root / ".catalogue" / "standup" / f"{project}.json" if can_cache else None
+    previous: dict = {}
+    if cache is not None:
+        try:
+            saved = json.loads(cache.read_text(encoding="utf-8"))
+            if saved.get("day") == date and isinstance(saved.get("chats"), dict):
+                previous = saved["chats"]
+        except (OSError, ValueError, AttributeError):
+            pass
+
+    def version(stat):
+        return [stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns]
+
+    current: dict = {}
+    messages = chats = chars = 0
+    for _project, agent, folder in chatstore.iter_chats(data_root, project, has="chat.md", sort=False):
+        chat = folder / "chat.md"
+        try:
+            first = chat.stat()
+            if first.st_mtime < boundary:
+                continue
+            sig = version(first)
+            entry = previous.get(agent)
+            if (isinstance(entry, list) and len(entry) == 3 and entry[0] == sig
+                    and all(type(value) is int and 0 <= value <= first.st_size for value in entry[1:])):
+                count, size = entry[1:]
+                current[agent] = entry
+            else:
+                with chat.open("rb") as source:
+                    body = source.read()
+                    finished = version(os.fstat(source.fileno()))
+                text = body.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+                count = size = 0
+                for turn in re.split(r"(?m)^(?=## Turn )", text):
+                    if stamp.match(turn) and not turn.partition("\n")[0].endswith(pings.HEADER_SUFFIX):
+                        count += 1
+                        size += len(turn)
+                if cache is not None and len(body) == first.st_size and sig == finished and sig == version(chat.stat()):
+                    current[agent] = [sig, count, size]
+        except OSError:
+            continue
+        if count:
+            messages += count
+            chats += 1
+            chars += size
+
+    if cache is not None and current != previous:
+        # The chat is the source. An interrupted cache write only means that
+        # the next hook counts again, so this file needs no fsync.
+        temporary = None
+        try:
+            cache.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=cache.parent,
+                                             prefix=".standup-", delete=False) as staged:
+                temporary = Path(staged.name)
+                json.dump({"day": date, "chats": current}, staged, separators=(",", ":"))
+            shared.replace_file(temporary, cache)
+        except OSError:
+            pass
+        finally:
+            if temporary is not None:
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return messages, chats, chars
+
+
 def _standup_owed(data_root: Path, project: str) -> dict | None:
     """Yesterday's standup for this project, if it is owed and nobody has it.
 
@@ -2643,31 +2835,6 @@ def _standup_owed(data_root: Path, project: str) -> dict | None:
     now = datetime.now()
     then = now - timedelta(days=1)
     day = _yymm_dd(then)
-    stamp = re.compile(rf"^## Turn \d+ · {then:%Y-%m-%d}T", re.M)
-    # A log nobody wrote to since before yesterday began holds none of
-    # yesterday's turns: it is not read. (Every chat of the project used to
-    # be, in full, on each agent's first message of the day.)
-    day_start = datetime(then.year, then.month, then.day).timestamp()
-    messages = chats = chars = 0
-    for _p, _a, folder in chatstore.iter_chats(data_root, project, has="chat.md", sort=False):
-        chat = folder / "chat.md"
-        try:
-            if chat.stat().st_mtime < day_start:
-                continue
-            text = chat.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            continue
-        found = 0
-        # The day's size, for the operator's choice of whole or clipped messages.
-        for part in re.split(r"(?m)^(?=## Turn )", text):
-            if stamp.match(part) and not part.partition("\n")[0].endswith(pings.HEADER_SUFFIX):
-                found += 1
-                chars += len(part)
-        if found:
-            messages += found
-            chats += 1
-    if not messages:
-        return None
     for row in _read_csv(data_root / "standups.csv"):
         if str(row.get("project") or "") != project:
             continue
@@ -2689,6 +2856,9 @@ def _standup_owed(data_root: Path, project: str) -> dict | None:
     if claim and time.time() - float(claim.get("at") or 0) < STANDUP_CLAIM_S:
         return None
     if float(state.get("postponed_until") or 0) > time.time():
+        return None
+    messages, chats, chars = _standup_chat_counts(data_root, project, then)
+    if not messages:
         return None
     try:
         settings = json.loads((data_root / "settings.json").read_text(encoding="utf-8-sig"))

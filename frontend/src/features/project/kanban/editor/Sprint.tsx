@@ -12,7 +12,7 @@ import { Button } from '../../../../components/primitives'
 import { getJson } from '../../../../lib/getJson'
 import { useSprintBoard, type SprintsAnswer } from '../../../tasks/data'
 import { readPinnedSprint, writePinnedSprint } from '../model'
-import { LABEL } from '../../../promptlib/taskstyle'
+import { LABEL } from '../../../../components/ui'
 import type { SprintChip } from './types'
 import { useKeyedPref } from '../../../../lib/uiPrefs'
 import { t } from '../../../../i18n/scope/project'
@@ -58,7 +58,7 @@ export function SprintPicker({ homeProject, isExisting, sprint }: {
     <div className="flex items-center gap-6 flex-wrap">
       <span
         className={`${LABEL} w-[52px] cursor-help`}
-        title={`The block of work this task belongs to. A pinned block is the default for new tasks in ${homeProject}.`}
+        title={t("The block of work this task belongs to. A pinned block is the default for new tasks in {project}.", { project: homeProject })}
       >
         {t('Sprint')}
       </span>

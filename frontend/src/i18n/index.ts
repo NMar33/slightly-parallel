@@ -63,10 +63,12 @@ export const currentLang = (): Lang => lang
  * on another address (localhost against 127.0.0.1), whose storage is apart.
  * A tab never writes the language itself; only the pickers do.
  */
-export function watchLanguage(): void {
-  if (typeof window === 'undefined') return
+export function watchLanguage(): () => void {
+  if (typeof window === 'undefined') return () => {}
+  const controller = new AbortController()
+  const { signal } = controller
   const follow = (v: string | null) => {
-    if ((v === 'ru' || v === 'en') && v !== chosen) {
+    if (!signal.aborted && (v === 'ru' || v === 'en') && v !== chosen) {
       try { localStorage.setItem(LANG_KEY, v) } catch { /* private mode */ }
       window.location.reload()
     }
@@ -75,13 +77,14 @@ export function watchLanguage(): void {
   // of the preferences reached storage: on an address that had an older
   // choice cached, the server's choice wins now, with one reload.
   try { follow(localStorage.getItem(LANG_KEY)) } catch { /* private mode */ }
-  window.addEventListener('storage', (e) => { if (e.key === LANG_KEY) follow(e.newValue) })
+  window.addEventListener('storage', (e) => { if (e.key === LANG_KEY) follow(e.newValue) }, { signal })
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'visible') return
-    void fetch('/api/prefs').then((r) => (r.ok ? r.json() : null))
+    void fetch('/api/prefs', { signal }).then((r) => (r.ok ? r.json() : null))
       .then((d: { prefs?: Record<string, string> } | null) => follow(d?.prefs?.[LANG_KEY] ?? null))
       .catch(() => { /* offline: keep what is shown */ })
-  })
+  }, { signal })
+  return () => controller.abort()
 }
 
 /**

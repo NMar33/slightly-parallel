@@ -167,7 +167,7 @@ export function ItemCard({
           size="bare"
           onClick={onRemove}
           title={t('Remove this evidence item')}
-          aria-label={`Remove ${item.title || 'this note'}`}
+          aria-label={t("Remove {name}", { name: item.title || t('this note') })}
           className="shrink-0"
         >
           <Trash2 size={10} aria-hidden />
@@ -255,7 +255,7 @@ function Row({ p }: { p: EvidencePath }) {
           <span className="inline-flex items-center gap-6">
             <Importance n={p.importance} />
             {p.blast_radius > 0 && (
-              <span className="text-10 text-tertiary tabular-nums" title={`Blast radius ${p.blast_radius} of 10`}>
+              <span className="text-10 text-tertiary tabular-nums" title={t("Blast radius {radius} of 10", { radius: p.blast_radius })}>
                 {p.blast_radius}/10
               </span>
             )}

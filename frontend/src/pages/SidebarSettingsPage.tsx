@@ -19,7 +19,8 @@ import {
 } from '../features/sidebar/layout'
 import { SidebarNav } from '../features/sidebar/SidebarNav'
 import { setLayout, undo, update, useSidebarLayout, useUndoDepth } from '../features/sidebar/store'
-import { FIELD, LABEL, PillGroup } from '../features/promptlib/taskstyle'
+import { FIELD, LABEL } from '../components/ui'
+import { PillGroup } from '../components/PillGroup'
 import { t, tn } from '../i18n/scope/pages'
 
 /**

@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import threading
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from pathlib import Path
 
 import pytest
@@ -23,6 +24,24 @@ pytestmark = pytest.mark.skipif(os.environ.get("SP_REAL_INTERACTIVE") != "1",
                                 reason="the pinned interactive CLI CI job owns this check")
 
 
+@pytest.fixture(autouse=True)
+def prepared_opencode_sdk(cli: str, monkeypatch) -> Path | None:
+    """Setup installs the pinned SDK before these offline CLI tests run."""
+    if cli not in {"opencode", "opencode-run"}:
+        return None
+    seed = os.environ.get("SP_OPENCODE_SDK_SEED")
+    if not seed or not Path(seed).is_dir():
+        pytest.skip("offline OpenCode test needs a prepared SDK directory in SP_OPENCODE_SDK_SEED")
+    monkeypatch.syspath_prepend(str(REPO / "scripts" / "fresh_user"))
+    from agents import OpenCodeSDKError, tools, validate_opencode_sdk
+
+    try:
+        validate_opencode_sdk(Path(seed), tools()["opencode"].version())
+    except OpenCodeSDKError as exc:
+        pytest.skip(f"offline OpenCode test needs a prepared SP_OPENCODE_SDK_SEED: {exc}")
+    return Path(seed)
+
+
 def _serve(stack, server):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
@@ -32,7 +51,7 @@ def _serve(stack, server):
 
 
 @pytest.mark.parametrize("cli", ["claude-code", "codex", "opencode", "opencode-run"])
-def test_interactive_cli_captures_turns_and_board_commands(cli, monkeypatch, tmp_path):
+def test_interactive_cli_captures_turns_and_board_commands(cli, prepared_opencode_sdk, monkeypatch, tmp_path):
     for folder in (REPO / "scripts" / "ci", REPO / "scripts" / "fresh_user"):
         monkeypatch.syspath_prepend(str(folder))
     import stub_agent_turn as plan
@@ -92,7 +111,7 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, monkeypatch, tmp
                                                 "write_claude_statusline": False})
         env = space.env()
         env.update(HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9", ALL_PROXY="http://127.0.0.1:9",
-                   NO_PROXY="127.0.0.1,localhost,registry.npmjs.org")
+                   NO_PROXY="127.0.0.1,localhost")
         args = [binary]
         if cli == "codex":
             codex_config.parent.mkdir(exist_ok=True)
@@ -121,8 +140,7 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, monkeypatch, tmp
             args += ["--session-id", tool.session, "--mcp-config", ".mcp.json", "--permission-mode", "default",
                      "--allowedTools", "mcp__slightly-parallel"]
         else:
-            sdk_seed = os.environ.get("SP_OPENCODE_SDK_SEED")
-            tool.prepare_interactive(space, space.sample, env, sdk_seed=Path(sdk_seed) if sdk_seed else None)
+            tool.prepare_interactive(space, space.sample, env, sdk_seed=prepared_opencode_sdk)
             if not headless:
                 version = skilllib.read_version(app.state.store, skilllib.builtin_id("write-a-task"))
                 assert version is not None, "the shipped write-a-task skill was not seeded"
@@ -149,6 +167,12 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, monkeypatch, tmp
             assert chat.read_text(encoding="utf-8").count("\n## Turn ") == 1
             meta = json.loads(chat.with_name("meta.json").read_text(encoding="utf-8"))
             assert meta["helper_kind"] == "opencode-run"
+            # Capture uses OpenCode's parent link to distinguish subagents.
+            # This top-level session must exist and have no parent.
+            db = Path(env["XDG_DATA_HOME"]) / "opencode" / "opencode.db"
+            with closing(sqlite3.connect(db.as_uri() + "?mode=ro", uri=True)) as connection:
+                parent = connection.execute("SELECT parent_id FROM session WHERE id = ?", (tool.session,)).fetchone()
+            assert parent == (None,), f"unexpected parent for OpenCode session {tool.session}: {parent}"
             return
 
         terminal = Screen(args, space.sample, env, trace=trace, reply_to_kitty_query=cli != "claude-code")
@@ -239,6 +263,23 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, monkeypatch, tmp
             final = get(space, "/api/tasks?project=cli")["tasks"]
             assert len(final) == 1 and final[0]["id"] == cards[0]["id"] and final[0]["status"] == "done"
             assert sum('"method": "POST"' in line for line in model_log.read_text(encoding="utf-8").splitlines()) >= 5
+            # These real clients wrote into this test's temporary home. Apply
+            # the format checks to their output as well as the example records.
+            if cli == "claude-code":
+                from tests.test_injected_prompts import check_typed_claude_prompts
+                from tests.test_queued_messages import queued_prompt_markers
+
+                transcripts = list((Path(env["CLAUDE_CONFIG_DIR"]) / "projects").glob("*/*.jsonl"))
+                check_typed_claude_prompts(transcripts)
+                for transcript in transcripts:
+                    queued_prompt_markers(transcript)
+            if cli == "codex":
+                from tests.test_injected_prompts import check_codex_rollout
+
+                rollouts = list((Path(env["CODEX_HOME"]) / "sessions").rglob("rollout-*.jsonl"))
+                assert rollouts
+                for rollout in rollouts:
+                    check_codex_rollout(rollout)
             verdicts[layer] = "pass"
         except BaseException:
             verdicts[layer] = "fail"

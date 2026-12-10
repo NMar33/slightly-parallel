@@ -158,7 +158,7 @@ def capture(store: ViewStore) -> dict[str, Any]:
 
 
 #: The tool a chat runs in, from its id's prefix (the capture hooks name them).
-TOOL_OF = {"cc": "claude", "codex": "codex", "oc": "opencode", "cursor": "cursor"}
+TOOL_OF = {"cc": "claude", "codex": "codex", "oc": "opencode", "cursor": "cursor", "ag": "antigravity"}
 
 
 def integration(project: str, path: str, agent_id: str = "") -> list[dict[str, Any]]:

@@ -31,8 +31,17 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
+from functools import cache
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import Any, Callable, Iterable, Iterator
+
+def pasted_content_patterns(*, exact_name: bool, ignore_case: bool = False):
+    """Build the block and tag matchers for a captured paste."""
+    name = r"pasted_content\b" if exact_name else "pasted_content"
+    flags = re.DOTALL | (re.IGNORECASE if ignore_case else 0)
+    return (re.compile(rf"<{name}[^>]*>(.*?)</{name}[^>]*>", flags),
+            re.compile(rf"</?{name}[^>]*>", flags))
+
 
 PROCESS_LOOKUP_TIMEOUT_S = 2
 WINDOWS_REPLACE_MAX_ATTEMPTS = 40
@@ -210,7 +219,7 @@ def operator_wrote(text: str) -> bool:
     """A prompt's text that may be the operator's: not one the tool hands in
     under a prefix of its own (NOT_OPERATOR). Every adapter's turn reads its
     commands only from such a text (capture.py open_turn), as the server
-    does (sessions._operator_text)."""
+    does (sessions.operator_text)."""
     return not (text or "").lstrip().startswith(NOT_OPERATOR)
 
 
@@ -990,17 +999,30 @@ def sync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def _append_bytes(p: Path, text: str) -> None:
-    """The append itself; the caller holds the lock."""
+def _append_bytes(p: Path, text: str, *, lock_held: bool = True) -> None:
+    """The append itself. Record index lineage only while holding the lock."""
+    data = text.encode("utf-8")
+    journal = _usage_checkpoint() if lock_held and p.name in ("usage.jsonl", "limits.jsonl") else None
+    previous = journal.before_append(p, len(data)) if journal is not None else None
     with open(p, "ab") as fh:
         # A write cut off mid-line (a killed process) leaves no
         # newline; appended straight after it, this line would be
         # glued to the broken one and lost with it.
         if fh.tell() and not _ends_with_newline(p):
             fh.write(b"\n")
-        fh.write(text.encode("utf-8"))
+        fh.write(data)
         fh.flush()
         os.fsync(fh.fileno())
+    if journal is not None:
+        journal.after_append(p, previous, replace_file)
+
+
+@cache
+def _usage_checkpoint() -> Any:
+    try:
+        return load_beside("usagecheckpoint")
+    except (ImportError, OSError):
+        return None  # Journal capture can run while its optional index is unavailable.
 
 
 def append_locked(path: Any, text: str, timeout_s: float = HOOK_LOCK_TIMEOUT_S) -> None:
@@ -1014,6 +1036,37 @@ def append_locked(path: Any, text: str, timeout_s: float = HOOK_LOCK_TIMEOUT_S) 
         _append_bytes(p, text)
         if fresh:
             sync_directory(p.parent)
+
+
+@contextmanager
+def write_receipt(path: Path, *, persist: Callable[[Path, dict], None],
+                  recover: Callable[[dict], None],
+                  cleanup_error: Callable[[OSError], None]) -> Iterator[Callable[[dict], None]]:
+    """Under the caller's lock, recover a previous write and stage the next one."""
+    def clear() -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            cleanup_error(exc)
+
+    try:
+        pending = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pass
+    else:
+        recover(pending)
+        clear()
+
+    prepared = False
+
+    def prepare(receipt: dict) -> None:
+        nonlocal prepared
+        persist(path, receipt)
+        prepared = True
+
+    yield prepare
+    if prepared:
+        clear()
 
 
 def append_skill_uses(path: Path, uses: Iterable[dict], *, whole_history: bool = False,
@@ -2298,7 +2351,7 @@ def usage_append(path: Any, lines: list[dict[str, Any]], whole: bool = False) ->
         return []
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    with locked(p):
+    with locked(p) as held:
         known = _known_usage(p, whole or False)
         # A Codex call kept before its key was the running total (an older
         # hook keyed it by the event's time): the same call by its numbers.
@@ -2323,7 +2376,7 @@ def usage_append(path: Any, lines: list[dict[str, Any]], whole: bool = False) ->
             known[key] = line
             fresh.append(line)
         if fresh:
-            _append_bytes(p, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in fresh))
+            _append_bytes(p, "".join(json.dumps(x, ensure_ascii=False) + "\n" for x in fresh), lock_held=held)
     return fresh
 
 
@@ -2626,6 +2679,9 @@ def _append_limits_reading(path: Path, text: str) -> None:
             out.write(new)
             out.flush()
             os.fsync(out.fileno())
+        journal = _usage_checkpoint()
+        if journal is not None:
+            journal.discard(path)
         replace_file(pending, path)
     finally:
         pending.unlink(missing_ok=True)

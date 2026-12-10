@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from fastapi.testclient import TestClient
 
+import pytest
+
 from backend import entry_fields
 from backend.entities import ENTITIES
 from backend.routers.schema_api import build_schema
@@ -23,6 +25,26 @@ def test_a_decision_is_written_by_name(client: TestClient) -> None:
     assert got["metadata"]["decision_text"] == "Chose Redis over an in-process cache"
     assert got["l2"].startswith("Workers must share") and got["l3"][0].startswith("in-process LRU")
     assert "then Redis" in got["l4"]
+    assert got["metadata"]["rationale"] == got["text"]["why"]
+    assert got["metadata"]["alternatives_n"] == len(got["text"]["alternatives"])
+    detail = (client.app.state.store.data_root / got["metadata"]["md_ref"]).read_text(encoding="utf-8")
+    assert [line for line in detail.splitlines() if line.startswith("## ")] == [
+        "## Why", "## Alternatives", "## Excerpt",
+    ]
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n", "\r"])
+def test_decision_preserves_quoted_sections_and_nested_options(client: TestClient, newline: str) -> None:
+    why = "The simplest option."
+    alternatives = ["Keep the old one\n  - more detail", "Start over"]
+    excerpt = "A previous decision:\n```md\n<!-- decision section -->\n## Why\nIt worked\n```"
+    response = client.post("/api/decisions", json={**STAMP, "decision": "Keep the original",
+                           "why": why, "alternatives": [a.replace("\n", newline) for a in alternatives],
+                           "excerpt": excerpt.replace("\n", newline)})
+    assert response.status_code == 201
+    saved = client.get(f"/api/decisions/{response.json()['metadata']['id']}").json()
+    assert (saved["l2"], saved["l3"], saved["l4"]) == (why, alternatives, excerpt)
+    assert saved["metadata"]["alternatives_n"] == len(saved["l3"])
 
 
 def test_a_scan_is_written_by_name_and_names_its_own_fields_in_a_refusal(client: TestClient) -> None:

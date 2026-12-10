@@ -9,7 +9,7 @@ import { toast } from 'sonner'
 
 import { Badge } from '../../components/primitives'
 import { postJson } from '../../lib/getJson'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { SETUP_INFO_KEY, useSetupInfo, type ComputerState } from './data'
 import { Checkbox } from './parts'
 import { t } from '../../i18n/scope/system'

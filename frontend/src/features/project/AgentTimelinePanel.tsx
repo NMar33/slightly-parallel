@@ -43,7 +43,7 @@ import { persistPref } from '../../lib/uiPrefs'
 import { isGroupKey } from '../../lib/groups'
 import { useMarks } from '../../lib/marks'
 import { MarkLegend, markTasks, renderMarkWith, swatchWith, type MarkTask } from './agentMarks'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/project'
 
 /**

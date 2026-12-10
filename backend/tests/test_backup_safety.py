@@ -7,6 +7,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -16,6 +18,7 @@ from pathlib import Path
 import pytest
 
 from backend import backup
+from backend.file_safety import FileSafetyError, acquire_flock, lock_path
 
 
 @pytest.fixture(autouse=True)
@@ -36,8 +39,108 @@ def roots(tmp_path: Path) -> tuple[Path, Path]:
 def _snapshot(root: Path) -> dict[str, bytes | None]:
     out: dict[str, bytes | None] = {}
     for p in sorted(root.rglob("*")):
+        if p == root / ".message-restore.lock":
+            continue  # The SQLite restore gate is not a restored data file.
         out[p.relative_to(root).as_posix()] = p.read_bytes() if p.is_file() else None
     return out
+
+
+@pytest.mark.parametrize("end_writer", ["kill", "commit"])
+def test_restore_refuses_an_in_flight_ledger_rewrite_and_can_retry(roots, tmp_path, end_writer):
+    data, dest = roots
+    archived = backup.create(data, dest, kind="manual")
+    ledger = data / "tasks.csv"
+    original = ledger.read_bytes()
+    ready = tmp_path / "writer-holds-ledger"
+    writer_code = """
+import sys
+from pathlib import Path
+
+from backend.csvio import rewrite_rows
+
+ledger, ready = map(Path, sys.argv[1:])
+
+def edit(rows):
+    rows[0]["title"] = "Edited while restore requested"
+    ready.touch()
+    assert sys.stdin.buffer.read() == b"commit"
+    return True
+
+rewrite_rows(ledger, ("id", "title"), edit)
+"""
+    command = [sys.executable, "-c", writer_code, str(ledger), str(ready)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as writer:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and writer.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and writer.poll() is None
+            with pytest.raises(backup.BackupError, match=r"could not lock tasks\.csv for restore"):
+                backup.restore_with_safety(dest, archived.name, data)
+            assert ledger.read_bytes() == original
+            assert [item.name for item in backup.list_archives(dest)] == [archived.name]
+            if end_writer == "commit":
+                writer.communicate(input=b"commit", timeout=10)
+                assert writer.returncode == 0
+        finally:
+            if writer.poll() is None:
+                writer.kill()
+                writer.communicate(timeout=10)
+
+    previous = ledger.read_bytes()
+    if end_writer == "commit":
+        assert b"Edited while restore requested" in previous
+    else:
+        assert previous == original
+
+    result, safety = backup.restore_with_safety(dest, archived.name, data)
+    assert result["name"] == archived.name
+    assert ledger.read_bytes() == original
+    assert safety.path is not None
+    with tarfile.open(safety.path, "r:gz") as archive:
+        member = archive.extractfile(f"{backup.ARCHIVE_ROOT}/tasks.csv")
+        assert member is not None and member.read() == previous
+
+
+def test_killing_a_restore_before_the_safety_copy_releases_the_ledger_locks(roots, tmp_path):
+    data, dest = roots
+    archive = backup.create(data, dest, kind="manual")
+    ready = tmp_path / "restore-holds-ledgers"
+    restore_code = """
+import sys
+from pathlib import Path
+
+from backend import backup
+
+data, dest, ready, name = sys.argv[1:]
+
+def pause_before_copy(*args, **kwargs):
+    Path(ready).touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("restore escaped its pause")
+
+backup.create = pause_before_copy
+backup.restore_with_safety(Path(dest), name, Path(data))
+"""
+    command = [sys.executable, "-c", restore_code, str(data), str(dest), str(ready), archive.name]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as restore:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and restore.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and restore.poll() is None
+            for ledger in ("decisions.csv", "tasks.csv"):
+                with pytest.raises(FileSafetyError, match="could not acquire flock"):
+                    with acquire_flock(lock_path(data / ledger), timeout_s=0):
+                        pass
+        finally:
+            if restore.poll() is None:
+                restore.kill()
+                restore.communicate(timeout=10)
+
+    restored, safety = backup.restore_with_safety(dest, archive.name, data)
+    assert restored["name"] == archive.name
+    assert {item.name for item in backup.list_archives(dest)} == {archive.name, safety.name}
 
 
 # ---------------------------------------------------------------------------
@@ -49,6 +152,8 @@ def test_a_write_in_the_gap_fails_the_restore_and_leaves_the_data_as_it_was(root
     data, dest = roots
     archive = backup.create(data, dest, kind="manual")
     (data / "tasks.csv").write_text("id,title\ntk_1,Ship it\ntk_2,Later\n", encoding="utf-8")
+    for ledger in data.glob("*.csv"):
+        lock_path(ledger).touch()
     before = _snapshot(data)
 
     real_rename = Path.rename

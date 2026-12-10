@@ -140,10 +140,12 @@ def _range(from_: str | None, to: str | None) -> tuple[str, str]:
     return start, end
 
 
-def _day(days: dict[str, dict[str, int]], d: str) -> dict[str, int]:
+def _day(days: dict[str, dict[str, Any]], d: str) -> dict[str, Any]:
+    """The day's facts, made on first use. ``hours_by_project`` splits
+    ``hours_min`` by project code; its values sum to it exactly."""
     return days.setdefault(d, {
         "tasks_created": 0, "tasks_done": 0, "sessions": 0, "turns": 0, "minutes": 0,
-        "commits": 0, "files": 0, "add": 0, "del": 0, "hours_min": 0,
+        "commits": 0, "files": 0, "add": 0, "del": 0, "hours_min": 0, "hours_by_project": {},
         "standups": 0, "decisions": 0, "scans": 0, "problems": 0, "entries": 0,
     })
 
@@ -185,6 +187,13 @@ def _by_project(rows: list[dict], codes: list[str]) -> dict[str, list[dict]]:
     return out
 
 
+def _every(value: Any) -> int | None:
+    """A task's repeat in days as stored; None when it has none (text that
+    is not a whole number is stored and never acted on, tasklib)."""
+    s = str(value or "").strip()
+    return int(s) if s.isdigit() else None
+
+
 def _task_rows(store: ViewStore, project: str, done: dict[str, str] | None = None, links: list[dict] | None = None) -> list[dict[str, Any]]:
     """The project's tasks: its own and the ones that list it among their
     projects — matched as a whole code, so `seo` never reads `seo-fight`."""
@@ -203,7 +212,7 @@ def _task_rows_by_code(
     rows = _rows(
         store,
         "SELECT id, title, status, priority, assignee, lane, created_date, due_date, today_on, "
-        "resurface_on, archived_at, agent_done_at, sprint_id, tags, project, projects "
+        "resurface_on, resurface_every_days, archived_at, agent_done_at, sprint_id, tags, project, projects "
         f"FROM tasks_mutual WHERE project IN ({_in(valid)}) OR {likes}",
         tuple(valid) + tuple(project_code_param(c) for c in valid),
     )
@@ -224,6 +233,7 @@ def _task_rows_by_code(
                 "priority": r.get("priority") or "", "assignee": r.get("assignee") or "",
                 "created": iso(r.get("created_date")), "due": iso(r.get("due_date")),
                 "planned": iso(r.get("today_on")), "resurface": iso(r.get("resurface_on")),
+                "resurface_every_days": _every(r.get("resurface_every_days")),
                 # A task born done, or moved before events existed: the day it was
                 # archived, else the day it was written — never a blank.
                 "done": (done.get(tid) or iso(r.get("agent_done_at")) or iso(r.get("archived_at")) or iso(r.get("created_date"))) if is_done else "",
@@ -233,7 +243,7 @@ def _task_rows_by_code(
     return out
 
 
-def _sessions_by_code(store: ViewStore, codes: list[str], start: str, end: str, days: dict[str, dict[str, int]]) -> dict[str, list[dict[str, Any]]]:
+def _sessions_by_code(store: ViewStore, codes: list[str], start: str, end: str, days: dict[str, dict[str, Any]]) -> dict[str, list[dict[str, Any]]]:
     """Each code's sessions in the range, from one read; the day counts are
     added code by code, as the page has always summed them."""
     if not codes:
@@ -298,7 +308,7 @@ def _sessions_by_code(store: ViewStore, codes: list[str], start: str, end: str, 
 _COUNTED = (("standups", "standups_mutual"), ("decisions", "decisions_mutual"), ("scans", "scans_mutual"), ("problems", "problems_mutual"))
 
 
-def _facts_per_day(store: ViewStore, codes: list[str], days: dict[str, dict[str, int]], start: str, end: str) -> None:
+def _facts_per_day(store: ViewStore, codes: list[str], days: dict[str, dict[str, Any]], start: str, end: str) -> None:
     """Hours logged and the counted ledgers, per day: one read per ledger
     for every code, summed code by code."""
     if not codes:
@@ -323,7 +333,14 @@ def _facts_per_day(store: ViewStore, codes: list[str], days: dict[str, dict[str,
                 sec = int(_time_decorate(dict(r), now).get("attributed_sec") or 0)
             except Exception:  # noqa: BLE001
                 sec = int(r.get("duration_min") or 0) * 60
-            _day(days, d)["hours_min"] += round(sec / 60)
+            # Each row's minutes are rounded once and added to both sums, so
+            # the split adds up to the total with no remainder to place.
+            minutes = round(sec / 60)
+            day = _day(days, d)
+            day["hours_min"] += minutes
+            if minutes:
+                split = day["hours_by_project"]
+                split[c] = split.get(c, 0) + minutes
         for key, _view in _COUNTED:
             for r in counts[key][c]:
                 d = iso(r.get("created_date"))
@@ -456,10 +473,11 @@ def calendar_read(
     ``projects`` in the answer names the codes that were read.
 
     ``days`` is the density: per ISO day, tasks created and done, sessions,
-    turns, minutes, commits, files, lines added and deleted, hours logged,
-    standups, decisions, scans, problems, entries. ``tasks`` carries every
-    task of the project with its dates normalised (created, due, planned,
-    resurface, done). ``entries``, ``milestones``, ``sprints``, ``sessions``
+    turns, minutes, commits, files, lines added and deleted, hours logged
+    (``hours_min``, and ``hours_by_project`` — its split by code), standups,
+    decisions, scans, problems, entries. ``tasks`` carries every task of the
+    project with its dates normalised (created, due, planned, resurface,
+    done) and ``resurface_every_days``, its repeat. ``entries``, ``milestones``, ``sprints``, ``sessions``
     are the range's rows.
     """
     start, end = _range(from_, to)
@@ -469,7 +487,7 @@ def calendar_read(
     if (r := maybe_304(request, etag)) is not None:
         return r
     codes = codes_of(store, project)
-    days: dict[str, dict[str, int]] = {}
+    days: dict[str, dict[str, Any]] = {}
     done_all = _done_dates(store, None)
     links = _links(store)
     task_rows = _task_rows_by_code(store, codes, done_all, links)

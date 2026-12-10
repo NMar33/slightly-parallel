@@ -40,6 +40,7 @@ is the thing that is broken.
 
 from __future__ import annotations
 
+from contextlib import ExitStack, contextmanager
 import hashlib
 import json
 import logging
@@ -47,6 +48,7 @@ import math
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tarfile
@@ -55,11 +57,11 @@ import time
 import tempfile
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Literal
 
-from . import limits
-from .file_safety import atomic_write_json, replace_file
+from . import limits, messagedb
+from .file_safety import acquire_flock, atomic_write, atomic_write_json, lock_path, replace_file
 from .terminal_diagnostic_name import is_snapshot_filename
 
 log = logging.getLogger("sp.backup")
@@ -74,6 +76,7 @@ PART_SUFFIX = ".part"
 # ``operator.token`` is this machine's cookie secret for the operator's pages
 # (server.OperatorCookie): a restore elsewhere makes its own.
 EXCLUDE_GLOBS: tuple[str, ...] = ("*.lock", "operator.token")
+_CHAT_MOVE_CONTROL_GLOBS = (".sp-chat-move.json", "..sp-chat-move.json.*.tmp")
 
 # Folders left out wholesale. ``tour_shots`` is the tour's page photographs:
 # two thirds of the archive by size, PNGs that gzip barely touches, and
@@ -92,6 +95,7 @@ EXCLUDE_GLOBS: tuple[str, ...] = ("*.lock", "operator.token")
 DIAGNOSTICS_DIR = "diagnostics"
 EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR, ".catalogue", "program-keys")
 _RESTORE_WORK_PREFIX = ".sp-restore-"
+_ACTIVE_RESTORE = ".active-restore"
 
 KINDS = ("auto", "manual")
 
@@ -293,11 +297,21 @@ def _is_diagnostics(name: str) -> bool:
 
 
 def _excluded(rel: Path) -> bool:
+    if rel.parts[:2] == ("write_requests", "chat_move"):
+        return True
+    parts = rel.parts[2:] if rel.parts[:1] == (".trash",) else rel.parts
+    if parts and parts[0] in {"task_evidence", "task_story"}:
+        if any(part.startswith(".sp-write-stage-") for part in parts[1:]):
+            return True
     if rel.parts:
         folder = rel.parts[0]
-        if _is_diagnostics(folder) or folder in EXCLUDE_DIRS or folder.startswith(_RESTORE_WORK_PREFIX):
+        if _is_diagnostics(folder) or folder in EXCLUDE_DIRS or _is_restore_control(folder):
             return True
-    return any(rel.match(g) for g in EXCLUDE_GLOBS)
+    return any(rel.match(g) for g in (*EXCLUDE_GLOBS, *_CHAT_MOVE_CONTROL_GLOBS))
+
+
+def _is_restore_control(name: str) -> bool:
+    return name.startswith(_RESTORE_WORK_PREFIX) or (name.startswith("." + _RESTORE_WORK_PREFIX) and name.endswith(".tmp"))
 
 
 def walk_source(data_root: Path) -> Iterator[tuple[Path, str]]:
@@ -310,7 +324,7 @@ def walk_source(data_root: Path) -> Iterator[tuple[Path, str]]:
         if not path.is_file() or path.is_symlink():
             continue
         rel = path.relative_to(data_root)
-        if _excluded(rel):
+        if _excluded(rel) or rel.as_posix() in ("sp.sqlite-wal", "sp.sqlite-shm", "sp.sqlite-journal"):
             continue
         yield path, f"{ARCHIVE_ROOT}/{rel.as_posix()}"
 
@@ -341,6 +355,13 @@ def skipped_links(data_root: Path) -> list[str]:
     return out
 
 
+def _message_mtime(path: Path, default: float) -> float:
+    try:
+        return max(default, path.with_name("sp.sqlite-wal").stat().st_mtime)
+    except FileNotFoundError:
+        return default
+
+
 def source_stats(data_root: Path) -> tuple[int, int, float]:
     """(files, bytes, newest mtime) over what would go into an archive."""
     files = 0
@@ -353,7 +374,8 @@ def source_stats(data_root: Path) -> tuple[int, int, float]:
             continue
         files += 1
         total += st.st_size
-        newest = max(newest, st.st_mtime)
+        mtime = _message_mtime(path, st.st_mtime) if path == data_root / "sp.sqlite" else st.st_mtime
+        newest = max(newest, mtime)
     return files, total, newest
 
 
@@ -552,6 +574,8 @@ def clean_leftovers(backup_root: Path, now: float | None = None) -> list[str]:
             if path.is_file() and path.name.endswith(PART_SUFFIX):
                 path.unlink()
             elif path.is_dir() and path.name.startswith(SCRATCH_PREFIXES):
+                if (path / _ACTIVE_RESTORE).exists():
+                    continue
                 shutil.rmtree(path)
             else:
                 continue
@@ -647,6 +671,8 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
     if not data_root.is_dir():
         raise BackupError(f"data root does not exist: {data_root}")
     check_roots(data_root, backup_root)
+    if _chat_move_pending(data_root):
+        raise BackupError("a chat move is unfinished; finish or abandon it before taking a backup")
     at = now or datetime.now()
     backup_root.mkdir(parents=True, exist_ok=True)
 
@@ -676,10 +702,19 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
                     log.warning("skipping %s: %s", path, exc)
             for path, arcname in walk_source(data_root):
                 try:
-                    size, mtime = _add_whole(tar, path, arcname)
-                except FileNotFoundError:
-                    continue    # deleted mid-walk: normal on a live root
+                    if path == data_root / "sp.sqlite":
+                        with tempfile.TemporaryDirectory() as temp:
+                            snapshot = Path(temp) / messagedb.NAME
+                            mtime = _message_mtime(path, path.stat().st_mtime)
+                            messagedb.backup(path, snapshot)
+                            size, _ = _add_whole(tar, snapshot, arcname)
+                    else:
+                        size, mtime = _add_whole(tar, path, arcname)
                 except OSError as exc:
+                    if path == data_root / "sp.sqlite":
+                        raise
+                    if isinstance(exc, FileNotFoundError):
+                        continue    # deleted mid-walk: normal on a live root
                     # A file that cannot be read is worth a line in the log.
                     log.warning("skipping %s: %s", path, exc)
                     unreadable.append(f"{arcname} ({exc.strerror or exc})")
@@ -689,9 +724,12 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
                 newest = max(newest, mtime)
         digest = _sha256(part)
         size = part.stat().st_size
-    except OSError as exc:
+    except (OSError, sqlite3.Error, messagedb.LedgerDamaged) as exc:
         part.unlink(missing_ok=True)
         raise BackupError(f"could not write the archive: {exc}") from exc
+    if _chat_move_pending(data_root):
+        part.unlink(missing_ok=True)
+        raise BackupError("a chat move started during the backup; finish or abandon it before retrying")
     if whole and unreadable:
         part.unlink(missing_ok=True)
         raise BackupError(
@@ -708,6 +746,10 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
     _write_sidecar(backup_root, archive)
     log.info("backup %s — %d files, %d bytes", name, files, size)
     return archive
+
+
+def _chat_move_pending(data_root: Path) -> bool:
+    return next((data_root / "write_requests" / "chat_move").glob("*.json"), None) is not None
 
 
 def _write_sidecar(backup_root: Path, archive: Archive) -> None:
@@ -765,13 +807,21 @@ def verify(backup_root: Path, name: str) -> dict[str, Any]:
     try:
         with tarfile.open(archive.path, "r:gz") as tar:
             links: list[str] = []
+            sqlite_files: set[str] = set()
             for member in tar:
                 if member.isfile():
                     members += 1
+                    parts = PurePosixPath(member.name).parts
+                    if len(parts) <= 2 and parts and parts[-1] in (messagedb.NAME, messagedb.NAME + "-wal", messagedb.NAME + "-shm"):
+                        sqlite_files.add(parts[-1])
                 elif member.issym() or member.islnk():
                     links.append(member.name)
         if links:
             problems.append(_links_problem(links))
+        if sqlite_files and (not archive.sha256 or not archive.files):
+            problems.append("a message database needs a completed backup with a checksum and file count")
+        if sqlite_files - {messagedb.NAME}:
+            problems.append("a message database backup must contain a standalone snapshot without WAL or SHM files")
     except (OSError, EOFError, tarfile.TarError) as exc:   # EOFError: cut short
         problems.append(f"the archive will not read: {exc}")
     if archive.files and members and members != archive.files:
@@ -922,19 +972,10 @@ def restore_with_safety(backup_root: Path, name: str, data_root: Path) -> tuple[
     and manual archives are kept by count: a few tries of a broken archive
     pushed the operator's own oldest bookmarks out at the next rotation.
     """
-    # Checked before anything is written: a Python that cannot unpack
-    # safely would otherwise leave a safety archive per refused try.
-    if not hasattr(tarfile, "data_filter"):
-        raise BackupError(NO_FILTER)
-    check_roots(data_root, backup_root)
     with BUSY:
-        if find(backup_root, name) is None:
-            raise BackupError(f"no such backup: {name}")
-        report = verify(backup_root, name)
-        if not report["ok"]:
-            raise BackupError("; ".join(report["problems"]))
-        safety = create(data_root, backup_root, kind="manual", label=f"before restoring {name}", whole=True)
-        return restore(backup_root, name, data_root), safety
+        report, safety = _restore(backup_root, name, data_root, save_safety=True)
+        assert safety is not None
+        return report, safety
 
 
 def restore(backup_root: Path, name: str, data_root: Path) -> dict[str, Any]:
@@ -955,13 +996,141 @@ def restore(backup_root: Path, name: str, data_root: Path) -> dict[str, Any]:
     holds only: the excluded folders and the lock files stay in place.
     """
     with BUSY:
-        return _restore(backup_root, name, data_root)
+        report, _ = _restore(backup_root, name, data_root)
+        return report
 
 
-def _restore(backup_root: Path, name: str, data_root: Path) -> dict[str, Any]:
+def _ledger_names(entries: list[Path]) -> set[Path]:
+    # A first writer can already hold the sidecar while its ledger is absent.
+    return {Path(entry.name.removesuffix(".lock")) for entry in entries
+            if entry.name.endswith((".csv", ".csv.lock"))}
+
+
+def _restore_receipt(data_root: Path) -> Path:
+    root = data_root.resolve()
+    key = hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
+    name = f".sp-restore-{key}.json"
+    inside = root / name
+    if not root.name:
+        return inside
+    beside = root.with_name(name)
+    if inside.exists() and beside.exists():
+        raise BackupError("two restore receipts exist for the data folder")
+    if beside.exists():
+        return beside
+    if inside.exists() or not os.access(root.parent, os.W_OK):
+        return inside
+    return beside
+
+
+def _read_restore(receipt: Path) -> dict[str, Any] | None:
+    try:
+        plan = json.loads(receipt.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise BackupError(f"cannot read the restore receipt at {receipt}") from exc
+    if not isinstance(plan, dict) or plan.get("version") != 1 or plan.get("phase") not in ("active", "done"):
+        raise BackupError(f"unknown restore receipt at {receipt}")
+    keys = ("archive", "archive_sha256", "backups", "safety", "safety_sha256", "staged", "aside")
+    if (any(not isinstance(plan.get(key), str) for key in keys)
+            or type(plan.get("work_in_data")) is not bool or not isinstance(plan.get("source"), list)
+            or any(not isinstance(plan.get(key), dict) for key in ("old", "incoming"))
+            or plan["phase"] == "done" and any(not isinstance(plan.get(key), dict) for key in ("report", "result_parts"))):
+        raise BackupError(f"incomplete restore receipt at {receipt}")
+    return plan
+
+
+def resume_pending_restore(data_root: Path) -> None:
+    """Finish a previously published swap before the server opens its store."""
+    with BUSY:
+        receipt = _restore_receipt(data_root)
+        plan = _read_restore(receipt)
+        if plan and plan["phase"] == "active":
+            _restore(Path(plan["backups"]), plan["archive"], data_root, save_safety=bool(plan["safety"]))
+        elif plan:
+            with acquire_flock(lock_path(receipt)):
+                plan = _read_restore(receipt)
+                if plan and plan["phase"] == "done":
+                    _discard_restore_work(data_root, receipt, plan)
+
+
+def _fingerprint(path: Path) -> str:
+    if path.is_symlink():
+        return "link:" + os.readlink(path)
+    if path.is_file():
+        return "file:" + _sha256(path)
+    if path.is_dir():
+        entries = [(p.name, _fingerprint(p)) for p in sorted(path.iterdir()) if not p.name.endswith(".lock")]
+        return "tree:" + hashlib.sha256(json.dumps(entries, ensure_ascii=True).encode()).hexdigest()
+    if path.exists():
+        raise BackupError(f"cannot verify a non-regular restore part at {path}")
+    return ""
+
+
+def _restore_parts(root: Path, names: list[str]) -> dict[str, str]:
+    return {name: _fingerprint(root / name) for name in names}
+
+
+def _record_restore(receipt: Path, plan: dict[str, Any]) -> None:
+    atomic_write(receipt, json.dumps(plan, ensure_ascii=True) + "\n", mode=0o600)
+    if os.name != "nt":
+        fd = os.open(receipt.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def _restore(backup_root: Path, name: str, data_root: Path, *,
+             save_safety: bool = False) -> tuple[dict[str, Any], Archive | None]:
     if not hasattr(tarfile, "data_filter"):
         raise BackupError(NO_FILTER)
     check_roots(data_root, backup_root)
+    data_root, backup_root = data_root.resolve(), backup_root.resolve()
+    if not data_root.is_dir():
+        if save_safety:
+            raise BackupError(f"data root does not exist: {data_root}")
+        report = verify(backup_root, name)
+        if not report["ok"]:
+            raise BackupError("; ".join(report["problems"]))
+        data_root.mkdir(parents=True, exist_ok=True)
+    receipt = _restore_receipt(data_root)
+    with acquire_flock(lock_path(receipt)):
+        plan = _read_restore(receipt)
+        matching = plan and plan["archive"] == name and plan["backups"] == str(backup_root)
+        if plan and plan["phase"] == "active":
+            if not matching or save_safety and not plan["safety"]:
+                raise BackupError(f"restore of {plan['archive']} is incomplete; retry that restore first")
+            return _resume_restore(backup_root, data_root, receipt, plan)
+        if matching and plan and (not save_safety or plan["safety"]):
+            names = set(plan["result_parts"]) | {p.name for p in data_root.iterdir() if not _excluded(Path(p.name))}
+            current = _restore_parts(data_root, sorted(names))
+            if current == plan["result_parts"]:
+                _verified_restore_archive(backup_root, plan)
+                _discard_restore_work(data_root, receipt, plan)
+                return plan["report"], _restore_safety(backup_root, plan)
+        return _stage_restore(backup_root, name, data_root, receipt, save_safety)
+
+
+def _restore_safety(backup_root: Path, plan: dict[str, Any]) -> Archive | None:
+    name = plan["safety"]
+    if not name:
+        return None
+    archive = find(backup_root, name)
+    if archive is None or archive.sha256 != plan["safety_sha256"] or not verify(backup_root, name)["ok"]:
+        raise BackupError(f"the safety archive {name} is missing or changed")
+    return archive
+
+
+def _verified_restore_archive(backup_root: Path, plan: dict[str, Any]) -> None:
+    report = verify(backup_root, plan["archive"])
+    if not report["ok"] or report["sha256"] != plan["archive_sha256"]:
+        raise BackupError(f"the archive {plan['archive']} has changed since the restore was recorded")
+
+
+def _stage_restore(backup_root: Path, name: str, data_root: Path, receipt: Path,
+                   save_safety: bool) -> tuple[dict[str, Any], Archive | None]:
     report = verify(backup_root, name)
     if not report["ok"]:
         raise BackupError("; ".join(report["problems"]))
@@ -971,45 +1140,175 @@ def _restore(backup_root: Path, name: str, data_root: Path) -> dict[str, Any]:
     # A restore only renames live entries. shutil.move can copy, then fail
     # partway through deleting an open or read-only Windows directory.
     # Stage on the data volume even if SP_BACKUP_ROOT is on another disk.
+    if save_safety and not data_root.is_dir():
+        raise BackupError(f"data root does not exist: {data_root}")
     data_root.mkdir(parents=True, exist_ok=True)
     work = backup_root if backup_root.stat().st_dev == data_root.stat().st_dev else data_root
     prefix = _RESTORE_WORK_PREFIX if work == data_root else "sp-"
     staged = Path(tempfile.mkdtemp(prefix=f"{prefix}restore-", dir=work))
     try:
         source = _extract(archive.path, staged)
+        if _sha256(archive.path) != report["sha256"]:
+            raise BackupError(f"the archive {name} changed while it was being opened")
+        if (source / "messages.csv").is_file() or (source / "messages-archive").is_dir():
+            messagedb.initialize(source)
+        if (source / messagedb.NAME).is_file():
+            try:
+                messagedb.check_snapshot(source)
+            except (sqlite3.Error, messagedb.LedgerDamaged, OSError) as exc:
+                raise BackupError(f"cannot restore {messagedb.NAME}: {exc}") from exc
+            (source / messagedb.RESTORE_LOCK).touch(exist_ok=True)
     except BaseException:
         shutil.rmtree(staged, ignore_errors=True)   # nothing of the data was touched
         raise
 
+    source_names = [p.name for p in sorted(source.iterdir(), key=lambda p: p.name == messagedb.NAME)
+                    if p.name != messagedb.RESTORE_LOCK and not _is_restore_control(p.name)]
     aside = Path(tempfile.mkdtemp(prefix=f"{prefix}replaced-", dir=work))
+    published = False
+    try:
+        with _restore_handles(data_root, source_names) as open_replacement:
+            safety = create(data_root, backup_root, kind="manual", label=f"before restoring {name}", whole=True) if save_safety else None
+            if safety:
+                safety = set_pinned(backup_root, safety.name, True)
+                if not verify(backup_root, safety.name)["ok"]:
+                    raise BackupError(f"could not verify the safety archive {safety.name}")
+            live = [p.name for p in data_root.iterdir() if not _excluded(Path(p.name))]
+            plan = {"version": 1, "phase": "active", "archive": name, "archive_sha256": report["sha256"],
+                    "backups": str(backup_root), "safety": safety.name if safety else "",
+                    "safety_sha256": safety.sha256 if safety else "", "work_in_data": work == data_root,
+                    "staged": staged.name, "source": list(source.relative_to(staged).parts), "aside": aside.name,
+                    "old": _restore_parts(data_root, live), "incoming": _restore_parts(source, source_names)}
+            for folder in (staged, aside):
+                atomic_write(folder / _ACTIVE_RESTORE, receipt.name, mode=0o600)
+            _record_restore(receipt, plan)
+            published = True
+            return _finish_restore(data_root, receipt, plan, source, staged, aside, open_replacement, safety)
+    except BaseException:
+        current = _read_restore(receipt)
+        if not published and (not current or current["phase"] != "active"):
+            shutil.rmtree(staged, ignore_errors=True)
+            shutil.rmtree(aside, ignore_errors=True)
+        raise
+
+
+@contextmanager
+def _restore_handles(data_root: Path, incoming: list[str]):
+    from . import msgledger
+
+    with ExitStack() as held:
+        open_replacement = held.enter_context(messagedb.restoring(data_root))
+        if (data_root / messagedb.NAME).exists() or (data_root / messagedb.RESTORE_LOCK).exists():
+            held.enter_context(msgledger.hook_restore_lock(data_root, timeout=None))
+        ledgers = _ledger_names([*data_root.iterdir(), *map(Path, incoming)])
+        for ledger in sorted(ledgers):
+            try:
+                held.enter_context(acquire_flock(lock_path(data_root / ledger), timeout_s=0))
+            except OSError as exc:
+                raise BackupError(f"could not lock {ledger} for restore: {exc}") from exc
+        if _ledger_names(list(data_root.iterdir())) - ledgers:
+            raise BackupError("a ledger appeared while preparing the restore; try again")
+        yield open_replacement
+
+
+def _restore_name(name: str) -> str:
+    if not isinstance(name, str) or not name or name in (".", "..") or Path(name).name != name:
+        raise BackupError("restore receipt contains an invalid path")
+    return name
+
+
+def _restore_work_dirs(data_root: Path, plan: dict[str, Any]) -> tuple[Path, Path]:
+    work = data_root if plan["work_in_data"] else Path(plan["backups"])
+    prefix = _RESTORE_WORK_PREFIX if plan["work_in_data"] else "sp-"
+    staged, aside = (work / _restore_name(plan[key]) for key in ("staged", "aside"))
+    if (not staged.name.startswith(f"{prefix}restore-") or not aside.name.startswith(f"{prefix}replaced-")
+            or staged.is_symlink() or aside.is_symlink()):
+        raise BackupError("the restore receipt names invalid working folders")
+    return staged, aside
+
+
+def _discard_restore_work(data_root: Path, receipt: Path, plan: dict[str, Any]) -> None:
+    for folder in _restore_work_dirs(data_root, plan):
+        try:
+            token = folder / _ACTIVE_RESTORE
+            if not token.is_symlink() and token.read_text(encoding="utf-8") == receipt.name:
+                shutil.rmtree(folder)
+        except FileNotFoundError:
+            pass
+        except (OSError, UnicodeError):
+            log.warning("could not clean up a completed restore's working directory")
+
+
+def _resume_restore(backup_root: Path, data_root: Path, receipt: Path,
+                    plan: dict[str, Any]) -> tuple[dict[str, Any], Archive | None]:
+    _verified_restore_archive(backup_root, plan)
+    safety = _restore_safety(backup_root, plan)
+    staged, aside = _restore_work_dirs(data_root, plan)
+    source = staged.joinpath(*map(_restore_name, plan["source"]))
+    if (any(not p.is_dir() or p.is_symlink() for p in (staged, source, aside))
+            or not source.resolve().is_relative_to(staged.resolve())):
+        raise BackupError(f"the restore receipt at {receipt} has invalid or missing working folders")
+    with _restore_handles(data_root, list(plan["old"]) + list(plan["incoming"])) as open_replacement:
+        return _finish_restore(data_root, receipt, plan, source, staged, aside, open_replacement, safety, recovering=True)
+
+
+def _finish_restore(data_root: Path, receipt: Path, plan: dict[str, Any], source: Path, staged: Path, aside: Path,
+                    open_replacement, safety: Archive | None, *, recovering: bool = False
+                    ) -> tuple[dict[str, Any], Archive | None]:
+    name = plan["archive"]
+    prefix = _RESTORE_WORK_PREFIX if plan["work_in_data"] else "sp-"
+    work = aside.parent
+    old = {_restore_name(piece): stamp for piece, stamp in plan["old"].items()}
+    incoming = {_restore_name(piece): stamp for piece, stamp in plan["incoming"].items()}
+    if any(_excluded(Path(piece)) for piece in old) or messagedb.RESTORE_LOCK in incoming:
+        raise BackupError(f"the restore receipt at {receipt} lists excluded entries")
     out: list[str] = []      # what left the data root, in order
     came: list[str] = []     # what arrived in it
     try:
-        for child in list(data_root.iterdir()):
-            # What no archive holds stays where it is: the tour's photographs,
-            # this machine's monitor and terminals, the lock files. Moved
-            # aside they would be deleted with the rest, and the safety
-            # archive taken before the restore does not hold them either.
-            if _excluded(Path(child.name)):
+        for piece, stamp in old.items():
+            child, stored = data_root / piece, aside / piece
+            if recorded := _fingerprint(stored):
+                if recorded != stamp:
+                    raise BackupError(f"the original restore part changed at {stored}")
+            else:
+                if _fingerprint(child) != stamp:
+                    raise BackupError(f"the original restore part changed at {child}")
+                child.rename(stored)
+            out.append(piece)
+        ready = source / messagedb.RESTORE_LOCK
+        for piece, stamp in incoming.items():
+            child, here = source / piece, data_root / piece
+            staged_stamp = _fingerprint(child)
+            if not staged_stamp:
+                if _fingerprint(here) != stamp:
+                    raise BackupError(f"the installed restore part changed at {here}")
+                came.append(piece)
                 continue
-            child.rename(aside / child.name)
-            out.append(child.name)
-        for child in list(source.iterdir()):
-            if child.name.startswith(_RESTORE_WORK_PREFIX):
-                continue
-            here = data_root / child.name
+            if staged_stamp != stamp:
+                raise BackupError(f"the prepared restore part changed at {child}")
             if here.exists() or here.is_symlink():
-                if _excluded(Path(child.name)):
+                if _excluded(Path(piece)):
                     # A kept entry (an archive from before it was excluded):
                     # the machine's own copy wins.
                     continue
                 # Written into the data root after it was emptied — a hook
                 # or an MCP write in the gap. Skipping it would drop the
                 # archive's copy and still report success.
-                raise BackupError(f"{child.name} was written into the data root while the restore ran")
+                raise BackupError(f"{piece} was written into the data root while the restore ran")
             child.rename(here)
-            came.append(child.name)
+            came.append(piece)
+        for piece in old.keys() - incoming.keys():
+            if _fingerprint(data_root / piece):
+                raise BackupError(f"{piece} was written into the data root while the restore ran")
+        # A first-time install admits hooks only once live WAL handles are
+        # ready. On failure, close those handles before rolling back on Windows.
+        with open_replacement():
+            if ready.exists() and not (data_root / ready.name).exists():
+                ready.rename(data_root / ready.name)
+                came.append(ready.name)
     except Exception as exc:
+        if recovering:
+            raise BackupError(f"restore of {name} is paused: {exc}. The working copies are at {staged} and {aside}.") from exc
         # Back to how it was: the new pieces out again, the old ones in.
         back = True
         for piece in reversed(came):
@@ -1033,26 +1332,30 @@ def _restore(backup_root: Path, name: str, data_root: Path) -> dict[str, Any]:
                 (aside / piece).rename(target)
             except OSError:
                 back = False
-        log.error("restore of %s failed in the swap: %s", archive.name, exc)
+        log.error("restore of %s failed during the swap", name)
         if back:
             try:
+                receipt.unlink(missing_ok=True)
+                (staged / _ACTIVE_RESTORE).unlink(missing_ok=True)
+                (aside / _ACTIVE_RESTORE).unlink(missing_ok=True)
                 aside.rmdir()             # empty again: everything went back
             except OSError:
                 pass
         raise BackupError(
-            f"could not put {archive.name} in place: {exc}. "
+            f"could not put {name} in place: {exc}. "
             + ("The data is as it was before." if back
                else f"Not everything could be put back: what was there is in {aside}.")
             + (f" What was written during the restore is in {arrived}." if saved_arrivals else "")
             + f" The restored copy is in {staged}."
         ) from exc
     moved = len(came)
-    shutil.rmtree(aside, ignore_errors=True)
-    shutil.rmtree(staged, ignore_errors=True)
-
     files, total, _ = source_stats(data_root)
+    report = {"name": name, "entries": moved, "files": files, "bytes": total}
+    plan.update(phase="done", report=report, result_parts=_restore_parts(data_root, sorted(set(old) | set(incoming))))
+    _record_restore(receipt, plan)
+    _discard_restore_work(data_root, receipt, plan)
     log.warning("restored %s into %s — %d files", name, data_root, files)
-    return {"name": name, "entries": moved, "files": files, "bytes": total}
+    return report, safety
 
 
 # ---------------------------------------------------------------------------

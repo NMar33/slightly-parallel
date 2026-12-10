@@ -194,7 +194,6 @@ def test_operator_verdict_clears_the_report_stamps(client: TestClient) -> None:
 # -------------------------------------------------------------- evidence ---
 
 _CUT_EVIDENCE_IMAGE = """
-import base64
 import json
 import os
 import sys
@@ -205,82 +204,117 @@ from fastapi import Response
 from backend import file_safety
 from backend.routers import evidence
 
-root, task_id, signals = Path(sys.argv[1]), sys.argv[2], Path(sys.argv[3])
-body = json.loads(sys.argv[4])
-image = base64.b64decode(body["items"][0]["data_base64"])
-destination = root / evidence.EVIDENCE_DIR / task_id
-write_bytes, read_rows = Path.write_bytes, evidence.read_rows
+root, task_id, ready, body = sys.argv[1:]
 mkstemp = file_safety.tempfile.mkstemp
-
-
-def checkpoint(name):
-    (signals / name).touch()
-    if not sys.stdin.readline():
-        raise AssertionError("interrupted worker was released")
-
-
-def read_before_other_writer(path):
-    rows = read_rows(path)
-    checkpoint("snapshot")
-    return rows
-
-
-def cut_final_write(path, raw):
-    if path.parent == destination:
-        write_bytes(path, raw[:len(raw) // 2])
-        checkpoint("partial")
-    return write_bytes(path, raw)
 
 
 def cut_temporary_write(*args, **kwargs):
     fd, name = mkstemp(*args, **kwargs)
-    if Path(name).parent == destination:
-        os.write(fd, image[:len(image) // 2])
-        checkpoint("partial")
+    if Path(name).parent.name.startswith(".sp-write-stage-"):
+        os.write(fd, b"partial image")
+        Path(ready).touch()
+        sys.stdin.buffer.read()
+        raise AssertionError("interrupted worker was released")
     return fd, name
 
 
 evidence._task = lambda store, tid: {"id": tid, "project": "ALPHA"}
-evidence.read_rows = read_before_other_writer
-Path.write_bytes = cut_final_write
 file_safety.tempfile.mkstemp = cut_temporary_write
-evidence.evidence_add(task_id, Response(), body, SimpleNamespace(data_root=root, rebuild=lambda: None))
+evidence.evidence_add(task_id, Response(), json.loads(body),
+                      SimpleNamespace(data_root=Path(root), rebuild=lambda: None))
 """
 
 
 def test_killed_repeated_evidence_upload_preserves_the_published_image(client, data_root, tmp_path):
-    tid = _mk_task(client, "Crash during an overlapping image upload")
+    tid = _mk_task(client, "Crash during a group with existing proof")
     endpoint = f"/api/tasks/{tid}/evidence"
-    body = {
-        "agent_id": "cc-test",
-        "items": [{"kind": "image", "title": "after", "data_base64": PNG, "ext": "png"}],
-    }
-    command = [sys.executable, "-c", _CUT_EVIDENCE_IMAGE, str(data_root), tid, str(tmp_path), json.dumps(body)]
+    image = {"kind": "image", "title": "after", "data_base64": PNG, "ext": "png"}
+    body = {"agent_id": "cc-test", "items": [image]}
+    assert client.post(endpoint, json=body).status_code == 201
+    retry = {**body, "items": [image, {**image, "title": "new"}]}
+    ready = tmp_path / "stage"
+    command = [sys.executable, "-c", _CUT_EVIDENCE_IMAGE, str(data_root), tid, str(ready), json.dumps(retry)]
 
-    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1],
-                          stdin=subprocess.PIPE, text=True) as writer:
-        def wait_for(name):
-            target = tmp_path / name
-            deadline = time.monotonic() + 15
-            while writer.poll() is None and not target.exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert target.exists() and writer.poll() is None
-
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as writer:
         try:
-            wait_for("snapshot")
-            assert client.post(endpoint, json=body).status_code == 201
-            assert writer.stdin is not None
-            writer.stdin.write("published\n")
-            writer.stdin.flush()
-            wait_for("partial")
+            deadline = time.monotonic() + 15
+            while writer.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and writer.poll() is None
         finally:
             writer.kill()
             writer.communicate(timeout=10)
 
-    assert client.post(endpoint, json=body).status_code == 200
     listing = client.get(endpoint).json()["evidence"]
     assert len(listing) == 1
     assert client.get(listing[0]["url"]).content == base64.b64decode(PNG)
+    assert client.post(endpoint, json=retry).status_code == 201
+    assert client.post(endpoint, json=retry).status_code == 200
+
+
+@pytest.mark.parametrize("boundary", ["before-event", "after-event"])
+def test_retry_recovers_the_evidence_event_after_a_crash(client, data_root, tmp_path, boundary):
+    from backend.csvio import read_rows
+
+    tid = _mk_task(client, "Evidence history survives a killed writer")
+    endpoint = f"/api/tasks/{tid}/evidence"
+    body = {
+        "agent_id": "cc-test",
+        "items": [{"kind": "text", "title": "tests", "body": "34 passed"}],
+    }
+    ready = tmp_path / boundary
+    interrupted = """
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi import Response
+from backend import taskevents
+from backend.routers import evidence
+
+root, tid, ready, body, boundary = sys.argv[1:]
+
+
+def interrupt_at_event(write):
+    def interrupted(*args, **kwargs):
+        if boundary == "after-event":
+            write(*args, **kwargs)
+        Path(ready).touch()
+        sys.stdin.buffer.read()
+        raise AssertionError("interrupted worker was released")
+    return interrupted
+
+
+taskevents.append_events = interrupt_at_event(taskevents.append_events)
+taskevents.append_prepared_history = interrupt_at_event(taskevents.append_prepared_history)
+evidence._task = lambda store, task_id: {"id": task_id, "project": "ALPHA"}
+evidence.evidence_add(tid, Response(), json.loads(body),
+                      SimpleNamespace(data_root=Path(root), rebuild=lambda: None))
+"""
+    command = [sys.executable, "-c", interrupted, str(data_root), tid, str(ready), json.dumps(body), boundary]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1],
+                          stdin=subprocess.PIPE) as writer:
+        try:
+            deadline = time.monotonic() + 15
+            while writer.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and writer.poll() is None
+            assert len(read_rows(data_root / "task_evidence.csv")) == 1
+        finally:
+            writer.kill()
+            writer.communicate(timeout=10)
+
+    from backend.server import create_app
+
+    create_app(data_root=data_root, watch=False)
+    assert len(list((data_root / "task_evidence" / tid / ".evidence-history").glob("ev_*"))) == 1
+    for _ in range(2):
+        result = client.post(endpoint, json=body)
+        assert result.status_code == 200, result.text
+    assert len(read_rows(data_root / "task_evidence.csv")) == 1
+    events = read_rows(data_root / "task_events.csv")
+    assert sum(row["task_id"] == tid and row["field"] == "evidence" for row in events) == 1
 
 
 def test_evidence_text_and_image_round_trip(client: TestClient, data_root) -> None:
@@ -348,6 +382,44 @@ def test_evidence_delete_drops_the_row_and_the_file(client: TestClient, data_roo
     assert [e["title"] for e in left] == ["keep"]
     assert client.get("/api/tasks/evidence/summary?project=ALPHA").json()["images"].get(tid, 0) == 0
     assert client.post(f"/api/tasks/evidence/{img['id']}/delete").status_code == 404
+    history = data_root / "task_evidence" / tid / ".evidence-history"
+    [manifest] = list(history.glob("*/manifest.json"))
+    plan = json.loads(manifest.read_text(encoding="utf-8"))
+    assert {row["id"] for row in plan["items"]} == {row["id"] for row in listing}
+    assert {row["kind"] for row in plan["items"]} == {"text", "image"}
+    assert list(manifest.parent.iterdir()) == [manifest]
+
+
+def test_restart_cleans_a_projected_image_after_cleanup_fails(client, data_root, monkeypatch):
+    from backend.routers import evidence
+    from backend.server import create_app
+
+    tid = _mk_task(client, "Clean up a projected upload")
+    endpoint = f"/api/tasks/{tid}/evidence"
+    body = {"agent_id": "cc-test", "items": [
+        {"kind": "image", "title": "fixture", "data_base64": PNG, "ext": "png"},
+    ]}
+    remove = evidence.shutil.rmtree
+
+    def fail_cleanup(path, *args, **kwargs):
+        if "-projected-" in str(path):
+            raise OSError("synthetic cleanup interruption")
+        return remove(path, *args, **kwargs)
+
+    with monkeypatch.context() as stuck:
+        stuck.setattr(evidence.shutil, "rmtree", fail_cleanup)
+        with pytest.raises(OSError, match="synthetic cleanup interruption"):
+            client.post(endpoint, json=body)
+    folder = data_root / "task_evidence" / tid
+    [staged] = list(folder.glob(".sp-write-stage-*-projected-*"))
+    [staged_image] = list(staged.glob("*.png"))
+    assert staged_image.read_bytes() == base64.b64decode(PNG)
+
+    with TestClient(create_app(data_root=data_root, watch=False)) as restarted:
+        assert not staged.exists()
+        [image] = restarted.get(endpoint).json()["evidence"]
+        assert restarted.post(f"/api/tasks/evidence/{image['id']}/delete").status_code == 200
+    assert not list(folder.rglob("*.png"))
 
 
 def test_evidence_validation(client: TestClient) -> None:

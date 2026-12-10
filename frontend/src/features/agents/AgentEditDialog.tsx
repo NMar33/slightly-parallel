@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 
 import { Modal } from '../../components/Modal'
 import { Button, Input } from '../../components/primitives'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { agentLabel, toolOf } from '../../utils/agentLabel'
 import { fetchGroups, useAgentEdits } from './links'
 import { MembershipEditor } from './MembershipEditor'

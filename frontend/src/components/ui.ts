@@ -15,3 +15,7 @@ export const TH = 'text-10 uppercase tracking-wide font-mono text-tertiary [&_th
  * so the button says uppercase itself.
  */
 export const TH_BUTTON = 'uppercase tracking-wide hover:text-primary'
+
+/** The shared text input on editing surfaces. */
+export const FIELD =
+  'bg-elevated text-primary border border-border-default rounded-input px-8 py-4 text-12 font-mono'

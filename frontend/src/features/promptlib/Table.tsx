@@ -1,5 +1,5 @@
 import { copyText } from '../../lib/useCopy'
-import { TH, TH_BUTTON } from '../../components/ui'
+import { TH, TH_BUTTON, LABEL } from '../../components/ui'
 import { PageHeader } from '../../components/PageHeader'
 import { useEffect, useMemo, useState } from 'react'
 import { PROMPTS_GUIDE } from '../../features/visions/guides'
@@ -11,7 +11,8 @@ import { toast } from 'sonner'
 import { Input } from '../../components/primitives'
 import { ErrorBanner, LoadingSkeleton } from '../../components/states'
 import { useHashState } from '../../hooks/useHashState'
-import { LABEL, PillGroup, RunChips } from './taskstyle'
+import { PillGroup } from '../../components/PillGroup'
+import { RunChips } from './taskstyle'
 import { ageOf, isDismissed, matches, tagList, useLibrary, useLibraryWrites, type PromptRow } from './data'
 import {
   DaysOfSends, NoticedRow, pulse, useDismissed, useOverview,
@@ -205,8 +206,8 @@ export function PromptsTable() {
                         </span>
                       </td>
                       <td className="px-8 py-6 text-right text-tertiary tabular">v{r.current_version ?? r.versions_n}</td>
-                      <td className="px-8 py-6">{r.current_rating?.task_success ? <RunChips rating={{ ...r.current_rating, regression: '', intervention: '', score: null }} /> : <span className="text-tertiary/60">—</span>}</td>
-                      <td className="px-8 py-6 text-right tabular">{r.current_rating?.score != null ? <span className="text-brand">{r.current_rating.score}/10</span> : <span className="text-tertiary/60">—</span>}</td>
+                      <td className="px-8 py-6">{r.current_rating?.task_success ? <RunChips rating={{ task_success: r.current_rating.task_success }} /> : <span className="text-tertiary/60">—</span>}</td>
+                      <td className="px-8 py-6 text-right tabular">{r.current_rating?.score != null ? <RunChips rating={{ score: r.current_rating.score }} /> : <span className="text-tertiary/60">—</span>}</td>
                       <td className="px-8 py-6 text-right tabular text-secondary">{r.metrics.uses || <span className="text-tertiary/60">—</span>}</td>
                       <td className="px-8 py-6 text-tertiary tabular truncate" title={t('commits · files · tasks, over the chats it was sent in')}>
                         {r.made && (r.made.commits || r.made.tasks)

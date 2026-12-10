@@ -36,6 +36,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
+from .hookshared import pasted_content_patterns
 from .file_safety import given_path
 from .hookshared import (
     EASY_ORDER_MARKER, MESSAGE_MARK_RE, NOT_OPERATOR, command_text, message_mark_kinds,
@@ -423,7 +424,7 @@ class TurnClusters:
 _NOT_OPERATOR = NOT_OPERATOR
 
 
-def _operator_text(t: Turn) -> str:
+def operator_text(t: Turn) -> str:
     """What the operator said in a turn ("" when the turn is the tool's)."""
     text = t.user_summary or ""
     return "" if text.lstrip().startswith(_NOT_OPERATOR) else text
@@ -436,7 +437,7 @@ def _prompts_of(
     marks: list[dict] = []
     prints: list[dict] = []
     for t in block:
-        text = _operator_text(t)
+        text = operator_text(t)
         if not text:
             continue
         prints.append({
@@ -471,7 +472,7 @@ def _keeps_of(
     """One mark per tagged kind per user turn, named by the first tag that names it."""
     out: list[dict] = []
     for t in block:
-        text = _operator_text(t)
+        text = operator_text(t)
         if not text or "#" not in text:
             continue
         named: dict[str, str] = {}
@@ -503,7 +504,7 @@ def _importants_of(
     """One row per #important tag kind per user turn, with the tasks it names."""
     out: list[dict] = []
     for t in block:
-        text = _operator_text(t)
+        text = operator_text(t)
         if not text or "#important" not in text.lower():
             continue
         kinds = {(m.group(1) or "all").lower() for m in IMPORTANT_TAG_RE.finditer(command_text(text))}
@@ -529,7 +530,7 @@ def _message_marks_of(
     per user turn: its kind is the mark's (pin, carry, carry-brief, fork)."""
     out: list[dict] = []
     for t in block:
-        text = _operator_text(t)
+        text = operator_text(t)
         if not text or "#" not in text:
             continue
         kinds = message_mark_kinds(text)
@@ -573,7 +574,7 @@ def _dones_of(
     """One row per user turn carrying #done, with the tasks the message names."""
     out: list[dict] = []
     for t in block:
-        text = _operator_text(t)
+        text = operator_text(t)
         if not text or "#done" not in text.lower():
             continue
         command = command_text(text)
@@ -602,7 +603,7 @@ def _thinks_of(
     from .hookshared import think_targets
     out: list[dict] = []
     for t in block:
-        text = _operator_text(t)
+        text = operator_text(t)
         if not text or "#think" not in text.lower():
             continue
         command = command_text(text)
@@ -622,7 +623,7 @@ def _easies_of(session_id: str, agent_id: str, block: list[Turn]) -> list[dict]:
 
     out: list[dict] = []
     for turn in block:
-        text = _operator_text(turn)
+        text = operator_text(turn)
         if "#easy" not in text.lower():
             continue
         for kind, named in easy_targets(command_text(text)).items():
@@ -643,7 +644,7 @@ def _nows_of(
     lane named in braces, the whole message, and whether the agent answered."""
     out: list[dict] = []
     for i, t in enumerate(block):
-        text = _operator_text(t)
+        text = operator_text(t)
         if not text or "#now" not in text.lower():
             continue
         command, lane, column = task_command(command_text(text))
@@ -823,7 +824,7 @@ def _parse_chat_text(text: str, *, include_pings: bool = False) -> tuple[list[Tu
 
 # The tags a pasted block arrives in (Claude Code's <pasted_content id="…">):
 # the text stays, the tags go, so no headline opens with markup.
-_PASTE_TAG = re.compile(r"</?pasted_content[^>]*>")
+_, _PASTE_TAG = pasted_content_patterns(exact_name=False)
 
 
 DEFAULT_EXCERPT_CHARS = 140

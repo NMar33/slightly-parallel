@@ -25,7 +25,7 @@ from pathlib import Path
 from . import hookshared
 from .csvio import append_if_absent, append_row
 from .date_utils import now_iso
-from .nowlib import _ANY_TAG_RE, _cut
+from .nowlib import TITLE_TAG_RE, _cut
 
 #: The create request's field that asks for this (POST /api/tasks), and its value.
 TITLE_FROM_FIELD, TITLE_FROM_MESSAGE = "title_from", "message"
@@ -59,7 +59,7 @@ def _plain(line: str) -> str:
     s = _LINK_RE.sub(r"\1", s)
     s = _EMPH_RE.sub("", s)
     s = s.replace("|", " ")
-    s = _ANY_TAG_RE.sub(" ", s)
+    s = TITLE_TAG_RE.sub(" ", s)
     return " ".join(s.split())
 
 

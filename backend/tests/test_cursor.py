@@ -231,7 +231,7 @@ def test_integrate_writes_cursor_hooks_once(env) -> None:
     for event in CURSOR_EVENTS:
         cmds = [e["command"] for e in data["hooks"][event]]
         assert len(cmds) == 1
-        assert "cursor-capture.py" in cmds[0] and "--project my-app" in cmds[0] and cmds[0].endswith(" || exit 0")
+        assert "cursor-capture.py" in cmds[0] and "--project my-app" in cmds[0] and cmds[0].endswith("; exit 0" if sys.platform == "win32" else " || exit 0")
         assert "claude-code-capture.py" not in cmds[0]
     assert _actions(_integrate(client, project_dir, write_cursor_hooks=True))[".cursor/hooks.json"] == "unchanged"
     # Off by default, like the Codex hooks.
@@ -346,15 +346,18 @@ def test_setup_info_reports_the_cursor_adapter_like_the_others(env, tmp_path: Pa
 
 
 def test_the_written_hook_command_runs_and_answers_even_when_its_script_is_gone(tmp_path: Path) -> None:
+    shell = ["powershell", "-NoProfile", "-NonInteractive", "-Command"] if sys.platform == "win32" else ["/bin/sh", "-c"]
     command = setup_router._cursor_hook_command("my-app", tmp_path)
-    gone = command.replace(str(setup_router._CURSOR_SCRIPT), str(tmp_path / "moved" / "cursor-capture.py"))
-    proc = subprocess.run(gone, shell=True, input="{}", capture_output=True, text=True)
+    gone = command.replace(setup_router._arg(setup_router._CURSOR_SCRIPT), setup_router._arg(tmp_path / "moved" / "cursor-capture.py"))
+    proc = subprocess.run([*shell, gone], input="{}", capture_output=True, text=True)
     assert proc.returncode == 0  # never 2: Cursor would block the prompt
     (tmp_path / "data").mkdir()
-    proc = subprocess.run(setup_router._cursor_hook_command("my-app", tmp_path / "data"), shell=True,
-                          input=json.dumps({"hook_event_name": "beforeSubmitPrompt", "prompt": "x",
-                                            "conversation_id": "c"}), capture_output=True, text=True)
+    payload = {"hook_event_name": "beforeSubmitPrompt", "prompt": "BOM capture test", "conversation_id": "c"}
+    proc = subprocess.run([*shell, setup_router._cursor_hook_command("my-app", tmp_path / "data")],
+                          input=json.dumps(payload).encode("utf-8-sig"), capture_output=True)
     assert proc.returncode == 0 and json.loads(proc.stdout) == {"continue": True}
+    assert any("BOM capture test" in chat.read_text(encoding="utf-8")
+               for chat in (tmp_path / "data").rglob("chat.md"))
 
 
 def test_a_claude_settings_file_that_is_not_json_is_refused_in_words(env) -> None:
@@ -371,3 +374,11 @@ def test_a_claude_settings_file_that_is_not_json_is_refused_in_words(env) -> Non
     (project_dir / ".mcp.json").write_text("[1, 2]", encoding="utf-8")
     r = client.post("/api/setup/integrate", json={"project_code": "my-app", "project_dir": str(project_dir), "write_hooks": True})
     assert r.status_code == 422 and "not a JSON object" in r.json()["detail"]
+
+
+def test_windows_cursor_command_uses_powershell(tmp_path, monkeypatch):
+    monkeypatch.setattr(setup_router, "_windows", lambda: True)
+    command = setup_router._cursor_hook_command("alpha", tmp_path / "cost $5")
+    assert command.startswith("& ")
+    assert command.endswith("; exit 0")
+    assert "cost `$5" in command

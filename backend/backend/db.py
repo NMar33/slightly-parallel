@@ -26,6 +26,7 @@ import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
+from fnmatch import fnmatch
 from pathlib import Path
 from typing import Any, Iterable, Iterator
 
@@ -526,6 +527,8 @@ class ViewStore:
         """``build=False``: no first build here; the caller loads the
         catalogue on disk (disk_catalogue.load) or calls rebuild() itself."""
         self.data_root = Path(data_root) if data_root else default_data_root()
+        from .storage_sync import StorageSync
+        self.storage_sync: StorageSync | None = None
         self._lock = threading.RLock()
         self._con = self._connect()
         self._con.execute("CREATE TABLE _sp_publication (revision BIGINT); INSERT INTO _sp_publication VALUES (0)")
@@ -765,22 +768,39 @@ class ViewStore:
 
         areas = self._area_memo
 
-        def note(f: Path) -> None:
+        def note(f: Path, fixed_area: str | None = None) -> None:
             try:
                 m = f.stat().st_mtime
             except OSError:
                 return
             # A file's area never changes: worked out once per path.
             key = str(f)
-            area = areas.get(key)
+            area = fixed_area or areas.get(key)
             if area is None:
                 try:
                     area = self._area(f.relative_to(root))
                 except ValueError:
                     area = "rest"
-                areas[key] = area
+            areas[key] = area
             if m > stamps[area]:
                 stamps[area] = m
+
+        def note_directory(folder: Path, pattern: str, area: str) -> None:
+            # Files here share one area. A directory entry supplies its
+            # path and stat without building a Path for each detail file.
+            try:
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        if fnmatch(entry.name, pattern):
+                            try:
+                                m = entry.stat().st_mtime
+                            except OSError:
+                                continue
+                            areas[entry.path] = area
+                            if m > stamps[area]:
+                                stamps[area] = m
+            except (FileNotFoundError, NotADirectoryError, PermissionError):
+                return
 
         for pf in projects:
             for f in (pf.goals_csv, pf.decisions_csv, pf.activity_csv, pf.log_md):
@@ -792,29 +812,23 @@ class ViewStore:
                 # usage.jsonl too: the chat viewer's turns carry it.
                 for _p, _a, chat in chatstore.iter_chats(self.data_root, pf.code, sort=False):
                     for name in self._STAMPED_CHAT_FILES:
-                        note(chat / name)
+                        note(chat / name, "chats")
             # The architecture page: markdown versions under the project,
             # written by an MCP tool and by no CSV. Without them here, a new
             # version left view_mtime where it was and every page that keys
             # its ETag off view_mtime answered 304 with the old picture.
             arch = pf.path / "architecture"
-            if arch.is_dir():
-                for md in arch.glob("*.md"):
-                    note(md)
+            note_directory(arch, "*.md", "scans")
             # Versioned documents beside it (versioned.py): the map's versions.
             for kind in VERSIONED_KINDS:
                 d = pf.path / kind
-                if d.is_dir():
-                    for f in d.glob("v*.*"):
-                        note(f)
+                note_directory(d, "v*.*", self._area(d.relative_to(root)))
         # scans.csv + snapshots/*.md live outside per-project trees.
         scans = self._scans_csv()
         if scans.exists():
             note(scans)
         snap_dir = self._snapshots_dir()
-        if snap_dir.exists():
-            for md in snap_dir.glob("*.md"):
-                note(md)
+        note_directory(snap_dir, "*.md", self._area(snap_dir.relative_to(root)))
         # Mutual CSVs + their MD detail folders live at data_root. If any of
         # them changes, view_mtime MUST bump so ETag invalidates browser
         # cache — otherwise mutations return stale 304 responses.
@@ -833,14 +847,12 @@ class ViewStore:
             note(js)
         for ent in ENTITIES.values():
             detail_dir = self.data_root / ent.detail_dir
-            if detail_dir.exists():
-                for md in detail_dir.glob("*.md"):
-                    note(md)
+            note_directory(detail_dir, "*.md", self._area(detail_dir.relative_to(root)))
         # A note's versions sit one folder down (note_details/<nt>/vNNN.md).
         notes_dir = self.data_root / ENTITIES["note"].detail_dir
-        if notes_dir.exists():
-            for md in notes_dir.glob("*/v*.md"):
-                note(md)
+        note_area = self._area(notes_dir.relative_to(root))
+        for folder in notes_dir.glob("*"):
+            note_directory(folder, "v*.md", note_area)
         return stamps
 
     # A partial walk trusts the changes it was told about. At least this
@@ -864,6 +876,8 @@ class ViewStore:
         events. Anything else — a folder moved or deleted, any folder or
         non-source file under projects/, a source whose area is the chats —
         makes the next build walk every file."""
+        if folder is None and self.storage_sync is not None:
+            self.storage_sync.note_event(path)
         chat = source = None
         other = False
         if folder is not None:
@@ -1457,11 +1471,19 @@ class ViewStore:
         """Publish a catalogue read from Parquet files (disk_catalogue.load)
         as the first publication, in place of a first build: the files were
         checked unchanged since it was written. Only before any build."""
+        statements = []
+        for name, path in files.items():
+            escaped = str(path).replace("'", "''")
+            statements.append(f'CREATE OR REPLACE TABLE "{name}__n" AS SELECT * FROM read_parquet(\'{escaped}\')')
         con = self._con.cursor()
         try:
-            for name, path in files.items():
-                escaped = str(path).replace("'", "''")
-                con.execute(f'CREATE OR REPLACE TABLE "{name}__n" AS SELECT * FROM read_parquet(\'{escaped}\')')
+            con.execute("BEGIN TRANSACTION")
+            try:
+                con.execute(";\n".join(statements))
+                con.execute("COMMIT")
+            except BaseException:
+                con.execute("ROLLBACK")
+                raise
         finally:
             con.close()
         collected = max(stamps.values(), default=0.0)

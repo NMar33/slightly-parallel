@@ -47,8 +47,9 @@ def _stub(log: Path, monkeypatch):
 
     port = _port()
     server = stub_model.serve(port, str(log))
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    return server, port
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, port, thread
 
 
 def test_claude_code_records_the_turn_and_writes_through_mcp(tmp_path: Path, monkeypatch) -> None:
@@ -65,14 +66,8 @@ def test_claude_code_records_the_turn_and_writes_through_mcp(tmp_path: Path, mon
     monkeypatch.setenv("SP_PORT", str(port))
     app = create_app(data_root=root, watch=True, run_monitor=False)
     server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
-    threading.Thread(target=server.run, daemon=True).start()
+    server_thread = threading.Thread(target=server.run, daemon=True)
     base = f"http://127.0.0.1:{port}"
-    for _ in range(100):
-        try:
-            urllib.request.urlopen(base + "/api/health", timeout=1)
-            break
-        except OSError:
-            time.sleep(0.1)
     name, value = operator_cookie(app)
 
     def call(method: str, path: str, body: dict | None = None) -> dict:
@@ -81,8 +76,17 @@ def test_claude_code_records_the_turn_and_writes_through_mcp(tmp_path: Path, mon
         with urllib.request.urlopen(req, timeout=30) as r:
             return json.loads(r.read())
 
-    stub, stub_port = _stub(tmp_path / "model.jsonl", monkeypatch)
+    stub, stub_port, stub_thread = _stub(tmp_path / "model.jsonl", monkeypatch)
+    server_thread.start()
     try:
+        for _ in range(100):
+            try:
+                with urllib.request.urlopen(base + "/api/health", timeout=1):
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            pytest.fail("the real CLI test server did not become ready")
         call("POST", "/api/setup/integrate", {"project_code": "cli", "project_dir": str(work)})
         env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "CLAUDE"))}
         env.update(HOME=str(tmp_path / "home"), CLAUDE_CONFIG_DIR=str(cfg), ANTHROPIC_API_KEY="sk-stub",
@@ -117,5 +121,12 @@ def test_claude_code_records_the_turn_and_writes_through_mcp(tmp_path: Path, mon
         facts = [json.loads(x) for x in (chats[0].parent / "facts.jsonl").read_text(encoding="utf-8").splitlines()]
         assert facts and facts[-1]["effort"] == "high", facts
     finally:
-        stub.shutdown()
         server.should_exit = True
+        try:
+            stub.shutdown()
+            stub.server_close()
+            stub_thread.join(timeout=15)
+        finally:
+            server_thread.join(timeout=15)
+        assert not stub_thread.is_alive(), "the stub model did not shut down"
+        assert not server_thread.is_alive(), "the CLI test server did not shut down"

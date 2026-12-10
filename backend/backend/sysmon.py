@@ -407,6 +407,9 @@ class Monitor:
         self.latest: dict[str, Any] | None = None
         self.procs: list[dict[str, Any]] = []
         self.procs_at = 0.0
+        # Where the last scan's CPU window began: the scan before it. The
+        # first scan has no window, and its CPU is 0 for every process.
+        self.procs_since: float | None = None
         self.ping: dict[str, Any] | None = None
         self.cfg = settings(self.data_root)
         self.detect = Detectors(self.cfg)
@@ -510,8 +513,7 @@ class Monitor:
         proc_every = _num(cfg, "processes_seconds", 30)
         if proc_every > 0 and now - self.procs_at >= proc_every:
             procs = self.reader.processes(now)
-            with self.lock:
-                self.procs, self.procs_at = procs, now
+            self._keep_procs(procs, now)
             self._store_procs(now, procs)
             signals += self.detect.observe_processes(procs, now)
         # Disk space every 15 minutes: stored for the long view, and the
@@ -537,6 +539,11 @@ class Monitor:
             self.spark.append({k: s.get(k) for k in ("ts", "cpu", "mem_pct", "net_rx", "net_tx", "ping_ms", "disk_read", "disk_write", "temp_c")})
         self._last_ts = now
         return s
+
+    def _keep_procs(self, procs: list[dict[str, Any]], now: float) -> None:
+        with self.lock:
+            self.procs_since = self.procs_at or None
+            self.procs, self.procs_at = procs, now
 
     def _gap(self, now: float) -> None:
         """A long pause between two samples: the machine slept, or the server was off."""
@@ -646,9 +653,7 @@ class Monitor:
                 # process that started it, so a new event reads them now.
                 if sig.kind not in ("gap", "system", "leak") and hasattr(self.reader, "processes") \
                         and now - self.procs_at > 2 and _num(self.cfg, "processes_seconds", 30) > 0:
-                    fresh = self.reader.processes(now)
-                    with self.lock:
-                        self.procs, self.procs_at = fresh, now
+                    self._keep_procs(self.reader.processes(now), now)
                 eid = self._record(sig, now, None, self._context(s))
                 self.open[key] = {"id": eid, "last": now, "peak": sig.value, "started": now}
                 log.info("monitor: %s — %s", sig.title, sig.detail)
@@ -673,6 +678,29 @@ class Monitor:
                 del self.open[key]
 
     # --------------------------------------------------------------- reading
+    def process_cpu(self) -> tuple[dict[int, float], float] | None:
+        """pid → CPU (% of the whole machine) from the last process scan, and
+        that scan's time. None while there is no scan with a CPU window, and
+        while the monitor is not sampling (stopped, or off in its settings):
+        an old scan would pass for now. Reads nothing from the system."""
+        if not self.running or not self.cfg.get("monitor.enabled", True):
+            return None
+        with self.lock:
+            procs, at, since = self.procs, self.procs_at, self.procs_since
+        if not at or since is None:
+            return None
+        return {p["pid"]: p["cpu"] for p in procs}, at
+
+    def server_memory(self) -> dict[str, Any] | None:
+        """The server's own RSS and CPU from the last sample, or None."""
+        if not self.running:
+            return None
+        with self.lock:
+            latest = self.latest
+        if latest is None or latest.get("self_rss") is None:
+            return None
+        return {"self_rss": latest["self_rss"], "self_cpu": latest.get("self_cpu"), "measured_at": latest["ts"]}
+
     def cost(self) -> dict[str, float]:
         ms = sum(self.cost_ms) / len(self.cost_ms) if self.cost_ms else 0.0
         return {"ms_per_sample": round(ms, 2), "cpu_pct": round(100 * ms / 1000 / self.interval(), 3)}

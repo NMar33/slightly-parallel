@@ -82,7 +82,6 @@ def test_the_server_killed_mid_write_and_mid_backup_loses_nothing_acknowledged(t
         time.sleep(rng.uniform(0.3, 2.0))
         server.proc.kill()                # no clean exit: a crash
         server.proc.wait()
-        server.log.close()
         stop.set()
         for w in writers:
             w.join(30)
@@ -152,7 +151,8 @@ def test_a_second_server_on_the_same_data_folder_is_refused(tmp_path: Path) -> N
         other = tmp_path / "other"
         other.mkdir()
         try:
-            Server(root, other)
+            second = Server(root, other)
+            second.stop()
             raise AssertionError("a second server started on the same data folder")
         except RuntimeError:
             pass

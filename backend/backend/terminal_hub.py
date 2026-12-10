@@ -21,7 +21,7 @@ from fastapi.responses import JSONResponse
 from . import app_settings, terminal_diagnostics, terminal_limit, termlib
 from .answers import not_found
 from .db import ViewStore
-from .tasklib import _task_doc
+from .tasklib import task_doc
 from .terminal_pty import PtySession
 from .turns import description_of
 
@@ -708,7 +708,7 @@ class TerminalHub:
             if not task:
                 raise not_found("task", task_id)
             # The task's text lives in its own document, as the task window reads it.
-            _, turns = _task_doc(store, str(task.get("md_ref") or ""), dict(task), task_id)
+            _, turns = task_doc(store, str(task.get("md_ref") or ""), dict(task), task_id)
             task = {**dict(task), "description": description_of(turns)}
             command = termlib.start_command(str(cfg.get("terminal.agent") or "claude"), task)
             project = project or str(task.get("project") or "")
@@ -748,12 +748,17 @@ class TerminalHub:
 
     def stamp_enter(self, root: Path, sid: str) -> None:
         try:
-            pos = termlib.pane_pos(root, sid)
-            self.last_enter[sid] = pos["history"] - pos["scroll"] + pos["cursor"]
-            if len(self.last_enter) > 256:
-                self.last_enter.pop(next(iter(self.last_enter)))
+            self.remember_enter(sid, termlib.pane_pos(root, sid))
         except Exception:  # noqa: BLE001 — a missed stamp only weakens a button
             pass
+
+    def remember_enter(self, sid: str, pos: dict[str, int]) -> None:
+        if not pos["rows"]:
+            self.last_enter.pop(sid, None)
+            return
+        self.last_enter[sid] = pos["history"] - pos["scroll"] + pos["cursor"]
+        if len(self.last_enter) > 256:
+            self.last_enter.pop(next(iter(self.last_enter)))
 
     def listed(self, root: Path, sid: str, *, fresh_links: bool = False) -> dict[str, Any]:
         row = next((r for r in self.listing(root, fresh_links=fresh_links) if r["id"] == sid), None)

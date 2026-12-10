@@ -257,6 +257,44 @@ def test_stop_keeps_each_message_once_with_its_turn_and_its_helpers(root: Path, 
     assert by_id == {"m1": 1, "m2": 1, "h1": 1, "h2": 1, "m3": 2}
 
 
+def test_first_prompt_retry_keeps_one_usage_record(root, tmp_path, monkeypatch):
+    cap = capture.TurnCapture(root, "alpha", "cc-s1")
+    cap.note_origin(tool="claude-code", session_id="s1", prompt_hook=True)
+    assert cap._load_meta()["chat_bytes"] == 0
+    assert not cap.chat_path.exists()
+    started = datetime.now().astimezone()
+    write_meta = capture._atomic_write_json
+
+    def interrupt_checkpoint(path, value):
+        if path == cap.meta_path and value.get("message_count"):
+            raise OSError("first prompt checkpoint interrupted")
+        write_meta(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture, "_atomic_write_json", interrupt_checkpoint)
+        with pytest.raises(OSError, match="first prompt checkpoint interrupted"):
+            cap.open_turn("do it", snapshot_work=False)
+    assert cap._load_meta()["chat_bytes"] == 0
+    assert cap.chat_path.read_text(encoding="utf-8").count("**User**: do it") == 1
+
+    prompt = {"hook_event_name": "UserPromptSubmit", "session_id": "s1", "prompt": "do it"}
+    assert _hook(root, prompt).returncode == 0
+    meta = cap._load_meta()
+    assert meta["usage_from_t"] == meta["turns"][0][1] - capture.shared.HISTORY_SLACK_S
+    transcript = _transcript(tmp_path, [
+        _asst("resumed-history", started - timedelta(hours=1)),
+        _user("do it", started),
+        _asst("first-answer", started + timedelta(seconds=2)),
+    ])
+    stop = {"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(transcript),
+            "last_assistant_message": "done"}
+    for _ in range(2):
+        assert _hook(root, stop).returncode == 0
+    assert cap.chat_path.read_text(encoding="utf-8").count("**User**: do it") == 1
+    assert [(record["id"], record["turn"]) for record in _usage(root, "cc-s1")] == [("first-answer", 1)]
+    assert cap._load_meta()["usage_from_t"] == meta["usage_from_t"]
+
+
 def test_usage_alone_is_answered_by_the_hook_and_kept_as_a_turn(root: Path, tmp_path: Path) -> None:
     p = _hook(root, {"hook_event_name": "UserPromptSubmit", "session_id": "s2", "prompt": "#usage-on"})
     out = json.loads(p.stdout)

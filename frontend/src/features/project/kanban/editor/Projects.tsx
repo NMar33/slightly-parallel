@@ -4,7 +4,7 @@ import { Star } from 'lucide-react'
 
 import { api, qk } from '../../../../lib/api'
 import { t } from '../../../../i18n/scope/project'
-import { FIELD, LABEL } from '../../../promptlib/taskstyle'
+import { FIELD, LABEL } from '../../../../components/ui'
 
 export function TaskProjects({ projects, onChange, error, saving }: {
   projects: string[]

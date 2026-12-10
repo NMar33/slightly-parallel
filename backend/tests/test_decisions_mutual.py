@@ -270,6 +270,7 @@ def test_decisions_post_appends_and_visible(
     body = r.json()
     did = body["metadata"]["id"]
     assert did.startswith("dc_") and len(did) == 11
+    assert body["metadata"]["rationale"] == payload["rationale"]
     assert body["l2"] == payload["l2"]
     assert body["l3"] == payload["l3"]
 

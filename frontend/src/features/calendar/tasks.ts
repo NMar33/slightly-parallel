@@ -3,13 +3,14 @@
  * (the calendar payload carries a trimmed task, the window needs the whole
  * one) and handed to the page's task window. A failed read is one toast.
  */
-import { getJson } from '../../lib/getJson'
+import { fetchTaskDetail } from '../tasks/data'
 import { toast } from '../../components/primitives'
 import type { TaskRow } from '../project/kanban/model'
 
 import { t } from '../../i18n/scope/views'
 export async function fetchTaskRow(id: string, signal?: AbortSignal): Promise<TaskRow> {
-  const d = await getJson<{ metadata: TaskRow; description?: string }>(`/api/tasks/${encodeURIComponent(id)}`, signal)
+  const d = await fetchTaskDetail(id, signal)
+  if (!d.metadata) throw new Error(t('Couldn\'t open the task'))
   return { ...d.metadata, description: d.description ?? '' }
 }
 

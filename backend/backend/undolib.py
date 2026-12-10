@@ -40,7 +40,7 @@ from .date_utils import now_iso, today_yymm_dd
 from .db import ViewStore
 from .entities import ENTITIES
 from .hookshared import command_text, plain_text
-from .sessions import Turn, _operator_text, parse_turns
+from .sessions import Turn, operator_text, parse_turns
 
 UNDO_CSV = "undo.csv"
 UNDO_COLUMNS: tuple[str, ...] = (
@@ -94,14 +94,14 @@ def _turns(store: ViewStore, agent_id: str) -> list[Turn]:
 
 def _tags(t: Turn) -> set[str]:
     """{"ask"} / {"yes"} / both — the undo tags in the operator's words of a turn."""
-    text = _operator_text(t)
+    text = operator_text(t)
     if "#undo" not in text.lower():
         return set()
     return {"yes" if m.group(1) else "ask" for m in UNDO_TAG_RE.finditer(command_text(text))}
 
 
 def _hint(t: Turn) -> str:
-    body = UNDO_TAG_RE.sub("", plain_text(_operator_text(t))).strip()
+    body = UNDO_TAG_RE.sub("", plain_text(operator_text(t))).strip()
     return " ".join(body.split())[:300]
 
 
@@ -311,8 +311,8 @@ def apply(store: ViewStore, agent_id: str) -> dict[str, Any]:
 
 def _archive(store: ViewStore, kind: str, eid: str, actor: str) -> None:
     if kind == "task":
-        from .tasklib import _set_archived
-        _set_archived(store, eid, today_yymm_dd(), actor)
+        from .tasklib import set_archived
+        set_archived(store, eid, today_yymm_dd(), actor)
         return
     ent = ENTITIES[kind]
     stamp = today_yymm_dd()
@@ -344,8 +344,8 @@ def restore(store: ViewStore, eid: str, actor: str) -> dict[str, Any]:
     ):
         raise UndoRefused(f"{eid}: not archived by #undo in this chat — the operator brings it back")
     if kind == "task":
-        from .tasklib import _set_archived
-        _set_archived(store, eid, "", actor)
+        from .tasklib import set_archived
+        set_archived(store, eid, "", actor)
         return {"restored": eid, "kind": kind}
     before = ""
     for r in _ledger(store):

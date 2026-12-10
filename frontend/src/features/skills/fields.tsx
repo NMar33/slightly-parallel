@@ -1,4 +1,4 @@
-import { FIELD, LABEL } from '../promptlib/taskstyle'
+import { FIELD, LABEL } from '../../components/ui'
 import { MAX_DESCRIPTION, descriptionProblem, nameProblem, type SkillFields } from './frontmatter'
 import { t } from '../../i18n/scope/system'
 

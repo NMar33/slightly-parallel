@@ -11,7 +11,7 @@ import { sprintsTimelineQuery, type SpanTask, type TimelineSprint } from './spri
 import { agentLabel } from '../../utils/agentLabel'
 import { AgentDrillById } from './AgentDrill'
 import { EmptyState, LoadingSkeleton } from '../../components/states'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { t, tn } from '../../i18n/scope/project'
 
 /**
@@ -99,7 +99,7 @@ export function SprintGanttPanel({ projectCode }: { projectCode: string }) {
                           size="bare"
                           onClick={() => setOpen((cur) => { const n = new Set(cur); if (n.has(s.id)) n.delete(s.id); else n.add(s.id); return n })}
                           aria-expanded={isOpen}
-                          aria-label={`Unfold ${s.name}`}
+                          aria-label={t("Unfold {name}", { name: s.name })}
                           className="shrink-0"
                         >
                           {isOpen ? '▾' : '▸'}

@@ -916,10 +916,17 @@ def _physical_cwd_test(cwd: str) -> str:
     return f'[ "$(builtin pwd -P && printf .)" = {expected} ]'
 
 
+def _prepend_path(folder: Path, current: str | None = None) -> str:
+    """Prepend ``folder`` to PATH without introducing empty segments (which mean '.' in POSIX)."""
+    existing = os.environ.get("PATH", "") if current is None else current
+    parts = [str(folder), *(part for part in existing.split(os.pathsep) if part)]
+    return os.pathsep.join(parts)
+
+
 @lru_cache(maxsize=8)
 def _codex_has_no_daemon(exe: str) -> bool:
     try:
-        path = os.pathsep.join((str(Path(exe).parent), os.environ.get("PATH", "")))
+        path = _prepend_path(Path(exe).parent)
         got = subprocess.run([exe, "--help"], capture_output=True, text=True, encoding="utf-8",
                              errors="replace", timeout=CODEX_HELP_TIMEOUT_S, check=False,
                              env={**os.environ, "PATH": path})
@@ -931,6 +938,10 @@ def _codex_has_no_daemon(exe: str) -> bool:
 def codex_in_terminal() -> str:
     """Keep Codex hooks in the calling terminal's environment when the CLI supports it."""
     exe = shutil.which("codex")
+    if not exe:
+        from . import codexlimits
+
+        exe = codexlimits.find_codex()
     return "codex --no-daemon" if exe and _codex_has_no_daemon(exe) else "codex"
 
 
@@ -944,6 +955,8 @@ def resume_command(tool: str, session_ref: str) -> str:
         return f"{codex_in_terminal()} resume {session_ref}"
     if tool == "opencode":
         return f"opencode --session {session_ref}"
+    if tool == "antigravity":
+        return f"agy --conversation {session_ref}"
     return ""
 
 
@@ -994,6 +1007,8 @@ def start_command(tool: str, task: dict[str, Any], family: str | None = None) ->
         return f"{codex_in_terminal()} {q}"
     if tool == "opencode":
         return f"opencode --prompt {q}"
+    if tool == "antigravity":
+        return f"agy --prompt-interactive {q}"
     return f"claude {q}"
 
 
@@ -1362,6 +1377,40 @@ def _restore_output(data_root: Path, sid: str) -> str:
     return "\n".join(msgdeliver._text(msgdeliver._cells(line)) for line in raw.splitlines()).strip()
 
 
+def _resolve_restore_launch(argv: list[str], agent_id: str) -> tuple[str, list[str], str]:
+    """Resolve an agent restore argv against PATH, standard install dirs, and nvm.
+
+    Mutates ``argv`` in place so ``argv[0]`` is the resolved absolute executable
+    for ``_verify_restored_agent`` and returns ``(tool, launch_argv, executable_name)``.
+    """
+    tool = {
+        "claude": "claude-code", "codex": "codex", "opencode": "opencode", "agy": "antigravity",
+    }.get(Path(argv[0]).name)
+    if tool is None:
+        tool = {
+            "cc": "claude-code", "codex": "codex", "oc": "opencode", "ag": "antigravity",
+        }.get(agent_id.partition("-")[0], "")
+    executable_name = argv[0]
+    launch = argv
+    restore_labels = {
+        "codex": "Codex", "claude": "Claude", "opencode": "OpenCode", "agy": "Antigravity",
+    }
+    if argv[0] in restore_labels:
+        from . import codexlimits
+
+        executable = codexlimits.find_codex() if argv[0] == "codex" else codexlimits.find_program(argv[0])
+        if not executable:
+            raise TmuxError(f"{restore_labels[argv[0]]} could not be found for restore.")
+        argv[0] = executable
+        if executable_name == "codex" and "--no-daemon" not in argv and _codex_has_no_daemon(executable):
+            argv.insert(1, "--no-daemon")
+        path = _prepend_path(Path(executable).parent)
+        # tmux uses its invoking client's PATH for a detached launch.
+        # Pass the resolved executable's directory (e.g. nvm's Node bin) to exec.
+        launch = ["/usr/bin/env", f"PATH={path}", *argv]
+    return tool, launch, executable_name
+
+
 def _start_restored(data_root: Path, sid: str, opening: list[str], command: str, agent_id: str,
                     *, service: bool = False) -> tuple[str, str]:
     # Start the saved command directly, with no login shell reading it as input.
@@ -1381,29 +1430,7 @@ def _start_restored(data_root: Path, sid: str, opening: list[str], command: str,
         argv = shlex.split(command)
         if len(argv) < 2:
             raise TmuxError("The saved chat has no resume command with a session id.")
-        tool = {"claude": "claude-code", "codex": "codex"}.get(Path(argv[0]).name)
-        if tool is None:
-            tool = {"cc": "claude-code", "codex": "codex"}.get(agent_id.partition("-")[0], "")
-        executable_name = argv[0]
-        launch = argv
-        if argv[0] == "codex":
-            from . import codexlimits
-
-            executable = codexlimits.find_codex()
-            if not executable:
-                raise TmuxError("Codex could not be found for restore.")
-            argv[0] = executable
-            if "--no-daemon" not in argv and _codex_has_no_daemon(executable):
-                argv.insert(1, "--no-daemon")
-            path = os.pathsep.join((str(Path(executable).parent), os.environ.get("PATH", "")))
-            # tmux uses its invoking client's PATH for a detached launch.
-            # Pass the npm wrapper's Node directory to the exec itself.
-            launch = ["/usr/bin/env", f"PATH={path}", *argv]
-        elif argv[0] == "claude" and not shutil.which("claude"):
-            executable = shutil.which("claude", path=str(Path.home() / ".local" / "bin"))
-            if not executable:
-                raise TmuxError("Claude could not be found for restore.")
-            argv[0] = executable
+        tool, launch, executable_name = _resolve_restore_launch(argv, agent_id)
         from . import drafteditor
 
         editor = drafteditor.for_restore(data_root, sid, executable_name)
@@ -1449,13 +1476,17 @@ def resume_in_window(root: Path, row: dict[str, Any], command: str, tool: str, a
     if not cwd:
         raise TmuxError("The tab's saved working directory is unavailable.")
     argv = shlex.split(command)
+    if len(argv) < 2:
+        raise TmuxError("The saved chat has no resume command with a session id.")
+    resolved_tool, launch, executable_name = _resolve_restore_launch(argv, agent)
+    tool = tool or resolved_tool
     from . import drafteditor
 
-    editor = drafteditor.for_restore(root, row["id"], argv[0])
+    editor = drafteditor.for_restore(root, row["id"], executable_name)
     # Capture the new pane id so verification and cleanup cannot follow focus
     # to another pane. A failed attempt closes only the window we just made.
     opened = tmux(root, "new-window", "-P", "-F", "#{pane_id}", "-t", target + ":",
-                  "-c", cwd, "-e", f"SP_TERMINAL={row['id']}", *editor, *argv, ";",
+                  "-c", cwd, "-e", f"SP_TERMINAL={row['id']}", *editor, *launch, ";",
                   "set-option", "-w", "-t", target, "remain-on-exit", "on", ";",
                   "set-option", "-p", "-t", target, "@sp_resumed_agent", agent)
     pane = opened.stdout.strip()
@@ -1804,7 +1835,7 @@ def write_operator(data_root: Path, sid: str, write: Callable[[bytes], InputWrit
 
 
 def type_into(data_root: Path, row: dict[str, Any], text: str, *, enter: bool,
-              delay: float = 0.0, operator: bool = True) -> bool:
+              delay: float = 0.0, operator: bool = True, on_enter: Callable[[dict[str, int]], None] | None = None) -> bool:
     """Type into a tmux terminal as if at the keyboard (a plain one: routers/terminal.py)."""
     if row.get("backend") != "tmux":
         return False
@@ -1814,12 +1845,12 @@ def type_into(data_root: Path, row: dict[str, Any], text: str, *, enter: bool,
     with operator_intent(data_root, sid, typed=operator and bool(text or enter)):
         try:
             with acquire_flock(input_lock(data_root, sid), timeout_s=float("inf")):
-                return _type_into_locked(data_root, sid, text, enter)
+                return _type_into_locked(data_root, sid, text, enter, on_enter)
         except FileSafetyError as exc:
             raise TmuxError("terminal input is busy") from exc
 
 
-def _type_into_locked(data_root: Path, sid: str, text: str, enter: bool) -> bool:
+def _type_into_locked(data_root: Path, sid: str, text: str, enter: bool, on_enter: Callable[[dict[str, int]], None] | None = None) -> bool:
     target = PREFIX + sid
     # Through a paste buffer, not send-keys: tmux reads a trailing ";" in an
     # argument as a command separator and a leading "-" as an option.
@@ -1830,7 +1861,11 @@ def _type_into_locked(data_root: Path, sid: str, text: str, enter: bool) -> bool
     if tmux(data_root, "paste-buffer", "-d", "-b", buf, "-t", target).returncode != 0:
         return False
     if enter:
-        return tmux(data_root, "send-keys", "-t", target, "Enter").returncode == 0
+        pos = pane_pos(data_root, sid) if on_enter is not None else None
+        sent = tmux(data_root, "send-keys", "-t", target, "Enter").returncode == 0
+        if sent and pos is not None and on_enter is not None:
+            on_enter(pos)
+        return sent
     return True
 
 
@@ -2006,18 +2041,34 @@ def running_resume_refs(refs: set[str]) -> set[str]:
         return set()
     import psutil
 
+    options = {
+        "codex": ("resume",),
+        "claude": ("-r", "--resume"),
+        "opencode": ("--session", "-s"),
+        "agy": ("--conversation", "-r", "--resume"),
+    }
     running = set()
     for process in psutil.process_iter(("cmdline", "status")):
         argv = process.info.get("cmdline") or []
         if not argv or process.info.get("status") == psutil.STATUS_ZOMBIE:
             continue
-        executable = Path(argv[0]).name
-        if executable == "node" and len(argv) > 1 and Path(argv[1]).name in ("codex", "codex.js"):
-            executable = "codex"
-        if executable not in ("codex", "claude"):
+        base = argv[0].replace("\\", "/").rsplit("/", 1)[-1].lower()
+        executable = re.sub(r"\.(?:exe|cmd|bat)$", "", base)
+        if executable == "node" and len(argv) > 1:
+            script_base = argv[1].replace("\\", "/").rsplit("/", 1)[-1].lower()
+            script = re.sub(r"\.(?:c?js|mjs|exe|cmd|bat)$", "", script_base)
+            if script in options:
+                executable = script
+        flags = options.get(executable)
+        if not flags:
             continue
-        option = ("resume",) if executable == "codex" else ("-r", "--resume")
-        running.update(ref for flag, ref in zip(argv, argv[1:]) if flag in option and ref in refs)
+        for i, arg in enumerate(argv):
+            if arg in flags and i + 1 < len(argv) and argv[i + 1] in refs:
+                running.add(argv[i + 1])
+            elif "=" in arg:
+                flag, value = arg.split("=", 1)
+                if flag.startswith("-") and flag in flags and value in refs:
+                    running.add(value)
     return running
 
 
@@ -2432,7 +2483,7 @@ def note_agent_tabs(data_root: Path, panes: dict[str, dict[str, Any]], links: di
             walk.unlinked = unlinked
 
 
-AGENT_PROGRAMS = {"claude", "codex", "opencode", "aider", "gemini"}
+AGENT_PROGRAMS = {"claude", "codex", "opencode", "aider", "gemini", "agy"}
 
 
 def state_of(fg: str, activity: float, now: float, link: dict[str, Any] | None, dead: bool) -> str:

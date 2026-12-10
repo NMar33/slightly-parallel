@@ -1,0 +1,1 @@
+const t="text-10 uppercase tracking-wide font-mono text-tertiary",e="text-10 uppercase tracking-wide font-mono text-tertiary [&_th]:font-normal",r="uppercase tracking-wide hover:text-primary",o="bg-elevated text-primary border border-border-default rounded-input px-8 py-4 text-12 font-mono";export{o as F,t as L,e as T,r as a};

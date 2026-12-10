@@ -12,7 +12,9 @@ import {
 } from './data'
 import { TextPane } from './page'
 import { VersionDiff, factWords } from './runs'
-import { LABEL, PillGroup, RatingPills } from './taskstyle'
+import { LABEL } from '../../components/ui'
+import { PillGroup } from '../../components/PillGroup'
+import { RatingPills } from './taskstyle'
 import { ChatsWorkbench } from '../chats/ChatsWorkbench'
 import { t } from '../../i18n/scope/system'
 

@@ -81,11 +81,12 @@ def _version_key(folder: Path) -> tuple[int, ...]:
     return tuple(int(d) for d in digits)
 
 
-def find_codex() -> str:
-    """The codex program; "" when there is none. A server started at login
-    or as a service often has a shorter PATH than the operator's terminal,
-    so the usual install folders are looked in as well."""
-    got = shutil.which("codex")
+def find_program(name: str) -> str:
+    """Find an agent CLI executable (`claude`, `codex`, `opencode`, `agy`); ""
+    when there is none. A server started at login or as a service often has a
+    shorter PATH than the operator's terminal, so the usual install folders and
+    nvm Node versions are searched as well."""
+    got = shutil.which(name)
     if got:
         return got
     home = Path.home()
@@ -96,10 +97,15 @@ def find_codex() -> str:
     if os.name == "nt" and os.environ.get("APPDATA"):
         folders.insert(0, Path(os.environ["APPDATA"]) / "npm")
     for folder in folders:
-        hit = shutil.which("codex", path=str(folder))
+        hit = shutil.which(name, path=str(folder))
         if hit:
             return hit
     return ""
+
+
+def find_codex() -> str:
+    """The codex program; "" when there is none."""
+    return find_program("codex")
 
 
 def detect() -> dict[str, Any]:

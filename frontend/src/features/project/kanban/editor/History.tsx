@@ -10,7 +10,7 @@ import { useQuery } from '@tanstack/react-query'
 import { MentionsPanel } from '../../mentions'
 import { formatStamp } from '../../../../utils/dateUtils'
 import { getJson, refused } from '../../../../lib/getJson'
-import { LABEL } from '../../../promptlib/taskstyle'
+import { LABEL } from '../../../../components/ui'
 import { t, tn } from '../../../../i18n/scope/project'
 
 type TaskEvent = {

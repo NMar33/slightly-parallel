@@ -247,7 +247,7 @@ export function ChunkEditor({ c, changed, save, compact, originalRaw, onDirty, s
       </div>
       {editing ? (
         <>
-          <textarea ref={ref} value={draft} onChange={(e) => setDraft(e.target.value)} spellCheck={false} aria-label={`${c.name} text`}
+          <textarea ref={ref} value={draft} onChange={(e) => setDraft(e.target.value)} spellCheck={false} aria-label={t("{name} text", { name: c.name })}
             onKeyDown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') { e.preventDefault(); doSave() }
               if (e.key === 'Escape') { e.preventDefault(); if (dirty) askDiscard(); else leaveEditing() }

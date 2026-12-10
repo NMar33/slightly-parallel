@@ -1,4 +1,4 @@
-import { test, expect, ready } from './fixtures'
+import { test, expect, WINDOWS, expectLine, fullSize, lines, openShell, ready, sessions, typeLine } from './fixtures'
 
 test('saved resource thresholds, gray mode and visibility reach the open terminal window', async ({ win, server }) => {
   const { app, page } = win
@@ -11,6 +11,8 @@ test('saved resource thresholds, gray mode and visibility reach the open termina
   } }))
   await page.reload()
   await ready(page)
+  // Wide enough for the meter: a narrow title row gives its room to the squares.
+  await fullSize(app, page)
   const meter = page.getByRole('button', { name: 'System resources' })
   const bars = meter.locator('[data-resource-bar]')
   await expect(meter).toBeVisible()
@@ -94,4 +96,67 @@ test('saved resource thresholds, gray mode and visibility reach the open termina
       'terminal.resource_yellow_enabled': true,
     } } })
   }
+})
+
+/**
+ * A click on the meter opens the resources panel over the terminal: the
+ * tiles now and the hour's charts. Escape closes it, the keyboard goes
+ * back to the meter, and the terminal never gets the key (`cat -v` writes
+ * an Escape as «^[»).
+ */
+test('the resource meter opens its panel; Escape closes it and no Escape byte reaches the terminal', async ({ win }) => {
+  test.skip(WINDOWS, 'cat -v is a POSIX tool')
+  const { app, page } = win
+  const sample = { ts: 1_796_000_000, cpu: 31, load1: 1.25, mem_pct: 62, mem_used: 9e9, mem_total: 16e9, net_rx: 2048, net_tx: 512, temp_c: 55, self_rss: 2e8 }
+  await page.route('**/api/monitor/now', (route) => route.fulfill({ json: { enabled: true, interval: 5, sample, spark: [sample], open: [], unseen: 0, ping: null, cost: null } }))
+  const series = page.waitForRequest((request) => request.url().includes('/api/monitor/series?range=1h'))
+  await page.reload()
+  await ready(page)
+  await fullSize(app, page)
+  await typeLine(page, 'cat -v')
+  const input = page.getByRole('textbox', { name: 'Terminal input' })
+  const meter = page.getByRole('button', { name: 'System resources' })
+  await input.focus()
+  await meter.click()
+  const panel = page.getByRole('dialog', { name: 'System resources' })
+  await expect(panel).toBeVisible()
+  await expect(panel.getByText('load 1.25')).toBeVisible()
+  await series
+  await expect(panel.getByRole('region', { name: 'Over the last' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(panel).toBeHidden()
+  await expect(meter).toBeFocused()
+  await input.focus()
+  await page.keyboard.type('after-panel')
+  await page.keyboard.press('Enter')
+  await expectLine(page, 'after-panel')
+  expect((await lines(page)).filter((l) => l.includes('^[')), 'no Escape byte in the terminal').toEqual([])
+  await page.keyboard.press('Control+C')
+})
+
+/**
+ * «Who is eating»: the resources panel lists the live tabs with their
+ * memory (GET /api/terminal/usage, the real route of the harness's
+ * server), and an idle tab's sleep button puts it to sleep at once.
+ */
+test('the resources panel lists the shell tabs by memory, and an idle one goes to sleep from its row', async ({ win, shell, server }) => {
+  const { app, page } = win
+  const idle = await openShell(server.api, 'e2e-idle')
+  await page.reload()
+  await ready(page)
+  await fullSize(app, page)
+  await page.getByRole('button', { name: 'System resources' }).click()
+  const panel = page.getByRole('dialog', { name: 'System resources' })
+  const list = panel.getByRole('table', { name: 'Terminals by what they use' })
+  await expect(list.locator(`[data-usage-row="${shell.id}"]`)).toContainText(shell.label)
+  const row = list.locator(`[data-usage-row="${idle.id}"]`)
+  await expect(row).toContainText('e2e-idle')
+  await expect(row).toContainText(/\d MB|\d GB/)
+  await row.getByRole('button', { name: 'Put e2e-idle to sleep' }).click()
+  // Idle: no question asked.
+  await expect(page.getByRole('dialog', { name: 'Put e2e-idle to sleep' })).toHaveCount(0)
+  await expect.poll(async () => (await sessions(server.api)).find((s) => s.id === idle.id)?.asleep, { timeout: 15_000 }).toBe(true)
+  // A sleeping tab is no longer live: it leaves the list.
+  await expect(row).toHaveCount(0, { timeout: 15_000 })
+  await expect(list.locator(`[data-usage-row="${shell.id}"]`)).toBeVisible()
 })

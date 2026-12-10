@@ -5,7 +5,7 @@ import { CopyButton } from '../../../components/CopyButton'
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../../components/states'
 import { Badge } from '../../../components/primitives'
 import { formatStamp } from '../../../utils/dateUtils'
-import { LABEL } from '../../promptlib/taskstyle'
+import { LABEL } from '../../../components/ui'
 import { groupRows, KIND_WORDS, problemsFor, useMap, type MapCurrent, type MapFacts, type MapRow } from './data'
 import { t, tn } from '../../../i18n/scope/system'
 

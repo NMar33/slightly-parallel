@@ -65,11 +65,12 @@ from .hookshared import epoch_of, process_started
 log = logging.getLogger("sp.messages")
 
 #: Tools whose input line this module can read.
-TOOLS = ("claude-code", "codex")
+TOOLS = ("claude-code", "codex", "antigravity")
 _PING_SUBMIT_MARGIN_S = 10
 _PING_SUBMIT_TIMEOUT_S = 1.5
 _RULE = "─"
 _CLAUDE_PROMPT = "❯"
+_ANTIGRAVITY_PROMPT = ">"
 _INPUT_START_COLUMN = 2  # one cell for the glyph and one for its separator
 _CLAUDE_SUGGESTION = re.compile(r'Try (?:".+"|“.+”)')
 _CODEX_PROMPT = "›"
@@ -155,30 +156,50 @@ def _after_prompt(cells: list[tuple[str, bool]], glyph: str) -> list[tuple[str, 
     return rest[1:] if rest and _blank(rest[0][0]) else rest
 
 
+def _prompt_glyph(tool: str) -> str:
+    if tool == "claude-code":
+        return _CLAUDE_PROMPT
+    if tool == "codex":
+        return _CODEX_PROMPT
+    if tool == "antigravity":
+        return _ANTIGRAVITY_PROMPT
+    return ""
+
+
 def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
                  cursor_column: int | None = None) -> bool | None:
     """True for an empty composer, False for a draft, None when unreadable."""
     raw_rows = screen.split("\n")
     rows = [_cells(r) for r in raw_rows]
-    glyph = _CLAUDE_PROMPT if tool == "claude-code" else _CODEX_PROMPT if tool == "codex" else ""
+    glyph = _prompt_glyph(tool)
     if not glyph:
         return None
     at = next((i for i in range(len(rows) - 1, -1, -1) if _after_prompt(rows[i], glyph) is not None), None)
     if at is None or (cursor_row is not None and at != cursor_row):
         return None
     rest = _after_prompt(rows[at], glyph) or []
-    if tool == "claude-code":
+    if tool in ("claude-code", "antigravity"):
         if at == 0 or rows[at][0][0] != glyph or not _is_rule(rows[at - 1]):
             return None
-        if any(_is_rule(rows[i - 1]) and _after_prompt(rows[i], glyph) is not None for i in range(1, at)):
-            return None
+        top_rule = _text(rows[at - 1]).strip()
+        width = len(top_rule)
+        if tool == "claude-code":
+            if any(_is_rule(rows[i - 1]) and _after_prompt(rows[i], glyph) is not None for i in range(1, at)):
+                return None
+        else:
+            if not all(ch == _RULE for ch in top_rule):
+                return None
+            if any(len(rule := _text(rows[i - 1]).strip()) >= width and all(ch == _RULE for ch in rule)
+                   and _after_prompt(rows[i], glyph) is not None for i in range(1, at)):
+                return None
         # The bottom is a full rule. A draft continuation may itself start
         # with box-drawing characters, or even include a whole line of them.
-        width = len(_text(rows[at - 1]).strip())
         bottom = next((i for i in range(len(rows) - 1, at, -1)
                        if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)), None)
         if bottom is None:
             return None
+        if tool == "antigravity" and cursor_column is not None and cursor_column != _INPUT_START_COLUMN:
+            return False
         # Claude can fill the first row with a contextual suggestion, in
         # one or more dim runs, while the cursor is at the empty input start.
         text = _text(rest).strip()
@@ -186,7 +207,7 @@ def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
             if any(not dim and not _blank(ch) for ch, dim in rest):
                 return False
             if cursor_column is None:
-                if not _CLAUDE_SUGGESTION.fullmatch(text):
+                if tool != "claude-code" or not _CLAUDE_SUGGESTION.fullmatch(text):
                     return False
             elif cursor_column != _INPUT_START_COLUMN:
                 return False
@@ -228,13 +249,15 @@ def draft_matches(screen: str, tool: str, row: int, column: int, text: str, *, r
     lines = screen.split("\n")
     if not 0 <= row < len(lines) or column != _INPUT_START_COLUMN + len(text):
         return False
-    glyph = _CLAUDE_PROMPT if tool == "claude-code" else _CODEX_PROMPT
+    glyph = _prompt_glyph(tool)
+    if not glyph:
+        return False
     body = _after_prompt(_cells(lines[row]), glyph)
     if body is None or _text(body).rstrip(" ") != text.rstrip(" ") or any(dim for _, dim in body):
         return False
     if reject_stash and "draft stashed" in screen.lower():
         return False
-    if tool == "claude-code":
+    if tool in ("claude-code", "antigravity"):
         if row == 0 or row + 1 >= len(lines) or not _is_rule(_cells(lines[row + 1])):
             return False
         lines[row] = glyph + " "
@@ -531,7 +554,8 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
     # -J joins wrapped rows and keeps trailing spaces for Codex's draft check.
     screen = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"])
     display = screen.stdout or ""
-    if idle_only and any("esc to interrupt" in _text(_cells(line)).lower() for line in display.split("\n")):
+    busy_marker = "esc to cancel" if tool == "antigravity" else "esc to interrupt"
+    if idle_only and any(busy_marker in _text(_cells(line)).lower() for line in display.split("\n")):
         return sid, None, WHY_WORKING
     column = int(pane["cursor_x"])
     if draft_text is not None:
@@ -556,14 +580,15 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
         if top is None:
             return sid, None, WHY_UNREADABLE_INPUT
         return sid, {**pane, "draft_row": "\n".join(rows[top:])}, ""
-    if state is True and tool == "claude-code":
+    if state is True and tool in ("claude-code", "antigravity"):
+        prompt_glyph = _prompt_glyph(tool)
         # Count joined rows from the physical cursor to the bottom. Wrapped
         # history or frame rules above the cursor can shift its joined index.
         cursor = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"], "-S", pane["cursor_y"])
         tail = (cursor.stdout or "").split("\n")
         first = _cells(tail[0])
         at = display.count("\n") + 1 - len(tail)
-        if (cursor.returncode != 0 or not first or first[0][0] != _CLAUDE_PROMPT
+        if (cursor.returncode != 0 or not first or first[0][0] != prompt_glyph
                 or _input_state(display, tool, cursor_row=at, cursor_column=column) is not True):
             state = None
     elif state is True and idle_only and tool == "codex":
@@ -728,6 +753,8 @@ def _draft_check(root: Path, sid: str, agent: str, **kwargs: Any) -> dict[str, s
 
 
 def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None, draftdelivery.Candidate | None]:
+    if agent.startswith("ag-"):
+        return None, None
     if agent.startswith("codex-"):
         return _move_editor_draft(root, sid, agent)
     if (pane := _draft_check(root, sid, agent, draft_probe=True)) and _draft_connection(root, sid, agent, pane):
@@ -1212,8 +1239,6 @@ def track_waiting(data_root: Path, reasons: dict[str, str]) -> None:
         log.exception("waiting message reasons not recorded")
 
 
-_last_seen: dict[str, tuple[float, int, bool]] = {}
-
 #: A recipient whose waiting messages failed this many rounds in a row for
 #: the same reason is tried at most once per BACKOFF_SECONDS by the loop.
 #: A success or another reason ends it; a new message is still tried at
@@ -1298,24 +1323,14 @@ def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float
 
 @ultralog.measured("loop", "retry_messages")
 def retry_waiting(data_root: Path) -> int:
-    """One round of the server's loop: each waiting message tried in its
-    terminal. Nothing read past a stat when the ledger has not changed since
-    a round that found nothing waiting."""
+    """Import hook observations before attempting pending terminal deliveries."""
     for sid, automatic in draftdelivery.awaiting_automatic_restore(data_root):
         try:
             with acquire_flock(termlib.delivery_lock(data_root, sid), timeout_s=0):
                 restore_draft(data_root, sid, automatic=automatic)
         except FileSafetyError:
             continue
-    path = msgledger.ledger_path(data_root)
-    try:
-        st = path.stat()
-    except OSError:
-        return 0
-    key = str(path)
-    seen = _last_seen.get(key)
-    if seen is not None and seen[0] == st.st_mtime and seen[1] == st.st_size and not seen[2]:
-        return 0
+    msgledger.reconcile(data_root)
     rows = msgledger.waiting(data_root)
     typed = 0
     reasons: dict[str, str] = {}
@@ -1349,9 +1364,6 @@ def retry_waiting(data_root: Path) -> int:
     for gone in [k for k in _failing if k[0] == str(data_root) and k[1] not in waiting_ids]:
         del _failing[gone]
     track_waiting(data_root, reasons)
-    # Cache the snapshot we inspected. A concurrent arrival after waiting()
-    # must be picked up next round, even when all earlier rows were delivered.
-    _last_seen[key] = (st.st_mtime, st.st_size, len(rows) > typed)
     return typed
 
 

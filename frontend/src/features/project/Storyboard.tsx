@@ -17,7 +17,7 @@ import { DocVersions, type Mention, type Version } from './DocVersions'
 import { Button, IconButton } from '../../components/primitives'
 import { Segmented } from '../../components/Segmented'
 import { PillRow } from '../../components/PillRow'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { t, tn } from '../../i18n/scope/project'
 
 import { rich } from '../../i18n/rich'

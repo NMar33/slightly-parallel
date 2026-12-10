@@ -23,6 +23,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 from .. import keeplib, skilllib
+from ..actors import identity_of
 from ..db import ViewStore
 from ..docs_md import read_detail
 from .deps import create_answer, get_store, not_found, operator_only, written_by_agent
@@ -106,6 +107,7 @@ def skill_draft(item_id: str, body: dict = Body(...), store: ViewStore = Depends
     try:
         skilllib.write_version(
             store, row, str(body.get("skill_md") or ""), body.get("files"),
+            draft_agent=identity_of(body) if by_agent else "",
             how="interpreted" if by_agent else "edited", note=str(body.get("note") or ""),
         )
     except ValueError as exc:

@@ -9,7 +9,8 @@ import { Check, Flag, Trash2, X } from 'lucide-react'
 import { toast } from '../../components/primitives'
 import { Button } from '../../components/primitives/Button'
 import { Modal } from '../../components/Modal'
-import { FIELD, LABEL, PillGroup } from '../promptlib/taskstyle'
+import { FIELD, LABEL } from '../../components/ui'
+import { PillGroup } from '../../components/PillGroup'
 import { useCalendarWriteProject, useCalendarWrites, type EntryInput, type MilestoneInput } from './data'
 import {
   ENTRY_KINDS, KIND_COLOR, KIND_GLYPH, MILESTONE_STATUSES, isDone, shortDate,

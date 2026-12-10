@@ -25,6 +25,7 @@ from .actors import HOUSE_ACTORS as _HOUSE_ACTORS
 from .actors import AGENT_REFUSED, identity_of, refuse_agent
 from .answers import create_answer, not_found
 from .csvio import as_int, read_rows, read_rows_for_write, rewrite_rows
+from .date_utils import now_iso
 from .db import ViewStore
 from .docs_md import build_detail, resolve_under
 from .entities import CREATE_FOLLOWUPS_COLUMN, DONE_MOVE_COLUMN, ENTITIES, is_done
@@ -49,7 +50,7 @@ log = logging.getLogger("sp.tasks")
 _LANE_CREATE = Lock()
 
 
-def _set_archived(store: ViewStore, task_id: str, value: str, actor: str) -> dict:
+def set_archived(store: ViewStore, task_id: str, value: str, actor: str) -> dict:
     ent = ENTITIES["task"]
     csv_path = store.data_root / ent.csv
     hit: list[dict] = []
@@ -83,7 +84,7 @@ def resurface_sweep(store: ViewStore) -> int:
     many came back. Cheap when nothing is due."""
     import datetime as _dt
     today = _dt.date.today().isoformat()
-    now = time.strftime("%Y-%m-%dT%H:%M:%S")
+    now = now_iso()
     moved: list[tuple[str, str, str]] = []
 
     def mutate(rows: list[dict[str, str]]) -> bool:
@@ -157,7 +158,7 @@ def after_status_change(store: ViewStore, rows: list[dict[str, str]], target: di
         ]
         if waiting:
             head = min(waiting, key=_pos)
-            stamp = time.strftime("%Y-%m-%dT%H:%M:%S")
+            stamp = now_iso()
             head["stack_head_at"] = stamp
             event = (str(head.get("id") or ""), "stack", [("stack_head_at", "", stamp)])
             if deferred is not None:
@@ -180,7 +181,7 @@ def after_status_change(store: ViewStore, rows: list[dict[str, str]], target: di
             changes.append(("resurface_on", "", due))
 
 
-def _task_doc(store: ViewStore, md_ref: str, row: dict, task_id: str, *, for_write: bool = False) -> tuple[str, list[Turn]]:
+def task_doc(store: ViewStore, md_ref: str, row: dict, task_id: str, *, for_write: bool = False) -> tuple[str, list[Turn]]:
     """(frontmatter, turns) of a task's document — a fresh frontmatter from
     the row when the file does not exist yet.
 
@@ -213,7 +214,7 @@ def _task_doc(store: ViewStore, md_ref: str, row: dict, task_id: str, *, for_wri
     return build_detail(front, task_id).rstrip("\n"), []
 
 
-def _write_task_doc(store: ViewStore, md_ref: str, frontmatter: str, turns: list[Turn]) -> None:
+def write_task_doc(store: ViewStore, md_ref: str, frontmatter: str, turns: list[Turn]) -> None:
     md_path = resolve_under(store.data_root, md_ref)
     if md_path is None:
         # Callers take the ref from doc_path; this is the last check.
@@ -281,7 +282,7 @@ _AGENT_CREATE_FIELDS = frozenset({
 })
 
 
-def _operator_command(store: ViewStore, agent: str) -> tuple[str, str, str, str]:
+def operator_command(store: ViewStore, agent: str) -> tuple[str, str, str, str]:
     """The latest task command from a recorded operator chat."""
     return _operator_turns(store, agent, refuse_helper=False)[0][:4]
 
@@ -293,7 +294,7 @@ _NO_COMMAND = ("", "", "", "", 0)
 def _operator_turns(store: ViewStore, agent: str, *, look_back: bool = False,
                     refuse_helper: bool = True) -> tuple[_CommandTurn, _CommandTurn | None]:
     """Read the latest turn and the nearest #now before ordinary follow-ups."""
-    from .sessions import _operator_text, first_operator_turn, is_helper, parse_turns, task_command
+    from .sessions import operator_text, first_operator_turn, is_helper, parse_turns, task_command
     from .hookshared import command_text
 
     captured = store.captured_agents(agent) if agent else []
@@ -310,7 +311,7 @@ def _operator_turns(store: ViewStore, agent: str, *, look_back: bool = False,
     for t in reversed(turns):
         if helper is None and t.number < first:
             continue
-        text = _operator_text(t)
+        text = operator_text(t)
         if not text:
             continue
         command, lane, column = task_command(command_text(text))
@@ -344,7 +345,7 @@ def _not_captured(agent: str, status: str) -> tuple[str, str]:
     )
 
 
-def _board_lanes(store: ViewStore, project: str, *, for_write: bool = False) -> dict[str, str]:
+def board_lanes(store: ViewStore, project: str, *, for_write: bool = False) -> dict[str, str]:
     read = read_rows_for_write if for_write else read_rows
     return hookshared.board_lanes(read(store.data_root / ENTITIES["task"].csv), project,
                                   hookshared.saved_board_lanes(store.data_root, project))
@@ -520,13 +521,13 @@ def choose_lane(store: ViewStore, task_id: str, lane: str) -> dict:
     return {"task_id": task_id, "lane": lane}
 
 
-def _lane_for(store: ViewStore, project: str, command: str, named: str) -> str:
+def lane_for(store: ViewStore, project: str, command: str, named: str) -> str:
     """The lane an agent's card lands in. Named in the message's braces: the
     board's, matched without case, else a new lane as typed (note
     nt_258a7ed7 §3: anything that is not a project is a lane); not named:
     #now's own lane from Settings, and #task's none ("unassigned")."""
     if named:
-        for lane in _board_lanes(store, project, for_write=True):
+        for lane in board_lanes(store, project, for_write=True):
             if hookshared.fold_lane(lane) == hookshared.fold_lane(named):
                 return lane
         return named
@@ -578,7 +579,7 @@ def task_braces(store: ViewStore, agent: str, message: str, kind: str = "") -> d
     return hookshared.resolve_braces(
         groups, agent=agent, home=view.home if view else "", members=list(view.members) if view else [],
         codes=sorted(codes), aliases=memberships.alias_map(store, codes=codes),
-        lanes_of=lambda code: _board_lanes(store, code))
+        lanes_of=lambda code: board_lanes(store, code))
 
 
 def _check_level(store: ViewStore, agent: str, body: dict, named: str = "") -> None:
@@ -597,12 +598,12 @@ def _check_level(store: ViewStore, agent: str, body: dict, named: str = "") -> N
         raise HTTPException(status_code=403, detail=LEVEL_ONE.format(agent=agent, home=view.home))
 
 
-#: The braces key where _gate_agent_create says the write is the card of the
+#: The braces key where gate_agent_create says the write is the card of the
 #: #now at that turn (0: it is not).
 NOW_TURN = "now_turn"
 
 
-def _gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, str, int], *,
+def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, str, int], *,
                        now_written: bool = False, enrich_now: bool = False) -> tuple[list[str], dict[str, Any]]:
     """Apply the /task contract to an agent's create and return dropped fields
     and the operator's resolved braces.
@@ -677,7 +678,7 @@ def _gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, 
             ), code="status", field="status")
     body["status"] = status
     project = str(body.get("project") or "")
-    lane = _lane_for(store, project, command, named)
+    lane = lane_for(store, project, command, named)
     kind = ""
     dropped: set[str] = set()
     given: dict[str, str] = {}
@@ -696,7 +697,7 @@ def _gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, 
             why.add("lane and assignee name different lanes", "send one lane name", code="lane", field="lane")
         else:
             key, own = next(iter(given.items()))
-            on_board = _board_lanes(store, project, for_write=True)
+            on_board = board_lanes(store, project, for_write=True)
             exact = next((name for name in on_board if hookshared.fold_lane(name) == hookshared.fold_lane(own)), "")
             if len(own) > 80 or not own.isprintable():
                 why.add("a lane name is at most 80 characters on one line", code="length", field=key)
@@ -947,10 +948,10 @@ def _replay_create(store: ViewStore, row: dict, *, now_message: str = "") -> dic
     store.rebuild_tasks()
     meta = dict(store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,)) or row)
     md_ref = str(meta.get("md_ref") or "")
-    fm, turns = _task_doc(store, md_ref, meta, task_id, for_write=True)
+    fm, turns = task_doc(store, md_ref, meta, task_id, for_write=True)
     if now_message and not turns and md_ref:
         turns = [Turn(1, "", "", now_message)]
-        _write_task_doc(store, md_ref, fm, turns)
+        write_task_doc(store, md_ref, fm, turns)
         store.rebuild_tasks()
     _complete_create_followups(store, meta, task_id)
     return create_answer({"metadata": meta, "description": description_of(turns),
@@ -979,7 +980,7 @@ def _write_task(store: ViewStore, body: dict, text_max: int | None, chosen: bool
     with _LANE_CREATE:
         if request and (prior := _find_create_request(store, request, request_payload)):
             return _replay_create(store, prior)
-        ignored, braces = ([], dict(NO_BRACES)) if chosen else _gate_agent_create(
+        ignored, braces = ([], dict(NO_BRACES)) if chosen else gate_agent_create(
             body, store, said, now_written=bool(bound), enrich_now=enrich_now,
         )
         if operator_braces is not None:
@@ -993,7 +994,7 @@ def _write_task(store: ViewStore, body: dict, text_max: int | None, chosen: bool
                 if not lane:
                     body["lane"] = body["assignee"] = ""
                 else:
-                    kinds = _board_lanes(store, str(body.get("project") or ""), for_write=True)
+                    kinds = board_lanes(store, str(body.get("project") or ""), for_write=True)
                     if any(hookshared.fold_lane(name) == hookshared.fold_lane(lane) and kind == "agent"
                            for name, kind in kinds.items()):
                         body["lane_kind"] = "agent"
@@ -1039,10 +1040,10 @@ def _write_task(store: ViewStore, body: dict, text_max: int | None, chosen: bool
     if lane_promoted:
         promote_lane(store, promotion_project, promotion)
     md_ref = str(meta.get("md_ref") or "")
-    fm, turns = _task_doc(store, md_ref, meta, task_id, for_write=bool(out.get("existing")))
+    fm, turns = task_doc(store, md_ref, meta, task_id, for_write=bool(out.get("existing")))
     if description and not turns and md_ref:
         turns = [Turn(1, "", "", description)]
-        _write_task_doc(store, md_ref, fm, turns)
+        write_task_doc(store, md_ref, fm, turns)
         store.rebuild_tasks()
     _complete_create_followups(store, meta, task_id)
     result = {

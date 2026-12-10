@@ -524,7 +524,7 @@ def test_a_codex_subagent_turn_under_the_parents_session_id_stays_out_of_the_par
     from backend import tasklib
     store = ViewStore(data_root=root)
     store.rebuild()
-    assert tasklib._operator_command(store, parent)[:3] == ("now", "", "todo")
+    assert tasklib.operator_command(store, parent)[:3] == ("now", "", "todo")
     assert store.query("SELECT count(*) AS n FROM now_tags WHERE agent_id = ?", (parent,))[0]["n"] == 2
     assert store.query("SELECT count(*) AS n FROM now_tags WHERE agent_id = ?", (sub,))[0]["n"] == 0
 
@@ -599,12 +599,12 @@ def test_an_agent_in_a_helper_chat_gets_no_command_from_its_prompt(data_root: Pa
     meta_path = data_root / "projects/ALPHA/chats/codex-0000beef/meta.json"
     store = ViewStore(data_root=data_root)
     store.rebuild()
-    assert tasklib._operator_command(store, "codex-0000beef")[0] == "now"
+    assert tasklib.operator_command(store, "codex-0000beef")[0] == "now"
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta.update(helper=True, helper_kind="codex-exec", helper_of="")
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
     store.rebuild()
-    assert tasklib._operator_command(store, "codex-0000beef") == ("", "", "", "")
+    assert tasklib.operator_command(store, "codex-0000beef") == ("", "", "", "")
     assert undolib._turns(store, "codex-0000beef") == []
 
 

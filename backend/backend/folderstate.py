@@ -18,8 +18,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 OPENCODE_PLUGIN = "slightly-parallel.js"
 
 
-HOOK_SCRIPT_RE = re.compile(r'"([^"]*(?:claude-code-capture|cursor-capture)\.py)"')
+HOOK_SCRIPT_RE = re.compile(r'"([^"]*(?:claude-code-capture|cursor-capture|antigravity_capture)\.py)"')
 HOOK_FILES = (
+    Path(".agents") / "hooks.json",
     Path(".claude") / "settings.local.json", Path(".codex") / "hooks.json", Path(".cursor") / "hooks.json",
 )
 
@@ -34,15 +35,19 @@ def missing_hook_scripts(path_raw: str) -> list[str]:
             settings = json.loads((Path(path_raw) / rel).read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        hooks = settings.get("hooks") if isinstance(settings, dict) else None
+        hooks = settings.get("slightly-parallel" if rel.parts[0] == ".agents" else "hooks") if isinstance(settings, dict) else None
         if not isinstance(hooks, dict):
             continue
         for entries in hooks.values():
             for e in entries if isinstance(entries, list) else []:
                 for command in _hook_commands(e):
                     m = HOOK_SCRIPT_RE.search(command)
-                    if m and m.group(1) not in missing and not Path(m.group(1)).is_file():
-                        missing.append(m.group(1))
+                    if m:
+                        script = m.group(1)
+                        if rel.parts[0] in (".cursor", ".agents") and command.startswith("& "):
+                            script = re.sub(r'`([`$“”„])', r'\1', script)
+                        if script not in missing and not Path(script).is_file():
+                            missing.append(script)
     return missing
 
 
@@ -80,7 +85,7 @@ def hooks_file_has(path_raw: str, rel: str, script: str) -> bool:
         data = json.loads((Path(path_raw) / rel).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
-    hooks = data.get("hooks") if isinstance(data, dict) else None
+    hooks = data.get("slightly-parallel" if rel == ".agents/hooks.json" else "hooks") if isinstance(data, dict) else None
     if not isinstance(hooks, dict):
         return False
     return any(script in c for entries in hooks.values() if isinstance(entries, list)
@@ -88,7 +93,7 @@ def hooks_file_has(path_raw: str, rel: str, script: str) -> bool:
 
 
 #: The tools Setup can wire a project to, in the order the page lists them.
-TOOLS = ("claude", "codex", "opencode", "cursor")
+TOOLS = ("claude", "codex", "opencode", "cursor", "antigravity")
 
 
 def tools_wired(path_raw: str, codex_global: bool = False) -> dict[str, bool]:
@@ -98,6 +103,7 @@ def tools_wired(path_raw: str, codex_global: bool = False) -> dict[str, bool]:
         "claude": hooks_installed(path_raw),
         "codex": codex_global or hooks_file_has(path_raw, ".codex/hooks.json", "claude-code-capture.py"),
         "opencode": (Path(path_raw) / ".opencode" / "plugin" / OPENCODE_PLUGIN).is_file(),
+        "antigravity": hooks_file_has(path_raw, ".agents/hooks.json", "antigravity_capture.py"),
         "cursor": hooks_file_has(path_raw, ".cursor/hooks.json", "cursor-capture.py"),
     }
 

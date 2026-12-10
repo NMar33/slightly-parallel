@@ -5,7 +5,7 @@ import { toast } from 'sonner'
 
 import { fail } from '../../lib/getJson'
 import { KeptBook, KeptSection, type BookCtx } from '../kept/Book'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { jump } from '../visions/chapters'
 import { cleanTitle, dateOf, useKept, useSetFields, type Vision } from '../visions/data'
 import { PROBLEMS_GUIDE } from '../visions/guides'

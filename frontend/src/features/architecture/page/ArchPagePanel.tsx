@@ -5,7 +5,7 @@ import { CopyButton } from '../../../components/CopyButton'
 import { Markdown } from '../../../components/Markdown'
 import { ErrorBanner, LoadingSkeleton } from '../../../components/states'
 import { formatStamp } from '../../../utils/dateUtils'
-import { LABEL } from '../../promptlib/taskstyle'
+import { LABEL } from '../../../components/ui'
 import { segments, standingWord, useArchPage, type ArchPage, type Claim, type Facts, type PageSection, type PageVersion } from './data'
 import { locale, t, tn } from '../../../i18n/scope/system'
 

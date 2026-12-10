@@ -5,7 +5,8 @@ import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import type { Limits, UsageSummary } from './data'
-import { LimitsBlock, UsagePage } from './UsagePage'
+import { LimitsBlock } from './LimitsBlock'
+import { UsagePage } from './UsagePage'
 
 const LIMITS: Limits = {
   'claude-code': {
@@ -108,10 +109,19 @@ describe('UsagePage', () => {
     }))
     render(wrap(<UsagePage />, client))
     fireEvent.click(screen.getByText('Subscription prices'))
-    fireEvent.change(await screen.findByLabelText('Subscription account'), { target: { value: 'personal' } })
-    for (const [label, value] of [['Plan name', 'Local'], ['Price for the period', '25'], ['Currency code', 'aud'], ['Effective from', '2026-12-01']]) {
+    const account = await screen.findByLabelText('Subscription account')
+    fireEvent.click(screen.getByText('Save price'))
+    expect(account).toHaveFocus()
+    expect(account).toHaveAccessibleDescription('Fill in this field.')
+    fireEvent.change(account, { target: { value: 'personal' } })
+    for (const [label, value] of [['Plan name', 'Local'], ['Price for the period', '25'], ['Currency code', 'a1'], ['Effective from', '2026-12-01']]) {
       fireEvent.change(screen.getByLabelText(label!), { target: { value } })
     }
+    fireEvent.click(screen.getByText('Save price'))
+    expect(screen.getByLabelText('Currency code')).toHaveFocus()
+    expect(screen.getByRole('alert')).toHaveTextContent('Enter three letters, for example USD.')
+    expect(posts).toEqual([])
+    fireEvent.change(screen.getByLabelText('Currency code'), { target: { value: 'aud' } })
     const refresh = client.refetchQueries({ queryKey: ['usage-subscriptions'] })
     expect(historyReads).toBe(2)
     fireEvent.click(screen.getByText('Save price'))

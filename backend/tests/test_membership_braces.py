@@ -587,7 +587,7 @@ def test_moving_a_card_inherits_only_the_destination_lane_kind(world, actor: str
     assert moved.status_code == 200, moved.text
     metadata = c.get(f"/api/tasks/{task_id}").json()["metadata"]
     assert (metadata["lane"], metadata["lane_kind"]) == ("audio", "agent")
-    assert tasklib._board_lanes(c.app.state.store, MEMBER)["audio"] == "agent"
+    assert tasklib.board_lanes(c.app.state.store, MEMBER)["audio"] == "agent"
 
 
 def test_a_lane_only_brace_cannot_promote_in_another_member_project(world) -> None:
@@ -606,7 +606,7 @@ def test_a_lane_only_brace_cannot_promote_in_another_member_project(world) -> No
     right = c.post("/api/tasks", json={**card, "project": HOME}, headers=VIA)
     assert right.status_code == 201, right.text
     assert "moved from agents" in right.json()["lane_notice"]
-    assert tasklib._board_lanes(c.app.state.store, MEMBER)["audio"] == "agent"
+    assert tasklib.board_lanes(c.app.state.store, MEMBER)["audio"] == "agent"
 
 
 def test_project_question_survives_a_lane_typo_in_the_same_message(world) -> None:
@@ -711,7 +711,7 @@ def test_legacy_blank_card_does_not_turn_a_named_unassigned_lane_into_a_board_la
                    "lane": "Unassigned", "tags": "ag_bug"}, headers=VIA)
     assert named.status_code == 201, named.text
     assert named.json()["metadata"]["lane_kind"] == "agent"
-    assert tasklib._board_lanes(c.app.state.store, HOME)["Unassigned"] == "agent"
+    assert tasklib.board_lanes(c.app.state.store, HOME)["Unassigned"] == "agent"
 
 
 def test_saved_standalone_board_lanes_can_be_edited_before_any_tasks(world) -> None:

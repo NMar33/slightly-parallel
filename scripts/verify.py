@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import errno
 import hashlib
+from http.client import HTTPException
 import json
 import math
 import os
@@ -84,7 +85,10 @@ PYTEST_TRACE_TIMEOUT_S = 300
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "backend"))
+from backend.hookshared import session_key
 from backend import testhub
+sys.path.insert(0, str(REPO / "scripts"))
+import queue_admit
 
 WINDOWS = os.name == "nt"
 def machine_lock_path() -> Path:
@@ -493,6 +497,8 @@ def stale_scopes() -> list[str]:
     leave a whole scope, even setsid children)."""
     out = subprocess.run(["systemctl", "--user", "list-units", "--type=scope", "--all", "--plain", "--no-legend",
                           f"{scope_prefix()}-*"], capture_output=True, text=True, env={**os.environ, "LC_ALL": "C"})
+    if out.returncode:
+        raise RuntimeError(out.stderr.strip() or f"systemctl exited {out.returncode}")
     stale = []
     for line in out.stdout.splitlines():
         unit = line.split()[0] if line.split() else ""
@@ -500,6 +506,17 @@ def stale_scopes() -> list[str]:
         if match and process_started(int(match[1])) != match[2]:
             stale.append(unit)
     return stale
+
+
+def prepare_scopes() -> bool:
+    """Only start a guardian when the user manager can inspect and stop scopes."""
+    try:
+        for unit in stale_scopes():
+            stop_scope(unit)
+    except (OSError, RuntimeError) as error:
+        print(f"Cannot prepare the test scope: {error}", file=sys.stderr, flush=True)
+        return False
+    return True
 
 
 def local_linux() -> bool:
@@ -746,16 +763,18 @@ def queue_turn(ticket: Ticket, deadline: float, entry: Path | None = None, lane:
         time.sleep(YIELD_PAUSE_S)  # out of turn: the lock went back to the queue
 
 
-def hub_call(path: str, body: dict) -> dict | None:
+def hub_call(path: str, body: dict, timeout: float = HUB_TIMEOUT_S) -> dict | None:
     """POST to the machine's test hub; None when it does not answer or
     refuses (a refusal is no slot: the lock decides)."""
+    if path in ("/api/slots/request", "/api/admit"):
+        body = {**body, **hub_identity()}
     request = urllib.request.Request(hub_url() + path, data=json.dumps(body).encode(), method="POST",
                                      headers={"Content-Type": "application/json"})
     try:
-        with urllib.request.urlopen(request, timeout=HUB_TIMEOUT_S) as response:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
             answer = json.loads(response.read())
             return answer if isinstance(answer, dict) else None
-    except (OSError, ValueError):  # refused, timed out, an HTTP error, not JSON
+    except (OSError, ValueError, HTTPException):  # refused, timed out, interrupted, or not JSON
         return None
 
 
@@ -767,6 +786,55 @@ def hub_kind(command: list[str]) -> str:
     if any("e2e" in w or "playwright" in w for w in words):
         return "e2e"
     return "build" if "build" in words else "script"
+
+
+# Identity fields shared with the hub's intercept client (WHO_ENV).
+HUB_WHO_ENV = ("SP_AGENT_ID", "SP_TERMINAL", "VERIFY_OWNER", "CLAUDE_CODE_SESSION_ID",
+               "CODEX_THREAD_ID", "OPENCODE", "OPENCODE_CLIENT")
+HUB_PARENT_LIMIT = 8
+
+
+def hub_identity(proc: Path = Path("/proc")) -> dict:
+    # A test harness may have cleared its environment since exec. Recover
+    # just the identity fields, with current values taking precedence.
+    who = {}
+    try:
+        for item in (proc / "self" / "environ").read_bytes().split(b"\0"):
+            key, _, value = item.partition(b"=")
+            name = os.fsdecode(key)
+            if name in HUB_WHO_ENV and value:
+                who[name] = value.decode("utf-8", "replace")[:200]
+    except OSError:
+        pass
+    who.update({name: os.environ[name][:200] for name in HUB_WHO_ENV if os.environ.get(name)})
+    result: dict[str, Any] = {"who": who}
+    if terminal := who.get("SP_TERMINAL"):
+        result["terminal_id"] = terminal
+    candidates = [who.get("SP_AGENT_ID", "")]
+    for variable, tool, prefix in (("CLAUDE_CODE_SESSION_ID", "claude-code", "cc"),
+                                   ("CODEX_THREAD_ID", "codex", "codex")):
+        if session := who.get(variable):
+            candidates.append(f"{prefix}-{session_key(tool, session)}")
+    for candidate in candidates:
+        if re.fullmatch(r"(?:cc|codex|oc|cursor)-[0-9a-z]{8}", candidate):
+            result["agent_id"] = candidate
+            return result
+    # A process name can identify the chat application but not its session.
+    chain, pid = [], os.getppid()
+    for _ in range(HUB_PARENT_LIMIT):
+        if pid <= 1:
+            break
+        try:
+            stat = (proc / str(pid) / "stat").read_bytes()
+            name, fields = stat.split(b"(", 1)[1].rsplit(b")", 1)
+            parent = int(fields.split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        chain.append([pid, name.decode("utf-8", "replace")])
+        pid = parent
+    if chain:
+        result["chain"] = chain
+    return result
 
 
 def screen_guard(stop: Event, job: dict) -> None:
@@ -795,29 +863,70 @@ def hub_command(command: list[str], timeout: float, priority: str, lane: str, de
     cpus, mib = ((LIGHT_LIMITS_CPUS, LIGHT_LIMITS_MIB) if lane == "light"
                  else (setting("NEED_CPUS", NEED_CPUS), setting("NEED_MIB", NEED_MIB)))
     described = testhub.describe(command)
-    answer = hub_call("/api/slots/request", {
+    req = {
         "cpu": float(cpus), "mem_mib": mib, "minutes": max(0.1, timeout / 60), "kind": hub_kind(command),
         "priority": priority, "pid": os.getpid(), "cwd": os.getcwd(),
-        "command": described["command"][:60], "owner": described["owner"]})
+        "command": described["command"][:60], "owner": described["owner"]}
+    suite = queue_admit.suite(command, REPO)
+    if suite:
+        redirect = suite.allow_redirect and lane != "light"
+        body = {**req, "kind": suite.kind, "cwd": str(suite.cwd), "args": suite.args,
+                "purpose": {"normal": "check", "low": "measure", "publish": "merge"}[priority],
+                "light": lane == "light", "timeout_s": timeout, "allow_redirect": redirect, "reuse": suite.allow_redirect,
+                "in_slot": not redirect}  # older hubs only understand this redirect veto
+        if os.environ.get("TZ"):
+            body["tz"] = os.environ["TZ"]
+        admission = hub_call("/api/admit", body, timeout=queue_admit.ADMIT_TIMEOUT_S) or {}
+        run = admission.get("redirect")
+        if redirect and isinstance(run, str) and re.fullmatch(r"run_\d+", run):
+            print(f"Following test hub run {run}", flush=True)
+            try:
+                code = queue_admit.follow(hub_url(), run, timeout + max(0, deadline - time.monotonic()))
+            except KeyboardInterrupt:
+                return 130
+            if code is not None:
+                return code
+        answer = queue_admit.slot(admission)
+        if answer:
+            code = run_in_slot(command, timeout, priority, lane, deadline, cpus, mib, answer, admission,
+                               bool(suite.kind == "pytest" and suite.allow_redirect))
+            if code is not None:
+                return code
+    answer = hub_call("/api/slots/request", req)
     if not answer or not isinstance(answer.get("id"), str):
         return None
+    return run_in_slot(command, timeout, priority, lane, deadline, cpus, mib, answer, {}, False)
+
+
+def run_in_slot(command: list[str], timeout: float, priority: str, lane: str, deadline: float,
+                cpus: int, mib: int, answer: dict, admission: dict, reuse: bool) -> int | None:
     lease = answer["id"]
     code, beating = 1, Event()
     with testhub.live_entry(command) as entry:
         job = {"job": entry.stem, "lane": lane, "priority": priority, "lease": lease}
-        testhub.log("enqueue", **job, via="hub", need_cpus=cpus, need_mib=mib, **described)
+        if admission:
+            job["admit"] = "wait" if admission.get("wait") else "now"
+        testhub.log("enqueue", **job, via="hub", need_cpus=cpus, need_mib=mib, **testhub.describe(command))
         queued_at = time.monotonic()
         started_at = None
         peak = testhub.PeakWatch(entry)
         try:
-            silent_since = None
+            silent_since = last_reason = None
             while answer.get("state") == "waiting":
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Timed out waiting for the machine test hub")
                 testhub.update(entry, status="queued")
+                reason = str(answer.get("reason") or "")
+                bottleneck = reason.partition(":")[0]
+                if admission and reason and bottleneck != last_reason:
+                    last_reason = bottleneck
+                    print(f"Waiting for the test hub: {reason}", flush=True)
                 time.sleep(HUB_POLL_S)
-                got = hub_call(f"/api/slots/{lease}/heartbeat", {})
+                got = hub_call(f"/api/slots/{lease}/heartbeat", {},
+                               timeout=queue_admit.ADMIT_TIMEOUT_S if admission else HUB_TIMEOUT_S)
                 if got is None:
+                    if admission:
+                        return None
                     silent_since = silent_since or time.monotonic()
                     if time.monotonic() - silent_since > HUB_SILENT_S:
                         print("The machine test hub stopped answering: taking the queue's lock", file=sys.stderr, flush=True)
@@ -825,7 +934,7 @@ def hub_command(command: list[str], timeout: float, priority: str, lane: str, de
                     continue
                 silent_since, answer = None, got
             if answer.get("state") != "granted":
-                print(f"The machine test hub ended the request ({answer.get('state')}): taking the queue's lock",
+                print(f"The machine test hub ended the request ({answer.get('state')}): returning to the queue",
                       file=sys.stderr, flush=True)
                 return None
             started_at = time.monotonic()
@@ -845,17 +954,20 @@ def hub_command(command: list[str], timeout: float, priority: str, lane: str, de
             # The memory check inside the scope: this job's need and the
             # screen's 2 GiB, not the heavy lane's 10 GiB (the hub admitted it).
             floor = mib + SCREEN_MIB
-            env.update(VERIFY_HUB_SLOT=str(os.getpid()), VERIFY_HUB_ENTRY=str(entry),
+            slot_marker = (answer.get("env") or {}).get("VERIFY_HUB_SLOT") if admission else None
+            env.update(VERIFY_HUB_SLOT=str(slot_marker or os.getpid()), VERIFY_HUB_ENTRY=str(entry),
                        VERIFY_ADMIT_DEADLINE=str(deadline), VERIFY_SCOPE_NAME=scope_name(),
                        VERIFY_LANE_RUN="slot", VERIFY_FLOOR_MIB=str(floor),
                        VERIFY_SLOT_CPUS=str(cpus), VERIFY_SLOT_MIB=str(mib))
-            for unit in stale_scopes():
-                stop_scope(unit)
-            launch = scoped_command([shutil.which(command[0]) or command[0], *command[1:]], timeout, "slot",
-                                    ResourceLimits(cpus, mib, 0, setting("TASKS", 1024)))
+            if not prepare_scopes():
+                return code
             testhub.update(entry, status="starting")
-            with open(os.devnull, "rb") as nothing, peak:  # the guardian's lock: the lease is the slot
-                code = guarded_run(nothing.fileno(), entry, env, launch, timeout)
+            with queue_admit.reuse_command(command, env, admission, reuse) as (argv, results):
+                launch = scoped_command([shutil.which(argv[0]) or argv[0], *argv[1:]], timeout, "slot",
+                                        ResourceLimits(cpus, mib, 0, setting("TASKS", 1024)))
+                with open(os.devnull, "rb") as nothing, peak:
+                    code = guarded_run(nothing.fileno(), entry, env, launch, timeout)
+                code = queue_admit.reuse_exit(code, results)
             return code
         except TimeoutError as error:
             print(error, file=sys.stderr)
@@ -873,7 +985,7 @@ def hub_command(command: list[str], timeout: float, priority: str, lane: str, de
                 testhub.log("end", **job, exit=code, wait_s=round((started_at or ended) - queued_at, 1),
                             run_s=round(ended - started_at, 1) if started_at else None, peak_bytes=peak.peak)
             else:
-                testhub.log("end", **job, exit=None, handed_to="lock")
+                testhub.log("end", **job, exit=None, handed_to="queue" if admission else "lock")
 
 
 # How far up the process tree a nested queue call looks for its queued job.
@@ -986,8 +1098,8 @@ def queue_command(command: list[str], timeout: float = QUEUE_TIMEOUT_S, priority
                 env = queued_env(command, timeout)
                 env["VERIFY_HUB_SLOT"] = str(os.getpid())
                 if scoped:
-                    for unit in stale_scopes():
-                        stop_scope(unit)
+                    if not prepare_scopes():
+                        return code
                     wait_for_memory(deadline, entry, floor)
                     env["VERIFY_HUB_ENTRY"] = str(entry)
                     env["VERIFY_ADMIT_DEADLINE"] = str(deadline)

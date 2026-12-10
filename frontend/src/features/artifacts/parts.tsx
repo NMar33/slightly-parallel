@@ -6,7 +6,7 @@ import { Confirm } from '../../components/Confirm'
 import { CopyButton } from '../../components/CopyButton'
 import { Markdown } from '../../components/Markdown'
 import { Button } from '../../components/primitives'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { stamp } from '../visions/time'
 import {
   type Artifact, type Preview, type TablePreview, type TreeEntry,

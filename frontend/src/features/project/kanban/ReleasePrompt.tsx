@@ -8,7 +8,7 @@ import { Modal } from '../../../components/Modal'
 import { OPERATOR_ACTOR } from '../types'
 import { type TaskRow } from './model'
 import { copyText, writeClipboard } from '../../../lib/useCopy'
-import { LABEL } from '../../promptlib/taskstyle'
+import { LABEL } from '../../../components/ui'
 import {
   PARTS, PART_HINT, PART_LABEL, RELEASE_TYPES, ago, cancelRequest, createRequest, deletePreset, listRequests,
   loadPresets, readChoices, readFocusDraft, requestBody, requestPrompt, savePreset, writeChoices, writeFocusDraft,
@@ -270,7 +270,7 @@ function PartField({
         <Confirm text={t('Remove the preset "{name}".', { name: removing.name })} action={t('Remove')} busy={busy}
           onYes={() => void remove(removing)} onNo={() => setRemoving(null)} />
       )}
-      <div className="flex items-center gap-4 overflow-x-auto pb-2" role="group" aria-label={`${PART_LABEL[part]} presets`}>
+      <div className="flex items-center gap-4 overflow-x-auto pb-2" role="group" aria-label={t("{part} presets", { part: PART_LABEL[part] })}>
         {presets.map((p) => {
           const on = p.id === picked
           const locked = builtin.includes(p.id)
@@ -291,7 +291,7 @@ function PartField({
                 <button
                   type="button"
                   onClick={() => setRemoving(p)}
-                  aria-label={`Remove preset ${p.name}`}
+                  aria-label={t("Remove preset {name}", { name: p.name })}
                   className="w-14 h-20 inline-flex items-center justify-center text-tertiary opacity-0 group-hover/preset:opacity-100 hover:text-error"
                 >
                   <X size={10} aria-hidden />
@@ -309,7 +309,7 @@ function PartField({
               onKeyDown={(e) => { if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); setNaming(null) } }}
               placeholder={t('name…')}
               maxLength={60}
-              aria-label={`Name for the new ${PART_LABEL[part]} preset`}
+              aria-label={t("Name for the new {part} preset", { part: PART_LABEL[part] })}
               className="h-20 w-[140px] px-6 rounded-input border border-brand bg-elevated text-11 font-mono text-primary"
             />
             <Button type="submit" variant="link" size="bare" className="text-11 font-mono">{t('save')}</Button>

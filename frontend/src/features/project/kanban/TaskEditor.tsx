@@ -2,7 +2,8 @@ import { ProjectFolder } from '../../../lib/paths'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { BOARD_KEY, BOARD_TASKS_KEY } from './boardData'
-import { askToTrack, useWork } from '../../../lib/timer'
+import { useWork } from '../../../lib/timer'
+import { TaskTimerReminder } from '../../time/SmartTimer'
 import { toast } from '../../../components/primitives'
 import { Confirm } from '../../../components/Confirm'
 import { SendBack, UnsentReturnMessages, reviewKey } from './SendBack'
@@ -11,9 +12,9 @@ import { DoneInChat } from './DoneInChat'
 import { EvidencePanel } from './EvidencePanel'
 import { EasyTaskControls } from './EasyTaskControls'
 import { OPERATOR_ACTOR, nowStamp } from '../types'
-import { ApiError, fail, getJson, postJson } from '../../../lib/getJson'
+import { ApiError, fail, postJson } from '../../../lib/getJson'
 import { projectCodes } from '../../../lib/projectCodes'
-import type { TaskAnswer } from '../../tasks/data'
+import { fetchTaskDetail } from '../../tasks/data'
 import { type Turn, replaceLast } from '../../tasks/turns'
 import {
   MODAL_DESC_PX,
@@ -115,11 +116,6 @@ export function TaskAddModal({
   // An open task is what you are working on; opening one with no timer
   // running may ask whether to track it (the smart timer).
   useWork('task', existingTask ? { project: workProject, taskId: existingTask.id } : null)
-  useEffect(() => {
-    if (existingTask) askToTrack({ project: workProject, taskId: existingTask.id, title: existingTask.title ?? '' })
-    // Asked once per task opened, even when the project or the row changes.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [existingTask?.id])
   // The steps typed after the first one: a stack, created in one go and
   // sharing everything set above — sprint, assignee, tags, priority.
   const [thenSteps, setThenSteps] = useState<string[]>([])
@@ -216,7 +212,7 @@ export function TaskAddModal({
     if (!isEdit || bodyLoaded || !existingTask?.id) return
     // Read once into the box (it is then the operator's text), not a live query.
     const stop = new AbortController()
-    getJson<TaskAnswer>(`/api/tasks/${encodeURIComponent(existingTask.id)}`, stop.signal)
+    fetchTaskDetail(existingTask.id, stop.signal)
       .then((d) => {
         if (stop.signal.aborted || !d) return
         const ts: Turn[] = Array.isArray(d.turns) ? d.turns : []
@@ -229,7 +225,7 @@ export function TaskAddModal({
       .catch(() => {
         // The body stays unloaded: a save then leaves the stored text alone.
         if (stop.signal.aborted) return
-        setReadErr('The description could not be read. Saving keeps it as it is.')
+        setReadErr(t('The description could not be read. Saving keeps it as it is.'))
       })
     return () => stop.abort()
   }, [isEdit, bodyLoaded, existingTask?.id])
@@ -497,6 +493,8 @@ export function TaskAddModal({
           tuning={tuning} setTuning={setTuning} onClose={close} />
 
         {tuning && <WindowPrefs prefs={prefs} applyPrefs={applyPrefs} />}
+        {existingTask && <TaskTimerReminder key={`timer-${existingTask.id}`}
+          task={{ project: workProject, taskId: existingTask.id, title: existingTask.title ?? '' }} />}
 
         {/* Status picker chips */}
         <StatusRow status={status} setStatus={setStatus}

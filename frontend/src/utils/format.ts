@@ -45,7 +45,7 @@ export function hm(min: number): string {
 
 /** Minutes on a clock: `45m`, `1h 05m` — never fractional hours. `empty` for none. */
 export function hMin(min: number, empty = '—'): string {
-  if (!min || min <= 0) return empty
+  if (!min || min <= 0) return empty === '0m' ? t('{n}m', { n: 0 }) : empty
   // Rounded to a whole minute first: split and then rounded, 59.6 read "60m"
   // and 119.7 read "1h 60m".
   const whole = Math.round(min)
@@ -64,9 +64,6 @@ export function duration(seconds: number): string {
   if (h < 48) return rest ? t('{h} h {m} min', { h, m: rest }) : t('{n} h', { n: h })
   return t('{n} days', { n: Math.round(h / 24) })
 }
-
-/** A count with its noun: `1 task`, `3 tasks`. */
-export const plural = (n: number, noun: string): string => `${n} ${noun}${n === 1 ? '' : 's'}`
 
 /**
  * How long ago, from the milliseconds gone by: `just now`, `12m ago`,

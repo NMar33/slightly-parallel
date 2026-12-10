@@ -13,13 +13,14 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Res
 
 from .. import easychat, easylib, hookshared, limits, mcp_args, taskretry, taskreview, thinklib, titlelib
 from ..csvio import read_rows_for_write, rewrite_rows
+from ..date_utils import now_iso
 from ..db import ViewStore
 from ..docs_md import resolve_under
 from ..entities import (
     DONE_MOVE_COLUMN, DONE_STATUSES, DOC_ITEM_COLUMNS, ENTITIES, TASK_EVENT_COLUMNS, TASK_LINK_COLUMNS,
     TASK_NOTE_COLUMNS, is_done,
 )
-from ..project_admin import TRASH_DIR, _archive_file, _split_rows, _stamp
+from ..project_admin import TRASH_DIR, archive_file, split_rows, trash_stamp
 from ..turns import (
     append_turn, description_of, replace_turn, turn_ref,
 )
@@ -34,8 +35,8 @@ from ..vocab import enum_problems
 # What a task's status, archive and comeback date set off — whoever moves it:
 # the board, an agent, #done, #undo (tasklib.py; the libraries call it there).
 from ..tasklib import (  # noqa: F401
-    AGENT_TAGS, AGENT_TAGS_MAX, AGENT_TITLE_MAX, agent_tags, DESCRIPTION_MAX, TASK_STATUSES, TITLE_MAX, _board_lanes,
-    _gate_agent_create, _lane_for, _operator_command, _set_archived, _task_doc, _write_task_doc,
+    AGENT_TAGS, AGENT_TAGS_MAX, AGENT_TITLE_MAX, agent_tags, DESCRIPTION_MAX, TASK_STATUSES, TITLE_MAX, board_lanes,
+    gate_agent_create, lane_for, operator_command, set_archived, task_doc, write_task_doc,
     after_status_change, choose_lane, create_task, promote_lane, save_board_lane,
     require_current_projects, resurface_sweep, OWN_CARD_FIELDS, own_card_refusal, RESURFACE_EVERY_MAX, refresh_lane_kind,
 )
@@ -407,7 +408,7 @@ def _update_task(
             accepted_at = taskretry.now_ns()
             md_ref, path = doc_path(store, ent, target, task_id)
             if path.is_file():
-                saved_doc = _task_doc(store, md_ref, target, task_id, for_write=True)
+                saved_doc = task_doc(store, md_ref, target, task_id, for_write=True)
                 stored = next((line[len(_COMMENT_RECEIPTS):] for line in saved_doc[0].split("\n")
                                if line.startswith(_COMMENT_RECEIPTS)), "")
                 receipts = taskretry.recent(stored, accepted_at, keep_prefix=_KEYED_COMMENT)
@@ -494,7 +495,7 @@ def _update_task(
             md_ref, _ = doc_path(store, ent, target, task_id)
             doc_minted = md_ref != str(target.get("md_ref") or "")
             target["md_ref"] = md_ref
-            fm, turns = saved_doc if saved_doc is not None else _task_doc(store, md_ref, target, task_id, for_write=True)
+            fm, turns = saved_doc if saved_doc is not None else task_doc(store, md_ref, target, task_id, for_write=True)
             try:
                 if edit_description:
                     new_text = str(body.get("description") or "")
@@ -554,7 +555,7 @@ def _update_task(
 
     def write_doc() -> None:
         for md_ref, fm, turns in doc_write:
-            _write_task_doc(store, md_ref, fm, turns)
+            write_task_doc(store, md_ref, fm, turns)
 
     rewrite_rows(csv_path, ent.columns, mutate, then=write_doc)
 
@@ -750,13 +751,13 @@ def tasks_add_turn(
     # under: two turns at once each read the document, and the second write
     # dropped the first one's turn.
     with acquire_flock(lock_path(store.data_root / ENTITIES["task"].csv)):
-        fm, turns = _task_doc(store, md_ref, row, task_id, for_write=True)
+        fm, turns = task_doc(store, md_ref, row, task_id, for_write=True)
         before = len(turns)
         try:
             turns = append_turn(turns, text, date, stamp)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
-        _write_task_doc(store, md_ref, fm, turns)
+        write_task_doc(store, md_ref, fm, turns)
 
     # Who wrote it, read the one way (deps.identity_of): an agent's write
     # names itself in agent_id, and was logged as the operator's.
@@ -812,12 +813,12 @@ def tasks_events(
 def tasks_archive(task_id: str, body: dict = Body(default={}), store: ViewStore = Depends(get_store)) -> dict:
     """Hide the task from the board, keep everything; reversible."""
     thinklib.refusal(store, task_id, identity_of(body), "archiving it")
-    return _set_archived(store, task_id, time.strftime("%Y-%m-%dT%H:%M:%S"), identity_of(body) or _DEFAULT_ACTOR)
+    return set_archived(store, task_id, now_iso(), identity_of(body) or _DEFAULT_ACTOR)
 
 
 @router.post("/api/tasks/{task_id}/restore")
 def tasks_restore(task_id: str, body: dict = Body(default={}), store: ViewStore = Depends(get_store)) -> dict:
-    return _set_archived(store, task_id, "", identity_of(body) or _DEFAULT_ACTOR)
+    return set_archived(store, task_id, "", identity_of(body) or _DEFAULT_ACTOR)
 
 
 @router.post("/api/tasks/{task_id}/delete")
@@ -830,17 +831,17 @@ def tasks_delete(task_id: str, store: ViewStore = Depends(get_store)) -> dict:
     if row is None:
         raise not_found("task", task_id)
     root = store.data_root
-    trash = root / TRASH_DIR / "tasks" / f"{task_id}-{_stamp()}"
+    trash = root / TRASH_DIR / "tasks" / f"{task_id}-{trash_stamp()}"
     trash.mkdir(parents=True, exist_ok=True)
     moved: dict[str, int] = {}
-    moved["task"] = _split_rows(root, trash, ent.csv, ent.columns, lambda r: r.get("id") == task_id)
-    if row.get("md_ref") and _archive_file(root, trash, str(row["md_ref"])):
+    moved["task"] = split_rows(root, trash, ent.csv, ent.columns, lambda r: r.get("id") == task_id)
+    if row.get("md_ref") and archive_file(root, trash, str(row["md_ref"])):
         moved["detail_doc"] = 1
-    moved["events"] = _split_rows(root, trash, "task_events.csv", TASK_EVENT_COLUMNS, lambda r: r.get("task_id") == task_id)
-    moved["links"] = _split_rows(root, trash, "task_links.csv", TASK_LINK_COLUMNS,
+    moved["events"] = split_rows(root, trash, "task_events.csv", TASK_EVENT_COLUMNS, lambda r: r.get("task_id") == task_id)
+    moved["links"] = split_rows(root, trash, "task_links.csv", TASK_LINK_COLUMNS,
                                  lambda r: task_id in (r.get("from_id"), r.get("to_id")))
     note_ids: set[str] = set()
-    moved["notes"] = _split_rows(root, trash, "task_notes.csv", TASK_NOTE_COLUMNS,
+    moved["notes"] = split_rows(root, trash, "task_notes.csv", TASK_NOTE_COLUMNS,
                                  lambda r: r.get("task_id") == task_id,
                                  lambda r: note_ids.add(str(r.get("id") or "")))
     items_csv = root / "doc_items.csv"
@@ -934,7 +935,7 @@ def tasks_detail(
     row = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
     if row is None:
         raise not_found("task", task_id)
-    _fm, turns = _task_doc(store, str(row.get("md_ref") or ""), row, task_id)
+    _fm, turns = task_doc(store, str(row.get("md_ref") or ""), row, task_id)
     return json_response({
         "metadata": row,
         "description": description_of(turns),

@@ -93,7 +93,8 @@ def test_a_chat_of_ordinary_text_parses_as_it_always_did(tmp_path: Path) -> None
     chat.write_text(text, encoding="utf-8")
     turns, total = sessions.parse_chat(chat)
     assert [(t.number, t.line, t.user_summary, t.agent_summary) for t in turns] == _old_line_count_and_turns(text)
-    assert total == len(text.splitlines()) == sum(1 for _ in chat.open(encoding="utf-8"))
+    with chat.open(encoding="utf-8") as saved:
+        assert total == len(text.splitlines()) == sum(1 for _ in saved)
     assert sessions.parse_turns(chat) == turns
 
 
@@ -180,7 +181,8 @@ def test_a_restore_that_fails_in_the_swap_puts_everything_back(roots, monkeypatc
     monkeypatch.setattr(Path, "rename", rename)
     with pytest.raises(backup.BackupError, match="as it was before"):
         backup.restore(dest, archive.name, data)
-    assert _tree(data) == before                       # not emptied, not half of each
+    # Keep the lock files: writers may already be waiting on those inodes.
+    assert _tree(data) == before | {"new.csv.lock": "", "tasks.csv.lock": ""}
     assert any(p.name.startswith("sp-restore-") for p in dest.iterdir())   # the restored copy is kept
 
     monkeypatch.setattr(Path, "rename", real_rename)

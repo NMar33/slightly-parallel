@@ -20,7 +20,8 @@ import { PageHeader } from '../../components/PageHeader'
 import { Button, Input } from '../../components/primitives'
 import { ErrorBanner, LoadingSkeleton } from '../../components/states'
 import { useHashState } from '../../hooks/useHashState'
-import { LABEL, PillGroup } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
+import { PillGroup } from '../../components/PillGroup'
 import { PageTourLink } from '../tour/PageTourLink'
 import {
   Changes, DOT, Words, anchor, chaptersOf, dropOnChapter, jump, landOn, matches, members, shortDate, useActiveSection,
@@ -197,7 +198,7 @@ export function KeptBook({
       </div>
 
       {drawing && <LoadingSkeleton variant="card" count={3} />}
-      {!!error && <ErrorBanner title={`Could not read ${kind}s`} hideDismiss />}
+      {!!error && <ErrorBanner title={t("Could not read {kind}s", { kind })} hideDismiss />}
       {!drawing && !error && (inProject ? shown.length === 0 && !q : pool.length === 0) && <p className="text-13 text-secondary">{empty}</p>}
       {!drawing && (inProject ? q !== '' : pool.length > 0) && shown.length === 0 && <p className="text-12 font-mono text-tertiary">{t('Nothing matches.')}</p>}
 

@@ -214,7 +214,10 @@ function useInsights() {
   return useQuery({ queryKey: ['usage', 'insights'], queryFn: ({ signal }) => getJson<{ items: Insight[]; hidden: number }>('/api/usage/insights', signal) })
 }
 
-function Card({ i, onPin, onHide }: { i: Insight; onPin: () => void; onHide: () => void }) {
+/** Follows a message's link where the router cannot (the terminal window): the page by its path. */
+type OnLink = (to: string) => void
+
+function Card({ i, onPin, onHide, onLink }: { i: Insight; onPin: () => void; onHide: () => void; onLink?: OnLink }) {
   const [open, setOpen] = useState(false)
   const s = said(i)
   return (
@@ -236,14 +239,16 @@ function Card({ i, onPin, onHide }: { i: Insight; onPin: () => void; onHide: () 
         <div className="px-14 pb-12 flex flex-col gap-6 text-13">
           <p className="text-primary max-w-[72ch]">{s.detail}</p>
           {s.action && <p className="text-primary font-medium max-w-[72ch]">{s.action}</p>}
-          {s.link && <Link to={s.link.to} className="text-12 text-brand hover:underline">{s.link.text}</Link>}
+          {s.link && (onLink
+            ? <button type="button" className="self-start text-12 text-brand hover:underline" onClick={() => onLink(s.link!.to)}>{s.link.text}</button>
+            : <Link to={s.link.to} className="text-12 text-brand hover:underline">{s.link.text}</Link>)}
         </div>
       )}
     </li>
   )
 }
 
-function Feed() {
+function Feed({ onLink }: { onLink?: OnLink }) {
   const q = useInsights()
   const qc = useQueryClient()
   const done = () => void qc.invalidateQueries({ queryKey: ['usage', 'insights'] })
@@ -263,13 +268,13 @@ function Feed() {
       {q.isError && <p className="text-12 text-secondary">{t('The feed could not be read.')}</p>}
       {q.data && items.length === 0 && <p className="text-12 text-secondary">{t('There are no messages. A new one comes once a day.')}</p>}
       <ul className="flex flex-col gap-8">
-        {items.map((i) => <Card key={i.id} i={i} onPin={() => pin.mutate(i)} onHide={() => hide.mutate(i)} />)}
+        {items.map((i) => <Card key={i.id} i={i} onPin={() => pin.mutate(i)} onHide={() => hide.mutate(i)} onLink={onLink} />)}
       </ul>
     </div>
   )
 }
 
-export function LimitsAnalysis({ a, range }: { a: UsageAnalysis; range: string }) {
+export function LimitsAnalysis({ a, range, onLink }: { a: UsageAnalysis; range: string; onLink?: OnLink }) {
   return (
     <section aria-label={t('What used the limit')} className="flex flex-col gap-14 border-t border-border-subtle pt-16" data-testid="usage-analysis">
       <BlockLabel>{t('What used the limit')}</BlockLabel>
@@ -279,7 +284,7 @@ export function LimitsAnalysis({ a, range }: { a: UsageAnalysis; range: string }
         <Models a={a} />
         <Prices a={a} />
       </div>
-      <Feed />
+      <Feed onLink={onLink} />
     </section>
   )
 }

@@ -5,7 +5,7 @@ import { Confirm } from '../../components/Confirm'
 import { PillGroup } from '../../components/PillGroup'
 import { api, qk } from '../../lib/api'
 import { getJson, postJson } from '../../lib/getJson'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 
 import { t } from '../../i18n/scope/views'
 

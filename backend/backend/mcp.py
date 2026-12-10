@@ -601,7 +601,8 @@ class Translator:
         # The processes above this server: two chats in one folder are told
         # apart by the tool process each one's hook and MCP server share.
         pids = ",".join(str(p) for p in ancestors())
-        return self.api.get(f"/api/whoami?cwd={q}" + (f"&pids={pids}" if pids else ""))
+        tool = "&tool=antigravity" if os.environ.get("SP_MCP_TOOL") == "antigravity" else ""
+        return self.api.get(f"/api/whoami?cwd={q}{tool}" + (f"&pids={pids}" if pids else ""))
 
     def _approval_identity(self) -> dict[str, str]:
         who = self.identity()
@@ -1417,7 +1418,7 @@ class Translator:
              }},
             {"name": "skill_draft",
              "description": (
-                 "Write SKILL.md (and the files beside it) for a kept #skill: "
+                 "Write SKILL.md (and the files beside it) for this session’s captured #skill while it is an unedited draft: "
                  "the steps as they were done in this session. Leave `files` "
                  "out to keep the ones the skill has; send {} to remove them. "
                  "The answer lists `checks` — fix every error and post again."),

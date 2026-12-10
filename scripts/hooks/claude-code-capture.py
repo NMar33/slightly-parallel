@@ -47,7 +47,7 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from capture import (TurnCapture, _turntimes, format_signals, msgs, record_failure, shared,  # noqa: E402
+from capture import (TurnCapture, _turntimes, describe_stop, format_signals, msgs, record_failure, shared,  # noqa: E402
                      terminal_types, usage_only)
 
 
@@ -891,8 +891,15 @@ def main() -> int:
             text = given or seg.text
             # What this build hands us on Stop — keys only, never values — so
             # a gap can be diagnosed from meta.json instead of guessed at.
-            cap.note_stop(sorted(str(k) for k in payload), found_text=bool(text),
-                          transcript=(transcript_path, seg.end) if transcript_path and kept else None)
+            keys = sorted(str(k) for k in payload)
+            observation = None
+            if args.tool == "claude-code" and not transcript_path and text.strip():
+                # A direct Claude answer has no transcript cursor to advance.
+                # Publish its diagnostics with the confirmed Markdown boundary.
+                observation = describe_stop(keys, True)
+            else:
+                cap.note_stop(keys, found_text=bool(text),
+                              transcript=(transcript_path, seg.end) if transcript_path and kept else None)
             cap.record_skills(seg.skills)
             helper_paths = helpers.touched if helpers else []
             ping = cap.complete_turn(text, close_if_missing=True, transcript=transcript_path or None,
@@ -903,7 +910,7 @@ def main() -> int:
                               committed=seg.committed if transcript_path else None,
                               codex_turn_id=str(payload.get("turn_id") or "") if args.tool == "codex" else None,
                               commit_calls=seg.calls.finish(shared.local_iso(datetime.now().astimezone().isoformat()))
-                              if transcript_path else None)
+                              if transcript_path else None, stop_observation=observation)
             if not ping:
                 cap.note_chat_title(seg.title)
             response = {}
@@ -940,7 +947,7 @@ def main() -> int:
                 incoming = ""
                 if not ping and not (cc and msgs.stop_waiting(args.data_root, agent)
                                      and terminal_types(args.data_root, agent, cap.meta_path)):
-                    incoming = msgs.stop_notice(args.data_root, agent, opening=cc)
+                    incoming = msgs.stop_notice(args.data_root, agent, opening=cc, folder=cap.folder)
                 reasons = [incoming] if incoming else []
                 # A Codex incoming wake must remain the exact prompt marker.
                 # Its next prompt can carry any outgoing reminders instead.

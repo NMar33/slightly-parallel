@@ -19,10 +19,12 @@ import importlib.util
 import json
 import os
 import shutil
+import subprocess
 import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -273,7 +275,9 @@ def test_the_move_happy_path_then_the_delete(op: TestClient, root: Path) -> None
     assert ("close the agent first; if it is started again from the old folder, "
             "it starts a new chat folder there") in got["effects"]
     dst = chatstore.folder(root, "BETA", A)
-    assert {k: v for k, v in tree(dst).items() if k != "meta.json"} == before
+    assert {k: v for k, v in tree(dst).items() if k not in {"meta.json", chatmove.MOVE_RECEIPT}} == before
+    receipt = json.loads((dst / chatmove.MOVE_RECEIPT).read_text(encoding="utf-8"))
+    assert receipt["move_id"] == got["row"]["id"]
     meta = json.loads((dst / "meta.json").read_text(encoding="utf-8"))
     assert meta == {**meta_before, "project": "BETA"}
     assert not src.exists()
@@ -417,6 +421,108 @@ def test_a_crash_between_the_trash_and_the_moved_row(op: TestClient, root: Path,
     assert m.skips == {"join_origin": 1}
 
 
+@pytest.mark.parametrize("boundary", ["after-copy", "after-copy-change", "before-row", "after-row"])
+def test_repeating_a_move_after_the_original_went_to_trash_writes_one_move_row(op, root, tmp_path, boundary):
+    post(op, A, op="join", project="BETA")
+    ready = tmp_path / "before-move-row"
+    interrupted = """
+import sys
+from pathlib import Path
+from backend import chatmove, memberships
+
+root, agent, ready, boundary = sys.argv[1:]
+write = memberships.write
+rename = Path.rename
+
+
+def pause():
+    Path(ready).touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted move was released")
+
+
+def stop_after_copy(source, target):
+    result = rename(source, target)
+    if boundary.startswith("after-copy") and Path(target).parent.parent.name == "BETA":
+        pause()
+    return result
+
+
+def stop_before_row(root, agent, op, *args, **kwargs):
+    if op == "moved":
+        if boundary == "after-row":
+            write(root, agent, op, *args, **kwargs)
+        pause()
+    return write(root, agent, op, *args, **kwargs)
+
+
+memberships.write = stop_before_row
+Path.rename = stop_after_copy
+chatmove.move(root, agent, "BETA")
+"""
+    command = [sys.executable, "-c", interrupted, str(root), A, str(ready), boundary]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1],
+                          stdin=subprocess.PIPE) as mover:
+        try:
+            deadline = time.monotonic() + 15
+            while mover.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and mover.poll() is None
+            assert chatstore.folder(root, "ALPHA", A).exists() == boundary.startswith("after-copy")
+        finally:
+            mover.kill()
+            mover.communicate(timeout=10)
+
+    if boundary == "after-copy-change":
+        original = chatstore.folder(root, "ALPHA", A) / "chat.md"
+        draft = chatstore.folder(root, "BETA", A) / "chat.md"
+        previous = draft.read_bytes()
+        changed = original.read_bytes() + b"\nChanged after the interrupted copy.\n"
+        original.write_bytes(changed)
+        with pytest.raises(chatmove.MoveRefused, match="original is newer"):
+            chatmove.move(root, A, "BETA")
+        assert original.read_bytes() == changed and draft.read_bytes() == previous
+        return
+
+    from backend import backup, trash_retention
+    if not boundary.startswith("after-copy"):
+        trash = next(path for path in (root / ".trash").glob(f"move-{A}-*") if path.is_dir())
+        trash_retention.prune(root, now=datetime.now() + timedelta(days=90), days=1, floor=0)
+        assert trash.is_dir()
+        with pytest.raises(backup.BackupError, match="chat move is unfinished"):
+            backup.create(root, tmp_path / "archives", kind="manual")
+    report = chatmove.move(root, A, "BETA")
+    assert report["from"] == "ALPHA" and report["to"] == "BETA"
+    assert Path(report["trash"]).is_dir() and Path(report["folder"]).is_dir()
+    rows, _ = memberships.read_ledger(root)
+    assert [r["project"] for r in rows if r["agent_id"] == A and r["op"] == "moved"] == ["BETA"]
+    assert chatmove.move(root, A, "BETA") == report
+    if boundary == "after-row":
+        trash_retention.prune(root, now=datetime.now() + timedelta(days=90), days=1, floor=0)
+        assert not Path(report["trash"]).exists()
+        assert chatmove.move(root, A, "BETA") == {**report, "trash_available": False}
+
+
+def test_a_completed_chat_move_keeps_its_receipts_out_of_the_backup(op, root, tmp_path):
+    import tarfile
+
+    from backend import backup
+    post(op, A, op="join", project="BETA")
+    result = chatmove.move(root, A, "BETA")
+    private = Path(result["folder"]) / chatmove.MOVE_RECEIPT
+    assert private.is_file()
+    private.with_name(f".{private.name}.synthetic.tmp").write_text("local staging", encoding="utf-8")
+    pending = chatmove._move_request(root, A)
+    pending.with_name(f".{pending.name}.synthetic.tmp").write_text("local staging", encoding="utf-8")
+
+    archive = backup.create(root, tmp_path / "archives", kind="manual")
+    assert archive.path is not None
+    with tarfile.open(archive.path) as bundle:
+        names = bundle.getnames()
+    assert any(name.endswith("/chat.md") for name in names)
+    assert all(chatmove.MOVE_RECEIPT not in name and "/write_requests/chat_move" not in name for name in names)
+
+
 def _load_capture():
     hooks = Path(__file__).resolve().parents[2] / "scripts" / "hooks"
     spec = importlib.util.spec_from_file_location("sp_capture_for_move", hooks / "capture.py")
@@ -427,30 +533,44 @@ def _load_capture():
     return mod
 
 
-def test_a_hook_writing_during_the_copy_refuses_the_move(root: Path, monkeypatch) -> None:
-    """The real TurnCapture, one instance alive across the copy: it writes a
-    turn while the move holds the chat's locks (the hook goes ahead without
-    them after its timeout). The move is refused at its second look, the
-    original holds every turn, no copy is left behind."""
+def test_a_hook_cannot_write_while_the_move_holds_its_lock(root: Path, monkeypatch) -> None:
     capture = _load_capture()
     memberships.write(root, A, "join", "BETA")
     tc = capture.TurnCapture(root, "ALPHA", A)
-    src = chatstore.folder(root, "ALPHA", A)
     real_copy = shutil.copytree
-    wrote: dict[str, object] = {}
 
     def copy_then_hook(a, b, **kw):
         out = real_copy(a, b, **kw)
-        t = threading.Thread(target=lambda: wrote.setdefault("turn", tc.full_turn("a turn during the move", "ok")))
-        t.start()
-        t.join(60)
+        with pytest.raises(TimeoutError, match="could not lock meta.json"):
+            tc.full_turn("a turn during the move", "ok")
         return out
 
     monkeypatch.setattr(chatmove.shutil, "copytree", copy_then_hook)
+    chatmove.move(root, A, "BETA")
+    moved = chatstore.folder(root, "BETA", A)
+    text = (moved / "chat.md").read_text(encoding="utf-8")
+    assert "a turn during the move" not in text and text.count("## Turn") == 2
+    assert not chatstore.folder(root, "ALPHA", A).exists()
+    replay = capture.TurnCapture(root, "BETA", A)
+    replay.full_turn("a turn during the move", "ok")
+    assert (moved / "chat.md").read_text(encoding="utf-8").count("a turn during the move") == 1
+
+
+def test_a_write_outside_the_hook_lock_during_copy_refuses_the_move(root: Path, monkeypatch) -> None:
+    memberships.write(root, A, "join", "BETA")
+    src = chatstore.folder(root, "ALPHA", A)
+    real_copy = shutil.copytree
+
+    def copy_then_write(a, b, **kw):
+        out = real_copy(a, b, **kw)
+        with (src / "chat.md").open("a", encoding="utf-8") as chat:
+            chat.write("\n## Turn 3 · a turn during the move\n")
+        return out
+
+    monkeypatch.setattr(chatmove.shutil, "copytree", copy_then_write)
     with pytest.raises(chatmove.MoveRefused) as got:
         chatmove.move(root, A, "BETA")
     assert got.value.detail == chatmove.WROTE_DURING
-    assert "turn" in wrote
     text = (src / "chat.md").read_text(encoding="utf-8")
     assert "a turn during the move" in text and text.count("## Turn") == 3
     assert json.loads((src / "meta.json").read_text(encoding="utf-8")).get("project") == "ALPHA"
@@ -471,13 +591,13 @@ def test_a_crash_between_rename_and_trash(op: TestClient, root: Path, monkeypatc
     with pytest.raises(chatmove.MoveRefused):
         chatmove.move(root, A, "BETA")
     monkeypatch.undo()
-    # Two folders: the next call finds the target and refuses.
+    # Both folders survived. An unchanged published copy can finish from its receipt.
     assert chatstore.folder(root, "ALPHA", A).is_dir() and chatstore.folder(root, "BETA", A).is_dir()
     op.app.state.store.rebuild()
-    before = tree(root)
+    original = tree(chatstore.folder(root, "ALPHA", A))
     r = op.post(f"/api/agents/{A}/move-chat", json={"to": "BETA"})
-    assert r.status_code == 409 and "has a folder in BETA already" in r.json()["detail"], r.text
-    assert tree(root) == before
+    assert r.status_code == 200, r.text
+    assert tree(Path(r.json()["trash"])) == original
     # The delete then goes ahead: the chat is filed at BETA too.
     r = delete(op, "ALPHA")
     assert r.status_code == 200, r.text
@@ -656,7 +776,7 @@ def _two_folders(op: TestClient, root: Path, monkeypatch) -> tuple[Path, Path]:
     return chatstore.folder(root, "ALPHA", A), chatstore.folder(root, "BETA", A)
 
 
-@pytest.mark.parametrize("newer", ["same", "original", "target"])
+@pytest.mark.parametrize("newer", ["original", "target"])
 def test_a_second_try_says_which_folder_is_newer_and_what_to_do(op: TestClient, root: Path,
                                                                 monkeypatch, newer: str) -> None:
     src, dst = _two_folders(op, root, monkeypatch)
@@ -676,7 +796,7 @@ def test_a_second_try_says_which_folder_is_newer_and_what_to_do(op: TestClient, 
         assert "holds writes the original" in detail and "by hand" in detail, detail
         assert "move-chat/abandon" not in detail
     else:
-        assert ("the same chat" if newer == "same" else "the original is newer") in detail, detail
+        assert "the original is newer" in detail, detail
         assert "move-chat/abandon" in detail and "then move it again" in detail, detail
 
 

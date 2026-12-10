@@ -8,7 +8,7 @@ import { CopyButton } from '../../components/CopyButton'
 import { LensDrawer } from '../../lenses/LensDrawer'
 import { LENSES } from '../../lenses/config'
 import type { Agent, AgentDetailAnswer, AgentRecord } from './types'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { t, tn } from '../../i18n/scope/project'
 
 /**

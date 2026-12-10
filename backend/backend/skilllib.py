@@ -231,6 +231,7 @@ def _set_fields(store: ViewStore, kid: str, fields: dict[str, Any], rebuild: boo
 def write_version(
     store: ViewStore, row: dict[str, Any], skill_md: str, files: Any = None,
     *, how: str, note: str = "", now: datetime | None = None, rebuild: bool = True,
+    draft_agent: str = "",
 ) -> dict[str, Any]:
     """Save SKILL.md and its files as the next version. The same content twice is one version.
 
@@ -244,41 +245,61 @@ def write_version(
     with acquire_flock(lock_path(history)):
         versions = keeplib.read_versions(store, kid)
         last = read_version(store, kid) if versions else None
-        if files is None:
-            files = last["files"] if last else {}
-        text, clean, name, description = _validate(store, kid, skill_md, files)
+        companions = (last["files"] if last else {}) if files is None else files
+        text, clean, name, description = _validate(store, kid, skill_md, companions)
+
+        def publish(current: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            if last is not None and last["hash"] == content_hash(text, clean):
+                n = last["n"]
+                if str(current.get("versions_n") or "") == str(n):
+                    return n, {}
+            else:
+                at = now or datetime.now()
+                n = versions[-1].n + 1 if versions else 1
+                versions.append(Version(
+                    n, f"{at.year % 100:02d}{at.month:02d}-{at.day:02d} {at:%H:%M}", how,
+                    (note or "").strip()[:keeplib.MAX_NOTE], text,
+                ))
+                root = _version_dir(store, kid, n)
+                # The history publishes a version. A directory without its history
+                # entry is left by an interrupted write and can contain older files.
+                if root.exists():
+                    shutil.rmtree(root)
+                for rel, body in clean.items():
+                    atomic_write(root / rel, body)
+                atomic_write(history, render_doc(f"---\nid: {kid}\nkind: skill\n---\n", versions))
+            fields: dict[str, Any] = {"name": name, "description": description[:2000], "versions_n": n}
+            if str(current.get("source") or "") != "captured" or not str(current.get("l1") or "").strip():
+                fields["l1"] = name
+            md_ref = str(current.get("md_ref") or "")
+            doc = resolve_under(store.data_root, md_ref)
+            if doc is not None:
+                _l2, l3, l4 = read_detail(store.data_root, md_ref)
+                base = {k: v for k, v in {**current, **fields}.items() if k != "id" and v not in (None, "")}
+                atomic_write(doc, build_detail({**base, "l2": description, "l3": l3, "l4": l4}, kid))
+            return n, fields
+
+        if draft_agent:
+            ent = ENTITIES["skill"]
+            def save_draft(rows: list[dict[str, str]]) -> bool:
+                current = next((r for r in rows if r.get("id") == kid), {})
+                if (current.get("source") != "captured" or current.get("status") != "draft"
+                        or current.get("agent_id") != draft_agent or any(v.how != "interpreted" for v in versions)
+                        or any(entry["skill_id"] == kid for entry in _installs(store))):
+                    raise ValueError("An agent can only write its own unedited, uninstalled #skill draft")
+                _, fields = publish(current)
+                current.update({k: str(v) for k, v in fields.items()})
+                return bool(fields)
+
+            if rewrite_rows(store.data_root / ent.csv, ent.columns, save_draft) and rebuild:
+                store.rebuild()
+            return read_version(store, kid) or {}
+
         if rebuild:
             row = store.query_one(f"SELECT * FROM {_view()} WHERE id = ?", (kid,)) or row
-        if last is not None and last["hash"] == content_hash(text, clean):
-            n = last["n"]
-            if str(row.get("versions_n") or "") == str(n):
-                return last
-        else:
-            at = now or datetime.now()
-            n = versions[-1].n + 1 if versions else 1
-            versions.append(Version(
-                n, f"{at.year % 100:02d}{at.month:02d}-{at.day:02d} {at:%H:%M}", how,
-                (note or "").strip()[:keeplib.MAX_NOTE], text,
-            ))
-            root = _version_dir(store, kid, n)
-            # The history publishes a version. A directory without its history
-            # entry is left by an interrupted write and can contain older files.
-            if root.exists():
-                shutil.rmtree(root)
-            for rel, body in clean.items():
-                atomic_write(root / rel, body)
-            atomic_write(history, render_doc(f"---\nid: {kid}\nkind: skill\n---\n", versions))
-        fields: dict[str, Any] = {"name": name, "description": description[:2000], "versions_n": n}
-        if str(row.get("source") or "") != "captured" or not str(row.get("l1") or "").strip():
-            fields["l1"] = name
-        md_ref = str(row.get("md_ref") or "")
-        doc = resolve_under(store.data_root, md_ref)
-        if doc is not None:
-            _l2, l3, l4 = read_detail(store.data_root, md_ref)
-            base = {k: v for k, v in {**row, **fields}.items() if k != "id" and v not in (None, "")}
-            atomic_write(doc, build_detail({**base, "l2": description, "l3": l3, "l4": l4}, kid))
-        # Publish the version number last so an identical retry repairs the detail.
-        _set_fields(store, kid, fields, rebuild=rebuild)
+        n, fields = publish(row)
+        if fields:
+            _set_fields(store, kid, fields, rebuild=rebuild)
         return read_version(store, kid, n) or {}
 
 
@@ -360,11 +381,15 @@ def _ledger(store: ViewStore) -> Iterator[list[dict[str, Any]]]:
             _save_installs(store, rows)
 
 
-def _dests(folder: Path | str | None, name: str) -> list[Path]:
+def _tool_dirs(project: str | None) -> tuple[str, ...]:
+    return (*TOOL_DIRS, ".gemini/config/skills") if project == ALL_PROJECTS else TOOL_DIRS
+
+
+def _dests(folder: Path | str | None, name: str, project: str | None = None) -> list[Path]:
     """Where a copy of the skill lives in a project folder — none when the
     install names no folder (never the server's own)."""
     root = folder if isinstance(folder, Path) else given_path(folder)
-    return [root / rel / name for rel in TOOL_DIRS] if root is not None else []
+    return [root / rel / name for rel in _tool_dirs(project)] if root is not None else []
 
 
 def _folder(store: ViewStore, project: str) -> Path:
@@ -458,6 +483,17 @@ def install(
     A copy the operator edited on disk is never overwritten by accident:
     the answer is ``changed`` and a real write needs ``force``.
     """
+    kid = str(row["id"])
+    history = store.data_root / keeplib.versions_ref(kid)
+    history.parent.mkdir(parents=True, exist_ok=True)
+    with acquire_flock(lock_path(history)):
+        current_row = keeplib.row_of(store, "skill", kid) or row
+        return _install_current(store, current_row, project, dry_run=dry_run, force=force)
+
+
+def _install_current(
+    store: ViewStore, row: dict[str, Any], project: str, *, dry_run: bool, force: bool,
+) -> dict[str, Any]:
     kid, name = str(row["id"]), str(row.get("name") or "")
     current = read_version(store, kid)
     if current is None or not NAME_RE.match(name):
@@ -467,7 +503,7 @@ def install(
     if str(row.get("source") or "") == "demo":
         raise ValueError("this is an example — examples are never written into a project")
     folder = _folder(store, project)
-    dests = _dests(folder, name)
+    dests = _dests(folder, name, project)
     actions: list[str] = []
     edited: list[Path] = []
     for dest in dests:
@@ -487,7 +523,7 @@ def install(
     with _ledger(store) as rows:
         old = next((e for e in rows if e.get("skill_id") == kid and e.get("project") == project), None)
         # A renamed skill leaves its old folders behind unless they are taken out.
-        stale_dests = _dests(folder, str(old["name"])) if old and old.get("name") and old["name"] != name else []
+        stale_dests = _dests(folder, str(old["name"]), project) if old and old.get("name") and old["name"] != name else []
         for dest in stale_dests:
             marker = _marker(dest)
             if marker is not None and marker.get("skill_id") == kid and _changed(dest, marker):
@@ -503,8 +539,8 @@ def install(
         for dest in stale_dests:
             if (_marker(dest) or {}).get("skill_id") == kid:
                 shutil.rmtree(dest)
-        if action != "unchanged":
-            for dest in dests:
+        for dest, destination_action in zip(dests, actions):
+            if destination_action != "unchanged":
                 _write_folder(dest, kid, current)
         rows[:] = [e for e in rows if not (e.get("skill_id") == kid and e.get("project") == project)]
         # `written_at` is when Slightly Parallel last wrote these files. An install that
@@ -532,7 +568,7 @@ def install_status(store: ViewStore, row: dict[str, Any], entry: dict[str, Any])
     kid = str(row["id"])
     current = read_version(store, kid)
     states: list[str] = []
-    for dest in _dests(entry.get("path"), str(entry.get("name") or row.get("name") or "")):
+    for dest in _dests(entry.get("path"), str(entry.get("name") or row.get("name") or ""), entry.get("project")):
         marker = _marker(dest)
         if marker is None or marker.get("skill_id") != kid:
             states.append("missing")
@@ -556,7 +592,7 @@ def install_fingerprint(store: ViewStore) -> str:
     h = hashlib.sha256()
     for entry in _installs(store):
         h.update(f"{entry.get('skill_id')}|{entry.get('project')}|{entry.get('name')}|{entry.get('version')}".encode())
-        for dest in _dests(entry.get("path"), str(entry.get("name") or "")):
+        for dest in _dests(entry.get("path"), str(entry.get("name") or ""), entry.get("project")):
             try:
                 for p in sorted(dest.rglob("*")):
                     st = p.stat()
@@ -574,7 +610,7 @@ def _differs(store: ViewStore, row: dict[str, Any], entry: dict[str, Any]) -> li
         return []
     mine = {"SKILL.md": current["skill_md"].strip(), **current["files"]}
     out: set[str] = set()
-    for dest in _dests(entry.get("path"), str(entry.get("name") or row.get("name") or "")):
+    for dest in _dests(entry.get("path"), str(entry.get("name") or row.get("name") or ""), entry.get("project")):
         if (_marker(dest) or {}).get("skill_id") != kid:
             continue
         found = _read_folder(dest)
@@ -592,7 +628,7 @@ def read_copy(store: ViewStore, row: dict[str, Any], project: str) -> dict[str, 
     entry = next((e for e in _installs(store) if e.get("skill_id") == kid and e.get("project") == project), None)
     if entry is None:
         raise LookupError(f"the skill is not installed in {project}")
-    for dest in _dests(entry.get("path"), str(entry.get("name") or row.get("name") or "")):
+    for dest in _dests(entry.get("path"), str(entry.get("name") or row.get("name") or ""), entry.get("project")):
         found = _read_folder(dest) if (_marker(dest) or {}).get("skill_id") == kid else None
         if found is not None:
             return {"project": project, "path": str(dest), "skill_md": found.skill_md, "files": found.files,
@@ -623,7 +659,7 @@ def uninstall(store: ViewStore, row: dict[str, Any], project: str, *, force: boo
         entry = next((e for e in rows if e.get("skill_id") == kid and e.get("project") == project), None)
         if entry is None:
             return []
-        dests = _dests(entry.get("path"), str(entry.get("name") or row.get("name") or ""))
+        dests = _dests(entry.get("path"), str(entry.get("name") or row.get("name") or ""), entry.get("project"))
         mine = [(d, m) for d in dests if (m := _marker(d)) is not None and m.get("skill_id") == kid]
         if not force:
             edited = [d for d, m in mine if _changed(d, m)]
@@ -650,7 +686,7 @@ def keep_disk(store: ViewStore, row: dict[str, Any], project: str, path: str = "
     if entry is None:
         raise LookupError(f"the skill is not installed in {project}")
     copies: list[tuple[Path, FolderRead, bool]] = []
-    for dest in _dests(entry.get("path"), str(entry.get("name") or row.get("name") or "")):
+    for dest in _dests(entry.get("path"), str(entry.get("name") or row.get("name") or ""), entry.get("project")):
         marker = _marker(dest)
         found = _read_folder(dest) if (marker or {}).get("skill_id") == kid else None
         if found is not None and marker is not None:
@@ -685,7 +721,8 @@ def keep_disk(store: ViewStore, row: dict[str, Any], project: str, path: str = "
 
 # Where the three tools read skills from. Slightly Parallel writes the first two; a
 # folder in any of them that Slightly Parallel did not write is someone's own skill.
-SCAN_DIRS = TOOL_DIRS + (".opencode/skills",)
+def _scan_dirs(project: str) -> tuple[str, ...]:
+    return (*_tool_dirs(project), ".opencode/skills")
 
 
 def _scan_roots(store: ViewStore) -> list[tuple[str, Path]]:
@@ -724,7 +761,7 @@ def found_skills(store: ViewStore) -> list[dict[str, Any]]:
         "SELECT skill, COUNT(*) AS n FROM skill_uses GROUP BY skill")}
     entries: dict[tuple[str, str], dict[str, Any]] = {}
     for project, folder in _scan_roots(store):
-        for rel in SCAN_DIRS:
+        for rel in _scan_dirs(project):
             base = folder / rel
             if not base.is_dir():
                 continue
@@ -752,7 +789,7 @@ def import_skill(store: ViewStore, path: str, *, tags: str = "") -> dict[str, An
     """Take a skill folder on disk into Slightly Parallel as version 1. The folder is not changed."""
     dest = Path(path).expanduser()
     allowed = any(
-        dest.parent == folder / rel for _p, folder in _scan_roots(store) for rel in SCAN_DIRS
+        dest.parent == folder / rel for project, folder in _scan_roots(store) for rel in _scan_dirs(project)
     )
     if not allowed or not (dest / "SKILL.md").is_file():
         raise LookupError(f"not a skill folder Slightly Parallel reads: {path}")

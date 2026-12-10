@@ -12,7 +12,7 @@ from ..csvio import read_rows, rewrite_rows
 from ..db import ViewStore
 from ..docs_md import read_detail
 from ..entities import ENTITIES, is_done
-from ..project_admin import TRASH_DIR, _archive_file, _split_rows, _stamp
+from ..project_admin import TRASH_DIR, archive_file, split_rows, trash_stamp
 from .deps import day_date, etag_for, get_store, json_response, maybe_304, not_found, ymd
 from ..timelib import ATTRIBUTED_MIN_SQL
 from ..taskevents import DEFAULT_ACTOR as _DEFAULT_ACTOR, append_events as _append_events
@@ -117,15 +117,15 @@ def sprints_delete(sprint_id: str, store: ViewStore = Depends(get_store)) -> dic
         row = next((item for item in read_rows(root / ent.csv) if item.get("id") == sprint_id), None)
         moved = 0
         if row is not None:
-            trash = parent / f"{sprint_id}-{_stamp()}"
-            moved = _split_rows(root, trash, ent.csv, ent.columns, lambda r: r.get("id") == sprint_id)
+            trash = parent / f"{sprint_id}-{trash_stamp()}"
+            moved = split_rows(root, trash, ent.csv, ent.columns, lambda r: r.get("id") == sprint_id)
         elif archived := _archived_sprint(parent, sprint_id, ent.csv):
             trash, row = archived
         else:
             raise not_found("sprint", sprint_id)
 
         if md_ref := row.get("md_ref"):
-            _archive_file(root, trash, md_ref)
+            archive_file(root, trash, md_ref)
         tasks_csv = root / ENTITIES["task"].csv
         if tasks_csv.exists():
             rewrite_rows(tasks_csv, ENTITIES["task"].columns, strip)

@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import { Markdown } from '../../components/Markdown'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import {
   dayLabel, type Alternative, type Decision,
 } from './data'

@@ -36,13 +36,14 @@ export function Segmented<T extends string>({
   const size = shape === 'pill' ? `${tall} px-10 rounded-pill text-10` : `${tall} px-8 text-11`
   const on = tone === 'hover' ? 'bg-hover text-primary' : 'bg-brand text-on-brand'
   const off = tone === 'hover' ? 'text-tertiary hover:text-secondary' : 'text-tertiary hover:text-primary'
+  const tabStop = Math.max(0, options.findIndex(([key]) => key === value))
   return (
     <div role="radiogroup" aria-label={label} className={`${frame} ${className}`}>
-      {options.map(([v, text, hint]) => {
+      {options.map(([v, text, hint], index) => {
         const picked = value === v
         return (
           <RadioOption key={v || 'all'} value={v} label={text} hint={hint}
-            picked={picked} clearable={clearable} onChange={onChange}
+            picked={picked} tabStop={index === tabStop} clearable={clearable} onChange={onChange}
             className={`${size} whitespace-nowrap shrink-0 font-mono transition-colors ${picked ? on : `${off} ${shape === 'input' ? 'hover:bg-hover' : ''}`}`}
           />
         )

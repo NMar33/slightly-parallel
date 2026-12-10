@@ -209,8 +209,9 @@ test('the title row can fold immediately after the native window narrows', async
     await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setSize(420, 320) })
     await expect.poll(() => page.evaluate(() => innerWidth)).toBe(420)
     const fold = page.getByRole('button', { name: /Fold the title row/ })
-    for (const name of ['System resources', 'Services']) {
-      const button = page.getByRole('button', { name, exact: true })
+    // At this width the resource meter has given its room to the squares
+    // (aqua.css, container < 400 px): Services and the timer square remain.
+    for (const button of [page.getByRole('button', { name: 'Services', exact: true }), page.locator('[data-timer-modes-switch]')]) {
       await expect(button).toBeVisible()
       await expectClickTarget(button, await center(button))
     }

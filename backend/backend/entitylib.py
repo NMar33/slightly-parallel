@@ -159,6 +159,13 @@ def project_code_param(code: str) -> str | None:
     return f",{code},"
 
 
+def _pre_create_decision(_store: ViewStore, body: dict) -> None:
+    if body.get("rationale") in (None, "") and body.get("l2"):
+        body["rationale"] = body["l2"]
+    if body.get("alternatives_n") in (None, "") and isinstance(body.get("l3"), list):
+        body["alternatives_n"] = len(body["l3"])
+
+
 def _pre_create_snippet(_store: ViewStore, body: dict) -> None:
     if not body.get("position"):
         body["position"] = "100"
@@ -172,6 +179,7 @@ def _pre_create_time_entry(_store: ViewStore, body: dict) -> None:
 
 
 PRE_CREATE: dict[str, Callable[[ViewStore, dict], None]] = {
+    "decision": _pre_create_decision,
     "file": _pre_create_file,
     "task": _pre_create_task,
     "snippet": _pre_create_snippet,

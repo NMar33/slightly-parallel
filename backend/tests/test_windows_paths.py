@@ -52,8 +52,8 @@ def test_state_lock_names_match_and_contend_on_the_same_sidecar(tmp_path: Path) 
                 pass
 
     assert set(tmp_path.rglob("*.lock")) == {
-        file_safety.lock_path(path) for path in (settings, capture, msgledger.ledger_path(tmp_path), ping)
-    }
+        file_safety.lock_path(path) for path in (settings, capture, ping)
+    } | {tmp_path / msgledger.messagedb.RESTORE_LOCK}
 
 
 def test_the_lock_uses_msvcrt_where_there_is_no_fcntl(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -91,7 +91,7 @@ def test_windows_file_lock_retries_with_a_bounded_wait(tmp_path: Path, monkeypat
     locks = {
         "server": lambda: file_safety.acquire_flock(tmp_path / "terminal-sessions.json.lock"),
         "hook": lambda: hookshared.locked(tmp_path / "chat.md"),
-        "messages": lambda: msgledger.editing(tmp_path),
+        "messages": lambda: msgledger.hook_restore_lock(tmp_path, timeout=msgledger.HOOK_CLAIM_TIMEOUT_S),
         "ping": lambda: pingstate.edit(tmp_path / "cc-lock.json"),
     }
     with locks[consumer]():

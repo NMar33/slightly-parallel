@@ -755,10 +755,10 @@ def test_info_says_which_tools_record_each_project(env) -> None:
     client, _data_root, project_dir = env
     _integrate(client, project_dir)
     row = client.get("/api/setup/info").json()["integrations"][0]
-    assert row["tools"] == {"claude": True, "codex": False, "opencode": False, "cursor": False}
+    assert row["tools"] == {"claude": True, "codex": False, "opencode": False, "cursor": False, "antigravity": False}
     _integrate(client, project_dir, write_codex_hooks=True, write_opencode_plugin=True, write_cursor_hooks=True)
     row = client.get("/api/setup/info").json()["integrations"][0]
-    assert row["tools"] == {"claude": True, "codex": True, "opencode": True, "cursor": True}
+    assert row["tools"] == {"claude": True, "codex": True, "opencode": True, "cursor": True, "antigravity": False}
 
 
 def test_installed_tools_are_found_by_command_or_by_their_settings_folder(tmp_path: Path, monkeypatch) -> None:
@@ -767,7 +767,7 @@ def test_installed_tools_are_found_by_command_or_by_their_settings_folder(tmp_pa
     (home / ".codex" / "sessions").mkdir(parents=True)         # the tool has been used
     (home / ".cursor").mkdir()
     monkeypatch.setattr(setup.shutil, "which", lambda c: "/usr/bin/opencode" if c == "opencode" else None)
-    assert setup.tools_installed(home) == {"claude": False, "codex": True, "opencode": True, "cursor": True}
+    assert setup.tools_installed(home) == {"claude": False, "codex": True, "opencode": True, "cursor": True, "antigravity": False}
     # ~/.codex with only the MCP block Setup writes is not Codex being there.
     other = tmp_path / "other"; (other / ".codex").mkdir(parents=True); (other / ".codex" / "config.toml").write_text("x")
     monkeypatch.setattr(setup.shutil, "which", lambda c: None)
@@ -907,3 +907,29 @@ def test_existing_codex_and_claude_hooks_gain_role_events_without_changing_forei
             {"matcher": "clear", "hooks": [foreign]},
         ]
     assert ensure_statuslines(root) == []
+
+
+def test_antigravity_project_setup_and_forget_preserve_other_hooks_and_servers(env):
+    client, _, project = env
+    directory = project / ".agents"
+    directory.mkdir()
+    hooks = directory / "hooks.json"
+    mcp = directory / "mcp_config.json"
+    mine = {"lint": {"Stop": [{"command": "my-linter"}]}, "slightly-parallel": {"Stop": [{"command": "mine"}]}}
+    servers = {"mcpServers": {"mine": {"command": "my-server"}}}
+    hooks.write_text(json.dumps(mine), encoding="utf-8")
+    mcp.write_text(json.dumps(servers), encoding="utf-8")
+    _integrate(client, project, write_antigravity_hooks=True, dry_run=True)
+    assert json.loads(hooks.read_text()) == mine and json.loads(mcp.read_text()) == servers
+    _integrate(client, project, write_antigravity_hooks=True)
+    result = _integrate(client, project, write_antigravity_hooks=True)
+    assert all(row["action"] == "unchanged" for row in result["results"] if Path(row["file"]).parent == directory)
+    group = json.loads(hooks.read_text())["slightly-parallel"]
+    assert set(group) == {"SessionStart", "PreInvocation", "Stop"}
+    assert "antigravity_capture.py" in group["Stop"][-1]["command"]
+    entry = json.loads(mcp.read_text())["mcpServers"]["slightly-parallel"]
+    assert entry["cwd"] == str(project) and entry["args"] == ["-m", "backend.mcp"]
+    assert client.get("/api/setup/info").json()["integrations"][0]["tools"]["antigravity"]
+    response = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(project)})
+    assert response.status_code == 200
+    assert json.loads(hooks.read_text()) == mine and json.loads(mcp.read_text()) == servers

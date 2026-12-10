@@ -13,6 +13,7 @@
 
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Timer } from 'lucide-react'
+import { useEffect, useState } from 'react'
 
 import { Button } from '../../components/primitives'
 import { getJson, postJson, fail } from '../../lib/getJson'
@@ -32,10 +33,11 @@ export function SmartTimer() {
   // Beats: input anywhere on the page, Slightly Parallel in front, a project in hand.
   useWorkBeats(currentWork)
   const st = useTimeAuto().data
+  const ask = useAsk()
   return (
     <div className="fixed right-16 top-[56px] z-toast flex flex-col gap-8 w-[340px] max-w-[calc(100vw-32px)] pointer-events-none">
       {st?.away.map((a) => <AwayCard key={a.entry_id} notice={a} />)}
-      <Reminder />
+      {ask && <Reminder ask={ask} dismiss={clearAsk} />}
     </div>
   )
 }
@@ -83,15 +85,21 @@ function AwayCard({ notice }: { notice: AwayNotice }) {
   )
 }
 
-function Reminder() {
-  const ask = useAsk()
+export function TaskTimerReminder({ task }: { task: WorkContext }) {
+  const [dismissed, setDismissed] = useState(false)
+  // Opening a task supersedes a reminder from a previously opened terminal.
+  useEffect(clearAsk, [])
+  return dismissed ? null : <Reminder ask={task} dismiss={() => setDismissed(true)} />
+}
+
+function Reminder({ ask, dismiss }: { ask: WorkContext; dismiss: () => void }) {
   const st = useTimeAuto().data
   const running = useQuery({
     queryKey: ['time-running'],
     queryFn: ({ signal }) => getJson<{ running: TimeEntry[] }>('/api/time/running', signal),
   }).data?.running
   const refresh = useRefresh()
-  if (!ask || !st || !running) return null
+  if (!st || !running) return null
   if (modeOf(st, ask.project) !== 'remind') return null
   if (running.some((e) => e.project === ask.project)) return null
   try { if (sessionStorage.getItem(DISMISSED + ask.project)) return null } catch { /* fine */ }
@@ -102,12 +110,12 @@ function Reminder() {
       await postJson('/api/time/auto/mode', { project: ctx.project, mode })
       if (mode === 'auto') await postJson('/api/time/auto/beat', { project: ctx.project, task_id: ctx.taskId ?? '' })
     } catch (e) { fail(e); return }
-    clearAsk()
+    dismiss()
     refresh()
   }
   const later = () => {
     try { sessionStorage.setItem(DISMISSED + ask.project, '1') } catch { /* fine */ }
-    clearAsk()
+    dismiss()
   }
   return (
     <Card label={t('Track time')}>

@@ -39,7 +39,7 @@ def interrupt(patch, point):
     elif point == "detail":
         patch.setattr(entitylib, "atomic_write", full)
     elif point == "text":
-        patch.setattr(tasklib, "_write_task_doc", full)
+        patch.setattr(tasklib, "write_task_doc", full)
     else:
         append = taskevents.append_rows_raw
 

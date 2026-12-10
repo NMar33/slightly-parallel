@@ -58,6 +58,7 @@ def test_warmed_dashboard_request_counts(client, data_root, monkeypatch):
         "/api/messages/waiting": (2, 0, 0, 0),
         "/api/terminal/sessions/budget-0/excerpts": (2, 0, 0, 0),
         "/api/terminal/limit": (1, 0, 1, 1),
+        "/api/terminal/usage": (1, 0, 1, 1),
     }
     for path in budgets:
         assert client.get(path).status_code == 200, path

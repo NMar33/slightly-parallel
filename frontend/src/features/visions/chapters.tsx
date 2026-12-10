@@ -3,7 +3,7 @@ import { toast } from 'sonner'
 
 import { fail } from '../../lib/getJson'
 import { lineDiff } from '../prompts/diff'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import {
   dateOf, tagCounts, tagsOf,
   type KeptSet, type SetWrites, type Vision, type useSetTags,

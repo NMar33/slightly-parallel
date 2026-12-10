@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from shutil import copytree
+from shutil import copytree, rmtree
 
 import pytest
 
@@ -84,11 +84,11 @@ def test_a_kept_skill_gets_a_draft_and_versions_and_names_stay_unique(client):
     client.app.state.store.rebuild()
     kid = keeplib.keep_id("skill", "ALPHA", AGENT, 1)
 
-    assert client.post(f"/api/skills/{kid}/draft", json={"agent_id": "cc-x", "skill_md": "no block"}).status_code == 422
+    assert client.post(f"/api/skills/{kid}/draft", json={"agent_id": AGENT, "skill_md": "no block"}).status_code == 422
     assert client.post(f"/api/skills/{kid}/draft", json={
-        "agent_id": "cc-x", "skill_md": GOOD, "files": {"../escape.sh": "x"}}).status_code == 422
+        "agent_id": AGENT, "skill_md": GOOD, "files": {"../escape.sh": "x"}}).status_code == 422
     r = client.post(f"/api/skills/{kid}/draft", json={
-        "agent_id": "cc-x", "skill_md": GOOD, "files": {"checklist.md": "- tests pass\n"}})
+        "agent_id": AGENT, "skill_md": GOOD, "files": {"checklist.md": "- tests pass\n"}})
     assert r.status_code == 200, r.text
     d = r.json()
     assert d["metadata"]["name"] == "cut-a-release" and d["metadata"]["status"] == "draft"
@@ -97,11 +97,15 @@ def test_a_kept_skill_gets_a_draft_and_versions_and_names_stay_unique(client):
 
     # No files in the body keeps the ones the skill has: a rewrite of
     # SKILL.md must never drop the scripts beside it.
+    other = client.post(f"/api/skills/{kid}/draft", json={"agent_id": "cc-other", "skill_md": GOOD})
+    assert other.status_code == 422
     edited = client.post(f"/api/skills/{kid}/draft", json={
         "actor": "operator", "skill_md": GOOD.replace("Tag the commit", "Tag the release commit"),
         "note": "clearer"}).json()
     assert [v["how"] for v in edited["kept"]["versions"]] == ["interpreted", "edited"]
     assert edited["skill"]["current"]["files"] == {"checklist.md": "- tests pass\n"}
+    after_edit = client.post(f"/api/skills/{kid}/draft", json={"agent_id": AGENT, "skill_md": GOOD})
+    assert after_edit.status_code == 422
     # An empty object is how they are removed.
     bare = client.post(f"/api/skills/{kid}/draft", json={
         "actor": "operator", "skill_md": GOOD.replace("Follow [the checklist](checklist.md).", "Say what you skipped."),
@@ -519,18 +523,28 @@ def test_all_projects_installs_into_the_home_folders(client, tmp_path, monkeypat
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))  # Windows reads this one
     kid = _new(client)
-    dests = [home / ".claude" / "skills" / "cut-a-release", home / ".agents" / "skills" / "cut-a-release"]
+    dests = [home / directory / "cut-a-release" for directory in
+             (".claude/skills", ".agents/skills", ".gemini/config/skills")]
 
     assert client.post(f"/api/skills/{kid}/install", json={"project": "all"}).json()["action"] == "created"
     assert all((d / "SKILL.md").is_file() for d in dests)
     installs = client.get(f"/api/skills/{kid}").json()["skill"]["installs"]
     assert [(i["project"], i["status"]) for i in installs] == [("all", "fresh")]
 
+    # Upgrade a two-copy install. Only the new destination needs a write.
+    stamps = [(dest / "SKILL.md").stat().st_mtime_ns for dest in dests[:2]]
+    rmtree(dests[2])
+    assert client.get(f"/api/skills/{kid}").json()["skill"]["installs"][0]["status"] == "missing"
+    assert client.post(f"/api/skills/{kid}/install", json={"project": "all"}).json()["action"] == "created"
+    assert [(dest / "SKILL.md").stat().st_mtime_ns for dest in dests[:2]] == stamps
+    assert (dests[2] / "SKILL.md").read_bytes() == (dests[0] / "SKILL.md").read_bytes()
+    assert client.post(f"/api/skills/{kid}/install", json={"project": "all"}).json()["action"] == "unchanged"
+
     client.post(f"/api/skills/{kid}/draft", json={"actor": "operator", "skill_md": GOOD.replace("pytest -q", "pytest -x"),
                                                    "files": {"checklist.md": "- tests pass\n"}})
     assert client.get(f"/api/skills/{kid}").json()["skill"]["installs"][0]["status"] == "stale"
     assert client.post(f"/api/skills/{kid}/install", json={"project": "all"}).json()["action"] == "updated"
-    assert len(client.post(f"/api/skills/{kid}/uninstall", json={"project": "all"}).json()["removed"]) == 2
+    assert len(client.post(f"/api/skills/{kid}/uninstall", json={"project": "all"}).json()["removed"]) == len(dests)
     assert not any(d.exists() for d in dests)
 
 
@@ -720,3 +734,11 @@ def test_fixture_refresh_reports_partial_version_updates(
         _run_fixture_refresh(staged, monkeypatch)
 
     assert [path.read_bytes() for path in (csv_file, card, history)] == before
+
+
+def test_agent_draft_preserves_operator_skill(client):
+    kid = _new(client)
+    before = client.get(f"/api/skills/{kid}").json()["skill"]["current"]
+    response = client.post(f"/api/skills/{kid}/draft", json={"agent_id": AGENT, "skill_md": GOOD})
+    assert response.status_code == 422
+    assert client.get(f"/api/skills/{kid}").json()["skill"]["current"] == before

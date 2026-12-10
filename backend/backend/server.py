@@ -270,12 +270,26 @@ def _open_store(root: Path) -> ViewStore:
     the first answer, as before. Never from disk for the repository's
     fixtures."""
     from . import disk_catalogue
+    from .storage_sync import StorageSync
 
+    storage = StorageSync(root)
     store = ViewStore(data_root=root, build=False)
-    if root.resolve() != FIXTURES.resolve() and disk_catalogue.load(store):
+    store.storage_sync = storage
+    from .routers.evidence import resume_evidence_writes
+    from .routers.story_release import resume_story_writes
+
+    recovered = False
+    if root.resolve() != FIXTURES.resolve():
+        recovered_evidence = resume_evidence_writes(store)
+        recovered_story = resume_story_writes(store)
+        recovered = recovered_evidence or recovered_story
+    if not recovered and root.resolve() != FIXTURES.resolve() and disk_catalogue.load(store):
         disk_catalogue.warm_in_background(store)
     else:
         store.rebuild()
+    if root.resolve() != FIXTURES.resolve():
+        from .project_admin import resume_published_deletes
+        resume_published_deletes(store)
     return store
 
 
@@ -421,6 +435,14 @@ async def _full_walk_loop(app: FastAPI) -> None:
         store = app.state.store
         try:
             if store.full_walk_due():
+                from .project_admin import resume_published_deletes
+                await asyncio.to_thread(resume_published_deletes, store)
+                if store.storage_sync is not None:
+                    await asyncio.to_thread(store.storage_sync.refresh)
+                from .routers.evidence import resume_evidence_writes
+                from .routers.story_release import resume_story_writes
+                await asyncio.to_thread(resume_evidence_writes, store)
+                await asyncio.to_thread(resume_story_writes, store)
                 await asyncio.to_thread(store.rebuild)
         except Exception:
             log.exception("full walk of the data root failed")
@@ -430,15 +452,31 @@ async def _full_walk_loop(app: FastAPI) -> None:
 MESSAGE_TICK_SECONDS = 3.0
 
 
+def _run_storage_job(app, job):
+    with app.state.data_root_swap_lock:
+        if not app.state.message_storage_stopped:
+            job(app.state.store.data_root)
+
+
+def _final_message_export(app):
+    from . import msgarchive
+    with app.state.data_root_swap_lock:
+        app.state.message_storage_stopped = True
+        root = app.state.store.data_root
+        if msgledger.ledger_path(root).exists():
+            msgledger.reconcile(root)
+            msgarchive.export_completed(root)
+
+
 async def _message_loop(app: FastAPI) -> None:
     """Messages between agents that could not be typed into their chat's
     terminal (the operator was typing, the agent showed a menu): tried
-    again, off the request path. A round with nothing waiting is a stat."""
+    again, off the request path."""
     from . import msgdeliver
     while True:
         await asyncio.sleep(MESSAGE_TICK_SECONDS)
         try:
-            await asyncio.to_thread(msgdeliver.retry_waiting, app.state.store.data_root)
+            await asyncio.to_thread(_run_storage_job, app, msgdeliver.retry_waiting)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — one failed round must not end the loop
@@ -451,31 +489,22 @@ ARCHIVE_EVERY_SECONDS = 24 * 3600.0
 
 
 async def _archive_loop(app: FastAPI) -> None:
-    """Move old messages between agents out of the working ledger, off the
-    request path. A failed round keeps everything where it was."""
-    from . import msgarchive, trash_retention, typing_retention, writekeys
+    """Run daily storage maintenance for the active data folder."""
+    from . import msgarchive, trash_retention, typing_retention, usage_retention, writekeys
 
     await asyncio.sleep(ARCHIVE_FIRST_SECONDS)
     while True:
-        try:
-            await asyncio.to_thread(typing_retention.maintain, app.state.store.data_root)
-        except Exception:
-            log.exception("typing history not compacted")
-        try:
-            await asyncio.to_thread(trash_retention.maintain, app.state.store.data_root)
-        except Exception:
-            log.exception("old trash entries not removed")
-        try:
-            if msgarchive.AUTOMATIC:
-                await asyncio.to_thread(msgarchive.move, app.state.store.data_root)
-        except asyncio.CancelledError:
-            raise
-        except Exception:  # noqa: BLE001 — the ledger stays as it was; the next day tries again
-            log.exception("message archive not moved")
-        try:
-            await asyncio.to_thread(writekeys.maintain, app.state.store.data_root)
-        except Exception:
-            log.exception("expired write receipts not removed")
+        jobs = [msgarchive.export_completed, msgarchive.prune_database]
+        if msgarchive.AUTOMATIC:
+            jobs.append(msgarchive.move)
+        jobs.extend([typing_retention.maintain, trash_retention.maintain, writekeys.maintain, usage_retention.maintain])
+        for job in jobs:
+            try:
+                await asyncio.to_thread(_run_storage_job, app, job)
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 — each job is independently retryable
+                log.exception("storage job %s.%s failed", job.__module__, job.__name__)
         await asyncio.sleep(ARCHIVE_EVERY_SECONDS)
 
 
@@ -1361,261 +1390,7 @@ class _ProfiledApp(FastAPI):
         return request_profile.RequestProfile(super().build_middleware_stack(), owner=self)
 
 
-def create_app(
-    data_root: Path | None = None, *, watch: bool = True, prompt_root: Path | None = None,
-    autoinstall_skills: bool = False,
-    run_monitor: bool = True,
-) -> FastAPI:
-    settings = Settings.from_env()
-    if data_root is not None:
-        settings = dataclasses.replace(settings, data_root=Path(data_root))
-    root = settings.data_root
-    # Task documents written in the old L2-with-markers shape are rewritten
-    # into Description/Turn sections once, before the store reads anything.
-    try:
-        migrated = migrate_task_docs(root)
-        if migrated:
-            log.info("task documents migrated to Description/Turn sections: %d", migrated)
-    except OSError as exc:
-        log.warning("task document migration skipped: %s", exc)
-    # Entry points written before ways in existed: their ways read out of
-    # the record once (entrypointlib.migrate), never on the shipped fixtures.
-    if root.resolve() != FIXTURES.resolve():
-        try:
-            from .entrypointlib import migrate as migrate_entrypoints
-            got = migrate_entrypoints(root)
-            if got["migrated"]:
-                log.info("entry points migrated: %d, ways in read from their records: %d",
-                         len(got["migrated"]), got["ways"])
-        except (OSError, RuntimeError) as exc:
-            log.warning("entry point migration skipped: %s", exc)
-    # Time entries written before their moments carried a UTC offset get it,
-    # once (timelib.migrate_offsets, tk_3a363c87; the file is copied to the
-    # backup folder first). Never on the shipped fixtures.
-    if root.resolve() != FIXTURES.resolve():
-        try:
-            from .timelib import migrate_offsets
-            got = migrate_offsets(root)
-            if got["changed"]:
-                log.info("time entries migrated: %d of %d rows given their UTC offset (copy before: %s)",
-                         got["changed"], got["rows"], got["backup"])
-        except (OSError, RuntimeError, ValueError, DamagedFile) as exc:
-            log.warning("time entry migration skipped: %s", exc)
-    store = _open_store(root)
-    from .tasklib import migrate_legacy_board_lanes
-    if root.resolve() != FIXTURES.resolve():
-        try:
-            migrate_legacy_board_lanes(store)
-        except OSError as exc:
-            log.warning("board lane migration skipped: %s", exc)
-    # The moments #now, #done, #think and #easy became commands here, made now if
-    # missing (nowlib.stamp_starts); never on the shipped fixtures.
-    if root.resolve() != FIXTURES.resolve():
-        from .nowlib import stamp_starts
-        try:
-            stamp_starts(root)
-        except OSError as exc:
-            log.warning("command since-stamps not made at start: %s", exc)
-    # Publish cards whose task the server used to guess at every read: the
-    # sound guesses frozen into stored links once (publishlib.migrate).
-    if root.resolve() != FIXTURES.resolve():
-        try:
-            from .publishlib import migrate as migrate_publish
-            got = migrate_publish(store)
-            if got["frozen"] or got["dropped"]:
-                log.info("publish cards migrated: %d task links kept, %d of another project dropped",
-                         got["frozen"], got["dropped"])
-        except (OSError, RuntimeError, ValueError) as exc:
-            log.warning("publish migration skipped: %s", exc)
-    # A new data root starts with example visions, rules and problems, once.
-    if os.environ.get("SP_EXAMPLES", "1") != "0":
-        try:
-            from .examples import seed as seed_examples
-            seed_examples(store)
-        except OSError as exc:
-            log.warning("examples skipped: %s", exc)
-    # The skills Slightly Parallel ships with (templates/skills): every data root has
-    # them, and a changed template is the next version on the next start.
-    try:
-        from .skilllib import seed_builtin_skills
-        seed_builtin_skills(store)
-    except (OSError, ValueError) as exc:
-        log.warning("built-in skills skipped: %s", exc)
-
-    def install_builtin_skills() -> None:
-        """Built-in skills are on from the start: each goes into All projects
-        once. Only the served app does this — it writes under the home
-        folder, which a test must never reach. Not on the shipped demo data
-        inside the repository: the ledger of what was installed would be
-        written into the fixtures."""
-        if not autoinstall_skills or app.state.store.data_root.resolve() == FIXTURES.resolve():
-            return
-        try:
-            from .skilllib import autoinstall_builtin
-            for note in autoinstall_builtin(app.state.store):
-                log.info("built-in skill %s: %s %s", note["skill"], note["action"], note["why"])
-        except (OSError, ValueError) as exc:
-            log.warning("built-in skills not installed: %s", exc)
-
-    def offer_example() -> None:
-        """A data root made empty gets the example project (example.py);
-        never the shipped fixtures inside the repository."""
-        if app.state.store.data_root.resolve() == FIXTURES.resolve():
-            return
-        from . import example
-        example.on_start(app)
-
-    @asynccontextmanager
-    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        # An embedded Uvicorn may configure its handlers after app import.
-        logbook.protect_uvicorn_logs()
-        data_root = app.state.store.data_root
-        start_settings = app_settings.load(data_root)
-        ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
-        # Terminals kept by tmux from before this start wear the scheme in force now.
-        from . import termlib
-        termlib.apply_scheme_at_start(data_root, start_settings)
-        background_stop = asyncio.Event()
-        git_warm_stop = threading.Event()
-        git_warm_done = threading.Event()
-        resurface_task = None
-        usage_units_task = None
-        install_builtin_skills()
-        offer_example()
-        if watch:
-            held = hold_data_root(app.state.settings.data_root)
-            if held is None:
-                log.error(ROOT_TAKEN.format(root=app.state.settings.data_root))
-                raise RuntimeError(ROOT_TAKEN.format(root=app.state.settings.data_root))
-            app.state.root_lock = held
-            app.state.watchers = _start_watchers(
-                app.state.settings.data_root, app.state.store, _watch_commands(app.state.store)
-            )
-            _start_disk_catalogue(app.state.store)
-            app.state.backup_task = asyncio.create_task(_backup_loop(app))
-            app.state.memory_task = asyncio.create_task(_memory_loop(app))
-            # Freed heap pages go back to the system once the rebuilds stop
-            # (memtrim.py; Linux with glibc only).
-            app.state.trim_task = asyncio.create_task(_trim_loop(app))
-            app.state.walk_task = asyncio.create_task(_full_walk_loop(app))
-            # Messages between agents that wait for their chat's terminal
-            # (msgdeliver.py): tried again every few seconds.
-            app.state.message_task = asyncio.create_task(_message_loop(app))
-            app.state.ping_task = asyncio.create_task(_ping_loop(app))
-            app.state.archive_task = asyncio.create_task(_archive_loop(app))
-            resurface_task = asyncio.create_task(_resurface_loop(app, background_stop))
-            usage_units_task = asyncio.create_task(_usage_units_loop(app, background_stop))
-            # The system monitor samples the machine in the background; it
-            # reads its own settings and idles while they say off.
-            try:
-                if not run_monitor:
-                    raise RuntimeError("off for this server (SP_SANDBOX)")
-                from .sysmon import Monitor
-                app.state.monitor = Monitor(app.state.settings.data_root)
-                app.state.monitor.start()
-            except Exception as exc:  # noqa: BLE001 — no psutil, no monitor; the rest runs
-                log.warning("system monitor not started: %s", exc)
-            # The smart timer reads the operator's idle time and pauses their
-            # timers: the served app only, never a sandbox's demo data — but
-            # SP_SMART_TIMER=1 runs it on a sandbox too (the terminal window's
-            # end-to-end suite checks that typing there counts).
-            if run_monitor or os.environ.get("SP_SMART_TIMER") == "1":
-                from . import timeauto
-                timeauto.of(app).start()
-            if run_monitor:
-                # Old Claude Code chats get their answers' ends from the
-                # transcripts, once, off the request path (turntimes.py);
-                # then old chats their tokens, once each (usagebackfill.py).
-                threading.Thread(target=_backfill_from_logs, args=(app.state.settings.data_root,), daemon=True).start()
-                # A folder connected before the status line existed gets it
-                # now, beside its hooks: Claude Code's plan limits need it.
-                from .routers.setup import ensure_statuslines
-                threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), daemon=True).start()
-                # Codex's plan limits, read on a schedule through codex
-                # app-server (no chat, no tokens): the Usage page's Codex row.
-                from . import toolwaits
-                if toolwaits.enabled():
-                    try:
-                        collector = toolwaits.Collector(app.state.settings.data_root)
-                        collector.start()
-                        app.state.wait_collector = collector
-                    except (OSError, RuntimeError) as exc:
-                        log.warning("tool wait collection unavailable: %s", exc)
-                from .codexlimits import Poller
-                app.state.codex_poller = Poller(app.state.settings.data_root)
-                app.state.codex_poller.start()
-        app.state.tab_rhythm.start()
-        if watch:
-            gitwork.begin_history_discovery(git_warm_stop)
-            threading.Thread(
-                target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done), daemon=True,
-            ).start()
-        try:
-            yield
-        finally:
-            background_stop.set()
-            git_warm_stop.set()
-            if watch:
-                await asyncio.to_thread(git_warm_done.wait)
-            await asyncio.to_thread(app.state.tab_rhythm.stop)
-            # The threads must finish writing before we release the data-root lock.
-            for task in (resurface_task, usage_units_task):
-                if task is not None:
-                    await task
-            collector = getattr(app.state, "wait_collector", None)
-            if collector is not None:
-                collector.stop()
-            for w in app.state.watchers:
-                w.stop()
-            mon = getattr(app.state, "monitor", None)
-            if mon is not None:
-                mon.stop()
-            poller = getattr(app.state, "codex_poller", None)
-            if poller is not None:
-                poller.stop()
-            timer = getattr(app.state, "timer", None)
-            if timer is not None:
-                timer.stop()
-            await app.state.terminal_hub.finish_opened()
-            app.state.close_terminals()
-            held = getattr(app.state, "root_lock", None)
-            _stop_disk_catalogue(app.state.store, catch_up=True)
-            if held is not None:
-                held.close()
-                app.state.root_lock = None
-            for name in ("backup_task", "memory_task", "trim_task", "message_task", "ping_task", "archive_task",
-                         "walk_task"):
-                task = getattr(app.state, name, None)
-                if task is not None:
-                    task.cancel()
-            await asyncio.to_thread(ultralog.shutdown)
-
-    app = _ProfiledApp(
-        title="Slightly Parallel API",
-        version=__version__,
-        description=(
-            "Read-mostly projection of an agents filesystem. The filesystem "
-            "is the source of truth; DuckDB views are a disposable cache."
-        ),
-        lifespan=lifespan,
-    )
-    from .rhythm import TabRhythm
-
-    app.state.store = store
-    app.state.profile_requests = bool(app_settings.load(store.data_root)[request_profile.KEY])
-    app.state.tab_rhythm = TabRhythm(store)
-    app.state.settings = settings
-    app.state.operator_token = load_operator_token(settings.data_root)
-    # The terminal's token, made once before the first request, new at every
-    # start: two first asks made two before.
-    terminal.token_of(app)
-    app.state.monitor = None
-    app.state.timer = None
-    # Where the agent prompt files live (the repo); tests point it elsewhere.
-    app.state.prompt_root = Path(prompt_root) if prompt_root else None
-    app.state.watchers = []
-    app.state.backup_task = None
-
+def _register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(ValueError)
     def _bad_value(request: Request, exc: ValueError) -> JSONResponse:
         """A ``ValueError`` is the caller's mistake, not a server fault.
@@ -1714,102 +1489,219 @@ def create_app(
             },
         )
 
-    app.state.data_root_swap_lock = threading.Lock()
 
-    def swap_data_root(new_root: Path) -> None:
-        # A pass must finish before the old data-root lock is released.
-        with app.state.data_root_swap_lock:
-            install_data_root(new_root)
+def _register_routers(app: FastAPI) -> None:
+    # Order matters: specific routes (files/heatmap, tasks/{id}/events)
+    # must register before the generic /api/<base>/{id} lens routes.
+    app.include_router(core.router)
+    app.include_router(doctor.router)
+    app.include_router(schema_api.router)
+    app.include_router(logs.router)
+    app.include_router(marks.router)
+    app.include_router(pins.router)
+    app.include_router(messages_routes.router)
+    app.include_router(programs_routes.router)
+    app.include_router(done.router)
+    app.include_router(sudo.router)
+    app.include_router(undo.router)
+    app.include_router(stats.router)
+    app.include_router(analytics.router)
+    app.include_router(monitor.router)
+    app.include_router(settings_api.router)
+    app.include_router(setup.router)
+    app.include_router(scans.router)
+    app.include_router(sessions_api.router)
+    app.include_router(time_tracking.router)
+    app.include_router(files_extra.router)
+    app.include_router(architecture.router)
+    app.include_router(prompts.router)
+    app.include_router(promptlib.router)
+    app.include_router(tasks_extra.router)
+    app.include_router(task_mentions.router)
+    app.include_router(task_links.router)
+    app.include_router(sprints.router)
+    app.include_router(sprint_deck.router)
+    app.include_router(evidence.router)
+    app.include_router(agents_extra.router)
+    app.include_router(memberships_routes.router)
+    app.include_router(boards.router)
+    app.include_router(sets.router)
+    app.include_router(integrate.router)
+    app.include_router(prefs.router)
+    app.include_router(story.router)
+    app.include_router(story_release.router)
+    app.include_router(calendar.router)
+    app.include_router(agent_roles.router)
+    app.include_router(cores.router)
+    app.include_router(publish.router)
+    app.include_router(usage.router)
+    app.include_router(snippets_extra.router)
+    app.include_router(tasks_extra.detail_router)
+    app.include_router(keep.router)
+    app.include_router(entrypoints.router)  # before the lens router: /api/entrypoints/desk
+    app.include_router(notes.router)  # before the lens router: /api/notes/feed, /api/notes/write
+    app.include_router(standups.router)  # before the lens router: /api/standups/material
+    app.include_router(skills.router)
+    app.include_router(artifacts.router)
+    app.include_router(lenses.router)
+    app.include_router(timelapse.router)
+    app.include_router(tour.router)
+    app.include_router(backup_router.router)
 
-    def install_data_root(new_root: Path) -> None:
-        """Re-point the running app at another data root, no restart needed.
+    # The terminal is always routed and answers only while it is switched on
+    # (setting terminal.enabled, or SP_ENABLE_TERMINAL); the token is
+    # made here and handed to Slightly Parallel's own pages (routers/terminal.py).
+    app.include_router(terminal.build_router(app))
+    # The terminal's own log (termlog.py): answers whether the terminal is on or not.
+    app.include_router(termlog_routes.router)
+    # The window's tab strip (termwin.py): titles, chat facts, the "+" menu's reads.
+    app.include_router(termwin_routes.router)
 
-        Stops the old watchers, materialises a fresh ViewStore, swaps
-        ``app.state``, and starts watchers on the new root. Requests only
-        ever read the store/settings through ``app.state``, so the swap is
-        visible immediately.
-        """
-        held = None
+
+@asynccontextmanager
+async def _running_app(
+    app: FastAPI, *, watch: bool, run_monitor: bool,
+    install_builtin_skills: Callable[[], None], offer_example: Callable[[], None],
+) -> AsyncIterator[None]:
+    # An embedded Uvicorn may configure its handlers after app import.
+    logbook.protect_uvicorn_logs()
+    data_root = app.state.store.data_root
+    app.state.message_storage_stopped = False
+    start_settings = app_settings.load(data_root)
+    ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
+    # Terminals kept by tmux from before this start wear the scheme in force now.
+    from . import termlib
+    termlib.apply_scheme_at_start(data_root, start_settings)
+    background_stop = asyncio.Event()
+    git_warm_stop = threading.Event()
+    git_warm_done = threading.Event()
+    resurface_task = None
+    usage_units_task = None
+    install_builtin_skills()
+    offer_example()
+    if watch:
+        held = hold_data_root(app.state.settings.data_root)
+        if held is None:
+            log.error(ROOT_TAKEN.format(root=app.state.settings.data_root))
+            raise RuntimeError(ROOT_TAKEN.format(root=app.state.settings.data_root))
+        app.state.root_lock = held
+    try:
+        if data_root.resolve() != FIXTURES.resolve():
+            msgledger.messagedb.initialize(data_root)
+            msgledger.reconcile(data_root)
+            app.state.message_wal.point_at(data_root)
+    except BaseException:
         if watch:
-            held = hold_data_root(new_root)
-            if held is None:
-                raise ValueError(ROOT_TAKEN.format(root=new_root))
+            app.state.root_lock.close()
+        raise
+    if watch:
+        app.state.watchers = _start_watchers(
+            app.state.settings.data_root, app.state.store, _watch_commands(app.state.store)
+        )
+        _start_disk_catalogue(app.state.store)
+        app.state.backup_task = asyncio.create_task(_backup_loop(app))
+        app.state.memory_task = asyncio.create_task(_memory_loop(app))
+        # Freed heap pages go back to the system once the rebuilds stop
+        # (memtrim.py; Linux with glibc only).
+        app.state.trim_task = asyncio.create_task(_trim_loop(app))
+        app.state.walk_task = asyncio.create_task(_full_walk_loop(app))
+        # Messages between agents that wait for their chat's terminal
+        # (msgdeliver.py): tried again every few seconds.
+        app.state.message_task = asyncio.create_task(_message_loop(app))
+        app.state.ping_task = asyncio.create_task(_ping_loop(app))
+        app.state.archive_task = asyncio.create_task(_archive_loop(app))
+        resurface_task = asyncio.create_task(_resurface_loop(app, background_stop))
+        usage_units_task = asyncio.create_task(_usage_units_loop(app, background_stop))
+        # The system monitor samples the machine in the background; it
+        # reads its own settings and idles while they say off.
+        try:
+            if not run_monitor:
+                raise RuntimeError("off for this server (SP_SANDBOX)")
+            from .sysmon import Monitor
+            app.state.monitor = Monitor(app.state.settings.data_root)
+            app.state.monitor.start()
+        except Exception as exc:  # noqa: BLE001 — no psutil, no monitor; the rest runs
+            log.warning("system monitor not started: %s", exc)
+        # The smart timer reads the operator's idle time and pauses their
+        # timers: the served app only, never a sandbox's demo data — but
+        # SP_SMART_TIMER=1 runs it on a sandbox too (the terminal window's
+        # end-to-end suite checks that typing there counts).
+        if run_monitor or os.environ.get("SP_SMART_TIMER") == "1":
+            from . import timeauto
+            timeauto.of(app).start()
+        if run_monitor:
+            # Old Claude Code chats get their answers' ends from the
+            # transcripts, once, off the request path (turntimes.py);
+            # then old chats their tokens, once each (usagebackfill.py).
+            threading.Thread(target=_backfill_from_logs, args=(app.state.settings.data_root,), daemon=True).start()
+            # A folder connected before the status line existed gets it
+            # now, beside its hooks: Claude Code's plan limits need it.
+            from .routers.setup import ensure_statuslines
+            threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), daemon=True).start()
+            # Codex's plan limits, read on a schedule through codex
+            # app-server (no chat, no tokens): the Usage page's Codex row.
+            from . import toolwaits
+            if toolwaits.enabled():
+                try:
+                    collector = toolwaits.Collector(app.state.settings.data_root)
+                    collector.start()
+                    app.state.wait_collector = collector
+                except (OSError, RuntimeError) as exc:
+                    log.warning("tool wait collection unavailable: %s", exc)
+            from .codexlimits import Poller
+            app.state.codex_poller = Poller(app.state.settings.data_root)
+            app.state.codex_poller.start()
+    app.state.tab_rhythm.start()
+    if watch:
+        gitwork.begin_history_discovery(git_warm_stop)
+        threading.Thread(
+            target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done), daemon=True,
+        ).start()
+    try:
+        yield
+    finally:
+        background_stop.set()
+        git_warm_stop.set()
+        if watch:
+            await asyncio.to_thread(git_warm_done.wait)
+        await asyncio.to_thread(app.state.tab_rhythm.stop)
+        # The threads must finish writing before we release the data-root lock.
+        for task in (resurface_task, usage_units_task):
+            if task is not None:
+                await task
+        collector = getattr(app.state, "wait_collector", None)
+        if collector is not None:
+            collector.stop()
         for w in app.state.watchers:
             w.stop()
+        mon = getattr(app.state, "monitor", None)
+        if mon is not None:
+            mon.stop()
+        poller = getattr(app.state, "codex_poller", None)
+        if poller is not None:
+            poller.stop()
+        timer = getattr(app.state, "timer", None)
+        if timer is not None:
+            timer.stop()
+        await app.state.terminal_hub.finish_opened()
+        app.state.close_terminals()
+        held = getattr(app.state, "root_lock", None)
+        _stop_disk_catalogue(app.state.store, catch_up=True)
         if held is not None:
-            old = getattr(app.state, "root_lock", None)
-            app.state.root_lock = held
-            if old is not None:
-                old.close()
-        new_store = _open_store(new_root)
-        if new_root.resolve() != FIXTURES.resolve():
             try:
-                migrate_legacy_board_lanes(new_store)
-            except OSError as exc:
-                log.warning("board lane migration skipped on swap: %s", exc)
-        cfg = app_settings.load(new_root)
-        app.state.profile_requests = bool(cfg[request_profile.KEY])
-        ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
-        app.state.tab_rhythm.reset(new_store)
-        _stop_disk_catalogue(app.state.store)
-        app.state.store = new_store
-        app.state.settings = dataclasses.replace(
-            app.state.settings, data_root=new_root
-        )
-        app.state.watchers = (
-            _start_watchers(new_root, new_store, _watch_commands(new_store)) if watch else []
-        )
-        if watch:
-            _start_disk_catalogue(new_store)
-        # A root switched into at runtime gets what a root started on gets,
-        # in create_app's order: its example entries, then the skills
-        # Slightly Parallel ships with — now, not at the next restart.
-        if os.environ.get("SP_EXAMPLES", "1") != "0":
-            try:
-                from .examples import seed as seed_examples
-                seed_examples(new_store)
-            except OSError as exc:
-                log.warning("examples skipped on swap: %s", exc)
-        try:
-            from .skilllib import seed_builtin_skills
-            seed_builtin_skills(new_store)
-        except (OSError, ValueError) as exc:
-            log.warning("built-in skills skipped on swap: %s", exc)
-        install_builtin_skills()
-        offer_example()
-        # The monitor keeps its record in the data root: follow it there.
-        old_mon = getattr(app.state, "monitor", None)
-        if old_mon is not None:
-            old_mon.stop()
-            from .sysmon import Monitor
-            app.state.monitor = Monitor(new_root)
-            app.state.monitor.start()
-        # So does the smart timer: it held the old store and the old root,
-        # and went on pausing and writing entries there until a restart.
-        old_timer = getattr(app.state, "timer", None)
-        if old_timer is not None:
-            was_running = getattr(old_timer, "_thread", None) is not None
-            old_timer.stop()
-            from . import timeauto
-            app.state.timer = None
-            new_timer = timeauto.of(app)
-            if was_running:
-                new_timer.start()
-        # Four module caches are keyed on the old root's facts and one
-        # repo's HEAD; each has a ``forget()`` written for exactly this
-        # moment (the search index held the old root's text until now).
-        try:
-            from . import gitwork, projectfacts, repomap, searchlib
-            gitwork.forget()
-            projectfacts.forget()
-            repomap.forget()
-            searchlib.forget()
-        except OSError as exc:  # pragma: no cover — a cache that will not clear
-            log.warning("caches not cleared on swap: %s", exc)
-        log.info("data root swapped to %s", new_root)
+                await asyncio.to_thread(_final_message_export, app)
+            except Exception:
+                log.exception("could not finish project message exports")
+            held.close()
+            app.state.root_lock = None
+        for name in ("backup_task", "memory_task", "trim_task", "message_task", "ping_task", "archive_task",
+                     "walk_task"):
+            task = getattr(app.state, name, None)
+            if task is not None:
+                task.cancel()
+        await asyncio.to_thread(ultralog.shutdown)
 
-    app.state.swap_data_root = swap_data_root
-
+def _register_middleware(app: FastAPI, settings: Settings) -> None:
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(settings.cors_origins),
@@ -1881,72 +1773,269 @@ def create_app(
         )
         return resp
 
-    # Order matters: specific routes (files/heatmap, tasks/{id}/events)
-    # must register before the generic /api/<base>/{id} lens routes.
-    app.include_router(core.router)
-    app.include_router(doctor.router)
-    app.include_router(schema_api.router)
-    app.include_router(logs.router)
-    app.include_router(marks.router)
-    app.include_router(pins.router)
-    app.include_router(messages_routes.router)
-    app.include_router(programs_routes.router)
-    app.include_router(done.router)
-    app.include_router(sudo.router)
-    app.include_router(undo.router)
-    app.include_router(stats.router)
-    app.include_router(analytics.router)
-    app.include_router(monitor.router)
-    app.include_router(settings_api.router)
-    app.include_router(setup.router)
-    app.include_router(scans.router)
-    app.include_router(sessions_api.router)
-    app.include_router(time_tracking.router)
-    app.include_router(files_extra.router)
-    app.include_router(architecture.router)
-    app.include_router(prompts.router)
-    app.include_router(promptlib.router)
-    app.include_router(tasks_extra.router)
-    app.include_router(task_mentions.router)
-    app.include_router(task_links.router)
-    app.include_router(sprints.router)
-    app.include_router(sprint_deck.router)
-    app.include_router(evidence.router)
-    app.include_router(agents_extra.router)
-    app.include_router(memberships_routes.router)
-    app.include_router(boards.router)
-    app.include_router(sets.router)
-    app.include_router(integrate.router)
-    app.include_router(prefs.router)
-    app.include_router(story.router)
-    app.include_router(story_release.router)
-    app.include_router(calendar.router)
-    app.include_router(agent_roles.router)
-    app.include_router(cores.router)
-    app.include_router(publish.router)
-    app.include_router(usage.router)
-    app.include_router(snippets_extra.router)
-    app.include_router(tasks_extra.detail_router)
-    app.include_router(keep.router)
-    app.include_router(entrypoints.router)  # before the lens router: /api/entrypoints/desk
-    app.include_router(notes.router)  # before the lens router: /api/notes/feed, /api/notes/write
-    app.include_router(standups.router)  # before the lens router: /api/standups/material
-    app.include_router(skills.router)
-    app.include_router(artifacts.router)
-    app.include_router(lenses.router)
-    app.include_router(timelapse.router)
-    app.include_router(tour.router)
-    app.include_router(backup_router.router)
 
-    # The terminal is always routed and answers only while it is switched on
-    # (setting terminal.enabled, or SP_ENABLE_TERMINAL); the token is
-    # made here and handed to Slightly Parallel's own pages (routers/terminal.py).
-    app.include_router(terminal.build_router(app))
-    # The terminal's own log (termlog.py): answers whether the terminal is on or not.
-    app.include_router(termlog_routes.router)
-    # The window's tab strip (termwin.py): titles, chat facts, the "+" menu's reads.
-    app.include_router(termwin_routes.router)
+def _configure_root_switch(
+    app: FastAPI, *, watch: bool, install_builtin_skills: Callable[[], None], offer_example: Callable[[], None],
+) -> None:
+    from .tasklib import migrate_legacy_board_lanes
 
+    app.state.data_root_swap_lock = threading.Lock()
+
+    def swap_data_root(new_root: Path) -> None:
+        # A pass must finish before the old data-root lock is released.
+        with app.state.data_root_swap_lock:
+            install_data_root(new_root)
+
+    def install_data_root(new_root: Path) -> None:
+        """Re-point the running app at another data root, no restart needed.
+
+        Stops the old watchers, materialises a fresh ViewStore, swaps
+        ``app.state``, and starts watchers on the new root. Requests only
+        ever read the store/settings through ``app.state``, so the swap is
+        visible immediately.
+        """
+        held = None
+        if watch:
+            held = hold_data_root(new_root)
+            if held is None:
+                raise ValueError(ROOT_TAKEN.format(root=new_root))
+        try:
+            backup_engine.resume_pending_restore(new_root)
+            if new_root.resolve() != FIXTURES.resolve():
+                msgledger.messagedb.initialize(new_root)
+                msgledger.reconcile(new_root)
+        except BaseException:
+            if held is not None:
+                held.close()
+            raise
+        for w in app.state.watchers:
+            w.stop()
+        if held is not None:
+            old = getattr(app.state, "root_lock", None)
+            app.state.root_lock = held
+            if old is not None:
+                old.close()
+        new_store = _open_store(new_root)
+        if new_root.resolve() != FIXTURES.resolve():
+            try:
+                migrate_legacy_board_lanes(new_store)
+            except OSError as exc:
+                log.warning("board lane migration skipped on swap: %s", exc)
+        cfg = app_settings.load(new_root)
+        app.state.profile_requests = bool(cfg[request_profile.KEY])
+        ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
+        app.state.tab_rhythm.reset(new_store)
+        _stop_disk_catalogue(app.state.store)
+        if getattr(app.state, "message_wal", None) is not None:
+            app.state.message_wal.point_at(None if new_root.resolve() == FIXTURES.resolve() else new_root)
+        app.state.store = new_store
+        app.state.settings = dataclasses.replace(
+            app.state.settings, data_root=new_root
+        )
+        app.state.watchers = (
+            _start_watchers(new_root, new_store, _watch_commands(new_store)) if watch else []
+        )
+        if watch:
+            _start_disk_catalogue(new_store)
+        # A root switched into at runtime gets what a root started on gets,
+        # in create_app's order: its example entries, then the skills
+        # Slightly Parallel ships with — now, not at the next restart.
+        if os.environ.get("SP_EXAMPLES", "1") != "0":
+            try:
+                from .examples import seed as seed_examples
+                seed_examples(new_store)
+            except OSError as exc:
+                log.warning("examples skipped on swap: %s", exc)
+        try:
+            from .skilllib import seed_builtin_skills
+            seed_builtin_skills(new_store)
+        except (OSError, ValueError) as exc:
+            log.warning("built-in skills skipped on swap: %s", exc)
+        install_builtin_skills()
+        offer_example()
+        # The monitor keeps its record in the data root: follow it there.
+        old_mon = getattr(app.state, "monitor", None)
+        if old_mon is not None:
+            old_mon.stop()
+            from .sysmon import Monitor
+            app.state.monitor = Monitor(new_root)
+            app.state.monitor.start()
+        # So does the smart timer: it held the old store and the old root,
+        # and went on pausing and writing entries there until a restart.
+        old_timer = getattr(app.state, "timer", None)
+        if old_timer is not None:
+            was_running = getattr(old_timer, "_thread", None) is not None
+            old_timer.stop()
+            from . import timeauto
+            new_timer = timeauto.AutoTimer(app.state.store)
+            app.state.timer = new_timer
+            if was_running:
+                new_timer.start()
+        # Four module caches are keyed on the old root's facts and one
+        # repo's HEAD; each has a ``forget()`` written for exactly this
+        # moment (the search index held the old root's text until now).
+        try:
+            from . import gitwork, projectfacts, repomap, searchlib
+            gitwork.forget()
+            projectfacts.forget()
+            repomap.forget()
+            searchlib.forget()
+        except OSError as exc:  # pragma: no cover — a cache that will not clear
+            log.warning("caches not cleared on swap: %s", exc)
+        log.info("data root swapped to %s", new_root)
+
+    app.state.swap_data_root = swap_data_root
+
+
+def create_app(
+    data_root: Path | None = None, *, watch: bool = True, prompt_root: Path | None = None,
+    autoinstall_skills: bool = False,
+    run_monitor: bool = True,
+) -> FastAPI:
+    settings = Settings.from_env()
+    if data_root is not None:
+        settings = dataclasses.replace(settings, data_root=Path(data_root))
+    root = settings.data_root
+    backup_engine.resume_pending_restore(root)
+    # Task documents written in the old L2-with-markers shape are rewritten
+    # into Description/Turn sections once, before the store reads anything.
+    try:
+        migrated = migrate_task_docs(root)
+        if migrated:
+            log.info("task documents migrated to Description/Turn sections: %d", migrated)
+    except OSError as exc:
+        log.warning("task document migration skipped: %s", exc)
+    # Entry points written before ways in existed: their ways read out of
+    # the record once (entrypointlib.migrate), never on the shipped fixtures.
+    if root.resolve() != FIXTURES.resolve():
+        try:
+            from .entrypointlib import migrate as migrate_entrypoints
+            got = migrate_entrypoints(root)
+            if got["migrated"]:
+                log.info("entry points migrated: %d, ways in read from their records: %d",
+                         len(got["migrated"]), got["ways"])
+        except (OSError, RuntimeError) as exc:
+            log.warning("entry point migration skipped: %s", exc)
+    # Time entries written before their moments carried a UTC offset get it,
+    # once (timelib.migrate_offsets, tk_3a363c87; the file is copied to the
+    # backup folder first). Never on the shipped fixtures.
+    if root.resolve() != FIXTURES.resolve():
+        try:
+            from .timelib import migrate_offsets
+            got = migrate_offsets(root)
+            if got["changed"]:
+                log.info("time entries migrated: %d of %d rows given their UTC offset (copy before: %s)",
+                         got["changed"], got["rows"], got["backup"])
+        except (OSError, RuntimeError, ValueError, DamagedFile) as exc:
+            log.warning("time entry migration skipped: %s", exc)
+    store = _open_store(root)
+    from .tasklib import migrate_legacy_board_lanes
+    if root.resolve() != FIXTURES.resolve():
+        try:
+            migrate_legacy_board_lanes(store)
+        except OSError as exc:
+            log.warning("board lane migration skipped: %s", exc)
+    # The moments #now, #done, #think and #easy became commands here, made now if
+    # missing (nowlib.stamp_starts); never on the shipped fixtures.
+    if root.resolve() != FIXTURES.resolve():
+        from .nowlib import stamp_starts
+        try:
+            stamp_starts(root)
+        except OSError as exc:
+            log.warning("command since-stamps not made at start: %s", exc)
+    # Publish cards whose task the server used to guess at every read: the
+    # sound guesses frozen into stored links once (publishlib.migrate).
+    if root.resolve() != FIXTURES.resolve():
+        try:
+            from .publishlib import migrate as migrate_publish
+            got = migrate_publish(store)
+            if got["frozen"] or got["dropped"]:
+                log.info("publish cards migrated: %d task links kept, %d of another project dropped",
+                         got["frozen"], got["dropped"])
+        except (OSError, RuntimeError, ValueError) as exc:
+            log.warning("publish migration skipped: %s", exc)
+    # A new data root starts with example visions, rules and problems, once.
+    if os.environ.get("SP_EXAMPLES", "1") != "0":
+        try:
+            from .examples import seed as seed_examples
+            seed_examples(store)
+        except OSError as exc:
+            log.warning("examples skipped: %s", exc)
+    # The skills Slightly Parallel ships with (templates/skills): every data root has
+    # them, and a changed template is the next version on the next start.
+    try:
+        from .skilllib import seed_builtin_skills
+        seed_builtin_skills(store)
+    except (OSError, ValueError) as exc:
+        log.warning("built-in skills skipped: %s", exc)
+
+    def install_builtin_skills() -> None:
+        """Built-in skills are on from the start: each goes into All projects
+        once. Only the served app does this — it writes under the home
+        folder, which a test must never reach. Not on the shipped demo data
+        inside the repository: the ledger of what was installed would be
+        written into the fixtures."""
+        if not autoinstall_skills or app.state.store.data_root.resolve() == FIXTURES.resolve():
+            return
+        try:
+            from .skilllib import autoinstall_builtin
+            for note in autoinstall_builtin(app.state.store):
+                log.info("built-in skill %s: %s %s", note["skill"], note["action"], note["why"])
+        except (OSError, ValueError) as exc:
+            log.warning("built-in skills not installed: %s", exc)
+
+    def offer_example() -> None:
+        """A data root made empty gets the example project (example.py);
+        never the shipped fixtures inside the repository."""
+        if app.state.store.data_root.resolve() == FIXTURES.resolve():
+            return
+        from . import example
+        example.on_start(app)
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        with msgledger.messagedb.server_session() as session:
+            app.state.message_wal = session
+            try:
+                async with _running_app(app, watch=watch, run_monitor=run_monitor,
+                                        install_builtin_skills=install_builtin_skills, offer_example=offer_example):
+                    yield
+            finally:
+                app.state.message_wal = None
+
+    app = _ProfiledApp(
+        title="Slightly Parallel API",
+        version=__version__,
+        description=(
+            "Read-mostly projection of an agents filesystem. The filesystem "
+            "is the source of truth; DuckDB views are a disposable cache."
+        ),
+        lifespan=lifespan,
+    )
+    from .rhythm import TabRhythm
+
+    app.state.store = store
+    app.state.profile_requests = bool(app_settings.load(store.data_root)[request_profile.KEY])
+    app.state.tab_rhythm = TabRhythm(store)
+    app.state.settings = settings
+    app.state.operator_token = load_operator_token(settings.data_root)
+    # The terminal's token, made once before the first request, new at every
+    # start: two first asks made two before.
+    terminal.token_of(app)
+    app.state.monitor = None
+    app.state.timer = None
+    from . import timeauto
+    timeauto.of(app)
+    # Where the agent prompt files live (the repo); tests point it elsewhere.
+    app.state.prompt_root = Path(prompt_root) if prompt_root else None
+    app.state.watchers = []
+    app.state.backup_task = None
+
+    _register_exception_handlers(app)
+
+    _configure_root_switch(app, watch=watch, install_builtin_skills=install_builtin_skills, offer_example=offer_example)
+    _register_middleware(app, settings)
+    _register_routers(app)
     _mount_frontend(app)
     return app
 

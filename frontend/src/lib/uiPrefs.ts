@@ -47,6 +47,7 @@ const EXCLUDE_PREFIXES = [
   // first copy came back over the live one on every reload, and a new window
   // started from another window's day (tk_a9306fb1).
   'sp-term-health-day',
+  'sp-term-health-pending:', // unacknowledged reports from this window
   // Collapsed messages per terminal (features/terminal/foldStore.ts): a view
   // of one window's terminals. Synced, the server's first copy came back over
   // the live one on reload and the collapses made since were lost.
@@ -151,9 +152,12 @@ export function persistPref(key: string, value: string): void {
   announce(key, value)
 }
 
-/** Drop-in for localStorage.removeItem at preference call sites. */
+/** Clear every local spelling so the next read cannot restore the deleted value. */
 export function removePref(key: string): void {
-  try { localStorage.removeItem(key) } catch { /* fine */ }
+  try {
+    for (const old of legacyKeys(key)) localStorage.removeItem(old)
+    localStorage.removeItem(key)
+  } catch { /* private mode */ }
   queue(key, null)
   announce(key, null)
 }
@@ -317,7 +321,7 @@ export function useKeyedPref<T>(
 /** A terminal window choice shared by windows in the same browser profile.
  * Read the latest stored value before a map update from a detached window.
  * Keep a memory copy for profiles where writing storage is refused. */
-export function useWindowPref<T>(key: string, parse: (raw: string | null) => T, encode: (value: T) => string) {
+export function useWindowPref<T>(key: string, parse: (raw: string | null) => T, encode: (value: T) => string | null) {
   const [value, setValue] = useState(() => parse(readPref(key)))
   const current = useRef(value)
   const memoryOnly = useRef(false)
@@ -339,7 +343,10 @@ export function useWindowPref<T>(key: string, parse: (raw: string | null) => T, 
       current.current = next
       setValue(next)
       const raw = encode(next)
-      if (readPref(key) !== raw) persistPref(key, raw)
+      if (readPref(key) !== raw) {
+        if (raw === null) removePref(key)
+        else persistPref(key, raw)
+      }
       memoryOnly.current = readPref(key) !== raw
     }
     if (typeof change === 'function' && navigator.locks) {

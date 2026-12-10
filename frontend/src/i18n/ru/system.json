@@ -1,4 +1,5 @@
 {
+  "Enter three letters, for example USD.": "Введите три латинские буквы, например USD.",
   "Queued": "В очереди",
   "Waiting for memory": "Ожидает свободной памяти",
   "Starting": "Запускается",
@@ -1020,6 +1021,7 @@
   "OpenCode plugin: records OpenCode chats": "Плагин OpenCode: записывает чаты OpenCode",
   "Codex hooks: record Codex chats": "Хуки Codex: записывать чаты Codex",
   "Codex must trust the folder": "Codex должен доверять папке",
+  "Antigravity CLI / IDE hooks: record chats": "Хуки Antigravity CLI / IDE: записывать чаты",
   "Cursor hooks: record Cursor chats": "Хуки Cursor: записывать чаты Cursor",
   "Preview": "Предпросмотр",
   "Integrate": "Подключить",
@@ -1184,21 +1186,7 @@
   },
   "{n} min of agent work": "{n} мин работы агента",
   "{n}-word reply": "ответ на {n} слов",
-  "score {n}": "оценка {n}",
-  "What worked and what did not; the next version starts from this": "Что сработало, а что нет; следующая версия начнётся отсюда",
-  "Run note": "Заметка о запуске",
-  "not rated": "без оценки",
-  "run {at}": "запуск {at}",
   "open chat": "открыть чат",
-  "{n} reworded sends · {rated} rated": "переформулированных отправок: {n} · оценено: {rated}",
-  "{n} send": {
-    "one": "{n} отправка",
-    "few": "{n} отправки",
-    "many": "{n} отправок"
-  },
-  "{n} rated": "оценено: {n}",
-  "median {n}/10": "медиана {n}/10",
-  "{n} follow-ups typical": "обычно уточнений: {n}",
   "commits": "коммитов",
   "tasks": "задач",
   "Quick note — {n} line written": {
@@ -2234,5 +2222,8 @@
   "one line: what it does": "одна строка: что она делает",
   "About the program": "Описание программы",
   "Connect a program": "Подключить программу",
-  "A program answers a message within {days} days: at most {per} answers to one message and {minute} messages a minute.": "Программа отвечает на сообщение в течение {days} дней: не больше {per} ответов на одно сообщение и {minute} сообщений в минуту."
+  "A program answers a message within {days} days: at most {per} answers to one message and {minute} messages a minute.": "Программа отвечает на сообщение в течение {days} дней: не больше {per} ответов на одно сообщение и {minute} сообщений в минуту.",
+  "{name} text": "Текст «{name}»",
+  "Could not read {kind}s": "Не удалось загрузить записи ({kind})",
+  "{n} hook failure in the last day. Those turns were not recorded.": {"one": "За сутки произошёл {n} сбой хука. Соответствующие ходы не записаны.", "few": "За сутки произошло {n} сбоя хука. Соответствующие ходы не записаны.", "many": "За сутки произошло {n} сбоев хука. Соответствующие ходы не записаны."}
 }

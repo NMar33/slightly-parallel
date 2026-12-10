@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 
-import { LABEL } from '../features/promptlib/taskstyle'
+import { LABEL } from './ui'
 import { t } from '../i18n/scope/shell'
 
 /**

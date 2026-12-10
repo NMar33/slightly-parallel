@@ -21,12 +21,13 @@ current entry and opens a fresh one, so every entry keeps one honest rate.
 from __future__ import annotations
 
 import time
+from datetime import date
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
 from ..date_utils import today_yymm_dd
 from ..db import ViewStore
-from .. import timeauto, timebreak
+from .. import sport, timeauto, timebreak, timehealth, timereminders
 from .deps import create_answer, etag_for, get_store, json_response, maybe_304
 from .lenses import create_entity
 
@@ -186,6 +187,24 @@ def time_running(
     )
 
 
+def _minutes_summing_to(secs: dict[str, int], total_sec: int) -> dict[str, int]:
+    """Whole minutes per key that add up to the rounded total exactly:
+    each key's floor, then the leftover minutes to the largest remainders."""
+    whole = {k: v // 60 for k, v in secs.items()}
+    left = round(total_sec / 60) - sum(whole.values())
+    for k in sorted(secs, key=lambda k: (-(secs[k] % 60), k))[:max(0, left)]:
+        whole[k] += 1
+    return whole
+
+
+def _per_project_min(today: dict[str, int], week: dict[str, int], today_sec: int, week_sec: int) -> dict[str, dict[str, int]]:
+    """Today and the week in minutes per project with time in the week;
+    the projects add up to ``today_min`` and ``week_min``."""
+    t = _minutes_summing_to(today, today_sec)
+    w = _minutes_summing_to(week, week_sec)
+    return {k: {"today": t.get(k, 0), "week": w[k]} for k in week if week[k] > 0}
+
+
 @router.get("/api/time/summary")
 def time_summary(
     request: Request,
@@ -194,8 +213,10 @@ def time_summary(
     agent_work: bool = False,
     store: ViewStore = Depends(get_store),
 ) -> Response:
-    """Attributed minutes for today, the last 7 days, and per goal — of a
-    project, of one task (``task_id``), or of everything."""
+    """Attributed minutes for today, the last 7 days, per goal and per
+    project — of a project, of one task (``task_id``), or of everything.
+    ``per_project_min`` is what the terminal window's time card lists: the
+    minute poll of the total carries it, no second read."""
     etag = etag_for(f"time:summary:{project}:{task_id}:{agent_work}:{_minute()}", store)
     if (r := maybe_304(request, etag)) is not None:
         return r
@@ -213,16 +234,27 @@ def time_summary(
     now = _now()
     today = today_yymm_dd()
     per_goal: dict[str, int] = {}
+    per_project_today: dict[str, int] = {}
+    per_project_week: dict[str, int] = {}
     today_sec = week_sec = total_sec = 0
     for row in rows:
         d = decorate(row, now)
         attributed = int(d["attributed_sec"])
         total_sec += attributed
+        # One rule for the totals and the projects: today is the row's
+        # created_date, the week is the last 7 days by started_at, and
+        # today is always part of the week (a row whose started_at does
+        # not parse still counts there).
         started = _parse(str(row.get("started_at") or ""))
-        if started and (now - started).days < 7:
-            week_sec += attributed
-        if str(row.get("created_date") or "") == today:
+        in_today = str(row.get("created_date") or "") == today
+        in_week = in_today or bool(started and (now - started).days < 7)
+        code = str(row.get("project") or "")
+        if in_today:
             today_sec += attributed
+            per_project_today[code] = per_project_today.get(code, 0) + attributed
+        if in_week:
+            week_sec += attributed
+            per_project_week[code] = per_project_week.get(code, 0) + attributed
         gid = str(row.get("goal_id") or "")
         if gid:
             per_goal[gid] = per_goal.get(gid, 0) + attributed
@@ -245,6 +277,7 @@ def time_summary(
             "week_min": round(week_sec / 60),
             "total_min": round(total_sec / 60),
             "per_goal_min": {k: round(v / 60) for k, v in per_goal.items()},
+            "per_project_min": _per_project_min(per_project_today, per_project_week, today_sec, week_sec),
             **agent_minutes,
         },
         etag,
@@ -359,3 +392,97 @@ def time_auto_break(request: Request, body: dict = Body(...)) -> dict:
     if on:
         return timebreak.start(timer, project.strip(), note.strip())
     return timebreak.finish(timer, note.strip())
+
+
+# ---------------------------------------------------------------------------
+# The title row's timer and alarm (timereminders.py, tk_79327ab4)
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/time/reminders")
+def time_reminders(request: Request) -> dict:
+    """The title row's timer (``end`` in ms or null, ``min``, ``label``) and
+    alarm (``at`` HH:MM, ``on``, ``next`` in ms, ``label``)."""
+    return timereminders.read(timeauto.of(request.app))
+
+
+@router.post("/api/time/reminders")
+def time_reminders_change(request: Request, body: dict = Body(...)) -> dict:
+    """A partial change of ``timer`` and ``alarm``, applied only while
+    ``seen`` (the timer's ``end``, the alarm's ``next`` the window saw) is
+    still so; ``applied`` says whether it was. A wrong value is refused
+    whole (422)."""
+    try:
+        return timereminders.change(timeauto.of(request.app), body)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+
+@router.get("/api/time/sport")
+def sport_summary(request: Request, day: str | None = None, progress: bool = False) -> dict:
+    parsed: date | None = None
+    if day is not None:
+        try:
+            parsed = date.fromisoformat(day)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail="day must be YYYY-MM-DD") from exc
+        if parsed.isoformat() != day:
+            raise HTTPException(status_code=422, detail="day must be YYYY-MM-DD")
+    return sport.summary(timeauto.of(request.app), parsed, progress)
+
+
+@router.post("/api/time/sport/exercises", status_code=201)
+def sport_add_exercise(request: Request, body: sport.ExerciseInput) -> sport.Exercise:
+    with sport.edit(timeauto.of(request.app)) as data:
+        return sport.define(data, body)
+
+
+@router.post("/api/time/sport/exercises/{exercise_id}")
+def sport_edit_exercise(request: Request, exercise_id: str, body: sport.Definition) -> sport.Exercise:
+    with sport.edit(timeauto.of(request.app)) as data:
+        try:
+            return sport.define(data, body, exercise_id)
+        except KeyError as exc:
+            raise HTTPException(404, exc.args[0]) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+
+@router.post("/api/time/sport/settings")
+def sport_settings(request: Request, body: sport.Settings) -> sport.Settings:
+    with sport.edit(timeauto.of(request.app)) as data:
+        data.settings = data.settings.model_copy(update=body.model_dump(exclude_unset=True))
+        return data.settings
+
+
+@router.post("/api/time/sport/entries", status_code=201)
+def sport_record(request: Request, body: sport.LogInput) -> sport.Entry:
+    with sport.edit(timeauto.of(request.app)) as data:
+        try:
+            return sport.record(data, body)
+        except KeyError as exc:
+            raise HTTPException(404, exc.args[0]) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+
+@router.delete("/api/time/sport/entries/{entry_id}")
+def sport_delete(request: Request, entry_id: str) -> dict:
+    with sport.edit(timeauto.of(request.app)) as data:
+        data.entries = [e for e in data.entries if e.id != entry_id]
+    return {"deleted": entry_id}
+
+
+@router.get("/api/time/health-days")
+def time_health_days(request: Request, days: int = Query(default=28, ge=1, le=366)) -> dict:
+    """The latest recorded local calendar days, oldest first."""
+    return timehealth.read(timeauto.of(request.app), days)
+
+
+@router.post("/api/time/health-days")
+def time_health_record(request: Request, body: dict = Body(...)) -> dict:
+    """Merge monotonically increasing counters from one terminal window."""
+    try:
+        return timehealth.record(timeauto.of(request.app), body)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc

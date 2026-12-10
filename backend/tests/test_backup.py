@@ -10,7 +10,10 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 import tarfile
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -377,6 +380,139 @@ def test_restore_puts_the_data_root_back_exactly(roots):
         encoding="utf-8") == "рекогниция\n"
     assert not (data / "garbage.csv").exists(), "restore replaces, it does not merge"
     assert report["files"] == 2
+
+
+@pytest.mark.parametrize(("phase", "outcome"), [
+    ("move-aside", "retry"), ("install", "retry"), ("install", "restart"), ("install", "conflict"),
+    ("after-done", "restart"),
+])
+def test_retry_of_a_killed_restore_reuses_the_complete_safety_archive(roots, tmp_path, phase, outcome):
+    data, dest = roots
+    archive = backup.create(data, dest, kind="manual")
+    working = "id,title\ntk_1,Keep the current work\n"
+    (data / "tasks.csv").write_text(working, encoding="utf-8")
+    ready = tmp_path / phase
+    interrupted = """
+import sys
+from pathlib import Path
+from backend import backup
+
+data, dest, name, ready, phase = sys.argv[1:]
+data, dest, ready = Path(data), Path(dest), Path(ready)
+rename = Path.rename
+
+
+def stop_after_move(path, target):
+    result = rename(path, target)
+    if (phase == "move-aside" and path == data / "tasks.csv") or (
+        phase == "install" and Path(target) == data / "tasks.csv"
+    ):
+        ready.touch()
+        sys.stdin.buffer.read()
+        raise AssertionError("interrupted restore was released")
+    return result
+
+
+def pause_cleanup(*args):
+    ready.touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted restore cleanup was released")
+
+
+Path.rename = stop_after_move
+if phase == "after-done":
+    backup._discard_restore_work = pause_cleanup
+backup.restore_with_safety(dest, name, data)
+"""
+    command = [sys.executable, "-c", interrupted, str(data), str(dest), archive.name, str(ready), phase]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1],
+                          stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while process.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and process.poll() is None
+            assert (data / "tasks.csv").exists() == (phase != "move-aside")
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+
+    before_retry = {item.name for item in backup.list_archives(dest)}
+    if outcome == "conflict":
+        live_edit = "id,title\ntk_1,Written after the interrupted restore\n"
+        (data / "tasks.csv").write_text(live_edit, encoding="utf-8")
+        with pytest.raises(backup.BackupError, match="installed restore part changed"):
+            backup.resume_pending_restore(data)
+        assert (data / "tasks.csv").read_text(encoding="utf-8") == live_edit
+        assert {item.name for item in backup.list_archives(dest)} == before_retry
+        return
+    if outcome == "restart":
+        backup.resume_pending_restore(data)
+        assert (data / "tasks.csv").read_text(encoding="utf-8").endswith("Ship it\n")
+        assert not [path for path in dest.iterdir() if path.name.startswith(("sp-restore-", "sp-replaced-"))]
+    report, safety = backup.restore_with_safety(dest, archive.name, data)
+    assert report["name"] == archive.name
+    assert (data / "tasks.csv").read_text(encoding="utf-8").endswith("Ship it\n")
+    assert safety.name in before_retry
+    assert {item.name for item in backup.list_archives(dest)} == before_retry
+    assert safety.path is not None
+    with tarfile.open(safety.path) as tar:
+        held = tar.extractfile(f"{backup.ARCHIVE_ROOT}/tasks.csv")
+        assert held is not None and held.read().decode().replace("\r\n", "\n") == working
+
+
+def test_a_completed_restore_retry_checks_the_requested_archive_again(roots):
+    data, dest = roots
+    archive = backup.create(data, dest, kind="manual")
+    assert archive.path is not None
+    backup.restore_with_safety(dest, archive.name, data)
+    archive.path.write_bytes(b"invalid archive")
+    before = {item.name for item in backup.list_archives(dest)}
+    with pytest.raises(backup.BackupError, match="archive .* has changed"):
+        backup.restore_with_safety(dest, archive.name, data)
+    assert {item.name for item in backup.list_archives(dest)} == before
+    assert (data / "tasks.csv").read_text(encoding="utf-8").endswith("Ship it\n")
+
+
+def test_restore_control_files_are_neither_exported_nor_installed(roots):
+    data, dest = roots
+    receipt_names = (".sp-restore-control.json", "..sp-restore-control.json.synthetic.tmp")
+    for name in receipt_names:
+        (data / name).write_text("local restore details", encoding="utf-8")
+    assert {path.name for path, _ in backup.walk_source(data)}.isdisjoint(receipt_names)
+
+    name = backup.archive_name(datetime(2026, 12, 8, 12), "manual")
+    dest.mkdir()
+    fixtures = dest / "check"
+    fixtures.write_text("foreign restore details", encoding="utf-8")
+    with tarfile.open(dest / (name + backup.ARCHIVE_SUFFIX), "w:gz") as archive:
+        archive.add(data / "tasks.csv", arcname=f"{backup.ARCHIVE_ROOT}/tasks.csv")
+        for candidate in receipt_names:
+            archive.add(fixtures, arcname=f"{backup.ARCHIVE_ROOT}/{candidate}")
+    backup.restore(dest, name, data)
+    for candidate in receipt_names:
+        assert (data / candidate).read_text(encoding="utf-8") == "local restore details"
+
+
+def test_restore_reuses_its_receipt_when_the_data_parent_is_read_only(tmp_path, monkeypatch):
+    parent = tmp_path / "restricted"
+    data = parent / "data"
+    data.mkdir(parents=True)
+    dest = tmp_path / "archives"
+    (data / "tasks.csv").write_text("id,title\ntk_1,Saved\n", encoding="utf-8")
+    archive = backup.create(data, dest, kind="manual")
+    (data / "tasks.csv").write_text("id,title\ntk_1,Later\n", encoding="utf-8")
+    access = os.access
+    # Keep the simulated restriction effective on Windows and under root.
+    monkeypatch.setattr(os, "access", lambda path, mode: False if path == parent and mode == os.W_OK else access(path, mode))
+
+    report, safety = backup.restore_with_safety(dest, archive.name, data)
+    receipt = backup._restore_receipt(data)
+    assert receipt.parent == data and receipt.is_file()
+    assert (data / "tasks.csv").read_text(encoding="utf-8").endswith("Saved\n")
+    backup.resume_pending_restore(data)
+    retried, same = backup.restore_with_safety(dest, archive.name, data)
+    assert retried == report and same.name == safety.name
 
 
 def test_restore_is_refused_before_it_touches_anything(roots):
@@ -746,6 +882,34 @@ def test_restore_over_the_api_demands_the_name_and_leaves_a_way_back(client, dat
     assert client.get("/api/tasks").json(), "the views were rebuilt after the restore"
 
 
+def test_downloaded_metadata_allows_a_verified_restore_on_another_root(client, tmp_path):
+    made = client.post("/api/backup/run", json={"label": "portable backup"}).json()["archive"]
+    name = made["name"]
+    url = f"/api/backup/{name}/download"
+    archive = client.get(url)
+    metadata = client.get(url, params={"metadata": True})
+    assert archive.status_code == metadata.status_code == 200
+    assert metadata.headers["cache-control"] == "no-store"
+    assert metadata.headers["content-disposition"] == f'attachment; filename="{name}.json"'
+    assert metadata.json()["sha256"] == made["sha256"]
+    assert metadata.json()["files"] == made["files"]
+
+    shelf = tmp_path / "portable backups"
+    shelf.mkdir()
+    copied = shelf / f"{name}.tar.gz"
+    copied.write_bytes(archive.content)
+    assert not backup.verify(shelf, name)["ok"], "the SQLite snapshot needs the original checksum"
+    (shelf / f"{name}.json").write_bytes(metadata.content)
+    restored = tmp_path / "portable data"
+    backup.restore(shelf, name, restored)
+    assert (restored / "sp.sqlite").is_file()
+    assert "tk_alpha_auth" in (restored / "tasks.csv").read_text(encoding="utf-8")
+
+    with copied.open("ab") as target:
+        target.write(b"changed")
+    assert any("checksum changed" in problem for problem in backup.verify(shelf, name)["problems"])
+
+
 def test_restore_waits_for_an_example_build_before_renaming_its_directory(client, data_root, monkeypatch):
     name = client.post("/api/backup/run", json={"label": "before example"}).json()["archive"]["name"]
     started, release, waiting_or_done = Event(), Event(), Event()
@@ -1070,3 +1234,23 @@ def test_mcp_marker_policy_considers_all_header_values(marker, first):
     headers = [(marker, b"mcp"), (marker, b"other")]
     assert mcp_marked(headers if first else list(reversed(headers)))
     assert not mcp_marked([(marker, b"other")])
+
+
+def test_package_staging_stays_out_of_backup_after_a_project_moves_to_trash(tmp_path):
+    root = tmp_path / "data"
+    private = []
+    published = []
+    for base in (root, root / ".trash" / "ALPHA-20261208-203000"):
+        for ledger in ("task_evidence", "task_story"):
+            task = base / ledger / "tk_fixture"
+            ready = ".evidence-history/ev_fixture" if ledger == "task_evidence" else ".story-fixture"
+            for name, files in ((".sp-write-stage-fixture", private), (ready, published)):
+                path = task / name / "manifest.json"
+                path.parent.mkdir(parents=True)
+                path.write_text("{}", encoding="utf-8")
+                files.append(f"sp-data/{path.relative_to(root).as_posix()}")
+    result = backup.create(root, tmp_path / "backups")
+    with tarfile.open(result.path) as archive:
+        names = set(archive.getnames())
+        assert names.isdisjoint(private)
+        assert names.issuperset(published)

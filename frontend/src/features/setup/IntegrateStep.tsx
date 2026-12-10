@@ -10,7 +10,7 @@ import { toast } from 'sonner'
 
 import { Button, Input } from '../../components/primitives'
 import { postJson } from '../../lib/getJson'
-import { LABEL } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
 import { postIgnore, postIntegrate, SETUP_INFO_KEY, type HeldChat, type IntegrateResult, type Integration, type SetupInfo, type ToolKey } from './data'
 import { AdapterBadge, Checkbox, ConfirmDialog, Field, IntegrationRow, ResultPanel, StepCard } from './parts'
 import { IntegrateComputer } from './Computer'
@@ -27,6 +27,7 @@ interface IntegrateForm {
   writeHooks: boolean
   writeOpencode: boolean
   writeCodex: boolean
+  writeAntigravity: boolean
   writeCursor: boolean
   /** This computer: turned on by Integrate when ticked, never off (Settings does that). */
   autostart: boolean
@@ -42,6 +43,7 @@ const bodyOf = (f: IntegrateForm, dryRun: boolean) => ({
   write_claude_hooks: f.writeHooks,
   write_opencode_plugin: f.writeOpencode,
   write_codex_hooks: f.writeCodex,
+  write_antigravity_hooks: f.writeAntigravity,
   write_cursor_hooks: f.writeCursor,
   autostart: f.autostart,
   shortcut: f.shortcut,
@@ -58,7 +60,7 @@ function useIntegrate() {
   const [form, setForm] = useState<IntegrateForm>({
     code: '', dir: '', notes: '',
     // Every tool ticked: a stray file is cheaper than a lost chat. Unticking is the user's call.
-    writeAgents: true, writeBridge: true, writeHooks: true, writeOpencode: true, writeCodex: true, writeCursor: true,
+    writeAgents: true, writeBridge: true, writeHooks: true, writeOpencode: true, writeCodex: true, writeCursor: true, writeAntigravity: false,
     // Clear by default: the operator's computer, the operator's call.
     autostart: false, shortcut: false,
   })
@@ -68,7 +70,7 @@ function useIntegrate() {
 
   const codeValid = useMemo(() => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(form.code), [form.code])
   const ready = codeValid && form.dir.trim().length > 1
-    && (form.writeAgents || form.writeBridge || form.writeHooks || form.writeOpencode || form.writeCodex || form.writeCursor)
+    && (form.writeAgents || form.writeBridge || form.writeHooks || form.writeOpencode || form.writeCodex || form.writeCursor || form.writeAntigravity)
 
   const previewMut = useMutation({
     mutationFn: (f: IntegrateForm) => postIntegrate(bodyOf(f, true)),
@@ -97,6 +99,7 @@ function useIntegrate() {
       writeHooks: has('claude', form.writeHooks),
       writeCodex: has('codex', form.writeCodex),
       writeOpencode: has('opencode', form.writeOpencode),
+      writeAntigravity: has('antigravity', form.writeAntigravity),
       writeCursor: has('cursor', form.writeCursor),
     }
     setForm(next)
@@ -198,7 +201,7 @@ export function IntegrateStep({ info }: { info: SetupInfo }) {
     const registered = new Set(info.integrations.map((i) => i.project))
     return info.data_projects.filter((d) => !registered.has(d.code))
   }, [info])
-  const { code, dir, notes, writeAgents, writeBridge, writeHooks, writeOpencode, writeCodex, writeCursor, autostart, shortcut } = form
+  const { code, dir, notes, writeAgents, writeBridge, writeHooks, writeOpencode, writeCodex, writeCursor, writeAntigravity, autostart, shortcut } = form
 
   return (
     <StepCard
@@ -293,6 +296,11 @@ export function IntegrateStep({ info }: { info: SetupInfo }) {
               <AdapterBadge verified={info.adapters.codex_verified} />
             </>
           }
+        />
+        <Checkbox
+          checked={writeAntigravity}
+          onChange={set('writeAntigravity')}
+          label={<>{t('Antigravity CLI / IDE hooks: record chats')} (<code>.agents/hooks.json</code>, <code>.agents/mcp_config.json</code>)</>}
         />
         <Checkbox
           checked={writeCursor}

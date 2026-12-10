@@ -27,7 +27,11 @@ def test_health_ok(client: TestClient) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_snapshot_shape(client: TestClient) -> None:
+def test_snapshot_shape(client: TestClient, monkeypatch) -> None:
+    from backend.routers import core
+
+    # Only the fixture's August 30 completion falls within this week.
+    monkeypatch.setattr(core, "_iso_days_ago", lambda days: "2026-08-25T00:00:00")
     r = client.get("/api/snapshot")
     assert r.status_code == 200
     assert "ETag" in r.headers
@@ -38,7 +42,7 @@ def test_snapshot_shape(client: TestClient) -> None:
     # ALPHA: tk_alpha_auth (doing) + BETA: tk_beta_x (todo) — done and
     # archived rows never count as open.
     assert body["kpi"]["open_tasks"] == 2
-    assert body["kpi"]["tasks_done_7d"] >= 0
+    assert body["kpi"]["tasks_done_7d"] == 1
     assert isinstance(body["projects"], list)
     codes = {p["code"] for p in body["projects"]}
     assert codes == {"ALPHA", "BETA"}

@@ -175,14 +175,13 @@ def test_group_kill_permission_is_only_ignored_after_all_members_exit(monkeypatc
 
 
 def _queued_command(lock, *args):
-    # These tests are about the lock; the machine's real free memory must not
-    # decide them (the memory floor has its own tests). The floor is checked
-    # before the lock since tk_f6cf2e16, so a busy machine would hold them.
     wrapper = (
         "import os, runpy, sys; from pathlib import Path; "
-        "os.environ.setdefault('VERIFY_MIN_AVAILABLE_MIB', '1'); "
         "main = runpy.run_path(sys.argv.pop(1))['main']; "
         "lock = Path(sys.argv.pop(1)); main.__globals__['LOCK'] = lock; "
+        # Exercise the runner's ordinary unscoped queue. The fixture has a
+        # real lock, tickets, workers and timeout, and no user systemd bus.
+        "main.__globals__['local_linux'] = lambda: False; "
         "main.__globals__['testhub'].directory = lambda: lock.parent / 'registry'; "
         "raise SystemExit(main())"
     )
@@ -783,6 +782,15 @@ class _StubHub:
         hub = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):  # noqa: N802
+                hub.calls.append((self.path, None))
+                answer = hub.answers.pop(0)
+                data = answer if isinstance(answer, bytes) else _json.dumps(answer).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
             def do_POST(self):  # noqa: N802 - the http.server hook
                 body = _json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 hub.calls.append((self.path, body))
@@ -792,6 +800,9 @@ class _StubHub:
                     answer = hub.answers.pop(0) if len(hub.answers) > 1 else hub.answers[0]
                 if answer is None:  # silent: close without an answer
                     self.close_connection = True
+                    return
+                if isinstance(answer, int):
+                    self.send_error(answer)
                     return
                 data = _json.dumps(answer).encode()
                 self.send_response(200)
@@ -820,6 +831,46 @@ GRANTED = {"id": "ls_test", "state": "granted", "wait_s": 0.0,
 WAITING = {"id": "ls_test", "state": "waiting", "position": 1, "reason": "CPU: needs 4 cores"}
 
 
+@pytest.mark.parametrize(("env", "expected"), [
+    ({"SP_AGENT_ID": "oc-3456abcd", "CLAUDE_CODE_SESSION_ID": "a1234567-example"}, "oc-3456abcd"),
+    ({"CLAUDE_CODE_SESSION_ID": "b1234567-1234-4321-9876-c2abcdef4321"}, "cc-b1234567"),
+    ({"CODEX_THREAD_ID": "019b0000-0000-7000-8000-10001234abcd"}, "codex-1234abcd"),
+    ({"CODEX_THREAD_ID": "019b0000-0000-7000-8000-10004321dcba"}, "codex-4321dcba"),
+])
+def test_hub_request_keeps_terminal_and_agent_separate(monkeypatch, tmp_path, stub_hub, env, expected):
+    for key in runner.HUB_WHO_ENV:
+        monkeypatch.delenv(key, raising=False)
+    started = tmp_path / "self"
+    started.mkdir()
+    (started / "environ").write_bytes(b"SP_TERMINAL=t12341234\0PRIVATE_VALUE=private\0")
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    identity = runner.hub_identity
+    monkeypatch.setattr(runner, "hub_identity", lambda: identity(tmp_path))
+    hub = stub_hub(GRANTED)
+    for path in ("/api/slots/request", "/api/admit"):
+        runner.hub_call(path, {"owner": "business-as-usual", "pid": 123})
+        assert hub.calls[-1] == (path, {"owner": "business-as-usual", "pid": 123,
+                                        "who": {"SP_TERMINAL": "t12341234", **env},
+                                        "terminal_id": "t12341234", "agent_id": expected})
+    runner.hub_call("/api/slots/ls_test/heartbeat", {})
+    assert hub.calls[-1][1] == {}
+
+
+def test_hub_identity_without_session_sends_parent_names(monkeypatch, tmp_path):
+    for key in runner.HUB_WHO_ENV:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("SP_TERMINAL", "t11112222")
+    monkeypatch.setattr(runner.os, "getppid", lambda: 100)
+    for pid, name, parent in [(100, "sh (wrapper)", 99), (99, "codex", 98)]:
+        folder = tmp_path / str(pid)
+        folder.mkdir()
+        (folder / "stat").write_text(f"{pid} ({name}) S {parent} 0", encoding="utf-8")
+    assert runner.hub_identity(tmp_path) == {
+        "who": {"SP_TERMINAL": "t11112222"}, "terminal_id": "t11112222",
+        "chain": [[100, "sh (wrapper)"], [99, "codex"]]}
+
+
 @pytest.fixture
 def stub_hub(monkeypatch):
     hubs = []
@@ -838,6 +889,32 @@ def stub_hub(monkeypatch):
     yield start
     for hub in hubs:
         hub.close()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="the local Linux queue uses user scopes")
+@pytest.mark.parametrize("via_hub", [False, True])
+def test_unavailable_scope_manager_releases_admission_before_start(tmp_path, monkeypatch, stub_hub, capsys, via_hub):
+    # A sandbox without a user bus cannot have started the workload. Starting
+    # its guardian here would retry cleanup of a nonexistent scope forever.
+    systemctl = tmp_path / "systemctl"
+    systemctl.write_text("#!/bin/sh\necho 'Failed to connect to bus: Permission denied' >&2\nexit 1\n")
+    systemctl.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setattr(runner, "local_linux", lambda: True)
+    monkeypatch.setattr(runner, "available_mib", lambda: 65536)
+    monkeypatch.setattr(runner, "guarded_run", lambda *args: pytest.fail("started a guardian"))
+    hub = stub_hub(GRANTED) if via_hub else None
+    if not via_hub:
+        monkeypatch.setenv("VERIFY_HUB", "0")
+    assert runner.queue_command([sys.executable, "-c", "pass"], timeout=10) == 1
+    assert "Failed to connect to bus" in capsys.readouterr().err
+    assert runner.testhub.snapshot() == []
+    if hub:
+        assert hub.paths()[-1] == "/api/slots/ls_test/release"
+        assert hub.calls[-1][1]["exit"] == 1
+    else:
+        with runner.machine_queue(runner.LOCK, deadline=time.monotonic() + 1):
+            pass
 
 
 def _echo_env(tmp_path, *names):
@@ -956,6 +1033,153 @@ def test_a_slot_scope_is_capped_at_what_the_job_declared(monkeypatch):
     command = runner.scoped_command(["true"], 60, "slot", runner.ResourceLimits(4, 4096, 0, 1024))
     assert "MemoryMax=4096M" in command and "CPUQuota=400%" in command and "MemorySwapMax=0M" in command
     assert ",".join(map(str, range(14))) in command  # the hub counts the sum; no core numbers
+
+
+def _clear_runner_env(monkeypatch):
+    # Keep the queue and OS environment. A surrounding pytest, CI job or
+    # developer shell must not decide whether this invented command redirects.
+    for key in tuple(os.environ):
+        if key in ("CI", "TZ", "BROWSER") or key.startswith(
+                ("PYTEST", "PYTHON", "HYPOTHESIS", "COV", "NODE_", "VITE", "PW", "PLAYWRIGHT_", "ELECTRON_", "SP_")):
+            monkeypatch.delenv(key)
+
+
+@pytest.mark.parametrize(("area", "command", "kind", "args", "redirect"), [
+    ("backend", ["python3", "-m", "pytest", "-n2", "tests"], "pytest", ["-n2", "tests"], True),
+    ("backend", [str(ROOT / "backend/.venv/Scripts/python.exe"), "-m", "pytest", "-q"], "pytest", ["-q"], True),
+    ("backend", ["pytest", "--junitxml=report.xml"], "pytest", ["--junitxml=report.xml"], False),
+    ("frontend", ["npm", "test", "--", "one.test.ts"], "vitest", ["run", "one.test.ts"], True),
+    ("frontend", ["npx", "playwright", "test"], "playwright", ["test"], True),
+    ("desktop", ["npm", "run", "e2e"], "electron", [], True),
+    ("desktop", ["npm", "run", "e2e:x11"], "electron", ["--private-x11"], False),
+    ("desktop", ["node", "--test", "one.js"], "node-test", ["one.js"], True),
+    ("frontend", ["npm", "run", "build"], "build", [], False),
+])
+def test_admit_recognizes_queue_commands(monkeypatch, area, command, kind, args, redirect):
+    _clear_runner_env(monkeypatch)
+    monkeypatch.chdir(ROOT / area)
+    assert runner.queue_admit.suite(command, ROOT) == (kind, args, ROOT / area, redirect)
+    assert runner.queue_admit.suite(["echo", "playwright", "e2e"], ROOT) is None
+
+
+@pytest.mark.parametrize("first", ["now", "wait", "refused", "disconnect", "lost_waiter"])
+def test_admit_runs_in_exactly_one_slot(monkeypatch, stub_hub, capsys, first):
+    _scoped_without_systemd(monkeypatch)
+    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
+    granted = {**GRANTED, "env": {"VERIFY_HUB_SLOT": "hub-ls_test"}}
+    waiting = {"wait": True, "slot_request": "ls_first", "reason": "short lane busy"}
+    response = {"now": {"run": "now", "slot": granted}, "wait": {**waiting, "slot_request": "ls_test"},
+                "lost_waiter": waiting, "refused": 400, "disconnect": None}[first]
+    hub = stub_hub(response, *([None] if first == "lost_waiter" else []), granted)
+    calls = []
+    def run(lock, entry, env, argv, timeout):
+        calls.append((env["VERIFY_HUB_SLOT"], argv[1:]))
+        return 7
+    monkeypatch.setattr(runner, "guarded_run", run)
+    assert runner.queue_command(["pytest", "-q"], 40, priority="publish", lane="light") == 7
+    fallback = first in ("refused", "disconnect", "lost_waiter")
+    assert calls == [(str(os.getpid()) if fallback else "hub-ls_test", ["-q"])]
+    path, body = hub.calls[0]
+    assert (path, body["purpose"], body["args"], body["light"]) == ("/api/admit", "merge", ["-q"], True)
+    assert (body["timeout_s"], body["allow_redirect"]) == (40, False)
+    assert ("/api/slots/request" in hub.paths()) == fallback
+    if first == "lost_waiter":
+        assert hub.paths().index("/api/slots/ls_first/release") < hub.paths().index("/api/slots/request")
+    if first == "wait":
+        assert "short lane busy" in capsys.readouterr().out
+    assert hub.calls[-1] == ("/api/slots/ls_test/release", {"exit": 7, "reason": "done"})
+
+
+@pytest.mark.parametrize("state, code, output", [("done", 17, b"test output\n"), ("reused", 0, b"")])
+def test_admit_redirect_relays_output_and_exit_without_local_run(monkeypatch, stub_hub, capfd, state, code, output):
+    _clear_runner_env(monkeypatch)
+    monkeypatch.chdir(ROOT / "backend")
+    _scoped_without_systemd(monkeypatch)
+    hub = stub_hub({"redirect": "run_42", "joined": True}, output,
+                   {"state": state, "exit": code, "notice": "reused from run_3" if state == "reused" else ""})
+    assert runner.queue_command(["pytest", "-q"]) == code
+    assert hub.paths() == ["/api/admit", "/api/runs/run_42/log?follow=1", "/api/runs/run_42"]
+    assert hub.calls[0][1]["allow_redirect"] and hub.calls[0][1]["reuse"]
+    assert (output.decode() if output else "reused from run_3") in capfd.readouterr().out
+
+
+def test_admit_runs_pytest_environment_selection_locally(monkeypatch, tmp_path, stub_hub):
+    _clear_runner_env(monkeypatch)
+    backend = tmp_path / "backend"
+    backend.mkdir()
+    (backend / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    (backend / "test_suite.py").write_text("def test_smoke(): pass\ndef test_rest(): assert False\n", encoding="utf-8")
+    monkeypatch.chdir(backend)
+    monkeypatch.setattr(runner, "REPO", tmp_path)
+    _scoped_without_systemd(monkeypatch)
+    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
+    assert runner.queue_admit.suite(["pytest", "-q"], tmp_path).allow_redirect
+    monkeypatch.setenv("PYTEST_ADDOPTS", "-k smoke")
+    reuse = Mock(wraps=runner.queue_admit.reuse_command)
+    monkeypatch.setattr(runner.queue_admit, "reuse_command", reuse)
+    hub = stub_hub({"run": "now", "slot": {**GRANTED, "env": {"VERIFY_HUB_SLOT": "hub-ls_test"}},
+                    "reused_failed": [{"source": "older hub", "tests": ["test_suite.py::test_smoke"]}]})
+    assert runner.queue_command([sys.executable, "-m", "pytest", "-q"], 30) == 0
+    path, body = hub.calls[0]
+    assert (path, body["args"]) == ("/api/admit", ["-q"])
+    assert (body["allow_redirect"], body["reuse"], body["in_slot"]) == (False, False, True)
+    assert reuse.call_args.args[-1] is False
+    assert hub.calls[-1][1]["exit"] == 0
+
+
+@pytest.mark.parametrize("area,command,variable", [
+    ("backend", ["pytest"], "PYTEST_PLUGINS"), ("backend", ["pytest"], "TZ"),
+    ("frontend", ["npx", "vitest", "run"], "VITEST_MAX_THREADS"),
+    ("frontend", ["npx", "playwright", "test"], "PLAYWRIGHT_TEST_BASE_URL"),
+    ("desktop", ["node", "--test"], "NODE_OPTIONS"), ("desktop", ["npm", "run", "e2e"], "CI"),
+])
+def test_admit_keeps_runner_environment_local(monkeypatch, area, command, variable):
+    _clear_runner_env(monkeypatch)
+    monkeypatch.chdir(ROOT / area)
+    monkeypatch.setenv(variable, "example")
+    assert not runner.queue_admit.suite(command, ROOT).allow_redirect
+
+
+def test_admit_keeps_nonstandard_config_local(monkeypatch, tmp_path):
+    _clear_runner_env(monkeypatch)
+    backend = tmp_path / "backend"
+    tests = backend / "tests"
+    tests.mkdir(parents=True)
+    (backend / "pyproject.toml").write_text("[tool.pytest.ini_options]\n", encoding="utf-8")
+    monkeypatch.chdir(backend)
+    command = ["pytest", "tests"]
+    assert runner.queue_admit.suite(command, tmp_path).allow_redirect
+    assert not runner.queue_admit.suite([*command, "-c", "../custom.ini"], tmp_path).allow_redirect
+    (tests / "pytest.ini").touch()
+    assert not runner.queue_admit.suite(command, tmp_path).allow_redirect
+
+
+@pytest.mark.parametrize("args, failed, code", [
+    ([], False, 0), (["-k", "test_one_again"], False, 0), (["-k", "missing"], False, 5),
+    (["-k", "test_one and not again"], False, 0), ([], True, 1),
+    (["-n", "1", "-k", "test_one and not again"], False, 0),
+])
+def test_admit_reuses_only_exact_selected_pytest_ids(monkeypatch, tmp_path, stub_hub, args, failed, code):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "test_names.py").write_text(
+        "def test_one(): assert False\n"
+        "def test_one_again(): pass\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], check=True)
+    subprocess.run(["git", "add", "test_names.py"], check=True)
+    subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgSign=false", "commit", "-qm", "fixture"], check=True)
+    tree = subprocess.check_output(["git", "rev-parse", "HEAD^{tree}"], text=True).strip()
+    monkeypatch.setattr(runner.queue_admit, "suite", lambda *unused:
+                        runner.queue_admit.Suite("pytest", args, tmp_path, True))
+    monkeypatch.setattr(runner.testhub, "directory", lambda: tmp_path.parent / (tmp_path.name + "-registry"))
+    _scoped_without_systemd(monkeypatch)
+    monkeypatch.setattr(runner, "available_mib", lambda: 20000)
+    monkeypatch.setenv("PYTEST_ADDOPTS", "")
+    hub = stub_hub({"run": "now", "slot": {**GRANTED, "env": {"VERIFY_HUB_SLOT": "hub-ls_test"}},
+                    "key": {"tree": tree}, "reused_failed" if failed else "reused":
+                    [{"source": "invented report", "tests": ["test_names.py::test_one"]}]})
+    assert runner.queue_command([sys.executable, "-m", "pytest", "-q", *args], timeout=30) == code
+    assert hub.calls[-1][1]["exit"] == code
 
 
 

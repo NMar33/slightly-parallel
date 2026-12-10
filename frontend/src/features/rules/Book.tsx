@@ -6,7 +6,8 @@ import { toast } from 'sonner'
 import { useHashState } from '../../hooks/useHashState'
 import { fail } from '../../lib/getJson'
 import { KeptBook, KeptSection, type BookCtx } from '../kept/Book'
-import { LABEL, PillGroup } from '../promptlib/taskstyle'
+import { LABEL } from '../../components/ui'
+import { PillGroup } from '../../components/PillGroup'
 import { chaptersOf, type Chapter, type ChapterMode } from '../visions/chapters'
 import {
   cleanTitle, isExample, useAllRules, useIntegrations, useKept, useSetFields, useSets, useSyncAllRules,

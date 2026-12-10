@@ -33,6 +33,7 @@ FILE = "insights.json"
 REPEAT_DAYS = 7
 CAP_DAYS = 3
 CAPS_A_DAY = 2
+KNOWN_KINDS = frozenset({"model", "context", "resume", "helpers", "chat", "cheap", "cap"})
 LOCK_TIMEOUT_S = file_safety.FILE_LOCK_TIMEOUT_S
 
 
@@ -48,7 +49,7 @@ def _path(data_root: Path) -> Path:
     return Path(data_root) / usagelib.USAGE_DIR / FILE
 
 
-def _read(data_root: Path) -> dict[str, Any]:
+def _read(data_root: Path, *, strict: bool = False) -> dict[str, Any]:
     """The feed's file; a new one when there is none. A file that cannot be
     read, or is not a feed, raises Unreadable: written back as empty it
     would lose every pinned message."""
@@ -65,6 +66,11 @@ def _read(data_root: Path) -> dict[str, Any]:
         raise Unreadable(f"{path}: {exc}") from exc
     if not isinstance(got, dict) or not isinstance(got.get("items"), list):
         raise Unreadable(f"{path}: not a feed of insights (an object with items)")
+    if strict and (any(not isinstance(item, dict) for item in got["items"]) or
+                   any(key in got and (type(got[key]) is not int or got[key] < 0)
+                       for key in ("retired_count", "retired_hidden")) or
+                   got.get("retired_hidden", 0) > got.get("retired_count", 0)):
+        raise Unreadable(f"{path}: invalid insight records or retired counts")
     got["items"] = [i for i in got["items"] if isinstance(i, dict)]
     return got
 
@@ -83,6 +89,35 @@ def _held(data_root: Path) -> Iterator[None]:
 def _write(data_root: Path, doc: dict[str, Any]) -> None:
     # A unique temp name beside the file, replaced patiently on Windows, deleted on a failure.
     file_safety.atomic_write(_path(data_root), json.dumps(doc, ensure_ascii=False, indent=1))
+
+
+def prune(root: Path, *, days: int, ref: datetime) -> None:
+    """Keep pinned messages and the recent history that prevents repeats."""
+    path = _path(root)
+    if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
+        return
+    cutoff = ref - timedelta(days=max(days, REPEAT_DAYS, CAP_DAYS))
+    with _held(root):
+        doc = _read(root, strict=True)
+        kept, retired, hidden = [], 0, 0
+        for item in doc["items"]:
+            at = usagelib._moment(item.get("at"))
+            kind = item.get("kind")
+            if not isinstance(kind, str) or kind not in KNOWN_KINDS or item.get("pinned") or at is None or at >= cutoff:
+                kept.append(item)
+            else:
+                retired += 1
+                hidden += bool(item.get("hidden_at"))
+        if retired:
+            doc["items"] = kept
+            doc["retired_count"] = _count(doc, "retired_count") + retired
+            doc["retired_hidden"] = _count(doc, "retired_hidden") + hidden
+            _write(root, doc)
+
+
+def _count(doc: dict[str, Any], key: str) -> int:
+    value = doc.get(key)
+    return value if type(value) is int and value >= 0 else 0
 
 
 def candidates(a: dict[str, Any]) -> list[dict[str, Any]]:
@@ -239,7 +274,7 @@ def feed(store: Any, ref: datetime | None = None) -> dict[str, Any]:
     shown = [i for i in doc["items"] if not i.get("hidden_at")]
     shown.sort(key=lambda i: str(i.get("at") or ""), reverse=True)
     shown.sort(key=lambda i: not i.get("pinned"))     # stable: pinned on top, each part newest first
-    return {"items": shown, "hidden": len(doc["items"]) - len(shown)}
+    return {"items": shown, "hidden": _count(doc, "retired_hidden") + len(doc["items"]) - len(shown)}
 
 
 def change(store: Any, item_id: str, *, pinned: bool | None = None, hide: bool = False) -> dict[str, Any]:

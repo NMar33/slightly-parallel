@@ -40,9 +40,9 @@ class Server:
         self.url = f"http://127.0.0.1:{self.port}"
         env = {**os.environ, "SP_DATA_ROOT": str(root), "SP_PORT": str(self.port), "SP_SANDBOX": "1",
                "SP_EXAMPLES": "0", "SP_LOG_DIR": str(tmp / "logs"), "SP_BACKUP_ROOT": str(tmp / "backups")}
-        self.log = open(tmp / "server.log", "w", encoding="utf-8")
-        self.proc = subprocess.Popen([sys.executable, "-m", "backend.server"], cwd=BACKEND, env=env,
-                                     stdout=self.log, stderr=subprocess.STDOUT)
+        with open(tmp / "server.log", "w", encoding="utf-8") as log:
+            self.proc = subprocess.Popen([sys.executable, "-m", "backend.server"], cwd=BACKEND, env=env,
+                                         stdout=log, stderr=subprocess.STDOUT)
         for _ in range(240):
             if self.proc.poll() is not None:
                 raise RuntimeError("the server exited: " + (tmp / "server.log").read_text(encoding="utf-8")[-800:])
@@ -53,6 +53,7 @@ class Server:
                 return
             except OSError:
                 time.sleep(0.5)
+        self.stop()
         raise RuntimeError("the server did not answer")
 
     def post(self, path: str, body: dict, timeout: float = 120) -> dict:
@@ -68,7 +69,6 @@ class Server:
         except subprocess.TimeoutExpired:
             self.proc.kill()
             self.proc.wait()
-        self.log.close()
 
 
 def _hook(root: Path, folder: Path, payload: dict) -> bool:

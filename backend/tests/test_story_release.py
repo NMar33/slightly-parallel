@@ -4,7 +4,11 @@ the operator's quality, and the note that carries them."""
 from __future__ import annotations
 
 import base64
+import json
 import struct
+import subprocess
+import sys
+import time
 import zlib
 from pathlib import Path
 
@@ -130,6 +134,136 @@ def test_story_needs_an_open_request_on_the_same_task(client: TestClient):
     assert r.status_code == 409
 
 
+@pytest.mark.parametrize("boundary", ["image", "note"])
+def test_story_retry_after_a_killed_writer_creates_one_complete_note(client, root, tmp_path, boundary):
+    tid = _task(client)
+    rid = _request(client, tid)["request"]["id"]
+    body = {
+        "agent_id": "cc-fe8d67eb", "request_id": rid, "body": "# The rail\n![rail](image:1)",
+        "images": [{"title": "rail", "data_base64": _png(), "ext": "png"}],
+    }
+    ready = tmp_path / boundary
+    interrupted = """
+import base64
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+from fastapi import Response
+from backend import file_safety
+from backend.csvio import read_rows
+from backend.routers import story_release
+
+root, tid, ready, raw_body, boundary = sys.argv[1:]
+root, ready, body = Path(root), Path(ready), json.loads(raw_body)
+image = base64.b64decode(body["images"][0]["data_base64"])
+destination = root / story_release.STORY_DIR / tid
+write_bytes = Path.write_bytes
+mkstemp = file_safety.tempfile.mkstemp
+
+
+def pause():
+    ready.touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted worker was released")
+
+
+def final_write(path, data):
+    if path.parent == destination:
+        write_bytes(path, data[:len(data) // 2])
+        pause()
+    return write_bytes(path, data)
+
+
+def temporary_write(*args, **kwargs):
+    fd, name = mkstemp(*args, **kwargs)
+    if Path(name).parent.name.startswith(".sp-write-stage-"):
+        os.write(fd, image[:len(image) // 2])
+        pause()
+    return fd, name
+
+
+def query(_sql, args):
+    return next(row for row in read_rows(root / "story_requests.csv") if row["id"] == args[0])
+
+
+def stop_before_note(write):
+    def wrapped(path, *args, **kwargs):
+        if path.name == "task_notes.csv":
+            pause()
+        return write(path, *args, **kwargs)
+    return wrapped
+
+
+if boundary == "image":
+    Path.write_bytes = final_write
+    file_safety.tempfile.mkstemp = temporary_write
+else:
+    story_release.append_row = stop_before_note(story_release.append_row)
+    if hasattr(story_release, "append_if_absent"):
+        story_release.append_if_absent = stop_before_note(story_release.append_if_absent)
+
+story_release._task = lambda store, task_id: {"id": task_id, "project": "alpha"}
+store = SimpleNamespace(data_root=root, rebuild=lambda: None, query_one=query)
+story_release.story_post(tid, Response(), body, store)
+"""
+    command = [sys.executable, "-c", interrupted, str(root), tid, str(ready), json.dumps(body), boundary]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1],
+                          stdin=subprocess.PIPE) as writer:
+        try:
+            deadline = time.monotonic() + 15
+            while writer.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and writer.poll() is None
+        finally:
+            writer.kill()
+            writer.communicate(timeout=10)
+
+    # A restarted view must observe the killed writer's committed files.
+    with TestClient(create_app(data_root=root, watch=False)) as restarted:
+        before_retry = restarted.get(f"/api/tasks/{tid}/story-requests").json()["requests"][0]
+        assert before_retry["status"] == ("open" if boundary == "image" else "fulfilled")
+        result = restarted.post(f"/api/tasks/{tid}/story", json=body)
+        assert result.status_code == (201 if boundary == "image" else 200), result.text
+        replay = restarted.post(f"/api/tasks/{tid}/story", json=body)
+        assert replay.status_code == 200 and replay.json()["note"] == result.json()["note"]
+        notes = restarted.get(f"/api/tasks/{tid}/notes").json()["notes"]
+        assert [row["id"] for row in notes] == [result.json()["note"]["id"]]
+        image = result.json()["images"][0]
+        assert restarted.get(image["url"]).content == _png_bytes()
+        assert restarted.get(f"/api/story/images?task_id={tid}").json()["total"] == 1
+        assert restarted.get(f"/api/tasks/{tid}/story-requests").json()["requests"][0]["status"] == "fulfilled"
+
+
+def test_delete_finishes_pending_story_before_removing_its_note(client, root, monkeypatch):
+    from backend import taskevents
+    from backend.csvio import read_rows
+
+    tid = _task(client)
+    rid = _request(client, tid)["request"]["id"]
+    body = {
+        "agent_id": "cc-test", "request_id": rid, "body": "Synthetic release",
+        "images": [{"title": "fixture", "data_base64": _png(), "ext": "png"}],
+    }
+
+    def unavailable(*args):
+        raise OSError("synthetic interruption before history")
+
+    with monkeypatch.context() as stuck:
+        stuck.setattr(taskevents, "append_prepared_history", unavailable)
+        with pytest.raises(OSError, match="synthetic interruption"):
+            client.post(f"/api/tasks/{tid}/story", json=body)
+    [note] = read_rows(root / "task_notes.csv")
+    assert read_rows(root / "story_requests.csv")[0]["status"] == "open"
+    assert client.post(f"/api/tasks/notes/{note['id']}/delete").status_code == 200
+    with TestClient(create_app(data_root=root, watch=False)) as restarted:
+        assert restarted.get(f"/api/tasks/{tid}/notes").json()["notes"] == []
+        assert restarted.get(f"/api/story/images?task_id={tid}").json()["images"] == []
+    assert not list((root / "task_story" / tid).glob(".story-*"))
+
+
 def test_story_lands_as_a_note_with_images_and_closes_the_request(client: TestClient, root: Path):
     tid = _task(client)
     rid = _request(client, tid)["request"]["id"]
@@ -163,6 +297,7 @@ def test_story_lands_as_a_note_with_images_and_closes_the_request(client: TestCl
     assert path.exists()
     assert client.post(f"/api/tasks/notes/{note['id']}/delete").status_code == 200
     assert not path.exists()
+    assert not list(path.parent.glob(".story-*"))
     assert client.get(images[0]["url"]).status_code == 404
 
 

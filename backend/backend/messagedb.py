@@ -1,0 +1,288 @@
+"""Server-owned message database with separate transactions for every operation."""
+import csv
+import hashlib
+import os
+import sqlite3
+import threading
+from contextlib import closing, contextmanager, nullcontext
+from pathlib import Path
+
+NAME = "sp.sqlite"
+RESTORE_LOCK = ".message-restore.lock"
+LOCK_TIMEOUT_S = 3.0
+FIELDS = (
+    "id", "project", "from_agent", "to_agent", "text", "sent_at", "reply_to",
+    "delivered_at", "delivered_via", "landed_at", "landed_turn", "read_at",
+    "strayed", "codex_thread", "codex_checked", "terminal_sid", "terminal_state",
+    "wait_reason", "wait_reported_at", "wait_reminded_at", "_return_key",
+)
+FIELD_LIST = ", ".join(FIELDS)
+INSERT = f"INSERT INTO messages ({FIELD_LIST}) VALUES ({', '.join('?' for _ in FIELDS)})"
+
+
+class LedgerDamaged(csv.Error):
+    """The message database needs repair or restoration before use."""
+
+
+class LedgerReadUnavailable(OSError):
+    """The message database could not be accessed."""
+
+
+class LedgerBusy(TimeoutError):
+    """Another database operation holds the write lock."""
+
+
+# Restore waits for open server connections, and prevents new ones during
+# the swap. Normal reads and writes continue to use SQLite's own locks.
+_gate = threading.Condition()
+_active = 0
+_local = threading.local()
+_restoring = None
+# No transaction is kept open. SQLite keeps its WAL index available between
+# HTTP reads and each read-only connection sees the latest committed data.
+class ServerWAL:
+    def __init__(self):
+        self.root: Path | None = None
+        self.db: sqlite3.Connection | None = None
+
+    def _open(self):
+        if self.root is None or self.db is not None or not (self.root / NAME).exists():
+            return
+        uri = (self.root / NAME).as_uri() + "?mode=rw"
+        db = sqlite3.connect(uri, uri=True, check_same_thread=False)
+        try:
+            db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+        except BaseException:
+            db.close()
+            raise
+        self.db = db
+
+    def _close(self):
+        if self.db is not None:
+            self.db.close()
+            self.db = None
+
+    def point_at(self, root):
+        root = Path(root).resolve() if root is not None else None
+        with access(), _gate:
+            if self.root != root:
+                self._close()
+                self.root = root
+            self._open()
+
+
+_servers: set[ServerWAL] = set()
+
+
+@contextmanager
+def server_session():
+    server = ServerWAL()
+    with access(), _gate:
+        _servers.add(server)
+    try:
+        yield server
+    finally:
+        with access(), _gate:
+            server._close()
+            _servers.remove(server)
+
+
+@contextmanager
+def access():
+    global _active
+    if getattr(_local, "access", False):
+        yield
+        return
+    with _gate:
+        _gate.wait_for(lambda: _restoring is None or _restoring == threading.get_ident())
+        _active += 1
+        _local.access = True
+    try:
+        yield
+    finally:
+        with _gate:
+            _local.access = False
+            _active -= 1
+            _gate.notify_all()
+
+
+@contextmanager
+def restoring(root):
+    global _restoring
+    with _gate:
+        _gate.wait_for(lambda: _restoring is None)
+        _restoring = threading.get_ident()
+        _gate.wait_for(lambda: _active == 0)
+        root = Path(root).resolve()
+        servers = [server for server in _servers if server.root == root]
+        for server in servers:
+            server._close()
+    reopened = False
+
+    @contextmanager
+    def open_replacement():
+        nonlocal reopened
+        try:
+            for server in servers:
+                server._open()
+            yield
+        except BaseException:
+            # A second app can fail after the first opened the replacement.
+            # Release every handle so Windows can roll the tree back.
+            for server in servers:
+                server._close()
+            raise
+        reopened = True
+
+    try:
+        yield open_replacement
+    finally:
+        with _gate:
+            try:
+                if not reopened:
+                    for server in servers:
+                        server._open()  # the caller kept or rolled back to the old root
+            finally:
+                _restoring = None
+                _gate.notify_all()
+
+
+
+@contextmanager
+def connection(root, *, write=False, timeout: float = LOCK_TIMEOUT_S):
+    path = Path(root) / NAME
+    uri = path.resolve().as_uri() + ("?mode=rw" if write else "?mode=ro")
+    try:
+        with access(), closing(sqlite3.connect(uri, uri=True, timeout=timeout)) as db, db:
+            db.row_factory = sqlite3.Row
+            if write:
+                db.execute("BEGIN IMMEDIATE")
+            yield db
+    except sqlite3.DatabaseError as exc:
+        code = getattr(exc, "sqlite_errorcode", 0) & 255
+        if code in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+            raise LedgerBusy("the message ledger is busy") from exc
+        if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            raise LedgerDamaged(f"{NAME} is damaged. Restore it from a backup.") from exc
+        if code in (sqlite3.SQLITE_IOERR, sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY, sqlite3.SQLITE_FULL):
+            raise LedgerReadUnavailable(f"{NAME} cannot be accessed. Try again.") from exc
+        raise
+
+
+def initialize(root):
+    """Import a consistent set, commit, then retire each verified source.
+
+    The manifest lets startup finish a partially completed rename. Changed
+    sources and conflicting destinations require inspection.
+    """
+    root = Path(root)
+    legacy = root / "messages.csv"
+    from . import hookshared
+    guard = hookshared.locked(legacy, timeout_s=LOCK_TIMEOUT_S) if legacy.exists() else nullcontext(True)
+    with access(), guard as held:
+        if not held:
+            raise LedgerBusy("the legacy message ledger is busy during migration")
+        _initialize(root)
+        lock = root / RESTORE_LOCK
+        if not lock.exists():
+            lock.touch(exist_ok=True)
+        # A bare archive restored into a live server can acquire its first
+        # ledger later, when a message is actually written.
+        with _gate:
+            for server in _servers:
+                if server.root == root.resolve():
+                    server._open()
+
+
+def _initialize(root):
+    path = root / NAME
+    try:
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        pass
+    else:
+        os.close(fd)
+    with access(), closing(sqlite3.connect(path)) as db, db:
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version > 1:
+            raise ValueError(f"Unsupported message database version: {version}")
+        if version == 1:
+            return
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("BEGIN IMMEDIATE")
+        columns = ", ".join(f"{field} TEXT NOT NULL DEFAULT ''" for field in FIELDS)
+        db.execute(f"CREATE TABLE IF NOT EXISTS messages ({columns}, attempt INTEGER DEFAULT 0, archived INTEGER NOT NULL DEFAULT 0, exported INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(id))")
+        for field in ("from_agent", "to_agent", "_return_key", "sent_at", "project"):
+            db.execute(f"CREATE INDEX IF NOT EXISTS messages_{field} ON messages({field})")
+        db.execute("CREATE INDEX IF NOT EXISTS pending_messages ON messages(to_agent, from_agent) "
+                   "WHERE archived=0 AND delivered_via=''")
+        db.execute("CREATE TABLE IF NOT EXISTS imports (source TEXT PRIMARY KEY, digest TEXT, rows INTEGER)")
+        db.execute("CREATE TABLE IF NOT EXISTS receipts (id TEXT, attempt INTEGER, kind TEXT, PRIMARY KEY(id,attempt,kind))")
+        db.execute("CREATE TABLE IF NOT EXISTS csv_exports (project TEXT PRIMARY KEY, written INTEGER "
+                   "NOT NULL DEFAULT 0, pending BLOB NOT NULL DEFAULT X'', rewrite INTEGER NOT NULL DEFAULT 0, "
+                   "removed INTEGER NOT NULL DEFAULT 0, cutoff TEXT NOT NULL DEFAULT '')")
+        db.execute("CREATE INDEX IF NOT EXISTS complete_messages ON messages(read_at) WHERE exported=0 AND read_at!=''")
+        from .storage_sync import conflict_copy
+
+        archive = (root / "messages-archive").glob("*.csv")
+        sources = [root / "messages.csv", *sorted(path for path in archive if not conflict_copy(path))]
+        retire = []
+        for source in sources:
+            if not source.exists():
+                continue
+            name = source.relative_to(root).as_posix()
+            digest = hashlib.sha256(source.read_bytes()).hexdigest()
+            target = source.with_suffix(".csv.imported")
+            if target.exists():
+                raise ValueError(f"Import destination already exists: {target}")
+            previous = db.execute("SELECT digest FROM imports WHERE source=?", (name,)).fetchone()
+            if previous:
+                if previous[0] != digest:
+                    raise ValueError(f"Source changed after import: {source}")
+            else:
+                seen = set()
+                with source.open(encoding="utf-8-sig", newline="") as fh:
+                    reader = csv.DictReader(fh, strict=True)
+                    if not {"id", "from_agent", "to_agent", "text"}.issubset(reader.fieldnames or ()):
+                        raise ValueError(f"Invalid message header: {source}")
+                    for row in reader:
+                        key = row["id"]
+                        if not key or key in seen or None in row or None in row.values():
+                            raise ValueError(f"Invalid or repeated message in {source}, line {reader.line_num}")
+                        seen.add(key)
+                        # A cut-off archive move may leave the current row in both files.
+                        inserted = db.execute(INSERT + " ON CONFLICT(id) DO NOTHING", tuple(row.get(f, "") for f in FIELDS))
+                        if name != "messages.csv" and inserted.rowcount:
+                            db.execute("UPDATE messages SET archived=1 WHERE id=?", (key,))
+                        if (inserted.rowcount and row.get("read_at") and row.get("delivered_via")
+                                and not row.get("codex_thread") and row.get("terminal_state") not in ("reserved", "sending")):
+                            db.execute("UPDATE messages SET exported=1 WHERE id=?", (key,))
+                count = sum(1 for row in db.execute("SELECT id FROM messages") if row[0] in seen)
+                if count != len(seen):
+                    raise ValueError(f"Message count mismatch: {source}")
+                db.execute("INSERT INTO imports VALUES (?,?,?)", (name, digest, count))
+            retire.append((source, target))
+    for source, target in retire:
+        source.rename(target)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA user_version=1")
+
+
+def check_snapshot(root):
+    """Validate the staged, private copy before it can displace live data."""
+    uri = (Path(root) / NAME).resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
+        if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+            raise LedgerDamaged("unsupported message database version")
+        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise LedgerDamaged("damaged message database")
+        db.execute(f"SELECT {FIELD_LIST},attempt,archived,exported FROM messages LIMIT 0")
+        db.execute("SELECT source,digest,rows FROM imports LIMIT 0")
+        db.execute("SELECT id,attempt,kind FROM receipts LIMIT 0")
+        db.execute("SELECT project,written,pending,rewrite,removed,cutoff FROM csv_exports LIMIT 0")
+
+
+def backup(path, output):
+    with connection(Path(path).parent) as source, closing(sqlite3.connect(output)) as dest:
+        source.backup(dest)

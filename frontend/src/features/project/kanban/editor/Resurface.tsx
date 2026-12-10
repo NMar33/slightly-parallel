@@ -6,7 +6,7 @@
 
 import type { Dispatch, SetStateAction } from 'react'
 import { STAR_COLOR } from '../../../../lib/marks'
-import { LABEL } from '../../../promptlib/taskstyle'
+import { LABEL } from '../../../../components/ui'
 import { StartAgent } from './StartAgent'
 import { PillRow } from '../../../../components/PillRow'
 import { isoDay } from '../../../../utils/dateUtils'

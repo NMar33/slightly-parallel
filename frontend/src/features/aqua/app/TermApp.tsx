@@ -21,8 +21,10 @@
  *   window, typing ticks — each drawn only when the server has its route;
  * - the smart timer: the tab in front is the project being worked on while
  *   the window is in front with input (useWorkBeats, source "window"); the
- *   strip's right end says today's time on its project and in all, and
- *   whether the timer counts (TimerGroup; a click opens the Timer page).
+ *   title row says today's time on its project and in all, and whether the
+ *   timer counts (TimeSquare, after the clock: the day's total
+ *   over the project's time; its card lists the time by project, with the
+ *   Timer page one button away).
  *
  * `?detached=<id>` is a window of one chat; `?ws=<project or group>` a
  * window of one workspace.
@@ -53,19 +55,25 @@ import {
   type AquaSession, type LastTabs, type Level, type Seats, type Side, type Workspace,
 } from './model'
 import { AllLevel, GAP, HEAD, PAD, TILE_H, WsLevel } from './overview'
-import { FailedRestoreScreen, Float, GroupForm, GroupMenu, Item, RestoreCard, ServicesButton, ServicesCard, Swatch, lane, moveTargets } from './parts'
+import { FailedRestoreScreen, Float, GroupForm, GroupMenu, Item, RestoreCard, ServicesMenu, Swatch, lane, moveTargets } from './parts'
 import { enrolledTabs, PingAgents } from './PingMark'
 import { usePingStatuses } from '../../agents/pingStatuses'
 import { LeftSidebar, RightSidebar, type RightTab } from './sidebars'
 import { ResourceMeter } from './ResourceMeter'
+import { UsageSquare } from './UsageSquare'
+import { TitleClock } from './Clock'
+import { TitleRowRefocus, titleCardOpen } from './titleCard'
+import { DetailHost } from './detail/DetailHost'
+import { closeDetail, useDetail } from './detail/detailStore'
 import { TypingBatcher } from './typing'
 import { useWorkBeats } from '../../time/beats'
-import { TimerGroup } from './timer'
+import { TimeSquare } from './timer'
 import { useWindowScheme } from './scheme'
 import { terminalLimitPending, useTerminalLimit } from '../../../lib/terminalLimit'
 import { TerminalLimitPanel } from './TerminalLimitPanel'
 import { useWindowPreferences, WindowSettings } from './WindowSettings'
-import { HealthLayer, HealthTint, HealthTitle, useHealthEdge, useHealthRuntime } from './health'
+import { HealthLayer, HealthTint, useHealthEdge, useHealthRuntime } from './health'
+import { TimerCalls, TimerSlot } from './timermodes/TimerModes'
 import { factsOf, noteOscTitle, tabTitle, useNamed, useOscTitles, useTabInfo } from './tabs/facts'
 import { StripTab, useAltHeld } from './tabs/Tab'
 import { refreshStripFromServer } from './tabs/strip'
@@ -96,6 +104,14 @@ const BAR = 34
 const BAR_FOLDED = 12
 const STRIP = 32
 const INSET = 6
+/**
+ * The app's own window buttons (minimise, fullscreen, close): three 24 px
+ * buttons 1 px apart, as the row's narrowest spacing, and 2 px before them. They stand
+ * outside the title row's controls, so the controls' container (aqua.css,
+ * aqua-title) measures the same room in the app's window as in a browser
+ * tab, and one set of thresholds holds for both.
+ */
+const WINDOW_BUTTONS_W = 3 * 24 + 2 * 1 + 2
 /** In a browser, the window stands on the page with this margin. */
 const MARGIN = 24
 const ACTIVE_KEY = 'sp-aqua-active'
@@ -346,6 +362,8 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   }, [restoreFocus, refocus])
   const dashboardShown = dashboard.shown
   const handoversShown = dashboard.handovers
+  // A detail panel over the terminal (detail/): modal while open; the window re-renders on its open and close only.
+  const detailShown = useDetail() !== null
   const [handoversOpened, setHandoversOpened] = useState(handoversShown)
   const terminalShown = !dashboardShown && !handoversShown
   const terminalInput = useRef<HTMLTextAreaElement | null>(null)
@@ -442,6 +460,11 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   useLayoutEffect(() => {
     if (hasDashboard) setDashboardView(dashboardShown, bar)
   }, [hasDashboard, dashboardShown, bar])
+  // The native dashboard view lies over the whole window under the title row: a panel opened from the row shows the terminal side first.
+  const showDashboard = dashboard.show
+  useLayoutEffect(() => {
+    if (detailShown && dashboardShown) showDashboard(false)
+  }, [detailShown, dashboardShown, showDashboard])
   const strip = kind === 'chat' ? 0 : Math.round(STRIP / layout.prefs.tabsScale)
   const bodyH = Math.max(120, frameH - bar - strip - (native ? 0 : 2))
 
@@ -538,7 +561,6 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
 
   /* ------------------------------------------------------------- restore */
   const { data: services } = useServices(kind === 'main')
-  const [servicesOpen, setServicesOpen] = useState(false)
   const [restoreOut, setRestoreOut] = useState<RestoreResult[] | null>(null)
   const [restoring, setRestoring] = useState(false)
   const restoreQ = useRestoreNeeded(restoring)
@@ -749,6 +771,22 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   useEffect(() => {
     if (kind === 'main') return observeAgentTerminal((target) => openAgentTerminal.current(target))
   }, [kind])
+  /** A chat picked in a detail panel: its terminal tab, when it has one, comes to the front (the panel closes); else nothing. */
+  const openChatRef = useRef<(agent: string) => void>(() => {})
+  const chatTabRef = useRef<(agent: string) => AquaSession | undefined>(() => undefined)
+  chatTabRef.current = (agent) => agentTerminals(agent, sessions, tabInfo ?? null)[0]
+  openChatRef.current = (agent) => {
+    const tab = chatTabRef.current(agent)
+    if (!tab) return
+    closeDetail('yield')
+    openAgentTerminal.current({ agent, tab: tab.id })
+  }
+  const openChat = useCallback((agent: string) => openChatRef.current(agent), [])
+  const hasChat = useCallback((agent: string) => !!chatTabRef.current(agent), [])
+  const goRef = useRef(go)
+  goRef.current = go
+  /** A tab picked in a detail panel: to the front, the panel closed. */
+  const openTab = useCallback((id: string) => { closeDetail('yield'); goRef.current(id) }, [])
   /** The Agents page's Resume: always a new terminal, through the confirm; never a jump to a tab back at its shell. */
   const resumeFromPage = (agent: string) => {
     const seq = ++agentRequest.current
@@ -803,6 +841,8 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     'alt+Slash': () => setMenu({ kind: 'keys' }),
     'alt+shift+Slash': () => setMenu({ kind: 'keys' }),
     Escape: () => {
+      // A card of the title row is open: Escape is its (titleCard catches it before the terminal).
+      if (titleCardOpen()) return false
       if (menu) {
         if (menu.kind === 'tabSelection') setTabSelection(undefined)
         setMenu(null)
@@ -841,7 +881,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     : undefined
   visibleTabs.slice(0, 9).forEach((s, i) => { keys[`alt+Digit${i + 1}`] = () => go(s.id) })
   const keysRef = useRef(keys)
-  keysRef.current = !terminalShown || agentConfirm ? {} : keys
+  keysRef.current = !terminalShown || agentConfirm || detailShown ? {} : keys
   useEffect(() => {
     // Capture: the terminal takes every key it sees, so the window's chords are read before it.
     const onKey = (e: KeyboardEvent) => {
@@ -1252,18 +1292,25 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
           {kind !== 'chat' && !folded && toggleBtn('left')}
           {!folded && (
             <div className="absolute inset-y-0" data-window-title-controls style={{
-              left: headerLeft + (kind === 'chat' ? 8 : 36), right: headerRight + (kind === 'chat' ? 8 : 36),
+              left: headerLeft + (kind === 'chat' ? 8 : 36), right: headerRight + (kind === 'chat' ? 8 : 36) + (native ? WINDOW_BUTTONS_W : 0),
             }}>
+              <TitleRowRefocus.Provider value={refocus}>
               <div className="grid h-full items-center gap-4" data-window-title-grid>
                 <span className="flex min-w-0 items-center gap-2">
                   <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Window settings')} title={t('Window settings')}
                     aria-expanded={settingsOpen} onClick={toggleSettings}><Settings size={13} /></button>
+                  {kind === 'main' && services?.length && !showRestore ? (
+                    <ServicesMenu services={services} />
+                  ) : null}
                   <ResourceMeter />
+                  <UsageSquare />
+                  <TitleClock zones={layout.prefs.clockZones} onZones={(clockZones) => layout.update({ clockZones })} />
+                  <TimeSquare project={active?.project ?? ''} prefs={layout.prefs} sessionShown={!!health && layout.prefs.showSessionTimer} />
+                  {health && layout.prefs.showSessionTimer && <TimerSlot folded={false} project={active?.project ?? ''} />}
                 </span>
                 <span className="truncate text-center text-13 pointer-events-none" data-window-name>{title}</span>
                 <span className="flex min-w-0 items-center justify-end gap-2" data-window-actions>
                   <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Fold the title row (alt+T)')} title={t('Fold the title row (alt+T)')} onClick={() => { setFolded(true); refocus() }}><ChevronUp size={14} /></button>
-                  <TimerGroup project={active?.project ?? ''} prefs={layout.prefs} session={health ? <HealthTitle folded={false} /> : undefined} />
                   {kind !== 'chat' && (
                     <button type="button" data-nodrag data-title-action className="aq-btn shrink-0" aria-pressed={level !== 'chat'} onClick={cycle}
                       title={t('Workspaces: the chat, its workspace, every workspace (Ctrl+Shift+↑)')} aria-label={t('Workspaces')}>
@@ -1271,9 +1318,6 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
                       {waitingHere > 0 && <span data-title-action-label className="text-11 font-semibold" style={{ color: 'var(--aq-wait)' }}>● {waitingHere}</span>}
                     </button>
                   )}
-                  {kind === 'main' && services?.length && !showRestore ? (
-                    <ServicesButton services={services} open={servicesOpen} onToggle={() => setServicesOpen(!servicesOpen)} />
-                  ) : null}
                   {hasDashboard && (
                     <button type="button" data-nodrag data-title-action className="aq-btn line shrink-0"
                       aria-label={dashboardShown ? t('Terminal') : t('Dashboard')}
@@ -1300,14 +1344,18 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
                       <span data-title-action-label className="text-11">{handoversShown ? t('Terminal') : t('Handovers')}</span>
                     </button>
                   )}
-                  {native && <>
-                    <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Minimise')} title={t('Minimise')} onClick={() => post({ op: 'minimize' })}><Minus size={13} /></button>
-                    <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={fullscreenLabel} title={fullscreenLabel} onClick={() => post({ op: 'fullscreen' })}>{fullscreen ? <Minimize size={13} /> : <Maximize size={13} />}</button>
-                    <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Close the window')} title={t('Close the window')} onClick={() => post({ op: 'close' })}><X size={13} /></button>
-                  </>}
                 </span>
               </div>
+              </TitleRowRefocus.Provider>
             </div>
+          )}
+          {!folded && native && (
+            <span className="absolute inset-y-0 flex items-center justify-end gap-1" data-window-buttons
+              style={{ right: headerRight + (kind === 'chat' ? 8 : 36), width: WINDOW_BUTTONS_W }}>
+              <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Minimise')} title={t('Minimise')} onClick={() => post({ op: 'minimize' })}><Minus size={13} /></button>
+              <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={fullscreenLabel} title={fullscreenLabel} onClick={() => post({ op: 'fullscreen' })}>{fullscreen ? <Minimize size={13} /> : <Maximize size={13} />}</button>
+              <button type="button" data-nodrag className="aq-btn icon shrink-0" aria-label={t('Close the window')} title={t('Close the window')} onClick={() => post({ op: 'close' })}><X size={13} /></button>
+            </span>
           )}
           {folded && <span className="absolute truncate text-center pointer-events-none text-9 aq-ink3"
             style={{ left: headerLeft + 40, width: Math.max(40, headerWidth - 80), lineHeight: `${bar}px` }}>{title}</span>}
@@ -1316,7 +1364,8 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
             <button type="button" data-nodrag className="absolute inset-0 w-full cursor-pointer hover:bg-[var(--aq-hover)]" aria-label={t('Unfold the title row (alt+T)')} title={t('Unfold the title row (alt+T)')}
               onClick={() => { unfoldedAt.current = Date.now(); setFolded(false); refocus() }} />
           )}
-          {folded && health && layout.prefs.showSessionTimer && <span className="absolute z-[2]" style={{ right: headerRight + 40, top: 0 }}><HealthTitle folded /></span>}
+          {/* folded, the timer's value stays where its square is: the left of the row */}
+          {folded && health && layout.prefs.showSessionTimer && <span className="absolute z-[2]" style={{ left: headerLeft + 40, top: 0 }}><TimerSlot folded /></span>}
           {kind !== 'chat' && !folded && toggleBtn('right')}
         </div>
         {dashboardShown && (
@@ -1326,12 +1375,13 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
         )}
         {hasHandovers && (handoversShown || handoversOpened) &&
           <div className="absolute inset-x-0 bottom-0 z-10" style={{ top: bar, visibility: handoversShown ? undefined : 'hidden' }}
-            aria-hidden={!handoversShown || undefined} {...(!handoversShown ? { inert: '' } : {})}>
+            aria-hidden={!handoversShown || undefined} {...(!handoversShown || detailShown ? { inert: '' } : {})}>
             <Handover active={handoversShown} />
           </div>}
+        <DetailHost top={bar} refocus={refocus} openChat={openChat} hasChat={hasChat} openTab={openTab} front={activeId} />
         {/* Keep terminal geometry and xterm's live screen while the other side is up. */}
         <div className="relative flex min-h-0 flex-1" aria-hidden={!terminalShown || undefined}
-          {...(!terminalShown ? { inert: '' } : {})}
+          {...(!terminalShown || detailShown ? { inert: '' } : {})}
           onFocusCapture={(e) => {
             if (e.target instanceof HTMLTextAreaElement && e.target.matches('.xterm-helper-textarea')) terminalInput.current = e.target
           }}
@@ -1344,7 +1394,8 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
             {pendingTerminal && <div className="absolute inset-x-0 bottom-0 z-[19] flex flex-col" style={{ top: strip }}>
               <TerminalLimitPanel pending={pendingTerminal} className="flex-1" />
             </div>}
-            {health && <HealthLayer top={strip} project={workProject} />}
+            {health && <HealthLayer top={strip} />}
+            {health && <TimerCalls top={strip} />}
           </div>
           {rightSeated.map(panel)}
           {kind === 'chat' && settingsOpen && <aside aria-label={t('Window settings')} className="absolute inset-y-0 left-0 z-20 w-[236px] max-w-full bg-base">{settings}</aside>}
@@ -1486,7 +1537,6 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
         </div>
       </Modal>}
       {showRestore && <RestoreCard rows={restoreRows} results={restoreOut} progress={restoreProgress} failedRequest={restoreFailed} running={restoring || !!restoreProgress} services={services ?? undefined} onRun={() => void runRestore()} onClose={() => { setRestoreShut(true); refocus() }} />}
-      {!showRestore && servicesOpen && services && <ServicesCard services={services} onClose={() => { setServicesOpen(false); refocus() }} />}
       {flashText && (
         <div key={flashText.n} role="status" className="absolute bottom-16 left-1/2 -translate-x-1/2 z-[50] rounded-[999px] px-14 py-6 text-12 aq-fade"
           style={{ background: 'var(--bg-base)', border: '1px solid var(--border-default)', boxShadow: 'var(--shadow-md)', color: 'var(--text-primary)' }}>{flashText.text}</div>

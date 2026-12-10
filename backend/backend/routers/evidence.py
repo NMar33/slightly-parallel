@@ -24,24 +24,30 @@ and agent reads the same ones.
 from __future__ import annotations
 
 import hashlib
+import logging
+import os
 import re
+import shutil
 import time
+from pathlib import Path
 from time import localtime
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
 
-from .. import evidence_items, gitwork, limits, story_images, taskretry, taskwork
+from .. import backup, evidence_items, gitwork, limits, story_images, taskevents, taskretry, taskwork, writepackages
 from ..csvio import append_if_absent, read_rows, rewrite_rows
 from ..db import ViewStore
 from ..docs_md import resolve_under
-from ..entities import COMMIT_LINK_COLUMNS, TASK_EVIDENCE_COLUMNS, TASK_EVIDENCE_KINDS, is_done
-from ..file_safety import atomic_write, edit_json, safe_read_json
+from ..entities import COMMIT_LINK_COLUMNS, TASK_EVENT_COLUMNS, TASK_EVIDENCE_COLUMNS, TASK_EVIDENCE_KINDS, is_done
+from ..file_safety import acquire_flock, atomic_write, edit_json, safe_read_json
+from ..hookshared import sync_directory
 from ..refusals import Reasons
 from .deps import create_answer, get_store, identity_of, not_found, operator_only
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 
 PROMPTS_FILE = "evidence_prompts.json"
 EVIDENCE_DIR = "task_evidence"
@@ -483,6 +489,103 @@ def _checked_item(i: int, item: Any) -> tuple[str, str, str, str, bytes | None]:
     return (kind, title, ext, digest, raw)
 
 
+def _evidence_lock(store: ViewStore, task_id: str) -> Path:
+    name = hashlib.sha256(task_id.encode()).hexdigest()
+    return store.data_root / "write_requests" / "task_evidence" / f"{name}.lock"
+
+
+def _evidence_pending(store: ViewStore, task_id: str) -> Path:
+    return store.data_root / EVIDENCE_DIR / task_id / ".pending-evidence"
+
+
+def _clear_projected_evidence(pending: Path) -> None:
+    for discarded in pending.parent.glob(f".sp-write-stage-{pending.name}-projected-*"):
+        if not discarded.is_symlink():
+            shutil.rmtree(discarded)
+
+
+def _complete_evidence_write(store: ViewStore, pending: Path) -> bool:
+    _clear_projected_evidence(pending)
+    if not pending.is_dir():
+        return False
+    receipt = safe_read_json(pending / "manifest.json")
+    task_id = pending.parent.name
+    event = dict(zip(TASK_EVENT_COLUMNS, receipt["event"], strict=True))
+    if receipt["version"] != 1 or event["task_id"] != task_id:
+        raise ValueError("invalid evidence package")
+    event_id = event["event_id"]
+    if not re.fullmatch(r"ev_[0-9a-f]{10}", event_id):
+        raise ValueError("invalid evidence history ID")
+    recorded = next((row for row in read_rows(store.data_root / "task_events.csv")
+                     if row.get("event_id") == event_id), None)
+    if recorded is not None and recorded != event:
+        raise ValueError("evidence history changed before recovery")
+
+    if recorded is None:
+        planned = receipt["rows"]
+        for row in planned:
+            if row["task_id"] != task_id or not re.fullmatch(r"tev_[0-9a-f]{10}", row["id"]):
+                raise ValueError("invalid item in evidence package")
+            if row["kind"] == "image":
+                name = Path(row["body"]).name
+                if row["body"] != f"{EVIDENCE_DIR}/{task_id}/{name}" or Path(name).stem != row["id"]:
+                    raise ValueError("invalid evidence image path")
+                raw = (pending / name).read_bytes()
+                if hashlib.sha256(raw).hexdigest() != receipt["images"][name]:
+                    raise ValueError("an evidence package image changed")
+                destination = pending.parent / name
+                if destination.exists() and destination.read_bytes() != raw:
+                    raise ValueError("a published evidence image changed")
+                if not destination.exists():
+                    atomic_write(destination, raw, mode=0o600)
+
+        def add_missing(rows: list[dict[str, str]]) -> bool:
+            known = {row["id"]: row for row in rows}
+            missing = []
+            for row in planned:
+                existing = known.get(row["id"])
+                if existing is None:
+                    missing.append(row)
+                elif any(existing.get(key) != value for key, value in row.items()):
+                    raise ValueError("a published evidence row changed")
+            rows.extend(missing)
+            return bool(missing)
+
+        rewrite_rows(store.data_root / "task_evidence.csv", TASK_EVIDENCE_COLUMNS, add_missing)
+        taskevents.append_prepared_history(store, [receipt["event"]])
+
+    archive = pending.parent / ".evidence-history"
+    archive.mkdir(mode=0o700, exist_ok=True)
+    history = archive / event_id
+    if not history.exists():
+        writepackages.publish(history, {
+            "version": 1, "event": receipt["event"],
+            "items": [{"id": row["id"], "kind": row["kind"]} for row in receipt["rows"]],
+        }, {})
+    # The accepted rows, images and event are now live. Move the temporary
+    # payload out of the recovery path in one step before removing its files.
+    discarded = pending.with_name(f".sp-write-stage-{pending.name}-projected-{event_id}")
+    os.rename(pending, discarded)
+    sync_directory(pending.parent)
+    shutil.rmtree(discarded)
+    return True
+
+
+def resume_evidence_writes(store: ViewStore) -> bool:
+    changed = False
+    directory = store.data_root / EVIDENCE_DIR
+    folders = {path.parent for pattern in ("*/.pending-evidence", "*/.sp-write-stage-.pending-evidence-projected-*")
+               for path in directory.glob(pattern)}
+    for folder in sorted(folders):
+        task_id = folder.name
+        try:
+            with backup.BUSY, acquire_flock(_evidence_lock(store, task_id), mode="a"):
+                changed = _complete_evidence_write(store, _evidence_pending(store, task_id)) or changed
+        except (OSError, ValueError, KeyError, TypeError):
+            log.warning("a published evidence package needs review")
+    return changed
+
+
 @router.post("/api/tasks/{task_id}/evidence", status_code=201)
 def evidence_add(
     task_id: str,
@@ -516,43 +619,46 @@ def evidence_add(
             why.add(str(exc), code="item", field=f"items[{i}]")
     why.raise_if_any()
 
-    known = {
-        str(r.get("id") or "")
-        for r in read_rows(store.data_root / "task_evidence.csv")
-        if str(r.get("task_id") or "") == task_id
-    }
     saved = []
+    pending_path = _evidence_pending(store, task_id)
     try:
-        for kind, title, ext, text_or_digest, raw in checked:
-            digest = text_or_digest if raw is not None else hashlib.sha256(text_or_digest.encode("utf-8")).hexdigest()
-            eid = "tev_" + hashlib.sha256(f"{task_id}|{agent_id}|{kind}|{title}|{digest}".encode()).hexdigest()[:10]
-            if eid in known:
-                saved.append({"id": eid, "kind": kind, "title": title, "existing": True})
-                continue
-            if raw is not None:
-                rel = f"{EVIDENCE_DIR}/{task_id}/{eid}.{ext}"
-                atomic_write(store.data_root / rel, raw, mode=0o600)
-                stored = rel
-            else:
+        with backup.BUSY, acquire_flock(_evidence_lock(store, task_id), mode="a"):
+            _complete_evidence_write(store, pending_path)
+            known = {
+                str(r.get("id") or "")
+                for r in read_rows(store.data_root / "task_evidence.csv")
+                if str(r.get("task_id") or "") == task_id
+            }
+            rows = []
+            images: dict[str, bytes] = {}
+            for kind, title, ext, text_or_digest, raw in checked:
+                digest = text_or_digest if raw is not None else hashlib.sha256(text_or_digest.encode("utf-8")).hexdigest()
+                eid = "tev_" + hashlib.sha256(f"{task_id}|{agent_id}|{kind}|{title}|{digest}".encode()).hexdigest()[:10]
+                if eid in known:
+                    saved.append({"id": eid, "kind": kind, "title": title, "existing": True})
+                    continue
                 stored = text_or_digest
-            raced = append_if_absent(
-                store.data_root / "task_evidence.csv",
-                TASK_EVIDENCE_COLUMNS,
-                {
+                if raw is not None:
+                    stored = f"{EVIDENCE_DIR}/{task_id}/{eid}.{ext}"
+                    images[Path(stored).name] = raw
+                rows.append({
                     "id": eid, "task_id": task_id,
                     "project": str(task.get("project") or ""),
                     "agent_id": agent_id, "created_at": now,
                     "kind": kind, "title": title, "body": stored,
-                },
-            )
-            known.add(eid)
-            # A retry that ran beside this post wrote the row first.
-            saved.append({"id": eid, "kind": kind, "title": title,
-                          **({"existing": True} if raced is not None else {})})
-        new = [s for s in saved if not s.get("existing")]
-        if new:
-            from ..taskevents import append_events as _append_events
-            _append_events(store, task_id, agent_id, [("evidence", "", f"{len(new)} item(s)")])
+                })
+                known.add(eid)
+                saved.append({"id": eid, "kind": kind, "title": title})
+            if rows:
+                seed = f"{task_id}:{agent_id}:{time.time_ns()}".encode()
+                event_id = "ev_" + hashlib.sha256(seed).hexdigest()[:10]
+                receipt = {
+                    "version": 1, "rows": rows,
+                    "event": [event_id, task_id, now, agent_id, "evidence", "", f"{len(rows)} item(s)"],
+                    "images": {name: hashlib.sha256(raw).hexdigest() for name, raw in images.items()},
+                }
+                writepackages.publish(pending_path, receipt, images)
+                _complete_evidence_write(store, pending_path)
     finally:
         # Whatever landed is in the view, never half on disk and half unseen.
         store.rebuild()
@@ -699,7 +805,7 @@ def commits_signed(project: str = "", days: int = 7, store: ViewStore = Depends(
     days = max(1, min(int(days or 7), 120))
     codes = [known_project(store, project)] if project else sorted({pf.code for pf in store.projects})
     since = datetime.now() - timedelta(days=days)
-    linked = set(taskwork._links(store))
+    linked = set(taskwork.commit_links(store))
     out = []
     for code in codes:
         repo = project_repo(store, code)
@@ -821,25 +927,25 @@ def evidence_delete(
     if row is None:
         raise not_found("evidence", evidence_id)
 
-    if str(row.get("kind") or "") == "image":
-        # The stored path is ours, but it arrives through the view — resolve
-        # it under the evidence folder before unlinking anything, as the
-        # file route does: the CSV is agent-written data, and anywhere under
-        # the data root was a task's CSV or chat as much as a screenshot.
-        target = resolve_under(store.data_root, str(row.get("body") or ""))
-        evidence_root = (store.data_root / EVIDENCE_DIR).resolve()
-        if target is not None and evidence_root in target.parents and target.is_file():
-            try:
-                target.unlink()
-            except OSError:
-                pass  # the row still goes; a stray file is not worth a 500
-
     def mutate(rows: list[dict[str, str]]) -> bool:
         before = len(rows)
         rows[:] = [r for r in rows if r.get("id") != evidence_id]
         return len(rows) != before
 
-    rewrite_rows(store.data_root / "task_evidence.csv", TASK_EVIDENCE_COLUMNS, mutate)
+    task_id = str(row.get("task_id") or "")
+    with backup.BUSY, acquire_flock(_evidence_lock(store, task_id), mode="a"):
+        _complete_evidence_write(store, _evidence_pending(store, task_id))
+        rewrite_rows(store.data_root / "task_evidence.csv", TASK_EVIDENCE_COLUMNS, mutate)
+        if str(row.get("kind") or "") == "image":
+            # The stored path arrives through the ledger. Only remove files
+            # under the evidence folder, as the file route does.
+            target = resolve_under(store.data_root, str(row.get("body") or ""))
+            evidence_root = (store.data_root / EVIDENCE_DIR).resolve()
+            if target is not None and evidence_root in target.parents:
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass  # the row is gone; a stray file is not worth a 500
     store.rebuild()
     return {"deleted": evidence_id, "task_id": str(row.get("task_id") or "")}
 

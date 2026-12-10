@@ -4,7 +4,7 @@ import { X } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { Button } from '../../components/primitives/Button'
-import { FIELD, LABEL } from '../promptlib/taskstyle'
+import { FIELD, LABEL } from '../../components/ui'
 import { normaliseTags, tagsOf, useSetTags, type KeptKind, type Vision } from '../visions/data'
 import { t, t as tt } from '../../i18n/scope/system'
 

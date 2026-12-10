@@ -552,7 +552,7 @@ def _rule(root: Path, agent: str, op: str, project: str, value: str,
 
 
 def write(root: str | Path, agent: str, op: str, project: str = "", value: str = "",
-          *, actor: str = "operator", held: bool = False) -> dict[str, str]:
+          *, actor: str = "operator", held: bool = False, row_id: str = "") -> dict[str, str]:
     """Append one row when the rules allow it; raise ``Refused`` otherwise
     (nothing written). ``held``: the caller holds ``locked(root)``."""
     root = Path(root)
@@ -567,6 +567,8 @@ def write(root: str | Path, agent: str, op: str, project: str = "", value: str =
 
     with nullcontext() if held else locked(root):
         row = new_row(agent, op, project, value, actor)
+        if row_id:
+            row["id"] = row_id
         refusal = append_checked(ledger(root), COLUMNS, row, check, held=True)
     if refusal:
         raise why[0] if why else Refused(409, refusal)

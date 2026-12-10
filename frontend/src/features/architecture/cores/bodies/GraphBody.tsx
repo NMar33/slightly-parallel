@@ -2,7 +2,7 @@ import { useMemo, useState, type ReactNode } from 'react'
 
 import { Badge, Button, toast, type BadgeTone } from '../../../../components/primitives'
 import { formatStamp } from '../../../../utils/dateUtils'
-import { FIELD } from '../../../promptlib/taskstyle'
+import { FIELD } from '../../../../components/ui'
 import { coreColor, useCoreWrites, type CoreCommit, type CoreDetail, type CoreFile, type CoreNote } from '../data'
 import { AgentName, BlockLabel, NoteBody, NoteMeta, typeWord } from '../parts'
 import type { CoreBodyProps } from './types'

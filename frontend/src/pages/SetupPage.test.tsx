@@ -15,6 +15,36 @@ const info = {
 }
 
 describe('SetupPage', () => {
+  it('shows conflict copies and warns before switching to a synced folder', async () => {
+    const writes: Array<Record<string, unknown>> = []
+    const sync = { provider: 'Dropbox', root: '/shared' }
+    const conflict = '/data/tasks (1).csv'
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      let status = 200
+      let body: unknown = { projects: [], agents: [] }
+      if (url === '/api/setup/data-root') {
+        const input = JSON.parse(String(init?.body))
+        writes.push(input)
+        status = input.allow_sync ? 200 : 409
+        body = input.allow_sync ? { data_root: input.path } : { detail: 'Synced folder', sync, local: '/local' }
+      } else if (url === '/api/setup/storage-safety') {
+        body = { sync: null, conflicts: [conflict] }
+      } else if (url === '/api/setup/info') {
+        body = info
+      }
+      return new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+    }))
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(<QueryClientProvider client={qc}><MemoryRouter><SetupPage /></MemoryRouter></QueryClientProvider>)
+    expect(await screen.findByText(conflict)).toBeInTheDocument()
+    fireEvent.change(screen.getByRole('textbox', { name: 'Data root path' }), { target: { value: '/shared/work' } })
+    fireEvent.click(screen.getByRole('button', { name: /^Change$/ }))
+    expect(await screen.findByText('Dropbox synchronizes /shared')).toBeInTheDocument()
+    expect(writes).toEqual([{ path: '/shared/work' }])
+    fireEvent.click(screen.getByRole('button', { name: 'Use this synced folder' }))
+    await waitFor(() => expect(writes).toEqual([{ path: '/shared/work' }, { path: '/shared/work', allow_sync: true }]))
+  })
+
   it("Re-integrate sends the row's project and folder, not the empty form", async () => {
     const posted: Array<Record<string, unknown>> = []
     const notice = 'Legacy Codex notify is still configured globally. Project hooks capture this folder when available.'

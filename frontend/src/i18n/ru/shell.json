@@ -39,6 +39,11 @@
   "Data folder changed to {path}": "Папка данных изменена: {path}",
   "The folder that holds all recorded data: chats, scans, decisions and the other entries of every project. Choose any existing folder; the change applies at once, without a restart. Data in the old folder is not moved. Projects connected with the old path show as stale until you connect them again.": "Папка, в которой хранятся все записанные данные: чаты, сканы, решения и остальные записи всех проектов. Выберите любую существующую папку — изменение применится сразу, без перезапуска. Данные из старой папки не переносятся. Проекты, подключённые со старым путём, будут помечены как устаревшие, пока вы не подключите их заново.",
   "Data root path": "Путь к папке данных",
+  "{provider} synchronizes {path}": "{provider} синхронизирует {path}",
+  "An external sync client can replace active files with older copies. Keep working data on a local disk and sync completed backups.": "Внешний клиент может заменить рабочие файлы старыми копиями. Храните рабочие данные на локальном диске, а синхронизируйте готовые резервные копии.",
+  "Sync conflict copies found": "Найдены конфликтные копии синхронизации",
+  "Choose the local default": "Выбрать локальную папку по умолчанию",
+  "Use this synced folder": "Использовать синхронизируемую папку",
   "Switching…": "Переключение…",
   "Change": "Изменить",
   "Loading KPI tiles": "Загрузка показателей",
@@ -1277,5 +1282,6 @@
   "After a compaction, the capture hook gives the carried messages back to the agent once: whole ones first, then briefs, newest first, up to 30,000 characters.": "После сжатия хук записи один раз возвращает агенту переносимые сообщения: сначала целые, потом краткие изложения, новые первыми, до 30 000 символов.",
   "Click a message to open the chat on it; ✕ takes the mark off.": "Нажмите на сообщение, чтобы открыть чат на нём; ✕ снимает отметку.",
   "Long texts agents wrote for you instead of a long reply or a file: context for later, a text to paste, a review with pictures, a plan for helpers, a report, the steps only you can do. Read them one after another, or as tiles shelved by what you do. Tick the steps, pick an answer to a choice, copy a text: the agent reads your ticks and answers back. A task's notes also show in its window.": "Длинные тексты, которые агенты написали для вас вместо длинного ответа или файла: контекст на потом, текст для вставки, обзор с картинками, план для помощников, отчёт, шаги, которые можете сделать только вы. Читайте их подряд или плитками по полкам — по тому, что делать. Отмечайте шаги, выбирайте ответ, копируйте текст: агент читает ваши отметки и ответы. Заметки задачи видны и в её окне.",
-  "long texts agents wrote for you: context, texts to paste, reviews, plans, reports, steps to do": "длинные тексты агентов для вас: контекст, тексты для вставки, обзоры, планы, отчёты, шаги"
+  "long texts agents wrote for you: context, texts to paste, reviews, plans, reports, steps to do": "длинные тексты агентов для вас: контекст, тексты для вставки, обзоры, планы, отчёты, шаги",
+  "{n} blocker": {"one": "{n} блокер", "few": "{n} блокера", "many": "{n} блокеров"}
 }

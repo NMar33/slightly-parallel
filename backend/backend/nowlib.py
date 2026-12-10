@@ -36,6 +36,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
+from .hookshared import pasted_content_patterns
 from .csvio import append_row, read_rows
 from .date_utils import as_local, now_iso
 from .db import ViewStore
@@ -224,10 +225,9 @@ def existing_card(store: ViewStore, agent: str, turn: int) -> str:
 
 
 # The closing tag carries the same id as the opening one in Claude Code's pastes.
-_PASTE_RE = re.compile(r"<pasted_content\b[^>]*>(.*?)</pasted_content\b[^>]*>", re.DOTALL | re.IGNORECASE)
-_PASTE_TAG_RE = re.compile(r"</?pasted_content\b[^>]*>", re.IGNORECASE)
+_PASTE_RE, _PASTE_TAG_RE = pasted_content_patterns(exact_name=True, ignore_case=True)
 # Any tag as typed — #now, ###now-todo, #skill — with a {lane} after it.
-_ANY_TAG_RE = re.compile(r"(?<![\w#])#{1,3}[A-Za-z][\w-]*(?:[ \t]*\{[^}\n]{1,80}\})?")
+TITLE_TAG_RE = re.compile(r"(?<![\w#])#{1,3}[A-Za-z][\w-]*(?:[ \t]*\{[^}\n]{1,80}\})?")
 #: When neither the operator's own words nor a paste give one.
 NO_TITLE = "Task from this chat"
 
@@ -247,10 +247,10 @@ def title_of(message: str) -> str:
     a paste, the tags taken out, on one line, cut at a word to 80
     characters; with no words of their own, the paste without its wrapper;
     with neither, NO_TITLE."""
-    own = " ".join(_ANY_TAG_RE.sub(" ", _PASTE_RE.sub(" ", message or "")).split())
+    own = " ".join(TITLE_TAG_RE.sub(" ", _PASTE_RE.sub(" ", message or "")).split())
     if own:
         return _cut(own)
-    pasted = " ".join(_ANY_TAG_RE.sub(" ", _PASTE_TAG_RE.sub(" ", message or "")).split())
+    pasted = " ".join(TITLE_TAG_RE.sub(" ", _PASTE_TAG_RE.sub(" ", message or "")).split())
     return _cut(pasted) if pasted else NO_TITLE
 
 
@@ -370,7 +370,7 @@ def _write_card(store: ViewStore, tag: dict) -> str:
     """The operator card the agent would have written; "" when the braces are refused."""
     from .csvio import rewrite_rows
     from .entities import ENTITIES
-    from .tasklib import DESCRIPTION_MAX, _lane_for, create_task
+    from .tasklib import DESCRIPTION_MAX, lane_for, create_task
     from .taskevents import append_events
 
     from .tasklib import task_braces, unclear_lane_note
@@ -386,7 +386,7 @@ def _write_card(store: ViewStore, tag: dict) -> str:
     if braces["refusal"]:
         return ""
     project = braces["project"] or project
-    lane = _lane_for(store, project, "now", braces["lane"])
+    lane = lane_for(store, project, "now", braces["lane"])
     at = as_local(str(tag["at_ts"])) or datetime.now()
     message = str(tag["body"] or "")
     body = {

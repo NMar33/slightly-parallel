@@ -192,6 +192,41 @@ def _remove_hooks(existing_text: str) -> tuple[str, str]:
     return json.dumps(settings, indent=2, ensure_ascii=False) + "\n", "updated"
 
 
+ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
+
+
+def antigravity_hooks(text: str, command: str | None) -> tuple[str, str]:
+    """Own only our named group. Other project hooks survive install and forget."""
+    data = json.loads(text.lstrip("\ufeff")) if text.strip() else {}
+    if not isinstance(data, dict):
+        raise ValueError("Antigravity hooks must be a JSON object")
+    key = "slightly-parallel"
+    original = json.loads(json.dumps(data))
+    group = data.get(key, {})
+    if not isinstance(group, dict):
+        raise ValueError("the slightly-parallel hook group must be a JSON object")
+    for event in ANTIGRAVITY_EVENTS:
+        entries = group.get(event, [])
+        if not isinstance(entries, list):
+            raise ValueError(f"invalid Antigravity hook list for {event}")
+        kept = [e for e in entries if not (isinstance(e, dict)
+                and "antigravity_capture.py" in str(e.get("command", ""))
+                and "--data-root" in str(e.get("command", "")))]
+        if command is not None:
+            kept.append({"type": "command", "command": command})
+        if kept:
+            group[event] = kept
+        elif entries:
+            group.pop(event)
+    if group:
+        data[key] = group
+    elif key in data:
+        del data[key]
+    if original == data:
+        return text, "unchanged"
+    return json.dumps(data, indent=2, ensure_ascii=False) + "\n", "updated" if text.strip() else "created"
+
+
 def _is_sp_cursor_hook(entry) -> bool:
     return isinstance(entry, dict) and "cursor-capture.py" in str(entry.get("command", ""))
 

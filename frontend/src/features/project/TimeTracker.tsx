@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { TH } from '../../components/ui'
+import { TH, LABEL } from '../../components/ui'
 import { StatTile, StatTiles } from '../../components/StatTile'
 import { getJson, postJson, refused } from '../../lib/getJson'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
@@ -9,7 +9,6 @@ import { Button, toast } from '../../components/primitives'
 import { ErrorBanner, LoadingSkeleton } from '../../components/states'
 import { OPERATOR_ACTOR } from './types'
 import { PunchDeck } from './PunchDeck'
-import { LABEL } from '../promptlib/taskstyle'
 
 /**
  * TimeTracker — the Broadsheet: numbers first.
@@ -139,7 +138,7 @@ export function TimeTracker({ projectCode }: { projectCode: string }) {
           ['today', formatDuration(weightedSec(todays, nowMs)), opens.length ? `● ${opens.map((o) => nameOf(keyOf(o))).join(' + ')} running` : 'idle'],
           [t('this week'), formatDuration(weekMin * 60), `${formatDuration((weekMin / 7) * 60)} a day`],
           ['top block', top && top.min > 0 ? top.b.name : '—', top && top.min > 0 ? `${formatDuration(top.min * 60)} this week` : t('nothing logged this week')],
-          ['streak', `${streak} day${streak === 1 ? '' : 's'}`, t('with logged time')],
+          ['streak', tn(streak, '{n} day', '{n} days'), t('with logged time')],
         ].map(([k, v, sub]) => <StatTile key={k} label={k} value={v} sub={sub} />)}
       </StatTiles>
 

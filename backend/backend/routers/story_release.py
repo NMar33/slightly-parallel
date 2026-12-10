@@ -20,28 +20,35 @@ images at ``task_story/<task>/<si>.<ext>``.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import logging
 import re
+import shutil
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse, PlainTextResponse
 
-from .. import app_settings, limits, story_images
-from ..csvio import append_row, rewrite_rows
+from .. import app_settings, backup, limits, story_images, taskevents, writekeys, writepackages
+from ..csvio import append_if_absent, append_row, read_rows, rewrite_rows
 from ..db import ViewStore
 from ..docs_md import resolve_under
 from ..entities import (
-    STORY_IMAGE_COLUMNS, STORY_REQUEST_COLUMNS, TASK_NOTE_COLUMNS, TASK_NOTE_TYPES,
+    STORY_IMAGE_COLUMNS, STORY_REQUEST_COLUMNS, TASK_EVENT_COLUMNS, TASK_NOTE_COLUMNS, TASK_NOTE_TYPES,
 )
-from ..file_safety import atomic_write, edit_json, safe_read_json
+from ..file_safety import acquire_flock, atomic_write, edit_json, safe_read_json
 from ..refusals import Reasons
 from .deps import create_answer, get_store, identity_of, mint_id, not_found, rewrite_one, task_brief
 from ..taskevents import append_events as _append_events
 from ..date_utils import now_iso
 
 router = APIRouter()
+log = logging.getLogger(__name__)
 
 PROMPTS_FILE = "story_prompts.json"
 STORY_DIR = "task_story"
@@ -392,7 +399,12 @@ def story_request_prompt(request_id: str, store: ViewStore = Depends(get_store))
 
 @router.post("/api/story/requests/{request_id}/cancel")
 def story_request_cancel(request_id: str, store: ViewStore = Depends(get_store)) -> dict:
-    row = _set_request(store, request_id, lambda r: r.update(status="cancelled") if r.get("status") == "open" else None)
+    req = _story_request_row(store, request_id)
+    with backup.BUSY, acquire_flock(_story_lock(store, request_id), mode="a"):
+        _recover_story(store, req)
+        row = _set_request(
+            store, request_id, lambda r: r.update(status="cancelled") if r.get("status") == "open" else None,
+        )
     if str(row.get("status") or "") == "fulfilled":
         raise HTTPException(status_code=409, detail="This request is already done. The note is on the task.")
     return {"request": row}
@@ -413,8 +425,50 @@ def _set_request(store: ViewStore, request_id: str, fn) -> dict:
 _IMAGE_REF = re.compile(r"\(image:(\d+)\)")
 
 
+def _story_request_row(store: ViewStore, rid: str) -> dict:
+    row = next((r for r in read_rows(store.data_root / "story_requests.csv") if r.get("id") == rid), None)
+    if row is None:
+        raise not_found("request", rid)
+    return row
+
+
+def _story_lock(store: ViewStore, rid: str) -> Path:
+    return store.data_root / "write_requests" / "story" / f"{writekeys.digest(rid)}.lock"
+
+
+def _story_package(store: ViewStore, req: dict) -> Path:
+    return store.data_root / STORY_DIR / req["task_id"] / f".story-{writekeys.digest(req['id'])}"
+
+
+def _recover_story(store: ViewStore, req: dict) -> dict | None:
+    pending = _story_package(store, req)
+    if not pending.is_dir():
+        return None
+    receipt = safe_read_json(pending / "manifest.json")
+    if (receipt["version"] != 1 or receipt["result"]["request_id"] != req["id"]
+            or receipt["result"]["note"]["task_id"] != req["task_id"]):
+        raise ValueError("invalid story package")
+    _finish_story(store, pending, receipt, req)
+    return receipt
+
+
+def resume_story_writes(store: ViewStore) -> bool:
+    changed = False
+    for row in read_rows(store.data_root / "story_requests.csv"):
+        if row.get("status") != "open" or not _story_package(store, row).is_dir():
+            continue
+        try:
+            rid = row["id"]
+            with backup.BUSY, acquire_flock(_story_lock(store, rid), mode="a"):
+                changed = _recover_story(store, _story_request_row(store, rid)) is not None or changed
+        except (OSError, ValueError, KeyError, TypeError, HTTPException):
+            log.warning("a published story package needs review")
+    return changed
+
+
 @router.post("/api/tasks/{task_id}/story", status_code=201)
-def story_post(task_id: str, body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict:
+def story_post(task_id: str, response: Response, body: dict = Body(...),
+               store: ViewStore = Depends(get_store)) -> dict:
     """``{request_id, agent_id, body, images?: [{title, data_base64, ext}]}``
     — the piece, under an open request. Images are stored at the operator's
     quality and ``(image:N)`` in the text becomes their URL."""
@@ -431,13 +485,24 @@ def story_post(task_id: str, body: dict = Body(...), store: ViewStore = Depends(
             detail="a story needs a request_id — the operator asks for a press "
                    "release from the task; the request id comes in that prompt",
         )
-    req = store.query_one("SELECT * FROM story_requests_mutual WHERE id = ?", (rid,))
-    if req is None:
-        raise not_found("request", rid)
+    req = _story_request_row(store, rid)
     if str(req.get("task_id")) != task_id:
         # The only reason: nothing more is told of a request on another
         # task, which may be one the agent cannot reach.
         raise HTTPException(status_code=422, detail=f"request {rid} belongs to task {req.get('task_id')}")
+    fingerprint = writekeys.digest(body)
+    with backup.BUSY, acquire_flock(_story_lock(store, rid), mode="a"):
+        req = _story_request_row(store, rid)
+        recovered = _recover_story(store, req)
+        if recovered is not None and recovered["fingerprint"] == fingerprint:
+            note_id = recovered["result"]["note"]["id"]
+            if any(row["id"] == note_id for row in read_rows(store.data_root / "task_notes.csv")):
+                return create_answer(recovered["result"], response, existing=True)
+        return _post_story_locked(store, task, _story_request_row(store, rid), body, fingerprint)
+
+
+def _post_story_locked(store: ViewStore, task: dict, req: dict, body: dict, fingerprint: str) -> dict:
+    rid = req["id"]
     why = Reasons()
     if str(req.get("status")) != "open":
         why.add(f"request {rid} is {req.get('status')} — ask the operator for a new one", status=409,
@@ -479,43 +544,33 @@ def story_post(task_id: str, body: dict = Body(...), store: ViewStore = Depends(
     why.raise_if_any()
 
     now = now_iso()
-    note_id = mint_id("nt_", task_id, ntype, text, now, f"{time.time():.6f}")
-
-    # One post per request: the request is taken under the ledger's lock
-    # before anything is written. The look above read the view, and two
-    # posts at once (a retry after a slow upload) both passed it; a cancel
-    # landing in between was turned back into fulfilled.
-    def claim(r: dict) -> None:
-        if str(r.get("status") or "") != "open":
-            raise HTTPException(status_code=409, detail=f"request {rid} is {r.get('status')} — ask the operator for a new one")
-        r.update(status="fulfilled", note_id=note_id, agent_id=agent_id, fulfilled_at=now)
-
-    _set_request(store, rid, claim)
-    try:
-        return _write_story(store, task, req, rid, note_id, ntype, text, agent_id, now, prepared)
-    except Exception:
-        # Nothing landed: the request is open again for the retry.
-        _set_request(store, rid, lambda r: r.update(status="open", note_id="", agent_id="", fulfilled_at=""))
-        raise
+    note_id = mint_id("nt_", rid, fingerprint)
+    result, images = _stage_story(store, task, req, rid, note_id, ntype, text, agent_id, now, prepared)
+    receipt = {
+        "version": 1, "fingerprint": fingerprint, "result": result,
+        "images": {name: hashlib.sha256(raw).hexdigest() for name, raw in images.items()},
+    }
+    pending = _story_package(store, req)
+    writepackages.publish(pending, receipt, images)
+    _finish_story(store, pending, receipt, req)
+    return create_answer(result)
 
 
-def _write_story(store: ViewStore, task: dict, req: dict, rid: str, note_id: str, ntype: str,
-                 text: str, agent_id: str, now: str, prepared: list) -> dict:
-    """The images and the note of a claimed request."""
+def _stage_story(store: ViewStore, task: dict, req: dict, rid: str, note_id: str, ntype: str,
+                 text: str, agent_id: str, now: str, prepared: list) -> tuple[dict, dict[str, bytes]]:
+    """Prepare the image bytes and the records that publish them."""
     task_id = str(task.get("id"))
     saved: list[dict] = []
+    images: dict[str, bytes] = {}
     for i, (title, out, ext, w, h) in enumerate(prepared, start=1):
-        iid = mint_id("si_", note_id, str(i), title, now)
+        iid = mint_id("si_", note_id, str(i), title)
         rel = f"{STORY_DIR}/{task_id}/{iid}.{ext}"
-        path = store.data_root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(out)
+        images[Path(rel).name] = out
         row = {
             "id": iid, "note_id": note_id, "task_id": task_id,
             "project": str(task.get("project") or ""), "title": title, "path": rel,
             "width": str(w), "height": str(h), "bytes": str(len(out)), "created_at": now,
         }
-        append_row(store.data_root / "story_images.csv", STORY_IMAGE_COLUMNS, row)
         saved.append({**row, "url": f"/api/story/images/{iid}/file"})
 
     def swap(m: re.Match) -> str:
@@ -534,10 +589,49 @@ def _write_story(store: ViewStore, task: dict, req: dict, rid: str, note_id: str
         "type": ntype, "template": rid, "body": text,
         "created_at": now, "updated_at": now, "actor": agent_id,
     }
-    append_row(store.data_root / "task_notes.csv", TASK_NOTE_COLUMNS, note)
-    _append_events(store, task_id, agent_id, [("story", "", f"{ntype} · {len(saved)} image(s)")])
-    store.rebuild()
-    return create_answer({"note": note, "images": saved, "request_id": rid})
+    return {"note": note, "images": saved, "request_id": rid}, images
+
+
+def _finish_story(store: ViewStore, pending: Path, receipt: dict, req: dict) -> None:
+    result = receipt["result"]
+    note, rid = result["note"], result["request_id"]
+    if req["status"] == "fulfilled" and req["note_id"] == note["id"]:
+        return
+    if req["status"] != "open":
+        raise HTTPException(status_code=409, detail=f"request {rid} is {req['status']}")
+
+    for image in result["images"]:
+        name = Path(image["path"]).name
+        if (image["path"] != f"{STORY_DIR}/{req['task_id']}/{name}"
+                or Path(name).stem != image["id"] or image["note_id"] != note["id"]):
+            raise ValueError("invalid story image path")
+        raw = (pending / name).read_bytes()
+        if hashlib.sha256(raw).hexdigest() != receipt["images"][name]:
+            raise ValueError("a story package image changed")
+        destination = pending.parent / name
+        if destination.exists() and destination.read_bytes() != raw:
+            raise ValueError("a published story image changed")
+        if not destination.exists():
+            atomic_write(destination, raw, mode=0o600)
+        _append_story_row(store.data_root / "story_images.csv", STORY_IMAGE_COLUMNS, image)
+    _append_story_row(store.data_root / "task_notes.csv", TASK_NOTE_COLUMNS, note)
+    event_id = mint_id("ev_", rid, note["id"], "story")
+    event = [event_id, note["task_id"], note["created_at"], note["actor"],
+             "story", "", f"{note['type']} · {len(result['images'])} image(s)"]
+    earlier = next((row for row in read_rows(store.data_root / "task_events.csv")
+                    if row.get("event_id") == event_id), None)
+    if earlier is not None and earlier != dict(zip(TASK_EVENT_COLUMNS, event, strict=True)):
+        raise ValueError("a published story history row changed")
+    taskevents.append_prepared_history(store, [event])
+    _set_request(store, rid, lambda row: row.update(
+        status="fulfilled", note_id=note["id"], agent_id=note["actor"], fulfilled_at=note["created_at"],
+    ))
+
+
+def _append_story_row(path: Path, columns: tuple[str, ...], row: dict) -> None:
+    earlier = append_if_absent(path, columns, row)
+    if earlier is not None and any(earlier.get(key, "") != row.get(key, "") for key in columns):
+        raise ValueError("a published story row changed")
 
 
 @router.get("/api/story/images")
@@ -574,8 +668,31 @@ def story_image_file(image_id: str, store: ViewStore = Depends(get_store)):
     return FileResponse(path)
 
 
+@contextmanager
+def guard_note_delete(store: ViewStore, note_id: str) -> Iterator[None]:
+    """Complete a published release before deleting its note or its files."""
+    with backup.BUSY:
+        note = next((row for row in read_rows(store.data_root / "task_notes.csv")
+                     if row.get("id") == note_id), None)
+        rid = note.get("template", "") if note else ""
+        req = next((row for row in read_rows(store.data_root / "story_requests.csv")
+                    if row.get("id") == rid), None) if rid else None
+        if req is None or note is None or req["task_id"] != note["task_id"]:
+            yield
+            return
+        with acquire_flock(_story_lock(store, rid), mode="a"):
+            _recover_story(store, _story_request_row(store, rid))
+            yield
+
+
 def drop_note_images(store: ViewStore, note_id: str) -> int:
     """Called when a note is deleted: its images go with it."""
+    req = next((row for row in read_rows(store.data_root / "story_requests.csv")
+                if row.get("note_id") == note_id), None)
+    if req is not None:
+        package = _story_package(store, req)
+        if package.is_dir() and not package.is_symlink():
+            shutil.rmtree(package)
     csv_path = store.data_root / "story_images.csv"
     if not csv_path.exists():
         return 0

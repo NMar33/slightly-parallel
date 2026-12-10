@@ -180,6 +180,63 @@ def test_retry_after_interrupted_chat_append_keeps_one_complete_turn(
     assert "pending_turn" not in json.loads(cap.meta_path.read_bytes())
 
 
+@pytest.mark.parametrize("first", [True, False])
+@pytest.mark.parametrize(("common", "fresh", "damaged_ledger"), [
+    ("", "fresh prompt", False), ("a" * 10000, "fresh prompt", False),
+    ("", "[SP · from cc-example · msg_12345678]\nAn operator pasted this reference.", False),
+    ("", "[SP · from cc-example · msg_12345678]\nAn operator pasted this reference.", True),
+], ids=["short", "long-common-prefix", "unknown-marker", "unreadable-marker"])
+def test_new_prompt_after_uncheckpointed_prompt_keeps_both_turns(root, monkeypatch, first, common, fresh, damaged_ledger):
+    from backend.sessions import parse_turns
+
+    cap = capture.TurnCapture(root, "alpha", "cc-crash")
+    if not first:
+        cap.full_turn("previous", "answered")
+    save = capture._atomic_write_json
+
+    def interrupt(path, value):
+        if path == cap.meta_path and cap.chat_path.exists():
+            raise OSError("interrupted before checkpoint")
+        save(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture, "_atomic_write_json", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            cap.open_turn(common + "interrupted prompt")
+    before = cap.chat_path.read_bytes()
+    if damaged_ledger:
+        capture.msgs.ledger_path(root).write_bytes(b"damaged test ledger")
+    cap.open_turn(common + fresh)
+    cap.complete_turn("fresh answer")
+    assert cap.chat_path.read_bytes().startswith(before)
+    turns = parse_turns(cap.chat_path)
+    assert len(turns) == (2 if first else 3)
+    assert turns[-1].number == turns[-2].number + 1
+    assert cap.chat_path.read_text(encoding="utf-8").endswith(f"**User**: {common}{fresh}\n**Agent**: fresh answer\n")
+
+
+def test_old_landed_wake_pasted_in_a_new_prompt_is_kept_after_a_crash(root, monkeypatch):
+    from backend import msgledger
+
+    cap = capture.TurnCapture(root, "alpha", "cc-crash")
+    row = msgledger.add(root, project="alpha", from_agent="cc-example", to_agent=cap.agent_name, text="hello")
+    wake = capture.msgs.wake_text(row)
+    cap.full_turn(wake, "read")
+    msgledger.reconcile(root)
+    assert capture.msgs.find(root, row["id"])["landed_turn"] == "1"
+    with monkeypatch.context() as patch:
+        def interrupt(path, value):
+            raise OSError("interrupted before checkpoint")
+        patch.setattr(capture, "_atomic_write_json", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            cap.open_turn("Operator follow-up.")
+    assert cap.chat_path.read_text(encoding="utf-8").endswith("**User**: Operator follow-up.\n")
+    pasted = wake + "\nOperator follow-up."
+    cap.open_turn(pasted)
+    cap.complete_turn("fresh answer")
+    assert cap.chat_path.read_text(encoding="utf-8").endswith(f"**User**: {pasted}\n**Agent**: fresh answer\n")
+
+
 @pytest.mark.parametrize("has_origin", [False, True])
 def test_first_prompt_retry_after_kill_keeps_one_turn(root: Path, tmp_path: Path, has_origin: bool) -> None:
     cap = capture.TurnCapture(root, "alpha", "cc-crash")
@@ -1639,6 +1696,55 @@ def test_retry_of_answer_with_a_deferred_usage_exchange(root, monkeypatch):
     history = cap.chat_path.read_text(encoding="utf-8")
     assert history.count("## Turn 2 ") == 1
     assert history.count("**Agent**: current usage") == 1
+
+
+def test_a_direct_stop_keeps_its_diagnostics_with_the_confirmed_answer(root, monkeypatch):
+    cap = capture.TurnCapture(root, "alpha", "cc-direct")
+    observation = capture.describe_stop(["last_assistant_message"], True)
+    assert not cap.complete_turn("answer", stop_observation=observation)
+    assert not cap.meta_path.exists()
+    cap.open_turn("question", snapshot_work=False)
+    write_meta = capture._atomic_write_json
+
+    def interrupted_checkpoint(path, value):
+        if path == cap.meta_path and value.get("last_stop") == observation:
+            raise OSError("Stop checkpoint interrupted")
+        write_meta(path, value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(capture, "_atomic_write_json", interrupted_checkpoint)
+        with pytest.raises(OSError, match="Stop checkpoint interrupted"):
+            cap.complete_turn("answer", stop_observation=observation)
+    assert "last_stop" not in cap._load_meta()
+    assert cap._load_meta()["pending_turn"] == 1
+    assert cap.chat_path.read_text(encoding="utf-8").count("**Agent**: answer") == 1
+
+    cap.complete_turn("answer", stop_observation=observation)
+    assert cap._load_meta()["last_stop"] == observation
+    assert "pending_turn" not in cap._load_meta()
+    assert cap._load_meta()["chat_bytes"] == cap.chat_path.stat().st_size
+    duplicate = capture.describe_stop(["last_assistant_message", "stop_hook_active"], True)
+    cap.complete_turn("answer", stop_observation=duplicate)
+    assert cap._load_meta()["last_stop"] == duplicate
+    assert cap.chat_path.read_text(encoding="utf-8").count("**Agent**: answer") == 1
+
+
+def test_an_older_direct_stop_does_not_replace_newer_diagnostics(root, monkeypatch):
+    cap = capture.TurnCapture(root, "alpha", "cc-direct")
+    cap.open_turn("question", snapshot_work=False)
+    meta = cap._load_meta()
+    meta["last_stop"] = {"at": "2026-12-08T10:00:01", "keys": ["legacy"], "found_text": True}
+    capture._atomic_write_json(cap.meta_path, meta)
+    monkeypatch.setenv("SP_NOW", "2026-12-08T10:00:01.010")
+    earlier = capture.describe_stop(["stop_hook_active"], True)
+    monkeypatch.setenv("SP_NOW", "2026-12-08T10:00:01.900")
+    latest = capture.describe_stop(["last_assistant_message"], True)
+
+    cap.complete_turn("answer", stop_observation=latest)
+    cap.complete_turn("answer", stop_observation=earlier)
+
+    assert cap._load_meta()["last_stop"] == latest
+    assert cap.chat_path.read_text(encoding="utf-8").count("**Agent**: answer") == 1
 
 
 def test_old_chat_checkpoints_its_first_stop_then_protects_the_next_turn(root: Path) -> None:

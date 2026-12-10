@@ -434,6 +434,14 @@ function ArchiveRow({
           <Download size={13} aria-hidden />
           {t('Download')}
         </Button>
+        {a.sha256 && a.files > 0 && (
+          <Button size="sm" variant="ghost" onClick={() => {
+            window.location.href = `/api/backup/${a.name}/download?metadata=true`
+          }}>
+            <Download size={13} aria-hidden />
+            {t('Download checksum')}
+          </Button>
+        )}
         <Button size="sm" variant="ghost" onClick={onReveal}>
           <FolderOpen size={13} aria-hidden />
           {t('Show')}

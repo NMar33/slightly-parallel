@@ -188,7 +188,7 @@ def main() -> int:
 
     payload: dict = {}
     try:
-        got = json.load(sys.stdin)
+        got = json.load(sys.stdin.buffer)  # json detects UTF-8 with or without PowerShell’s BOM
         if isinstance(got, dict):
             payload = got
     except ValueError:

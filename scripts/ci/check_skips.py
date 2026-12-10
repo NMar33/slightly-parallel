@@ -42,6 +42,8 @@ ALLOWED: list[tuple[str, set[str]]] = [
     (r"POSIX lines|requires POSIX directory descriptors", {WIN}),
     (r"startup work counts run on Linux Python 3\.12", ALL),
     (r"legacy flock admission order runs on Linux", {MAC, WIN}),  # Linux mixes legacy and hub waiters.
+    # test_verify_runner.py covers release after a failed systemd user-scope preflight on Linux.
+    (r"the local Linux queue uses user scopes\b", {MAC, WIN}),
     (r"fcntl\.flock is POSIX only", {WIN}),
     (r"POSIX process-group kill", {WIN}),  # release publisher cancellation uses SIGKILL on a Bash process group
     (r"Windows: a process('s)? (cannot set its( own)? time zone|time zone cannot be set)", {WIN}),

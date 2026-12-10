@@ -8,7 +8,7 @@ import { formatHours } from '../../utils/format'
 import { L2Rail, L3Block, L4Block, NestedDrawer } from './standupDetail'
 import { useStandupDetail } from './useStandupDetail'
 import type { FetchStandupDetail, StandupRow } from './types'
-import { t } from '../../i18n/scope/shell'
+import { t, tn } from '../../i18n/scope/shell'
 
 // ---------------------------------------------------------------------------
 // Row
@@ -187,14 +187,7 @@ function Microstats({ row }: { row: StandupRow }) {
       </span>
       <span aria-hidden className="opacity-50">·</span>
       <span className={hasBlockers ? 'text-status-red' : 'text-secondary'}>
-        <span
-          className={`tabular font-semibold ${
-            hasBlockers ? 'text-status-red' : 'text-primary'
-          }`}
-        >
-          {row.blockers_n}
-        </span>{' '}
-        blocker{row.blockers_n === 1 ? '' : 's'}
+        {tn(row.blockers_n, '{n} blocker', '{n} blockers')}
       </span>
       <span aria-hidden className="opacity-50">·</span>
       <span className="text-secondary">

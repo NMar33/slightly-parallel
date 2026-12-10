@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 
-import { ago, bytes, duration, formatHours, hMin, hm, plural } from './format'
+import { ago, bytes, duration, formatHours, hMin, hm } from './format'
+import { loadDictionaries, setLang } from '../i18n'
 
 describe('the shared formatters', () => {
   it('bytes: binary units, a decimal only under 10', () => {
@@ -15,8 +16,16 @@ describe('the shared formatters', () => {
   it('hMin never prints sixty minutes: a fraction rounds to the whole minute first', () => {
     expect([hMin(59.6), hMin(119.7), hMin(60.4), hMin(0.3, '0m')]).toEqual(['1h 00m', '2h 00m', '1h 00m', '0m'])
   })
-  it('a count with its noun, and how long ago', () => {
-    expect([plural(1, 'task'), plural(0, 'task'), plural(3, 'task')]).toEqual(['1 task', '0 tasks', '3 tasks'])
+  it('uses the same minute unit for zero and non-zero timer totals', async () => {
+    await loadDictionaries()
+    try {
+      setLang('en')
+      expect([hMin(0, '0m'), hMin(15), hMin(60)]).toEqual(['0m', '15m', '1h 00m'])
+      setLang('ru')
+      expect([hMin(0, '0m'), hMin(15), hMin(60), hMin(0)]).toEqual(['0 мин', '15 мин', '1 ч 00 мин', '—'])
+    } finally { setLang('en') }
+  })
+  it('how long ago', () => {
     const min = 60_000
     expect([ago(20_000), ago(12 * min), ago(5 * 60 * min), ago(30 * 60 * min), ago(30 * 60 * min, 48), ago(72 * 60 * min, 48)])
       .toEqual(['just now', '12m ago', '5h ago', '1d ago', '30h ago', '3d ago'])

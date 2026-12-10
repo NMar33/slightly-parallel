@@ -553,7 +553,9 @@ def backup_restore(space: Space, report: Report, code: str) -> None:
     shelf = fresh.parent / f"{fresh.name}-backups"
     shelf.mkdir()
     archive = fetch_bytes(f"{space.url}/api/backup/{urllib.parse.quote(name)}/download")
+    metadata = fetch_bytes(f"{space.url}/api/backup/{urllib.parse.quote(name)}/download?metadata=true")
     (shelf / f"{name}.tar.gz").write_bytes(archive)
+    (shelf / f"{name}.json").write_bytes(metadata)
     report.add(s, f"the archive downloads ({len(archive) // 1024} KB)", len(archive) > 1024)
     try:
         http(space.url + "/api/setup/data-root", {"path": str(fresh)})
@@ -719,6 +721,12 @@ def background(space: Space, report: Report, proc: subprocess.Popen | None) -> N
     report.add(s, "the app answers", wait_for(space, "/api/health", 5))
     again = sh(sp_sh("up"), space.clone, env)
     report.add(s, "a second sp up refuses, and says why", again.returncode != 0 and "already running" in (again.stdout + again.stderr), (again.stdout + again.stderr)[-300:])
+    if up.returncode == 0:
+        restarted = sh(sp_sh("restart"), space.clone, env, timeout=FRESH_START_TIMEOUT_S)
+        report.add(s, "sp restart stops and starts the background server",
+                   restarted.returncode == 0 and "stopped" in restarted.stdout and "healthy" in restarted.stdout,
+                   (restarted.stdout + restarted.stderr)[-400:])
+        report.add(s, "the restarted server answers", wait_for(space, "/api/health", 5))
     down = sh(sp_sh("down"), space.clone, env)
     report.add(s, "sp down stops it", down.returncode == 0 and "stopped" in down.stdout, (down.stdout + down.stderr)[-300:])
     report.add(s, "nothing answers on the port afterwards", not wait_for(space, "/api/health", 3))

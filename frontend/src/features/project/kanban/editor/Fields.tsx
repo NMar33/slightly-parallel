@@ -8,7 +8,7 @@
 import { Segmented } from '../../../../components/Segmented'
 import { PillGroup, ValueInfo } from '../parts'
 import type { ModalPrefs } from '../model'
-import { FIELD, LABEL } from '../../../promptlib/taskstyle'
+import { FIELD, LABEL } from '../../../../components/ui'
 import type { MilestoneOption } from './types'
 import type { CoreOption } from './cores'
 import { TypeDot } from '../../../architecture/cores/parts'
@@ -35,20 +35,11 @@ export function MetaFields({
 }) {
   return (
     <div className="grid grid-cols-2 md:grid-cols-4 gap-8">
-      <div className="flex flex-col gap-3">
-        <label htmlFor="task-priority" className={LABEL}>{t('Priority')}</label>
-        <select
-          id="task-priority"
-          value={priority}
-          onChange={(e) => setPriority(e.target.value)}
-          className={FIELD}
-        >
-          {!['high', 'med', 'low'].includes(priority) && <option value={priority}>{t('none')}</option>}
-          <option value="high">{t('high')}</option>
-          <option value="med">{t('med')}</option>
-          <option value="low">{t('low')}</option>
-        </select>
-      </div>
+      <PillGroup label={t('Priority')} value={priority} onChange={setPriority} clearable={false}
+        options={[
+          ...(!['high', 'med', 'low'].includes(priority) ? [[priority, t('none')] as const] : []),
+          ['high', t('high')], ['med', t('med')], ['low', t('low')],
+        ]} />
       <div className="flex flex-col gap-3">
         <label htmlFor="task-assignee" className={LABEL}>{t('Assignee')}</label>
         <input

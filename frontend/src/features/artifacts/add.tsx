@@ -3,7 +3,8 @@ import { toast } from 'sonner'
 
 import { Button } from '../../components/primitives'
 import { fail } from '../../lib/getJson'
-import { FIELD, LABEL, PillGroup } from '../promptlib/taskstyle'
+import { FIELD, LABEL } from '../../components/ui'
+import { PillGroup } from '../../components/PillGroup'
 import { KINDS, NEW_ARTIFACT, type Kind, useArtifactWrites } from './data'
 import { t } from '../../i18n/scope/system'
 
