@@ -310,6 +310,12 @@ def _ndjson_line(keys: list[str], row: tuple | list) -> str:
     return json.dumps(dict(zip(keys, row)), ensure_ascii=False)
 
 
+def _shape(con: duckdb.DuckDBPyConnection, relation: str) -> list[tuple[str, str]]:
+    """A relation's columns and types, read without reading its rows."""
+    cur = con.execute(f"SELECT * FROM {relation} LIMIT 0")
+    return [(d[0], str(d[1])) for d in cur.description or ()]
+
+
 def _sql_escape(path: str) -> str:
     return path.replace("'", "''")
 
@@ -1124,6 +1130,55 @@ class ViewStore:
         finally:
             self._publishing = None
 
+    @staticmethod
+    def _restage_in_place(con: duckdb.DuckDBPyConnection, stage: str, sql: str) -> bool:
+        """Refill a task table's staging table kept from the last write, by
+        rows (DELETE + INSERT), not by a new table: a catalog change waits
+        for a build's own (its 11 chat tables) and made a task create take
+        0.5–1.6 s during builds (tk_1b04ddc5). False when there is none yet,
+        its columns differ, or the file cannot be read: the caller stages a
+        new table as before, with its errors."""
+        try:
+            if _shape(con, stage) != _shape(con, f"({sql})"):
+                return False
+        except Exception:  # noqa: BLE001 — no staging table yet, or a header that does not read
+            return False
+        try:
+            con.execute("BEGIN TRANSACTION")
+            con.execute(f"DELETE FROM {stage}")
+            con.execute(f"INSERT INTO {stage} SELECT * FROM ({sql})")
+            con.execute("COMMIT")
+        except Exception:  # noqa: BLE001 — the file did not read: the old path records why
+            try:
+                con.execute("ROLLBACK")
+            except Exception:  # noqa: BLE001
+                pass
+            return False
+        return True
+
+    def _commit_in_place(self, publication: _Publication, staged: dict[str, str]) -> None:
+        """_commit_publication for task tables whose staging table has their
+        columns: the rows are replaced in one transaction (DELETE + INSERT),
+        no table is dropped or renamed, so it does not wait for a build's
+        catalog changes. A reader sees the old rows or the new, never none."""
+        self._con.execute("BEGIN TRANSACTION")
+        try:
+            for name, stage in staged.items():
+                self._con.execute(f"DELETE FROM {name}")
+                self._con.execute(f"INSERT INTO {name} SELECT * FROM {stage}")
+            self._con.execute("UPDATE _sp_publication SET revision = ?", (publication.revision,))
+            self._publishing = publication
+            self._con.execute("COMMIT")
+            self._published = publication
+        except BaseException:
+            try:
+                self._con.execute("ROLLBACK")
+            except Exception:
+                log.exception("task swap in place: rollback failed")
+            raise
+        finally:
+            self._publishing = None
+
     def _ledger_sql(self, path: Path, cols: tuple[str, ...]) -> tuple[str, str]:
         empty = (
             "SELECT " + ", ".join(f"CAST(NULL AS VARCHAR) AS {_q(c)}" for c in cols) + " WHERE FALSE"
@@ -1187,17 +1242,20 @@ class ViewStore:
                              for c in ent.view_columns)
         staged = {name: f"{name}__task__n" for name in changed if task_row is None}
         errors: dict[str, list[dict[str, str]]] = {name: [] for name in changed}
+        done = False
         try:
             if ent.view in staged:
                 path = sources[ent.view]
                 empty = _empty_entity_sql(ent)
                 sql = _entity_select(ent, path) if path.exists() else None
-                self._stage(con, f"{ent.view}__task", sql or empty, empty, path, errors[ent.view])
+                if not self._restage_in_place(con, staged[ent.view], sql or empty):
+                    self._stage(con, f"{ent.view}__task", sql or empty, empty, path, errors[ent.view])
             for name, _, cols in _TASK_LEDGERS:
                 if name in changed:
                     path = sources[name]
                     sql, empty = self._ledger_sql(path, cols)
-                    self._stage(con, f"{name}__task", sql, empty, path, errors[name])
+                    if not self._restage_in_place(con, staged[name], sql):
+                        self._stage(con, f"{name}__task", sql, empty, path, errors[name])
             with request_profile.view_lock(self._lock):
                 if any(self._file_sig((path,)) != signatures[name] for name, path in sources.items()):
                     return False
@@ -1211,19 +1269,29 @@ class ViewStore:
                     errors=[error for error in old.errors if error["file"] not in replaced_files]
                     + [error for group in errors.values() for error in group],
                 )
-                if task_row is None:
-                    self._commit_publication(publication, staged)
-                else:
+                kept = False
+                if task_row is not None:
                     if appended is None or self._sigs.get(ent.view) != appended.before:
                         return False
                     self._commit_publication(publication, staged, task_row=task_row)
+                elif staged and all(_shape(con, live) == _shape(con, stage) for live, stage in staged.items()):
+                    self._commit_in_place(publication, staged)
+                    kept = True
+                else:
+                    self._commit_publication(publication, staged)
                 self._sigs.update({name: signatures[name] for name in changed})
                 self._view_errors.update(errors)
-                staged.clear()
+                if not kept:
+                    staged.clear()
+                done = True
             return True
         finally:
-            for name in staged.values():
-                con.execute(f"DROP TABLE IF EXISTS {name}")
+            # A staging table that was copied in place stays for the next
+            # write (its refill is no catalog change); one renamed into
+            # place is gone; one of a write that did not publish is dropped.
+            if not done:
+                for name in staged.values():
+                    con.execute(f"DROP TABLE IF EXISTS {name}")
 
     def _rebuild_inner(self) -> None:
         t0 = time.perf_counter()

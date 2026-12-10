@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +109,54 @@ def _monitor(root: Path, **cfg: Any) -> tuple[sysmon.Monitor, FakeReader]:
              "monitor.processes_seconds": "30", **cfg}
     m.detect.cfg = m.cfg
     return m, fake
+
+
+def test_killed_monitor_tick_rolls_back_and_can_retry_the_same_reading(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    first, _ = _monitor(root)
+    t = 1_000_000.0
+    first.tick(t)
+    first.con.close()
+    ready = tmp_path / "before-monitor-commit"
+    interrupted = """
+import sys
+from pathlib import Path
+
+from tests.test_sysmon import _monitor
+
+root, ready, timestamp = sys.argv[1:]
+monitor, _ = _monitor(Path(root))
+
+
+def pause(*args):
+    Path(ready).touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted monitor tick was released")
+
+
+monitor._events = pause
+monitor.tick(float(timestamp))
+"""
+    command = [sys.executable, "-c", interrupted, str(root), str(ready), str(t + 5)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while process.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and process.poll() is None
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+
+    retry, _ = _monitor(root)
+    try:
+        statement = "SELECT ts FROM samples WHERE tier = 0 ORDER BY ts"
+        assert [row[0] for row in retry.con.execute(statement)] == [t]
+        retry.tick(t + 5)
+        assert [row[0] for row in retry.con.execute(statement)] == [t, t + 5]
+        assert retry.con.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        retry.con.close()
 
 
 def test_an_episode_is_one_event_from_start_to_end(tmp_path: Path) -> None:

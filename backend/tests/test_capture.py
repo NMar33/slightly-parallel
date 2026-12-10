@@ -1677,6 +1677,59 @@ def test_meta_timeout_preserves_both_files(root: Path) -> None:
     assert before == (cap.meta_path.read_bytes(), cap.chat_path.read_bytes())
 
 
+def test_auxiliary_meta_writer_cannot_overwrite_committed_turn_after_lock_timeout(
+    root: Path, monkeypatch,
+) -> None:
+    cap = capture.TurnCapture(root, "alpha", "cc-aux-lock")
+    cap.open_turn("first question", quiet=True, snapshot_work=False)
+    stale_meta = cap._load_meta()
+    cap.complete_turn("acknowledged answer")
+    before = cap.meta_path.read_bytes(), cap.chat_path.read_bytes()
+
+    lock = cap._meta_lock
+    with capture.shared.locked(cap.meta_path) as held, monkeypatch.context() as patch:
+        assert held
+        patch.setattr(cap, "_meta_lock", lambda: lock(timeout_s=0))
+        patch.setattr(cap, "_load_meta", lambda: dict(stale_meta))
+        with pytest.raises(TimeoutError, match="could not lock meta.json"):
+            cap.note_stop(["stale"], found_text=True)
+
+    assert before == (cap.meta_path.read_bytes(), cap.chat_path.read_bytes())
+    cap.open_turn("next question", quiet=True, snapshot_work=False)
+    assert "**Agent**: acknowledged answer\n" in cap.chat_path.read_text(encoding="utf-8")
+
+
+def test_write_receipt_survives_a_marker_that_cannot_be_removed(tmp_path: Path, monkeypatch) -> None:
+    marker = tmp_path / "pending.json"
+    recovered: list[dict] = []
+    cleanup_errors: list[OSError] = []
+    unlink = Path.unlink
+
+    def persist(path: Path, receipt: dict) -> None:
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+
+    def held_open(path: Path, *args, **kwargs) -> None:
+        if path == marker:
+            raise PermissionError("the marker is open in another process")
+        unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", held_open)
+        with capture.shared.write_receipt(
+            marker, persist=persist, recover=recovered.append, cleanup_error=cleanup_errors.append,
+        ) as prepare:
+            prepare({"id": "op-1"})
+        assert marker.is_file()
+        assert len(cleanup_errors) == 1 and recovered == []
+
+    with capture.shared.write_receipt(
+        marker, persist=persist, recover=recovered.append, cleanup_error=cleanup_errors.append,
+    ):
+        pass
+    assert recovered == [{"id": "op-1"}]
+    assert not marker.exists()
+
+
 def test_retry_of_answer_with_a_deferred_usage_exchange(root, monkeypatch):
     cap = capture.TurnCapture(root, "alpha", "cc-deferred")
     cap.open_turn("question", quiet=True, snapshot_work=False)

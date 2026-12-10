@@ -1994,6 +1994,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            msgledger.messagedb.clean_registry_snapshot(app.state.store.data_root)
+        except OSError:
+            log.warning("Could not clean the publication registry snapshot", exc_info=True)
         with msgledger.messagedb.server_session() as session:
             app.state.message_wal = session
             try:
