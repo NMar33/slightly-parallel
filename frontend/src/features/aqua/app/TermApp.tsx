@@ -706,7 +706,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const liveOf = useCallback((agentId: string): Live | null => {
     const held = agentTerminals(agentId, sessions, tabInfo ?? null).filter((s) => isAsleep(s) || s.state !== 'shell')
     const s = held.find((x) => !isAsleep(x)) ?? held[0]
-    return s ? { sid: s.id, title: titleOf(s), asleep: isAsleep(s), error: s.agent_error, survey: s.startup_question === 'survey' } : null
+    return s ? { sid: s.id, title: titleOf(s), asleep: isAsleep(s) } : null
   }, [sessions, tabInfo, titleOf])
   /**
    * Resume several chats from the Agents tab, held here so a batch outlives
@@ -1092,28 +1092,9 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     .sort((a, b) => a.id.localeCompare(b.id))
   const recoveryOf = (x: AquaSession) => {
     const recoverable = drafts.data?.drafts.find(({ id }) => id === x.id)
-    const errTime = x.agent_error
-      ? new Date(x.agent_error.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
-      : ''
     return <>
       {x.restore_status === 'failed' && x.restore_reason && (
         <div role="status" className="shrink-0 bg-surface px-12 py-6 text-12 text-secondary">{x.restore_reason}</div>
-      )}
-      {x.agent_error && (
-        <div role="status" className="flex shrink-0 items-center gap-8 bg-surface px-12 py-6 text-12">
-          <span className="font-medium shrink-0" style={{ color: 'var(--aq-down)' }}>
-            {t('stopped on error, {time}', { time: errTime })}
-          </span>
-          <span className="truncate text-secondary" title={x.agent_error.text}>{x.agent_error.text}</span>
-        </div>
-      )}
-      {x.startup_question === 'survey' && (
-        <div role="status" className="flex shrink-0 items-center gap-8 bg-surface px-12 py-6 text-12">
-          <span className="text-secondary">{t('agy is waiting for a survey answer')}</span>
-          <button type="button" className="aq-btn line" onClick={() => void termAct.type(x.id, '0', false).catch(() => flash(t('Could not send key to terminal')))}>
-            {t('Close')}
-          </button>
-        </div>
       )}
       {recoverable && <DraftRecovery draft={recoverable} />}
     </>
@@ -1235,14 +1216,6 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
           {stopped && <button type="button" className="aq-btn line" disabled={!!resumeDisabled || resumeResult?.pending}
             onClick={() => void resumeTab()}><RotateCcw size={12} />{t('Resume {name}', { name: owner })}</button>}
           <span role="status" className="text-12">{resumeResult?.text || resumeDisabled}</span>
-        </div>}
-        {!pageOn && !owner && active?.moved_agent && active?.moved_to && <div className="flex items-center gap-8 px-8 py-4">
-          <span role="status" className="text-12">
-            {t('Chat {name} moved to {tab}', { name: active.moved_agent, tab: active.moved_to_label || active.moved_to })}
-          </span>
-          {sessions.some((s) => s.id === active.moved_to) && (
-            <button type="button" className="aq-btn line" onClick={() => go(active.moved_to!)}>{t('Open tab')}</button>
-          )}
         </div>}
         <div className="relative flex-1 min-h-0">
         {kept.map(screenOf)}

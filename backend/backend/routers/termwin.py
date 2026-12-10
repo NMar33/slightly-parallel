@@ -196,24 +196,12 @@ def terminal_tabs(request: Request, store: ViewStore = Depends(get_store)) -> JS
     titles = pane_titles(root, observed, display) if any(r.get("backend") == "tmux" for r in rows) else {}
     if any(r.get("backend") != "tmux" and not r.get("asleep") for r in rows):
         observed.update(request.app.state.terminal_hub.plain_tab_agents(display))
-    live_ids = {str(r.get("id")) for r in rows}
-    owner_of: dict[str, str] = {
-        str(info["agent_id"]): tid
-        for tid, info in links.items()
-        if tid in live_ids and info.get("agent_id")
-    }
-    for sid, obs_aid in observed.items():
-        if obs_aid:
-            owner_of[obs_aid] = sid
     targets = {}
     for r in rows:
         sid = str(r.get("id"))
         link = links.get(sid, {})
         linked = link.get("agent_id")
-        fallback = r.get("agent_id") or (r.get("wake_agent_id") if r.get("asleep") else "")
-        if fallback and owner_of.get(str(fallback)) not in (None, sid):
-            fallback = ""
-        aid = observed.get(sid) or linked or fallback
+        aid = observed.get(sid) or linked or r.get("agent_id") or (r.get("wake_agent_id") if r.get("asleep") else "")
         project = (link.get("project") if aid == linked else "") or r.get("project")
         targets[sid] = (str(aid or ""), str(project or ""))
     facts = chat_facts(store, targets, request.app.state.tab_rhythm)

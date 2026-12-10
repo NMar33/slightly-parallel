@@ -56,7 +56,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, TypeVar, cast
 
-from . import csvio, limits, memberships
+from . import limits, memberships
 from .actors import identity_of, is_agent
 from .csvio import append_if_absent, append_row, as_int, read_rows, rewrite_rows, write_version_row
 from .date_utils import as_local, iso_moment, now_iso
@@ -75,7 +75,6 @@ TOPICS_FILE = "task_topics.csv"
 COMMANDS_FILE = "entrypoint_commands.csv"
 AUTHORS_FILE = "entrypoint_versions.csv"
 NAMES_FILE = "entrypoint_names.csv"
-RENAME_LOCK = ".entrypoint-rename.lock"
 SHOTS_DIR = "entrypoint_shots"
 
 NAME_MAX = 80
@@ -962,93 +961,19 @@ def rename(store: ViewStore, ep_id: str, name: str, *, who: str, at: str = "", c
            more: dict[str, str] | None = None) -> dict[str, str]:
     """The topic's name, and a line in its history when the name changed:
     who, when, the old name and the new (``entrypoint_names.csv``)."""
-    with acquire_flock(store.data_root / RENAME_LOCK, mode="a"):
-        current = next(
-            (r for r in read_rows(store.data_root / ENTITIES["entrypoint"].csv) if r.get("id") == ep_id),
-            None,
-        )
-        if current is None:
-            raise LookupError(ep_id)
-        old = name_of(current)
-        names_path = store.data_root / NAMES_FILE
-        with acquire_flock(lock_path(names_path), mode="a"):
-            csvio._set_torn_tail_aside(names_path)
-            ends_open = names_path.exists() and names_path.stat().st_size > 0 and csvio._ends_open(names_path)
-        all_rows = read_rows(names_path)
-        prior = [r for r in all_rows if r.get("entrypoint_id") == ep_id]
-        last = prior[-1] if prior else None
-        uncommitted_last = bool(last is not None and last.get("old") == old and last.get("new") != old)
-        last_is_open_tail = bool(ends_open and all_rows and last is not None and all_rows[-1] is last)
-        if old == name:
-            if uncommitted_last and last is not None:
-                drop_id = last.get("id")
-
-                def drop_uncommitted(rows: list[dict[str, str]]) -> bool:
-                    for idx in range(len(rows) - 1, -1, -1):
-                        if rows[idx].get("id") == drop_id and rows[idx].get("entrypoint_id") == ep_id:
-                            rows.pop(idx)
-                            return True
-                    return False
-
-                rewrite_rows(names_path, ENTRYPOINT_NAME_COLUMNS, drop_uncommitted)
-            return _rewrite_entry(store, ep_id, {"topic": name, **(more or {})})
+    old = name_of(entry_of(store, ep_id) or {})
+    row = _rewrite_entry(store, ep_id, {"topic": name, **(more or {})})
+    if old != name:
         when = at or now_iso()
-        actor = who if is_agent(who) else "operator"
-        new_row = {
-            "id": _mint("epn_", ep_id, when, old, name),
-            "entrypoint_id": ep_id,
-            "at": when,
-            "old": old,
-            "new": name,
-            "agent_id": actor,
-            "command_id": command_id,
-        }
-        if uncommitted_last and last is not None:
-            same_intent = (
-                not last_is_open_tail
-                and last.get("new") == name
-                and last.get("agent_id") == actor
-                and (last.get("command_id") or "") == command_id
-            )
-            if not same_intent:
-                target_id = last.get("id")
-
-                def replace_uncommitted(rows: list[dict[str, str]]) -> bool:
-                    for idx in range(len(rows) - 1, -1, -1):
-                        if rows[idx].get("id") == target_id and rows[idx].get("entrypoint_id") == ep_id:
-                            rows[idx] = dict(new_row)
-                            return True
-                    rows.append(dict(new_row))
-                    return True
-
-                rewrite_rows(names_path, ENTRYPOINT_NAME_COLUMNS, replace_uncommitted)
-        elif last_is_open_tail and last is not None and last.get("new") == name and (
-            last.get("agent_id") != actor or (last.get("command_id") or "") != command_id
-        ):
-            target_id = last.get("id")
-
-            def repair_tail(rows: list[dict[str, str]]) -> bool:
-                for idx in range(len(rows) - 1, -1, -1):
-                    if rows[idx].get("id") == target_id and rows[idx].get("entrypoint_id") == ep_id:
-                        rows[idx]["agent_id"] = actor
-                        rows[idx]["command_id"] = command_id
-                        return True
-                return False
-
-            rewrite_rows(names_path, ENTRYPOINT_NAME_COLUMNS, repair_tail)
-        else:
-            append_row(names_path, ENTRYPOINT_NAME_COLUMNS, new_row)
-        return _rewrite_entry(store, ep_id, {"topic": name, **(more or {})})
+        append_row(store.data_root / NAMES_FILE, ENTRYPOINT_NAME_COLUMNS, {
+            "id": _mint("epn_", ep_id, when, old, name), "entrypoint_id": ep_id, "at": when, "old": old,
+            "new": name, "agent_id": who if is_agent(who) else "operator", "command_id": command_id})
+    return row
 
 
 def renames(store: Any, ep_id: str) -> list[dict[str, str]]:
     """The topic's names, oldest first: {at, old, new, agent_id, command_id}."""
     rows = [r for r in _rows(store, NAMES_FILE) if r.get("entrypoint_id") == ep_id]
-    current = entry_of(store, ep_id) if isinstance(store, ViewStore) else None
-    if current is not None and rows:
-        cur_name = name_of(current)
-        if rows[-1].get("old") == cur_name and rows[-1].get("new") != cur_name:
-            rows = rows[:-1]
     return sorted(({k: str(r.get(k) or "") for k in ("at", "old", "new", "agent_id", "command_id")} for r in rows),
                   key=lambda r: r["at"])
 

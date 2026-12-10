@@ -18,7 +18,7 @@ from anyio import from_thread as anyio_from_thread
 from fastapi import HTTPException, Response, WebSocket
 from fastapi.responses import JSONResponse
 
-from . import app_settings, hookshared, terminal_diagnostics, terminal_limit, termlib
+from . import app_settings, terminal_diagnostics, terminal_limit, termlib
 from .answers import not_found
 from .db import ViewStore
 from .tasklib import task_doc
@@ -152,7 +152,6 @@ class TerminalHub:
         self.opening: set[str] = set()
         self.last_input: dict[str, float] = {}
         self.attaching_plain: dict[WebSocket, str] = {}
-        self._plain_roots: dict[str, Path] = {}
         # Absolute history line, stamped before Enter crosses the socket.
         self.last_enter: dict[str, int] = {}
 
@@ -189,7 +188,6 @@ class TerminalHub:
         """Every pty of a terminal: its plain shell, and each view's tmux client."""
         with self.lock:
             self.last_input.pop(sid, None)
-            self._plain_roots.pop(sid, None)
             for socket in [socket for socket, tid in self.attaching_plain.items() if tid == sid]:
                 del self.attaching_plain[socket]
             gone = [self.sessions.pop(sid)] if sid in self.sessions else []
@@ -237,8 +235,6 @@ class TerminalHub:
     def close_all(self) -> None:
         with self.lock:
             gone = list(self.sessions.values()) + list(self.clients.values())
-            plain_roots = list(self._plain_roots.items())
-            self._plain_roots.clear()
             self.sessions.clear()
             self._poll_cache = self._poll_refresh = None
             self.display_revision += 1
@@ -249,11 +245,6 @@ class TerminalHub:
             self.attaching_plain.clear()
         for g in gone:
             g.close()
-        for dsid, root in plain_roots:
-            try:
-                termlib.update(root, dsid, {"shell_pid": 0, "shell_pid_started": 0.0})
-            except OSError:
-                pass
 
     def reap_dead(self, sid: str | None = None) -> None:
         with self.lock:
@@ -265,25 +256,13 @@ class TerminalHub:
         dead = [(sid, session) for sid, session in candidates if not session.alive()]
         if not dead:
             return
-        cleared_roots: list[tuple[str, Path]] = []
         with self.lock:
-            removed = []
-            for dsid, session in dead:
-                if self.sessions.get(dsid) is session:
-                    removed.append(self.sessions.pop(dsid))
-                    root = self._plain_roots.pop(dsid, None)
-                    if root is not None:
-                        cleared_roots.append((dsid, root))
+            removed = [self.sessions.pop(sid) for sid, session in dead if self.sessions.get(sid) is session]
             if removed:
                 self._poll_cache = None
                 self.display_revision += 1
         for session in removed:
             session.close()
-        for dsid, root in cleared_roots:
-            try:
-                termlib.update(root, dsid, {"shell_pid": 0, "shell_pid_started": 0.0})
-            except OSError:
-                pass
 
     def _plain_snapshot(
         self, parents: dict[int, int] | None, display: terminal_limit.DisplayProcesses | None = None,
@@ -498,18 +477,7 @@ class TerminalHub:
                     self._poll_cache = None
                     self._pending_plain.remove(sid)
                     self.display_revision += 1
-                    started_pid = int(session.pid) if getattr(session, "pid", 0) else 0
-                else:
-                    started_pid = -1
-            if started_pid >= 0:
-                if started_pid:
-                    with self.lock:
-                        self._plain_roots[sid] = root
-                    termlib.update(root, sid, {
-                        "shell_pid": started_pid,
-                        "shell_pid_started": hookshared.process_started(started_pid) or 0.0,
-                    })
-                return session, True
+                    return session, True
             raise _NoScreen("ended")
         except BaseException:
             with self.lock:

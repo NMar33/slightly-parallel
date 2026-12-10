@@ -5,15 +5,12 @@ closes it; the hook hands out the same id the server mints."""
 from __future__ import annotations
 
 import importlib.util
-import subprocess
 import sys
-import time
 from pathlib import Path
 
-import pytest
 from fastapi.testclient import TestClient
 
-from backend import entrypointlib, keeplib
+from backend import keeplib
 from backend.db import ViewStore
 from backend.docs_md import read_detail
 from backend.server import create_app
@@ -56,119 +53,6 @@ def test_the_tag_makes_nothing_until_the_operator_chooses_then_an_open_entry_poi
     assert row["l1"] == "the install film: put the video work and the launch page in"
     assert row["topic"] == "the install film"                     # the name proposed from the message's head
     assert (data_root / "entrypoints.csv").is_file()
-
-
-@pytest.mark.parametrize("phase", ["before_history", "before_topic_publish"])
-def test_repeating_a_killed_rename_preserves_the_old_entrypoint_name_in_history(
-    client: TestClient, data_root: Path, tmp_path: Path, phase: str,
-) -> None:
-    store = client.app.state.store
-    entry_id = choose_new_topic(store, data_root, "ALPHA", AGENT, TURNS)
-    original = entrypointlib.name_of(entrypointlib.entry_of(store, entry_id) or {})
-    ready = tmp_path / "before-name-step"
-    updated = "Release walkthrough"
-    code = """
-import sys
-from pathlib import Path
-
-from backend import entrypointlib
-from backend.db import ViewStore
-
-root, entry_id, name, ready, phase = sys.argv[1:]
-append = entrypointlib.append_row
-rewrite = entrypointlib._rewrite_entry
-
-
-def stop():
-    Path(ready).touch()
-    sys.stdin.buffer.read()
-    raise AssertionError("interrupted entrypoint rename was released")
-
-
-def stop_before_history(path, *args, **kwargs):
-    if path.name == entrypointlib.NAMES_FILE:
-        stop()
-    return append(path, *args, **kwargs)
-
-
-if phase == "before_history":
-    entrypointlib.append_row = stop_before_history
-else:
-    entrypointlib._rewrite_entry = lambda *args, **kwargs: stop()
-entrypointlib.set_name(ViewStore(Path(root)), entry_id, {"name": name})
-"""
-    command = [sys.executable, "-c", code, str(data_root), entry_id, updated, str(ready), phase]
-    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
-        try:
-            deadline = time.monotonic() + 15
-            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert ready.exists(), child.poll()
-        finally:
-            child.kill()
-            child.communicate(timeout=10)
-
-    store.rebuild()
-    response = client.post(f"/api/entrypoints/{entry_id}/name", json={"name": updated})
-    assert response.status_code == 200, response.text
-    assert response.json()["entrypoint"]["topic"] == updated
-    changes = [(row["old"], row["new"], row["agent_id"]) for row in entrypointlib.renames(store, entry_id)]
-    assert changes == [(original, updated, "operator")]
-
-
-def test_abandoned_or_torn_entrypoint_rename_leaves_no_phantom_and_repairs_command_id(
-    client: TestClient, data_root: Path, tmp_path: Path,
-) -> None:
-    store = client.app.state.store
-    entry_id = choose_new_topic(store, data_root, "ALPHA", AGENT, TURNS)
-    original = entrypointlib.name_of(entrypointlib.entry_of(store, entry_id) or {})
-
-    # Interrupted A -> B followed by A -> C leaves no phantom A -> B.
-    ready = tmp_path / "abandoned-rename"
-    code = """
-import sys
-from pathlib import Path
-
-from backend import entrypointlib
-from backend.db import ViewStore
-
-root, entry_id, name, ready = sys.argv[1:]
-
-
-def stop(*args, **kwargs):
-    Path(ready).touch()
-    sys.stdin.buffer.read()
-    raise AssertionError("interrupted entrypoint rename was released")
-
-
-entrypointlib._rewrite_entry = stop
-entrypointlib.set_name(ViewStore(Path(root)), entry_id, {"name": name})
-"""
-    argv = [sys.executable, "-c", code, str(data_root), entry_id, "Abandoned B", str(ready)]
-    with subprocess.Popen(argv, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
-        try:
-            deadline = time.monotonic() + 15
-            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert ready.exists(), child.poll()
-        finally:
-            child.kill()
-            child.communicate(timeout=10)
-
-    assert entrypointlib.renames(store, entry_id) == []
-    assert client.post(f"/api/entrypoints/{entry_id}/name", json={"name": "Chosen C"}).status_code == 200
-    assert [(r["old"], r["new"]) for r in entrypointlib.renames(store, entry_id)] == [(original, "Chosen C")]
-
-    # A torn trailing row in entrypoint_names.csv missing or truncating command_id is repaired on retry.
-    names_csv = data_root / entrypointlib.NAMES_FILE
-    raw = names_csv.read_bytes()
-    names_csv.write_bytes(raw + f"epn_torn,{entry_id},2026-12-10T10:00:00,Chosen C,Final D,{AGENT},cmd_cu".encode())
-    entrypointlib.rename(store, entry_id, "Final D", who=AGENT, command_id="cmd_cut_full")
-    history = entrypointlib.renames(store, entry_id)
-    assert [(r["old"], r["new"], r["command_id"]) for r in history] == [
-        (original, "Chosen C", ""),
-        ("Chosen C", "Final D", "cmd_cut_full"),
-    ]
 
 
 def test_the_agent_writes_the_text_in_versions_and_the_operator_closes_it(data_root: Path) -> None:

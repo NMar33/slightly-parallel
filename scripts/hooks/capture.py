@@ -1307,19 +1307,9 @@ class TurnCapture:
         # A #usage answered while the turn before was still open is written
         # now, after it (answer_usage).
         self._flush_deferred(meta, following=True)
-        meta_tid = str(meta.get("terminal") or "").strip()
-        env_tid = os.environ.get("SP_TERMINAL", "").strip()
-        terminal = (
-            meta_tid
-            if meta_tid and (
-                env_tid == meta_tid
-                or _resolve_terminal(
-                    self.data_root, str(meta.get("tool") or ""), helper=bool(meta.get("helper")),
-                ) == meta_tid
-            )
-            else ""
-        )
-        if (terminal and not quiet and not meta.get("helper") and meta.get("pending_turn") is None):
+        terminal = os.environ.get("SP_TERMINAL", "")
+        if (terminal and terminal == meta.get("terminal") and not quiet
+                and not meta.get("helper") and meta.get("pending_turn") is None):
             try:
                 ping = pings.take(self.data_root, self.agent_name, terminal, user_text)
             except (OSError, ValueError) as exc:
@@ -1941,8 +1931,7 @@ class TurnCapture:
     @_with_meta_lock
     def note_origin(self, tool: str = "", session_id: str = "", cwd: str = "",
                     helper_kind: str = "", helper_of: str = "", helper_of_by: str = "",
-                    *, prompt_hook: bool = False, session_start: bool = False,
-                    keep_alive_prompt: str = "") -> None:
+                    *, prompt_hook: bool = False, session_start: bool = False) -> None:
         """Record where this agent runs: the tool, its full session id and
         the working directory — enough to print a resume command later.
         Written once (or when a value changes); never breaks the session.
@@ -1978,52 +1967,18 @@ class TurnCapture:
             head = (_git(cwd, "rev-parse", "HEAD") or "").strip() if os.path.isdir(cwd) else ""
             if head:
                 updates["base_head"] = head
-        # Resolve the live SP tab whose shell/root process is an ancestor of
-        # this hook (Linux/macOS tmux panes and Windows/plain shell_pid rows),
-        # falling back to SP_TERMINAL only when no live pane refutes it.
-        # Under Codex's shared daemon, SP_TERMINAL belongs to the first tab
-        # and is ignored (tk_49aa81aa).
-        is_helper = bool(helper_kind or meta.get("helper"))
-        terminal = _resolve_terminal(self.data_root, tool, helper=is_helper)
-        now_ts = ""
-        prev_terminal = str(meta.get("terminal") or "").strip()
-        if terminal and tool == "codex" and session_id and (session_start or meta.get("codex_tab") != terminal):
-            # Legacy terminal fields may have come from the shared daemon.
-            now_ts = shared.now_dt().isoformat(timespec="microseconds")
-            updates["codex_tab"] = terminal
-            updates["codex_tab_at"] = now_ts
-        if terminal:
-            if prev_terminal != terminal:
-                now_ts = now_ts or shared.now_dt().isoformat(timespec="microseconds")
-                updates["terminal_at"] = now_ts
-                if prev_terminal:
-                    updates["moved_from"] = prev_terminal
-                    updates["moved_at"] = now_ts
-            elif session_start:
-                now_ts = now_ts or shared.now_dt().isoformat(timespec="microseconds")
-                updates["terminal_at"] = now_ts
-            if meta.get("moved_from") == terminal and "moved_from" not in updates:
-                updates["moved_from"] = ""
-                updates["moved_at"] = ""
-        elif tool and not is_helper and not (tool == "codex" and shared.codex_daemon_above()):
-            env_tid = os.environ.get("SP_TERMINAL", "").strip()
-            is_pending_ping = bool(
-                prev_terminal
-                and env_tid == prev_terminal
-                and keep_alive_prompt
-                and pings.has_pending(self.data_root, self.agent_name, prev_terminal, keep_alive_prompt)
-            )
-            if prev_terminal and not is_pending_ping:
-                now_ts = now_ts or shared.now_dt().isoformat(timespec="microseconds")
-                updates["terminal"] = ""
-                updates["terminal_at"] = now_ts
-                if meta.get("moved_from") or meta.get("moved_at"):
-                    updates["moved_from"] = ""
-                    updates["moved_at"] = ""
-            if tool == "codex" and meta.get("codex_tab") and not is_pending_ping:
-                now_ts = now_ts or shared.now_dt().isoformat(timespec="microseconds")
-                updates["codex_tab"] = ""
-                updates["codex_tab_at"] = now_ts
+        # SP_TERMINAL: the Slightly Parallel terminal this tool was started in (the
+        # terminal sets it), so the page can tie the agent to its terminal. Not
+        # under Codex's shared daemon: it keeps the SP_TERMINAL of the terminal
+        # it was started from, for every Codex chat (tk_49aa81aa).
+        terminal = os.environ.get("SP_TERMINAL", "")
+        if terminal and tool == "codex":
+            if helper_kind or meta.get("helper") or shared.codex_daemon_above():
+                terminal = ""
+            elif session_id and (session_start or meta.get("codex_tab") != terminal):
+                # Legacy terminal fields may have come from the shared daemon.
+                updates["codex_tab"] = terminal
+                updates["codex_tab_at"] = shared.now_dt().isoformat(timespec="microseconds")
         for key, val in (("tool", tool), ("session_ref", session_id), ("cwd", cwd),
                          ("terminal", terminal)):
             v = str(val or "").strip()
@@ -2545,99 +2500,6 @@ def _turntimes():
 
 def _git(cwd: str, *args: str) -> str | None:
     return shared.git_read(cwd, *args, timeout=_GIT_TIMEOUT)
-
-
-def _registry_rows(data_root: Path) -> list[dict] | None:
-    """Read terminal rows from ``terminal/sessions.json`` (None when absent)."""
-    reg = Path(data_root) / "terminal" / "sessions.json"
-    if not reg.is_file():
-        return None
-    try:
-        data = json.loads(reg.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    raw = data.get("sessions") if isinstance(data, dict) else data
-    if not isinstance(raw, list):
-        return []
-    return [row for row in raw if isinstance(row, dict)]
-
-
-def _live_terminal_pids(data_root: Path) -> dict[int, str]:
-    """Map live Slightly Parallel terminal pane/shell PIDs to their tab id.
-
-    Checks the data root's existing tmux server (POSIX, never auto-starts tmux)
-    and non-asleep plain/ConPTY rows in ``terminal/sessions.json`` (Windows and
-    non-tmux POSIX), verifying ``shell_pid_started`` against PID recycling.
-    """
-    pid_to_sid: dict[int, str] = {}
-    if os.name != "nt":
-        try:
-            tail = hashlib.sha1(str(Path(data_root).resolve()).encode()).hexdigest()[:8]
-            sockets = Path(os.environ.get("TMUX_TMPDIR") or "/tmp") / f"tmux-{os.getuid()}"
-            old_sock, new_sock = f"merkhet-{tail}", f"sp-{tail}"
-            sock = old_sock if (sockets / old_sock).exists() and not (sockets / new_sock).exists() else new_sock
-            if (sockets / sock).exists():
-                import shutil
-                import subprocess
-
-                tmux = shutil.which("tmux") or next(
-                    (p for p in ("/opt/homebrew/bin/tmux", "/usr/local/bin/tmux")
-                     if os.path.isfile(p) and os.access(p, os.X_OK)),
-                    None,
-                )
-                if tmux:
-                    got = subprocess.run(
-                        [tmux, "-L", sock, "list-panes", "-a", "-F", "#{session_name}\t#{pane_pid}\t#{pane_dead}"],
-                        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=1.0, check=False,
-                    )
-                    if got.returncode == 0:
-                        for line in got.stdout.splitlines():
-                            parts = line.split("\t")
-                            if len(parts) >= 3 and parts[0].startswith("mk-") and parts[2] == "0" and parts[1].isdecimal():
-                                pid_to_sid[int(parts[1])] = parts[0][3:]
-        except (OSError, ValueError, Exception):  # noqa: BLE001 — never break a hook
-            pass
-    rows = _registry_rows(data_root)
-    if rows:
-        for row in rows:
-            if row.get("backend") == "tmux" or row.get("asleep"):
-                continue
-            sid = str(row.get("id") or "").strip()
-            spid = row.get("shell_pid")
-            if not (sid and isinstance(spid, int) and spid > 0):
-                continue
-            recorded = row.get("shell_pid_started")
-            if isinstance(recorded, (int, float)) and recorded > 0:
-                actual = shared.process_started(spid)
-                if actual is None or abs(actual - float(recorded)) > 2.0:
-                    continue
-            pid_to_sid[spid] = sid
-    return pid_to_sid
-
-
-def _resolve_terminal(data_root: Path, tool: str, *, helper: bool = False) -> str:
-    """Resolve the SP tab holding this hook from the hook's process tree."""
-    if helper:
-        return ""
-    if tool == "codex" and shared.codex_daemon_above():
-        return ""
-    live = _live_terminal_pids(data_root)
-    for pid in shared.ancestors():
-        if pid in live:
-            return live[pid]
-    env_tid = os.environ.get("SP_TERMINAL", "").strip()
-    if env_tid:
-        if env_tid in live.values():
-            return ""
-        rows = _registry_rows(data_root)
-        if rows is not None:
-            row = next((r for r in rows if str(r.get("id") or "").strip() == env_tid), None)
-            if row is None or row.get("asleep") or row.get("backend") == "tmux":
-                return ""
-            if isinstance(row.get("shell_pid"), int) and row["shell_pid"] > 0:
-                return ""
-        return env_tid
-    return ""
 
 
 def _parse_stamp(raw: str | None) -> tuple[str, datetime | None, float | None]:

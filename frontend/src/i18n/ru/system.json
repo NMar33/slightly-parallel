@@ -2225,7 +2225,5 @@
   "A program answers a message within {days} days: at most {per} answers to one message and {minute} messages a minute.": "Программа отвечает на сообщение в течение {days} дней: не больше {per} ответов на одно сообщение и {minute} сообщений в минуту.",
   "{name} text": "Текст «{name}»",
   "Could not read {kind}s": "Не удалось загрузить записи ({kind})",
-  "{n} hook failure in the last day. Those turns were not recorded.": {"one": "За сутки произошёл {n} сбой хука. Соответствующие ходы не записаны.", "few": "За сутки произошло {n} сбоя хука. Соответствующие ходы не записаны.", "many": "За сутки произошло {n} сбоев хука. Соответствующие ходы не записаны."},
-  "Disable Antigravity CLI feedback survey?": "Выключить опрос agy?",
-  "already off": "уже выключен"
+  "{n} hook failure in the last day. Those turns were not recorded.": {"one": "За сутки произошёл {n} сбой хука. Соответствующие ходы не записаны.", "few": "За сутки произошло {n} сбоя хука. Соответствующие ходы не записаны.", "many": "За сутки произошло {n} сбоев хука. Соответствующие ходы не записаны."}
 }

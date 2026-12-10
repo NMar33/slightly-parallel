@@ -556,7 +556,6 @@ def setup_info(
         "api_url": _api_url(request),
         "integrations": integrations,
         "codex": codex,
-        "antigravity_survey": antigravity_survey_status(),
         "adapters": adapters,
         "tools_installed": tools_installed(),
         "computer": _computer(),
@@ -649,25 +648,15 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     write_opencode = bool(body.get("write_opencode_plugin", False))
     write_codex = bool(body.get("write_codex_hooks", False))
     write_antigravity = bool(body.get("write_antigravity_hooks", False))
-    raw_disable_ag = body.get("disable_antigravity_survey", False)
-    if not isinstance(raw_disable_ag, bool):
-        raise HTTPException(status_code=422, detail="disable_antigravity_survey must be a boolean")
-    disable_antigravity_survey = raw_disable_ag
     write_cursor = bool(body.get("write_cursor_hooks", False))
     write_mcp = bool(body.get("write_mcp", True))
-    dry_run = bool(body.get("dry_run", False))
-    # A damaged global config or sandbox refusal blocks Codex/Antigravity re-wiring
-    # before project files are changed. Check the same bytes again just before replacing it.
+    # A damaged global config blocks Codex re-wiring before project files
+    # are changed. Check the same bytes again just before replacing it.
     codex_config = _read_codex_config() if write_codex else None
-    ag_settings = _read_antigravity_settings() if disable_antigravity_survey else None
-    if (disable_antigravity_survey and not dry_run
-            and ag_settings is not None and ag_settings[1].get("showFeedbackSurvey") is not False
-            and os.environ.get("SP_SANDBOX") == "1"
-            and ANTIGRAVITY_SETTINGS_PATH == _DEFAULT_ANTIGRAVITY_SETTINGS_PATH):
-        raise HTTPException(status_code=409, detail=SANDBOX_REFUSAL)
     # One line of the file agents read: no line breaks (a break would start
     # a new instruction of its own), and no essay.
     notes = " ".join(str(body.get("notes") or "").split())[:NOTES_MAX]
+    dry_run = bool(body.get("dry_run", False))
 
     block = _compose_block(
         project_code, _api_url(request), notes,
@@ -804,20 +793,6 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             hooks_path.parent.mkdir(parents=True, exist_ok=True)
             write_in_place(hooks_path, new_text)
         results.append({"file": str(hooks_path), "action": action, "content": new_text})
-
-    if disable_antigravity_survey:
-        assert ag_settings is not None
-        original_ag, ag_data = ag_settings
-        if ag_data.get("showFeedbackSurvey") is False:
-            ag_action = "unchanged"
-            ag_text = json.dumps(ag_data, indent=2, ensure_ascii=False) + "\n"
-        else:
-            ag_updated = {**ag_data, "showFeedbackSurvey": False}
-            ag_action = "updated" if original_ag is not None else "created"
-            ag_text = json.dumps(ag_updated, indent=2, ensure_ascii=False) + "\n"
-        if not dry_run and ag_action != "unchanged":
-            _write_antigravity_settings(original_ag, ag_text)
-        results.append({"file": str(ANTIGRAVITY_SETTINGS_PATH), "action": ag_action, "content": ag_text})
 
     if write_cursor:
         # Cursor hooks: per project, three events in Cursor's own shape.
@@ -1242,8 +1217,6 @@ def setup_data_root(
 
 _CODEX_SCRIPT = _REPO_ROOT / "scripts" / "hooks" / "codex-capture.py"
 CODEX_CONFIG_PATH = codex_home() / "config.toml"
-_DEFAULT_ANTIGRAVITY_SETTINGS_PATH = Path.home() / ".gemini" / "antigravity-cli" / "settings.json"
-ANTIGRAVITY_SETTINGS_PATH = _DEFAULT_ANTIGRAVITY_SETTINGS_PATH
 
 # ---------------------------------------------------------------------------
 # The MCP server — how agents write
@@ -1409,55 +1382,6 @@ def codex_status() -> dict:
     if "codex-capture.py" in m.group(0):
         return {"state": "installed", "config": str(CODEX_CONFIG_PATH)}
     return {"state": "foreign", "config": str(CODEX_CONFIG_PATH)}
-
-
-def _read_antigravity_settings() -> tuple[bytes | None, dict]:
-    path = ANTIGRAVITY_SETTINGS_PATH
-    if path.is_symlink() or path.parent.is_symlink():
-        raise HTTPException(status_code=422, detail=f"{path} must be a local file")
-    try:
-        raw = read_with_windows_retry(path.read_bytes)
-    except FileNotFoundError:
-        return None, {}
-    except OSError as exc:
-        raise HTTPException(status_code=422, detail=f"cannot read {path}: {exc}") from exc
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise HTTPException(status_code=422, detail=f"cannot read {path} as JSON: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise HTTPException(status_code=422, detail=f"{path} must contain a JSON object")
-    return raw, parsed
-
-
-def _write_antigravity_settings(original: bytes | None, text: str) -> None:
-    if os.environ.get("SP_SANDBOX") == "1" and ANTIGRAVITY_SETTINGS_PATH == _DEFAULT_ANTIGRAVITY_SETTINGS_PATH:
-        raise HTTPException(status_code=409, detail=SANDBOX_REFUSAL)
-
-    def still_current() -> None:
-        current, _ = _read_antigravity_settings()
-        if current != original:
-            raise HTTPException(status_code=409, detail=f"{ANTIGRAVITY_SETTINGS_PATH} changed while Setup was preparing the update")
-
-    try:
-        ANTIGRAVITY_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
-        write_in_place(ANTIGRAVITY_SETTINGS_PATH, text, before_replace=still_current)
-    except OSError as exc:
-        raise HTTPException(status_code=422, detail=f"cannot write {ANTIGRAVITY_SETTINGS_PATH}: {exc}") from exc
-
-
-def antigravity_survey_status() -> dict:
-    """off | on | absent | unreadable — whether showFeedbackSurvey is disabled."""
-    try:
-        raw, data = _read_antigravity_settings()
-    except HTTPException as exc:
-        return {"state": "unreadable", "config": str(ANTIGRAVITY_SETTINGS_PATH), "error": exc.detail}
-    if raw is None:
-        return {"state": "absent", "config": str(ANTIGRAVITY_SETTINGS_PATH)}
-    return {
-        "state": "off" if data.get("showFeedbackSurvey") is False else "on",
-        "config": str(ANTIGRAVITY_SETTINGS_PATH),
-    }
 
 
 @router.post("/api/setup/codex")

@@ -44,25 +44,8 @@ from ..entities import (
 from ..file_safety import acquire_flock, atomic_write, edit_json, safe_read_json
 from ..refusals import Reasons
 from .deps import create_answer, get_store, identity_of, mint_id, not_found, rewrite_one, task_brief
+from ..taskevents import append_events as _append_events
 from ..date_utils import now_iso
-
-
-def _request_event_row(task_id: str, actor: str, ntype: str, rid: str, created_at: str) -> list[str]:
-    act = actor or taskevents.DEFAULT_ACTOR
-    seed = f"{task_id}{rid}:00{act}story_request{ntype}".encode()
-    ev_id = "ev_" + hashlib.sha256(seed).hexdigest()[:10]
-    return [ev_id, task_id, (created_at or taskevents.history_timestamp())[:19], act, "story_request", "", ntype]
-
-
-def _append_events(
-    store: ViewStore, task_id: str, actor: str, changes: list[tuple[str, str, str]],
-    rid: str = "", created_at: str = "",
-) -> None:
-    if rid and len(changes) == 1 and changes[0][0] == "story_request":
-        row = _request_event_row(task_id, actor, changes[0][2], rid, created_at)
-        taskevents.append_prepared_history(store, [row])
-        return
-    taskevents.append_events(store, task_id, actor, changes)
 
 router = APIRouter()
 log = logging.getLogger(__name__)
@@ -355,7 +338,6 @@ def _focus_of(store: ViewStore, req: dict) -> str:
 @router.post("/api/tasks/{task_id}/story-requests", status_code=201)
 def story_request_create(
     task_id: str, request: Request, body: dict = Body(...), store: ViewStore = Depends(get_store),
-    response: Response = Response(),
 ) -> dict:
     """``{type?, focus?, brief_id?, brief?, style_id?, style?, actor?}`` →
     the request row and the prompt to hand to the agent."""
@@ -375,60 +357,23 @@ def story_request_create(
         raise HTTPException(status_code=422, detail="The brief is empty. Type what the agent should write.")
     now = now_iso()
     actor = str(body.get("actor") or _ACTOR)
+    rid = mint_id("sr_", task_id, ntype, focus, now, f"{time.time():.6f}")
+    req = {
+        "id": rid, "task_id": task_id, "project": str(task.get("project") or ""),
+        "type": ntype, "created_at": now, "actor": actor, "status": "open",
+        "focus": focus[:MAX_FOCUS_CSV], "brief_id": brief_id, "style_id": style_id,
+        "note_id": "", "agent_id": "", "fulfilled_at": "",
+    }
     level = str(app_settings.load(store.data_root).get("story.image_quality") or "high")
-    task_dir = store.data_root / STORY_DIR / task_id
-    task_dir.mkdir(parents=True, exist_ok=True)
-    with backup.BUSY, acquire_flock(task_dir / ".request-create.lock", mode="a"):
-        existing_reqs = [
-            r for r in read_rows(store.data_root / "story_requests.csv")
-            if r.get("task_id") == task_id and r.get("type") == ntype and r.get("actor") == actor
-        ]
-        known_event_ids = {
-            str(e.get("event_id") or "")
-            for e in read_rows(store.data_root / "task_events.csv")
-            if e.get("task_id") == task_id and e.get("field") == "story_request"
-        }
-        if existing_reqs:
-            last_req = existing_reqs[-1]
-            last_ev_id = _request_event_row(
-                task_id, actor, ntype, str(last_req.get("id") or ""), str(last_req.get("created_at") or now),
-            )[0]
-            saved_prompt = _prompt_path(store, task_id, last_req["id"])
-            if (
-                last_ev_id not in known_event_ids
-                and last_req.get("status") == "open"
-                and last_req.get("brief_id") == brief_id
-                and last_req.get("style_id") == style_id
-                and _focus_of(store, last_req) == focus
-                and saved_prompt.is_file()
-            ):
-                saved_text = saved_prompt.read_text(encoding="utf-8")
-                expected_body = build_prompt(
-                    {"id": task_id, "title": ""}, {**last_req, "focus": focus}, brief, style, level,
-                ).split("\n", 1)[1]
-                saved_parts = saved_text.split("\n", 1)
-                if len(saved_parts) == 2 and saved_parts[1] == expected_body:
-                    _append_events(
-                        store, task_id, actor, [("story_request", "", ntype)],
-                        str(last_req["id"]), str(last_req.get("created_at") or now),
-                    )
-                    store.rebuild()
-                    return create_answer({"request": last_req, "prompt": saved_text}, response, existing=True)
-        rid = mint_id("sr_", task_id, ntype, focus, now, f"{time.time():.6f}")
-        req = {
-            "id": rid, "task_id": task_id, "project": str(task.get("project") or ""),
-            "type": ntype, "created_at": now, "actor": actor, "status": "open",
-            "focus": focus[:MAX_FOCUS_CSV], "brief_id": brief_id, "style_id": style_id,
-            "note_id": "", "agent_id": "", "fulfilled_at": "",
-        }
-        prompt = build_prompt(task, {**req, "focus": focus}, brief, style, level)
-        path = _prompt_path(store, task_id, rid)
-        atomic_write(path, prompt)
-        if focus:
-            # Whole, beside the prompt: the note reads it back from here.
-            atomic_write(_focus_path(store, task_id, rid), focus + "\n")
-        append_row(store.data_root / "story_requests.csv", STORY_REQUEST_COLUMNS, req)
-        _append_events(store, task_id, actor, [("story_request", "", ntype)], rid, now)
+    prompt = build_prompt(task, {**req, "focus": focus}, brief, style, level)
+    path = _prompt_path(store, task_id, rid)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_write(path, prompt)
+    if focus:
+        # Whole, beside the prompt: the note reads it back from here.
+        atomic_write(_focus_path(store, task_id, rid), focus + "\n")
+    append_row(store.data_root / "story_requests.csv", STORY_REQUEST_COLUMNS, req)
+    _append_events(store, task_id, actor, [("story_request", "", ntype)])
     store.rebuild()
     return create_answer({"request": req, "prompt": prompt})
 

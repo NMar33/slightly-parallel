@@ -22,9 +22,6 @@ export interface AquaSession extends Omit<TermSession, 'state'> {
   group?: string
   asleep?: boolean
   remembered_agent?: string
-  moved_agent?: string
-  moved_to?: string
-  moved_to_label?: string
   wake?: string
   observed_cwd?: string
   wake_revision?: string

@@ -150,18 +150,6 @@ def reservation_live(state: dict[str, Any], nonce: str, terminal: str, now: floa
             and state["expires_at"] - now >= margin)
 
 
-def has_pending(root: Path, agent: str, terminal: str, prompt: str) -> bool:
-    """True when ``prompt`` matches an active keep-alive reservation for
-    ``(agent, terminal)`` without consuming the nonce."""
-    match = _PROMPT_RE.fullmatch(prompt)
-    if match is None or not terminal:
-        return False
-    path = state_path(root, agent)
-    if not path.is_file():
-        return False
-    return _matches(read(path), match.group(1), terminal, shared.now_epoch())
-
-
 def take(root: Path, agent: str, terminal: str, prompt: str) -> bool:
     """Consume a terminal prompt only for its intended chat, pane and window."""
     match = _PROMPT_RE.fullmatch(prompt)

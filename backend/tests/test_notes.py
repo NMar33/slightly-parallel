@@ -10,9 +10,6 @@ import base64
 import errno
 import json
 import struct
-import subprocess
-import sys
-import time
 from pathlib import Path
 
 import pytest
@@ -22,7 +19,6 @@ from backend import csvio, mcp
 from backend import notelib as N
 from backend import server as _server
 from backend.csvio import read_rows
-from backend.db import ViewStore
 from backend.server import create_app
 from tests.conftest import make_task
 from tests.refusals import changed, snapshot
@@ -94,74 +90,6 @@ def env(tmp_path: Path, monkeypatch):
 
 def _write(tr: mcp.Translator, task: str, **more) -> dict:
     return tr.call("note_write", {"text": BODY.replace("tk_TASK", task), "kind": "actions", "task_id": task, **more})
-
-
-@pytest.mark.parametrize(("keyed", "edit_with_base"), [
-    (False, False),
-    (True, False),
-    (False, True),
-])
-def test_note_retry_after_the_immutable_version_was_written(
-    tmp_path: Path, keyed: bool, edit_with_base: bool,
-) -> None:
-    root = tmp_path / "data"
-    _chat(root, "alpha", AGENT)
-    store = ViewStore(data_root=root)
-    body: dict[str, object] = {
-        "agent_id": AGENT, "project": "alpha", "kind": "actions",
-        "text": "# Release checklist\n\n- [ ] Upload the build\n",
-    }
-    if edit_with_base:
-        created = N.write(store, dict(body))
-        body = {
-            "agent_id": AGENT, "id": created["id"], "base": 1, "kind": "actions",
-            "text": "# Release checklist\n\n- [x] Upload the build\n- [ ] Tag the commit\n",
-        }
-    if keyed:
-        body["request_id"] = "restart-note"
-    ready = tmp_path / "version-published"
-    interrupted = """
-import json
-import sys
-from pathlib import Path
-
-from backend import notelib
-from backend.db import ViewStore
-
-root, ready, body = sys.argv[1:]
-write_atomic = notelib.atomic_write
-
-
-def stop_before_current_document(path, text, *args, **kwargs):
-    if path.parent.name == "note_details":
-        Path(ready).touch()
-        sys.stdin.buffer.read()
-        raise AssertionError("interrupted note was released")
-    return write_atomic(path, text, *args, **kwargs)
-
-
-notelib.atomic_write = stop_before_current_document
-notelib.write(ViewStore(data_root=Path(root)), json.loads(body))
-"""
-    command = [sys.executable, "-c", interrupted, str(root), str(ready), json.dumps(body)]
-    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as writer:
-        try:
-            deadline = time.monotonic() + 15
-            while writer.poll() is None and not ready.exists() and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert writer.poll() is None and ready.exists()
-        finally:
-            writer.kill()
-            writer.communicate(timeout=10)
-
-    versions_before = read_rows(root / "note_versions.csv")
-    assert len(versions_before) == (2 if edit_with_base else 1)
-    answer = N.write(ViewStore(data_root=root), body)
-    assert answer["existing"] is True
-    assert answer["version"] == (2 if edit_with_base else 1)
-    assert [note["id"] for note in read_rows(root / "notes.csv")] == [versions_before[-1]["note_id"]]
-    assert answer["id"] == versions_before[-1]["note_id"]
-    assert read_rows(root / "note_versions.csv") == versions_before
 
 
 @pytest.mark.parametrize(("action", "ledger"), [

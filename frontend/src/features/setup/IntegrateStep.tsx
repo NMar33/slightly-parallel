@@ -28,7 +28,6 @@ interface IntegrateForm {
   writeOpencode: boolean
   writeCodex: boolean
   writeAntigravity: boolean
-  disableAntigravitySurvey: boolean
   writeCursor: boolean
   /** This computer: turned on by Integrate when ticked, never off (Settings does that). */
   autostart: boolean
@@ -45,7 +44,6 @@ const bodyOf = (f: IntegrateForm, dryRun: boolean) => ({
   write_opencode_plugin: f.writeOpencode,
   write_codex_hooks: f.writeCodex,
   write_antigravity_hooks: f.writeAntigravity,
-  disable_antigravity_survey: f.disableAntigravitySurvey,
   write_cursor_hooks: f.writeCursor,
   autostart: f.autostart,
   shortcut: f.shortcut,
@@ -62,7 +60,7 @@ function useIntegrate() {
   const [form, setForm] = useState<IntegrateForm>({
     code: '', dir: '', notes: '',
     // Every tool ticked: a stray file is cheaper than a lost chat. Unticking is the user's call.
-    writeAgents: true, writeBridge: true, writeHooks: true, writeOpencode: true, writeCodex: true, writeCursor: true, writeAntigravity: false, disableAntigravitySurvey: false,
+    writeAgents: true, writeBridge: true, writeHooks: true, writeOpencode: true, writeCodex: true, writeCursor: true, writeAntigravity: false,
     // Clear by default: the operator's computer, the operator's call.
     autostart: false, shortcut: false,
   })
@@ -72,7 +70,7 @@ function useIntegrate() {
 
   const codeValid = useMemo(() => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(form.code), [form.code])
   const ready = codeValid && form.dir.trim().length > 1
-    && (form.writeAgents || form.writeBridge || form.writeHooks || form.writeOpencode || form.writeCodex || form.writeCursor || form.writeAntigravity || form.disableAntigravitySurvey)
+    && (form.writeAgents || form.writeBridge || form.writeHooks || form.writeOpencode || form.writeCodex || form.writeCursor || form.writeAntigravity)
 
   const previewMut = useMutation({
     mutationFn: (f: IntegrateForm) => postIntegrate(bodyOf(f, true)),
@@ -102,7 +100,6 @@ function useIntegrate() {
       writeCodex: has('codex', form.writeCodex),
       writeOpencode: has('opencode', form.writeOpencode),
       writeAntigravity: has('antigravity', form.writeAntigravity),
-      disableAntigravitySurvey: false,
       writeCursor: has('cursor', form.writeCursor),
     }
     setForm(next)
@@ -204,7 +201,7 @@ export function IntegrateStep({ info }: { info: SetupInfo }) {
     const registered = new Set(info.integrations.map((i) => i.project))
     return info.data_projects.filter((d) => !registered.has(d.code))
   }, [info])
-  const { code, dir, notes, writeAgents, writeBridge, writeHooks, writeOpencode, writeCodex, writeCursor, writeAntigravity, disableAntigravitySurvey, autostart, shortcut } = form
+  const { code, dir, notes, writeAgents, writeBridge, writeHooks, writeOpencode, writeCodex, writeCursor, writeAntigravity, autostart, shortcut } = form
 
   return (
     <StepCard
@@ -304,17 +301,6 @@ export function IntegrateStep({ info }: { info: SetupInfo }) {
           checked={writeAntigravity}
           onChange={set('writeAntigravity')}
           label={<>{t('Antigravity CLI / IDE hooks: record chats')} (<code>.agents/hooks.json</code>, <code>.agents/mcp_config.json</code>)</>}
-        />
-        <Checkbox
-          checked={disableAntigravitySurvey}
-          onChange={set('disableAntigravitySurvey')}
-          label={
-            <>
-              {t('Disable Antigravity CLI feedback survey?')} (<code>&quot;showFeedbackSurvey&quot;: false</code> →{' '}
-              <code>{info.antigravity_survey?.config || '~/.gemini/antigravity-cli/settings.json'}</code>
-              {info.antigravity_survey?.state === 'off' ? ` · ${t('already off')}` : ''})
-            </>
-          }
         />
         <Checkbox
           checked={writeCursor}

@@ -779,15 +779,12 @@ def main() -> int:
         cap = TurnCapture(args.data_root, args.project, agent)
         if event == "SessionStart":
             source = payload.get("source")
-            if args.tool in ("claude-code", "codex") and session_id and not other_thread:
+            if args.tool == "codex" and session_id and not other_thread and os.environ.get("SP_TERMINAL"):
                 cwd = str(payload.get("cwd") or "")
-                kind, parent, by = helper_signal(args.tool, payload, session_id, args.data_root)
-                rebind_claude = args.tool == "claude-code" and (source == "resume" or cap.meta_path.exists())
-                rebind_codex = args.tool == "codex" and not shared.codex_daemon_above()
-                if not kind and (rebind_claude or rebind_codex):
-                    cap.note_origin(args.tool, session_id, cwd, helper_kind=kind, helper_of=parent,
-                                    helper_of_by=by, session_start=True)
-                    write_breadcrumb(args.data_root, args.project, session_id, cwd, tool=args.tool)
+                kind, _, _ = helper_signal("codex", payload, session_id, args.data_root)
+                if not kind and not shared.codex_daemon_above():
+                    cap.note_origin("codex", session_id, cwd, session_start=True)
+                    write_breadcrumb(args.data_root, args.project, session_id, cwd, tool="codex")
             if args.tool == "claude-code" and source == "compact":
                 carried = cap.give_back_carried("session-start", shared.now_epoch())
                 if carried:
@@ -813,7 +810,7 @@ def main() -> int:
             # Before the message is recorded: a helper's commands never act.
             kind, parent, by = helper_signal(args.tool, payload, session_id, args.data_root)
             cap.note_origin(args.tool, session_id, cwd, helper_kind=kind, helper_of=parent,
-                            helper_of_by=by, prompt_hook=True, keep_alive_prompt=prompt)
+                            helper_of_by=by, prompt_hook=True)
             if not other_thread:
                 # A subagent shares its parent's process: its breadcrumb would
                 # make the parent's MCP calls its own.

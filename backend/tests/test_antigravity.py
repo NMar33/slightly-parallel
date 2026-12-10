@@ -175,10 +175,11 @@ def test_antigravity_check_and_stop_leaves_respect_busy_and_draft(tmp_path, monk
     assert msgdeliver.check(tmp_path, agent) == (sid, "")
     assert msgdeliver.stop_leaves(tmp_path, agent) == (sid, "")
 
-    # Busy indicator ("esc to cancel") defers both idle_only and normal checks with WHY_WORKING (tk_91e72c49).
+    # Busy indicator ("esc to cancel") blocks idle_only checks (ping / keep-alive).
     state["screen"] = _agy_screen(footer="esc to cancel                                              Gemini 4 Neon · medium")
     assert msgdeliver._check(tmp_path, agent, idle_only=True)[2] == msgdeliver.WHY_WORKING
-    assert msgdeliver.check(tmp_path, agent) == (sid, msgdeliver.WHY_WORKING)
+    # Non-idle delivery (queuing a message) still sees the empty composer.
+    assert msgdeliver.check(tmp_path, agent) == (sid, "")
 
     # Operator draft defers delivery with WHY_INPUT; stop_leaves defers to terminal; _move_draft leaves it untouched.
     state["screen"] = _agy_screen("> drafting")

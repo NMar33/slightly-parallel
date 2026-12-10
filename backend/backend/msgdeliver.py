@@ -65,23 +65,14 @@ from .hookshared import epoch_of, process_started
 log = logging.getLogger("sp.messages")
 
 #: Tools whose input line this module can read.
-TOOLS = ("claude-code", "codex", "antigravity", "opencode")
+TOOLS = ("claude-code", "codex", "antigravity")
 _PING_SUBMIT_MARGIN_S = 10
 _PING_SUBMIT_TIMEOUT_S = 1.5
 _RULE = "─"
 _CLAUDE_PROMPT = "❯"
 _ANTIGRAVITY_PROMPT = ">"
-_OPENCODE_BAR = "┃"
-_OPENCODE_BOTTOM_RE = re.compile(r"^╹▀{10,}$")
-_OPENCODE_PLACEHOLDER_RE = re.compile(r'^Ask anything(?:\.{3}|…)(?:\s+(?:".*"|“.*”))?$')
-_OPENCODE_INPUT_OFFSET = 3  # ┃ plus two inner padding spaces
 _INPUT_START_COLUMN = 2  # one cell for the glyph and one for its separator
 _CLAUDE_SUGGESTION = re.compile(r'Try (?:".+"|“.+”)')
-_BRAILLE_SPINNER_RE = re.compile(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+\S")
-_AGY_TASK_LINE_RE = re.compile(r"^\s*●\s+\[\d\d:\d\d:\d\d\]")
-_AGY_ERROR_RE = re.compile(r"⚠\s+.*?\(code\s+[45]\d{2}\)", re.IGNORECASE)
-_AGY_ERROR_TAIL_LINES = 5
-_AGY_ERROR_MAX_CHARS = 240
 _CODEX_PROMPT = "›"
 _CODEX_COLOR = re.compile(
     r"\x1b\[(?:[34][0-9]|9[0-7]|10[0-7]|(?:38|48);(?:5;[0-9]+|2;[0-9]+;[0-9]+;[0-9]+))m"
@@ -94,11 +85,11 @@ _SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
 _OTHER_ESC_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|.)")
 
 
-def _styled_cells(line: str) -> list[tuple[str, bool, str]]:
-    """A captured row (``capture-pane -e``) as ``(char, dim, fg_sgr)`` triples."""
-    out: list[tuple[str, bool, str]] = []
+def _cells(line: str) -> list[tuple[str, bool]]:
+    """A captured row (with tmux's escapes, ``capture-pane -e``) as its
+    visible characters, each with whether it was drawn dim (SGR 2)."""
+    out: list[tuple[str, bool]] = []
     dim = False
-    fg = ""
     i = 0
     while i < len(line):
         if line[i] == "\x1b":
@@ -110,27 +101,12 @@ def _styled_cells(line: str) -> list[tuple[str, bool, str]]:
                     p = params[j]
                     if p in ("", "0"):
                         dim = False
-                        fg = ""
                     elif p == "2":
                         dim = True
                     elif p == "22":
                         dim = False
-                    elif p == "39":
-                        fg = ""
-                    elif p in ("30", "31", "32", "33", "34", "35", "36", "37",
-                               "90", "91", "92", "93", "94", "95", "96", "97"):
-                        fg = p
-                    elif p == "38":
-                        kind = params[j + 1] if j + 1 < len(params) else ""
-                        if kind == "5" and j + 2 < len(params):
-                            fg = f"38;5;{params[j + 2]}"
-                            j += 2
-                        elif kind == "2" and j + 4 < len(params):
-                            fg = f"38;2;{params[j + 2]};{params[j + 3]};{params[j + 4]}"
-                            j += 4
-                        else:
-                            j += 1
-                    elif p in ("48", "58"):
+                    elif p in ("38", "48", "58"):
+                        # An extended colour: its own arguments follow.
                         kind = params[j + 1] if j + 1 < len(params) else ""
                         j += 2 if kind == "5" else 4 if kind == "2" else 1
                     j += 1
@@ -139,19 +115,9 @@ def _styled_cells(line: str) -> list[tuple[str, bool, str]]:
             m = _OTHER_ESC_RE.match(line, i)
             i = m.end() if m else i + 1
             continue
-        out.append((line[i], dim, fg))
+        out.append((line[i], dim))
         i += 1
     return out
-
-
-def _cells(line: str) -> list[tuple[str, bool]]:
-    """A captured row (with tmux's escapes, ``capture-pane -e``) as its
-    visible characters, each with whether it was drawn dim (SGR 2)."""
-    return [(ch, dim) for ch, dim, _ in _styled_cells(line)]
-
-
-def _styled_text(cells: list[tuple[str, bool, str]]) -> str:
-    return "".join(ch for ch, _, _ in cells)
 
 
 def _text(cells: list[tuple[str, bool]]) -> str:
@@ -200,155 +166,10 @@ def _prompt_glyph(tool: str) -> str:
     return ""
 
 
-def _antigravity_busy(display: str) -> bool:
-    """True when Antigravity CLI shows active turn work (esc to cancel or Braille spinner)."""
-    for line in display.split("\n"):
-        plain = _text(_cells(line))
-        if "esc to cancel" in plain.lower():
-            return True
-        if _BRAILLE_SPINNER_RE.match(plain.strip()):
-            return True
-    return False
-
-
-def _antigravity_survey(display: str) -> bool:
-    """True when Antigravity CLI replaced its composer with the feedback survey."""
-    low = "\n".join(_text(_cells(line)) for line in display.split("\n")).lower()
-    return "how's the cli experience so far?" in low and "[0] skip" in low
-
-
-def _antigravity_error(display: str) -> str:
-    """Return the trailing ``⚠ … (code 4xx/5xx)`` error line when Antigravity stopped on it."""
-    if _antigravity_busy(display):
-        return ""
-    plain = [_text(_cells(line)).strip() for line in display.split("\n")]
-    cutoff = len(plain)
-    for idx in range(len(plain) - 1, -1, -1):
-        line = plain[idx]
-        if "how's the cli experience so far?" in line.lower():
-            cutoff = idx
-            break
-        if line.startswith(_ANTIGRAVITY_PROMPT) and idx > 0 and plain[idx - 1].startswith(_RULE * 3):
-            cutoff = idx - 1
-            break
-    above = [line for line in plain[:cutoff] if line]
-    if not above:
-        return ""
-    tail = above[-_AGY_ERROR_TAIL_LINES:]
-    for pos in range(len(tail) - 1, -1, -1):
-        line = tail[pos]
-        if _AGY_ERROR_RE.search(line):
-            return " ".join(tail[pos:])[:_AGY_ERROR_MAX_CHARS]
-        if line.startswith(("● ", "▸ ", "❯ ", "> ", "? for shortcuts")):
-            return ""
-    return ""
-
-
-def _opencode_busy(display: str) -> bool:
-    for line in display.split("\n"):
-        low = _text(_cells(line)).lower()
-        if "esc" in low and "interrupt" in low:
-            return True
-    return False
-
-
-def _opencode_bar_col(row: list[tuple[str, bool, str]], glyph: str) -> int | None:
-    k = 0
-    while k < len(row) and _blank(row[k][0]):
-        k += 1
-    return k if k < len(row) and row[k][0] == glyph else None
-
-
-def _opencode_composer_bounds(rows: list[list[tuple[str, bool, str]]]) -> tuple[int, int, int] | None:
-    """Return ``(top, bottom, bar_col)`` indices of OpenCode's ``┃ … / ╹▀▀▀`` input box."""
-    bottom = next(
-        (i for i in range(len(rows) - 1, -1, -1) if _OPENCODE_BOTTOM_RE.fullmatch(_styled_text(rows[i]).strip())),
-        None,
-    )
-    if bottom is None or bottom < 2:
-        return None
-    bar_col = _opencode_bar_col(rows[bottom], "╹")
-    if bar_col is None or _opencode_bar_col(rows[bottom - 1], _OPENCODE_BAR) != bar_col:
-        return None
-    top = bottom - 1
-    while top > 0 and _opencode_bar_col(rows[top - 1], _OPENCODE_BAR) == bar_col:
-        top -= 1
-    if bottom - top < 2:
-        return None
-    return top, bottom, bar_col
-
-
-def _opencode_placeholder_state(
-    input_cells: list[tuple[str, bool, str]],
-    footer_cells: list[tuple[str, bool, str]],
-) -> bool | None:
-    """True when ``input_cells`` is styled as OpenCode's muted/dim placeholder,
-    False when distinct theme styling proves it is normal typed text, None when ambiguous."""
-    non_blank = [(dim, fg) for ch, dim, fg in input_cells if not _blank(ch)]
-    if not non_blank:
-        return True
-    if all(dim for dim, _ in non_blank):
-        return True
-    dot = next((i for i, (ch, _, _) in enumerate(footer_cells) if ch == "·"), None)
-    if dot is None:
-        return None
-    muted = (footer_cells[dot][1], footer_cells[dot][2])
-    model = next(((dim, fg) for ch, dim, fg in footer_cells[dot + 1:] if not _blank(ch)), None)
-    if muted == (False, "") or model is None or muted == model:
-        return None
-    return True if all(style == muted for style in non_blank) else False
-
-
-def _opencode_input_state(rows: list[list[tuple[str, bool, str]]], *, cursor_row: int | None = None,
-                          cursor_column: int | None = None) -> bool | None:
-    bounds = _opencode_composer_bounds(rows)
-    if bounds is None:
-        return None
-    top, bottom, bar_col = bounds
-    input_end = bottom - 1  # rows[bottom - 1] is the mode/model footer inside the box
-    if cursor_row is not None and not (top <= cursor_row < input_end):
-        return None
-    start_col = bar_col + _OPENCODE_INPUT_OFFSET
-    if cursor_column is not None and cursor_column < start_col:
-        return None
-    if cursor_column is not None and cursor_column > start_col:
-        return False
-    texts: list[tuple[int, str]] = []
-    for r in range(top, input_end):
-        text = _styled_text(rows[r][bar_col + 1:]).strip()
-        if text:
-            texts.append((r, text))
-    if not texts:
-        return True
-    if (len(texts) == 1 and _OPENCODE_PLACEHOLDER_RE.fullmatch(texts[0][1])
-            and (cursor_row is None or texts[0][0] == cursor_row)):
-        return _opencode_placeholder_state(rows[texts[0][0]][bar_col + 1:], rows[input_end][bar_col + 1:])
-    return False
-
-
-def _antigravity_bottom_rule(rows: list[list[tuple[str, bool]]], at: int, width: int) -> int | None:
-    full_rules = [
-        i for i in range(at + 1, len(rows))
-        if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)
-    ]
-    if not full_rules:
-        return None
-    bottom = full_rules[-1]
-    if len(full_rules) >= 2:
-        between = [_text(r).strip() for r in rows[full_rules[-2] + 1:full_rules[-1]] if _text(r).strip()]
-        footer = "\n".join(_text(r).lower() for r in rows[full_rules[-1] + 1:])
-        if (between and all(_AGY_TASK_LINE_RE.match(line) for line in between)
-                and ("/tasks" in footer or "task(s)" in footer)):
-            bottom = full_rules[-2]
-    return bottom
-
-
 def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
                  cursor_column: int | None = None) -> bool | None:
     """True for an empty composer, False for a draft, None when unreadable."""
     raw_rows = screen.split("\n")
-    if tool == "opencode":
-        return _opencode_input_state([_styled_cells(r) for r in raw_rows], cursor_row=cursor_row, cursor_column=cursor_column)
     rows = [_cells(r) for r in raw_rows]
     glyph = _prompt_glyph(tool)
     if not glyph:
@@ -365,17 +186,16 @@ def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
         if tool == "claude-code":
             if any(_is_rule(rows[i - 1]) and _after_prompt(rows[i], glyph) is not None for i in range(1, at)):
                 return None
-            # The bottom is a full rule. A draft continuation may itself start
-            # with box-drawing characters, or even include a whole line of them.
-            bottom = next((i for i in range(len(rows) - 1, at, -1)
-                           if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)), None)
         else:
             if not all(ch == _RULE for ch in top_rule):
                 return None
             if any(len(rule := _text(rows[i - 1]).strip()) >= width and all(ch == _RULE for ch in rule)
                    and _after_prompt(rows[i], glyph) is not None for i in range(1, at)):
                 return None
-            bottom = _antigravity_bottom_rule(rows, at, width)
+        # The bottom is a full rule. A draft continuation may itself start
+        # with box-drawing characters, or even include a whole line of them.
+        bottom = next((i for i in range(len(rows) - 1, at, -1)
+                       if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)), None)
         if bottom is None:
             return None
         if tool == "antigravity" and cursor_column is not None and cursor_column != _INPUT_START_COLUMN:
@@ -446,44 +266,22 @@ def draft_matches(screen: str, tool: str, row: int, column: int, text: str, *, r
     return _input_state("\n".join(lines), tool, cursor_row=row, cursor_column=_INPUT_START_COLUMN) is True
 
 
-def _framed_draft_frame(screen: str, column: int, row: int, *, tool: str = "claude-code") -> str:
+def _claude_draft_frame(screen: str, column: int, row: int) -> str:
     """Capture only the composer, relative to its cursor, independent of chat output."""
     raw = screen.splitlines()
     rows = [_cells(line) for line in raw]
     if not 0 < row < len(rows):
         return ""
-    glyph = _prompt_glyph(tool)
     top = next((i for i in range(row, 0, -1)
-                if _after_prompt(rows[i], glyph) is not None and _is_rule(rows[i - 1])), None)
+                if _after_prompt(rows[i], _CLAUDE_PROMPT) is not None and _is_rule(rows[i - 1])), None)
     if top is None:
         return ""
     width = len(_text(rows[top - 1]).strip())
-    if tool == "antigravity":
-        bottom = _antigravity_bottom_rule(rows, top, width)
-    else:
-        bottom = next((i for i in range(len(rows) - 1, row, -1)
-                       if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)), None)
-    if bottom is None or _input_state(screen, tool, cursor_row=top, cursor_column=column) is not False:
+    bottom = next((i for i in range(len(rows) - 1, row, -1)
+                   if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)), None)
+    if bottom is None or _input_state(screen, "claude-code", cursor_row=top, cursor_column=column) is not False:
         return ""
     return "\n".join([f"{row - top}:{column}", *(_text(cells) for cells in rows[top:bottom])])
-
-
-def _claude_draft_frame(screen: str, column: int, row: int) -> str:
-    return _framed_draft_frame(screen, column, row, tool="claude-code")
-
-
-def _opencode_draft_frame(screen: str, column: int, row: int) -> str:
-    raw = screen.splitlines()
-    rows = [_styled_cells(line) for line in raw]
-    bounds = _opencode_composer_bounds(rows)
-    if bounds is None:
-        return ""
-    top, bottom, _bar_col = bounds
-    if not top <= row < bottom - 1:
-        return ""
-    if _opencode_input_state(rows, cursor_row=row, cursor_column=column) is not False:
-        return ""
-    return "\n".join([f"{row - top}:{column}", *(_styled_text(cells) for cells in rows[top:bottom - 1])])
 
 
 def input_empty(screen: str, tool: str, *, cursor_row: int | None = None,
@@ -646,58 +444,6 @@ def occupant_why(data_root: Path, agent_id: str, pane_pid: int,
     return occupant_from_breadcrumbs(crumbs, agent_id, pane_pid)
 
 
-def _pane_is_agent_process(pane_pid: int) -> bool:
-    """True when the tmux pane root process is a known agent entrypoint itself
-    (a shell-less restore or resume), never an arbitrary Node launcher."""
-    import psutil
-
-    def _stem(raw: str) -> str:
-        base = raw.replace("\\", "/").rsplit("/", 1)[-1].lstrip("-").lower()
-        return re.sub(r"\.(?:c?js|mjs|exe|cmd|bat)$", "", base)
-
-    def _node_script(args: list[str]) -> str:
-        skip_next = False
-        for arg in args:
-            if skip_next:
-                skip_next = False
-                continue
-            if arg in {"-e", "--eval", "-p", "--print", "-"}:
-                return ""
-            if arg in {"-r", "--require", "--import", "--loader", "-C", "--conditions"}:
-                skip_next = True
-                continue
-            if arg.startswith("-"):
-                continue
-            return arg
-        return ""
-
-    try:
-        proc = psutil.Process(pane_pid)
-        name = proc.name()
-        cmdline = proc.cmdline()
-    except (psutil.Error, OSError):
-        return False
-    agents = termlib.AGENT_PROGRAMS
-    if _stem(name) in agents:
-        return True
-    if cmdline:
-        first = _stem(cmdline[0])
-        if first in agents:
-            return True
-        if first == "node":
-            script = _node_script(cmdline[1:])
-            if not script:
-                return False
-            if _stem(script) in agents:
-                return True
-            parts = [p.lower() for p in script.replace("\\", "/").split("/") if p]
-            if len(parts) >= 2 and _stem(parts[-1]) == "cli" and parts[-2] in {
-                "claude-code", "codex", "opencode", "antigravity-cli",
-            }:
-                return True
-    return False
-
-
 def occupant_from_breadcrumbs(crumbs: list[dict[str, Any]], agent_id: str, pane_pid: int) -> str:
     own = [c for c in crumbs if str(c.get("agent_id") or "") == agent_id]
     if not own:
@@ -707,60 +453,22 @@ def occupant_from_breadcrumbs(crumbs: list[dict[str, Any]], agent_id: str, pane_
     if pane_pid not in pids:
         return "the chat does not run in this terminal (its hook's processes do not include the pane's shell)"
     i = pids.index(pane_pid)
-    # Direct-exec pane (restored/resumed without a shell): when i == 0 (hook
-    # spawned directly) or i == 1 with pane_pid proven to be an agent entrypoint
-    # (so pids[0] is the hook's short-lived /bin/sh), pane_pid itself IS the
-    # agent. If i >= 2 or pane_pid is a shell / generic launcher, pids[i - 1] is
-    # the child agent process under pane_pid and must still be alive.
-    direct_exec = i == 0 or (i == 1 and _pane_is_agent_process(pane_pid))
-    program = pane_pid if direct_exec else pids[i - 1]
-    program_started: float | None = None
+    # The program under the pane's shell the chat ran in at its last prompt
+    # (claude, codex): still that process, or the chat has left the pane.
+    program = pids[i - 1] if i else pane_pid
     for pid in {pane_pid, program}:
         started = process_started(pid)
         if started is None or started > at + _SAME_PROCESS_S:
             return "the program the chat ran in has quit; the terminal may hold another chat now"
-        if pid == program:
-            program_started = started
     # One program, two chats: a /clear or a resume inside it. The newer one
     # prompted from that same process, at the same depth (a helper the chat
     # started sits deeper and is no rival).
-    depth = i if direct_exec else i - 1
+    depth = i - 1 if i else i
     for c in crumbs:
         if c is mine or str(c.get("agent_id") or "") == agent_id or c["at"] <= at:
             continue
-        other_id = str(c.get("agent_id") or "")
-        other_tool_pid = c.get("tool_pid")
-        if isinstance(other_tool_pid, int) and other_tool_pid > 0:
-            if other_tool_pid != program:
-                continue
-            other_started = c.get("tool_started")
-            started_ok = (
-                not isinstance(other_started, (int, float))
-                or program_started is None
-                or abs(float(other_started) - program_started) <= _SAME_PROCESS_S
-            )
-            if started_ok and program in c["pids"]:
-                return f"a newer chat ({other_id or '?'}) has prompted in that program since"
-            continue
-        if direct_exec:
-            span = c["pids"][:2]
-            if program not in span:
-                continue
-            j = span.index(program)
-            if j == 1:
-                # A child helper spawned via `bash -c` execve produces
-                # [child_tool, pane_pid, ...]. Distinguish it by a different tool
-                # prefix or a live child agent process; otherwise fail closed so
-                # switching between direct and /bin/sh hook launch never delivers
-                # to the older chat.
-                if other_id and agent_id.partition("-")[0] != other_id.partition("-")[0]:
-                    continue
-                mid_pid = c["pids"][0]
-                if process_started(mid_pid) is not None and _pane_is_agent_process(mid_pid):
-                    continue
-            return f"a newer chat ({other_id or '?'}) has prompted in that program since"
-        elif len(c["pids"]) > depth and c["pids"][depth] == program:
-            return f"a newer chat ({other_id or '?'}) has prompted in that program since"
+        if len(c["pids"]) > depth and c["pids"][depth] == program:
+            return f"a newer chat ({c.get('agent_id') or '?'}) has prompted in that program since"
     return ""
 
 
@@ -846,15 +554,8 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
     # -J joins wrapped rows and keeps trailing spaces for Codex's draft check.
     screen = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"])
     display = screen.stdout or ""
-    if tool == "antigravity":
-        if _antigravity_busy(display):
-            return sid, None, WHY_WORKING
-        if _antigravity_survey(display):
-            return sid, None, WHY_STARTUP
-    elif tool == "opencode":
-        if meta.get("pending_turn") is not None or _opencode_busy(display):
-            return sid, None, WHY_WORKING
-    elif idle_only and any("esc to interrupt" in _text(_cells(line)).lower() for line in display.split("\n")):
+    busy_marker = "esc to cancel" if tool == "antigravity" else "esc to interrupt"
+    if idle_only and any(busy_marker in _text(_cells(line)).lower() for line in display.split("\n")):
         return sid, None, WHY_WORKING
     column = int(pane["cursor_x"])
     if draft_text is not None:
@@ -867,13 +568,9 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
         return sid, {**pane, "draft_row": frame.split("\n")[y]}, ""
     state = _input_state(display, tool, cursor_column=column) if screen.returncode == 0 else None
     if draft_probe:
-        if tool in ("claude-code", "antigravity"):
+        if tool == "claude-code":
             physical = termlib.tmux_read(data_root, "capture-pane", "-pe", "-t", pane["id"])
-            composer = _framed_draft_frame(physical.stdout or "", int(pane["cursor_x"]), int(pane["cursor_y"]), tool=tool)
-            return (sid, {**pane, "draft_row": composer}, "") if composer and not physical.returncode else (sid, None, WHY_INPUT)
-        if tool == "opencode":
-            physical = termlib.tmux_read(data_root, "capture-pane", "-pe", "-t", pane["id"])
-            composer = _opencode_draft_frame(physical.stdout or "", int(pane["cursor_x"]), int(pane["cursor_y"]))
+            composer = _claude_draft_frame(physical.stdout or "", int(pane["cursor_x"]), int(pane["cursor_y"]))
             return (sid, {**pane, "draft_row": composer}, "") if composer and not physical.returncode else (sid, None, WHY_INPUT)
         if state is not False:
             return sid, None, WHY_INPUT
@@ -892,13 +589,6 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
         first = _cells(tail[0])
         at = display.count("\n") + 1 - len(tail)
         if (cursor.returncode != 0 or not first or first[0][0] != prompt_glyph
-                or _input_state(display, tool, cursor_row=at, cursor_column=column) is not True):
-            state = None
-    elif state is True and tool == "opencode":
-        cursor = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"], "-S", pane["cursor_y"])
-        tail = (cursor.stdout or "").split("\n")
-        at = display.count("\n") + 1 - len(tail)
-        if (cursor.returncode != 0
                 or _input_state(display, tool, cursor_row=at, cursor_column=column) is not True):
             state = None
     elif state is True and idle_only and tool == "codex":
@@ -1062,20 +752,10 @@ def _draft_check(root: Path, sid: str, agent: str, **kwargs: Any) -> dict[str, s
     return pane if current == sid else None
 
 
-def _tool_of_agent(agent: str) -> str:
-    if agent.startswith("cc-"):
-        return "claude-code"
-    if agent.startswith("codex-"):
-        return "codex"
-    if agent.startswith("ag-"):
-        return "antigravity"
-    if agent.startswith("oc-"):
-        return "opencode"
-    return ""
-
-
 def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None, draftdelivery.Candidate | None]:
-    if agent.startswith(("codex-", "ag-", "oc-")):
+    if agent.startswith("ag-"):
+        return None, None
+    if agent.startswith("codex-"):
         return _move_editor_draft(root, sid, agent)
     if (pane := _draft_check(root, sid, agent, draft_probe=True)) and _draft_connection(root, sid, agent, pane):
         return _move_editor_draft(root, sid, agent)
@@ -1121,7 +801,7 @@ def _draft_connection(root: Path, sid: str, agent: str, pane: dict[str, str]) ->
         return None
     latest = max((c for c in crumbs if c.get("agent_id") == agent), key=lambda c: c["at"])
     ancestry = latest["pids"]
-    for pid in ancestry[:ancestry.index(pane_pid) + 1]:
+    for pid in ancestry[:ancestry.index(pane_pid)] or [pane_pid]:
         if connection := drafteditor.connection(root, sid, pid):
             return connection
     return None
@@ -1143,9 +823,7 @@ def _move_editor_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str]
             if (_draft_check(root, sid, agent, draft_probe=True) != pane
                     or termlib.operator_revision(root, sid) != revision):
                 return None, None
-            tool = _tool_of_agent(agent)
-            native = tool == "claude-code"
-            opencode = tool == "opencode"
+            native = agent.startswith("cc-")
             if native and _claude_stash_present(root, pane) is not False:
                 return None, None
             candidate = None
@@ -1159,23 +837,17 @@ def _move_editor_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str]
                     return False
                 if not text:
                     return False
-                candidate = draftdelivery.Candidate(agent, tool or "codex", identity, revision, text, 0)
+                tool = "claude-code" if native else "codex"
+                candidate = draftdelivery.Candidate(agent, tool, identity, revision, text, 0)
                 draftdelivery.save(root, sid, candidate, pane, frame=pane["draft_row"] if native else "")
                 return termlib.operator_revision(root, sid) == revision and not termlib.operator_editing(root, sid)
 
-            mode = "verify" if (native or opencode) else "stash"
-            if not drafteditor.transfer(*connection, mode, "",
-                                        lambda: _draft_editor_key(root, sid, agent, pane), accept,
+            if not drafteditor.transfer(*connection, "verify" if native else "stash", "",
+                                        lambda: _draft_editor_key(root, sid, pane), accept,
                                         publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant)):
                 return None, None
             if native and not _stash_exported_claude(root, sid, agent, pane, revision):
                 return None, None
-            if opencode:
-                cleared = _clear_exported_opencode(root, sid, agent, pane, revision)
-                if cleared is False:
-                    draftdelivery.discard_saved(root, sid)
-                if cleared is not True:
-                    return None, None
             for _ in range(_DRAFT_REDRAW_ATTEMPTS):
                 if termlib.operator_revision(root, sid) != revision:
                     break
@@ -1208,26 +880,10 @@ def _stash_exported_claude(root: Path, sid: str, agent: str, before: dict[str, s
     return False
 
 
-def _clear_exported_opencode(root: Path, sid: str, agent: str, before: dict[str, str], revision: int) -> bool | None:
-    for _ in range(_DRAFT_REDRAW_ATTEMPTS):
-        if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
-            return False
-        current = _draft_check(root, sid, agent, draft_probe=True)
-        if (current and draftdelivery.pane_identity(current) == draftdelivery.pane_identity(before)
-                and current["draft_row"] == before["draft_row"]):
-            return _guarded_pane_action(root, sid, current, f"send-keys -t {current['id']} C-c")
-        time.sleep(_DRAFT_REDRAW_WAIT_S)
-    return False
-
-
-def _draft_editor_key(root: Path, sid: str, agent: str, pane: dict[str, str]) -> bool | None:
+def _draft_editor_key(root: Path, sid: str, pane: dict[str, str]) -> bool | None:
     if termlib.operator_editing(root, sid):
         return False
-    if _tool_of_agent(agent) == "opencode":
-        action = f"send-keys -t {pane['id']} C-x ; send-keys -t {pane['id']} e"
-    else:
-        action = f"send-keys -t {pane['id']} C-g"
-    return _guarded_pane_action(root, sid, pane, action)
+    return _guarded_pane_action(root, sid, pane, f"send-keys -t {pane['id']} C-g")
 
 
 def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRestore | None = None) -> bool:
@@ -1243,8 +899,8 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
             if automatic is not None and automatic.revision != revision:
                 draftdelivery.manual(root, sid)
                 return False
-            editor_restore = record.get("tool") in ("codex", "antigravity", "opencode")
-            if editor_restore and automatic is not None and automatic.verifying:
+            codex = record.get("tool") == "codex"
+            if codex and automatic is not None and automatic.verifying:
                 if _verify_codex_draft(root, sid, agent, automatic.pane, text, revision):
                     draftdelivery.forget(root, sid)
                     return True
@@ -1276,7 +932,7 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
             if automatic is not None and identity != automatic.pane:
                 draftdelivery.manual(root, sid)
                 return False
-            if editor_restore:
+            if codex:
                 restored = _restore_codex_draft(root, sid, agent, pane, text, revision)
                 if restored is True:
                     if _verify_codex_draft(root, sid, agent, identity, text, revision, attempts=_DRAFT_REDRAW_ATTEMPTS):
@@ -1365,7 +1021,7 @@ def _restore_codex_draft(root: Path, sid: str, agent: str, pane: dict[str, str],
 
     if text.rstrip() == text:
         restored = drafteditor.transfer(
-            *connection, "restore", text, lambda: _draft_editor_key(root, sid, agent, pane), accept,
+            *connection, "restore", text, lambda: _draft_editor_key(root, sid, pane), accept,
             publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
         )
     else:
@@ -1397,9 +1053,8 @@ def _verify_codex_draft(root: Path, sid: str, agent: str, identity: tuple[str, .
         current = _draft_check(root, sid, agent, draft_probe=True)
         if current and draftdelivery.pane_identity(current) == identity:
             connection = _draft_connection(root, sid, agent, current)
-            mode = "verify_keep" if _tool_of_agent(agent) == "antigravity" else "verify"
             return connection is not None and drafteditor.transfer(
-                *connection, mode, "", lambda pinned=current: _draft_editor_key(root, sid, agent, pinned),
+                *connection, "verify", "", lambda pinned=current: _draft_editor_key(root, sid, pinned),
                 lambda before: before == text and unchanged(),
                 publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
             )

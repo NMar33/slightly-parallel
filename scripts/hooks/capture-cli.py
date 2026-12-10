@@ -112,9 +112,7 @@ def main() -> int:
             given_parent = getattr(args, "helper_of", "")
             parent = given_parent or (shared.helper_parent(args.tool or "cli", args.session, data_root=args.data_root) if kind else "")
             cap.note_origin(args.tool, args.session, args.cwd, helper_kind=kind, helper_of=parent,
-                            helper_of_by=("session" if given_parent else "env") if parent else "",
-                            prompt_hook=(args.phase == "open"),
-                            keep_alive_prompt=(args.text if args.phase == "open" else ""))
+                            helper_of_by=("session" if given_parent else "env") if parent else "")
         if args.phase == "open" and args.cwd:
             # The per-cwd identity file the MCP server reads (GET /api/whoami).
             # Without it every write from an OpenCode agent failed with
