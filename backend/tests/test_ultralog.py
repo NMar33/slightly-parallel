@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import gzip
+import json
 import logging
+import subprocess
 import sys
+import time
+from pathlib import Path
 
 from backend import ultralog
 
@@ -74,6 +78,408 @@ def test_hook_spool_is_flushed_into_archive(tmp_path):
         pass
     assert list(ultralog.read(tmp_path)) == [event]
     assert not list(spool.glob("*.json"))
+
+
+def test_restarting_after_a_kill_before_spool_removal_does_not_duplicate_the_event(tmp_path):
+    root = tmp_path / "ultralog"
+    source = root / "hook-spool/event.json"
+    source.parent.mkdir(parents=True)
+    event = {"kind": "hook", "ts": 2, "tool": "codex", "ms": 12}
+    source.write_text(json.dumps(event), encoding="utf-8")
+    ready = tmp_path / "flushed-before-spool-removal"
+    interrupted = """
+import sys
+from pathlib import Path
+from threading import Event
+
+from backend import ultralog
+
+root, source, ready = map(Path, sys.argv[1:])
+unlink = Path.unlink
+
+
+def before_remove(path, *args, **kwargs):
+    if path == source:
+        ready.touch()
+        sys.stdin.buffer.read()
+        raise AssertionError("interrupted spool cleaner was released")
+    return unlink(path, *args, **kwargs)
+
+
+Path.unlink = before_remove
+recorder = ultralog.Recorder(root)
+Event().wait()
+"""
+    command = [sys.executable, "-c", interrupted, str(root), str(source), str(ready)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while process.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert process.poll() is None and ready.exists()
+            assert list(ultralog.read(root)) == [event]
+            assert source.exists()
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+
+    with ultralog.Recorder(root):
+        pass
+    assert list(ultralog.read(root)) == [event]
+    assert not source.exists()
+
+
+def test_interrupted_multi_file_spool_append_truncates_partial_slice_without_duplicating_first_event(
+    tmp_path,
+):
+    root = tmp_path / "ultralog"
+    spool = root / "hook-spool"
+    spool.mkdir(parents=True)
+    ev_a = {"kind": "hook", "ts": 10, "tool": "codex", "ms": 11}
+    ev_b = {"kind": "hook", "ts": 20, "tool": "claude", "ms": 22}
+    (spool / "01-a.json").write_text(json.dumps(ev_a), encoding="utf-8")
+    (spool / "02-b.json").write_text(json.dumps(ev_b), encoding="utf-8")
+    ready = tmp_path / "partial-spool-append"
+    interrupted = """
+import os
+import sys
+from pathlib import Path
+from threading import Event
+
+from backend import ultralog
+
+root, ready = map(Path, sys.argv[1:])
+real_fdopen = os.fdopen
+
+
+class HalfBatchStream:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.stream.close()
+
+    def __getattr__(self, key):
+        return getattr(self.stream, key)
+
+    def write(self, data):
+        raw = bytes(data)
+        nl = raw.find(b"\\n")
+        assert nl > 0
+        cut = nl + 1 + max(1, (len(raw) - nl - 1) // 2)
+        self.stream.write(raw[:cut])
+        os.fsync(self.stream.fileno())
+        ready.touch()
+        sys.stdin.buffer.read()
+        raise AssertionError("interrupted spool writer was released")
+
+
+def patched_fdopen(fd, mode="r", *args, **kwargs):
+    stream = real_fdopen(fd, mode, *args, **kwargs)
+    if mode == "ab":
+        return HalfBatchStream(stream)
+    return stream
+
+
+os.fdopen = patched_fdopen
+recorder = ultralog.Recorder(root)
+Event().wait()
+"""
+    command = [sys.executable, "-c", interrupted, str(root), str(ready)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 15
+            while process.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert process.poll() is None and ready.exists()
+            assert list(ultralog.read(root)) == [ev_a]
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+
+    with ultralog.Recorder(root):
+        pass
+    assert list(ultralog.read(root)) == [ev_a, ev_b]
+    assert not list(spool.glob("*.json"))
+
+
+def test_inflight_spool_marker_stays_on_recovery_oserror_until_retry_succeeds(
+    tmp_path, monkeypatch,
+):
+    import pytest
+
+    root = tmp_path / "ultralog"
+    spool = root / "hook-spool"
+    spool.mkdir(parents=True)
+    ev_a = {"kind": "hook", "ts": 10, "tool": "codex", "ms": 11}
+    ev_b = {"kind": "hook", "ts": 20, "tool": "claude", "ms": 22}
+    (spool / "01-a.json").write_text(json.dumps(ev_a), encoding="utf-8")
+    (spool / "02-b.json").write_text(json.dumps(ev_b), encoding="utf-8")
+
+    rec = object.__new__(ultralog.Recorder)
+    rec.root = root
+    rec._old_segments = []
+    seg = root / "segment-20261210T000000Z-99999999-deadbeef.jsonl"
+    raw_a = (json.dumps(ev_a) + "\n").encode("utf-8")
+    raw_b = (json.dumps(ev_b) + "\n").encode("utf-8")
+    # Simulate partial spool write: all of ev_a + half of ev_b landed before death.
+    seg.write_bytes(raw_a + raw_b[: len(raw_b) // 2])
+    full_payload = raw_a + raw_b
+    rec._write_inflight({
+        "durable": [],
+        "segment": seg.name,
+        "offset": 0,
+        "end": len(full_payload),
+        "sha256": ultralog.hashlib.sha256(full_payload).hexdigest(),
+        "files": ["01-a.json", "02-b.json"],
+    })
+    marker = rec._inflight_path()
+
+    # Step 1: OSError reading marker leaves marker intact.
+    real_read_text = Path.read_text
+
+    def fail_marker_read(self: Path, *args, **kwargs):
+        if self == marker:
+            raise OSError("simulated marker read error")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", fail_marker_read)
+    with pytest.raises(OSError, match="simulated marker read error"):
+        rec._recover_inflight_spool()
+    monkeypatch.undo()
+    assert marker.exists() and seg.exists()
+
+    # Step 2: OSError unlinking/truncating partial segment also leaves marker intact.
+    real_unlink = Path.unlink
+
+    def fail_seg_unlink(self: Path, *args, **kwargs):
+        if self == seg:
+            raise OSError("simulated segment rollback error")
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", fail_seg_unlink)
+    with pytest.raises(OSError, match="simulated segment rollback error"):
+        rec._recover_inflight_spool()
+    monkeypatch.undo()
+    assert marker.exists() and seg.exists()
+
+    # Step 3: Clean Recorder restart recovers using the preserved marker without duplicating ev_a.
+    with ultralog.Recorder(root):
+        pass
+    assert list(ultralog.read(root)) == [ev_a, ev_b]
+    assert not marker.exists()
+    assert not list(spool.glob("*.json"))
+
+    # Step 4: A marker locked by another live process is never touched or truncated by a sibling Recorder.
+    live_seg = root / f"segment-20261210T010000.000000Z-{sys.maxsize % 100000}-{'a' * 32}.jsonl"
+    live_bytes = (json.dumps({"kind": "live", "ts": 99}) + "\n").encode("utf-8")
+    live_seg.write_bytes(live_bytes)
+    live_marker = root / f".spool-inflight-{sys.maxsize % 100000}-{'b' * 32}"
+    live_marker.write_text(json.dumps({
+        "durable": [], "segment": live_seg.name, "offset": 0, "end": len(live_bytes) + 50,
+        "sha256": "0" * 64, "files": [],
+    }), encoding="utf-8")
+    held_ready = tmp_path / "live-lock-held"
+    hold_script = """
+import sys
+from pathlib import Path
+from backend.hookshared import lock_file
+
+lock_path, ready = Path(sys.argv[1]), Path(sys.argv[2])
+with lock_file(lock_path, mode="a", timeout_s=0.0) as (_, held):
+    assert held
+    ready.touch()
+    sys.stdin.buffer.read()
+"""
+    holder = subprocess.Popen(
+        [sys.executable, "-c", hold_script, str(root / f"{live_marker.name}.lock"), str(held_ready)],
+        cwd=Path(__file__).resolve().parents[1],
+        stdin=subprocess.PIPE,
+    )
+    try:
+        deadline = time.monotonic() + 10
+        while holder.poll() is None and not held_ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert holder.poll() is None and held_ready.exists()
+        with ultralog.Recorder(root):
+            pass
+        assert live_marker.exists()
+        assert live_seg.exists() and not Path(str(live_seg) + ".gz").exists()
+        assert live_seg.read_bytes() == live_bytes
+    finally:
+        holder.kill()
+        holder.communicate(timeout=10)
+    live_marker.unlink(missing_ok=True)
+    (root / f"{live_marker.name}.lock").unlink(missing_ok=True)
+    live_seg.unlink(missing_ok=True)
+
+
+def test_same_process_restart_and_reused_pid_recover_partial_spool_without_duplicating_or_leaking(
+    tmp_path, monkeypatch,
+):
+    import errno
+    import os
+
+    # Case 1: Recorder(root) fails mid-_append with ENOSPC in this process and closes;
+    # the next Recorder(root) in the SAME os.getpid() rolls back and replays once ([10, 20]).
+    root1 = tmp_path / "same-process"
+    spool1 = root1 / "hook-spool"
+    spool1.mkdir(parents=True)
+    ev_a = {"kind": "hook", "ts": 10, "tool": "codex", "ms": 11}
+    ev_b = {"kind": "hook", "ts": 20, "tool": "claude", "ms": 22}
+    (spool1 / "01-a.json").write_text(json.dumps(ev_a), encoding="utf-8")
+    (spool1 / "02-b.json").write_text(json.dumps(ev_b), encoding="utf-8")
+
+    real_fdopen = os.fdopen
+    wrote_half = False
+    rec1_holder: list[ultralog.Recorder] = []
+
+    class EnospcStream:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+        def __getattr__(self, key):
+            return getattr(self.stream, key)
+
+        def write(self, data):
+            nonlocal wrote_half
+            if not wrote_half:
+                raw = bytes(data)
+                nl = raw.find(b"\n")
+                assert nl > 0
+                cut = nl + 1 + max(1, (len(raw) - nl - 1) // 2)
+                self.stream.write(raw[:cut])
+                self.stream.flush()
+                wrote_half = True
+                if rec1_holder:
+                    rec1_holder[0].stop.set()
+            raise OSError(errno.ENOSPC, "simulated disk full")
+
+        def truncate(self, *_args, **_kwargs):
+            raise OSError(errno.ENOSPC, "simulated disk full on truncate")
+
+    def enospc_fdopen(fd, mode="r", *args, **kwargs):
+        stream = real_fdopen(fd, mode, *args, **kwargs)
+        if mode == "ab":
+            return EnospcStream(stream)
+        return stream
+
+    monkeypatch.setattr(os, "fdopen", enospc_fdopen)
+    rec1 = ultralog.Recorder(root1)
+    rec1_holder.append(rec1)
+    try:
+        deadline = time.monotonic() + 10
+        while not rec1.error and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert "simulated disk full" in rec1.error
+    finally:
+        rec1.close()
+    monkeypatch.undo()
+
+    assert list(root1.glob(f".spool-inflight-{os.getpid()}-*"))
+    assert list(root1.glob(f"segment-*-{os.getpid()}-*.jsonl"))
+    assert [row["ts"] for row in ultralog.read(root1)] == [10]
+
+    with ultralog.Recorder(root1):
+        pass
+    assert [row["ts"] for row in ultralog.read(root1)] == [10, 20]
+    assert not list(spool1.glob("*.json"))
+    assert not list(root1.glob(".spool-inflight*"))
+    assert not list(root1.glob("segment-*.jsonl"))
+    assert not list(root1.glob(".*.lock"))
+
+    # Case 2a: Dead marker + dead offset==0 half-written segment carrying CURRENT os.getpid()
+    # (container PID 1 restart / OS PID reuse) does not yield [10, 20, 10] or leak files.
+    root2 = tmp_path / "reused-pid-zero-offset"
+    spool2 = root2 / "hook-spool"
+    spool2.mkdir(parents=True)
+    (spool2 / "01-a.json").write_text(json.dumps(ev_a), encoding="utf-8")
+    (spool2 / "02-b.json").write_text(json.dumps(ev_b), encoding="utf-8")
+    raw_a = (json.dumps(ev_a) + "\n").encode("utf-8")
+    raw_b = (json.dumps(ev_b) + "\n").encode("utf-8")
+    full_ab = raw_a + raw_b
+    pid = os.getpid()
+    dead_seg = root2 / f"segment-20991210T010000.000000Z-{pid}-{'a' * 32}.jsonl"
+    dead_seg.write_bytes(raw_a + raw_b[: len(raw_b) // 2])
+    (root2 / f".{dead_seg.name}.lock").write_text("", encoding="utf-8")
+    dead_marker = root2 / f".spool-inflight-{pid}-{'b' * 32}"
+    dead_marker.write_text(json.dumps({
+        "durable": [], "segment": dead_seg.name, "offset": 0, "end": len(full_ab),
+        "sha256": ultralog.hashlib.sha256(full_ab).hexdigest(), "files": ["01-a.json", "02-b.json"],
+    }), encoding="utf-8")
+    (root2 / f"{dead_marker.name}.lock").write_text("", encoding="utf-8")
+
+    with ultralog.Recorder(root2):
+        pass
+    assert [row["ts"] for row in ultralog.read(root2)] == [10, 20]
+    assert not list(spool2.glob("*.json"))
+    assert not list(root2.glob(".spool-inflight*"))
+    assert not list(root2.glob("segment-*.jsonl"))
+    assert not list(root2.glob(".*.lock"))
+
+    # Case 2b: Dead marker + dead offset>0 segment carrying CURRENT os.getpid() truncates
+    # uncommitted tail back to offset AND seals the remaining valid prefix via _orphans().
+    root3 = tmp_path / "reused-pid-nonzero-offset"
+    spool3 = root3 / "hook-spool"
+    spool3.mkdir(parents=True)
+    ev_0 = {"kind": "request", "ts": 5, "ms": 3}
+    raw_0 = (json.dumps(ev_0) + "\n").encode("utf-8")
+    (spool3 / "01-a.json").write_text(json.dumps(ev_a), encoding="utf-8")
+    (spool3 / "02-b.json").write_text(json.dumps(ev_b), encoding="utf-8")
+    dead_seg3 = root3 / f"segment-19700101T000005.000000Z-{pid}-{'c' * 32}.jsonl"
+    dead_seg3.write_bytes(raw_0 + raw_a + raw_b[: len(raw_b) // 2])
+    (root3 / f".{dead_seg3.name}.lock").write_text("", encoding="utf-8")
+    dead_marker3 = root3 / f".spool-inflight-{pid}-{'d' * 32}"
+    dead_marker3.write_text(json.dumps({
+        "durable": [], "segment": dead_seg3.name, "offset": len(raw_0), "end": len(raw_0) + len(full_ab),
+        "sha256": ultralog.hashlib.sha256(full_ab).hexdigest(), "files": ["01-a.json", "02-b.json"],
+    }), encoding="utf-8")
+    (root3 / f"{dead_marker3.name}.lock").write_text("", encoding="utf-8")
+
+    with ultralog.Recorder(root3):
+        pass
+    assert [row["ts"] for row in ultralog.read(root3)] == [5, 10, 20]
+    assert Path(str(dead_seg3) + ".gz").is_file()
+    assert not list(spool3.glob("*.json"))
+    assert not list(root3.glob(".spool-inflight*"))
+    assert not list(root3.glob("segment-*.jsonl"))
+    assert not list(root3.glob(".*.lock"))
+
+
+def test_ultralog_refuses_to_truncate_past_marker_end_and_keeps_confirmed_records_across_large_tails(tmp_path):
+    for tail_len in (1_000_000, 2_000_010, 5_000_000):
+        root = tmp_path / f"over-end-{tail_len}"
+        root.mkdir(parents=True)
+        confirmed = [json.dumps({"kind": "request", "ts": i + 1, "ms": 2}).encode("utf-8") + b"\n" for i in range(50)]
+        head = b"".join(confirmed)
+        seg = root / f"segment-19700101T000001.000000Z-99999999-{'e' * 32}.jsonl"
+        payload = head + b"\x00" * tail_len
+        seg.write_bytes(payload)
+        marker = root / f".spool-inflight-99999999-{'f' * 32}"
+        marker.write_text(json.dumps({
+            "durable": [],
+            "segment": seg.name,
+            "start": len(head),
+            "offset": len(head),
+            "end": len(head) + 128,
+            "sha256": "0" * 64,
+            "files": [],
+        }), encoding="utf-8")
+        with ultralog.Recorder(root) as recorder:
+            pass
+        assert seg.read_bytes() == payload
+        assert marker.exists()
+        assert "refused to truncate" in recorder.error
+        assert [row["ts"] for row in ultralog.read(root)] == list(range(1, 51))
 
 
 def test_process_death_keeps_synced_open_segment(tmp_path):

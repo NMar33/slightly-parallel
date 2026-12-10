@@ -30,7 +30,9 @@ import binascii
 import hashlib
 import json
 import re
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -73,6 +75,20 @@ NOTE_RE = re.compile(r"^nt_[0-9a-z_]{3,40}$")
 SHA_RE = re.compile(r"^[0-9a-f]{7,40}$")
 # `#publish pu_… more`: the card the message goes to, right after the tag.
 APPEND_RE = re.compile(r"^\s*(pu_[0-9a-f]{8})\b[\s:,.—-]*", re.IGNORECASE)
+_card_locks_guard = threading.Lock()
+_card_locks: dict[tuple[Path, str], threading.RLock] = {}
+
+
+@contextmanager
+def _lock_card(data_root: Path, card_id: str):
+    key = (data_root.resolve(), card_id)
+    with _card_locks_guard:
+        mem_lock = _card_locks.get(key)
+        if mem_lock is None:
+            mem_lock = threading.RLock()
+            _card_locks[key] = mem_lock
+    with mem_lock, acquire_flock(data_root / f".publish-write-{card_id}.lock", mode="a"):
+        yield
 
 
 class PublishRefused(Exception):
@@ -426,13 +442,18 @@ def create_card(store: ViewStore, body: dict) -> dict[str, Any]:
 
 
 def _log_write(store: ViewStore, card_id: str, part: str, v: Version, actor: str) -> None:
-    append_row(store.data_root / WRITES_FILE, PUBLISH_WRITE_COLUMNS, {
+    write_version_row(store.data_root / WRITES_FILE, PUBLISH_WRITE_COLUMNS, {
         "id": f"{card_id}#{part}#{v.n}", "card_id": card_id, "part": part, "n": str(v.n),
-        "at": _iso(v.at), "actor": actor, "note": v.note})
+        "at": _iso(v.at), "actor": actor, "note": v.note}, _whole_log_row)
 
 
 def _whole_log_row(row: dict[str, str]) -> bool:
     return all(str(row.get(k) or "").strip() for k in ("id", "card_id", "part", "n", "at", "actor"))
+
+
+def _whole_write_log(store: ViewStore, card_id: str, part: str, n: int) -> bool:
+    rid = f"{card_id}#{part}#{n}"
+    return any(r.get("id") == rid and _whole_log_row(r) for r in read_rows(store.data_root / WRITES_FILE))
 
 
 def _log_text(store: ViewStore, card_id: str, v: Version, actor: str) -> RowUndo | None:
@@ -477,7 +498,10 @@ def _write_context(store: ViewStore, card_id: str, text: str, note: str, actor: 
     with acquire_flock(lock_path(path)):
         versions = _context_versions(store, card_id)
         if versions and versions[-1].text == text:
-            return False
+            if _whole_write_log(store, card_id, "context", versions[-1].n):
+                return False
+            _log_write(store, card_id, "context", versions[-1], actor)
+            return True
         versions.append(Version(
             n=versions[-1].n + 1 if versions else 1, at=_stamp(datetime.now()),
             how="written" if is_agent(actor) else "edited", note=(note or "").strip()[:limits.MAX_NOTE], text=text))
@@ -495,9 +519,10 @@ def edit_card(store: ViewStore, card_id: str, body: dict) -> dict[str, Any]:
         raise PublishRefused("the text cannot be empty")
     if len(text) > TEXT_MAX:
         raise PublishRefused(f"the text is at most {TEXT_MAX} characters")
-    _write_text(store, row, text, str(body.get("note") or ""), "operator")
-    store.rebuild()
-    got = card(store, card_id)
+    with _lock_card(store.data_root, card_id):
+        _write_text(store, row, text, str(body.get("note") or ""), "operator")
+        store.rebuild()
+        got = card(store, card_id)
     assert got is not None
     return got
 
@@ -889,36 +914,93 @@ def write(store: ViewStore, any_id: str, body: dict, actor: str) -> dict[str, An
         raise PublishRefused("the text cannot be empty; leave text out to keep it")
     note = str(body.get("note") or "")
     base = body.get("base")
-    current = card(store, card_id)
-    assert current is not None
-    if base not in (None, ""):
-        if isinstance(base, bool) or not str(base).isdigit():
-            raise PublishRefused("base is the card's rev you read, a number")
-        if int(str(base)) != current["rev"]:
-            raise PublishRefused(f"{card_id} is at rev {current['rev']} now, not {base}: someone wrote since. "
-                                 "Read the card again and write on top of it. Nothing was written")
+    if base not in (None, "") and (isinstance(base, bool) or not str(base).isdigit()):
+        raise PublishRefused("base is the card's rev you read, a number")
     merge_from = str(body.get("merge") or "").strip()
-    if merge_from:
-        _check_merge(store, merge_from, card_id, actor)
     checked = _checked(store, project, body)
     if text is None and context is None and not checked and not merge_from:
         raise PublishRefused("nothing to write: send text, context, or something to attach")
-    wrote: list[str] = []
-    if isinstance(text, str) and _write_text(store, row, text.strip(), note, actor or "operator"):
-        wrote.append("text")
-    if isinstance(context, str):
-        if context.strip():
+    with _lock_card(store.data_root, card_id):
+        current = card(store, card_id)
+        assert current is not None
+        if base not in (None, ""):
+            write_actor = actor or "operator"
+            text_how = "interpreted" if agent else "edited"
+            ctx_how = "written" if agent else "edited"
+            trimmed_note = note.strip()[:limits.MAX_NOTE]
+            t_vers = keeplib.read_versions(store, card_id)
+            c_vers = _context_versions(store, card_id)
+            card_writes = [r for r in read_rows(store.data_root / WRITES_FILE) if r.get("card_id") == card_id]
+            last_write = card_writes[-1] if card_writes else None
+            prev_write = card_writes[-2] if len(card_writes) >= 2 else None
+            write_by_id = {str(r.get("id") or ""): r for r in card_writes}
+
+            ctx_recovery = False
+            cid_ctx = ""
+            if (
+                isinstance(context, str) and context.strip()
+                and c_vers and c_vers[-1].text == context.strip()
+                and c_vers[-1].how == ctx_how and c_vers[-1].note == trimmed_note
+            ):
+                cid_ctx = f"{card_id}#context#{c_vers[-1].n}"
+                logged_ctx = write_by_id.get(cid_ctx)
+                if logged_ctx is None or not _whole_log_row(logged_ctx):
+                    ctx_recovery = True
+                elif last_write is not None and last_write.get("id") == cid_ctx and last_write.get("actor") == write_actor:
+                    ctx_recovery = True
+
+            text_noop = bool(
+                isinstance(text, str) and text.strip()
+                and not t_vers and text.strip() == current["message"]
+            )
+            text_recovery = False
+            if (
+                isinstance(text, str) and text.strip()
+                and t_vers and t_vers[-1].text == text.strip()
+                and t_vers[-1].how == text_how and t_vers[-1].note == trimmed_note
+            ):
+                cid_txt = f"{card_id}#text#{t_vers[-1].n}"
+                logged_txt = write_by_id.get(cid_txt)
+                if (
+                    not keeplib._committed(store, "publish", row, card_id, text.strip(), len(t_vers))
+                    or logged_txt is None
+                    or not _whole_log_row(logged_txt)
+                ):
+                    text_recovery = logged_txt is None or logged_txt.get("actor") in ("", write_actor)
+                elif last_write is not None and last_write.get("id") == cid_txt and last_write.get("actor") == write_actor:
+                    text_recovery = True
+                elif (
+                    ctx_recovery
+                    and last_write is not None and last_write.get("id") == cid_ctx
+                    and prev_write is not None and prev_write.get("id") == cid_txt
+                    and prev_write.get("actor") == write_actor
+                ):
+                    text_recovery = True
+
+            if isinstance(text, str) and text.strip() and not text_noop and not text_recovery:
+                ctx_recovery = False
+
+            prior_rev = current["rev"] - int(text_recovery) - int(ctx_recovery)
+            if int(str(base)) not in (current["rev"], prior_rev):
+                raise PublishRefused(f"{card_id} is at rev {current['rev']} now, not {base}: someone wrote since. "
+                                     "Read the card again and write on top of it. Nothing was written")
+        if merge_from:
+            _check_merge(store, merge_from, card_id, actor)
+        if isinstance(context, str) and not context.strip() and current["context"]:
+            raise PublishRefused("the context cannot be emptied; write the context you want instead")
+        wrote: list[str] = []
+        if isinstance(text, str) and _write_text(store, row, text.strip(), note, actor or "operator"):
+            wrote.append("text")
+        if isinstance(context, str) and context.strip():
             if _write_context(store, card_id, context.strip(), note, actor or "operator"):
                 wrote.append("context")
-        elif current["context"]:
-            raise PublishRefused("the context cannot be emptied; write the context you want instead")
-    attached = _store_attachments(store, card_id, checked, actor or "operator")
-    if merge_from:
-        _merge(store, merge_from, card_id, actor or "operator")
-        wrote.append("merge")
-    store.rebuild()
-    got = card(store, card_id)
-    assert got is not None
+        attached = _store_attachments(store, card_id, checked, actor or "operator")
+        if merge_from:
+            _merge(store, merge_from, card_id, actor or "operator")
+            wrote.append("merge")
+        store.rebuild()
+        got = card(store, card_id)
+        assert got is not None
     return {"id": card_id, "rev": got["rev"], "wrote": wrote, "attached": attached, "card": got,
             "page": f"/publish?card={card_id}",
             "reply": f"In the chat, say in one line what the card {card_id} now carries."}

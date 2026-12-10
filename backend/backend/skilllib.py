@@ -29,6 +29,7 @@ import json
 import os
 import re
 import shutil
+import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -45,7 +46,7 @@ from .file_safety import (
     acquire_flock, atomic_write, atomic_write_json, given_path, lock_path, safe_read_json,
 )
 # One copy for the capture hook and for the backfill here (hookshared.py).
-from .hookshared import append_skill_uses, local_iso, skill_uses as uses_in_record
+from .hookshared import append_skill_uses, local_iso, replace_file, skill_uses as uses_in_record
 from .promptlib import Version, render_doc
 
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
@@ -405,10 +406,16 @@ def _folder(store: ViewStore, project: str) -> Path:
     return folder
 
 
+def _pending_prev(dest: Path) -> Path | None:
+    prev = dest.with_name(f".{dest.name}.sp-prev")
+    return prev if not dest.exists() and prev.is_dir() else None
+
+
 def _marker(dest: Path) -> dict[str, Any] | None:
+    actual = _pending_prev(dest) or dest
     for name in (MARKER, OLD_MARKER):
         try:
-            data = json.loads((dest / name).read_text(encoding="utf-8"))
+            data = json.loads((actual / name).read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
         return data if isinstance(data, dict) else None
@@ -425,11 +432,12 @@ class FolderRead(NamedTuple):
 
 
 def _read_folder(dest: Path) -> FolderRead | None:
+    actual = _pending_prev(dest) or dest
     try:
-        skill_md = (dest / "SKILL.md").read_text(encoding="utf-8")
+        skill_md = (actual / "SKILL.md").read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
-    files, skipped = _text_files(dest)
+    files, skipped = _text_files(actual)
     return FolderRead(skill_md, files, skipped)
 
 
@@ -446,16 +454,57 @@ def _changed(dest: Path, marker: dict[str, Any]) -> bool:
     return _disk_hash(dest) != marker.get("hash")
 
 
+def _remove_skill_folder(dest: Path) -> None:
+    if dest.is_dir():
+        shutil.rmtree(dest)
+    prev = dest.with_name(f".{dest.name}.sp-prev")
+    if prev.is_dir():
+        shutil.rmtree(prev)
+    if dest.parent.is_dir():
+        for leftover in dest.parent.glob(f".{dest.name}.sp-stage-*"):
+            if leftover.is_dir():
+                shutil.rmtree(leftover, ignore_errors=True)
+
+
+def _restore_interrupted_swap(dest: Path) -> None:
+    if not dest.parent.is_dir():
+        return
+    prev = _pending_prev(dest)
+    if prev is not None:
+        replace_file(prev, dest)
+    for leftover in dest.parent.glob(f".{dest.name}.sp-stage-*"):
+        if leftover.is_dir():
+            shutil.rmtree(leftover, ignore_errors=True)
+
+
 def _write_folder(dest: Path, kid: str, version: dict[str, Any]) -> None:
-    if dest.exists():
-        shutil.rmtree(dest)  # only reached for a folder whose marker names this skill
-    dest.mkdir(parents=True)
-    atomic_write(dest / "SKILL.md", version["skill_md"].strip() + "\n")
-    for rel, body in version["files"].items():
-        path = dest / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write(path, body)
-    atomic_write_json(dest / MARKER, {"skill_id": kid, "version": version["n"], "hash": version["hash"]})
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    _restore_interrupted_swap(dest)
+    stage = Path(tempfile.mkdtemp(prefix=f".{dest.name}.sp-stage-", dir=dest.parent))
+    prev = dest.with_name(f".{dest.name}.sp-prev")
+    try:
+        atomic_write(stage / "SKILL.md", version["skill_md"].strip() + "\n")
+        for rel, body in version["files"].items():
+            path = stage / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(path, body)
+        atomic_write_json(stage / MARKER, {"skill_id": kid, "version": version["n"], "hash": version["hash"]})
+        if prev.exists():
+            shutil.rmtree(prev)
+        if dest.exists():
+            replace_file(dest, prev)
+        replace_file(stage, dest)
+        if prev.exists():
+            shutil.rmtree(prev, ignore_errors=True)
+    except BaseException:
+        if not dest.exists() and prev.exists():
+            try:
+                replace_file(prev, dest)
+            except OSError:
+                pass
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+        raise
 
 
 def _skill_name(store: ViewStore, kid: str) -> str:
@@ -463,9 +512,11 @@ def _skill_name(store: ViewStore, kid: str) -> str:
     return str((row or {}).get("name") or "")
 
 
-def _foreign(store: ViewStore, dest: Path, kid: str, marker: dict[str, Any] | None) -> str | None:
+def _foreign(
+    store: ViewStore, dest: Path, kid: str, marker: dict[str, Any] | None, *, present: bool | None = None,
+) -> str | None:
     """Why a folder cannot be written: it is someone else's, or another skill's."""
-    if not dest.exists():
+    if not (dest.exists() if present is None else present):
         return None
     if marker is None:
         return f"{dest} holds a skill Slightly Parallel did not write. Rename one of them."
@@ -507,13 +558,16 @@ def _install_current(
     actions: list[str] = []
     edited: list[Path] = []
     for dest in dests:
-        marker = _marker(dest)
-        problem = _foreign(store, dest, kid, marker)
+        if not dry_run:
+            _restore_interrupted_swap(dest)
+        inspect_dir = (_pending_prev(dest) or dest) if dry_run else dest
+        marker = _marker(inspect_dir)
+        problem = _foreign(store, dest, kid, marker, present=inspect_dir.exists())
         if problem:
             raise ValueError(problem)
         if marker is None:
             actions.append("created")
-        elif _changed(dest, marker):
+        elif _changed(inspect_dir, marker):
             actions.append("changed")
             edited.append(dest)
         elif marker.get("hash") == current["hash"]:
@@ -532,13 +586,15 @@ def _install_current(
         if dry_run:
             return {"project": project, "paths": [str(d) for d in dests], "action": action,
                     "version": current["n"], "dry_run": True, "edited": [str(d) for d in edited]}
+        for dest in stale_dests:
+            _restore_interrupted_swap(dest)
         if edited and not force:
             raise ValueError(
                 f"{edited[0]} was edited after Slightly Parallel wrote it. Keep this copy first, or overwrite it."
             )
         for dest in stale_dests:
             if (_marker(dest) or {}).get("skill_id") == kid:
-                shutil.rmtree(dest)
+                _remove_skill_folder(dest)
         for dest, destination_action in zip(dests, actions):
             if destination_action != "unchanged":
                 _write_folder(dest, kid, current)
@@ -593,8 +649,9 @@ def install_fingerprint(store: ViewStore) -> str:
     for entry in _installs(store):
         h.update(f"{entry.get('skill_id')}|{entry.get('project')}|{entry.get('name')}|{entry.get('version')}".encode())
         for dest in _dests(entry.get("path"), str(entry.get("name") or ""), entry.get("project")):
+            actual = _pending_prev(dest) or dest
             try:
-                for p in sorted(dest.rglob("*")):
+                for p in sorted(actual.rglob("*")):
                     st = p.stat()
                     h.update(f"{p}|{st.st_mtime_ns}|{st.st_size}".encode())
             except OSError:
@@ -668,7 +725,7 @@ def uninstall(store: ViewStore, row: dict[str, Any], project: str, *, force: boo
                     f"{edited[0]} was edited after Slightly Parallel wrote it. Keep this copy first, or remove it anyway."
                 )
         for dest, _m in mine:
-            shutil.rmtree(dest)
+            _remove_skill_folder(dest)
             removed.append(str(dest))
         rows[:] = [e for e in rows if e is not entry]
     return removed
