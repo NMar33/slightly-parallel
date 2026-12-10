@@ -2,8 +2,10 @@
 import csv
 import hashlib
 import os
+import shutil
 import sqlite3
 import threading
+from collections.abc import Iterator
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 
@@ -18,6 +20,61 @@ FIELDS = (
 )
 FIELD_LIST = ", ".join(FIELDS)
 INSERT = f"INSERT INTO messages ({FIELD_LIST}) VALUES ({', '.join('?' for _ in FIELDS)})"
+
+
+REGISTRY_WORK_DIR = ".publish-registry"
+
+
+@contextmanager
+def _registry_workspace(root, *, reading):
+    from .hookshared import lock_file
+
+    parent = Path(root).resolve() / REGISTRY_WORK_DIR
+    if parent.resolve() != parent:
+        raise OSError("linked publication workspace")
+    if reading:
+        parent.mkdir(mode=0o700, exist_ok=True)
+    elif not parent.exists():
+        yield None
+        return
+
+    lock = parent / "reader.lock"
+    if lock.resolve() != lock:
+        raise OSError("linked publication lock")
+    # A crashed process releases the OS lock. Startup never waits for a live
+    # reader, and readers serialize only the SQLite portion of the scan.
+    with lock_file(lock, timeout_s=None if reading else 0) as (_, held):
+        if not held:
+            if reading:
+                raise OSError("publication workspace unavailable")
+            yield None
+            return
+        folder = parent / "sp-registry-snapshot"
+        if folder.resolve() != folder:
+            raise OSError("linked publication snapshot")
+        if folder.exists():
+            shutil.rmtree(folder)
+        if not reading:
+            yield None
+            return
+        folder.mkdir(mode=0o700)
+        try:
+            yield folder
+        finally:
+            shutil.rmtree(folder)
+
+
+@contextmanager
+def registry_snapshot(root: Path) -> Iterator[Path]:
+    with _registry_workspace(root, reading=True) as folder:
+        if folder is None:
+            raise OSError("publication workspace unavailable")
+        yield folder
+
+
+def clean_registry_snapshot(root):
+    with _registry_workspace(root, reading=False):
+        pass
 
 
 class LedgerDamaged(csv.Error):

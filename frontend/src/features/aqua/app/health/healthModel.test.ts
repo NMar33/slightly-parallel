@@ -10,8 +10,8 @@ vi.mock('../../../../lib/uiPrefs', () => ({
 import { postJson } from '../../../../lib/getJson'
 import { persistPref } from '../../../../lib/uiPrefs'
 import {
-  DAY_KEY, HEALTH_DEFAULT, aheadOf, SETTINGS_KEY, adoptServerBreak, breakNow, cleanSettings, didIt, dueOf, finishBreak, flushDay, freshDay,
-  getHealth, later, laterDay, leftOf, readDay, resetHealthStore, setHealthSettings, startBreak, startPomo, step, tick, zoneOf, type Day,
+  DAY_KEY, HEALTH_DEFAULT, SETTINGS_KEY, adoptServerBreak, breakNow, cleanSettings, didIt, dueOf, finishBreak, flushDay, freshDay,
+  getHealth, later, laterDay, readDay, resetHealthStore, setHealthSettings, startBreak, step, tick, zoneOf, type Day,
 } from './healthModel'
 
 const MIN = 60_000
@@ -88,24 +88,6 @@ describe('zones and thresholds', () => {
     const now = d.at
     const due = dueOf({ ...d, rem: { r1: { next: 999, count: 0, paused: false }, r2: { next: 999, count: 0, paused: false } } }, S, now)
     expect(due).toMatchObject({ kind: 'yellow', act: 'stretch' })
-  })
-})
-
-describe('what the counter reaches next', () => {
-  const quiet = { ...S, reminders: [] }
-  it('says the next zone, how far into red, and nothing when off or on a break', () => {
-    const at = (run: number, over: Partial<Day> = {}) => ({ ...freshDay(T0), run, ...over })
-    expect(aheadOf(at(30), quiet)).toEqual({ kind: 'yellow', min: S.yellow - 30 })
-    expect(aheadOf(at(S.yellow + 5), quiet)).toEqual({ kind: 'red', min: S.red - S.yellow - 5 })
-    expect(aheadOf(at(S.red + 7), quiet)).toEqual({ kind: 'over', min: 7 })
-    expect(aheadOf(at(10), { ...quiet, on: false })).toBeNull()
-    expect(aheadOf(at(10, { away: T0 }), quiet)).toBeNull()
-  })
-
-  it('names a reminder that comes before the next zone', () => {
-    const s = { ...S, reminders: [{ id: 'w', act: 'water' as const, every: 20, times: 3, pause: 60, on: true }] }
-    expect(aheadOf({ ...freshDay(T0), run: 5, wk: 5 }, s)).toEqual({ kind: 'remind', act: 'water', min: 15 })
-    expect(aheadOf({ ...freshDay(T0), run: S.yellow - 2, wk: 5 }, s)).toEqual({ kind: 'yellow', min: 2 })
   })
 })
 
@@ -274,25 +256,5 @@ describe('today survives a reload', () => {
   it('a damaged day reads as a fresh one', () => {
     localStorage.setItem(DAY_KEY, '[]')
     expect(readDay(T0)).toEqual(freshDay(T0))
-  })
-})
-
-describe('the title row\'s pomodoro and countdowns (tk_79327ab4)', () => {
-  beforeEach(() => { localStorage.clear(); clockNow = T0; resetHealthStore(() => clockNow) })
-
-  it('starting the pomodoro switches it on and starts its work interval now', () => {
-    for (let m = 0; m <= 10; m += 1) { clockNow = T0 + m * MIN; tick(clockNow) }
-    expect(getHealth().d.pomo).toBeGreaterThan(9)
-    startPomo()
-    expect(getHealth().s.pomo.on).toBe(true)
-    expect(getHealth().d.pomo).toBe(0)
-  })
-
-  it('writes what is left in minutes and seconds, hours when long', () => {
-    expect(leftOf(0)).toBe('0:00')
-    expect(leftOf(-5000)).toBe('0:00')
-    expect(leftOf(59_001)).toBe('1:00')
-    expect(leftOf(754_000)).toBe('12:34')
-    expect(leftOf(3_754_000)).toBe('1:02:34')
   })
 })

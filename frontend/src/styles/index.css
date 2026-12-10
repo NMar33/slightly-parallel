@@ -27,11 +27,6 @@ body {
   border-radius: var(--radius-input);
 }
 
-/* Keep the keyboard ring visible in the error colour, including dashboard skins. */
-:root :focus-visible[aria-invalid="true"] {
-  outline-color: var(--status-red);
-}
-
 /* Scrollbars — quiet, theme-aware. */
 ::-webkit-scrollbar {
   width: 10px;
@@ -67,14 +62,4 @@ body {
 }
 .chat-size h5 {
   font-size: 1.05em;
-}
-
-/* Small mono capitals (LABEL, a chart's title, the month's weekdays) read in
-   sentence case in the sans font: on the dashboard's pages in its aqua style,
-   and in the terminal window's detail panels, which draw those pages' parts. */
-[data-dashboard-style=aqua] :is(#main,[role=dialog]) :is(label,.uppercase.font-mono),
-[data-detail-body] :is(label,.uppercase.font-mono) {
-  font-family: var(--font-sans);
-  text-transform: none;
-  letter-spacing: normal;
 }

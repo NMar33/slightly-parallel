@@ -73,6 +73,8 @@ desktop/e2e/bench/out/
 # against the current product if the drafts are ever finished.
 /articles/
 
+/.worktrees/
+
 # Untracked scratch that has no place in a clone
 *.orig
 *.rej

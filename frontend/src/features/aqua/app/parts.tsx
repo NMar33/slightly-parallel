@@ -6,15 +6,12 @@ import { PingMark, usePingDescription } from './PingMark'
  * maps them onto Slightly Parallel's own tokens).
  */
 
-import { useCallback, useContext, useId, useLayoutEffect, useRef, useState, type FocusEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import { Check, ExternalLink, Moon, RotateCcw, Server, SquareTerminal, Sun, X } from 'lucide-react'
 
-import { usePopover } from '../../../hooks/usePopover'
 import { useSnapshot, type RestoreProgress, type RestoreResult, type RestoreRow, type ServiceStatus } from './api'
 import { roleOf, shownOf, type AquaSession, type Group, type Shown, type Workspace } from './model'
 import { t, tn } from '../../../i18n/scope/aqua'
-import { cardHeight, cardShift, TitleRowRefocus, useOneTitleCard } from './titleCard'
-import { detailHoldsTitleRow } from './detail/detailStore'
 
 export const lane = (n: number) => `var(--lane-${Math.min(8, Math.max(1, n || 1))})`
 
@@ -43,180 +40,28 @@ export function RoleIcon({ s }: { s: AquaSession }) {
   return null
 }
 
-type DataAttributes = { [key: `data-${string}`]: string | boolean | undefined }
-
-/** One part of a StackBar: its share of the whole and its colour. */
-export interface StackPart { key: string; value: number; color: string }
-
-/**
- * A stacked bar: each part's width is its share of the sum, on the hover
- * ground. The size comes from `className`; parts of zero are left out.
- */
-export function StackBar({ label, parts, className = '' }: { label: string; parts: readonly StackPart[]; className?: string }) {
-  return (
-    <span role="img" aria-label={label} className={`flex rounded-full overflow-hidden ${className}`} style={{ background: 'var(--aq-hover)' }}>
-      {parts.map((p) => p.value > 0 && <span key={p.key} style={{ flex: p.value, background: p.color }} />)}
-    </span>
-  )
-}
-
-/** A title-row control drawn as a small square, as the resource meter's. */
-export const TITLE_SQUARE = 'inline-flex h-[24px] items-center rounded-input border border-border-subtle px-3 hover:bg-hover'
-
-/**
- * A title-row square's two lines (the clock, the time square): a value on
- * top, a small line under it. The small line goes first when room or the
- * row's height runs short (aqua.css, `data-square-small`).
- */
-export function SquareLines({ top, small }: { top: ReactNode; small?: ReactNode }) {
-  return <>
-    <span data-square-top className="inline-flex items-center font-mono tabular-nums text-10 !leading-[1] whitespace-nowrap">{top}</span>
-    {/* words in a truncating span, so a long line ends in «…» (a flex line itself cannot) */}
-    {small !== undefined && <span data-square-small className="inline-flex items-center gap-2 text-[9px] leading-[10px] text-tertiary whitespace-nowrap">
-      {typeof small === 'string' ? <span className="truncate min-w-0">{small}</span> : small}
-    </span>}
-  </>
-}
-
-/**
- * A title-row card's open state, on the app's popover (hooks/usePopover):
- * a click pins it open, and with `onHover` the pointer or the focus opens
- * it too. Escape closes it and gives the focus back to its control
- * (`data-title-control`); a click outside closes it and, when the focus was
- * in it and the click focused nothing, gives the keyboard back to the
- * terminal. One card of the title row is open at a time (titleCard), and
- * none opens by hover or focus while a detail panel is open under the row.
- */
-function useTitlePopover(onHover: boolean) {
-  const id = useId()
-  const refocus = useContext(TitleRowRefocus)
-  const pinned = useRef(false)
-  // Focus given back by Escape is not a reason to open again.
-  const returning = useRef(false)
-  const { open, setOpen, rootRef } = usePopover<HTMLSpanElement>({
-    // Escape is caught for every title-row card in one place (titleCard), whatever has the focus.
-    escape: false,
-    onClose: (_how, hadFocus) => {
-      pinned.current = false
-      if (hadFocus) setTimeout(() => { if (document.activeElement === document.body) refocus() }, 0)
-    },
-  })
-  const close = useCallback(() => { pinned.current = false; setOpen(false) }, [setOpen])
-  const escape = () => {
-    const hadFocus = !!rootRef.current?.contains(document.activeElement)
-    close()
-    if (!hadFocus) return
-    returning.current = true
-    rootRef.current?.querySelector<HTMLElement>('[data-title-control]')?.focus()
-    returning.current = false
-  }
-  useOneTitleCard(id, open, close, escape)
-  const focusInside = () => !!rootRef.current?.contains(document.activeElement)
-  const wrap = {
-    ref: rootRef,
-    onMouseEnter: () => { if (onHover && !detailHoldsTitleRow()) setOpen(true) },
-    onMouseLeave: () => { if (onHover && !pinned.current && !focusInside()) setOpen(false) },
-    onFocus: () => { if (onHover && !returning.current && !detailHoldsTitleRow()) setOpen(true) },
-    onBlur: (event: FocusEvent<HTMLElement>) => {
-      if (!event.currentTarget.contains(event.relatedTarget as Node | null) && !pinned.current) close()
-    },
-  }
-  const toggle = () => {
-    if (open && pinned.current) close()
-    else { pinned.current = true; setOpen(true) }
-  }
-  return { open, wrap, toggle, close, rootRef }
-}
-
-/**
- * A title-row control and its card: the one idiom for the cards of the
- * title row (resources, Services, the clock, the total). `control` draws the
- * control — mark it `data-title-control`, it gets the focus back on Escape;
- * `children` draws the card while it is open, under the control, on the
- * control's side (`align`). `hover` opens it under the pointer and on focus
- * too; without it, a click opens it. With `onActivate` the click is not
- * the card's: the card closes and `onActivate` runs with the control (a
- * square that opens its detail panel). Menus of items use Float instead.
- */
-export function TitlePopover({ label, hover = false, align = 'left', wide = false, className = '', control, onActivate, children, ...data }: {
-  label: string; hover?: boolean; align?: 'left' | 'right'; wide?: boolean; className?: string
-  control: (open: boolean, toggle: () => void) => ReactNode; onActivate?: (control: HTMLElement | null) => void; children: () => ReactNode
-} & DataAttributes) {
-  const { open, wrap, toggle, close, rootRef } = useTitlePopover(hover)
-  const activate = onActivate ? () => {
-    close()
-    onActivate(rootRef.current?.querySelector<HTMLElement>('[data-title-control]') ?? null)
-  } : toggle
-  // Inside the window, also a small one: the card moves in from a side it
-  // would cross, and one taller than the room under the row scrolls.
-  const cardRef = useRef<HTMLDivElement>(null)
-  const [fit, setFit] = useState<{ shift: number; height?: number }>({ shift: 0 })
-  useLayoutEffect(() => {
-    if (!open) { setFit({ shift: 0 }); return }
-    const place = () => {
-      const card = cardRef.current
-      if (!card) return
-      const box = card.getBoundingClientRect()
-      const left = box.left - (Number(card.dataset.shift) || 0)
-      const view = document.documentElement
-      setFit({ shift: cardShift(left, box.width, view.clientWidth), height: cardHeight(box.top, view.clientHeight) })
-    }
-    place()
-    window.addEventListener('resize', place)
-    return () => window.removeEventListener('resize', place)
-  }, [open])
-  const { shift, height } = fit
-  return (
-    <span data-nodrag className={`relative inline-flex ${className}`} {...data} {...wrap}>
-      {control(open, activate)}
-      {open && (
-        <div ref={cardRef} role="group" aria-label={label} data-nodrag data-title-card data-shift={shift || undefined}
-          style={{ transform: shift ? `translateX(${shift}px)` : undefined, maxHeight: height }} onDoubleClick={(event) => event.stopPropagation()}
-          onWheel={hover ? (event) => {
-            // A card that opened under the pointer covers the terminal: the wheel there closes it and
-            // goes on to the terminal underneath, its first step by the same path as the next ones.
-            // A card taller than the window scrolls itself.
-            if (!event.deltaY || event.ctrlKey || event.shiftKey) return
-            if (event.currentTarget.scrollHeight > event.currentTarget.clientHeight) return
-            const terminal = document.elementsFromPoint(event.clientX, event.clientY).find((element) => element.closest('.aqua-screen .xterm'))
-            if (!terminal) return
-            event.stopPropagation()
-            close()
-            terminal.dispatchEvent(new WheelEvent('wheel', event.nativeEvent))
-          } : undefined}
-          className={`absolute top-full ${align === 'left' ? 'left-0' : 'right-0'} z-[60] m-0 grid overflow-y-auto ${wide ? 'w-[280px]' : 'w-[190px]'} gap-4 rounded-input border border-border-default bg-base p-8 text-11 text-primary shadow-md`}>
-          {children()}
-        </div>
-      )}
-    </span>
-  )
-}
-
-/** Arrow keys walk a menu's items, as in any menu (Float, the clock card's zone rows). */
-export function walkItems(e: ReactKeyboardEvent<HTMLElement>) {
-  if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
-  const items = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"],[role="menuitemradio"],[role="option"]')]
-  const i = items.indexOf(document.activeElement as HTMLElement)
-  const next = items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]
-  next?.focus()
-  e.preventDefault()
-}
-
 /** A floating menu's frame: one shadow, the app's surface. */
 export function Float({ label, children, className = '', style }: { label: string; children: ReactNode; className?: string; style?: React.CSSProperties }) {
   return (
     <div role="menu" aria-label={label} className={`absolute z-[40] rounded-[10px] p-6 flex flex-col aq-fade ${className}`}
       style={{ background: 'var(--bg-base)', border: '1px solid var(--border-default)', boxShadow: 'var(--shadow-lg)', ...style }}
-      onKeyDown={walkItems}>
+      onKeyDown={(e) => {
+        // Arrow keys walk the items, as in any menu.
+        if (e.key !== 'ArrowDown' && e.key !== 'ArrowUp') return
+        const items = [...e.currentTarget.querySelectorAll<HTMLElement>('[role="menuitem"],[role="menuitemradio"]')]
+        const i = items.indexOf(document.activeElement as HTMLElement)
+        const next = items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length]
+        next?.focus()
+        e.preventDefault()
+      }}>
       {children}
     </div>
   )
 }
 
-/** A menu's row; `role="option"` when the menu is a combobox's popup (a filter field's list). */
-export function Item({ onClick, children, quiet = false, autoFocus, role = 'menuitem' }: { onClick: () => void; children: ReactNode; quiet?: boolean; autoFocus?: boolean; role?: 'menuitem' | 'option' }) {
+export function Item({ onClick, children, quiet = false, autoFocus }: { onClick: () => void; children: ReactNode; quiet?: boolean; autoFocus?: boolean }) {
   return (
-    <button type="button" role={role} aria-selected={role === 'option' ? false : undefined} autoFocus={autoFocus} data-nodrag className={`aq-row px-8 h-[26px] text-12 ${quiet ? 'aq-ink3' : ''}`} onClick={onClick}>
+    <button type="button" role="menuitem" autoFocus={autoFocus} data-nodrag className={`aq-row px-8 h-[26px] text-12 ${quiet ? 'aq-ink3' : ''}`} onClick={onClick}>
       {children}
     </button>
   )
@@ -336,20 +181,30 @@ function ServiceList({ services }: { services: ServiceStatus[] }) {
 const serviceCardClass = 'absolute right-16 top-[76px] z-[45] w-[440px] max-w-[calc(100%-32px)] rounded-[12px] p-12 flex flex-col gap-8 aq-fade'
 const serviceCardStyle = { background: 'var(--bg-base)', border: '1px solid var(--border-default)', boxShadow: 'var(--shadow-lg)' }
 
-/** The Services button of the title row and its card. */
-export function ServicesMenu({ services }: { services: ServiceStatus[] }) {
+export function ServicesButton({ services, open, onToggle }: {
+  services: ServiceStatus[]; open: boolean; onToggle: () => void
+}) {
   const down = services.filter((service) => service.state === 'down').length
   return (
-    <TitlePopover label={t('Services')} wide data-services-menu control={(open, toggle) => (
-      <button type="button" data-nodrag data-title-control data-title-action data-services-switch className="aq-btn line shrink-0"
-        aria-label={t('Services')} aria-expanded={open} title={t('Services')}
-        aria-description={down ? t('{n} down', { n: down }) : undefined} onClick={toggle}>
-        <Server size={13} />
-        {down > 0 && <span data-title-action-label className="text-11 font-semibold" style={{ color: 'var(--status-amber)' }}>{down}</span>}
-      </button>
-    )}>
-      {() => <><b>{t('Services')}</b><ServiceList services={services} /></>}
-    </TitlePopover>
+    <button type="button" data-nodrag data-title-action data-services-switch className="aq-btn line shrink-0"
+      aria-label={t('Services')} aria-expanded={open} title={t('Services')}
+      aria-description={down ? t('{n} down', { n: down }) : undefined} onClick={onToggle}>
+      <Server size={13} />
+      {down > 0 && <span data-title-action-label className="text-11 font-semibold" style={{ color: 'var(--status-amber)' }}>{down}</span>}
+    </button>
+  )
+}
+
+export function ServicesCard({ services, onClose }: { services: ServiceStatus[]; onClose: () => void }) {
+  return (
+    <section aria-label={t('Services')} className={serviceCardClass} style={serviceCardStyle}>
+      <div className="flex items-center gap-8">
+        <Server size={15} aria-hidden />
+        <h2 className="m-0 text-13">{t('Services')}</h2>
+        <button type="button" className="aq-btn icon ml-auto" aria-label={t('Close')} onClick={onClose}><X size={12} /></button>
+      </div>
+      <ServiceList services={services} />
+    </section>
   )
 }
 

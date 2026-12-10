@@ -14,7 +14,7 @@ describe('isSyncable — what reaches the server', () => {
     for (const k of [
       'sp-note-draft:tk_x', 'sp-note-edit:nt_x',
       'sp-task-draft:slightly-parallel', 'sp-doc-block-draft:dc_x',
-      'pdr.sidebar', 'sp-term-health-day', 'sp-term-health-pending:sample',
+      'pdr.sidebar', 'sp-term-health-day',
       'sp-aqua-active', 'sp-aqua-workspace', 'sp-aqua-ws-tabs', 'sp-aqua-window-side',
     ]) expect(isSyncable(k), k).toBe(false)
   })

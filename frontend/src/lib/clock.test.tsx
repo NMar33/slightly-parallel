@@ -1,7 +1,7 @@
 import { act, renderHook } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { dayStartOf, useDayStart, useMinute, useNow } from './clock'
+import { dayStartOf, useDayStart } from './clock'
 
 afterEach(() => { vi.useRealTimers() })
 
@@ -30,37 +30,5 @@ describe('useDayStart', () => {
     const settled = renders
     act(() => { vi.advanceTimersByTime(10 * 60_000) })
     expect(renders).toBe(settled)
-  })
-})
-
-describe('useMinute', () => {
-  it('turns over at the turn of each minute and not between', () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date(2026, 11, 6, 21, 30, 40))
-    const { result } = renderHook(() => useMinute())
-    const first = result.current
-    act(() => { vi.advanceTimersByTime(19_000) })
-    expect(result.current).toBe(first)
-    act(() => { vi.advanceTimersByTime(1_000) })
-    expect(new Date(result.current).getMinutes()).toBe(31)
-    act(() => { vi.advanceTimersByTime(60_000) })
-    expect(new Date(result.current).getMinutes()).toBe(32)
-  })
-})
-
-describe('useNow', () => {
-  it('reads the time every interval, none while paused, and once again on resuming', () => {
-    vi.useFakeTimers()
-    vi.setSystemTime(new Date(2026, 9, 12, 12, 0))
-    const { result, rerender } = renderHook(({ paused }) => useNow(10_000, paused), { initialProps: { paused: false } })
-    const start = result.current
-    act(() => { vi.advanceTimersByTime(10_000) })
-    expect(result.current).toBe(start + 10_000)
-    rerender({ paused: true })
-    act(() => { vi.advanceTimersByTime(60_000) })
-    expect(result.current).toBe(start + 10_000)
-    expect(vi.getTimerCount()).toBe(0)
-    rerender({ paused: false })
-    expect(result.current).toBe(start + 70_000)
   })
 })

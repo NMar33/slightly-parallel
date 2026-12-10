@@ -9,7 +9,7 @@ import { useEffect } from 'react'
 
 import { getJson } from '../../../../lib/getJson'
 import { useTimeAuto } from '../../../../lib/timer'
-import { SETTINGS_KEY, adoptServerBreak, flushDay, nowMs, reloadSettings, setProject, startHealthHistory, tick, useHealth } from './healthModel'
+import { SETTINGS_KEY, adoptServerBreak, flushDay, nowMs, reloadSettings, setProject, tick, useHealth } from './healthModel'
 
 /** A step this often with no input: the label moves by whole minutes, so nothing redraws in between. */
 export const STEP_MS = 15_000
@@ -21,8 +21,6 @@ export function useHealthRuntime(project: string) {
   const auto = useTimeAuto()
 
   useEffect(() => { setProject(project) }, [project])
-
-  useEffect(() => on ? startHealthHistory() : undefined, [on])
 
   // The window's own input: keys, clicks, the wheel, pastes, the pointer moving (once a second at most).
   useEffect(() => {

@@ -20,7 +20,11 @@
   border-bottom: 1px solid var(--border-default);
 }
 
-/* Its small mono capitals in sentence case: styles/index.css, shared with the terminal window's detail panels. */
+[data-dashboard-style=aqua] :is(#main,[role=dialog]) :is(label,.uppercase.font-mono) {
+  font-family: var(--font-sans);
+  text-transform: none;
+  letter-spacing: normal;
+}
 
 [data-dashboard-style=aqua] [data-ui-button] {
   font-family: var(--font-sans);

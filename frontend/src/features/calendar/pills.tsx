@@ -3,7 +3,7 @@
  * entry (by its kind), a milestone — the drag that moves them, the
  * project's dot, and the density bars of the work under a day.
  */
-import type { CSSProperties, DragEvent, ReactNode } from 'react'
+import type { DragEvent } from 'react'
 import { Flag } from 'lucide-react'
 
 import { projectColor } from '../../utils/projectColor'
@@ -81,36 +81,12 @@ export function ProjectDot({ code, className = '' }: { code: string; className?:
   return <span role="img" aria-label={code} title={code} className={`inline-block w-6 h-6 rounded-pill shrink-0 ${className}`} style={{ backgroundColor: color, boxShadow: `0 0 4px ${color}` }} />
 }
 
-/**
- * A pill's frame: a button when it opens something; without `onClick`,
- * the same line as plain text (no focus stop, no hover, no drag), so a
- * read-only host shows nothing that looks clickable and is not.
- */
-function PillFrame({ onClick, draggable, onDragStart, title, className, style, children }: {
-  onClick?: () => void; draggable?: boolean; onDragStart?: (e: DragEvent) => void
-  title: string; className: string; style: CSSProperties; children: ReactNode
-}) {
-  if (!onClick) return <div title={title} className={className.replace('hover:bg-hover ', '')} style={style}>{children}</div>
-  return (
-    <button
-      type="button"
-      draggable={draggable}
-      onDragStart={onDragStart}
-      onClick={onClick}
-      title={title}
-      className={className}
-      style={style}
-    >
-      {children}
-    </button>
-  )
-}
-
 function TaskPill({ task, why, onClick, dense = false, showWhy = false, showProject = false }: { task: CalTask; why: Why; onClick?: () => void; dense?: boolean; showWhy?: boolean; showProject?: boolean }) {
   const color = LAYER_COLOR[why]
   const done = isDone(task)
   return (
-    <PillFrame
+    <button
+      type="button"
       draggable
       onDragStart={(e) => dragTask(e, task.id)}
       onClick={onClick}
@@ -122,7 +98,7 @@ function TaskPill({ task, why, onClick, dense = false, showWhy = false, showProj
       {showProject && task.project && <ProjectDot code={task.project} />}
       <span className={`truncate ${done ? 'line-through' : ''}`}>{task.title}</span>
       {showWhy && <span className="ml-auto text-10 font-mono text-tertiary shrink-0">{WHY_WORD[why]}</span>}
-    </PillFrame>
+    </button>
   )
 }
 
@@ -130,7 +106,8 @@ function EntryPill({ entry, onClick, dense = false, showProject = false }: { ent
   const color = KIND_COLOR[entry.kind] ?? KIND_COLOR.note
   const off = entry.status !== 'open'
   return (
-    <PillFrame
+    <button
+      type="button"
       draggable={entry.source === 'calendar'}
       onDragStart={(e) => dragEntry(e, entry.id)}
       onClick={onClick}
@@ -142,14 +119,15 @@ function EntryPill({ entry, onClick, dense = false, showProject = false }: { ent
       {showProject && entry.project && <ProjectDot code={entry.project} />}
       {entry.time && <span className="font-mono text-tertiary shrink-0 tabular">{entry.time}</span>}
       <span className={`truncate ${off ? 'line-through' : ''}`}>{entry.title}</span>
-    </PillFrame>
+    </button>
   )
 }
 
 function MilestonePill({ milestone, onClick, dense = false, showProject = false }: { milestone: Milestone; onClick?: () => void; dense?: boolean; showProject?: boolean }) {
   const reached = milestone.status === 'reached'
   return (
-    <PillFrame
+    <button
+      type="button"
       onClick={onClick}
       title={t('milestone · {title} · {done_n}/{tasks_n} tasks done{v}', { title: milestone.title, done_n: milestone.done_n, tasks_n: milestone.tasks_n, v: milestone.outcome ? ` · ${milestone.outcome}` : '' })}
       className={`w-full min-w-0 flex items-center gap-4 rounded-input text-left font-medium hover:bg-hover ${dense ? 'h-20 px-4 text-10' : 'h-24 px-6 text-11'} ${reached ? 'text-status-green' : 'text-primary'}`}
@@ -159,7 +137,7 @@ function MilestonePill({ milestone, onClick, dense = false, showProject = false 
       {showProject && milestone.project && <ProjectDot code={milestone.project} />}
       <span className="truncate">{milestone.title}</span>
       {milestone.tasks_n > 0 && <span className="ml-auto font-mono text-tertiary tabular shrink-0">{milestone.done_n}/{milestone.tasks_n}</span>}
-    </PillFrame>
+    </button>
   )
 }
 
@@ -174,8 +152,7 @@ export function ItemPill({ item, dense, onTask, onEntry, onMilestone, showWhy, s
   onEntry?: (e: CalEntry) => void
   onMilestone?: (m: Milestone) => void
 }) {
-  // A kind the host gives no handler for is drawn as text, not as a button that does nothing.
-  if (item.kind === 'task') return <TaskPill task={item.task} why={item.why} dense={dense} showWhy={showWhy} showProject={showProject} onClick={onTask && (() => onTask(item.task))} />
-  if (item.kind === 'entry') return <EntryPill entry={item.entry} dense={dense} showProject={showProject} onClick={onEntry && (() => onEntry(item.entry))} />
-  return <MilestonePill milestone={item.milestone} dense={dense} showProject={showProject} onClick={onMilestone && (() => onMilestone(item.milestone))} />
+  if (item.kind === 'task') return <TaskPill task={item.task} why={item.why} dense={dense} showWhy={showWhy} showProject={showProject} onClick={() => onTask?.(item.task)} />
+  if (item.kind === 'entry') return <EntryPill entry={item.entry} dense={dense} showProject={showProject} onClick={() => onEntry?.(item.entry)} />
+  return <MilestonePill milestone={item.milestone} dense={dense} showProject={showProject} onClick={() => onMilestone?.(item.milestone)} />
 }

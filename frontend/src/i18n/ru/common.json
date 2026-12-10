@@ -1,9 +1,4 @@
 {
-  "Fill in this field.": "Заполните это поле.",
-  "Enter a valid value.": "Проверьте введённое значение.",
-  "Enter {min} or more.": "Введите значение не меньше {min}.",
-  "Enter {max} or less.": "Введите значение не больше {max}.",
-  "Use increments of {step}.": "Допустимый шаг — {step}.",
   "Keep-alive": "Поддержание контекста",
   "Off": "Выкл.",
   "Language": "Язык",

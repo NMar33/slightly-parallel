@@ -1564,14 +1564,7 @@ Every backup endpoint requires the operator’s authenticated page.
 ### Calendar, milestones and time
 
 - `GET /api/calendar?project=&from=&to=` — everything dated on a project for
-  a range of days, inclusive. `project` is one code, a comma list or `all`.
-  Answers: `project`, `projects`, `from`, `to`, `today`, `days`, `tasks`,
-  `entries`, `milestones`, `sprints`, `sessions`. Each day in `days` holds
-  its counts and `hours_min`, the minutes logged; `hours_by_project` splits
-  them by project code (`{code: minutes}`, only codes with time, summing to
-  `hours_min` exactly). Each task carries its ISO dates (`created`, `due`,
-  `planned`, `resurface`, `done`) and `resurface_every_days`: the days it
-  comes back after once done, `null` when it does not repeat.
+  a range of days, inclusive.
 - `GET /api/calendar/entries?project=` — the operator's own dates.
 - `POST /api/calendar/entries` — body: `project`, `kind`, `date`, `title`,
   `time?`, `end_date?`, `end_time?`, `body?`, `actor?`. Answers: `entry`.
@@ -1604,11 +1597,6 @@ Every backup endpoint requires the operator’s authenticated page.
 - `GET /api/time/running` — every open timer, across all projects.
 - `GET /api/time/summary?project=&task_id=` — attributed minutes for today,
   the last seven days, and per block; `task_id` narrows it to one task.
-  `per_project_min` gives `{today, week}` for each project with time in the
-  last seven days, by the same rule as `today_min` and `week_min` (today by
-  the row's date, the week by its start, today always inside the week), and
-  rounded so that the projects add up to those two totals exactly.
-  `agent_work=true` adds `today_agent_min`.
 - `GET /api/time/auto` — the smart timer: idle seconds and where they are read
   from (`idle_source`), the away settings, each project's mode
   (`remind`/`auto`/`manual`), the auto spans counting now, the away notices,
@@ -1632,75 +1620,6 @@ Every backup endpoint requires the operator’s authenticated page.
   note stays with the break. Either again changes nothing. Kept in
   `timer/break.json`, so a restart keeps a break under way. The terminal
   window's «Перерыв» / «Готово» send it.
-- `GET /api/time/sport?day=YYYY-MM-DD` — exercise definitions, settings, today's entries (newest first),
-  last entry per exercise, last exercise, and activity units by calendar date for seven days (`units_by_day`)
-  and 28 days (`units_history`). Both include days with zero activity.
-  The default day is the server's local date. Per-exercise statistics give today, seven days,
-  best single set and best day through this date, in repetitions, seconds or kilometres.
-  Repetition exercises also give `volume_today` and `volume_week` (sum of reps × known total kg), and
-  `best_load` (heaviest known kg, then most reps at that load). They are null if no relevant load was known.
-  Set `progress=true` for a per-exercise `progress` map. Each row contains eight calendar weeks (Monday start,
-  current week through the requested date), the best set on each recorded day in that window and a flag
-  for days that strictly beat a preceding all-time best. It gives the all-time best now, the all-time best
-  as of one calendar month earlier, the last record date and consecutive exercise days through today or yesterday.
-  The weekly change compares the latest two weeks; absent data or a zero baseline gives null.
-  The latest entry selects the comparable measure. Unweighted sets use reps, holds use seconds, and weighted
-  sets use estimated one-rep max in kg (load × (1 + reps / 30)). Known total body plus extra, extra alone
-  and external weight use separate series. Weekly volume is reps, hold seconds, known kg × reps, or run km.
-  For a run the weekly measure is total km and its pace is total minutes / total km. The daily best is longest run distance.
-- `POST /api/time/sport/exercises` creates an exercise (an optional `request_id` makes retries idempotent). `POST /api/time/sport/exercises/{id}`
-  replaces its definition. Fields are `name`, `group`, `input_kind` (reps, duration, distance_time),
-  `weight_kind` (bodyweight, weight_only, none), `rate` (units per rep, minute or km),
-  optional `hidden` and `daily_goal` (reps, seconds or km). Recorded sets retain their units and weight.
-- `POST /api/time/sport/settings` updates optional `body_weight` (kg) and/or `daily_goal` (activity units).
-  A null clears that setting. Body weight is optional. A logged set keeps the body weight known at entry time.
-- `POST /api/time/sport/entries` takes `exercise` (id), `values` (e.g. `"10, 10, 10"`, `"1:00, 0:45"`,
-  or minutes for a run), `weight` (optional extra kg for bodyweight, required kg for weight_only), and `km` for a run.
-  Weight never changes activity units. Older `bodyweight_plus` exercises and sets are read as `bodyweight`
-  and retain their recorded weights. The next write saves the canonical name.
-  A repeated `request_id` returns the previously recorded group. `DELETE /api/time/sport/entries/{id}`
-  removes a group. The journal is kept in `timer/sport-log.json`.
-- `GET /api/time/health-days?days=28` returns `{days: [...]}` with up to the
-  latest 1–366 recorded local dates in ascending order. Missing dates have
-  no observations. The terminal starts reporting with this version.
-- `POST /api/time/health-days` accepts one local ISO `date`, whole nonnegative
-  `green_min`, `yellow_min`, `red_min`, `longest_min`, `stretch_min` (total observed stretch minutes),
-  `stretches`, `breaks`,
-  `break_min`, `actions` (counts keyed by stretch, water, eat, far or walk),
-  and optional `action_events` (unique event ID lists keyed by the same
-  health actions for post-upgrade discrete marks, where each action's count
-  is at least its `action_events` length and any excess represents pre-upgrade
-  un-ID'd baseline marks).
-  A stretch crossing midnight contributes its minutes to each day. Breaks
-  are recorded on completion. Windows sending `breaks_version: 2` count
-  breaks of up to three hours within a single local date. Longer or
-  overnight absences still reset the work stretch. The first version-2
-  report for a day replaces its old break counters. Later writes merge
-  by maximum within the same version. Older windows cannot restore the
-  unfiltered counts. The dashboard shows pending legacy break totals as
-  unknown until a window reports the filtered day. The terminal sends changed counters every
-  five minutes and on break, action and day-rollover transitions. Under the timer
-  lock, the server merges continuous counters and any un-ID'd legacy action baselines
-  by maximum, adds the union of discrete `action_events` across windows (so
-  upgrading a window without new actions leaves its count unchanged while
-  independent post-upgrade marks across windows add up and retries stay idempotent),
-  and atomically writes `timer/health-days.json`. The response is the merged day
-  without internal event IDs.
-- `GET /api/time/reminders` — the terminal window's title-row timer and
-  alarm: `timer` (`end` in ms since the epoch or null, `min`, `label`) and
-  `alarm` (`at` HH:MM, `on`, `next` in ms, `label`). They only remind; they
-  never touch work time. Which mode the title row shows and the call's
-  sound are window preferences, not kept here.
-- `POST /api/time/reminders` — a partial change of `timer` and `alarm`,
-  with `seen` (`{timer: end, alarm: next}`, the moments the window saw):
-  while they are still so the change is applied, else nothing changes;
-  `applied` says which, beside the state as it now is. So an answer from a
-  window that missed another's «OK» cannot start a stopped timer again. A
-  wrong value or another field is refused whole (422). Kept in
-  `timer/reminders.json` (not `modes.json`, the projects' timer modes),
-  read and written like `break.json` (a file that cannot be read answers
-  409 and is never overwritten), so a running timer or alarm survives a
-  restart; the window works out what is left from the stored moments.
 - The entries themselves are the `time-entries` lens (see **Entries**).
 
 ### Cores
@@ -2215,27 +2134,6 @@ Every route refuses a foreign `Origin` or a cross-site request.
   RSS in bytes (total, available and used RAM with totals by agent kind),
   plus the live sessions with last attach, activity index, and RSS. An
   unreadable host memory sample leaves total and available RAM null.
-- `GET /api/terminal/usage` — memory and CPU per live terminal (asleep and
-  ended ones are not listed), heaviest memory first. Each of `sessions` has
-  `id`, `label`, `project`, `agent_id` ("" for a tab that is no agent's),
-  `role`, `state` (as `/api/terminal/sessions` names it), `memory_bytes`,
-  `cpu_pct` and `procs_n`. `memory_bytes` is the RSS of the terminal's process
-  tree read now, the same number `/api/terminal/limit` gives (null when no
-  process of it could be read). `cpu_pct` is the tree's CPU as a percent of
-  the whole machine from the system monitor's last process scan (every 30 s
-  by default): this route reads no CPU itself. It is null for every row while
-  the monitor is off (always on a sandbox server), stopped, or has not
-  finished its second scan, and for a terminal none of whose processes that
-  scan saw (one opened since): unknown, not 0. A process started after the
-  scan adds nothing; one ended since is in no tree. `procs_n` counts the tree's processes now.
-  A terminal started from inside another one is its own tree, never counted
-  in both. `measured_at` is when the memory was read, `cpu_measured_at` the
-  scan's time (null without CPU), and `server` is the server's own
-  `{self_rss, self_cpu, measured_at}` from the monitor's last sample, or null.
-  Unix seconds throughout. The tree starts from the tmux pane's shell, or from
-  the pid this server holds for a plain terminal (Windows, or no tmux).
-  Operator pages only, `Cache-Control: no-store`; nothing is written and no
-  tmux command changes anything.
 - `GET /api/terminal/sessions/{sid}/excerpts` — the first and last captured
   operator messages or tmux history lines. Returns `kind`, `first`, and `last`.
   Both reads leave the session and its history untouched.
@@ -2503,8 +2401,7 @@ translator waits for it on the first call instead of exiting.
 
 Setup wires the translator into every observed project: `.mcp.json` (Claude
 Code), with the Cursor hooks `.cursor/mcp.json` (the same shape, the file
-Cursor reads), with the Antigravity hooks `.agents/mcp_config.json` (with the
-project directory and `SP_MCP_TOOL=antigravity`), and, with the OpenCode plugin, `opencode.json`; the Codex entry
+Cursor reads) and, with the OpenCode plugin, `opencode.json`; the Codex entry
 (`[mcp_servers.slightly-parallel]`) goes into `~/.codex/config.toml` with the notify
 hook. Existing servers in those files are kept.
 

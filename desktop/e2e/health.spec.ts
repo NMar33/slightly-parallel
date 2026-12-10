@@ -4,9 +4,8 @@ import { test, expect, PROJECT, ROOT, ready, typeLine, printFile, fullSize, line
 
 /**
  * Health and time in the window, variant a «quiet» (tk_810245f2,
- * tk_caf2b06a): the work counter is the modes square's value in Auto (a
- * small label when the row is folded), the square's card holds the
- * suggestion and the day's health, and «Перерыв» stops the project's time on the
+ * tk_caf2b06a): the time label sits in the title row (folded too), the
+ * suggestion shows on hover, and «Перерыв» stops the project's time on the
  * server — the smart timer's span closes and a running manual timer pauses
  * — until «Готово» resumes them (POST /api/time/auto/break).
  *
@@ -37,17 +36,6 @@ async function seedYellow(page: import('@playwright/test').Page, minutes = 95) {
   await ready(page)
 }
 
-/** Move the pointer to a point of the terminal the card does not cover: its lower left corner, else its lower right. Returns the point. */
-async function moveOffCard(page: import('@playwright/test').Page, card: import('@playwright/test').Locator) {
-  const term = (await page.locator('.aqua-screen .xterm-screen').boundingBox())!
-  const over = (await card.boundingBox())!
-  const inside = (x: number, y: number) => x >= over.x && x <= over.x + over.width && y >= over.y && y <= over.y + over.height
-  const corners = [[term.x + 4, term.y + term.height - 4], [term.x + term.width - 4, term.y + term.height - 4]] as const
-  const [x, y] = corners.find(([cx, cy]) => !inside(cx, cy)) ?? corners[0]
-  await page.mouse.move(x, y)
-  return { x, y }
-}
-
 test.describe('health and time', () => {
   test.afterEach(async ({ server }) => {
     // Never leave a break or a mode behind for the next spec.
@@ -63,16 +51,16 @@ test.describe('health and time', () => {
     await page.evaluate(() => localStorage.setItem('sp-aqua-window-layout', JSON.stringify({ titleScale: 2 })))
     await seedYellow(page)
     await fullSize(app, page)
-    const square = page.locator('[data-timer-modes-switch][data-health-zone="yellow"]')
-    await square.hover()
-    const card = page.getByRole('group', { name: 'Title-row timer' })
-    await expect(card.getByRole('button', { name: 'Later' })).toBeVisible()
-    const from = (await square.boundingBox())!
-    const box = (await card.boundingBox())!
-    await page.mouse.move(from.x + from.width / 2, box.y + 4, { steps: 16 })
-    await expect(card.getByRole('button', { name: 'Later' })).toBeVisible()
-    await card.getByRole('button', { name: 'Later' }).click()
-    await expect(card.getByRole('button', { name: 'Later' })).toHaveCount(0)
+    const label = page.locator('[data-health-label="yellow"]')
+    await label.hover()
+    const hover = page.locator('[data-health-hover]')
+    await expect(hover.getByRole('button', { name: 'Later' })).toBeVisible()
+    const from = (await label.boundingBox())!
+    const card = (await hover.boundingBox())!
+    await page.mouse.move(from.x + from.width / 2, card.y + 4, { steps: 16 })
+    await expect(hover.getByRole('button', { name: 'Later' })).toBeVisible()
+    await hover.getByRole('button', { name: 'Later' }).click()
+    await expect(hover.getByRole('button', { name: 'Later' })).toHaveCount(0)
   })
 
   for (const { zone, minutes } of [{ zone: 'yellow', minutes: 95 }, { zone: 'red', minutes: 185 }]) {
@@ -81,27 +69,23 @@ test.describe('health and time', () => {
       await ready(page)
       await seedYellow(page, minutes)
       await fullSize(app, page)
-      await expect(page.locator('[data-timer-modes-switch]')).toHaveAttribute('data-health-zone', zone)
+      await expect(page.locator('[data-health-label]')).toHaveAttribute('data-health-label', zone)
       const edge = page.locator('[data-health-edge]')
       await expect(edge).toHaveCount(1)
       expect(await edge.evaluate((el) => getComputedStyle(el).getPropertyValue('-webkit-app-region'))).toBe('none')
       expect(await edge.evaluate((el) => el.closest('.aq-app-drag') !== null)).toBe(false)
 
-      // The square's card opens on a click and closes on a click outside it; the clicks are clicks, not drags.
-      const square = page.locator('[data-timer-modes-switch]')
-      await square.click()
-      const card = page.getByRole('group', { name: 'Title-row timer' })
-      await expect(card).toBeVisible()
-      const radio = card.getByRole('radio', { name: 'Auto' })
-      const box = (await radio.boundingBox())!
+      const label = page.locator('[data-health-label]')
+      await label.click()
+      const today = page.getByRole('dialog', { name: 'Time today' })
+      const close = today.getByRole('button', { name: 'Close', exact: true })
+      await expect(today).toBeVisible()
+      await expect(page.locator('[data-health-hover]')).toHaveCount(0)
+      const box = (await close.boundingBox())!
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 9 })
       await page.mouse.down()
       await page.mouse.up()
-      await expect(card).toBeVisible()
-      // A click outside it, on the terminal where the pinned card does not cover it.
-      const off = await moveOffCard(page, card)
-      await page.mouse.click(off.x, off.y)
-      await expect(card).toHaveCount(0)
+      await expect(today).toHaveCount(0)
 
       await page.getByRole('button', { name: 'Window settings' }).click()
       const inward = page.getByRole('radio', { name: 'Open sidebars inward' })
@@ -113,7 +97,7 @@ test.describe('health and time', () => {
     })
   }
 
-  for (const mode of ['smooth', 'rows']) test(`the card over the terminal passes the wheel to the terminal (${mode})`, async ({ win, shell, server }) => {
+  for (const mode of ['smooth', 'rows']) test(`the yellow suggestion passes the wheel to the terminal (${mode})`, async ({ win, shell, server }) => {
     const { app, page } = win
     await ready(page)
     const url = new URL(page.url())
@@ -131,9 +115,9 @@ test.describe('health and time', () => {
     })
     const first = Math.min(...numbers(await lines(page)))
 
-    const square = page.locator('[data-timer-modes-switch][data-health-zone="yellow"]')
-    const card = page.locator('[data-title-card]')
-    await square.hover()
+    const label = page.locator('[data-health-label="yellow"]')
+    const card = page.locator('[data-health-hover]')
+    await label.hover()
     await expect(card).toBeVisible()
     const cardBox = (await card.boundingBox())!
     const screen = (await page.locator('.aqua-screen .xterm-screen').boundingBox())!
@@ -143,7 +127,7 @@ test.describe('health and time', () => {
     await page.evaluate(() => {
       document.addEventListener('wheel', (event) => {
         if (document.body.dataset.testWheelTarget || !event.isTrusted || !(event.target instanceof Element)) return
-        document.body.dataset.testWheelTarget = event.target.closest('[data-title-card]') ? 'suggestion' : 'terminal'
+        document.body.dataset.testWheelTarget = event.target.closest('[data-health-hover]') ? 'suggestion' : 'terminal'
       }, { capture: true })
     })
     await page.mouse.move(x, y)
@@ -169,44 +153,39 @@ test.describe('health and time', () => {
     await expect.poll(() => lines(page)).toEqual(expect.arrayContaining([expect.stringContaining('health-scroll-0180')]))
   })
 
-  test('the work counter is the modes square in the title row, a label when folded; hover shows the suggestion and its buttons', async ({ win }) => {
+  test('the time label is in the title row, folded too; hover shows the suggestion and its buttons', async ({ win }) => {
     const { page } = win
     await ready(page)
     await seedYellow(page)
     const frame = page.locator('[data-aqua-frame]')
-    const square = page.locator('[data-timer-modes-switch]')
-    await expect(square).toHaveAttribute('data-health-zone', 'yellow')
-    await expect(square.locator('[data-square-top]')).toHaveText(/^1:3\d$/)
+    const label = page.locator('[data-health-label]')
+    await expect(label).toHaveAttribute('data-health-label', 'yellow')
+    await expect(label).toHaveText(/^1:3\d$/)
     await expect(page.locator('[data-health-tint="yellow"]')).toHaveCount(1)
     const top = (await frame.boundingBox())!.y
-    expect((await square.boundingBox())!.y - top, 'the square in the title row').toBeLessThan(34)
+    expect((await label.boundingBox())!.y - top, 'the label in the title row').toBeLessThan(34)
 
-    // Nothing shows until the pointer is on the square.
-    const card = page.locator('[data-title-card]')
-    await expect(card).toHaveCount(0)
-    await square.hover()
+    // Nothing shows until the pointer is on the label.
+    await expect(page.locator('[data-health-hover]')).toHaveCount(0)
+    await label.hover()
     await expect(page.locator('[data-health-suggestion="yellow"]')).toBeVisible()
     await expect(page.locator('[data-health-did]')).toBeVisible()
     await expect(page.locator('[data-health-later]')).toBeVisible()
-    // Inside the window, also a narrow one (headless opens it at 420×240).
-    const box = (await card.boundingBox())!
-    expect(box.x, 'the card\'s left edge in the window').toBeGreaterThanOrEqual(0)
-    expect(box.x + box.width, 'the card\'s right edge in the window').toBeLessThanOrEqual(await page.evaluate(() => innerWidth))
+    // Inside the window, also a narrow one (headless opens it at 420×240, the label near the left edge).
+    const card = (await page.locator('[data-health-hover]').boundingBox())!
+    expect(card.x, 'the card\'s left edge in the window').toBeGreaterThanOrEqual(0)
+    expect(card.x + card.width, 'the card\'s right edge in the window').toBeLessThanOrEqual(await page.evaluate(() => innerWidth))
     // The terminal keeps the keyboard: a click on «Позже» leaves the focus in it.
-    // The hover card covers the narrow window's terminal: the pointer leaves it first, to a corner of the terminal it does not cover.
-    await moveOffCard(page, card)
-    await expect(card).toHaveCount(0)
     await page.locator('.aqua-screen .xterm-screen').click()
-    await square.hover()
+    await label.hover()
     await page.locator('[data-health-later]').click()
     expect(await page.evaluate(() => !!document.activeElement?.closest('.aqua-screen'))).toBe(true)
-    await moveOffCard(page, card)
-    await expect(card).toHaveCount(0)
+    await page.mouse.move(5, 400)
+    await expect(page.locator('[data-health-hover]')).toHaveCount(0)
 
-    // Folded: a small label in the thin row.
+    // Folded: still there, in the thin row.
     await page.keyboard.press('Alt+KeyT')
     await expect(frame).toHaveAttribute('data-folded', 'true')
-    const label = page.locator('[data-health-label]')
     await expect(label).toBeVisible()
     expect((await label.boundingBox())!.y - (await frame.boundingBox())!.y, 'the label in the folded row').toBeLessThan(14)
     await page.keyboard.press('Alt+KeyT')
@@ -231,11 +210,11 @@ test.describe('health and time', () => {
     await expect.poll(async () => (await auto()).working.map((w) => w.project), { timeout: 40_000, message: 'an auto span on the project' })
       .toContain(PROJECT)
 
-    // «Перерыв» from the modes square's card.
-    await page.locator('[data-timer-modes-switch]').hover()
+    // «Перерыв» from the label's hover card.
+    await page.locator('[data-health-label]').hover()
     await page.locator('[data-health-start]').click()
     await expect(page.locator('[data-health-break]')).toBeVisible()
-    await expect(page.locator('[data-timer-modes-switch]')).toHaveAttribute('data-health-zone', 'break')
+    await expect(page.locator('[data-health-label]')).toHaveAttribute('data-health-label', 'break')
     await expect.poll(async () => (await brk()).on).toBe(true)
     await expect.poll(async () => (await auto()).working.map((w) => w.project)).not.toContain(PROJECT)
     await expect.poll(async () => (await running()).find((e) => e.id === manualId)?.paused_at || '').not.toBe('')
@@ -261,6 +240,6 @@ test.describe('health and time', () => {
     await typeLine(page, 'echo after-break')
     await expect.poll(async () => (await auto()).working.map((w) => w.project), { timeout: 40_000, message: 'the auto span again' })
       .toContain(PROJECT)
-    await expect(page.locator('[data-timer-modes-switch] [data-square-top]')).toHaveText(/^0:0\d$/)
+    await expect(page.locator('[data-health-label]')).toHaveText(/^0:0\d$/)
   })
 })

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from shutil import copytree, rmtree
+from shutil import copytree
 
 import pytest
 
@@ -523,28 +523,18 @@ def test_all_projects_installs_into_the_home_folders(client, tmp_path, monkeypat
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("USERPROFILE", str(home))  # Windows reads this one
     kid = _new(client)
-    dests = [home / directory / "cut-a-release" for directory in
-             (".claude/skills", ".agents/skills", ".gemini/config/skills")]
+    dests = [home / ".claude" / "skills" / "cut-a-release", home / ".agents" / "skills" / "cut-a-release"]
 
     assert client.post(f"/api/skills/{kid}/install", json={"project": "all"}).json()["action"] == "created"
     assert all((d / "SKILL.md").is_file() for d in dests)
     installs = client.get(f"/api/skills/{kid}").json()["skill"]["installs"]
     assert [(i["project"], i["status"]) for i in installs] == [("all", "fresh")]
 
-    # Upgrade a two-copy install. Only the new destination needs a write.
-    stamps = [(dest / "SKILL.md").stat().st_mtime_ns for dest in dests[:2]]
-    rmtree(dests[2])
-    assert client.get(f"/api/skills/{kid}").json()["skill"]["installs"][0]["status"] == "missing"
-    assert client.post(f"/api/skills/{kid}/install", json={"project": "all"}).json()["action"] == "created"
-    assert [(dest / "SKILL.md").stat().st_mtime_ns for dest in dests[:2]] == stamps
-    assert (dests[2] / "SKILL.md").read_bytes() == (dests[0] / "SKILL.md").read_bytes()
-    assert client.post(f"/api/skills/{kid}/install", json={"project": "all"}).json()["action"] == "unchanged"
-
     client.post(f"/api/skills/{kid}/draft", json={"actor": "operator", "skill_md": GOOD.replace("pytest -q", "pytest -x"),
                                                    "files": {"checklist.md": "- tests pass\n"}})
     assert client.get(f"/api/skills/{kid}").json()["skill"]["installs"][0]["status"] == "stale"
     assert client.post(f"/api/skills/{kid}/install", json={"project": "all"}).json()["action"] == "updated"
-    assert len(client.post(f"/api/skills/{kid}/uninstall", json={"project": "all"}).json()["removed"]) == len(dests)
+    assert len(client.post(f"/api/skills/{kid}/uninstall", json={"project": "all"}).json()["removed"]) == 2
     assert not any(d.exists() for d in dests)
 
 

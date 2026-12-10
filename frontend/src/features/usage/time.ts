@@ -1,5 +1,4 @@
-import { locale, t } from '../../i18n/scope/system'
-import type { LimitWindow } from './data'
+import { t } from '../../i18n/scope/system'
 
 /**
  * The clock words of the limits: when a window resets, how long until
@@ -40,16 +39,6 @@ export function resetText(iso: string, now: Date, lang = 'en-GB', left?: string,
   if (!parse(iso)) return '—'
   const at = when || whenText(iso, now, lang)
   return left ? t('resets {when} · in {left}', { when: at, left }) : t('resets {when}', { when: at })
-}
-
-/** A window's reset in words: the server's when it sent them; the client's, in
- *  the same rule, for a reset that passed on this clock since the last answer
- *  ("Reset at 16:40. No reading since."). `weekly` names the weekday always. */
-export function windowReset(w: LimitWindow, now: Date, weekly: boolean): string {
-  if (w.expired || isPast(w.resets_at, now)) {
-    return (w.expired && w.expired_text) || t('Reset at {time}. No reading since.', { time: clock(w.resets_at) })
-  }
-  return w.resets_at ? resetText(w.resets_at, now, locale(), w.in, w.resets_text || whenText(w.resets_at, now, locale(), weekly)) : '—'
 }
 
 /** Where the bar would be if the plan were used evenly: time passed ÷ window, 0–1. */

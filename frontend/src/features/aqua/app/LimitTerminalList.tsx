@@ -1,12 +1,11 @@
 import { Fragment, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { ChevronDown, ChevronRight, Info } from 'lucide-react'
+import { ArrowDown, ArrowUp, ChevronDown, ChevronRight, Info } from 'lucide-react'
 
 import { locale, t } from '../../../i18n/scope/aqua'
 import { getJson } from '../../../lib/getJson'
 import { TERMINAL_AGENT_KINDS, type TerminalAgentKind, type TerminalLimitSession } from '../../../lib/terminalLimit'
 import { limitAgents, memoryText, whenText as when } from './limitLabels'
-import { SortHeading, TABLE_CELL } from './sortTable'
 import { triageTerminals, type FilterState, type GroupMode, type SortColumn, type Triage } from './limitModel'
 
 const sortedColumns: { key: SortColumn; name: string }[] = [
@@ -15,7 +14,7 @@ const sortedColumns: { key: SortColumn; name: string }[] = [
   { key: 'last_activity', name: t('Last action') }, { key: 'activity', name: t('Activity') }, { key: 'memory_bytes', name: t('Memory') },
 ]
 const defaultFilters: Triage = { project: '', agent: '', state: '', inactiveDays: 0, group: 'project', sort: 'last_activity', descending: true }
-const bodyCell = TABLE_CELL
+const bodyCell = 'whitespace-nowrap border-b border-border-subtle px-8 py-4'
 const select = 'h-[24px] rounded-input bg-surface px-4 text-12'
 const check = 'accent-[var(--aq-accent)]'
 const groupsByDate: Record<string, string> = { today: t('Today'), week: t('This week'), older: t('Older') }
@@ -141,9 +140,14 @@ export function LimitTerminalList({ rows, selected, setSelected, busy, actions }
               <th scope="col" className={bodyCell}><input type="checkbox" aria-label={t('Select all visible terminals')}
                 className={check} checked={everyVisibleSelected} disabled={busy || !visible.length} onChange={(e) => selectVisible(e.target.checked)} /></th>
               {sortedColumns.map(({ key, name }) => (
-                <SortHeading key={key} name={name} onSort={() => sortBy(key)}
-                  order={key === filters.sort ? filters.descending ? 'descending' : 'ascending' : undefined}
-                  extra={key === 'activity' && <span tabIndex={0} aria-label={activityHint} title={activityHint}><Info size={11} /></span>} />
+                <th key={key} scope="col" className={bodyCell + ' text-left'} aria-sort={key === filters.sort ? filters.descending ? 'descending' : 'ascending' : undefined}>
+                  <span className="flex items-center gap-4">
+                    <button type="button" className="aq-btn" onClick={() => sortBy(key)}>{name}
+                      {key === filters.sort && (filters.descending ? <ArrowDown size={11} /> : <ArrowUp size={11} />)}
+                    </button>
+                    {key === 'activity' && <span tabIndex={0} aria-label={activityHint} title={activityHint}><Info size={11} /></span>}
+                  </span>
+                </th>
               ))}
             </tr>
           </thead>

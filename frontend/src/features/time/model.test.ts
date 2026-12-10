@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 
-import { blockKey, blockTimes, build, dayTotals, daysBack, sameWeekdayAverage } from './model'
+import { blockKey, blockTimes, build, dayTotals, daysBack } from './model'
 import type { TimeEntry } from '../project/timeEntry'
 
 const now = new Date(2026, 9, 3, 18, 0, 0).getTime()
@@ -49,18 +49,5 @@ describe('the Timer page model', () => {
     expect(b.get(blockKey('alpha', ''))!.open?.id).toBe('c')
     // The smart timer's span is counted, and is not a timer you can stop.
     expect(b.get(blockKey('alpha', 'sp_2'))!.open).toBe(null)
-  })
-})
-
-describe('the usual time on today\'s weekday', () => {
-  // `now` is Saturday 3 October 2026, 18:00 wherever the test runs.
-  it('averages the same weekdays of the weeks before, a day without time as none', () => {
-    const totals = { '2026-09-26': 3600, '2026-09-19': 7200, '2026-09-27': 99999, '2026-10-03': 99999 }
-    expect(sameWeekdayAverage(totals, now, 4, '2026-09-01')).toBe((3600 + 7200) / 4)
-  })
-
-  it('says nothing while the entries do not reach that far back', () => {
-    expect(sameWeekdayAverage({ '2026-09-26': 3600 }, now, 4, '2026-09-10')).toBeUndefined()
-    expect(sameWeekdayAverage({}, now, 4, '')).toBeUndefined()
   })
 })

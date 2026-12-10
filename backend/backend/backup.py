@@ -93,7 +93,7 @@ _CHAT_MOVE_CONTROL_GLOBS = (".sp-chat-move.json", "..sp-chat-move.json.*.tmp")
 # this feature exists against, so both lists are reported by the API and
 # shown on the page rather than living only in this file.
 DIAGNOSTICS_DIR = "diagnostics"
-EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR, ".catalogue", "program-keys")
+EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR, ".catalogue", "program-keys", messagedb.REGISTRY_WORK_DIR)
 _RESTORE_WORK_PREFIX = ".sp-restore-"
 _ACTIVE_RESTORE = ".active-restore"
 

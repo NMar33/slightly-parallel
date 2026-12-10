@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from backend.date_utils import format_yymm_dd
 from backend.routers import time_tracking as tt
 from backend.server import create_app
 
@@ -165,68 +164,6 @@ def test_summary_counts_attributed_minutes(client: TestClient) -> None:
     # rounds to zero seconds in a test this fast).
     assert summary["per_goal_min"]["g_1"] == 60
     assert summary["total_min"] == 60
-
-
-def test_summary_splits_today_and_the_week_by_project(client: TestClient, tmp_path: Path) -> None:
-    for code in ("beta", "gamma"):
-        (tmp_path / "data" / "projects" / code).mkdir()
-    now = datetime.now()
-    today = tt.today_yymm_dd()
-    def entry(project: str, minutes: int, days_ago: int = 0) -> None:
-        start = now - timedelta(days=days_ago, minutes=minutes)
-        r = client.post("/api/time-entries", json={
-            "created_date": today if days_ago == 0 else "2601-01", "created_time": "09:00",
-            "project": project, "agent_id": "operator",
-            "started_at": start.isoformat(timespec="seconds"),
-            "ended_at": (start + timedelta(minutes=minutes)).isoformat(timespec="seconds"),
-            "duration_min": minutes, "share_pct": 100, "note": f"{project} {minutes} {days_ago}",
-        })
-        assert r.status_code == 201, r.text
-    entry("alpha", 90)
-    entry("alpha", 30, days_ago=3)
-    entry("beta", 20)
-    entry("gamma", 50, days_ago=30)
-    per = client.get("/api/time/summary").json()["per_project_min"]
-    assert per == {"alpha": {"today": 90, "week": 120}, "beta": {"today": 20, "week": 20}}
-
-
-def test_summary_projects_add_up_to_the_totals_for_every_kind_of_row(client: TestClient, tmp_path: Path) -> None:
-    for code in ("beta", "gamma", "delta"):
-        (tmp_path / "data" / "projects" / code).mkdir()
-    now = datetime.now()
-    today = tt.today_yymm_dd()
-    yesterday = format_yymm_dd((now - timedelta(days=1)).date())
-
-    def entry(project: str, started: str, created: str = today, **over) -> None:
-        body = {"created_date": created, "created_time": "09:00", "project": project, "agent_id": "operator",
-                "started_at": started, "ended_at": "", "duration_min": 0, "share_pct": 100, "note": f"{project} {started}"}
-        body.update(over)
-        r = client.post("/api/time-entries", json=body)
-        assert r.status_code == 201, r.text
-
-    iso = lambda d: d.isoformat(timespec="seconds")  # noqa: E731
-    # Running for 40 minutes and 17 seconds: a remainder to round.
-    entry("alpha", iso(now - timedelta(minutes=40, seconds=17)))
-    # Paused after 30 minutes.
-    entry("beta", iso(now - timedelta(minutes=50)), paused_at=iso(now - timedelta(minutes=20)))
-    # 60 minutes at half share.
-    entry("gamma", iso(now - timedelta(minutes=90)), ended_at=iso(now - timedelta(minutes=30)), duration_min=60, share_pct=50)
-    # Across midnight: it belongs to the day it started on, inside the week.
-    midnight = datetime.combine(now.date(), datetime.min.time())
-    entry("delta", iso(midnight - timedelta(minutes=30)), created=yesterday,
-          ended_at=iso(midnight + timedelta(minutes=30)), duration_min=60)
-    # A started_at that does not parse, written today: counted today, so in the week too.
-    entry("alpha", "not a time", ended_at=iso(now), duration_min=25)
-
-    summary = client.get("/api/time/summary").json()
-    per = summary["per_project_min"]
-    assert sum(p["today"] for p in per.values()) == summary["today_min"]
-    assert sum(p["week"] for p in per.values()) == summary["week_min"]
-    assert all(p["today"] <= p["week"] for p in per.values())
-    assert per["gamma"] == {"today": 30, "week": 30}
-    assert 29 <= per["beta"]["today"] <= 31
-    assert per["delta"]["today"] == 0 and per["delta"]["week"] == 60
-    assert per["alpha"]["today"] == per["alpha"]["week"] >= 40
 
 
 def test_summary_can_include_todays_agent_minutes_by_project(client: TestClient) -> None:

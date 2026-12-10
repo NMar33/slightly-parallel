@@ -163,76 +163,46 @@ class DisplayProcesses:
         return result
 
 
-def process_trees(roots: dict[str, int], parents: dict[int, int] | None = None) -> dict[str, list[int]]:
-    """Each terminal's processes: its root pid and everything under it, from
-    one process index (`parents`, when the caller has read it already).
-
-    The trees never share a process. A walk stops at another terminal's root
-    (a terminal started from inside another one belongs to itself, not to
-    both), and two terminals that name the same root pid give it to the
-    first. A root that is gone keeps itself: reading it then fails, and the
-    caller counts it unmeasured."""
+def process_tree_memory(roots: set[int], parents: dict[int, int] | None = None) -> dict[int, int | None]:
+    """Use one process index for every terminal's RSS sample (`parents`, when the caller has read it already)."""
     if not roots:
         return {}
     children = child_index(parents if parents is not None else _process_parents())
-    owner: dict[int, str] = {}
-    for sid, pid in roots.items():
-        if pid:
-            owner.setdefault(pid, sid)
-    trees: dict[str, list[int]] = {}
-    for sid, root in roots.items():
-        if not root or owner[root] != sid:
-            trees[sid] = []
-            continue
-        tree: list[int] = []
+    usage: dict[int, int | None] = {}
+    for root in roots:
         pending = [root]
         seen: set[int] = set()
+        total = 0
+        measured = False
         while pending:
             pid = pending.pop()
             if pid in seen:
                 continue
             seen.add(pid)
-            tree.append(pid)
-            pending.extend(child for child in children.get(pid, ()) if child not in owner)
-        trees[sid] = tree
-    return trees
-
-
-def tree_memory(trees: dict[str, list[int]]) -> dict[str, int | None]:
-    """RSS summed over each tree, read now; None when no process of it could be read."""
-    usage: dict[str, int | None] = {}
-    for sid, tree in trees.items():
-        total, measured = 0, False
-        for pid in tree:
+            pending.extend(children[pid])
             try:
                 total += psutil.Process(pid).memory_info().rss
                 measured = True
             except (psutil.Error, OSError):
                 continue
-        usage[sid] = total if measured else None
+        usage[root] = total if measured else None
     return usage
-
-
-def terminal_roots(root: Path, rows: list[dict[str, Any]], plain_pids: dict[str, int]) -> dict[str, int]:
-    """Terminal id → the pid its tree starts from: the tmux pane's shell, or
-    the pid this server holds for a plain terminal (Windows, no tmux); 0 when
-    neither is known."""
-    panes = termlib.tmux_panes(root) if any(row.get("backend") == "tmux" for row in rows) else {}
-    pids = {}
-    for row in rows:
-        sid = row["id"]
-        pane_pid = str(panes.get(sid, {}).get("pid") or "")
-        pids[sid] = int(pane_pid) if pane_pid.isdecimal() else plain_pids.get(sid, 0)
-    return pids
 
 
 def terminal_memory(
     root: Path, rows: list[dict[str, Any]], plain_pids: dict[str, int], parents: dict[int, int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, int | None]]:
-    usage = tree_memory(process_trees(terminal_roots(root, rows, plain_pids), parents))
+    panes = termlib.tmux_panes(root) if any(row.get("backend") == "tmux" for row in rows) else {}
     kinds = {kind: {"count": 0, "bytes": 0, "measured": 0} for kind in KINDS}
+    pids = {}
     for row in rows:
-        rss = usage.get(row["id"])
+        sid = row["id"]
+        pane_pid = str(panes.get(sid, {}).get("pid") or "")
+        pids[sid] = int(pane_pid) if pane_pid.isdecimal() else plain_pids.get(sid, 0)
+    rss_by_pid = process_tree_memory(set(pids.values()) - {0}, parents)
+    usage = {sid: rss_by_pid.get(pid) for sid, pid in pids.items()}
+    for row in rows:
+        rss = usage[row["id"]]
         kind = kinds[kind_of(row)]
         kind["count"] += 1
         if rss is not None:
@@ -244,18 +214,6 @@ def terminal_memory(
         host = None
     return {"total": host.total if host else None, "available": host.available if host else None,
             "used": sum(kind["bytes"] for kind in kinds.values()), "kinds": kinds}, usage
-
-
-def tree_cpu(trees: dict[str, list[int]], scan: dict[int, float] | None) -> dict[str, float | None]:
-    """CPU summed over each tree from the monitor's last scan (no process
-    read here). A process the scan did not see (started after it) adds
-    nothing; one that ended since is no longer in any tree. None without a
-    scan, and for a tree none of whose processes the scan saw (a tab opened
-    since): its CPU is unknown, not 0."""
-    if scan is None:
-        return dict.fromkeys(trees)
-    return {sid: round(sum(scan[pid] for pid in seen), 2) if (seen := [pid for pid in tree if pid in scan]) else None
-            for sid, tree in trees.items()}
 
 
 def reported_inputs(root: Path, ids: set[str]) -> dict[str, float]:

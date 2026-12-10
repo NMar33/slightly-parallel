@@ -60,19 +60,6 @@ export function dayTotals(entries: TimeEntry[], nowMs: number): Record<string, n
   return out
 }
 
-/**
- * The usual time on today's weekday: the mean of the `weeks` same weekdays
- * before today, a day without time counting as none. Read from `totals`
- * (dayTotals); undefined when the entries do not reach back that far
- * (`since`, the first entry's day), so a new install says nothing yet.
- */
-export function sameWeekdayAverage(totals: Record<string, number>, nowMs: number, weeks: number, since: string): number | undefined {
-  const t = new Date(nowMs)
-  const days = Array.from({ length: weeks }, (_, i) => dayKey(new Date(t.getFullYear(), t.getMonth(), t.getDate() - 7 * (i + 1))))
-  if (!since || days[days.length - 1]! < since) return undefined
-  return days.reduce((sum, day) => sum + (totals[day] ?? 0), 0) / weeks
-}
-
 export function build(entries: TimeEntry[], codes: string[], nowMs: number, period: Period): TimeModel {
   const days = daysBack(nowMs, Number(period))
   const inPeriod = new Set(days)

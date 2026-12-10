@@ -20,4 +20,5 @@ describe('the timer in the terminal window', () => {
     expect(chipState('harbor', [e({ paused_at: '2026-11-18T10:30:00+11:00' })], auto())).toBe('paused')
     expect(chipState('harbor', [e({})], auto([], ['harbor']))).toBe('away')
   })
+
 })

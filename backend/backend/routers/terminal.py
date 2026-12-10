@@ -343,32 +343,6 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
         return {"count": len(live), "limit": _cfg(root)[app_settings.TERMINAL_SESSION_LIMIT],
                 "maximum": app_settings.MAX_TERMINAL_SESSIONS, "memory": memory, "sessions": items}
 
-    @router.get("/api/terminal/usage")
-    def terminal_usage(request: Request, response: Response) -> dict[str, Any]:
-        """Memory and CPU per live terminal, heaviest first. Reads only: one
-        process table and each tree's RSS now; CPU from the monitor's last
-        scan, never read here."""
-        _private_read(request, response, "terminal usage")
-        root = request.app.state.settings.data_root
-        parents = terminal_limit._process_parents()
-        live = hub.live_sessions(root, parents)
-        trees = terminal_limit.process_trees(terminal_limit.terminal_roots(root, live, hub.plain_pids()), parents)
-        measured_at = time.time()
-        memory = terminal_limit.tree_memory(trees)
-        monitor = getattr(request.app.state, "monitor", None)
-        scan = monitor.process_cpu() if monitor is not None else None
-        cpu = terminal_limit.tree_cpu(trees, scan[0] if scan else None)
-        items = [{
-            "id": row["id"], "label": row.get("label") or row["id"], "project": row.get("project") or "",
-            "agent_id": row.get("agent_id") or "", "role": row.get("role") or "", "state": row["state"],
-            "memory_bytes": memory[row["id"]], "cpu_pct": cpu[row["id"]],
-            # Processes in the table now; the root alone when the table could not be read.
-            "procs_n": sum(pid in parents for pid in trees[row["id"]]) if parents else len(trees[row["id"]]),
-        } for row in live]
-        items.sort(key=lambda item: (item["memory_bytes"] is None, -(item["memory_bytes"] or 0), item["id"]))
-        return {"sessions": items, "measured_at": measured_at, "cpu_measured_at": scan[1] if scan else None,
-                "server": monitor.server_memory() if monitor is not None else None}
-
     @router.get("/api/terminal/sessions/{sid}/excerpts")
     def terminal_excerpts(sid: str, request: Request, response: Response,
                           store: ViewStore = Depends(get_read_store)) -> dict[str, Any]:

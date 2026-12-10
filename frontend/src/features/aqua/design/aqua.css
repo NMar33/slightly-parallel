@@ -274,58 +274,39 @@
 }
 .aq-btn:hover { background: var(--aq-hover); color: var(--aq-ink); }
 .aq-btn:focus-visible, .aq-row:focus-visible, .aq-tab:focus-visible { outline: 2px solid var(--aq-accent); outline-offset: 1px; }
-/* An active control; the title-row timer square while another mode runs in the background takes the same look. */
-.aq-btn[aria-pressed='true'], .aq-btn[data-on='true'], [data-title-control][data-on='true'] { background: var(--aq-accent-soft); color: var(--aq-accent); }
+.aq-btn[aria-pressed='true'], .aq-btn[data-on='true'] { background: var(--aq-accent-soft); color: var(--aq-accent); }
 .aq-btn.solid { background: var(--aq-accent); color: var(--aq-accent-ink); }
 .aq-btn.solid:hover { filter: brightness(1.08); }
 .aq-btn.icon { width: 24px; padding: 0; }
 .aq-btn.line { border-color: var(--aq-line); }
 
 [data-window-title-controls] { container: aqua-title / inline-size; }
-/* The two ends never draw over the name: each is as wide as what it holds
-   (max-content), and the name keeps a few letters. When room runs short the
-   ends lose parts instead, least needed first: the title actions' labels,
-   the squares' small lines (the clock's date, the project's time), the
-   resource meter, the clock. The time and the timer squares stay: they are the work. */
-[data-window-title-grid] { grid-template-columns: minmax(max-content, 1fr) minmax(32px, auto) minmax(max-content, 1fr); }
-/* The labels need the most room: the left group with its small lines, the
-   actions with their words and a readable name (TermApp keeps the app's own
-   window buttons outside this container, so the widths are the same there). */
-@container aqua-title (width < 760px) {
+[data-window-title-grid] { grid-template-columns: minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr); }
+/* Use the space between the sidebar buttons, even before the native resize
+   reaches React. Collapse the title and labels before moving the controls. */
+@container aqua-title (width < 568px) {
   [data-title-action] { width: 24px; padding: 0; }
   [data-title-action-label] { display: none; }
 }
-@container aqua-title (width < 568px) {
-  [data-square-small] { display: none; }
-}
-@container aqua-title (width < 440px) {
-  [data-window-title-grid] { grid-template-columns: max-content minmax(32px, 1fr) max-content; gap: 2px; }
+@container aqua-title (width < 408px) {
+  [data-window-title-grid] { grid-template-columns: max-content minmax(0, 1fr) minmax(0, auto); gap: 2px; }
   [data-window-actions] { gap: 1px; }
-  [data-window-actions] > .aq-btn { width: 20px; }
-  [data-window-title-grid] > :first-child { gap: 1px; }
-  [data-services-switch] { width: 20px; }
-}
-@container aqua-title (width < 400px) {
-  [data-resource-meter], [data-usage-square] { display: none; }
-}
-@container aqua-title (width < 360px) {
-  [data-title-clock] { display: none; }
+  /* Fit the third space beside the timers without covering the resource meter. */
+  [data-window-actions]:has(> [data-handover-switch]) > .aq-btn { width: 20px; }
+  /* Leave room for the resource meter when Services adds another action. */
+  [data-window-title-grid]:has([data-services-switch]) > :first-child { gap: 4px; }
+  [data-window-actions]:has(> [data-services-switch]) { gap: 0; }
+  [data-window-actions]:has(> [data-services-switch]) > .aq-btn { width: 18px; }
+  [data-timer-group] { gap: 0; margin-left: 0; }
+  [data-timer], [data-health-label] { padding-inline: 2px !important; }
 }
 
-/* The text squares (clock, time, timer) are one width, so the three read as a set; a long small line is cut. */
-[data-window-title] button:has(> [data-square-top]) { width: 52px; overflow: hidden; }
-/* The timer square says what comes next in words: as wide as they need, up to a limit, cut beyond it. */
-[data-window-title] button[data-square-words]:has(> [data-square-top]) { width: auto; min-width: 52px; max-width: 120px; }
-[data-window-title] [data-square-small] { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+[data-timer-group] [data-timer] { height: 22px; }
 [data-window-title][data-compact] .aq-btn { height: 16px; }
 [data-window-title][data-compact] [data-resource-bars] { row-gap: 0; }
-[data-window-title][data-compact] [data-resource-bars] svg,
-[data-window-title][data-compact] [data-usage-bars] svg { width: 8px; height: 8px; }
-[data-window-title][data-compact] button:has(> [data-resource-bars]),
-[data-window-title][data-compact] button:has(> [data-usage-bars]) { height: 16px; }
+[data-window-title][data-compact] [data-resource-bars] svg { width: 8px; height: 8px; }
+[data-window-title][data-compact] button:has(> [data-resource-bars]) { height: 16px; }
 [data-window-title][data-compact] [data-health-label] { line-height: 16px !important; }
-[data-window-title][data-compact] button:has(> [data-square-top]) { height: 16px; }
-[data-window-title][data-compact] [data-square-small] { display: none; }
 [data-window-tabs][data-compact] [data-plus="a"],
 [data-window-tabs][data-compact] .aq-btn { max-height: var(--aq-tab-height); }
 [data-window-tabs][data-compact] [data-alt="b"] > :nth-child(2) { display: none; }
@@ -352,7 +333,6 @@
   border: 1px solid var(--aq-line); border-bottom-width: 2px; border-radius: 4px; background: var(--aq-raise);
 }
 .aq-label { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; color: var(--aq-ink3); }
-/* The detail panels' small labels read as on the dashboard's pages: styles/index.css. */
 .aq-chip {
   display: inline-flex; align-items: center; gap: 4px; height: 18px; padding: 0 6px; border-radius: 999px;
   font-family: var(--font-mono); font-size: 10px; color: var(--aq-ink2); background: var(--aq-hover); white-space: nowrap;

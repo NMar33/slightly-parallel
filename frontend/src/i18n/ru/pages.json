@@ -1159,6 +1159,5 @@
   "week of {date}": "Неделя с {date}",
   "{day} · pick {date}": "{day} · выбрать {date}",
   "sprint · {name} · {status}": "Спринт · {name} · {status}",
-  "{date} items": "Записи на {date}",
-  "This month, today picked": "Этот месяц, выбран сегодняшний день"
+  "{date} items": "Записи на {date}"
 }

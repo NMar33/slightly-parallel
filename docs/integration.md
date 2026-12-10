@@ -15,10 +15,10 @@ Five steps from clone to recorded chats. The first is in a terminal ([running.md
    `AGENTS.md` (and a line into `CLAUDE.md`), the capture hooks and the MCP
    server entry (`.mcp.json`). It shows the files before writing them, and
    marks a project whose section is out of date.
-4. **Start an agent** in that project folder: Claude Code, Codex, OpenCode,
-   Cursor or Antigravity. The agent reads the contract from the section, the hooks record
+4. **Start an agent** in that project folder: Claude Code, Codex, OpenCode
+   or Cursor. The agent reads the contract from the section, the hooks record
    its chat word for word (Cursor through its own hooks in
-   `.cursor/hooks.json`, Antigravity through `.agents/hooks.json`), and it writes scans, standups and decisions
+   `.cursor/hooks.json`), and it writes scans, standups and decisions
    through the MCP tools. Other tools that read `AGENTS.md` follow the
    contract without a recorded chat until an adapter exists
    (see the in-app Guide). Every path in the section is absolute.
@@ -31,11 +31,10 @@ in this folder. Projects point at it rather than copy it, so `git pull` here
 updates the contract for every project. Setup writes a fenced
 `<!-- slightly-parallel:begin … end -->` section into the project's `AGENTS.md` (the
 cross-tool agent instructions standard, read natively by Codex, OpenCode,
-Cursor, Antigravity, Gemini CLI, and others), the `@AGENTS.md` bridge line into
+Cursor, Gemini CLI, and others), the `@AGENTS.md` bridge line into
 `CLAUDE.md` for Claude Code, the capture hooks into
 `.claude/settings.local.json`, and the MCP server entry into `.mcp.json`
-(with the Cursor hooks, also into `.cursor/mcp.json`, the file Cursor reads;
-with the Antigravity hooks, into `.agents/hooks.json` and `.agents/mcp_config.json`).
+(with the Cursor hooks, also into `.cursor/mcp.json`, the file Cursor reads).
 The same call without a browser:
 
 ```bash
@@ -58,9 +57,7 @@ built-in skills: `make-a-scan`, `keep-the-architecture-page`,
 `log-a-decision`, `write-a-task`, `take-easy-work`, `task-evidence`, `make-an-artifact`,
 `finish-a-task`, `undo-a-mistake`, `keep-a-core`, `sp-help`, `sp-checkup`,
 `update-usage-prices`, `write-a-note`.
-Slightly Parallel installs them once for all projects into `~/.claude/skills`,
-`~/.agents/skills` and Antigravity's `~/.gemini/config/skills`. Project-specific
-skills for Antigravity use the existing `.agents/skills/<name>/SKILL.md`.
+Slightly Parallel installs them into `~/.claude/skills` and `~/.agents/skills`, once, for all projects.
 
 The hooks also record the tokens of every reply (`usage.jsonl` beside each
 chat) and the plan limits (Claude Code's through the status line Setup adds,

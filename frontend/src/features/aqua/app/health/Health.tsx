@@ -3,31 +3,33 @@
  * tk_caf2b06a), as chosen in the mockup (design/round3/lab3/Health.tsx):
  *
  * - the title row and the window edge tint slightly yellow, then red, by
- *   continuous work time; the counter is the modes square's value in Auto
- *   (timermodes), and a small label when the row is folded;
- * - the day's health (HealthDay) is the Auto part of the modes card: the
- *   suggestion and «Сделал» / «Перерыв» / «Позже», work today by zone,
- *   minutes in yellow and red, breaks, actions done; its gear opens the
- *   settings;
+ *   continuous work time; one small time label in the title row, also
+ *   when the row is folded;
+ * - the suggestion and «Сделал» / «Перерыв» / «Позже» show only while the
+ *   pointer is on the label;
+ * - a click on the label opens the day's card: today on this project and
+ *   in all (the server's /api/time/summary), minutes in yellow and red,
+ *   breaks, actions done; its gear opens the settings;
  * - a break shows a small window: its time, a note and «Готово».
  *
  * Calm: no sound, nothing moves at rest, and the label and its buttons
  * never take the keyboard from the terminal (mousedown is not let through).
  */
 
-import { useEffect, useState, type InputHTMLAttributes, type MouseEvent, type ReactNode } from 'react'
+import { useEffect, useState, type MouseEvent, type ReactNode } from 'react'
+import { useQuery } from '@tanstack/react-query'
 import { Pause, Plus, Settings2, X } from 'lucide-react'
 
 import { Segmented } from '../../../../components/Segmented'
-import { StackBar } from '../parts'
-import { useDaySummary, useProjectSummary } from '../timer'
+import { getJson } from '../../../../lib/getJson'
 import { t } from '../../../../i18n/scope/aqua'
 import {
   ACTS, AGAIN_MIN, HEALTH_DEFAULT, LATER_MIN, addReminder, breakNow, clockOf, didIt, dueOf, finishBreak, later, openUi, remOf,
   removeReminder, setHealthSettings, setReminder, startBreak, timeOfDay, useHealth, zoneOf,
-  type ActId, type Ahead, type Due, type HealthSettings as Settings, type HealthState, type Reminder, type Zone,
+  type ActId, type Due, type HealthSettings as Settings, type HealthState, type Reminder, type Zone,
 } from './healthModel'
 
+const HEALTH_TOTALS_REFETCH_MS = 60_000
 
 /* ------------------------------------------------------------ words */
 
@@ -59,7 +61,7 @@ function dueLine(due: Shown, h: HealthState) {
 }
 
 /** Clicks that leave the keyboard with the terminal. */
-export const keepFocus = (e: MouseEvent) => e.preventDefault()
+const keepFocus = (e: MouseEvent) => e.preventDefault()
 
 /* ------------------------------------------------------------ the view */
 
@@ -70,10 +72,20 @@ function useView() {
   return { h, zone, away, due: dueOf(h.d, h.s, h.now), breakMin: away === null ? 0 : Math.max(0, h.now - away) / 60_000 }
 }
 
-/** Today's minutes of my work, from the reads the time square makes (shared, not read again). */
+type Summary = { today_min: number }
+
+/** Today's minutes from the server, as the timer chip reads them (the same queries, shared). */
 function useToday(project: string) {
-  const mine = useProjectSummary(project, 'operator')
-  const all = useDaySummary('operator')
+  const mine = useQuery({
+    queryKey: ['time-summary', project],
+    queryFn: ({ signal }) => getJson<Summary>(`/api/time/summary?project=${encodeURIComponent(project)}`, signal),
+    refetchInterval: HEALTH_TOTALS_REFETCH_MS, retry: false, enabled: !!project,
+  })
+  const all = useQuery({
+    queryKey: ['time-summary-all'],
+    queryFn: ({ signal }) => getJson<Summary>('/api/time/summary', signal),
+    refetchInterval: HEALTH_TOTALS_REFETCH_MS, retry: false,
+  })
   return { project: mine.data?.today_min ?? 0, all: all.data?.today_min ?? 0 }
 }
 
@@ -93,7 +105,9 @@ export function HealthTint() {
   return <span aria-hidden data-health-tint={zone} className="absolute inset-0 pointer-events-none" style={{ background: `color-mix(in srgb, ${ZONE_INK[zone]} ${zone === 'red' ? 12 : 9}%, transparent)` }} />
 }
 
-export const BTN = 'aq-btn line !h-[22px] text-11'
+const BTN = 'aq-btn line !h-[22px] text-11'
+/** The hover card's width. */
+const HOVER_W = 300
 
 function DueButtons({ due }: { due: Shown }) {
   return (
@@ -109,47 +123,66 @@ function DueButtons({ due }: { due: Shown }) {
   )
 }
 
-/** A time label in the title row (this one, the title row's timer modes): small and mono, smaller folded. */
-export const TITLE_LABEL = 'font-mono tabular-nums whitespace-nowrap rounded-[4px] hover:bg-[var(--aq-hover)]'
-export const LABEL_INK = 'var(--aq-ink3, var(--text-tertiary))'
-export const titleLabelStyle = (folded: boolean, ink: string) =>
-  ({ fontSize: folded ? 9 : 11, lineHeight: folded ? '12px' : '22px', padding: folded ? '0 4px' : '0 6px', color: ink })
-
-/** The work counter as a small label: the folded title row's (the row unfolds on a click; the label only shows). */
+/** The small time label in the title row; the suggestion while the pointer is on it. */
 export function HealthTitle({ folded }: { folded: boolean }) {
   const { h, zone, due, away, breakMin } = useView()
+  const today = useToday(h.project)
+  // The card hangs left from the label's right edge; in a narrow window it moves right so it stays inside (8 px from the edge).
+  const [hover, setHover] = useState<number | null>(null)
   if (!h.s.on) return null
+  const ink = away !== null ? 'var(--brand)' : due?.kind === 'pomo' ? 'var(--brand)' : zone === 'green' ? 'var(--aq-ink3, var(--text-tertiary))' : ZONE_INK[zone]
   return (
-    <span data-health-title data-health-label={away !== null ? 'break' : zone} className={TITLE_LABEL}
-      style={titleLabelStyle(folded, healthInk(zone, away, due))} aria-label={`${t('Time without a break')}: ${clockOf(h.d.run)}`}>
-      {away !== null ? <>{t('break')} {clockOf(breakMin)}</> : clockOf(h.d.run)}
+    // pointerdown stays here: the title row drags the window and, folded, unfolds on a click
+    <span className="relative inline-flex items-center" data-nodrag data-health-title onPointerDown={(e) => e.stopPropagation()}
+      onMouseEnter={(e) => setHover(Math.max(0, HOVER_W + 8 - e.currentTarget.getBoundingClientRect().right))} onMouseLeave={() => setHover(null)}>
+      <button type="button" data-nodrag data-health-label={away !== null ? 'break' : zone} className="font-mono tabular-nums rounded-[4px] hover:bg-[var(--aq-hover)]"
+        style={{ fontSize: folded ? 9 : 11, lineHeight: folded ? '12px' : '22px', padding: folded ? '0 4px' : '0 6px', color: ink }}
+        aria-label={`${t('Time without a break')}: ${clockOf(h.d.run)}`} onMouseDown={keepFocus} onClick={() => {
+          setHover(null)
+          openUi({ summary: !h.ui.summary, settings: false })
+        }}>
+        {away !== null ? <>{t('break')} {clockOf(breakMin)}</> : clockOf(h.d.run)}
+      </button>
+      {hover !== null && !h.ui.summary && !h.ui.settings && (
+        <span className="absolute z-[60] rounded-[8px] p-10 flex flex-col gap-6 text-12 cursor-default" role="status" data-health-hover
+          onWheel={(e) => {
+            if (!e.deltaY || e.ctrlKey || e.shiftKey) return
+            const terminal = document.elementsFromPoint(e.clientX, e.clientY)
+              .find((element) => element.closest('.aqua-screen .xterm'))
+            if (!terminal) return
+            // The hover card covers the terminal here. Dismiss it and pass
+            // the first wheel step through the same path as the next ones.
+            e.stopPropagation()
+            setHover(null)
+            terminal.dispatchEvent(new WheelEvent('wheel', e.nativeEvent))
+          }}
+          style={{ top: '100%', right: -hover, width: HOVER_W, background: 'var(--bg-base)', border: '1px solid var(--border-default)', boxShadow: 'var(--shadow-md)', color: 'var(--aq-ink)' }}>
+          <span className="flex items-center gap-6">
+            <span className="w-[8px] h-[8px] rounded-full shrink-0" style={{ background: away !== null ? 'var(--brand)' : ZONE_INK[zone] }} />
+            <span className="font-semibold">{away !== null ? `${t('On a break')}: ${durOf(breakMin)}` : `${zoneWord(zone)} · ${t('{t} without a break', { t: durOf(h.d.run) })}`}</span>
+          </span>
+          {due && <span data-health-suggestion={due.kind}>{dueLine(due, h)}</span>}
+          {due && <DueButtons due={due} />}
+          {!due && <span className="aq-ink3 text-11">{t('Today {all}, on this project {p}.', { all: clockOf(today.all), p: clockOf(today.project) })}</span>}
+          {!due && away === null && (
+            <span><button type="button" data-nodrag data-health-start className={BTN} onMouseDown={keepFocus} onClick={startBreak} title={t('Work and project time pause until «Done»')}>{t('Take a break')}</button></span>
+          )}
+        </span>
+      )}
     </span>
   )
 }
 
-/** The counter's colour: the brand on a break or with a pomodoro due, else the zone's (quiet in green). */
-export const healthInk = (zone: Zone, away: number | null, due: Due) =>
-  away !== null || due?.kind === 'pomo' ? 'var(--brand)' : zone === 'green' ? LABEL_INK : ZONE_INK[zone]
-
-/** What the counter reaches next, for the modes square's small line: «to yellow 18 min», «red +7 min», «water in 12 min». */
-export function aheadWord(a: Exclude<Ahead, null>): string {
-  const n = Math.max(1, Math.ceil(a.min))
-  if (a.kind === 'yellow') return t('to yellow {n} min', { n })
-  if (a.kind === 'over') return t('red +{n} min', { n: Math.floor(a.min) })
-  if (a.kind === 'remind') return t('{act} in {n} min', { act: actWord(a.act), n })
-  return t('to red {n} min', { n })
-}
-
 /* ------------------------------------------------------------ the layer over the terminal */
 
-/** The break window and the settings. Absolutely placed inside the terminal column; `top` is the terminal's top. */
-export function HealthLayer({ top }: { top: number }) {
-  const { h, away, breakMin } = useView()
-  const open = h.ui.settings
-  // Esc closes the settings when they are open, and only then.
+/** The break window, the day's card and the settings. Absolutely placed inside the terminal column; `top` is the terminal's top. */
+export function HealthLayer({ top, project }: { top: number; project: string }) {
+  const { h, zone, away, breakMin } = useView()
+  const open = h.ui.settings || h.ui.summary
+  // Esc closes the card that is open, and only then.
   useEffect(() => {
     if (!open) return
-    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') openUi({ settings: false }) }
+    const key = (e: KeyboardEvent) => { if (e.key === 'Escape') openUi({ settings: false, summary: false }) }
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
   }, [open])
@@ -157,6 +190,7 @@ export function HealthLayer({ top }: { top: number }) {
   return (
     <>
       {away !== null && <BreakWindow away={away} breakMin={breakMin} />}
+      {h.ui.summary && <DayCard h={h} zone={zone} project={project} top={top} breakMin={breakMin} />}
       {h.ui.settings && (
         <div role="dialog" aria-label={t('Health and time')} data-health-settings className="aq-health-settings absolute right-12 z-[40] w-[360px] rounded-[8px] overflow-y-auto"
           style={{ top: top + 6, maxHeight: `calc(100% - ${top + 18}px)`, ...CARD }}>
@@ -171,54 +205,32 @@ export function HealthLayer({ top }: { top: number }) {
   )
 }
 
-/**
- * The small window a notice over the terminal takes: a bar with its icon
- * and title, then the body. Not modal and never takes the focus: the
- * break is a `dialog` (as it always was); a timer's call (tk_79327ab4) is
- * an `alert`, read out when it appears. The caller places it.
- */
-export function Notice({ role = 'dialog', label, icon, title, aside, className = '', children, ...data }: {
-  role?: 'dialog' | 'alert'; label: string; icon: ReactNode; title: string; aside?: ReactNode; className?: string; children: ReactNode
-} & { [k: `data-${string}`]: string | boolean | undefined }) {
-  return (
-    <div role={role} aria-modal={role === 'dialog' ? false : undefined} aria-label={label} {...data} className={`w-[300px] rounded-[8px] overflow-hidden text-12 flex flex-col ${className}`}
-      style={{ ...CARD, boxShadow: 'var(--shadow-lg)' }}>
-      <div className="h-[26px] px-8 flex items-center gap-6 shrink-0" style={{ background: 'var(--r2-bar)', borderBottom: '1px solid var(--border-default)', boxShadow: 'inset 0 2px 0 var(--brand)' }}>
-        <span style={{ color: 'var(--brand)' }} className="inline-flex">{icon}</span>
-        <span className="text-11 font-semibold">{title}</span>
-        {aside && <span className="ml-auto text-11 aq-ink3 font-mono">{aside}</span>}
-      </div>
-      <div className="p-10 flex flex-col gap-6">{children}</div>
-    </div>
-  )
-}
-
-/** A short text in a notice: the break's note, a timer's label. */
-export function NoteField(props: Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'className' | 'style'> & { [k: `data-${string}`]: string | boolean | undefined }) {
-  return (
-    <input type="text" {...props} className="h-[24px] rounded-[4px] px-6 text-12"
-      style={{ background: 'var(--bg-surface)', color: 'var(--aq-ink)', border: '1px solid var(--border-default)' }} />
-  )
-}
-
 /** A break under way: its time, the counters standing still, a note and «Готово». Not modal. */
 function BreakWindow({ away, breakMin }: { away: number; breakMin: number }) {
   const [note, setNote] = useState('')
   const done = () => { finishBreak(note); setNote('') }
   return (
-    <Notice label={t('Break')} data-health-break className="absolute right-16 bottom-[62px] z-[32]" icon={<Pause size={12} />} title={t('Break')}>
-      <div className="flex items-baseline gap-8">
-        <span className="font-mono tabular-nums text-[22px] leading-[26px]" data-health-break-time>{clockOf(breakMin)}</span>
-        <span className="text-11 aq-ink3">{t('since {t}', { t: timeOfDay(away) })}</span>
+    <div role="dialog" aria-modal={false} aria-label={t('Break')} data-health-break className="absolute right-16 bottom-[62px] z-[32] w-[300px] rounded-[8px] overflow-hidden text-12 flex flex-col"
+      style={{ background: 'var(--bg-base)', border: '1px solid var(--border-default)', boxShadow: 'var(--shadow-lg)', color: 'var(--aq-ink)' }}>
+      <div className="h-[26px] px-8 flex items-center gap-6 shrink-0" style={{ background: 'var(--r2-bar)', borderBottom: '1px solid var(--border-default)', boxShadow: 'inset 0 2px 0 var(--brand)' }}>
+        <span style={{ color: 'var(--brand)' }} className="inline-flex"><Pause size={12} /></span>
+        <span className="text-11 font-semibold">{t('Break')}</span>
       </div>
-      <span className="text-11 aq-ink2">{t('Work time and project time are paused.')}</span>
-      <NoteField value={note} maxLength={120} placeholder={t('A note, if you like')} aria-label={t('Note')} data-health-note
-        onChange={(e) => setNote(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') done() }} />
-      <span className="flex items-center gap-6">
-        <button type="button" data-nodrag data-health-done className="aq-btn solid !h-[22px] text-11" onClick={done}>{t('Done')}</button>
-        <span className="text-10 aq-ink3">{t('Every counter starts again.')}</span>
-      </span>
-    </Notice>
+      <div className="p-10 flex flex-col gap-6">
+        <div className="flex items-baseline gap-8">
+          <span className="font-mono tabular-nums text-[22px] leading-[26px]" data-health-break-time>{clockOf(breakMin)}</span>
+          <span className="text-11 aq-ink3">{t('since {t}', { t: timeOfDay(away) })}</span>
+        </div>
+        <span className="text-11 aq-ink2">{t('Work time and project time are paused.')}</span>
+        <input type="text" value={note} maxLength={120} placeholder={t('A note, if you like')} aria-label={t('Note')} data-health-note
+          className="h-[24px] rounded-[4px] px-6 text-12" style={{ background: 'var(--bg-surface)', color: 'var(--aq-ink)', border: '1px solid var(--border-default)' }}
+          onChange={(e) => setNote(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter') done() }} />
+        <span className="flex items-center gap-6">
+          <button type="button" data-nodrag data-health-done className="aq-btn solid !h-[22px] text-11" onClick={done}>{t('Done')}</button>
+          <span className="text-10 aq-ink3">{t('Every counter starts again.')}</span>
+        </span>
+      </div>
+    </div>
   )
 }
 
@@ -233,31 +245,35 @@ function Line({ label, value, ink }: { label: string; value: ReactNode; ink?: st
   )
 }
 
-export const CARD = { background: 'var(--bg-base)', border: '1px solid var(--border-default)', boxShadow: 'var(--shadow-md)', color: 'var(--aq-ink)' }
+const CARD = { background: 'var(--bg-base)', border: '1px solid var(--border-default)', boxShadow: 'var(--shadow-md)', color: 'var(--aq-ink)' }
 
-/**
- * The day's health, in the modes card while it shows Auto: what is
- * suggested now and its buttons, the work today by zone, the counter, the
- * minutes in yellow and red, the breaks and actions, and the way to a
- * break and to the settings. The day's totals are the time square's.
- */
-export function HealthDay({ project, onSettings }: { project: string; onSettings: () => void }) {
-  const { h, zone, due, breakMin } = useView()
+function DayCard({ h, zone, project, top, breakMin }: { h: HealthState; zone: Zone; project: string; top: number; breakMin: number }) {
   const today = useToday(project)
-  if (!h.s.on) return <span className="text-11 aq-ink2" data-health-day>{t('Health and time is off in the settings.')}</span>
   const d = h.d
   const away = d.away !== null
   const green = Math.max(today.all - d.inYellow - d.inRed, 0)
   const bar = [['green', green], ['yellow', d.inYellow], ['red', d.inRed]] as const
   return (
-    <div className="flex flex-col gap-6" data-health-day>
+    <div role="dialog" aria-label={t('Time today')} data-health-day className="absolute right-12 z-[40] w-[320px] rounded-[8px] p-12 flex flex-col gap-6 text-12" style={{ top: top + 6, ...CARD }}>
       <div className="flex items-center gap-6">
-        <span className="font-semibold">{away ? `${t('On a break')}: ${durOf(breakMin)}` : `${zoneWord(zone)} · ${t('{t} without a break', { t: durOf(d.run) })}`}</span>
-        <button type="button" className="aq-btn icon ml-auto" aria-label={t('Settings')} title={t('Settings')} data-health-gear onClick={onSettings}><Settings2 size={12} /></button>
+        <span className="font-semibold">{t('Time today')}</span>
+        <span className="aq-ink3 text-11 font-mono">{timeOfDay(h.now)}</span>
+        <button type="button" className="aq-btn icon ml-auto" aria-label={t('Settings')} title={t('Settings')} data-health-gear onClick={() => openUi({ settings: true, summary: false })}><Settings2 size={12} /></button>
+        <button type="button" className="aq-btn icon" aria-label={t('Close')} onClick={() => openUi({ summary: false })}><X size={12} /></button>
       </div>
-      {due && <span data-health-suggestion={due.kind}>{dueLine(due, h)}</span>}
-      {due && <DueButtons due={due} />}
-      <StackBar label={t('Work today by zone')} className="h-[6px]" parts={bar.map(([z, m]) => ({ key: z, value: m, color: ZONE_INK[z] }))} />
+      <div className="flex items-baseline gap-12">
+        <span className="flex flex-col">
+          <span className="font-mono tabular-nums text-[22px] leading-[26px]" data-health-day-all>{clockOf(today.all)}</span>
+          <span className="aq-ink3 text-10">{t('all projects')}</span>
+        </span>
+        <span className="flex flex-col">
+          <span className="font-mono tabular-nums text-[22px] leading-[26px]" data-health-day-project>{clockOf(today.project)}</span>
+          <span className="aq-ink3 text-10 truncate max-w-[150px]">{project}</span>
+        </span>
+      </div>
+      <div className="flex h-[6px] rounded-full overflow-hidden" aria-label={t('Work today by zone')} role="img" style={{ background: 'var(--aq-hover)' }}>
+        {bar.map(([z, m]) => m > 0 && <span key={z} style={{ flex: m, background: ZONE_INK[z] }} />)}
+      </div>
       <Line label={away ? t('On a break') : t('Without a break now')} value={clockOf(away ? breakMin : d.run)} ink={away ? 'var(--brand)' : zone === 'green' ? undefined : ZONE_INK[zone]} />
       <Line label={t('In the yellow zone')} value={durOf(d.inYellow)} ink={d.inYellow >= 1 ? ZONE_INK.yellow : undefined} />
       <Line label={t('In the red zone')} value={durOf(d.inRed)} ink={d.inRed >= 1 ? ZONE_INK.red : undefined} />
@@ -295,12 +311,9 @@ function Row({ label, hint, children }: { label: string; hint?: string; children
   )
 }
 
-export const FIELD = 'h-20 px-4 rounded-input border border-border-default bg-surface text-11 font-mono text-primary tabular-nums'
+const FIELD = 'h-20 px-4 rounded-input border border-border-default bg-surface text-11 font-mono text-primary tabular-nums'
 
-/** The width of a short mono field (minutes, HH:MM). */
-export const NUM_WIDTH = 'w-[52px]'
-
-export function Num({ label, value, onChange, min = 1, max = 600, width = NUM_WIDTH }: { label: string; value: number; onChange: (v: number) => void; min?: number; max?: number; width?: string }) {
+function Num({ label, value, onChange, min = 1, max = 600, width = 'w-[52px]' }: { label: string; value: number; onChange: (v: number) => void; min?: number; max?: number; width?: string }) {
   return (
     <input type="number" min={min} max={max} value={value} aria-label={label} className={`${FIELD} ${width}`}
       onChange={(e) => { const v = Math.round(Number(e.target.value)); if (v >= min && v <= max) onChange(v) }} />

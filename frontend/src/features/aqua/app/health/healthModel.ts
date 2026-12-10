@@ -25,8 +25,6 @@ import { useSyncExternalStore } from 'react'
 
 import { postJson } from '../../../../lib/getJson'
 import { persistPref } from '../../../../lib/uiPrefs'
-import { MINUTE_MS } from '../../../../utils/dateUtils'
-import { historyWriter, isDayBreak } from './history'
 import { READING_MS } from '../../../time/beats'
 
 /* ------------------------------------------------------------ settings */
@@ -61,13 +59,9 @@ export const HEALTH_DEFAULT: HealthSettings = {
 }
 export const LATER_MIN = 15
 export const AGAIN_MIN = 30
-/** The title row's timer (tk_79327ab4): its length before one is set, the quick lengths, and «+5 мин» on a call. */
-export const TIMER_DEFAULT_MIN = 20
-export const TIMER_QUICK_MIN = [5, 10, 20, 45] as const
-export const SNOOZE_MIN = 5
 export const SETTINGS_KEY = 'sp-term-health'
 export const DAY_KEY = 'sp-term-health-day'
-export const MIN = MINUTE_MS
+const MIN = 60_000
 
 const num = (v: unknown, lo: number, hi: number, d: number) => (typeof v === 'number' && Number.isFinite(v) && v >= lo && v <= hi ? Math.round(v) : d)
 const acts = (v: unknown, d: ActId[]) => (Array.isArray(v) ? v.filter((a): a is ActId => ACTS.includes(a as ActId)) : d)
@@ -106,26 +100,12 @@ export function readSettings(): HealthSettings {
 export interface Break { at: number; len: number; reset: boolean; note?: string; idle?: boolean }
 /** Where a reminder is in its schedule, in work minutes: due at `next`; `count` done in this series; `paused` after a series. */
 export interface RemState { next: number; count: number; paused: boolean }
-/** One completed health action; new marks carry an id, while pre-upgrade marks remain un-id'd baseline counts. */
-export interface DoneAction { id?: string; at: number; act: ActId }
-
-let actSeq = 0
-export function newActionId(now = Date.now()): string {
-  actSeq += 1
-  const uuid = globalThis.crypto?.randomUUID?.()
-  if (uuid) return uuid
-  return `${now.toString(36)}-${actSeq.toString(36)}-${Math.random().toString(36).slice(2, 10)}`
-}
 
 /** What one day holds. Minutes are minutes of work; moments are ms since the epoch. */
 export interface Day {
   date: string
   /** Continuous work, minutes. */
   run: number
-  /** The longest stretch within this date, and the number with counted work. */
-  peak: number
-  stretches: number
-  stretchMinutes: number
   /** Work minutes today: the reminders' clock, still during a break. */
   wk: number
   pomo: number
@@ -141,7 +121,7 @@ export interface Day {
   nextAt: number
   rem: Record<string, RemState>
   breaks: Break[]
-  done: DoneAction[]
+  done: Array<{ at: number; act: ActId }>
 }
 
 export const dateOf = (ms: number) => {
@@ -150,15 +130,13 @@ export const dateOf = (ms: number) => {
 }
 
 export const freshDay = (now: number): Day => ({
-  date: dateOf(now), run: 0, peak: 0, stretches: 0, stretchMinutes: 0, wk: 0, pomo: 0, inYellow: 0, inRed: 0, at: now, input: 0, away: null, nextAt: 0, rem: {}, breaks: [], done: [],
+  date: dateOf(now), run: 0, wk: 0, pomo: 0, inYellow: 0, inRed: 0, at: now, input: 0, away: null, nextAt: 0, rem: {}, breaks: [], done: [],
 })
 
 /** A new date: the day's counts start again; the stretch under way, the last input and a break go on. */
 export function rollDay(d: Day, now: number): Day {
   if (d.date === dateOf(now)) return d
-  const today = new Date(now)
-  const start = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime()
-  return { ...freshDay(now), run: d.run, pomo: d.pomo, at: Math.max(d.at, start), input: d.input, away: d.away, nextAt: d.nextAt }
+  return { ...freshDay(now), run: d.run, pomo: d.pomo, at: d.at, input: d.input, away: d.away, nextAt: d.nextAt }
 }
 
 export const zoneOf = (run: number, s: HealthSettings): Zone => (run >= s.red ? 'red' : run >= s.yellow ? 'yellow' : 'green')
@@ -173,9 +151,6 @@ function work(d: Day, a: number, b: number, s: HealthSettings): Day {
   const up = rank[zoneOf(run, s)] > rank[zoneOf(d.run, s)]
   return {
     ...d, run, wk: d.wk + dm, pomo: d.pomo + dm,
-    stretchMinutes: d.stretchMinutes + dm,
-    peak: Math.max(d.peak, Math.min(run, d.wk + dm)),
-    stretches: d.stretches + (d.run === 0 || d.wk === 0 ? 1 : 0),
     inYellow: d.inYellow + overlap(d.run, run, s.yellow, s.red),
     inRed: d.inRed + overlap(d.run, run, s.red, Infinity),
     nextAt: up ? b : d.nextAt,
@@ -199,8 +174,7 @@ export function step(d: Day, now: number, seen: number, s: HealthSettings): Day 
   if (d.input && input - d.input >= resetMs) {
     // a long gap between two inputs: the stretch before it ends, a break, a new stretch
     x = work(x, d.at, Math.min(now, prevEnd), s)
-    const gap = { at: d.input, len: (input - d.input) / MIN, reset: true, idle: true }
-    x = { ...x, run: 0, pomo: 0, nextAt: input, breaks: isDayBreak(gap, d.date) ? [...x.breaks, gap] : x.breaks }
+    x = { ...x, run: 0, pomo: 0, nextAt: input, breaks: [...x.breaks, { at: d.input, len: (input - d.input) / MIN, reset: true, idle: true }] }
     x = work(x, Math.max(d.at, input), Math.min(now, input + READING_MS), s)
   } else if (input > 0 && input <= prevEnd) {
     x = work(x, d.at, Math.min(now, input + READING_MS), s)
@@ -244,27 +218,6 @@ export function dueOf(d: Day, s: HealthSettings, now: number): Due {
   return null
 }
 
-/** What comes next for the work counter, in work minutes: the next zone (or how far into red), or a reminder if it comes sooner. */
-export type Ahead =
-  | { kind: 'yellow' | 'red' | 'over'; min: number }
-  | { kind: 'remind'; act: ActId; min: number }
-  | null
-
-/** The next thing the counter reaches; null when health is off or on a break. */
-export function aheadOf(d: Day, s: HealthSettings): Ahead {
-  if (!s.on || d.away !== null) return null
-  const zone: Ahead = d.run < s.yellow ? { kind: 'yellow', min: s.yellow - d.run }
-    : d.run < s.red ? { kind: 'red', min: s.red - d.run }
-    : { kind: 'over', min: d.run - s.red }
-  let soonest: Ahead = zone.kind === 'over' ? null : zone
-  for (const r of s.reminders) {
-    if (!r.on) continue
-    const left = remOf(d, r).next - d.wk
-    if (left > 0 && (!soonest || left < soonest.min)) soonest = { kind: 'remind', act: r.act, min: left }
-  }
-  return soonest ?? zone
-}
-
 /** A reminder answered: the next one in its series, or the long pause after the last. */
 function advance(d: Day, r: Reminder): Record<string, RemState> {
   const st = remOf(d, r)
@@ -278,9 +231,8 @@ export function didItDay(d: Day, s: HealthSettings, now: number): Day | null {
   const due = dueOf(d, s, now)
   if (!due) return d
   if (due.kind === 'pomo') return null
-  const entry: DoneAction = { id: newActionId(now), at: now, act: due.act }
-  if (due.kind === 'remind') return { ...d, done: [...d.done, entry], rem: advance(d, due.r) }
-  return { ...d, done: [...d.done, entry], nextAt: now + AGAIN_MIN * MIN }
+  if (due.kind === 'remind') return { ...d, done: [...d.done, { at: now, act: due.act }], rem: advance(d, due.r) }
+  return { ...d, done: [...d.done, { at: now, act: due.act }], nextAt: now + AGAIN_MIN * MIN }
 }
 
 /** «Позже»: the whole schedule moves 15 minutes on — the zone's suggestion, the pomodoro and every reminder. */
@@ -323,40 +275,18 @@ export interface HealthState {
   now: number
   /** The project of the tab in front. */
   project: string
-  ui: { settings: boolean }
+  ui: { summary: boolean; settings: boolean }
 }
 
 /** The day stored for its date, or a fresh one. */
-function storedDay(now: number): Day {
+export function readDay(now: number): Day {
   try {
     const v = JSON.parse(localStorage.getItem(DAY_KEY) ?? 'null') as Day | null
     if (v && typeof v === 'object' && typeof v.run === 'number' && typeof v.at === 'number' && Array.isArray(v.breaks) && Array.isArray(v.done) && v.rem) {
-      const done = v.done
-        .filter((x): x is DoneAction => !!x && typeof x === 'object' && typeof x.at === 'number' && ACTS.includes(x.act))
-        .map((x): DoneAction => (typeof x.id === 'string' && x.id.trim() ? { id: x.id, at: x.at, act: x.act } : { at: x.at, act: x.act }))
-      const known = { ...freshDay(now), ...v, done }
-      // Older windows only kept the current run. Earlier completed stretches
-      // have no known duration or count and cannot enter the average.
-      const runToday = Math.min(known.run, known.wk)
-      return { ...known, peak: v.peak ?? runToday, stretches: v.stretches ?? Number(runToday > 0),
-        stretchMinutes: v.stretchMinutes ?? runToday }
+      return rollDay({ ...freshDay(now), ...v }, now)
     }
   } catch { /* private mode, damaged */ }
   return freshDay(now)
-}
-
-export function readDay(now: number): Day { return rollDay(storedDay(now), now) }
-
-let publishDay: ReturnType<typeof historyWriter> | null = null
-
-/** Only the terminal window that runs the health clock writes its history. */
-export function startHealthHistory() {
-  publishDay = historyWriter()
-  const now = clock.now()
-  const saved = storedDay(now)
-  if (saved.date !== dateOf(now)) publishDay(saved, now, true, true)
-  publishDay(snap().d, now, true)
-  return () => { publishDay = null }
 }
 
 let state: HealthState | null = null
@@ -367,7 +297,7 @@ const sub = (l: () => void) => { ls.add(l); return () => { ls.delete(l) } }
 const clock = { now: () => Date.now() }
 
 function snap(): HealthState {
-  if (!state) { const now = clock.now(); state = { s: readSettings(), d: readDay(now), now, project: '', ui: { settings: false } } }
+  if (!state) { const now = clock.now(); state = { s: readSettings(), d: readDay(now), now, project: '', ui: { summary: false, settings: false } } }
   return state
 }
 
@@ -381,11 +311,7 @@ function saveDay(d: Day, force = false) {
 function put(p: Partial<HealthState>, force = false) {
   const prev = snap()
   state = { ...prev, ...p }
-  if (p.d && p.d !== prev.d) {
-    saveDay(p.d, force)
-    const discreteChanged = p.d.away !== prev.d.away || p.d.breaks !== prev.d.breaks || p.d.done !== prev.d.done
-    publishDay?.(p.d, state.now, discreteChanged)
-  }
+  if (p.d && p.d !== prev.d) saveDay(p.d, force)
   emit()
 }
 
@@ -407,13 +333,6 @@ export function setHealthSettings(patch: Partial<HealthSettings>) {
   put({ s })
 }
 
-/** The pomodoro switched on from the title row's timer modes: its work interval starts now (tk_79327ab4). */
-export function startPomo() {
-  const h = snap()
-  setHealthSettings({ pomo: { ...h.s.pomo, on: true } })
-  if (h.d.away === null) put({ d: { ...snap().d, pomo: 0 }, now: clock.now() }, true)
-}
-
 /** The settings changed elsewhere (the Settings page, another window): read them again. */
 export function reloadSettings() { const s = readSettings(); if (JSON.stringify(s) !== JSON.stringify(snap().s)) put({ s }) }
 
@@ -424,15 +343,7 @@ export function tick(seen = 0) {
   const h = snap()
   if (!h.s.on) return
   const now = clock.now()
-  let day = h.d
-  if (day.date !== dateOf(now)) {
-    const last = new Date(day.at)
-    const midnight = new Date(last.getFullYear(), last.getMonth(), last.getDate() + 1).getTime()
-    const ended = step(day, Math.min(now, midnight), seen <= midnight ? seen : 0, h.s)
-    publishDay?.(ended, now, true, true)
-    day = rollDay(ended, now)
-  }
-  const d = step(day, now, seen, h.s)
+  const d = step(rollDay(h.d, now), now, seen, h.s)
   if (d === h.d && now === h.now) return
   put({ d, now })
 }
@@ -501,13 +412,5 @@ export function flushDay() { saveDay(snap().d, true) }
 
 /** 94 → "1:34". */
 export const clockOf = (min: number) => { const m = Math.max(0, Math.floor(min)); return `${Math.floor(m / 60)}:${String(m % 60).padStart(2, '0')}` }
-/** What is left of a countdown: 754 000 ms → "12:34", an hour and more → "1:02:34", past due → "0:00". */
-export function leftOf(ms: number) {
-  const s = Math.max(0, Math.ceil(ms / 1000))
-  const h = Math.floor(s / 3600)
-  const mm = Math.floor((s % 3600) / 60)
-  const ss = String(s % 60).padStart(2, '0')
-  return h ? `${h}:${String(mm).padStart(2, '0')}:${ss}` : `${mm}:${ss}`
-}
 /** 13:05 for a moment. */
 export const timeOfDay = (ms: number) => { const d = new Date(ms); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}` }

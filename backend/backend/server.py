@@ -1867,8 +1867,8 @@ def _configure_root_switch(
             was_running = getattr(old_timer, "_thread", None) is not None
             old_timer.stop()
             from . import timeauto
-            new_timer = timeauto.AutoTimer(app.state.store)
-            app.state.timer = new_timer
+            app.state.timer = None
+            new_timer = timeauto.of(app)
             if was_running:
                 new_timer.start()
         # Four module caches are keyed on the old root's facts and one
@@ -1994,6 +1994,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            msgledger.messagedb.clean_registry_snapshot(app.state.store.data_root)
+        except OSError:
+            log.warning("Could not clean the publication registry snapshot", exc_info=True)
         with msgledger.messagedb.server_session() as session:
             app.state.message_wal = session
             try:
@@ -2024,8 +2028,6 @@ def create_app(
     terminal.token_of(app)
     app.state.monitor = None
     app.state.timer = None
-    from . import timeauto
-    timeauto.of(app)
     # Where the agent prompt files live (the repo); tests point it elsewhere.
     app.state.prompt_root = Path(prompt_root) if prompt_root else None
     app.state.watchers = []
