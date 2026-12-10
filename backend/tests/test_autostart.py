@@ -6,6 +6,9 @@ from __future__ import annotations
 import os
 import plistlib
 import shlex
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -162,6 +165,136 @@ def test_an_unreadable_record_refuses_switches_before_changing_files(where, cont
     assert autostart.disable(root, "shortcut") == [shortcut]
 
 
+@pytest.mark.parametrize("phase", ["before_record", "before_launcher"])
+@pytest.mark.parametrize("next_action", ["enable_again", "disable"])
+def test_autostart_can_recover_after_kill_mid_enable(
+    where, tmp_path: Path, phase: str, next_action: str,
+) -> None:
+    root, home = where
+    (shortcut,) = autostart.enable(root, "shortcut", home=home, plat="darwin", python=PY)
+    record = root / ".sp" / "autostart.json"
+    old_record = record.read_bytes()
+    launcher = home / "Library" / "LaunchAgents" / f"{autostart.LABEL}.plist"
+    ready = tmp_path / "autostart-stage"
+    code = """
+import sys
+from pathlib import Path
+
+from backend import autostart
+
+root, home, ready, python, phase = sys.argv[1:]
+replace = autostart.os.replace
+write_bytes = Path.write_bytes
+
+
+def stop():
+    Path(ready).touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted autostart enable was released")
+
+
+def pause_record(source, target):
+    if Path(target) == Path(root) / ".sp" / "autostart.json":
+        stop()
+    replace(source, target)
+
+
+def pause_launcher(source, target):
+    if Path(target).name == f"{autostart.LABEL}.plist":
+        stop()
+    replace(source, target)
+
+
+if phase == "before_record":
+    autostart.os.replace = pause_record
+else:
+    autostart.os.replace = pause_launcher
+autostart.enable(Path(root), "autostart", home=Path(home), plat="darwin", python=python)
+"""
+    command = [sys.executable, "-c", code, str(root), str(home), str(ready), PY, phase]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), child.poll()
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+
+    if phase == "before_record":
+        assert record.read_bytes() == old_record and not launcher.exists()
+    else:
+        assert not launcher.exists()
+        assert autostart.status(root)["autostart"] == {"on": False, "paths": [str(launcher)]}
+    if next_action == "enable_again":
+        assert autostart.enable(root, "autostart", home=home, plat="darwin", python=PY) == [str(launcher)]
+        assert autostart.status(root)["autostart"] == {"on": True, "paths": [str(launcher)]}
+    autostart.disable(root, "autostart")
+    assert not launcher.exists()
+    assert autostart.status(root)["shortcut"] == {"on": True, "paths": [shortcut]}
+
+
+def test_parallel_autostart_and_shortcut_enables_preserve_both_kinds(where) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    root, home = where
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(autostart.enable, root, "autostart", home=home, plat="darwin", python=PY)
+        f2 = pool.submit(autostart.enable, root, "shortcut", home=home, plat="darwin", python=PY)
+        p1, p2 = f1.result(timeout=15), f2.result(timeout=15)
+    st = autostart.status(root)
+    assert st["autostart"] == {"on": True, "paths": p1}
+    assert st["shortcut"] == {"on": True, "paths": p2}
+
+
+def test_interrupted_mac_app_swap_stays_reported_and_disable_cleans_prev_and_stage(
+    where, tmp_path: Path,
+) -> None:
+    root, home = where
+    (app_str,) = autostart.enable(root, "shortcut", home=home, plat="darwin", python=PY)
+    app = Path(app_str)
+    ready = tmp_path / "mac-app-swapped-to-prev"
+    code = """
+import sys
+from pathlib import Path
+
+from backend import autostart
+
+root, home, ready, python = sys.argv[1:]
+real_replace = autostart.replace_file
+
+
+def stop_after_prev(source, target):
+    if Path(target).name == f"{autostart.NAME}.app" and ".sp-stage-" in Path(source).name:
+        Path(ready).touch()
+        sys.stdin.buffer.read()
+        raise AssertionError("interrupted mac app swap was released")
+    return real_replace(source, target)
+
+
+autostart.replace_file = stop_after_prev
+autostart.enable(Path(root), "shortcut", home=Path(home), plat="darwin", python=python)
+"""
+    argv = [sys.executable, "-c", code, str(root), str(home), str(ready), PY]
+    with subprocess.Popen(argv, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and child.poll() is None
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+
+    assert not app.exists()
+    assert app.with_name(f".{app.name}.sp-prev").is_dir()
+    assert autostart.status(root)["shortcut"] == {"on": True, "paths": [app_str]}
+    assert autostart.disable(root, "shortcut") == [app_str]
+    assert autostart.status(root)["shortcut"] == {"on": False, "paths": []}
+    assert list(app.parent.iterdir()) == []
+
+
 def test_autostart_record_is_replaced_atomically(where, monkeypatch) -> None:
     root, home = where
     autostart.enable(root, "shortcut", home=home, plat="darwin", python=PY)
@@ -177,4 +310,4 @@ def test_autostart_record_is_replaced_atomically(where, monkeypatch) -> None:
     with pytest.raises(OSError, match="record replace failed"):
         autostart.enable(root, "autostart", home=home, plat="darwin", python=PY)
     assert record.read_bytes() == original
-    assert list(record.parent.iterdir()) == [record]
+    assert [p for p in record.parent.iterdir() if p.suffix == ".tmp"] == []

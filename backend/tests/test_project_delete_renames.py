@@ -41,6 +41,9 @@ def test_killed_project_archive_copy_never_publishes_a_partial_document(tmp_path
     document.write_bytes(b"A complete project document.\n")
     os.utime(document, (1_700_000_000, 1_700_000_000))
     document.chmod(0o440)
+    # tasks.csv precedes versions/ALPHA/log.md in the archive walk, so a kill
+    # during the file copy tests ledger deduplication on the retry as well.
+    (archive / "tasks.csv").write_text("id,project,title\ntk_restored,ALPHA,Restored\n", encoding="utf-8")
     ready = tmp_path / "copy-started"
     interrupted = """
 import shutil
@@ -74,8 +77,10 @@ project_admin.restore_project_archive(ViewStore(data_root=data), archive)
 
     destination = data / relative
     assert not destination.exists()
+    assert [row["id"] for row in read_rows(data / "tasks.csv")] == ["tk_restored"]
     monkeypatch.setattr(project_admin, "DURABLE", True)
     project_admin.restore_project_archive(ViewStore(data_root=data), archive)
+    assert [row["id"] for row in read_rows(data / "tasks.csv")] == ["tk_restored"]
     assert destination.read_bytes() == document.read_bytes()
     assert destination.stat().st_mtime_ns == document.stat().st_mtime_ns
     assert destination.stat().st_mode == document.stat().st_mode

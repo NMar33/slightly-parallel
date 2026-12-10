@@ -9,6 +9,8 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -267,6 +269,51 @@ def test_a_second_run_writes_nothing_even_without_the_marks(world) -> None:
     assert {p: p.read_bytes() for p in world["root"].rglob("usage.jsonl")} == files
     # The mark still counts the file's lines from the log.
     assert _meta(world["chats"]["whole"])[usagebackfill.MARKER]["lines"] == 12
+
+
+def test_usage_backfill_restarts_without_duplicate_rows_after_a_kill_before_the_mark(
+    world, tmp_path: Path,
+) -> None:
+    folder = world["chats"]["whole"]
+    home = world["home"]
+    ready = tmp_path / "before-usage-mark"
+    code = """
+import sys
+from pathlib import Path
+
+from backend import usagebackfill
+
+folder, home, ready, now = sys.argv[1:]
+
+
+def stop_before_mark(*args, **kwargs):
+    Path(ready).touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted usage backfill was released")
+
+
+usagebackfill._mark = stop_before_mark
+usagebackfill.backfill_chat(Path(folder), Path(home) / "claude" / "projects", Path(home) / "codex", float(now))
+"""
+    command = [sys.executable, "-c", code, str(folder), str(home), str(ready), str(_NOW)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), child.poll()
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+
+    ledger = folder / "usage.jsonl"
+    before_retry = ledger.read_bytes()
+    assert _lines(ledger) == _imported()
+    assert usagebackfill.MARKER not in _meta(folder)
+    _old(ledger)  # The retry starts after the active-chat delay.
+    result = usagebackfill.backfill_chat(folder, home / "claude" / "projects", home / "codex", _NOW)
+    assert result is not None and result["result"] == "done" and result["lines"] == 12
+    assert ledger.read_bytes() == before_retry
 
 
 def test_one_broken_chat_never_stops_the_rest(world, caplog) -> None:

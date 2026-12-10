@@ -41,6 +41,7 @@ is the thing that is broken.
 from __future__ import annotations
 
 from contextlib import ExitStack, contextmanager
+import errno
 import hashlib
 import json
 import logging
@@ -573,6 +574,13 @@ def clean_leftovers(backup_root: Path, now: float | None = None) -> list[str]:
                 continue
             if path.is_file() and path.name.endswith(PART_SUFFIX):
                 path.unlink()
+            elif (
+                path.is_file()
+                and path.name.endswith(SIDECAR_SUFFIX)
+                and parse_name(path.name[: -len(SIDECAR_SUFFIX)]) is not None
+                and not (backup_root / (path.name[: -len(SIDECAR_SUFFIX)] + ARCHIVE_SUFFIX)).exists()
+            ):
+                path.unlink()
             elif path.is_dir() and path.name.startswith(SCRATCH_PREFIXES):
                 if (path / _ACTIVE_RESTORE).exists():
                     continue
@@ -674,27 +682,18 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
     if _chat_move_pending(data_root):
         raise BackupError("a chat move is unfinished; finish or abandon it before taking a backup")
     at = now or datetime.now()
-    backup_root.mkdir(parents=True, exist_ok=True)
-
-    # A taken name gets the next free second. Returning the existing archive
-    # instead would be a silent no-op, and the one caller that would hit it is
-    # the safety archive a restore takes before overwriting everything.
-    for _ in range(120):
-        name = archive_name(at, kind)
-        final = backup_root / (name + ARCHIVE_SUFFIX)
-        if not final.exists() and not final.with_name(final.name + PART_SUFFIX).exists():
-            break
-        at += timedelta(seconds=1)
-    else:
-        raise BackupError("could not find a free name for the archive")
-    part = backup_root / (name + ARCHIVE_SUFFIX + PART_SUFFIX)
+    try:
+        backup_root.mkdir(parents=True, exist_ok=True)
+        name, at, final, part, sidecar, part_fd = _reserve_archive_slot(backup_root, at, kind)
+    except OSError as exc:
+        raise BackupError(f"could not write the archive: {exc}") from exc
 
     files = 0
     total = 0
     newest = 0.0
     unreadable: list[str] = []
     try:
-        with tarfile.open(part, "w:gz") as tar:
+        with os.fdopen(part_fd, "wb") as part_fh, tarfile.open(fileobj=part_fh, mode="w:gz") as tar:
             for path, arcname in walk_dirs(data_root):
                 try:
                     tar.add(path, arcname=arcname, recursive=False)
@@ -725,13 +724,13 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
         digest = _sha256(part)
         size = part.stat().st_size
     except (OSError, sqlite3.Error, messagedb.LedgerDamaged) as exc:
-        part.unlink(missing_ok=True)
+        _try_unlink(part)
         raise BackupError(f"could not write the archive: {exc}") from exc
     if _chat_move_pending(data_root):
-        part.unlink(missing_ok=True)
+        _try_unlink(part)
         raise BackupError("a chat move started during the backup; finish or abandon it before retrying")
     if whole and unreadable:
-        part.unlink(missing_ok=True)
+        _try_unlink(part)
         raise BackupError(
             f"cannot read {', '.join(unreadable[:5])}{' …' if len(unreadable) > 5 else ''}: "
             "a restore deletes what it replaces, so it waits until every file can be copied first"
@@ -742,23 +741,93 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
         sha256=digest, source_bytes=total, source_files=files,
         source_mtime=newest, skipped_links=len(skipped_links(data_root)), path=final,
     )
-    replace_file(part, final)
-    _write_sidecar(backup_root, archive)
+    wrote_sidecar = False
+    try:
+        _write_sidecar(backup_root, archive, exclusive=True)
+        wrote_sidecar = True
+        # The final archive name is how listings discover a backup. Publish it
+        # only after the metadata is ready, so readers get both on the first look.
+        if final.exists():
+            raise FileExistsError(errno.EEXIST, "archive already exists", str(final))
+        replace_file(part, final)
+    except OSError as exc:
+        if wrote_sidecar and not final.exists():
+            _try_unlink(sidecar)
+        _try_unlink(part)
+        raise BackupError(f"could not publish the archive: {exc}") from exc
     log.info("backup %s — %d files, %d bytes", name, files, size)
     return archive
+
+
+def _reserve_archive_slot(
+    backup_root: Path, at: datetime, kind: str,
+) -> tuple[str, datetime, Path, Path, Path, int]:
+    """Reserve a free archive name directly in ``backup_root`` via ``O_EXCL`` and
+    re-verify companion paths afterwards so processes with isolated ``TMPDIR``
+    never share a ``.part`` or collide on an already-published name."""
+    for _ in range(120):
+        name = archive_name(at, kind)
+        final = backup_root / (name + ARCHIVE_SUFFIX)
+        part = backup_root / (name + ARCHIVE_SUFFIX + PART_SUFFIX)
+        sidecar = backup_root / (name + SIDECAR_SUFFIX)
+        sidecar_part = backup_root / (name + SIDECAR_SUFFIX + PART_SUFFIX)
+        if not any(p.exists() for p in (final, part, sidecar, sidecar_part)):
+            try:
+                part_fd = os.open(part, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+            except FileExistsError:
+                at += timedelta(seconds=1)
+                continue
+            try:
+                taken = any(p.exists() for p in (final, sidecar, sidecar_part))
+            except BaseException:
+                os.close(part_fd)
+                _try_unlink(part)
+                raise
+            if not taken:
+                return name, at, final, part, sidecar, part_fd
+            os.close(part_fd)
+            _try_unlink(part)
+        at += timedelta(seconds=1)
+    raise BackupError("could not find a free name for the archive")
+
+
+def _try_unlink(path: Path) -> None:
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
 
 
 def _chat_move_pending(data_root: Path) -> bool:
     return next((data_root / "write_requests" / "chat_move").glob("*.json"), None) is not None
 
 
-def _write_sidecar(backup_root: Path, archive: Archive) -> None:
+def _write_sidecar(backup_root: Path, archive: Archive, *, exclusive: bool = False) -> None:
     payload = archive.as_dict()
     payload.pop("reasons", None)
     payload.pop("sidecar_state", None)
+    target = backup_root / (archive.name + SIDECAR_SUFFIX)
     tmp = backup_root / (archive.name + SIDECAR_SUFFIX + PART_SUFFIX)
-    tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    replace_file(tmp, backup_root / (archive.name + SIDECAR_SUFFIX))
+    if exclusive:
+        if target.exists():
+            raise FileExistsError(errno.EEXIST, "backup sidecar already exists", str(target))
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, indent=2))
+            if target.exists():
+                raise FileExistsError(errno.EEXIST, "backup sidecar already exists", str(target))
+            replace_file(tmp, target)
+        except BaseException:
+            _try_unlink(tmp)
+            raise
+        return
+    try:
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        replace_file(tmp, target)
+    except BaseException:
+        _try_unlink(tmp)
+        raise
 
 
 def set_pinned(backup_root: Path, name: str, pinned: bool) -> Archive:

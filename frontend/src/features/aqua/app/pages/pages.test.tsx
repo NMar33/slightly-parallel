@@ -361,4 +361,16 @@ describe('the «Agents» page: resume several at once', () => {
       .toBe('sudo asked for a password; the command may have been lost — resume it again')
     expect(box('cc-steady').checked).toBe(true)
   })
+
+  it('shows stopped-on-error timestamp and tooltip on the agent row when its live tab hit an error (tk_653de388)', async () => {
+    const at = Math.floor(new Date('2026-12-10T03:01:00').getTime() / 1000)
+    const liveOf = (id: string) => id === 'cc-steady'
+      ? { sid: 't11223344', title: 'worker', asleep: false, error: { text: '⚠ NOT_FOUND (code 404)', at } }
+      : null
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(<QueryClientProvider client={qc}><AgentsPage project="harbor" now={NOW * 1000} liveOf={liveOf} onGo={vi.fn()} onWake={vi.fn()} onResume={vi.fn()} /></QueryClientProvider>)
+    await rowsLoaded()
+    const errEl = await screen.findByText(/stopped on error, 03:01/)
+    expect(errEl.getAttribute('title')).toBe('⚠ NOT_FOUND (code 404)')
+  })
 })

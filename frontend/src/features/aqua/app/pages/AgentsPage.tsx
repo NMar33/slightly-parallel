@@ -214,6 +214,13 @@ export function AgentsPage({ project, now, liveOf, onGo, onWake, onResume, many 
                               <span className="flex items-center gap-6 text-11 aq-ink3">
                                 <span>{r.toolName}</span><span className="font-mono">{r.agent_id}</span>
                               </span>
+                              {r.live?.error && (
+                                <span className="text-11 truncate max-w-[280px]" style={{ color: 'var(--aq-down)' }} title={r.live.error.text}>
+                                  {t('stopped on error, {time}', {
+                                    time: new Date(r.live.error.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }),
+                                  })}
+                                </span>
+                              )}
                             </span>
                           </div>
                         </td>

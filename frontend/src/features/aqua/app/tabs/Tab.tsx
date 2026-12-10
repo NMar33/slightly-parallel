@@ -135,12 +135,17 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
     update: t('Waiting for an update decision'),
     trust: t('Waiting for a trust decision'),
     login: t('Waiting for sign-in'),
+    survey: t('agy is waiting for a survey answer'),
   }[s.startup_question] : undefined
-  const word = startup ?? SHOWN_WORD[shownOf(s)]
+  const errorAt = s.agent_error
+    ? new Date(s.agent_error.at * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false })
+    : ''
+  const errorWord = s.agent_error ? t('stopped on error, {time}', { time: errorAt }) : undefined
+  const word = errorWord ?? startup ?? SHOWN_WORD[shownOf(s)]
   const look = useTabStateKind()
   const facts = look === 'dots' ? shownSlots(settings).map((i) => factWords(settings.kinds[i]!, f))
     : look === 'rhythm' ? [signalLine(f)].filter(Boolean) : []
-  const tip = [title, word, s.restore_status === 'failed' ? s.restore_reason : undefined, ...facts].filter(Boolean).join(' · ') + `${index < 9 ? ` · alt+${index + 1}` : ''}\n${t('Double click: rename. Right-click: the tab menu. Hold Alt: the facts')}`
+  const tip = [title, word, s.agent_error?.text, s.restore_status === 'failed' ? s.restore_reason : undefined, ...facts].filter(Boolean).join(' · ') + `${index < 9 ? ` · alt+${index + 1}` : ''}\n${t('Double click: rename. Right-click: the tab menu. Hold Alt: the facts')}`
   const style: CSSProperties = {
     paddingLeft: showClose ? 26 : 10,
     background: dim ? 'var(--aq-hover)' : on ? 'var(--aq-term-bg)' : marked ? 'var(--aq-accent-soft)' : undefined,

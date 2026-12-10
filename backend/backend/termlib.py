@@ -145,6 +145,7 @@ class _AgentLinks(dict[str, dict[str, Any]]):
     def __init__(self) -> None:
         super().__init__()
         self.remembered: dict[str, tuple[str, str]] = {}
+        self.moved: dict[str, tuple[str, dict[str, str]]] = {}
 
 
 _link_lock = threading.Lock()
@@ -1077,12 +1078,15 @@ _STARTUP_REASONS = {
     "update": "The agent is waiting for an update decision.",
     "trust": "The agent is waiting for a trust decision.",
     "login": "The agent is waiting for sign-in.",
+    "survey": "Antigravity CLI is waiting for a feedback survey answer.",
 }
 
 
 def startup_question(screen: str, tool: str, row: int, column: int) -> str:
     from . import msgdeliver
 
+    if tool == "antigravity" and msgdeliver._antigravity_survey(screen):
+        return "survey"
     if msgdeliver.input_empty(screen, tool, cursor_row=row, cursor_column=column):
         return ""
     rows = [msgdeliver._text(msgdeliver._cells(line)) for line in screen.split("\n")]
@@ -1107,6 +1111,7 @@ def startup_question(screen: str, tool: str, row: int, column: int) -> str:
 
 
 _STARTUP_ANSWERS: dict[tuple[Path, str, str, str, float], str] = {}
+_PANE_ERRORS: dict[tuple[Path, str, str, str, float], str] = {}
 _STARTUP_ANSWERS_LOCK = threading.Lock()
 _STARTUP_ANSWERS_MAX_ENTRIES = 256
 #: Panes read by one tmux process. The argument list stays short.
@@ -1168,12 +1173,25 @@ def _startup_questions(data_root: Path, panes: list[tuple[str, str, str, float]]
             row, column, screen = got.get(pane[0], ("", "", ""))
             answer = (startup_question(screen, pane[1], int(row), int(column))
                       if row.isdecimal() and column.isdecimal() else "")
+            pane_error = ""
+            if pane[1] == "antigravity" and screen:
+                from . import msgdeliver
+                pane_error = msgdeliver._antigravity_error(screen)
             out[pane[0]] = answer
             with _STARTUP_ANSWERS_LOCK:
-                _STARTUP_ANSWERS[(data_root, *pane)] = answer
+                key = (data_root, *pane)
+                _STARTUP_ANSWERS[key] = answer
+                _PANE_ERRORS[key] = pane_error
                 while len(_STARTUP_ANSWERS) > _STARTUP_ANSWERS_MAX_ENTRIES:
-                    del _STARTUP_ANSWERS[next(iter(_STARTUP_ANSWERS))]
+                    evicted = next(iter(_STARTUP_ANSWERS))
+                    del _STARTUP_ANSWERS[evicted]
+                    _PANE_ERRORS.pop(evicted, None)
     return out
+
+
+def _cached_pane_error(data_root: Path, pane: tuple[str, str, str, float]) -> str:
+    with _STARTUP_ANSWERS_LOCK:
+        return _PANE_ERRORS.get((data_root, *pane), "")
 
 
 def _pane_startup_question(data_root: Path, sid: str, tool: str, pid: str, activity: float) -> str:
@@ -1181,7 +1199,11 @@ def _pane_startup_question(data_root: Path, sid: str, tool: str, pid: str, activ
 
 
 def startup_for_agent(data_root: Path, agent: str) -> str:
-    tool = "codex" if agent.startswith("codex-") else "claude-code" if agent.startswith("cc-") else ""
+    tool = (
+        "codex" if agent.startswith("codex-") else
+        "claude-code" if agent.startswith("cc-") else
+        "antigravity" if agent.startswith("ag-") else ""
+    )
     if not tool:
         return ""
     matching = [r for r in rows(data_root) if r.get("agent_id") == agent and r.get("backend") == "tmux"]
@@ -2002,7 +2024,7 @@ def sleep(data_root: Path, sid: str, wake: str, *, agent_id: str = "") -> dict[s
     if row.get("backend") == "tmux":
         tmux(data_root, "kill-session", "-t", PREFIX + sid)
     return update(data_root, sid, {"asleep": True, "wake": wake, "wake_agent_id": agent_id,
-                           "slept_at": time.strftime("%Y-%m-%dT%H:%M:%S")})
+                           "slept_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "shell_pid": 0, "shell_pid_started": 0.0})
 
 
 def wake(data_root: Path, settings: dict[str, Any], sid: str, command: str | None = None, *,
@@ -2366,14 +2388,12 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
         else:
             next_cache[meta_path] = cached  # type: ignore[assignment]
             meta = cached[1]  # type: ignore[index]
-        if meta is None:
+        if meta is None or meta.get("helper"):
             continue
         tid = str(meta["terminal"])
         agent = str(meta.get("agent_id") or folder_name)
-        activity = str(meta.get("last_active") or "")
+        activity = max(str(meta.get("last_active") or ""), str(meta.get("terminal_at") or ""))
         if meta.get("tool") == "codex" or agent.startswith("codex-"):
-            if meta.get("helper"):
-                continue
             if panes is None:
                 panes = tmux_panes(root)
             pane = panes.get(tid)
@@ -2393,6 +2413,11 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
                     crumbs = msgdeliver.process_breadcrumbs(root)
                 if msgdeliver.occupant_from_breadcrumbs(crumbs, agent, pid):
                     continue
+        moved_from = str(meta.get("moved_from") or "").strip()
+        if moved_from and moved_from != tid:
+            moved_at = str(meta.get("moved_at") or activity)
+            if moved_from not in out.moved or out.moved[moved_from][0] < moved_at:
+                out.moved[moved_from] = (moved_at, {"agent_id": agent, "to": tid})
         if tid in newest and newest[tid] >= activity:
             continue
         newest[tid] = activity
@@ -2641,9 +2666,15 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
     if recent_links and tmux_rows:
         note_agent_tabs(data_root, panes, links)
     remembered = links.remembered if isinstance(links, _AgentLinks) else {}
-    out = []
-    probes: list[tuple[dict[str, Any], tuple[str, str, str, float]]] = []
-    having: Any = ... if parents is None else (set(parents.values()) or None)  # pids with a child
+    moved_map = links.moved if isinstance(links, _AgentLinks) else {}
+    label_of = {r["id"]: str(r.get("label") or r.get("project") or r["id"]) for r in rs}
+    live_ids = set(label_of)
+    owner_tab: dict[str, str] = {
+        str(info["agent_id"]): tid
+        for tid, info in links.items()
+        if tid in live_ids and info.get("agent_id")
+    }
+    prepared: list[tuple[dict[str, Any], str, dict[str, Any] | None, dict[str, Any] | None, str, str, float, str]] = []
     for r in rs:
         sid = r["id"]
         link = links.get(sid)
@@ -2659,6 +2690,16 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
             fg, last = (p or {}).get("fg", ""), (p or {}).get("activity", 0.0)
         if st == "ended" and r.get("asleep"):
             st = "asleep"
+        tui_agent = _codex_tui_agent(p, display) if p else ""
+        if tui_agent:
+            owner_tab[tui_agent] = sid
+        elif link and link.get("agent_id") and st not in ("ended", "asleep"):
+            owner_tab[str(link["agent_id"])] = sid
+        prepared.append((r, sid, link, p, st, fg, last, tui_agent))
+    out = []
+    probes: list[tuple[dict[str, Any], tuple[str, str, str, float]]] = []
+    having: Any = ... if parents is None else (set(parents.values()) or None)  # pids with a child
+    for r, sid, link, p, st, fg, last, tui_agent in prepared:
         # A shell at its prompt that runs nothing at all: what «Close unneeded» may call empty.
         # One process-table scan per listing, only when a shell row needs it (tk_c904e54a: the hot path).
         pid = (p or {}).get("pid")
@@ -2670,22 +2711,43 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
                 idle = having is not None and int(pid) not in having
             except (TypeError, ValueError):
                 idle = False
-        tui_agent = _codex_tui_agent(p, display) if p else ""
+        current_agent = tui_agent or str((link or {}).get("agent_id") or "")
+        saved_agent = str(r.get("agent_id") or (r.get("wake_agent_id") if st == "asleep" else "") or "")
+        moved_agent = ""
+        moved_to = ""
+        if role_of(r) != "server" and not current_agent:
+            if saved_agent and owner_tab.get(saved_agent) and owner_tab[saved_agent] != sid:
+                moved_agent, moved_to = saved_agent, owner_tab[saved_agent]
+                saved_agent = ""
+            elif not saved_agent and sid in moved_map:
+                rec = moved_map[sid][1]
+                dest = owner_tab.get(rec["agent_id"]) or rec["to"]
+                if dest and dest != sid and dest in live_ids:
+                    moved_agent, moved_to = rec["agent_id"], dest
         item = {**r, "role": role_of(r), "state": st, "program": fg, "last_output": last, "idle_shell": idle,
-                "agent_id": tui_agent or (link or {}).get("agent_id") or r.get("agent_id")
-                or (r.get("wake_agent_id") if st == "asleep" else "") or ""}
+                "agent_id": current_agent or saved_agent}
         if r.get("backend") == "tmux" and p and p.get("pid") and st in ("working", "waiting"):
             agent = item["agent_id"]
-            tool = "codex" if agent.startswith("codex-") or fg == "codex" else (
-                "claude-code" if agent.startswith("cc-") or fg == "claude" else ""
+            tool = (
+                "codex" if agent.startswith("codex-") or fg == "codex" else
+                "claude-code" if agent.startswith("cc-") or fg == "claude" else
+                "antigravity" if agent.startswith("ag-") or fg == "agy" else ""
             )
             if tool:
                 probes.append((item, (sid, tool, p["pid"], p["activity"])))
         if r.get("restore_status") == "failed" and p:
             item["restore_screen"] = True
-        owner = item["agent_id"] or remembered.get(sid, ("", ""))[1]
+        remembered_here = remembered.get(sid, ("", ""))[1]
+        if remembered_here and owner_tab.get(remembered_here) and owner_tab[remembered_here] != sid:
+            remembered_here = ""
+        owner = item["agent_id"] or remembered_here
         if owner and role_of(r) != "server":
             item["remembered_agent"] = owner
+        if moved_agent and moved_to:
+            item["moved_agent"] = moved_agent
+            item["moved_to"] = moved_to
+            if moved_to in label_of:
+                item["moved_to_label"] = label_of[moved_to]
         if st == "asleep":
             item["wake_revision"] = wake_revision(r)
             cwd = wake_cwd(r)
@@ -2700,6 +2762,8 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
         for item, pane in probes:
             if question := questions[pane[0]]:
                 item.update(state="waiting", startup_question=question)
+            if err := _cached_pane_error(data_root, pane):
+                item.update(state="waiting", agent_error={"text": err, "at": pane[3]})
     out.sort(key=lambda x: x.get("created") or "")
     return out
 

@@ -20,7 +20,13 @@ export interface ProjectAgent {
 }
 
 /** The tab a chat runs in now, from the window's own live terminal list. */
-export interface Live { sid: string; title: string; asleep: boolean }
+export interface Live {
+  sid: string
+  title: string
+  asleep: boolean
+  error?: { text: string; at: number }
+  survey?: boolean
+}
 
 export interface AgentRow extends ProjectAgent {
   /** The agent program, or null for a tool the window does not know. */

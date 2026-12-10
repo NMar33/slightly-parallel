@@ -218,6 +218,195 @@ def test_an_interrupted_archive_never_appears_in_the_listing(roots, monkeypatch)
     assert len(backup.list_archives(dest)) == 1
 
 
+@pytest.mark.parametrize("phase", ["before_tar_complete", "before_sidecar", "during_sidecar", "before_publish"])
+def test_retry_after_killing_backup_creation_produces_one_complete_archive(
+    roots, tmp_path: Path, phase: str,
+) -> None:
+    data, dest = roots
+    ready = tmp_path / "backup-stage"
+    at = datetime(2026, 1, 1)
+    label = "Before changing the backup layout"
+    code = """
+import sys
+from datetime import datetime
+from pathlib import Path
+
+from backend import backup
+
+data, dest, ready, phase, at, label = sys.argv[1:]
+
+
+def stop(*args, **kwargs):
+    Path(ready).touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted backup creation was released")
+
+
+if phase == "before_tar_complete":
+    backup._add_whole = stop
+elif phase == "before_sidecar":
+    backup._write_sidecar = stop
+else:
+    replace = backup.replace_file
+    expected_suffix = backup.SIDECAR_SUFFIX if phase == "during_sidecar" else backup.ARCHIVE_SUFFIX
+
+    def stop_before_replace(source, target):
+        if Path(target).name.endswith(expected_suffix):
+            stop()
+        return replace(source, target)
+
+    backup.replace_file = stop_before_replace
+backup.create(Path(data), Path(dest), kind="manual", now=datetime.fromisoformat(at), label=label)
+"""
+    command = [sys.executable, "-c", code, str(data), str(dest), str(ready), phase, at.isoformat(), label]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), child.poll()
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+
+    before_retry = backup.list_archives(dest)
+    retried = backup.create(data, dest, kind="manual", now=at, label=label)
+    listed = backup.list_archives(dest)
+    assert before_retry == []
+    assert [(item.name, item.label, item.sha256, item.sidecar_state) for item in listed] == [
+        (retried.name, label, retried.sha256, "ok"),
+    ]
+    assert retried.sha256
+    backup.clean_leftovers(dest, now=time.time() + backup.STALE_SECONDS + 1)
+    assert sorted(p.name for p in dest.iterdir()) == sorted([
+        retried.name + backup.ARCHIVE_SUFFIX,
+        retried.name + backup.SIDECAR_SUFFIX,
+    ])
+
+
+def test_failed_backup_publish_cleans_sidecars_and_raises_backup_error(roots, monkeypatch) -> None:
+    data, dest = roots
+    at = datetime(2026, 1, 2)
+    real_replace = backup.replace_file
+    real_unlink = Path.unlink
+
+    # Reservation OSError (read-only backup_root / ENOSPC) wraps into BackupError.
+    with monkeypatch.context() as stuck:
+        stuck.setattr(backup.os, "open", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("backup_root read-only")))
+        with pytest.raises(backup.BackupError, match="could not write the archive"):
+            backup.create(data, dest, kind="manual", now=at, label="slot fail")
+
+    # Failure inside _write_sidecar removes <name>.json.part and <name>.tar.gz.part.
+    def fail_sidecar_replace(source, target):
+        if Path(target).name.endswith(backup.SIDECAR_SUFFIX):
+            raise PermissionError("sidecar replace refused")
+        return real_replace(source, target)
+
+    with monkeypatch.context() as stuck:
+        stuck.setattr(backup, "replace_file", fail_sidecar_replace)
+        with pytest.raises(backup.BackupError, match="could not publish the archive"):
+            backup.create(data, dest, kind="manual", now=at, label="sidecar fail")
+    assert list(dest.iterdir()) == []
+
+    # Locked .tar.gz.part failing both replace_file and part.unlink still removes
+    # the published .json sidecar BEFORE releasing .tar.gz.part and raises BackupError.
+    unlink_order: list[str] = []
+
+    def fail_archive_replace(source, target):
+        if Path(target).name.endswith(backup.ARCHIVE_SUFFIX):
+            raise PermissionError("archive part held open")
+        return real_replace(source, target)
+
+    def fail_part_unlink(self: Path, *args, **kwargs):
+        unlink_order.append(self.name)
+        if self.name.endswith(backup.ARCHIVE_SUFFIX + backup.PART_SUFFIX):
+            sidecar_beside = self.parent / (backup.archive_name(at, "manual") + backup.SIDECAR_SUFFIX)
+            assert not sidecar_beside.exists()
+            raise PermissionError("archive part still held open")
+        return real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as stuck:
+        stuck.setattr(backup, "replace_file", fail_archive_replace)
+        stuck.setattr(Path, "unlink", fail_part_unlink)
+        with pytest.raises(backup.BackupError, match="could not publish the archive"):
+            backup.create(data, dest, kind="manual", now=at, label="archive fail")
+    assert [p.name for p in dest.iterdir()] == [backup.archive_name(at, "manual") + backup.ARCHIVE_SUFFIX + backup.PART_SUFFIX]
+    retried = backup.create(data, dest, kind="manual", now=at, label="recovered")
+    assert retried.name != backup.archive_name(at, "manual")
+    assert [item.name for item in backup.list_archives(dest)] == [retried.name]
+
+
+def test_two_processes_creating_backups_simultaneously_keep_distinct_archives_and_sidecars(
+    roots, tmp_path: Path,
+) -> None:
+    data, dest = roots
+    at = datetime(2026, 1, 3, 12, 0, 0)
+    ready_a = tmp_path / "ready-a"
+    ready_b = tmp_path / "ready-b"
+    go = tmp_path / "go"
+    worker = """
+import json
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+from backend import backup
+
+data, dest, ready, go, at, label, extra_file = sys.argv[1:]
+Path(data, extra_file).write_text(label, encoding="utf-8")
+Path(ready).touch()
+deadline = time.monotonic() + 15
+while not Path(go).exists() and time.monotonic() < deadline:
+    time.sleep(0.005)
+created = backup.create(Path(data), Path(dest), kind="manual", now=datetime.fromisoformat(at), label=label)
+print(json.dumps({"name": created.name, "sha256": created.sha256, "label": created.label}))
+"""
+    cwd = Path(__file__).resolve().parents[1]
+    tmp_a, tmp_b = tmp_path / "private-tmp-a", tmp_path / "private-tmp-b"
+    tmp_a.mkdir()
+    tmp_b.mkdir()
+    env_a = {**os.environ, "TMPDIR": str(tmp_a), "TEMP": str(tmp_a), "TMP": str(tmp_a)}
+    env_b = {**os.environ, "TMPDIR": str(tmp_b), "TEMP": str(tmp_b), "TMP": str(tmp_b)}
+    proc_a = subprocess.Popen(
+        [sys.executable, "-c", worker, str(data), str(dest), str(ready_a), str(go), at.isoformat(), "CLI backup", "cli.txt"],
+        cwd=cwd, env=env_a, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    proc_b = subprocess.Popen(
+        [sys.executable, "-c", worker, str(data), str(dest), str(ready_b), str(go), at.isoformat(), "Server backup", "srv.txt"],
+        cwd=cwd, env=env_b, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15
+        while (not ready_a.exists() or not ready_b.exists()) and time.monotonic() < deadline:
+            assert proc_a.poll() is None and proc_b.poll() is None
+            time.sleep(0.01)
+        assert ready_a.exists() and ready_b.exists()
+        go.touch()
+        out_a, err_a = proc_a.communicate(timeout=20)
+        out_b, err_b = proc_b.communicate(timeout=20)
+    finally:
+        for p in (proc_a, proc_b):
+            if p.poll() is None:
+                p.kill()
+                p.communicate(timeout=5)
+    assert proc_a.returncode == 0, err_a
+    assert proc_b.returncode == 0, err_b
+    res_a, res_b = json.loads(out_a.strip()), json.loads(out_b.strip())
+    assert res_a["name"] != res_b["name"]
+    listed = {item.name: item for item in backup.list_archives(dest)}
+    assert set(listed) == {res_a["name"], res_b["name"]}
+    for res in (res_a, res_b):
+        item = listed[res["name"]]
+        assert item.sidecar_state == "ok"
+        assert item.label == res["label"]
+        assert item.sha256 == res["sha256"] and item.sha256
+        report = backup.verify(dest, res["name"])
+        assert report["ok"], report
+        assert report["sha256"] == res["sha256"]
+    assert not list(dest.glob("*.part"))
+
+
 def test_a_listing_survives_losing_the_sidecar(roots):
     data, dest = roots
     archive = backup.create(data, dest, kind="manual")

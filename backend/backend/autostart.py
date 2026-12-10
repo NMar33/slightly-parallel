@@ -27,11 +27,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 try:
-    from .hookshared import replace_file
+    from .hookshared import locked, replace_file
 except ImportError:  # loaded by path (sp.py autostart_module): no package
     import importlib.util as _ilu
 
@@ -39,6 +40,7 @@ except ImportError:  # loaded by path (sp.py autostart_module): no package
     assert _spec is not None and _spec.loader is not None
     _hookshared = _ilu.module_from_spec(_spec)
     _spec.loader.exec_module(_hookshared)
+    locked = _hookshared.locked
     replace_file = _hookshared.replace_file
 
 NAME = "Slightly Parallel"
@@ -107,6 +109,43 @@ def _write(root: Path, record: dict[str, list[str]]) -> None:
         Path(name).unlink(missing_ok=True)
 
 
+def _record_lock(root: Path):
+    path = _record_path(root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    return locked(path, timeout_s=None)
+
+
+def _update_kind(root: Path, kind: str, mutator: Callable[[list[str]], list[str]]) -> list[str]:
+    with _record_lock(root):
+        record = _read(root)
+        previous = list(record[kind])
+        updated = mutator(previous)
+        if updated != previous or not _record_path(root).exists():
+            record[kind] = updated
+            _write(root, record)
+        return previous
+
+
+def _atomic_write_file(path: Path, content: str | bytes, *, mode: int | None = None) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    raw = content.encode("utf-8") if isinstance(content, str) else content
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as out:
+            out.write(raw)
+            out.flush()
+            os.fsync(out.fileno())
+        if mode is not None:
+            os.chmod(name, mode)
+        replace_file(name, path)
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
+def _path_present(path: Path) -> bool:
+    return path.exists() or (path.suffix == ".app" and path.with_name(f".{path.name}.sp-prev").is_dir())
+
+
 def status(root: Path) -> dict[str, Any]:
     """Each kind: on when every file it wrote is still there."""
     try:
@@ -116,7 +155,7 @@ def status(root: Path) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for kind in KINDS:
         paths = record[kind]
-        out[kind] = {"on": bool(paths) and all(Path(p).exists() for p in paths), "paths": paths}
+        out[kind] = {"on": bool(paths) and all(_path_present(Path(p)) for p in paths), "paths": paths}
     return out
 
 
@@ -206,20 +245,45 @@ def _launch_agent(root: Path, python: str) -> bytes:
 
 
 def _mac_app(app: Path, root: Path, python: str) -> None:
-    contents = app / "Contents"
-    (contents / "MacOS").mkdir(parents=True, exist_ok=True)
-    (contents / "Info.plist").write_bytes(plistlib.dumps({
-        "CFBundleName": NAME, "CFBundleDisplayName": NAME,
-        "CFBundleIdentifier": "dev.slightly-parallel.open", "CFBundlePackageType": "APPL",
-        "CFBundleExecutable": "open-slightly-parallel", "CFBundleShortVersionString": "1.0",
-    }))
-    launcher = contents / "MacOS" / "open-slightly-parallel"
-    launcher.write_text(
-        f"#!/bin/sh\ncd {shlex.quote(str(root))} && exec "
-        f"{shlex.quote(python)} {shlex.quote(str(root / 'sp.py'))} open\n",
-        encoding="utf-8",
-    )
-    launcher.chmod(0o755)
+    app.parent.mkdir(parents=True, exist_ok=True)
+    prev = app.with_name(f".{app.name}.sp-prev")
+    if not app.exists() and prev.is_dir():
+        replace_file(prev, app)
+    for leftover in app.parent.glob(f".{app.name}.sp-stage-*"):
+        if leftover.is_dir():
+            shutil.rmtree(leftover, ignore_errors=True)
+    stage = Path(tempfile.mkdtemp(prefix=f".{app.name}.sp-stage-", dir=app.parent))
+    try:
+        contents = stage / "Contents"
+        (contents / "MacOS").mkdir(parents=True, exist_ok=True)
+        _atomic_write_file(contents / "Info.plist", plistlib.dumps({
+            "CFBundleName": NAME, "CFBundleDisplayName": NAME,
+            "CFBundleIdentifier": "dev.slightly-parallel.open", "CFBundlePackageType": "APPL",
+            "CFBundleExecutable": "open-slightly-parallel", "CFBundleShortVersionString": "1.0",
+        }))
+        launcher = contents / "MacOS" / "open-slightly-parallel"
+        _atomic_write_file(
+            launcher,
+            f"#!/bin/sh\ncd {shlex.quote(str(root))} && exec "
+            f"{shlex.quote(python)} {shlex.quote(str(root / 'sp.py'))} open\n",
+            mode=0o755,
+        )
+        if prev.exists():
+            shutil.rmtree(prev)
+        if app.exists():
+            replace_file(app, prev)
+        replace_file(stage, app)
+        if prev.exists():
+            shutil.rmtree(prev, ignore_errors=True)
+    except BaseException:
+        if not app.exists() and prev.exists():
+            try:
+                replace_file(prev, app)
+            except OSError:
+                pass
+        if stage.exists():
+            shutil.rmtree(stage, ignore_errors=True)
+        raise
 
 
 def _windowless(python: str) -> str:
@@ -276,59 +340,83 @@ def _powershell(script: str) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _planned_paths(home: Path, system: str, kind: str) -> list[str]:
+    if system == "linux":
+        if kind == "autostart":
+            return [str(_xdg_config(home) / "autostart" / f"{SLUG}.desktop")]
+        menu = home / ".local" / "share" / "applications" / f"{SLUG}.desktop"
+        desk = _linux_desktop_dir(home) / f"{SLUG}.desktop"
+        return [str(menu), *([str(desk)] if desk.parent.is_dir() else [])]
+    if system == "mac":
+        if kind == "autostart":
+            return [str(home / "Library" / "LaunchAgents" / f"{LABEL}.plist")]
+        return [str(home / "Desktop" / f"{NAME}.app")]
+    if kind == "autostart":
+        appdata = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
+        return [str(appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / f"{NAME}.cmd")]
+    return [
+        str(Path(_powershell(f"[Environment]::GetFolderPath('{folder}')")) / f"{NAME}.lnk")
+        for folder in ("Desktop", "Programs")
+    ]
+
+
 def enable(root: Path, kind: str, *, home: Path | None = None, plat: str | None = None,
            python: str | None = None) -> list[str]:
     """Write what ``kind`` needs; returns the files written. Writing it again
     writes the same files: a moved folder or a new Python is picked up."""
     if kind not in KINDS:
         raise ValueError(f"unknown: {kind}")
-    record = _read(root)
     home = home or Path.home()
     python = python or launcher_python(root)
     system = platform_key(plat)
+    planned = _planned_paths(home, system, kind)
+    # Persist the intended launcher paths under the record lock before writing OS
+    # files so concurrent enables preserve both kinds and a kill never leaves an
+    # untracked launcher that disable() cannot clear.
+    previous = _update_kind(root, kind, lambda old: list(dict.fromkeys([*old, *planned])))
     written: list[str] = []
-    if system == "linux":
-        if kind == "autostart":
-            path = _xdg_config(home) / "autostart" / f"{SLUG}.desktop"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(_desktop_entry(root, python, "up", "Starts the Slightly Parallel server at login",
-                                           hidden=True), encoding="utf-8")
-            written.append(str(path))
-        else:
-            entry = _desktop_entry(root, python, "open", "Opens Slightly Parallel, and starts it when it is not running",
-                                   hidden=False)
-            menu = home / ".local" / "share" / "applications" / f"{SLUG}.desktop"
-            for path in (menu, _linux_desktop_dir(home) / f"{SLUG}.desktop"):
-                if path.parent != menu.parent and not path.parent.is_dir():
-                    continue   # no desktop folder: the menu entry is the shortcut
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(entry, encoding="utf-8")
-                path.chmod(0o755)   # a desktop launches only an executable entry
-                if path.parent != menu.parent:
-                    _trust(path)
+    try:
+        if system == "linux":
+            if kind == "autostart":
+                path = Path(planned[0])
+                _atomic_write_file(
+                    path,
+                    _desktop_entry(root, python, "up", "Starts the Slightly Parallel server at login", hidden=True),
+                )
                 written.append(str(path))
-    elif system == "mac":
-        if kind == "autostart":
-            path = home / "Library" / "LaunchAgents" / f"{LABEL}.plist"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(_launch_agent(root, python))
-            written.append(str(path))
+            else:
+                entry = _desktop_entry(root, python, "open",
+                                       "Opens Slightly Parallel, and starts it when it is not running",
+                                       hidden=False)
+                menu = home / ".local" / "share" / "applications" / f"{SLUG}.desktop"
+                for raw in planned:
+                    path = Path(raw)
+                    _atomic_write_file(path, entry, mode=0o755)
+                    if path.parent != menu.parent:
+                        _trust(path)
+                    written.append(str(path))
+        elif system == "mac":
+            if kind == "autostart":
+                path = Path(planned[0])
+                _atomic_write_file(path, _launch_agent(root, python))
+                written.append(str(path))
+            else:
+                app = Path(planned[0])
+                _mac_app(app, root, python)
+                written.append(str(app))
         else:
-            app = home / "Desktop" / f"{NAME}.app"
-            _mac_app(app, root, python)
-            written.append(str(app))
-    else:
-        if kind == "autostart":
-            appdata = Path(os.environ.get("APPDATA") or home / "AppData" / "Roaming")
-            path = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / f"{NAME}.cmd"
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(_windows_startup_cmd(root, python), encoding="utf-8", newline="")
-            written.append(str(path))
-        else:
-            for folder in ("Desktop", "Programs"):
-                written.append(_powershell(windows_shortcut_script(root, python, folder)))
-    record[kind] = written
-    _write(root, record)
+            if kind == "autostart":
+                path = Path(planned[0])
+                _atomic_write_file(path, _windows_startup_cmd(root, python))
+                written.append(str(path))
+            else:
+                for folder in ("Desktop", "Programs"):
+                    written.append(_powershell(windows_shortcut_script(root, python, folder)))
+    except BaseException:
+        kept = [p for p in planned if _path_present(Path(p))]
+        _update_kind(root, kind, lambda _cur: list(dict.fromkeys([*previous, *kept])))
+        raise
+    _update_kind(root, kind, lambda _cur: written)
     return written
 
 
@@ -336,20 +424,38 @@ def disable(root: Path, kind: str, *, plat: str | None = None) -> list[str]:
     """Remove what ``kind`` wrote, and only that; returns what was removed."""
     if kind not in KINDS:
         raise ValueError(f"unknown: {kind}")
-    record = _read(root)
+    with _record_lock(root):
+        record = _read(root)
+        targets = list(record[kind])
     removed: list[str] = []
-    for raw in record[kind]:
+    remaining: list[str] = []
+    for raw in targets:
         path = Path(raw)
+        prev = path.with_name(f".{path.name}.sp-prev") if path.suffix == ".app" else None
         try:
+            if path.parent.is_dir():
+                for leftover in path.parent.glob(f".{path.name}.sp-stage-*"):
+                    if leftover.is_dir():
+                        shutil.rmtree(leftover)
+                for leftover_tmp in path.parent.glob(f".{path.name}.*.tmp"):
+                    if leftover_tmp.is_file():
+                        leftover_tmp.unlink(missing_ok=True)
+            did_remove = False
             if path.is_dir() and path.suffix == ".app":
                 shutil.rmtree(path)
+                did_remove = True
             elif path.exists():
                 path.unlink()
-            else:
+                did_remove = True
+            if prev is not None and prev.is_dir():
+                shutil.rmtree(prev)
+                did_remove = True
+            if not did_remove:
                 continue
             removed.append(raw)
         except OSError:
+            if _path_present(path):
+                remaining.append(raw)
             continue
-    record[kind] = []
-    _write(root, record)
+    _update_kind(root, kind, lambda _cur: remaining)
     return removed

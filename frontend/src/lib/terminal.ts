@@ -27,7 +27,8 @@ export type TermState = 'shell' | 'working' | 'waiting' | 'running' | 'ended' | 
 
 export interface TermSession {
   starting?: boolean
-  startup_question?: 'update' | 'trust' | 'login'
+  startup_question?: 'update' | 'trust' | 'login' | 'survey'
+  agent_error?: { text: string; at: number }
   restore_status?: 'restored' | 'waiting' | 'failed' | ''
   restore_reason?: string
   restore_screen?: boolean

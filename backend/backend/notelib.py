@@ -757,11 +757,38 @@ def write(store: ViewStore, body: Any, *, report_for: str = "") -> dict[str, Any
         return _write_with_key(store, body, report_for=report_for)
 
 
+def _unfinished_unkeyed_version(
+    store: ViewStore, who: str, project: str, note_id: str, title: str, kind: str, text: str,
+) -> dict[str, str] | None:
+    for version in reversed(_rows(store, VERSIONS_FILE, for_write=True)):
+        file = str(version.get("file") or "")
+        vn = as_int(version.get("n"))
+        if not file or Path(file).stem != f"v{vn:03d}":
+            continue
+        if version.get("agent_id") != who or version.get("kind") != kind or version.get("title") != title:
+            continue
+        vn_id = str(version.get("note_id") or "")
+        if note_id and vn_id != note_id:
+            continue
+        if not note_id and vn != 1:
+            continue
+        current = row_of(store, vn_id, for_write=True)
+        if not note_id and current is not None:
+            continue
+        if note_id and (current is None or current.get("project") != project or as_int(current.get("versions_n")) >= vn):
+            continue
+        saved = resolve_under(store.data_root, file)
+        if saved is not None and saved.is_file() and saved.read_text(encoding="utf-8") == text:
+            return version
+    return None
+
+
 def _write_with_key(store: ViewStore, body: dict[str, Any], *, report_for: str) -> dict[str, Any]:
     who = identity_of(body)
     key = writekeys.key(body, who)
     if not key:
-        return _write(store, body, report_for=report_for)
+        with acquire_flock(store.data_root / WRITE_LOCK, mode="a"):
+            return _write(store, body, report_for=report_for, locked=True)
 
     fingerprint = writekeys.digest({k: v for k, v in body.items() if k not in ("request_id", "agent_id", "actor")})
     with acquire_flock(store.data_root / WRITE_LOCK, mode="a"):
@@ -794,7 +821,8 @@ def _write_with_key(store: ViewStore, body: dict[str, Any], *, report_for: str) 
 
 
 def _write(store: ViewStore, body: dict[str, Any], *, report_for: str = "",
-           request: tuple[str, str] | None = None, recovery: dict[str, str] | None = None) -> dict[str, Any]:
+           request: tuple[str, str] | None = None, recovery: dict[str, str] | None = None,
+           locked: bool = False) -> dict[str, Any]:
     who = identity_of(body)
     if not is_agent(who):
         raise NoteRefused("agent_id is required: notes are written by an agent's chat through note_write")
@@ -860,13 +888,8 @@ def _write(store: ViewStore, body: dict[str, Any], *, report_for: str = "",
     if len(bases) != len(set(bases)):
         raise NoteRefused("two pictures of one write have the same file name; rename one, the text refers to them by name")
     base = body.get("base")
-    if base not in (None, "") and row is not None and recovery is None:
-        if isinstance(base, bool) or not str(base).isdigit():
-            raise NoteRefused("base is the version number you read and changed")
-        now_n = len(versions_of(store, note_id, for_write=True)) or 1
-        if int(str(base)) != now_n:
-            raise NoteRefused(f"{note_id} is at v{now_n} now, not v{base}: another chat wrote a version since. "
-                              "Read it with notes {id} and write yours on top of it. Nothing was written")
+    if base not in (None, "") and (isinstance(base, bool) or not str(base).isdigit()):
+        raise NoteRefused("base is the version number you read and changed")
     # The title: the text's own first line `# …`, else the one given, written in.
     first = text.replace("\r\n", "\n").split("\n", 1)
     if first[0].startswith("# "):
@@ -875,31 +898,53 @@ def _write(store: ViewStore, body: dict[str, Any], *, report_for: str = "",
         text = f"# {title}\n\n{text}"
     else:
         raise NoteRefused("a note has a title: the text's first line `# Title`, or title")
-    at = recovery["at"] if recovery is not None else now_iso()
-    if recovery is not None:
-        note_id = recovery["note_id"]
-    if not note_id:
-        # Random, not from the text: one chat writing two notes of one title in a minute gets two ids.
-        while True:
-            note_id = "nt_" + secrets.token_hex(4)
-            if row_of(store, note_id, for_write=True) is None:
-                break
-    if request and recovery is None:
-        note_id = writekeys.reserve(store.data_root, "note", *request, note_id)
-    if row is not None and recovery is None:
-        current = images_of(store, note_id, for_write=True)
-        count = len(current) + len(decoded)
-        if request:
-            expected = {_image_id(note_id, raw) for raw, *_ in decoded}
-            count = len(expected.union(image["id"] for image in current))
-        if count > IMAGES_MAX:
-            raise NoteRefused(f"{note_id} would hold more than {IMAGES_MAX} pictures")
-    ent = ENTITIES["note"]
-    md_ref = f"{ent.detail_dir}/{note_id}.md"
-    note_path = store.data_root / ent.csv
-    version_path = store.data_root / VERSIONS_FILE
-    write_lock = nullcontext() if request else acquire_flock(store.data_root / WRITE_LOCK, mode="a")
+    write_lock = nullcontext() if (request or locked) else acquire_flock(store.data_root / WRITE_LOCK, mode="a")
+    unkeyed_recovered = False
     with write_lock, ExitStack() as locks:
+        if recovery is None and request is None:
+            expected_text = text
+            if note_id and decoded:
+                for raw, _ext, _cap, name in decoded:
+                    expected_text = _with_ids(expected_text, name, _image_id(note_id, raw))
+            if not decoded or note_id:
+                recovery = _unfinished_unkeyed_version(store, who, project, note_id, title, kind, expected_text)
+                unkeyed_recovered = recovery is not None
+        if base not in (None, "") and row is not None and not (request and recovery is not None):
+            now_n = len(versions_of(store, note_id, for_write=True)) or 1
+            expected_base = (int(recovery["n"]) - 1) if recovery is not None else now_n
+            if int(str(base)) != expected_base:
+                raise NoteRefused(f"{note_id} is at v{now_n} now, not v{base}: another chat wrote a version since. "
+                                  "Read it with notes {id} and write yours on top of it. Nothing was written")
+        at = recovery["at"] if recovery is not None else now_iso()
+        if recovery is not None:
+            note_id = recovery["note_id"]
+        if not note_id:
+            # Random, not from the text: one chat writing two notes of one title in a minute gets two ids.
+            while True:
+                note_id = "nt_" + secrets.token_hex(4)
+                if row_of(store, note_id, for_write=True) is None:
+                    break
+        if row is not None:
+            latest_row = row_of(store, note_id, for_write=True)
+            if latest_row is None:
+                raise NoteRefused(f"{note_id} is no longer a note")
+            if str(latest_row.get("archived_at") or "").strip():
+                raise NoteRefused(f"{note_id} is archived by the operator; write a new note instead")
+            row = latest_row
+        if row is not None and recovery is None:
+            current = images_of(store, note_id, for_write=True)
+            count = len(current) + len(decoded)
+            if request:
+                expected = {_image_id(note_id, raw) for raw, *_ in decoded}
+                count = len(expected.union(image["id"] for image in current))
+            if count > IMAGES_MAX:
+                raise NoteRefused(f"{note_id} would hold more than {IMAGES_MAX} pictures")
+        if request and recovery is None:
+            note_id = writekeys.reserve(store.data_root, "note", *request, note_id)
+        ent = ENTITIES["note"]
+        md_ref = f"{ent.detail_dir}/{note_id}.md"
+        note_path = store.data_root / ent.csv
+        version_path = store.data_root / VERSIONS_FILE
         locks.enter_context(acquire_flock(lock_path(version_path), mode="a"))
         n = int(recovery["n"]) if recovery else len(versions_of(store, note_id, for_write=True)) + 1
         append_version = prepare_append(version_path, NOTE_VERSION_COLUMNS)
@@ -951,7 +996,8 @@ def _write(store: ViewStore, body: dict[str, Any], *, report_for: str = "",
 
             if not rewrite_rows(note_path, ent.columns, change):
                 raise NoteRefused(f"{note_id} is no longer a note")
-    return _note_answer(note_id, n, title, kind, project, task_id, ep_id, p, marks)
+    answer = _note_answer(note_id, n, title, kind, project, task_id, ep_id, p, marks)
+    return {**answer, "existing": True} if unkeyed_recovered else answer
 
 
 def _note_answer(note_id: str, n: int, title: str, kind: str, project: str, task_id: str, ep_id: str,

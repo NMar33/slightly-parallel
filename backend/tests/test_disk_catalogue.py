@@ -5,6 +5,9 @@ killed writer leaves is cleaned by the next lock holder."""
 
 import json
 import os
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import duckdb
@@ -116,6 +119,68 @@ def test_what_a_killed_writer_leaves_is_cleaned_by_the_next_lock_holder(store, d
         assert second.write() == 2
     finally:
         second.stop()
+
+
+def test_a_kill_after_the_catalogue_rename_keeps_the_old_pointer_until_retry(
+    store, data_root: Path, tmp_path: Path,
+) -> None:
+    first = dc.DiskCatalogue(store)
+    assert first.start()
+    try:
+        assert first.write() == 1
+    finally:
+        first.stop()
+    make_chat(data_root, "ALPHA", "cc-00000001", _turns(5))
+    store.rebuild()
+    ready = tmp_path / "catalogue-before-pointer"
+    interrupted = """
+import sys
+from pathlib import Path
+from backend import disk_catalogue as dc
+from backend.db import ViewStore
+
+root, ready = map(Path, sys.argv[1:])
+write_json = dc.atomic_write_json
+
+
+def pause_before_pointer(path, data):
+    if path.name == dc.POINTER:
+        ready.touch()
+        sys.stdin.buffer.read()
+        raise AssertionError("interrupted catalogue writer was released")
+    write_json(path, data)
+
+
+store = ViewStore(root)
+store.rebuild()
+writer = dc.DiskCatalogue(store)
+assert writer.start()
+dc.atomic_write_json = pause_before_pointer
+writer.write()
+"""
+    command = [sys.executable, "-c", interrupted, str(data_root), str(ready)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as process:
+        try:
+            deadline = time.monotonic() + 20
+            while process.poll() is None and not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and process.poll() is None
+            assert (dc.folder(data_root) / "v000002").is_dir()
+            assert dc.pointed(data_root) == 1
+        finally:
+            process.kill()
+            process.communicate(timeout=10)
+
+    assert dc.pointed(data_root) == 1
+    retry = dc.DiskCatalogue(store)
+    assert retry.start()
+    try:
+        assert retry.write() == dc.pointed(data_root) == 2
+        version = dc.folder(data_root) / "v000002"
+        manifest = json.loads((version / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest["rows"]["important_tags"] == 7
+    finally:
+        retry.stop()
 
 
 def test_one_writer_per_data_root(store, writer) -> None:

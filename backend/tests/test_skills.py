@@ -180,6 +180,156 @@ skilllib.write_version(store, row, skill_md, json.loads(encoded_files), how="edi
     assert actual == [2, 2, files]
 
 
+@pytest.mark.parametrize("update", [False, True])
+def test_skill_install_retries_after_a_kill_before_its_ownership_marker(
+    client, tmp_path: Path, update: bool,
+) -> None:
+    store = client.app.state.store
+    folder = _project(store.data_root, tmp_path)
+    kid = _new(client)
+    url = f"/api/skills/{kid}/install"
+    request = {"project": "ALPHA", "actor": "operator"}
+    files = {"checklist.md": "- tests pass\n"}
+    if update:
+        assert client.post(url, json=request).status_code == 200
+        files = {"checklist.md": "- sign the release\n"}
+        draft = client.post(f"/api/skills/{kid}/draft", json={
+            "actor": "operator", "skill_md": GOOD, "files": files,
+        })
+        assert draft.status_code == 200, draft.text
+    ready = tmp_path / "before-marker"
+    code = """
+import sys
+from pathlib import Path
+
+from backend import skilllib
+from backend.db import ViewStore
+
+root, kid, ready = sys.argv[1:]
+store = ViewStore(Path(root))
+row = store.query_one(f"SELECT * FROM {skilllib._view()} WHERE id = ?", (kid,))
+assert row is not None
+write_json = skilllib.atomic_write_json
+
+
+def stop_before_marker(path, value):
+    if path.name == skilllib.MARKER:
+        Path(ready).touch()
+        sys.stdin.buffer.read()
+        raise AssertionError("interrupted skill install was released")
+    write_json(path, value)
+
+
+skilllib.atomic_write_json = stop_before_marker
+skilllib.install(store, row, "ALPHA")
+"""
+    command = [sys.executable, "-c", code, str(store.data_root), kid, str(ready)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), child.poll()
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+
+    retry = client.post(url, json=request)
+    assert retry.status_code == 200, retry.text
+    for tool_dir in (".claude", ".agents"):
+        dest = folder / tool_dir / "skills" / "cut-a-release"
+        assert (dest / "checklist.md").read_text(encoding="utf-8") == files["checklist.md"]
+        marker = json.loads((dest / skilllib.MARKER).read_text(encoding="utf-8"))
+        assert (marker["skill_id"], marker["version"]) == (kid, 2 if update else 1)
+        assert not list(dest.parent.glob(".cut-a-release.sp-*"))
+
+
+def test_interrupted_skill_swap_preserves_prev_for_dry_run_and_foreign_skill(
+    client, tmp_path: Path,
+) -> None:
+    store = client.app.state.store
+    folder = _project(store.data_root, tmp_path)
+    kid1 = _new(client)
+    request = {"project": "ALPHA", "actor": "operator"}
+    assert client.post(f"/api/skills/{kid1}/install", json=request).status_code == 200
+    assert client.post(f"/api/skills/{kid1}/draft", json={
+        "actor": "operator", "skill_md": GOOD, "files": {"checklist.md": "- updated v2\n"},
+    }).status_code == 200
+
+    ready = tmp_path / "after-dest-moved-to-prev"
+    code = """
+import sys
+from pathlib import Path
+
+from backend import skilllib
+from backend.db import ViewStore
+
+root, kid, ready = sys.argv[1:]
+store = ViewStore(Path(root))
+row = store.query_one(f"SELECT * FROM {skilllib._view()} WHERE id = ?", (kid,))
+assert row is not None
+real_replace = skilllib.replace_file
+
+
+def stop_after_prev(source, target):
+    if Path(target).name == "cut-a-release" and ".sp-stage-" in Path(source).name:
+        Path(ready).touch()
+        sys.stdin.buffer.read()
+        raise AssertionError("interrupted skill swap was released")
+    return real_replace(source, target)
+
+
+skilllib.replace_file = stop_after_prev
+skilllib.install(store, row, "ALPHA")
+"""
+    command = [sys.executable, "-c", code, str(store.data_root), kid1, str(ready)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), child.poll()
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+
+    claude_dest = folder / ".claude" / "skills" / "cut-a-release"
+    prev_dir = claude_dest.with_name(".cut-a-release.sp-prev")
+    assert not claude_dest.exists() and prev_dir.is_dir()
+
+    # install_status, read_copy and dry_run inspect .sp-prev without mutating disk.
+    installs = client.get(f"/api/skills/{kid1}").json()["skill"]["installs"]
+    assert [i["status"] for i in installs] == ["stale"]
+    copied = client.get(f"/api/skills/{kid1}/copy", params={"project": "ALPHA"})
+    assert copied.status_code == 200
+    dry = client.post(f"/api/skills/{kid1}/install", json={**request, "dry_run": True})
+    assert dry.status_code == 200 and dry.json()["action"] == "updated"
+    assert not claude_dest.exists()
+
+    # Hand-edited .sp-prev refuses force=False uninstall; force=True removes .sp-prev and .sp-stage-*.
+    (prev_dir / "checklist.md").write_text("- edited in prev\n", encoding="utf-8")
+    refused_uninstall = client.post(f"/api/skills/{kid1}/uninstall", json=request)
+    assert refused_uninstall.status_code == 422 and "edited" in refused_uninstall.json()["detail"]
+    (prev_dir / "checklist.md").write_text("- tests pass\n", encoding="utf-8")
+
+    # If kid1 is renamed and kid2 claims cut-a-release, kid2 still sees kid1's .sp-prev as foreign
+    # and restores kid1's folder rather than deleting .sp-prev.
+    assert client.post(f"/api/skills/{kid1}/draft", json={
+        "actor": "operator", "skill_md": GOOD.replace("name: cut-a-release", "name: cut-a-release-old"),
+    }).status_code == 200
+    kid2 = _new(client)
+    foreign_dry = client.post(f"/api/skills/{kid2}/install", json={**request, "dry_run": True})
+    assert foreign_dry.status_code == 422 and kid1 in foreign_dry.json()["detail"]
+    assert not claude_dest.exists()
+
+    foreign = client.post(f"/api/skills/{kid2}/install", json=request)
+    assert foreign.status_code == 422 and kid1 in foreign.json()["detail"]
+    assert claude_dest.is_dir()
+    assert json.loads((claude_dest / skilllib.MARKER).read_text(encoding="utf-8"))["skill_id"] == kid1
+    assert client.post(f"/api/skills/{kid1}/uninstall", json={**request, "force": True}).status_code == 200
+    assert not list(claude_dest.parent.glob(".cut-a-release.sp-*"))
+
+
 def test_installed_copies_are_written_watched_and_taken_back(client, tmp_path):
     root = Path(client.app.state.store.data_root)
     folder = _project(root, tmp_path)
