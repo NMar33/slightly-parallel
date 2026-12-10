@@ -16,14 +16,15 @@ so the page can show status and refresh stale blocks after a contract move.
 from __future__ import annotations
 
 import json
-import shutil
 import os
 import re
-from typing import Any
+import secrets
+import shutil
 import string
 import threading
 import tomllib
 from pathlib import Path
+from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -76,6 +77,7 @@ NOTES_MAX = 300
 #: ``statusline``: "off" when the operator chose no status line for the
 #: folder (Setup's box cleared); the server's start then adds none.
 _INTEGRATIONS_COLUMNS = ("project", "path", "created_date", "statusline")
+_SETUP_OPS_DIR = ".setup-ops"
 #: Setup's edits of a project folder's settings and the server's start-up
 #: pass over them (ensure_statuslines) take turns: the pass must not add a
 #: status line a Setup post meanwhile takes out.
@@ -620,6 +622,91 @@ def integrate(
         return _integrate(request, body, store)
 
 
+def _write_planned_file(path: Path, data: str | bytes, *, mkdir: bool = False) -> None:
+    created_dirs: list[Path] = []
+    try:
+        if mkdir:
+            missing: list[Path] = []
+            cur = path.parent
+            while not cur.exists() and cur != cur.parent:
+                missing.append(cur)
+                cur = cur.parent
+            for folder in reversed(missing):
+                folder.mkdir(exist_ok=True)
+                created_dirs.append(folder)
+        write_in_place(path, data)
+    except OSError as exc:
+        if created_dirs:
+            _rmdir_if_empty(*reversed(created_dirs))
+        raise HTTPException(status_code=422, detail=f"cannot write {path}: {exc}") from exc
+
+
+def _record_integration(
+    data_root: Path, project_code: str, project_dir: Path, statusline: str | None,
+) -> None:
+    # The look and the append are one locked step: two Setup posts at
+    # once both found no row and wrote one each.
+    same = lambda r: r.get("project") == project_code and r.get("path") == str(project_dir)  # noqa: E731
+    try:
+        stored = append_if_absent(
+            data_root / "integrations.csv",
+            _INTEGRATIONS_COLUMNS,
+            {
+                "project": project_code,
+                "path": str(project_dir),
+                "created_date": today_yymm_dd(),
+                "statusline": statusline or "",
+            },
+            same,
+        )
+        if stored is not None and statusline is not None and (stored.get("statusline") or "") != statusline:
+            def mark(rows: list[dict[str, str]]) -> bool:
+                for r in rows:
+                    if same(r):
+                        r["statusline"] = statusline
+                return True
+            rewrite_rows(data_root / "integrations.csv", _INTEGRATIONS_COLUMNS, mark)
+    except OSError as exc:
+        raise HTTPException(status_code=422, detail=f"cannot record integration: {exc}") from exc
+
+
+def _write_setup_intent(
+    data_root: Path, op_id: str, project_code: str, project_dir: Path, files: list[Path],
+) -> Path:
+    intent_path = data_root / _SETUP_OPS_DIR / f"{op_id}.json"
+    try:
+        atomic_write_json(intent_path, {
+            "op_id": op_id,
+            "project_code": project_code,
+            "project_dir": str(project_dir),
+            "files": [str(p) for p in files],
+        })
+    except OSError as exc:
+        raise HTTPException(status_code=422, detail=f"cannot record setup intent: {exc}") from exc
+    return intent_path
+
+
+def _clear_project_setup_intents(
+    data_root: Path, project_code: str, project_dir: str | None = None,
+) -> None:
+    ops_dir = data_root / _SETUP_OPS_DIR
+    if not ops_dir.is_dir():
+        return
+    for entry in ops_dir.glob("*.json"):
+        try:
+            payload = json.loads(entry.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if (isinstance(payload, dict)
+                and payload.get("project_code") == project_code
+                and (project_dir is None or payload.get("project_dir") == project_dir)):
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+    _rmdir_if_empty(ops_dir)
+
+
 def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     project_code = str(body.get("project_code") or "").strip()
     if not _PROJECT_CODE_RE.match(project_code):
@@ -656,15 +743,9 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     write_cursor = bool(body.get("write_cursor_hooks", False))
     write_mcp = bool(body.get("write_mcp", True))
     dry_run = bool(body.get("dry_run", False))
-    # A damaged global config or sandbox refusal blocks Codex/Antigravity re-wiring
-    # before project files are changed. Check the same bytes again just before replacing it.
+    # Phase 1: validate and plan every write before touching disk.
     codex_config = _read_codex_config() if write_codex else None
     ag_settings = _read_antigravity_settings() if disable_antigravity_survey else None
-    if (disable_antigravity_survey and not dry_run
-            and ag_settings is not None and ag_settings[1].get("showFeedbackSurvey") is not False
-            and os.environ.get("SP_SANDBOX") == "1"
-            and ANTIGRAVITY_SETTINGS_PATH == _DEFAULT_ANTIGRAVITY_SETTINGS_PATH):
-        raise HTTPException(status_code=409, detail=SANDBOX_REFUSAL)
     # One line of the file agents read: no line breaks (a break would start
     # a new instruction of its own), and no essay.
     notes = " ".join(str(body.get("notes") or "").split())[:NOTES_MAX]
@@ -675,6 +756,10 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     )
 
     results: list[dict] = []
+    # Planned writes inside project_dir: (path, payload-or-None, mkdir, side_write, side_drop).
+    project_writes: list[tuple[Path, str | bytes | None, bool, tuple[Path, dict] | None, Path | None]] = []
+    ag_write: tuple[bytes | None, str] | None = None
+    codex_write: tuple[bytes | None, str] | None = None
     agents_path, claude_path = project_dir / "AGENTS.md", project_dir / "CLAUDE.md"
     shared = shared_instructions(agents_path)
 
@@ -688,8 +773,8 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             new_text, action = upsert_shared_agents(existing, block)
         else:
             new_text, action = _upsert_block(existing, block)
-        if not dry_run and action != "unchanged":
-            write_in_place(agents_path, new_text.encode() if shared else new_text)
+        if action != "unchanged":
+            project_writes.append((agents_path, new_text.encode() if shared else new_text, False, None, None))
         results.append(
             {"file": str(agents_path), "action": action, "content": block}
         )
@@ -707,8 +792,8 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         except (OSError, UnicodeDecodeError) as exc:
             raise HTTPException(status_code=422, detail=f"cannot read {claude_path}: {exc}")
         new_text, action = _upsert_bridge(existing, created=created)
-        if not dry_run and action != "unchanged":
-            write_in_place(claude_path, new_text.encode())
+        if action != "unchanged":
+            project_writes.append((claude_path, new_text.encode(), False, None, None))
         results.append(
             {"file": str(claude_path), "action": action, "content": BRIDGE_LINE}
         )
@@ -742,14 +827,10 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             new_text, sl_action = _remove_statusline(new_text, windows=_windows(), restore=restore)
             if action == "unchanged" and sl_action != "unchanged":
                 action = "updated"
-        if not dry_run:
-            # The side file first: the line never names one that is not there.
-            _write_side(side_write)
-        if not dry_run and action != "unchanged":
-            hooks_path.parent.mkdir(parents=True, exist_ok=True)
-            write_in_place(hooks_path, new_text)
-        if not dry_run and side_drop is not None:
-            side_drop.unlink(missing_ok=True)
+        if action != "unchanged" or side_write is not None or side_drop is not None:
+            project_writes.append((
+                hooks_path, new_text if action != "unchanged" else None, True, side_write, side_drop,
+            ))
         results.append(
             {"file": str(hooks_path), "action": action, "content": new_text}
         )
@@ -767,9 +848,8 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             project_code, request.app.state.settings.data_root, tool="codex"
         )
         new_text, action = _upsert_hooks(existing, command, label=".codex/hooks.json", events=CODEX_EVENTS)
-        if not dry_run and action != "unchanged":
-            codex_path.parent.mkdir(parents=True, exist_ok=True)
-            write_in_place(codex_path, new_text)
+        if action != "unchanged":
+            project_writes.append((codex_path, new_text, True, None, None))
         results.append(
             {"file": str(codex_path), "action": action, "content": new_text}
         )
@@ -778,11 +858,11 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         # can write nothing it asks for.
         assert codex_config is not None
         original, config = codex_config
-        block = codex_mcp_block(_api_url(request))
-        new_config, mcp_action = _upsert_codex_mcp(config, block)
-        if not dry_run and mcp_action not in ("unchanged", "kept"):
-            _write_codex_config(original, new_config)
-        result = {"file": str(CODEX_CONFIG_PATH), "action": mcp_action, "content": block}
+        codex_block = codex_mcp_block(_api_url(request))
+        new_config, mcp_action = _upsert_codex_mcp(config, codex_block)
+        if mcp_action not in ("unchanged", "kept"):
+            codex_write = (original, new_config)
+        result = {"file": str(CODEX_CONFIG_PATH), "action": mcp_action, "content": codex_block}
         notify = _NOTIFY_RE.search(config)
         if notify and "codex-capture.py" in notify.group(0):
             result["notice"] = "Legacy Codex notify is still configured globally. Project hooks capture this folder when available."
@@ -800,9 +880,8 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             new_text, action = antigravity_hooks(existing, command)
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=f"cannot update {hooks_path}: {exc}")
-        if not dry_run and action != "unchanged":
-            hooks_path.parent.mkdir(parents=True, exist_ok=True)
-            write_in_place(hooks_path, new_text)
+        if action != "unchanged":
+            project_writes.append((hooks_path, new_text, True, None, None))
         results.append({"file": str(hooks_path), "action": action, "content": new_text})
 
     if disable_antigravity_survey:
@@ -815,8 +894,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             ag_updated = {**ag_data, "showFeedbackSurvey": False}
             ag_action = "updated" if original_ag is not None else "created"
             ag_text = json.dumps(ag_updated, indent=2, ensure_ascii=False) + "\n"
-        if not dry_run and ag_action != "unchanged":
-            _write_antigravity_settings(original_ag, ag_text)
+            ag_write = (original_ag, ag_text)
         results.append({"file": str(ANTIGRAVITY_SETTINGS_PATH), "action": ag_action, "content": ag_text})
 
     if write_cursor:
@@ -831,9 +909,8 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         new_text, action = _upsert_cursor_hooks(
             existing, _cursor_hook_command(project_code, request.app.state.settings.data_root)
         )
-        if not dry_run and action != "unchanged":
-            cursor_path.parent.mkdir(parents=True, exist_ok=True)
-            write_in_place(cursor_path, new_text)
+        if action != "unchanged":
+            project_writes.append((cursor_path, new_text, True, None, None))
         results.append(
             {"file": str(cursor_path), "action": action, "content": new_text}
         )
@@ -858,9 +935,8 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             if existing == content
             else ("updated" if existing else "created")
         )
-        if not dry_run and action != "unchanged":
-            plugin_path.parent.mkdir(parents=True, exist_ok=True)
-            write_in_place(plugin_path, content)
+        if action != "unchanged":
+            project_writes.append((plugin_path, content, True, None, None))
         results.append(
             {"file": str(plugin_path), "action": action, "content": content}
         )
@@ -872,47 +948,62 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         # OpenCode reads opencode.json; Codex's config is global
         # (POST /api/setup/codex).
         entry = mcp_server_entry(_api_url(request))
-        results.append(_write_mcp_file(project_dir / ".mcp.json", "mcpServers", entry, dry_run=dry_run))
+        mcp_targets: list[tuple[Path, str, dict, Any]] = [
+            (project_dir / ".mcp.json", "mcpServers", entry, None),
+        ]
         if write_antigravity:
             ag_entry = {**entry, "cwd": str(project_dir), "env": {**entry["env"], "SP_MCP_TOOL": "antigravity"}}
-            results.append(_write_mcp_file(project_dir / ".agents" / "mcp_config.json", "mcpServers", ag_entry, dry_run=dry_run))
+            mcp_targets.append((project_dir / ".agents" / "mcp_config.json", "mcpServers", ag_entry, None))
         if write_cursor:
-            results.append(_write_mcp_file(project_dir / ".cursor" / "mcp.json", "mcpServers", entry, dry_run=dry_run))
+            mcp_targets.append((project_dir / ".cursor" / "mcp.json", "mcpServers", entry, None))
         if write_opencode:
             oc_entry = {"type": "local", "command": [entry["command"], *entry["args"]],
                         "environment": entry["env"], "enabled": True}
-            results.append(_write_mcp_file(project_dir / "opencode.json", "mcp", oc_entry, dry_run=dry_run,
-                                           also=_allow_opencode_folder))
+            mcp_targets.append((project_dir / "opencode.json", "mcp", oc_entry, _allow_opencode_folder))
+        for mcp_path, top, mcp_entry, also in mcp_targets:
+            row, planned = _plan_mcp_file(mcp_path, top, mcp_entry, also=also)
+            results.append(row)
+            if planned is not None:
+                project_writes.append((planned[0], planned[1], True, None, None))
 
     if not dry_run:
-        # Make the project visible in the sidebar immediately.
+        # Phase 2: independent global configs write before any project file or
+        # registry row so their failure (409/422) leaves project_dir untouched.
+        if ag_write is not None:
+            _write_antigravity_settings(*ag_write)
+        if codex_write is not None:
+            _write_codex_config(*codex_write)
+
+        # Phase 3: record the integration and planned write intent (with op_id)
+        # before the first write into project_dir, so a failure on any file
+        # still lets /api/setup/forget clean everything written so far.
+        statusline = "off" if statusline_off else "" if write_statusline else None
+        _record_integration(store.data_root, project_code, project_dir, statusline)
+        op_id = f"op_{secrets.token_hex(6)}"
+        _write_setup_intent(
+            store.data_root, op_id, project_code, project_dir, [p for p, *_ in project_writes],
+        )
+
+        # Phase 4: write planned project files.
+        for target_path, payload, mkdir, step_side_write, step_side_drop in project_writes:
+            if step_side_write is not None:
+                try:
+                    # The side file first: the line never names one that is not there.
+                    _write_side(step_side_write)
+                except OSError as exc:
+                    raise HTTPException(
+                        status_code=422, detail=f"cannot write {step_side_write[0]}: {exc}",
+                    ) from exc
+            if payload is not None:
+                _write_planned_file(target_path, payload, mkdir=mkdir)
+            if step_side_drop is not None:
+                step_side_drop.unlink(missing_ok=True)
+
+        # Phase 5: finalize — clear current and any prior failed intents for this folder.
+        _clear_project_setup_intents(store.data_root, project_code, str(project_dir))
         (store.data_root / "projects" / project_code).mkdir(
             parents=True, exist_ok=True
         )
-
-        # Record (or refresh) the integration registry entry.
-        # The look and the append are one locked step: two Setup posts at
-        # once both found no row and wrote one each.
-        statusline = "off" if statusline_off else "" if write_statusline else None
-        same = lambda r: r.get("project") == project_code and r.get("path") == str(project_dir)  # noqa: E731
-        stored = append_if_absent(
-            store.data_root / "integrations.csv",
-            _INTEGRATIONS_COLUMNS,
-            {
-                "project": project_code,
-                "path": str(project_dir),
-                "created_date": today_yymm_dd(),
-                "statusline": statusline or "",
-            },
-            same,
-        )
-        if stored is not None and statusline is not None and (stored.get("statusline") or "") != statusline:
-            def mark(rows: list[dict[str, str]]) -> bool:
-                for r in rows:
-                    if same(r):
-                        r["statusline"] = statusline
-                return True
-            rewrite_rows(store.data_root / "integrations.csv", _INTEGRATIONS_COLUMNS, mark)
         ultralog.refresh_git_projects(store.data_root)
         store.rebuild()
         # A project set up now gets the rules for all agents like every other.
@@ -1025,7 +1116,7 @@ def _forget(body: dict, store: ViewStore) -> dict:
                 side: Path | None = None
                 if rel.parts[0] == ".claude":
                     # Our status line goes too; the one it wrapped comes back.
-                    restore, side = _statusline_restore(text, store.data_root)
+                    restore, side = _statusline_restore(text, store.data_root, project_dir=Path(path))
                     new_text, sl_action = _remove_statusline(new_text, windows=_windows(), restore=restore)
                     action = "updated" if "updated" in (action, sl_action) else action
                 if action == "updated":
@@ -1034,6 +1125,10 @@ def _forget(body: dict, store: ViewStore) -> dict:
                     _rmdir_if_empty(hooks_path.parent)
                 if side is not None:
                     side.unlink(missing_ok=True)
+            elif rel.parts[0] == ".claude":
+                _, orphan_side = _statusline_restore("", store.data_root, project_dir=Path(path))
+                if orphan_side is not None:
+                    orphan_side.unlink(missing_ok=True)
         except (OSError, ValueError):
             hooks_action = "unreadable"
 
@@ -1073,6 +1168,7 @@ def _forget(body: dict, store: ViewStore) -> dict:
         bridge_action = strip_claude_bridge(claude_path)
     # Drop the record of written sets so later sync leaves this folder alone.
     forget_project(store, project_code)
+    _clear_project_setup_intents(store.data_root, project_code, path)
 
     return {
         "forgotten": project_code,
@@ -1108,10 +1204,13 @@ def delete_data(
     }:
         completed = project_delete_result(store.data_root, project_code)
         if completed is not None:
+            _clear_project_setup_intents(store.data_root, project_code)
             return completed
         raise HTTPException(status_code=404, detail=f"no data for project: {project_code}")
     try:
-        return delete_project_data(store, project_code)
+        result = delete_project_data(store, project_code)
+        _clear_project_setup_intents(store.data_root, project_code)
+        return result
     except LedgerUnreadable as bad:
         raise HTTPException(status_code=503, detail=bad.detail) from None
     except ProjectHeld as held:
@@ -1265,7 +1364,9 @@ def mcp_server_entry(api_url: str) -> dict:
     }
 
 
-def _write_mcp_file(path: Path, top: str, entry: dict, *, dry_run: bool, also=None) -> dict:
+def _plan_mcp_file(
+    path: Path, top: str, entry: dict, *, also=None,
+) -> tuple[dict, tuple[Path, str] | None]:
     try:
         existing = path.read_text(encoding="utf-8") if path.exists() else ""
     except (OSError, UnicodeDecodeError) as exc:
@@ -1275,10 +1376,8 @@ def _write_mcp_file(path: Path, top: str, entry: dict, *, dry_run: bool, also=No
         new_text, more = also(new_text)
         if more != "unchanged" and action == "unchanged":
             action = "updated"
-    if not dry_run and action != "unchanged":
-        path.parent.mkdir(parents=True, exist_ok=True)
-        write_in_place(path, new_text)
-    return {"file": str(path), "action": action, "content": new_text}
+    planned = (path, new_text) if action != "unchanged" else None
+    return {"file": str(path), "action": action, "content": new_text}, planned
 
 
 def _opencode_folder_pattern() -> str:

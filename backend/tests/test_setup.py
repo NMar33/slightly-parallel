@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import re
 import subprocess
 import sys
 import time
@@ -12,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.csvio import read_rows
-from backend.hookshared import statusline_key
+from backend.hookshared import statusline_key, statusline_then_path
 from backend.routers.setup import BEGIN_MARK, BRIDGE_LINE, END_MARK
 from backend.server import create_app
 
@@ -1019,3 +1021,299 @@ def test_antigravity_survey_opt_in_preview_apply_and_safety(env, monkeypatch):
     assert sbx.status_code == 409
     assert list(sandbox_project.iterdir()) == []
     assert json.loads(settings_path.read_text(encoding="utf-8")) == existing
+
+
+def test_global_config_write_failure_leaves_project_untouched(env, monkeypatch):
+    """Failing to write an independent global config (~/.gemini/antigravity-cli/settings.json
+    or ~/.codex/config.toml) with 422 OSError or 409 concurrent edit must abort before
+    writing any project files or adding an integrations.csv row."""
+    from backend.routers import setup as setup_router
+
+    client, data_root, project = env
+    settings_path = setup_router.ANTIGRAVITY_SETTINGS_PATH
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    initial = {"model": "demo-model"}
+    settings_path.write_text(json.dumps(initial), encoding="utf-8")
+
+    # 1. OSError on agy settings.json (read-only 0500 dir on POSIX; simulated PermissionError otherwise).
+    ro_project = project.parent / "ro-app"
+    ro_project.mkdir()
+    use_chmod = os.name != "nt" and getattr(os, "geteuid", lambda: 1)() != 0
+    if use_chmod:
+        settings_path.parent.chmod(0o500)
+    else:
+        orig_write = setup_router.write_in_place
+
+        def fail_ag(path, data, **kwargs):
+            if Path(path) == settings_path:
+                raise PermissionError("read-only settings directory")
+            return orig_write(path, data, **kwargs)
+
+        monkeypatch.setattr(setup_router, "write_in_place", fail_ag)
+    try:
+        failed_os = client.post("/api/setup/integrate", json={
+            "project_code": "ro-app", "project_dir": str(ro_project),
+            "write_agents": True, "write_claude_bridge": True, "write_claude_hooks": True,
+            "write_antigravity_hooks": True, "write_mcp": True,
+            "disable_antigravity_survey": True,
+        })
+    finally:
+        if use_chmod:
+            settings_path.parent.chmod(0o700)
+    assert failed_os.status_code == 422
+    assert list(ro_project.iterdir()) == []
+    assert not (data_root / "integrations.csv").exists()
+    assert not (data_root / ".setup-ops").exists()
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == initial
+
+    # 2. Concurrent external edit to agy settings.json (409 from still_current).
+    race_project = project.parent / "race-app"
+    race_project.mkdir()
+    external = {"model": "externally-edited"}
+    real_write = setup_router.write_in_place
+
+    def race_write(path, data, **kwargs):
+        if Path(path) == settings_path:
+            settings_path.write_text(json.dumps(external), encoding="utf-8")
+        return real_write(path, data, **kwargs)
+
+    monkeypatch.setattr(setup_router, "write_in_place", race_write)
+    failed_race = client.post("/api/setup/integrate", json={
+        "project_code": "race-app", "project_dir": str(race_project),
+        "write_agents": True, "write_claude_bridge": True, "write_claude_hooks": True,
+        "write_antigravity_hooks": True, "write_mcp": True,
+        "disable_antigravity_survey": True,
+    })
+    assert failed_race.status_code == 409
+    assert list(race_project.iterdir()) == []
+    assert not (data_root / "integrations.csv").exists()
+    assert not (data_root / ".setup-ops").exists()
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == external
+
+    # 3. OSError on global Codex config.toml also aborts before touching project_dir.
+    codex_project = project.parent / "codex-fail-app"
+    codex_project.mkdir()
+    codex_cfg = setup_router.CODEX_CONFIG_PATH
+
+    def fail_codex(path, data, **kwargs):
+        if Path(path) == codex_cfg:
+            raise PermissionError("codex config read-only")
+        return real_write(path, data, **kwargs)
+
+    monkeypatch.setattr(setup_router, "write_in_place", fail_codex)
+    failed_codex = client.post("/api/setup/integrate", json={
+        "project_code": "codex-fail-app", "project_dir": str(codex_project),
+        "write_agents": True, "write_claude_bridge": True, "write_claude_hooks": True,
+        "write_codex_hooks": True, "write_mcp": True,
+    })
+    assert failed_codex.status_code == 422
+    assert list(codex_project.iterdir()) == []
+    assert not (data_root / "integrations.csv").exists()
+
+
+_ALL_PROJECT_FILES = (
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".claude/settings.local.json",
+    ".codex/hooks.json",
+    ".agents/hooks.json",
+    ".cursor/hooks.json",
+    ".opencode/plugin/slightly-parallel.js",
+    ".mcp.json",
+    ".agents/mcp_config.json",
+    ".cursor/mcp.json",
+    "opencode.json",
+)
+
+
+@pytest.mark.parametrize("fail_rel", _ALL_PROJECT_FILES)
+def test_setup_failure_on_every_project_file_is_cleaned_by_forget_without_touching_foreign(
+    env, monkeypatch, fail_rel: str,
+):
+    """If writing ANY project file fails mid-integration, the registry row and
+    op_id intent are already recorded so /api/setup/forget removes everything
+    Slightly Parallel wrote so far and preserves every foreign file and key."""
+    from backend.routers import setup as setup_router
+
+    client, data_root, base_project = env
+    real_write = setup_router.write_in_place
+    slug = "fail-" + re.sub(r"[^a-z0-9]+", "-", fail_rel.lower()).strip("-")
+
+    # (a) Empty project folder: failure on fail_rel → forget leaves folder completely empty.
+    empty_dir = base_project.parent / f"{slug}-empty"
+    empty_dir.mkdir()
+    fail_target = (empty_dir / fail_rel).resolve()
+
+    def fail_empty(path, data, **kwargs):
+        if Path(path).resolve() == fail_target:
+            raise PermissionError(f"injected write failure on {fail_rel}")
+        return real_write(path, data, **kwargs)
+
+    monkeypatch.setattr(setup_router, "write_in_place", fail_empty)
+    resp = client.post("/api/setup/integrate", json={
+        "project_code": f"{slug}-e", "project_dir": str(empty_dir),
+        "write_agents": True, "write_claude_bridge": True, "write_claude_hooks": True,
+        "write_codex_hooks": True, "write_antigravity_hooks": True,
+        "write_cursor_hooks": True, "write_opencode_plugin": True, "write_mcp": True,
+    })
+    assert resp.status_code == 422, resp.text
+    ops = list((data_root / ".setup-ops").glob("op_*.json"))
+    assert len(ops) == 1
+    intent = json.loads(ops[0].read_text(encoding="utf-8"))
+    assert intent["op_id"].startswith("op_") and intent["project_code"] == f"{slug}-e"
+    assert str(fail_target) in {str(Path(p).resolve()) for p in intent["files"]}
+
+    monkeypatch.setattr(setup_router, "write_in_place", real_write)
+    forgot = client.post("/api/setup/forget", json={"project_code": f"{slug}-e", "path": str(empty_dir)})
+    assert forgot.status_code == 200, forgot.text
+    assert list(empty_dir.rglob("*")) == []
+    assert not (data_root / ".setup-ops").exists()
+    assert not statusline_then_path(data_root, statusline_key(empty_dir)).exists()
+
+    # (b) Pre-existing foreign files/keys/hooks/statusLine: failure on fail_rel →
+    # forget strips only SP additions and preserves every foreign byte/key.
+    foreign_dir = base_project.parent / f"{slug}-foreign"
+    foreign_dir.mkdir()
+    (foreign_dir / "README.md").write_text("# Keep me\n", encoding="utf-8")
+    (foreign_dir / "AGENTS.md").write_text("# Team rules\n", encoding="utf-8")
+    (foreign_dir / "CLAUDE.md").write_text("# Claude notes\n", encoding="utf-8")
+    own_statusline = {"type": "command", "command": "echo my-own-status"}
+    foreign_claude = {
+        "statusLine": own_statusline,
+        "hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo foreign-claude"}]}]},
+    }
+    foreign_codex = {"hooks": {"Stop": [{"hooks": [{"type": "command", "command": "echo foreign-codex"}]}]}}
+    foreign_ag = {"lint": {"Stop": [{"command": "my-linter"}]}}
+    foreign_cursor = {"version": 1, "hooks": {"stop": [{"command": "my-cursor-hook"}]}}
+    foreign_mcp = {"mcpServers": {"foreign": {"command": "foreign-mcp"}}}
+    foreign_oc = {"mcp": {"foreign": {"type": "local", "command": ["foreign-oc"]}}, "permission": {"external_directory": "ask"}}
+    for rel, payload in (
+        (".claude/settings.local.json", foreign_claude),
+        (".codex/hooks.json", foreign_codex),
+        (".agents/hooks.json", foreign_ag),
+        (".cursor/hooks.json", foreign_cursor),
+        (".mcp.json", foreign_mcp),
+        (".agents/mcp_config.json", foreign_mcp),
+        (".cursor/mcp.json", foreign_mcp),
+        ("opencode.json", foreign_oc),
+    ):
+        p = foreign_dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+    fail_foreign_target = (foreign_dir / fail_rel).resolve()
+
+    def fail_foreign(path, data, **kwargs):
+        if Path(path).resolve() == fail_foreign_target:
+            raise PermissionError(f"injected write failure on {fail_rel}")
+        return real_write(path, data, **kwargs)
+
+    monkeypatch.setattr(setup_router, "write_in_place", fail_foreign)
+    resp_f = client.post("/api/setup/integrate", json={
+        "project_code": f"{slug}-f", "project_dir": str(foreign_dir),
+        "write_agents": True, "write_claude_bridge": True, "write_claude_hooks": True,
+        "write_codex_hooks": True, "write_antigravity_hooks": True,
+        "write_cursor_hooks": True, "write_opencode_plugin": True, "write_mcp": True,
+    })
+    assert resp_f.status_code == 422, resp_f.text
+
+    monkeypatch.setattr(setup_router, "write_in_place", real_write)
+    forgot_f = client.post("/api/setup/forget", json={"project_code": f"{slug}-f", "path": str(foreign_dir)})
+    assert forgot_f.status_code == 200, forgot_f.text
+    assert (foreign_dir / "README.md").read_text(encoding="utf-8") == "# Keep me\n"
+    assert (foreign_dir / "AGENTS.md").read_text(encoding="utf-8").strip() == "# Team rules"
+    assert BEGIN_MARK not in (foreign_dir / "AGENTS.md").read_text(encoding="utf-8")
+    assert (foreign_dir / "CLAUDE.md").read_text(encoding="utf-8").strip() == "# Claude notes"
+    assert BRIDGE_LINE not in (foreign_dir / "CLAUDE.md").read_text(encoding="utf-8")
+    assert json.loads((foreign_dir / ".claude/settings.local.json").read_text(encoding="utf-8")) == foreign_claude
+    assert json.loads((foreign_dir / ".codex/hooks.json").read_text(encoding="utf-8")) == foreign_codex
+    assert json.loads((foreign_dir / ".agents/hooks.json").read_text(encoding="utf-8")) == foreign_ag
+    assert json.loads((foreign_dir / ".cursor/hooks.json").read_text(encoding="utf-8")) == foreign_cursor
+    assert not (foreign_dir / ".opencode/plugin/slightly-parallel.js").exists()
+    assert json.loads((foreign_dir / ".mcp.json").read_text(encoding="utf-8")) == foreign_mcp
+    assert json.loads((foreign_dir / ".agents/mcp_config.json").read_text(encoding="utf-8")) == foreign_mcp
+    assert json.loads((foreign_dir / ".cursor/mcp.json").read_text(encoding="utf-8")) == foreign_mcp
+    assert json.loads((foreign_dir / "opencode.json").read_text(encoding="utf-8")) == foreign_oc
+    assert not (data_root / ".setup-ops").exists()
+    assert not statusline_then_path(data_root, statusline_key(foreign_dir)).exists()
+
+
+def test_setup_retry_clears_prior_intents_delete_data_and_written_opencode_forget(env, monkeypatch):
+    """(1) Retrying POST /api/setup/integrate after a Phase-4 422 clears earlier failed
+    .setup-ops/<op_id>.json intents (no leak), (2) POST /api/setup/delete-data also
+    clears leftover .setup-ops intents for that project, and (3) writing ALL 11 files
+    including opencode.json then calling /api/setup/forget removes SP additions cleanly."""
+    from backend.routers import setup as setup_router
+
+    client, data_root, base_project = env
+    real_write = setup_router.write_in_place
+
+    # 1. Fail integrate on .agents/hooks.json (leaves op_id1), then fix & retry (200) →
+    #    both op_id1 and op_id2 are cleared and .setup-ops/ is removed.
+    retry_dir = base_project.parent / "retry-app"
+    retry_dir.mkdir()
+    fail_once = (retry_dir / ".agents/hooks.json").resolve()
+
+    def fail_agents_hooks(path, data, **kwargs):
+        if Path(path).resolve() == fail_once:
+            raise PermissionError("temporary write error")
+        return real_write(path, data, **kwargs)
+
+    monkeypatch.setattr(setup_router, "write_in_place", fail_agents_hooks)
+    first = client.post("/api/setup/integrate", json={
+        "project_code": "retry-app", "project_dir": str(retry_dir),
+        "write_agents": True, "write_claude_bridge": True, "write_claude_hooks": True,
+        "write_codex_hooks": True, "write_antigravity_hooks": True,
+        "write_cursor_hooks": True, "write_opencode_plugin": True, "write_mcp": True,
+    })
+    assert first.status_code == 422
+    assert len(list((data_root / ".setup-ops").glob("op_*.json"))) == 1
+
+    monkeypatch.setattr(setup_router, "write_in_place", real_write)
+    second = client.post("/api/setup/integrate", json={
+        "project_code": "retry-app", "project_dir": str(retry_dir),
+        "write_agents": True, "write_claude_bridge": True, "write_claude_hooks": True,
+        "write_codex_hooks": True, "write_antigravity_hooks": True,
+        "write_cursor_hooks": True, "write_opencode_plugin": True, "write_mcp": True,
+    })
+    assert second.status_code == 200, second.text
+    assert not (data_root / ".setup-ops").exists()
+
+    # 2. Verify opencode.json was genuinely written on full integrate, and forget removes it
+    #    completely on an empty folder and keeps foreign entries on a pre-populated folder.
+    written_oc = json.loads((retry_dir / "opencode.json").read_text(encoding="utf-8"))
+    assert "slightly-parallel" in written_oc["mcp"]
+    assert setup_router._opencode_folder_pattern() in written_oc["permission"]["external_directory"]
+    forgot_retry = client.post("/api/setup/forget", json={"project_code": "retry-app", "path": str(retry_dir)})
+    assert forgot_retry.status_code == 200, forgot_retry.text
+    assert list(retry_dir.rglob("*")) == []
+
+    oc_dir = base_project.parent / "oc-foreign-app"
+    oc_dir.mkdir()
+    (oc_dir / "opencode.json").write_text(json.dumps({
+        "mcp": {"foreign": {"type": "local", "command": ["foreign-oc"]}},
+        "permission": {"external_directory": "ask", "bash": "allow"},
+    }, indent=2) + "\n", encoding="utf-8")
+    applied_oc = client.post("/api/setup/integrate", json={
+        "project_code": "oc-foreign-app", "project_dir": str(oc_dir),
+        "write_agents": True, "write_claude_bridge": True, "write_claude_hooks": True,
+        "write_opencode_plugin": True, "write_mcp": True,
+    })
+    assert applied_oc.status_code == 200, applied_oc.text
+    after_write = json.loads((oc_dir / "opencode.json").read_text(encoding="utf-8"))
+    assert "slightly-parallel" in after_write["mcp"] and "foreign" in after_write["mcp"]
+    assert setup_router._opencode_folder_pattern() in after_write["permission"]["external_directory"]
+    forgot_oc = client.post("/api/setup/forget", json={"project_code": "oc-foreign-app", "path": str(oc_dir)})
+    assert forgot_oc.status_code == 200, forgot_oc.text
+    after_forget = json.loads((oc_dir / "opencode.json").read_text(encoding="utf-8"))
+    assert after_forget == {
+        "mcp": {"foreign": {"type": "local", "command": ["foreign-oc"]}},
+        "permission": {"external_directory": {"*": "ask"}, "bash": "allow"},
+    }
+
+    # 3. Leftover .setup-ops intent for a deleted project is removed by /api/setup/delete-data.
+    setup_router._write_setup_intent(data_root, "op_leftover01", "retry-app", retry_dir, [retry_dir / "AGENTS.md"])
+    assert (data_root / ".setup-ops" / "op_leftover01.json").is_file()
+    deleted = client.post("/api/setup/delete-data", json={"project_code": "retry-app", "confirm": "retry-app"})
+    assert deleted.status_code == 200, deleted.text
+    assert not (data_root / ".setup-ops").exists()

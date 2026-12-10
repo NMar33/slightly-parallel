@@ -212,10 +212,12 @@ def test_node_launcher_only_links_a_codex_child_in_the_foreground_group(monkeypa
 
 
 def _write_rebind_meta(root: Path, agent_id: str, data: dict) -> Path:
+    from backend.file_safety import atomic_write_json
+
     folder = root / "projects" / "alpha" / "chats" / agent_id
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "meta.json"
-    path.write_text(json.dumps({"agent_id": agent_id, "project": "alpha", **data}), encoding="utf-8")
+    atomic_write_json(path, {"agent_id": agent_id, "project": "alpha", **data}, fsync=False)
     return path
 
 
@@ -430,6 +432,7 @@ def test_old_tab_states_alive_closed_occupied_and_move_back(
 
     app = create_app(root, watch=False)
     client = TestClient(app)
+    monkeypatch.setattr(termlib, "tmux", lambda *_a, **_k: subprocess.CompletedProcess([], 0, "", ""))
     monkeypatch.setattr(termlib, "tmux_read", lambda *_a, **_k: subprocess.CompletedProcess([], 0, "", ""))
     state = client.get("/api/terminal/tabs").json()["tabs"]
     assert state[t_old]["agent_id"] == ""
