@@ -117,11 +117,16 @@ export function ResultPanel({
   result,
   title,
   success = false,
+  onAcceptOpencodeWatch,
+  acceptingOpencodeWatch = false,
 }: {
   result: IntegrateResult
   title: string
   success?: boolean
+  onAcceptOpencodeWatch?: () => void
+  acceptingOpencodeWatch?: boolean
 }) {
+  const offer = result.opencode_watch_offer
   return (
     <div
       className={`rounded-input border p-12 flex flex-col gap-8 ${
@@ -144,6 +149,43 @@ export function ResultPanel({
           </pre>
         </div>
       ))}
+      {offer && (
+        <div
+          className="rounded-input border border-border-default bg-elevated/40 p-12 flex flex-col gap-8 mt-4"
+          data-testid="opencode-watch-offer"
+        >
+          <p className="text-13 font-medium text-primary">
+            {tn(
+              offer.worktrees,
+              'OpenCode will also watch {n} working folder — add it to its ignore list?',
+              'OpenCode will also watch {n} working folders — add them to its ignore list?',
+            )}
+          </p>
+          <div className="flex items-center gap-8 text-12 font-mono">
+            <Badge tone="neutral">{offer.action}</Badge>
+            <span className="text-secondary truncate" title={offer.file}>{offer.file}</span>
+          </div>
+          <p className="text-12 text-tertiary">
+            {t('Exact preview of what will be written to watcher.ignore in opencode.json:')}
+          </p>
+          <pre className="text-11 font-mono text-tertiary bg-elevated rounded-input p-8 overflow-x-auto whitespace-pre-wrap max-h-[200px]">
+            {offer.content}
+          </pre>
+          {onAcceptOpencodeWatch && (
+            <div className="flex items-center gap-8">
+              <Button
+                variant="secondary"
+                size="sm"
+                type="button"
+                disabled={acceptingOpencodeWatch}
+                onClick={onAcceptOpencodeWatch}
+              >
+                {t('Add to ignore list')}
+              </Button>
+            </div>
+          )}
+        </div>
+      )}
     </div>
   )
 }

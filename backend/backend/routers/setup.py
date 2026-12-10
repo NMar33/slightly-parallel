@@ -15,6 +15,7 @@ so the page can show status and refresh stale blocks after a contract move.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -41,6 +42,7 @@ from ..project_admin import (
 from ..date_utils import today_yymm_dd
 from ..db import ViewStore
 from ..file_safety import FileSafetyError, atomic_write_json, read_with_windows_retry, write_in_place
+from ..setup_work import OPENCODE_WATCH_IGNORES
 from ..server_address import loopback_url
 from ..hookshared import (
     codex_home, git_read, is_sp_statusline, read_statusline_then, statusline_key, statusline_then_path,
@@ -734,6 +736,18 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     side_write: tuple[Path, dict] | None = None
     side_drop: Path | None = None
     write_opencode = bool(body.get("write_opencode_plugin", False))
+    raw_opencode_watch = body.get("write_opencode_watch_ignores", False)
+    if not isinstance(raw_opencode_watch, bool):
+        raise HTTPException(
+            status_code=422,
+            detail="write_opencode_watch_ignores must be a boolean",
+        )
+    if raw_opencode_watch and not write_opencode:
+        raise HTTPException(
+            status_code=422,
+            detail="write_opencode_watch_ignores requires write_opencode_plugin",
+        )
+    write_opencode_watch = raw_opencode_watch
     write_codex = bool(body.get("write_codex_hooks", False))
     write_antigravity = bool(body.get("write_antigravity_hooks", False))
     raw_disable_ag = body.get("disable_antigravity_survey", False)
@@ -746,6 +760,19 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
     # Phase 1: validate and plan every write before touching disk.
     codex_config = _read_codex_config() if write_codex else None
     ag_settings = _read_antigravity_settings() if disable_antigravity_survey else None
+    # Plan opencode.json before touching any project file so an invalid config
+    # or receipt fails cleanly without partial writes.
+    opencode_mcp = mcp_server_entry(_api_url(request)) if (write_mcp and write_opencode) else None
+    opencode_plan = (
+        _plan_opencode_config(
+            project_dir,
+            store.data_root,
+            opencode_mcp,
+            add_watch_ignores=write_opencode_watch,
+        )
+        if (opencode_mcp is not None or write_opencode_watch)
+        else None
+    )
     # One line of the file agents read: no line breaks (a break would start
     # a new instruction of its own), and no essay.
     notes = " ".join(str(body.get("notes") or "").split())[:NOTES_MAX]
@@ -956,15 +983,13 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             mcp_targets.append((project_dir / ".agents" / "mcp_config.json", "mcpServers", ag_entry, None))
         if write_cursor:
             mcp_targets.append((project_dir / ".cursor" / "mcp.json", "mcpServers", entry, None))
-        if write_opencode:
-            oc_entry = {"type": "local", "command": [entry["command"], *entry["args"]],
-                        "environment": entry["env"], "enabled": True}
-            mcp_targets.append((project_dir / "opencode.json", "mcp", oc_entry, _allow_opencode_folder))
         for mcp_path, top, mcp_entry, also in mcp_targets:
             row, planned = _plan_mcp_file(mcp_path, top, mcp_entry, also=also)
             results.append(row)
             if planned is not None:
                 project_writes.append((planned[0], planned[1], True, None, None))
+    if opencode_plan is not None:
+        results.append(opencode_plan[0])
 
     if not dry_run:
         # Phase 2: independent global configs write before any project file or
@@ -980,8 +1005,11 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         statusline = "off" if statusline_off else "" if write_statusline else None
         _record_integration(store.data_root, project_code, project_dir, statusline)
         op_id = f"op_{secrets.token_hex(6)}"
+        planned_files = [p for p, *_ in project_writes]
+        if opencode_plan is not None and opencode_plan[0]["action"] != "unchanged":
+            planned_files.append(project_dir / "opencode.json")
         _write_setup_intent(
-            store.data_root, op_id, project_code, project_dir, [p for p, *_ in project_writes],
+            store.data_root, op_id, project_code, project_dir, planned_files,
         )
 
         # Phase 4: write planned project files.
@@ -998,6 +1026,11 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
                 _write_planned_file(target_path, payload, mkdir=mkdir)
             if step_side_drop is not None:
                 step_side_drop.unlink(missing_ok=True)
+        if opencode_plan is not None:
+            planned, original_bytes, watch_side, _ = opencode_plan
+            _write_opencode_plan(project_dir / "opencode.json", planned, original_bytes, watch_side)
+        if not write_opencode_watch:
+            _clear_stale_watch_receipt(project_dir, store.data_root)
 
         # Phase 5: finalize — clear current and any prior failed intents for this folder.
         _clear_project_setup_intents(store.data_root, project_code, str(project_dir))
@@ -1024,12 +1057,25 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         except HTTPException as exc:
             results.append({"file": label, "action": "not done", "content": str(exc.detail)})
 
-    return {
+    watch_offer = (
+        _opencode_watch_offer(
+            project_dir,
+            store.data_root,
+            opencode_mcp if dry_run else None,
+        )
+        if (write_opencode and not write_opencode_watch)
+        else None
+    )
+
+    response: dict[str, Any] = {
         "dry_run": dry_run,
         "project_code": project_code,
         "project_dir": str(project_dir),
         "results": results,
     }
+    if watch_offer is not None:
+        response["opencode_watch_offer"] = watch_offer
+    return response
 
 
 def _disconnect_shared_instructions(path: Path) -> tuple[str, str, str]:
@@ -1145,15 +1191,30 @@ def _forget(body: dict, store: ViewStore) -> dict:
         try:
             if mcp_path.parent.name == ".agents" and (mcp_path.is_symlink() or mcp_path.parent.is_symlink()):
                 continue
+            if top == "mcp" and mcp_path.is_symlink():
+                continue
+            keep_file = False
+            receipt = _watch_receipt(mcp_path.parent, store.data_root) if top == "mcp" else None
             if mcp_path.exists():
-                new_text, action = _drop_json_key(mcp_path.read_text(encoding="utf-8"), top, MCP_SERVER)
-                if top == "mcp":
+                raw_bytes = mcp_path.read_bytes()
+                raw_text = raw_bytes.decode("utf-8")
+                new_text, action = _drop_json_key(raw_text, top, MCP_SERVER)
+                if receipt is not None:
                     new_text, more = _drop_opencode_folder(new_text)
-                    action = "updated" if "updated" in (action, more) else action
+                    raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+                    cleaned, keep_file = _drop_opencode_ignores(new_text, receipt, raw_sha=raw_sha)
+                    if more == "updated" or cleaned != new_text:
+                        action = "updated"
+                    new_text = cleaned
                 if action == "updated":
                     mcp_action = action
-                    _write_or_remove(mcp_path, new_text)
+                    if keep_file:
+                        write_in_place(mcp_path, new_text)
+                    else:
+                        _write_or_remove(mcp_path, new_text)
                     _rmdir_if_empty(mcp_path.parent)
+            if receipt is not None and receipt.exists() and not receipt.is_symlink():
+                _remove_watch_receipt(receipt)
         except (OSError, UnicodeDecodeError):
             mcp_action = "unreadable"
 
@@ -1378,6 +1439,273 @@ def _plan_mcp_file(
             action = "updated"
     planned = (path, new_text) if action != "unchanged" else None
     return {"file": str(path), "action": action, "content": new_text}, planned
+
+
+OPENCODE_WATCH_OFFER_MIN = 2
+
+
+def _watch_receipt(folder: Path, data_root: Path) -> Path:
+    return data_root / ".setup" / "opencode-watcher" / (statusline_key(folder) + ".json")
+
+
+def _read_opencode_bytes(path: Path) -> bytes | None:
+    if path.is_symlink():
+        raise HTTPException(status_code=422, detail=f"cannot prepare {path}: symlink is not allowed")
+    try:
+        return read_with_windows_retry(path.read_bytes)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise HTTPException(status_code=422, detail=f"cannot prepare {path}: {exc}") from exc
+
+
+def _read_watch_receipt(receipt: Path) -> dict[str, Any]:
+    if receipt.is_symlink():
+        raise ValueError(f"refusing symlink receipt {receipt}")
+    owned = json.loads(receipt.read_text(encoding="utf-8"))
+    if (
+        not isinstance(owned, dict)
+        or not isinstance(owned.get("added"), list)
+        or not all(isinstance(item, str) for item in owned["added"])
+    ):
+        raise ValueError(f"invalid watcher receipt {receipt}")
+    return owned
+
+
+def _is_setup_only_opencode_mcp(obj: dict[str, Any]) -> bool:
+    """True when opencode.json holds only Setup's own MCP server and folder permission."""
+    if not obj or set(obj) - {"mcp", "permission"}:
+        return False
+    mcp_map = obj.get("mcp")
+    if not isinstance(mcp_map, dict) or set(mcp_map) != {MCP_SERVER}:
+        return False
+    if "permission" in obj:
+        perm = obj["permission"]
+        if not isinstance(perm, dict) or set(perm) != {"external_directory"}:
+            return False
+        ext = perm["external_directory"]
+        if not isinstance(ext, dict) or set(ext) != {_opencode_folder_pattern()}:
+            return False
+    return True
+
+
+def _count_nested_worktrees(project_dir: Path) -> int:
+    """Count real subdirectories directly inside `<project_dir>/.worktrees` without following symlinks."""
+    wt_root = project_dir / ".worktrees"
+    try:
+        if wt_root.is_symlink() or not wt_root.is_dir():
+            return 0
+        count = 0
+        with os.scandir(wt_root) as entries:
+            for entry in entries:
+                if entry.name.startswith("."):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    count += 1
+        return count
+    except OSError:
+        return 0
+
+
+def _receipt_is_stale(owned: dict[str, Any], existing_obj: dict[str, Any], original_bytes: bytes | None) -> bool:
+    if original_bytes is None:
+        return True
+    added = owned.get("added")
+    if not isinstance(added, list) or not added:
+        return True
+    watcher = existing_obj.get("watcher")
+    if not isinstance(watcher, dict):
+        return True
+    ignores = watcher.get("ignore")
+    if not isinstance(ignores, list):
+        return True
+    return not all(item in ignores for item in added)
+
+
+def _remove_watch_receipt(receipt: Path) -> None:
+    receipt.unlink(missing_ok=True)
+    _rmdir_if_empty(receipt.parent, receipt.parent.parent)
+
+
+def _clear_stale_watch_receipt(folder: Path, data_root: Path) -> None:
+    receipt = _watch_receipt(folder, data_root)
+    if not receipt.exists() or receipt.is_symlink():
+        return
+    try:
+        owned = _read_watch_receipt(receipt)
+    except (OSError, ValueError, TypeError):
+        return
+    path = folder / "opencode.json"
+    if path.is_symlink():
+        return
+    try:
+        raw = read_with_windows_retry(path.read_bytes) if path.exists() else None
+        existing_obj = json.loads(raw.decode("utf-8")) if (raw and raw.strip()) else {}
+    except (OSError, ValueError, UnicodeDecodeError):
+        return
+    if not isinstance(existing_obj, dict) or _receipt_is_stale(owned, existing_obj, raw):
+        _remove_watch_receipt(receipt)
+
+
+def _plan_opencode_config(
+    folder: Path,
+    data_root: Path,
+    mcp: dict | None,
+    *,
+    add_watch_ignores: bool,
+) -> tuple[dict, bytes | None, tuple[Path, dict] | None, list[str]]:
+    path = folder / "opencode.json"
+    receipt = _watch_receipt(folder, data_root)
+    original_bytes = _read_opencode_bytes(path)
+    missing: list[str] = []
+    side: tuple[Path, dict] | None = None
+    try:
+        existing = original_bytes.decode("utf-8").replace("\r\n", "\n") if original_bytes is not None else ""
+        existing_obj = json.loads(existing) if existing.strip() else {}
+        if not isinstance(existing_obj, dict):
+            raise ValueError("expected a JSON object")
+        text = existing
+        if mcp is not None:
+            server = {"type": "local", "command": [mcp["command"], *mcp["args"]],
+                      "environment": mcp["env"], "enabled": True}
+            text, _ = _upsert_json_key(text, "mcp", MCP_SERVER, server)
+            text, _ = _allow_opencode_folder(text)
+        if add_watch_ignores:
+            obj = json.loads(text) if text.strip() else {}
+            if not isinstance(obj, dict) or not isinstance(watcher := obj.get("watcher", {}), dict):
+                raise ValueError("expected a config object and a watcher object")
+            ignores = watcher.get("ignore", [])
+            if not isinstance(ignores, list) or not all(isinstance(item, str) for item in ignores):
+                raise ValueError("watcher.ignore must be a list of strings")
+            missing = [item for item in OPENCODE_WATCH_IGNORES if item not in ignores]
+            if missing:
+                owned = _read_watch_receipt(receipt) if receipt.exists() else None
+                if owned is None or _receipt_is_stale(owned, existing_obj, original_bytes):
+                    # Preserve user-owned patterns (even ones identical to our defaults)
+                    # and any pre-existing file (including empty {}) across refresh and disconnect.
+                    had_file = original_bytes is not None and not _is_setup_only_opencode_mcp(existing_obj)
+                    owned = {
+                        "added": [],
+                        "had_file": had_file,
+                        "had_watcher": "watcher" in existing_obj,
+                        "had_ignore": (
+                            isinstance(existing_obj.get("watcher"), dict)
+                            and "ignore" in existing_obj["watcher"]
+                        ),
+                    }
+                owned["added"] = list(dict.fromkeys([*owned["added"], *missing]))
+                watcher["ignore"] = [*ignores, *missing]
+                obj["watcher"] = watcher
+                text = json.dumps(obj, indent=2, ensure_ascii=False) + "\n"
+                owned["written_sha256"] = hashlib.sha256(text.encode("utf-8")).hexdigest()
+                side = (receipt, owned)
+        elif text != existing and receipt.exists() and not receipt.is_symlink():
+            try:
+                owned = _read_watch_receipt(receipt)
+            except (OSError, ValueError, TypeError):
+                owned = None
+            if (
+                owned is not None
+                and not _receipt_is_stale(owned, existing_obj, original_bytes)
+                and original_bytes is not None
+                and isinstance(owned.get("written_sha256"), str)
+                and hashlib.sha256(original_bytes).hexdigest() == owned["written_sha256"]
+            ):
+                owned = {**owned, "written_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest()}
+                side = (receipt, owned)
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise HTTPException(status_code=422, detail=f"cannot prepare {path}: {exc}") from exc
+    action = "unchanged" if text == existing else ("updated" if original_bytes is not None else "created")
+    return {"file": str(path), "action": action, "content": text}, original_bytes, side, missing
+
+
+def _write_opencode_plan(
+    path: Path,
+    planned: dict,
+    original_bytes: bytes | None,
+    side: tuple[Path, dict] | None,
+) -> None:
+    if planned["action"] == "unchanged":
+        return
+
+    def _check_unchanged() -> None:
+        current = _read_opencode_bytes(path)
+        if current != original_bytes:
+            raise HTTPException(
+                status_code=409,
+                detail=f"{path} changed while Setup was preparing the update",
+            )
+
+    try:
+        write_in_place(path, planned["content"], before_replace=_check_unchanged)
+    except OSError as exc:
+        raise HTTPException(status_code=422, detail=f"cannot write {path}: {exc}") from exc
+    if side is not None:
+        try:
+            _write_side(side)
+        except OSError as exc:
+            raise HTTPException(status_code=422, detail=f"cannot write {side[0]}: {exc}") from exc
+
+
+def _opencode_watch_offer(folder: Path, data_root: Path, mcp: dict | None) -> dict[str, Any] | None:
+    """Read-only offer when the project has multiple nested worktrees and watcher.ignore lacks defaults."""
+    nested = _count_nested_worktrees(folder)
+    if nested < OPENCODE_WATCH_OFFER_MIN:
+        return None
+    try:
+        planned, _, _, missing = _plan_opencode_config(
+            folder, data_root, mcp, add_watch_ignores=True,
+        )
+    except HTTPException:
+        return None
+    if not missing:
+        return None
+    return {
+        "worktrees": nested,
+        "file": planned["file"],
+        "action": planned["action"],
+        "patterns": missing,
+        "content": planned["content"],
+    }
+
+
+def _drop_opencode_ignores(text: str, receipt: Path, *, raw_sha: str = "") -> tuple[str, bool]:
+    if not receipt.exists():
+        return text, False
+    try:
+        owned = _read_watch_receipt(receipt)
+    except (OSError, ValueError, TypeError):
+        return text, True
+    # Only unlink opencode.json when its bytes on disk still match what Setup
+    # wrote (and Setup created it). Any external edit or legacy receipt keeps the file.
+    written_sha = owned.get("written_sha256")
+    exact_match = isinstance(written_sha, str) and bool(raw_sha) and raw_sha == written_sha
+    keep_file = bool(owned.get("had_file", True)) if exact_match else True
+    try:
+        obj = json.loads(text) if text.strip() else {}
+    except ValueError:
+        return text, keep_file
+    watcher = obj.get("watcher") if isinstance(obj, dict) else None
+    if not isinstance(watcher, dict) or not isinstance(watcher.get("ignore"), list):
+        return text, keep_file
+    added = owned["added"]
+    if not added or not all(item in watcher["ignore"] for item in added):
+        # Receipt is stale (user deleted/replaced Setup's patterns): leave watcher untouched.
+        return text, True
+    changed = False
+    for item in OPENCODE_WATCH_IGNORES:
+        if item in added and item in watcher["ignore"]:
+            watcher["ignore"].remove(item)
+            changed = True
+    if not watcher["ignore"] and not owned.get("had_ignore") and "ignore" in watcher:
+        del watcher["ignore"]
+        changed = True
+    if not watcher and not owned.get("had_watcher") and "watcher" in obj:
+        del obj["watcher"]
+        changed = True
+    if not changed:
+        return text, keep_file
+    return json.dumps(obj, indent=2, ensure_ascii=False) + "\n", keep_file
 
 
 def _opencode_folder_pattern() -> str:

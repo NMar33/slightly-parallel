@@ -1019,6 +1019,13 @@
   "CLAUDE.md: a line that points Claude Code to AGENTS.md": "CLAUDE.md: строка, которая отсылает Claude Code к AGENTS.md",
   "Claude Code hooks: record every chat (.claude/settings.local.json)": "Хуки Claude Code: записывать каждый чат (.claude/settings.local.json)",
   "OpenCode plugin: records OpenCode chats": "Плагин OpenCode: записывает чаты OpenCode",
+  "OpenCode will also watch {n} working folder — add it to its ignore list?": {
+    "one": "OpenCode будет следить и за {n} рабочей папкой — добавить её в его список исключений?",
+    "few": "OpenCode будет следить и за {n} рабочими папками — добавить их в его список исключений?",
+    "many": "OpenCode будет следить и за {n} рабочими папками — добавить их в его список исключений?"
+  },
+  "Exact preview of what will be written to watcher.ignore in opencode.json:": "Точное превью того, что запишется в watcher.ignore в opencode.json:",
+  "Add to ignore list": "Добавить в список исключений",
   "Codex hooks: record Codex chats": "Хуки Codex: записывать чаты Codex",
   "Codex must trust the folder": "Codex должен доверять папке",
   "Antigravity CLI / IDE hooks: record chats": "Хуки Antigravity CLI / IDE: записывать чаты",

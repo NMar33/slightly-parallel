@@ -174,6 +174,462 @@ def test_work_stamp_ignores_only_untracked_files_created_by_setup(env, tmp_path,
 
 
 
+@pytest.mark.parametrize("write_mcp", [False, True])
+def test_opencode_watch_ignores_are_offered_not_written_without_explicit_consent(env, write_mcp):
+    from backend.setup_work import OPENCODE_WATCH_IGNORES
+
+    client, data_root, folder = env
+    for name in ("wt-a", "wt-b", "wt-c", ".hidden"):
+        (folder / ".worktrees" / name).mkdir(parents=True)
+    outside = folder.parent / "outside-wt"
+    outside.mkdir(exist_ok=True)
+    try:
+        os.symlink(outside, folder / ".worktrees" / "wt-link")
+    except (OSError, NotImplementedError):
+        pass
+
+    preview = _integrate(client, folder, write_opencode_plugin=True, write_mcp=write_mcp, dry_run=True)
+    offer = preview.get("opencode_watch_offer")
+    assert offer is not None
+    assert offer["worktrees"] == 3
+    assert offer["patterns"] == list(OPENCODE_WATCH_IGNORES)
+    assert json.loads(offer["content"])["watcher"]["ignore"] == list(OPENCODE_WATCH_IGNORES)
+    assert not (folder / "opencode.json").exists()
+    assert not (data_root / ".setup").exists()
+
+    applied = _integrate(client, folder, write_opencode_plugin=True, write_mcp=write_mcp)
+    assert applied.get("opencode_watch_offer") is not None
+    assert applied["opencode_watch_offer"]["worktrees"] == 3
+    assert not (data_root / ".setup").exists()
+    path = folder / "opencode.json"
+    if write_mcp:
+        assert "watcher" not in json.loads(path.read_text(encoding="utf-8"))
+    else:
+        assert not path.exists()
+
+
+def test_opencode_watch_offer_omitted_below_threshold(env):
+    client, _, folder = env
+    (folder / ".worktrees" / "only-one").mkdir(parents=True)
+    res = _integrate(client, folder, write_opencode_plugin=True, write_mcp=False)
+    assert "opencode_watch_offer" not in res
+    assert not (folder / "opencode.json").exists()
+
+
+@pytest.mark.parametrize("write_mcp", [False, True])
+def test_opencode_watch_ignores_consent_preserves_user_settings_on_refresh_and_disconnect(env, write_mcp):
+    client, data_root, folder = env
+    path = folder / "opencode.json"
+    original = {"model": "local/example", "watcher": {"ignore": ["my-output/**", ".worktrees/**"]}}
+    path.write_text(json.dumps(original), encoding="utf-8")
+    opts = {"write_opencode_plugin": True, "write_mcp": write_mcp, "write_opencode_watch_ignores": True}
+
+    def setup_config(**flags):
+        result = _integrate(client, folder, **opts, **flags)
+        assert "opencode_watch_offer" not in result
+        return next(item for item in result["results"] if item["file"] == str(path))
+
+    preview = setup_config(dry_run=True)
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+    assert not (data_root / ".setup").exists()
+    assert setup_config() == preview
+    config = json.loads(path.read_text(encoding="utf-8"))
+    assert config["watcher"]["ignore"] == [
+        "my-output/**", ".worktrees/**", ".worktrees", "**/node_modules/**", "**/.venv/**", "**/dist/**",
+    ]
+    assert ("mcp" in config) is write_mcp
+    assert setup_config()["action"] == "unchanged"
+    # Even with nested worktrees, no offer appears once defaults are already present.
+    for name in ("w1", "w2"):
+        (folder / ".worktrees" / name).mkdir(parents=True)
+    after = _integrate(client, folder, write_opencode_plugin=True, write_mcp=write_mcp)
+    assert "opencode_watch_offer" not in after
+
+    config["watcher"]["ignore"].append("later/**")
+    path.write_text(json.dumps(config), encoding="utf-8")
+    response = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(folder)})
+    assert response.status_code == 200, response.text
+    original["watcher"]["ignore"].append("later/**")
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+    assert not list((data_root / ".setup" / "opencode-watcher").glob("*.json"))
+
+
+def test_opencode_two_step_consent_then_disconnect_removes_setup_only_file(env):
+    client, data_root, folder = env
+    path = folder / "opencode.json"
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=True)
+    assert path.exists() and "watcher" not in json.loads(path.read_text(encoding="utf-8"))
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=True, write_opencode_watch_ignores=True)
+    assert "watcher" in json.loads(path.read_text(encoding="utf-8"))
+    client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(folder)}).raise_for_status()
+    assert not path.exists()
+    assert not list((data_root / ".setup" / "opencode-watcher").glob("*.json"))
+
+
+def test_opencode_only_config_is_owned_until_the_project_adds_its_own_watch(env):
+    from backend.setup_work import is_setup_artifact
+
+    client, _, folder = env
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=False, write_opencode_watch_ignores=True)
+    path = folder / "opencode.json"
+    assert is_setup_artifact(folder, path.name)
+    config = json.loads(path.read_text(encoding="utf-8"))
+    config["watcher"]["ignore"].append("user/**")
+    path.write_text(json.dumps(config), encoding="utf-8")
+    assert not is_setup_artifact(folder, path.name)
+    client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(folder)}).raise_for_status()
+    assert json.loads(path.read_text(encoding="utf-8")) == {"watcher": {"ignore": ["user/**"]}}
+
+
+@pytest.mark.parametrize("preexisting", [True, False])
+@pytest.mark.parametrize("mcp", [True, False])
+def test_opencode_disconnect_preserves_a_preexisting_empty_config(env, preexisting, mcp):
+    client, _, folder = env
+    path = folder / "opencode.json"
+    if preexisting:
+        path.write_text("{}\n", encoding="utf-8")
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=mcp, write_opencode_watch_ignores=True)
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=mcp, write_opencode_watch_ignores=True)
+    client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(folder)}).raise_for_status()
+    assert path.exists() == preexisting
+    if preexisting:
+        assert json.loads(path.read_text(encoding="utf-8")) == {}
+
+
+def test_opencode_receipt_without_file_provenance_keeps_the_file(env):
+    client, data_root, folder = env
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=False, write_opencode_watch_ignores=True)
+    receipt, = (data_root / ".setup" / "opencode-watcher").glob("*.json")
+    owned = json.loads(receipt.read_text(encoding="utf-8"))
+    del owned["had_file"]
+    receipt.write_text(json.dumps(owned), encoding="utf-8")
+    response = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(folder)})
+    assert response.json()["mcp"] == "updated"
+    assert json.loads((folder / "opencode.json").read_text(encoding="utf-8")) == {}
+
+
+@pytest.mark.parametrize("bad_value", ["true", "false", 1, 0, None, [], {}])
+def test_opencode_watch_rejects_non_bool_consent_before_any_writes(env, bad_value):
+    client, data_root, folder = env
+    response = client.post(
+        "/api/setup/integrate",
+        json={
+            "project_code": "my-app",
+            "project_dir": str(folder),
+            "write_opencode_plugin": True,
+            "write_opencode_watch_ignores": bad_value,
+        },
+    )
+    assert response.status_code == 422
+    assert "write_opencode_watch_ignores" in response.text
+    assert list(folder.iterdir()) == []
+    assert not (data_root / ".setup").exists()
+
+
+def test_opencode_rejects_invalid_watch_list_and_symlink_before_writing_project_files(env):
+    client, data_root, folder = env
+    path = folder / "opencode.json"
+    path.write_text('{"watcher":{"ignore":"personal"}}', encoding="utf-8")
+    response = client.post(
+        "/api/setup/integrate",
+        json={
+            "project_code": "my-app",
+            "project_dir": str(folder),
+            "write_opencode_plugin": True,
+            "write_opencode_watch_ignores": True,
+        },
+    )
+    assert response.status_code == 422 and "watcher.ignore" in response.text
+    assert list(folder.iterdir()) == [path]
+    assert path.read_text(encoding="utf-8") == '{"watcher":{"ignore":"personal"}}'
+    assert not (data_root / ".setup").exists()
+
+    # Without consent and without MCP, Setup does not touch or fail on custom opencode.json.
+    for name in ("w1", "w2"):
+        (folder / ".worktrees" / name).mkdir(parents=True)
+    ok = _integrate(client, folder, write_opencode_plugin=True, write_mcp=False)
+    assert "opencode_watch_offer" not in ok
+    assert path.read_text(encoding="utf-8") == '{"watcher":{"ignore":"personal"}}'
+
+    # Symlink opencode.json is refused before any project files are written.
+    sym_folder = folder.parent / "sym-proj"
+    sym_folder.mkdir()
+    outside = folder.parent / "outside-opencode.json"
+    outside.write_text("{}\n", encoding="utf-8")
+    try:
+        os.symlink(outside, sym_folder / "opencode.json")
+    except (OSError, NotImplementedError):
+        return
+    sym_resp = client.post(
+        "/api/setup/integrate",
+        json={
+            "project_code": "sym-app",
+            "project_dir": str(sym_folder),
+            "write_opencode_plugin": True,
+            "write_opencode_watch_ignores": True,
+        },
+    )
+    assert sym_resp.status_code == 422 and "symlink" in sym_resp.text
+    assert [p.name for p in sym_folder.iterdir()] == ["opencode.json"]
+    assert outside.read_text(encoding="utf-8") == "{}\n"
+
+
+def test_opencode_watch_requires_opencode_plugin_before_any_writes(env):
+    client, data_root, folder = env
+    response = client.post(
+        "/api/setup/integrate",
+        json={
+            "project_code": "my-app",
+            "project_dir": str(folder),
+            "write_opencode_plugin": False,
+            "write_mcp": False,
+            "write_opencode_watch_ignores": True,
+        },
+    )
+    assert response.status_code == 422
+    assert "write_opencode_plugin" in response.text
+    assert list(folder.iterdir()) == []
+    assert not (data_root / ".setup").exists()
+
+
+def test_opencode_disconnect_does_not_reformat_config_when_sp_patterns_were_removed(env):
+    client, data_root, folder = env
+    path = folder / "opencode.json"
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=False, write_opencode_watch_ignores=True)
+    compact = '{"model":"x","watcher":{"ignore":["custom/**"]}}\n'
+    path.write_text(compact, encoding="utf-8")
+    response = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(folder)})
+    assert response.status_code == 200, response.text
+    assert response.json()["mcp"] == "unchanged"
+    assert path.read_text(encoding="utf-8") == compact
+    assert not list((data_root / ".setup" / "opencode-watcher").glob("*.json"))
+
+
+def test_opencode_stale_receipt_after_user_replaces_file_preserves_user_config_on_forget(env):
+    """Deleting Setup's opencode.json and writing a user config with a subset
+    of patterns must never be deleted or reformatted on disconnect."""
+    client, data_root, folder = env
+    path = folder / "opencode.json"
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=False, write_opencode_watch_ignores=True)
+    path.unlink()
+    user_text = json.dumps({"watcher": {"ignore": [".worktrees/**"]}}, indent=4) + "\n"
+    path.write_text(user_text, encoding="utf-8")
+
+    response = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(folder)})
+    assert response.status_code == 200, response.text
+    assert response.json()["mcp"] == "unchanged"
+    assert path.exists()
+    assert path.read_text(encoding="utf-8") == user_text
+    assert not list((data_root / ".setup" / "opencode-watcher").glob("*.json"))
+
+
+def test_opencode_user_rewritten_file_with_all_patterns_never_unlinked_on_forget(env):
+    """Class guard: opencode.json is unlinked only when its bytes still match written_sha256."""
+    from backend.setup_work import OPENCODE_WATCH_IGNORES
+
+    client, _, folder = env
+    path = folder / "opencode.json"
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=False, write_opencode_watch_ignores=True)
+    # User rewrites the file with 4-space indentation (different bytes from what Setup wrote).
+    path.write_text(json.dumps({"watcher": {"ignore": list(OPENCODE_WATCH_IGNORES)}}, indent=4) + "\n", encoding="utf-8")
+
+    response = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(folder)})
+    assert response.status_code == 200, response.text
+    assert path.exists()
+    assert json.loads(path.read_text(encoding="utf-8")) == {}
+
+
+def test_opencode_integrate_resets_stale_receipt_when_file_deleted_or_replaced(env):
+    client, data_root, folder = env
+    path = folder / "opencode.json"
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=False, write_opencode_watch_ignores=True)
+    assert list((data_root / ".setup" / "opencode-watcher").glob("*.json"))
+
+    # A. Deleting opencode.json then running integrate without consent clears the stale receipt.
+    path.unlink()
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=False)
+    assert not list((data_root / ".setup" / "opencode-watcher").glob("*.json"))
+
+    # B. Re-consenting after user writes their own subset resets provenance to had_file=True.
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=False, write_opencode_watch_ignores=True)
+    path.unlink()
+    path.write_text(json.dumps({"watcher": {"ignore": [".worktrees/**"]}}, indent=4) + "\n", encoding="utf-8")
+    _integrate(client, folder, write_opencode_plugin=True, write_mcp=False, write_opencode_watch_ignores=True)
+    receipt, = (data_root / ".setup" / "opencode-watcher").glob("*.json")
+    owned = json.loads(receipt.read_text(encoding="utf-8"))
+    assert owned["had_file"] is True
+    assert ".worktrees/**" not in owned["added"]
+    client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(folder)}).raise_for_status()
+    assert json.loads(path.read_text(encoding="utf-8")) == {"watcher": {"ignore": [".worktrees/**"]}}
+
+
+def test_opencode_watch_detects_concurrent_external_edit_before_replace(env, monkeypatch):
+    from backend.routers import setup as setup_router
+
+    client, data_root, folder = env
+    path = folder / "opencode.json"
+    path.write_text('{"model":"v1"}\n', encoding="utf-8")
+    orig_write = setup_router.write_in_place
+
+    def _racy_write(target, text, *, before_replace=None):
+        if Path(target) == path:
+            path.write_text('{"model":"v2-external"}\n', encoding="utf-8")
+        return orig_write(target, text, before_replace=before_replace)
+
+    monkeypatch.setattr(setup_router, "write_in_place", _racy_write)
+    resp = client.post(
+        "/api/setup/integrate",
+        json={
+            "project_code": "my-app",
+            "project_dir": str(folder),
+            "write_agents": False,
+            "write_claude_bridge": False,
+            "write_claude_hooks": False,
+            "write_opencode_plugin": True,
+            "write_mcp": False,
+            "write_opencode_watch_ignores": True,
+        },
+    )
+    assert resp.status_code == 409
+    assert json.loads(path.read_text(encoding="utf-8")) == {"model": "v2-external"}
+    assert not (data_root / ".setup" / "opencode-watcher").exists()
+
+
+def test_opencode_watch_ignores_respects_setup_phases(env, monkeypatch):
+    """Phase 2 global-config failure leaves opencode.json and its watcher receipt
+    untouched; Phase 4 failure on opencode.json records intent so forget cleans all."""
+    from backend.routers import setup as setup_router
+
+    client, data_root, base_folder = env
+    real_write = setup_router.write_in_place
+
+    # 1. Phase 2 global failure (Antigravity settings read-only) leaves project + receipt untouched.
+    ag_settings = base_folder.parent / "ag-settings.json"
+    monkeypatch.setattr(setup_router, "ANTIGRAVITY_SETTINGS_PATH", ag_settings)
+    phase2_dir = base_folder.parent / "oc-phase2"
+    phase2_dir.mkdir()
+
+    def fail_ag(target, data, **kwargs):
+        if Path(target) == ag_settings:
+            raise PermissionError("ag settings read-only")
+        return real_write(target, data, **kwargs)
+
+    monkeypatch.setattr(setup_router, "write_in_place", fail_ag)
+    r2 = client.post("/api/setup/integrate", json={
+        "project_code": "oc-phase2", "project_dir": str(phase2_dir),
+        "write_agents": True, "write_opencode_plugin": True, "write_mcp": True,
+        "write_opencode_watch_ignores": True, "disable_antigravity_survey": True,
+    })
+    assert r2.status_code == 422
+    assert list(phase2_dir.iterdir()) == []
+    assert not (data_root / ".setup" / "opencode-watcher").exists()
+    assert not (data_root / "integrations.csv").exists()
+    assert not (data_root / ".setup-ops").exists()
+
+    # 2. Phase 4 failure on opencode.json records intent with opencode.json; forget cleans all.
+    phase4_dir = base_folder.parent / "oc-phase4"
+    phase4_dir.mkdir()
+    oc_path = (phase4_dir / "opencode.json").resolve()
+
+    def fail_oc(target, data, **kwargs):
+        if Path(target).resolve() == oc_path:
+            raise PermissionError("opencode.json read-only")
+        return real_write(target, data, **kwargs)
+
+    monkeypatch.setattr(setup_router, "write_in_place", fail_oc)
+    r4 = client.post("/api/setup/integrate", json={
+        "project_code": "oc-phase4", "project_dir": str(phase4_dir),
+        "write_agents": True, "write_opencode_plugin": True, "write_mcp": True,
+        "write_opencode_watch_ignores": True,
+    })
+    assert r4.status_code == 422
+    ops = list((data_root / ".setup-ops").glob("op_*.json"))
+    assert len(ops) == 1
+    intent = json.loads(ops[0].read_text(encoding="utf-8"))
+    assert str(oc_path) in {str(Path(p).resolve()) for p in intent["files"]}
+
+    monkeypatch.setattr(setup_router, "write_in_place", real_write)
+    forgot = client.post("/api/setup/forget", json={"project_code": "oc-phase4", "path": str(phase4_dir)})
+    assert forgot.status_code == 200, forgot.text
+    assert list(phase4_dir.rglob("*")) == []
+    assert not (data_root / ".setup-ops").exists()
+    assert not list((data_root / ".setup" / "opencode-watcher").glob("*.json"))
+
+
+def test_opencode_replace_failure_leaves_receipt_unchanged_and_forget_clears_folder(env, monkeypatch):
+    """The watcher receipt is written only after replace_file succeeds: an OSError
+    on replace_file (e.g. Windows file lock) leaves the receipt absent/unchanged,
+    and /api/setup/forget leaves an initially empty project folder completely empty."""
+    from backend import file_safety
+
+    client, data_root, base_folder = env
+    real_replace = file_safety.replace_file
+
+    # 1. MCP-only opencode.json on an initially empty folder -> watch consent fails in
+    #    replace_file after before_replace() -> no phantom receipt -> forget leaves folder empty.
+    dir_a = base_folder.parent / "oc-replace-fail-a"
+    dir_a.mkdir()
+    oc_a = (dir_a / "opencode.json").resolve()
+    _integrate(client, dir_a, write_opencode_plugin=True, write_mcp=True)
+    assert oc_a.exists()
+    assert not (data_root / ".setup" / "opencode-watcher").exists()
+
+    def fail_replace_a(src, dst, *, before_replace=None):
+        if Path(dst).resolve() == oc_a:
+            if before_replace is not None:
+                before_replace()
+            raise PermissionError("simulated Windows sharing violation")
+        return real_replace(src, dst, before_replace=before_replace)
+
+    monkeypatch.setattr(file_safety, "replace_file", fail_replace_a)
+    r_a = client.post("/api/setup/integrate", json={
+        "project_code": "my-app", "project_dir": str(dir_a),
+        "write_opencode_plugin": True, "write_mcp": True,
+        "write_opencode_watch_ignores": True,
+    })
+    assert r_a.status_code == 422
+    assert not (data_root / ".setup" / "opencode-watcher").exists()
+    assert len(list((data_root / ".setup-ops").glob("op_*.json"))) == 1
+
+    monkeypatch.setattr(file_safety, "replace_file", real_replace)
+    forgot_a = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(dir_a)})
+    assert forgot_a.status_code == 200, forgot_a.text
+    assert list(dir_a.rglob("*")) == []
+    assert not (data_root / ".setup-ops").exists()
+
+    # 2. Existing valid receipt -> subsequent refresh fails in replace_file after before_replace()
+    #    -> previous receipt stays untouched -> forget still removes SP's earlier patterns cleanly.
+    dir_b = base_folder.parent / "oc-replace-fail-b"
+    dir_b.mkdir()
+    oc_b = (dir_b / "opencode.json").resolve()
+    oc_b.write_text(json.dumps({"model": "keep", "watcher": {"ignore": ["custom/**"]}}, indent=2) + "\n", encoding="utf-8")
+    _integrate(client, dir_b, write_opencode_plugin=True, write_mcp=False, write_opencode_watch_ignores=True)
+    receipt_b, = (data_root / ".setup" / "opencode-watcher").glob("*.json")
+    prior_receipt_bytes = receipt_b.read_bytes()
+
+    def fail_replace_b(src, dst, *, before_replace=None):
+        if Path(dst).resolve() == oc_b:
+            if before_replace is not None:
+                before_replace()
+            raise PermissionError("simulated Windows sharing violation")
+        return real_replace(src, dst, before_replace=before_replace)
+
+    monkeypatch.setattr(file_safety, "replace_file", fail_replace_b)
+    r_b = client.post("/api/setup/integrate", json={
+        "project_code": "my-app", "project_dir": str(dir_b),
+        "write_opencode_plugin": True, "write_mcp": True,
+        "write_opencode_watch_ignores": False,
+    })
+    assert r_b.status_code == 422
+    assert receipt_b.read_bytes() == prior_receipt_bytes
+
+    monkeypatch.setattr(file_safety, "replace_file", real_replace)
+    forgot_b = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(dir_b)})
+    assert forgot_b.status_code == 200, forgot_b.text
+    assert json.loads(oc_b.read_text(encoding="utf-8")) == {"model": "keep", "watcher": {"ignore": ["custom/**"]}}
+    assert not (data_root / ".setup" / "opencode-watcher").exists()
+
+
 def test_integrate_appends_without_touching_existing_content(env) -> None:
     client, _root, project_dir = env
     (project_dir / "AGENTS.md").write_text(

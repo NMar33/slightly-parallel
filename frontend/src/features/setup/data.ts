@@ -75,11 +75,20 @@ export interface Integration {
   git: boolean
 }
 
+export interface OpencodeWatchOffer {
+  worktrees: number
+  file: string
+  action: string
+  patterns: string[]
+  content: string
+}
+
 export interface IntegrateResult {
   dry_run: boolean
   project_code: string
   project_dir: string
   results: Array<{ file: string; action: string; content: string; notice?: string }>
+  opencode_watch_offer?: OpencodeWatchOffer
 }
 
 export const SETUP_INFO_KEY = ['setup', 'info'] as const

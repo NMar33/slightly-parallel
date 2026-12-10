@@ -445,3 +445,437 @@ def test_a_clock_jump_is_not_a_sleep(env) -> None:
     row = _row(c, entry)
     assert not row["paused_at"] and int(row["paused_total_sec"] or 0) == 0
     assert c.get("/api/time/auto").json()["away"] == []
+
+
+# ------------------------------------------------------------------ one project at a time (tk_cdad52a7)
+
+
+def _register_folders(root: Path, folders: dict[str, Path]) -> None:
+    lines = ["project,path,created_date,statusline"]
+    for code, folder in folders.items():
+        folder.mkdir(parents=True, exist_ok=True)
+        (root / "projects" / code).mkdir(parents=True, exist_ok=True)
+        lines.append(f"{code},{folder},2612-10,")
+    (root / "integrations.csv").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_terminal_work_in_project_a_wins_over_agents_editing_project_b_files(
+    env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Typing in project A's terminal while agents continuously change files in
+    project B gives ALL auto-time to A (and zero to B, even during a 3-min read
+    pause inside the quiet window, and even when A itself is in remind mode)."""
+    from backend import gitwork
+
+    c, timer, clock = env
+    dir_a, dir_b = tmp_path / "repo-a", tmp_path / "repo-b"
+    _register_folders(timer.root, {"alpha": dir_a, "beta": dir_b})
+    for p in ("alpha", "beta"):
+        c.post("/api/time/auto/mode", json={"project": p, "mode": "auto"})
+
+    # Agents rewrite a file in repo-b on every single tick; repo-a has no git edits.
+    step = [0]
+
+    def fake_git(folder: Path, *args: str) -> str:
+        if folder == dir_b:
+            step[0] += 1
+            return f" M agent_edit_{step[0]}.py\n"
+        return ""
+
+    monkeypatch.setattr(gitwork, "git", fake_git)
+
+    # 10 minutes typing in alpha's terminal (including a 3-minute read pause at 300..480 < 5 min quiet).
+    for s in range(0, 601, 20):
+        clock.now = T0 + s
+        if not (300 < s < 480):
+            timer.beat("alpha", "tk_work", "terminal")
+        _at(clock, s, timer, idle=2.0)
+        assert len(timer.spans) <= 1
+        assert "beta" not in timer.spans
+
+    _at(clock, 700, timer, idle=2.0)
+    entries = _entries(c)
+    assert entries and all(e["project"] == "alpha" for e in entries)
+    assert [e for e in entries if e["project"] == "beta"] == []
+
+    # Even if alpha is in remind mode (not auto), explicit terminal beats in alpha
+    # still suppress beta's file signal so background agents in beta steal nothing.
+    c.post("/api/time/auto/mode", json={"project": "alpha", "mode": "remind"})
+    for s in range(720, 961, 20):
+        clock.now = T0 + s
+        timer.beat("alpha", "", "terminal")
+        _at(clock, s, timer, idle=2.0)
+        assert timer.spans == {}
+    assert [e for e in _entries(c) if e["project"] == "beta"] == []
+
+
+def test_external_editor_without_explicit_beats_counts_changing_project_one_at_a_time(
+    env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without explicit SP beats (editor outside SP), file changes count for the
+    changing auto project — still at most one project at a time — and after an
+    explicit beat, file changes count only once FILE_FALLBACK_QUIET_SEC has elapsed."""
+    from backend import gitwork
+
+    c, timer, clock = env
+    dir_a, dir_b = tmp_path / "ed-a", tmp_path / "ed-b"
+    _register_folders(timer.root, {"alpha": dir_a, "beta": dir_b})
+    for p in ("alpha", "beta"):
+        c.post("/api/time/auto/mode", json={"project": p, "mode": "auto"})
+
+    state = {"alpha": "v0", "beta": "v0"}
+
+    def fake_git(folder: Path, *args: str) -> str:
+        if folder == dir_a:
+            return f" M {state['alpha']}.py\n"
+        if folder == dir_b:
+            return f" M {state['beta']}.py\n"
+        return ""
+
+    monkeypatch.setattr(gitwork, "git", fake_git)
+
+    # Baseline fingerprint at t=0 (no change yet).
+    _at(clock, 0, timer, idle=1.0)
+    assert timer.spans == {}
+
+    # External editor edits alpha from t=20..200 with zero explicit beats → alpha counts.
+    for s in range(20, 201, 20):
+        state["alpha"] = f"v{s}"
+        _at(clock, s, timer, idle=2.0)
+        assert list(timer.spans) == ["alpha"]
+
+    # Both alpha and beta change on the same tick at t=220: still strictly 1 active span (alpha kept).
+    state["alpha"] = "v220"
+    state["beta"] = "v220"
+    _at(clock, 220, timer, idle=2.0)
+    assert len(timer.spans) == 1 and list(timer.spans) == ["alpha"]
+
+    # Explicit beat arrives in alpha at t=240; then alpha goes quiet.
+    clock.now = T0 + 240
+    timer.beat("alpha", "", "window")
+    _at(clock, 240, timer, idle=2.0)
+    assert list(timer.spans) == ["alpha"]
+
+    # Inside the quiet window (240 + 300 = 540): beta edits at t=360 and t=525 do NOT trigger beta,
+    # even right after wall crosses 540 at t=550 (the t=525 change happened inside the quiet window).
+    for s in (360, 525):
+        state["beta"] = f"v{s}"
+        _at(clock, s, timer, idle=2.0)
+        assert "beta" not in timer.spans
+    _at(clock, 550, timer, idle=2.0)
+    assert timer.spans == {}
+
+    # A new edit in beta AFTER the quiet window (t=560..740) counts for beta.
+    for s in range(560, 741, 20):
+        state["beta"] = f"v{s}"
+        _at(clock, s, timer, idle=2.0)
+        assert list(timer.spans) == ["beta"]
+    _at(clock, 840, timer, idle=2.0)
+
+    entries = sorted(_entries(c), key=lambda e: _when(e["started_at"]))
+    assert [e["project"] for e in entries] == ["alpha", "beta"]
+    assert _when(entries[0]["ended_at"]) <= _when(entries[1]["started_at"])
+
+
+def test_alternating_explicit_signals_between_two_projects_never_overlap_and_sum_le_wall(env) -> None:
+    """Alternating explicit beats between two auto projects (even inside grace or on the
+    same timestamp) always keeps at most one span open, closes the prior span without
+    overlap, and keeps total attributed seconds <= wall-clock time at the computer."""
+    c, timer, clock = env
+    for p in ("alpha", "beta"):
+        c.post("/api/time/auto/mode", json={"project": p, "mode": "auto"})
+
+    # Segment 1: alpha 0..180 (terminal)
+    for s in range(0, 181, 20):
+        clock.now = T0 + s
+        timer.beat("alpha", "tk_a", "terminal")
+        _at(clock, s, timer, idle=1.0)
+        assert list(timer.spans) == ["alpha"]
+
+    # Rapid switch within grace (only 10 s later!): beta 190..370 (window)
+    for s in range(190, 371, 20):
+        clock.now = T0 + s
+        _window(c, "beta", "tk_b")
+        _at(clock, s, timer, idle=1.0)
+        assert list(timer.spans) == ["beta"]
+
+    # Same-timestamp switch at t=370: alpha beat right after beta beat at the same second.
+    clock.now = T0 + 370
+    timer.beat("alpha", "tk_a2", "page")
+    _at(clock, 370, timer, idle=1.0)
+    assert list(timer.spans) == ["alpha"]
+
+    # Continue alpha 390..550
+    for s in range(390, 551, 20):
+        clock.now = T0 + s
+        timer.beat("alpha", "tk_a2", "page")
+        _at(clock, s, timer, idle=1.0)
+        assert list(timer.spans) == ["alpha"]
+
+    # Close everything past grace.
+    _at(clock, 650, timer, idle=1.0)
+    assert timer.spans == {}
+
+    entries = sorted(_entries(c), key=lambda e: _when(e["started_at"]))
+    assert [e["project"] for e in entries] == ["alpha", "beta", "alpha"]
+    total_sec = 0.0
+    for idx, entry in enumerate(entries):
+        start_ts, end_ts = _when(entry["started_at"]), _when(entry["ended_at"])
+        assert end_ts >= start_ts
+        total_sec += end_ts - start_ts
+        if idx > 0:
+            assert _when(entries[idx - 1]["ended_at"]) <= start_ts
+    assert total_sec <= 550.0
+
+
+def test_close_is_idempotent_after_crash_between_close_and_save(env) -> None:
+    """If the server closed an auto span in time_entries.csv and crashed before
+    saving state.json, recover() must not overwrite its ended_at with a stale span.last."""
+    c, timer, clock = env
+    c.post("/api/time/auto/mode", json={"project": "alpha", "mode": "auto"})
+    for s in range(0, 181, 20):
+        clock.now = T0 + s
+        timer.beat("alpha", "", "page")
+        _at(clock, s, timer)
+    entry_id = timer.spans["alpha"].entry_id
+    # Simulate a crash after closing alpha at T0 + 120 in CSV while state.json still holds last=T0+180.
+    _patch(timer.store, entry_id, {"ended_at": clocktime.iso(clocktime.at(T0 + 120)), "duration_min": "2"})
+    fresh = timeauto.AutoTimer(timer.store, read_idle=clock.reading, clock=clock,
+                               read_suspended=clock.suspended)
+    fresh.recover()
+    [row] = _entries(c)
+    assert _when(row["ended_at"]) == T0 + 120 and row["duration_min"] == 2
+
+
+def test_clock_step_backward_and_forward_between_two_projects(
+    env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Signal ordering uses monotonic seq (not wall-clock at) and treats future
+    timestamps (at > wall) as stale, so stepping the wall clock backward or
+    forward between projects never traps the slot on the previous project."""
+    from backend import gitwork
+
+    c, timer, clock = env
+    for p in ("alpha", "beta"):
+        c.post("/api/time/auto/mode", json={"project": p, "mode": "auto"})
+
+    # 20 min of window beats on alpha (T0..T0+1200).
+    for s in range(0, 1201, 20):
+        clock.now = T0 + s
+        _window(c, "alpha")
+        _at(clock, s, timer, idle=1.0)
+    assert [w["project"] for w in c.get("/api/time/auto").json()["working"]] == ["alpha"]
+
+    # Wall clock steps BACK 30 min (T0 - 600); 10 min of window beats on beta.
+    for s in range(-600, 1, 20):
+        clock.now = T0 + s
+        _window(c, "beta")
+        _at(clock, s, timer, idle=1.0)
+        assert [w["project"] for w in c.get("/api/time/auto").json()["working"]] == ["beta"]
+
+    # Wall clock steps FORWARD 30 min (T0 + 1800); 5 min of window beats on alpha.
+    for s in range(1800, 2101, 20):
+        clock.now = T0 + s
+        _window(c, "alpha")
+        _at(clock, s, timer, idle=1.0)
+        assert [w["project"] for w in c.get("/api/time/auto").json()["working"]] == ["alpha"]
+
+    _at(clock, 2200, timer, idle=1.0)
+    entries = _entries(c)
+    alpha_mins = sorted(e["duration_min"] for e in entries if e["project"] == "alpha")
+    beta_mins = sorted(e["duration_min"] for e in entries if e["project"] == "beta")
+    assert alpha_mins == [5, 20]
+    assert beta_mins == [10]
+
+    # Backward clock step on file-change signals: stale future changed_at is ignored
+    # and a new file edit on beta at the stepped-back clock wins cleanly.
+    root2 = tmp_path / "data2"
+    (root2 / "projects" / "alpha").mkdir(parents=True)
+    app2 = create_app(data_root=root2, watch=False)
+    clock2 = Clock()
+    app2.state.timer = timeauto.AutoTimer(
+        app2.state.store, read_idle=clock2.reading, clock=clock2, read_suspended=clock2.suspended,
+    )
+    dir_a, dir_b = tmp_path / "clk-a", tmp_path / "clk-b"
+    _register_folders(root2, {"alpha": dir_a, "beta": dir_b})
+    state = {"alpha": "v0", "beta": "v0"}
+
+    def fake_git(folder: Path, *args: str) -> str:
+        return f" M {state['alpha' if folder == dir_a else 'beta']}.py\n"
+
+    monkeypatch.setattr(gitwork, "git", fake_git)
+    with TestClient(app2) as c2:
+        t2 = app2.state.timer
+        for p in ("alpha", "beta"):
+            c2.post("/api/time/auto/mode", json={"project": p, "mode": "auto"})
+        _at(clock2, 0, t2, idle=1.0)
+        for s in range(20, 141, 20):
+            state["alpha"] = f"v{s}"
+            _at(clock2, s, t2, idle=1.0)
+        assert list(t2.spans) == ["alpha"]
+        # Step clock back 30 min: alpha's future timestamp is stale; beta edits count.
+        _at(clock2, -1660, t2, idle=1.0)
+        assert t2.spans == {}
+        for s in range(-1640, -1520, 20):
+            state["beta"] = f"v{s}"
+            _at(clock2, s, t2, idle=1.0)
+            assert list(t2.spans) == ["beta"]
+        _at(clock2, -1400, t2, idle=1.0)
+        rows2 = _entries(c2)
+        assert sorted((r["project"], r["duration_min"]) for r in rows2) == [("alpha", 2), ("beta", 2)]
+
+
+def test_break_inside_grace_does_not_resurrect_pre_break_beat(env) -> None:
+    """A break starting and ending within grace must not resurrect a pre-break beat
+    with started_at < prior ended_at or count the break interval as work."""
+    c, timer, clock = env
+    c.post("/api/time/auto/mode", json={"project": "alpha", "mode": "auto"})
+    for s in (0, 20, 40, 60):
+        clock.now = T0 + s
+        timer.beat("alpha", "", "window")
+        _at(clock, s, timer, idle=1.0)
+    clock.now = T0 + 70
+    c.post("/api/time/auto/break", json={"on": True})
+    assert timer.spans == {}
+    clock.now = T0 + 100
+    c.post("/api/time/auto/break", json={"on": False})
+    # Tick at 105 with NO new beat (still within 60 s of beat at 60): must NOT reopen.
+    _at(clock, 105, timer, idle=1.0)
+    assert timer.spans == {}
+    assert c.get("/api/time/auto").json()["working"] == []
+
+    # Only a fresh beat AFTER break finish opens span #2, with no overlap.
+    for s in (110, 140, 170):
+        clock.now = T0 + s
+        timer.beat("alpha", "", "window")
+        _at(clock, s, timer, idle=1.0)
+    _at(clock, 260, timer, idle=1.0)
+    entries = sorted(_entries(c), key=lambda e: _when(e["started_at"]))
+    assert len(entries) == 2
+    assert _when(entries[0]["ended_at"]) == T0 + 70
+    assert _when(entries[1]["started_at"]) == T0 + 110
+    assert _when(entries[0]["ended_at"]) <= _when(entries[1]["started_at"])
+
+
+def test_file_signal_mode_change_break_and_remind_folder_never_resurrect_older_auto_project(
+    env, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """File-change leader is picked across ALL registered folders before checking
+    mode/break, and closing or suppressing a project never resurrects an older
+    auto project's file signal with overlapping timestamps."""
+    from backend import gitwork
+
+    c, timer, clock = env
+    dir_a, dir_b = tmp_path / "fs-a", tmp_path / "fs-b"
+    _register_folders(timer.root, {"alpha": dir_a, "beta": dir_b})
+    for p in ("alpha", "beta"):
+        c.post("/api/time/auto/mode", json={"project": p, "mode": "auto"})
+
+    state = {"alpha": "v0", "beta": "v0"}
+
+    def fake_git(folder: Path, *args: str) -> str:
+        return f" M {state['alpha' if folder == dir_a else 'beta']}.py\n"
+
+    monkeypatch.setattr(gitwork, "git", fake_git)
+
+    _at(clock, 0, timer, idle=1.0)
+    # alpha edits 20..115
+    for s in (20, 60, 100, 115):
+        state["alpha"] = f"v{s}"
+        _at(clock, s, timer, idle=1.0)
+    # beta edits 120..160
+    for s in (120, 140, 160):
+        state["beta"] = f"v{s}"
+        _at(clock, s, timer, idle=1.0)
+    assert list(timer.spans) == ["beta"]
+
+    # Switch beta to remind at 165: tick at 170 must NOT resurrect alpha's 115 change.
+    clock.now = T0 + 165
+    c.post("/api/time/auto/mode", json={"project": "beta", "mode": "remind"})
+    _at(clock, 170, timer, idle=1.0)
+    assert timer.spans == {}
+
+    # Later at 610 an agent edits auto folder alpha, then at 620 the user edits
+    # remind folder beta outside SP: beta wins as file leader → alpha closes and stops.
+    state["alpha"] = "v610"
+    _at(clock, 610, timer, idle=1.0)
+    assert list(timer.spans) == ["alpha"]
+    state["beta"] = "v620"
+    _at(clock, 620, timer, idle=1.0)
+    assert timer.spans == {}
+
+    entries = sorted(_entries(c), key=lambda e: _when(e["started_at"]))
+    assert [e["project"] for e in entries] == ["alpha", "beta"]
+    assert _when(entries[0]["ended_at"]) <= _when(entries[1]["started_at"])
+
+
+def test_away_with_short_idle_and_stopped_manual_timer_within_grace_do_not_resurrect_stale_beat(
+    env,
+) -> None:
+    """(1) With idle_minutes*60 < grace_seconds, returning to the mouse outside SP
+    must not resurrect a pre-away beat; (2) stopping a 100% manual timer within
+    grace must not retroactively open a 100% auto span over the manual interval."""
+    c, timer, clock = env
+    c.post("/api/time/auto/mode", json={"project": "alpha", "mode": "auto"})
+    timer._cfg = lambda: {**app_settings.defaults(), "time.idle_minutes": 2, "time.grace_seconds": 300}
+
+    # (1) Beat at 0..120, away at 250 (idle=130 >= 120), return outside SP at 280 (idle=2, no beat).
+    for s in (0, 60, 120):
+        clock.now = T0 + s
+        timer.beat("alpha", "", "window")
+        _at(clock, s, timer, idle=1.0)
+    _at(clock, 250, timer, idle=130.0)
+    assert timer.spans == {}
+    _at(clock, 280, timer, idle=2.0)
+    assert timer.spans == {}
+
+    # (2) Beat at 505, 100% manual timer runs 506..545 and stops BEFORE tick at 550 (no new beat).
+    clock.now = T0 + 505
+    timer.beat("alpha", "", "window")
+    manual = c.post("/api/time/start", json={"project": "alpha", "share_pct": 100}).json()
+    _patch(timer.store, manual["id"], {
+        "started_at": clocktime.iso(clocktime.at(T0 + 506)),
+        "ended_at": clocktime.iso(clocktime.at(T0 + 545)),
+        "duration_min": "1",
+    })
+    _at(clock, 550, timer, idle=1.0)
+    assert timer.spans == {}
+    assert [e for e in _entries(c) if e.get("source") == "auto" and _when(e["started_at"]) >= T0 + 500] == []
+
+
+def test_switching_tabs_preserves_leaving_projects_last_beat_between_ticks(env) -> None:
+    """When project A receives a beat between 15 s ticks right before switching to B,
+    closing A advances end up to min(max(span.last, beat_A), seen_B) so A's work
+    is not dropped as a <1 min glance."""
+    c, timer, clock = env
+    for p in ("alpha", "beta"):
+        c.post("/api/time/auto/mode", json={"project": p, "mode": "auto"})
+
+    # alpha beats at 0 (tick 0, 15), 20 (tick 30 → span.last=20), and 35 (between ticks).
+    clock.now = T0 + 0
+    _window(c, "alpha")
+    _at(clock, 0, timer, idle=1.0)
+    _at(clock, 15, timer, idle=1.0)
+    clock.now = T0 + 20
+    _window(c, "alpha")
+    _at(clock, 30, timer, idle=1.0)
+    clock.now = T0 + 35
+    _window(c, "alpha")
+    # At 38 tab switch sends beta beat; tick runs at 45.
+    clock.now = T0 + 38
+    _window(c, "beta")
+    _at(clock, 45, timer, idle=1.0)
+    assert list(timer.spans) == ["beta"]
+
+    # Continue beta to 120, then close past grace.
+    for s in (60, 90, 120):
+        clock.now = T0 + s
+        _window(c, "beta")
+        _at(clock, s, timer, idle=1.0)
+    _at(clock, 220, timer, idle=1.0)
+
+    entries = sorted(_entries(c), key=lambda e: _when(e["started_at"]))
+    assert [e["project"] for e in entries] == ["alpha", "beta"]
+    assert _when(entries[0]["ended_at"]) == T0 + 35 and entries[0]["duration_min"] == 1
+    assert _when(entries[1]["started_at"]) == T0 + 38
+    assert _when(entries[0]["ended_at"]) <= _when(entries[1]["started_at"])
