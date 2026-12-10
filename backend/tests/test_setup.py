@@ -1036,18 +1036,17 @@ def test_global_config_write_failure_leaves_project_untouched(env, monkeypatch):
     settings_path.write_text(json.dumps(initial), encoding="utf-8")
 
     # 1. OSError on agy settings.json (read-only 0500 dir on POSIX; simulated PermissionError otherwise).
+    real_write = setup_router.write_in_place
     ro_project = project.parent / "ro-app"
     ro_project.mkdir()
     use_chmod = os.name != "nt" and getattr(os, "geteuid", lambda: 1)() != 0
     if use_chmod:
         settings_path.parent.chmod(0o500)
     else:
-        orig_write = setup_router.write_in_place
-
         def fail_ag(path, data, **kwargs):
             if Path(path) == settings_path:
                 raise PermissionError("read-only settings directory")
-            return orig_write(path, data, **kwargs)
+            return real_write(path, data, **kwargs)
 
         monkeypatch.setattr(setup_router, "write_in_place", fail_ag)
     try:
@@ -1060,6 +1059,8 @@ def test_global_config_write_failure_leaves_project_untouched(env, monkeypatch):
     finally:
         if use_chmod:
             settings_path.parent.chmod(0o700)
+        else:
+            monkeypatch.setattr(setup_router, "write_in_place", real_write)
     assert failed_os.status_code == 422
     assert list(ro_project.iterdir()) == []
     assert not (data_root / "integrations.csv").exists()
@@ -1070,7 +1071,6 @@ def test_global_config_write_failure_leaves_project_untouched(env, monkeypatch):
     race_project = project.parent / "race-app"
     race_project.mkdir()
     external = {"model": "externally-edited"}
-    real_write = setup_router.write_in_place
 
     def race_write(path, data, **kwargs):
         if Path(path) == settings_path:
