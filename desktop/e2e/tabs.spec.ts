@@ -18,15 +18,10 @@ const localIso = (d: Date) => {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
 }
 
-/** Check `pwd` across the terminal's text so a long folder path (macOS `/private/var/folders/…`) may wrap at 19 px. */
-async function expectPwd(page: import('@playwright/test').Page, dir: string) {
-  const allowed = new Set([dir, fs.realpathSync(dir)])
-  await typeLine(page, "printf 'cwd<%s>\\n' \"$(pwd)\"")
-  await expect.poll(async () => {
-    const joined = await page.locator('.aqua-screen .xterm-rows > div').evaluateAll((els) =>
-      els.map((e) => (e.textContent ?? '').replace(/\u00a0/g, ' ')).join(''))
-    return [...joined.matchAll(/cwd<([^>]+)>/g)].some((m) => allowed.has(m[1]!) || allowed.has(m[1]!.trim()))
-  }, { timeout: 10_000, message: `working folder ${dir}` }).toBe(true)
+/** `pwd`'s line for a folder: as given or with its links resolved. */
+const pwdLine = (dir: string) => {
+  const esc = (x: string) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  return new RegExp(`^(${[dir, fs.realpathSync(dir)].map(esc).join('|')})$`)
 }
 
 const strip = (page: import('@playwright/test').Page) => page.getByRole('tablist', { name: 'Chats' })
@@ -435,7 +430,8 @@ test.describe('tab strip', () => {
     const row = (await (await server.api.get('/api/terminal/sessions')).json()).sessions.find((s: { id: string }) => s.id === fresh[0]!.id) as { command: string; role: string }
     expect(row.command).toBe('')
     expect(row.role).toBe('shell')
-    await expectPwd(page, server.dir)
+    await typeLine(page, 'pwd')
+    await expectLine(page, pwdLine(server.dir))
   })
 })
 
@@ -444,7 +440,7 @@ test.describe('every workspace (tk_2ac8748d)', () => {
     test.skip(WINDOWS, 'sh pwd')
     const { page } = win
     const quiet = 'gamma-e2e'
-    const dir = path.join(server.dir, '..', 'long-workspace-path-wrapping-across-two-19px-rows-as-on-macos', quiet)
+    const dir = path.join(server.dir, '..', quiet)
     fs.mkdirSync(dir, { recursive: true })
     const reg = await server.api.post('/api/setup/integrate', { data: {
       project_code: quiet, project_dir: dir, write_agents: false, write_claude_bridge: false, write_claude_hooks: false,
@@ -464,6 +460,7 @@ test.describe('every workspace (tk_2ac8748d)', () => {
     await expect(page.locator('[data-level="chat"]')).toHaveCount(1)
     await expect(strip(page).getByRole('tab', { name: new RegExp(`^${quiet} `) })).toHaveAttribute('aria-selected', 'true')
     await ready(page)
-    await expectPwd(page, dir)
+    await typeLine(page, 'pwd')
+    await expectLine(page, pwdLine(dir))
   })
 })

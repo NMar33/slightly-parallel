@@ -26,7 +26,7 @@ const FAKE = 'd3adbee1'
 
 function record(sid: string, phase: 'open' | 'complete', text: string) {
   execFileSync(PYTHON, [CAPTURE, '--phase', phase, '--project', PROJECT, '--data-root', path.join(ROOT, 'data'), '--agent', AGENT,
-    '--text-stdin', ...(phase === 'open' ? ['--tool', 'claude-code', '--session', 'e2e-cards-session-1', '--cwd', path.join(ROOT, 'work', 'shell')] : [])],
+    '--text-stdin', ...(phase === 'open' ? ['--tool', 'claude-code', '--session', 'e2e-cards-session-1', '--cwd', path.join(ROOT, 'work', 'shell'), ...(sid ? ['--terminal', sid] : [])] : [])],
   { input: text, env: { ...process.env, SP_TERMINAL: sid, SP_PORT: new URL(URL_).port }, stdio: ['pipe', 'ignore', 'inherit'] })
 }
 

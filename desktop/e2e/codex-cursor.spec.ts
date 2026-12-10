@@ -176,22 +176,17 @@ test('real Codex shows the insertion cursor, receives input, and keeps focus aft
           && rows.some((row) => row.includes('› Ask Codex to do anything'))
       }).toBe(true)
       const bottom = await lines(page)
-      const firstMarker = async () => Math.min(...(await lines(page)).flatMap((row) =>
-        Array.from(row.matchAll(/scroll-probe-(\d+)/g), (match) => Number(match[1]))))
-      const lastMarker = await firstMarker()
       const box = (await screen.boundingBox())!
       await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2)
-      // Scale the wheel jump by the rendered 19 px row height so it scrolls past
-      // multiple screens of the 64-line probe without assuming 13 px line spacing.
-      const rowHeight = await page.evaluate(() =>
-        document.querySelector('.aqua-screen .xterm-rows > div')?.getBoundingClientRect().height ?? 25)
-      const jump = Math.round(rowHeight * 48)
-      await page.mouse.wheel(0, -jump)
-      await expect.poll(firstMarker).toBeLessThanOrEqual(20)
-      await page.mouse.wheel(0, jump + 400)
+      await page.mouse.wheel(0, -900)
+      await expect.poll(async () => (await lines(page)).some((row) => row.includes('scroll-probe-10'))).toBe(true)
+      await page.mouse.wheel(0, 900)
       await expect.poll(() => lines(page)).toEqual(bottom)
       // A touchpad sends many deltas smaller than a character cell, including
       // diagonal motion. Verify both directions through the real TUI.
+      const firstMarker = async () => Math.min(...(await lines(page)).flatMap((row) =>
+        Array.from(row.matchAll(/scroll-probe-(\d+)/g), (match) => Number(match[1]))))
+      const lastMarker = await firstMarker()
       for (let i = 0; i < 42; i++) await page.mouse.wheel(1, -(2 + i % 5))
       await expect.poll(firstMarker).toBeLessThan(lastMarker)
       for (let i = 0; i < 48; i++) await page.mouse.wheel(-1, 2 + i % 5)

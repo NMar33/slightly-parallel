@@ -22,6 +22,9 @@ export interface AquaSession extends Omit<TermSession, 'state'> {
   group?: string
   asleep?: boolean
   remembered_agent?: string
+  moved_agent?: string
+  moved_to?: string
+  moved_to_label?: string
   wake?: string
   observed_cwd?: string
   wake_revision?: string
@@ -62,6 +65,12 @@ export function shownOf(s: AquaSession): Shown {
   if (s.state === 'waiting') return 'waiting'
   if (s.state === 'working' || s.state === 'running') return 'working'
   return 'idle'
+}
+
+/** Format a Unix timestamp (seconds) as local 24-hour HH:MM independent of ICU/locale quirks. */
+export function formatErrorClock(at: number): string {
+  const d = new Date(at * 1000)
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
 }
 
 /** The lane a project wears: the same one every time, from its code. */

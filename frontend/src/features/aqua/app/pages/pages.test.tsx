@@ -361,4 +361,42 @@ describe('the «Agents» page: resume several at once', () => {
       .toBe('sudo asked for a password; the command may have been lost — resume it again')
     expect(box('cc-steady').checked).toBe(true)
   })
+
+  it('shows stopped-on-error timestamp and tooltip on the agent row when its live tab hit an error (tk_653de388)', async () => {
+    const at = Math.floor(new Date(2026, 11, 10, 14, 5, 0).getTime() / 1000)
+    const liveOf = (id: string) => id === 'cc-steady'
+      ? { sid: 't11223344', title: 'worker', asleep: false, error: { text: '⚠ NOT_FOUND (code 404)', at } }
+      : null
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(<QueryClientProvider client={qc}><AgentsPage project="harbor" now={NOW * 1000} liveOf={liveOf} onGo={vi.fn()} onWake={vi.fn()} onResume={vi.fn()} /></QueryClientProvider>)
+    await rowsLoaded()
+    const errEl = await screen.findByText('stopped on error, 14:05')
+    expect(errEl.getAttribute('title')).toBe('⚠ NOT_FOUND (code 404)')
+  })
+
+  it('shows waiting-for-permission timestamp and first command line on the agent row (tk_91e72c49)', async () => {
+    const at = Math.floor(new Date(2026, 11, 10, 14, 34, 0).getTime() / 1000)
+    const cmd = 'cd "/tmp/demo-app" && pytest -q'
+    const liveOf = (id: string) => id === 'cc-steady'
+      ? { sid: 't55667788', title: 'critic', asleep: false, permission: { text: cmd, at } }
+      : null
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(<QueryClientProvider client={qc}><AgentsPage project="harbor" now={NOW * 1000} liveOf={liveOf} onGo={vi.fn()} onWake={vi.fn()} onResume={vi.fn()} /></QueryClientProvider>)
+    await rowsLoaded()
+    const permEl = await screen.findByText(`waiting for permission, since 14:34 · ${cmd}`)
+    expect(permEl.getAttribute('title')).toBe(cmd)
+  })
+
+  it('shows waiting-for-action label for unknown agy modal on the agent row (tk_91e72c49)', async () => {
+    const at = Math.floor(new Date(2026, 11, 10, 14, 34, 0).getTime() / 1000)
+    const title = 'Select migration strategy:'
+    const liveOf = (id: string) => id === 'cc-steady'
+      ? { sid: 't55667788', title: 'modal', asleep: false, permission: { text: title, at, kind: 'action' as const } }
+      : null
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(<QueryClientProvider client={qc}><AgentsPage project="harbor" now={NOW * 1000} liveOf={liveOf} onGo={vi.fn()} onWake={vi.fn()} onResume={vi.fn()} /></QueryClientProvider>)
+    await rowsLoaded()
+    const actEl = await screen.findByText(`waiting for action in agy, since 14:34 · ${title}`)
+    expect(actEl.getAttribute('title')).toBe(title)
+  })
 })

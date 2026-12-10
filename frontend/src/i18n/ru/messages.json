@@ -1,6 +1,8 @@
 {
   "The agent is waiting for an answer to its startup question.": "Агент ждёт ответа на вопрос при запуске.",
   "Answer the question in the recipient’s terminal.": "Ответьте на вопрос в терминале получателя.",
+  "The agent is waiting for operator permission.": "Агент ждёт разрешения оператора.",
+  "Approve or cancel the request in the recipient’s terminal.": "Подтвердите или отмените запрос в терминале получателя.",
   "The input line is not empty.": "В строке ввода есть черновик.",
   "Send or clear the draft.": "Отправьте или очистите черновик.",
   "The terminal is in copy mode.": "Терминал в режиме копирования.",

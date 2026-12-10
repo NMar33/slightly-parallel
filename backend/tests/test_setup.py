@@ -933,3 +933,89 @@ def test_antigravity_project_setup_and_forget_preserve_other_hooks_and_servers(e
     response = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(project)})
     assert response.status_code == 200
     assert json.loads(hooks.read_text()) == mine and json.loads(mcp.read_text()) == servers
+
+
+def test_antigravity_survey_opt_in_preview_apply_and_safety(env, monkeypatch):
+    """Disabling agy's feedback survey writes showFeedbackSurvey: false ONLY when
+    explicitly ticked, previews exact JSON, preserves other keys, and blocks bad files."""
+    from backend.routers import setup as setup_router
+
+    client, _, project = env
+    settings_path = setup_router.ANTIGRAVITY_SETTINGS_PATH
+    assert client.get("/api/setup/info").json()["antigravity_survey"]["state"] == "absent"
+
+    # Non-boolean disable_antigravity_survey (e.g. JSON string "false", int 1, null) refuses
+    # with 422 before writing either project files or the global Antigravity settings.
+    fresh_project = project.parent / "fresh-app"
+    fresh_project.mkdir()
+    for bad_value in ("false", "true", 1, None):
+        bad_type = client.post("/api/setup/integrate", json={
+            "project_code": "fresh-app", "project_dir": str(fresh_project),
+            "write_agents": True, "write_claude_bridge": True, "write_claude_hooks": True,
+            "write_antigravity_hooks": True, "write_mcp": True,
+            "disable_antigravity_survey": bad_value,
+        })
+        assert bad_type.status_code == 422, f"expected 422 for {bad_value!r}, got {bad_type.status_code}"
+        assert list(fresh_project.iterdir()) == []
+        assert not settings_path.exists()
+
+    # Default (opt-in off): never creates or modifies ~/.gemini/antigravity-cli/settings.json.
+    _integrate(client, project, write_antigravity_hooks=True)
+    assert not settings_path.exists()
+
+    # Existing settings with user's own keys: Preview shows exact JSON without writing.
+    settings_path.parent.mkdir(parents=True, exist_ok=True)
+    existing = {"model": "test-model", "permissions": {"allow": ["read_file(/tmp/demo)"]}}
+    settings_path.write_text(json.dumps(existing, indent=2), encoding="utf-8")
+    assert client.get("/api/setup/info").json()["antigravity_survey"]["state"] == "on"
+
+    preview = _integrate(client, project, write_antigravity_hooks=True, disable_antigravity_survey=True, dry_run=True)
+    ag_row = next(r for r in preview["results"] if r["file"] == str(settings_path))
+    assert ag_row["action"] == "updated"
+    assert json.loads(ag_row["content"]) == {**existing, "showFeedbackSurvey": False}
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == existing
+
+    # Apply writes showFeedbackSurvey: false while keeping all existing keys intact.
+    applied = _integrate(client, project, write_antigravity_hooks=True, disable_antigravity_survey=True)
+    ag_applied = next(r for r in applied["results"] if r["file"] == str(settings_path))
+    assert ag_applied["action"] == "updated"
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == {**existing, "showFeedbackSurvey": False}
+    assert client.get("/api/setup/info").json()["antigravity_survey"]["state"] == "off"
+
+    # Re-applying reports unchanged.
+    again = _integrate(client, project, write_antigravity_hooks=True, disable_antigravity_survey=True)
+    assert next(r for r in again["results"] if r["file"] == str(settings_path))["action"] == "unchanged"
+
+    # Malformed JSON refuses with 422 before writing.
+    settings_path.write_text("{not valid json", encoding="utf-8")
+    assert client.get("/api/setup/info").json()["antigravity_survey"]["state"] == "unreadable"
+    bad = client.post("/api/setup/integrate", json={
+        "project_code": "my-app", "project_dir": str(project),
+        "write_agents": False, "write_claude_bridge": False, "write_claude_hooks": False,
+        "write_mcp": False, "disable_antigravity_survey": True,
+    })
+    assert bad.status_code == 422
+
+    # Sandbox refuses mutating the real host Antigravity settings BEFORE writing any
+    # project files (so Setup never returns 409 after a partial apply).
+    settings_path.write_text(json.dumps(existing), encoding="utf-8")
+    sandbox_project = project.parent / "sandbox-app"
+    sandbox_project.mkdir()
+    monkeypatch.setenv("SP_SANDBOX", "1")
+    monkeypatch.setattr(setup_router, "_DEFAULT_ANTIGRAVITY_SETTINGS_PATH", settings_path)
+    sbx_preview = _integrate(
+        client, sandbox_project, project_code="sandbox-app",
+        write_antigravity_hooks=True, disable_antigravity_survey=True, dry_run=True,
+    )
+    assert next(r for r in sbx_preview["results"] if r["file"] == str(settings_path))["action"] == "updated"
+    assert list(sandbox_project.iterdir()) == []
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == existing
+    sbx = client.post("/api/setup/integrate", json={
+        "project_code": "sandbox-app", "project_dir": str(sandbox_project),
+        "write_agents": True, "write_claude_bridge": True, "write_claude_hooks": True,
+        "write_antigravity_hooks": True, "write_mcp": True,
+        "disable_antigravity_survey": True,
+    })
+    assert sbx.status_code == 409
+    assert list(sandbox_project.iterdir()) == []
+    assert json.loads(settings_path.read_text(encoding="utf-8")) == existing

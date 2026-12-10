@@ -30,7 +30,7 @@ const AGENT = 'cc-e2ecmd01'
 
 function record(sid: string, phase: 'open' | 'complete', text: string) {
   execFileSync(PYTHON, [CAPTURE, '--phase', phase, '--project', PROJECT, '--data-root', path.join(ROOT, 'data'), '--agent', AGENT,
-    '--text-stdin', ...(phase === 'open' ? ['--tool', 'claude-code', '--session', 'e2e-session-cmd', '--cwd', path.join(ROOT, 'work', 'shell')] : [])],
+    '--text-stdin', ...(phase === 'open' ? ['--tool', 'claude-code', '--session', 'e2e-session-cmd', '--cwd', path.join(ROOT, 'work', 'shell'), ...(sid ? ['--terminal', sid] : [])] : [])],
   { input: text, env: { ...process.env, SP_TERMINAL: sid, SP_PORT: new URL(URL_).port }, stdio: ['pipe', 'ignore', 'inherit'] })
 }
 
@@ -70,13 +70,6 @@ const clipboard = (app: ElectronApplication) => app.evaluate(({ clipboard }) => 
 /** A row with the prompt written as `$ `: macOS's sh (bash) prints `host:dir user$ `, Linux's `$ `. */
 const prompted = (l: string) => l.trim().replace(/^[^$]*\$ /, '$ ')
 
-/** Shorten the shell prompt so a long CI hostname on macOS never wraps commands or prompts at 19 px. */
-async function shortPrompt(page: Page) {
-  const mark = 'cmd prompt ready'
-  await typeLine(page, `PS1='$ '; printf '%s\\n' '${mark}'`)
-  await expect.poll(async () => (await lines(page)).filter(Boolean).slice(-2)).toEqual([mark, '$'])
-}
-
 const CMD = 'echo cmd-$((40+2))-ran'
 const REPLY = [
   'Поставь так:',
@@ -103,7 +96,6 @@ test.describe('commands in a reply', () => {
     await ready(page)
     // The reply is drawn for a terminal taller than headless's 420×240 window.
     await fullSize(app, page)
-    await shortPrompt(page)
 
     record(shell.id, 'open', 'как поднять лимит')
     record(shell.id, 'complete', REPLY)
@@ -128,7 +120,7 @@ test.describe('commands in a reply', () => {
       '✻ Worked for 3s',
       '',
     ].join('\n'))
-    await typeLine(page, 'cat cmd-chat.txt')
+    await typeLine(page, `cat '${file}'`)
     await expectLine(page, '✻ Worked for 3s')
 
     // Learning the linked chat can move the terminal between attempts.
@@ -221,7 +213,6 @@ test.describe('commands in a reply', () => {
   test('a shell: a `$ ` row is a command, its icon copies it; a right click offers the command\'s items', async ({ win }) => {
     const { app, page } = win
     await ready(page)
-    await shortPrompt(page)
     await typeLine(page, `printf '%s\\n' '$ ls -la /tmp' 'not a command here'`)
     await expectLine(page, 'not a command here')
     const p = await pointOf(page, 'ls -la /tmp', true)

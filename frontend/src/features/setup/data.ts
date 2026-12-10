@@ -45,6 +45,7 @@ export interface SetupInfo {
     held?: HeldChat[]
   }>
   codex: { state: 'installed' | 'foreign' | 'absent' | 'unreadable'; config: string; error?: string }
+  antigravity_survey?: { state: 'off' | 'on' | 'absent' | 'unreadable'; config: string; error?: string }
   /** Which tools this computer has (the command, or its settings folder). */
   tools_installed?: Record<ToolKey, boolean>
   /** Start at login and the shortcut (backend/autostart.py). */

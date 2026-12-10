@@ -22,6 +22,7 @@ import { Modal } from '../../../../components/Modal'
 
 import { getJson } from '../../../../lib/getJson'
 import { locale, t, tn } from '../../../../i18n/scope/aqua'
+import { formatErrorClock } from '../model'
 import { arrange, rowsOf, type AgentRow, type GroupBy, type Live, type ProjectAgent, type Show, type SortBy } from './agentsList'
 import type { BatchResult, ResumePreview } from './batch'
 import type { ResumeMany } from './useResumeMany'
@@ -214,6 +215,18 @@ export function AgentsPage({ project, now, liveOf, onGo, onWake, onResume, many 
                               <span className="flex items-center gap-6 text-11 aq-ink3">
                                 <span>{r.toolName}</span><span className="font-mono">{r.agent_id}</span>
                               </span>
+                              {r.live?.error && (
+                                <span className="text-11 truncate max-w-[280px]" style={{ color: 'var(--aq-down)' }} title={r.live.error.text}>
+                                  {t('stopped on error, {time}', { time: formatErrorClock(r.live.error.at) })}
+                                </span>
+                              )}
+                              {r.live?.permission && (
+                                <span className="text-11 truncate max-w-[280px]" style={{ color: 'var(--aq-wait)' }} title={r.live.permission.text}>
+                                  {r.live.permission.kind === 'action'
+                                    ? t('waiting for action in agy, since {time}', { time: formatErrorClock(r.live.permission.at) })
+                                    : t('waiting for permission, since {time}', { time: formatErrorClock(r.live.permission.at) })} · {r.live.permission.text}
+                                </span>
+                              )}
                             </span>
                           </div>
                         </td>

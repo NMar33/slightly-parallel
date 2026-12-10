@@ -61,6 +61,7 @@ def main() -> int:
     ap.add_argument("--tool", default="")
     ap.add_argument("--session", default="")
     ap.add_argument("--cwd", default="")
+    ap.add_argument("--terminal", default="")
     # complete: an empty --text still closes the turn, as a visible gap.
     ap.add_argument("--close-if-missing", action="store_true")
     # complete: the answer's activity times, when the tool has no session
@@ -105,14 +106,17 @@ def main() -> int:
         # A completion with no chat behind it (a helper session, a plugin
         # loaded mid-session) leaves no trace: noting its origin made the
         # folder of an agent with no messages.
-        if (args.tool or args.session or args.cwd) and (args.phase != "complete" or cap.meta_path.exists()):
+        if (args.tool or args.session or args.cwd or args.terminal) and (args.phase != "complete" or cap.meta_path.exists()):
             kind = getattr(args, "helper", "")
             # Who started it: the environment this process inherited from
             # the tool, which inherited it from its parent.
             given_parent = getattr(args, "helper_of", "")
             parent = given_parent or (shared.helper_parent(args.tool or "cli", args.session, data_root=args.data_root) if kind else "")
             cap.note_origin(args.tool, args.session, args.cwd, helper_kind=kind, helper_of=parent,
-                            helper_of_by=("session" if given_parent else "env") if parent else "")
+                            helper_of_by=("session" if given_parent else "env") if parent else "",
+                            prompt_hook=(args.phase == "open"),
+                            keep_alive_prompt=(args.text if args.phase == "open" else ""),
+                            terminal_override=args.terminal)
         if args.phase == "open" and args.cwd:
             # The per-cwd identity file the MCP server reads (GET /api/whoami).
             # Without it every write from an OpenCode agent failed with

@@ -21,7 +21,7 @@ import { CircleAlert, Check, GitBranch, Timer, X } from 'lucide-react'
 
 import { t } from '../../../../i18n/scope/aqua'
 import { Dot, RoleIcon, SHOWN_WORD } from '../parts'
-import { shownOf, type AquaSession } from '../model'
+import { formatErrorClock, shownOf, type AquaSession } from '../model'
 import type { Facts } from './facts'
 import { PART_KINDS, STRIP_DEFAULT, partValue, dotsOf, setStrip, shownSlots, useStripSettings, type PartKind, type StripSettings } from './strip'
 import { useTabStateKind } from './rhythm'
@@ -135,12 +135,21 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
     update: t('Waiting for an update decision'),
     trust: t('Waiting for a trust decision'),
     login: t('Waiting for sign-in'),
+    survey: t('agy is waiting for a survey answer'),
   }[s.startup_question] : undefined
-  const word = startup ?? SHOWN_WORD[shownOf(s)]
+  const errorAt = s.agent_error ? formatErrorClock(s.agent_error.at) : ''
+  const errorWord = s.agent_error ? t('stopped on error, {time}', { time: errorAt }) : undefined
+  const permAt = s.agent_permission ? formatErrorClock(s.agent_permission.at) : ''
+  const permWord = s.agent_permission
+    ? (s.agent_permission.kind === 'action'
+      ? t('waiting for action in agy, since {time}', { time: permAt })
+      : t('waiting for permission, since {time}', { time: permAt }))
+    : undefined
+  const word = errorWord ?? permWord ?? startup ?? SHOWN_WORD[shownOf(s)]
   const look = useTabStateKind()
   const facts = look === 'dots' ? shownSlots(settings).map((i) => factWords(settings.kinds[i]!, f))
     : look === 'rhythm' ? [signalLine(f)].filter(Boolean) : []
-  const tip = [title, word, s.restore_status === 'failed' ? s.restore_reason : undefined, ...facts].filter(Boolean).join(' · ') + `${index < 9 ? ` · alt+${index + 1}` : ''}\n${t('Double click: rename. Right-click: the tab menu. Hold Alt: the facts')}`
+  const tip = [title, word, s.agent_error?.text, s.agent_permission?.text, s.restore_status === 'failed' ? s.restore_reason : undefined, ...facts].filter(Boolean).join(' · ') + `${index < 9 ? ` · alt+${index + 1}` : ''}\n${t('Double click: rename. Right-click: the tab menu. Hold Alt: the facts')}`
   const style: CSSProperties = {
     paddingLeft: showClose ? 26 : 10,
     background: dim ? 'var(--aq-hover)' : on ? 'var(--aq-term-bg)' : marked ? 'var(--aq-accent-soft)' : undefined,
@@ -190,7 +199,7 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
           title={tip}
           className="h-[var(--aq-tab-height,26px)] pr-10 inline-flex items-center gap-6 text-12 rounded-t-[6px] max-w-[190px] cursor-grab active:cursor-grabbing"
           style={{ ...style, outline: marked ? '1px solid var(--brand)' : undefined, outlineOffset: marked ? -2 : undefined }}>
-          {!showClose && (startup ? <CircleAlert size={12} aria-hidden style={{ color: 'var(--status-amber)' }} /> : <Dot s={s} />)}
+          {!showClose && ((startup || s.agent_permission) ? <CircleAlert size={12} aria-hidden style={{ color: 'var(--status-amber)' }} /> : <Dot s={s} />)}
           {alt ? (
             <span className="flex flex-col items-start min-w-0 pt-[3px]" data-alt="b">
               <span className="truncate max-w-full text-[9px] leading-[10px] opacity-75">{title}</span>
