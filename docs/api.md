@@ -1450,9 +1450,17 @@ not apply here because agents never call these.
 - `POST /api/setup/integrate` — write or refresh the integration block in a
   target project. Body: `project_code`, `project_dir`, `notes`, `dry_run`,
   `write_agents`, `write_claude_bridge`, `write_claude_hooks`,
-  `write_codex_hooks`, `write_mcp`, `write_opencode_plugin`, `autostart`,
+  `write_codex_hooks`, `write_mcp`, `write_opencode_plugin`,
+  `write_opencode_watch_ignores` (strict JSON boolean, default false; requires
+  `write_opencode_plugin: true`; writes OpenCode `watcher.ignore` exclusions
+  only on explicit `true`, returning 422 before any writes on a non-boolean,
+  missing plugin flag, or invalid `opencode.json`), `autostart`,
   `shortcut` (true turns it on; false leaves it as it is). Answers:
-  `project_code`, `project_dir`, `dry_run`, `results`.
+  `project_code`, `project_dir`, `dry_run`, `results`, and optional
+  `opencode_watch_offer` (`worktrees`, `file`, `action`, `patterns`, `content`)
+  when `write_opencode_plugin` is true, `write_opencode_watch_ignores` is false,
+  the project has nested working folders under `.worktrees/`, and default
+  exclusions are missing from `opencode.json`.
 - `POST /api/setup/computer` — start at login and the shortcut on this
   computer (Settings › On this computer). Body: `autostart` and/or
   `shortcut`, each true or false. Answers: `changed` (the files written or

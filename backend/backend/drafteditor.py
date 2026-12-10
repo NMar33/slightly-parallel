@@ -25,7 +25,7 @@ ENV_KEY = "SP_DRAFT_EDITOR"
 _DELEGATE = "SP_DRAFT_EDITOR_DELEGATE"
 _TERMINAL_ID = re.compile(r"t[0-9a-f]{8}")
 _LAUNCH_TOKEN = re.compile(r"[0-9a-f]{32}")
-_AGENT_COMMAND = re.compile(r"(?:claude|codex)(?: |$)")
+_AGENT_COMMAND = re.compile(r"(?:claude|codex|agy|opencode)(?: |$)")
 _CONTROL = re.compile(rb"[\x00-\x08\x0b-\x1f\x7f]")
 _MARKER = re.compile(rb"\[(?:Image|Pasted (?:Content|text)|Attachment)\b", re.IGNORECASE)
 
@@ -76,7 +76,7 @@ def handoff(folder: Path, path: Path, launch_token: str) -> int:
             # Codex trims at import. The caller uses bracketed paste for
             # drafts that have trailing whitespace.
             replacement = request["text"].encode("utf-8")
-        elif mode == "verify":
+        elif mode in ("verify", "verify_keep"):
             replacement = before
         else:
             return 1
@@ -87,10 +87,13 @@ def handoff(folder: Path, path: Path, launch_token: str) -> int:
             if load(grant).get("id") == request_id:
                 if load(request_path).get("id") != request_id or path.read_bytes() != before:
                     return 1
-                if mode == "verify":
-                    # Decline the import so Codex cannot trim the live draft.
+                if mode in ("verify", "verify_keep"):
+                    # "verify" declines the import (exit 1) so Codex cannot trim the live draft.
+                    # "verify_keep" exits 0 without touching the file: Antigravity treats any
+                    # non-zero editor exit as an error that replaces the composer, while exit 0
+                    # with an unmodified file leaves the draft and trailing whitespace intact.
                     store(prepared, {"id": request_id, "completed": True})
-                    return 1
+                    return 0 if mode == "verify_keep" else 1
                 atomic_write(path, replacement, mode=0o600)
                 store(prepared, {"id": request_id, "completed": True})
                 return 0
@@ -144,9 +147,14 @@ def for_launch(root: Path, sid: str, original: str) -> str:
     return f'{_DELEGATE}="${{VISUAL:-${{EDITOR:-}}}}" {assignments} {original}'
 
 
+def _agent_executable_name(executable: str) -> str:
+    base = executable.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return re.sub(r"\.(?:exe|cmd|bat)$", "", base)
+
+
 def for_restore(root: Path, sid: str, executable: str) -> list[str]:
     """Pass the editor to tmux directly while keeping its inherited editor."""
-    if Path(executable).name not in ("claude", "codex"):
+    if _agent_executable_name(executable) not in ("claude", "codex", "agy", "opencode"):
         return []
     env = _launch_environment(root, sid)
     if not env:

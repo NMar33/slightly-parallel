@@ -31,7 +31,7 @@ let AGENT = 'cc-e2emenu1'
 /** One turn recorded by the capture hook's CLI, as a chat started in terminal `sid`. */
 function record(sid: string, phase: 'open' | 'complete', text: string) {
   execFileSync(PYTHON, [CAPTURE, '--phase', phase, '--project', PROJECT, '--data-root', path.join(ROOT, 'data'), '--agent', AGENT,
-    '--text-stdin', ...(phase === 'open' ? ['--tool', 'claude-code', '--session', `e2e-session-${AGENT}`, '--cwd', path.join(ROOT, 'work', 'shell')] : [])],
+    '--text-stdin', ...(phase === 'open' ? ['--tool', 'claude-code', '--session', `e2e-session-${AGENT}`, '--cwd', path.join(ROOT, 'work', 'shell'), ...(sid ? ['--terminal', sid] : [])] : [])],
   { input: text, env: { ...process.env, SP_TERMINAL: sid, SP_PORT: new URL(URL_).port }, stdio: ['pipe', 'ignore', 'inherit'] })
 }
 
@@ -214,6 +214,15 @@ test.describe('message menu', () => {
     const { app, page } = win
     await ready(page)
     if (size === 'narrow') {
+      // 640×270 holds this conversation (lines of 62 columns, seven rows to the
+      // reply) in 13 px text only: at the default 19 px it is 53 columns and six
+      // rows. The text size is chosen here; the window stays this small, which
+      // is what the menus are checked against.
+      const chosen = await server.api.post('/api/settings', { data: { values: { 'terminal.font_size': 13 } } })
+      expect(chosen.ok(), await chosen.text()).toBeTruthy()
+      await page.reload()
+      await ready(page)
+      await expect.poll(() => page.evaluate(() => getComputedStyle(document.querySelector('.aqua-screen .xterm-rows')!).fontSize)).toBe('13px')
       await app.evaluate(({ BrowserWindow }) => { BrowserWindow.getAllWindows()[0].setSize(640, 270) })
       await expect.poll(() => page.evaluate(() => innerWidth)).toBe(640)
       await expect.poll(() => page.evaluate(() => innerHeight)).toBe(270)

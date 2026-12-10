@@ -50,7 +50,8 @@ const label = 'Fixture agent display name'
 async function recordAgent(server: { api: APIRequestContext; dir: string }, sid: string) {
   execFileSync(python, [path.join(repo, 'scripts', 'hooks', 'capture-cli.py'), '--phase', 'full',
     '--project', PROJECT, '--data-root', path.join(ROOT, 'data'), '--agent', AGENT, '--tool', 'claude-code',
-    '--session', 'e2e-agent-terminal-mention', '--cwd', server.dir, '--text-stdin', '--agent-text', 'Fixture reply'],
+    '--session', 'e2e-agent-terminal-mention', '--cwd', server.dir, ...(sid ? ['--terminal', sid] : []),
+    '--text-stdin', '--agent-text', 'Fixture reply'],
   { input: 'Dashboard mention fixture', env: { ...process.env, SP_TERMINAL: sid, SP_PORT: new URL(URL_).port }, stdio: ['pipe', 'ignore', 'inherit'] })
   await expect.poll(async () => {
     const response = await server.api.post(`/api/agents/${AGENT}/rename`, { data: { name: label, actor: 'operator' } })

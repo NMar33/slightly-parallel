@@ -65,4 +65,118 @@ describe('SetupPage', () => {
     expect(posted[0]).toMatchObject({ project_code: 'shop', project_dir: '/work/shop', dry_run: false })
     expect(await screen.findByText(notice)).toBeInTheDocument()
   })
+
+  it('offers OpenCode watcher exclusions with preview and writes only after explicit click', async () => {
+    const posted: Array<Record<string, unknown>> = []
+    const previewJson = JSON.stringify({ watcher: { ignore: ['.worktrees', '.worktrees/**'] } }, null, 2) + '\n'
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        const input = JSON.parse(String(init.body))
+        posted.push(input)
+        const withOffer = !input.write_opencode_watch_ignores
+        const body = {
+          dry_run: Boolean(input.dry_run),
+          project_code: 'shop',
+          project_dir: '/work/shop',
+          results: [{ file: '/work/shop/opencode.json', action: withOffer ? 'unchanged' : 'updated', content: withOffer ? '{}' : previewJson }],
+          ...(withOffer
+            ? {
+                opencode_watch_offer: {
+                  worktrees: 3,
+                  file: '/work/shop/opencode.json',
+                  action: 'updated',
+                  patterns: ['.worktrees', '.worktrees/**'],
+                  content: previewJson,
+                },
+              }
+            : {}),
+        }
+        return { ok: true, status: 200, json: async () => body }
+      }
+      const body = url.startsWith('/api/setup/info') ? info : { projects: [], agents: [] }
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => body, text: async () => JSON.stringify(body) }
+    }))
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(<QueryClientProvider client={qc}><MemoryRouter><SetupPage /></MemoryRouter></QueryClientProvider>)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Re-integrate' }))
+    expect(await screen.findByText('OpenCode will also watch 3 working folders — add them to its ignore list?')).toBeInTheDocument()
+    expect(screen.getByTestId('opencode-watch-offer')).toHaveTextContent('.worktrees/**')
+    expect(posted).toHaveLength(1)
+    expect(posted[0]).not.toHaveProperty('write_opencode_watch_ignores')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add to ignore list' }))
+    await waitFor(() => expect(posted).toHaveLength(2))
+    expect(posted[1]).toMatchObject({
+      project_code: 'shop',
+      project_dir: '/work/shop',
+      write_opencode_watch_ignores: true,
+      autostart: false,
+      shortcut: false,
+      dry_run: false,
+    })
+    await waitFor(() => expect(screen.queryByTestId('opencode-watch-offer')).not.toBeInTheDocument())
+  })
+
+  it('keeps Preview strictly dry_run when accepting the OpenCode offer until Integrate is clicked', async () => {
+    const posted: Array<Record<string, unknown>> = []
+    const previewJson = JSON.stringify({ watcher: { ignore: ['.worktrees', '.worktrees/**'] } }, null, 2) + '\n'
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST') {
+        const input = JSON.parse(String(init.body))
+        posted.push(input)
+        const withOffer = !input.write_opencode_watch_ignores
+        const body = {
+          dry_run: Boolean(input.dry_run),
+          project_code: String(input.project_code),
+          project_dir: String(input.project_dir),
+          results: [{ file: '/work/demo/opencode.json', action: withOffer ? 'unchanged' : 'created', content: withOffer ? '{}' : previewJson }],
+          ...(withOffer
+            ? {
+                opencode_watch_offer: {
+                  worktrees: 2,
+                  file: '/work/demo/opencode.json',
+                  action: 'created',
+                  patterns: ['.worktrees', '.worktrees/**'],
+                  content: previewJson,
+                },
+              }
+            : {}),
+        }
+        return { ok: true, status: 200, json: async () => body }
+      }
+      const body = url.startsWith('/api/setup/info') ? info : { projects: [], agents: [] }
+      return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => body, text: async () => JSON.stringify(body) }
+    }))
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(<QueryClientProvider client={qc}><MemoryRouter><SetupPage /></MemoryRouter></QueryClientProvider>)
+
+    fireEvent.change(await screen.findByRole('textbox', { name: 'Project code' }), { target: { value: 'demo' } })
+    fireEvent.change(screen.getByRole('textbox', { name: 'Project folder' }), { target: { value: '/work/demo' } })
+
+    fireEvent.click(screen.getByRole('button', { name: 'Preview' }))
+    expect(await screen.findByText('OpenCode will also watch 2 working folders — add them to its ignore list?')).toBeInTheDocument()
+    expect(posted).toHaveLength(1)
+    expect(posted[0]).toMatchObject({ project_code: 'demo', project_dir: '/work/demo', dry_run: true })
+    expect(posted[0]).not.toHaveProperty('write_opencode_watch_ignores')
+
+    fireEvent.click(screen.getByRole('button', { name: 'Add to ignore list' }))
+    await waitFor(() => expect(posted).toHaveLength(2))
+    expect(posted[1]).toMatchObject({
+      project_code: 'demo',
+      project_dir: '/work/demo',
+      dry_run: true,
+      write_opencode_watch_ignores: true,
+    })
+    await waitFor(() => expect(screen.queryByTestId('opencode-watch-offer')).not.toBeInTheDocument())
+
+    fireEvent.click(screen.getByRole('button', { name: 'Integrate' }))
+    await waitFor(() => expect(posted).toHaveLength(3))
+    expect(posted[2]).toMatchObject({
+      project_code: 'demo',
+      project_dir: '/work/demo',
+      dry_run: false,
+      write_opencode_watch_ignores: true,
+    })
+  })
 })

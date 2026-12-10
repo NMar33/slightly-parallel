@@ -45,6 +45,7 @@ export interface SetupInfo {
     held?: HeldChat[]
   }>
   codex: { state: 'installed' | 'foreign' | 'absent' | 'unreadable'; config: string; error?: string }
+  antigravity_survey?: { state: 'off' | 'on' | 'absent' | 'unreadable'; config: string; error?: string }
   /** Which tools this computer has (the command, or its settings folder). */
   tools_installed?: Record<ToolKey, boolean>
   /** Start at login and the shortcut (backend/autostart.py). */
@@ -74,11 +75,20 @@ export interface Integration {
   git: boolean
 }
 
+export interface OpencodeWatchOffer {
+  worktrees: number
+  file: string
+  action: string
+  patterns: string[]
+  content: string
+}
+
 export interface IntegrateResult {
   dry_run: boolean
   project_code: string
   project_dir: string
   results: Array<{ file: string; action: string; content: string; notice?: string }>
+  opencode_watch_offer?: OpencodeWatchOffer
 }
 
 export const SETUP_INFO_KEY = ['setup', 'info'] as const

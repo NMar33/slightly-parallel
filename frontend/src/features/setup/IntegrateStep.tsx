@@ -28,13 +28,14 @@ interface IntegrateForm {
   writeOpencode: boolean
   writeCodex: boolean
   writeAntigravity: boolean
+  disableAntigravitySurvey: boolean
   writeCursor: boolean
   /** This computer: turned on by Integrate when ticked, never off (Settings does that). */
   autostart: boolean
   shortcut: boolean
 }
 
-const bodyOf = (f: IntegrateForm, dryRun: boolean) => ({
+const bodyOf = (f: IntegrateForm, dryRun: boolean, writeOpencodeWatch = false) => ({
   project_code: f.code,
   project_dir: f.dir,
   notes: f.notes,
@@ -42,8 +43,10 @@ const bodyOf = (f: IntegrateForm, dryRun: boolean) => ({
   write_claude_bridge: f.writeBridge,
   write_claude_hooks: f.writeHooks,
   write_opencode_plugin: f.writeOpencode,
+  ...(writeOpencodeWatch ? { write_opencode_watch_ignores: true } : {}),
   write_codex_hooks: f.writeCodex,
   write_antigravity_hooks: f.writeAntigravity,
+  disable_antigravity_survey: f.disableAntigravitySurvey,
   write_cursor_hooks: f.writeCursor,
   autostart: f.autostart,
   shortcut: f.shortcut,
@@ -60,34 +63,66 @@ function useIntegrate() {
   const [form, setForm] = useState<IntegrateForm>({
     code: '', dir: '', notes: '',
     // Every tool ticked: a stray file is cheaper than a lost chat. Unticking is the user's call.
-    writeAgents: true, writeBridge: true, writeHooks: true, writeOpencode: true, writeCodex: true, writeCursor: true, writeAntigravity: false,
+    writeAgents: true, writeBridge: true, writeHooks: true, writeOpencode: true, writeCodex: true, writeCursor: true, writeAntigravity: false, disableAntigravitySurvey: false,
     // Clear by default: the operator's computer, the operator's call.
     autostart: false, shortcut: false,
   })
-  const set = <K extends keyof IntegrateForm>(k: K) => (v: IntegrateForm[K]) => setForm((f) => ({ ...f, [k]: v }))
+  const set = <K extends keyof IntegrateForm>(k: K) => (v: IntegrateForm[K]) => {
+    setForm((f) => ({ ...f, [k]: v }))
+    if (k === 'code' || k === 'dir' || k === 'writeOpencode') {
+      setOpencodeWatchConsent(false)
+    }
+  }
   const [preview, setPreview] = useState<IntegrateResult | null>(null)
   const [applied, setApplied] = useState<IntegrateResult | null>(null)
+  const [lastForm, setLastForm] = useState<IntegrateForm | null>(null)
+  const [opencodeWatchConsent, setOpencodeWatchConsent] = useState(false)
 
   const codeValid = useMemo(() => /^[a-z0-9][a-z0-9_-]{0,63}$/.test(form.code), [form.code])
   const ready = codeValid && form.dir.trim().length > 1
-    && (form.writeAgents || form.writeBridge || form.writeHooks || form.writeOpencode || form.writeCodex || form.writeCursor || form.writeAntigravity)
+    && (form.writeAgents || form.writeBridge || form.writeHooks || form.writeOpencode || form.writeCodex || form.writeCursor || form.writeAntigravity || form.disableAntigravitySurvey)
 
   const previewMut = useMutation({
-    mutationFn: (f: IntegrateForm) => postIntegrate(bodyOf(f, true)),
+    mutationFn: ({ f, watch }: { f: IntegrateForm; watch: boolean }) => {
+      setLastForm(f)
+      return postIntegrate(bodyOf(f, true, watch))
+    },
     onSuccess: (r) => {
       setPreview(r)
       setApplied(null)
     },
   })
   const applyMut = useMutation({
-    mutationFn: (f: IntegrateForm) => postIntegrate(bodyOf(f, false)),
+    mutationFn: ({ f, watch }: { f: IntegrateForm; watch: boolean }) => {
+      setLastForm(f)
+      return postIntegrate(bodyOf(f, false, watch))
+    },
     onSuccess: (r) => {
       setApplied(r)
       setPreview(null)
+      setOpencodeWatchConsent(false)
       void queryClient.invalidateQueries({ queryKey: SETUP_INFO_KEY })
       void queryClient.invalidateQueries({ queryKey: ['snapshot'] })
     },
   })
+  const applyWatchMut = useMutation({
+    mutationFn: (f: IntegrateForm) =>
+      postIntegrate(bodyOf({ ...f, autostart: false, shortcut: false }, false, true)),
+    onSuccess: (r) => {
+      setApplied(r)
+      setPreview(null)
+      setOpencodeWatchConsent(false)
+      void queryClient.invalidateQueries({ queryKey: SETUP_INFO_KEY })
+      void queryClient.invalidateQueries({ queryKey: ['snapshot'] })
+    },
+  })
+  const acceptOpencodeWatchInPreview = () => {
+    setOpencodeWatchConsent(true)
+    previewMut.mutate({ f: lastForm ?? form, watch: true })
+  }
+  const acceptOpencodeWatchAfterApply = () => {
+    applyWatchMut.mutate(lastForm ?? form)
+  }
   /** Integrate a row again: the tools it already records stay, and the one
    *  asked for (Connect) is added — nothing else, whatever the form ticks.
    *  A row that records no tool yet takes the form's boxes. */
@@ -100,12 +135,18 @@ function useIntegrate() {
       writeCodex: has('codex', form.writeCodex),
       writeOpencode: has('opencode', form.writeOpencode),
       writeAntigravity: has('antigravity', form.writeAntigravity),
+      disableAntigravitySurvey: false,
       writeCursor: has('cursor', form.writeCursor),
     }
     setForm(next)
-    applyMut.mutate(next)
+    setOpencodeWatchConsent(false)
+    applyMut.mutate({ f: next, watch: false })
   }
-  return { form, set, codeValid, ready, preview, applied, previewMut, applyMut, reintegrate }
+  return {
+    form, set, codeValid, ready, preview, applied, opencodeWatchConsent,
+    previewMut, applyMut, applyWatchMut,
+    acceptOpencodeWatchInPreview, acceptOpencodeWatchAfterApply, reintegrate,
+  }
 }
 
 /** Disconnect and delete-data: which project is being asked about, and the write. */
@@ -187,7 +228,11 @@ function HeldChats({ held, moving, onMove }: { held: HeldChat[]; moving: boolean
 }
 
 export function IntegrateStep({ info }: { info: SetupInfo }) {
-  const { form, set, codeValid, ready, preview, applied, previewMut, applyMut, reintegrate } = useIntegrate()
+  const {
+    form, set, codeValid, ready, preview, applied, opencodeWatchConsent,
+    previewMut, applyMut, applyWatchMut,
+    acceptOpencodeWatchInPreview, acceptOpencodeWatchAfterApply, reintegrate,
+  } = useIntegrate()
   const { disconnecting, setDisconnecting, deleting, setDeleting, disconnectMut, deleteMut, moveMut } = useRemovals()
   const queryClient = useQueryClient()
   const ignore = (project: string, tool: ToolKey) => postIgnore(project, tool)
@@ -201,7 +246,7 @@ export function IntegrateStep({ info }: { info: SetupInfo }) {
     const registered = new Set(info.integrations.map((i) => i.project))
     return info.data_projects.filter((d) => !registered.has(d.code))
   }, [info])
-  const { code, dir, notes, writeAgents, writeBridge, writeHooks, writeOpencode, writeCodex, writeCursor, writeAntigravity, autostart, shortcut } = form
+  const { code, dir, notes, writeAgents, writeBridge, writeHooks, writeOpencode, writeCodex, writeCursor, writeAntigravity, disableAntigravitySurvey, autostart, shortcut } = form
 
   return (
     <StepCard
@@ -303,6 +348,17 @@ export function IntegrateStep({ info }: { info: SetupInfo }) {
           label={<>{t('Antigravity CLI / IDE hooks: record chats')} (<code>.agents/hooks.json</code>, <code>.agents/mcp_config.json</code>)</>}
         />
         <Checkbox
+          checked={disableAntigravitySurvey}
+          onChange={set('disableAntigravitySurvey')}
+          label={
+            <>
+              {t('Disable Antigravity CLI feedback survey?')} (<code>&quot;showFeedbackSurvey&quot;: false</code> →{' '}
+              <code>{info.antigravity_survey?.config || '~/.gemini/antigravity-cli/settings.json'}</code>
+              {info.antigravity_survey?.state === 'off' ? ` · ${t('already off')}` : ''})
+            </>
+          }
+        />
+        <Checkbox
           checked={writeCursor}
           onChange={set('writeCursor')}
           label={
@@ -327,26 +383,41 @@ export function IntegrateStep({ info }: { info: SetupInfo }) {
         <Button
           variant="secondary"
           disabled={!ready || previewMut.isPending}
-          onClick={() => previewMut.mutate(form)}
+          onClick={() => previewMut.mutate({ f: form, watch: opencodeWatchConsent })}
         >
           {t('Preview')}
         </Button>
         <Button
           variant="primary"
           disabled={!ready || applyMut.isPending}
-          onClick={() => applyMut.mutate(form)}
+          onClick={() => applyMut.mutate({ f: form, watch: opencodeWatchConsent })}
         >
           {t('Integrate')}
         </Button>
-        {(previewMut.error || applyMut.error) && (
+        {(previewMut.error || applyMut.error || applyWatchMut.error) && (
           <span className="text-12 text-error">
-            {String((previewMut.error ?? applyMut.error as Error).message)}
+            {String(((previewMut.error ?? applyMut.error ?? applyWatchMut.error) as Error).message)}
           </span>
         )}
       </div>
 
-      {preview && <ResultPanel result={preview} title={t('Preview, nothing written yet')} />}
-      {applied && <ResultPanel result={applied} title={t('Integrated')} success />}
+      {preview && (
+        <ResultPanel
+          result={preview}
+          title={t('Preview, nothing written yet')}
+          onAcceptOpencodeWatch={acceptOpencodeWatchInPreview}
+          acceptingOpencodeWatch={previewMut.isPending}
+        />
+      )}
+      {applied && (
+        <ResultPanel
+          result={applied}
+          title={t('Integrated')}
+          success
+          onAcceptOpencodeWatch={acceptOpencodeWatchAfterApply}
+          acceptingOpencodeWatch={applyWatchMut.isPending}
+        />
+      )}
 
       {info.integrations.length > 0 && (
         <div className="flex flex-col gap-4 pt-8 border-t border-border-subtle">

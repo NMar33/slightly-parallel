@@ -1,4 +1,4 @@
-import type { Page } from '@playwright/test'
+import type { ElectronApplication, Page } from '@playwright/test'
 import { test, expect, LW, RW, mainBounds, ptySize, ready, termWidth, uncovered } from './fixtures'
 
 /**
@@ -162,29 +162,62 @@ test.describe('title row widths', () => {
     }
   })
 
+  async function setWindowWidth(app: ElectronApplication, page: Page, width: number, height = 500) {
+    const clampedByDisplay = await app.evaluate(({ BrowserWindow, screen }, [w, h]) => {
+      const window = BrowserWindow.getAllWindows()[0]!
+      window.setSize(w, h)
+      const area = screen.getDisplayMatching(window.getBounds()).workArea
+      // Headless Ozone reports a 1×1 display while letting BrowserWindow take any size;
+      // a real display narrower than `w` (such as a 1024×768 macOS runner) clamps NSWindow.
+      return area.width > 1 && area.width < w
+    }, [width, height] as const)
+    if (clampedByDisplay) {
+      await page.setViewportSize({ width, height })
+    } else {
+      const reached = await expect.poll(() => innerW(page), { timeout: 1500 }).toBe(width).then(() => true, () => false)
+      if (!reached) await page.setViewportSize({ width, height })
+    }
+    await expect.poll(() => innerW(page)).toBe(width)
+  }
+
+  async function checkTitleRowAt(app: ElectronApplication, page: Page, width: number) {
+    await setWindowWidth(app, page, width)
+    await ready(page)
+    await expect.poll(() => innerW(page)).toBe(width)
+    // The time square comes with its first summary read, which can be slow on a CI machine.
+    await expect.poll(async () => (await spans(page)).square, { message: 'the time square stays' }).toBe(true)
+    const at = await spans(page)
+    expect(at.leftEnd, 'the left group ends before the name').toBeLessThanOrEqual(at.nameLeft)
+    expect(at.rightStart, 'the right group starts after the name').toBeGreaterThanOrEqual(at.nameRight)
+    expect(at.rightEnd, 'the right group stays inside the row').toBeLessThanOrEqual(at.controlsRight + 1)
+    expect(at.nameWidth, 'the name keeps a few letters').toBeGreaterThanOrEqual(30)
+    // From 640 px the name is readable: whole, or at least 120 px of it.
+    if (width >= 640) expect(at.nameWidth, 'the name readable').toBeGreaterThanOrEqual(Math.min(at.nameFull, 120))
+    expect(at.buttons, 'the three window buttons').toHaveLength(3)
+    expect(at.buttons[0]!.left, 'the window buttons after the controls').toBeGreaterThanOrEqual(at.controlsRight)
+    expect(at.buttons[2]!.right, 'the window buttons before the right sidebar\'s button').toBeLessThanOrEqual(at.toggleLeft)
+    // The squares' small lines go before any control; the time square stays.
+    if (width < 640) expect(at.small, 'the squares\' small lines are gone').toBe(false)
+  }
+
   // Measured in this window (tk_d5e1af54): at 440 the right group ran 18 px past the controls, at 640 and 800 the name was cut.
   for (const width of [420, 440, 480, 520, 560, 600, 640, 700, 800, 1000, 1200]) {
     test(`at ${width} px the two ends of the title row leave the window name alone`, async ({ win }) => {
-      const { app, page } = win
-      await app.evaluate(({ BrowserWindow }, w) => { BrowserWindow.getAllWindows()[0].setSize(w, 500) }, width)
-      await ready(page)
-      await expect.poll(() => page.evaluate(() => window.innerWidth)).toBe(width)
-      // The time square comes with its first summary read, which can be slow on a CI machine.
-      await expect.poll(async () => (await spans(page)).square, { message: 'the time square stays' }).toBe(true)
-      const at = await spans(page)
-      expect(at.leftEnd, 'the left group ends before the name').toBeLessThanOrEqual(at.nameLeft)
-      expect(at.rightStart, 'the right group starts after the name').toBeGreaterThanOrEqual(at.nameRight)
-      expect(at.rightEnd, 'the right group stays inside the row').toBeLessThanOrEqual(at.controlsRight + 1)
-      expect(at.nameWidth, 'the name keeps a few letters').toBeGreaterThanOrEqual(30)
-      // From 640 px the name is readable: whole, or at least 120 px of it.
-      if (width >= 640) expect(at.nameWidth, 'the name readable').toBeGreaterThanOrEqual(Math.min(at.nameFull, 120))
-      expect(at.buttons, 'the three window buttons').toHaveLength(3)
-      expect(at.buttons[0]!.left, 'the window buttons after the controls').toBeGreaterThanOrEqual(at.controlsRight)
-      expect(at.buttons[2]!.right, 'the window buttons before the right sidebar\'s button').toBeLessThanOrEqual(at.toggleLeft)
-      // The squares' small lines go before any control; the time square stays.
-      if (width < 640) expect(at.small, 'the squares\' small lines are gone').toBe(false)
+      await checkTitleRowAt(win.app, win.page, width)
     })
   }
+
+  test('at 1200 px on a 1024 px display the viewport still measures the 1200 px title row', async ({ win }) => {
+    const { app, page } = win
+    await app.evaluate(({ BrowserWindow }) => {
+      const window = BrowserWindow.getAllWindows()[0]!
+      const origSetSize = window.setSize.bind(window)
+      window.setSize = (w: number, h: number, animate?: boolean) => origSetSize(Math.min(w, 1024), h, animate)
+    })
+    await checkTitleRowAt(app, page, 1200)
+    expect((await mainBounds(app)).width).toBe(1024)
+    expect(await innerW(page)).toBe(1200)
+  })
 })
 
 test.describe('workspaces', () => {

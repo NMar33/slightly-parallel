@@ -867,6 +867,7 @@ def waiting(data_root: Any, now: datetime | None = None) -> list[dict[str, str]]
 # Short, safe descriptions for the hook. The UI translates the same codes.
 WAIT_REASONS = {
     "startup": ("the agent is waiting for an answer to its startup question", "answer the question in the recipient’s terminal"),
+    "permission": ("the agent is waiting for operator permission", "approve or cancel the request in the recipient’s terminal"),
     "draft": ("the input line is not empty", "send or clear the draft"),
     "copy": ("the terminal is in copy mode", "exit copy mode"),
     "busy": ("terminal input is busy", "wait for input to settle, or open the recipient’s inbox"),
@@ -925,7 +926,7 @@ def waiting_messages(data_root: Any) -> list[dict[str, str | int]]:
         if row["delivered_via"]:
             continue
         view = _wait_view(row, now)
-        if view["reason"] == "draft":
+        if view["reason"] in ("draft", "permission"):
             sent = _shared.epoch_of(row["sent_at"])
             waiting.append({**view, "age_seconds": max(0, int(at - sent)) if sent is not None else 0})
         elif _overdue(row, cutoff):

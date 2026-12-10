@@ -20,6 +20,8 @@ _HOOK_FILES = {(".claude", "settings.local.json"): "claude-code-capture.py",
 _PLUGIN = (".opencode", "plugin", "slightly-parallel.js")
 BRIDGE_LINE = "@AGENTS.md"
 BRIDGE_CREATED_MARK = "<!-- slightly-parallel: Setup created this CLAUDE.md and added the next line -->"
+# The literal directory lets OpenCode prune the root before adding watches.
+OPENCODE_WATCH_IGNORES = (".worktrees", ".worktrees/**", "**/node_modules/**", "**/.venv/**", "**/dist/**")
 _MAX_SETUP_BYTES = 128 * 1024
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -63,6 +65,10 @@ def is_setup_artifact(root: Path, relative: str) -> bool:
     if not isinstance(obj, dict):
         return False
     if mcp_key:
+        if mcp_key == "mcp" and obj.get("watcher") == {"ignore": list(OPENCODE_WATCH_IGNORES)}:
+            obj.pop("watcher")
+            if not obj:
+                return is_setup_artifact(root, (path.parent.joinpath(*_PLUGIN)).as_posix())
         return _mcp_settings(obj, mcp_key, root if suffix == (".agents", "mcp_config.json") else None)
     return bool(hook and _hook_settings(obj, hook, suffix[0]))
 

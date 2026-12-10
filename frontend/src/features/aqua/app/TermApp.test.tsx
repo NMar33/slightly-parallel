@@ -868,6 +868,18 @@ describe('SP Aqua at /term', () => {
     expect(screen.getByText('Verified resume requires tmux.')).toBeTruthy()
   })
 
+  it('shows that a chat moved to another tab and jumps there instead of offering Resume', async () => {
+    const target = row({ label: 'Resumed Tab', agent_id: 'cc-moved', remembered_agent: 'cc-moved', state: 'waiting', program: 'claude' })
+    const oldTab = row({ label: 'Old Tab', agent_id: '', state: 'shell', program: 'bash', moved_agent: 'cc-moved', moved_to: target.id, moved_to_label: 'Resumed Tab' })
+    world = { sessions: [oldTab, target] }
+    page()
+    fireEvent.click(await screen.findByRole('tab', { name: /Old Tab/ }))
+    expect(await screen.findByText('Chat cc-moved moved to Resumed Tab')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Resume cc-moved' })).toBeNull()
+    fireEvent.click(screen.getByRole('button', { name: 'Open tab' }))
+    await waitFor(() => expect(screen.getByTestId('screen').getAttribute('data-sid')).toBe(target.id))
+  })
+
   it('offers Restore all after a restart and shows each chat\'s result, failures with their reason', async () => {
     world = { sessions: [row({})], restore: { needed: 2, sessions: [{ id: 'r1', label: 'release-notes' }, { id: 'r2', label: 'api-limits' }] } }
     page()
@@ -1680,5 +1692,56 @@ describe('health and time in the window (tk_810245f2)', () => {
     const other = page(`?detached=${a.id}`)
     await screen.findByTestId('screen')
     expect(other.container.querySelector('[data-health-label], [data-timer-modes]')).toBeNull()
+  })
+})
+
+describe('Antigravity error and survey banners (tk_653de388)', () => {
+  it('shows stopped-on-error banner and survey banner with Close button that types 0 only on click', async () => {
+    const at = Math.floor(new Date(2026, 11, 10, 14, 5, 0).getTime() / 1000)
+    const tab = row({
+      label: 'ag-worker', agent_id: 'ag-11223344', state: 'waiting', program: 'agy',
+      startup_question: 'survey',
+      agent_error: { text: '⚠ NOT_FOUND (code 404): Requested entity was not found', at },
+    })
+    world = { sessions: [tab] }
+    page()
+    await screen.findByRole('tablist', { name: 'Chats' })
+    expect(await screen.findByText('stopped on error, 14:05')).toBeTruthy()
+    expect(screen.getByText('⚠ NOT_FOUND (code 404): Requested entity was not found')).toBeTruthy()
+    expect(screen.getByText('agy is waiting for a survey answer')).toBeTruthy()
+    expect(posts.filter(([path]) => path.endsWith('/type'))).toEqual([])
+    fireEvent.click(screen.getByRole('button', { name: 'Close' }))
+    await waitFor(() => expect(posts).toContainEqual([`/api/terminal/sessions/${tab.id}/type`, { text: '0', enter: false, actor: 'operator' }]))
+  })
+
+  it('shows waiting-for-permission banner and tab status with first command line and sends no keys', async () => {
+    const at = Math.floor(new Date(2026, 11, 10, 14, 34, 0).getTime() / 1000)
+    const cmd = 'cd "/tmp/demo-app" && pytest -q'
+    const tab = row({
+      label: 'ag-critic', agent_id: 'ag-55667788', state: 'waiting', program: 'agy',
+      agent_permission: { text: cmd, at },
+    })
+    world = { sessions: [tab] }
+    page()
+    const tabBtn = await screen.findByRole('tab', { name: /ag-critic.*waiting for permission, since 14:34/ })
+    expect(tabBtn.getAttribute('title')).toContain(cmd)
+    expect(await screen.findByText('waiting for permission, since 14:34')).toBeTruthy()
+    expect(screen.getByText(cmd)).toBeTruthy()
+    expect(posts.filter(([path]) => path.endsWith('/type'))).toEqual([])
+  })
+
+  it('shows waiting-for-action banner for unknown agy modal screens with their title', async () => {
+    const at = Math.floor(new Date(2026, 11, 10, 14, 34, 0).getTime() / 1000)
+    const title = 'Select migration strategy:'
+    const tab = row({
+      label: 'ag-modal', agent_id: 'ag-99887766', state: 'waiting', program: 'agy',
+      agent_permission: { text: title, at, kind: 'action' },
+    })
+    world = { sessions: [tab] }
+    page()
+    await screen.findByRole('tab', { name: /ag-modal.*waiting for action in agy, since 14:34/ })
+    expect(await screen.findByText('waiting for action in agy, since 14:34')).toBeTruthy()
+    expect(screen.getByText(title)).toBeTruthy()
+    expect(posts.filter(([path]) => path.endsWith('/type'))).toEqual([])
   })
 })
