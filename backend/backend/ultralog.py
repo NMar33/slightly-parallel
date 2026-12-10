@@ -24,7 +24,7 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
-from .hookshared import replace_file
+from .hookshared import lock_file, replace_file, try_lock, unlock
 from .logbook import redact
 
 KEY = "monitor.ultra_log"
@@ -33,6 +33,8 @@ _BATCH = 4096
 _SYNC_INTERVAL_S = 0.25
 _SHUTDOWN_TIMEOUT_S = 15
 DEFAULT_SLOW_REQUEST_LIMIT = 30
+_SPOOL_INFLIGHT = ".spool-inflight"
+_INFLIGHT_FILE = re.compile(r"^\.spool-inflight(?:-(\d+)-[0-9a-f]{32})?$")
 _SEGMENT = re.compile(r"^segment-(\d{8}T\d{6}\.\d{6}Z)-(\d+)-[0-9a-f]{32}\.jsonl(?:\.gz)?$")
 _SECRET = re.compile(r"((?:api[_-]?key)=)[^&\s\"']+", re.IGNORECASE)
 _GIT_COMMANDS = frozenset({
@@ -54,6 +56,9 @@ _handler: logging.Handler | None = None
 _original_level: int = logging.INFO
 _popen = subprocess.Popen
 _config_lock = threading.RLock()
+_live_lock = threading.Lock()
+_LIVE_MARKERS: set[Path] = set()
+_LIVE_SEGMENTS: set[Path] = set()
 trace_id: ContextVar[str] = ContextVar("ultralog_trace", default="")
 
 
@@ -135,6 +140,102 @@ def _timestamp(value: float) -> str:
     return datetime.fromtimestamp(value, timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
 
 
+def _real_key(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return Path(os.path.abspath(path))
+
+
+def _marker_lock_path(marker: Path) -> Path:
+    return marker.parent / f"{marker.name}.lock"
+
+
+def _segment_lock_path(segment: Path) -> Path:
+    return segment.parent / f".{segment.name}.lock"
+
+
+def _acquire_exclusive_lock(lock_path: Path) -> Any:
+    while True:
+        fh = open(lock_path, "a", encoding="utf-8")
+        try:
+            if not try_lock(fh):
+                fh.close()
+                raise OSError(f"ultra-log lock is busy: {lock_path}")
+            try:
+                path_stat = os.stat(lock_path)
+            except FileNotFoundError:
+                unlock(fh)
+                fh.close()
+                continue
+            if os.path.samestat(os.fstat(fh.fileno()), path_stat):
+                return fh
+            unlock(fh)
+            fh.close()
+        except BaseException:
+            fh.close()
+            raise
+
+
+def _release_exclusive_lock(fh: Any, lock_path: Path, *, remove_lock: bool) -> None:
+    try:
+        if remove_lock and os.name != "nt":
+            lock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    finally:
+        unlock(fh)
+        fh.close()
+    if remove_lock and os.name == "nt":
+        try:
+            lock_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def _cleanup_dead_lock(lock_path: Path, target: Path) -> None:
+    if not lock_path.exists() or target.exists():
+        return
+    try:
+        with lock_file(lock_path, mode="a", timeout_s=0.0) as (_, held):
+            if held and not target.exists() and os.name != "nt":
+                lock_path.unlink(missing_ok=True)
+        if held and not target.exists() and os.name == "nt":
+            lock_path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+def _is_marker_live(marker: Path) -> bool:
+    with _live_lock:
+        if _real_key(marker) in _LIVE_MARKERS:
+            return True
+    lock_path = _marker_lock_path(marker)
+    if not lock_path.exists():
+        return False
+    try:
+        with lock_file(lock_path, mode="a", timeout_s=0.0) as (_, held):
+            return not held
+    except FileNotFoundError:
+        return False
+
+
+def _is_segment_live(segment: Path, live_marker_segs: set[str]) -> bool:
+    if segment.name in live_marker_segs:
+        return True
+    with _live_lock:
+        if _real_key(segment) in _LIVE_SEGMENTS:
+            return True
+    lock_path = _segment_lock_path(segment)
+    if not lock_path.exists():
+        return False
+    try:
+        with lock_file(lock_path, mode="a", timeout_s=0.0) as (_, held):
+            return not held
+    except FileNotFoundError:
+        return False
+
+
 def read(root: Path, start: float = 0, end: float = math.inf):
     for raw, path in sorted(_files(root).items()):
         reader = gzip.open if path.suffix == ".gz" else open
@@ -164,9 +265,24 @@ class Recorder:
         self.first_ts = 0.0
         self.last_ts = 0.0
         self._path: Path | None = None
-        self._old_segments = self._orphans()
-        self._worker = threading.Thread(target=self._run, name="sp-ultralog", daemon=True)
-        self._worker.start()
+        self._inflight_name = f"{_SPOOL_INFLIGHT}-{os.getpid()}-{uuid.uuid4().hex}"
+        self._marker_lock_fh: Any = None
+        self._segment_lock_fh: Any = None
+        self._locked_segment: Path | None = None
+        own_marker = self._inflight_path()
+        self._marker_lock_fh = _acquire_exclusive_lock(_marker_lock_path(own_marker))
+        with _live_lock:
+            _LIVE_MARKERS.add(_real_key(own_marker))
+        try:
+            self._orphan_markers: list[Path] = []
+            self._recovery_errors: list[str] = []
+            self._old_segments = self._orphans()
+            self._worker = threading.Thread(target=self._run, name="sp-ultralog", daemon=True)
+            self._worker.start()
+        except BaseException:
+            self._release_segment_lock()
+            self._release_marker_lock()
+            raise
 
     def emit(self, kind: str, **fields: Any) -> None:
         event = {**fields, "kind": kind, "ts": time.time()}
@@ -184,21 +300,208 @@ class Recorder:
     def __exit__(self, *_exc) -> None:
         self.close()
 
+    def _release_marker_lock(self) -> None:
+        own_marker = self._inflight_path()
+        with _live_lock:
+            _LIVE_MARKERS.discard(_real_key(own_marker))
+        fh = getattr(self, "_marker_lock_fh", None)
+        self._marker_lock_fh = None
+        if fh is not None:
+            _release_exclusive_lock(fh, _marker_lock_path(own_marker), remove_lock=not own_marker.exists())
+
+    def _release_segment_lock(self) -> None:
+        seg = getattr(self, "_locked_segment", None) or self._path
+        self._locked_segment = None
+        if seg is not None:
+            with _live_lock:
+                _LIVE_SEGMENTS.discard(_real_key(seg))
+        fh = getattr(self, "_segment_lock_fh", None)
+        self._segment_lock_fh = None
+        if fh is not None and seg is not None:
+            _release_exclusive_lock(fh, _segment_lock_path(seg), remove_lock=not seg.exists())
+
+    def _live_marker_segments(self) -> set[str]:
+        names: set[str] = set()
+        for marker in self.root.glob(f"{_SPOOL_INFLIGHT}*"):
+            if _INFLIGHT_FILE.fullmatch(marker.name) is None or not _is_marker_live(marker):
+                continue
+            try:
+                info = json.loads(marker.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeError):
+                continue
+            if isinstance(info, dict) and isinstance(info.get("segment"), str):
+                names.add(info["segment"])
+        return names
+
     def _orphans(self) -> list[Path]:
-        import psutil
+        live_marker_segs = self._live_marker_segments()
         paths = []
         for path in self.root.glob("segment-*.jsonl"):
-            match = _SEGMENT.fullmatch(path.name)
-            if match and not psutil.pid_exists(int(match[2])):
+            if _SEGMENT.fullmatch(path.name) and not _is_segment_live(path, live_marker_segs):
                 paths.append(path)
         return paths
 
-    def _append(self, batch: list[dict[str, Any]]) -> None:
+    def _sweep_dead_locks(self) -> None:
+        for lock_path in self.root.glob(f"{_SPOOL_INFLIGHT}*.lock"):
+            marker_name = lock_path.name[:-5]
+            if _INFLIGHT_FILE.fullmatch(marker_name) is None:
+                continue
+            marker = self.root / marker_name
+            with _live_lock:
+                live = _real_key(marker) in _LIVE_MARKERS
+            if not live and not marker.exists():
+                _cleanup_dead_lock(lock_path, marker)
+        for lock_path in self.root.glob(".segment-*.jsonl.lock"):
+            seg_name = lock_path.name[1:-5]
+            if _SEGMENT.fullmatch(seg_name) is None:
+                continue
+            seg = self.root / seg_name
+            with _live_lock:
+                live = _real_key(seg) in _LIVE_SEGMENTS
+            if not live and not seg.exists():
+                _cleanup_dead_lock(lock_path, seg)
+
+    def _encode_batch(self, batch: list[dict[str, Any]]) -> bytes:
+        return b"".join(
+            (json.dumps(e, ensure_ascii=False, default=str) + "\n").encode("utf-8", "backslashreplace")
+            for e in batch
+        )
+
+    def _ensure_segment(self, batch: list[dict[str, Any]]) -> Path:
         if self._path is None:
             stamp = _timestamp(min(entry["ts"] for entry in batch))
-            self._path = self.root / f"segment-{stamp}-{os.getpid()}-{uuid.uuid4().hex}.jsonl"
-        fd = os.open(self._path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-        payload = b"".join((json.dumps(e, ensure_ascii=False, default=str) + "\n").encode("utf-8", "backslashreplace") for e in batch)
+            candidate = self.root / f"segment-{stamp}-{os.getpid()}-{uuid.uuid4().hex}.jsonl"
+            fh = _acquire_exclusive_lock(_segment_lock_path(candidate))
+            with _live_lock:
+                _LIVE_SEGMENTS.add(_real_key(candidate))
+            self._segment_lock_fh = fh
+            self._locked_segment = candidate
+            self._path = candidate
+        return self._path
+
+    def _inflight_path(self) -> Path:
+        return self.root / getattr(self, "_inflight_name", _SPOOL_INFLIGHT)
+
+    def _write_inflight(self, info: dict[str, Any]) -> None:
+        marker = self._inflight_path()
+        temp = self.root / f"{marker.name}.tmp"
+        raw = json.dumps(info, separators=(",", ":")).encode("utf-8")
+        try:
+            fd = os.open(temp, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            replace_file(temp, marker)
+        finally:
+            temp.unlink(missing_ok=True)
+
+    def _recover_inflight_spool(self) -> set[Path]:
+        own_marker = self._inflight_path()
+        own_key = _real_key(own_marker)
+        spool_dir = self.root / "hook-spool"
+        all_recovered: set[Path] = set()
+        pending_markers: list[Path] = []
+        recovery_errors: list[str] = []
+        for marker in sorted(self.root.glob(f"{_SPOOL_INFLIGHT}*")):
+            if _INFLIGHT_FILE.fullmatch(marker.name) is None:
+                continue
+            is_own = _real_key(marker) == own_key
+            if not is_own and _is_marker_live(marker):
+                continue
+            raw = marker.read_text(encoding="utf-8")
+            try:
+                info = json.loads(raw)
+                if not isinstance(info, dict):
+                    raise ValueError("invalid spool receipt")
+            except (ValueError, UnicodeError):
+                marker.unlink(missing_ok=True)
+                if not is_own:
+                    _cleanup_dead_lock(_marker_lock_path(marker), marker)
+                continue
+            recovered = {
+                spool_dir / name
+                for name in (info.get("durable") or [])
+                if isinstance(name, str) and (spool_dir / name).exists()
+            }
+            seg_name = info.get("segment")
+            offset = info.get("offset")
+            end = info.get("end")
+            digest = info.get("sha256")
+            files = info.get("files")
+            committed = False
+            refused = False
+            if (
+                isinstance(seg_name, str)
+                and seg_name not in ("", ".", "..")
+                and Path(seg_name).name == seg_name
+                and isinstance(offset, int)
+                and not isinstance(offset, bool)
+                and isinstance(end, int)
+                and not isinstance(end, bool)
+                and 0 <= offset < end
+                and isinstance(digest, str)
+                and isinstance(files, list)
+            ):
+                seg = self.root / seg_name
+                gz = Path(str(seg) + ".gz")
+                seg_size = seg.stat().st_size if seg.is_file() else 0
+                if seg.is_file() and seg_size >= end:
+                    with seg.open("rb") as fh:
+                        fh.seek(offset)
+                        chunk = fh.read(end - offset)
+                    committed = len(chunk) == end - offset and hashlib.sha256(chunk).hexdigest() == digest
+                elif gz.is_file():
+                    with gzip.open(gz, "rb") as fh:
+                        fh.seek(offset)
+                        chunk = fh.read(end - offset)
+                    committed = len(chunk) == end - offset and hashlib.sha256(chunk).hexdigest() == digest
+                if not committed and seg.is_file() and seg_size > offset:
+                    rb_start = info.get("start", offset)
+                    if not isinstance(rb_start, int) or isinstance(rb_start, bool) or not (0 <= rb_start <= offset):
+                        rb_start = offset
+                    if seg_size > end:
+                        refused = True
+                        recovery_errors.append(
+                            f"refused to truncate {seg.name}: size {seg_size} exceeds marker end {end}"
+                        )
+                        self._old_segments = [p for p in self._old_segments if p != seg]
+                    elif rb_start == 0:
+                        seg.unlink(missing_ok=True)
+                        self._old_segments = [p for p in self._old_segments if p != seg]
+                        if getattr(self, "_path", None) == seg:
+                            self._path = None
+                            self._release_segment_lock()
+                        else:
+                            _cleanup_dead_lock(_segment_lock_path(seg), seg)
+                    else:
+                        with seg.open("r+b") as fh:
+                            fh.truncate(rb_start)
+                            os.fsync(fh.fileno())
+            if refused:
+                continue
+            if committed and isinstance(files, list):
+                for name in files:
+                    if isinstance(name, str) and (spool_dir / name).exists():
+                        recovered.add(spool_dir / name)
+            if not recovered:
+                marker.unlink(missing_ok=True)
+                if not is_own:
+                    _cleanup_dead_lock(_marker_lock_path(marker), marker)
+            else:
+                if not is_own:
+                    pending_markers.append(marker)
+                all_recovered.update(recovered)
+        self._orphan_markers = pending_markers
+        self._recovery_errors = recovery_errors
+        self._sweep_dead_locks()
+        return all_recovered
+
+    def _append(self, batch: list[dict[str, Any]], payload: bytes | None = None) -> None:
+        target = self._ensure_segment(batch)
+        fd = os.open(target, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        if payload is None:
+            payload = self._encode_batch(batch)
         with os.fdopen(fd, "ab", buffering=0) as stream:
             offset = stream.tell()
             try:
@@ -223,6 +526,7 @@ class Recorder:
         if path is not None:
             _compress(path)
             self._path = None
+            self._release_segment_lock()
 
     def _read_spool(self, skip: set[Path]) -> tuple[list[dict[str, Any]], list[Path], list[str]]:
         records = []
@@ -249,54 +553,90 @@ class Recorder:
         return records, sources, errors
 
     def _run(self) -> None:
-        batch: list[dict[str, Any]] = []
+        queued: list[dict[str, Any]] = []
+        hooks: list[dict[str, Any]] = []
         sources: list[Path] = []
         durable: set[Path] = set()
+        inflight_recovered = False
         spool_errors: list[str] = []
         next_spool = 0.0
-        while True:
-            more_hooks = False
-            try:
-                if not batch:
-                    while len(batch) < _BATCH:
+        try:
+            while True:
+                more_hooks = False
+                try:
+                    if not inflight_recovered:
+                        durable.update(self._recover_inflight_spool())
+                        inflight_recovered = True
+                    if not queued and not hooks:
+                        while len(queued) < _BATCH:
+                            try:
+                                queued.append(self.events.get_nowait())
+                            except queue.Empty:
+                                break
+                        if time.monotonic() >= next_spool or self.stop.is_set():
+                            hooks, sources, spool_errors = self._read_spool(durable)
+                            more_hooks = len(sources) == _BATCH
+                            next_spool = time.monotonic() + 1
+                    batch = queued + hooks
+                    if batch:
+                        queue_payload = self._encode_batch(queued)
+                        spool_payload = self._encode_batch(hooks)
+                        payload = queue_payload + spool_payload
+                        if sources or durable:
+                            target = self._ensure_segment(batch)
+                            base_offset = target.stat().st_size if target.exists() else 0
+                            spool_offset = base_offset + len(queue_payload)
+                            self._write_inflight({
+                                "durable": sorted(p.name for p in durable),
+                                "segment": target.name,
+                                "start": base_offset,
+                                "offset": spool_offset,
+                                "end": spool_offset + len(spool_payload),
+                                "sha256": hashlib.sha256(spool_payload).hexdigest(),
+                                "files": [p.name for p in sources],
+                            })
+                        self._append(batch, payload)
+                        queued.clear()
+                        hooks.clear()
+                        durable.update(sources)
+                        sources.clear()
+                    removal_errors = []
+                    for path in tuple(durable):
                         try:
-                            batch.append(self.events.get_nowait())
-                        except queue.Empty:
-                            break
-                    if time.monotonic() >= next_spool or self.stop.is_set():
-                        hooks, sources, spool_errors = self._read_spool(durable)
-                        batch.extend(hooks)
-                        more_hooks = len(sources) == _BATCH
-                        next_spool = time.monotonic() + 1
-                if batch:
-                    self._append(batch)
-                    batch.clear()
-                    durable.update(sources)
+                            path.unlink(missing_ok=True)
+                            durable.remove(path)
+                        except OSError:
+                            removal_errors.append(f"stored hook spool file could not be removed: {path.name}")
+                    if not durable:
+                        self._inflight_path().unlink(missing_ok=True)
+                        for orphan_marker in tuple(getattr(self, "_orphan_markers", ())):
+                            orphan_marker.unlink(missing_ok=True)
+                            _cleanup_dead_lock(_marker_lock_path(orphan_marker), orphan_marker)
+                        self._orphan_markers = []
+                    if self._path is not None and (self._path.stat().st_size >= self.segment_bytes or self.stop.is_set()):
+                        self._seal()
+                    if self._old_segments:
+                        orphan = self._old_segments[0]
+                        if orphan.exists():
+                            _compress(orphan)
+                        _cleanup_dead_lock(_segment_lock_path(orphan), orphan)
+                        self._old_segments.pop(0)
+                    self.error = " · ".join((getattr(self, "_recovery_errors", []) + spool_errors + removal_errors)[:3])
+                except (OSError, ValueError, UnicodeError) as exc:
+                    hooks.clear()
                     sources.clear()
-                removal_errors = []
-                for path in tuple(durable):
-                    try:
-                        path.unlink(missing_ok=True)
-                        durable.remove(path)
-                    except OSError:
-                        removal_errors.append(f"stored hook spool file could not be removed: {path.name}")
-                if self._path is not None and (self._path.stat().st_size >= self.segment_bytes or self.stop.is_set()):
-                    self._seal()
-                if self._old_segments:
-                    orphan = self._old_segments[0]
-                    if orphan.exists():
-                        _compress(orphan)
-                    self._old_segments.pop(0)
-                self.error = " · ".join((spool_errors + removal_errors)[:3])
-            except (OSError, ValueError, UnicodeError) as exc:
-                self.error = f"{type(exc).__name__}: {exc}"
-                if self.stop.is_set():
-                    print(f"ultra-log could not finish writing: {self.error}", file=sys.stderr)
+                    inflight_recovered = False
+                    self.error = f"{type(exc).__name__}: {exc}"
+                    if self.stop.is_set():
+                        print(f"ultra-log could not finish writing: {self.error}", file=sys.stderr)
+                        return
+                if self.stop.is_set() and self.events.empty() and not queued and not hooks and not more_hooks and not self._old_segments:
                     return
-            if self.stop.is_set() and self.events.empty() and not batch and not more_hooks and not self._old_segments:
-                return
-            if not self.stop.is_set():
-                self.stop.wait(_SYNC_INTERVAL_S)
+                if not self.stop.is_set():
+                    self.stop.wait(_SYNC_INTERVAL_S)
+        finally:
+            self._release_segment_lock()
+            self._release_marker_lock()
 
 
 class _FullLog(logging.Handler):

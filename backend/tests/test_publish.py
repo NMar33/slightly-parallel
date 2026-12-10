@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -321,6 +324,133 @@ def test_the_agent_writes_text_and_context_in_versions(pub: TestClient) -> None:
     assert hist.count("context") == 2 and "written" in hist
 
 
+@pytest.mark.parametrize(("with_base", "boundary"), [
+    (False, "before_context_log"),
+    (True, "before_context_log"),
+    (True, "after_text_before_context"),
+])
+def test_retry_after_kill_before_publish_context_history(
+    pub: TestClient, data_root: Path, tmp_path: Path, with_base: bool, boundary: str,
+) -> None:
+    card = _board(pub)["cards"][0]
+    card_id = card["id"]
+    text = "Revised card headline after crash test."
+    context = "An explanation of the window change."
+    ready = tmp_path / "before-context-log"
+    code = """
+import sys
+from pathlib import Path
+
+from backend import publishlib
+from backend.db import ViewStore
+
+root, card_id, actor, text, context, ready, base, boundary = sys.argv[1:]
+
+
+def pause(*args, **kwargs):
+    Path(ready).touch()
+    sys.stdin.buffer.read()
+    raise AssertionError("interrupted publish context write was released")
+
+
+if boundary == "after_text_before_context":
+    publishlib._write_context = pause
+    body = {"text": text, "context": context}
+else:
+    publishlib._log_write = pause
+    body = {"context": context}
+if base:
+    body["base"] = int(base)
+publishlib.write(ViewStore(Path(root)), card_id, body, actor)
+"""
+    command = [
+        sys.executable, "-c", code, str(data_root), card_id, AGENT, text, context, str(ready),
+        str(card["rev"]) if with_base else "", boundary,
+    ]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists(), child.poll()
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+
+    request: dict[str, object] = {"agent_id": AGENT, "context": context}
+    if boundary == "after_text_before_context":
+        request["text"] = text
+    if with_base:
+        request["base"] = card["rev"]
+    retried = pub.post(f"/api/publishing/cards/{card_id}/write", json=request)
+    assert retried.status_code == 200, retried.text
+    result = retried.json()["card"]
+    assert result["context"] == context
+    assert [v["by"] for v in result["context_versions"]] == [AGENT]
+    assert [item["what"] for item in result["history"]].count("context") == 1
+    if boundary == "after_text_before_context":
+        assert result["text"] == text
+        assert len(result["versions"]) == 1
+
+
+def test_stale_base_cannot_clobber_newer_context_or_text_by_replaying_old_field(
+    pub: TestClient, data_root: Path,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    card = _board(pub)["cards"][0]
+    cid = card["id"]
+    assert pub.post(f"/api/publishing/cards/{cid}/write", json={
+        "agent_id": AGENT, "text": "Headline v1", "base": 0,
+    }).status_code == 200
+    assert pub.post(f"/api/publishing/cards/{cid}/write", json={
+        **OP, "context": "Tab B context", "base": 1,
+    }).status_code == 200
+    clobber = pub.post(f"/api/publishing/cards/{cid}/write", json={
+        "agent_id": AGENT, "text": "Headline v1", "context": "Tab A clobber", "base": 1,
+    })
+    assert clobber.status_code == 422 and "rev 2" in clobber.json()["detail"]
+    assert pub.get(f"/api/publishing/cards/{cid}").json()["context"] == "Tab B context"
+
+    # Symmetric case: stale new text + matching latest context from the same actor cannot pass base=1.
+    clobber_text = pub.post(f"/api/publishing/cards/{cid}/write", json={
+        **OP, "text": "Stale Tab A clobbers headline", "context": "Tab B context", "base": 1,
+    })
+    assert clobber_text.status_code == 422 and "rev 2" in clobber_text.json()["detail"]
+    assert pub.get(f"/api/publishing/cards/{cid}").json()["text"] == "Headline v1"
+
+    # Concurrent writers with the same base=2: exactly one advances to rev=3 and the other is refused.
+    def race_writer(tag: str) -> str:
+        from backend.db import ViewStore
+        try:
+            got = publishlib.write(ViewStore(data_root), cid, {"context": f"Concurrent {tag}", "base": 2}, "operator")
+            return f"ok:{got['rev']}"
+        except publishlib.PublishRefused as exc:
+            return f"refused:{exc}"
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f1 = pool.submit(race_writer, "A")
+        f2 = pool.submit(race_writer, "B")
+        outcomes = sorted([f1.result(timeout=15), f2.result(timeout=15)])
+    assert outcomes[0] == "ok:3"
+    assert outcomes[1].startswith("refused:") and "rev 3" in outcomes[1]
+
+    # Refusing an empty context alongside a new text and valid base=3 must write nothing at all.
+    before_card = pub.get(f"/api/publishing/cards/{cid}").json()
+    before_writes = (data_root / publishlib.WRITES_FILE).read_bytes()
+    refused_empty_ctx = pub.post(f"/api/publishing/cards/{cid}/write", json={
+        **OP, "text": "Text sent with empty context", "context": "", "base": 3,
+    })
+    assert refused_empty_ctx.status_code == 422
+    assert "cannot be emptied" in refused_empty_ctx.json()["detail"]
+    after_card = pub.get(f"/api/publishing/cards/{cid}").json()
+    assert after_card["rev"] == before_card["rev"] == 3
+    assert after_card["text"] == before_card["text"] == "Headline v1"
+    assert after_card["versions"] == before_card["versions"]
+    assert after_card["history"] == before_card["history"]
+    assert (data_root / publishlib.WRITES_FILE).read_bytes() == before_writes
+
+
 def test_tasks_attach_by_id_from_any_project_and_unknown_ones_are_refused(pub: TestClient) -> None:
     beta = pub.post("/api/tasks", json={"created_date": "2611-04", "created_time": "10:00", "project": "BETA",
                                         "agent_id": "operator", "title": "Tracker export", "status": "todo"}).json()["metadata"]["id"]
@@ -466,3 +596,14 @@ def test_the_migration_keeps_a_guessed_task_only_of_the_cards_project(pub: TestC
     assert [t["id"] for t in cards["The t"]["tasks"]] == [pub.tid] and cards["Paste"]["tasks"] == []
     assert any(p.name.startswith("publish-migration-") for p in (data_root.parent).rglob("publish-migration-*"))
     assert publishlib.migrate(store) == {"frozen": 0, "dropped": 0}   # once
+
+
+def test_per_card_write_lock_does_not_block_another_cards_write(pub: TestClient, data_root: Path) -> None:
+    from backend import publishlib
+
+    cards = _board(pub)["cards"]
+    assert len(cards) >= 2
+    first_id, second_id = cards[0]["id"], cards[1]["id"]
+    with publishlib._lock_card(data_root, first_id):
+        got = _write(pub, second_id, context="Independent card commits while first card is locked.")
+    assert got["card"]["context"] == "Independent card commits while first card is locked."
