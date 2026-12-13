@@ -396,12 +396,14 @@ def test_antigravity_busy_task_bar_survey_and_error_classification(tmp_path, mon
 
     survey_screen = (
         "⚠ NOT_FOUND (code 404): Requested entity was not found\n\n"
+        f"{rule}\n"
         "How's the CLI experience so far?\n"
-        "[1] Good  [2] Fine  [3] Bad  [0] Skip"
+        "[1] Good  [2] Fine  [3] Bad  [0] Skip\n"
+        f"{rule}"
     )
-    assert msgdeliver._antigravity_survey(survey_screen) is True
+    assert msgdeliver._antigravity_modal(survey_screen) == ("action", "How's the CLI experience so far?")
     assert msgdeliver._antigravity_error(survey_screen) == "⚠ NOT_FOUND (code 404): Requested entity was not found"
-    assert termlib.startup_question(survey_screen, "antigravity", 3, 0) == "survey"
+    assert termlib.startup_question(survey_screen, "antigravity", 3, 0) == ""
 
     error_above_composer = f"⚠ UNAVAILABLE (code 503): Service unavailable\n{rule}\n> \n{rule}\n? for shortcuts"
     assert msgdeliver._antigravity_error(error_above_composer) == "⚠ UNAVAILABLE (code 503): Service unavailable"
@@ -413,7 +415,8 @@ def test_antigravity_busy_task_bar_survey_and_error_classification(tmp_path, mon
     )
     assert msgdeliver._antigravity_error(recovered_screen) == ""
 
-    # termlib.listing exposes survey + agent_error on Antigravity tabs in one batch read.
+    # termlib.listing exposes action modal on survey screens (not startup_question='survey'),
+    # and exposes agent_error once the composer is back without a blocking modal.
     sid = "t11223344"
     agent = "ag-11223344"
     termlib.put(tmp_path, {"id": sid, "backend": "tmux", "project": "alpha", "label": "AG", "agent_id": agent, "created": "1"})
@@ -422,11 +425,20 @@ def test_antigravity_busy_task_bar_survey_and_error_classification(tmp_path, mon
     monkeypatch.setattr(termlib, "_link_meta_cache", (None, {}))
     monkeypatch.setattr(termlib, "_STARTUP_ANSWERS", {})
     monkeypatch.setattr(termlib, "_PANE_ERRORS", {})
+    monkeypatch.setattr(termlib, "_PANE_PERMISSIONS", {})
     monkeypatch.setattr(termlib, "tmux_panes", lambda _r: {sid: {"fg": "agy", "activity": 1700000123.0, "dead": False, "pid": "777"}})
     monkeypatch.setattr(termlib, "_read_startup_screens", lambda _r, _sids: {sid: ("3", "0", survey_screen)})
     listed = {r["id"]: r for r in termlib.listing(tmp_path, fresh_links=True, parents={})}
-    assert listed[sid]["startup_question"] == "survey"
-    assert listed[sid]["agent_error"] == {"text": "⚠ NOT_FOUND (code 404): Requested entity was not found", "at": 1700000123.0}
+    assert "startup_question" not in listed[sid]
+    assert listed[sid]["state"] == "waiting"
+    assert listed[sid]["agent_permission"] == {"text": "How's the CLI experience so far?", "at": 1700000123.0, "kind": "action"}
+    assert "agent_error" not in listed[sid]
+
+    monkeypatch.setattr(termlib, "tmux_panes", lambda _r: {sid: {"fg": "agy", "activity": 1700000234.0, "dead": False, "pid": "777"}})
+    monkeypatch.setattr(termlib, "_read_startup_screens", lambda _r, _sids: {sid: ("2", "2", error_above_composer)})
+    listed_err = {r["id"]: r for r in termlib.listing(tmp_path, fresh_links=True, parents={})}
+    assert "agent_permission" not in listed_err[sid]
+    assert listed_err[sid]["agent_error"] == {"text": "⚠ UNAVAILABLE (code 503): Service unavailable", "at": 1700000234.0}
 
 
 def test_opencode_input_state_and_busy_detection():
@@ -646,12 +658,12 @@ def test_antigravity_and_opencode_move_and_restore_draft_via_editor_and_refuse_w
 
 
 def test_check_maps_antigravity_busy_survey_and_opencode_delivery_states(tmp_path, monkeypatch):
-    """_check + waiting_reason: Antigravity spinner -> busy (never draft), survey -> startup,
+    """_check + waiting_reason: Antigravity spinner -> busy (never draft), survey -> action,
     task bar + empty > -> ready; OpenCode empty -> ready, busy -> busy."""
     rule = "─" * 50
     screens = {
         "ag_busy": f"⢿  2/5 steps · Running... 11s\n{rule}\n> \n{rule}\nesc to cancel · Gemini 4 · high",
-        "ag_survey": "⚠ NOT_FOUND (code 404)\nHow's the CLI experience so far?\n[1] Good  [2] Fine  [3] Bad  [0] Skip",
+        "ag_survey": f"⚠ NOT_FOUND (code 404)\n{rule}\nHow's the CLI experience so far?\n[1] Good  [2] Fine  [3] Bad  [0] Skip\n{rule}",
         "ag_taskbar": f"Done\n{rule}\n> \n{rule}\n  ● [11:28:55] pytest running\n{rule}\n  Press up · 1 task(s) · /tasks",
         "oc_empty": "  ┃                                          \n  ┃                                          \n  ┃  Build · Model-X                         \n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   /tmp/demo ctrl+p commands",
         "oc_busy": "  ┃                                          \n  ┃  Build · Model-X                         \n  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀\n   esc again to interrupt",
@@ -687,11 +699,11 @@ def test_check_maps_antigravity_busy_survey_and_opencode_delivery_states(tmp_pat
     assert pane is None and why == msgdeliver.WHY_WORKING
     assert msgdeliver.waiting_reason("ag-11223344", why) == "busy"
 
-    # Antigravity: feedback survey -> WHY_STARTUP ("startup").
+    # Antigravity: feedback survey -> WHY_ACTION ("action").
     active["key"] = "ag_survey"
     _, pane, why = msgdeliver._check(tmp_path, "ag-11223344")
-    assert pane is None and why == msgdeliver.WHY_STARTUP
-    assert msgdeliver.waiting_reason("ag-11223344", why) == "startup"
+    assert pane is None and why == msgdeliver.WHY_ACTION
+    assert msgdeliver.waiting_reason("ag-11223344", why) == "action"
 
     # Antigravity: running background task bar with empty composer -> ready to type.
     active["key"] = "ag_taskbar"
@@ -799,6 +811,10 @@ def test_antigravity_permission_prompt_detection_delivery_waiting_and_listing(tm
     assert msgdeliver._antigravity_modal(perm_screen + "\n● Ran 1 command\n⚠ NOT_FOUND (code 404): Requested entity was not found") is None
     assert msgdeliver._antigravity_modal(perm_screen + "\n⢿  Running command... 2s") is None
     assert msgdeliver._antigravity_modal(perm_screen + "\nHow's the CLI experience so far?\n[1] Good  [0] Skip") is None
+    assert msgdeliver._antigravity_modal(perm_screen + f"\n{rule}\nHow's the CLI experience so far?\n[1] Good  [0] Skip\n{rule}") == (
+        "action",
+        "How's the CLI experience so far?",
+    )
     assert msgdeliver._antigravity_modal(perm_screen + "\nCommand cancelled.") is None
 
     # Delivery check returns WHY_PERMISSION (not WHY_WORKING despite 'esc to cancel') and never types.
@@ -873,6 +889,220 @@ def test_antigravity_permission_prompt_detection_delivery_waiting_and_listing(tm
     listed_err = {r["id"]: r for r in termlib.listing(tmp_path, fresh_links=True, parents={})}
     assert "agent_permission" not in listed_err[sid]
     assert listed_err[sid]["agent_error"] == {"text": "⚠ NOT_FOUND (code 404): Requested entity was not found", "at": 1700000789.0}
+
+
+def test_antigravity_survey_bracket_choice_action_wait_and_negatives(tmp_path, monkeypatch):
+    """Structural bracketed-choice detector (tk_653de388): recognizes the live agy 1.5.27/1.5.28
+    feedback survey and any bracketed [1]..[N]/[0] choice prompt in the input area without
+    Navigate/esc as ('action', title), exposes tab/Agents/message wait reason 'action',
+    never auto-types any key, and rejects scrollback/draft/busy/reference false positives."""
+    rule = "─" * 87
+    narrow_rule = "─" * 44
+    # Live agy 1.5.27/1.5.28 ProactiveFeedbackModel.View snapshot (with ANSI SGR escapes).
+    live_survey = "\n".join([
+        "● Ran 1 command (git status) (ctrl+o to expand)",
+        "● Ready for next step.",
+        "",
+        f"\x1b[2m{rule}\x1b[0m",
+        "\x1b[1mHow's the CLI experience so far? Help us improve:\x1b[0m",
+        "\x1b[36m[1]\x1b[0m Good  \x1b[36m[2]\x1b[0m Fine  \x1b[36m[3]\x1b[0m Bad  \x1b[36m[0]\x1b[0m Skip",
+        f"\x1b[2m{rule}\x1b[0m",
+        "\x1b[2m? for shortcuts                                                 Gemini 4 Carbon · medium\x1b[0m",
+        "",
+    ])
+    wrapped_survey = "\n".join([
+        narrow_rule,
+        "How's the CLI experience so far? Help us",
+        "improve:",
+        "[1] Good  [2] Fine  [3] Bad",
+        "[0] Skip",
+        narrow_rule,
+        "? for shortcuts",
+        "Gemini 4 Carbon · medium",
+    ])
+    single_space_survey = "\n".join([
+        rule,
+        "How's the CLI experience so far? Help us improve:",
+        "[1] Good [2] Fine [3] Bad [0] Skip",
+        rule,
+        "? for shortcuts                                                    Gemini 4 Neon · high",
+    ])
+    survey_with_taskbar = "\n".join([
+        rule,
+        "How's the CLI experience so far? Help us improve:",
+        "[1] Good  [2] Fine  [3] Bad  [0] Skip",
+        rule,
+        "  ● [11:28:55] pytest running",
+        rule,
+        "  Press up to edit queued messages    Gemini 4 · 1 task(s) · /tasks",
+    ])
+    unknown_bracket_prompt = "\n".join([
+        rule,
+        "Choose how to continue this session:",
+        "[1] Retry  [2] Switch model  [0] Cancel",
+        rule,
+        "? for shortcuts                                                    Claude Opus · high",
+    ])
+    ultra_narrow_framed = "\n".join([
+        "──────────────",
+        "Rate CLI:",
+        "[1] Good",
+        "[2] Fine",
+        "[0] Skip",
+        "──────────────",
+        "? for shortcuts",
+    ])
+
+    for name, screen, expected in [
+        ("live_ansi_survey", live_survey, "How's the CLI experience so far? Help us improve:"),
+        ("narrow_wrapped", wrapped_survey, "How's the CLI experience so far? Help us improve:"),
+        ("single_space", single_space_survey, "How's the CLI experience so far? Help us improve:"),
+        ("with_taskbar", survey_with_taskbar, "How's the CLI experience so far? Help us improve:"),
+        ("unknown_bracket_prompt", unknown_bracket_prompt, "Choose how to continue this session:"),
+        ("ultra_narrow_framed", ultra_narrow_framed, "Rate CLI:"),
+    ]:
+        assert msgdeliver._antigravity_modal(screen) == ("action", expected), name
+        assert termlib.startup_question(screen, "antigravity", 5, 0) == "", name
+
+    # Real wrapped StatusLineModel second lines from agy 1.5.28 (capture-pane -pe without -J).
+    status_lines = [
+        "Gemini Flash",
+        "Gemini 4 Carbon",
+        "AI: 150 (/credits to add more)",
+        "AI Credits: 150",
+        "2 subagent(s)",
+        "/agents",
+        "(initializing...)",
+        "MCP: 2 connected",
+        "-- INSERT --",
+        "-- NORMAL --",
+    ]
+    for status_line in status_lines:
+        screen_with_status = "\n".join([
+            rule,
+            "How's the CLI experience so far? Help us improve:",
+            "[1] Good  [2] Fine  [3] Bad  [0] Skip",
+            rule,
+            "? for shortcuts",
+            status_line,
+        ])
+        assert msgdeliver._antigravity_modal(screen_with_status) == (
+            "action",
+            "How's the CLI experience so far? Help us improve:",
+        ), status_line
+        perm_with_status = "\n".join([
+            "Allow calling this tool?",
+            "> 1. Yes, allow tool call",
+            "  2. No, cancel",
+            "  ↑/↓ Navigate",
+            "esc to cancel",
+            status_line,
+        ])
+        assert msgdeliver._antigravity_modal(perm_with_status) == ("permission", "Allow calling this tool?"), status_line
+
+    # Negative cases: scrollback above active composer, multi-line drafts inside composer
+    # (including pasted turn prefixes or short rules), unframed model lists, mismatched rules, busy, prose.
+    multiline_draft_with_turn_prefix = "\n".join([
+        "● Prev.",
+        rule,
+        "> pasted log:",
+        "● Ran 1 command",
+        "How's the CLI experience so far? Help us improve:",
+        "[1] Good  [2] Fine  [3] Bad  [0] Skip",
+        rule,
+        "? for shortcuts   Gemini 4 Carbon · high",
+    ])
+    multiline_draft_with_short_rule = "\n".join([
+        rule,
+        "> pasted note:",
+        "────",
+        "How's the CLI experience so far? Help us improve:",
+        "[1] Good  [2] Fine  [3] Bad  [0] Skip",
+        rule,
+        "? for shortcuts   Gemini 4 Carbon · high",
+    ])
+    negatives = [
+        ("scrollback_above_composer", f"● Quoted survey:\n{rule}\nHow's the CLI experience so far?\n[1] Good  [2] Fine  [3] Bad  [0] Skip\n{rule}\n{rule}\n> \n{rule}\n? for shortcuts"),
+        ("multiline_draft_in_composer", f"{rule}\n> Compare options:\n[1] Good  [2] Fine  [3] Bad  [0] Skip\n{rule}\n? for shortcuts"),
+        ("multiline_draft_with_turn_prefix", multiline_draft_with_turn_prefix),
+        ("multiline_draft_with_short_rule", multiline_draft_with_short_rule),
+        ("single_line_draft_in_composer", f"{rule}\n> [1] Good  [2] Fine  [3] Bad  [0] Skip\n{rule}\n? for shortcuts"),
+        ("busy_spinner_below", f"{rule}\nHow's the CLI experience so far?\n[1] Good  [2] Fine  [3] Bad  [0] Skip\n{rule}\n⢿  Running command... 2s"),
+        ("esc_to_cancel_below", f"{rule}\nHow's the CLI experience so far?\n[1] Good  [2] Fine  [3] Bad  [0] Skip\n{rule}\nesc to cancel · Gemini 4 · high"),
+        ("text_after_options", f"{rule}\nHow's the CLI experience so far?\n[1] Good  [0] Skip\n{rule}\nThank you for your feedback!"),
+        ("unframed_inline_refs", "● References:\n[1] Smith 2024  [2] Jones 2025"),
+        ("unframed_inline_modes", "● Modes:\n[1] Read only  [2] Read write  [3] Dry run"),
+        ("unframed_vertical_refs", "● References:\n[1] First paper\n[2] Second paper"),
+        ("mismatched_rule_widths", f"{'─' * 20}\nRate:\n[1] Good  [2] Fine\n{rule}\n? for shortcuts"),
+        ("url_refs", f"{rule}\n[1] https://example.invalid/a  [2] https://example.invalid/b\n{rule}"),
+        ("single_option", f"{rule}\nOnly one:\n[1] Continue\n{rule}\n? for shortcuts"),
+        ("non_sequential_digits", f"{rule}\nSkip numbers:\n[2] Two  [4] Four\n{rule}\n? for shortcuts"),
+        ("prose_mention", f"{rule}\nSee [1] Good and [2] Fine in docs\n{rule}\n? for shortcuts"),
+    ]
+    for name, screen in negatives:
+        assert msgdeliver._antigravity_modal(screen) is None, name
+
+    # End-to-end delivery, message ledger, and termlib.listing on live_survey:
+    # _try_delivery must NOT short-circuit to WHY_STARTUP; must record wait_reason='action' and type nothing.
+    sid = "t11223399"
+    agent = "ag-11223399"
+    typed: list[tuple] = []
+    termlib.put(tmp_path, {"id": sid, "backend": "tmux", "project": "alpha", "label": "AG-Survey", "agent_id": agent, "created": "1"})
+    monkeypatch.setattr(termlib, "tmux_path", lambda: "tmux")
+    monkeypatch.setattr(termlib, "tmux", lambda *args, **kwargs: typed.append(args) or subprocess.CompletedProcess(args, 0, "", ""))
+    monkeypatch.setattr(termlib, "_link_cache", (None, 0.0, {}))
+    monkeypatch.setattr(termlib, "_link_recent_cache", (None, 0.0, {}))
+    monkeypatch.setattr(termlib, "_link_meta_cache", (None, {}))
+    monkeypatch.setattr(termlib, "_STARTUP_ANSWERS", {})
+    monkeypatch.setattr(termlib, "_PANE_ERRORS", {})
+    monkeypatch.setattr(termlib, "_PANE_PERMISSIONS", {})
+    monkeypatch.setattr(termlib, "tmux_panes", lambda _r: {sid: {"fg": "agy", "activity": 1700000600.0, "dead": False, "pid": "401"}})
+    monkeypatch.setattr(termlib, "_read_startup_screens", lambda _r, _sids: {sid: ("5", "0", live_survey)})
+    monkeypatch.setattr(termlib, "tmux_read", lambda _r, *args: subprocess.CompletedProcess(args, 0, live_survey, ""))
+    monkeypatch.setattr(msgdeliver, "occupant_why", lambda *_a: "")
+    monkeypatch.setattr(msgdeliver, "_clients_owned", lambda *_a: True)
+    monkeypatch.setattr(msgdeliver, "chat_meta", lambda _r, _a: {"tool": "antigravity", "terminal": sid})
+    monkeypatch.setattr(msgdeliver, "_pane", lambda _r, _s: {
+        "id": "%2", "session": "$2", "pid": "401", "fg": "agy", "dead": "0",
+        "active": "1", "window_active": "1", "linked": "0", "sync": "0",
+        "input_off": "0", "in_mode": "0", "cursor_x": "0", "cursor_y": "5",
+        "width": "87", "attached": "0", "clients": "",
+    })
+
+    msg = msgledger.add(tmp_path, project="alpha", from_agent="cc-00000001", to_agent=agent, text="wake up")
+    ok, why = msgdeliver._try_delivery(tmp_path, msg["id"])
+    assert not ok and why == msgdeliver.WHY_ACTION
+    assert msgdeliver.waiting_reason(agent, why) == "action"
+    assert typed == []
+
+    msgdeliver.track_waiting(tmp_path, {msg["id"]: "action"})
+    waiting = msgledger.waiting_messages(tmp_path)
+    row_wait = next(w for w in waiting if w["id"] == msg["id"])
+    assert row_wait["reason"] == "action"
+    assert "action in agy" in msgledger.wait_notice(row_wait)
+
+    listed = {r["id"]: r for r in termlib.listing(tmp_path, fresh_links=True, parents={})}
+    assert listed[sid]["state"] == "waiting"
+    assert "startup_question" not in listed[sid]
+    assert listed[sid]["agent_permission"] == {
+        "text": "How's the CLI experience so far? Help us improve:",
+        "at": 1700000600.0,
+        "kind": "action",
+    }
+
+    # Multi-line draft pasting survey text + turn prefix inside active composer stays WHY_INPUT (never WHY_ACTION)
+    # and succeeds on draft_probe=True.
+    monkeypatch.setattr(termlib, "tmux_read", lambda _r, *args: subprocess.CompletedProcess(args, 0, multiline_draft_with_turn_prefix, ""))
+    monkeypatch.setattr(msgdeliver, "_pane", lambda _r, _s: {
+        "id": "%2", "session": "$2", "pid": "401", "fg": "agy", "dead": "0",
+        "active": "1", "window_active": "1", "linked": "0", "sync": "0",
+        "input_off": "0", "in_mode": "0", "cursor_x": "14", "cursor_y": "2",
+        "width": "87", "attached": "0", "clients": "",
+    })
+    _, draft_pane, draft_why = msgdeliver._check(tmp_path, agent)
+    assert draft_pane is None and draft_why == msgdeliver.WHY_INPUT
+    _, probe_pane, probe_why = msgdeliver._check(tmp_path, agent, draft_probe=True)
+    assert probe_pane is not None and probe_why == ""
 
 
 @pytest.mark.skipif(not hasattr(os, "getuid"), reason="no tmux on Windows (the draft editor prepares its Unix socket directory)")

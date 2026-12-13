@@ -387,16 +387,16 @@ describe('the «Agents» page: resume several at once', () => {
     expect(permEl.getAttribute('title')).toBe(cmd)
   })
 
-  it('shows waiting-for-action label for unknown agy modal on the agent row (tk_91e72c49)', async () => {
-    const at = Math.floor(new Date(2026, 11, 10, 14, 34, 0).getTime() / 1000)
-    const title = 'Select migration strategy:'
+  it('shows waiting-for-action label for unknown agy modal and feedback survey on the agent row (tk_91e72c49, tk_653de388)', async () => {
+    const at = Math.floor(new Date(2026, 11, 11, 2, 46, 0).getTime() / 1000)
+    const title = "How's the CLI experience so far? Help us improve:"
     const liveOf = (id: string) => id === 'cc-steady'
-      ? { sid: 't55667788', title: 'modal', asleep: false, permission: { text: title, at, kind: 'action' as const } }
+      ? { sid: 't55667788', title: 'survey', asleep: false, permission: { text: title, at, kind: 'action' as const } }
       : null
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(<QueryClientProvider client={qc}><AgentsPage project="harbor" now={NOW * 1000} liveOf={liveOf} onGo={vi.fn()} onWake={vi.fn()} onResume={vi.fn()} /></QueryClientProvider>)
     await rowsLoaded()
-    const actEl = await screen.findByText(`waiting for action in agy, since 14:34 · ${title}`)
+    const actEl = await screen.findByText(`waiting for action in agy, since 02:46 · ${title}`)
     expect(actEl.getAttribute('title')).toBe(title)
   })
 })

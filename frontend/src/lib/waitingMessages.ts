@@ -7,6 +7,7 @@ const WAITING_POLL_MS = 5_000
 const reasons = {
   startup: [() => t('The agent is waiting for an answer to its startup question.'), () => t('Answer the question in the recipient’s terminal.')],
   permission: [() => t('The agent is waiting for operator permission.'), () => t('Approve or cancel the request in the recipient’s terminal.')],
+  action: [() => t('The agent is waiting for action in agy.'), () => t('Answer or close the prompt in the recipient’s terminal.')],
   draft: [() => t('The input line is not empty.'), () => t('Send or clear the draft.')],
   copy: [() => t('The terminal is in copy mode.'), () => t('Exit copy mode.')],
   busy: [() => t('Terminal input is busy.'), () => t('Let input settle, or open the recipient’s inbox.')],

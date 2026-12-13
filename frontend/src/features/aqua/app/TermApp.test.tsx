@@ -1744,4 +1744,26 @@ describe('Antigravity error and survey banners (tk_653de388)', () => {
     expect(screen.getByText(title)).toBeTruthy()
     expect(posts.filter(([path]) => path.endsWith('/type'))).toEqual([])
   })
+
+  it('shows waiting-for-action tab status, banner, and message wait reason for agy feedback survey without typing', async () => {
+    const at = Math.floor(new Date(2026, 11, 11, 2, 46, 0).getTime() / 1000)
+    const title = "How's the CLI experience so far? Help us improve:"
+    const tab = row({
+      label: 'ag-survey', agent_id: 'ag-11223399', state: 'waiting', program: 'agy',
+      agent_permission: { text: title, at, kind: 'action' },
+    })
+    world = {
+      sessions: [tab],
+      waitingMessages: [
+        { id: 'msg_11112222', from_agent: 'cc-00000001', to_agent: 'ag-11223399', sent_at: '2026-12-11T02:46:00', reason: 'action', age_seconds: 120 },
+      ],
+    }
+    page()
+    const tabBtn = await screen.findByRole('tab', { name: /ag-survey.*waiting for action in agy, since 02:46/ })
+    expect(tabBtn.getAttribute('title')).toContain(title)
+    expect(await screen.findByText('waiting for action in agy, since 02:46')).toBeTruthy()
+    expect(screen.getByText(title)).toBeTruthy()
+    expect(await screen.findByLabelText(/The agent is waiting for action in agy\./)).toBeTruthy()
+    expect(posts.filter(([path]) => path.endsWith('/type'))).toEqual([])
+  })
 })

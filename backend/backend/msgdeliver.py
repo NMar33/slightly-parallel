@@ -83,14 +83,28 @@ _AGY_ERROR_RE = re.compile(r"⚠\s+.*?\(code\s+[45]\d{2}\)", re.IGNORECASE)
 _AGY_ERROR_TAIL_LINES = 5
 _AGY_ERROR_MAX_CHARS = 240
 _AGY_MODAL_OPT_RE = re.compile(r"^(>)?\s*([1-9])\.\s+(\S.*)$")
+_AGY_BRACKET_OPT_START_RE = re.compile(r"^\[\d\]\s+\S")
+_AGY_BRACKET_OPT_RE = re.compile(r"(?:^|\s)\[(\d)\]\s+")
+_AGY_BRACKET_MAX_LINES = 4
+_AGY_BRACKET_MAX_HEADING_LINES = 8
+_AGY_BRACKET_MIN_RULE_WIDTH = 10
+_AGY_BRACKET_MAX_WORDS = 6
+_AGY_BRACKET_MAX_LABEL_CHARS = 60
 _AGY_PERM_COLON_HEADER_RE = re.compile(
     r"^(?:requesting permission for|requested permission(?:\s*\([^)]*\))?):(.*)$",
     re.IGNORECASE,
 )
 _AGY_MODEL_STATUS_RE = re.compile(
-    r"^(?:(?:claude|gemini|gpt)\b.*·|.*·\s*(?:low|medium|high|minimal|max|auto|default|plan|accept-edits))\s*$",
+    r"^(?:(?:claude|gemini|gpt)\b.*·|"
+    r"(?:claude|gemini|gpt)(?:\s+[A-Za-z0-9.()/-]+){1,4}|"
+    r".*·\s*(?:low|medium|high|minimal|max|auto|default|plan|accept-edits))\s*$",
     re.IGNORECASE,
 )
+_AGY_VIM_MODE_RE = re.compile(
+    r"^--\s*(?:insert|normal|visual|v-line|v-block|replace)\s*--$",
+    re.IGNORECASE,
+)
+_AGY_AI_CREDITS_RE = re.compile(r"^ai(?:\s+credits)?:\s*\d+", re.IGNORECASE)
 _AGY_TURN_PREFIXES = ("● ", "○ ", "▸ ", "❯ ", "⚠ ")
 _CODEX_PROMPT = "›"
 _CODEX_COLOR = re.compile(
@@ -221,10 +235,141 @@ def _antigravity_busy(display: str) -> bool:
     return False
 
 
-def _antigravity_survey(display: str) -> bool:
-    """True when Antigravity CLI replaced its composer with the feedback survey."""
-    low = "\n".join(_text(_cells(line)) for line in display.split("\n")).lower()
-    return "how's the cli experience so far?" in low and "[0] skip" in low
+def _agy_is_rule(line: str) -> bool:
+    return len(line) >= 3 and all(ch == _RULE for ch in line)
+
+
+def _agy_bracket_options(line: str) -> list[tuple[int, str]] | None:
+    """Parse one stripped row of bracketed single-digit choices like
+    ``[1] Good  [2] Fine  [3] Bad  [0] Skip``; None if not a pure choice row."""
+    if not line or line.startswith(_AGY_TURN_PREFIXES) or _agy_is_rule(line):
+        return None
+    if not _AGY_BRACKET_OPT_START_RE.match(line):
+        return None
+    matches = list(_AGY_BRACKET_OPT_RE.finditer(line))
+    if not matches:
+        return None
+    items: list[tuple[int, str]] = []
+    for idx, m in enumerate(matches):
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(line)
+        label = line[m.end():end].strip()
+        low_label = label.lower()
+        if (not label or len(label) > _AGY_BRACKET_MAX_LABEL_CHARS
+                or len(label.split()) > _AGY_BRACKET_MAX_WORDS
+                or "http://" in low_label or "https://" in low_label):
+            return None
+        items.append((int(m.group(1)), label))
+    return items
+
+
+def _agy_status_line_ok(ln: str) -> bool:
+    """True for known Antigravity CLI bottom status/hint lines (including wrapped
+    unjoined StatusLineModel rows captured without tmux -J)."""
+    low = ln.lower()
+    return (
+        "? for shortcuts" in low
+        or bool(_AGY_MODEL_STATUS_RE.match(ln))
+        or bool(_AGY_VIM_MODE_RE.match(ln))
+        or bool(_AGY_AI_CREDITS_RE.match(ln))
+        or low.startswith("mcp:")
+        or "(initializing" in low
+        or any(tok in low for tok in ("/tasks", "task(s)", "press up", "subagent(s)", "/agents", "/credits"))
+    )
+
+
+def _agy_bracket_tail_ok(tail: list[str]) -> int | None:
+    """Validate lines below a bracketed-choice block: must start with a horizontal
+    bottom border rule (>= _AGY_BRACKET_MIN_RULE_WIDTH) followed only by rules,
+    background task bar rows, and idle agy status lines (no Navigate/esc, composer,
+    spinner, error, or chat). Returns the bottom rule width, else None."""
+    width: int | None = None
+    for ln in tail:
+        if not ln:
+            continue
+        if width is None:
+            if len(ln) >= _AGY_BRACKET_MIN_RULE_WIDTH and all(ch == _RULE for ch in ln):
+                width = len(ln)
+                continue
+            return None
+        if _agy_is_rule(ln) or _AGY_TASK_LINE_RE.match(ln):
+            continue
+        if _BRAILLE_SPINNER_RE.match(ln) or _AGY_ERROR_RE.search(ln):
+            return None
+        if ln.startswith(_ANTIGRAVITY_PROMPT) or ln.startswith(_AGY_TURN_PREFIXES):
+            return None
+        low = ln.lower()
+        if "esc to cancel" in low or ("↑/↓" in low and "navigate" in low):
+            return None
+        if _agy_status_line_ok(ln):
+            continue
+        return None
+    return width
+
+
+def _agy_is_chrome_boundary(line: str) -> bool:
+    """True for lines that cannot be part of a bracketed-choice prompt heading."""
+    if not line or line.startswith(_AGY_TURN_PREFIXES) or _BRAILLE_SPINNER_RE.match(line):
+        return True
+    low = line.lower()
+    return ("esc to cancel" in low or "? for shortcuts" in low
+            or ("↑/↓" in low and "navigate" in low)
+            or bool(_AGY_MODEL_STATUS_RE.match(line)))
+
+
+def _agy_bracket_choice_block(plain: list[str]) -> tuple[int, int, int] | None:
+    """Find the bottom-most active bracketed-choice card (``top_rule`` / prompt /
+    ``[1] ... [2] ... [0] ...`` / matching-width ``bottom_rule``) in the input area,
+    without Navigate/esc and without an active composer. Returns
+    ``(top_rule_idx, start_idx, end_idx)``."""
+    opt_rows = [(i, opts) for i, ln in enumerate(plain) if (opts := _agy_bracket_options(ln)) is not None]
+    if not opt_rows:
+        return None
+    end_idx, _ = opt_rows[-1]
+    width = _agy_bracket_tail_ok(plain[end_idx + 1:])
+    if width is None:
+        return None
+    start_idx = end_idx
+    collected: list[list[tuple[int, str]]] = [opt_rows[-1][1]]
+    pos = len(opt_rows) - 2
+    while pos >= 0 and len(collected) < _AGY_BRACKET_MAX_LINES and opt_rows[pos][0] == start_idx - 1:
+        start_idx = opt_rows[pos][0]
+        collected.append(opt_rows[pos][1])
+        pos -= 1
+    collected.reverse()
+    digits = [d for row in collected for d, _ in row]
+    if len(digits) < 2 or len(digits) != len(set(digits)):
+        return None
+    nonzero = sorted(d for d in digits if d != 0)
+    if nonzero != list(range(1, len(nonzero) + 1)):
+        return None
+    # ProactiveFeedbackModel.View renders inside matching-width top/bottom rules,
+    # with only the prompt heading (no turn output, chrome, or '>' composer) inside.
+    top_rule_idx: int | None = None
+    limit = max(0, start_idx - _AGY_BRACKET_MAX_HEADING_LINES - 1)
+    for idx in range(start_idx - 1, limit - 1, -1):
+        prev = plain[idx]
+        if len(prev) == width and all(ch == _RULE for ch in prev):
+            top_rule_idx = idx
+            break
+        if prev.startswith(_ANTIGRAVITY_PROMPT):
+            return None
+        if prev and _agy_is_chrome_boundary(prev):
+            return None
+    if top_rule_idx is None:
+        return None
+    return top_rule_idx, start_idx, end_idx
+
+
+def _agy_bracket_choice_modal(plain: list[str]) -> tuple[str, str] | None:
+    """Detect an active bracketed-choice agy card (such as the feedback survey)
+    as ``('action', title)``."""
+    block = _agy_bracket_choice_block(plain)
+    if block is None:
+        return None
+    top_rule_idx, start_idx, end_idx = block
+    prompt_lines = [ln for ln in plain[top_rule_idx + 1:start_idx] if ln and not _agy_is_rule(ln)]
+    title = " ".join(prompt_lines) if prompt_lines else " ".join(plain[start_idx:end_idx + 1])
+    return "action", title[:_AGY_ERROR_MAX_CHARS]
 
 
 def _agy_modal_tail_ok(tail: list[str]) -> bool:
@@ -239,11 +384,11 @@ def _agy_modal_tail_ok(tail: list[str]) -> bool:
             return False
         if ln.startswith(_AGY_TURN_PREFIXES) and not _AGY_TASK_LINE_RE.match(ln):
             return False
-        if i > 0 and ln.startswith(_ANTIGRAVITY_PROMPT) and len(tail[i - 1]) >= 3 and all(ch == _RULE for ch in tail[i - 1]):
+        if i > 0 and ln.startswith(_ANTIGRAVITY_PROMPT) and _agy_is_rule(tail[i - 1]):
+            return False
+        if _agy_bracket_options(ln) is not None:
             return False
         low = ln.lower()
-        if "how's the cli experience so far?" in low or "[0] skip" in low:
-            return False
         if "esc to cancel" in low:
             esc_idx = i
     if esc_idx is None:
@@ -254,10 +399,7 @@ def _agy_modal_tail_ok(tail: list[str]) -> bool:
     for ln in tail[esc_idx + 1:]:
         if not ln:
             continue
-        if _AGY_TASK_LINE_RE.match(ln) or (len(ln) >= 3 and all(ch == _RULE for ch in ln)):
-            continue
-        low = ln.lower()
-        if _AGY_MODEL_STATUS_RE.match(ln) or any(tok in low for tok in ("/tasks", "task(s)", "press up")):
+        if _AGY_TASK_LINE_RE.match(ln) or _agy_is_rule(ln) or _agy_status_line_ok(ln):
             continue
         return False
     return True
@@ -307,14 +449,17 @@ def _agy_modal_option_block(plain: list[str]) -> list[tuple[int, int, bool, str]
 
 
 def _antigravity_modal(display: str) -> tuple[str, str] | None:
-    """Detect an active Antigravity CLI modal by structure (numbered 1..N choice list
-    with '>' cursor, '↑/↓ Navigate' and 'esc to cancel' below, no active composer or
-    subsequent turn output). Returns ``(kind, title)`` where ``kind`` is ``'permission'``
-    for Yes/No confirmation prompts and ``'action'`` for any other/unknown agy modal."""
+    """Detect an active Antigravity CLI modal by structure: either a numbered 1..N
+    choice list with '>' cursor + '↑/↓ Navigate' + 'esc to cancel' below, or a
+    bracketed numbered choice row (``[1] … [2] … [0] …``) in the input area without
+    Navigate/esc. Returns ``(kind, title)`` where ``kind`` is ``'permission'`` for
+    Yes/No confirmation prompts and ``'action'`` for any other/unknown agy modal."""
     plain = [_text(_cells(line)).strip() for line in display.split("\n")]
     items = _agy_modal_option_block(plain)
     if items is None:
-        return None
+        if _input_state(display, "antigravity") is not None:
+            return None
+        return _agy_bracket_choice_modal(plain)
     first_idx = items[0][0]
     is_yes_no = bool(
         re.match(r"^yes\b", items[0][3], re.IGNORECASE)
@@ -368,14 +513,15 @@ def _antigravity_error(display: str) -> str:
         return ""
     plain = [_text(_cells(line)).strip() for line in display.split("\n")]
     cutoff = len(plain)
-    for idx in range(len(plain) - 1, -1, -1):
-        line = plain[idx]
-        if "how's the cli experience so far?" in line.lower():
-            cutoff = idx
-            break
-        if line.startswith(_ANTIGRAVITY_PROMPT) and idx > 0 and plain[idx - 1].startswith(_RULE * 3):
-            cutoff = idx - 1
-            break
+    bracket = _agy_bracket_choice_block(plain) if _input_state(display, "antigravity") is None else None
+    if bracket is not None:
+        cutoff = bracket[0]
+    else:
+        for idx in range(len(plain) - 1, -1, -1):
+            line = plain[idx]
+            if line.startswith(_ANTIGRAVITY_PROMPT) and idx > 0 and _agy_is_rule(plain[idx - 1]):
+                cutoff = idx - 1
+                break
     above = [line for line in plain[:cutoff] if line]
     if not above:
         return ""
@@ -929,6 +1075,7 @@ WHY_BUSY = "terminal input is busy"
 WHY_UNREADABLE_INPUT = "the input line cannot be read"
 WHY_STARTUP = "the agent is waiting for an answer to its startup question"
 WHY_PERMISSION = "the agent is waiting for operator permission"
+WHY_ACTION = "the agent is waiting for action in agy"
 WHY_COPY_MODE = "the terminal is in copy mode"
 WHY_FOREIGN = "terminal input is not controlled by Slightly Parallel"
 WHY_NO_TERMINAL = "the chat has no live terminal in Slightly Parallel"
@@ -993,14 +1140,14 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
     screen = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"])
     display = screen.stdout or ""
     if tool == "antigravity":
-        # Check permission prompt before busy: live agy shows "esc to cancel" in the
-        # footer of the permission prompt too.
-        if _antigravity_permission(display):
-            return sid, None, WHY_PERMISSION
+        # Check active modals before busy: live agy shows "esc to cancel" in the
+        # footer of permission/choice modals too, while bracketed-choice prompts
+        # (such as the feedback survey) have no Navigate/esc footer.
+        modal = _antigravity_modal(display)
+        if modal is not None:
+            return sid, None, WHY_PERMISSION if modal[0] == "permission" else WHY_ACTION
         if _antigravity_busy(display):
             return sid, None, WHY_WORKING
-        if _antigravity_survey(display):
-            return sid, None, WHY_STARTUP
     elif tool == "opencode":
         if meta.get("pending_turn") is not None or _opencode_busy(display):
             return sid, None, WHY_WORKING
@@ -1715,6 +1862,8 @@ def waiting_reason(agent: str, why: str) -> str:
         return "startup"
     if why == WHY_PERMISSION:
         return "permission"
+    if why == WHY_ACTION:
+        return "action"
     if why == WHY_UNREADABLE_INPUT:
         return "unreadable"
     if why == WHY_COPY_MODE:
@@ -1751,7 +1900,7 @@ _NO_BACKOFF = ("draft", "copy")
 #: minute). The pause between tries doubles from the first to the longest:
 #: 3, 6, 12, 12 … seconds. A message goes in at most that long after the
 #: menu closes, which a person at the terminal does not notice.
-_GROWING = ("unreadable", "permission")
+_GROWING = ("unreadable", "permission", "action")
 UNREADABLE_FIRST_PAUSE_S = 3.0
 UNREADABLE_MAX_PAUSE_S = 12.0
 

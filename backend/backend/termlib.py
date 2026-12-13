@@ -1085,8 +1085,6 @@ _STARTUP_REASONS = {
 def startup_question(screen: str, tool: str, row: int, column: int) -> str:
     from . import msgdeliver
 
-    if tool == "antigravity" and msgdeliver._antigravity_survey(screen):
-        return "survey"
     if msgdeliver.input_empty(screen, tool, cursor_row=row, cursor_column=column):
         return ""
     rows = [msgdeliver._text(msgdeliver._cells(line)) for line in screen.split("\n")]
