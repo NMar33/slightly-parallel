@@ -229,11 +229,42 @@ export function clock(ts: number, withDay = false): string {
   return same ? t('today {time}', { time: hm }) : `${dayMonth(d)} ${hm}`
 }
 
+/** Translate server-recorded monitor signal titles (sysmon_detect.py / sysmon.py). */
+export function eventTitle(e: Pick<MonitorEvent, 'title'> & { key?: string }): string {
+  const key = e.key ?? ''
+  const title = e.title ?? ''
+  if (key === 'cpu.high' || title === 'CPU busy') return t('CPU busy')
+  if (key === 'mem.high' || title === 'Memory almost full') return t('Memory almost full')
+  if (key === 'swap.growing' || title === 'Swapping to disk') return t('Swapping to disk')
+  if (key === 'temp.high' || title === 'Running hot') return t('Running hot')
+  if (key === 'battery.low' || title === 'Battery low') return t('Battery low')
+  if (key === 'net.slow' || title === 'Slow connection') return t('Slow connection')
+  if (key === 'net.down' || title === 'No connection') return t('No connection')
+  if (key === 'system.boot' || title === 'Computer restarted') return t('Computer restarted')
+  if (key === 'monitor.gap' || title === 'No readings') return t('No readings')
+  if (key === 'unusual.cpu' || title === 'Unusual CPU') return t('Unusual CPU')
+  if (key === 'unusual.net_rx' || title === 'Unusual download') return t('Unusual download')
+  if (key === 'unusual.net_tx' || title === 'Unusual upload') return t('Unusual upload')
+  if (key === 'unusual.disk_read' || title === 'Unusual disk reads') return t('Unusual disk reads')
+  if (key === 'unusual.disk_write' || title === 'Unusual disk writes') return t('Unusual disk writes')
+  const lowMatch = key.startsWith('disk.low:') ? key.slice('disk.low:'.length) : /^Disk (.+) almost full$/.exec(title)?.[1]
+  if (lowMatch) return t('Disk {mount} almost full', { mount: lowMatch })
+  const fillMatch = key.startsWith('disk.filling:') ? key.slice('disk.filling:'.length) : /^Disk (.+) filling up$/.exec(title)?.[1]
+  if (fillMatch) return t('Disk {mount} filling up', { mount: fillMatch })
+  if (key.startsWith('leak:') || title.startsWith('Possible memory leak: ')) {
+    const label = title.startsWith('Possible memory leak: ')
+      ? title.slice('Possible memory leak: '.length)
+      : key.slice('leak:'.length).split(':')[0] || key.slice('leak:'.length)
+    return t('Possible memory leak: {label}', { label })
+  }
+  return title
+}
+
 /** The worst thing going on now, as the health word the page leads with. */
 export function health(now: MonitorNow | undefined): { word: string; tone: Severity | 'ok' | 'off' } {
   if (!now) return { word: t('Reading…'), tone: 'info' }
   if (!now.enabled) return { word: t('Monitor off'), tone: 'off' }
   const worst = now.open.find((e) => e.severity === 'critical') ?? now.open.find((e) => e.severity === 'warning')
-  if (worst) return { word: worst.title, tone: worst.severity }
+  if (worst) return { word: eventTitle(worst), tone: worst.severity }
   return { word: t('All normal'), tone: 'ok' }
 }

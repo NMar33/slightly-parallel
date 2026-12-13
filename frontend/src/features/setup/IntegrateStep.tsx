@@ -63,7 +63,7 @@ function useIntegrate() {
   const [form, setForm] = useState<IntegrateForm>({
     code: '', dir: '', notes: '',
     // Every tool ticked: a stray file is cheaper than a lost chat. Unticking is the user's call.
-    writeAgents: true, writeBridge: true, writeHooks: true, writeOpencode: true, writeCodex: true, writeCursor: true, writeAntigravity: false, disableAntigravitySurvey: false,
+    writeAgents: true, writeBridge: true, writeHooks: true, writeOpencode: true, writeCodex: true, writeCursor: true, writeAntigravity: true, disableAntigravitySurvey: false,
     // Clear by default: the operator's computer, the operator's call.
     autostart: false, shortcut: false,
   })

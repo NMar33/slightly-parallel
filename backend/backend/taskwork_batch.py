@@ -5,7 +5,7 @@ from pathlib import Path
 from . import donelib, gitwork, nowlib, sessions, taskwork
 from .csvio import as_int
 from .entitylib import project_codes
-from .file_entries import project_repo
+from .file_entries import project_path
 
 
 class BoardWork:
@@ -14,6 +14,7 @@ class BoardWork:
         self.sessions = sessions_by_id
         self.session_order = {sid: i for i, sid in enumerate(sessions_by_id)}
         self.links = taskwork.commit_links(store)
+        self._linked_tasks = {tid for tids in self.links.values() for tid in tids}
         self.tasks = {row["id"]: row for row in tasks}
         self.events = events
         self.bounds = defaultdict(list)
@@ -59,8 +60,42 @@ class BoardWork:
         self._repo_commits = {}
         self._fallback = {}
         self._logs = {}
+        self._signed_tasks = {}
+        self._task_keys = {}
         self._claims = {}
         self._competitors = {}
+        self._failed_chats = set()
+        self._failed_sessions = set()
+        self._failed_tasks = set()
+
+    def chat_repo(self, chat: Path) -> Path | None:
+        repo, confirmed = gitwork.chat_repository(chat)
+        if not confirmed:
+            self._failed_chats.add(chat)
+        return repo
+
+    def project_repo(self, code: str) -> tuple[Path | None, bool]:
+        if code not in self._project_repos:
+            self._project_repos[code] = gitwork.dir_repository(project_path(self.store, code))
+        return self._project_repos[code]
+
+    def has_repo_commits(self, tid: str) -> bool:
+        """Read project/mention repos for ``tid`` and report whether signed or linked commits exist."""
+        log = self.repo_log(tid)
+        if tid in self._failed_tasks:
+            return False
+        key = self._task_keys.get(tid)
+        if key is not None and tid in self._signed_tasks.get(key, ()):
+            return True
+        if tid in self._linked_tasks:
+            return any(c.sha[:7] in self.links and tid in self.links[c.sha[:7]] for c in log)
+        return False
+
+    def mark_incomplete(self, tid: str) -> None:
+        self._failed_tasks.add(tid)
+
+    def git_incomplete(self, tid: str) -> bool:
+        return tid in self._failed_tasks
 
     def with_done(self, tid, spans):
         for agent, lo, hi in self.done[tid]:
@@ -80,8 +115,10 @@ class BoardWork:
     def session_work(self, sid, chat):
         if sid not in self._session_work:
             row = self.sessions[sid]
-            repo = gitwork.repo_for_chat(chat)
+            repo = self.chat_repo(chat)
             history = self.commits(repo) if repo is not None else []
+            if chat in self._failed_chats or (repo is not None and repo not in self._repo_commits):
+                self._failed_sessions.add(sid)
             work, _ = gitwork.session_work(chat, row["created_date"] or "", row["end_time"] or "",
                                            row["turns"], history=history)
             self._session_work[sid] = [{"commits": w["commits"]} if w and w.get("commits") else None for w in work]
@@ -93,13 +130,16 @@ class BoardWork:
         codes.extend(e["old_value"] for e in self.events.get(tid, ()) if e["field"] == "project")
         repos = []
         for code in dict.fromkeys(c for c in codes if c):
-            if code not in self._project_repos:
-                self._project_repos[code] = project_repo(self.store, code)
-            repos.append(self._project_repos[code])
+            repo, confirmed = self.project_repo(code)
+            if not confirmed:
+                self._failed_tasks.add(tid)
+            repos.append(repo)
         for agent in sorted(self.mention_agents[tid]):
             chat = sessions.chat_path(self.store, agent)
             if chat:
-                repos.append(gitwork.repo_for_chat(chat))
+                repos.append(self.chat_repo(chat))
+                if chat in self._failed_chats:
+                    self._failed_tasks.add(tid)
         key = tuple(dict.fromkeys(r for r in repos if r))
         if key not in self._logs:
             merged = {}
@@ -108,8 +148,11 @@ class BoardWork:
                     merged.setdefault(commit.sha, commit)
             log = sorted(merged.values(), key=lambda c: c.at, reverse=True)
             if any(repo not in self._repo_commits for repo in key):
+                self._failed_tasks.add(tid)
                 return log
             self._logs[key] = log
+            self._signed_tasks[key] = {task_id for commit in log for task_id in commit.tasks}
+        self._task_keys[tid] = key
         return self._logs[key]
 
     def commits(self, repo: Path) -> list[gitwork.Commit]:
@@ -121,6 +164,7 @@ class BoardWork:
             try:
                 history = gitwork.commits(repo, snapshot=self._repo_commits, retry_once=True)
             except Exception:  # noqa: BLE001 — the statistics can still show non-Git work
+                gitwork.mark_history_incomplete()
                 history = []
             if repo in self._repo_commits:
                 return history
@@ -144,7 +188,7 @@ class BoardWork:
                 except (OSError, RuntimeError):
                     continue
                 chat = Path(filename)
-                if matches and gitwork.repo_for_chat(chat) == repo:
+                if matches and self.chat_repo(chat) == repo:
                     for path, claims in self.claims(chat, repo).items():
                         paths[path].extend(claims)
             self._competitors[repo] = paths

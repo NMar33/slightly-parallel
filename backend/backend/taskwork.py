@@ -170,7 +170,7 @@ def task_work(store: ViewStore, task_id: str, batch=None) -> dict[str, Any]:
     else:
         spans, session_rows = batch.work_sessions(task_id), batch.sessions
 
-    for commit in _stretch_rows(store, spans, session_rows, owned_turns, others, batch):
+    for commit in _stretch_rows(store, spans, session_rows, owned_turns, others, batch, task_id):
         take(commit, "chat")
     attributable, unattributed = _dirty_paths(store, owned_turns, batch)
     for (_repo, path), item in attributable.items():
@@ -179,7 +179,7 @@ def task_work(store: ViewStore, task_id: str, batch=None) -> dict[str, Any]:
     return _aggregate(listed, per_path, unattributed, len(spans))
 
 
-def _stretch_rows(store, spans, session_rows, owned_turns, others, batch):
+def _stretch_rows(store, spans, session_rows, owned_turns, others, batch, task_id=""):
     """Collect owned turns and yield their commits in session order."""
     for sid, ranges in spans.items():
         row = session_rows.get(sid) or store.query_one("SELECT * FROM sessions WHERE id = ?", (sid,))
@@ -192,7 +192,9 @@ def _stretch_rows(store, spans, session_rows, owned_turns, others, batch):
         chat = sessions.chat_path(store, str(row.get("agent_id") or ""))
         if chat is None or not turns:
             continue
-        repo = gitwork.repo_for_chat(chat)
+        repo = gitwork.repo_for_chat(chat) if batch is None else batch.chat_repo(chat)
+        if batch is not None and chat in batch._failed_chats:
+            batch.mark_incomplete(task_id)
         if repo is None:
             continue
         owned = owned_turns.setdefault(repo, set())
@@ -206,7 +208,11 @@ def _stretch_rows(store, spans, session_rows, owned_turns, others, batch):
                                                str(row.get("end_time") or ""), turns)
             else:
                 work = batch.session_work(sid, chat)
+                if sid in batch._failed_sessions:
+                    batch.mark_incomplete(task_id)
         except Exception:  # noqa: BLE001 — git is best effort; evidence stands without it
+            if batch is not None:
+                batch.mark_incomplete(task_id)
             continue
         for turn, done in zip(turns, work):
             n = as_int(turn.get("n"))

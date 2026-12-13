@@ -22,8 +22,10 @@ from __future__ import annotations
 
 import time
 from datetime import date
+from typing import Annotated
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
+from pydantic import Field
 
 from ..date_utils import today_yymm_dd
 from ..db import ViewStore
@@ -419,7 +421,11 @@ def time_reminders_change(request: Request, body: dict = Body(...)) -> dict:
 
 
 @router.get("/api/time/sport")
-def sport_summary(request: Request, day: str | None = None, progress: bool = False) -> dict:
+def sport_summary(
+    request: Request,
+    day: Annotated[str, Field(json_schema_extra={"format": "date"})] | None = None,
+    progress: bool = False,
+) -> dict:
     parsed: date | None = None
     if day is not None:
         try:

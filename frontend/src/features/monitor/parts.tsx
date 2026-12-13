@@ -16,7 +16,7 @@ import { StatTile } from '../../components/StatTile'
 import { Confirm } from '../../components/Confirm'
 import { postJson } from '../../lib/getJson'
 import {
-  HUE, RANGES, SEVERITY_COLOR, bytes, clock, duration, ms, pct, rate,
+  HUE, RANGES, SEVERITY_COLOR, bytes, clock, duration, eventTitle, ms, pct, rate,
   useMonitorEvent, useMonitorProcesses, useMonitorSettings, useMonitorStorage,
   type MonitorEvent, type MonitorNow, type Range, type Series,
 } from '../../lib/monitor'
@@ -160,7 +160,7 @@ export function EventRow({ e, onOpen, active }: { e: MonitorEvent; onOpen: (e: M
       className={`w-full text-left flex items-start gap-8 px-8 py-6 rounded-input hover:bg-hover ${active ? 'bg-hover' : ''}`}>
       <span className="pt-4"><SeverityDot s={e.severity} /></span>
       <span className="min-w-0 flex-1 flex flex-col">
-        <span className={`text-13 truncate ${e.kind === 'gap' ? 'text-tertiary' : 'text-primary'} ${e.seen ? '' : e.severity !== 'info' ? 'font-medium' : ''}`}>{e.title}</span>
+        <span className={`text-13 truncate ${e.kind === 'gap' ? 'text-tertiary' : 'text-primary'} ${e.seen ? '' : e.severity !== 'info' ? 'font-medium' : ''}`}>{eventTitle(e)}</span>
         <span className="text-11 font-mono text-tertiary tabular-nums truncate">
           {clock(e.started, true)} · {going ? <span style={{ color: SEVERITY_COLOR[e.severity] }}>{t('in progress, {time}', { time: duration(Date.now() / 1000 - e.started) })}</span> : duration((e.ended ?? e.started) - e.started)}
         </span>
@@ -184,7 +184,7 @@ export function EventDetail({ id, onClose }: { id: number; onClose?: () => void 
       <div className="flex items-start gap-8">
         <span className="pt-6"><SeverityDot s={e.severity} size={10} /></span>
         <div className="min-w-0 flex-1">
-          <h3 className="text-16 font-semibold text-primary leading-snug">{e.title}</h3>
+          <h3 className="text-16 font-semibold text-primary leading-snug">{eventTitle(e)}</h3>
           <p className="text-13 text-secondary leading-relaxed">{e.detail}</p>
         </div>
         {onClose && <button type="button" onClick={onClose} className="text-tertiary hover:text-primary text-16 leading-none" aria-label={t('Close')}>×</button>}

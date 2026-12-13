@@ -963,10 +963,7 @@ def rename(store: ViewStore, ep_id: str, name: str, *, who: str, at: str = "", c
     """The topic's name, and a line in its history when the name changed:
     who, when, the old name and the new (``entrypoint_names.csv``)."""
     with acquire_flock(store.data_root / RENAME_LOCK, mode="a"):
-        current = next(
-            (r for r in read_rows(store.data_root / ENTITIES["entrypoint"].csv) if r.get("id") == ep_id),
-            None,
-        )
+        current = entry_of(store, ep_id)
         if current is None:
             raise LookupError(ep_id)
         old = name_of(current)

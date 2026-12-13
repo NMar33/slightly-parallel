@@ -1232,9 +1232,12 @@ more, a normal one its alternatives, a major one also what would undo it.
   `due`, `starred`, `archived`, `age_days`, `in_status_days`, `status_since`,
   `moves`, `edits`, `named_in` (chats) and `activity` (the last 91 days, oldest
   first, today last). Attribution retries a failed Git history read once
-  per repository. The numeric fields keep their existing shape. A build
-  with incomplete history is retried on a later request. The analytics
-  tasks table uses the same statistics.
+  per repository. When Git history or repository discovery still fails for a
+  task's repository, `commits`, `files`, `add` and `del` are `null` (`NULL`
+  for `commits`, `files`, `lines_add` and `lines_del` in the analytics `tasks`
+  table), alongside the nullable time fields `lead_hours`, `work_hours`,
+  `age_days` and `in_status_days`. A build with incomplete history is retried
+  on a later request. The analytics tasks table uses the same statistics.
 - `GET /api/done-tags?agent_id=` — `#done` (donelib.py): applies every `#done`
   not applied yet (the task moves to done as the operator's move) and answers
   what this agent's latest `#done` did: `tasks` (each with `result` moved ·

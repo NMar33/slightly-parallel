@@ -1,4 +1,10 @@
 {
+  "no data": "нет данных",
+  "Git data unavailable for {n} task": {
+    "one": "Нет данных Git для {n} задачи",
+    "few": "Нет данных Git для {n} задач",
+    "many": "Нет данных Git для {n} задач"
+  },
   "No data in these weeks": "За эти недели нет данных",
   "Breaks within one day, up to three hours each": "Перерывы в пределах одного дня длительностью до трёх часов каждый",
   "Time worked": "Отработано",
