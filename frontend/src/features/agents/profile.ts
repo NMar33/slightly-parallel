@@ -12,7 +12,7 @@ import { hMin } from '../../utils/format'
 import { getJson } from '../../lib/getJson'
 import { useQuery } from '@tanstack/react-query'
 
-import { agentLabel } from '../../utils/agentLabel'
+import { AGENT_TOOL_LABELS, agentLabel, agentToolSlugOf } from '../../utils/agentLabel'
 import type { AgentLink } from './links'
 
 import { locale, t } from '../../i18n/scope/views'
@@ -244,19 +244,13 @@ export function profileLabel(p: AgentProfile): string {
   })
 }
 
-export const TOOL_LABEL: Record<string, string> = {
-  'claude-code': 'Claude Code',
-  codex: 'Codex',
-  opencode: 'OpenCode',
-  cursor: 'Cursor',
-}
+export const TOOL_LABEL: Record<string, string> = AGENT_TOOL_LABELS
 
 /** The tool an agent ran in — from its meta, else from the id prefix. */
 export function toolOfProfile(p: AgentProfile): string {
   const tv = p.origin.tool || p.agent.tool || ''
   if (tv) return tv
-  const id = p.agent.agent_id
-  return id.startsWith('cc-') ? 'claude-code' : id.startsWith('codex-') ? 'codex' : id.startsWith('oc-') ? 'opencode' : id.startsWith('cursor-') ? 'cursor' : ''
+  return agentToolSlugOf(p.agent.agent_id)
 }
 
 /** One line that says what the agent did, from the best source it has. */

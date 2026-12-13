@@ -11,6 +11,7 @@ import { useState, type CSSProperties, type ReactNode } from 'react'
 import { Archive, Check, Copy, CornerDownRight, Download, ExternalLink, FileDiff, GitBranch, MessageSquarePlus, RotateCcw, SquareTerminal, X } from 'lucide-react'
 
 import { Markdown } from '../../../components/Markdown'
+import { isAgentId, toolLabelOf } from '../../../utils/agentLabel'
 import { writeClipboard } from '../../../lib/useCopy'
 import { getJson, postJson } from '../../../lib/getJson'
 import { entryText } from '../../../lib/entryText'
@@ -423,7 +424,7 @@ export function AgentCard(p: CardProps & { goTo?: (sid: string) => void }) {
   return (
     <RecordCard label={t('Chat')} id={p.id} style={placeCard(p.x, p.y, 380, p.w, p.h)} close={p.close}
       chips={d ? <>
-        {d.tool && <Chip>{d.tool}</Chip>}
+        {d.tool && <Chip>{toolLabelOf(d.tool, d.tool)}</Chip>}
         {state && <Chip style={state === 'waiting' ? { color: 'var(--status-amber)' } : undefined}>{STATE_WORD[state] ?? state}</Chip>}
       </> : null}
       actions={<>
@@ -495,7 +496,7 @@ export function CommitCard(p: CardProps) {
           {(d.tasks.length > 0 || d.agent) && (
             <div className="flex flex-wrap gap-4 items-center">
               {d.tasks.map((x) => <IdLink key={x} id={x} kind="task" onId={p.onId} />)}
-              {d.agent && /^(cc|codex|cursor|oc)-[0-9a-z]{8}$/.test(d.agent) && <IdLink id={d.agent} kind="agent" onId={p.onId} />}
+              {d.agent && isAgentId(d.agent) && <IdLink id={d.agent} kind="agent" onId={p.onId} />}
             </div>
           )}
           <Part title={`${tn(d.files_n, '{n} file', '{n} files')} · +${d.add} −${d.del}`}>

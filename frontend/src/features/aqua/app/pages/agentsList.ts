@@ -3,8 +3,10 @@
  * filtered, sorted and grouped. Pure; tested in pages.test.tsx.
  */
 
-import { AGENT_NAME, agentOf, type AgentCmd } from '../tabs/Plus'
+import { agentToolLabelOf, agentToolSlugOf, toolLabelOf } from '../../../../utils/agentLabel'
+import { AGENT_NAME } from '../tabs/Plus'
 import { activity, lastStop, type Activity } from './activity'
+import type { ResumeCmd } from './batch'
 
 /** One chat, as GET /api/terminal/project-agents gives it. */
 export interface ProjectAgent {
@@ -31,7 +33,7 @@ export interface Live {
 
 export interface AgentRow extends ProjectAgent {
   /** The agent program, or null for a tool the window does not know. */
-  cmd: AgentCmd | null
+  cmd: ResumeCmd | null
   toolName: string
   live: Live | null
   /** Running: a live tab holds it and it is not asleep. */
@@ -43,15 +45,23 @@ export type SortBy = 'index' | 'last' | 'name'
 export type GroupBy = 'tool' | 'none'
 export type Show = 'all' | 'running' | 'stopped'
 
-const KNOWN = new Set(['claude-code', 'claude', 'codex', 'opencode'])
+const RESUME_CMD: Record<string, ResumeCmd> = {
+  'claude-code': 'claude',
+  claude: 'claude',
+  codex: 'codex',
+  opencode: 'opencode',
+  antigravity: 'agy',
+  agy: 'agy',
+}
 
 export function rowsOf(agents: ProjectAgent[], liveOf: (agentId: string) => Live | null, now: number): AgentRow[] {
   const stop = lastStop(agents.flatMap((a) => a.times), now)
   return agents.map((a) => {
-    const cmd = KNOWN.has(a.tool) ? agentOf(a.tool, undefined, undefined, 'claude') : null
+    const tool = a.tool || agentToolSlugOf(a.agent_id)
+    const cmd = RESUME_CMD[tool] ?? null
     const live = liveOf(a.agent_id)
     return {
-      ...a, cmd, toolName: cmd ? AGENT_NAME[cmd] : a.tool || '—', live,
+      ...a, tool, cmd, toolName: toolLabelOf(tool) || agentToolLabelOf(a.agent_id) || a.tool || '—', live,
       running: !!live && !live.asleep, act: activity(a.times, stop, now),
     }
   })
@@ -72,7 +82,7 @@ export function arrange(rows: AgentRow[], o: { sort: SortBy; group: GroupBy; sho
   }
   const sorted = [...kept].sort(by[o.sort])
   if (o.group === 'none') return sorted.length ? [{ key: '', title: '', rows: sorted }] : []
-  const order = [...Object.values(AGENT_NAME)]
+  const order = [...Object.values(AGENT_NAME), toolLabelOf('antigravity')]
   const groups = new Map<string, AgentRow[]>()
   for (const r of sorted) groups.set(r.toolName, [...(groups.get(r.toolName) ?? []), r])
   const rank = (k: string) => { const i = order.indexOf(k); return i < 0 ? order.length : i }

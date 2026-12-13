@@ -85,7 +85,7 @@ PYTEST_TRACE_TIMEOUT_S = 300
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / "backend"))
-from backend.hookshared import session_key
+from backend.hookshared import AGENT_ID_LOOSE_RE, session_key
 from backend import testhub
 sys.path.insert(0, str(REPO / "scripts"))
 import queue_admit
@@ -816,7 +816,7 @@ def hub_identity(proc: Path = Path("/proc")) -> dict:
         if session := who.get(variable):
             candidates.append(f"{prefix}-{session_key(tool, session)}")
     for candidate in candidates:
-        if re.fullmatch(r"(?:cc|codex|oc|cursor)-[0-9a-z]{8}", candidate):
+        if AGENT_ID_LOOSE_RE.fullmatch(candidate):
             result["agent_id"] = candidate
             return result
     # A process name can identify the chat application but not its session.

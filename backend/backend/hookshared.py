@@ -33,7 +33,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from functools import cache
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator
+from typing import Any, Callable, Iterable, Iterator, NamedTuple
 
 def pasted_content_patterns(*, exact_name: bool, ignore_case: bool = False):
     """Build the block and tag matchers for a captured paste."""
@@ -1355,12 +1355,89 @@ def session_key(tool: str, session: str) -> str:
     UUIDv7: their first characters are the time, about a minute a step, so
     two sessions started in one minute shared them and became one agent;
     for Codex the last 8, the random part. OpenCode's (ses_<time><random>)
-    the same; its plugin names the agent the same way. Claude Code's and
-    Cursor's ids are random throughout and keep their first 8, as before."""
+    the same; its plugin names the agent the same way. Claude Code's,
+    Cursor's and Antigravity's ids are random throughout and keep their
+    first 8."""
     s = session or "unknown"
     if tool == "opencode":
         return s[-8:].lower()  # letters of both cases; a folder name ignores case on macOS and Windows
     return s.replace("-", "")[-8:] if tool == "codex" else s[:8]
+
+
+class AgentToolSpec(NamedTuple):
+    prefix: str
+    tool: str
+    label: str
+    terminal_kind: str
+    alnum_suffix: bool = False
+
+
+#: Canonical agent ID prefixes and tool metadata — the single backend table.
+AGENT_TOOLS: tuple[AgentToolSpec, ...] = (
+    AgentToolSpec("cc", "claude-code", "Claude Code", "claude"),
+    AgentToolSpec("codex", "codex", "Codex", "codex"),
+    AgentToolSpec("oc", "opencode", "OpenCode", "opencode", alnum_suffix=True),
+    AgentToolSpec("cursor", "cursor", "Cursor", "cursor"),
+    AgentToolSpec("ag", "antigravity", "Antigravity", "antigravity"),
+)
+
+AGENT_PREFIXES: tuple[str, ...] = tuple(spec.prefix for spec in AGENT_TOOLS)
+PREFIX_TO_TOOL: dict[str, str] = {spec.prefix: spec.tool for spec in AGENT_TOOLS}
+PREFIX_TO_LABEL: dict[str, str] = {spec.prefix: spec.label for spec in AGENT_TOOLS}
+PREFIX_TO_TERMINAL_KIND: dict[str, str] = {spec.prefix: spec.terminal_kind for spec in AGENT_TOOLS}
+TOOL_TO_PREFIX: dict[str, str] = {spec.tool: spec.prefix for spec in AGENT_TOOLS}
+TOOL_LABELS: dict[str, str] = {spec.tool: spec.label for spec in AGENT_TOOLS}
+TERMINAL_AGENT_KINDS: tuple[str, ...] = tuple(spec.terminal_kind for spec in AGENT_TOOLS)
+
+_HEX_AGENT_PREFIXES = "|".join(re.escape(spec.prefix) for spec in AGENT_TOOLS if not spec.alnum_suffix)
+_ALNUM_AGENT_PREFIXES = "|".join(re.escape(spec.prefix) for spec in AGENT_TOOLS if spec.alnum_suffix)
+_ALL_AGENT_PREFIXES = "|".join(re.escape(spec.prefix) for spec in AGENT_TOOLS)
+
+# Strict 8-char chat agent id: hex for cc/codex/cursor/ag; base-36 with at
+# least one digit for oc so plain words such as ``oc-assigned`` never match.
+AGENT_ID_PATTERN = (
+    rf"(?:(?:{_HEX_AGENT_PREFIXES})-[0-9a-f]{{8}}"
+    rf"|(?:{_ALNUM_AGENT_PREFIXES})-(?=[a-z]{{0,7}}[0-9])[0-9a-z]{{8}})"
+)
+AGENT_ID_RE = re.compile(rf"^{AGENT_ID_PATTERN}$")
+
+# Path/log segment pattern (6+ chars, covering shorter test ids too; oc still
+# requires at least one digit so non-id slugs stay untouched).
+AGENT_PATH_ID_PATTERN = (
+    rf"(?:(?:{_HEX_AGENT_PREFIXES})-[0-9a-f]{{6,}}"
+    rf"|(?:{_ALNUM_AGENT_PREFIXES})-(?=[a-z]*[0-9])[0-9a-z]{{6,}})"
+)
+
+# Loose 8-char alphanumeric fullmatch for env/field checks such as SP_AGENT_ID.
+AGENT_ID_LOOSE_RE = re.compile(rf"^(?:{_ALL_AGENT_PREFIXES})-[0-9a-z]{{8}}$")
+
+
+def agent_prefix_of(agent_id: str | None) -> str:
+    """Known prefix of ``agent_id`` (e.g. ``'ag'`` for ``'ag-1122aabb'``), else ``''``."""
+    if not agent_id:
+        return ""
+    head, sep, _ = agent_id.partition("-")
+    return head if sep and head in PREFIX_TO_TOOL else ""
+
+
+def agent_tool_of(agent_id: str | None) -> str:
+    """Canonical tool slug (``'claude-code'``, ``'antigravity'``, …) from prefix, else ``''``."""
+    return PREFIX_TO_TOOL.get(agent_prefix_of(agent_id), "")
+
+
+def agent_label_of(agent_id: str | None) -> str:
+    """Human tool label (``'Claude Code'``, ``'Antigravity'``, …) from prefix, else ``''``."""
+    return PREFIX_TO_LABEL.get(agent_prefix_of(agent_id), "")
+
+
+def agent_terminal_kind_of(agent_id: str | None) -> str:
+    """Terminal limit bucket (``'claude'``, ``'antigravity'``, …) from prefix, else ``''``."""
+    return PREFIX_TO_TERMINAL_KIND.get(agent_prefix_of(agent_id), "")
+
+
+def is_agent_id(value: str | None) -> bool:
+    """True when ``value`` is a well-formed agent id with a known prefix."""
+    return bool(value and AGENT_ID_RE.match(value))
 
 
 def codex_home() -> Path:

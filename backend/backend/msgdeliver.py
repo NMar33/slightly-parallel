@@ -60,7 +60,7 @@ from typing import Any, Callable, Iterator
 from . import ultralog
 from . import app_settings, chatstore, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, termlib
 from .file_safety import FileSafetyError, acquire_flock
-from .hookshared import epoch_of, process_started
+from .hookshared import agent_tool_of, epoch_of, process_started
 
 log = logging.getLogger("sp.messages")
 
@@ -1360,15 +1360,7 @@ def _draft_check(root: Path, sid: str, agent: str, **kwargs: Any) -> dict[str, s
 
 
 def _tool_of_agent(agent: str) -> str:
-    if agent.startswith("cc-"):
-        return "claude-code"
-    if agent.startswith("codex-"):
-        return "codex"
-    if agent.startswith("ag-"):
-        return "antigravity"
-    if agent.startswith("oc-"):
-        return "opencode"
-    return ""
+    return agent_tool_of(agent)
 
 
 def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None, draftdelivery.Candidate | None]:

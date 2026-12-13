@@ -45,7 +45,7 @@ from ..file_safety import FileSafetyError, atomic_write_json, read_with_windows_
 from ..setup_work import OPENCODE_WATCH_IGNORES
 from ..server_address import loopback_url
 from ..hookshared import (
-    codex_home, git_read, is_sp_statusline, read_statusline_then, statusline_key, statusline_then_path,
+    agent_tool_of, codex_home, git_read, is_sp_statusline, read_statusline_then, statusline_key, statusline_then_path,
 )
 from ..integration_text import (
     BEGIN_MARK, BRIDGE_LINE, CLAUDE_EVENTS, CODEX_EVENTS, END_MARK, MCP_SERVER, _CODEX_MCP_RE, _TOML_TABLE_RE, _drop_json_key,
@@ -542,12 +542,12 @@ def setup_info(
     ]
     # An adapter counts as verified once a real captured agent with its
     # id prefix exists anywhere in the data — self-updating proof.
-    agent_ids = [str(a.get("agent_id") or "") for a in store.agents()]
+    seen_tools = {agent_tool_of(str(a.get("agent_id") or "")) for a in store.agents()}
     adapters = {
-        "claude_verified": any(i.startswith("cc-") for i in agent_ids),
-        "opencode_verified": any(i.startswith("oc-") for i in agent_ids),
-        "codex_verified": any(i.startswith("codex-") for i in agent_ids),
-        "cursor_verified": any(i.startswith("cursor-") for i in agent_ids),
+        "claude_verified": "claude-code" in seen_tools,
+        "opencode_verified": "opencode" in seen_tools,
+        "codex_verified": "codex" in seen_tools,
+        "cursor_verified": "cursor" in seen_tools,
     }
     return {
         "data_projects": known_projects(store),

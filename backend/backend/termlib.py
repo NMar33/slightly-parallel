@@ -59,7 +59,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Iterator, Literal, Mapping
 
-from . import request_profile, ultralog
+from . import hookshared, request_profile, ultralog
 from .csvio import read_rows
 from .docs_md import resolve_under
 from .file_safety import FileSafetyError, acquire_flock, atomic_write, edit_json, lock_path, safe_read_json
@@ -1207,12 +1207,8 @@ def _pane_startup_question(data_root: Path, sid: str, tool: str, pid: str, activ
 
 
 def startup_for_agent(data_root: Path, agent: str) -> str:
-    tool = (
-        "codex" if agent.startswith("codex-") else
-        "claude-code" if agent.startswith("cc-") else
-        "antigravity" if agent.startswith("ag-") else ""
-    )
-    if not tool:
+    tool = hookshared.agent_tool_of(agent)
+    if tool not in ("codex", "claude-code", "antigravity"):
         return ""
     matching = [r for r in rows(data_root) if r.get("agent_id") == agent and r.get("backend") == "tmux"]
     if not matching:
@@ -1417,9 +1413,7 @@ def _resolve_restore_launch(argv: list[str], agent_id: str) -> tuple[str, list[s
         "claude": "claude-code", "codex": "codex", "opencode": "opencode", "agy": "antigravity",
     }.get(Path(argv[0]).name)
     if tool is None:
-        tool = {
-            "cc": "claude-code", "codex": "codex", "oc": "opencode", "ag": "antigravity",
-        }.get(agent_id.partition("-")[0], "")
+        tool = hookshared.agent_tool_of(agent_id)
     executable_name = argv[0]
     launch = argv
     restore_labels = {
@@ -2736,12 +2730,10 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
                 "agent_id": current_agent or saved_agent}
         if r.get("backend") == "tmux" and p and p.get("pid") and st in ("working", "waiting"):
             agent = item["agent_id"]
-            tool = (
-                "codex" if agent.startswith("codex-") or fg == "codex" else
-                "claude-code" if agent.startswith("cc-") or fg == "claude" else
-                "antigravity" if agent.startswith("ag-") or fg == "agy" else ""
-            )
-            if tool:
+            tool = hookshared.agent_tool_of(agent) or {
+                "codex": "codex", "claude": "claude-code", "agy": "antigravity",
+            }.get(fg, "")
+            if tool in ("codex", "claude-code", "antigravity"):
                 probes.append((item, (sid, tool, p["pid"], p["activity"])))
         if r.get("restore_status") == "failed" and p:
             item["restore_screen"] = True

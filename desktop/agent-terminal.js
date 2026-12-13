@@ -3,7 +3,7 @@
 const { sameSite, webUrl } = require('./lib')
 
 const PATH = '/_sp/terminal-agent/'
-const AGENT = /^(?:(?:cc|codex|cursor)-[0-9a-f]{8}|oc-(?=[a-z]{0,7}[0-9])[0-9a-z]{8})$/
+const AGENT = /^(?:(?:cc|codex|cursor|ag)-[0-9a-f]{8}|oc-(?=[a-z]{0,7}[0-9])[0-9a-z]{8})$/
 const TAB = /^t[0-9a-f]{8}$/
 
 function terminalAgent(agent, tab) {

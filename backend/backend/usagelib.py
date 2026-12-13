@@ -75,7 +75,7 @@ USAGE_DIR = ".usage"
 LIMITS_FILE = "limits.jsonl"
 SESSIONS_DIR = "sessions"
 
-TOOL_LABELS = {"claude-code": "Claude Code", "codex": "Codex", "opencode": "OpenCode", "cursor": "Cursor"}
+TOOL_LABELS = hookshared.TOOL_LABELS
 #: The tools whose plan limits the #usage block lists (OpenCode reports none).
 LIMIT_TOOLS = ("claude-code", "codex")
 WINDOWS = ("five_hour", "seven_day")

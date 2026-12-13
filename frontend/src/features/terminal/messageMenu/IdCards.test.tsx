@@ -5,6 +5,7 @@ import type { ILinkProvider, Terminal } from 'xterm'
 
 import type { ScreenApi } from '../Screen'
 import { flushPrefs } from '../../../lib/uiPrefs'
+import { AgentDrillById } from '../../project/AgentDrill'
 import { resetKept } from './data'
 import { MessageLayer, type LayerSlot } from './MessageMenu'
 
@@ -554,5 +555,50 @@ describe('a right click on a link', () => {
     const menu = await screen.findByRole('menu')
     await waitFor(() => expect(menu).toHaveAccessibleName('Message not found in the chat record'))
     expect(within(menu).getAllByRole('menuitem').map((b) => b.textContent)).toEqual(['Copy the link', 'Copy the page address', 'Open', 'Copy', 'Terminal menu…'])
+  })
+})
+
+describe('Antigravity ag- id clicks through like cc- and shows Antigravity', () => {
+  it('opens an ag- chat card from a terminal row and from a commit card', async () => {
+    const agCommit = { ...COMMIT, subject: 'Commit by agy', tasks: [], agent: 'ag-5555eeee' }
+    vi.stubGlobal('fetch', vi.fn((url: string) => {
+      const p = String(url)
+      if (p === '/api/agent/ag-5555eeee') {
+        return answer({ agent: { agent_id: 'ag-5555eeee', agent_name: 'agy-chat', tool: 'antigravity', project: 'harbor', last_active: '2026-12-01T10:00:00', message_count: 5 } })
+      }
+      if (p.startsWith('/api/git/commit?')) return answer(agCommit)
+      if (p.startsWith('/api/tasks/mentions/by-agent')) return answer({ agents: {} })
+      if (p === '/api/terminal/sessions') return answer({ sessions: [] })
+      if (p.startsWith('/api/ping/')) return answer({ state: 'idle' })
+      return answer({})
+    }))
+    const r = rig('harbor', '')
+
+    // Direct click on ag-5555eeee in terminal row opens chat card showing Antigravity and navigates to the chat.
+    const dlg = await open(r, `See ag-5555eeee and ${SHA.slice(0, 7)}`, 'ag-5555eeee')
+    expect(await within(dlg).findByText('Antigravity')).toBeTruthy()
+    expect(await within(dlg).findByText('agy-chat')).toBeTruthy()
+    fireEvent.click(within(dlg).getByRole('button', { name: /Open the chat in Slightly Parallel/i }))
+    expect(opened.some((u) => u.includes('ag-5555eeee'))).toBe(true)
+
+    // Clicking the commit hash shows ag-5555eeee as a clickable agent link that opens the chat card.
+    const commitDlg = await open(r, `See ag-5555eeee and ${SHA.slice(0, 7)}`, SHA.slice(0, 7))
+    fireEvent.click(await within(commitDlg).findByRole('button', { name: 'ag-5555eeee' }))
+    expect(await screen.findByText('agy-chat')).toBeTruthy()
+  })
+
+  it('shows Antigravity in AgentDrill ResumePanel when tool is inferred from ag- prefix', async () => {
+    vi.stubGlobal('fetch', vi.fn(() => answer({
+      agent: { agent_id: 'ag-5555eeee', agent_name: 'agy-chat', tool: '', session_ref: '', cwd: '/repo', last_active: '2026-12-01' },
+      scans: [], files: [], sessions: [],
+    })))
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    render(
+      <QueryClientProvider client={qc}>
+        <AgentDrillById agentId="ag-5555eeee" />
+      </QueryClientProvider>,
+    )
+    fireEvent.click(await screen.findByRole('tab', { name: /resume/i }))
+    expect(await screen.findByText('Antigravity')).toBeTruthy()
   })
 })

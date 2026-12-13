@@ -23,7 +23,7 @@ import { useQuery } from '@tanstack/react-query'
 
 import { getJson } from '../../../lib/getJson'
 import { entryText, type EntryDetailLike } from '../../../lib/entryText'
-import { agentLabel } from '../../../utils/agentLabel'
+import { agentLabel, agentToolSlugOf } from '../../../utils/agentLabel'
 import { parseAlternative, type Alternative } from '../../decisions/data'
 import { monthOfDay } from '../../daybook/data'
 import { splitSkillMd } from '../../skills/frontmatter'
@@ -287,13 +287,13 @@ export interface AgentView {
   canBranch: boolean
 }
 
-const RESUMABLE = new Set(['claude-code', 'codex', 'opencode'])
+const RESUMABLE = new Set(['claude-code', 'codex', 'opencode', 'antigravity'])
 // The same check the server makes (termlib.resume_command): a session id that is no option.
 const SAFE_REF = /^[A-Za-z0-9][A-Za-z0-9_.:-]*$/
 
 export function agentView(d: AgentWire): AgentView {
   const a = d.agent
-  const tool = a.tool ?? ''
+  const tool = a.tool || agentToolSlugOf(a.agent_id)
   const ref = SAFE_REF.test(a.session_ref ?? '')
   return {
     id: a.agent_id,
