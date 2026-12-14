@@ -121,7 +121,7 @@ def test_the_refusals_libraries_raise_keep_their_sentences() -> None:
     from backend import integration_text as it
     from backend import limits, story_images
     with pytest.raises(ValueError, match=r"^\.claude/settings\.local\.json: `hooks\.Stop` is not a list$"):
-        it._upsert_hooks('{"hooks": {"Stop": {}}}', "python3 x.py")
+        it._upsert_hooks('{"hooks": {"Stop": {}}}', "python3 x.py", data_root="/d")
     with pytest.raises(ValueError, match=r"^not valid JSON: "):
         it._upsert_json_key("{oops", "mcpServers", "sp", {})
     with pytest.raises(ValueError, match=r"^the file is not a JSON object$"):

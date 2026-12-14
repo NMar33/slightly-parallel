@@ -162,7 +162,7 @@ def capture(store: ViewStore) -> dict[str, Any]:
 TOOL_OF = hookshared.PREFIX_TO_TERMINAL_KIND
 
 
-def integration(project: str, path: str, agent_id: str = "") -> list[dict[str, Any]]:
+def integration(project: str, path: str, agent_id: str = "", data_root: str = "") -> list[dict[str, Any]]:
     """The folder's own files: the contract block, the hooks, the tools wired."""
     if not path:
         return []
@@ -179,7 +179,7 @@ def integration(project: str, path: str, agent_id: str = "") -> list[dict[str, A
         out.append(finding("hooks:script_missing", "setup", CONCERN, "A hook points to a script that is gone",
                            f"{len(missing)} missing, e.g. {Path(missing[0]).name}",
                            "the app folder moved: Setup › Re-integrate"))
-    elif any((tools := folderstate.tools_wired(path)).values()):
+    elif any((tools := folderstate.tools_wired(path, data_root)).values()):
         wired = [t for t, on in tools.items() if on]
         mine = TOOL_OF.get(agent_id.split("-", 1)[0]) if agent_id else None
         if mine and not tools.get(mine):
@@ -335,7 +335,7 @@ def run(store: ViewStore, *, cwd: str = "", agent_id: str = "", identity: str = 
     safe(lambda: this_chat(store, agent_id, now, identity))
     safe(lambda: mcp(via_mcp, identity))
     safe(lambda: capture(store))
-    safe(lambda: integration(project, path, agent_id))
+    safe(lambda: integration(project, path, agent_id, str(store.data_root)))
     safe(lambda: skills(store))
     safe(lambda: data(store))
     safe(lambda: disk(store))

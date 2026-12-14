@@ -67,6 +67,8 @@ export interface Integration {
   hooks: boolean
   /** Which tools record their chats in this project. */
   tools?: Record<ToolKey, boolean>
+  /** Hooks that run our script and are not this server's Setup's, which Setup leaves: changed by hand, or for another data folder. */
+  hooks_not_setups?: Partial<Record<ToolKey, { file: string; edited: boolean; elsewhere: boolean }>>
   /** Sessions of the last week a tool ran here and nothing recorded. */
   lost?: Partial<Record<ToolKey, number>>
   /** Sessions nothing recorded that can be imported from the tool's own log. */

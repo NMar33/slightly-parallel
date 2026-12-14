@@ -11,7 +11,10 @@ import re
 from pathlib import Path
 
 from .contract_parts import CONTRACT_FILE
-from .integration_text import BEGIN_MARK, _hook_commands, _is_sp_hook, _marks_in, is_sp_statusline
+from .integration_text import (
+    BEGIN_MARK, TOOL_HOOK_FILES, _hook_commands, _is_sp_hook, _marks_in, hook_lines, is_sp_statusline,
+)
+from .setup_work import EDITED, ELSEWHERE, OWN
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 #: The OpenCode plugin file Setup writes into a project.
@@ -51,10 +54,12 @@ def missing_hook_scripts(path_raw: str) -> list[str]:
     return missing
 
 
-def hooks_installed(path_raw: str) -> bool:
-    """Are our Claude Code capture hooks present in this folder's local
-    settings? The two that capture a turn; SessionEnd and StopFailure only
-    add tokens, and an install from before them still records."""
+def hooks_installed(path_raw: str, data_root: str) -> bool:
+    """Are this server's Claude Code capture hooks present in this folder's
+    local settings? The two that capture a turn; SessionEnd and StopFailure
+    only add tokens, and an install from before them still records.
+    ``data_root``: the server's data folder, as Setup writes it
+    (``setup_work.hook_line_kind``)."""
     hooks_path = Path(path_raw) / ".claude" / "settings.local.json"
     try:
         settings = json.loads(hooks_path.read_text(encoding="utf-8-sig"))   # an editor's byte-order mark
@@ -64,7 +69,7 @@ def hooks_installed(path_raw: str) -> bool:
     if not isinstance(hooks, dict):
         return False
     return all(
-        any(_is_sp_hook(e) for e in hooks.get(ev, []) if isinstance(e, dict))
+        any(_is_sp_hook("claude", ev, e, data_root) for e in hooks.get(ev, []) if isinstance(e, dict))
         for ev in ("UserPromptSubmit", "Stop")
     )
 
@@ -79,32 +84,59 @@ def statusline_installed(path_raw: str) -> bool:
     return isinstance(settings, dict) and is_sp_statusline(settings.get("statusLine"))
 
 
-def hooks_file_has(path_raw: str, rel: str, script: str) -> bool:
-    """Does this folder's hooks file (``rel``) hold an entry that runs ``script``?"""
+def _hook_lines(path_raw: str, tool: str, data_root: str) -> dict[str, list[str]]:
+    """This folder's hook lines of ``tool``, by kind (``integration_text.hook_lines``).
+    The file is read as that tool's install and removal read it: past an
+    editor's byte-order mark for Claude Code, Codex and Antigravity; not
+    for Cursor, whose install and removal refuse such a file — so the page
+    does not call connected what disconnect cannot take out."""
     try:
-        data = json.loads((Path(path_raw) / rel).read_text(encoding="utf-8"))
+        encoding = "utf-8" if tool == "cursor" else "utf-8-sig"
+        data = json.loads((Path(path_raw) / TOOL_HOOK_FILES[tool].rel).read_text(encoding=encoding))
     except (OSError, ValueError):
-        return False
-    hooks = data.get("slightly-parallel" if rel == ".agents/hooks.json" else "hooks") if isinstance(data, dict) else None
-    if not isinstance(hooks, dict):
-        return False
-    return any(script in c for entries in hooks.values() if isinstance(entries, list)
-               for e in entries for c in _hook_commands(e))
+        data = None
+    return hook_lines(tool, data, data_root)
+
+
+def hooks_file_has(path_raw: str, tool: str, data_root: str) -> bool:
+    """Does this folder's hooks file of ``tool`` hold a line this server's
+    Setup wrote, where Setup writes it? The same walk and the same test the
+    removal uses: what this says is connected is what disconnecting takes
+    out."""
+    return bool(_hook_lines(path_raw, tool, data_root)[OWN])
+
+
+def hooks_not_setups(path_raw: str, data_root: str) -> dict[str, dict[str, object]]:
+    """Per tool, the hooks in this folder that run our script and are not
+    this server's Setup's, which Setup leaves as they are: ``edited`` — a
+    line changed by hand (connecting is refused until it is put back or
+    deleted); ``elsewhere`` — Setup's line for another data folder (a second
+    installation, or this one before its data folder was changed: it goes on
+    recording there). Each with the file to open. Tools with neither are
+    left out."""
+    out: dict[str, dict[str, object]] = {}
+    for tool, row in TOOL_HOOK_FILES.items():
+        lines = _hook_lines(path_raw, tool, data_root)
+        if lines[EDITED] or lines[ELSEWHERE]:
+            out[tool] = {"file": str(Path(path_raw) / row.rel), "edited": bool(lines[EDITED]),
+                         "elsewhere": bool(lines[ELSEWHERE])}
+    return out
 
 
 #: The tools Setup can wire a project to, in the order the page lists them.
 TOOLS = ("claude", "codex", "opencode", "cursor", "antigravity")
 
 
-def tools_wired(path_raw: str, codex_global: bool = False) -> dict[str, bool]:
-    """Which tools record their chats in this folder. Codex counts as wired
-    by the global notify hook too, which serves every integrated project."""
+def tools_wired(path_raw: str, data_root: str, codex_global: bool = False) -> dict[str, bool]:
+    """Which tools record their chats in this folder into ``data_root``, this
+    server's data folder. Codex counts as wired by the global notify hook
+    too, which serves every integrated project."""
     return {
-        "claude": hooks_installed(path_raw),
-        "codex": codex_global or hooks_file_has(path_raw, ".codex/hooks.json", "claude-code-capture.py"),
+        "claude": hooks_file_has(path_raw, "claude", data_root),
+        "codex": codex_global or hooks_file_has(path_raw, "codex", data_root),
         "opencode": (Path(path_raw) / ".opencode" / "plugin" / OPENCODE_PLUGIN).is_file(),
-        "antigravity": hooks_file_has(path_raw, ".agents/hooks.json", "antigravity_capture.py"),
-        "cursor": hooks_file_has(path_raw, ".cursor/hooks.json", "cursor-capture.py"),
+        "antigravity": hooks_file_has(path_raw, "antigravity", data_root),
+        "cursor": hooks_file_has(path_raw, "cursor", data_root),
     }
 
 

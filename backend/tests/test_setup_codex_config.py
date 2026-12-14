@@ -243,17 +243,20 @@ def test_codex_status_ignores_notify_inside_multiline_strings(client, config_pat
         assert "notice" not in row
 
 
-def test_install_and_remove_return_422_for_uneditable_quoted_our_notify(client, config_paths):
+def test_setups_words_under_a_quoted_key_are_not_setups_line(client, config_paths):
+    """Setup writes a bare key. The same words under "notify" are someone's:
+    shown as foreign, refused on install with what to do, left by remove —
+    one answer from all three (it was «installed» with a 422 from both)."""
     config, project = config_paths
-    # Quoted top-level "notify" owned by SP cannot be replaced, duplicated, or stripped in-place.
-    unplaceable = b'"' + OURS.replace(b" =", b'" =', 1) + b'\nmodel = "o4"\n'
-    config.write_bytes(unplaceable)
-    assert client.get("/api/setup/info").json()["codex"]["state"] == "installed"
-    for op in ("install", "remove"):
-        response = setup_request(client, project, op)
-        assert response.status_code == 422, (op, response.json())
-        assert str(config) in response.json()["detail"]
-        assert config.read_bytes() == unplaceable
+    theirs = b'"' + OURS.replace(b" =", b'" =', 1) + b'\nmodel = "o4"\n'
+    config.write_bytes(theirs)
+    assert client.get("/api/setup/info").json()["codex"]["state"] == "foreign"
+    refused = setup_request(client, project, "install")
+    assert refused.status_code == 409, refused.json()
+    assert str(config) in refused.json()["detail"] and "in quotes" in refused.json()["detail"]
+    removed = setup_request(client, project, "remove")
+    assert (removed.status_code, removed.json()["file_action"]) == (200, "unchanged")
+    assert config.read_bytes() == theirs
 
 
 @pytest.mark.parametrize("contents,key", [
@@ -983,3 +986,92 @@ def test_random_configs_with_a_line_at_the_edge_of_setups_table(client, config_p
                 assert after.get(key) == before.get(key), (seed, op, key)
             assert after.get("mcp_servers", {}).get("theirs") == before["mcp_servers"].get("theirs"), (seed, op)
             assert (b"# mine" in contents) == (b"# mine" in config.read_bytes())
+
+
+# ---------------------------------------------------------------------------
+# One answer from the status, the removal and the install (tk_5de64022)
+# ---------------------------------------------------------------------------
+
+#: Our MCP server's table as TOML may write its header, with a notify under it.
+OUR_TABLE_HEADERS = {
+    "bare": "[mcp_servers.slightly-parallel]",
+    "quoted-name": '[mcp_servers."slightly-parallel"]',
+    "literal-name": "[mcp_servers.'slightly-parallel']",
+    "quoted-both": '["mcp_servers"."slightly-parallel"]',
+    "spaced": "[ mcp_servers . slightly-parallel ]",
+    "sub-table": "[mcp_servers.slightly-parallel.env]",
+    "sub-table-quoted": '[mcp_servers."slightly-parallel".env]',
+    "array-of-tables": "[[mcp_servers.slightly-parallel.more]]",
+}
+
+
+def one_answer(client, config, project, contents: bytes) -> str:
+    """The status of this config; and that the removal and the install agree with it."""
+    config.write_bytes(contents)
+    state = client.get("/api/setup/info").json()["codex"]["state"]
+    removed = setup_request(client, project, "remove", dry_run=True)
+    installed = setup_request(client, project, "install", dry_run=True)
+    assert config.read_bytes() == contents
+    said = (contents, state, removed.status_code, installed.status_code, removed.json(), installed.json())
+    # Shown as installed exactly when remove takes a notify out.
+    assert removed.status_code == 200, said
+    assert (state == "installed") == (removed.json()["file_action"] == "updated"), said
+    # A notify that is not Setup's on top: install refuses; otherwise it goes through.
+    assert installed.status_code == (409 if state == "foreign" else 200), said
+    if state == "installed":
+        # And for real: remove leaves no notify of ours, a second remove finds nothing, install adds none beside.
+        again = setup_request(client, project, "install")
+        assert again.status_code == 200 and client.get("/api/setup/info").json()["codex"]["state"] == "installed", said
+        after_install = config.read_bytes()
+        assert setup_request(client, project, "install").json()["file_action"] == "unchanged"
+        assert config.read_bytes() == after_install
+        assert setup_request(client, project, "remove").json()["file_action"] == "updated"
+        assert client.get("/api/setup/info").json()["codex"]["state"] != "installed", said
+        assert setup_request(client, project, "remove").json()["file_action"] == "unchanged"
+    return state
+
+
+@pytest.mark.parametrize("header", OUR_TABLE_HEADERS)
+def test_a_notify_under_our_table_however_its_header_is_written_is_that_tables_key(client, config_paths, header):
+    """With Setup's own words as its value too: never «installed», never lifted, never a 422."""
+    import tomllib
+
+    config, project = config_paths
+    for value in (OURS.decode(), IN_OUR_TABLE["notify-bare"], 'notify = "mine"'):
+        table = (OUR_TABLE_HEADERS[header] + '\nA = "1"\n' + value + "\n").encode()
+        for contents in (table, b'model = "o4"\n' + table + b'[other]\nk = 1\n'):
+            assert one_answer(client, config, project, contents) == "absent"
+            installed = setup_request(client, project, "install")
+            assert installed.status_code == 200, (contents, installed.json())
+            assert table in config.read_bytes()
+            assert tomllib.loads(config.read_text(encoding="utf-8"))["notify"][3] == HERE
+            removed = setup_request(client, project, "remove")
+            assert removed.status_code == 200 and table in config.read_bytes(), (contents, removed.json())
+            assert "notify" not in tomllib.loads(config.read_text(encoding="utf-8"))
+
+
+def test_the_status_the_removal_and_the_install_give_one_answer(client, config_paths):
+    config, project = config_paths
+    seen = set()
+    for name, statement in SETUP_WROTE.items():
+        if name in FOLDER_OF:
+            continue
+        seen.add(one_answer(client, config, project, top_level(statement)))
+        seen.add(one_answer(client, config, project, ('model = "o4"\n[tui]\nkeep = 1\n' + statement + "\n").encode()))
+    assert seen == {"installed"}
+    for statement in NOT_SETUPS.values():
+        assert one_answer(client, config, project, top_level(statement)) == "foreign"
+        if statement.startswith("notify ="):
+            nested = ('model = "o4"\n[tui]\nkeep = 1\n' + statement + "\n").encode()
+            assert one_answer(client, config, project, nested) == "absent"
+    # Setup's words under a key Setup does not write: someone's line, on top and under a table.
+    for key in ('"notify"', "'notify'", '"not\\u0069fy"'):
+        theirs = OURS.decode().replace("notify", key, 1)
+        assert one_answer(client, config, project, top_level(theirs)) == "foreign"
+    for line in IN_OUR_TABLE.values():
+        table = ('[mcp_servers.slightly-parallel]\ncommand = "old"\n' + line + "\n").encode()
+        assert one_answer(client, config, project, OURS + b"\n" + table) == "installed"
+        assert one_answer(client, config, project, table) == "absent"
+    for seed in range(200):
+        contents, setups = random_config(seed)
+        assert one_answer(client, config, project, contents) == ("installed" if setups else "foreign")

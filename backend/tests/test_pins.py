@@ -316,7 +316,7 @@ def test_a_brief_marked_by_hand_is_asked_for_at_the_next_prompt(env, tmp_path: P
 
 
 def test_setup_installs_the_compaction_hook():
-    text, _ = _upsert_hooks("", "python3 /x/claude-code-capture.py --project alpha", events=CLAUDE_EVENTS)
+    text, _ = _upsert_hooks("", "python3 /x/claude-code-capture.py --project alpha", events=CLAUDE_EVENTS, data_root="/d")
     hooks = json.loads(text)["hooks"]
     assert hooks["SessionStart"][0]["matcher"] == "compact|resume"
     assert "matcher" not in hooks["UserPromptSubmit"][0]

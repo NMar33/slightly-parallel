@@ -1443,6 +1443,11 @@ not apply here because agents never call these.
   Codex status has `state` (`installed`, `foreign`, `absent` or
   `unreadable`) and `config` (the file path). An unreadable file also has
   an `error` naming it.
+  Each row of `integrations` has `tools` (which tools record into this
+  server's data folder) and `hooks_not_setups`: per tool, the hooks in the
+  folder that run Slightly Parallel's capture script and are not this
+  server's Setup's — `file`, `edited` (a line changed by hand) and
+  `elsewhere` (Setup's line for another data folder). Setup leaves both.
 - `GET /api/setup/storage-safety` — reports `sync` (detected client and root,
   or null) and `conflicts` (paths of possible sync conflict copies).
 - `POST /api/setup/data-root` — switch the data root: persisted to `.env`
@@ -1464,6 +1469,27 @@ not apply here because agents never call these.
   when `write_opencode_plugin` is true, `write_opencode_watch_ignores` is false,
   the project has nested working folders under `.worktrees/`, and default
   exclusions are missing from `opencode.json`.
+  In the hooks files of Claude Code, Codex, Cursor and Antigravity, Setup
+  replaces only a line it wrote itself. It knows its own by the whole
+  line: the interpreter, the capture script in a checkout's
+  `scripts/hooks`, its flags in Setup's order, nothing before or after
+  (`|| exit 0` for sh, `& … ; exit 0` for PowerShell), and
+  `--data-root` naming this server's data folder letter for letter.
+  Every earlier Setup wrote this form, so a line from a checkout that has
+  since moved is updated in place and no second one is added. Setup's
+  line for another data folder (a second installation wired to the same
+  project, or this one before its data folder was changed) stays as it
+  is and Setup adds its own beside it: each records into its own folder.
+  A line that runs that script and is not in Setup's form was changed by
+  hand: the request answers 409 before any write, in a dry run too, and
+  the message names the file and the line and says to put it back or
+  delete it. The same holds for Setup's line put by hand where Setup
+  does not put it: under an event Setup does not write for the tool, or
+  in a handler with other keys than Setup's. Any other program's hook
+  stays beside Setup's, also when it only mentions the script's name.
+  `tools` in `GET /api/setup/info`, this request and disconnect walk one
+  list — tool, event, handler as Setup writes it — so a tool is shown as
+  recording exactly when disconnect would take a line out.
 - `POST /api/setup/computer` — start at login and the shortcut on this
   computer (Settings › On this computer). Body: `autostart` and/or
   `shortcut`, each true or false. Answers: `changed` (the files written or
@@ -1489,7 +1515,13 @@ not apply here because agents never call these.
   names the file, says what stands there without repeating its
   arguments, and gives the line to put in by hand. Remove leaves it byte
   for byte. The status then is `foreign`, with `other_data_folder: true`
-  for Setup's form with another folder. A `notify` Setup did not write
+  for Setup's form with another folder. The status, the removal and the
+  install give one answer: `installed` is shown exactly when remove would
+  take a `notify` out. Setup writes a bare key, so Setup's words under a
+  key written in quotes are someone's line (`foreign`, 409 on install,
+  left by remove), and a `notify` under Setup's MCP table, however the
+  table's header is written (a quoted name, a sub-table, an array of
+  tables), is that table's key and never Setup's. A `notify` Setup did not write
   under a table stays as typed through install and remove; Codex does
   not run it. Blank lines go only with Setup's own line, where removing
   it would leave them doubled; the spacing of the rest of the file is
@@ -1520,7 +1552,10 @@ not apply here because agents never call these.
   project hook files have already been written.
 - `POST /api/setup/forget` — disconnect: drop the registry row and undo
   every file Setup wrote. Body: `project_code`, `path`. Answers:
-  `forgotten`, `path`, `agents_md`, `claude_md`, `hooks`, `sets`.
+  `forgotten`, `path`, `agents_md`, `claude_md`, `hooks`, `hooks_left`, `sets`.
+  Only this server's hook lines go: `hooks_left` names, per tool, a hook
+  left in place because it was changed by hand (`edited`) or is another
+  data folder's (`elsewhere`), with its `file`.
   `claude_md: "preserved"` means an `@AGENTS.md` import remains, for example in a project connected before Setup added markers.
   Disconnect preserves a pre-existing `CLAUDE.md`, including an empty one.
 - `POST /api/setup/delete-data` — archive everything Slightly Parallel holds for a
