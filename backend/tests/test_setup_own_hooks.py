@@ -400,8 +400,23 @@ def _integrate(client, project, tool, dry_run=False):
     return client.post("/api/setup/integrate", json=body)
 
 
+def _name_in(folder, file) -> str:
+    """A file's name from the folder, written as TOOLS writes it: with "/" on every system."""
+    return file.relative_to(folder).as_posix()
+
+
 def _tree(folder: Path) -> dict[str, bytes]:
-    return {str(p.relative_to(folder)): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
+    return {_name_in(folder, p): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+def test_a_file_of_the_tree_is_found_by_the_tools_name_on_windows_too(tool):
+    """Windows writes a path with "\\": the tree must not be keyed by it (the test below looks a hooks file up)."""
+    from pathlib import PureWindowsPath
+
+    folder = PureWindowsPath("C:\\work\\my-app")
+    file = folder.joinpath(*TOOLS[tool][0].split("/"))
+    assert "\\" in str(file.relative_to(folder)) and _name_in(folder, file) == TOOLS[tool][0]
 
 
 def _row(client, project):
