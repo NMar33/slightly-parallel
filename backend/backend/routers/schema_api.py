@@ -18,6 +18,7 @@ import json
 import re
 import time
 from pathlib import Path
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 
@@ -203,7 +204,40 @@ def _raw_breadcrumb_path(data_root: Path, cwd: str) -> Path:
 OWN_TOOL_DEPTH = 1
 
 
-def _crumb_by_process(folder: Path, pids: str, everywhere: bool = False, antigravity: bool = False) -> tuple[dict | None, str]:
+def _is_helper_crumb(data_root: Path, crumb: dict, cache: dict[tuple[str, str], bool]) -> bool:
+    if crumb.get("helper") is True:
+        return True
+    agent = str(crumb.get("agent_id") or "")
+    project = str(crumb.get("project") or "")
+    if not agent:
+        return False
+    key = (project, agent)
+    if key in cache:
+        return cache[key]
+    found = False
+    if project and chatstore.is_code(project):
+        meta_path = chatstore.folder(data_root, project, agent) / "meta.json"
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            found = isinstance(meta, dict) and meta.get("helper") is True
+            cache[key] = found
+            return found
+        except (OSError, ValueError):
+            pass
+    for _proj, chat in chatstore.folders_of(data_root, agent, has="meta.json"):
+        try:
+            meta = json.loads((chat / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta, dict) and meta.get("helper") is True:
+            found = True
+            break
+    cache[key] = found
+    return found
+
+
+def _crumb_by_process(folder: Path, pids: str, everywhere: bool = False, antigravity: bool = False,
+                      data_root: Path | None = None) -> tuple[dict | None, str]:
     """The chat in this folder that shares a parent process with the client,
     and how sure that is: ``process`` when the shared process is near both
     (the chat's own tool), ``shared-parent`` when it is only a common
@@ -219,6 +253,7 @@ def _crumb_by_process(folder: Path, pids: str, everywhere: bool = False, antigra
     best: tuple[tuple[bool, int, float], dict, bool] | None = None
     matches: list[tuple[dict, list[int]]] = []   # every crumb that shares a process, with its numbers
     started: dict[int, float | None] = {}
+    helper_cache: dict[tuple[str, str], bool] = {}
 
     def reused(pid: int, crumb: dict) -> bool:
         # A process with this number that started after the breadcrumb was
@@ -231,13 +266,18 @@ def _crumb_by_process(folder: Path, pids: str, everywhere: bool = False, antigra
     for file in folder.glob("*/*.json" if everywhere else "*.json"):
         try:
             crumb = json.loads(file.read_text(encoding="utf-8"))
-            if antigravity and not str(crumb.get("agent_id", "")).startswith("ag-"):
+            is_ag = str(crumb.get("agent_id", "")).startswith("ag-")
+            if antigravity and not is_ag:
+                continue
+            if (antigravity or is_ag) and crumb.get("helper") is True:
                 continue
             theirs = [int(p) for p in crumb.get("pids") or []]
         except (OSError, ValueError, TypeError):
             continue
         near = next((i for i, pid in enumerate(chain) if pid in theirs and not reused(pid, crumb)), None)
         if near is None:
+            continue
+        if (antigravity or is_ag) and data_root is not None and _is_helper_crumb(data_root, crumb, helper_cache):
             continue
         # Its other numbers are checked for reuse only if they are asked
         # about below (a Codex rival): most belong to processes long gone.
@@ -261,6 +301,60 @@ def _crumb_by_process(folder: Path, pids: str, everywhere: bool = False, antigra
         if len({a for a in rivals if antigravity or a.startswith("codex-")}) > 1:
             return None, "ambiguous"
     return best[1], "process" if best[2] else "shared-parent"
+
+
+def _antigravity_uuid(raw: str) -> str:
+    try:
+        return str(UUID(raw.strip()))
+    except (ValueError, AttributeError):
+        return ""
+
+
+def _crumb_by_antigravity_conversation(data_root: Path, cid: str) -> dict | None:
+    """The Antigravity chat whose conversation is ``cid``: the freshest match
+    across its chat folders (which a subagent has without a breadcrumb, with
+    its helper metadata) and its own breadcrumb (which carries the latest
+    active project and timestamp for non-helper chats). None when no captured
+    chat has it."""
+    agent = f"ag-{cid[:8]}"
+    meta_crumb: dict | None = None
+    for _project, chat in chatstore.folders_of(data_root, agent, has="meta.json"):
+        meta_path = chat / "meta.json"
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            at = meta_path.stat().st_mtime
+        except (OSError, ValueError):
+            continue
+        if isinstance(meta, dict) and str(meta.get("session_ref") or "").lower() == cid.lower():
+            cand: dict = {
+                "agent_id": agent,
+                "project": chatstore.project_of(chat, meta),
+                "session_id": cid,
+                "at": at,
+            }
+            if meta.get("helper") is True:
+                cand["helper"] = True
+                if meta.get("helper_kind"):
+                    cand["helper_kind"] = str(meta["helper_kind"])
+                if meta.get("helper_of"):
+                    cand["helper_of"] = str(meta["helper_of"])
+            if meta_crumb is None or float(cand["at"]) > float(meta_crumb["at"]):
+                meta_crumb = cand
+    if meta_crumb is not None and meta_crumb.get("helper") is True:
+        return meta_crumb
+    sess_crumb: dict | None = None
+    for file in (data_root / SESSIONS_DIR).glob(f"*/{cid}.json"):
+        try:
+            got = json.loads(file.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(got, dict) and str(got.get("agent_id") or "") == agent and (
+                sess_crumb is None or float(got.get("at") or 0) > float(sess_crumb.get("at") or 0)):
+            sess_crumb = got
+    if sess_crumb is not None and (
+            meta_crumb is None or float(sess_crumb.get("at") or 0) >= float(meta_crumb.get("at") or 0)):
+        return sess_crumb
+    return meta_crumb
 
 
 def _crumb_by_thread(data_root: Path, thread: str) -> dict | None:
@@ -287,8 +381,15 @@ def _crumb_by_thread(data_root: Path, thread: str) -> dict | None:
         except (OSError, ValueError):
             continue
         if isinstance(meta, dict) and str(meta.get("session_ref") or "").lower() == thread.lower():
-            return {"agent_id": agent, "project": chatstore.project_of(chat, meta),
-                    "session_id": thread, "at": at}
+            out: dict = {"agent_id": agent, "project": chatstore.project_of(chat, meta),
+                         "session_id": thread, "at": at}
+            if meta.get("helper") is True:
+                out["helper"] = True
+                if meta.get("helper_kind"):
+                    out["helper_kind"] = str(meta["helper_kind"])
+                if meta.get("helper_of"):
+                    out["helper_of"] = str(meta["helper_of"])
+            return out
     return None
 
 
@@ -299,6 +400,7 @@ def whoami(
     pids: str = Query("", description="the client's parent processes, nearest first"),
     tool: str = Query("", description="the capture adapter of a project-scoped MCP server"),
     thread: str = Query("", description="the Codex thread the call came from (its _meta)"),
+    conversation: str = Query("", description="the Antigravity conversation the call came from (its _meta)"),
     store: ViewStore = Depends(get_store),
 ) -> dict:
     """Identity for the session running in ``cwd``.
@@ -318,6 +420,12 @@ def whoami(
     tell its chats apart: its MCP calls name their ``thread``, which is the
     chat. A process that several Codex chats share answers 409, never the
     newest of them.
+
+    Antigravity runs subagents inside its parent's process and shares one
+    MCP server across both: its MCP calls name their ``conversation``
+    (``antigravity.google/conversation_id``), which identifies both the
+    parent and any subagent (without a breadcrumb) directly. Without it,
+    Antigravity falls back to process breadcrumbs while ignoring helpers.
     """
     program = getattr(request.state, "sp_program", "")
     if program:
@@ -335,20 +443,37 @@ def whoami(
                 "chat (its first message not recorded yet, or capture not set up here). "
                 "Tell the user, and write nothing as an agent."))
         return _with_membership(store, _identity(crumb, "thread"))
+    if conversation:
+        # An Antigravity call names its own conversation (parent or subagent):
+        # that chat, or none — never a guess by process or folder.
+        cid = _antigravity_uuid(conversation)
+        crumb = _crumb_by_antigravity_conversation(store.data_root, cid) if cid else None
+        if crumb is None:
+            raise HTTPException(status_code=404, detail=(
+                f"cannot tell which Antigravity chat is calling: conversation {conversation[:80]} has no captured "
+                "chat (its first hook did not run yet, or capture not set up here). "
+                "Tell the user, and write nothing as an agent."))
+        return _with_membership(store, _identity(crumb, "conversation"))
     if tool == "antigravity":
         folder = breadcrumb_path(store.data_root, cwd).with_suffix("")
-        crumb, source = _crumb_by_process(folder, pids, antigravity=True)
+        crumb, source = _crumb_by_process(folder, pids, antigravity=True, data_root=store.data_root)
         if not crumb:
             raise HTTPException(status_code=409, detail="Cannot identify one Antigravity chat for this MCP call.")
         return _with_membership(store, _identity(crumb, source))
     crumb, source = None, ""
+    helper_cache: dict[tuple[str, str], bool] = {}
     for path in dict.fromkeys((breadcrumb_path(store.data_root, cwd), _raw_breadcrumb_path(store.data_root, cwd))):
-        crumb, source = _crumb_by_process(path.with_suffix(""), pids)
+        crumb, source = _crumb_by_process(path.with_suffix(""), pids, data_root=store.data_root)
         if source == "ambiguous":
             break
         if crumb is None:
             try:
-                crumb, source = json.loads(path.read_text(encoding="utf-8")), "folder"
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if (isinstance(loaded, dict) and str(loaded.get("agent_id") or "").startswith("ag-")
+                        and _is_helper_crumb(store.data_root, loaded, helper_cache)):
+                    crumb = None
+                else:
+                    crumb, source = loaded, "folder"
             except (OSError, json.JSONDecodeError):
                 crumb = None
         if crumb is not None:
@@ -358,7 +483,8 @@ def whoami(
         # or in a subfolder (a chat started there, or a cd). Its own tool
         # process, shared with this client, still names it; a guess through a
         # shared terminal does not.
-        crumb, source = _crumb_by_process(store.data_root / SESSIONS_DIR, pids, everywhere=True)
+        crumb, source = _crumb_by_process(
+            store.data_root / SESSIONS_DIR, pids, everywhere=True, data_root=store.data_root)
         if source not in ("process", "ambiguous"):
             crumb = None
     if source == "ambiguous":
@@ -394,13 +520,20 @@ def _with_membership(store: ViewStore, who: dict) -> dict:
 
 def _identity(crumb: dict, source: str) -> dict:
     age_min = round((time.time() - float(crumb.get("at") or 0)) / 60)
-    return {
+    out: dict = {
         "agent_id": str(crumb.get("agent_id") or ""),
         "project": str(crumb.get("project") or ""),
         "session_id": str(crumb.get("session_id") or ""),
         "age_min": age_min,
-        # How the chat was found: its Codex thread or its own tool process
-        # (sure), a shared terminal or shell (a guess), or the newest chat in
-        # the folder (a guess).
+        # How the chat was found: its Codex thread, Antigravity conversation,
+        # or its own tool process (sure), a shared terminal or shell (a guess),
+        # or the newest chat in the folder (a guess).
         "identity_source": source,
     }
+    if crumb.get("helper") is True:
+        out["helper"] = True
+        if crumb.get("helper_kind"):
+            out["helper_kind"] = str(crumb["helper_kind"])
+        if crumb.get("helper_of"):
+            out["helper_of"] = str(crumb["helper_of"])
+    return out

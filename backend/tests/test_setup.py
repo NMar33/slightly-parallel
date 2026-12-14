@@ -839,7 +839,7 @@ def test_codex_install_remove_and_foreign_guard(
 
     # Reinstall is a no-op; other content is preserved on remove.
     cfg.write_text(
-        'model = "o4"\n' + setup_router._codex_notify_line(Path("/x")) + "\n",
+        'model = "o4"\n' + setup_router._codex_notify_line(_data_root) + "\n",
         encoding="utf-8",
     )
     r = client.post("/api/setup/codex", json={"action": "remove"})

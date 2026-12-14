@@ -1551,6 +1551,24 @@ def test_restored_service_does_not_hold_its_associated_chat(env, monkeypatch, sa
 
 
 @needs_tmux
+def test_a_service_under_a_foreground_shell_wrapper_is_restored(env):
+    c, root, work = env
+    _on(c)
+    wrapper = work / "service.sh"
+    # The statement after sleep prevents the noninteractive shell from
+    # replacing itself with the foreground command as an optimization.
+    wrapper.write_text("printf 'server ready\\n'; sleep 30; printf 'server exited\\n'\n", encoding="utf-8")
+    tab = _open(c, role="server", command=shlex.join(["sh", str(wrapper)]), label="service wrapper")
+    assert "server ready" in _wait_screen(root, tab["id"], "server ready", timeout=15)
+    termlib.tmux(root, "kill-server")
+    reply = c.post("/api/terminal/restore", json={}).json()
+    assert reply["restored"] == 1, reply
+    assert "server ready" in _wait_screen(root, tab["id"], "server ready", timeout=15)
+    service = next(row for row in c.get("/api/terminal/services").json()["services"] if row["id"] == tab["id"])
+    assert service["state"] == "up"
+
+
+@needs_tmux
 def test_a_background_helper_does_not_verify_a_server_restore(service_shell):
     c, root, _ = service_shell
     _on(c)
@@ -3449,16 +3467,16 @@ def test_limit_close_sees_a_plain_view_attaching_before_replay(env, monkeypatch)
     ])
     attached = threading.Event()
     proceed = threading.Event()
-    run_in_threadpool = terminal.run_in_threadpool
+    run_sync = terminal.to_thread.run_sync
 
     async def pause_before_replay(function, *args, **kwargs):
-        result = await run_in_threadpool(function, *args, **kwargs)
+        result = await run_sync(function, *args, **kwargs)
         if function == c.app.state.terminal_hub.attach:
             attached.set()
-            await run_in_threadpool(proceed.wait, 15)
+            await run_sync(proceed.wait, 15)
         return result
 
-    monkeypatch.setattr(terminal, "run_in_threadpool", pause_before_replay)
+    monkeypatch.setattr(terminal.to_thread, "run_sync", pause_before_replay)
     token = c.get("/api/terminal/state").json()["token"]
     with c.websocket_connect(f"/ws/terminal/{sid}?token={token}"):
         try:
@@ -4707,3 +4725,112 @@ def test_plain_session_starts_with_a_controlling_tty_without_pty_fork(monkeypatc
         assert session.read_chunk().strip() == b"True 93"
     finally:
         session.close()
+
+
+@unix_pty
+def test_terminal_attach_uses_dedicated_capacity_limiter(env, monkeypatch) -> None:
+    """WS reconnect hub.attach runs under its own CapacityLimiter(MAX_TERMINAL_VIEWS),
+    distinct from write_workers and separate from the default HTTP threadpool limiter."""
+    from anyio import CapacityLimiter
+    from backend.routers import terminal
+
+    c, root, work = env
+    _on(c)
+    sid = "limtest1"
+    termlib.put(root, {"id": sid, "backend": "plain", "cwd": str(work)})
+    monkeypatch.setattr(termlib, "listing", lambda *_: [
+        {"id": sid, "backend": "plain", "state": "shell", "last_output": 0},
+    ])
+    seen: list[tuple[str, object]] = []
+    real_run_sync = terminal.to_thread.run_sync
+
+    async def spy_run_sync(func, *args, **kwargs):
+        if func == c.app.state.terminal_hub.attach:
+            seen.append(("attach", kwargs.get("limiter")))
+        elif getattr(func, "__name__", "") == "write":
+            seen.append(("write", kwargs.get("limiter")))
+        return await real_run_sync(func, *args, **kwargs)
+
+    monkeypatch.setattr(terminal.to_thread, "run_sync", spy_run_sync)
+    token = c.get("/api/terminal/state").json()["token"]
+    with c.websocket_connect(f"/ws/terminal/{sid}?token={token}") as ws:
+        ws.send_json({"type": "input", "data": "\r", "typed": True})
+        ws.receive_bytes()
+
+    attach_lims = [lim for kind, lim in seen if kind == "attach"]
+    write_lims = [lim for kind, lim in seen if kind == "write"]
+    assert len(attach_lims) == 1 and isinstance(attach_lims[0], CapacityLimiter)
+    assert attach_lims[0].total_tokens == terminal.MAX_TERMINAL_VIEWS
+    assert len(write_lims) >= 1 and isinstance(write_lims[0], CapacityLimiter)
+    assert attach_lims[0] is not write_lims[0]
+
+
+def test_terminal_sessions_refreshes_expired_display_cache_in_background(env, monkeypatch) -> None:
+    """An expired display_cache returns the previous observation immediately and
+    refreshes in a single deduplicated background task, while fresh=1 and
+    lifecycle/registry changes still refresh synchronously."""
+    import threading
+    from backend.routers import terminal
+
+    c, root, _work = env
+    _on(c)
+    hub = c.app.state.terminal_hub
+    now = 1000.0
+    monkeypatch.setattr(terminal.time, "monotonic", lambda: now)
+
+    calls = 0
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    state = {"val": "shell"}
+
+    def fake_listing(*_a, **_kw):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            started.set()
+            assert release.wait(10)
+            out = [{"id": "t1", "backend": "plain", "state": state["val"]}]
+            finished.set()
+            return out
+        return [{"id": "t1", "backend": "plain", "state": state["val"]}]
+
+    monkeypatch.setattr(hub, "listing", fake_listing)
+
+    # 1) Cold cache: populates synchronously.
+    r1 = c.get("/api/terminal/sessions").json()
+    assert [s["state"] for s in r1["sessions"]] == ["shell"]
+    assert calls == 1
+
+    # 2) Expired cache: two rapid polls return cached state immediately while
+    #    a single background refresh blocks on `release`.
+    state["val"] = "working"
+    now += terminal.PLAIN_POLL_CACHE_S + 0.1
+    r2 = c.get("/api/terminal/sessions").json()
+    assert [s["state"] for s in r2["sessions"]] == ["shell"]
+    assert started.wait(5)
+    r3 = c.get("/api/terminal/sessions").json()
+    assert [s["state"] for s in r3["sessions"]] == ["shell"]
+    assert calls == 2  # deduplicated: no second background refresh launched
+
+    # 3) Once background refresh completes, the next poll serves the fresh state.
+    release.set()
+    assert finished.wait(5)
+    deadline = time.monotonic() + 5
+    got_state = ""
+    while time.monotonic() < deadline:
+        r4 = c.get("/api/terminal/sessions").json()
+        got_state = r4["sessions"][0]["state"]
+        if got_state == "working":
+            break
+        time.sleep(0.02)
+    assert got_state == "working"
+
+    # 4) Explicit fresh=1 and display_revision changes bypass cache synchronously.
+    state["val"] = "waiting"
+    r_fresh = c.get("/api/terminal/sessions?fresh=1").json()
+    assert [s["state"] for s in r_fresh["sessions"]] == ["waiting"]
+    state["val"] = "ended"
+    hub.display_revision += 1
+    r_rev = c.get("/api/terminal/sessions").json()
+    assert [s["state"] for s in r_rev["sessions"]] == ["ended"]

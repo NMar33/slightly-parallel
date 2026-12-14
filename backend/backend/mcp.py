@@ -38,6 +38,7 @@ import urllib.request
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
+from uuid import UUID
 
 from . import __version__, mcp_args
 # This process's parents: the capture hook reads them the same way, and the
@@ -86,6 +87,21 @@ def codex_thread(params: Any) -> str:
         if isinstance(v, str) and _THREAD_RE.fullmatch(v):
             return v
     return ""
+
+
+def antigravity_conversation(params: Any) -> str:
+    """The Antigravity conversation a tools/call comes from, from its
+    ``_meta["antigravity.google/conversation_id"]``; "" when absent or invalid."""
+    meta = params.get("_meta") if isinstance(params, dict) else None
+    if not isinstance(meta, dict):
+        return ""
+    raw = meta.get("antigravity.google/conversation_id")
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    try:
+        return str(UUID(raw.strip()))
+    except ValueError:
+        return ""
 
 # Every tool, in one line each. The one list: the server's refusal, the
 # schema (`tools`), the Info page and the docs all read this, and a test
@@ -524,6 +540,7 @@ class Translator:
     """Tools, resources and prompts over a fetched contract + identity."""
 
     _argument_schemas: dict[str, dict] | None = None
+    ag_conversation: str = ""
 
     def __init__(self, api: Api, cwd: str):
         self.api = api
@@ -532,9 +549,11 @@ class Translator:
         self.lenses: dict[str, dict] = {}
         self.vocab: dict = {}
         # The MCP client (initialize's clientInfo.name) and the Codex thread
-        # of the call being answered (codex_thread): set per request by handle().
+        # or Antigravity conversation of the call being answered: set per
+        # request by handle().
         self.client = ""
         self.thread = ""
+        self.ag_conversation = ""
         self._uncertain_writes: dict[tuple[str, str, str, str], tuple[str, dict[str, Any]]] = {}
         try:
             self._load_schema()
@@ -601,13 +620,15 @@ class Translator:
         # The processes above this server: two chats in one folder are told
         # apart by the tool process each one's hook and MCP server share.
         pids = ",".join(str(p) for p in ancestors())
-        tool = "&tool=antigravity" if os.environ.get("SP_MCP_TOOL") == "antigravity" else ""
-        return self.api.get(f"/api/whoami?cwd={q}{tool}" + (f"&pids={pids}" if pids else ""))
+        is_ag = os.environ.get("SP_MCP_TOOL") == "antigravity" or bool(self.ag_conversation)
+        tool = "&tool=antigravity" if is_ag else ""
+        conv = f"&conversation={urllib.parse.quote(self.ag_conversation, safe='')}" if self.ag_conversation else ""
+        return self.api.get(f"/api/whoami?cwd={q}{tool}{conv}" + (f"&pids={pids}" if pids else ""))
 
     def _approval_identity(self) -> dict[str, str]:
         who = self.identity()
         identity = {"agent_id": str(who["agent_id"])}
-        if who.get("identity_source") in ("process", "thread") and who.get("project") and who.get("session_id"):
+        if who.get("identity_source") in ("process", "thread", "conversation") and who.get("project") and who.get("session_id"):
             identity.update(chat_project=str(who["project"]), session_id=str(who["session_id"]))
         return identity
 
@@ -653,7 +674,7 @@ class Translator:
         # look the same. Only remember a blind retry for an identified chat.
         agent, session = str(who.get("agent_id") or ""), str(who.get("session_id") or "")
         memo = None
-        if agent and session and who.get("identity_source") in ("process", "thread"):
+        if agent and session and who.get("identity_source") in ("process", "thread", "conversation"):
             content = {k: v for k, v in body.items() if k not in ("request_id", "created_date", "created_time")}
             digest = hashlib.sha256(json.dumps(content, sort_keys=True, ensure_ascii=True).encode()).hexdigest()
             memo = (agent, session, path, digest)
@@ -2398,8 +2419,10 @@ def handle(tr: Translator, msg: dict) -> dict | None:
     if msg_id is None:
         return None  # notifications (initialized, cancelled) need no answer
 
-    # Only a tools/call names its Codex thread; nothing carries over to the next request.
+    # Only a tools/call names its Codex thread or Antigravity conversation;
+    # nothing carries over to the next request.
     tr.thread = codex_thread(params) if method == "tools/call" else ""
+    tr.ag_conversation = antigravity_conversation(params) if method == "tools/call" else ""
 
     if method == "initialize":
         info = params.get("clientInfo") if isinstance(params, dict) else None

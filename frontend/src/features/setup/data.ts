@@ -44,7 +44,8 @@ export interface SetupInfo {
      *  member elsewhere, and its chat can move to one of `also_in`. */
     held?: HeldChat[]
   }>
-  codex: { state: 'installed' | 'foreign' | 'absent' | 'unreadable'; config: string; error?: string }
+  /** `other_data_folder`: a foreign notify in Setup's form for another data folder. `mcp_table_kept`: our MCP table is not as Setup writes it, and Setup leaves it. */
+  codex: { state: 'installed' | 'foreign' | 'absent' | 'unreadable'; config: string; error?: string; other_data_folder?: boolean; mcp_table_kept?: boolean }
   antigravity_survey?: { state: 'off' | 'on' | 'absent' | 'unreadable'; config: string; error?: string }
   /** Which tools this computer has (the command, or its settings folder). */
   tools_installed?: Record<ToolKey, boolean>

@@ -291,6 +291,28 @@ _CommandTurn = tuple[str, str, str, str, int]
 _NO_COMMAND = ("", "", "", "", 0)
 
 
+def _inflight_turn(
+    store: ViewStore, meta: dict[str, Any], agent: str, last_turn: int, folder: Path | None = None,
+) -> tuple[int, str] | None:
+    """In-flight Antigravity operator prompt recorded at PreInvocation/BeforeAgent
+    before Stop writes chat.md (tk_9de24ead). Ignored once chat.md reaches that
+    turn or if its text fails the same operator-message check as chat.md."""
+    raw = meta.get("inflight_prompt")
+    if not isinstance(raw, dict):
+        return None
+    turn = raw.get("turn")
+    text = raw.get("text")
+    if isinstance(turn, bool) or not isinstance(turn, int) or turn <= last_turn:
+        return None
+    if not isinstance(text, str):
+        return None
+    from . import msgledger
+    cleaned = msgledger.preview_operator_prompt(store.data_root, agent, text, folder=folder)
+    if not cleaned:
+        return None
+    return turn, cleaned
+
+
 def _operator_turns(store: ViewStore, agent: str, *, look_back: bool = False,
                     refuse_helper: bool = True) -> tuple[_CommandTurn, _CommandTurn | None]:
     """Read the latest turn and the nearest #now before ordinary follow-ups."""
@@ -307,15 +329,18 @@ def _operator_turns(store: ViewStore, agent: str, *, look_back: bool = False,
         if live := first_operator_turn(meta):
             first = live
     turns = parse_turns(path)
+    last_turn = turns[-1].number if turns else 0
+    entries: list[tuple[int, str]] = [(t.number, operator_text(t)) for t in turns]
+    if inflight := _inflight_turn(store, captured[-1], agent, last_turn, folder=path.parent):
+        entries.append(inflight)
     latest = None
-    for t in reversed(turns):
-        if helper is None and t.number < first:
+    for number, text in reversed(entries):
+        if helper is None and number < first:
             continue
-        text = operator_text(t)
         if not text:
             continue
         command, lane, column = task_command(command_text(text))
-        said = (command, lane, column, text if command else "", t.number)
+        said = (command, lane, column, text if command else "", number)
         if latest is None:
             latest = said
             if command or not look_back or helper is not None:
@@ -663,7 +688,7 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
         body["description"] = message
     if status != "agent" and command != "now":
         from .sessions import chat_path
-        if not now_written and chat_path(store, agent) is None:
+        if not now_written and not said_turn and chat_path(store, agent) is None:
             why.add_pair(_not_captured(agent, status), code="not_captured", field="status")
         else:
             why.add_pair((

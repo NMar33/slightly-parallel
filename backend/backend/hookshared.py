@@ -34,6 +34,7 @@ from datetime import datetime
 from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, NamedTuple
+from uuid import UUID
 
 def pasted_content_patterns(*, exact_name: bool, ignore_case: bool = False):
     """Build the block and tag matchers for a captured paste."""
@@ -1668,7 +1669,83 @@ def tracked_cores(data_root: Any, project: str) -> list[dict[str, str]]:
 # a Claude Code inside a Codex …): the one started last is the nearest. A
 # candidate whose time is unknown beside another: no parent, never a guess.
 
-HELPER_KINDS = ("codex-exec", "codex-subagent", "claude-print", "opencode-run", "opencode-subagent", "cursor-print")
+HELPER_KINDS = (
+    "codex-exec", "codex-subagent", "claude-print",
+    "opencode-run", "opencode-subagent", "cursor-print", "antigravity-subagent",
+)
+
+_AG_SUBAGENT_MSG_RE = re.compile(
+    r"\[Message\]\s+timestamp=\S+\s+sender="
+    r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})"
+    r"(?=\s)[^\n]*?\bcontent=(.*)",
+    re.DOTALL,
+)
+
+
+def _uuid_str(value: Any) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    try:
+        return str(UUID(value.strip()))
+    except ValueError:
+        return ""
+
+
+def antigravity_helper_kind(event: Any, conversation: str = "") -> tuple[str, str]:
+    """(helper kind, parent conversation uuid) of an Antigravity hook event;
+    ("", "") for a top-level chat or an event that names no parent."""
+    if not isinstance(event, dict):
+        return "", ""
+    conv = _uuid_str(conversation) or _uuid_str(event.get("conversationId"))
+    if not conv:
+        return "", ""
+    for key in ("parentConversationId", "rootConversationId"):
+        parent = _uuid_str(event.get(key))
+        if parent and parent != conv:
+            return "antigravity-subagent", parent
+    return "", ""
+
+
+def antigravity_subagent_message(content: Any) -> tuple[str, str]:
+    """(sender uuid, prompt text) from an Antigravity subagent SYSTEM_MESSAGE;
+    ("", "") when not a subagent dispatch message."""
+    if not isinstance(content, str) or "[Message]" not in content:
+        return "", ""
+    body = content
+    if "<SYSTEM_MESSAGE>" in body and "</SYSTEM_MESSAGE>" in body:
+        body = body.split("<SYSTEM_MESSAGE>", 1)[1].rsplit("</SYSTEM_MESSAGE>", 1)[0]
+    m = _AG_SUBAGENT_MSG_RE.search(body.strip())
+    if not m:
+        return "", ""
+    sender = _uuid_str(m.group(1))
+    return (sender, m.group(2).strip()) if sender else ("", "")
+
+
+def antigravity_transcript_parent(transcript: Any, conversation: str = "", max_lines: int = 12) -> str:
+    """Parent conversation uuid from an Antigravity subagent's transcript
+    when a SYSTEM_MESSAGE dispatch precedes any explicit USER_INPUT; "" for
+    an operator chat or unreadable file."""
+    conv = _uuid_str(conversation)
+    try:
+        with open(transcript, encoding="utf-8", errors="replace") as fh:
+            for i, raw in enumerate(fh):
+                if i >= max_lines:
+                    break
+                try:
+                    rec = json.loads(raw)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if rec.get("type") == "USER_INPUT" and rec.get("source") == "USER_EXPLICIT":
+                    return ""
+                if rec.get("type") == "SYSTEM_MESSAGE" and rec.get("source") == "SYSTEM":
+                    sender, _text = antigravity_subagent_message(rec.get("content"))
+                    if sender and sender != conv:
+                        return sender
+    except (OSError, TypeError):
+        return ""
+    return ""
 
 
 def codex_helper_kind(meta_line: Any) -> tuple[str, str]:

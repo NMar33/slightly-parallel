@@ -10,6 +10,7 @@ import secrets
 import threading
 import time
 from contextlib import nullcontext
+from contextvars import Context
 from pathlib import Path
 from typing import Any, Callable
 from weakref import WeakValueDictionary
@@ -537,7 +538,7 @@ class TerminalHub:
             self._opened.setdefault(root, {})[sid] = time.time()
             self.display_revision += 1
         if self._opened_task is None or self._opened_task.done():
-            self._opened_task = asyncio.create_task(self._persist_opened())
+            self._opened_task = asyncio.create_task(self._persist_opened(), context=Context())
 
     async def _persist_opened(self) -> None:
         while True:

@@ -417,6 +417,7 @@ export const HELPER_KIND_LABEL: Record<string, string> = {
   'opencode-run': 'opencode run',
   'opencode-subagent': 'OpenCode subagent',
   'cursor-print': 'cursor-agent -p',
+  'antigravity-subagent': 'Antigravity subagent',
 }
 
 /**

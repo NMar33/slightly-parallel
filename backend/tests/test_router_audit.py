@@ -231,7 +231,7 @@ def test_codex_setup_round_trips_toml_strings(client: TestClient, tmp_path: Path
 
     cfg = tmp_path / "codex-config.toml"
     data_root = tmp_path / component
-    script = data_root / "codex-capture.py"
+    script = data_root / "scripts" / "hooks" / "codex-capture.py"   # where a checkout keeps it
     entry = {
         "command": str(data_root / "python"),
         "args": ["-m", "backend.mcp", component],
@@ -241,6 +241,8 @@ def test_codex_setup_round_trips_toml_strings(client: TestClient, tmp_path: Path
     monkeypatch.setattr(client.app.state, "settings", replace(settings, data_root=data_root))
     monkeypatch.setattr(setup_router, "CODEX_CONFIG_PATH", cfg)
     monkeypatch.setattr(setup_router, "_CODEX_SCRIPT", script)
+    # On Windows the interpreter is this same checkout's, or python without one.
+    monkeypatch.setattr(setup_router, "_venv_python", lambda: data_root / "backend" / ".venv" / "Scripts" / "python.exe")
     monkeypatch.setattr(setup_router, "mcp_server_entry", lambda _url: entry)
 
     response = client.post("/api/setup/codex", json={"action": "install"})

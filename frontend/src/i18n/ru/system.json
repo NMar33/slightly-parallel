@@ -984,6 +984,8 @@
   "foreign": "чужая запись",
   "unreadable": "файл не читается",
   "Your config already has a notify entry from another program. It is kept as it is; merge the two by hand to run both.": "В вашем конфиге уже есть запись notify от другой программы. Она остаётся как есть; чтобы работали обе, объедините их вручную.",
+  "Your config has a Slightly Parallel notify entry that points to another data folder: another installation, or this one before its data folder was changed. Setup does not change it. If that folder is no longer used, open {config}, delete the notify line by hand, and install here.": "В вашем конфиге есть запись notify от Slightly Parallel для другой папки данных: другой установки или этой до смены папки данных. Setup её не меняет. Если та папка больше не нужна, откройте {config}, удалите строку notify вручную и установите здесь.",
+  "The {table} table in your config was changed by hand, or holds a line Setup did not write: Setup does not touch it, so it is not updated. Delete the table and install again to have Setup write it.": "Таблица {table} в вашем конфиге изменена вручную или содержит строку, которую Setup не писал: Setup её не трогает и не обновляет. Удалите таблицу и установите заново, чтобы Setup записал её.",
   "type {code} to confirm": "введите {code} для подтверждения",
   "Type the project code to confirm": "Введите код проекта для подтверждения",
   "Copy command": "Скопировать команду",
