@@ -72,7 +72,8 @@ def _resume_agent(store: ViewStore, agent_id: str) -> tuple[dict[str, Any], str]
     agent = next((dict(a) for a in store.agents() if str(a.get("agent_id")) == agent_id), None)
     if not agent:
         raise not_found("agent", agent_id)
-    command = termlib.resume_command(str(agent.get("tool") or ""), str(agent.get("session_ref") or ""))
+    tool = str(agent.get("tool") or "") or hookshared.agent_tool_of(agent_id)
+    command = termlib.resume_command(tool, str(agent.get("session_ref") or ""))
     if not command:
         raise HTTPException(status_code=422, detail="This chat cannot be resumed: its tool or session id was not recorded.")
     return agent, command
@@ -101,7 +102,8 @@ def _resume_of(store: ViewStore, row: dict[str, Any]) -> str:
     agent = next((dict(a) for a in store.agents() if str(a.get("agent_id")) == agent_id), None)
     if not agent:
         return ""
-    return termlib.resume_command(str(agent.get("tool") or ""), str(agent.get("session_ref") or ""))
+    tool = str(agent.get("tool") or "") or hookshared.agent_tool_of(agent_id)
+    return termlib.resume_command(tool, str(agent.get("session_ref") or ""))
 
 
 def _running_resume_pane(root: Path, agent: str) -> tuple[str, str] | None:

@@ -13,18 +13,26 @@ longer than the Away setting is an absence too, back-dated to that tick
 to three hours resumes by itself and the page says "Away 23 min, not
 counted · Count it anyway"; a longer absence stays paused and asks.
 
-**Working.** A project whose timer mode is ``auto`` counts time while
-any signal says you are on it:
-- a Slightly Parallel page, task window or terminal of the project is in front with
-  input (the page sends a beat, ``beat(…, "page")``);
-- the terminal window (/term, the desktop app) is in front on a tab of
-  the project with input — keys, a paste, a click or the wheel (the
-  window sends the page's beat, ``beat(…, "window")``); reading there
-  with no input counts as reading a page does, no longer;
-- you type in one of its terminals (``beat(…, "terminal")``, from the
-  terminal's socket, whichever page or window it is in);
-- files change in its folder while you are at the keyboard (git status,
-  read each tick — editors outside the browser).
+**Working.** At any moment auto time goes to at most ONE project — the one
+where the operator is actually working, so the sum of human time across all
+projects never exceeds time at the computer (tk_cdad52a7):
+- explicit signals come first, checked across EVERY project regardless of its
+  timer mode:
+  - a Slightly Parallel page or task window of the project is in front with
+    input (``beat(…, "page")``);
+  - the terminal window (/term, the desktop app) is in front on a tab of
+    the project with input — keys, a paste, a click or the wheel
+    (``beat(…, "window")``);
+  - you type in one of its terminals (``beat(…, "terminal")``, from the
+    terminal's socket, whichever page or window it is in);
+  the project with the newest explicit signal within the grace (60 s) holds
+  the operator's attention; if its mode is ``auto`` (and it is not on a break)
+  it counts, and any other open auto span closes with no overlap; if its mode
+  is ``remind`` or ``manual`` nothing steals the slot;
+- files changing in a project's folder while you are at the keyboard (git
+  status, read each tick — editors outside Slightly Parallel) count ONLY when
+  no project has had an explicit signal for ``FILE_FALLBACK_QUIET_SEC`` (5 min),
+  and again go to at most one ``auto`` project at a time.
 A pause shorter than the grace (60 s) does not break the span. The span is
 a time entry of its own, ``source: auto``, whose share is the *top-up*
 above the manual timers running on that project: with a manual 10 %, auto
@@ -67,6 +75,9 @@ PAGE_SOURCES = ("page", "window")
 RESUME_WITHIN_SEC = 3 * 3600
 #: Files changing count only while someone is at the keyboard.
 AT_KEYBOARD_SEC = 120
+#: Files changing (editors outside SP) count only when no explicit beat arrived
+#: in ANY project for at least this long (tk_cdad52a7).
+FILE_FALLBACK_QUIET_SEC = 5 * 60
 #: A task named this recently is still the one files and pages work on.
 FOCUS_KEEP_SEC = 30 * 60
 
@@ -127,9 +138,13 @@ class AutoTimer:
         self.clock = clock   # tests move time by hand
         self.read_suspended = read_suspended
         self._lock = threading.RLock()
-        self._beats: dict[str, dict[str, Any]] = {}      # project → {at, task_id, source}
+        self._beats: dict[str, dict[str, Any]] = {}      # project → {at, seq, task_id, source}
+        self._seq = 0                                    # shared monotonic order for beats & file changes
+        self._closed_seq = 0                             # watermark: new spans need sig_seq > _closed_seq
         self._focus: dict[str, tuple[str, float]] = {}   # project → (task_id, at)
-        self._files: dict[str, tuple[str, float]] = {}   # project → (fingerprint, changed at)
+        self._files: dict[str, tuple[str, float, int]] = {}  # project → (fingerprint, changed at, rev)
+        self._file_sig_seen: dict[str, tuple[float, int]] = {}
+        self._file_sig_seq: dict[str, int] = {}
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self.spans: dict[str, Span] = {}
@@ -229,9 +244,11 @@ class AutoTimer:
             # Whole or not at all: a half-written file reads as "no modes",
             # and the tick then closes every auto span that was open.
             atomic_write(self.folder / "modes.json", json.dumps(modes, indent=1, sort_keys=True))
-            if mode != "auto" and project in self.spans:
-                self._close(project, _parse(self.spans[project].last) or clocktime.now())
-                self._save()
+            if mode != "auto":
+                self.suppress()
+                if project in self.spans:
+                    self._close(project, _parse(self.spans[project].last) or clocktime.now())
+                    self._save()
 
     def _cfg(self) -> dict[str, Any]:
         try:
@@ -241,13 +258,20 @@ class AutoTimer:
 
     # ------------------------------------------------------------ signals
 
+    def suppress(self) -> None:
+        """Advance the monotonic watermark so signals already seen cannot reopen
+        an auto span until a strictly newer signal arrives (tk_cdad52a7)."""
+        with self._lock:
+            self._closed_seq = max(self._closed_seq, self._seq)
+
     def beat(self, project: str, task_id: str = "", source: str = "page") -> None:
         """Someone is working on `project` right now (and on `task_id`)."""
         if not project:
             return
         now = self.clock()
         with self._lock:
-            self._beats[project] = {"at": now, "task_id": task_id, "source": source}
+            self._seq += 1
+            self._beats[project] = {"at": now, "seq": self._seq, "task_id": task_id, "source": source}
             if task_id:
                 self._focus[project] = (task_id, now)
 
@@ -271,25 +295,30 @@ class AutoTimer:
         fp = h.hexdigest()
         prev = self._files.get(project)
         at = prev[1] if prev else 0.0
+        rev = prev[2] if prev else 0
         if prev is not None and prev[0] != fp:
             at = self.clock()
-        self._files[project] = (fp, at)
+            rev += 1
+        self._files[project] = (fp, at, rev)
         return at
 
     def _file_signals(self, cfg: dict[str, Any], idle_sec: float | None) -> dict[str, float]:
-        """project → when its files last changed, for every auto project,
-        while someone is at the keyboard. Asked of git, so never under the
+        """project → when its files last changed, across every registered
+        project folder (so edits in a remind/manual folder still outrank older
+        changes in an auto folder) while someone is at the keyboard and at
+        least one project uses auto mode. Asked of git, so never under the
         lock: a page's beat waits on that lock, and git may take seconds."""
         from .termlib import registered_project_dirs
         if idle_sec is None or idle_sec >= AT_KEYBOARD_SEC:
             return {}
+        folders = registered_project_dirs(self.root)
+        if not folders:
+            return {}
         modes = self.modes()
         default = str(cfg.get("time.default_mode") or "remind")
-        return {
-            project: self._files_changed_at(project, folder)
-            for project, folder in registered_project_dirs(self.root).items()
-            if (modes.get(project) or default) == "auto"
-        }
+        if not any((modes.get(project) or default) == "auto" for project in folders):
+            return {}
+        return {project: self._files_changed_at(project, folder) for project, folder in folders.items()}
 
     # ------------------------------------------------------------ the rows
 
@@ -328,7 +357,10 @@ class AutoTimer:
         span = self.spans.pop(project, None)
         if span is None:
             return
-        start = next((_parse(str(r.get("started_at") or "")) for r in self._rows(span.entry_id)), None)
+        rows = self._rows(span.entry_id)
+        if not rows or str(rows[0].get("ended_at") or ""):
+            return
+        start = _parse(str(rows[0].get("started_at") or ""))
         mins = round(max(0.0, (end - start).total_seconds()) / 60) if start else 0
         try:
             if mins < 1:
@@ -435,6 +467,89 @@ class AutoTimer:
             self.away[entry_id] = {"entry_id": entry_id, "project": rows[0].get("project"),
                                    "from": at, "to": _iso(back), "sec": gap, "long": long}
 
+    def _span_start(self, span: Span) -> datetime | None:
+        rows = self._rows(span.entry_id)
+        return _parse(str(rows[0].get("started_at") or "")) if rows else None
+
+    def _covered_by_recent_manual(self, project: str, seen: datetime, wall: float) -> bool:
+        """True if a completed manual timer on `project` already ran after
+        `seen` (e.g. started and stopped within grace with no tick in between):
+        a pre-manual beat must not retroactively open an auto span over it."""
+        from .entities import ENTITIES
+        view = ENTITIES["time_entry"].view
+        rows = self.store.query(
+            f"SELECT started_at, ended_at FROM {view} "
+            "WHERE project = ? AND COALESCE(ended_at, '') <> '' "
+            "AND COALESCE(CAST(source AS VARCHAR), '') <> 'auto'",
+            (project,),
+        )
+        for r in rows:
+            ended = _parse(str(r.get("ended_at") or ""))
+            started = _parse(str(r.get("started_at") or ""))
+            if ended is not None and ended > seen and (started is None or started.timestamp() <= wall):
+                return True
+        return False
+
+    def _pick_active(
+        self,
+        wall: float,
+        grace: int,
+        modes: dict[str, str],
+        default: str,
+        folders: dict[str, Path],
+        changed: dict[str, float],
+    ) -> tuple[str, float, str, int] | None:
+        """Pick the single project (if any) receiving auto-time right now:
+        ``(project, signal_ts, task_id, sig_seq)`` or ``None`` (tk_cdad52a7).
+
+        Ordering uses monotonic ``seq`` (not wall-clock ``at``) so a backward
+        clock jump never lets an old beat or file edit block newer work; any
+        timestamp in the future (``at > wall``) is treated as stale. Both
+        explicit beats and file changes pick the newest project across ALL
+        projects BEFORE checking ``mode == "auto"`` or ``timebreak.held``.
+        """
+        latest_explicit: tuple[int, str, float, dict[str, Any]] | None = None
+        for project, beat in self._beats.items():
+            seq = int(beat.get("seq") or 0)
+            at = float(beat["at"])
+            if latest_explicit is None or (seq, project) > (latest_explicit[0], latest_explicit[1]):
+                latest_explicit = (seq, project, at, beat)
+
+        file_quiet = max(grace, FILE_FALLBACK_QUIET_SEC)
+        latest_explicit_at = 0.0
+        if latest_explicit is not None:
+            beat_seq, project, beat_at, beat = latest_explicit
+            age = wall - beat_at
+            if beat_at > 0 and age >= 0:
+                latest_explicit_at = beat_at
+                if age <= grace:
+                    if (modes.get(project) or default) != "auto" or timebreak.held(self, project):
+                        return None
+                    task = str(beat.get("task_id") or "") or self._task_in_focus(project, wall)
+                    return (project, beat_at, task, beat_seq)
+                if age < file_quiet:
+                    return None
+
+        best_file: tuple[int, int, str, float] | None = None
+        for project in sorted(set(folders) | set(changed)):
+            at = float(changed.get(project, 0.0))
+            age = wall - at
+            if at <= 0 or age < 0 or age > grace:
+                continue
+            if latest_explicit_at > 0 and at - latest_explicit_at < file_quiet:
+                continue
+            seq = self._file_sig_seq.get(project, 0)
+            keep = 1 if project in self.spans else 0
+            cand = (seq, keep, project, at)
+            if best_file is None or (cand[0], cand[1]) > (best_file[0], best_file[1]):
+                best_file = cand
+        if best_file is None:
+            return None
+        file_seq, _keep, project, file_at = best_file
+        if (modes.get(project) or default) != "auto" or timebreak.held(self, project):
+            return None
+        return (project, file_at, self._task_in_focus(project, wall), file_seq)
+
     def _working(self, now: datetime, cfg: dict[str, Any], idle_sec: float | None,
                  changed: dict[str, float] | None = None) -> None:
         from .termlib import registered_project_dirs
@@ -444,40 +559,84 @@ class AutoTimer:
         present = idle_sec is None or idle_sec < limit
         if changed is None:
             changed = self._file_signals(cfg, idle_sec)
+        # Stamp newly observed file changes with one monotonic seq per tick so
+        # later-tick changes always outrank earlier ones (even after a clock jump)
+        # while same-tick changes tie on seq and preserve an already-open span.
+        new_files: list[tuple[str, tuple[float, int]]] = []
+        for p, at in sorted(changed.items()):
+            at_f = float(at)
+            rec = self._files.get(p)
+            rev = rec[2] if rec is not None and rec[1] == at_f else 0
+            sig = (at_f, rev)
+            if at_f > 0 and self._file_sig_seen.get(p) != sig:
+                new_files.append((p, sig))
+        if new_files:
+            self._seq += 1
+            for p, sig in new_files:
+                self._file_sig_seen[p] = sig
+                self._file_sig_seq[p] = self._seq
+
         modes = self.modes()
         default = str(cfg.get("time.default_mode") or "remind")
         folders = registered_project_dirs(self.root)
-        projects = set(self._beats) | set(self.spans) | {p for p in folders if (modes.get(p) or default) == "auto"}
-        for project in sorted(projects):
-            auto = (modes.get(project) or default) == "auto"
-            signal = 0.0
-            b = self._beats.get(project)
-            if b:
-                signal = b["at"]
-            if auto and project in folders:
-                signal = max(signal, changed.get(project, 0.0))
-            live = auto and present and signal > 0 and wall - signal <= grace
-            if live and timebreak.held(self, project):
-                live = False   # a break the operator took: nothing counts (timebreak.py)
-            span = self.spans.get(project)
-            if not live:
-                if span:
-                    self._close(project, _parse(span.last) or now)
+        active = (
+            self._pick_active(wall, grace, modes, default, folders, changed)
+            if present else None
+        )
+        winner = active[0] if active is not None else ""
+        seen = clocktime.at(active[1]) if active is not None else None
+        sig_seq = active[3] if active is not None else 0
+
+        for project in sorted(list(self.spans)):
+            if project == winner:
                 continue
-            base = sum(int(r.get("share_pct") or 100) for r in self._running_manual(project)
-                       if not str(r.get("paused_at") or ""))
-            top = max(0, 100 - base)
-            task = (b or {}).get("task_id") or self._task_in_focus(project, wall)
-            seen = clocktime.at(signal)
-            if span and (span.top != top or (task and task != span.task_id)):
-                self._close(project, seen)
-                span = None
-            if top <= 0:
-                continue
-            if span is None:
-                self._open(project, top, task, seen)
-            else:
-                span.last = _iso(max(seen, _parse(span.last) or seen))
+            span = self.spans[project]
+            span_start = self._span_start(span)
+            end = _parse(span.last) or now
+            # Preserve a real beat on the leaving project that arrived between
+            # 15 s ticks before the switch (only while present, not on away).
+            if present:
+                b = self._beats.get(project)
+                if b is not None:
+                    b_at = float(b["at"])
+                    if 0 < b_at <= wall and b_at > end.timestamp():
+                        end = clocktime.at(b_at)
+            # Clamp end <= seen on normal forward switches so spans never overlap,
+            # but never clamp across a backward wall-clock jump (seen < span_start).
+            if seen is not None and end > seen and (span_start is None or seen >= span_start):
+                end = seen
+            self._close(project, end)
+            if sig_seq > 0:
+                self._closed_seq = max(self._closed_seq, sig_seq - 1)
+
+        if active is None:
+            self.suppress()
+            return
+        project, _signal_ts, task, sig_seq = active
+        assert seen is not None
+        base = sum(int(r.get("share_pct") or 100) for r in self._running_manual(project)
+                   if not str(r.get("paused_at") or ""))
+        top = max(0, 100 - base)
+        span = self.spans.get(project)
+        span_start = self._span_start(span) if span is not None else None
+        if span and span_start is not None and seen < span_start:
+            self._close(project, _parse(span.last) or now)
+            span = None
+        elif span and (span.top != top or (task and task != span.task_id)):
+            self._close(project, seen)
+            span = None
+        if top <= 0:
+            self.suppress()
+            return
+        if span is None:
+            if sig_seq <= self._closed_seq:
+                return
+            if self._covered_by_recent_manual(project, seen, wall):
+                self.suppress()
+                return
+            self._open(project, top, task, seen)
+        else:
+            span.last = _iso(max(seen, _parse(span.last) or seen))
 
     # ------------------------------------------------------------ reading
 

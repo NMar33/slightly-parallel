@@ -41,7 +41,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-from . import capturewatch, chatstore, sessionimport
+from . import capturewatch, chatstore, hookshared, sessionimport
 from .csvio import read_rows
 from .file_safety import acquire_flock, atomic_write_json, lock_path
 from .hookshared import HISTORY_SLACK_S, _append_bytes, codex_home, codex_rollout
@@ -100,10 +100,7 @@ def _fingerprint(paths: list[Path]) -> tuple:
 
 
 def _tool_of(meta: dict[str, Any], agent_id: str) -> str:
-    tool = str(meta.get("tool") or "")
-    if tool:
-        return tool
-    return "claude-code" if agent_id.startswith("cc-") else "codex" if agent_id.startswith("codex-") else ""
+    return str(meta.get("tool") or "") or hookshared.agent_tool_of(agent_id)
 
 
 def find_transcript(meta: dict[str, Any], tool: str, claude_root: Path, codex_dir: Path,

@@ -251,3 +251,15 @@ test('a failed Dashboard load is not tried again by itself, only when it is open
   assert.equal(w.loads.length, 3)
 })
 
+const { terminalAgent } = require('./agent-terminal')
+
+test('terminalAgent accepts every canonical agent id prefix and rejects non-ids', () => {
+  for (const id of ['cc-1111aaaa', 'codex-2222bbbb', 'oc-3333c4d5', 'cursor-4444dddd', 'ag-5555eeee']) {
+    assert.deepEqual(terminalAgent(id), { agent: id, tab: undefined })
+    assert.deepEqual(terminalAgent(id, 't1234abcd'), { agent: id, tab: 't1234abcd' })
+  }
+  for (const bad of ['', 'oc-assigned', 'ag-zzzzzzzz', 'cc-1111AAAA', 'unknown-1111aaaa']) {
+    assert.equal(terminalAgent(bad), null)
+  }
+})
+

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -18,7 +19,8 @@ from backend.entities import ENTITIES
 from backend.integration_text import CLAUDE_EVENTS, CODEX_EVENTS, CURSOR_EVENTS
 from backend.task_refs import task_ids
 
-_HOOKS = Path(__file__).resolve().parents[2] / "scripts" / "hooks"
+_REPO = Path(__file__).resolve().parents[2]
+_HOOKS = _REPO / "scripts" / "hooks"
 
 
 def _hook():
@@ -397,3 +399,172 @@ def test_done_notice_can_fall_back_to_the_mcp_tool(monkeypatch) -> None:
     monkeypatch.setattr(capture, "_read_done_outcome", lambda *_args: {}, raising=False)
     note = capture.format_signals({"commands": ["done"], "done_lookup": ("/sandbox", "cc-test"), "turn_number": 8})
     assert "#done" in note and "MCP tool task_done" in note
+
+
+# ---------------------------------------------------------------------------
+# Canonical agent ID prefix matrix & guards (tk_85d7eba7)
+# ---------------------------------------------------------------------------
+
+_AGENT_ID_SAMPLES: list[tuple[str, str, str, str, str]] = [
+    ("cc", "cc-1111aaaa", "claude-code", "Claude Code", "claude"),
+    ("codex", "codex-2222bbbb", "codex", "Codex", "codex"),
+    ("oc", "oc-3333c4d5", "opencode", "OpenCode", "opencode"),
+    ("cursor", "cursor-4444dddd", "cursor", "Cursor", "cursor"),
+    ("ag", "ag-5555eeee", "antigravity", "Antigravity", "antigravity"),
+]
+
+
+def test_agent_id_samples_cover_every_declared_prefix() -> None:
+    from backend import hookshared
+
+    assert [row[0] for row in _AGENT_ID_SAMPLES] == list(hookshared.AGENT_PREFIXES)
+
+
+@pytest.mark.parametrize("prefix,sample,tool,label,kind", _AGENT_ID_SAMPLES)
+def test_every_agent_prefix_across_backend_places(
+    prefix: str, sample: str, tool: str, label: str, kind: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from backend import checkup, hookshared, logbook, msgdeliver, terminal_limit, usagebackfill, usagelib
+
+    assert hookshared.agent_prefix_of(sample) == prefix
+    assert hookshared.agent_tool_of(sample) == tool
+    assert hookshared.agent_label_of(sample) == label
+    assert hookshared.agent_terminal_kind_of(sample) == kind
+    assert hookshared.is_agent_id(sample) is True
+    assert hookshared.AGENT_ID_LOOSE_RE.fullmatch(sample) is not None
+
+    assert logbook.shape(f"/api/agent/{sample}/meta") == "/api/agent/{id}/meta"
+    assert terminal_limit.kind_of({"agent_id": sample}) == kind
+    assert kind in terminal_limit.KINDS
+    assert usagebackfill._tool_of({}, sample) == tool
+    assert msgdeliver._tool_of_agent(sample) == tool
+    assert checkup.TOOL_OF[prefix] == kind
+    assert usagelib.TOOL_LABELS[tool] == label
+
+    scripts_dir = str(_REPO / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import verify  # noqa: PLC0415
+
+    monkeypatch.setenv("SP_AGENT_ID", sample)
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.delenv("CODEX_THREAD_ID", raising=False)
+    assert verify.hub_identity()["agent_id"] == sample
+
+
+def test_terminal_limit_program_fallback_covers_antigravity_and_cursor() -> None:
+    from backend import terminal_limit
+
+    assert terminal_limit.kind_of({"program": "agy"}) == "antigravity"
+    assert terminal_limit.kind_of({"command": "antigravity --chat"}) == "antigravity"
+    assert terminal_limit.kind_of({"command": "cursor-agent -p"}) == "cursor"
+    assert terminal_limit.kind_of({"program": "zsh"}) == "shell"
+
+
+def test_empty_meta_tool_falls_back_to_agent_prefix_for_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """agentlist.project_agents, terminal_hub._resume_agent/_resume_of, and
+    /api/terminal/resumable infer tool from prefix when meta.tool is blank."""
+    from backend import agentlist, terminal_hub
+    from backend.server import create_app
+
+    proj = tmp_path / "projects" / "demo"
+    chat = proj / "chats" / "ag-5555eeee"
+    chat.mkdir(parents=True)
+    (chat / "meta.json").write_text(
+        '{"agent_id": "ag-5555eeee", "agent_name": "agy-chat", "project": "demo", '
+        '"tool": "", "session_ref": "conv-5555eeee", "cwd": "/tmp", "last_active": "2026-12-01T10:00:00"}',
+        encoding="utf-8",
+    )
+    (chat / "chat.md").write_text("# demo · ag-5555eeee\n", encoding="utf-8")
+
+    monkeypatch.setenv("SP_TERMINAL_ENABLED", "1")
+    app = create_app(tmp_path, watch=False, run_monitor=False)
+    with TestClient(app) as client:
+        store = app.state.store
+        listed = agentlist.project_agents(store, "demo")
+        assert len(listed) == 1
+        assert listed[0]["tool"] == "antigravity"
+        assert listed[0]["resumable"] is True
+
+        _, cmd = terminal_hub._resume_agent(store, "ag-5555eeee")
+        assert cmd == "agy --conversation conv-5555eeee"
+        assert terminal_hub._resume_of(store, {"agent_id": "ag-5555eeee"}) == "agy --conversation conv-5555eeee"
+
+        resp = client.get("/api/terminal/resumable", params={"project": "demo"})
+        assert resp.status_code == 200, resp.text
+        chats = resp.json()["chats"]
+        assert len(chats) == 1
+        assert chats[0]["agent_id"] == "ag-5555eeee"
+        assert chats[0]["tool"] == "antigravity"
+
+
+@pytest.mark.parametrize("bad,logbook_unchanged", [
+    ("", False),
+    (None, False),
+    ("oc-assigned", True),
+    ("ag-zzzzzzzz", True),
+    ("cc-1111AAAA", True),
+    ("ag-1234", True),
+    ("ag-123456789", False),
+    ("unknown-1111aaaa", True),
+    ("ag_1111aaaa", False),
+])
+def test_invalid_agent_ids_rejected(bad: str | None, logbook_unchanged: bool) -> None:
+    from backend import hookshared, logbook
+
+    assert hookshared.is_agent_id(bad) is False
+    if bad and logbook_unchanged:
+        assert logbook.shape(f"/api/agent/{bad}") == f"/api/agent/{bad}"
+
+
+def test_frontend_desktop_and_backend_prefix_lists_stay_in_sync() -> None:
+    from backend import hookshared
+
+    ts_text = (_REPO / "frontend" / "src" / "utils" / "agentLabel.ts").read_text(encoding="utf-8")
+    ts_prefixes = re.findall(r"prefix:\s*'([a-z]+)'", ts_text)
+    assert ts_prefixes == list(hookshared.AGENT_PREFIXES)
+
+    desktop_text = (_REPO / "desktop" / "agent-terminal.js").read_text(encoding="utf-8")
+    m = re.search(r"const AGENT = /\^(.+)\$/", desktop_text)
+    assert m is not None, "desktop/agent-terminal.js AGENT regex missing"
+    desktop_re = re.compile(rf"^{m.group(1)}$")
+    for _, sample, *_ in _AGENT_ID_SAMPLES:
+        assert desktop_re.match(sample), f"desktop/agent-terminal.js missed {sample}"
+    for bad in ("oc-assigned", "ag-zzzzzzzz", "bad-1111aaaa"):
+        assert desktop_re.match(bad) is None
+
+
+_PRIVATE_PREFIX_ALT_RE = re.compile(r"(?:\b(?:cc|codex|oc|cursor|ag)\|(?:cc|codex|oc|cursor|ag)\b)")
+_PRIVATE_STARTSWITH_CHAIN_RE = re.compile(
+    r"""startswith\(["'](?:cc|codex|oc|cursor|ag)-["']\)[^\n]{0,200}startswith\(["'](?:cc|codex|oc|cursor|ag)-["']\)"""
+)
+_PRIVATE_PREFIX_MAP_RE = re.compile(
+    r"""["'](?:(?:cc|oc|ag)-?|(?:codex|cursor)-)["']\s*:\s*["'](?:claude-code|claude|codex|opencode|cursor|antigravity)["']"""
+)
+
+
+def test_no_private_agent_prefix_lists_in_backend_or_scripts() -> None:
+    offenders: list[str] = []
+    skip_dirs = {"tests", "demo", "fresh_user", "hooks"}
+    skip_files = {
+        _REPO / "backend" / "backend" / "hookshared.py",
+        _REPO / "scripts" / "tmp_cleanup.py",
+    }
+    for base in (_REPO / "backend" / "backend", _REPO / "scripts"):
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            if path in skip_files or any(part in skip_dirs for part in path.relative_to(base).parts):
+                continue
+            text = path.read_text(encoding="utf-8")
+            rel = path.relative_to(_REPO).as_posix()
+            for lineno, line in enumerate(text.splitlines(), 1):
+                if line.lstrip().startswith("#"):
+                    continue
+                if _PRIVATE_PREFIX_ALT_RE.search(line) or _PRIVATE_STARTSWITH_CHAIN_RE.search(line):
+                    offenders.append(f"{rel}:{lineno}: {line.strip()}")
+            if len(_PRIVATE_PREFIX_MAP_RE.findall(text)) >= 2:
+                offenders.append(f"{rel}: private prefix→tool mapping (use backend.hookshared)")
+    assert offenders == [], "private agent id prefix list found outside backend/backend/hookshared.py:\n" + "\n".join(offenders)

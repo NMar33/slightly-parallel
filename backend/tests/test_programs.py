@@ -138,6 +138,97 @@ def test_a_connected_name_is_not_issued_twice_and_a_revoked_one_is(client, root)
     assert programs.identify(root, second) == (programs.find(root, HUB), "")
 
 
+def _tree_snapshot(folder: Path) -> dict[str, bytes | None]:
+    if not folder.exists():
+        return {}
+    out: dict[str, bytes | None] = {}
+    for p in sorted(folder.rglob("*")):
+        rel = p.relative_to(folder).as_posix()
+        out[rel] = p.read_bytes() if p.is_file() else None
+    return out
+
+
+def test_program_add_refusals_never_touch_keys_or_registry(client, root, tmp_path, monkeypatch):
+    """Every refusal in programs.add (invalid input, duplicate, lock-time race,
+    damaged or unreadable programs.csv) leaves both data_root and keys_dir
+    byte-for-byte unchanged — never overwriting or unlinking a live key."""
+    import errno
+    from backend import csvio, file_safety
+
+    keys_root = tmp_path / "keys"
+    before_empty_data = _tree_snapshot(root)
+    assert client.post("/api/programs", json={"name": "Bad Name"}).status_code == 422
+    assert client.post("/api/programs", json={"name": "test-hub", "about": "x" * (programs.ABOUT_MAX + 1)}).status_code == 422
+    assert not keys_root.exists()
+    assert _tree_snapshot(root) == before_empty_data
+
+    # Register an active program, snapshot every byte of data_root and keys_dir.
+    live_key = _add(client, "test-hub", "live runner")
+    key_path = keys_root / "test-hub.key"
+    assert key_path.read_text(encoding="utf-8").strip() == live_key
+    before_data = _tree_snapshot(root)
+    before_keys = _tree_snapshot(keys_root)
+
+    # 1. Normal duplicate refusal -> 422, nothing changed byte-for-byte.
+    assert client.post("/api/programs", json={"name": "test-hub", "about": "again"}).status_code == 422
+    assert _tree_snapshot(root) == before_data
+    assert _tree_snapshot(keys_root) == before_keys
+
+    # 2. Simulated TOCTOU race (pre-lock check sees empty registry, lock-time check sees live row):
+    #    must refuse with ProgramError without overwriting or unlinking the winner's key file.
+    real_read_for_write = csvio.read_rows_for_write
+    monkeypatch.setattr(csvio, "read_rows_for_write", lambda _p: [])
+    with pytest.raises(programs.ProgramError, match="connected already"):
+        programs.add(root, "test-hub", "raced")
+    monkeypatch.setattr(csvio, "read_rows_for_write", real_read_for_write)
+    assert _tree_snapshot(root) == before_data
+    assert _tree_snapshot(keys_root) == before_keys
+
+    # 3. Transient I/O error reading programs.csv -> 503, live key and files untouched.
+    reg_path = root / programs.REGISTRY
+    real_open = open
+
+    def fail_open(target, *args, **kwargs):
+        if Path(target) == reg_path:
+            raise OSError(errno.EIO, "injected read error")
+        return real_open(target, *args, **kwargs)
+
+    monkeypatch.setattr(csvio, "open", fail_open, raising=False)
+    r_io = client.post("/api/programs", json={"name": "test-hub", "about": "io"})
+    assert r_io.status_code == 503
+    monkeypatch.setattr(csvio, "open", real_open, raising=False)
+    assert _tree_snapshot(root) == before_data
+    assert _tree_snapshot(keys_root) == before_keys
+
+    # 4. Damaged programs.csv -> 409, live key untouched byte-for-byte (never unlinked!).
+    good_reg = reg_path.read_bytes()
+    reg_path.write_bytes(good_reg + b"\xff\n")
+    before_damaged_data = _tree_snapshot(root)
+    r_dmg = client.post("/api/programs", json={"name": "test-hub", "about": "dmg"})
+    assert r_dmg.status_code == 409
+    assert _tree_snapshot(root) == before_damaged_data
+    assert _tree_snapshot(keys_root) == before_keys
+
+    # 5. Re-issuing after revoke: if replacing programs.csv fails (ENOSPC), previous key bytes are restored.
+    reg_path.write_bytes(good_reg)
+    assert client.post("/api/programs/test-hub/revoke", json={}).status_code == 200
+    revoked_key_bytes = key_path.read_bytes()
+    revoked_reg_bytes = reg_path.read_bytes()
+
+    real_replace = file_safety.replace_file
+
+    def fail_reg_replace(src, dst, *args, **kwargs):
+        if Path(dst) == reg_path:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_replace(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(file_safety, "replace_file", fail_reg_replace)
+    with pytest.raises(OSError):
+        programs.add(root, "test-hub", "reissue")
+    assert key_path.read_bytes() == revoked_key_bytes
+    assert reg_path.read_bytes() == revoked_reg_bytes
+
+
 def test_only_the_operator_adds_and_revokes(client, bare):
     assert bare.post("/api/programs", json={"name": "test-hub"}).status_code == 403
     assert client.post("/api/programs", json={"name": "test-hub", "agent_id": COORD},

@@ -79,6 +79,60 @@ def test_save_refuses_blank_non_string_and_oversized(env) -> None:
     assert client.post("/api/prompts/contract", json={"text": "x" * (512 * 1024 + 1)}).status_code == 422
 
 
+def _tree_bytes(folder: Path) -> dict[str, bytes | None]:
+    if not folder.exists():
+        return {}
+    return {
+        p.relative_to(folder).as_posix(): (p.read_bytes() if p.is_file() else None)
+        for p in sorted(folder.rglob("*"))
+    }
+
+
+def test_save_validates_enabled_before_writing_text_or_versions(env, tmp_path: Path) -> None:
+    """Invalid 'enabled' alongside valid 'text' (or invalid 'text' alongside valid 'enabled')
+    must return 422 and leave both live files and data_root byte-for-byte unchanged."""
+    client, root, repo = env
+    before_root = _tree_bytes(root)
+    before_repo = _tree_bytes(repo)
+
+    # Non-part prompt with valid text + enabled -> 422, nothing written.
+    r1 = client.post("/api/prompts/contract", json={"text": "# New contract\n", "enabled": True})
+    assert r1.status_code == 422
+    assert _tree_bytes(root) == before_root
+    assert _tree_bytes(repo) == before_repo
+
+    r2 = client.post("/api/prompts/agents-block", json={"text": "## Changed\n", "enabled": False})
+    assert r2.status_code == 422
+    assert _tree_bytes(root) == before_root
+    assert _tree_bytes(repo) == before_repo
+
+    # Composed contract with a part: valid text + non-bool enabled, and invalid text + valid enabled.
+    data2 = tmp_path / "data-parts"
+    data2.mkdir()
+    repo2 = tmp_path / "repo-parts"
+    (repo2 / "prompts" / "contract").mkdir(parents=True)
+    (repo2 / "templates").mkdir(parents=True)
+    (repo2 / "templates" / "agents-block.md").write_text("## Block\n", encoding="utf-8")
+    part_file = repo2 / "prompts" / "contract" / "01-intro.md"
+    part_file.write_text("---\nkey: intro\nlabel: Intro\nenabled: true\n---\n\nOriginal intro.\n", encoding="utf-8")
+    (repo2 / "SLIGHTLY-PARALLEL.md").write_text("Original intro.\n", encoding="utf-8")
+
+    app2 = create_app(data_root=data2, watch=False, prompt_root=repo2)
+    with TestClient(app2) as c2:
+        before_data2 = _tree_bytes(data2)
+        before_repo2 = _tree_bytes(repo2)
+        for bad_enabled in ("yes", 1, None):
+            res = c2.post("/api/prompts/contract.intro", json={"text": "Edited intro.\n", "enabled": bad_enabled})
+            assert res.status_code == 422, (bad_enabled, res.text)
+            assert _tree_bytes(data2) == before_data2
+            assert _tree_bytes(repo2) == before_repo2
+
+        res_bad_text = c2.post("/api/prompts/contract.intro", json={"text": "   \n", "enabled": False})
+        assert res_bad_text.status_code == 422
+        assert _tree_bytes(data2) == before_data2
+        assert _tree_bytes(repo2) == before_repo2
+
+
 def test_edited_agents_block_template_is_what_setup_writes(env, tmp_path: Path) -> None:
     client, _root, _repo = env
     client.post("/api/prompts/agents-block", json={"text": "## Slightly Parallel\n- Code: `$project_code`\n- Hello from the template\n"})

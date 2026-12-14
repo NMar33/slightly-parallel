@@ -29,7 +29,9 @@ export function projectedMemory(kinds: TerminalMemory['kinds'], limit: number): 
   let equivalentBytes = 0
   let count = 0
   for (const key of TERMINAL_AGENT_KINDS) {
-    const { count: running, measured, bytes } = kinds[key]
+    const entry = kinds[key]
+    if (!entry) continue
+    const { count: running, measured, bytes } = entry
     if (running && !measured) return null
     if (measured) equivalentBytes += bytes / measured * running
     count += running

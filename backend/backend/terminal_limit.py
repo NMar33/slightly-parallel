@@ -20,7 +20,16 @@ from . import hookshared, request_profile, sessions, termlib
 from .date_utils import format_yymm_dd, parse_yymm_dd
 from .db import ViewStore
 
-KINDS = ("claude", "codex", "opencode", "shell")
+KINDS = (*hookshared.TERMINAL_AGENT_KINDS, "shell")
+_PROGRAM_KINDS = {
+    "claude": "claude",
+    "codex": "codex",
+    "opencode": "opencode",
+    "cursor": "cursor",
+    "agy": "antigravity",
+    "antigravity": "antigravity",
+}
+_PROGRAM_RE = re.compile(r"\b(" + "|".join(_PROGRAM_KINDS) + r")(?:-code)?\b")
 WEEK_SECONDS = 7 * 24 * 60 * 60
 RUNNING_SECONDS = 10 * 60
 EXCERPT_COUNT = 3
@@ -28,14 +37,12 @@ EXCERPT_CHARS = 800
 
 
 def kind_of(row: dict[str, Any]) -> str:
-    agent = str(row.get("agent_id") or "")
-    for prefix, kind in (("cc-", "claude"), ("codex-", "codex"), ("oc-", "opencode")):
-        if agent.startswith(prefix):
-            return kind
+    if kind := hookshared.agent_terminal_kind_of(str(row.get("agent_id") or "")):
+        return kind
     for field in ("program", "command"):
-        tool = re.search(r"\b(claude|codex|opencode)(?:-code)?\b", str(row.get(field) or ""))
+        tool = _PROGRAM_RE.search(str(row.get(field) or ""))
         if tool:
-            return tool.group(1)
+            return _PROGRAM_KINDS[tool.group(1)]
     return "shell"
 
 

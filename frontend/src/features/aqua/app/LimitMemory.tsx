@@ -4,7 +4,7 @@ import { TERMINAL_AGENT_KINDS, type TerminalMemory } from '../../../lib/terminal
 import { limitAgents, memoryText } from './limitLabels'
 import { limitChoices, projectedMemory } from './limitModel'
 
-const ANSI = { claude: 1, codex: 2, opencode: 4, shell: 5 } as const
+const ANSI = { claude: 1, codex: 2, opencode: 4, cursor: 3, antigravity: 6, shell: 5 } as const
 const tickLabels = new Set([1, 32, 64, 128, 256, 0])
 const metric = 'text-[24px] leading-tight font-semibold tabular-nums'
 const track = 'h-[5px] rounded-pill bg-border-strong'
@@ -64,7 +64,7 @@ export function LimitMemory({ limit, maximum, value, setValue, memory, busy, app
         <div className={track + ' flex overflow-hidden'} aria-hidden="true">
           {TERMINAL_AGENT_KINDS.map((kind) => (
             <span key={kind} data-memory-kind={kind} style={{
-              width: percentage(memory?.kinds[kind].bytes ?? 0, total) + '%',
+              width: percentage(memory?.kinds[kind]?.bytes ?? 0, total) + '%',
               backgroundColor: scheme.ansi[ANSI[kind]],
             }} />
           ))}
@@ -73,7 +73,7 @@ export function LimitMemory({ limit, maximum, value, setValue, memory, busy, app
           {TERMINAL_AGENT_KINDS.map((kind) => (
             <li key={kind} className="flex min-w-0 items-center gap-4">
               <span aria-hidden="true" className="h-[5px] w-[5px] shrink-0 rounded-full" style={{ backgroundColor: scheme.ansi[ANSI[kind]] }} />
-              <span>{t('{agent} · {memory}', { agent: limitAgents[kind], memory: memoryText(memory?.kinds[kind].bytes ?? null) })}</span>
+              <span>{t('{agent} · {memory}', { agent: limitAgents[kind], memory: memoryText(memory?.kinds[kind]?.bytes ?? null) })}</span>
             </li>
           ))}
         </ul>

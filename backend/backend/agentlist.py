@@ -147,10 +147,10 @@ def project_agents(store: Any, project: str, now: datetime | None = None) -> lis
     ids = [str(a.get("agent_id") or "") for a in agents]
     times = turn_times(store, ids, now - timedelta(days=TIMES_DAYS))
     week = (now - timedelta(days=7)).timestamp()
-    codex = codex_thread_names() if any(str(a.get("tool") or "") == "codex" for a in agents) else {}
+    codex = codex_thread_names() if any((str(a.get("tool") or "") or hookshared.agent_tool_of(str(a.get("agent_id") or ""))) == "codex" for a in agents) else {}
     out: list[dict[str, Any]] = []
     for a, aid in zip(agents, ids):
-        tool = str(a.get("tool") or "")
+        tool = str(a.get("tool") or "") or hookshared.agent_tool_of(aid)
         thread = codex.get(str(a.get("session_ref") or "")) if tool == "codex" else None
         mine = times.get(aid, [])
         last = _stamp(str(a.get("last_active") or "")[:19])

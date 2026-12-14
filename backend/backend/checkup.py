@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from . import hookshared
 from .db import ViewStore
 
 OK, NOTE, CONCERN, UNKNOWN = "ok", "note", "concern", "unknown"
@@ -158,7 +159,7 @@ def capture(store: ViewStore) -> dict[str, Any]:
 
 
 #: The tool a chat runs in, from its id's prefix (the capture hooks name them).
-TOOL_OF = {"cc": "claude", "codex": "codex", "oc": "opencode", "cursor": "cursor", "ag": "antigravity"}
+TOOL_OF = hookshared.PREFIX_TO_TERMINAL_KIND
 
 
 def integration(project: str, path: str, agent_id: str = "") -> list[dict[str, Any]]:

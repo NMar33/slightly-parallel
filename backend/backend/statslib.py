@@ -163,10 +163,15 @@ def _compute(store: ViewStore) -> list[dict[str, Any]]:
             start = _iso(s["day"], min(ats)) if ats else ""
             if start and (not first or start < first):
                 first = start
-        if spans:
+        if spans or batch.has_repo_commits(tid):
             detail = taskwork.task_work(store, tid, batch)
-            work = {"files": len(detail["files"]), "commits": detail["commits"],
-                    "add": detail["add"], "del": detail["del"]}
+            if batch.git_incomplete(tid):
+                work = {"files": None, "commits": None, "add": None, "del": None}
+            else:
+                work = {"files": len(detail["files"]), "commits": detail["commits"],
+                        "add": detail["add"], "del": detail["del"]}
+        elif batch.git_incomplete(tid):
+            work = {"files": None, "commits": None, "add": None, "del": None}
         else:
             work = {"files": 0, "commits": 0, "add": 0, "del": 0}
 

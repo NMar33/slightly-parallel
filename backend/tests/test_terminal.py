@@ -2852,6 +2852,47 @@ def test_terminal_diagnostics_refuse_a_folder_changed_during_capture(tmp_path, m
     assert list(other.iterdir()) == list(previous.iterdir()) == []
 
 
+def test_terminal_diagnostics_refusal_does_not_create_folder_or_modify_files(tmp_path, monkeypatch) -> None:
+    """Invalid browser payload (NaN/Infinity/non-JSON -> 422) or failed tmux capture (409)
+    must refuse before mkdir so diagnostics/ is neither created nor modified."""
+    from fastapi import HTTPException
+
+    from backend import terminal_diagnostics
+
+    root = tmp_path / "data"
+    root.mkdir()
+    folder = root / "diagnostics"
+    assert not folder.exists()
+
+    for bad_browser in (
+        {"capturedAt": "2026-12-13T00:00:00Z", "xterm": {"v": float("nan")}, "dom": {}, "scrollLayer": {}},
+        {"capturedAt": "2026-12-13T00:00:00Z", "xterm": {"v": float("inf")}, "dom": {}, "scrollLayer": {}},
+        {"capturedAt": "2026-12-13T00:00:00Z", "xterm": {"v": object()}, "dom": {}, "scrollLayer": {}},
+    ):
+        with pytest.raises(HTTPException) as exc:
+            terminal_diagnostics.save(root, "t-bad", "plain", bad_browser, None)
+        assert exc.value.status_code == 422
+        assert not folder.exists()
+
+    def fail_tmux(*_args):
+        raise HTTPException(status_code=409, detail="the tmux pane could not be captured")
+
+    monkeypatch.setattr(terminal_diagnostics, "_tmux_snapshot", fail_tmux)
+    with pytest.raises(HTTPException) as exc_tmux:
+        terminal_diagnostics.save(root, "t-tmux", "tmux", {"capturedAt": "2026-12-13T00:00:00Z"}, None)
+    assert exc_tmux.value.status_code == 409
+    assert not folder.exists()
+
+    # When diagnostics/ already exists, refused saves leave existing files byte-for-byte unchanged.
+    saved = terminal_diagnostics.save(root, "t-ok", "plain", {"capturedAt": "2026-12-13T00:00:00Z"}, None)
+    before = {p.name: p.read_bytes() for p in sorted(folder.iterdir())}
+    with pytest.raises(HTTPException) as exc2:
+        terminal_diagnostics.save(root, "t-bad", "plain", {"xterm": {"v": float("nan")}}, None)
+    assert exc2.value.status_code == 422
+    assert {p.name: p.read_bytes() for p in sorted(folder.iterdir())} == before
+    assert saved.name in before
+
+
 def test_terminal_limit_reports_live_sessions_and_can_be_raised(env, monkeypatch) -> None:
     import subprocess
 

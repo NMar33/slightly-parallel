@@ -69,7 +69,7 @@ function Preview({ agentId }: { agentId: string }) {
 }
 
 /** A row that may be resumed in a batch: resumable, and no tab holds it (running or asleep). */
-export const selectable = (r: AgentRow) => r.resumable && !r.live
+export const selectable = (r: AgentRow) => r.resumable && !!r.cmd && !r.live
 
 type Confirming = Array<{ row: AgentRow; preview?: ResumePreview; error?: string }>
 

@@ -1,13 +1,15 @@
 /**
  * Slightly Parallel's records in a terminal row: a task (tk_), a note (nt_),
  * a decision (dc_), an entry point (ep_), a Publish card (pu_), a core
- * (cr_), a skill (sk_), a chat (its agent id: cc-, codex-, oc-, cursor-),
+ * (cr_), a skill (sk_), a chat (its agent id: cc-, codex-, oc-, cursor-, ag-),
  * and a git commit (its hash). They underline on hover and a click opens
  * their menu or card (MessageMenu.tsx, IdCards.tsx).
  *
  * A commit hash is only a candidate here: the layer asks the server whether
  * it is a commit of the terminal's project before it underlines it.
  */
+
+import { AGENT_ID_PROSE_RE } from '../../../utils/agentLabel'
 
 export interface FoundId { id: string; kind: IdKind; start: number; length: number }
 
@@ -21,11 +23,8 @@ export type IdKind = (typeof KIND)[Prefix] | 'agent' | 'commit'
 // Eight hex digits, not part of a longer word: tk_a9306fb1, (tk_a9306fb1), tk_a9306fb1.
 const ID = new RegExp(String.raw`(?<![\p{L}\p{N}_])(${Object.keys(KIND).join('|')})_[0-9a-f]{8}(?![\p{L}\p{N}_])`, 'gu')
 
-// A chat's agent id (backend hookshared.session_key): Claude Code, Codex and
-// Cursor take eight hex digits of the session; OpenCode eight letters or
-// digits of its own (oc-y0q3vy8m), with a digit among them here, so a word
-// such as oc-assigned is never one. Not part of a longer word or name.
-const AGENT = /(?<![\p{L}\p{N}_.-])(?:(?:cc|codex|cursor)-[0-9a-f]{8}|oc-(?=[a-z]{0,7}[0-9])[0-9a-z]{8})(?![\p{L}\p{N}_-])/gu
+// A chat's agent id (utils/agentLabel.ts, matching backend/hookshared.py).
+const AGENT = AGENT_ID_PROSE_RE
 
 // A run of 7–40 hex digits standing alone.
 const HEX = /(?<![\p{L}\p{N}_])[0-9a-f]{7,40}(?![\p{L}\p{N}_])/gu

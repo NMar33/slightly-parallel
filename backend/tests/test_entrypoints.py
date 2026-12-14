@@ -198,3 +198,21 @@ def test_the_agent_writes_the_text_in_versions_and_the_operator_closes_it(data_r
         assert r.status_code == 422
         open_only = client.get("/api/entrypoints?project=ALPHA&status=open").json()
         assert not (open_only.get("entrypoints") or open_only.get("items"))
+
+
+def test_rename_keeps_ep_prefix_check_under_lock(data_root: Path) -> None:
+    from backend.csvio import append_row
+    from backend.entities import ENTITIES
+
+    ent = ENTITIES["entrypoint"]
+    append_row(
+        data_root / ent.csv,
+        ent.columns,
+        {col: "" for col in ent.columns} | {"id": "not_ep_123", "project": "ALPHA", "topic": "Before"},
+    )
+    store = ViewStore(data_root)
+    with pytest.raises(LookupError):
+        entrypointlib.rename(store, "not_ep_123", "After", who="operator")
+    assert not (data_root / entrypointlib.NAMES_FILE).exists()
+    rows = entrypointlib.read_rows(data_root / ent.csv)
+    assert [r["topic"] for r in rows if r["id"] == "not_ep_123"] == ["Before"]

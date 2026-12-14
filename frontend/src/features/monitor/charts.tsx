@@ -8,7 +8,7 @@
 import { useCallback, useMemo, type ReactNode } from 'react'
 import { useElementWidth } from '../../hooks/useElementWidth'
 
-import { SEVERITY_COLOR, clock, type MonitorEvent } from '../../lib/monitor'
+import { SEVERITY_COLOR, clock, eventTitle, type MonitorEvent } from '../../lib/monitor'
 import { dayMonth } from '../../lib/months'
 
 export function Spark({ values, color, width = 48, height = 14, max, fill = true, label, points = false }: {
@@ -175,7 +175,7 @@ export function Strip({
               fill={SEVERITY_COLOR[e.severity]} opacity={dense ? 0.1 : 0.14}
               style={{ cursor: onEvent ? 'pointer' : undefined }}
               onClick={() => onEvent?.(e)}>
-              <title>{e.title}</title>
+              <title>{eventTitle(e)}</title>
             </rect>
           ))}
           {paths.map((p, i) => (

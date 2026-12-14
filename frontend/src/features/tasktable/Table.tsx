@@ -138,10 +138,12 @@ const COLUMNS: Column[] = [
   { id: 'closed', label: t('Closed'), group: 'Chat', hint: t('with #done in the chat, or on the board'), value: (r) => r.closed || null,
     cell: (r) => (r.closed ? <span className="inline-flex items-center gap-4 whitespace-nowrap"><span className="w-8 h-8 rounded-pill" style={{ background: CLOSED_COLOR[r.closed] }} />{r.closed}</span> : '—') },
   // ---------------------------------------------------------- repository
-  { id: 'commits', label: t('Commits'), group: 'Repository', hint: t('commits made in its stretch'), align: 'right', value: (r) => r.commits, cell: (r, c) => (r.commits ? <Bar v={r.commits} max={c.maxOf('commits')}>{r.commits}</Bar> : '—'), total: 'sum', fmt: (v) => n(v) },
-  { id: 'files', label: t('Files'), group: 'Repository', hint: t('files it touched'), align: 'right', value: (r) => r.files, cell: (r) => r.files || '—', total: 'sum', fmt: (v) => n(v) },
-  { id: 'lines', label: t('Lines'), group: 'Repository', hint: t('lines added and removed'), align: 'right', value: (r) => r.add + r.del,
-    cell: (r) => (r.add + r.del ? <span className="whitespace-nowrap"><span className="text-status-green">+{r.add}</span> <span className="text-status-red">−{r.del}</span></span> : '—'), total: 'sum', fmt: (v) => n(v) },
+  { id: 'commits', label: t('Commits'), group: 'Repository', hint: t('commits made in its stretch'), align: 'right', value: (r) => r.commits,
+    cell: (r, c) => (r.commits == null ? <span className="text-tertiary">{t('no data')}</span> : r.commits ? <Bar v={r.commits} max={c.maxOf('commits')}>{r.commits}</Bar> : '—'), total: 'sum', fmt: (v) => n(v) },
+  { id: 'files', label: t('Files'), group: 'Repository', hint: t('files it touched'), align: 'right', value: (r) => r.files,
+    cell: (r) => (r.files == null ? <span className="text-tertiary">{t('no data')}</span> : r.files || '—'), total: 'sum', fmt: (v) => n(v) },
+  { id: 'lines', label: t('Lines'), group: 'Repository', hint: t('lines added and removed'), align: 'right', value: (r) => (r.add == null || r.del == null ? null : r.add + r.del),
+    cell: (r) => (r.add == null || r.del == null ? <span className="text-tertiary">{t('no data')}</span> : r.add + r.del ? <span className="whitespace-nowrap"><span className="text-status-green">+{r.add}</span> <span className="text-status-red">−{r.del}</span></span> : '—'), total: 'sum', fmt: (v) => n(v) },
   // --------------------------------------------------------------- board
   { id: 'moves', label: t('Moves'), group: 'Board', hint: t('status changes'), align: 'right', value: (r) => r.moves, cell: (r) => r.moves || '—', total: 'sum', fmt: (v) => n(v) },
   { id: 'edits', label: t('Edits'), group: 'Board', hint: t('other changes to the card'), align: 'right', value: (r) => r.edits, cell: (r) => r.edits || '—', total: 'sum', fmt: (v) => n(v) },
@@ -310,11 +312,22 @@ export function TaskTable({ rows, prefs, set, onOpen, sprints, bare = false }: {
   const openRow = useCallback((id: string) => openRef.current(id), [])
   const colKey = cols.map((c) => c.id).join(',')
   const sortBy = (id: string) => set({ sort: { id, desc: prefs.sort.id === id ? !prefs.sort.desc : id !== 'title' } })
-  const total = (c: Column) => {
-    const vals = rows.map((r) => c.value(r)).filter((v): v is number => typeof v === 'number')
-    if (!c.total || !vals.length) return ''
+  const total = (c: Column): { text: string; title?: string } => {
+    if (!c.total) return { text: '' }
+    const raw = rows.map((r) => c.value(r))
+    const vals = raw.filter((v): v is number => typeof v === 'number')
+    if (c.group === 'Repository' && c.total === 'sum') {
+      const missing = raw.length - vals.length
+      if (missing > 0) {
+        return {
+          text: t('no data'),
+          title: tn(missing, 'Git data unavailable for {n} task', 'Git data unavailable for {n} tasks'),
+        }
+      }
+    }
+    if (!vals.length) return { text: '' }
     const v = c.total === 'sum' ? vals.reduce((a, b) => a + b, 0) : median(vals)
-    return v == null ? '' : `${c.total === 'median' ? 'median ' : ''}${c.fmt ? c.fmt(v) : v}`
+    return { text: v == null ? '' : `${c.total === 'median' ? 'median ' : ''}${c.fmt ? c.fmt(v) : v}` }
   }
   return (
     <div className={`overflow-auto max-h-[calc(100vh-220px)] ${bare ? 'border-t border-border-subtle' : 'rounded-card border border-border-subtle'}`}>
@@ -339,7 +352,10 @@ export function TaskTable({ rows, prefs, set, onOpen, sprints, bare = false }: {
           <tfoot className="sticky bottom-0 z-[3] bg-base text-10 font-mono text-tertiary">
             <tr>
               <td className="sticky left-0 z-[4] bg-base px-10 py-6 border-t border-border-default">{rows.length} {t('tasks')}</td>
-              {cols.map((c) => <td key={c.id} className={`px-10 py-6 border-t border-border-default whitespace-nowrap ${c.align === 'right' ? 'text-right' : ''}`}>{total(c)}</td>)}
+              {cols.map((c) => {
+                const tot = total(c)
+                return <td key={c.id} title={tot.title} className={`px-10 py-6 border-t border-border-default whitespace-nowrap ${c.align === 'right' ? 'text-right' : ''}`}>{tot.text}</td>
+              })}
             </tr>
           </tfoot>
         )}

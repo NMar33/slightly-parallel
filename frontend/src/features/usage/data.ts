@@ -1,5 +1,6 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 
+import { toolLabelOf } from '../../utils/agentLabel'
 import { getJson, postJson } from '../../lib/getJson'
 
 const LIMITS_REFETCH_MS = 60_000
@@ -261,10 +262,7 @@ export function toolColor(tool: string): string {
 
 /** The tool's name as people say it. */
 export function toolName(tool: string): string {
-  if (tool === 'claude-code') return 'Claude Code'
-  if (tool === 'codex') return 'Codex'
-  if (tool === 'opencode') return 'OpenCode'
-  return tool
+  return toolLabelOf(tool, tool)
 }
 
 /** The order tools are listed in. */

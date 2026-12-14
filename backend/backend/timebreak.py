@@ -134,6 +134,7 @@ def start(timer: Any, project: str = "", note: str = "") -> dict[str, Any]:
             _patch(timer.store, rid, {"paused_at": at})
             paused[rid] = at
         st["on"] = {"since": at, "project": project, "note": note[:NOTE_MAX], "paused": paused, "closed": closed}
+        timer.suppress()
         timer._save()
         _write(timer)
         return status(timer)
@@ -162,6 +163,7 @@ def finish(timer: Any, note: str = "") -> dict[str, Any]:
                  "project": on.get("project") or "", "note": text, "resumed": resumed}
         st["on"] = None
         st["log"] = [*(st.get("log") or []), entry][-KEEP:]
+        timer.suppress()
         _write(timer)
         out = status(timer)
         out["ended"] = entry

@@ -26,10 +26,10 @@ export interface TaskStat {
   chats: number
   minutes: number
   agents: string[]
-  commits: number
-  files: number
-  add: number
-  del: number
+  commits: number | null
+  files: number | null
+  add: number | null
+  del: number | null
   closed: '' | '#done' | 'board'
   stretch: 'done' | 'estimated' | 'none'
   reopened: number
@@ -85,6 +85,7 @@ export function summary(rows: TaskStat[]) {
     messages: median(seen.map((r) => r.messages)),
     minutes: median(seen.map((r) => r.minutes)),
     commits: median(seen.map((r) => r.commits)),
+    commitsMissing: seen.filter((r) => r.commits == null).length,
     lead: median(rows.map((r) => r.lead_hours)),
     work: median(rows.map((r) => r.work_hours)),
     reopened: rows.filter((r) => r.reopened > 0).length,

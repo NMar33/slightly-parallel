@@ -36,6 +36,7 @@ import io
 import os
 import re
 import secrets
+from contextlib import suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Iterable
@@ -157,10 +158,11 @@ def identify(data_root: Path, key: str) -> tuple[dict[str, str] | None, str]:
 
 
 def add(data_root: Path, name: str, about: str) -> dict[str, Any]:
-    """Register ``prog-<name>`` with a new key: the key file written first
-    (mode 600), then the row with the key's hash. A name revoked before is
-    connected again with a new key. Answers the row, the key (shown once)
-    and the key file."""
+    """Register ``prog-<name>`` with a new key: every check that can refuse
+    runs before any disk write, then under the registry lock the key file is
+    written (mode 600) and the row with its hash lands in ``programs.csv``.
+    A name revoked before is connected again with a new key. Answers the row,
+    the key (shown once) and the key file."""
     name = (name or "").strip()
     about = " ".join((about or "").split())
     if not NAME_RE.fullmatch(name):
@@ -169,26 +171,33 @@ def add(data_root: Path, name: str, about: str) -> dict[str, Any]:
     if len(about) > ABOUT_MAX:
         raise ProgramError(f"about is one line of at most {ABOUT_MAX} characters")
     root = Path(data_root)
-    if active(root, name) is not None:
-        raise ProgramError(f"{program_id(name)} is connected already: revoke it first to issue a new key")
+    registry = root / REGISTRY
+    existing = csvio.read_rows_for_write(registry)
+    live = next((r for r in existing if r.get("name") == name and not r.get("revoked_at")), None)
+    if live is not None:
+        raise ProgramError(f"{live['id']} is connected already: revoke it first to issue a new key")
     key = "spk_" + secrets.token_urlsafe(32)
+    expected_key = (key + "\n").encode("utf-8")
     path = key_file(root, name)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass  # Windows: the home folder's own permissions hold
-    atomic_write(path, key + "\n", mode=0o600)
     at = _now()
     row = {"id": program_id(name), "name": name, "about": about, "key_hash": key_hash(key),
            "created_at": at, "revoked_at": ""}
-    taken: list[str] = []
+    prev_key: bytes | None = None
+    wrote_key = False
 
     def put(stored: list[dict[str, str]]) -> bool:
+        nonlocal prev_key, wrote_key
         old = next((r for r in stored if r.get("name") == name), None)
         if old is not None and not old.get("revoked_at"):
-            taken.append(old["id"])
-            return False
+            raise ProgramError(f"{old['id']} is connected already: revoke it first to issue a new key")
+        prev_key = path.read_bytes() if path.is_file() else None
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass  # Windows: the home folder's own permissions hold
+        atomic_write(path, expected_key, mode=0o600)
+        wrote_key = True
         if old is None:
             stored.append(dict(row))
         else:
@@ -197,13 +206,16 @@ def add(data_root: Path, name: str, about: str) -> dict[str, Any]:
 
     try:
         _folder(root)
-        csvio.rewrite_rows(root / REGISTRY, COLUMNS, put)
+        csvio.rewrite_rows(registry, COLUMNS, put)
     except BaseException:
-        path.unlink(missing_ok=True)
+        if wrote_key:
+            with suppress(OSError):
+                if path.is_file() and path.read_bytes() == expected_key:
+                    if prev_key is not None:
+                        atomic_write(path, prev_key, mode=0o600)
+                    else:
+                        path.unlink(missing_ok=True)
         raise
-    if taken:
-        path.unlink(missing_ok=True)
-        raise ProgramError(f"{taken[0]} is connected already: revoke it first to issue a new key")
     log(root, program=row["id"], by="operator", action="added", result="ok", reason=about)
     return {**public(row), "key": key, "key_file": str(path)}
 
@@ -212,7 +224,10 @@ def revoke(data_root: Path, name: str) -> dict[str, str]:
     """Revoke a program's key: its next call is refused. Its row, its
     messages and its log stay."""
     root = Path(data_root)
-    found = find(root, name)
+    registry = root / REGISTRY
+    target_name = name[len(PREFIX):] if is_program(name) else name
+    stored_rows = csvio.read_rows_for_write(registry)
+    found = next((r for r in stored_rows if r.get("name") == target_name), None)
     if found is None:
         raise ProgramError(f"no program {name!r}")
     if found.get("revoked_at"):
@@ -227,7 +242,7 @@ def revoke(data_root: Path, name: str) -> dict[str, str]:
         return False
 
     _folder(root)
-    csvio.rewrite_rows(root / REGISTRY, COLUMNS, mark)
+    csvio.rewrite_rows(registry, COLUMNS, mark)
     log(root, program=found["id"], by="operator", action="revoked", result="ok")
     return public(find(root, found["name"]) or found)
 

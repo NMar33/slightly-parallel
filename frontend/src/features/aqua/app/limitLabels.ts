@@ -1,8 +1,14 @@
 import { locale, t } from '../../../i18n/scope/aqua'
+import { AGENT_TOOLS, type AgentTerminalKind } from '../../../utils/agentLabel'
 import type { TerminalAgentKind } from '../../../lib/terminalLimit'
 
+const AGENT_LABELS = Object.fromEntries(
+  AGENT_TOOLS.map((spec) => [spec.terminalKind, spec.label]),
+) as Record<AgentTerminalKind, string>
+
 export const limitAgents: Record<TerminalAgentKind, string> = {
-  claude: t('Claude Code'), codex: t('Codex'), opencode: t('OpenCode'), shell: t('Shell'),
+  ...AGENT_LABELS,
+  shell: t('Shell'),
 }
 
 export function memoryText(bytes: number | null): string {

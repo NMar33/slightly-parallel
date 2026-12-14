@@ -36,7 +36,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
-from .. import agentlist, memberships, request_profile, rhythm, sessions, terminal_limit, termlib, usagelib
+from .. import agentlist, hookshared, memberships, request_profile, rhythm, sessions, terminal_limit, termlib, usagelib
 from ..db import ViewStore
 from ..entities import DONE_STATUSES
 from ..sessions import is_helper
@@ -248,11 +248,12 @@ def terminal_resumable(request: Request, project: str = Query(...), store: ViewS
     listed = memberships.listing(store, project)
     for a in store.agents():
         aid = str(a.get("agent_id") or "")
-        if not listed.has(a.get("project"), aid) or is_helper(a) or aid in (live if a.get("tool") == "codex" else held):
+        tool = str(a.get("tool") or "") or hookshared.agent_tool_of(aid)
+        if not listed.has(a.get("project"), aid) or is_helper(a) or aid in (live if tool == "codex" else held):
             continue
-        if not termlib.resume_command(str(a.get("tool") or ""), str(a.get("session_ref") or "")):
+        if not termlib.resume_command(tool, str(a.get("session_ref") or "")):
             continue
-        out.append({"agent_id": aid, "name": _name_of(a) or aid, "tool": str(a.get("tool") or ""),
+        out.append({"agent_id": aid, "name": _name_of(a) or aid, "tool": tool,
                     "last_active": str(a.get("last_active") or a.get("created_date") or "")})
     out.sort(key=lambda x: x["last_active"], reverse=True)
     return {"chats": out[:RESUMABLE_MAX]}

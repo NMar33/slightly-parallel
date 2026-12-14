@@ -30,8 +30,10 @@ export const POLL_MS = 1_000
 /** A program that asks the operator for input before the agent can start. */
 const PROMPTS = new Set(['sudo', 'su', 'doas', 'ssh', 'passwd'])
 
+export type ResumeCmd = AgentCmd | 'agy'
+
 export interface ResumePreview { cwd: string; command?: string; resume_revision: string }
-export interface Launch { agent: string; cmd: AgentCmd; preview: ResumePreview }
+export interface Launch { agent: string; cmd: ResumeCmd; preview: ResumePreview }
 export interface SessionRow { id: string; state: string; program?: string; agent_id?: string }
 
 export type BatchResult =
@@ -63,16 +65,16 @@ export interface BatchDeps {
 const name = (program: string | undefined) => (program ?? '').split(/[\\/]/).pop()?.replace(/\.exe$/i, '').replace(/^-/, '') ?? ''
 
 /** The verdict on a tab now: started, ended, or null while it is still to be seen. */
-export function verdict(s: SessionRow, cmd: AgentCmd, agent: string): BatchResult | null {
+export function verdict(s: SessionRow, cmd: ResumeCmd, agent: string): BatchResult | null {
   if (s.state === 'ended') return { state: 'failed', reason: t('the terminal ended') }
   const program = name(s.program)
-  if (s.state !== 'shell' && program === cmd) return { state: 'started' }
+  if (s.state !== 'shell' && (program === cmd || (cmd === 'agy' && program.startsWith('agy.')))) return { state: 'started' }
   // An npm-installed agent runs under node: trust the tab's link to this chat.
   if (program === 'node' && s.agent_id === agent && ['working', 'waiting', 'running'].includes(s.state)) return { state: 'started' }
   return null
 }
 
-async function watch(sid: string, cmd: AgentCmd, agent: string, deps: BatchDeps): Promise<BatchResult> {
+async function watch(sid: string, cmd: ResumeCmd, agent: string, deps: BatchDeps): Promise<BatchResult> {
   const until = deps.now() + TIMEOUT_MS
   let last: SessionRow | undefined
   for (;;) {

@@ -30,12 +30,13 @@ describe('ids in a terminal row', () => {
   })
 
   it('finds the agent ids of every tool SP records, and nothing that only looks like one', () => {
-    expect(ids('чаты cc-676175ea, codex-9f3e21b0, oc-y0q3vy8m и cursor-0a1b2c3d')).toEqual([
-      ['agent', 'cc-676175ea'], ['agent', 'codex-9f3e21b0'], ['agent', 'oc-y0q3vy8m'], ['agent', 'cursor-0a1b2c3d'],
+    expect(ids('чаты cc-676175ea, codex-9f3e21b0, oc-y0q3vy8m, cursor-0a1b2c3d и ag-1a2b3c4d')).toEqual([
+      ['agent', 'cc-676175ea'], ['agent', 'codex-9f3e21b0'], ['agent', 'oc-y0q3vy8m'], ['agent', 'cursor-0a1b2c3d'], ['agent', 'ag-1a2b3c4d'],
     ])
     expect(ids('/chats/cc-676175ea/chat.md')).toEqual([['agent', 'cc-676175ea']])
+    expect(ids('/chats/ag-1a2b3c4d/chat.md')).toEqual([['agent', 'ag-1a2b3c4d']])
     // Too long or short, upper case, inside a name, an OpenCode word with no digit.
-    expect(ids('cc-676175ea0 cc-676175e xcc-676175ea cc-676175EA my-cc-676175ea oc-assigned codex-zzzzzzzz')).toEqual([])
+    expect(ids('cc-676175ea0 cc-676175e xcc-676175ea cc-676175EA my-cc-676175ea oc-assigned codex-zzzzzzzz ag-zzzzzzzz')).toEqual([])
   })
 
   it('leaves out what only looks like one', () => {

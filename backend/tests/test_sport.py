@@ -173,3 +173,14 @@ def test_progress_compares_only_matching_loads_and_uses_distance_weighted_pace(e
         c.post(URL + "/entries", json=dict(exercise="treadmill", values=minutes, km=km))
     run = get("treadmill")
     assert run["best"] == 3 and run["weeks"][-1] == dict(start="2031-04-07", value=4, volume=4, pace=6)
+
+
+def test_sport_day_query_schema_declares_date_format(env):
+    c, _ = env
+    spec = c.get("/openapi.json").json()
+    params = spec["paths"][URL]["get"]["parameters"]
+    day_param = next(p for p in params if p["name"] == "day")
+    assert {"type": "string", "format": "date"} in day_param["schema"]["anyOf"]
+    bad = c.get(URL + "?day=20310408")
+    assert bad.status_code == 422
+    assert bad.json()["detail"] == "day must be YYYY-MM-DD"

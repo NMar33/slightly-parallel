@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { LoadingSkeleton } from '../../components/states'
 import { useQuery } from '@tanstack/react-query'
 
+import { AGENT_TOOL_LABELS, agentToolSlugOf } from '../../utils/agentLabel'
 import { getJson, refused } from '../../lib/getJson'
 
 import { CopyButton } from '../../components/CopyButton'
@@ -56,6 +57,7 @@ export function resumeCommand(tool: string, cwd: string, sessionRef: string): st
   if (tool === 'claude-code') return `${cd}claude -r ${sessionRef}`
   if (tool === 'codex') return `${cd}codex resume ${sessionRef}`
   if (tool === 'opencode') return `${cd}opencode --session ${sessionRef}`
+  if (tool === 'antigravity') return `${cd}agy --conversation ${sessionRef}`
   return ''
 }
 
@@ -132,12 +134,10 @@ function DrillList({ agentId, kind }: { agentId: string; kind: 'scans' | 'files'
   )
 }
 
-const TOOL_LABEL: Record<string, string> = {
-  'claude-code': 'Claude Code', codex: 'Codex', opencode: 'OpenCode', cursor: 'Cursor',
-}
+const TOOL_LABEL: Record<string, string> = AGENT_TOOL_LABELS
 
 function ResumePanel({ agent }: { agent: Agent }) {
-  const tool = agent.tool || (agent.id.startsWith('cc-') ? 'claude-code' : agent.id.startsWith('codex-') ? 'codex' : agent.id.startsWith('oc-') ? 'opencode' : agent.id.startsWith('cursor-') ? 'cursor' : '')
+  const tool = agent.tool || agentToolSlugOf(agent.id)
   const cmd = resumeCommand(tool, agent.cwd || '', agent.session_ref || '')
   const rows: Array<[string, string]> = [
     ['tool', TOOL_LABEL[tool] || tool || 'unknown'],

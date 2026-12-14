@@ -1,9 +1,13 @@
 import { useSyncExternalStore } from 'react'
 
+import { AGENT_TOOLS, type AgentTerminalKind } from '../utils/agentLabel'
 import { ApiError } from './getJson'
 
-export const TERMINAL_AGENT_KINDS = ['claude', 'codex', 'opencode', 'shell'] as const
-export type TerminalAgentKind = typeof TERMINAL_AGENT_KINDS[number]
+export const TERMINAL_AGENT_KINDS: readonly TerminalAgentKind[] = [
+  ...AGENT_TOOLS.map((spec) => spec.terminalKind),
+  'shell',
+]
+export type TerminalAgentKind = AgentTerminalKind | 'shell'
 
 export interface TerminalLimitSession {
   id: string
@@ -27,7 +31,7 @@ export interface TerminalMemory {
   total: number | null
   available: number | null
   used: number
-  kinds: Record<TerminalAgentKind, { count: number; measured: number; bytes: number }>
+  kinds: Partial<Record<TerminalAgentKind, { count: number; measured: number; bytes: number }>>
 }
 
 interface TerminalRequest {

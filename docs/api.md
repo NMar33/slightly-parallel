@@ -1232,9 +1232,12 @@ more, a normal one its alternatives, a major one also what would undo it.
   `due`, `starred`, `archived`, `age_days`, `in_status_days`, `status_since`,
   `moves`, `edits`, `named_in` (chats) and `activity` (the last 91 days, oldest
   first, today last). Attribution retries a failed Git history read once
-  per repository. The numeric fields keep their existing shape. A build
-  with incomplete history is retried on a later request. The analytics
-  tasks table uses the same statistics.
+  per repository. When Git history or repository discovery still fails for a
+  task's repository, `commits`, `files`, `add` and `del` are `null` (`NULL`
+  for `commits`, `files`, `lines_add` and `lines_del` in the analytics `tasks`
+  table), alongside the nullable time fields `lead_hours`, `work_hours`,
+  `age_days` and `in_status_days`. A build with incomplete history is retried
+  on a later request. The analytics tasks table uses the same statistics.
 - `GET /api/done-tags?agent_id=` — `#done` (donelib.py): applies every `#done`
   not applied yet (the task moves to done as the operator's move) and answers
   what this agent's latest `#done` did: `tasks` (each with `result` moved ·
@@ -1469,7 +1472,16 @@ not apply here because agents never call these.
   Body: `action`, `dry_run`. Answers: `action`, `file`, `file_action`,
   `line`, `status`. This route and integration with `write_codex_hooks`
   return 422 when they read an unreadable Codex config. The error names
-  the file. Setup serializes its own writes and rereads the config
+  the file. No edit changes anything in the config besides `notify` and
+  Setup's MCP server (a `[table]` header or `notify =` line inside a
+  user's multi-line string is not Setup's): install places `notify` at
+  the first top-level position that preserves the rest of the config and
+  returns 422, writing nothing, only when none does; remove likewise
+  returns 422, writing nothing, when Setup's `notify` cannot be removed
+  without altering other settings; an MCP block that
+  cannot be edited in place (such as a quoted table name or sub-table) is
+  left untouched (`kept` on install and Re-wire; remove drops only
+  `notify`). Setup serializes its own writes and rereads the config
   immediately before every replace attempt, including Windows retries.
   If that check finds a readable config changed, the route returns 409.
   An external edit between the last check and the atomic replacement

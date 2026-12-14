@@ -28,6 +28,8 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
+from .hookshared import AGENT_PATH_ID_PATTERN
+
 RING_SIZE = 4000
 DEFAULT_TAIL_ENTRIES = 300
 FILE_BYTES = 5 * 1024 * 1024
@@ -42,7 +44,7 @@ EXTRA_FIELDS = ("method", "path", "status", "ms", "etag", "client", "why",
                 # «views rebuilt»: whether the build walked every file or only the chats it was told about.
                 "walk")
 
-_ID = re.compile(r"/(?:[a-z]{2,3}_[0-9a-f]{6,}|cc-[0-9a-f]{6,}|ses_[0-9a-f]{6,})(?=/|$)")
+_ID = re.compile(rf"/(?:[a-z]{{2,3}}_[0-9a-f]{{6,}}|{AGENT_PATH_ID_PATTERN}|ses_[0-9a-f]{{6,}})(?=/|$)")
 
 
 def _query_key(name: str) -> str:

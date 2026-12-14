@@ -133,8 +133,10 @@ _log_lock = threading.Lock()
 @dataclass
 class _HistoryRequest:
     heads: dict[Path, str] = field(default_factory=dict)
+    unborn: dict[Path, bool] = field(default_factory=dict)
     logs: dict[_HistoryKey, Future[_History]] = field(default_factory=dict)
     repositories: dict[Path, tuple[Path | None, bool]] = field(default_factory=dict)
+    directories: dict[Path, tuple[Path | None, bool]] = field(default_factory=dict)
     confirmed: dict[Path, tuple[str, int]] = field(default_factory=dict)
     complete: bool = True
     git_pending: bool = False
@@ -178,6 +180,43 @@ def history_warming() -> bool:
 def history_complete() -> bool:
     request = _history_request.get()
     return request is None or request.complete
+
+
+def mark_history_incomplete() -> None:
+    request = _history_request.get()
+    if request is not None:
+        request.complete = False
+
+
+def dir_repository(path: Path | None) -> tuple[Path | None, bool]:
+    """Return the repository containing ``path`` and whether discovery is confirmed.
+
+    ``(None, True)`` is a confirmed non-Git folder (or absent path);
+    ``(None, False)`` means Git failed or timed out and must not be cached.
+    """
+    if path is None:
+        return None, True
+    request = _history_request.get()
+    if request is not None and path in request.directories:
+        return request.directories[path]
+    try:
+        if not path.is_dir():
+            result: tuple[Path | None, bool] = (None, True)
+        else:
+            top = git_worktree(path)
+            if top is None:
+                result = (None, False)
+            elif top:
+                result = (Path(top), True)
+            else:
+                result = (None, True)
+    except OSError:
+        result = (None, False)
+    if request is not None:
+        request.directories[path] = result
+        if not result[1]:
+            request.complete = False
+    return result
 
 
 # work.jsonl path → (its time and size, its stamps); see read_stamps.
@@ -269,13 +308,29 @@ def cached_history_count(repo: Path) -> int | None:
     return len(cached[1]) if cached is not None else None
 
 
+def _is_unborn_head(repo: Path) -> bool:
+    """True when ``repo`` is a confirmed Git repository with no commits yet."""
+    request = _history_request.get()
+    if request is not None and repo in request.unborn:
+        return request.unborn[repo]
+    from .hookshared import GIT_READ_TIMEOUT_S, _git_run
+    proc = _git_run(
+        repo, ("rev-parse", "--verify", "HEAD"), GIT_READ_TIMEOUT_S,
+        env={**_os.environ, "LC_ALL": "C"},
+    )
+    unborn = bool(proc is not None and proc.returncode == 128 and "Needed a single revision" in proc.stderr)
+    if request is not None:
+        request.unborn[repo] = unborn
+    return unborn
+
+
 def history_head(repo: Path) -> str:
     request = _history_request.get()
     if request is None:
         return head(repo)
     if repo not in request.heads:
         resolved = request.heads.setdefault(repo, head(repo))
-        if not resolved:
+        if not resolved and not _is_unborn_head(repo):
             request.complete = False
     return request.heads[repo]
 
@@ -429,6 +484,8 @@ def _warm_history(repo: Path, stop: threading.Event) -> bool:
 def _shared_history(key: _HistoryKey) -> _History:
     repo, since_days, sha = key
     cache_key = (repo, since_days)
+    if not sha and _is_unborn_head(repo):
+        return [], True
     with _log_lock:
         cached = _log_cache.get(cache_key)
         if cached and cached.sha == sha and _git_now() <= cached.expires:

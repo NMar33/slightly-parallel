@@ -68,7 +68,7 @@ function Frame({ children }: { children: (rows: TaskStat[], open: (id: string) =
             <Tile label={t('Finished')} value={String(s.done)} sub={t('{byDone} with #done · {v} on the board', { byDone: s.byDone, v: s.done - s.byDone })} />
             <Tile label={t('Messages a task')} value={s.messages == null ? '—' : String(Math.round(s.messages))} sub={t('median of the {inChat} worked in a chat', { inChat: s.inChat })} />
             <Tile label={t('Time in the chat')} value={mins(s.minutes)} sub={t('median active time a task')} />
-            <Tile label={t('Commits a task')} value={s.commits == null ? '—' : String(Math.round(s.commits))} sub={t('median')} />
+            <Tile label={t('Commits a task')} value={s.commits == null ? (s.commitsMissing > 0 ? t('no data') : '—') : String(Math.round(s.commits))} sub={t('median')} />
             <Tile label={t('Created → done')} value={hours(s.lead)} sub={t('median · first message → done {hours}', { hours: hours(s.work) })} />
             <Tile label={t('Reopened')} value={String(s.reopened)} sub={t('moved back out of done')} />
           </div>
@@ -110,12 +110,16 @@ const COLS: Array<[Key, string]> = [
 function Ledger({ rows, open }: { rows: TaskStat[]; open: (id: string) => void }) {
   const [sort, setSort] = useState<{ key: Key; desc: boolean }>({ key: 'done_at', desc: true })
   const sorted = useMemo(() => rows.slice().sort((a, b) => {
-    const x = a[sort.key] ?? -1, y = b[sort.key] ?? -1
+    const x = a[sort.key], y = b[sort.key]
+    if (x == null && y == null) return 0
+    if (x == null) return 1
+    if (y == null) return -1
     return (x < y ? -1 : x > y ? 1 : 0) * (sort.desc ? -1 : 1)
   }), [rows, sort])
   const top = (k: Key) => Math.max(1, ...rows.map((r) => Number(r[k] ?? 0)))
   const bar = (r: TaskStat, k: Key) => {
-    const v = Number(r[k] ?? 0)
+    if (r[k] == null) return null
+    const v = Number(r[k])
     return <span className="absolute bottom-[4px] right-10 h-2 rounded-pill" style={{ width: `${(v / top(k)) * 70}%`, background: 'var(--border-strong)' }} aria-hidden />
   }
   return (
@@ -148,8 +152,8 @@ function Ledger({ rows, open }: { rows: TaskStat[]; open: (id: string) => void }
               <td className="px-10 py-6 text-right text-secondary whitespace-nowrap">{r.done_at.slice(5, 10).replace('-', '/')}</td>
               <td className="relative px-10 py-6 text-right">{bar(r, 'messages')}<span className="relative">{r.stretch === 'none' ? '—' : r.messages}</span></td>
               <td className="relative px-10 py-6 text-right">{bar(r, 'minutes')}<span className="relative">{r.stretch === 'none' ? '—' : mins(r.minutes)}</span></td>
-              <td className="relative px-10 py-6 text-right">{bar(r, 'commits')}<span className="relative">{r.commits || '—'}</span></td>
-              <td className="px-10 py-6 text-right text-secondary whitespace-nowrap" title={`+${r.add} −${r.del}`}>{r.files ? `${r.files} · +${r.add}` : '—'}</td>
+              <td className="relative px-10 py-6 text-right">{bar(r, 'commits')}<span className="relative">{r.commits == null ? <span className="text-tertiary">{t('no data')}</span> : (r.commits || '—')}</span></td>
+              <td className="px-10 py-6 text-right text-secondary whitespace-nowrap" title={r.add != null && r.del != null ? `+${r.add} −${r.del}` : undefined}>{r.files == null ? <span className="text-tertiary">{t('no data')}</span> : r.files ? `${r.files} · +${r.add ?? 0}` : '—'}</td>
               <td className="px-10 py-6 text-right text-secondary">{hours(r.work_hours)}</td>
               <td className="px-10 py-6 text-right text-secondary">{hours(r.lead_hours)}</td>
               <td className="px-10 py-6 whitespace-nowrap"><Closed r={r} />{r.closed !== '#done' && <> <Estimated r={r} /></>}</td>
