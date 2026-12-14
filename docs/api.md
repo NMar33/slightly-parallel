@@ -1472,7 +1472,38 @@ not apply here because agents never call these.
   Body: `action`, `dry_run`. Answers: `action`, `file`, `file_action`,
   `line`, `status`. This route and integration with `write_codex_hooks`
   return 422 when they read an unreadable Codex config. The error names
-  the file. No edit changes anything in the config besides `notify` and
+  the file. Setup changes and removes only a `notify` it wrote itself. It
+  knows its own by the exact command, four words: the interpreter, the
+  full path of a checkout's `scripts/hooks/codex-capture.py`,
+  `--data-root`, and this server's data folder, letter for letter as
+  Setup writes it. The interpreter goes with the path: `python3` beside a
+  POSIX path; beside a Windows path `python`, or the same checkout's
+  `backend\.venv\Scripts\python.exe`. A path through `..` is not
+  Setup's. Every earlier Setup wrote this form, so install replaces a
+  line left by a checkout that has since moved. The same form for another
+  data folder is not this server's: it is another installation's, or
+  this one's from before Setup changed its data folder, and the line
+  cannot tell which. Any other value is another program's, also when one
+  of its arguments names that script. When Codex's top-level `notify` is
+  not this server's, install answers 409 and writes nothing; the message
+  names the file, says what stands there without repeating its
+  arguments, and gives the line to put in by hand. Remove leaves it byte
+  for byte. The status then is `foreign`, with `other_data_folder: true`
+  for Setup's form with another folder. A `notify` Setup did not write
+  under a table stays as typed through install and remove; Codex does
+  not run it. Blank lines go only with Setup's own line, where removing
+  it would leave them doubled; the spacing of the rest of the file is
+  not tidied, and every line keeps its own ending (Setup's lines take
+  the file's). Setup's MCP table (`[mcp_servers.slightly-parallel]`) is
+  replaced or removed only while it holds nothing but the keys Setup
+  writes (`command`, `args`, `env`); with any other key in it, however
+  the key is written, or a `notify` anywhere in it, the table is left as
+  it stands (`kept`). One check runs before every write of this file: the
+  parsed old and new configs may differ only in a top-level `notify` that
+  is this server's and in that table, and every other line must be the
+  same bytes in the same order; otherwise the route answers 422 with the
+  reason and writes nothing.
+  No edit changes anything in the config besides Setup's `notify` and
   Setup's MCP server (a `[table]` header or `notify =` line inside a
   user's multi-line string is not Setup's): install places `notify` at
   the first top-level position that preserves the rest of the config and

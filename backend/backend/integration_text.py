@@ -10,7 +10,7 @@ import json
 import re
 import shlex
 from itertools import groupby
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 # One rule for "a status line of ours", with statusline.py (hookshared).
 from .hookshared import STATUSLINE_SCRIPT, is_sp_statusline  # noqa: F401 — re-exported
@@ -470,10 +470,83 @@ _OUR_CODEX_MCP_HEADER = f"[mcp_servers.{MCP_SERVER}]"
 _NO_TABLE = object()
 
 
-def _is_our_codex_notify(value: object) -> bool:
-    return isinstance(value, list) and any(
-        isinstance(arg, str) and "codex-capture.py" in arg for arg in value
-    )
+#: The notify command Setup writes, the same four words in every version
+#: since the first (14 Aug 2026): an interpreter, the capture script of a
+#: Slightly Parallel checkout by its full path, this flag, the data folder.
+CODEX_NOTIFY_SCRIPT = ("scripts", "hooks", "codex-capture.py")
+CODEX_NOTIFY_FLAG = "--data-root"
+#: The interpreter goes with the system the checkout is on, which the
+#: script's path shows: python3 beside a POSIX path; beside a Windows path
+#: the backend's own interpreter of the same checkout, or python without it.
+_CODEX_NOTIFY_POSIX_PYTHON = "python3"
+_CODEX_NOTIFY_WINDOWS_PYTHON = "python"
+_CODEX_NOTIFY_VENV_PYTHON = ("backend", ".venv", "Scripts", "python.exe")
+
+
+def codex_notify_args(program: str, script: str, data_root: str) -> list[str]:
+    """The notify command as Setup writes it (the form ``_is_our_codex_notify`` knows)."""
+    return [program, script, CODEX_NOTIFY_FLAG, data_root]
+
+
+def _resolved_parts(path: str) -> tuple[bool, tuple[str, ...]]:
+    """(written the Windows way, the components) of a full path as Setup
+    writes one — resolved: no doubled or trailing separator, no "." or ".."
+    step. The notation is read from the path itself, whatever system reads
+    it: a drive or a share with backslashes is Windows; one leading slash
+    is POSIX (two are neither: a share is written with backslashes, and a
+    resolved POSIX path starts with one). No components for anything else."""
+    windows = PureWindowsPath(path)
+    if windows.drive and windows.root and str(windows) == path:
+        is_windows, parts = True, windows.parts
+    elif path.startswith("/") and not path.startswith("//") and str(PurePosixPath(path)) == path:
+        is_windows, parts = False, PurePosixPath(path).parts
+    else:
+        return False, ()
+    return is_windows, parts if ".." not in parts else ()
+
+
+def codex_notify_forms(script: str, data_root: str) -> list[list[str]]:
+    """Every notify command a Setup writes from the checkout whose capture
+    script is ``script``, for ``data_root``: on POSIX one, with python3; on
+    Windows two, with python and with that checkout's own interpreter.
+    Empty when ``script`` is not the resolved full path of a checkout's
+    ``scripts/hooks/codex-capture.py``. The writer takes its line from
+    here, and a line found in a config is Setup's only if it equals one of
+    these word for word: nothing is judged by its parts."""
+    windows, parts = _resolved_parts(script)
+    if not data_root or parts[-len(CODEX_NOTIFY_SCRIPT):] != CODEX_NOTIFY_SCRIPT:
+        return []
+    if not windows:
+        return [codex_notify_args(_CODEX_NOTIFY_POSIX_PYTHON, script, data_root)]
+    checkout = PureWindowsPath(*parts[:-len(CODEX_NOTIFY_SCRIPT)])
+    interpreter = str(checkout.joinpath(*_CODEX_NOTIFY_VENV_PYTHON))
+    return [codex_notify_args(_CODEX_NOTIFY_WINDOWS_PYTHON, script, data_root),
+            codex_notify_args(interpreter, script, data_root)]
+
+
+def _four_words(value: object) -> bool:
+    return isinstance(value, list) and len(value) == 4 and all(isinstance(arg, str) for arg in value)
+
+
+def is_codex_notify_form(value: object) -> bool:
+    """True for a notify command in the form Setup writes, for whatever
+    data folder it names: it equals one of ``codex_notify_forms`` built
+    from its own script path and folder. A command that only names our
+    script — in another argument, under another folder, with a word added
+    or dropped, through "..", with another system's interpreter or another
+    checkout's — equals none, and is someone else's."""
+    return _four_words(value) and value in codex_notify_forms(value[1], value[3])  # type: ignore[index]
+
+
+def _is_our_codex_notify(value: object, data_root: str) -> bool:
+    """True for the notify this server's Setup wrote: one of the forms
+    Setup writes (``codex_notify_forms``) for this server's data folder,
+    letter for letter (no ``~``, case, link or ``..`` is read into it). The
+    same form with another folder is another installation's, or this one's
+    from before its data folder was changed: the line cannot tell which, so
+    Setup neither replaces nor removes it. ``data_root`` "" means no notify
+    is Setup's to touch."""
+    return _four_words(value) and value in codex_notify_forms(value[1], data_root)  # type: ignore[index]
 
 
 def _skip_toml_multiline_string(text: str, start: int) -> int:
@@ -609,24 +682,60 @@ def strip_toml_spans(text: str, spans: list[tuple[int, int]]) -> str:
     return out
 
 
-def codex_notify_spans(text: str) -> list[tuple[int, int, bool, bool]]:
+def toml_newline(text: str) -> str:
+    """The line end Setup's own lines take where no line stands before them: the file's."""
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _after_last_line(head: str, fallback: str) -> tuple[str, str]:
+    """Where Setup's own lines go after ``head``: (``head`` ending in one
+    blank line, the line end Setup's lines take there). The last line
+    before them keeps its own ending, whichever it is — only the blank
+    lines after it are Setup's to set — and Setup's lines take that same
+    ending. A last line with no ending at all gets ``fallback``."""
+    body = head.rstrip("\r\n")
+    ending = re.match(r"\r?\n", head[len(body):])
+    nl = ending.group(0) if ending else fallback
+    return body + nl + nl, nl
+
+
+def cut_toml_statements(text: str, spans: list[tuple[int, int]]) -> str:
+    """``strip_toml_spans``, and where a cut joins the blank lines above it
+    with those below, the ones below go too (at the top of the file, all of
+    them). No other byte of the file moves: blank lines anywhere else, and
+    every line's own ending, are the operator's."""
+    out = text
+    for start, end in reversed(spans):
+        out = strip_toml_spans(out, [(start, end)])
+        below = re.match(r"(?:\r?\n)+", out[start:])
+        if below and (re.search(r"\n\r?\n$", out[:start]) or not out[:start].strip("\r\n")):
+            out = out[:start] + out[start + below.end():]
+    return out
+
+
+def codex_notify_spans(text: str, data_root: str) -> list[tuple[int, int, bool, bool]]:
     """Every real standalone ``notify = ...`` span outside strings/comments:
-    ``(start, end, is_top_level, is_ours)``."""
+    ``(start, end, is_top_level, is_ours)``; ours for the server whose data
+    folder is ``data_root``."""
     import tomllib
     _, notifies, clean = _toml_scan(text)
     if not clean:
         return []
+    # A notify under our MCP server's table is a key of that table, whatever
+    # its value: Setup writes none there, and never lifts one out of it.
+    tables, _ = _our_codex_mcp_spans(text)
     out: list[tuple[int, int, bool, bool]] = []
     for start, end, is_top in notifies:
         try:
             val = tomllib.loads(text[start:end]).get("notify")
         except tomllib.TOMLDecodeError:
             val = None
-        out.append((start, end, is_top, _is_our_codex_notify(val)))
+        in_our_table = any(t_start <= start < t_end for t_start, t_end in tables)
+        out.append((start, end, is_top, not in_our_table and _is_our_codex_notify(val, data_root)))
     return out
 
 
-def has_our_codex_notify(text: str) -> bool:
+def has_our_codex_notify(text: str, data_root: str) -> bool:
     """True when ``text`` has our ``notify`` at top level (what Codex runs) or
     as a standalone ``notify = ...`` line under a table (left by an older
     Setup). Never matches strings, comments, dotted keys or inline tables."""
@@ -635,31 +744,30 @@ def has_our_codex_notify(text: str) -> bool:
         parsed = tomllib.loads(text) if text.strip() else {}
     except tomllib.TOMLDecodeError:
         return False
-    if _is_our_codex_notify(parsed.get("notify")):
+    if _is_our_codex_notify(parsed.get("notify"), data_root):
         return True
-    return any(is_ours for _, _, _, is_ours in codex_notify_spans(text))
+    return any(is_ours for _, _, _, is_ours in codex_notify_spans(text, data_root))
 
 
-def _codex_split(text: str, *, allow_top_notify: bool = True) -> tuple[dict, object] | None:
+def _codex_split(text: str, data_root: str) -> tuple[dict, object] | None:
     """Codex's config as parsed, split into the rest and our MCP server
     (``_NO_TABLE`` when absent). The rest leaves out ONLY what Setup owns:
-    standalone ``notify = ...`` lines running our capture script (when
-    ``allow_top_notify``), never a foreign top-level ``notify`` and never a
-    user's dotted or inline ``notify`` key. Floats stay text, so ``nan``
-    equals itself. None when it does not parse."""
+    standalone ``notify = ...`` lines this server's Setup wrote
+    (``_is_our_codex_notify``; none when ``data_root`` is ""), never another
+    ``notify`` and never a user's dotted or inline ``notify`` key. Floats
+    stay text, so ``nan`` equals itself. None when it does not parse."""
     import tomllib
     try:
         parsed = tomllib.loads(text, parse_float=str) if text.strip() else {}
     except tomllib.TOMLDecodeError:
         return None
-    if allow_top_notify:
-        ours = [(s, e) for s, e, _, is_ours in codex_notify_spans(text) if is_ours]
-        if ours:
-            stripped = strip_toml_spans(text, ours)
-            try:
-                parsed = tomllib.loads(stripped, parse_float=str) if stripped.strip() else {}
-            except tomllib.TOMLDecodeError:
-                return None
+    ours = [(s, e) for s, e, _, is_ours in codex_notify_spans(text, data_root) if is_ours]
+    if ours:
+        stripped = strip_toml_spans(text, ours)
+        try:
+            parsed = tomllib.loads(stripped, parse_float=str) if stripped.strip() else {}
+        except tomllib.TOMLDecodeError:
+            return None
     server: object = _NO_TABLE
     servers = parsed.get("mcp_servers")
     if isinstance(servers, dict):
@@ -669,19 +777,80 @@ def _codex_split(text: str, *, allow_top_notify: bool = True) -> tuple[dict, obj
     return parsed, server
 
 
-def codex_edit_stays_ours(old: str, new: str, block: str = "", *, allow_top_notify: bool = True) -> bool:
+def _foreign_notify_texts(text: str, data_root: str) -> list[str]:
+    """Every standalone ``notify = ...`` statement this server's Setup did not write, as typed."""
+    return [text[start:end] for start, end, _, is_ours in codex_notify_spans(text, data_root) if not is_ours]
+
+
+def codex_edit_stays_ours(old: str, new: str, block: str = "", *, data_root: str) -> bool:
     """True when ``new`` parses, differs from ``old`` only in what Setup
     owns, and holds our MCP server as it was, as ``block`` has it, or not
     at all — never a part of it. A header or ``notify =`` line inside the
-    user's multi-line string is not Setup's and must never be edited."""
-    before, after = _codex_split(old, allow_top_notify=allow_top_notify), _codex_split(new, allow_top_notify=allow_top_notify)
+    user's multi-line string is not Setup's and must never be edited; a
+    ``notify`` statement Setup did not write stays as typed, comments and
+    line breaks included. ``data_root`` is this server's data folder, or ""
+    for an edit that may touch no ``notify`` at all."""
+    before, after = _codex_split(old, data_root), _codex_split(new, data_root)
     if before is None or after is None or after[0] != before[0]:
         return False
+    if _foreign_notify_texts(old, data_root) != _foreign_notify_texts(new, data_root):
+        return False   # the same value retyped is still an edit of what is not Setup's
     allowed = [_NO_TABLE, before[1]]
     if block:
-        wanted = _codex_split(block, allow_top_notify=False)
+        wanted = _codex_split(block, "")
         allowed.append(wanted[1] if wanted else _NO_TABLE)
     return any(after[1] == value for value in allowed)
+
+
+def _outside_setups(text: str, data_root: str) -> list[str]:
+    """The file's lines that are not Setup's: everything but this server's
+    own notify statements and its MCP table (when that is wholly Setup's),
+    blank lines left out, each line with its own ending."""
+    cuts = [(s, e) for s, e, _, is_ours in codex_notify_spans(text, data_root) if is_ours]
+    spans, has_subtable = _our_codex_mcp_spans(text)
+    if len(spans) == 1 and not has_subtable and _our_codex_mcp_is_setups(text):
+        cuts.append(spans[0])
+    rest = text
+    for start, end in sorted(cuts, reverse=True):
+        rest = rest[:start] + rest[end:]
+    return [line for line in rest.splitlines(keepends=True) if line.strip()]
+
+
+def codex_edit_refusal(old: str, new: str, block: str = "", *, data_root: str) -> str:
+    """The net under every write of Codex's config: "" when ``new`` differs
+    from ``old`` in exactly what this server's Setup may change, else the
+    reason. Read from the parsed files, so no way of writing a key hides
+    it: the top-level ``notify`` may change only between absent and this
+    server's own; our MCP server's table only when the old one holds
+    nothing but Setup's keys, and only to ``block``'s or to nothing. And
+    from the text: every other line is the same bytes in the same order.
+    A mistake in telling whose a line is ends here as a refusal, not a loss."""
+    import tomllib
+    try:
+        before = tomllib.loads(old, parse_float=str) if old.strip() else {}
+        after = tomllib.loads(new, parse_float=str) if new.strip() else {}
+        wanted = tomllib.loads(block, parse_float=str)["mcp_servers"][MCP_SERVER] if block else _NO_TABLE
+    except (tomllib.TOMLDecodeError, KeyError, TypeError):
+        return "the result is not a config Codex can read"
+    was, now = before.get("notify", _NO_TABLE), after.get("notify", _NO_TABLE)
+    if was != now and not all(v is _NO_TABLE or _is_our_codex_notify(v, data_root) for v in (was, now)):
+        return "it would change a notify that is not this server's Setup's"
+    servers_before, servers_after = before.get("mcp_servers"), after.get("mcp_servers")
+    was = servers_before.get(MCP_SERVER, _NO_TABLE) if isinstance(servers_before, dict) else _NO_TABLE
+    now = servers_after.get(MCP_SERVER, _NO_TABLE) if isinstance(servers_after, dict) else _NO_TABLE
+    if was != now:
+        if was is not _NO_TABLE and not _setups_mcp_table(was):
+            return f"it would change a key in [mcp_servers.{MCP_SERVER}] that Setup did not write"
+        if now is not _NO_TABLE and now != wanted:
+            return f"it would leave [mcp_servers.{MCP_SERVER}] as Setup does not write it"
+    kept, left = _outside_setups(old, data_root), _outside_setups(new, data_root)
+    if kept and len(left) == len(kept) and not kept[-1].endswith(("\n", "\r")):
+        # The file's last line had no ending and Setup's lines now follow it: it gained one, and nothing else.
+        if left[-1].rstrip("\r\n") == kept[-1]:
+            left[-1] = kept[-1]
+    if kept != left:
+        return "it would change lines that are not Setup's"
+    return ""
 
 
 def _our_codex_mcp_spans(text: str) -> tuple[list[tuple[int, int]], bool]:
@@ -710,11 +879,64 @@ def _our_codex_mcp_spans(text: str) -> tuple[list[tuple[int, int]], bool]:
     return spans, has_other
 
 
+def _names_notify(value: object) -> bool:
+    """Does this parsed TOML value hold a key ``notify`` at any depth?"""
+    if isinstance(value, dict):
+        return "notify" in value or any(_names_notify(v) for v in value.values())
+    return isinstance(value, list) and any(_names_notify(v) for v in value)
+
+
+#: The keys Setup writes into its MCP server's table, in every version.
+CODEX_MCP_KEYS = frozenset({"command", "args", "env"})
+
+
+def _setups_mcp_table(table: object) -> bool:
+    """Is this parsed table of our MCP server wholly Setup's? Only then may
+    it be replaced or removed: a key Setup does not write (however the key
+    is written: bare, quoted, escaped, dotted), or a ``notify`` anywhere in
+    it, is someone's, and would go with the table unseen."""
+    return isinstance(table, dict) and set(table) <= CODEX_MCP_KEYS and not _names_notify(table)
+
+
+def _our_codex_mcp_is_setups(text: str) -> bool:
+    import tomllib
+    try:
+        servers = tomllib.loads(text).get("mcp_servers") if text.strip() else None
+    except tomllib.TOMLDecodeError:
+        return False
+    return isinstance(servers, dict) and _setups_mcp_table(servers.get(MCP_SERVER))
+
+
+def codex_mcp_left_alone(text: str) -> bool:
+    """Does the config hold our MCP server in a shape Setup leaves as it
+    stands (``kept``): with a key Setup does not write, a sub-table, a
+    quoted or inline table? Then Setup neither updates nor removes it, and
+    its answers and the Setup page say so."""
+    import tomllib
+    try:
+        servers = tomllib.loads(text).get("mcp_servers") if text.strip() else None
+    except tomllib.TOMLDecodeError:
+        return False
+    if not (isinstance(servers, dict) and MCP_SERVER in servers):
+        return False
+    spans, has_subtable = _our_codex_mcp_spans(text)
+    return len(spans) != 1 or has_subtable or not _setups_mcp_table(servers[MCP_SERVER])
+
+
+#: Said wherever Setup leaves that table alone: the route's answer, Re-wire's row.
+CODEX_MCP_KEPT_NOTICE = (
+    f"The [mcp_servers.{MCP_SERVER}] table in Codex's config is not as Setup writes it (it was changed by hand, "
+    "or holds a line Setup did not write), so Setup leaves it as it is and does not update it. To have Setup "
+    "write it again, delete that table and install again."
+)
+
+
 def remove_codex_mcp(text: str) -> str:
     """Remove our real ``[mcp_servers.slightly-parallel]`` block if present as
-    a single plain table without sub-tables, else return ``text`` unchanged."""
+    a single plain table without sub-tables that holds only the keys Setup
+    writes, else return ``text`` unchanged."""
     spans, has_subtable = _our_codex_mcp_spans(text)
-    if len(spans) != 1 or has_subtable:
+    if len(spans) != 1 or has_subtable or not _our_codex_mcp_is_setups(text):
         return text
     s, e = spans[0]
     return text[:s] + text[e:]
@@ -723,7 +945,8 @@ def remove_codex_mcp(text: str) -> str:
 def _upsert_codex_mcp(text: str, block: str) -> tuple[str, str]:
     """Our block into Codex's config, in place. A file Codex could not read,
     or one that holds our server in a shape this does not edit (a quoted
-    name, a sub-table, an inline table), is left as it is: "kept" — never a
+    name, a sub-table, an inline table, a key in it that Setup does not write),
+    is left as it is: "kept" — never a
     second table and never inside a user's multi-line string."""
     import tomllib
     try:
@@ -732,15 +955,18 @@ def _upsert_codex_mcp(text: str, block: str) -> tuple[str, str]:
         return text, "kept"
     spans, has_subtable = _our_codex_mcp_spans(text)
     ours = isinstance(parsed.get("mcp_servers"), dict) and MCP_SERVER in parsed["mcp_servers"]
-    if ours and (len(spans) != 1 or has_subtable):
+    if ours and (len(spans) != 1 or has_subtable or not _setups_mcp_table(parsed["mcp_servers"][MCP_SERVER])):
         return text, "kept"
     if spans:
         s, e = spans[0]
         if text[s:e].replace("\r\n", "\n").rstrip("\n") == block.rstrip("\n"):
             return text, "unchanged"
-        out, action = text[:s] + block + text[e:], "updated"
+        # The file is edited as it stands: the new table takes the old one's line end.
+        nl = "\r\n" if "\r\n" in text[s:e] else "\n"
+        out, action = text[:s] + block.replace("\n", nl) + text[e:], "updated"
     else:
-        out = (text.rstrip("\r\n") + "\n\n" if text.strip() else "") + block
+        head, nl = _after_last_line(text, toml_newline(text)) if text.strip() else ("", toml_newline(text))
+        out = head + block.replace("\n", nl)
         action = "created" if not text.strip() else "updated"
     try:
         servers = tomllib.loads(out).get("mcp_servers")
@@ -748,7 +974,8 @@ def _upsert_codex_mcp(text: str, block: str) -> tuple[str, str]:
         return text, "kept"   # the edit would leave a file Codex cannot read
     placed = servers.get(MCP_SERVER) if isinstance(servers, dict) else None
     if (placed != tomllib.loads(block)["mcp_servers"][MCP_SERVER]
-            or not codex_edit_stays_ours(text, out, block, allow_top_notify=False)):
+            or not codex_edit_stays_ours(text, out, block, data_root="")
+            or codex_edit_refusal(text, out, block, data_root="")):
         return text, "kept"   # the block landed somewhere else, e.g. inside a string
     return out, action
 
@@ -761,13 +988,16 @@ def _insert_top_level(text: str, line: str) -> str:
     A ``[x]`` line inside a multi-line string is not a table header.
     """
     headers, _, clean = _toml_scan(text)
+    nl = toml_newline(text)
     if not clean:
-        return (line + "\n\n" + text) if text.strip() else line + "\n"
-    if not headers:
-        return (text.rstrip("\n") + "\n\n" if text.strip() else "") + line + "\n"
-    at = headers[0][0]
+        return (line + nl * 2 + text) if text.strip() else line + nl
+    at = headers[0][0] if headers else len(text)
     head, rest = text[:at], text[at:]
-    return (head.rstrip("\n") + "\n\n" if head.strip() else "") + line + "\n\n" + rest
+    if head.strip():   # after the operator's last top-level line, which keeps its own ending
+        head, nl = _after_last_line(head, nl)
+    else:
+        head = ""
+    return head + line + nl + (nl + rest if rest else "")
 
 
 # ---------------------------------------------------------------------------

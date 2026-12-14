@@ -53,9 +53,19 @@ export function CodexCard({
       <p className="text-13 text-secondary leading-relaxed max-w-reading">
         {rich(t('Codex reports each finished turn through the {notify} setting in {config}, one entry for every project; the folder the turn ran in decides its project. Codex now calls {notify} legacy: use the Codex hooks box in the integration form instead, and keep this one for an older Codex.'), { notify: <code>notify</code>, config: <code>{status.config}</code> })}
       </p>
-      {status.state === 'foreign' && (
+      {status.state === 'foreign' && !status.other_data_folder && (
         <p className="text-12 text-status-amber">
           {t('Your config already has a notify entry from another program. It is kept as it is; merge the two by hand to run both.')}
+        </p>
+      )}
+      {status.state === 'foreign' && status.other_data_folder && (
+        <p className="text-12 text-status-amber">
+          {rich(t('Your config has a Slightly Parallel notify entry that points to another data folder: another installation, or this one before its data folder was changed. Setup does not change it. If that folder is no longer used, open {config}, delete the notify line by hand, and install here.'), { config: <code>{status.config}</code> })}
+        </p>
+      )}
+      {status.mcp_table_kept && (
+        <p className="text-12 text-status-amber">
+          {rich(t('The {table} table in your config was changed by hand, or holds a line Setup did not write: Setup does not touch it, so it is not updated. Delete the table and install again to have Setup write it.'), { table: <code>[mcp_servers.slightly-parallel]</code> })}
         </p>
       )}
       {status.state === 'unreadable' && (
