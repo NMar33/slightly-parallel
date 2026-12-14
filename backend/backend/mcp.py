@@ -540,6 +540,7 @@ class Translator:
     """Tools, resources and prompts over a fetched contract + identity."""
 
     _argument_schemas: dict[str, dict] | None = None
+    ag_conversation: str = ""
 
     def __init__(self, api: Api, cwd: str):
         self.api = api

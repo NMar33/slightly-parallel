@@ -52,6 +52,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -926,6 +927,11 @@ def process_breadcrumbs(data_root: Path) -> list[dict[str, Any]]:
     return out
 
 
+_HELPER_CHECK: ContextVar[Callable[[str], bool] | None] = ContextVar(
+    "msgdeliver_helper_check", default=None,
+)
+
+
 def _agent_is_helper(data_root: Path, cache: dict[str, bool], agent_id: str) -> bool:
     if not agent_id:
         return False
@@ -947,10 +953,11 @@ def occupant_why(data_root: Path, agent_id: str, pane_pid: int,
     if crumbs is None:
         crumbs = process_breadcrumbs(data_root)
     cache: dict[str, bool] = {}
-    return occupant_from_breadcrumbs(
-        crumbs, agent_id, pane_pid,
-        is_helper=lambda aid: _agent_is_helper(data_root, cache, aid),
-    )
+    token = _HELPER_CHECK.set(lambda aid: _agent_is_helper(data_root, cache, aid))
+    try:
+        return occupant_from_breadcrumbs(crumbs, agent_id, pane_pid)
+    finally:
+        _HELPER_CHECK.reset(token)
 
 
 def _pane_is_agent_process(pane_pid: int) -> bool:
@@ -1007,6 +1014,7 @@ def _pane_is_agent_process(pane_pid: int) -> bool:
 
 def occupant_from_breadcrumbs(crumbs: list[dict[str, Any]], agent_id: str, pane_pid: int, *,
                               is_helper: Callable[[str], bool] | None = None) -> str:
+    helper_check = is_helper if is_helper is not None else _HELPER_CHECK.get()
     own = [c for c in crumbs if str(c.get("agent_id") or "") == agent_id]
     if not own:
         return "no breadcrumb says which processes the chat runs under"
@@ -1050,7 +1058,7 @@ def occupant_from_breadcrumbs(crumbs: list[dict[str, Any]], agent_id: str, pane_
                 or abs(float(other_started) - program_started) <= _SAME_PROCESS_S
             )
             if started_ok and program in c["pids"]:
-                if other_id and is_helper is not None and is_helper(other_id):
+                if other_id and helper_check is not None and helper_check(other_id):
                     continue
                 return f"a newer chat ({other_id or '?'}) has prompted in that program since"
             continue
@@ -1070,11 +1078,11 @@ def occupant_from_breadcrumbs(crumbs: list[dict[str, Any]], agent_id: str, pane_
                 mid_pid = c["pids"][0]
                 if process_started(mid_pid) is not None and _pane_is_agent_process(mid_pid):
                     continue
-            if other_id and is_helper is not None and is_helper(other_id):
+            if other_id and helper_check is not None and helper_check(other_id):
                 continue
             return f"a newer chat ({other_id or '?'}) has prompted in that program since"
         elif len(c["pids"]) > depth and c["pids"][depth] == program:
-            if other_id and is_helper is not None and is_helper(other_id):
+            if other_id and helper_check is not None and helper_check(other_id):
                 continue
             return f"a newer chat ({other_id or '?'}) has prompted in that program since"
     return ""
@@ -1086,14 +1094,16 @@ def _codex_terminal(data_root: Path, agent: str) -> str:
     crumbs = process_breadcrumbs(data_root) if panes else []
     cache: dict[str, bool] = {}
     matches = []
-    for sid, pane in panes.items():
-        pid = pane["pid"]
-        if not pane["dead"] and pid.isdecimal() and not occupant_from_breadcrumbs(
-            crumbs, agent, int(pid), is_helper=lambda aid: _agent_is_helper(data_root, cache, aid)
-        ):
-            row = termlib.get(data_root, sid)
-            if row is not None and row.get("backend") == "tmux":
-                matches.append(sid)
+    token = _HELPER_CHECK.set(lambda aid: _agent_is_helper(data_root, cache, aid))
+    try:
+        for sid, pane in panes.items():
+            pid = pane["pid"]
+            if not pane["dead"] and pid.isdecimal() and not occupant_from_breadcrumbs(crumbs, agent, int(pid)):
+                row = termlib.get(data_root, sid)
+                if row is not None and row.get("backend") == "tmux":
+                    matches.append(sid)
+    finally:
+        _HELPER_CHECK.reset(token)
     return matches[0] if len(matches) == 1 else ""
 
 
