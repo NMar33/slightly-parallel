@@ -51,7 +51,7 @@ def _row_time(row: dict) -> str | None:
 
 
 def capture_transcript(cap: TurnCapture, path: Path, conversation: str, continuation: bool, *,
-                       open_incomplete: bool = True) -> None:
+                       open_incomplete: bool = True) -> list[tuple[int, str]]:
     # Serialize the read as well as the turn writes. Two Stop processes can
     # otherwise both observe the same offset before either closes the turn.
     with shared.locked(cap.folder / "antigravity-transcript", cap._lock_timeout()) as held:
@@ -71,6 +71,7 @@ def capture_transcript(cap: TurnCapture, path: Path, conversation: str, continua
             prompt_at: str | None = None
             answer = ""
             answer_at: str | None = None
+            unanswered: list[tuple[int, str]] = []
 
             def finish(end: int) -> None:
                 nonlocal saved_pending
@@ -91,9 +92,13 @@ def capture_transcript(cap: TurnCapture, path: Path, conversation: str, continua
                     # or advance transcript_pos into a partial record still being written.
                     if prompt and not answer and open_incomplete:
                         cap.open_turn(prompt, session_ref=conversation, snapshot_work=False, started_at=prompt_at)
+                        return []
                     if answer and (prompt or continuation):
                         finish(offset)
-                    return
+                        return []
+                    if prompt and not answer and not (saved_pending and prompt.rstrip() == saved_pending):
+                        return unanswered
+                    return []
                 row = json.loads(raw)
                 content = row.get("content")
                 if row.get("type") == "USER_INPUT" and row.get("source") == "USER_EXPLICIT":
@@ -101,40 +106,127 @@ def capture_transcript(cap: TurnCapture, path: Path, conversation: str, continua
                         raise ValueError("explicit input without text")
                     text = _unwrap_prompt(content)
                     at = _row_time(row)
+                    end_offset = stream.tell()
                     if prompt:
                         if answer or (saved_pending and prompt.rstrip() == saved_pending):
                             finish(offset)
                             prompt, prompt_at, answer, answer_at = text, at, "", None
+                            unanswered = [(end_offset, text)]
                         else:
                             # Two consecutive USER_INPUTs before any reply merge into one turn
                             # instead of emitting a phantom "(reply not in transcript)".
                             prompt = f"{prompt}\n\n{text}"
                             prompt_at = prompt_at or at
+                            unanswered.append((end_offset, text))
                     else:
                         prompt, prompt_at, answer, answer_at = text, at, "", None
+                        unanswered = [(end_offset, text)]
                 elif ((prompt or continuation) and row.get("type") == "PLANNER_RESPONSE" and row.get("source") == "MODEL"
                       and row.get("status") == "DONE" and not row.get("tool_calls") and isinstance(content, str)):
                     answer = content
                     answer_at = _row_time(row)
 
 
-def _pre_turn_signals(cap: TurnCapture, prompt: str, root: Path, project: str, agent: str) -> dict:
-    meta = cap._load_meta()
+def _preview_operator_prompt(root: Path, agent: str, prompt: str, folder: Path | None = None) -> str:
+    """Apply the same non-operator / SP-message classification that capture.open_turn
+    applies to chat.md, without consuming ledger markers (open_turn consumes them on Stop)."""
+    return msgs.preview_operator_prompt(root, agent, prompt, folder=folder)
+
+
+def _prompt_hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _pre_turn_signals(
+    cap: TurnCapture, prompt: str, root: Path, project: str, agent: str, *,
+    unanswered: list[tuple[int, str]] | None = None, transcript_path: str = "",
+) -> dict:
     ident = None
-    if not meta.get("identity_told"):
-        meta["identity_told"] = True
-        _atomic_write_json(cap.meta_path, meta)
-        now = datetime.now()
-        ident = {"agent_id": agent, "project": project, "date": f"{now:%y%m-%d}", "time": f"{now:%H:%M}"}
-    said = shared.command_text(prompt) if prompt.strip() else ""
+    with cap._meta_lock():
+        meta = cap._load_meta()
+        changed = False
+        if not meta.get("identity_told"):
+            meta["identity_told"] = True
+            changed = True
+            now = datetime.now()
+            ident = {"agent_id": agent, "project": project, "date": f"{now:%y%m-%d}", "time": f"{now:%H:%M}"}
+        turn_number = int(meta.get("message_count", 0)) + 1
+        tp = meta.get("transcript_pos") or {}
+        base_pos = int(tp.get("pos") or 0) if isinstance(tp, dict) and tp.get("path") == transcript_path else 0
+        saved_un = meta.get("unanswered_pos")
+        prev_pos = (
+            int(saved_un.get("pos") or 0)
+            if isinstance(saved_un, dict) and saved_un.get("path") == transcript_path
+            and int(saved_un.get("pos") or 0) >= base_pos
+            else base_pos
+        )
+        sig_hash = _prompt_hash(prompt) if prompt else ""
+        prev_inflight = meta.get("inflight_prompt")
+        has_new_flushed = bool(unanswered) and unanswered[-1][0] > prev_pos
+        same_active_signal = (
+            bool(sig_hash)
+            and not has_new_flushed
+            and isinstance(prev_inflight, dict)
+            and prev_inflight.get("turn") == turn_number
+            and prev_inflight.get("signal_hash") == sig_hash
+            and isinstance(prev_inflight.get("text"), str)
+        )
+        if same_active_signal:
+            # Repeat signal (e.g. retried PreInvocation(0) or BeforeAgent beside
+            # PreInvocation(0)) for the same active turn key: reuse the preview
+            # already computed for this turn without appending the prompt again.
+            operator_prompt = "" if meta.get("helper") else str(prev_inflight["text"])
+        else:
+            if unanswered:
+                last_end, last_text = unanswered[-1]
+                clean_last = last_text.encode("utf-8", "replace").decode("utf-8")
+                already_flushed = bool(prompt) and last_end > prev_pos and clean_last == prompt
+                parts = [t.encode("utf-8", "replace").decode("utf-8") for _, t in unanswered]
+                if prompt and not already_flushed:
+                    parts.append(prompt)
+                merged = "\n\n".join(parts)
+                new_un = {"path": transcript_path, "pos": last_end}
+                if meta.get("unanswered_pos") != new_un:
+                    meta["unanswered_pos"] = new_un
+                    changed = True
+            else:
+                merged = prompt
+                if meta.pop("unanswered_pos", None) is not None:
+                    changed = True
+            operator_prompt = "" if meta.get("helper") else _preview_operator_prompt(root, agent, merged, cap.folder)
+            if operator_prompt:
+                if not (
+                    isinstance(prev_inflight, dict)
+                    and prev_inflight.get("turn") == turn_number
+                    and prev_inflight.get("text") == operator_prompt
+                    and prev_inflight.get("signal_hash") == sig_hash
+                ):
+                    meta["inflight_prompt"] = {
+                        "turn": turn_number,
+                        "text": operator_prompt,
+                        "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+                        "signal_hash": sig_hash,
+                    }
+                    changed = True
+                if meta.get("capture") == "import" and not meta.get("live_from"):
+                    meta["live_from"] = turn_number
+                    changed = True
+            elif meta.pop("inflight_prompt", None) is not None:
+                changed = True
+        if changed:
+            _atomic_write_json(cap.meta_path, meta)
+    said = shared.command_text(operator_prompt) if operator_prompt else ""
     commands = list(dict.fromkeys(" ".join(m.group(1).lower().split()) for m in _COMMAND_RE.finditer(said)))
-    if "sudo" in commands and not shared.standalone_operator_tag(prompt, "#sudo"):
+    if "sudo" in commands and not shared.standalone_operator_tag(operator_prompt, "#sudo"):
         commands.remove("sudo")
-    waiting = msgs.claim_for_hook(root, agent, folder=cap.folder) if prompt.strip() else []
+    task_cmd = any(c == "task" or c.startswith("now") for c in commands)
+    where_sig = cap._task_where(said) if task_cmd else None
+    waiting = msgs.claim_for_hook(root, agent, folder=cap.folder) if operator_prompt else []
     return {
-        "turn_number": int(meta.get("message_count", 0)) + 1,
+        "turn_number": turn_number,
         "identity": ident,
         "commands": commands,
+        "task_where": where_sig,
         "messages": waiting,
     }
 
@@ -157,42 +249,65 @@ def handle(event: dict, root: Path, project: str) -> dict:
     agent = "ag-" + conversation[:8]
     cap = TurnCapture(root, project, agent)
     name = event.get("hookEventName")
-    if name not in ("SessionStart", "PreInvocation", "Stop"):
+    if name not in ("SessionStart", "PreInvocation", "BeforeAgent", "Stop"):
         return {}
     if name == "PreInvocation" and event.get("invocationNum", 0) != 0:
         return {}
     cwd = event.get("cwd") or ""
     workspace = max((p for p in event.get("workspacePaths") or [] if Path(cwd).is_relative_to(p)), key=len, default=cwd)
     cap.note_origin("antigravity", conversation, cwd)
-    if name in ("SessionStart", "PreInvocation"):
+    if name in ("SessionStart", "PreInvocation", "BeforeAgent"):
         # agy --conversation starts a new process without repeating SessionStart.
         importlib.import_module("claude-code-capture").write_breadcrumb(
             str(root), project, conversation, workspace, tool="antigravity", agent_id=agent)
-        if name == "PreInvocation":
+        if name in ("PreInvocation", "BeforeAgent"):
+            unanswered: list[tuple[int, str]] = []
+            resolved_str = ""
             if event.get("transcriptPath"):
                 resolved = _transcript_path(event, conversation)
+                resolved_str = str(resolved)
                 if resolved.is_file():
-                    capture_transcript(cap, resolved, conversation, False, open_incomplete=False)
-            prompt = _unwrap_prompt(str(event.get("lastUserInput") or ""))
-            signals = _pre_turn_signals(cap, prompt, root, project, agent)
+                    unanswered = capture_transcript(cap, resolved, conversation, False, open_incomplete=False)
+            raw_input = event.get("lastUserInput") if "lastUserInput" in event else event.get("prompt")
+            prompt = _unwrap_prompt(str(raw_input or "")).encode("utf-8", "replace").decode("utf-8")
+            signals = _pre_turn_signals(
+                cap, prompt, root, project, agent,
+                unanswered=unanswered, transcript_path=resolved_str,
+            )
             notice = format_signals(signals, "antigravity")
             if notice:
                 return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
             return {}
-        meta = cap._load_meta()
-        if not meta.get("identity_told"):
-            meta["identity_told"] = True
-            _atomic_write_json(cap.meta_path, meta)
+        with cap._meta_lock():
+            meta = cap._load_meta()
+            if not meta.get("identity_told"):
+                meta["identity_told"] = True
+                _atomic_write_json(cap.meta_path, meta)
         notice = f"[slightly-parallel] project {project} · your agent_id is {agent}"
         return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
     if event.get("fullyIdle") is False:
         return {}
     resolved = _transcript_path(event, conversation)
-    capture_transcript(
+    unanswered = capture_transcript(
         cap, resolved, conversation, bool(event.get("continuationActive")),
         open_incomplete=event.get("terminationReason") == "USER_CANCELED",
     )
     if not event.get("continuationActive"):
+        with cap._meta_lock():
+            meta = cap._load_meta()
+            changed = meta.pop("inflight_prompt", None) is not None
+            if unanswered:
+                new_un = {"path": str(resolved), "pos": unanswered[-1][0]}
+                if meta.get("unanswered_pos") != new_un:
+                    meta["unanswered_pos"] = new_un
+                    changed = True
+            elif meta.pop("unanswered_pos", None) is not None:
+                changed = True
+            if meta.get("capture") == "import" and int(meta.get("live_from") or 0) > int(meta.get("message_count") or 0):
+                meta.pop("live_from", None)
+                changed = True
+            if changed:
+                _atomic_write_json(cap.meta_path, meta)
         if not (msgs.stop_waiting(root, agent) and terminal_types(str(root), agent, cap.meta_path)):
             notice = msgs.stop_notice(root, agent, folder=cap.folder)
             if notice:

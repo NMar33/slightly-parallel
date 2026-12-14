@@ -812,6 +812,107 @@ def take_stray(data_root: Any, agent_id: str, prompt: str, turn: int | None = No
         return _public_message(row)
 
 
+def _peek_row(data_root: Any, msg_id: str, folder=None) -> dict[str, Any] | None:
+    """Read-only lookup of a non-archived ledger row with pending folder receipts overlaid."""
+    if not ledger_path(data_root).exists():
+        return None
+    with messagedb.access(), messagedb.connection(data_root) as db:
+        raw = db.execute("SELECT * FROM messages WHERE archived=0 AND id=?", (msg_id,)).fetchone()
+    if raw is None:
+        return None
+    row = dict(raw)
+    if folder is not None:
+        directory = Path(folder) / "message-receipts"
+        if directory.is_dir():
+            for path in sorted(directory.glob("*.json")):
+                try:
+                    receipt = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if receipt.get("id") == msg_id and receipt.get("attempt") == row["attempt"]:
+                    changes = receipt.get("changes")
+                    if isinstance(changes, dict):
+                        row.update(_merge_observation(row, changes))
+    return row
+
+
+def preview_operator_prompt(
+    data_root: Any, agent_id: str, prompt: str, folder=None, _depth: int = 0,
+) -> str:
+    """Read-only mirror of capture.open_turn's marker/operator classification.
+
+    Returns the exact operator prompt text that ``chat.md`` will carry (empty
+    string when the prompt is non-operator, a peer message/stray, or a batch of
+    stacked peer wakes with no operator text). Never mutates the ledger or
+    writes message receipts.
+    """
+    if _depth > 16 or not prompt or not prompt.strip() or not _shared.operator_wrote(prompt):
+        return ""
+    submitted = prompt.strip()
+    m = MARKER_RE.match(prompt)
+    if m is None:
+        return submitted
+    sender, msg_id = m.group(1), m.group(2)
+    if not ledger_path(data_root).exists():
+        return submitted
+    try:
+        row = _peek_row(data_root, msg_id, folder=folder)
+    except Exception:  # noqa: BLE001 — fail closed on unreadable ledger marker
+        return ""
+    if row is None or row["from_agent"] != sender or row["landed_at"]:
+        return submitted
+    notice = wake_text(row)
+    if row["to_agent"] == agent_id:
+        eligible = (
+            row["terminal_state"] != "reserved"
+            and (
+                bool(row["codex_checked"])
+                or row["terminal_state"] == "uncertain"
+                or row["delivered_via"] in ("", "terminal", "codex", "stop")
+            )
+        )
+        if not eligible:
+            return submitted
+        late = _was_delivered_before_late_notice(row)
+        wake = (
+            bool(row["codex_thread"] or row["codex_checked"])
+            or row["delivered_via"] in ("codex", "stop")
+            or row["terminal_state"] == "uncertain"
+        )
+        if submitted == notice:
+            return ""
+        if not wake and not submitted.startswith(notice):
+            return ""
+        wm = _WAKE_RE.match(prompt)
+        if late and wm is not None:
+            rest = prompt[wm.end():].lstrip()
+            if not rest:
+                return ""
+            return preview_operator_prompt(data_root, agent_id, rest, folder=folder, _depth=_depth + 1)
+        if submitted.startswith(notice):
+            rest = submitted[len(notice):].lstrip()
+            if not preview_operator_prompt(data_root, agent_id, rest, folder=folder, _depth=_depth + 1):
+                return ""
+            # Non-late terminal wake + operator text: take_marker/strip_late_notice keep the prompt unstripped.
+            return submitted
+        return submitted
+    # Marker addressed to another chat: check strip_late_notice and take_stray rules.
+    wm = _WAKE_RE.match(prompt)
+    if wm is not None and _was_delivered_before_late_notice(row):
+        rest = prompt[wm.end():].lstrip()
+        if rest:
+            return preview_operator_prompt(data_root, agent_id, rest, folder=folder, _depth=_depth + 1)
+    stray_eligible = row["delivered_via"] == "terminal" or row["terminal_state"] in ("sending", "uncertain")
+    if stray_eligible:
+        if prompt.rstrip() == notice:
+            return ""
+        if submitted.startswith(notice):
+            rest = submitted[len(notice):].lstrip()
+            if not preview_operator_prompt(data_root, agent_id, rest, folder=folder, _depth=_depth + 1):
+                return ""
+    return submitted
+
+
 def inbox(data_root: Any, agent_id: str, recent: int = 10) -> dict[str, list[dict[str, str]]]:
     """This chat's messages: the unread ones (marked read now, and taken by
     the inbox when no other way had), then the newest read and sent ones.

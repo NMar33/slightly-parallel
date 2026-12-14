@@ -465,52 +465,308 @@ def _upsert_json_key(existing_text: str, top: str, name: str, entry: dict) -> tu
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n", action
 
 
-# Our table runs to the next header. An indented ``  [mcp_servers.mine]`` is
-# a header too (TOML allows the indent): read as part of our block, it was
-# deleted with it. Line ends may be CRLF.
-_CODEX_MCP_RE = re.compile(r"^\[mcp_servers\.slightly-parallel\][ \t]*\r?\n(?:(?![ \t]*\[).*\r?\n?)*", re.MULTILINE)
+_NOTIFY_KEY_RE = re.compile(r"notify[ \t]*=")
+_OUR_CODEX_MCP_HEADER = f"[mcp_servers.{MCP_SERVER}]"
+_NO_TABLE = object()
+
+
+def _is_our_codex_notify(value: object) -> bool:
+    return isinstance(value, list) and any(
+        isinstance(arg, str) and "codex-capture.py" in arg for arg in value
+    )
+
+
+def _skip_toml_multiline_string(text: str, start: int) -> int:
+    """Return index right after a closing ``\"\"\"`` or ``'''`` string, or -1 if unclosed."""
+    quote3 = text[start:start + 3]
+    n = len(text)
+    j = start + 3
+    while True:
+        k = text.find(quote3, j)
+        if k < 0:
+            return -1
+        if quote3 == '"""':
+            slashes = len(text[:k]) - len(text[:k].rstrip("\\"))
+            if slashes % 2:
+                j = k + 1
+                continue
+        end = k + 3
+        while end < n and end - k < 5 and text[end] == quote3[0]:
+            end += 1  # up to two quotes of the string's own before its end
+        return end
+
+
+def _skip_toml_single_string(text: str, start: int) -> int:
+    """Return index right after a single-line TOML string, or -1 if unclosed on its line."""
+    quote = text[start]
+    n = len(text)
+    j = start + 1
+    while j < n and text[j] not in "\r\n" and text[j] != quote:
+        if quote == '"' and text[j] == "\\":
+            j += 1
+            if j >= n or text[j] in "\r\n":
+                return -1
+        j += 1
+    return j + 1 if j < n and text[j] == quote else -1
+
+
+def _toml_scan(text: str) -> tuple[list[tuple[int, int, int]], list[tuple[int, int, bool]], bool]:
+    """Scan TOML outside strings, comments, arrays and inline tables.
+
+    Returns ``(headers, notifies, clean)`` where:
+    - ``headers`` holds ``(line_start, header_end, span_end)`` of every real
+      ``[table]`` header; ``span_end`` stops right after the line of the last
+      real TOML token in that table (never splitting inside a multi-line
+      string, and leaving trailing blank lines and standalone comments for
+      the next section);
+    - ``notifies`` holds ``(line_start, stmt_end, is_top_level)`` of every
+      real standalone ``notify = ...`` assignment (including multi-line
+      arrays);
+    - ``clean`` is False when a string or bracket is left open.
+    """
+    raw_headers: list[tuple[int, int]] = []
+    last_tok: list[int] = []
+    notifies: list[tuple[int, int, bool]] = []
+    n, i, depth, line_start, fresh = len(text), 0, 0, 0, True
+    notify_start: int | None = None
+    notify_top = False
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            if notify_start is not None and depth == 0:
+                end = i - 1 if i > notify_start and text[i - 1] == "\r" else i
+                notifies.append((notify_start, end, notify_top))
+                notify_start = None
+            i, line_start, fresh = i + 1, i + 1, True
+            continue
+        if c in " \t\r":
+            i += 1
+            continue
+        if c == "#":
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        if fresh and depth == 0 and c == "[":
+            j = text.find("\n", i)
+            end = n if j < 0 else j
+            raw_headers.append((line_start, end))
+            last_tok.append(end)
+            i, fresh = end, False
+            continue
+        if fresh and depth == 0 and (nm := _NOTIFY_KEY_RE.match(text, i)):
+            notify_start, notify_top, fresh = line_start, not raw_headers, False
+            i = nm.end()
+            if last_tok:
+                last_tok[-1] = i
+            continue
+        fresh = False
+        if text[i:i + 3] in ('"""', "'''"):
+            end = _skip_toml_multiline_string(text, i)
+            if end < 0:
+                return [], notifies, False
+            if last_tok:
+                last_tok[-1] = end
+            i = end
+            continue
+        if c in "\"'":
+            end = _skip_toml_single_string(text, i)
+            if end < 0:
+                return [], notifies, False
+            if last_tok:
+                last_tok[-1] = end
+            i = end
+            continue
+        if c in "[{":
+            depth += 1
+        elif c in "]}":
+            depth = max(0, depth - 1)
+        i += 1
+        if last_tok:
+            last_tok[-1] = i
+    if notify_start is not None and depth == 0:
+        end = n - 1 if n > notify_start and text[n - 1] == "\r" else n
+        notifies.append((notify_start, end, notify_top))
+    headers: list[tuple[int, int, int]] = []
+    for idx, (h_start, h_end) in enumerate(raw_headers):
+        raw_end = raw_headers[idx + 1][0] if idx + 1 < len(raw_headers) else n
+        nl = text.find("\n", last_tok[idx])
+        span_end = min(raw_end, n if nl < 0 else nl + 1)
+        headers.append((h_start, h_end, span_end))
+    return headers, notifies, depth == 0
+
+
+def strip_toml_spans(text: str, spans: list[tuple[int, int]]) -> str:
+    """Remove non-overlapping ``(start, end)`` spans and each span's line ending."""
+    out = text
+    for s, e in reversed(spans):
+        if out[e:e + 2] == "\r\n":
+            cut_end = e + 2
+        elif e < len(out) and out[e] == "\n":
+            cut_end = e + 1
+        else:
+            cut_end = e
+        out = out[:s] + out[cut_end:]
+    return out
+
+
+def codex_notify_spans(text: str) -> list[tuple[int, int, bool, bool]]:
+    """Every real standalone ``notify = ...`` span outside strings/comments:
+    ``(start, end, is_top_level, is_ours)``."""
+    import tomllib
+    _, notifies, clean = _toml_scan(text)
+    if not clean:
+        return []
+    out: list[tuple[int, int, bool, bool]] = []
+    for start, end, is_top in notifies:
+        try:
+            val = tomllib.loads(text[start:end]).get("notify")
+        except tomllib.TOMLDecodeError:
+            val = None
+        out.append((start, end, is_top, _is_our_codex_notify(val)))
+    return out
+
+
+def has_our_codex_notify(text: str) -> bool:
+    """True when ``text`` has our ``notify`` at top level (what Codex runs) or
+    as a standalone ``notify = ...`` line under a table (left by an older
+    Setup). Never matches strings, comments, dotted keys or inline tables."""
+    import tomllib
+    try:
+        parsed = tomllib.loads(text) if text.strip() else {}
+    except tomllib.TOMLDecodeError:
+        return False
+    if _is_our_codex_notify(parsed.get("notify")):
+        return True
+    return any(is_ours for _, _, _, is_ours in codex_notify_spans(text))
+
+
+def _codex_split(text: str, *, allow_top_notify: bool = True) -> tuple[dict, object] | None:
+    """Codex's config as parsed, split into the rest and our MCP server
+    (``_NO_TABLE`` when absent). The rest leaves out ONLY what Setup owns:
+    standalone ``notify = ...`` lines running our capture script (when
+    ``allow_top_notify``), never a foreign top-level ``notify`` and never a
+    user's dotted or inline ``notify`` key. Floats stay text, so ``nan``
+    equals itself. None when it does not parse."""
+    import tomllib
+    try:
+        parsed = tomllib.loads(text, parse_float=str) if text.strip() else {}
+    except tomllib.TOMLDecodeError:
+        return None
+    if allow_top_notify:
+        ours = [(s, e) for s, e, _, is_ours in codex_notify_spans(text) if is_ours]
+        if ours:
+            stripped = strip_toml_spans(text, ours)
+            try:
+                parsed = tomllib.loads(stripped, parse_float=str) if stripped.strip() else {}
+            except tomllib.TOMLDecodeError:
+                return None
+    server: object = _NO_TABLE
+    servers = parsed.get("mcp_servers")
+    if isinstance(servers, dict):
+        server = servers.pop(MCP_SERVER, _NO_TABLE)
+        if not servers:
+            del parsed["mcp_servers"]
+    return parsed, server
+
+
+def codex_edit_stays_ours(old: str, new: str, block: str = "", *, allow_top_notify: bool = True) -> bool:
+    """True when ``new`` parses, differs from ``old`` only in what Setup
+    owns, and holds our MCP server as it was, as ``block`` has it, or not
+    at all — never a part of it. A header or ``notify =`` line inside the
+    user's multi-line string is not Setup's and must never be edited."""
+    before, after = _codex_split(old, allow_top_notify=allow_top_notify), _codex_split(new, allow_top_notify=allow_top_notify)
+    if before is None or after is None or after[0] != before[0]:
+        return False
+    allowed = [_NO_TABLE, before[1]]
+    if block:
+        wanted = _codex_split(block, allow_top_notify=False)
+        allowed.append(wanted[1] if wanted else _NO_TABLE)
+    return any(after[1] == value for value in allowed)
+
+
+def _our_codex_mcp_spans(text: str) -> tuple[list[tuple[int, int]], bool]:
+    """Real ``[mcp_servers.slightly-parallel]`` spans outside strings/comments,
+    and whether any other real table header touches our server (sub-tables,
+    quoted headers, array-of-tables sub-tables)."""
+    import tomllib
+    headers, _, clean = _toml_scan(text)
+    if not clean:
+        return [], False
+    spans: list[tuple[int, int]] = []
+    has_other = False
+    for h_start, h_end, span_end in headers:
+        raw_header = text[h_start:h_end]
+        body = raw_header.split("#", 1)[0].strip()
+        if body == _OUR_CODEX_MCP_HEADER:
+            spans.append((h_start, span_end))
+            continue
+        try:
+            parsed_hdr = tomllib.loads(raw_header + "\n")
+        except tomllib.TOMLDecodeError:
+            continue
+        servers = parsed_hdr.get("mcp_servers")
+        if isinstance(servers, dict) and MCP_SERVER in servers:
+            has_other = True
+    return spans, has_other
+
+
+def remove_codex_mcp(text: str) -> str:
+    """Remove our real ``[mcp_servers.slightly-parallel]`` block if present as
+    a single plain table without sub-tables, else return ``text`` unchanged."""
+    spans, has_subtable = _our_codex_mcp_spans(text)
+    if len(spans) != 1 or has_subtable:
+        return text
+    s, e = spans[0]
+    return text[:s] + text[e:]
 
 
 def _upsert_codex_mcp(text: str, block: str) -> tuple[str, str]:
     """Our block into Codex's config, in place. A file Codex could not read,
     or one that holds our server in a shape this does not edit (a quoted
-    name, a sub-table), is left as it is: "kept" — never a second table."""
+    name, a sub-table, an inline table), is left as it is: "kept" — never a
+    second table and never inside a user's multi-line string."""
     import tomllib
     try:
         parsed = tomllib.loads(text) if text.strip() else {}
     except tomllib.TOMLDecodeError:
         return text, "kept"
-    m = _CODEX_MCP_RE.search(text)
+    spans, has_subtable = _our_codex_mcp_spans(text)
     ours = isinstance(parsed.get("mcp_servers"), dict) and MCP_SERVER in parsed["mcp_servers"]
-    if ours and (not m or "[mcp_servers." + MCP_SERVER + "." in text):
+    if ours and (len(spans) != 1 or has_subtable):
         return text, "kept"
-    if m:
-        if m.group(0).replace("\r\n", "\n").rstrip("\n") == block.rstrip("\n"):
+    if spans:
+        s, e = spans[0]
+        if text[s:e].replace("\r\n", "\n").rstrip("\n") == block.rstrip("\n"):
             return text, "unchanged"
-        out, action = text[:m.start()] + block + text[m.end():], "updated"
+        out, action = text[:s] + block + text[e:], "updated"
     else:
         out = (text.rstrip("\r\n") + "\n\n" if text.strip() else "") + block
         action = "created" if not text.strip() else "updated"
     try:
-        tomllib.loads(out)
+        servers = tomllib.loads(out).get("mcp_servers")
     except tomllib.TOMLDecodeError:
         return text, "kept"   # the edit would leave a file Codex cannot read
+    placed = servers.get(MCP_SERVER) if isinstance(servers, dict) else None
+    if (placed != tomllib.loads(block)["mcp_servers"][MCP_SERVER]
+            or not codex_edit_stays_ours(text, out, block, allow_top_notify=False)):
+        return text, "kept"   # the block landed somewhere else, e.g. inside a string
     return out, action
 
 
-_TOML_TABLE_RE = re.compile(r"^\s*\[", re.MULTILINE)
-
-
 def _insert_top_level(text: str, line: str) -> str:
-    """Put a top-level key into TOML text: before the first ``[table]``.
+    """Put a top-level key into TOML text: before the first real ``[table]``.
 
     A key written after a table header belongs to that table, so a line
     appended to the end of a config with any table in it was never read.
+    A ``[x]`` line inside a multi-line string is not a table header.
     """
-    m = _TOML_TABLE_RE.search(text)
-    if m is None:
+    headers, _, clean = _toml_scan(text)
+    if not clean:
+        return (line + "\n\n" + text) if text.strip() else line + "\n"
+    if not headers:
         return (text.rstrip("\n") + "\n\n" if text.strip() else "") + line + "\n"
-    head, rest = text[:m.start()], text[m.start():]
+    at = headers[0][0]
+    head, rest = text[:at], text[at:]
     return (head.rstrip("\n") + "\n\n" if head.strip() else "") + line + "\n\n" + rest
 
 

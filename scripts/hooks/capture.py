@@ -1472,6 +1472,10 @@ class TurnCapture:
             meta.pop("pending_quiet", None)
         meta["last_active"] = started if started_display else now_iso()
         meta["pending_turn"] = turn
+        inflight = meta.get("inflight_prompt")
+        if isinstance(inflight, dict) and isinstance(inflight.get("turn"), int) and inflight["turn"] <= turn:
+            meta.pop("inflight_prompt", None)
+        meta.pop("unanswered_pos", None)
         meta.pop("pending_codex_pos", None)
         if meta.get("tool") == "codex" and meta.get("transcript_pos"):
             meta["pending_codex_pos"] = meta["transcript_pos"]
@@ -1748,7 +1752,12 @@ class TurnCapture:
         # or interrupted write leaves both at the last acknowledged turn.
         if transcript_checkpoint is not None:
             meta["transcript_pos"] = transcript_checkpoint
+            meta.pop("unanswered_pos", None)
         turn = meta.pop("pending_turn", None)
+        inflight = meta.get("inflight_prompt")
+        if (isinstance(inflight, dict) and isinstance(inflight.get("turn"), int)
+                and int(meta.get("message_count") or 0) >= inflight["turn"]):
+            meta.pop("inflight_prompt", None)
         if turn is None:
             continued = (
                 self._continue_turn(agent_text, meta, ended_at=ended_at)

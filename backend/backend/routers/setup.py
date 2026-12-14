@@ -48,11 +48,13 @@ from ..hookshared import (
     agent_tool_of, codex_home, git_read, is_sp_statusline, read_statusline_then, statusline_key, statusline_then_path,
 )
 from ..integration_text import (
-    BEGIN_MARK, BRIDGE_LINE, CLAUDE_EVENTS, CODEX_EVENTS, END_MARK, MCP_SERVER, _CODEX_MCP_RE, _TOML_TABLE_RE, _drop_json_key,
-    antigravity_hooks, _insert_top_level, _marks_in, _ours, _remove_cursor_hooks,
+    BEGIN_MARK, BRIDGE_LINE, CLAUDE_EVENTS, CODEX_EVENTS, END_MARK, MCP_SERVER, _drop_json_key,
+    _is_our_codex_notify, antigravity_hooks, _insert_top_level, _marks_in, _ours, _remove_cursor_hooks,
     _remove_hooks, _upsert_block, _upsert_bridge, _upsert_codex_mcp, _upsert_cursor_hooks,
-    _upsert_hooks, _upsert_json_key, _remove_statusline, _upsert_statusline, our_hook_command,
-    remove_bridge, remove_shared_agents, shared_instructions, statusline_key_of, upsert_shared_agents,
+    _upsert_hooks, _upsert_json_key, _remove_statusline, _upsert_statusline,
+    codex_edit_stays_ours, codex_notify_spans, has_our_codex_notify, our_hook_command,
+    remove_bridge, remove_codex_mcp, remove_shared_agents, shared_instructions, statusline_key_of,
+    strip_toml_spans, upsert_shared_agents,
 )
 from .deps import get_store, windows_reserved
 # What Setup left in a project folder, read by this page and by #sp alike
@@ -890,8 +892,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         if mcp_action not in ("unchanged", "kept"):
             codex_write = (original, new_config)
         result = {"file": str(CODEX_CONFIG_PATH), "action": mcp_action, "content": codex_block}
-        notify = _NOTIFY_RE.search(config)
-        if notify and "codex-capture.py" in notify.group(0):
+        if has_our_codex_notify(config):
             result["notice"] = "Legacy Codex notify is still configured globally. Project hooks capture this folder when available."
         results.append(result)
 
@@ -1785,9 +1786,6 @@ def codex_mcp_block(api_url: str) -> str:
     )
 
 
-_NOTIFY_RE = re.compile(r"^notify\s*=.*$", re.MULTILINE)
-
-
 def _codex_notify_line(data_root: Path) -> str:
     program = "python3" if not _windows() else str(_venv_python()) if _venv_python().exists() else "python"
     args = (program, str(_CODEX_SCRIPT), "--data-root", str(data_root))
@@ -1824,18 +1822,26 @@ def _write_codex_config(original: bytes | None, text: str) -> None:
         raise HTTPException(status_code=422, detail=f"cannot write {CODEX_CONFIG_PATH}: {exc}") from exc
 
 
+def _top_notify(text: str) -> object:
+    """The top-level ``notify`` Codex reads from this text (None when absent or invalid)."""
+    try:
+        return tomllib.loads(text).get("notify") if text.strip() else None
+    except tomllib.TOMLDecodeError:
+        return None
+
+
 def codex_status() -> dict:
     """installed | foreign | absent | unreadable — the status of config.toml."""
     try:
         _, text = _read_codex_config()
     except HTTPException as exc:
         return {"state": "unreadable", "config": str(CODEX_CONFIG_PATH), "error": exc.detail}
-    m = _NOTIFY_RE.search(text)
-    if not m:
-        return {"state": "absent", "config": str(CODEX_CONFIG_PATH)}
-    if "codex-capture.py" in m.group(0):
+    top = _top_notify(text)
+    if top is not None:
+        return {"state": "installed" if _is_our_codex_notify(top) else "foreign", "config": str(CODEX_CONFIG_PATH)}
+    if has_our_codex_notify(text):
         return {"state": "installed", "config": str(CODEX_CONFIG_PATH)}
-    return {"state": "foreign", "config": str(CODEX_CONFIG_PATH)}
+    return {"state": "absent", "config": str(CODEX_CONFIG_PATH)}
 
 
 def _read_antigravity_settings() -> tuple[bytes | None, dict]:
@@ -1903,15 +1909,40 @@ def setup_codex(
         return _setup_codex(request, body)
 
 
+def _codex_install_candidates(text: str, line: str, ours: list[tuple[int, int, bool]]) -> list[str]:
+    """Top-level placement candidates for ``notify``, best first."""
+    candidates: list[str] = []
+    if ours:
+        if len(ours) == 1 and ours[0][2]:
+            s, e, _ = ours[0]
+            candidates.append(text[:s] + line + text[e:])
+        stripped = strip_toml_spans(text, [(s, e) for s, e, _ in ours])
+        candidates.extend([
+            _insert_top_level(re.sub(r"\n{3,}", "\n\n", stripped), line),
+            _insert_top_level(stripped, line),
+            line + "\n" + stripped,
+            (line + "\n\n" + stripped) if stripped.strip() else line + "\n",
+        ])
+    else:
+        candidates.extend([
+            _insert_top_level(text, line),
+            (line + "\n\n" + text) if text.strip() else line + "\n",
+        ])
+    return candidates
+
+
 def _setup_codex(request: Request, body: dict) -> dict:
     action = str(body.get("action") or "install")
     dry_run = bool(body.get("dry_run", False))
     line = _codex_notify_line(request.app.state.settings.data_root)
     original, text = _read_codex_config()
 
-    m = _NOTIFY_RE.search(text)
+    spans = codex_notify_spans(text)
+    ours = [(s, e, is_top) for s, e, is_top, is_ours in spans if is_ours]
+    block = ""  # our MCP block, which only install writes
     if action == "install":
-        if m and "codex-capture.py" not in m.group(0):
+        top = _top_notify(text)
+        if top is not None and not _is_our_codex_notify(top):
             raise HTTPException(
                 status_code=409,
                 detail=(
@@ -1920,36 +1951,51 @@ def _setup_codex(request: Request, body: dict) -> dict:
                     + line
                 ),
             )
-        if m:
-            table = _TOML_TABLE_RE.search(text)
-            if table is not None and table.start() < m.start():
-                # Ours, but written under a table by an earlier install:
-                # taken out of there and put where Codex reads it.
-                stripped = re.sub(r"\n{3,}", "\n\n", text[:m.start()] + text[m.end():])
-                new_text = _insert_top_level(stripped, line)
-            else:
-                new_text = _NOTIFY_RE.sub(lambda _m: line, text, count=1)
-            file_action = "unchanged" if new_text == text else "updated"
-        else:
-            new_text = _insert_top_level(text, line)
-            file_action = "created" if not text.strip() else "updated"
+        wanted = tomllib.loads(line)["notify"]
+        candidates = _codex_install_candidates(text, line, ours)
+        picked = next((c for c in candidates if _top_notify(c) == wanted and codex_edit_stays_ours(text, c)), None)
+        if picked is None:
+            raise HTTPException(
+                status_code=422,
+                detail=f"cannot place Setup's edit in {CODEX_CONFIG_PATH}: it would change settings that are not Setup's — edit the file by hand",
+            )
+        new_text = picked
+        file_action = "created" if not text.strip() else ("unchanged" if new_text == text else "updated")
         # The MCP server rides in the same file: Codex lists its servers
         # globally, so one block serves every project.
-        new_text, mcp_action = _upsert_codex_mcp(new_text, codex_mcp_block(_api_url(request)))
-        if mcp_action != "unchanged" and file_action == "unchanged":
+        block = codex_mcp_block(_api_url(request))
+        new_text, mcp_action = _upsert_codex_mcp(new_text, block)
+        if mcp_action not in ("unchanged", "kept") and file_action == "unchanged":
             file_action = mcp_action
     elif action == "remove":
-        if not m or "codex-capture.py" not in m.group(0):
+        if not ours:
             new_text, file_action = text, "unchanged"
         else:
-            new_text = _NOTIFY_RE.sub("", text, count=1)
-            # The MCP server install wrote goes with the hook.
-            new_text = _CODEX_MCP_RE.sub("", new_text, count=1)
-            new_text = re.sub(r"\n{3,}", "\n\n", new_text).lstrip("\n")
-            file_action = "updated"
+            new_text = strip_toml_spans(text, [(s, e) for s, e, _ in ours])
+            # The MCP server install wrote goes with the hook — unless cutting
+            # would alter user settings (e.g. a sub-table left behind).
+            without_mcp = remove_codex_mcp(new_text)
+            if codex_edit_stays_ours(text, without_mcp):
+                new_text = without_mcp
+            trimmed = new_text.lstrip("\n")
+            if codex_edit_stays_ours(text, trimmed):
+                new_text = trimmed
+            tidy = re.sub(r"\n{3,}", "\n\n", new_text)
+            if codex_edit_stays_ours(text, tidy):  # never collapse blank lines inside a string
+                new_text = tidy
+            file_action = "unchanged" if new_text == text else "updated"
     else:
         raise HTTPException(status_code=422, detail="action must be install or remove")
 
+    misplaced = (
+        (action == "install" and _top_notify(new_text) != tomllib.loads(line)["notify"])
+        or (action == "remove" and has_our_codex_notify(new_text))
+    )
+    if misplaced or (file_action != "unchanged" and not codex_edit_stays_ours(text, new_text, block)):
+        raise HTTPException(
+            status_code=422,
+            detail=f"cannot place Setup's edit in {CODEX_CONFIG_PATH}: it would change settings that are not Setup's — edit the file by hand",
+        )
     if not dry_run and file_action != "unchanged":
         _write_codex_config(original, new_text)
 
