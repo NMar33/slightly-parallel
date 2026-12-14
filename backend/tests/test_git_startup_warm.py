@@ -303,3 +303,264 @@ def test_sessions_recover_after_startup_repository_discovery_fails(startup_store
     assert "git_pending" not in response.json()
     assert "etag" in response.headers
     assert sum(row["git"]["commits"] for row in rows) == 1
+
+# ---------------------------------------------------------------------------
+# The confirmed history kept on disk (gitwork.keep_history_on_disk)
+# ---------------------------------------------------------------------------
+#
+# After a restart a task's files from its commits are known at once, from the
+# file the last run left, with git itself not answering yet; a file that is
+# not whole is no history, and the start is the cold one it was before.
+
+import json  # noqa: E402
+import threading  # noqa: E402
+from pathlib import Path  # noqa: E402
+from typing import Any, cast  # noqa: E402
+
+from backend import csvio, mcp  # noqa: E402
+from backend.entities import COMMIT_LINK_COLUMNS  # noqa: E402
+from backend.server import create_app  # noqa: E402
+from tests.conftest import make_chat  # noqa: E402
+
+
+def _git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def _hist_commit(repo: Path, files: dict[str, str], message: str) -> str:
+    for name, text in files.items():
+        (repo / name).write_text(text, encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", message)
+    return _git(repo, "rev-parse", "HEAD")
+
+
+@pytest.fixture
+def history_repo(tmp_path: Path) -> Path:
+    path = tmp_path / "repo"
+    path.mkdir()
+    _git(path, "init", "-q")
+    _git(path, "config", "user.email", "test@example.com")
+    _git(path, "config", "user.name", "Synthetic Tester")
+    _hist_commit(path, {"a.py": "A = 1\n"}, "First\n\nTask: tk_aaaa1111")
+    _hist_commit(path, {"b.py": "B = 1\n", "c.py": "C = 1\n"}, "Second\n\nTask: tk_bbbb2222")
+    return path
+
+
+@pytest.fixture
+def cold_git() -> Any:
+    gitwork.forget()
+    yield
+    gitwork.forget()
+
+
+def _warm(repo: Path, folder: Path) -> list[dict[str, Any]]:
+    """One run of the server: walk git, leave the file, and say what was read."""
+    gitwork.keep_history_on_disk(folder)
+    assert gitwork.warm_histories([repo], threading.Event()) is True
+    commits, confirmed = gitwork.peek_commit_history(repo, schedule_warm=False)
+    assert confirmed
+    return [c.as_dict() for c in commits]
+
+
+def _restart_with_git_blocked(folder: Path | None, monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The next run: nothing in memory, and every git call hangs up (answers nothing). Returns the calls made."""
+    gitwork.forget()
+    calls: list[str] = []
+
+    def no_git(_repo: Path, *args: Any, **_kwargs: Any) -> None:
+        calls.append(" ".join(str(a) for a in args))
+        return None
+
+    monkeypatch.setattr(gitwork, "git", no_git)
+    gitwork.keep_history_on_disk(folder)
+    return calls
+
+
+def _file_of_repo(folder: Path, repo: Path) -> Path:
+    return gitwork._history_file(folder, repo)
+
+
+def _file_of(folder: Path) -> Path:
+    files = list(folder.glob("*.json"))
+    assert len(files) == 1, files
+    return files[0]
+
+
+def test_after_a_restart_the_history_is_the_file_s_with_git_not_answering(history_repo: Path, cold_git: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = history_repo
+    folder = tmp_path / "data" / ".catalogue" / "git-history"
+    before = _warm(repo, folder)
+    assert [c["files_n"] for c in before] == [2, 1]
+
+    calls = _restart_with_git_blocked(folder, monkeypatch)
+    commits, confirmed = gitwork.peek_commit_history(repo, schedule_warm=False)
+    assert confirmed is True
+    assert [c.as_dict() for c in commits] == before
+    assert [(c.made, c.made_epoch, c.tasks, c.agent, c.session) for c in commits]
+    assert calls == []          # HEAD is read from the repository's own files; nothing asked git
+
+
+def test_a_history_for_another_head_is_the_unconfirmed_base_not_the_truth(history_repo: Path, cold_git: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = history_repo
+    folder = tmp_path / "git-history"
+    before = _warm(repo, folder)
+    _hist_commit(repo, {"d.py": "D = 1\n"}, "Third, made while the server was down")
+
+    _restart_with_git_blocked(folder, monkeypatch)
+    commits, confirmed = gitwork.peek_commit_history(repo, schedule_warm=False)
+    # What was seen before is still shown; it is not called the whole history.
+    assert confirmed is False
+    assert [c.as_dict() for c in commits] == before
+
+
+@pytest.mark.parametrize("damage", ["missing", "cut short", "empty", "not json", "one byte changed", "digest of another body",
+                                    "another repository", "another layout", "a commit that is not one"])
+def test_a_file_that_is_not_whole_is_no_history(history_repo: Path, cold_git: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str) -> None:
+    repo = history_repo
+    folder = tmp_path / "git-history"
+    _warm(repo, folder)
+    path = _file_of(folder)
+    raw = path.read_bytes()
+    body = json.loads(raw.partition(b"\n")[2])
+
+    def rewritten() -> None:
+        # A file that is whole by its digest and still not this repository's history.
+        path.write_text(gitwork._history_text(body), encoding="utf-8")
+
+    if damage == "missing":
+        path.rename(path.with_suffix(".gone"))
+    elif damage == "cut short":
+        path.write_bytes(raw[: len(raw) // 2])
+    elif damage == "empty":
+        path.write_bytes(b"")
+    elif damage == "not json":
+        path.write_bytes(b"\x00\xff garbage")
+    elif damage == "one byte changed":
+        path.write_bytes(raw.replace(b"b.py", b"z.py", 1))
+    elif damage == "digest of another body":
+        other = dict(body, commits=body["commits"][:1])
+        path.write_bytes(raw.partition(b"\n")[0] + b"\n" + json.dumps(other).encode("utf-8"))
+    elif damage == "another repository":
+        body["repo"] = str(tmp_path / "elsewhere")
+        rewritten()
+    elif damage == "another layout":
+        body["format"] = gitwork.HISTORY_DISK_FORMAT + 1
+        rewritten()
+    else:
+        body["commits"][0][0] = "not-a-sha"
+        rewritten()
+
+    _restart_with_git_blocked(folder, monkeypatch)
+    # As on a first start: nothing known, nothing claimed, and no error.
+    assert gitwork.peek_commit_history(repo, schedule_warm=False) == ([], False)
+
+
+def test_the_start_reads_every_file_of_the_folder_before_a_request_asks(history_repo: Path, cold_git: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = history_repo
+    folder = tmp_path / "git-history"
+    before = _warm(repo, folder)
+    # A whole file under a name that is not its repository's, and a cut one: neither is anybody's history.
+    (folder / "0123456789abcdef01234567.json").write_bytes(_file_of_repo(folder, repo).read_bytes())
+    (folder / "ffffffffffffffffffffffff.json").write_bytes(b"cut")
+
+    _restart_with_git_blocked(folder, monkeypatch)
+    assert gitwork.load_histories_from_disk() == 1
+    reads: list[Path] = []
+    monkeypatch.setattr(gitwork, "_parse_history_file", lambda path: reads.append(path))
+    commits, confirmed = gitwork.peek_commit_history(repo, schedule_warm=False)
+    assert confirmed is True and [c.as_dict() for c in commits] == before
+    assert reads == []          # the request read no file: the start had
+
+
+def test_no_folder_named_keeps_nothing_and_reads_nothing(history_repo: Path, cold_git: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = history_repo
+    folder = tmp_path / "git-history"
+    _warm(repo, folder)
+    _restart_with_git_blocked(None, monkeypatch)
+    assert gitwork.peek_commit_history(repo, schedule_warm=False) == ([], False)
+    assert gitwork.save_history_to_disk(repo) is False
+
+
+def test_a_commit_found_one_by_one_stays_found_and_a_missing_one_is_asked_again(history_repo: Path, cold_git: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = history_repo
+    folder = tmp_path / "git-history"
+    main = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+    _git(repo, "checkout", "-q", "-b", "side")
+    side = _hist_commit(repo, {"s1.py": "S = 1\n", "s2.py": "S = 2\n"}, "On a side branch")
+    _git(repo, "checkout", "-q", main)
+    _warm(repo, folder)
+    gitwork.warm_short_shas(repo, {side[:7], "deadbee"})
+    found, any_missing, all_known = gitwork.peek_short_shas_status(repo, {side[:7], "deadbee"}, schedule_warm=False)
+    assert [c.sha for c in found] == [side] and any_missing and all_known
+    assert gitwork.save_history_to_disk(repo) is True
+
+    _restart_with_git_blocked(folder, monkeypatch)
+    gitwork.peek_commit_history(repo, schedule_warm=False)
+    found, any_missing, all_known = gitwork.peek_short_shas_status(repo, {side[:7], "deadbee"}, schedule_warm=False)
+    assert [(c.sha, len(c.files)) for c in found] == [(side, 2)]
+    # The one that was not found is not remembered as missing: it is unknown until git answers.
+    assert any_missing is False and all_known is False
+
+
+def test_cards_stand_in_the_same_rows_after_a_restart_as_after_the_full_walk(cold_git: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The class: restart with the file and git blocked gives the rows of the full walk; with a cut file, today's cold rows."""
+    root = tmp_path / "data"
+    repo = tmp_path / "work"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    _git(repo, "config", "user.email", "test@example.com")
+    _git(repo, "config", "user.name", "Synthetic Tester")
+    make_chat(root, "ALPHA", "cc-worker1", [("2026-12-10T10:00:00", "start working", "ready")], session_ref="sess-w1", stamp_session=True)
+    csvio.append_row(root / "integrations.csv", ("project", "path", "created_date", "statusline"),
+                     {"project": "ALPHA", "path": str(repo), "created_date": "2612-10", "statusline": ""})
+    app = create_app(data_root=root, watch=False)
+    with TestClient(app) as client:
+        name, token = server.operator_cookie(app)
+        client.cookies.set(name, token)
+        store = cast(Any, client.app).state.store
+
+        def card(title: str) -> str:
+            made = client.post("/api/tasks", headers={mcp.VIA_HEADER: mcp.VIA_VALUE}, json={
+                "project": "ALPHA", "agent_id": "cc-worker1", "created_date": "2612-10", "created_time": "12:00",
+                "title": title, "tags": "ag_bug"})
+            assert made.status_code == 201, made.text
+            return str(made.json()["metadata"]["id"])
+
+        by_trailer, by_link, small = card("Nine files by its Task line"), card("Nine files by a linked commit"), card("One file")
+        _hist_commit(repo, {f"mod_{i}.py": f"X = {i}\n" for i in range(9)}, f"Nine files\n\nTask: {by_trailer}\nAgent: cc-worker1")
+        _hist_commit(repo, {"one.py": "ONE = 1\n"}, f"One file\n\nTask: {small}\nAgent: cc-worker1")
+        main = _git(repo, "rev-parse", "--abbrev-ref", "HEAD")
+        _git(repo, "checkout", "-q", "-b", "side")
+        side = _hist_commit(repo, {f"side_{i}.py": f"Y = {i}\n" for i in range(9)}, "Nine files on a side branch")
+        _git(repo, "checkout", "-q", main)
+        csvio.append_row(root / "commit_links.csv", COMMIT_LINK_COLUMNS, {
+            "id": "cl_side", "sha": side[:12], "task_id": by_link, "agent_id": "cc-worker1", "at": "2026-12-10T12:05:00", "actor": "cc-worker1"})
+        store.rebuild()
+
+        def rows() -> dict[str, tuple[Any, ...]]:
+            listed = client.get("/api/tasks?project=ALPHA")
+            assert listed.status_code == 200, listed.text
+            return {t["id"]: (t["effective_human_attention"], t["auto_complexity"]["level"], t["auto_complexity"]["files_touched_n"],
+                              t["auto_complexity"]["git_unavailable"]) for t in listed.json()["tasks"]}
+
+        # The run before the restart: the full walk, as the server's start does it, with the folder named.
+        gitwork.forget()
+        server._keep_git_history(root)
+        assert server._warm_git(store) is True
+        walked = rows()
+        assert walked[by_trailer] == ("critical", "complex", 9, False)
+        assert walked[by_link] == ("critical", "complex", 9, False)
+        assert walked[small][1:] == ("normal", 1, False)
+        assert (root / ".catalogue" / "git-history").is_dir()
+
+        # The restart, git not answering: the same rows at once.
+        _restart_with_git_blocked(root / ".catalogue" / "git-history", monkeypatch)
+        assert rows() == walked
+
+        # The same restart with the file cut short: the cold start of before, rows that the walk will move.
+        path = _file_of(root / ".catalogue" / "git-history")
+        path.write_bytes(path.read_bytes()[:200])
+        _restart_with_git_blocked(root / ".catalogue" / "git-history", monkeypatch)
+        cold = rows()
+        assert cold[by_trailer][1:] == ("normal", 0, False) and cold[by_link][1:] == ("normal", 0, False)

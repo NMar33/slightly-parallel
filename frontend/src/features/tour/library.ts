@@ -135,9 +135,9 @@ export const LIBRARY: Beat[] = [
     ],
     action: {
       kind: 'click',
-      selector: '[aria-label="Board view"] >> text="swim lanes"',
-      // The example board opens in 3-col; put that back for the beats after.
-      after: '[aria-label="Board view"] >> text="3-col"',
+      selector: '[aria-label="Board view"] >> text="Swim lanes"',
+      // The example board opens in Columns; put that back for the beats after.
+      after: '[aria-label="Board view"] >> text="Columns"',
       frames: 5,
       interval: 170,
     },

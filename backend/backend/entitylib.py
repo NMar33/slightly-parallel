@@ -96,6 +96,8 @@ def _pre_create_file(store: ViewStore, body: dict) -> None:
 
 
 def _pre_create_task(_store: ViewStore, body: dict) -> None:
+    from . import taskreview
+
     body.pop("review_outbox", None)  # Only Send back records a pending operator message.
     body["projects"] = task_membership(str(body.get("project") or ""), body.get("projects"))
     body.setdefault("status", "unclassified")
@@ -103,6 +105,14 @@ def _pre_create_task(_store: ViewStore, body: dict) -> None:
         body["status"] = "unclassified"
     if not body.get("position"):
         body["position"] = "0"
+    raw_prio = body.get("priority")
+    if isinstance(raw_prio, str) and raw_prio.strip().lower() in taskreview.PRIORITY_INPUT_MAP:
+        body["priority"] = taskreview.PRIORITY_INPUT_MAP[raw_prio.strip().lower()]
+    elif raw_prio in (None, "") and str(body.get("status") or "").strip().lower() == "agent":
+        body["priority"] = "p2"
+    raw_origin = body.get("origin")
+    if raw_origin in (None, ""):
+        body["origin"] = "agent" if written_by_agent(body) else "human"
 
 
 def task_membership(home: str, raw: Any) -> str:

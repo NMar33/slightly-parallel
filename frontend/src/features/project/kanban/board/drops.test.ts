@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 
 import { boardDrops } from './drops'
 import type { TaskRow } from '../model'
@@ -61,8 +61,14 @@ describe('a dropped card lands where it was put, in whole positions', () => {
 })
 
 describe('what a card shows of its text', () => {
-  it('is the start of a long one; the window has it all', async () => {
-    const { cardText, CARD_TEXT_CHARS } = await import('./Card')
+  // The card's module takes about 3 seconds to load the first time, three times
+  // that in a full run on a busy machine: it loads here with its own allowance,
+  // so the test's limit measures the test.
+  let card: typeof import('./Card')
+  beforeAll(async () => { card = await import('./Card') }, 30_000)
+
+  it('is the start of a long one; the window has it all', () => {
+    const { cardText, CARD_TEXT_CHARS } = card
     expect(cardText('short')).toBe('short')
     const long = 'x'.repeat(90_000)
     expect(cardText(long).length).toBe(CARD_TEXT_CHARS + 1)

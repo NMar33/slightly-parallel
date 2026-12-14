@@ -107,7 +107,9 @@ def reason(store: "ViewStore", task_id: str, actor: str, what: str,
     # and an agent's write must not be the read that writes it.
     try:
         if (store.data_root / STATE).exists():
-            with _lock:
+            from . import taskreview
+
+            with taskreview.acquire_task_domain_lock(store.data_root), _lock:
                 _adopt_locked(store, from_files=True)
     except Exception:  # noqa: BLE001 — as deps.adopt_when_changed
         log.warning("the #think adoption failed; the mark on the row decides", exc_info=True)
@@ -156,7 +158,9 @@ def _id(agent_id: str, turn: int, kind: str, task_id: str) -> str:
 
 def adopt(store: "ViewStore") -> list[dict[str, str]]:
     """Apply every #think / #think-off not applied yet. Idempotent."""
-    with _lock:
+    from . import taskreview
+
+    with taskreview.acquire_task_domain_lock(store.data_root), _lock:
         return _adopt_locked(store)
 
 
@@ -240,6 +244,12 @@ def _adopt_locked(store: "ViewStore", *, from_files: bool = False) -> list[dict[
     tags = _pending_tags(store, start, from_files=from_files)
     if not tags:
         return []
+    from . import taskreview
+
+    try:
+        taskreview.resume_task_ops(store)
+    except OSError as exc:
+        log.warning("resume_task_ops deferred during #think adoption: %s", exc)
     path = store.data_root / THINK_CSV
     from .entities import ENTITIES
 

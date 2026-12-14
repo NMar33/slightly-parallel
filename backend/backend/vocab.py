@@ -44,13 +44,17 @@ HEADLINE_REQUIRED = {
 # allowed list is the honest answer.
 ENUM_FIELDS: dict[str, dict[str, frozenset[str]]] = {
     "sprint": {"status": frozenset({"active", "ended"})},
-    "task": {"status": frozenset({
-        "unclassified", "backlog", "next", "todo", "parked", "doing",
-        "review", "review-later", "done", "done-archived",
-        # "agent": the folded column before To do where an agent's own
-        # tasks land (/task); the operator drags them out to classify.
-        "agent",
-    })},
+    "task": {
+        "status": frozenset({
+            "unclassified", "backlog", "next", "todo", "parked", "doing",
+            "review", "review-later", "done", "done-archived",
+            # "agent": the folded column before To do where an agent's own
+            # tasks land (/task); the operator drags them out to classify.
+            "agent",
+        }),
+        "priority": frozenset({"p1", "p2", "p3", "high", "med", "low"}),
+        "origin": frozenset({"human", "agent"}),
+    },
 }
 # Where a resurfacing card lands is a status too: the sweep copies it into
 # `status`, so a stray value there would hide the card from every filter.

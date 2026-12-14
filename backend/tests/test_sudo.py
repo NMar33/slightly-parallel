@@ -147,7 +147,8 @@ def test_sudo_applies_every_operator_field_and_records_the_proposal(world):  # n
 
     actual = row(root, task)
     for field, (_before, after) in values.items():
-        assert sudoplan.current(actual, field) == after, field
+        expected_after = "p1" if (field == "priority" and after == "high") else after
+        assert sudoplan.current(actual, field) == expected_after, field
     events = [event for event in read_rows(root / "task_events.csv") if event["field"] == "sudo"]
     assert [(event["task_id"], event["actor"], event["new_value"]) for event in events] == [
         (task, "operator", f"applied by the operator's #sudo on {A}'s proposal {proposal['id']}, turn 2"),
@@ -191,7 +192,7 @@ def test_sudo_stale_rows_refuse_the_entire_batch(world):  # noqa: F811
     sudolib.reconcile(store)
     result = sudolib.outcome(store, A_CHAT, 2)
     assert result["state"] == "stale"
-    assert result["stale"] == [{"task": second, "field": "priority", "expected": "", "actual": "low"}]
+    assert result["stale"] == [{"task": second, "field": "priority", "expected": "", "actual": "p3"}]
     assert old_tasks == (root / "tasks.csv").read_bytes()
     assert old_events == (root / "task_events.csv").read_bytes()
 
@@ -226,7 +227,7 @@ def test_sudo_undo_uses_the_next_confirmation_and_reverts_the_entire_batch(world
     assert offer["sudo_batch"] == proposal["id"]
     assert [line["restore"] for line in offer["summary"]] == ["", ""]
     assert offer["confirmation"] == "#undo-yes"
-    assert row(root, first)["priority"] == "high"
+    assert row(root, first)["priority"] == "p1"
     if later_edit:
         assert client.post(f"/api/tasks/{second}/update", json={"priority": "low"}).status_code == 200
 
@@ -234,8 +235,8 @@ def test_sudo_undo_uses_the_next_confirmation_and_reverts_the_entire_batch(world
     result = sudolib.undo_outcome(store, A_CHAT)
     assert result is not None
     assert result["state"] == ("stale" if later_edit else "reverted")
-    assert row(root, first)["priority"] == ("high" if later_edit else "")
-    assert row(root, second)["priority"] == ("low" if later_edit else "")
+    assert row(root, first)["priority"] == ("p1" if later_edit else "")
+    assert row(root, second)["priority"] == ("p3" if later_edit else "")
 
 
 def test_sudo_recovers_missing_history_without_applying_again(world, monkeypatch):  # noqa: F811
@@ -406,7 +407,7 @@ def test_sudo_retry_cannot_replace_the_summary_before_approval(world):  # noqa: 
         sudolib.propose(store, A_CHAT, [change(task, "priority", "", "low")])
     chat(root, "#sudo")
     assert sudolib.reconcile(store)
-    assert row(root, task)["priority"] == "high"
+    assert row(root, task)["priority"] == "p1"
 
 
 def test_sudo_undo_includes_the_stack_and_repeating_task_effects(world):  # noqa: F811
@@ -509,7 +510,7 @@ def test_sudo_completes_an_interrupted_transaction_before_another_chat_uses_the_
     events = [event for event in read_rows(root / "task_events.csv") if event["field"] == "sudo"]
     assert sum(first["id"] in event["new_value"] for event in events) == (2 if reverse else 1)
     assert sum(second["id"] in event["new_value"] for event in events) == 1
-    assert row(root, task)["priority"] == ("" if reverse else "high")
+    assert row(root, task)["priority"] == ("" if reverse else "p1")
     assert row(root, task)["status"] == "done"
 
 

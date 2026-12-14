@@ -1,302 +1,256 @@
-import { persistJsonPref } from '../../lib/uiPrefs'
-import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from 'react'
-import { createPortal } from 'react-dom'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+/**
+ * Control Center 3 × 3 (tk_b9411406; note nt_34ba2cd5 v7): everything that
+ * waits for the operator on one screen. Columns are the three phases a task
+ * meets the operator in (To launch · Doing · To accept), rows are how much
+ * attention it asks (Critical · May need · Internal). Read from
+ * GET /api/control-center; every move is a verdict, a comment or a summary
+ * written through the task routes.
+ */
 
-import { ImageZoom, type ZoomImage } from '../../components/ImageZoom'
-import { Markdown } from '../../components/Markdown'
-import { scoped } from '../../i18n'
-import type { LensRow } from '../../lib/api'
-import { getJson, postJson } from '../../lib/getJson'
-import { formatStamp } from '../../utils/dateUtils'
-import { ServerNoteEnv } from '../notes/page/ServerEnv'
-import { toNote, useNoteVersionText, useNotesFeed } from '../notes/page/data'
-import { Blocks } from '../notes/render/blocks'
-import { CommentSection, CommentThread } from '../notes/render/comments'
-import { hashOf, type Section } from '../notes/render/model'
-import { normalizeStatus } from '../project/kanban/model'
-import { acceptReview, reportStamp, useReviewQueue } from '../project/kanban/reviewActions'
-import { SendBack, reviewKey, type ReviewTask } from '../project/kanban/SendBack'
-import { ChangeItem, FilesItem, ItemCard, UnattributedFiles, type EvidenceItem, type WorkFile } from '../project/kanban/evidenceItems'
-import { ReadyToClose } from './ReadyToClose'
+import { useEffect, useMemo, useState, type CSSProperties } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
+import { ChevronRight, Maximize2, Minimize2, Undo2 } from 'lucide-react'
+
+import { Button } from '../../components/primitives/Button'
+import { Segmented } from '../../components/Segmented'
+import { FIELD } from '../../components/ui'
+import { t } from '../../i18n/scope/handover'
+import { fail } from '../../lib/getJson'
+import { ProjectMark } from '../notes/render/parts'
+import { SurfaceTaskOpener } from '../notes/render/taskOpener'
+import { BatchCard, TaskCard } from './cards'
+import {
+  ATTENTIONS, cellCards, cellItems, CONTROL_CENTER_KEY, highestAttention, packsWith, postBatch, primaryAction, sliceOf, STAGES, useControlCenter,
+  type ControlCenterSnapshot, type HumanAttention, type ReviewStage, type View,
+} from './contract'
+import { ATTENTION_WORD, DeskProvider, Dot, STAGE_HINT, STAGE_WORD, tabOf, UNDO_WORD, useDeskState, type Desk, type Layer } from './desk'
+import { Overlay } from './TaskWindow'
 import './handover.css'
 
-const { t } = scoped('handover')
-const READING_KEY = 'sp-handover-reading'
-const SIZES = ['14', '16', '19', '22']
-const WIDTHS = ['62ch', '76ch', '100%']
-type Reading = { size: string; width: string }
-type Pending = ReviewTask & { title: string; project: string; noteId: string; noteVersion: number }
-type Evidence = { evidence: EvidenceItem[]; work?: { files?: WorkFile[]; unattributed?: Array<{ path: string }>; commit_list?: Array<{ sha: string; subject: string }> } }
+const READ_SIZES = ['14', '16', '19'] as const
+const MASS: Record<ReviewStage, string> = { to_launch: 'Launch all', doing_blocked: 'Resume all', to_accept: 'Confirm all' }
+type Cell = { stage: ReviewStage; attention: HumanAttention }
 
-function loadReading(): Reading {
-  try {
-    const saved = JSON.parse(localStorage.getItem(READING_KEY) ?? '{}')
-    return {
-      size: SIZES.includes(saved?.size) ? saved.size : '16',
-      width: WIDTHS.includes(saved?.width) ? saved.width : '76ch',
-    }
-  } catch { return { size: '16', width: '76ch' } }
-}
-
-function pending(rows: LensRow[]): Pending[] {
-  return rows.flatMap((r) => {
-    const status = normalizeStatus(r.status)
-    if (r.archived_at || status === 'done' || status === 'done-archived') return []
-    return [{
-      id: String(r.id), title: String(r.title || r.id), project: String(r.project ?? ''), status: String(r.status ?? ''),
-      handover_note_id: String(r.handover_note_id ?? ''), handover_note_version: String(r.handover_note_version ?? ''),
-      agent_done_by: String(r.agent_done_by ?? ''), agent_done_at: String(r.agent_done_at ?? ''),
-      agent_done_note: String(r.agent_done_note ?? ''), noteId: r.agent_done_by ? String(r.handover_note_id ?? '') : '',
-      noteVersion: Number(r.handover_note_version ?? 0),
-    }]
-  })
-}
-
-const headings = { 'What was done': () => t('What was done'), 'Not promised': () => t('Not promised'),
-  Evidence: () => t('Evidence'), Questions: () => t('Questions') }
-
-function EvidenceShots({ images }: { images: ZoomImage[] }) {
-  const [shot, setShot] = useState<number | null>(null)
+/** A cell's content: thin project dividers, then the cards. */
+function CellBody({ snapshot, view, cell, full, gone }: { snapshot: ControlCenterSnapshot | undefined; view: View; cell: Cell; full: boolean; gone: ReadonlySet<string> }) {
+  const groups = cellItems(snapshot, view, cell.stage, cell.attention, gone)
+  if (!groups.length) return <p className="m-0 text-11 font-mono text-tertiary px-2 py-4">—</p>
   return (
     <>
-      {images.map((image, index) => (
-        <figure key={image.url}>
-          <button type="button" className="hv-shot" onClick={() => setShot(index)} aria-label={t('Open {image} large', { image: image.label })}>
-            <img src={image.url} alt={image.label} loading="lazy" />
-          </button>
-          <figcaption>{image.label}</figcaption>
-        </figure>
+      {groups.map((group) => (
+        <div key={group.project} className="flex flex-col gap-6 min-w-0" data-project={group.project}>
+          <div className="flex items-center gap-6 min-w-0 pr-48">
+            <ProjectMark code={group.project} />
+            <span className="text-10 font-mono text-tertiary tabular">{group.items.length}</span>
+            <span className="flex-1 border-t border-border-subtle" />
+          </div>
+          {group.items.map((item) => (item.type === 'batch'
+            ? <BatchCard key={item.batch.note_id} batch={item.batch} open={item.open} full={full} />
+            : <TaskCard key={item.card.task_id} card={item.card} full={full} />))}
+        </div>
       ))}
-      {shot !== null && createPortal(<ImageZoom images={images} index={shot} onIndex={setShot} onClose={() => setShot(null)} />, document.body)}
     </>
   )
 }
 
-function ReportSection({ noteId, section }: { noteId: string; section: Section }) {
-  const heading = headings[section.title as keyof typeof headings]?.() ?? section.title
-  return (
-    <CommentSection.Provider value={section.title}>
-      <CommentThread noteId={noteId} item={noteId + ':s:' + hashOf(section.title)} label={heading}>
-        {(button, panel) => <><div className="hv-section-title"><h2>{heading}</h2>{button}</div>{panel}</>}
-      </CommentThread>
-      {section.blocks.length > 0 ? <Blocks blocks={section.blocks} /> : <p className="hv-muted">—</p>}
-    </CommentSection.Provider>
-  )
-}
-
-function Report({ task, reading, onReading, commentTarget }: {
-  task: Pending; reading: Reading; onReading: (value: Reading) => void
-  commentTarget: React.RefObject<HTMLDivElement>
-}) {
-  const feed = useNotesFeed({ task: task.id }, !!task.noteId)
-  const wire = feed.data?.notes.find(n => n.id === task.noteId)
-  const wanted = wire && task.noteVersion > 0 && task.noteVersion !== wire.versions ? task.noteVersion : null
-  const version = useNoteVersionText(task.noteId, wanted)
-  const note = wire && !wanted ? toNote(wire) : version.data ? toNote(version.data) : null
-  const proof = useQuery({
-    queryKey: ['tasks', 'evidence', task.id],
-    queryFn: ({ signal }) => getJson<Evidence>('/api/tasks/' + encodeURIComponent(task.id) + '/evidence', signal),
-  })
-  const evidence = proof.data?.evidence ?? []
-  const written = evidence.filter(item => item.kind !== 'image')
-  const images = evidence.flatMap(item => item.kind === 'image' && item.url
-    ? [{ url: item.url, label: item.title || t('Evidence image') }] : [])
-  const commits = proof.data?.work?.commit_list ?? []
-  const files = proof.data?.work?.files ?? []
-  const proofSection = note?.sections.find(section => section.title === 'Evidence')
-  return (
-    <ServerNoteEnv feed={feed.data}>
-      <article className="hv-paper">
-        <div className="hv-meta"><span>{task.project} / {task.id}</span><span>{formatStamp(task.agent_done_at)}</span></div>
-        <h1>{task.title}</h1>
-        <div className="hv-by">{task.agent_done_by}</div>
-        <div className="hv-reading" ref={commentTarget}>
-          <label>{t('Text size')} <select value={reading.size} onChange={e => onReading({ ...reading, size: e.target.value })}>
-            {SIZES.map(n => <option key={n} value={n}>{n} px</option>)}
-          </select></label>
-          <label>{t('Width')} <select value={reading.width} onChange={e => onReading({ ...reading, width: e.target.value })}>
-            {WIDTHS.map((w, i) => <option key={w} value={w}>{[t('Narrow'), t('Standard'), t('Full')][i]}</option>)}
-          </select></label>
-          {note && <CommentThread noteId={note.id}>{(button, panel) => <>{button}{panel}</>}</CommentThread>}
-        </div>
-        <div className="hv-sections">
-          <div className="hv-report-text">
-            {note ? note.sections.filter(s => s !== proofSection).map(section => (
-              <section key={section.id}><ReportSection noteId={note.id} section={section} /></section>
-            )) : (
-              <section>
-                <h2>{t('What was done')}</h2>
-                <p className="hv-legacy">{task.agent_done_note || '—'}</p>
-                {(feed.isError || version.isError) && <p role="alert">{t('Could not open the report note.')}</p>}
-              </section>
-            )}
-          </div>
-          <aside className="hv-proof" aria-label={t('Evidence')}>
-            {note && proofSection ? <ReportSection noteId={note.id} section={proofSection} /> : <h2>{t('Evidence')}</h2>}
-            {proof.isError && <p role="alert">{t('Could not load task evidence.')}</p>}
-            {commits.length > 0 && <ul>{commits.map(c => <li key={c.sha}><code>{c.sha}</code> {c.subject}</li>)}</ul>}
-            {files.length > 0 && <section>
-              <h3>{t('Changed files')}</h3>
-              <ul>{files.map(file => <li key={file.path}><code>{file.path}</code></li>)}</ul>
-            </section>}
-            <UnattributedFiles files={proof.data?.work?.unattributed ?? []} />
-            {written.map(item => {
-              if (item.kind === 'files') return <FilesItem key={item.id} item={item} />
-              if (item.kind === 'change') return <ChangeItem key={item.id} item={item} />
-              return <ItemCard key={item.id} item={item}><Markdown text={item.body} /></ItemCard>
-            })}
-            {images.length > 0 && <EvidenceShots images={images} />}
-          </aside>
-        </div>
-      </article>
-    </ServerNoteEnv>
-  )
-}
-
-type QuestionDraft = { text: string; request_id: string }
-
-function QuestionForm({ task, busy, onBusy, close }: {
-  task: Pending; busy: boolean; onBusy: (value: boolean) => void; close: () => void
-}) {
-  const slot = 'sp-handover-question:' + JSON.stringify([task.id, task.agent_done_by])
-  const [pending, setPending] = useState<QuestionDraft>(() => {
-    try {
-      const saved = JSON.parse(sessionStorage.getItem(slot) ?? 'null')
-      if (typeof saved?.text === 'string' && typeof saved.request_id === 'string') return saved
-    } catch { /* Empty until this tab can save an attempt. */ }
-    return { text: '', request_id: '' }
-  })
-  const [question, setQuestion] = useState(pending.text)
-  const [error, setError] = useState('')
-  const sending = useRef(false)
-  function discard() {
-    sessionStorage.removeItem(slot)
-    close()
-  }
-  async function send(event: FormEvent) {
-    event.preventDefault()
-    const text = question.trim()
-    if (!text || sending.current) return
-    sending.current = true
-    onBusy(true)
-    setError('')
-    try {
-      const request_id = text === pending.text && pending.request_id ? pending.request_id : Array.from(crypto.getRandomValues(new Uint8Array(16)),
-        byte => byte.toString(16).padStart(2, '0')).join('')
-      const attempt = { text, request_id }
-      sessionStorage.setItem(slot, JSON.stringify(attempt))
-      setPending(attempt)
-      await postJson('/api/messages', { to: task.agent_done_by, ...attempt })
-      discard()
-    } catch (e) { setError(e instanceof Error ? e.message : String(e)) }
-    finally { sending.current = false; onBusy(false) }
-  }
-  return <form onSubmit={event => void send(event)}>
-    <label>{t('Question for the agent')} <input autoFocus value={question} maxLength={8000} disabled={busy}
-      onChange={e => setQuestion(e.target.value)} /></label>
-    <button type="submit" className="hv-primary" disabled={busy || !question.trim()}>{t('Send question')}</button>
-    <button type="button" disabled={busy} onClick={discard}>{t('Cancel')}</button>
-    {error && <p role="alert">{error}</p>}
-  </form>
-}
-
-export default function Handover({ active }: { active: boolean }) {
+export default function Handover({ active = true, webPage = false }: { active?: boolean; webPage?: boolean }) {
   const qc = useQueryClient()
-  const queue = useReviewQueue()
-  const [selected, setSelected] = useState('')
-  const [reading, setReading] = useState(loadReading)
-  const [removed, setRemoved] = useState<Set<string>>(new Set())
-  const [batch, setBatch] = useState(false)
-  const [asking, setAsking] = useState(false)
-  const [busy, setBusy] = useState(false)
-  const [error, setError] = useState('')
-  const scroll = useRef<HTMLDivElement>(null)
-  const returnButton = useRef<HTMLButtonElement>(null)
-  const commentTarget = useRef<HTMLDivElement>(null)
-  const tasks = pending(queue.data?.rows ?? []).filter(task => !removed.has(reviewKey(task)))
-  const selectedIndex = Math.max(0, tasks.findIndex(task => task.id === selected))
-  const task = tasks[selectedIndex]
-  const style = { '--read-size': reading.size + 'px', '--read-width': reading.width } as CSSProperties
+  const got = useControlCenter()
+  const snapshot = got.data
+  const state = useDeskState()
+  const [view, setView] = useState<View>('my')
+  const [density, setDensity] = useState<'compact' | 'detailed'>('compact')
+  const [focus, setFocus] = useState<Cell | null>(null)
+  const [internalOpen, setInternalOpen] = useState(false)
+  const [stack, setStack] = useState<Layer[]>([])
+  const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set())
+  const [summaryTitle, setSummaryTitle] = useState('')
+  const [readSize, setReadSize] = useState<(typeof READ_SIZES)[number]>('14')
+  const { gone, undo, undoDepth, decideMany, remember, busy } = state
 
-  function select(id: string) {
-    setSelected(id)
-    setAsking(false)
-    setError('')
-    scroll.current?.scrollTo?.(0, 0)
-  }
-  function move(step: number) {
-    const next = tasks[(selectedIndex + tasks.length + step) % tasks.length]
-    if (next) select(next.id)
-  }
-  function forget(review: ReviewTask) {
-    setRemoved(prev => new Set(prev).add(reviewKey(review)))
-    void qc.invalidateQueries({ queryKey: ['lens'] })
-  }
-  async function accept() {
-    if (!task || busy) return
-    setBusy(true)
-    setError('')
-    try {
-      await acceptReview(task.id, { status: task.status ?? '', report: reportStamp(task) })
-      forget(task)
-    } catch (e) { setError(String(e instanceof Error ? e.message : e)) }
-    finally { setBusy(false) }
-  }
+  const groupsOf = (v: View, cell: Cell) => cellItems(snapshot, v, cell.stage, cell.attention, gone)
+  const count = (v: View, cell: Cell) => groupsOf(v, cell).reduce((n, g) => n + g.items.length, 0)
+  const total = (v: View) => STAGES.reduce((n, stage) => n + ATTENTIONS.reduce((m, attention) => m + count(v, { stage, attention }), 0), 0)
+
+  const desk = useMemo<Desk>(() => ({
+    ...state, view, detailed: density === 'detailed', ticked,
+    openTask: (id, asked = 'review') => {
+      // The window's arrows walk the tasks of the cell the task waits in.
+      const card = snapshot?.cards.find((c) => c.task_id === id) ?? snapshot?.batches.flatMap((b) => b.sections).find((s) => s.task_id === id)?.card
+      const siblings = card ? cellCards(cellItems(snapshot, view, card.stage, card.effective_human_attention, gone)).map((c) => c.task_id) : []
+      // A chip in a text does not say whether the task waits: the desk's own card answers, else the window finds out.
+      setStack([{ kind: 'task', id, ...tabOf(asked, Boolean(card)), siblings: siblings.includes(id) ? siblings : [id] }])
+    },
+    openNote: (id) => setStack([{ kind: 'note', id }]),
+    toggleTick: (id) => setTicked((old) => { const next = new Set(old); if (!next.delete(id)) next.add(id); return next }),
+    canTick: (card) => ticked.has(card.task_id) || packsWith(card, snapshot?.cards.find((c) => ticked.has(c.task_id))),
+  }), [state, view, density, ticked, snapshot, gone])
+
   useEffect(() => {
-    function key(event: KeyboardEvent) {
-      const target = event.target
-      if (!active || batch || asking || busy || !task || event.repeat || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey
-          || (target instanceof Element && target.closest('input, textarea, select, [contenteditable="true"]'))
-          || document.querySelector('[aria-modal="true"]')) return
-      switch (event.key.toLowerCase()) {
-        case 'j': move(1); break
-        case 'k': move(-1); break
-        case 'a': void accept(); break
-        case 'r': returnButton.current?.click(); break
-        case 'q': if (task.agent_done_by) setAsking(true); break
-        case 'c': commentTarget.current?.querySelector('button')?.click(); break
-        default: return
-      }
-      event.preventDefault()
+    if (!active) return
+    function onKey(event: KeyboardEvent) {
+      const typing = event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable="true"]')
+      if (typing || document.querySelector('[aria-modal="true"]')) return
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'z') { event.preventDefault(); if (!busy) void undo() }
+      else if (event.key === 'Escape' && focus) setFocus(null)
     }
-    window.addEventListener('keydown', key)
-    return () => window.removeEventListener('keydown', key)
-  })
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [active, focus, undo, busy])
 
-  return (
-    <div className="hv" aria-label={t('Handovers')} style={style}>
-      <aside className="hv-queue" aria-label={t('Review queue')}>
-        <h2>{t('Review queue')} <small>{tasks.length}</small></h2>
-        {queue.isError && <p role="alert">{t('Could not load handovers.')}</p>}
-        {!queue.isPending && !queue.isError && tasks.length === 0 && <p>{t('No handovers are waiting.')}</p>}
-        {tasks.map(row => (
-          <button key={row.id} type="button" disabled={busy} aria-current={!batch && row.id === task?.id ? 'page' : undefined}
-            onClick={() => { setBatch(false); select(row.id) }}>
-            <b>{row.title}</b><small>{row.agent_done_by || row.project} · {formatStamp(row.agent_done_at)}</small>
-          </button>
-        ))}
-        <button type="button" disabled={busy} aria-current={batch ? 'page' : undefined} onClick={() => { select(''); setBatch(true) }}>
-          <b>{t('Ready to close?')}</b>
+  const massCell = (cell: Cell) => void decideMany(cellCards(groupsOf(view, cell)), primaryAction(cell.stage))
+
+  /** Coordinator: the ticked cards become one summary note on My desk. */
+  async function pack() {
+    const all = (snapshot?.cards ?? []).filter((c) => ticked.has(c.task_id))
+    const first = all[0]
+    const cards = all.filter((c) => packsWith(c, first))
+    if (!first) return
+    try {
+      const made = await postBatch({
+        project: first.project, stage: first.stage, human_attention: highestAttention(cards),
+        title: summaryTitle.trim() || t('Summary: {n} tasks', { n: cards.length }), task_ids: cards.map((c) => c.task_id),
+        sections: cards.map((c) => ({ task_id: c.task_id, slice_md: sliceOf(c) })),
+      })
+      remember(t('A new summary {note} is on My desk', { note: made.note_id ?? '' }), made.op_id)
+      setTicked(new Set()); setSummaryTitle(''); setView('my')
+    } catch (e) { fail(e) } finally { void qc.invalidateQueries({ queryKey: CONTROL_CENTER_KEY }) }
+  }
+
+  function cellTools(cell: Cell, n: number) {
+    return (
+      <div className="cc3-cell-tools">
+        {n > 0 && cell.attention !== 'critical' && <Button variant="text" size="bare" disabled={busy} onClick={() => massCell(cell)}>{MASS[cell.stage]} →</Button>}
+        <button type="button" className="cc3-icon" aria-label={t('Focus on this cell')} title={t('Focus on this cell')} onClick={() => setFocus(cell)}>
+          <Maximize2 size={12} aria-hidden />
         </button>
-      </aside>
-      {batch ? <ReadyToClose onBusy={setBusy} /> : <main className="hv-main">
-        <div className="hv-scroll" ref={scroll}>{task && <Report key={reviewKey(task) + ':' + task.noteVersion} task={task} reading={reading}
-          onReading={value => { setReading(value); persistJsonPref(READING_KEY, value) }}
-          commentTarget={commentTarget} />}</div>
-        {task && <footer className="hv-verdict">
-          {asking ? <QuestionForm key={task.id + ':' + task.agent_done_by} task={task} busy={busy}
-            onBusy={setBusy} close={() => setAsking(false)} /> : <>
-            <button type="button" onClick={() => move(-1)} aria-label={t('Previous handover')}>← <kbd>K</kbd></button>
-            <button type="button" onClick={() => move(1)} aria-label={t('Next handover')}>→ <kbd>J</kbd></button>
-            <span className="hv-spacer" />
-            <button type="button" disabled={!task.agent_done_by || busy} onClick={() => setAsking(true)}>{t('Ask')} <kbd>Q</kbd></button>
-            <SendBack task={task} triggerRef={returnButton} disabled={busy} shortcut="R" className="hv-return" onReturned={(_, returned) => forget(returned)} />
-            <button type="button" className="hv-primary" disabled={busy} onClick={() => void accept()}>{t('Accept')} <kbd>A</kbd></button>
-          </>}
-          {error && <p role="alert">{error}</p>}
-        </footer>}
-      </main>}
+      </div>
+    )
+  }
+
+  function onDropAttention(event: React.DragEvent, attention: HumanAttention) {
+    const taskId = event.dataTransfer.getData('text/cc3-task')
+    const card = snapshot?.cards.find((c) => c.task_id === taskId)
+    if (!card || card.effective_human_attention === attention) return
+    event.preventDefault()
+    void state.decide(card, 'set_attention', { human_attention: attention })
+  }
+
+  const rowCount = (attention: HumanAttention) => STAGES.reduce((n, stage) => n + count(view, { stage, attention }), 0)
+  const matrix = (
+    <div className="cc3-matrix" role="grid" aria-label={t('Control Center')}>
+      <div className="cc3-corner" />
+      {STAGES.map((stage) => (
+        <div key={stage} className="cc3-colhead" role="columnheader" title={STAGE_HINT[stage]()}>
+          <Dot tone={stage} />
+          <span className="text-12 font-semibold text-primary">{STAGE_WORD[stage]}</span>
+          <span className="text-11 font-mono text-tertiary tabular">{ATTENTIONS.reduce((n, attention) => n + count(view, { stage, attention }), 0)}</span>
+        </div>
+      ))}
+      {ATTENTIONS.map((attention) => {
+        const folded = attention === 'internal' && !internalOpen
+        const label = `${ATTENTION_WORD[attention]} · ${rowCount(attention)}`
+        return [
+          attention === 'internal' ? (
+            <button key={attention} type="button" className="cc3-spine" aria-expanded={internalOpen} title={internalOpen ? t('Fold Internal') : t('Unfold Internal')}
+              onClick={() => setInternalOpen(!internalOpen)}>
+              <span className="cc3-spine-text">{folded ? <ChevronRight size={11} aria-hidden /> : <><Dot tone={attention} />{label}</>}</span>
+            </button>
+          ) : (
+            <div key={attention} className="cc3-spine" role="rowheader"><span className="cc3-spine-text"><Dot tone={attention} />{label}</span></div>
+          ),
+          ...STAGES.map((stage) => {
+            const cell = { stage, attention }
+            const n = count(view, cell)
+            if (folded) {
+              return (
+                <div key={stage} className="cc3-cell cc3-folded" data-cell={`${stage}:${attention}`}>
+                  <button type="button" className="flex items-center gap-6 min-w-0 flex-1 text-left" onClick={() => setInternalOpen(true)}>
+                    <span className="text-10 font-mono uppercase tracking-wide text-tertiary">Internal · {n}</span>
+                    <span className="text-11 font-mono text-tertiary truncate">{groupsOf(view, cell).map((g) => `${g.project} ${g.items.length}`).join(' · ')}</span>
+                  </button>
+                  {n > 0 && <Button variant="text" size="bare" disabled={busy} onClick={() => massCell(cell)}>{MASS[stage]} ({n})</Button>}
+                </div>
+              )
+            }
+            return (
+              <div key={stage} className="cc3-cell" role="gridcell" data-cell={`${stage}:${attention}`}
+                onDragOver={(e) => { if (e.dataTransfer.types.includes('text/cc3-task')) e.preventDefault() }} onDrop={(e) => onDropAttention(e, attention)}>
+                {cellTools(cell, n)}
+                <CellBody snapshot={snapshot} view={view} cell={cell} full={density === 'detailed'} gone={gone} />
+              </div>
+            )
+          }),
+        ]
+      })}
     </div>
   )
+
+  const focused = focus && (
+    <div className="flex flex-col gap-10 min-w-0" data-focus={`${focus.stage}:${focus.attention}`}>
+      <div className="cc3-nav">
+        <div className="cc3-nav-grid" role="group" aria-label={t('The nine cells')}>
+          {ATTENTIONS.map((attention) => STAGES.map((stage) => {
+            const on = stage === focus.stage && attention === focus.attention
+            return (
+              <button key={`${stage}:${attention}`} type="button" aria-pressed={on} className={`cc3-nav-cell ${on ? 'is-on' : ''}`}
+                title={`${STAGE_WORD[stage]} × ${ATTENTION_WORD[attention]}`} onClick={() => setFocus({ stage, attention })}>
+                <Dot tone={stage} />
+                <span className="truncate">{STAGE_WORD[stage]} · {ATTENTION_WORD[attention]}</span>
+                <span className="ml-auto tabular">{count(view, { stage, attention })}</span>
+              </button>
+            )
+          }))}
+        </div>
+        <div className="flex flex-col items-end gap-6">
+          <Button variant="secondary" size="sm" iconLeft={<Minimize2 size={12} />} onClick={() => setFocus(null)}>{t('The whole grid')}</Button>
+          <Segmented label={t('Text size')} shape="pill" value={readSize} onChange={setReadSize} options={READ_SIZES.map((s) => [s, `${s} px`] as const)} />
+          {count(view, focus) > 0 && <Button variant="text" size="bare" disabled={busy} onClick={() => massCell(focus)}>{MASS[focus.stage]} →</Button>}
+        </div>
+      </div>
+      <div className="cc3-read flex flex-col gap-8 min-w-0" style={{ '--cc3-read': `${readSize}px` } as CSSProperties}>
+        <CellBody snapshot={snapshot} view={view} cell={focus} full gone={gone} />
+      </div>
+    </div>
+  )
+
+  return (
+    <DeskProvider value={desk}>
+      <SurfaceTaskOpener value={(id) => desk.openTask(id, 'auto')}>
+        <div className={`cc3 ${webPage ? 'cc3-web' : 'cc3-aqua'}`} data-density={density} aria-label={t('Handovers')}>
+          <header className="cc3-head">
+            <h1 className="m-0">{t('Control Center')}</h1>
+            <Segmented label={t('Whose desk')} value={view} onChange={setView}
+              options={[['my', `My desk · ${total('my')}`, t('Summaries and what waits for you directly')], ['coordinator', `Coordinator · ${total('coordinator')}`, t('Every open request, before it is packed into a summary')]]} />
+            <Segmented label={t('Density')} value={density} onChange={setDensity} tone="hover" options={[['compact', 'Compact'], ['detailed', 'Detailed']]} />
+            {view === 'coordinator' && ticked.size > 0 && (
+              <form className="flex items-center gap-6" onSubmit={(e) => { e.preventDefault(); void pack() }}>
+                <input className={`${FIELD} w-[240px] font-sans`} value={summaryTitle} maxLength={160} aria-label={t('The summary\'s title')} placeholder={t('The summary\'s title')}
+                  onChange={(e) => setSummaryTitle(e.target.value)} />
+                <Button type="submit" variant="primary" size="sm" disabled={busy}>{t('Pack into a summary ({n}) → My desk', { n: ticked.size })}</Button>
+              </form>
+            )}
+            <span className="ml-auto flex items-center gap-6">
+              <Button variant="ghost" size="sm" disabled={undoDepth === 0 || busy} title="Ctrl+Z" iconLeft={<Undo2 size={12} />} onClick={() => void undo()}>
+                {UNDO_WORD}{undoDepth > 0 && <span className="text-tertiary tabular">{undoDepth}</span>}
+              </Button>
+            </span>
+          </header>
+          {got.isError && <p role="alert" className="m-0 text-13 text-status-red">{t('Could not load handovers.')}</p>}
+          {snapshot && total('my') === 0 && total('coordinator') === 0 && <p className="m-0 text-13 text-tertiary" data-empty>{t('No handovers are waiting.')}</p>}
+          <div className="min-w-0">{focused || matrix}</div>
+          {stack.length > 0 && (
+            <Overlay stack={stack} onStack={setStack}
+              cardOf={(id) => snapshot?.cards.find((c) => c.task_id === id) ?? snapshot?.batches.flatMap((b) => b.sections).find((s) => s.task_id === id)?.card ?? undefined}
+              batchOf={(id) => snapshot?.batches.find((b) => b.note_id === id)} />
+          )}
+        </div>
+      </SurfaceTaskOpener>
+    </DeskProvider>
+  )
+}
+
+export function HandoverPage() {
+  useEffect(() => { document.title = `${t('Control Center')} — Slightly Parallel` }, [])
+  return <Handover active webPage />
 }

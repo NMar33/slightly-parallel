@@ -9,7 +9,17 @@ import { ReleasePromptModal } from './kanban/ReleasePrompt'
 import { CarryOverModal } from './kanban/CarryOver'
 import { OPERATOR_ACTOR } from './types'
 import { fail, postJson } from '../../lib/getJson'
-import { SELECTION, glowOf, isToday, normalizeStatus, readModalPrefs, type LaneRef } from './kanban/model'
+import {
+  SELECTION,
+  agentMacroStageOf,
+  glowOf,
+  isToday,
+  myMacroStageOf,
+  parseDropTarget,
+  readModalPrefs,
+  sortKeyForColumn,
+  type LaneRef,
+} from './kanban/model'
 import { useBoardData } from './kanban/boardData'
 import { LinksHelp, LinksOverlay } from './kanban/LinksOverlay'
 import { TaskAddModal } from './kanban/TaskWindow'
@@ -115,7 +125,7 @@ export function TasksKanban({
     boardKey, tasks, todayTasks, today, statusSince, sprintFilter, onlyRemembered, onlyToday, onlyThink, onlyEasy,
   })
   const { view, setView, sorts, setSort, columns, columnKeyOf, tasksByStatus } = cols
-  const sel = useSelection({ tasks, today, columnKeyOf, patchMany, setArchived })
+  const sel = useSelection({ tasks, today, columnKeyOf, patchMany, setArchived, layer: cols.layer, refresh: bump })
   const lk = useLinking({ links, reloadLinks })
   const { linksMode, linkInfo, linkSource, hoverId, hoverGraph } = lk
 
@@ -123,9 +133,13 @@ export function TasksKanban({
   const [pendingDrop, setPendingDrop] = useState<PendingDrop | null>(null)
   /** Write the column's *displayed* (sorted) order into real positions. */
   const commitOrder = async (colKey: string) => {
-    const shown = tasksByStatus[colKey] ?? []
+    const sortCol = sortKeyForColumn(colKey)
+    const matchingCols = columns.filter((c) => sortKeyForColumn(c.key) === sortCol)
+    const shown = matchingCols.length > 0
+      ? matchingCols.flatMap((c) => tasksByStatus[c.key] ?? [])
+      : (tasksByStatus[colKey] ?? [])
     const writes = shown
-      .map((t, i) => ({ id: t.id, position: i }))
+      .map((t, i) => ({ id: t.id, position: (i + 1) * 10 }))
       .filter((w, i) => Number(shown[i]!.position) !== w.position)
     setTasks((cur) => cur.map((t) => {
       const w = writes.find((x) => x.id === t.id)
@@ -268,7 +282,8 @@ export function TasksKanban({
 
   // Drops — a card, a batch, the selection, the archive (board/drops).
   const { handleDrop } = boardDrops({
-    tasks, setTasks, columnKeyOf, today, sorts, setPendingDrop, setArchived, moveSelection: sel.moveSelection, setRefreshTick,
+    tasks, setTasks, columnKeyOf, today, sorts, setPendingDrop, setArchived,
+    moveSelection: sel.moveSelection, setRefreshTick, layer: cols.layer,
   })
   /** Dropping into a Today cell means: go to that column, and plan it today. */
   const handleDropToday = (draggedId: string, colKey: string, lane?: string) => {
@@ -284,8 +299,18 @@ export function TasksKanban({
 
   /** What both grids draw from — the board owns it all, they only render it. */
   const gridProps: GridProps = {
-    gridRef, columns, openStrips: cols.openStrips, showArchiveCol: cols.showArchiveCol, showArchived: cols.showArchived,
-    tasksByStatus, toggleStrip: cols.toggleStrip,
+    gridRef,
+    layer: cols.layer,
+    columns,
+    expandedCols: cols.expandedCols,
+    toggleExpandCol: cols.toggleExpandCol,
+    todoAxis: cols.todoAxis,
+    setTodoAxis: cols.setTodoAxis,
+    openStrips: cols.openStrips,
+    showArchiveCol: cols.showArchiveCol,
+    showArchived: cols.showArchived,
+    tasksByStatus,
+    toggleStrip: cols.toggleStrip,
     handleDrop, copyMode, sorts, setSort, setAddingStatus, archivedN: cols.archivedN, toggleArchived: cols.toggleArchived, todayTasks,
     byLaneCol: cols.byLaneCol, handleDropToday, toggleToday, linkProps, multi, axes, onCardToday, onCardEdit,
     onCardRelease, showDesc, today, selection: sel.selection, toggleSelect: sel.toggleSelect, tasks, openStacks, toggleStack,
@@ -316,6 +341,9 @@ export function TasksKanban({
         sw={sw} linksMode={linksMode} toggleLinks={lk.toggleLinks}
         tasksN={tasks.length} todayN={todayTasks.length} projectCode={projectCode}
         view={view} onView={setView} onColumns={() => setColSettings(true)}
+        layer={cols.layer} onLayer={cols.setLayer}
+        originFilter={cols.originFilter} onOriginFilter={cols.setOriginFilter}
+        internalCount={cols.internalCount}
       />
 
       {/* Board */}
@@ -342,7 +370,15 @@ export function TasksKanban({
         </div>
       ) : (
         <div className="overflow-x-auto">
-          <ColumnsGrid {...gridProps} doneLimit={cols.doneLimit} doneExpanded={cols.doneExpanded} setDoneExpanded={cols.setDoneExpanded} />
+          <ColumnsGrid
+            {...gridProps}
+            doneLimit={cols.doneLimit}
+            doneExpanded={cols.doneExpanded}
+            setDoneExpanded={cols.setDoneExpanded}
+            reviewLimit={cols.reviewLimit}
+            reviewExpanded={cols.reviewExpanded}
+            setReviewExpanded={cols.setReviewExpanded}
+          />
         </div>
       )}
 
@@ -356,8 +392,8 @@ export function TasksKanban({
             const c: Record<string, number> = {}
             for (const t of tasks) {
               if (t.archived_at) { c.__archive__ = (c.__archive__ ?? 0) + 1; continue }
-              const k = normalizeStatus(t.status)
-              c[k] = (c[k] ?? 0) + 1
+              const k = cols.layer === 'agent' ? agentMacroStageOf(t) : myMacroStageOf(t)
+              if (k) c[k] = (c[k] ?? 0) + 1
             }
             return c
           })()}
@@ -367,7 +403,7 @@ export function TasksKanban({
       )}
       {pendingDrop && (
         <SortedDropDialog
-          mode={(sorts[pendingDrop.targetStatus] ?? 'manual') as SortMode}
+          mode={(sorts[sortKeyForColumn(pendingDrop.targetStatus)] ?? 'manual') as SortMode}
           column={columns.find((c) => c.key === pendingDrop.targetStatus)?.label ?? pendingDrop.targetStatus}
           onManual={() => {
             // Back to the hand-made order; the drag is discarded on purpose.
@@ -403,12 +439,15 @@ export function TasksKanban({
       )}
 
       {/* Add / edit task popup modal */}
-      {(addingStatus || editingTask) && (
+      {(addingStatus || editingTask) && (() => {
+        const addingDecoded = addingStatus ? parseDropTarget(addingStatus, cols.layer) : null
+        return (
         <TaskAddModal
           projectCode={addingLaneTarget?.project || projectCode}
           boardProjects={boardProjects}
           initialSprint={sprintFilter && sprintFilter !== 'none' ? sprintFilter : undefined}
-          initialStatus={addingStatus || editingTask?.status || 'unclassified'}
+          initialStatus={addingDecoded?.macroStatus || editingTask?.status || 'unclassified'}
+          initialPriority={addingDecoded?.priority}
           initialAssignee={addingLaneTarget?.name}
           existingTask={editingTask}
           onClose={closeEditor}
@@ -433,7 +472,8 @@ export function TasksKanban({
             setReleaseTask(t)
           }}
         />
-      )}
+        )
+      })()}
     </div>
   )
 }

@@ -173,7 +173,7 @@ def test_retry_with_description_retains_the_already_appended_comment(client):
     assert _update(client, tid, {**body, "priority": "high"}).status_code == 200
     record = client.get(f"/api/tasks/{tid}").json()
     assert record["description"] == "new text\n\n--- comment:\nalso noted"
-    assert record["metadata"]["priority"] == "high"
+    assert record["metadata"]["priority"] == "p1"
 
 
 def test_comment_retry_recovers_combined_edit_history_without_overwriting_newer_edit(client, monkeypatch):

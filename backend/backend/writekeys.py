@@ -87,7 +87,7 @@ def prune(root: Path, *, cutoff: float) -> None:
     if not parent.is_dir() or cleanup_boundary(parent) or contains_linux_mount(parent):
         return
     for folder in parent.iterdir():
-        if cleanup_boundary(folder) or not folder.is_dir() or folder.name == "now-create":
+        if cleanup_boundary(folder) or not folder.is_dir() or folder.name in ("now-create", "task_ops"):
             continue
         for path in folder.iterdir():
             match = re.fullmatch(r"([0-9a-f]{64})\.(json|lock|intent\.lock)", path.name)
