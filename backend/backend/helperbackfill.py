@@ -29,11 +29,13 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 from . import chatstore
 from .file_safety import acquire_flock, atomic_write_json
 from .hookshared import (
-    claude_entrypoint, claude_helper_kind, codex_helper_kind, codex_home, codex_session_meta, session_key,
+    antigravity_transcript_parent, claude_entrypoint, claude_helper_kind,
+    codex_helper_kind, codex_home, codex_session_meta, session_key,
 )
 from .sessions import parse_chat
 from .usagebackfill import _tool_of, find_transcript
@@ -41,7 +43,7 @@ from .usagebackfill import _tool_of, find_transcript
 log = logging.getLogger("sp.helperbackfill")
 
 MARKER = "helper_backfill"
-VERSION = 1
+VERSION = 2
 #: An answer with no recorded end is taken to run until the next prompt, or
 #: this long after its own (the last turn of a chat).
 OPEN_TURN = timedelta(minutes=30)
@@ -71,11 +73,38 @@ def _first_at(folder: Path) -> datetime | None:
     return turns[0].at if turns else None
 
 
+def _find_antigravity_transcript(meta: dict[str, Any], roots: tuple[Path, ...]) -> Path | None:
+    ref = str(meta.get("session_ref") or "").strip()
+    if not ref:
+        return None
+    try:
+        cid = str(UUID(ref))
+    except ValueError:
+        return None
+    for root in roots:
+        log_dir = root / "brain" / cid / ".system_generated" / "logs"
+        for name in ("transcript_full.jsonl", "transcript.jsonl"):
+            hit = log_dir / name
+            if hit.is_file():
+                return hit
+    return None
+
+
 def signal(meta: dict[str, Any], agent_id: str, claude_root: Path, codex_dir: Path,
-           project_path: str = "") -> tuple[str, str, str]:
-    """(result, helper kind, the parent thread a Codex subagent names) from
-    the chat's own log."""
+           project_path: str = "", antigravity_roots: tuple[Path, ...] | None = None) -> tuple[str, str, str]:
+    """(result, helper kind, the parent session a Codex or Antigravity subagent
+    names) from the chat's own log."""
     tool = _tool_of(meta, agent_id)
+    if tool == "antigravity":
+        roots = antigravity_roots if antigravity_roots is not None else (
+            Path.home() / ".gemini" / "antigravity-cli",
+            Path.home() / ".gemini" / "antigravity-ide",
+        )
+        log_path = _find_antigravity_transcript(meta, roots)
+        if log_path is None:
+            return "no log", "", ""
+        parent = antigravity_transcript_parent(log_path, str(meta.get("session_ref") or ""))
+        return ("helper", "antigravity-subagent", parent) if parent else ("not a helper", "", "")
     if tool not in ("claude-code", "codex"):
         return "no log", "", ""
     log_path = find_transcript(meta, tool, claude_root, codex_dir, project_path)
@@ -110,7 +139,8 @@ def _mark(folder: Path, value: dict[str, Any], helper: dict[str, Any], used: dic
     return True
 
 
-def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path | None = None) -> dict[str, int]:
+def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path | None = None,
+             antigravity_roots: tuple[Path, ...] | None = None) -> dict[str, int]:
     """Mark every old helper chat of every project. Answers {result: chats}
     of this run, and ``parent`` (how many got a parent)."""
     from .csvio import read_rows
@@ -140,10 +170,16 @@ def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path |
             if not isinstance(meta, dict):
                 continue
             kinds[folder] = bool(meta.get("helper"))
-            if meta.get("helper") or (isinstance(meta.get(MARKER), dict) and meta[MARKER].get("version") == VERSION):
+            marker_val = meta.get(MARKER)
+            done_ver = marker_val.get("version") if isinstance(marker_val, dict) else 0
+            needed = VERSION if _tool_of(meta, folder.name) == "antigravity" else 1
+            if meta.get("helper") or (isinstance(done_ver, int) and done_ver >= needed):
                 continue
             try:
-                result, kind, parent_thread = signal(meta, folder.name, claude_root, codex_dir, paths.get(code, ""))
+                result, kind, parent_thread = signal(
+                    meta, folder.name, claude_root, codex_dir, paths.get(code, ""),
+                    antigravity_roots=antigravity_roots,
+                )
             except Exception:  # noqa: BLE001 — one chat never stops the rest
                 log.exception("helper backfill: %s/%s not read", code, folder.name)
                 continue
@@ -163,13 +199,18 @@ def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path |
             helper: dict[str, Any] = {}
             if kind:
                 if parent_thread:
-                    parent, by = f"codex-{session_key('codex', parent_thread)}", "session"
+                    if kind == "antigravity-subagent":
+                        parent, by = f"ag-{parent_thread[:8]}", "session"
+                    else:
+                        parent, by = f"codex-{session_key('codex', parent_thread)}", "session"
                 else:
                     parent = _parent_by_time(folder, windows)
                     by = "time" if parent else ""
                 helper = {"helper": True, "helper_kind": kind, "helper_of": parent}
                 if by:
                     helper["helper_of_by"] = by
+                if meta.get("terminal"):
+                    helper["terminal"] = ""
             marker = {"at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "result": result, "version": VERSION}
             try:
                 if not _mark(folder, marker, helper, meta):

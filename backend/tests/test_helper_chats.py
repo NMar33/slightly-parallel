@@ -836,3 +836,60 @@ def test_profile_price_change_invalidates_the_cached_card(tmp_path):
             assert after.status_code == 200
             profile = after.json() if url.endswith("/profile") else after.json()["profiles"][0]
             assert profile["helpers"][0]["cost_usd"] == round(0.0017 * rate, 4)
+
+
+def test_helper_backfill_marks_antigravity_subagents_and_clears_terminal(tmp_path: Path) -> None:
+    from backend import helperbackfill
+
+    root = tmp_path / "data"
+    gemini_cli = tmp_path / "gemini-cli"
+    parent_cid = "1111aaaa-1111-4111-8111-111111111111"
+    sub_cid = "2222bbbb-2222-4222-8222-222222222222"
+
+    # Pre-existing chats previously stamped at version 1 ("no log").
+    _chat(root, "app", "ag-1111aaaa", "antigravity", parent_cid, [("2026-12-13T10:00:00", "hello")],
+          terminal="t12345678", helper_backfill={"at": "2026-12-13T10:01:00", "result": "no log", "version": 1})
+    _chat(root, "app", "ag-2222bbbb", "antigravity", sub_cid, [],
+          terminal="t12345678", helper_backfill={"at": "2026-12-13T10:02:00", "result": "no log", "version": 1})
+
+    p_log = gemini_cli / "brain" / parent_cid / ".system_generated/logs/transcript_full.jsonl"
+    p_log.parent.mkdir(parents=True)
+    p_log.write_text(json.dumps({
+        "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "<USER_REQUEST>hello</USER_REQUEST>",
+    }) + "\n", encoding="utf-8")
+
+    s_log = gemini_cli / "brain" / sub_cid / ".system_generated/logs/transcript_full.jsonl"
+    s_log.parent.mkdir(parents=True)
+    s_log.write_text(
+        json.dumps({"source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "sdk notice"}) + "\n"
+        + json.dumps({
+            "source": "SYSTEM", "type": "SYSTEM_MESSAGE",
+            "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-13T10:01:30Z sender={parent_cid} "
+                       "priority=MESSAGE_PRIORITY_HIGH content=check files\n</SYSTEM_MESSAGE>",
+        }) + "\n",
+        encoding="utf-8",
+    )
+
+    got = helperbackfill.backfill(
+        root, claude_root=tmp_path / "claude", codex_dir=tmp_path / "codex",
+        antigravity_roots=(gemini_cli,),
+    )
+    assert got == {"helper": 1, "not a helper": 1, "parent": 1}, got
+
+    pm = _meta(root, "app", "ag-1111aaaa")
+    assert "helper" not in pm and pm["terminal"] == "t12345678"
+    assert pm["helper_backfill"]["version"] == helperbackfill.VERSION
+
+    sm = _meta(root, "app", "ag-2222bbbb")
+    assert sm["helper"] is True
+    assert sm["helper_kind"] == "antigravity-subagent"
+    assert sm["helper_of"] == "ag-1111aaaa"
+    assert sm["helper_of_by"] == "session"
+    assert sm["terminal"] == ""
+    assert sm["helper_backfill"]["version"] == helperbackfill.VERSION
+
+    # Idempotent on second run.
+    assert helperbackfill.backfill(
+        root, claude_root=tmp_path / "claude", codex_dir=tmp_path / "codex",
+        antigravity_roots=(gemini_cli,),
+    ) == {}

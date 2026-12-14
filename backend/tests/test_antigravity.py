@@ -493,6 +493,407 @@ def test_antigravity_dst_transitions_keep_exact_utc_epochs(tmp_path, monkeypatch
     assert [(t["start"], t["end"]) for t in turns] == [(u_l, m_l) for _, _, u_l, m_l in stamps]
 
 
+def test_antigravity_subagent_is_helper_without_breadcrumb_or_terminal(tmp_path, monkeypatch):
+    """Antigravity subagents are recorded as helpers of their parent without
+    terminal ownership or process breadcrumbs, never run operator commands or
+    Stop continuations, and capture their dispatch prompt + answer."""
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("SP_TERMINAL", "t99990001")
+    capture_mod = adapter.sys.modules["capture"]
+    monkeypatch.setattr(capture_mod, "_git", lambda *a, **kw: "")
+
+    parent_cid = "1111aaaa-1111-4111-8111-111111111111"
+    sub_root_cid = "2222bbbb-2222-4222-8222-222222222222"
+    sub_parent_cid = "3333cccc-3333-4333-8333-333333333333"
+    sub_legacy_cid = "4444dddd-4444-4444-8444-444444444444"
+
+    def tx_path(cid: str) -> Path:
+        p = tmp_path / ".gemini/antigravity-cli/brain" / cid / ".system_generated/logs/transcript_full.jsonl"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
+
+    parent_tx = tx_path(parent_cid)
+    parent_base = {
+        "conversationId": parent_cid, "rootConversationId": parent_cid,
+        "transcriptPath": str(parent_tx), "cwd": str(tmp_path), "workspacePaths": [str(tmp_path)],
+    }
+    assert "ag-1111aaaa" in adapter.handle({**parent_base, "hookEventName": "SessionStart"}, tmp_path, "alpha")[
+        "injectSteps"][0]["systemMessage"]["systemMessage"]
+    parent_meta = json.loads((tmp_path / "projects/alpha/chats/ag-1111aaaa/meta.json").read_text(encoding="utf-8"))
+    assert parent_meta.get("terminal") == "t99990001"
+    assert not parent_meta.get("helper")
+
+    # Stale pre-fix breadcrumb + root folder crumb + terminal for sub_root_cid must be cleaned up on hook run.
+    digest = adapter.shared.folder_digest(str(tmp_path))
+    stale_crumb = tmp_path / ".sessions" / digest / f"{sub_root_cid}.json"
+    stale_crumb.write_text(json.dumps({"agent_id": "ag-2222bbbb", "pids": [999, 888]}), encoding="utf-8")
+    root_crumb = tmp_path / ".sessions" / f"{digest}.json"
+    root_crumb.write_text(json.dumps({
+        "agent_id": "ag-2222bbbb", "project": "alpha", "session_id": sub_root_cid, "cwd": str(tmp_path), "at": 9999999999.0,
+    }), encoding="utf-8")
+    sub_root_dir = tmp_path / "projects/alpha/chats/ag-2222bbbb"
+    sub_root_dir.mkdir(parents=True, exist_ok=True)
+    (sub_root_dir / "meta.json").write_text(json.dumps({
+        "tool": "antigravity", "session_ref": sub_root_cid, "terminal": "t99990001",
+    }), encoding="utf-8")
+
+    # 1) Subagent identified via rootConversationId != conversationId.
+    sub_root_tx = tx_path(sub_root_cid)
+    sub_root_base = {
+        "conversationId": sub_root_cid, "rootConversationId": parent_cid,
+        "transcriptPath": str(sub_root_tx), "cwd": str(tmp_path), "workspacePaths": [str(tmp_path)],
+    }
+    ss = adapter.handle({**sub_root_base, "hookEventName": "SessionStart"}, tmp_path, "alpha")
+    assert "ag-2222bbbb (helper of ag-1111aaaa)" in ss["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert not stale_crumb.exists()
+    # Operator command in PreInvocation must not fire for a helper.
+    assert adapter.handle({**sub_root_base, "hookEventName": "PreInvocation", "invocationNum": 0,
+                           "lastUserInput": "#now do not fire"}, tmp_path, "alpha") == {}
+
+    # Write subagent transcript (SDK notice + parent dispatch + model reply).
+    dispatch = (
+        "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+        f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-14T01:20:52Z sender={parent_cid} "
+        "priority=MESSAGE_PRIORITY_HIGH content=Inspect #now helper behavior\n</SYSTEM_MESSAGE>"
+    )
+    sub_root_tx.write_bytes(b"".join((json.dumps(r) + "\n").encode() for r in [
+        {"source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "sdk notice", "status": "DONE"},
+        {"source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": dispatch, "status": "DONE"},
+        {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "Subagent report", "status": "DONE"},
+    ]))
+    monkeypatch.setattr(adapter.msgs, "stop_notice", lambda *a, **kw: "should not continue helper")
+    assert adapter.handle({**sub_root_base, "hookEventName": "Stop", "fullyIdle": True}, tmp_path, "alpha") == {}
+
+    sub_meta = json.loads((sub_root_dir / "meta.json").read_text(encoding="utf-8"))
+    assert sub_meta["helper"] is True
+    assert sub_meta["helper_kind"] == "antigravity-subagent"
+    assert sub_meta["helper_of"] == "ag-1111aaaa"
+    assert sub_meta["helper_of_by"] == "session"
+    assert sub_meta.get("terminal", "") == ""
+    chat_md = (sub_root_dir / "chat.md").read_text(encoding="utf-8")
+    assert "**User**: Inspect #now helper behavior" in chat_md
+    assert "**Agent**: Subagent report" in chat_md
+
+    # 2) Nested subagent with explicit parentConversationId wins over rootConversationId.
+    sub_parent_tx = tx_path(sub_parent_cid)
+    adapter.handle({
+        "conversationId": sub_parent_cid, "parentConversationId": sub_root_cid,
+        "rootConversationId": parent_cid, "transcriptPath": str(sub_parent_tx),
+        "cwd": str(tmp_path), "workspacePaths": [str(tmp_path)], "hookEventName": "SessionStart",
+    }, tmp_path, "alpha")
+    nested_meta = json.loads((tmp_path / "projects/alpha/chats/ag-3333cccc/meta.json").read_text(encoding="utf-8"))
+    assert nested_meta["helper"] is True and nested_meta["helper_of"] == "ag-2222bbbb"
+
+    # 3) Legacy event omitting root/parentConversationId falls back to transcript dispatch message.
+    sub_legacy_tx = tx_path(sub_legacy_cid)
+    sub_legacy_tx.write_bytes((json.dumps({
+        "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": dispatch, "status": "DONE",
+    }) + "\n").encode())
+    adapter.handle({
+        "conversationId": sub_legacy_cid, "transcriptPath": str(sub_legacy_tx),
+        "cwd": str(tmp_path), "workspacePaths": [str(tmp_path)],
+        "hookEventName": "PreInvocation", "invocationNum": 0,
+    }, tmp_path, "alpha")
+    legacy_meta = json.loads((tmp_path / "projects/alpha/chats/ag-4444dddd/meta.json").read_text(encoding="utf-8"))
+    assert legacy_meta["helper"] is True and legacy_meta["helper_of"] == "ag-1111aaaa"
+
+    # Background task notification (`sender=<uuid>/task-42`) is never mistaken for a subagent parent.
+    task_notif = (
+        f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-14T01:20:52Z sender={parent_cid}/task-42 "
+        "priority=MESSAGE_PRIORITY_HIGH content=Task finished\n</SYSTEM_MESSAGE>"
+    )
+    assert adapter.shared.antigravity_subagent_message(task_notif) == ("", "")
+
+    # Only the parent has a breadcrumb; folder crumb still names the parent.
+    per_session = sorted(p.name for p in (tmp_path / ".sessions" / digest).glob("*.json"))
+    assert per_session == [f"{parent_cid}.json"]
+    folder_crumb = json.loads((tmp_path / ".sessions" / f"{digest}.json").read_text(encoding="utf-8"))
+    assert folder_crumb["agent_id"] == "ag-1111aaaa"
+
+
+def test_antigravity_subagents_do_not_break_parent_mcp_or_delivery_and_are_identified_on_mcp(tmp_path, monkeypatch):
+    """Parent + 3 subagents sharing one agy PID: parent keeps MCP and terminal
+    delivery (both with _meta and fallback PID lookup, even with legacy subagent
+    breadcrumbs on disk); subagents calling MCP are identified as helpers."""
+    from fastapi.testclient import TestClient
+    from backend import hookshared, mcp, msgdeliver
+    from backend import server as _server
+    from backend.routers import schema_api
+    from backend.server import create_app
+
+    monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: True)
+    monkeypatch.setattr(schema_api, "process_started", lambda _pid: 100.0)
+    monkeypatch.setattr(msgdeliver, "process_started", lambda _pid: 100.0)
+    monkeypatch.setattr(msgdeliver, "_pane_is_agent_process", lambda _pid: False)
+
+    root = tmp_path / "data"
+    work = tmp_path / "repo"
+    (root / "projects/alpha").mkdir(parents=True)
+    work.mkdir()
+
+    parent_cid = "1111aaaa-1111-4111-8111-111111111111"
+    sub_cids = [
+        "2222bbbb-2222-4222-8222-222222222222",
+        "3333cccc-3333-4333-8333-333333333333",
+        "4444dddd-4444-4444-8444-444444444444",
+    ]
+    parent_id = "ag-1111aaaa"
+    sub_ids = [f"ag-{c[:8]}" for c in sub_cids]
+    sender_id = "cc-eeee5555"
+
+    def write_meta(aid: str, **extra):
+        d = root / "projects/alpha/chats" / aid
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "meta.json").write_text(json.dumps({
+            "agent_id": aid, "project": "alpha", "tool": "antigravity",
+            "last_active": "2026-12-14T12:00:00", **extra,
+        }), encoding="utf-8")
+
+    write_meta(parent_id, session_ref=parent_cid, terminal="t12345678")
+    for aid, cid in zip(sub_ids, sub_cids):
+        write_meta(aid, session_ref=cid, helper=True, helper_kind="antigravity-subagent",
+                   helper_of=parent_id, helper_of_by="session")
+    write_meta(sender_id, tool="claude-code", session_ref="eeee5555-0000-4000-8000-000000000000")
+
+    # Parent breadcrumb under pane shell 55500 -> agy process 55555.
+    digest = hookshared.folder_digest(str(work))
+    sess_dir = root / ".sessions" / digest
+    sess_dir.mkdir(parents=True)
+    (sess_dir / f"{parent_cid}.json").write_text(json.dumps({
+        "agent_id": parent_id, "project": "alpha", "session_id": parent_cid,
+        "cwd": str(work), "at": 200.0, "pids": [55601, 55555, 55500],
+    }), encoding="utf-8")
+
+    class _Api(mcp.Api):
+        def __init__(self, c: TestClient) -> None:
+            super().__init__("http://testserver")
+            self.c = c
+
+        def _call(self, method: str, path: str, body: dict | None = None):
+            r = self.c.request(method, path, json=body, headers={mcp.VIA_HEADER: mcp.VIA_VALUE})
+            if r.status_code >= 400:
+                raise mcp.ApiError(f"{r.status_code}: {r.json().get('detail', '')}")
+            return r.json()
+
+    def ag_meta(cid: str, parent: str = "") -> dict:
+        m = {
+            "antigravity.google/conversation_id": cid,
+            "antigravity.google/root_conversation_id": parent or cid,
+        }
+        if parent:
+            m["antigravity.google/parent_conversation_id"] = parent
+        return m
+
+    with TestClient(create_app(data_root=root, watch=False, run_monitor=False)) as c:
+        # 1) Clean state: parent and subagent both identify accurately via /api/whoami and MCP.
+        who_parent = c.get("/api/whoami", params={
+            "cwd": str(work), "tool": "antigravity", "pids": "55555,55500", "conversation": parent_cid,
+        }).json()
+        assert (who_parent["agent_id"], who_parent["identity_source"]) == (parent_id, "conversation")
+        assert not who_parent.get("helper")
+
+        who_parent_pid = c.get("/api/whoami", params={
+            "cwd": str(work), "tool": "antigravity", "pids": "55555,55500",
+        }).json()
+        assert (who_parent_pid["agent_id"], who_parent_pid["identity_source"]) == (parent_id, "process")
+
+        who_sub = c.get("/api/whoami", params={
+            "cwd": str(work), "tool": "antigravity", "pids": "55555,55500", "conversation": sub_cids[0],
+        }).json()
+        assert who_sub["agent_id"] == sub_ids[0]
+        assert who_sub["identity_source"] == "conversation"
+        assert who_sub["helper"] is True
+        assert who_sub["helper_kind"] == "antigravity-subagent"
+        assert who_sub["helper_of"] == parent_id
+
+        # Uncaptured conversation returns 404 (never falls back to parent).
+        missing = c.get("/api/whoami", params={
+            "cwd": str(work), "tool": "antigravity", "pids": "55555,55500",
+            "conversation": "9999ffff-9999-4999-8999-999999999999",
+        })
+        assert missing.status_code == 404
+
+        # One shared MCP server process serves both parent and subagent without mixing identities.
+        monkeypatch.setenv("SP_MCP_TOOL", "antigravity")
+        monkeypatch.setattr(mcp, "ancestors", lambda: [55555, 55500])
+        tr = mcp.Translator(_Api(c), cwd=str(work))
+        mcp.handle(tr, {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {
+            "protocolVersion": "2025-06-18", "clientInfo": {"name": "antigravity-client", "version": "v1.0.0"},
+        }})
+
+        def call(name: str, args: dict, meta: dict | None):
+            params: dict = {"name": name, "arguments": args}
+            if meta is not None:
+                params["_meta"] = meta
+            resp = mcp.handle(tr, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params})
+            assert resp is not None
+            text = resp["result"]["content"][0]["text"]
+            return resp["result"]["isError"], (text if resp["result"]["isError"] else json.loads(text))
+
+        # Send messages to parent and subagent; each reads only its own inbox and sends as itself.
+        for to, text in ((parent_id, "for parent"), (sub_ids[0], "for subagent")):
+            r = c.post("/api/messages", json={"to": to, "text": text, "agent_id": sender_id},
+                       headers={mcp.VIA_HEADER: mcp.VIA_VALUE})
+            assert r.status_code == 201, r.text
+
+        err, sent_sub = call("message", {"to": sender_id, "text": "from sub"}, ag_meta(sub_cids[0], parent_cid))
+        assert not err and sent_sub["message"]["from_agent"] == sub_ids[0]
+        err, inbox_sub = call("messages", {}, ag_meta(sub_cids[0], parent_cid))
+        assert not err and [m["text"] for m in inbox_sub["unread"]] == ["for subagent"]
+
+        err, sent_par = call("message", {"to": sender_id, "text": "from parent"}, ag_meta(parent_cid))
+        assert not err and sent_par["message"]["from_agent"] == parent_id
+        err, inbox_par = call("messages", {}, ag_meta(parent_cid))
+        assert not err and [m["text"] for m in inbox_par["unread"]] == ["for parent"]
+
+        # Conversation metadata does not leak to the next non-call request.
+        assert tr.ag_conversation == parent_cid
+        mcp.handle(tr, {"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}})
+        assert tr.ag_conversation == ""
+
+        # Terminal delivery safety check passes for parent.
+        assert msgdeliver.occupant_why(root, parent_id, 55500) == ""
+
+        # 2) Defense-in-depth: even if legacy subagent breadcrumbs exist on disk
+        # with newer timestamps and the same agy PID, parent MCP and delivery stay green.
+        for idx, (aid, cid) in enumerate(zip(sub_ids, sub_cids), 1):
+            (sess_dir / f"{cid}.json").write_text(json.dumps({
+                "agent_id": aid, "project": "alpha", "session_id": cid,
+                "cwd": str(work), "at": 210.0 + idx, "pids": [55610 + idx, 55555, 55500],
+            }), encoding="utf-8")
+
+        who_still_parent = c.get("/api/whoami", params={
+            "cwd": str(work), "tool": "antigravity", "pids": "55555,55500",
+        }).json()
+        assert (who_still_parent["agent_id"], who_still_parent["identity_source"]) == (parent_id, "process")
+        assert msgdeliver.occupant_why(root, parent_id, 55500) == ""
+
+        # 3) A genuine newer non-helper chat sharing the same agy PID still fails closed.
+        rival_cid = "8888eeee-8888-4888-8888-888888888888"
+        rival_id = "ag-8888eeee"
+        write_meta(rival_id, session_ref=rival_cid)
+        (sess_dir / f"{rival_cid}.json").write_text(json.dumps({
+            "agent_id": rival_id, "project": "alpha", "session_id": rival_cid,
+            "cwd": str(work), "at": 250.0, "pids": [55699, 55555, 55500],
+        }), encoding="utf-8")
+        assert c.get("/api/whoami", params={
+            "cwd": str(work), "tool": "antigravity", "pids": "55555,55500",
+        }).status_code == 409
+        assert "a newer chat (ag-8888eeee)" in msgdeliver.occupant_why(root, parent_id, 55500)
+
+
+def test_antigravity_conversation_meta_validation():
+    from backend import mcp
+
+    cid = "1111aaaa-1111-4111-8111-111111111111"
+    assert mcp.antigravity_conversation({"_meta": {"antigravity.google/conversation_id": cid.upper()}}) == cid
+    for bad in ({}, {"_meta": "x"}, {"_meta": {"antigravity.google/conversation_id": "../../etc"}},
+                {"_meta": {"antigravity.google/conversation_id": 42}}):
+        assert mcp.antigravity_conversation(bad) == ""
+
+
+def test_antigravity_conversation_checkup_freshest_project_and_non_tool_fallback(tmp_path, monkeypatch):
+    """Regression tests for R1 findings: (1) checkup treats identity_source='conversation'
+    as SURE; (2) _crumb_by_antigravity_conversation selects the freshest project/breadcrumb
+    rather than the first alphabetical folder; (3) whoami without tool=antigravity skips
+    ag-* helpers in both process and folder fallbacks (tk_63b5b3df)."""
+    import os
+    import time
+    from fastapi.testclient import TestClient
+    from backend import checkup, hookshared, mcp
+    from backend.routers import schema_api
+    from backend.server import create_app
+
+    monkeypatch.setattr(schema_api, "process_started", lambda _pid: 100.0)
+
+    root = tmp_path / "data"
+    work_alpha = tmp_path / "alpha_repo"
+    work_zeta = tmp_path / "zeta_repo"
+    for p in (root / "projects/alpha", root / "projects/zeta", work_alpha, work_zeta):
+        p.mkdir(parents=True, exist_ok=True)
+
+    cid = "1111aaaa-1111-4111-8111-111111111111"
+    agent = "ag-1111aaaa"
+    sub_cid = "2222bbbb-2222-4222-8222-222222222222"
+    sub_agent = "ag-2222bbbb"
+    now = time.time()
+
+    # Same conversation recorded earlier in alpha (t-7200) and later in zeta (t-5) + fresh crumb.
+    d_alpha = root / "projects/alpha/chats" / agent
+    d_alpha.mkdir(parents=True)
+    m_alpha = d_alpha / "meta.json"
+    m_alpha.write_text(json.dumps({
+        "agent_id": agent, "project": "alpha", "tool": "antigravity", "session_ref": cid,
+    }), encoding="utf-8")
+    os.utime(m_alpha, (now - 7200, now - 7200))
+
+    d_zeta = root / "projects/zeta/chats" / agent
+    d_zeta.mkdir(parents=True)
+    m_zeta = d_zeta / "meta.json"
+    m_zeta.write_text(json.dumps({
+        "agent_id": agent, "project": "zeta", "tool": "antigravity", "session_ref": cid,
+    }), encoding="utf-8")
+    from datetime import datetime
+    turn_iso = datetime.fromtimestamp(now).strftime("%Y-%m-%dT%H:%M:%S")
+    (d_zeta / "chat.md").write_text(
+        f"## Turn 1 · {turn_iso}\n**User**: hi\n**Agent**: hello\n", encoding="utf-8"
+    )
+    os.utime(m_zeta, (now - 3600, now - 3600))
+
+    digest_zeta = hookshared.folder_digest(str(work_zeta))
+    sess_zeta = root / ".sessions" / digest_zeta
+    sess_zeta.mkdir(parents=True)
+    (sess_zeta / f"{cid}.json").write_text(json.dumps({
+        "agent_id": agent, "project": "zeta", "session_id": cid,
+        "cwd": str(work_zeta), "at": now, "pids": [55601, 55555, 55500],
+    }), encoding="utf-8")
+
+    # Stale ag-* helper in alpha with both per-session and root folder breadcrumbs.
+    d_sub = root / "projects/alpha/chats" / sub_agent
+    d_sub.mkdir(parents=True)
+    (d_sub / "meta.json").write_text(json.dumps({
+        "agent_id": sub_agent, "project": "alpha", "tool": "antigravity", "session_ref": sub_cid,
+        "helper": True, "helper_kind": "antigravity-subagent", "helper_of": agent,
+    }), encoding="utf-8")
+    digest_alpha = hookshared.folder_digest(str(work_alpha))
+    sess_alpha = root / ".sessions" / digest_alpha
+    sess_alpha.mkdir(parents=True)
+    (sess_alpha / f"{sub_cid}.json").write_text(json.dumps({
+        "agent_id": sub_agent, "project": "alpha", "session_id": sub_cid,
+        "cwd": str(work_alpha), "at": now, "pids": [55602, 55555, 55500],
+    }), encoding="utf-8")
+    (root / ".sessions" / f"{digest_alpha}.json").write_text(json.dumps({
+        "agent_id": sub_agent, "project": "alpha", "session_id": sub_cid,
+        "cwd": str(work_alpha), "at": now,
+    }), encoding="utf-8")
+
+    with TestClient(create_app(data_root=root, watch=False, run_monitor=False)) as c:
+        # (2) Freshest project + fresh breadcrumb timestamp wins over alphabetical alpha / old meta mtime.
+        who = c.get("/api/whoami", params={
+            "cwd": str(work_zeta), "tool": "antigravity", "conversation": cid,
+        }).json()
+        assert who["agent_id"] == agent
+        assert who["project"] == "zeta"
+        assert who["age_min"] == 0
+        assert who["identity_source"] == "conversation"
+
+        # (1) checkup treats identity_source="conversation" as SURE for both chat and mcp findings.
+        report = checkup.run(c.app.state.store, cwd=str(work_zeta), agent_id=agent,
+                             identity="conversation", via_mcp=True, now=now)
+        by_id = {f["id"]: f for f in report["findings"]}
+        assert "chat:identity_guessed" not in by_id
+        assert by_id["chat"]["status"] == "ok" and by_id["chat"]["title"] == "This chat is recorded"
+        assert by_id["mcp"]["status"] == "ok" and by_id["mcp"]["title"] == "MCP answers from this chat"
+        assert mcp.antigravity_conversation({"_meta": {"antigravity.google/conversation_id": cid}}) == cid
+
+        # (3) Without tool=antigravity, ag-* helper is skipped in both PID and folder fallback.
+        r_no_tool = c.get("/api/whoami", params={"cwd": str(work_alpha), "pids": "55555,55500"})
+        assert r_no_tool.status_code == 200
+        assert r_no_tool.json()["agent_id"] == agent  # found via everywhere PID match, never sub_agent
+        r_folder_only = c.get("/api/whoami", params={"cwd": str(work_alpha)})
+        assert r_folder_only.status_code == 404  # never returns sub_agent from root folder crumb
+
+
 def test_agy_now_midturn_writes_card_and_stop_commits_without_duplicate(tmp_path, monkeypatch):
     """Live agy 1.5.27 PreInvocation/BeforeAgent payload: #now and #now-todo create
     their board cards mid-turn before chat.md is written, chat.md matches on Stop,

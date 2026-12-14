@@ -2019,6 +2019,13 @@ class TurnCapture:
             if meta.get("moved_from") == terminal and "moved_from" not in updates:
                 updates["moved_from"] = ""
                 updates["moved_at"] = ""
+        elif is_helper and prev_terminal:
+            now_ts = now_ts or shared.now_dt().isoformat(timespec="microseconds")
+            updates["terminal"] = ""
+            updates["terminal_at"] = now_ts
+            if meta.get("moved_from") or meta.get("moved_at"):
+                updates["moved_from"] = ""
+                updates["moved_at"] = ""
         elif tool and not is_helper and not (tool == "codex" and shared.codex_daemon_above()):
             env_tid = os.environ.get("SP_TERMINAL", "").strip()
             is_pending_ping = bool(

@@ -51,7 +51,7 @@ def _row_time(row: dict) -> str | None:
 
 
 def capture_transcript(cap: TurnCapture, path: Path, conversation: str, continuation: bool, *,
-                       open_incomplete: bool = True) -> list[tuple[int, str]]:
+                       open_incomplete: bool = True, is_helper: bool = False) -> list[tuple[int, str]]:
     # Serialize the read as well as the turn writes. Two Stop processes can
     # otherwise both observe the same offset before either closes the turn.
     with shared.locked(cap.folder / "antigravity-transcript", cap._lock_timeout()) as held:
@@ -121,6 +121,23 @@ def capture_transcript(cap: TurnCapture, path: Path, conversation: str, continua
                     else:
                         prompt, prompt_at, answer, answer_at = text, at, "", None
                         unanswered = [(end_offset, text)]
+                elif is_helper and row.get("type") == "SYSTEM_MESSAGE" and row.get("source") == "SYSTEM":
+                    _sender, text = shared.antigravity_subagent_message(content)
+                    if text:
+                        at = _row_time(row)
+                        end_offset = stream.tell()
+                        if prompt:
+                            if answer or (saved_pending and prompt.rstrip() == saved_pending):
+                                finish(offset)
+                                prompt, prompt_at, answer, answer_at = text, at, "", None
+                                unanswered = [(end_offset, text)]
+                            else:
+                                prompt = f"{prompt}\n\n{text}"
+                                prompt_at = prompt_at or at
+                                unanswered.append((end_offset, text))
+                        else:
+                            prompt, prompt_at, answer, answer_at = text, at, "", None
+                            unanswered = [(end_offset, text)]
                 elif ((prompt or continuation) and row.get("type") == "PLANNER_RESPONSE" and row.get("source") == "MODEL"
                       and row.get("status") == "DONE" and not row.get("tool_calls") and isinstance(content, str)):
                     answer = content
@@ -140,6 +157,7 @@ def _prompt_hash(text: str) -> str:
 def _pre_turn_signals(
     cap: TurnCapture, prompt: str, root: Path, project: str, agent: str, *,
     unanswered: list[tuple[int, str]] | None = None, transcript_path: str = "",
+    is_helper: bool = False,
 ) -> dict:
     ident = None
     with cap._meta_lock():
@@ -151,6 +169,21 @@ def _pre_turn_signals(
             now = datetime.now()
             ident = {"agent_id": agent, "project": project, "date": f"{now:%y%m-%d}", "time": f"{now:%H:%M}"}
         turn_number = int(meta.get("message_count", 0)) + 1
+        helper = is_helper or bool(meta.get("helper"))
+        if helper:
+            if meta.pop("inflight_prompt", None) is not None:
+                changed = True
+            if meta.pop("unanswered_pos", None) is not None:
+                changed = True
+            if changed:
+                _atomic_write_json(cap.meta_path, meta)
+            return {
+                "turn_number": turn_number,
+                "identity": ident,
+                "commands": [],
+                "task_where": None,
+                "messages": [],
+            }
         tp = meta.get("transcript_pos") or {}
         base_pos = int(tp.get("pos") or 0) if isinstance(tp, dict) and tp.get("path") == transcript_path else 0
         saved_un = meta.get("unanswered_pos")
@@ -175,7 +208,7 @@ def _pre_turn_signals(
             # Repeat signal (e.g. retried PreInvocation(0) or BeforeAgent beside
             # PreInvocation(0)) for the same active turn key: reuse the preview
             # already computed for this turn without appending the prompt again.
-            operator_prompt = "" if meta.get("helper") else str(prev_inflight["text"])
+            operator_prompt = str(prev_inflight["text"])
         else:
             if unanswered:
                 last_end, last_text = unanswered[-1]
@@ -193,7 +226,7 @@ def _pre_turn_signals(
                 merged = prompt
                 if meta.pop("unanswered_pos", None) is not None:
                     changed = True
-            operator_prompt = "" if meta.get("helper") else _preview_operator_prompt(root, agent, merged, cap.folder)
+            operator_prompt = _preview_operator_prompt(root, agent, merged, cap.folder)
             if operator_prompt:
                 if not (
                     isinstance(prev_inflight, dict)
@@ -231,6 +264,66 @@ def _pre_turn_signals(
     }
 
 
+def _helper_signal(event: dict, conversation: str) -> tuple[str, str, str]:
+    kind, parent_conv = shared.antigravity_helper_kind(event, conversation)
+    if not kind and not event.get("parentConversationId") and not event.get("rootConversationId"):
+        if event.get("transcriptPath"):
+            try:
+                resolved = _transcript_path(event, conversation)
+            except ValueError:
+                resolved = None
+            if resolved is not None and resolved.is_file():
+                parent_conv = shared.antigravity_transcript_parent(resolved, conversation)
+                if parent_conv:
+                    kind = "antigravity-subagent"
+    if kind and parent_conv:
+        return kind, "ag-" + parent_conv[:8], "session"
+    return kind, "", ""
+
+
+def _drop_breadcrumb(root: Path, workspace: str, conversation: str) -> None:
+    if not workspace:
+        return
+    try:
+        sessions = root / ".sessions"
+        digest = shared.folder_digest(workspace)
+        mine = sessions / digest
+        crumb = mine / f"{conversation}.json"
+        if crumb.is_file():
+            crumb.unlink()
+        root_crumb = sessions / f"{digest}.json"
+        if root_crumb.is_file():
+            try:
+                got = json.loads(root_crumb.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                got = None
+            agent = "ag-" + conversation[:8]
+            if isinstance(got, dict) and (
+                str(got.get("session_id") or "").lower() == conversation.lower()
+                or str(got.get("agent_id") or "") == agent
+            ):
+                replacement: dict | None = None
+                if mine.is_dir():
+                    for other in mine.glob("*.json"):
+                        try:
+                            cand = json.loads(other.read_text(encoding="utf-8"))
+                        except (OSError, ValueError):
+                            continue
+                        cand_aid = str(cand.get("agent_id") or "")
+                        cand_proj = str(cand.get("project") or "")
+                        if (isinstance(cand, dict) and cand.get("helper") is not True
+                                and cand_aid != agent
+                                and not (cand_aid and cand_proj and TurnCapture(root, cand_proj, cand_aid).is_helper())
+                                and (replacement is None or float(cand.get("at") or 0) > float(replacement.get("at") or 0))):
+                            replacement = {k: v for k, v in cand.items() if k != "pids"}
+                if replacement is not None:
+                    _atomic_write_json(root_crumb, replacement)
+                else:
+                    root_crumb.unlink()
+    except OSError:
+        pass
+
+
 def _transcript_path(event: dict, conversation: str) -> Path:
     path = Path(event["transcriptPath"])
     gemini = Path.home() / ".gemini"
@@ -255,11 +348,18 @@ def handle(event: dict, root: Path, project: str) -> dict:
         return {}
     cwd = event.get("cwd") or ""
     workspace = max((p for p in event.get("workspacePaths") or [] if Path(cwd).is_relative_to(p)), key=len, default=cwd)
-    cap.note_origin("antigravity", conversation, cwd)
+    kind, parent, by = _helper_signal(event, conversation)
+    cap.note_origin("antigravity", conversation, cwd, helper_kind=kind, helper_of=parent, helper_of_by=by)
+    is_helper = bool(kind) or cap.is_helper()
+    if is_helper:
+        # Subagents run inside the parent's agy process: a breadcrumb would
+        # compete for parent PID ownership (MCP 409 and delivery unsafe).
+        _drop_breadcrumb(root, workspace, conversation)
     if name in ("SessionStart", "PreInvocation", "BeforeAgent"):
-        # agy --conversation starts a new process without repeating SessionStart.
-        importlib.import_module("claude-code-capture").write_breadcrumb(
-            str(root), project, conversation, workspace, tool="antigravity", agent_id=agent)
+        if not is_helper:
+            # agy --conversation starts a new process without repeating SessionStart.
+            importlib.import_module("claude-code-capture").write_breadcrumb(
+                str(root), project, conversation, workspace, tool="antigravity", agent_id=agent)
         if name in ("PreInvocation", "BeforeAgent"):
             unanswered: list[tuple[int, str]] = []
             resolved_str = ""
@@ -267,12 +367,14 @@ def handle(event: dict, root: Path, project: str) -> dict:
                 resolved = _transcript_path(event, conversation)
                 resolved_str = str(resolved)
                 if resolved.is_file():
-                    unanswered = capture_transcript(cap, resolved, conversation, False, open_incomplete=False)
+                    unanswered = capture_transcript(
+                        cap, resolved, conversation, False, open_incomplete=False, is_helper=is_helper,
+                    )
             raw_input = event.get("lastUserInput") if "lastUserInput" in event else event.get("prompt")
             prompt = _unwrap_prompt(str(raw_input or "")).encode("utf-8", "replace").decode("utf-8")
             signals = _pre_turn_signals(
                 cap, prompt, root, project, agent,
-                unanswered=unanswered, transcript_path=resolved_str,
+                unanswered=unanswered, transcript_path=resolved_str, is_helper=is_helper,
             )
             notice = format_signals(signals, "antigravity")
             if notice:
@@ -283,7 +385,12 @@ def handle(event: dict, root: Path, project: str) -> dict:
             if not meta.get("identity_told"):
                 meta["identity_told"] = True
                 _atomic_write_json(cap.meta_path, meta)
-        notice = f"[slightly-parallel] project {project} · your agent_id is {agent}"
+        if is_helper:
+            helper_of = parent or str(meta.get("helper_of") or "")
+            suffix = f" (helper of {helper_of})" if helper_of else " (helper)"
+            notice = f"[slightly-parallel] project {project} · your agent_id is {agent}{suffix}"
+        else:
+            notice = f"[slightly-parallel] project {project} · your agent_id is {agent}"
         return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
     if event.get("fullyIdle") is False:
         return {}
@@ -291,12 +398,13 @@ def handle(event: dict, root: Path, project: str) -> dict:
     unanswered = capture_transcript(
         cap, resolved, conversation, bool(event.get("continuationActive")),
         open_incomplete=event.get("terminationReason") == "USER_CANCELED",
+        is_helper=is_helper,
     )
     if not event.get("continuationActive"):
         with cap._meta_lock():
             meta = cap._load_meta()
             changed = meta.pop("inflight_prompt", None) is not None
-            if unanswered:
+            if unanswered and not is_helper:
                 new_un = {"path": str(resolved), "pos": unanswered[-1][0]}
                 if meta.get("unanswered_pos") != new_un:
                     meta["unanswered_pos"] = new_un
@@ -308,7 +416,7 @@ def handle(event: dict, root: Path, project: str) -> dict:
                 changed = True
             if changed:
                 _atomic_write_json(cap.meta_path, meta)
-        if not (msgs.stop_waiting(root, agent) and terminal_types(str(root), agent, cap.meta_path)):
+        if not is_helper and not (msgs.stop_waiting(root, agent) and terminal_types(str(root), agent, cap.meta_path)):
             notice = msgs.stop_notice(root, agent, folder=cap.folder)
             if notice:
                 return {"decision": "continue", "reason": notice}

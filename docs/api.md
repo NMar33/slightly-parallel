@@ -2465,10 +2465,18 @@ refusal text read the list from there.
 `GET /api/whoami?cwd=…` resolves the chat identity the capture hook
 breadcrumbs per working directory, so local tools stamp `agent_id` and
 `project` instead of asking the model to copy them. Answers: `agent_id`,
-`project`, `session_id`, `age_min`, and the chat's projects: `home` (where a
-write that names no project goes), `members`, `level` (task rights, 1–3).
+`project`, `session_id`, `age_min`, `identity_source`, and the chat's
+projects: `home` (where a write that names no project goes), `members`,
+`level` (task rights, 1–3); for a helper chat (such as a subagent), also
+`helper: true`, `helper_kind`, and `helper_of`.
 
-The Antigravity CLI / IDE adapter sends `tool=antigravity` and its process ancestry. A call without an identifiable chat in the configured workspace returns 409.
+The Antigravity CLI / IDE adapter sends `tool=antigravity`, its process
+ancestry (`pids`), and when present in MCP `_meta`, its `conversation`
+(`antigravity.google/conversation_id`). A named `conversation` resolves
+directly (including subagents recorded as helpers without breadcrumbs; an
+uncaptured conversation returns 404). Without `conversation`, Antigravity
+resolves by process breadcrumbs while ignoring helper chats, and returns
+409 when no single non-helper chat can be identified.
 
 Agents write in their member projects only (tk_d1d25a4d step 3). Every agent
 write, through the MCP or over HTTP with `agents.mcp_only` off, is checked at
