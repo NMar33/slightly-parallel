@@ -56,15 +56,14 @@ function SortMenu({
   )
 }
 
-export function ColumnActions({ label, mode, onSort, onAdd, inline = false }: {
+export function ColumnActions({ label, mode, onSort, onAdd }: {
   label: string
   mode: SortMode
   onSort: (mode: SortMode) => void
   onAdd: () => void
-  inline?: boolean
 }) {
   return (
-    <span className={`${inline ? '' : 'ml-auto '}inline-flex items-center gap-2`}>
+    <span className="ml-auto inline-flex items-center gap-2">
       <SortMenu mode={mode} onPick={onSort} />
       <button
         type="button"

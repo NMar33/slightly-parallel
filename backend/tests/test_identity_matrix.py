@@ -349,35 +349,6 @@ WALK: dict[str, Walk] = {
     ]}, ()),
     "task_due": (_task_due, (("changes", 0),)),
     "task_report": (lambda x, n: {"id": x.ids["task"], "summary": f"Done, step {n}."}, ()),
-    "task_agent_move": (lambda x, n: {"id": x.task(f"Agent move {n}"), "agent_status": "doing",
-                                      "agent_substage": "working", "reason": f"work {n}"}, ()),
-    "task_takeover": (lambda x, n: {"id": x.task(f"Takeover {n}"), "expected_seq": 0,
-                                    "reason": f"takeover {n}"}, ()),
-    "task_assess": (lambda x, n: {"id": x.task(f"Assess {n}"), "complexity": "simple",
-                                  "comment": f"assess {n}"}, ()),
-    "task_entry_write": (
-        lambda x, n: {
-            "id": x.task(f"Entry {n}"),
-            "entry_class": "decision",
-            "kind": "question",
-            "headline": f"Question {n}",
-            "choices": [{"prompt": f"Pick {n}", "options": ["A", "B"]}],
-            "evidence": [{"label": "File", "value": "x.py", "kind": "file"}],
-        },
-        (("choices", 0), ("evidence", 0)),
-    ),
-    "control_center_batch": (
-        lambda x, n: (
-            lambda tid: {
-                "stage": "to_launch",
-                "human_attention": "may_need",
-                "title": f"Batch {n}",
-                "task_ids": [tid],
-                "sections": [{"task_id": tid, "slice_md": f"Slice {n}"}],
-            }
-        )(x.task(f"Batch task {n}")),
-        (("sections", 0),),
-    ),
     "task_evidence": (lambda x, n: {"id": x.ids["task"], "items": [{"kind": "text", "title": f"t{n}", "body": "b"}]},
                       (("items", 0),)),
     "task_story": (_story, (("images", 0),)),

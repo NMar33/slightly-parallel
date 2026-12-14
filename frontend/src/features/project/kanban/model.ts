@@ -11,12 +11,10 @@ import { type Turn, turnRef } from '../../tasks/turns'
 import type { MentionAgent } from '../mentions'
 import { currentLang, t } from '../../../i18n/scope/project'
 import caseFoldExceptions from './laneCaseFold.json'
-import { queuePriorityRank, type FourDTaskEnrichment } from './fourD'
-export * from './fourD'
 
 export type KanbanView = 'classic' | 'workflow' | 'lanes'
 
-export type TaskRow = FourDTaskEnrichment & {
+export type TaskRow = {
   id: string
   project?: string
   agent_id?: string
@@ -587,11 +585,11 @@ export interface KanbanBoard {
 export type SortMode = 'manual' | 'oldest' | 'priority' | 'impact' | 'quickwins' | 'newest'
 export const SORT_MODES: Array<[SortMode, string]> = [
   ['manual', t('manual (your order)')],
-  ['priority', t('priority P1→P3')],
   ['oldest', t('oldest first')],
-  ['newest', t('newest first')],
+  ['priority', 'priority'],
   ['impact', 'impact'],
   ['quickwins', t('quick wins')],
+  ['newest', t('newest first')],
 ]
 
 const _LEVEL: Record<string, number> = { high: 0, med: 1, low: 2 }
@@ -608,7 +606,7 @@ export function sortTasks(items: TaskRow[], mode: SortMode, since?: Record<strin
   const cmp: Record<Exclude<SortMode, 'manual'>, (a: TaskRow, b: TaskRow) => number> = {
     oldest: (a, b) => sinceOf(a).localeCompare(sinceOf(b)),
     newest: (a, b) => createdOf(b).localeCompare(createdOf(a)),
-    priority: (a, b) => queuePriorityRank(a) - queuePriorityRank(b),
+    priority: (a, b) => level(a.priority) - level(b.priority),
     impact: (a, b) => level(a.impact) - level(b.impact),
     quickwins: (a, b) =>
       (isQuickWin(a.impact, a.effort) ? 0 : 1) - (isQuickWin(b.impact, b.effort) ? 0 : 1) ||

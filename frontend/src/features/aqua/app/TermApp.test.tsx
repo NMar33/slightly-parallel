@@ -5,10 +5,8 @@ import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type { WaitingMessage } from '../../../lib/waitingMessages'
-import type { Feed } from '../../notes/page/data'
+import type { Feed, WireNote } from '../../notes/page/data'
 import type { EvidenceItem, WorkFile } from '../../project/kanban/evidenceItems'
-import type { ControlCenterSnapshot } from '../../handover/contract'
-import { snapshot } from '../../handover/testing/fixtures'
 import type { AquaSession, Group } from './model'
 
 // The live terminal is xterm on a socket: here a stub that says which terminal it is and types on request.
@@ -43,6 +41,19 @@ const row = (p: Partial<AquaSession>): AquaSession => ({
   created: `2026-11-16T10:${String(n).padStart(2, '0')}`, backend: 'tmux', state: 'working', program: 'claude', last_output: 0, ...p,
 })
 
+function noteOf(fields: Partial<WireNote>): WireNote {
+  return {
+    id: 'nt_abc01234', project: 'harbor', kind: 'report', task: 'tk_1234abcd', title: 'Report',
+    entrypoint: '', chat: 'cc-reporter', agent_id: 'cc-reporter',
+    created: '2026-11-16T10:00:00', updated: '2026-11-16T10:00:00', versions: 1, archived_at: '',
+    replaces: [], replaced_by: '', words: 10, body: '', images: [], ...fields,
+  }
+}
+
+function feedOf(note: WireNote, entities: Feed['entities'] = {}): Feed {
+  return { notes: [note], comments: [], marks: { ticks: {}, answers: {}, copied: {} }, entities, projects: ['harbor'] }
+}
+
 interface World {
   enabled?: boolean
   readSessions?: () => Promise<Response>
@@ -63,8 +74,6 @@ interface World {
   changeSleep?: (id: string, sleep: boolean) => Promise<Response>
   sendMessage?: (body: { request_id?: string }) => Promise<Response>
   noteFeed?: Feed
-  /** GET /api/control-center: an empty desk unless given. */
-  controlCenter?: ControlCenterSnapshot
   evidence?: { evidence: EvidenceItem[]; work: { commit_list: Array<{ sha: string; subject: string }>; files?: WorkFile[] } }
   pingStatuses?: Record<string, unknown>
   waitingMessages?: WaitingMessage[]
@@ -146,7 +155,6 @@ beforeEach(() => {
     if (path === '/api/tasks?review_queue=yes') {
       return answer({ tasks: world.reviewTasks ?? [], total: world.reviewTasks?.length ?? 0 })
     }
-    if (path.startsWith('/api/control-center')) return answer(world.controlCenter ?? { cards: [], batches: [], counts: {} })
     if (path.startsWith('/api/notes/feed')) return answer(world.noteFeed ?? { notes: [], comments: [], marks: { ticks: {}, answers: {}, copied: {} }, entities: {}, projects: [] })
     if (path.match(/^\/api\/tasks\/tk_[0-9a-f]{8}\/evidence$/)) {
       return answer(world.evidence ?? { evidence: [], work: { commit_list: [] } })
@@ -270,37 +278,145 @@ describe('SP Aqua at /term', () => {
     expect(within(screen.getByRole('tab', { name: /another tab/ })).queryByLabelText(/Ping waiting/)).toBeNull()
   })
 
-  it('opens Handovers as a third space, the Control Center 3 × 3, without losing the terminal', async () => {
+  it('opens Handovers as a third space and reads a legacy report without losing the terminal', async () => {
     const shell = row({})
-    world = { sessions: [shell], controlCenter: snapshot() }
+    world = { sessions: [shell], reviewTasks: [
+      { id: 'tk_1234abcd', title: 'Pending result', project: 'harbor', status: 'doing',
+        agent_done_by: 'cc-reporter', agent_done_note: 'Older summary <plain text>' },
+      { id: 'tk_5678abcd', title: 'Second result', project: 'harbor', status: 'review',
+        agent_done_by: 'cc-other', agent_done_note: 'Second summary' },
+    ] }
     page()
     await screen.findByTestId('screen')
     fireEvent.click(screen.getByRole('button', { name: 'Handovers' }))
-    expect(await screen.findByText('Сохранять черновик заметки каждые 30 секунд?')).toBeVisible()
-    expect(screen.getAllByRole('columnheader').map((h) => h.textContent)).toEqual(['To launch3', 'Doing2', 'To accept4'])
+    expect(await screen.findByText('Older summary <plain text>')).toBeVisible()
     expect(screen.getByTestId('screen')).not.toBeVisible()
-    const card = document.querySelector<HTMLElement>('[data-card="tk_0000a005"]')!
-    fireEvent.click(within(card).getByRole('button', { name: 'Answer & Resume' }))
-    await waitFor(() => expect(posts).toContainEqual(['/api/tasks/tk_0000a005/verdict', expect.objectContaining({
-      action: 'answer_and_resume', expected_submission_id: 'sub_0000a005',
-      choice_answers: [{ question_id: 'q_v1', selected_indices: [0] }, { question_id: 'q_v2', selected_indices: [0] }],
-    })]))
+    fireEvent.keyDown(window, { key: 'j' })
+    expect(await screen.findByText('Second summary')).toBeVisible()
+    fireEvent.keyDown(window, { key: 'q' })
+    fireEvent.change(screen.getByRole('textbox', { name: 'Question for the agent' }), { target: { value: 'Which run?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send question' }))
+    await waitFor(() => expect(posts).toContainEqual(['/api/messages', { to: 'cc-other', text: 'Which run?', request_id: expect.any(String) }]))
+    expect(posts.some(([path]) => path.endsWith('/accept'))).toBe(false)
+    fireEvent.keyDown(window, { key: 'a' })
+    await waitFor(() => expect(posts).toContainEqual(['/api/tasks/tk_5678abcd/accept', {
+      actor: 'operator', status: 'review', report: { by: 'cc-other', at: '', note: 'Second summary', note_id: '', version: '' },
+    }]))
     fireEvent.click(screen.getByRole('button', { name: 'Terminal' }))
     expect(screen.getByTestId('screen')).toBeVisible()
     expect(made[shell.id]).toBe(1)
   })
 
-  it('reads a summary note of the Control Center in a window over the terminal window', async () => {
-    world = { sessions: [row({})], controlCenter: snapshot() }
+  it('retries one saved Handover question after a lost response and reload', async () => {
+    const records = new Set<string>()
+    const attempts: Array<string | undefined> = []
+    let lose!: () => void
+    world = { sessions: [], reviewTasks: [
+      { id: 'tk_1234abcd', title: 'Retry', project: 'harbor', status: 'review', agent_done_by: 'cc-other', agent_done_note: 'Report' },
+    ], sendMessage: ({ request_id }) => {
+      attempts.push(request_id)
+      records.add(request_id ?? String(attempts.length))
+      if (attempts.length === 1) return new Promise((_, reject) => { lose = () => reject(new TypeError('lost response')) })
+      return answer({ message: { id: 'msg_saved' }, waiting: 'awaiting delivery' })
+    } }
+    async function open(reloaded = false) {
+      if (!reloaded) fireEvent.click(await screen.findByRole('button', { name: 'Handovers' }))
+      await screen.findByText('Report')
+      fireEvent.keyDown(window, { key: 'q' })
+      return screen.getByRole('textbox', { name: 'Question for the agent' })
+    }
+    const view = page()
+    const input = await open()
+    fireEvent.change(input, { target: { value: 'Which run?' } })
+    const form = input.closest('form')!
+    act(() => { fireEvent.submit(form); fireEvent.submit(form) })
+    expect(attempts).toHaveLength(1)
+    expect(attempts[0]).toEqual(expect.any(String))
+    await act(async () => lose())
+    view.unmount()
+    page()
+    const restored = await open(true)
+    expect(restored).toHaveValue('Which run?')
+    fireEvent.change(restored, { target: { value: 'Which run? ' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send question' }))
+    await waitFor(() => expect(screen.queryByRole('textbox', { name: 'Question for the agent' })).toBeNull())
+    expect(attempts[1]).toBe(attempts[0])
+    expect(records.size).toBe(1)
+    fireEvent.keyDown(window, { key: 'q' })
+    const fresh = screen.getByRole('textbox', { name: 'Question for the agent' })
+    expect(fresh).toHaveValue('')
+    fireEvent.change(fresh, { target: { value: 'Which run?' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send question' }))
+    await waitFor(() => expect(records.size).toBe(2))
+  })
+
+  it('renders the attached note and live proof, saves reading settings, and comments or returns from the keyboard', async () => {
+    const note = noteOf({ body: '# Pending result\n\n## What was done\n\nReader shipped.\n\n## Not promised\n\nBoard changes.\n\n## Evidence\n\nRun 123.\n\n## Questions\n\nReadable?' })
+    world = { sessions: [row({})], noteFeed: feedOf(note), reviewTasks: [
+      { id: note.task, title: 'Pending result', project: 'harbor', status: 'review',
+        agent_done_by: 'cc-reporter', agent_done_note: 'Old summary', handover_note_id: note.id },
+    ], evidence: {
+      evidence: [{ id: 'te_123', title: 'Desktop view', kind: 'image', body: '', agent_id: 'cc-reporter',
+        created_at: '2026-11-16T10:00:00', url: '/api/tasks/evidence/te_123/file' }],
+      work: { commit_list: [{ sha: 'cd12345', subject: 'Ship the reader' }],
+        files: [{ path: 'src/reader.tsx', lines_add: 12, lines_del: 1 }] },
+    } }
     page()
     await screen.findByTestId('screen')
     fireEvent.click(screen.getByRole('button', { name: 'Handovers' }))
-    fireEvent.click(await screen.findByRole('button', { name: 'Сдача каталога и шапки' }))
-    const note = screen.getByRole('dialog', { name: 'nt_801aa001' })
-    fireEvent.click(within(note.querySelector<HTMLElement>('[data-section="tk_0000a003"]')!).getByRole('button', { name: 'Accept → Done' }))
-    await waitFor(() => expect(posts).toContainEqual(['/api/tasks/tk_0000a003/verdict', expect.objectContaining({ action: 'accept_to_done' })]))
-    fireEvent.keyDown(document, { key: 'Escape' })
-    expect(screen.queryByRole('dialog', { name: 'nt_801aa001' })).toBeNull()
+    expect(await screen.findByText('Reader shipped.')).toBeVisible()
+    expect(screen.getByText('Board changes.')).toBeVisible()
+    expect(screen.getByText('Readable?')).toBeVisible()
+    expect(await screen.findByText('cd12345')).toBeVisible()
+    expect(screen.getByText('src/reader.tsx')).toBeVisible()
+    fireEvent.click(await screen.findByRole('button', { name: 'Open Desktop view large' }))
+    expect(within(screen.getByRole('dialog', { name: 'Desktop view' })).getByRole('img')).toHaveAttribute('src', '/api/tasks/evidence/te_123/file')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    fireEvent.change(screen.getByRole('combobox', { name: 'Text size' }), { target: { value: '22' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Terminal' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Handovers' }))
+    expect(screen.getByRole('combobox', { name: 'Text size' })).toHaveValue('22')
+
+    fireEvent.keyDown(window, { key: 'c' })
+    expect(screen.getByRole('textbox', { name: 'Comment' })).toBeVisible()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on: Evidence' }))
+    fireEvent.change(screen.getByRole('textbox', { name: 'Comment' }), { target: { value: 'Please attach the log.' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send comment' }))
+    await waitFor(() => expect(posts).toContainEqual(['/api/notes/' + note.id + '/comments',
+      expect.objectContaining({ text: 'Please attach the log.', section: 'Evidence', item: expect.stringContaining(note.id + ':s:') })]))
+    fireEvent.keyDown(window, { key: 'r' })
+    expect(screen.getByRole('dialog', { name: 'Send back' })).toBeVisible()
+  })
+
+  it('applies only the checked candidates from the closing section of the review note', async () => {
+    const note = noteOf({ kind: 'review', title: 'Board review', body:
+      '# Board review\n\n## Сделано — закрыть? (3)\n\n:::fold November\n- [ ] tk_1234abcd · first\n- [ ] tk_2345abcd · second\n- [ ] tk_3456abcd · done\n:::\n\n## Дубликаты\n\n- [ ] tk_4567abcd · duplicate' })
+    const review = { by: '', at: '', note: '', note_id: '', version: '' }
+    world = { sessions: [row({})], noteFeed: feedOf(note, {
+      tk_1234abcd: { title: 'First', project: 'harbor', status: 'review', review },
+      tk_2345abcd: { title: 'Second', project: 'harbor', status: 'todo', review },
+      tk_3456abcd: { title: 'Done', project: 'harbor', status: 'done', review },
+      tk_4567abcd: { title: 'Duplicate', project: 'harbor', status: 'doing', review },
+    }) }
+    page()
+    await screen.findByTestId('screen')
+    fireEvent.click(screen.getByRole('button', { name: 'Handovers' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Ready to close?' }))
+    const first = await screen.findByRole('checkbox', { name: /first/ })
+    const second = screen.getByRole('checkbox', { name: /second/ })
+    expect(screen.getAllByRole('checkbox')).toHaveLength(2)
+    expect(screen.getByRole('button', { name: 'Apply selected (0)' })).toBeDisabled()
+    fireEvent.click(first)
+    fireEvent.click(second)
+    expect(posts.some(([path]) => path.endsWith('/accept'))).toBe(false)
+    fireEvent.click(screen.getByRole('button', { name: 'Apply selected (2)' }))
+    expect(await screen.findByText('Accepted 2')).toBeVisible()
+    expect(posts.filter(([path]) => path.endsWith('/accept'))).toEqual([
+      ['/api/tasks/tk_1234abcd/accept', { status: 'review', actor: 'operator', report: review, batch: true }],
+      ['/api/tasks/tk_2345abcd/accept', { status: 'todo', actor: 'operator', report: review, batch: true }],
+    ])
+    expect(screen.getByRole('button', { name: 'Apply selected (0)' })).toBeDisabled()
   })
 
   it('keeps the first terminal when the second tab is clicked as soon as the first one appears', async () => {

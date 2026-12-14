@@ -681,13 +681,8 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
     check_roots(data_root, backup_root)
     if _chat_move_pending(data_root):
         raise BackupError("a chat move is unfinished; finish or abandon it before taking a backup")
-    from . import taskreview
-
     at = now or datetime.now()
     try:
-        if not whole:
-            with taskreview.acquire_task_domain_lock(data_root):
-                taskreview.resume_task_ops_root(data_root)
         backup_root.mkdir(parents=True, exist_ok=True)
         name, at, final, part, sidecar, part_fd = _reserve_archive_slot(backup_root, at, kind)
     except OSError as exc:
@@ -1241,14 +1236,6 @@ def _stage_restore(backup_root: Path, name: str, data_root: Path, receipt: Path,
     aside = Path(tempfile.mkdtemp(prefix=f"{prefix}replaced-", dir=work))
     published = False
     try:
-        if save_safety and data_root.is_dir():
-            from . import taskreview
-
-            try:
-                with taskreview.acquire_task_domain_lock(data_root):
-                    taskreview.resume_task_ops_root(data_root)
-            except OSError as exc:
-                log.warning("task_ops replay before restore safety archive skipped: %s", exc)
         with _restore_handles(data_root, source_names) as open_replacement:
             safety = create(data_root, backup_root, kind="manual", label=f"before restoring {name}", whole=True) if save_safety else None
             if safety:

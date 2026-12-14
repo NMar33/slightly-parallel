@@ -29,19 +29,13 @@ test('resolves an operator lane on its card and promotes an agent lane from the 
     data: { project, agent_id: agent, title, lane, tags: 'ag_idea' },
   })
   const filed = await create(agentCard, agentLane)
-  const filedJson = await filed.json() as { metadata: { id: string; lane_kind: string } }
-  expect(filedJson).toMatchObject({ metadata: { lane_kind: 'agent' } })
-  const assessed1 = await request.post(`/api/tasks/${filedJson.metadata.id}/assess`, {
-    headers: { 'X-SP-Via': 'mcp' },
-    data: { request_id: 'e2e-lane-att-1', actor: agent, human_attention: 'may_need' },
-  })
-  expect(assessed1.ok()).toBeTruthy()
+  expect(await filed.json()).toMatchObject({ metadata: { lane_kind: 'agent' } })
   fs.appendFileSync(chat, `\n## Turn 2 · ${at}\n**User**: #now-todo {${wanted}} ${operatorCard}\n`)
   const created = await create(operatorCard)
   expect(await created.json()).toMatchObject({ metadata: { status: 'todo', lane: 'Now' } })
 
   await page.goto(`/project/${project}#tasks`)
-  await page.getByRole('radio', { name: 'Swim lanes', exact: true }).click()
+  await page.getByText('swim lanes', { exact: true }).click()
   const group = page.getByRole('button', { name: /^Agents/ })
   const agentTask = page.getByRole('button', { name: `Edit task: ${agentCard}`, exact: true })
   await expect(group).toHaveAttribute('aria-expanded', 'false')
@@ -83,18 +77,12 @@ test('a combined board keeps the same lane name scoped to each project', async (
     headers: { 'X-SP-Via': 'mcp' },
     data: { project: other, agent_id: agent, lane: 'audio', title: 'Beta audio review', tags: 'ag_idea' },
   })
-  const rightJson = await right.json() as { metadata: { id: string; lane_kind: string } }
-  expect(rightJson).toMatchObject({ metadata: { lane_kind: 'agent' } })
-  const assessed2 = await request.post(`/api/tasks/${rightJson.metadata.id}/assess`, {
-    headers: { 'X-SP-Via': 'mcp' },
-    data: { request_id: 'e2e-lane-att-2', actor: agent, human_attention: 'may_need' },
-  })
-  expect(assessed2.ok()).toBeTruthy()
+  expect(await right.json()).toMatchObject({ metadata: { lane_kind: 'agent' } })
   const board = await request.post('/api/boards', { data: { name: 'Combined audio', projects: [project, other] } })
   expect(board.status()).toBe(201)
   const { id } = await board.json()
   await page.goto(`/kanban?board=${id}`)
-  await page.getByRole('radio', { name: 'Swim lanes', exact: true }).click()
+  await page.getByText('swim lanes', { exact: true }).click()
   const mainCard = page.getByRole('button', { name: 'Edit task: Alpha audio review', exact: true })
   const agentCard = page.getByRole('button', { name: 'Edit task: Beta audio review', exact: true })
   const group = page.getByRole('button', { name: /^Agents/ })

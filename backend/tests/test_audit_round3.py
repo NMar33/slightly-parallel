@@ -316,7 +316,8 @@ def test_a_settings_file_with_a_byte_order_mark_is_valid_json() -> None:
     from backend.integration_text import _upsert_hooks, _upsert_json_key
 
     text, action = _upsert_hooks('\ufeff{"permissions": {}}', "python3 x.py", data_root="/d")
-    assert action == "updated" and '"permissions"' in text and "\ufeff" not in text
+    # Read past the mark, and written back with it: the file stays as the operator's editor saves it.
+    assert action == "updated" and text.startswith("\ufeff") and "permissions" in json.loads(text[1:])
     text, action = _upsert_json_key("\ufeff{}", "mcpServers", "sp", {"command": "x"})
     assert action == "updated" and text.startswith("{")
 

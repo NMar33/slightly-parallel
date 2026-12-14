@@ -23,8 +23,7 @@ export function EditorHeader({ isEdit, existingTask, thinkAt, onThinkOff, onRele
   onRelease?: (task: TaskRow) => void
   tuning: boolean
   setTuning: (fn: (v: boolean) => boolean) => void
-  /** Left out inside a window that has its own Close (the task window's Task card tab): one Close per window. */
-  onClose?: () => void
+  onClose: () => void
 }) {
   return (
     <div className="flex items-baseline gap-8">
@@ -54,7 +53,7 @@ export function EditorHeader({ isEdit, existingTask, thinkAt, onThinkOff, onRele
       >
         <Settings2 size={13} aria-hidden />
       </IconButton>
-      {onClose && <IconButton label={t('Close')} onClick={onClose} className="text-16">×</IconButton>}
+      <IconButton label={t('Close')} onClick={onClose} className="text-16">×</IconButton>
     </div>
   )
 }

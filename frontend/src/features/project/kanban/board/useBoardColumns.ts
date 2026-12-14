@@ -1,45 +1,22 @@
 /**
- * The 4D board's columns: which layer (My board | Agent board), which origin
- * filter on Agent board (All | Human | Agent), which layout view (Columns |
- * Swim lanes), fractal subcolumn expansion (collapsed by default) and the To do
- * split axis (Queue P1–P3 | Readiness), plus the tasks sorted into each column
- * and lane cell while keeping stack tails in their stack head's subcolumn.
+ * The board's columns: which view (3-col, 5-col, lanes), which columns are
+ * shown, which strips are open, how each column sorts — each remembered per
+ * board — and the tasks sorted into them: per column, per lane cell, the
+ * archive, and how many Done cards show before the rest fold.
  */
 
-import { useCallback, useMemo, useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useIntSetting, useStrSetting } from '../../../../lib/settings'
 import {
-  agentMacroStageOf,
-  buildFractalColumns,
-  buildStackHeadMap,
-  doneVisibleLimit,
-  effectiveAttentionOf,
-  effectiveOriginOf,
-  isToday,
-  macroColumnsForLayer,
-  myMacroStageOf,
-  readStoredLayer,
-  readStoredOriginFilter,
-  readStoredTodoAxis,
-  readStoredView,
-  resolveFractalColumnKey,
-  sortByAttention,
-  sortKeyForColumn,
-  sortTasks,
-  storeLayer,
-  storeOriginFilter,
-  storeTodoAxis,
-  storeView,
-  taskLaneKey,
+  VIEW_COLUMNS, doneVisibleLimit, isToday, taskLaneKey, normalizeStatus, readStoredView, sortTasks, storeView,
 } from '../model'
-import type { BoardLayer, KanbanView, OriginFilter, SortMode, TaskRow, TodoAxis } from '../model'
+import type { KanbanView, SortMode, TaskRow } from '../model'
 import { readRecord } from './prefs'
 import { useKeyedPref } from '../../../../lib/uiPrefs'
 import type { ByLaneCol } from './types'
 
 /** The open-state key of the archive column among the strips. */
 const ARCHIVE_STRIP = '__archive__'
-const DEFAULT_DONE_VISIBLE_COUNT = 5
 
 export function useBoardColumns({
   boardKey, tasks, todayTasks, today, statusSince, sprintFilter, onlyRemembered, onlyToday, onlyThink = false, onlyEasy = false,
@@ -56,24 +33,15 @@ export function useBoardColumns({
   onlyThink?: boolean
   onlyEasy?: boolean
 }) {
-  const [rawView, setView] = useKeyedPref<KanbanView>(boardKey, readStoredView, storeView)
-  // The dead 5-column `workflow` view is retired on the board: old stored values render as Columns.
-  const view: KanbanView = rawView === 'lanes' ? 'lanes' : 'classic'
-
-  const [layer, setLayer] = useKeyedPref<BoardLayer>(boardKey, readStoredLayer, storeLayer)
-  const [originFilter, setOriginFilter] = useKeyedPref<OriginFilter>(boardKey, readStoredOriginFilter, storeOriginFilter)
-  const [todoAxis, setTodoAxis] = useKeyedPref<TodoAxis>(boardKey, readStoredTodoAxis, storeTodoAxis)
-
-  // Fractal subcolumns always start collapsed so the board opens as 4 clean macro columns.
-  const [expandedCols, setExpandedCols] = useState<Record<string, boolean>>({})
-  const toggleExpandCol = useCallback((macroKey: string) => {
-    setExpandedCols((cur) => ({ ...cur, [macroKey]: !cur[macroKey] }))
-  }, [])
-
-  // Sort views per macro column — display order only; manual positions stay the truth.
+  // Navigating between projects reuses the board, so every remembered
+  // choice is read again for the new board (board/prefs).
+  const [view, setView] = useKeyedPref<KanbanView>(boardKey, readStoredView, storeView)
+  // Sort views per column — display order only; positions stay the truth.
   const [sorts, setSorts] = useKeyedPref(`sp-kanban-sort:${boardKey}`, readRecord<SortMode>)
-  const setSort = (col: string, mode: SortMode) => setSorts({ ...sorts, [sortKeyForColumn(col)]: mode })
-
+  const setSort = (col: string, mode: SortMode) => setSorts({ ...sorts, [col]: mode })
+  // Column settings: which columns this board shows (tick/untick in the
+  // gear popup), and which strips (Parked, Archive) are unfolded. Synced
+  // prefs, per board.
   const [hiddenCols, setHiddenCols] = useKeyedPref(`sp-kanban-cols:${boardKey}`, readRecord<boolean>)
   const setColHidden = (key: string, hidden: boolean) => {
     const next = { ...hiddenCols, [key]: hidden }
@@ -83,68 +51,59 @@ export function useBoardColumns({
   const [openStrips, setOpenStrips] = useKeyedPref(`sp-kanban-strips:${boardKey}`, readRecord<boolean>)
   const toggleStrip = (key: string) => setOpenStrips({ ...openStrips, [key]: !openStrips[key] })
 
-  const allColumns = useMemo(() => macroColumnsForLayer(layer), [layer])
-  const columns = useMemo(
-    () => buildFractalColumns({ layer, hiddenCols, expandedCols, todoAxis }),
-    [layer, hiddenCols, expandedCols, todoAxis],
-  )
-  const visibleMacroKeys = useMemo(
-    () => new Set(allColumns.filter((c) => !hiddenCols[c.key]).map((c) => c.key)),
-    [allColumns, hiddenCols],
-  )
-  const stackHeads = useMemo(() => buildStackHeadMap(tasks, layer), [tasks, layer])
+  const allColumns = VIEW_COLUMNS[view]
+  const columns = useMemo(() => allColumns.filter((c) => !hiddenCols[c.key]), [allColumns, hiddenCols])
 
-  /** Column or subcolumn key a task lands in (`''` when excluded from My board). */
+  /** Column key a task lands in: its normalized status if that is a visible
+   *  column in the current view, else the 'unclassified' fallback bucket. */
   const columnKeyOf = useMemo(() => {
-    return (t: TaskRow): string =>
-      resolveFractalColumnKey(t, { layer, visibleMacroKeys, expandedCols, todoAxis, stackHeads }) ?? ''
-  }, [layer, visibleMacroKeys, expandedCols, todoAxis, stackHeads])
+    const keys = new Set(columns.map((c) => c.key))
+    return (t: TaskRow): string => {
+      const s = normalizeStatus(t.status)
+      return keys.has(s) ? s : 'unclassified'
+    }
+  }, [columns])
 
+  // Archived tasks live in the archive column (folded by default), never in
+  // the status columns. Its open state is a synced pref like Parked's.
   const showArchived = !!openStrips[ARCHIVE_STRIP]
   const toggleArchived = () => toggleStrip(ARCHIVE_STRIP)
   const showArchiveCol = !hiddenCols[ARCHIVE_STRIP]
   const archivedTasks = useMemo(() => tasks.filter((t) => t.archived_at), [tasks])
   const archivedN = archivedTasks.length
 
-  const internalCount = useMemo(
-    () => tasks.filter((t) => !t.archived_at && effectiveOriginOf(t) === 'agent' && effectiveAttentionOf(t) === 'internal').length,
-    [tasks],
-  )
-
   const tasksByStatus = useMemo(() => {
     const map: Record<string, TaskRow[]> = {}
     for (const col of columns) map[col.key] = []
-    const hiddenMacros = new Set(allColumns.filter((c) => hiddenCols[c.key]).map((c) => c.key))
+    const hiddenStatuses = new Set(allColumns.filter((c) => hiddenCols[c.key]).map((c) => c.key))
     for (const t of tasks) {
       if (t.archived_at) continue
-      const macro = layer === 'agent' ? agentMacroStageOf(t) : myMacroStageOf(t)
-      if (!macro) continue
-      if (hiddenMacros.has(macro)) continue
-      if (layer === 'agent' && originFilter !== 'all' && effectiveOriginOf(t) !== originFilter) continue
+      if (hiddenStatuses.has(normalizeStatus(t.status))) continue
       if (sprintFilter === 'none' && (t.sprint_id ?? '')) continue
       if (sprintFilter && sprintFilter !== 'none' && t.sprint_id !== sprintFilter) continue
       if (onlyRemembered && t.remember !== 'yes') continue
       if (onlyToday && !isToday(t, today)) continue
       if (onlyThink && !t.think_at) continue
       if (onlyEasy && !t.easy_at) continue
-      const colKey = columnKeyOf(t)
-      if (colKey) map[colKey]?.push(t)
+      // The fallback column (Unclassified) can be hidden too: its cards are
+      // then out of view, like the other hidden columns' (not a crash).
+      map[columnKeyOf(t)]?.push(t)
     }
     for (const col of columns) {
-      const mode = (sorts[sortKeyForColumn(col.key)] ?? 'manual') as SortMode
+      const mode = (sorts[col.key] ?? 'manual') as SortMode
       if (mode !== 'manual') map[col.key] = sortTasks(map[col.key]!, mode, statusSince)
-      // Agent board Review, in the hand-made order: what needs the operator
-      // most comes first, and each attention level keeps its manual order.
-      else if (layer === 'agent' && col.macroKey === 'review') map[col.key] = sortByAttention(map[col.key]!)
     }
     return map
-  }, [
-    tasks, columns, allColumns, hiddenCols, layer, originFilter,
-    columnKeyOf, sorts, statusSince, sprintFilter,
-    onlyRemembered, onlyToday, onlyThink, onlyEasy, today,
-  ])
+  }, [tasks, columns, allColumns, hiddenCols, columnKeyOf, sorts, statusSince, sprintFilter, onlyRemembered, onlyToday, onlyThink, onlyEasy, today])
 
+  /**
+   * The lane view's cells, the per-lane totals and the Today band's
+   * per-column groups, in one pass. These used to be a filter over the
+   * whole task list for every lane × column, on every render — the cost
+   * grew with the board squared.
+   */
   const byLaneCol = useMemo((): ByLaneCol => {
+    // Cell key: lane + column. The lane key includes its project and folded name.
     const cells = new Map<string, TaskRow[]>()
     const laneN = new Map<string, number>()
     const todayCols = new Map<string, TaskRow[]>()
@@ -153,61 +112,42 @@ export function useBoardColumns({
       if (cell) cell.push(t)
       else map.set(k, [t])
     }
+    // Walk the columns' own lists so each cell keeps its sorted order.
     for (const col of columns) {
       for (const t of tasksByStatus[col.key] ?? []) add(cells, `${taskLaneKey(t)}\n${col.key}`, t)
     }
+    // The lane header counts every task with that lane, filtered or not —
+    // the number says what the lane holds, not what the board shows.
     for (const t of tasks) laneN.set(taskLaneKey(t), (laneN.get(taskLaneKey(t)) ?? 0) + 1)
-    for (const t of todayTasks) {
-      if (layer === 'agent' && originFilter !== 'all' && effectiveOriginOf(t) !== originFilter) continue
-      const colKey = columnKeyOf(t)
-      if (colKey) add(todayCols, colKey, t)
-    }
+    for (const t of todayTasks) add(todayCols, columnKeyOf(t), t)
     return { cells, laneN, todayCols }
-  }, [columns, tasksByStatus, tasks, todayTasks, columnKeyOf, layer, originFilter])
+  }, [columns, tasksByStatus, tasks, todayTasks, columnKeyOf])
 
+  /**
+   * How many Done cards the board shows before collapsing the rest.
+   * "match" keeps the column no taller than the busiest other column, so the
+   * board stays balanced as Done grows without bound.
+   */
   const [doneExpanded, setDoneExpanded] = useState(false)
-  const [reviewExpanded, setReviewExpanded] = useState(false)
   const doneMode = useStrSetting('tasks.done_visible', 'match')
-  const doneFixed = useIntSetting('tasks.done_visible_count', DEFAULT_DONE_VISIBLE_COUNT)
-
+  const doneFixed = useIntSetting('tasks.done_visible_count', 5)
   const doneLimit = useMemo(
     () =>
       doneVisibleLimit(
         doneMode,
         doneFixed,
         columns
-          .filter((c) => c.macroKey !== 'done')
+          .filter((c) => c.key !== 'done')
           .map((c) => (tasksByStatus[c.key] ?? []).length),
         doneExpanded,
       ),
     [doneExpanded, doneMode, doneFixed, columns, tasksByStatus],
   )
 
-  const reviewLimit = useMemo(
-    () =>
-      doneVisibleLimit(
-        doneMode,
-        doneFixed,
-        columns
-          .filter((c) => c.macroKey !== 'review' && c.macroKey !== 'done')
-          .map((c) => (tasksByStatus[c.key] ?? []).length),
-        reviewExpanded,
-      ),
-    [reviewExpanded, doneMode, doneFixed, columns, tasksByStatus],
-  )
-
   return {
-    view, setView,
-    layer, setLayer,
-    originFilter, setOriginFilter,
-    todoAxis, setTodoAxis,
-    expandedCols, toggleExpandCol,
-    internalCount,
-    sorts, setSort, hiddenCols, setColHidden, openStrips, toggleStrip,
+    view, setView, sorts, setSort, hiddenCols, setColHidden, openStrips, toggleStrip,
     allColumns, columns, columnKeyOf,
     showArchived, toggleArchived, showArchiveCol, archivedTasks, archivedN,
-    tasksByStatus, byLaneCol,
-    doneLimit, doneExpanded, setDoneExpanded,
-    reviewLimit, reviewExpanded, setReviewExpanded,
+    tasksByStatus, byLaneCol, doneLimit, doneExpanded, setDoneExpanded,
   }
 }

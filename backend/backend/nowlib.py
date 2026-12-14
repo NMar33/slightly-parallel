@@ -103,14 +103,8 @@ def _progress(root: Path) -> tuple[dict[str, int], set[str], dict[str, list[list
 def stamps() -> tuple[tuple[str, str], ...]:
     """Each command's since-stamp file and its tag: the modules' own STATE
     names (read here, not at import: donelib imports this module)."""
-    from . import donelib, easychat, taskreview, thinklib
-    return (
-        (STATE, "#now"),
-        (donelib.STATE, "#done"),
-        (thinklib.STATE, "#think"),
-        (easychat.STATE, "#easy"),
-        (taskreview.PRIORITY_STATE, "#p1"),
-    )
+    from . import donelib, easychat, thinklib
+    return ((STATE, "#now"), (donelib.STATE, "#done"), (thinklib.STATE, "#think"), (easychat.STATE, "#easy"))
 
 
 def stamp_starts(data_root: Path) -> None:
@@ -262,9 +256,7 @@ def title_of(message: str) -> str:
 
 def adopt(store: ViewStore) -> list[dict[str, str]]:
     """Write every #now card an agent left unwritten. Idempotent; safe on every read."""
-    from . import taskreview
-
-    with taskreview.acquire_task_domain_lock(store.data_root), card_writes:
+    with card_writes:
         return _adopt_locked(store)
 
 
@@ -288,9 +280,6 @@ def _adopt_locked(store: ViewStore) -> list[dict[str, str]]:
     if not tags:
         _pending.pop(str(root), None)
         return []
-    from . import taskreview
-
-    taskreview.resume_task_ops(store)
     before = (through.copy(), spans.copy(), legacy.copy())
     settled: dict[str, int] = {}
     path = root / NOW_CSV
@@ -400,24 +389,18 @@ def _write_card(store: ViewStore, tag: dict) -> str:
     lane = lane_for(store, project, "now", braces["lane"])
     at = as_local(str(tag["at_ts"])) or datetime.now()
     message = str(tag["body"] or "")
-    from . import thinklib
-    from .hookshared import command_text
-    from .sessions import task_command_priority
-
-    cmd_txt = command_text(message)
-    cmd_priority = task_command_priority(cmd_txt)
     body = {
         "project": project, "title": title_of(str(tag["body"] or "")), "status": column,
         "created_date": at.strftime("%y%m-%d"), "created_time": at.strftime("%H:%M"),
-        "description": message, "origin": "human",
+        "description": message,
     }
-    if cmd_priority:
-        body["priority"] = cmd_priority
     if lane:
         body["lane"] = body["assignee"] = lane
     if column == "doing":
         body["today_on"] = at.date().isoformat()
-    if thinklib.wants_mark(cmd_txt):
+    from . import thinklib
+    from .hookshared import command_text
+    if thinklib.wants_mark(command_text(message)):
         body.update(thinklib.mark_fields())
     # The operator's message is kept whole: the limit is for text written onto
     # the board, and this text is already in the chat. The card says it is long.
@@ -507,4 +490,4 @@ def card_turns(store: ViewStore, agents: set[str], fields: tuple[str, ...] = WRI
     return out
 
 
-_EXACT_TURN = re.compile(r"with #now(?:-[a-z0-9-]+)? \(([^\s#();]+)#(\d+)[;)]")
+_EXACT_TURN = re.compile(r"with #now(?:-[a-z]+)? \(([^\s#();]+)#(\d+)[;)]")

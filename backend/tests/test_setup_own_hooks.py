@@ -444,7 +444,7 @@ def test_connect_is_refused_before_any_write_when_a_hook_was_changed_by_hand(env
         assert _tree(project) == before
     row = _row(client, project)
     assert row["tools"][tool] is False
-    assert row["hooks_not_setups"][tool] == {"file": str(target), "edited": True, "elsewhere": False}
+    assert row["hooks_not_setups"][tool] == {"file": str(target), "edited": True, "elsewhere": False, "unreadable": ""}
 
     forgotten = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(project)})
     assert forgotten.status_code == 200, forgotten.text
@@ -470,7 +470,7 @@ def test_a_second_installations_hook_is_named_on_the_page_and_left_by_disconnect
     assert hook_line_kind(lines[1], tool, str(data_root)) == OWN
     row = _row(client, project)
     assert row["tools"][tool] is True
-    assert row["hooks_not_setups"][tool] == {"file": str(target), "edited": False, "elsewhere": True}
+    assert row["hooks_not_setups"][tool] == {"file": str(target), "edited": False, "elsewhere": True, "unreadable": ""}
     # The same connect again: still one line each.
     assert _integrate(client, project, tool).status_code == 200
     assert lines_of(tool, target.read_text(encoding="utf-8")) == lines
@@ -645,18 +645,163 @@ def test_there_and_back_over_the_grid(tmp_path, monkeypatch, tool, system):
     assert seen >= 20, seen
 
 
+# ---------------------------------------------------------------------------
+# One reader of a hooks file, for the page, the install and the removal
+# ---------------------------------------------------------------------------
+
+MARK = "﻿"     # the byte-order mark some editors put first in a file
+
+
+@pytest.mark.parametrize("mark", ["", MARK], ids=["plain", "with-a-mark"])
 @pytest.mark.parametrize("tool", TOOLS)
-def test_a_file_with_a_byte_order_mark_gets_one_answer_from_the_page_and_the_removal(tmp_path, tool):
-    """Claude Code's, Codex's and Antigravity's install and removal read past the mark; Cursor's
-    do not. The page reads each file as its tool's install and removal do."""
-    text = "\ufeff" + a_file(tool, "their-hook", new_line(tool))
-    connected = shown_connected(tmp_path, tool, text)
-    try:
-        removes = remove(tool, text) != text
-    except ValueError:
-        removes = False
-    assert connected == removes == (tool != "cursor"), (connected, removes)
-    if tool == "cursor":   # the install says why, in words; nothing is taken for ours and nothing is removed
-        with pytest.raises(ValueError, match="not valid JSON"):
-            install(tool, text)
-        assert remove(tool, text) == text
+def test_a_file_with_a_byte_order_mark_is_read_written_and_kept_as_any_other(tmp_path, tool, mark):
+    """Status, install, removal: one answer, with another program's hook beside ours, and the mark stays."""
+    text = mark + a_file(tool, "their-hook")
+    assert not shown_connected(tmp_path, tool, text)
+    assert remove(tool, text) == text
+    after = install(tool, text)
+    assert after.startswith(mark) and not after[len(mark):].startswith(MARK)
+    assert lines_of(tool, after[len(mark):]) == ["their-hook", new_line(tool)]
+    assert shown_connected(tmp_path, tool, after)
+    assert (tmp_path / TOOLS[tool][0]).read_bytes().startswith(b"\xef\xbb\xbf") == bool(mark)
+    assert install(tool, after) == after
+    left = remove(tool, after)
+    assert left.startswith(mark) and lines_of(tool, left[len(mark):]) == ["their-hook"]
+    assert not shown_connected(tmp_path, tool, left)
+    assert folderstate.hooks_not_setups(str(tmp_path), HERE) == {}
+
+
+#: An explicit JSON null where the hooks or one event's entries would be, as each tool's file was
+#: read before there was one reader: nothing there for the three files other programs share
+#: (`"hooks": null` is seen in the wild), a refusal for Antigravity's, whose group is Setup's own.
+NULL_READS_AS_NOTHING = {"claude": True, "codex": True, "cursor": True, "antigravity": False}
+
+
+@pytest.mark.parametrize("mark", ["", MARK], ids=["plain", "with-a-mark"])
+@pytest.mark.parametrize("null", ["the hooks", "an event"])
+@pytest.mark.parametrize("tool", TOOLS)
+def test_an_explicit_null_is_read_as_it_always_was_for_each_tool(tmp_path, tool, null, mark):
+    """Tool × where the null stands × the page, the install, the removal. A key that is absent is
+    another matter (nothing, for every tool); the mark changes nothing."""
+    from backend.integration_text import UnreadableHooks
+
+    group = "slightly-parallel" if tool == "antigravity" else "hooks"
+    body = {group: None, "other": "user"} if null == "the hooks" else {group: {TOOLS[tool][2][-1]: None}, "other": "user"}
+    text = mark + json.dumps(body)
+    assert not shown_connected(tmp_path, tool, text)
+    said = folderstate.hooks_not_setups(str(tmp_path), HERE)
+    if NULL_READS_AS_NOTHING[tool]:
+        assert said == {}                                          # nothing to tell on the page
+        assert remove(tool, text) == text                          # nothing of ours: not a byte changes
+        after = install(tool, text)
+        assert after.startswith(mark) and lines_of(tool, after[len(mark):]) == [new_line(tool)]
+        assert json.loads(after[len(mark):])["other"] == "user"
+        assert shown_connected(tmp_path, tool, after) and remove(tool, after) != after
+    else:
+        assert said[tool]["unreadable"]
+        for act in (install, remove):
+            with pytest.raises(UnreadableHooks) as refusal:
+                act(tool, text)
+            assert str(refusal.value) == said[tool]["unreadable"]
+    # The key not there at all: nothing, for every tool.
+    absent = mark + json.dumps({"other": "user"})
+    assert not shown_connected(tmp_path, tool, absent) and folderstate.hooks_not_setups(str(tmp_path), HERE) == {}
+    assert remove(tool, absent) == absent
+    assert lines_of(tool, install(tool, absent)[len(mark):]) == [new_line(tool)]
+
+
+def _broken(tool: str) -> dict[str, str]:
+    """Files Setup cannot walk as that tool's hooks."""
+    group = "slightly-parallel" if tool == "antigravity" else "hooks"
+    event = TOOLS[tool][2][-1]
+    nulls = {} if NULL_READS_AS_NOTHING[tool] else {
+        "the hooks null": json.dumps({group: None, "other": "user"}),
+        "an event null": json.dumps({group: {event: None}}),
+    }
+    return nulls | {
+        "not JSON": '{"hooks": ',
+        "a list": "[]",
+        "a word": '"hooks"',
+        "the hooks a list": json.dumps({group: []}),
+        "the hooks a word": json.dumps({group: "none"}),
+        "an event not a list": json.dumps({group: {event: {"command": new_line(tool)}}}),
+    }
+
+
+@pytest.mark.parametrize("mark", ["", MARK], ids=["plain", "with-a-mark"])
+@pytest.mark.parametrize("tool", TOOLS)
+def test_a_file_setup_cannot_read_gets_one_refusal_from_the_page_the_install_and_the_removal(tmp_path, tool, mark):
+    from backend.integration_text import UnreadableHooks
+
+    for name, body in _broken(tool).items():
+        text = mark + body
+        assert not shown_connected(tmp_path, tool, text), name
+        said = folderstate.hooks_not_setups(str(tmp_path), HERE)[tool]
+        assert said["unreadable"] and TOOLS[tool][0] in said["unreadable"], (name, said)
+        assert (said["edited"], said["elsewhere"]) == (False, False)
+        for act in (install, remove):
+            with pytest.raises(UnreadableHooks) as refusal:
+                act(tool, text)
+            assert str(refusal.value) == said["unreadable"], (name, act.__name__)
+    # An empty file is no file: not connected, nothing to refuse, the install fills it.
+    for nothing in ("", " \n", mark):
+        assert not shown_connected(tmp_path, tool, nothing)
+        assert folderstate.hooks_not_setups(str(tmp_path), HERE) == {}
+        assert remove(tool, nothing) == nothing
+        assert lines_of(tool, install(tool, nothing)[len(mark) if nothing == mark else 0:]) == [new_line(tool)]
+
+
+@pytest.mark.parametrize("tool", TOOLS)
+def test_connect_and_disconnect_through_the_routes_keep_the_mark_and_the_neighbour(env, monkeypatch, tool):
+    client, data_root, project = env
+    monkeypatch.setattr(setup, "CODEX_CONFIG_PATH", data_root.parent / "codex-config.toml")
+    target = project / TOOLS[tool][0]
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"\xef\xbb\xbf" + a_file(tool, "their-hook").encode())
+    assert _integrate(client, project, tool).status_code == 200
+    assert target.read_bytes().startswith(b"\xef\xbb\xbf")
+    lines = lines_of(tool, target.read_text(encoding="utf-8-sig"))
+    assert lines[0] == "their-hook" and hook_line_kind(lines[-1], tool, str(data_root)) == OWN
+    row = _row(client, project)
+    assert row["tools"][tool] is True and row["hooks_not_setups"] == {}
+    forgotten = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(project)})
+    assert forgotten.status_code == 200 and forgotten.json()["hooks"] == "updated", forgotten.text
+    assert target.read_bytes().startswith(b"\xef\xbb\xbf")
+    assert lines_of(tool, target.read_text(encoding="utf-8-sig")) == ["their-hook"]
+
+
+#: Bytes no reader of a hooks file gets through, each failing in its own place: the JSON cut short;
+#: a number Python refuses to parse (ValueError, not a JSON error); nesting past the parser's depth
+#: (RecursionError); bytes that are not UTF-8 (the file cannot be decoded at all).
+NO_READER_GETS_THROUGH = {
+    "JSON cut short, after a mark": b'\xef\xbb\xbf{"hooks": ',
+    "a number too long to parse": b'{"extra": ' + b"1" * 5000 + b"}",
+    "nesting too deep to parse": b'{"extra": ' + b"[" * 200_000 + b"]" * 200_000 + b"}",
+    "not UTF-8": b'{"hooks": "\xff"}',
+}
+
+
+@pytest.mark.parametrize("content", NO_READER_GETS_THROUGH)
+@pytest.mark.parametrize("tool", TOOLS)
+def test_a_file_setup_cannot_read_is_refused_by_the_routes_with_the_reason_the_page_shows(env, monkeypatch, tool, content):
+    """Whatever stops the reading, the page still answers (and says why for that tool alone),
+    connect refuses with that reason and writes nothing, disconnect says so and leaves the file."""
+    unreadable = NO_READER_GETS_THROUGH[content]
+    client, data_root, project = env
+    monkeypatch.setattr(setup, "CODEX_CONFIG_PATH", data_root.parent / "codex-config.toml")
+    assert _integrate(client, project, "claude").status_code == 200           # the folder is known to the server
+    target = project / TOOLS[tool][0]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(unreadable)
+    assert client.get("/api/setup/info").status_code == 200
+    reason = _row(client, project)["hooks_not_setups"][tool]["unreadable"]
+    assert reason and _row(client, project)["tools"][tool] is False
+    before = _tree(project)
+    for dry_run in (True, False):
+        refused = _integrate(client, project, tool, dry_run)
+        assert refused.status_code == 422 and reason in refused.json()["detail"], refused.text
+        assert _tree(project) == before
+    forgotten = client.post("/api/setup/forget", json={"project_code": "my-app", "path": str(project)})
+    assert forgotten.status_code == 200, forgotten.text
+    assert forgotten.json()["hooks"] == "unreadable" and forgotten.json()["hooks_left"][tool]["unreadable"] == reason
+    assert target.read_bytes() == unreadable

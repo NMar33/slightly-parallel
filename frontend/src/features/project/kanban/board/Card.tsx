@@ -18,10 +18,8 @@ import { mentionWho } from '../../mentions'
 import { type Turn } from '../../../tasks/turns'
 import { ReleaseButton } from '../ReleasePrompt'
 import { CopyButton, ThinkBadge } from '../parts'
-import { DEFAULT_MODAL_PREFS, SELECTION, ageBucket, hasPendingHandover, isQuickWin, isToday, displayStatus, normalizeStatus, queuePriorityOf, taskText } from '../model'
-import type { Axis, BoardLayer, Folded, Glow, LinkInfo, MentionSummary, TaskRow } from '../model'
-import { SecondLayerBadge } from './Subcolumns'
-import { clearTaskWindowTab } from './initialTab'
+import { DEFAULT_MODAL_PREFS, SELECTION, ageBucket, hasPendingHandover, isQuickWin, isToday, displayStatus, normalizeStatus, taskText } from '../model'
+import type { Axis, Folded, Glow, LinkInfo, MentionSummary, TaskRow } from '../model'
 import type { GridProps } from './types'
 import { useEvidenceAsk } from './evidenceAsk'
 import { useCoreTaskIndex } from '../../../architecture/cores/data'
@@ -82,13 +80,11 @@ function LaneChoice({ task }: { task: TaskRow }) {
  * id — the board hands the same function to every card.
  */
 export const TaskCard = memo(function TaskCard({
-  task, layer = 'my', compact, showDesc, copyMode, onEdit, onRelease, showProject, mention, axes, notesN, evidenceN, agedSince,
+  task, compact, showDesc, copyMode, onEdit, onRelease, showProject, mention, axes, notesN, evidenceN, agedSince,
   link, linksMode, armed, glow, shadow, onHover, onArm, onTarget, onOpenTask, onImportant, onThinkOff,
   today, onToggleToday, selectedIndex, onSelect,
 }: {
   task: TaskRow
-  /** Active board layer — selects which second-layer dot + mono caption appears. */
-  layer?: BoardLayer
   /** 1-based place in the current selection, or null when not selected. */
   selectedIndex?: number | null
   onSelect?: (id: string) => void
@@ -139,14 +135,11 @@ export const TaskCard = memo(function TaskCard({
   // Distinguish click from drag — when a drag actually happened, suppress the click.
   const dragOccurredRef = useRef(false)
   const priority = String(task.priority || '').toLowerCase()
-  const queuePriority = (task.priority || task.priority_queue) ? queuePriorityOf(task) : null
   const priorityColor =
-    queuePriority === 'p1' ? 'border-l-status-amber' :
-    priority === 'med'     ? 'border-l-status-amber' :
-    queuePriority === 'p3' ? 'border-l-tertiary' : ''
-  const done = layer === 'agent'
-    ? task.agent_state?.agent_status === 'done' || (!task.agent_state && normalizeStatus(task.status) === 'done')
-    : normalizeStatus(task.status) === 'done'
+    priority === 'high' ? 'border-l-status-red' :
+    priority === 'med'  ? 'border-l-status-amber' :
+    priority === 'low'  ? 'border-l-tertiary' : ''
+  const done = normalizeStatus(task.status) === 'done'
   // Comma-separated, as the window's field says: a tag with a space in it stays one tag.
   const tagsList = String(task.tags || '').split(',').map((x) => x.trim()).filter(Boolean)
   const due = task.due_date || ''
@@ -181,8 +174,6 @@ export const TaskCard = memo(function TaskCard({
       return
     }
     if (onTarget) { onTarget(task.id); return }
-    // The card opens Task card: a tab the dot asked for earlier no longer applies.
-    clearTaskWindowTab(task.id)
     onEdit?.(task)
   }
   return (
@@ -232,7 +223,6 @@ export const TaskCard = memo(function TaskCard({
         <div className={`flex-1 min-w-0 text-primary leading-snug ${compact ? 'text-11' : 'text-12 font-medium'}`}>
           {task.title}
         </div>
-        <SecondLayerBadge task={task} layer={layer} onOpen={onEdit} />
         {copyMode && <CopyButton text={taskText(task, evidenceAsk)} label={t('task')} />}
         {copyMode && !!task.agent_done_by && <ReleaseButton task={task} size={16} onOpen={onRelease ? () => onRelease(task) : undefined} />}
         {linksMode && (
@@ -262,31 +252,8 @@ export const TaskCard = memo(function TaskCard({
         </button>
       )}
       {showDesc && <CardDesc last={task.turn_last ?? null} turnsN={task.turns_n ?? 0} compact={compact} />}
-      {!compact && layer === 'agent' && task.agent_state && (task.agent_state.branch || task.agent_state.next_step) && (
-        <div className="flex flex-col gap-1 text-10 font-mono text-tertiary min-w-0">
-          {task.agent_state.branch && (
-            <span className="truncate text-secondary" title={task.agent_state.branch}>
-              ⎇ {task.agent_state.branch}
-            </span>
-          )}
-          {task.agent_state.next_step && (
-            <span className="truncate" title={task.agent_state.next_step}>
-              → {task.agent_state.next_step}
-            </span>
-          )}
-        </div>
-      )}
       {!compact && (
         <div className="flex items-center gap-6 flex-wrap text-10 font-mono text-tertiary">
-          {(queuePriority === 'p1' || queuePriority === 'p3') && (
-            <span
-              className={`px-5 py-1 rounded-input font-semibold ${
-                queuePriority === 'p1' ? 'bg-status-amber/16 text-status-amber' : 'bg-elevated text-tertiary'
-              }`}
-            >
-              {queuePriority.toUpperCase()}
-            </span>
-          )}
           {task.assignee && (
             <span className="bg-brand/16 text-brand px-6 py-1 rounded-input font-bold uppercase">
               {task.assignee}
@@ -455,14 +422,14 @@ function StackWrap({
 }
 
 type StackCardGrid = Pick<GridProps,
-  'layer' | 'openStacks' | 'toggleStack' | 'linkProps' | 'showDesc' | 'copyMode' | 'multi' | 'axes' | 'today'
+  'openStacks' | 'toggleStack' | 'linkProps' | 'showDesc' | 'copyMode' | 'multi' | 'axes' | 'today'
   | 'onCardToday' | 'selection' | 'toggleSelect' | 'onCardEdit' | 'onCardRelease'
   | 'mentions' | 'noteCounts' | 'evidenceCounts' | 'statusSince'>
 
 export function StackCard({ item, grid, compact }: { item: Folded; grid: StackCardGrid; compact?: boolean }) {
   const { task, behind, ordinal, total } = item
   const {
-    layer, openStacks, toggleStack, linkProps, showDesc, copyMode, multi, axes, today, onCardToday,
+    openStacks, toggleStack, linkProps, showDesc, copyMode, multi, axes, today, onCardToday,
     selection, toggleSelect, onCardEdit, onCardRelease, mentions, noteCounts, evidenceCounts, statusSince,
   } = grid
   const stackId = task.stack_id || ''
@@ -472,13 +439,13 @@ export function StackCard({ item, grid, compact }: { item: Folded; grid: StackCa
       open={openStacks.has(stackId)}
       onToggle={() => toggleStack(stackId)}
       renderBehind={(tail) => (
-        <TaskCard key={tail.id} task={tail} layer={layer} {...linkProps(tail)} compact showDesc={showDesc}
+        <TaskCard key={tail.id} task={tail} {...linkProps(tail)} compact showDesc={showDesc}
           copyMode={copyMode} showProject={multi} axes={axes} today={isToday(tail, today)} onToggleToday={onCardToday}
           selectedIndex={selection.indexOf(tail.id) + 1 || null} onSelect={toggleSelect} onEdit={onCardEdit} onRelease={onCardRelease}
         />
       )}
     >
-      <TaskCard task={task} layer={layer} today={isToday(task, today)} onToggleToday={onCardToday}
+      <TaskCard task={task} today={isToday(task, today)} onToggleToday={onCardToday}
         selectedIndex={selection.indexOf(task.id) + 1 || null} onSelect={toggleSelect}
         compact={compact} showDesc={showDesc} copyMode={copyMode} showProject={multi}
         mention={mentions[task.id]} notesN={noteCounts[task.id]} evidenceN={evidenceCounts[task.id]}
@@ -489,7 +456,7 @@ export function StackCard({ item, grid, compact }: { item: Folded; grid: StackCa
 }
 
 type TodayCardGrid = Pick<GridProps,
-  'layer' | 'toggleToday' | 'linkProps' | 'copyMode' | 'multi' | 'axes' | 'onCardToday' | 'onCardEdit' | 'onCardRelease'>
+  'toggleToday' | 'linkProps' | 'copyMode' | 'multi' | 'axes' | 'onCardToday' | 'onCardEdit' | 'onCardRelease'>
 
 /**
  * A card seen a second time in the Today lane — the same task, not a copy.
@@ -497,10 +464,10 @@ type TodayCardGrid = Pick<GridProps,
  * its home column (drag moves both, click opens, ctrl-click unplans).
  */
 export function TodayCard({ task, grid }: { task: TaskRow; grid: TodayCardGrid }) {
-  const { layer, toggleToday, linkProps, copyMode, multi, axes, onCardToday, onCardEdit, onCardRelease } = grid
+  const { toggleToday, linkProps, copyMode, multi, axes, onCardToday, onCardEdit, onCardRelease } = grid
   return (
     <div className="relative group">
-      <TaskCard task={task} layer={layer} {...linkProps(task, true)} compact showDesc={false} copyMode={copyMode}
+      <TaskCard task={task} {...linkProps(task, true)} compact showDesc={false} copyMode={copyMode}
         showProject={multi} axes={axes} today onToggleToday={onCardToday} onEdit={onCardEdit} onRelease={onCardRelease}
       />
       <button

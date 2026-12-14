@@ -8,15 +8,12 @@
  * when somebody opens one. Nothing is drawn while it arrives.
  */
 
-import { Suspense, lazy, useContext, useState, type ComponentProps } from 'react'
+import { Suspense, lazy, useState, type ComponentProps } from 'react'
 
 import { openTaskRow } from '../../calendar/tasks'
-import { TaskWindowOrigin } from '../../handover/contract'
 import type { TaskRow } from './model'
 
 const Window = lazy(() => import('./TaskEditor').then((m) => ({ default: m.TaskAddModal })))
-/** The three-tab task window (Review, Task history, Task card): every task that exists opens in it. */
-const Hub = lazy(() => import('../../handover/TaskWindow'))
 
 /**
  * Keyed by the task: the editor reads a task into its fields once, when it
@@ -31,12 +28,9 @@ export function TaskAddModal(props: ComponentProps<typeof import('./TaskEditor')
   const [other, setOther] = useState<TaskRow | null>(null)
   const openOther = props.onOpenOther ?? ((id: string) => { void openTaskRow(id, setOther) })
   const task = other ?? props.existingTask
-  const origin = useContext(TaskWindowOrigin)
   return (
     <Suspense fallback={null}>
-      {task
-        ? <Hub key={task.id} {...props} existingTask={task} onOpenOther={openOther} origin={origin} />
-        : <Window key="new" {...props} existingTask={task} onOpenOther={openOther} />}
+      <Window key={task?.id ?? 'new'} {...props} existingTask={task} onOpenOther={openOther} />
     </Suspense>
   )
 }

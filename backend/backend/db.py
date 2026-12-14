@@ -80,8 +80,6 @@ def _gentle_leave() -> None:
 _TASK_LEDGERS = tuple(entry for entry in LEDGERS if entry[1] in {
     "task_events.csv", "task_notes.csv", "task_evidence.csv", "story_requests.csv",
     "story_images.csv", "milestone_tasks.csv", "task_topics.csv",
-    "task_agent_state.csv", "task_assessments.csv", "task_handover_items.csv",
-    "task_entries.csv", "task_item_comments.csv", "control_center_batches.csv",
 })
 _TASK_SOURCES = {ENTITIES["task"].view: ENTITIES["task"].csv, **{view: csv for view, csv, _ in _TASK_LEDGERS}}
 

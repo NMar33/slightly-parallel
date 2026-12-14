@@ -315,8 +315,10 @@ function ToolsLine({ project, tools, installed, lost, importable, ignored, notSe
   // said it is not needed.
   // A hook changed by hand is neither connected nor missing: Setup refuses to connect over it, and says why below.
   const edited = TOOL_KEYS.filter((k) => notSetups?.[k]?.edited)
+  // A file Setup cannot read: it connects and disconnects nothing there, and says why.
+  const unreadable = TOOL_KEYS.filter((k) => notSetups?.[k]?.unreadable)
   const elsewhere = TOOL_KEYS.filter((k) => notSetups?.[k]?.elsewhere)
-  const missing = TOOL_KEYS.filter((k) => !edited.includes(k) && !off.has(k) && ((lost?.[k] ?? 0) > 0 || (!tools[k] && installed?.[k])))
+  const missing = TOOL_KEYS.filter((k) => !edited.includes(k) && !unreadable.includes(k) && !off.has(k) && ((lost?.[k] ?? 0) > 0 || (!tools[k] && installed?.[k])))
   // Sessions from before the tool was connected: no longer a warning, still not recorded.
   const earlier = IMPORTABLE.filter((k) => !missing.includes(k) && (importable?.[k] ?? 0) > 0)
   return (
@@ -358,6 +360,12 @@ function ToolsLine({ project, tools, installed, lost, importable, ignored, notSe
         <div key={k} className="flex items-center gap-8 flex-wrap text-12 text-status-amber" role="status">
           <CircleAlert size={12} aria-hidden />
           <span className="min-w-0">{rich(t('{tool}: the Slightly Parallel hook in {file} was changed by hand, and Setup does not touch it. Put the line back as Setup wrote it, or delete it and connect again.'), { tool: TOOL_NAMES[k], file: <code>{notSetups?.[k]?.file}</code> })}</span>
+        </div>
+      ))}
+      {unreadable.map((k) => (
+        <div key={k} className="flex items-center gap-8 flex-wrap text-12 text-status-amber" role="status">
+          <CircleAlert size={12} aria-hidden />
+          <span className="min-w-0">{rich(t('{tool}: Setup cannot read {file} ({why}), so it neither connects nor disconnects {tool} here. Fix the file or delete it, then connect again.'), { tool: TOOL_NAMES[k], file: <code>{notSetups?.[k]?.file}</code>, why: notSetups?.[k]?.unreadable ?? '' })}</span>
         </div>
       ))}
       {elsewhere.map((k) => (

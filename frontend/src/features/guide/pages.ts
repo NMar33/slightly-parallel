@@ -146,12 +146,6 @@ export const GUIDE_PAGES: GuidePage[] = [
       t('All boards: one per project, the saved boards, and + new board. Columns: Unclassified, Backlog, Next, From agents, To do, To do · parked, Doing, Review, Review later, Done, Done archived; the 3-col view hides Backlog, Next and Review. Agents add tasks only to From agents, with #task; you move the cards. A card opens the task window: description, tags, milestone, auto and evidence. #evidence in the chat attaches proof: the files changed and what was done. The evidence box asks for the same with a done report.'),
   },
   {
-    route: '/handover',
-    title: t('Control Center'),
-    text:
-      t('Every task waiting for your decision across all projects, in the same view Aqua opens under Handovers. Tasks are grouped into To launch and To accept, with Critical items at the top, pre-checked May need attention batches below, and a folded Internal strip at the bottom. Click a row to open its original text, screenshots, report, questions and leftover checkboxes in place, with touched files tucked under a fold.'),
-  },
-  {
     route: '/sprints',
     title: t('Sprints'),
     text:

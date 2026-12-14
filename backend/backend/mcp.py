@@ -117,12 +117,6 @@ TOOLS: dict[str, str] = {
     "task_due": "Use the current operator message’s #due grant for one batch of scheduling changes.",
     "task_update": "Edit a task. Status is the operator's.",
     "task_report": "Say a task is done, in your opinion.",
-    "task_agent_move": "Move a task on the agent board (todo, doing, review, done, parked) with substage, ball and open questions.",
-    "task_takeover": "Compare-and-swap takeover of a task's ownership on the agent board.",
-    "task_assess": "Record or escalate task assessment axes (complexity, clarity, user_impact, human_attention).",
-    "task_thread": "Read one task's thread: entries, clean batch note slices, item comments and active Control Center card.",
-    "task_entry_write": "Append a progress or decision entry to a task's thread (decision entries project onto Control Center 3x3).",
-    "control_center_batch": "Create a coordinator summary note (nt_...) and pack matching tasks into a Control Center batch.",
     "task_commits": "Link commits that have no Task: line to the task they were made for.",
     "task_move": "Move a task to another of this chat's projects, keeping its id (task level 3).",
     "task_done": "After #done: what the operator's #done moved, and each task's stretch of the chat; with proposals, offers next tasks.",
@@ -903,153 +897,8 @@ class Translator:
                          "evidence": {"type": "string", "description": "Proof such as test results and commit references"},
                          "questions": {"type": "string", "description": "Questions for the operator"},
                      }, "additionalProperties": False},
-                     "leftovers": {"type": "array", "items": {"type": "string"},
-                                   "description": "Structured leftover items for operator review"},
-                     "questions": {"type": "array", "items": {"type": "string"},
-                                   "description": "Structured open questions for the operator"},
-                     "human_attention": {"type": "string", "enum": ["internal", "may_need", "critical"],
-                                         "description": "Requested human attention level (escalate-only for agents)"},
-                     "reported_files_n": {"type": "integer", "minimum": 0,
-                                          "description": "Number of files touched when git work is unavailable"},
                  },
                  "required": ["id", "summary"],
-             }},
-            {"name": "task_agent_move",
-             "description": (
-                 "Move a task on the agent board (`todo`, `doing`, `review`, `done`, `parked`) with its "
-                 "`agent_substage` and `reason`. Looping Review rule: when `ball` is `operator` or `coordinator` or `questions` "
-                 "are supplied, the task automatically enters `review` (`to_launch` or `doing_blocked`), never staying in `doing`."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task id"},
-                     "agent_status": {"type": "string", "enum": ["todo", "doing", "review", "done", "parked"]},
-                     "agent_substage": {"type": "string", "enum": [
-                         "", "working", "verifying", "integrating",
-                         "to_launch", "doing_blocked", "to_accept",
-                         "clarify", "inspect", "ready_to_close",
-                     ]},
-                     "reason": {"type": "string", "description": "why the task moved"},
-                     "role": {"type": "string", "enum": [
-                         "", "coordinating", "working", "reviewing", "integrating", "handed_over", "parallel",
-                     ]},
-                     "ball": {"type": "string", "enum": ["", "agent", "operator", "coordinator", "critic", "ci", "date"]},
-                     "waiting_on": {"type": "string"},
-                     "worktree": {"type": "string"},
-                     "branch": {"type": "string"},
-                     "sha": {"type": "string"},
-                     "next_step": {"type": "string"},
-                     "goal_check": {"type": "string"},
-                     "questions": {"type": "array", "items": {"type": "string"}},
-                 },
-                 "required": ["id", "agent_status", "reason"],
-             }},
-            {"name": "task_takeover",
-             "description": (
-                 "Take over ownership of a task on the agent board using compare-and-swap on `expected_seq` "
-                 "(and optional `expected_owner`). Returns 409 if another transition landed first."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task id"},
-                     "expected_seq": {"type": "integer", "minimum": 0},
-                     "expected_owner": {"type": "string"},
-                     "reason": {"type": "string"},
-                     "role": {"type": "string", "enum": [
-                         "", "coordinating", "working", "reviewing", "integrating", "handed_over", "parallel",
-                     ]},
-                     "worktree": {"type": "string"},
-                     "branch": {"type": "string"},
-                     "sha": {"type": "string"},
-                     "next_step": {"type": "string"},
-                 },
-                 "required": ["id", "expected_seq", "reason"],
-             }},
-            {"name": "task_assess",
-             "description": (
-                 "Record or escalate task assessment axes (`complexity`, `clarity`, `user_impact`, `human_attention`). "
-                 "Disputing a non-empty axis set by another actor requires `comment`; agents cannot lower `critical`."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task id"},
-                     "complexity": {"type": "string", "enum": ["simple", "complex"]},
-                     "clarity": {"type": "string", "enum": ["clear", "needs_answer", "ambiguous"]},
-                     "user_impact": {"type": "string", "enum": ["internal", "user_facing"]},
-                     "human_attention": {"type": "string", "enum": ["internal", "may_need", "critical"]},
-                     "comment": {"type": "string"},
-                 },
-                 "required": ["id"],
-             }},
-            {"name": "task_thread",
-             "description": (
-                 "Read one task's thread (`TaskThreadResponse`): original `task_text`, chronological `entries`, "
-                 "own `batch_slices` (`intro_md` + this task's `slice_md` only, without sibling tasks), "
-                 "`item_comments`, and `active_card`."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task id"},
-                 },
-                 "required": ["id"],
-             }},
-            {"name": "task_entry_write",
-             "description": (
-                 "Append a `progress` (`progress`, `handoff`, `critic_round`, `context`) or `decision` "
-                 "(`question`, `proposal`, `blocker`, `delivery`) entry to a task's thread. `progress` entries stay "
-                 "in Task history only; `decision` entries project onto Control Center 3x3 as a single merged card "
-                 "per task (`supersedes_entry_id` replaces an earlier open entry). When `choices` is non-empty, "
-                 "`headline` is optional."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "id": {"type": "string", "description": "the task id"},
-                     "entry_class": {"type": "string", "enum": ["progress", "decision"]},
-                     "kind": {"type": "string", "enum": [
-                         "progress", "handoff", "critic_round", "context",
-                         "question", "proposal", "blocker", "delivery",
-                     ]},
-                     "stage": {"type": "string", "enum": ["to_launch", "doing_blocked", "to_accept"]},
-                     "ball": {"type": "string", "enum": ["operator", "coordinator"]},
-                     "headline": {"type": "string"},
-                     "body_md": {"type": "string"},
-                     "choices": {"type": "array", "items": {"type": "object"}},
-                     "leftovers": {"type": "array", "items": {"type": "string"}},
-                     "before_after": {"type": "object"},
-                     "evidence": {"type": "array", "items": {"type": "object"}},
-                     "supersedes_entry_id": {"type": "string"},
-                     "human_attention": {"type": "string", "enum": ["internal", "may_need", "critical"]},
-                     "branch": {"type": "string"},
-                     "worktree": {"type": "string"},
-                     "sha": {"type": "string"},
-                     "next_step": {"type": "string"},
-                 },
-                 "required": ["id", "entry_class", "kind"],
-             }},
-            {"name": "control_center_batch",
-             "description": (
-                 "Create a coordinator summary Note (`nt_…`, `kind: 'review'`) with `### tk_…` sections and "
-                 "pack the listed tasks' open cards into one Control Center 3x3 batch."),
-             "inputSchema": {
-                 "type": "object",
-                 "properties": {
-                     "stage": {"type": "string", "enum": ["to_launch", "doing_blocked", "to_accept"]},
-                     "human_attention": {"type": "string", "enum": ["internal", "may_need", "critical"]},
-                     "title": {"type": "string"},
-                     "summary": {"type": "string"},
-                     "intro_md": {"type": "string"},
-                     "sections": {"type": "array", "items": {
-                         "type": "object",
-                         "properties": {
-                             "task_id": {"type": "string"},
-                             "slice_md": {"type": "string"},
-                         },
-                         "required": ["task_id", "slice_md"],
-                     }},
-                     "body_md": {"type": "string"},
-                     "task_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-                 },
-                 "required": ["stage", "human_attention", "title", "task_ids"],
              }},
             {"name": "task_commits",
              "description": (
@@ -1553,8 +1402,6 @@ class Translator:
                  "properties": {
                      "id": {"type": "string"},
                      "status": {"type": "string", "enum": task_status},
-                     "priority": {"type": "string", "enum": ["p1", "p2", "p3"],
-                                  "description": "queue priority on a task you created (p1, p2, p3)"},
                      "title": {"type": "string"},
                      "today_on": {"type": "string",
                                   "description": "ISO date to plan it for that day; empty clears "
@@ -2087,71 +1934,13 @@ class Translator:
 
     def _call_task_report(self, _name: str, args: dict) -> Any:
         who = self.identity()
-        payload: dict[str, Any] = {
-            "agent_id": who["agent_id"],
-            "summary": _text(args, "summary"),
-            **_write_key(args),
-        }
-        for opt in ("handover", "leftovers", "questions", "human_attention", "reported_files_n"):
-            if opt in args and args[opt] is not None:
-                payload[opt] = args[opt]
         return self._post_intent(
             f"/api/tasks/{_id(args)}/report",
-            payload,
+            {"agent_id": who["agent_id"],
+             "summary": _text(args, "summary"), **_write_key(args),
+             **({"handover": args["handover"]} if "handover" in args else {})},
             who, preserve_legacy=True,
         )
-
-    def _call_task_agent_move(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        payload: dict[str, Any] = {"agent_id": who["agent_id"], **_write_key(args)}
-        for key in (
-            "agent_status", "agent_substage", "reason", "role", "ball",
-            "waiting_on", "worktree", "branch", "sha", "next_step", "goal_check", "questions",
-        ):
-            if key in args and args[key] is not None:
-                payload[key] = args[key]
-        return self._post_intent(f"/api/tasks/{_id(args)}/agent-move", payload, who)
-
-    def _call_task_takeover(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        payload: dict[str, Any] = {"agent_id": who["agent_id"], **_write_key(args)}
-        for key in (
-            "expected_seq", "expected_owner", "reason", "role",
-            "worktree", "branch", "sha", "next_step",
-        ):
-            if key in args and args[key] is not None:
-                payload[key] = args[key]
-        return self._post_intent(f"/api/tasks/{_id(args)}/takeover", payload, who)
-
-    def _call_task_assess(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        payload: dict[str, Any] = {"agent_id": who["agent_id"], **_write_key(args)}
-        for key in ("complexity", "clarity", "user_impact", "human_attention", "comment"):
-            if key in args and args[key] is not None:
-                payload[key] = args[key]
-        return self._post_intent(f"/api/tasks/{_id(args)}/assess", payload, who)
-
-    def _call_task_entry_write(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        payload: dict[str, Any] = {"agent_id": who["agent_id"], **_write_key(args)}
-        for key in (
-            "entry_class", "kind", "stage", "ball", "headline", "body_md",
-            "choices", "leftovers", "before_after", "evidence", "supersedes_entry_id",
-            "human_attention", "branch", "worktree", "sha", "next_step",
-        ):
-            if key in args and args[key] is not None:
-                payload[key] = args[key]
-        return self._post_intent(f"/api/tasks/{_id(args)}/entries", payload, who)
-
-    def _call_control_center_batch(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        payload: dict[str, Any] = {"agent_id": who["agent_id"], **_write_key(args)}
-        if args.get("project"):
-            payload["project"] = self._target(args)
-        for key in ("stage", "human_attention", "title", "summary", "intro_md", "sections", "body_md", "task_ids"):
-            if key in args and args[key] is not None:
-                payload[key] = args[key]
-        return self._post_intent("/api/control-center/batches", payload, who)
 
     def _call_task_update(self, _name: str, args: dict) -> Any:
         body = {k: v for k, v in args.items() if k != "id" and v is not None}
@@ -2420,12 +2209,6 @@ class Translator:
         "task_due": _call_task_due,
         "easy_take": lambda self, _name, args: self.api.post(f"/api/tasks/{_id(args)}/easy-take", {"agent_id": self.identity()["agent_id"]}),
         "task_report": _call_task_report,
-        "task_agent_move": _call_task_agent_move,
-        "task_takeover": _call_task_takeover,
-        "task_assess": _call_task_assess,
-        "task_thread": lambda self, _name, args: self.api.get(f"/api/tasks/{_id(args)}/thread"),
-        "task_entry_write": _call_task_entry_write,
-        "control_center_batch": _call_control_center_batch,
         "task_update": _call_task_update,
         "deck": _call_deck,
         "search": lambda self, _name, args: self.api.get(f"/api/search?q={urllib.parse.quote(_text(args, 'q'))}"),

@@ -65,12 +65,8 @@ def mark(store: ViewStore, task_id: str, marked: bool | None) -> dict[str, str]:
         row.update(dict.fromkeys(CLAIM_FIELDS, ""))
         return True
 
-    from . import taskreview
-
     ent = ENTITIES["task"]
-    with taskreview.task_write_guard(store):
-        taskreview.resume_task_ops(store, task_id)
-        return rewrite_one(store, ent.csv, ent.columns, task_id, change, "task")
+    return rewrite_one(store, ent.csv, ent.columns, task_id, change, "task")
 
 
 def take(store: ViewStore, task_id: str, agent: str) -> dict[str, str]:
@@ -97,9 +93,5 @@ def take(store: ViewStore, task_id: str, agent: str) -> dict[str, str]:
         row.update(easy_taken_at=now_iso(), easy_taken_by=agent)
         return True
 
-    from . import taskreview
-
     ent = ENTITIES["task"]
-    with taskreview.task_write_guard(store):
-        taskreview.resume_task_ops(store, task_id)
-        return rewrite_one(store, ent.csv, ent.columns, task_id, claim, "task")
+    return rewrite_one(store, ent.csv, ent.columns, task_id, claim, "task")

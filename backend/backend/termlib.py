@@ -761,23 +761,6 @@ def get(data_root: Path, sid: str, *, require_readable: bool = False) -> dict[st
     return next((r for r in rows(data_root, require_readable=require_readable) if r.get("id") == sid), None)
 
 
-_REGISTRY_GEN_LOCK = threading.Lock()
-_REGISTRY_GEN = 0
-
-
-def registry_generation() -> int:
-    """Monotonic counter bumped on every in-process registry mutation."""
-    with _REGISTRY_GEN_LOCK:
-        return _REGISTRY_GEN
-
-
-def _bump_registry_generation() -> int:
-    global _REGISTRY_GEN
-    with _REGISTRY_GEN_LOCK:
-        _REGISTRY_GEN += 1
-        return _REGISTRY_GEN
-
-
 def _edit(data_root: Path, change) -> Any:
     folder(data_root)  # a write makes the folder; a read never does
     out: list[Any] = []
@@ -789,7 +772,6 @@ def _edit(data_root: Path, change) -> Any:
         return {"sessions": sessions}
 
     edit_json(registry_path(data_root), apply)
-    _bump_registry_generation()
     return out[0] if out else None
 
 

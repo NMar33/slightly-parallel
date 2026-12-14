@@ -25,14 +25,12 @@ import { useModalA11y } from '../features/project/useModalA11y'
  */
 export function Modal({
   label, labelledBy, onClose, tone = 'dialog', width = 'w-[480px]', maxWidth, padding = 'p-16',
-  className = '', top = false, isolateKeys = false, onBackdrop, children,
+  className = '', top = false, isolateKeys = false, children,
 }: {
   /** aria-label; or name the dialog by a heading id with `labelledBy`. */
   label?: string
   labelledBy?: string
   onClose: () => void
-  /** A click on the scrim, when it means something else than Escape (a stack of views: Escape steps back, the scrim closes all). */
-  onBackdrop?: () => void
   tone?: 'dialog' | 'window'
   /** Tailwind width classes for the dialog box. */
   width?: string
@@ -60,7 +58,7 @@ export function Modal({
       onMouseDown={(e) => { pressedBackdrop.current = e.target === e.currentTarget }}
       className={`fixed inset-0 z-modal flex justify-center ${isWindow ? 'p-16 backdrop-blur-sm' : 'p-24'} ${top ? 'items-start pt-48' : 'items-center'}`}
       style={{ backgroundColor: 'color-mix(in srgb, var(--bg-base) 55%, transparent)' }}
-      onClick={(e) => { if (e.target === e.currentTarget && pressedBackdrop.current) (onBackdrop ?? onClose)() }}
+      onClick={(e) => { if (e.target === e.currentTarget && pressedBackdrop.current) onClose() }}
       onKeyDown={isolateKeys ? stop : undefined}
       onKeyUp={isolateKeys ? stop : undefined}
     >

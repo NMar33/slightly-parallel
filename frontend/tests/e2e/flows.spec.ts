@@ -51,7 +51,7 @@ const card = (page: Page, title: string) =>
 async function openBoard(page: Page) {
   await page.goto(`/project/${PROJECT}#tasks`)
   await expect(page.getByRole('tab', { name: 'Tasks' })).toHaveAttribute('aria-selected', 'true')
-  await expect(page.getByRole('radio', { name: 'Columns', exact: true })).toBeChecked()
+  await page.getByRole('radio', { name: '5-col', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Add task to To do', exact: true })).toBeVisible()
 }
 
@@ -134,8 +134,8 @@ test.describe('core flows', () => {
     await addTask(page, title)
 
     const win = await openTask(page, title)
-    await expect(win.getByLabel('Priority').getByRole('radio', { name: 'P2' })).toBeChecked()
-    await win.getByLabel('Priority').getByRole('radio', { name: 'P1' }).click()
+    await expect(win.getByLabel('Priority').getByRole('radio', { name: 'med' })).toBeChecked()
+    await win.getByLabel('Priority').getByRole('radio', { name: 'high' }).click()
     await win.getByLabel('Title').fill(renamed)
     await win.getByLabel('Title').press('ControlOrMeta+Enter')
     await expect(win).toBeHidden()
@@ -145,7 +145,7 @@ test.describe('core flows', () => {
 
     // Reopen: the window reads what was saved, not what was typed.
     const again = await openTask(page, renamed)
-    await expect(again.getByLabel('Priority').getByRole('radio', { name: 'P1' })).toBeChecked()
+    await expect(again.getByLabel('Priority').getByRole('radio', { name: 'high' })).toBeChecked()
     await again.getByRole('button', { name: 'Cancel', exact: true }).click()
     await expect(again).toBeHidden()
 
@@ -153,7 +153,7 @@ test.describe('core flows', () => {
     await page.reload()
     await expect(card(page, renamed)).toBeVisible()
     const row = await taskByTitle(request, renamed)
-    expect(row?.priority).toBe('p1')
+    expect(row?.priority).toBe('high')
   })
 
   test('a card moves by the status chips and by drag and drop', async ({ page, request }) => {

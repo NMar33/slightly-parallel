@@ -2,40 +2,25 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
-import re
 from collections.abc import Callable
-from datetime import datetime
 from typing import Any
 
 import time
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse
 
 from .. import easychat, easylib, hookshared, limits, mcp_args, taskretry, taskreview, thinklib, titlelib
-from ..csvio import read_rows, read_rows_for_write, rewrite_rows
+from ..csvio import read_rows_for_write, rewrite_rows
 from ..date_utils import now_iso
 from ..db import ViewStore
 from ..docs_md import resolve_under
 from ..entities import (
-    CONTROL_CENTER_BATCH_COLUMNS, DONE_MOVE_COLUMN, DONE_STATUSES, DOC_ITEM_COLUMNS, ENTITIES,
-    TASK_AGENT_STATE_COLUMNS, TASK_ASSESSMENT_COLUMNS, TASK_ENTRY_COLUMNS, TASK_EVENT_COLUMNS,
-    TASK_HANDOVER_ITEM_COLUMNS, TASK_ITEM_COMMENT_COLUMNS, TASK_LINK_COLUMNS, TASK_NOTE_COLUMNS, is_done,
+    DONE_MOVE_COLUMN, DONE_STATUSES, DOC_ITEM_COLUMNS, ENTITIES, TASK_EVENT_COLUMNS, TASK_LINK_COLUMNS,
+    TASK_NOTE_COLUMNS, is_done,
 )
-from ..project_admin import (
-    TRASH_DIR,
-    DeleteRefused,
-    _archive_folder,
-    _discard_marker,
-    _marker,
-    archive_file,
-    check_archive_conflicts,
-    split_rows,
-    trash_stamp,
-)
+from ..project_admin import TRASH_DIR, archive_file, split_rows, trash_stamp
 from ..turns import (
     append_turn, description_of, replace_turn, turn_ref,
 )
@@ -96,7 +81,6 @@ from .deps import identity_of  # the one reading, for every task gate
 from ..taskevents import DEFAULT_ACTOR as _DEFAULT_ACTOR, append_events as _append_events  # noqa: E402
 from ..taskevents import append_history, events_for  # noqa: E402
 from .deps import HOUSE_ACTORS as _HOUSE_ACTORS  # noqa: E402 — the one list of house actors
-from ..actors import is_agent as actors_is_agent  # noqa: E402
 
 
 # Task status belongs to the operator. An agent may move a card only when the
@@ -261,11 +245,7 @@ def _update_task(
         if moving:
             why.add_pair(thinklib.reason(store, task_id, actor, f"changing its {', '.join(moving)}", moving),
                          code="think")
-        held = sorted(
-            k for k in body
-            if k in _OPERATOR_FIELDS
-            and not (k == "priority" and str(current.get("agent_id") or "").strip() == actor)
-        )
+        held = sorted(k for k in body if k in _OPERATOR_FIELDS)
         if held:
             why.add(
                 f"{', '.join(held)} is the operator's switch",
@@ -298,7 +278,7 @@ def _update_task(
     # changes them only on a card it created (tasklib.own_card_refusal). The
     # waiting title above is the exception.
     own_fields = [f for f in OWN_CARD_FIELDS
-                  if f in body and f != "priority" and not (f == "title" and title_wait is not None)] if is_agent else []
+                  if f in body and not (f == "title" and title_wait is not None)] if is_agent else []
     if own_fields:
         why.add_pair(own_card_refusal(current, actor, task_id, own_fields), code="own_card")
     if is_agent and "status" in body and not _own_drop(body, current, actor) \
@@ -310,10 +290,6 @@ def _update_task(
     # The values.
     for field, line in enum_problems("task", body):
         why.add(line, code="vocabulary", field=field)
-    if "priority" in body and isinstance(body["priority"], str) and body["priority"].strip():
-        mapped_prio = taskreview.PRIORITY_INPUT_MAP.get(body["priority"].strip().lower())
-        if mapped_prio is not None:
-            body["priority"] = mapped_prio
     if is_agent and "tags" in body:
         tags = agent_tags(body.get("tags"))
         bad = [t for t in tags if t not in AGENT_TAGS]
@@ -393,32 +369,6 @@ def _update_task(
     history_to_replay: dict[str, taskretry.Receipt] = {}
     saved_history = False
     replayed_comment = False
-    staged_sync_op_id = ""
-    board_history_receipt: tuple[str, int] | None = None
-    replay_board_sync: tuple[bool, str] | None = None
-
-    def _receipt_status_event_id(events: list[tuple[str, str, str, str, str]], r_key: str, r_at: int) -> str:
-        nonce = f"{r_key}:{r_at}"
-        for idx, (ev_tid, ev_act, ev_field, _old_v, new_v) in enumerate(events):
-            if ev_tid == task_id and ev_field == "status":
-                seed = f"{ev_tid}{nonce}{idx}{ev_act or _DEFAULT_ACTOR}{ev_field}{new_v}".encode()
-                return "ev_" + hashlib.sha256(seed).hexdigest()[:10]
-        return ""
-
-    def _note_replay_board_sync(target: dict[str, str]) -> None:
-        nonlocal replay_board_sync
-        if is_agent:
-            return
-        cur_st = str(target.get("status") or "")
-        cur_done_by = str(target.get("agent_done_by") or "")
-        req_st = str(body.get("status") or "")
-        if (accept_review is not None or ("status" in body and is_done(req_st))) and is_done(cur_st):
-            replay_board_sync = (
-                True,
-                "accepted on board" if accept_review is not None else "moved by operator on board",
-            )
-        elif (return_review is not None or req_st == "doing") and cur_st == "doing" and not cur_done_by:
-            replay_board_sync = (False, "moved by operator on board")
 
     def keep_alias(receipts: dict[str, taskretry.Receipt], key: str, receipt: taskretry.Receipt) -> None:
         if automatic:
@@ -434,11 +384,6 @@ def _update_task(
         # since the checks above read it.
         if moving and (refusal := thinklib.marked_reason(task_id, target, f"changing its {', '.join(moving)}", moving)):
             refuse_agent(*refusal)
-        if is_agent and "priority" in body and str(target.get("agent_id") or "").strip() != actor:
-            refuse_agent(
-                "priority is the operator's switch",
-                f"an agent does not set it. Report your result instead: MCP tool task_report {{id: \"{task_id}\", summary}}.",
-            )
         not_yours = own_card_refusal(target, actor, task_id, own_fields) if own_fields else None
         if not_yours:
             refuse_agent(*not_yours)
@@ -449,7 +394,7 @@ def _update_task(
             refuse_agent(PAST_REVIEW_REFUSAL, PAST_REVIEW_INSTEAD.format(task_id=task_id))
 
     def mutate(rows: list[dict[str, str]]) -> bool:
-        nonlocal saved_history, replayed_comment, staged_sync_op_id, board_history_receipt
+        nonlocal saved_history, replayed_comment
         target = next((r for r in rows if r.get("id") == task_id), None)
         if target is None:
             raise not_found("task", task_id)
@@ -473,7 +418,6 @@ def _update_task(
                     alias = exact.document_patch.removeprefix("history:") if exact.document_patch.startswith("history:") else ""
                     history_to_replay[alias or keyed_comment] = exact
                     replayed_comment = True
-                    _note_replay_board_sync(target)
                     return False
                 original_comment = receipts.get(comment_key)
                 if original_comment is not None:
@@ -484,7 +428,6 @@ def _update_task(
                     replay_key, replay = request_key, receipts.get(request_key)
                 if replay is not None:
                     history_to_replay[replay_key] = replay
-                    _note_replay_board_sync(target)
                     if automatic:
                         keep_alias(receipts, replay_key, replay)
                         fm, turns = saved_doc
@@ -497,10 +440,6 @@ def _update_task(
         # The membership can differ because the exact write already landed.
         # Compare it only before a new mutation.
         require_current_projects(target, projects_from)
-        prior_snapshot = dict(target)
-        had_pending_report = taskreview.can_review(target) or any(
-            str(target.get(f) or "").strip() for f in ("agent_done_at", "agent_done_by", "agent_done_note")
-        )
         if accept_review is not None:
             accept_review(target)
         if return_review is not None:
@@ -612,99 +551,15 @@ def _update_task(
             doc_write.append((md_ref, fm, turns))
         # A document minted for a task that had none is a change of the row
         # (its md_ref), even when the text itself did not change.
-        will_write = bool(changes) or doc_minted
-        if will_write:
-            status_change = next(((old, new) for f, old, new in changes if f == "status"), None)
-            closing_board = not is_agent and (
-                (status_change is not None and is_done(status_change[1])) or (accept_review is not None)
-            )
-            operator_board_transition = not is_agent and (
-                status_change is not None or accept_review is not None or return_review is not None
-            )
-            if operator_board_transition:
-                if saved_history and history_to_replay:
-                    r_key, rec_obj = next(iter(history_to_replay.items()))
-                    r_at = rec_obj.at
-                    all_events = list(rec_obj.events)
-                else:
-                    r_at = taskretry.now_ns()
-                    r_key = f"brd:{taskreview._hex_sha(f'{task_id}:{r_at}', 16)}"
-                    all_events = [event for batch in side_events for event in events_for(*batch)]
-                    all_events.extend(events_for(task_id, actor, changes))
-                ev_ts = datetime.fromtimestamp(r_at // 10**9).strftime("%Y-%m-%dT%H:%M:%S")
-                nonce = f"{r_key}:{r_at}"
-                planned_event_rows: list[dict[str, str]] = []
-                for idx, (ev_tid, ev_act, ev_field, old_v, new_v) in enumerate(all_events):
-                    act_val = ev_act or _DEFAULT_ACTOR
-                    seed = f"{ev_tid}{nonce}{idx}{act_val}{ev_field}{new_v}".encode()
-                    planned_event_rows.append({
-                        "event_id": "ev_" + hashlib.sha256(seed).hexdigest()[:10],
-                        "task_id": ev_tid,
-                        "timestamp": ev_ts,
-                        "actor": act_val,
-                        "field": ev_field,
-                        "old_value": old_v,
-                        "new_value": new_v,
-                    })
-                status_ev_id = _receipt_status_event_id(all_events, r_key, r_at)
-                sync_op_id = (
-                    f"op_{status_ev_id}"
-                    if status_ev_id
-                    else ("op_brd_" + taskreview._hex_sha(f"{task_id}:{r_key}:{r_at}", 20))
-                )
-                return_note = next((new for f, _old, new in changes if f == "review_return"), "")
-                reason_text = return_note or (
-                    "accepted on board" if accept_review is not None else "moved by operator on board"
-                )
-                guard = {
-                    "status": str(target.get("status") or ""),
-                    "agent_done_by": str(target.get("agent_done_by") or ""),
-                }
-                old_st_val = status_change[0] if status_change is not None else str(prior_snapshot.get("status") or "")
-                new_st_val = status_change[1] if status_change is not None else str(target.get("status") or "")
-                staged_sync_op_id = taskreview.stage_board_operator_sync_intent(
-                    store,
-                    task_id,
-                    closing=closing_board,
-                    is_send_back=(return_review is not None),
-                    old_board_status=old_st_val,
-                    new_board_status=new_st_val,
-                    had_pending_report=had_pending_report,
-                    prior_row=prior_snapshot,
-                    event_rows=planned_event_rows,
-                    reason=reason_text,
-                    sync_op_id=sync_op_id,
-                    actor=actor or _DEFAULT_ACTOR,
-                    board_sync_guard=guard,
-                )
-                if staged_sync_op_id and not saved_history:
-                    board_history_receipt = (r_key, r_at)
-        return will_write
+        return bool(changes) or doc_minted
 
     def write_doc() -> None:
         for md_ref, fm, turns in doc_write:
             write_task_doc(store, md_ref, fm, turns)
 
-    with taskreview.task_write_guard(store):
-        taskreview.resume_task_ops(store, task_id)
-        rewrite_rows(csv_path, ent.columns, mutate, then=write_doc)
-        if staged_sync_op_id:
-            taskreview.project_staged_op(store, task_id, staged_sync_op_id)
-        elif replay_board_sync is not None:
-            rb_closing, rb_reason = replay_board_sync
-            rb_seed = keyed_comment or request_key or comment_key or str(time.time_ns())
-            rb_op_id = "op_brd_" + taskreview._hex_sha(f"{task_id}:{rb_seed}", 20)
-            taskreview.sync_board_operator_transition(
-                store,
-                task_id,
-                closing=rb_closing,
-                is_send_back=(return_review is not None),
-                reason=rb_reason,
-                sync_op_id=rb_op_id,
-                actor=actor or _DEFAULT_ACTOR,
-            )
+    rewrite_rows(csv_path, ent.columns, mutate, then=write_doc)
 
-    if not saved_history and not staged_sync_op_id:
+    if not saved_history:
         for other_id, other_actor, other_changes in side_events:
             _append_events(store, other_id, other_actor, other_changes)
     if title_wait is not None and title_wait.get("state") == hookshared.TITLE_WAITING:
@@ -713,11 +568,8 @@ def _update_task(
         elif any(f == "title" for f, _old, _new in changes):
             # The operator's own name for it: the agent no longer gives one.
             titlelib.close_wait(store.data_root, title_wait, hookshared.TITLE_BY_OPERATOR, actor or _DEFAULT_ACTOR)
-    if changes and not saved_history and not staged_sync_op_id:
-        if board_history_receipt is not None:
-            append_history(store, events_for(task_id, actor, changes), receipt=board_history_receipt)
-        else:
-            _append_events(store, task_id, actor, changes)
+    if changes and not saved_history:
+        _append_events(store, task_id, actor, changes)
     for key, recorded in history_to_replay.items():
         if recorded.events:
             append_history(store, recorded.events, receipt=(key, recorded.at))
@@ -801,12 +653,7 @@ def task_send_back(task_id: str, request: Request, body: dict = Body(...),
         if agent:
             pending = taskreview.pending_messages(row)
             return_id = taskreview.new_return_id()
-            pending.append({
-                "id": return_id,
-                "to": agent,
-                "project": str(row.get("project") or ""),
-                "text": f"Task {task_id} was sent back to Doing.\n\n{note}",
-            })
+            pending.append({"id": return_id, "to": agent, "text": f"Task {task_id} was sent back to Doing.\n\n{note}"})
             taskreview.set_pending_messages(row, pending)
         return note
 
@@ -903,22 +750,20 @@ def tasks_add_turn(
     # Read, append and write under the lock tasks_update writes the document
     # under: two turns at once each read the document, and the second write
     # dropped the first one's turn.
-    with taskreview.task_write_guard(store):
-        taskreview.resume_task_ops(store, task_id)
-        with acquire_flock(lock_path(store.data_root / ENTITIES["task"].csv)):
-            fm, turns = task_doc(store, md_ref, row, task_id, for_write=True)
-            before = len(turns)
-            try:
-                turns = append_turn(turns, text, date, stamp)
-            except ValueError as exc:
-                raise HTTPException(status_code=422, detail=str(exc))
-            write_task_doc(store, md_ref, fm, turns)
+    with acquire_flock(lock_path(store.data_root / ENTITIES["task"].csv)):
+        fm, turns = task_doc(store, md_ref, row, task_id, for_write=True)
+        before = len(turns)
+        try:
+            turns = append_turn(turns, text, date, stamp)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        write_task_doc(store, md_ref, fm, turns)
 
-        # Who wrote it, read the one way (deps.identity_of): an agent's write
-        # names itself in agent_id, and was logged as the operator's.
-        actor = identity_of(body) or _DEFAULT_ACTOR
-        _append_events(store, task_id, actor, [("turn", str(before), str(len(turns)))])
-        store.rebuild()
+    # Who wrote it, read the one way (deps.identity_of): an agent's write
+    # names itself in agent_id, and was logged as the operator's.
+    actor = identity_of(body) or _DEFAULT_ACTOR
+    _append_events(store, task_id, actor, [("turn", str(before), str(len(turns)))])
+    store.rebuild()
     updated = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
     return {
         "task": updated or {},
@@ -976,296 +821,42 @@ def tasks_restore(task_id: str, body: dict = Body(default={}), store: ViewStore 
     return set_archived(store, task_id, "", identity_of(body) or _DEFAULT_ACTOR)
 
 
-_TASK_TRASH_STAMP_RE = re.compile(r"\d{8}-\d{6}")
-
-
-def _unfinished_task_trash(data_root: Any, task_id: str) -> Any:
-    from pathlib import Path
-
-    tasks_trash = Path(data_root) / TRASH_DIR / "tasks"
-    if not tasks_trash.is_dir():
-        return None
-    prefix = f"{task_id}-"
-    found = sorted(
-        m for m in tasks_trash.glob(f"{task_id}-*.unfinished")
-        if m.with_suffix("").is_dir()
-        and m.with_suffix("").name.startswith(prefix)
-        and _TASK_TRASH_STAMP_RE.fullmatch(m.with_suffix("").name[len(prefix):])
-    )
-    return found[-1].with_suffix("") if found else None
-
-
 @router.post("/api/tasks/{task_id}/delete")
 def tasks_delete(task_id: str, store: ViewStore = Depends(get_store)) -> dict:
-    """Move the task — row, detail doc, events, links, story notes, 4D state
-    and task_ops journal — to ``<data_root>/.trash/tasks/<id>-<stamp>/``,
-    recoverable by moving back. Doc blocks that used its notes keep a placeholder."""
+    """Move the task — row, detail doc, events, links, story notes — to
+    ``<data_root>/.trash/tasks/<id>-<stamp>/``, recoverable by moving back.
+    Doc blocks that used its notes keep a placeholder."""
     ent = ENTITIES["task"]
-    try:
-        with taskreview.task_write_guard(store):
-            taskreview.resume_task_ops(store, task_id)
-            root = store.data_root
-            unfinished = _unfinished_task_trash(root, task_id)
-            live_row = next((r for r in read_rows_for_write(root / ent.csv) if r.get("id") == task_id), None)
-            if live_row is None and unfinished is None:
-                raise not_found("task", task_id)
-            row = live_row
-            if row is None and unfinished is not None:
-                archived_tasks = [r for r in read_rows(unfinished / ent.csv) if r.get("id") == task_id]
-                row = archived_tasks[0] if archived_tasks else {"id": task_id, "md_ref": ""}
-
-            trash = unfinished if unfinished is not None else (root / TRASH_DIR / "tasks" / f"{task_id}-{trash_stamp()}")
-            by_tid = lambda r: r.get("task_id") == task_id  # noqa: E731
-            by_link = lambda r: task_id in (r.get("from_id"), r.get("to_id"))  # noqa: E731
-            by_pk = lambda r: r.get("id") == task_id  # noqa: E731
-
-            def by_single_task_batch(r: dict[str, str]) -> bool:
-                try:
-                    tids = [str(x).strip() for x in json.loads(str(r.get("task_ids_json") or "[]")) if str(x).strip()]
-                except (TypeError, ValueError):
-                    return False
-                return bool(tids) and set(tids) == {task_id}
-
-            # Pre-validate every ledger before touching disk so a conflict refuses before the first write.
-            check_archive_conflicts(
-                root,
-                trash,
-                [
-                    ("task_events.csv", TASK_EVENT_COLUMNS, by_tid),
-                    (taskreview.TASK_AGENT_STATE_CSV, TASK_AGENT_STATE_COLUMNS, by_tid),
-                    (taskreview.TASK_ASSESSMENTS_CSV, TASK_ASSESSMENT_COLUMNS, by_tid),
-                    (taskreview.TASK_HANDOVER_ITEMS_CSV, TASK_HANDOVER_ITEM_COLUMNS, by_tid),
-                    (taskreview.TASK_ENTRIES_CSV, TASK_ENTRY_COLUMNS, by_tid),
-                    (taskreview.TASK_ITEM_COMMENTS_CSV, TASK_ITEM_COMMENT_COLUMNS, by_tid),
-                    (taskreview.CONTROL_CENTER_BATCHES_CSV, CONTROL_CENTER_BATCH_COLUMNS, by_single_task_batch),
-                    (taskreview.PRIORITY_CSV, taskreview.PRIORITY_COLUMNS, by_tid),
-                    ("task_links.csv", TASK_LINK_COLUMNS, by_link),
-                    ("task_notes.csv", TASK_NOTE_COLUMNS, by_tid),
-                    (ent.csv, ent.columns, by_pk),
-                ],
-            )
-
-            trash.mkdir(parents=True, exist_ok=True)
-            marker = _marker(trash)
-            marker.touch()
-
-            moved: dict[str, int] = {}
-            moved["events"] = split_rows(root, trash, "task_events.csv", TASK_EVENT_COLUMNS, by_tid)
-            moved["agent_state"] = split_rows(
-                root, trash, taskreview.TASK_AGENT_STATE_CSV, TASK_AGENT_STATE_COLUMNS, by_tid,
-            )
-            moved["assessments"] = split_rows(
-                root, trash, taskreview.TASK_ASSESSMENTS_CSV, TASK_ASSESSMENT_COLUMNS, by_tid,
-            )
-            moved["handover_items"] = split_rows(
-                root, trash, taskreview.TASK_HANDOVER_ITEMS_CSV, TASK_HANDOVER_ITEM_COLUMNS, by_tid,
-            )
-            moved["task_entries"] = split_rows(
-                root, trash, taskreview.TASK_ENTRIES_CSV, TASK_ENTRY_COLUMNS, by_tid,
-            )
-            moved["task_item_comments"] = split_rows(
-                root, trash, taskreview.TASK_ITEM_COMMENTS_CSV, TASK_ITEM_COMMENT_COLUMNS, by_tid,
-            )
-            moved["control_center_batches"] = split_rows(
-                root, trash, taskreview.CONTROL_CENTER_BATCHES_CSV, CONTROL_CENTER_BATCH_COLUMNS, by_single_task_batch,
-            )
-            moved["priority_tags"] = split_rows(
-                root, trash, taskreview.PRIORITY_CSV, taskreview.PRIORITY_COLUMNS, by_tid,
-            )
-            moved["links"] = split_rows(root, trash, "task_links.csv", TASK_LINK_COLUMNS, by_link)
-            note_ids: set[str] = set()
-            moved["notes"] = split_rows(
-                root, trash, "task_notes.csv", TASK_NOTE_COLUMNS, by_tid,
-                lambda r: note_ids.add(str(r.get("id") or "")),
-            )
-            items_csv = root / "doc_items.csv"
-            if note_ids and items_csv.exists():
-                def strip(rows: list[dict[str, str]]) -> bool:
-                    changed = False
-                    for it in rows:
-                        if it.get("note_id") in note_ids:
-                            it["note_id"] = ""
-                            it["text"] = it.get("text") or "(note removed with its task)"
-                            changed = True
-                    return changed
-                rewrite_rows(items_csv, DOC_ITEM_COLUMNS, strip)
-
-            md_ref = str((row or {}).get("md_ref") or "")
-            if md_ref and (archive_file(root, trash, md_ref) or (trash / md_ref).is_file()):
-                moved["detail_doc"] = 1
-            ops_rel = f"{taskreview.TASK_OPS_REL}/{task_id}"
-            if _archive_folder(root, trash, ops_rel) or (trash / ops_rel).is_dir():
-                moved["task_ops_folder"] = 1
-
-            # Remove the task row from tasks.csv LAST so an interrupted delete never hides live side rows behind 404.
-            moved["task"] = split_rows(root, trash, ent.csv, ent.columns, by_pk)
-            _discard_marker(marker)
-            store.rebuild()
-    except DeleteRefused as refused:
-        store.rebuild()
-        raise HTTPException(status_code=refused.status, detail=refused.detail) from None
+    row = store.query_one("SELECT id, md_ref FROM tasks_mutual WHERE id = ?", (task_id,))
+    if row is None:
+        raise not_found("task", task_id)
+    root = store.data_root
+    trash = root / TRASH_DIR / "tasks" / f"{task_id}-{trash_stamp()}"
+    trash.mkdir(parents=True, exist_ok=True)
+    moved: dict[str, int] = {}
+    moved["task"] = split_rows(root, trash, ent.csv, ent.columns, lambda r: r.get("id") == task_id)
+    if row.get("md_ref") and archive_file(root, trash, str(row["md_ref"])):
+        moved["detail_doc"] = 1
+    moved["events"] = split_rows(root, trash, "task_events.csv", TASK_EVENT_COLUMNS, lambda r: r.get("task_id") == task_id)
+    moved["links"] = split_rows(root, trash, "task_links.csv", TASK_LINK_COLUMNS,
+                                 lambda r: task_id in (r.get("from_id"), r.get("to_id")))
+    note_ids: set[str] = set()
+    moved["notes"] = split_rows(root, trash, "task_notes.csv", TASK_NOTE_COLUMNS,
+                                 lambda r: r.get("task_id") == task_id,
+                                 lambda r: note_ids.add(str(r.get("id") or "")))
+    items_csv = root / "doc_items.csv"
+    if note_ids and items_csv.exists():
+        def strip(rows: list[dict[str, str]]) -> bool:
+            changed = False
+            for it in rows:
+                if it.get("note_id") in note_ids:
+                    it["note_id"] = ""
+                    it["text"] = it.get("text") or "(note removed with its task)"
+                    changed = True
+            return changed
+        rewrite_rows(items_csv, DOC_ITEM_COLUMNS, strip)
+    store.rebuild()
     return {"deleted": task_id, "trash": str(trash), "moved": moved}
-
-
-def restore_deleted_task(store: ViewStore, trash: Any) -> dict[str, Any]:
-    """Restore a task archive created by ``tasks_delete`` back into ``store.data_root``."""
-    from pathlib import Path
-    from ..project_admin import restore_project_archive
-
-    return restore_project_archive(store, Path(trash))
-
-
-@router.get("/api/control-center")
-def control_center_snapshot(
-    project: str = Query(default=""),
-    store: ViewStore = Depends(get_read_store),
-) -> dict[str, Any]:
-    """Snapshot of the Control Center 3x3 matrix (cards, coordinator batches, and counts)."""
-    code = project.strip()
-    if code:
-        known_project(store, code)
-    return taskreview.get_control_center_snapshot(store, project=code)
-
-
-@router.post("/api/control-center/batches")
-def control_center_batches_create(
-    request: Request,
-    body: dict = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    """Create a coordinator batch summary note (nt_...) and pack matching Control Center cards."""
-    if not actors_is_agent(identity_of(body)):
-        _review_operator(request, body, "Creating a Control Center batch")
-    return taskreview.create_control_center_batch(store, body)
-
-
-@router.post("/api/control-center/undo")
-def control_center_undo(
-    request: Request,
-    body: dict = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    """Operator-only compensation of a Control Center batch verdict, single verdict, or batch creation."""
-    _review_operator(request, body, "Undoing a Control Center operation")
-    return taskreview.undo_control_center_op(store, body)
-
-
-@router.get("/api/tasks/{task_id}/thread")
-def tasks_thread(
-    task_id: str,
-    store: ViewStore = Depends(get_read_store),
-) -> dict[str, Any]:
-    """Task history entries, clean batch note slices (nt_batch#tk_i), item comments, and active card."""
-    return taskreview.get_task_thread(store, task_id)
-
-
-@router.post("/api/tasks/{task_id}/entries")
-def tasks_entry_write(
-    task_id: str,
-    body: dict = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    """Append a progress or decision entry to a task's thread (decision entries project onto Control Center)."""
-    return taskreview.write_task_entry(store, task_id, body)
-
-
-@router.post("/api/tasks/{task_id}/comments")
-def tasks_item_comments(
-    task_id: str,
-    request: Request,
-    body: dict = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    """Operator-only per-node inline comments and/or detail request without changing task stage."""
-    _review_operator(request, body, "Commenting on a handover item")
-    return taskreview.comment_task_items(store, task_id, body)
-
-
-@router.post("/api/tasks/batch-verdict")
-def tasks_batch_verdict(
-    request: Request,
-    body: dict = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    """Apply operator verdicts across a Control Center batch."""
-    _review_operator(request, body, "Applying a batch handover verdict")
-    return taskreview.batch_verdict_tasks(store, body)
-
-
-@router.post("/api/tasks/{task_id}/agent-move")
-def tasks_agent_move(
-    task_id: str,
-    body: dict = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    """Record an agent-layer board transition (looping Review enforced on operator ball/questions)."""
-    return taskreview.agent_move_task(store, task_id, body)
-
-
-@router.post("/api/tasks/{task_id}/takeover")
-def tasks_takeover(
-    task_id: str,
-    body: dict = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> Any:
-    """Compare-and-swap ownership takeover on the agent board."""
-    try:
-        return taskreview.takeover_task(store, task_id, body)
-    except taskreview.TakeoverConflictError as exc:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "detail": exc.detail,
-                "current_seq": exc.current_seq,
-                "owner_agent": exc.owner_agent,
-                "agent_status": exc.agent_status,
-            },
-        )
-
-
-@router.post("/api/tasks/{task_id}/assess")
-def tasks_assess(
-    task_id: str,
-    body: dict = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    """Append an assessment along complexity, clarity, user_impact, and human_attention."""
-    return taskreview.assess_task(store, task_id, body)
-
-
-@router.post("/api/tasks/{task_id}/verdict")
-def tasks_verdict(
-    task_id: str,
-    request: Request,
-    body: dict = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    """Operator-only Control Center verdict on one task."""
-    _review_operator(request, body, "Deciding a handover")
-    return taskreview.verdict_task(store, task_id, body)
-
-
-@router.post("/api/tasks/{task_id}/undo-verdict")
-def tasks_undo_verdict(
-    task_id: str,
-    request: Request,
-    body: dict = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    """Operator-only compensation of a previously committed handover verdict."""
-    _review_operator(request, body, "Undoing a handover verdict")
-    verdict_op = body.get("verdict_op_id") or body.get("op_id")
-    if not isinstance(verdict_op, str) or not verdict_op.strip():
-        raise HTTPException(status_code=422, detail="verdict_op_id is required")
-    req_id = body.get("request_id", "")
-    if req_id is not None and not isinstance(req_id, str):
-        raise HTTPException(status_code=422, detail="request_id must be a string")
-    return taskreview.undo_verdict_task(
-        store,
-        task_id,
-        verdict_op.strip(),
-        request_id=(req_id or "").strip(),
-    )
 
 
 @router.get("/api/tasks/status-since")
@@ -1338,18 +929,15 @@ def tasks_detail(
     store: ViewStore = Depends(get_store),
 ) -> Response:
     """One task: its row, its description (turn 1) and every round."""
-    taskreview.resume_board_sync_ops_if_pending(store, task_id)
     etag = etag_for(f"tasks:detail:{task_id}", store, "tasks", "chats")
     if (r := maybe_304(request, etag)) is not None:
         return r
     row = store.query_one("SELECT * FROM tasks_mutual WHERE id = ?", (task_id,))
     if row is None:
         raise not_found("task", task_id)
-    meta = dict(row)
-    taskreview.enrich_task_rows(store, [meta])
-    _fm, turns = task_doc(store, str(meta.get("md_ref") or ""), meta, task_id)
+    _fm, turns = task_doc(store, str(row.get("md_ref") or ""), row, task_id)
     return json_response({
-        "metadata": meta,
+        "metadata": row,
         "description": description_of(turns),
         "turns": [t.as_dict() for t in turns],
         "turns_n": len(turns),

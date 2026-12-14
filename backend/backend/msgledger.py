@@ -372,61 +372,6 @@ def record(data_root, *, project, from_agent, to_agent, text, reply_to="", retur
         return _public_message(row), False
 
 
-def cancel_or_compensate(
-    data_root: Any,
-    *,
-    target_key: str,
-    cancel_key: str,
-    project: str,
-    from_agent: str,
-    to_agent: str,
-    target_text: str,
-    cancel_text: str,
-    reply_to: str = "",
-) -> dict[str, Any]:
-    """Atomically suppress an unsent verdict message or record its undo notice."""
-    normalized_target = clean_text(target_text)
-    normalized_cancel = clean_text(cancel_text)
-    with transaction(data_root) as db:
-        db.execute("CREATE TABLE IF NOT EXISTS retired_requests "
-                   "(id TEXT PRIMARY KEY, key_hash BLOB UNIQUE, payload_hash BLOB, delivered_via TEXT)")
-        target_hash = _request_hash(target_key)
-        expected_payload = _payload_hash(from_agent, to_agent, normalized_target, reply_to)
-        existing_msg = db.execute("SELECT * FROM messages WHERE _return_key=?", (target_key,)).fetchone()
-        existing_ret = db.execute("SELECT * FROM retired_requests WHERE key_hash=?", (target_hash,)).fetchone()
-        if existing_msg is None and existing_ret is None:
-            sup_id = f"msg_sup_{hashlib.sha256(target_key.encode('utf-8')).hexdigest()[:8]}"
-            db.execute(
-                "INSERT INTO retired_requests VALUES (?,?,?,?)",
-                (sup_id, target_hash, expected_payload, "cancelled"),
-            )
-            return {"outcome": "suppressed", "id": sup_id, "already": False, "message": None}
-        if existing_ret is not None and existing_ret["delivered_via"] == "cancelled":
-            return {"outcome": "suppressed", "id": str(existing_ret["id"]), "already": True, "message": None}
-        comp_existing = db.execute("SELECT * FROM messages WHERE _return_key=?", (cancel_key,)).fetchone()
-        if comp_existing is not None:
-            return {"outcome": "compensated", "id": str(comp_existing["id"]), "already": True,
-                    "message": _public_message(comp_existing)}
-        comp_retired = db.execute(
-            "SELECT * FROM retired_requests WHERE key_hash=?", (_request_hash(cancel_key),),
-        ).fetchone()
-        if comp_retired is not None:
-            msg = {**_retired_message(comp_retired), "from_agent": from_agent, "to_agent": to_agent,
-                   "text": normalized_cancel, "reply_to": reply_to}
-            return {"outcome": "compensated", "id": str(comp_retired["id"]), "already": True, "message": msg}
-        mid = new_id(set())
-        while (db.execute("SELECT 1 FROM messages WHERE id=?", (mid,)).fetchone()
-               or db.execute("SELECT 1 FROM retired_requests WHERE id=?", (mid,)).fetchone()):
-            mid = new_id({mid})
-        row: dict[str, str] = {key: "" for key in _STORAGE_COLUMNS}
-        row.update(id=mid, project=project, from_agent=from_agent, to_agent=to_agent,
-                   text=normalized_cancel, sent_at=now_local(), reply_to=reply_to, _return_key=cancel_key)
-        if to_agent.startswith(PROGRAM_PREFIX):
-            _deliver(row, "program", row["sent_at"])
-        db.execute(messagedb.INSERT, tuple(row[key] for key in _STORAGE_COLUMNS))
-        return {"outcome": "compensated", "id": mid, "already": False, "message": _public_message(row)}
-
-
 def _deliver(row: dict[str, str], via: str, at: str) -> None:
     row["delivered_via"] = via
     row["delivered_at"] = at

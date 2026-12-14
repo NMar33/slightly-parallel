@@ -196,67 +196,6 @@ def split_rows(
     return len(archived)
 
 
-_EXPLICIT_LEDGER_PK: dict[str, str] = {
-    "task_events.csv": "event_id",
-    "task_handover_items.csv": "event_id",
-    "control_center_batches.csv": "event_id",
-    "task_entries.csv": "entry_id",
-    "task_item_comments.csv": "comment_id",
-}
-
-
-def _primary_key_column(csv_name: str, columns: tuple[str, ...]) -> str:
-    """Authoritative row primary-key column for ``csv_name`` (never a foreign key)."""
-    explicit = _EXPLICIT_LEDGER_PK.get(csv_name)
-    if explicit is not None:
-        return explicit if (not columns or explicit in columns) else ""
-    for candidate in ("id", "event_id"):
-        if candidate in columns:
-            return candidate
-    return ""
-
-
-def _row_exact_key(row: dict[str, str]) -> tuple[tuple[str, str], ...]:
-    return tuple(sorted((name, value) for name, value in row.items() if name and value))
-
-
-def check_archive_conflicts(
-    data_root: Path,
-    trash: Path,
-    plan: list[tuple[str, tuple[str, ...], Any]],
-) -> None:
-    """Validate before the first write that archiving ``plan`` into ``trash`` has no primary-key conflicts."""
-    for csv_name, columns, belongs in plan:
-        live_path = data_root / csv_name
-        if not live_path.is_file():
-            continue
-        live_rows = [r for r in read_rows(live_path) if belongs(r)]
-        if not live_rows:
-            continue
-        pk_col = _primary_key_column(csv_name, columns)
-        if not pk_col:
-            continue
-        archived_path = trash / csv_name
-        existing_archived = read_rows(archived_path) if archived_path.is_file() else []
-        by_id: dict[str, tuple[tuple[str, str], ...]] = {}
-        for arch_row in existing_archived:
-            rid = str(arch_row.get(pk_col) or "")
-            if rid:
-                by_id[rid] = _row_exact_key(arch_row)
-        for row in live_rows:
-            rid = str(row.get(pk_col) or "")
-            if not rid:
-                continue
-            exact = _row_exact_key(row)
-            prev = by_id.get(rid)
-            if prev is not None and prev != exact:
-                raise DeleteRefused(
-                    409,
-                    f"{csv_name}: {rid} changed after it was copied to {trash}; the current row is still live.",
-                )
-            by_id[rid] = exact
-
-
 def _archive_rows(path: Path, columns: tuple[str, ...], records: list[dict[str, str]]) -> None:
     _copy_missing_rows(path, columns, records, reject_conflicts=True)
 
@@ -266,23 +205,24 @@ def _copy_missing_rows(path: Path, columns: tuple[str, ...], records: list[dict[
     if not records:
         return 0
 
-    pk_col = _primary_key_column(path.name, columns)
+    def key(row: dict[str, str]) -> tuple:
+        return tuple(sorted((name, value) for name, value in row.items() if name and value))
 
     def identity(row: dict[str, str]) -> str:
-        return str(row.get(pk_col) or "") if pk_col else ""
+        return row.get("id") or row.get("event_id") or ""
 
     missing: list[dict[str, str]] = []
 
     def add_missing(rows: list[dict[str, str]]) -> bool:
-        archived = Counter(_row_exact_key(row) for row in rows)
+        archived = Counter(key(row) for row in rows)
         by_id = {identity(row): row for row in rows if identity(row)}
         for row in records:
             rid = identity(row)
-            exact = _row_exact_key(row)
+            exact = key(row)
             if rid:
                 previous = by_id.get(rid)
                 if previous is not None:
-                    if reject_conflicts and _row_exact_key(previous) != exact:
+                    if reject_conflicts and key(previous) != exact:
                         raise DeleteRefused(409, f"{path.name}: {rid} changed after it was copied to {path.parent}; "
                                             "the current row is still live.")
                     continue
@@ -438,8 +378,6 @@ def _rename_all(data_root: Path, code: str, r: _Renames) -> dict[str, int]:
         folder(f"task_evidence/{tid}", "task_evidence_folders")
     for tid in tasks:
         folder(f"task_story/{tid}", "task_story_folders")
-    for tid in tasks:
-        folder(f"write_requests/task_ops/{tid}", "task_ops_folders")
     for row in read_rows(data_root / "story_images.csv"):
         if is_project(row):
             doc(row, "story_image_files", "path")
@@ -503,13 +441,6 @@ def _side_ledger_plan(data_root: Path, trash: Path, code: str, owned: dict[str, 
         ("commit_links.csv", by("task_id", task_ids)),
         ("carry_briefs.csv", is_project),
         ("task_titles.csv", by("task_id", task_ids)),
-        ("task_agent_state.csv", by("task_id", task_ids)),
-        ("task_assessments.csv", by("task_id", task_ids)),
-        ("task_handover_items.csv", by("task_id", task_ids)),
-        ("task_entries.csv", by("task_id", task_ids)),
-        ("task_item_comments.csv", by("task_id", task_ids)),
-        ("control_center_batches.csv", is_project),
-        ("p_queue.csv", is_project),
         ("now.csv", is_project),
         ("next_tasks.csv", is_project),
     ]
@@ -676,15 +607,14 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
     from . import membership_fold as mf
     from . import memberships
     data_root = store.data_root
-    from . import backup, taskreview
-    with backup.BUSY, memberships.locked(data_root), taskreview.acquire_task_domain_lock(data_root):
+    from . import backup
+    with backup.BUSY, memberships.locked(data_root):
         try:
             previous = _unfinished(data_root, code)
         except (OSError, RuntimeError) as exc:
             raise DeleteRefused(500, _failed(code, exc, [], None, [], [], None, None)) from exc
         if previous is not None and (progress := _published_delete(previous, code)) is not None:
             return _finish_published_delete(store, code, previous, progress)
-        taskreview.resume_task_ops_root(data_root, store=store)
         held = held_elsewhere(data_root, code)
         if held:
             raise ProjectHeld(code, held)
@@ -975,15 +905,11 @@ def _expect_delete_state(name: str, rows: Any) -> None:
             archive = marker.with_suffix("")
             changed = ""
             if isinstance(rows, list):
-                pk_col = _primary_key_column(
-                    name,
-                    tuple(rows[0].keys()) if rows and isinstance(rows[0], dict) else (),
-                ) or "id"
-                originals = {r.get(pk_col): r for r in read_rows(archive / name) if r.get(pk_col)}
+                originals = {r.get("id"): r for r in read_rows(archive / name) if r.get("id")}
                 for row in rows:
-                    old = originals.get(row.get(pk_col))
+                    old = originals.get(row.get("id"))
                     if old is not None and old != row:
-                        changed = f"{row[pk_col]} changed. "
+                        changed = f"{row['id']} changed. "
                         break
             raise DeleteRefused(409, f"{changed}{name} changed after the project delete was published; "
                                 f"live rows were kept. The unfinished archive is at {archive}.")
@@ -1070,10 +996,8 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
     a row written in between names goes by one rename too, or stays whole
     where it is."""
     data_root = store.data_root
-    moved: dict[str, int] = {
-        k: n for k, n in renamed.items()
-        if k in ("projects_folder", "task_evidence_folders", "task_story_folders", "task_ops_folders")
-    }
+    moved: dict[str, int] = {k: n for k, n in renamed.items()
+                             if k in ("projects_folder", "task_evidence_folders", "task_story_folders")}
     docs = renamed.get("detail_docs", 0)
     versions = renamed.get("kept_versions", 0)
 
@@ -1153,11 +1077,7 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
         # Their evidence images and the story prompts and images kept per
         # task (story_release.STORY_DIR) went in _rename_all; a task written
         # since takes its folders here, or leaves them whole in place.
-        for key, base in (
-            ("task_evidence_folders", "task_evidence"),
-            ("task_story_folders", "task_story"),
-            ("task_ops_folders", "write_requests/task_ops"),
-        ):
+        for key, base in (("task_evidence_folders", "task_evidence"), ("task_story_folders", "task_story")):
             n = sum(_archive_folder(data_root, trash, f"{base}/{tid}") for tid in sorted(task_ids))
             if n:
                 moved[key] = moved.get(key, 0) + n
@@ -1285,9 +1205,8 @@ def restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
     project is built this way: played in a folder of its own, archived
     there, and restored here.
     """
-    from . import backup, taskreview
-    with backup.BUSY, taskreview.acquire_task_domain_lock(store.data_root):
-        taskreview.resume_task_ops_root(store.data_root, store=store)
+    from . import backup
+    with backup.BUSY:
         return _restore_project_archive(store, archive)
 
 

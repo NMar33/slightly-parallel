@@ -435,8 +435,6 @@ ENTITIES: dict[str, Entity] = {
                 "md_ref",
                 # The history and title work owed by the accepted create.
                 CREATE_FOLLOWUPS_COLUMN,
-                # Immutable birth origin: "" (legacy) | "human" | "agent".
-                "origin",
             ),
             ints=("position",),
             # The id seed must include the title: without it, two tasks
@@ -700,47 +698,6 @@ NOTE_IMAGE_COLUMNS: tuple[str, ...] = (
 NOTE_MARK_COLUMNS: tuple[str, ...] = ("id", "note_id", "item", "kind", "value", "at", "actor")
 NOTE_COMMENT_COLUMNS: tuple[str, ...] = ("id", "note_id", "item", "text", "at", "version", "section", "label")
 
-TASK_AGENT_STATE_COLUMNS: tuple[str, ...] = (
-    "id", "task_id", "seq", "op_id", "at", "actor", "transition_kind",
-    "agent_status", "agent_substage", "reason", "submission_id", "closed_submission_id",
-    "note_id", "note_version", "reported_files_n",
-    "owner_agent", "role", "ball", "waiting_on",
-    "worktree", "branch", "sha", "next_step", "goal_check",
-)
-
-TASK_ASSESSMENT_COLUMNS: tuple[str, ...] = (
-    "id", "task_id", "seq", "op_id", "at", "actor", "actor_role",
-    "changed_axes", "comment",
-    "complexity", "complexity_by", "complexity_role",
-    "clarity", "clarity_by", "clarity_role",
-    "user_impact", "user_impact_by", "user_impact_role",
-    "human_attention", "human_attention_by", "human_attention_role",
-)
-
-TASK_HANDOVER_ITEM_COLUMNS: tuple[str, ...] = (
-    "event_id", "event_seq", "op_id", "item_id", "submission_id", "task_id",
-    "note_id", "note_version", "position", "event_kind", "item_kind", "text",
-    "resolution", "spawned_task_id", "return_key", "comment", "at", "actor",
-)
-
-TASK_ENTRY_COLUMNS: tuple[str, ...] = (
-    "entry_id", "task_id", "seq", "op_id", "at", "actor", "actor_role",
-    "entry_class", "kind", "stage", "ball", "status",
-    "supersedes_entry_id", "superseded_by_entry_id", "batch_note_id",
-    "headline", "body_md", "choices_json", "before_after_json", "evidence_json",
-    "detail_requested_at",
-)
-
-TASK_ITEM_COMMENT_COLUMNS: tuple[str, ...] = (
-    "comment_id", "task_id", "op_id", "at", "actor", "submission_id",
-    "entry_id", "batch_note_id", "target_key", "target_label", "comment", "delivered",
-)
-
-CONTROL_CENTER_BATCH_COLUMNS: tuple[str, ...] = (
-    "event_id", "batch_id", "note_id", "project", "op_id", "at", "actor",
-    "stage", "human_attention", "title", "summary", "task_ids_json", "status",
-)
-
 # Every append-only ledger that is not a full Entity but still needs a
 # typed view: (view name, csv file, columns).
 LEDGERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
@@ -767,12 +724,6 @@ LEDGERS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("agent_memberships_mutual", _membership_fold.LEDGER, AGENT_MEMBERSHIP_COLUMNS),
     ("task_notes_mutual", "task_notes.csv", TASK_NOTE_COLUMNS),
     ("task_evidence_mutual", "task_evidence.csv", TASK_EVIDENCE_COLUMNS),
-    ("task_agent_state_mutual", "task_agent_state.csv", TASK_AGENT_STATE_COLUMNS),
-    ("task_assessments_mutual", "task_assessments.csv", TASK_ASSESSMENT_COLUMNS),
-    ("task_handover_items_mutual", "task_handover_items.csv", TASK_HANDOVER_ITEM_COLUMNS),
-    ("task_entries_mutual", "task_entries.csv", TASK_ENTRY_COLUMNS),
-    ("task_item_comments_mutual", "task_item_comments.csv", TASK_ITEM_COMMENT_COLUMNS),
-    ("control_center_batches_mutual", "control_center_batches.csv", CONTROL_CENTER_BATCH_COLUMNS),
     ("docs_mutual", "docs.csv", DOC_COLUMNS),
     ("doc_items_mutual", "doc_items.csv", DOC_ITEM_COLUMNS),
     ("doc_versions_mutual", "doc_versions.csv", DOC_VERSION_COLUMNS),

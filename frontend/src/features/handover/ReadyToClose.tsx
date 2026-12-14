@@ -1,74 +1,115 @@
-/**
- * The moves that close a card: the column's main move, the ways to put the
- * task aside, the way back to the agent, and the comments sent on their own.
- * A summary has the same main move for all its open tasks at once.
- */
-
 import { useState } from 'react'
+import { useQueryClient } from '@tanstack/react-query'
 
-import { Button } from '../../components/primitives/Button'
-import { t } from '../../i18n/scope/handover'
-import { nodeKey, primaryAction, type ControlCenterBatchSectionView, type ControlCenterBatchView, type ControlCenterCardView, type QueuePriority } from './contract'
-import { PRIMARY_WORD, useDesk } from './desk'
+import { scoped } from '../../i18n'
+import { ServerNoteEnv } from '../notes/page/ServerEnv'
+import { KEY, toNote, useNotesFeed, type Feed } from '../notes/page/data'
+import { CheckRow } from '../notes/render/blocks'
+import { CommentSection } from '../notes/render/comments'
+import { isTicked, useNoteEnv } from '../notes/render/env'
+import { blocksOf, type CheckItem } from '../notes/render/model'
+import { normalizeStatus } from '../project/kanban/model'
+import { acceptReview, type ReviewSelection } from '../project/kanban/reviewActions'
 
-const SMALL = 'h-24 px-6 text-11 font-mono text-secondary hover:bg-hover hover:text-primary border-l border-border-default'
-const QUEUES: QueuePriority[] = ['p1', 'p2', 'p3']
+const { t } = scoped('handover')
+const CLOSE_SECTION = /^(?:Ready to close\?|Сделано\s*[—–-]\s*закрыть\?)(?:\s*\(\d+\))?$/i
+type Candidate = { task: string; check: CheckItem; selection: ReviewSelection }
 
-/** `here`: the task is already open in the window, so no link to its details. `noteId`: the card is read inside that summary. */
-export function Decide({ card, small = false, here = false, noteId }: { card: ControlCenterCardView; small?: boolean; here?: boolean; noteId?: string }) {
-  const desk = useDesk()
-  const [returning, setReturning] = useState(false)
-  const [reason, setReason] = useState('')
-  const waiting = desk.draftsOf(card.task_id, card.submission_id).length
-  const stage = card.stage
-  if (returning) {
-    return (
-      <form className="flex items-center gap-6 flex-wrap" onSubmit={(e) => { e.preventDefault(); void desk.decide(card, 'send_back', reason.trim() ? { comment: reason.trim() } : {}, noteId) }}>
-        <input autoFocus value={reason} maxLength={500} aria-label={t('Reason for sending back')} placeholder={t('Reason for sending back')}
-          onChange={(e) => setReason(e.target.value)} onKeyDown={(e) => { if (e.key === 'Escape') { e.stopPropagation(); setReturning(false) } }}
-          className="flex-1 min-w-[160px] h-24 rounded-input border border-border-default bg-base px-8 text-12 text-primary" />
-        <Button type="submit" variant="primary" size="sm" disabled={desk.busy}>Send back → Doing</Button>
-        <Button variant="ghost" size="sm" onClick={() => setReturning(false)}>{t('Cancel')}</Button>
-      </form>
-    )
+function reviewCandidates(feed: Feed) {
+  const reviews = feed.notes.filter(note => note.kind === 'review' && !note.replaced_by && !note.archived_at)
+    .sort((a, b) => b.updated.localeCompare(a.updated))
+  for (const review of reviews) {
+    const section = toNote(review).sections.find(part => CLOSE_SECTION.test(part.title))
+    if (!section) continue
+    const candidates = new Map<string, Candidate>()
+    for (const block of blocksOf(section.blocks)) {
+      if (block.type !== 'check') continue
+      for (const check of block.items) {
+        const task = /^\s*(tk_[a-f0-9]{8})\b/i.exec(check.text)?.[1]
+        const entity = task ? feed.entities[task] : undefined
+        if (!task || !entity?.review || candidates.has(task)) continue
+        const status = normalizeStatus(entity.status)
+        if (status !== 'done' && status !== 'done-archived' && entity.status !== 'archived') {
+          candidates.set(task, { task, check, selection: { status: entity.status, report: entity.review } })
+        }
+      }
+    }
+    return { review, section: section.title, candidates: [...candidates.values()] }
   }
+  return null
+}
+
+function Batch({ review, section, candidates, onBusy }: NonNullable<ReturnType<typeof reviewCandidates>> & {
+  onBusy: (busy: boolean) => void
+}) {
+  const qc = useQueryClient()
+  const { marks } = useNoteEnv()
+  const [snapshot] = useState(candidates)
+  const [accepted, setAccepted] = useState<Set<string>>(new Set())
+  const [errors, setErrors] = useState<Record<string, string>>({})
+  const [busy, setBusy] = useState(false)
+  const rows = snapshot.filter(row => !accepted.has(row.task))
+  const selected = rows.filter(({ check }) => isTicked(marks, check.id, check.done))
+
+  async function apply() {
+    if (busy || !selected.length) return
+    setBusy(true)
+    onBusy(true)
+    setErrors({})
+    try {
+      for (const row of selected) {
+        try {
+          await acceptReview(row.task, row.selection, true)
+          setAccepted(previous => new Set(previous).add(row.task))
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err)
+          setErrors(previous => ({ ...previous, [row.task]: message }))
+        }
+      }
+    } finally {
+      setBusy(false)
+      onBusy(false)
+      void qc.invalidateQueries({ queryKey: ['lens'] })
+      void qc.invalidateQueries({ queryKey: KEY })
+    }
+  }
+
   return (
-    <div className="flex items-center gap-6 flex-wrap" data-actions={card.task_id}>
-      <Button variant="primary" size="sm" disabled={desk.busy} onClick={() => void desk.decide(card, primaryAction(stage), {}, noteId)}>{PRIMARY_WORD[stage]}</Button>
-      {stage === 'to_accept' && <Button variant="secondary" size="sm" disabled={desk.busy} onClick={() => setReturning(true)}>Send back</Button>}
-      {stage !== 'to_accept' && (
-        <span className="inline-flex items-center shrink-0 rounded-input border border-border-default overflow-hidden" role="group" aria-label={t('Leave in To do')}>
-          <span className="px-6 text-11 font-mono text-tertiary whitespace-nowrap">{stage === 'doing_blocked' ? 'Pause → To do' : 'To do'}</span>
-          {QUEUES.map((priority) => (
-            <button key={priority} type="button" className={SMALL} disabled={desk.busy} title={t('Leave in the To do queue: {p}', { p: priority.toUpperCase() })}
-              onClick={() => void desk.decide(card, 'pause_to_todo', { priority }, noteId)}>{priority.toUpperCase()}</button>
-          ))}
-        </span>
-      )}
-      {stage !== 'to_accept' && <Button variant="ghost" size="sm" disabled={desk.busy} onClick={() => void desk.decide(card, 'pause_to_todo', { think: true }, noteId)}>#think</Button>}
-      {stage === 'to_launch' && card.face === 'proposal' && !small && (
-        <Button variant="ghost" size="sm" disabled={desk.busy} onClick={() => void desk.decide(card, 'archive_proposal', {}, noteId)}>Archive</Button>
-      )}
-      <span className="flex-1" />
-      {waiting > 0 && (
-        <Button variant="secondary" size="sm" disabled={desk.busy} onClick={() => void desk.sendComments(card.task_id, { noteId, submissionId: card.submission_id })}>{t('Send comments ({n})', { n: waiting })}</Button>
-      )}
-      {stage === 'to_accept' && card.has_details && !here && <Button variant="ghost" size="sm" onClick={() => desk.openTask(card.task_id, 'review')}>{t('Details')} ▸</Button>}
-      {stage === 'to_accept' && !card.has_details && (card.detail_requested_at
-        ? <span className="text-11 font-mono text-tertiary">{t('details requested')}</span>
-        : <Button variant="ghost" size="sm" disabled={desk.busy} onClick={() => void desk.sendComments(card.task_id, { requestDetails: true, noteId, submissionId: card.submission_id })}>{t('Request details')}</Button>)}
-    </div>
+    <>
+      <div className="hv-scroll">
+        <article className="hv-paper">
+          <h1>{t('Ready to close?')}</h1>
+          <p className="hv-muted">{review.title}</p>
+          {rows.length === 0 && <p>{t('No review candidates remain.')}</p>}
+          <CommentSection.Provider value={section}>
+            <fieldset disabled={busy} className="hv-batch">
+              {rows.map(row => <div key={row.task}>
+                <ul><CheckRow item={row.check} /></ul>
+                {errors[row.task] && <p role="alert">{row.task} · {errors[row.task]}</p>}
+              </div>)}
+            </fieldset>
+          </CommentSection.Provider>
+        </article>
+      </div>
+      <footer className="hv-verdict">
+        <span role="status">{accepted.size > 0 ? t('Accepted {n}', { n: accepted.size }) : ''}</span>
+        <button type="button" className="hv-primary" disabled={busy || selected.length === 0} onClick={() => void apply()}>
+          {t('Apply selected ({n})', { n: selected.length })}
+        </button>
+      </footer>
+    </>
   )
 }
 
-/** A summary's moves over all its open tasks: the phase's main move, or its own comment sent to each. */
-export function useBatchMoves(batch: ControlCenterBatchView, open: ControlCenterBatchSectionView[]) {
-  const desk = useDesk()
-  const cards = open.map((s) => s.card!)
-  const own = desk.draft({ taskId: '', target_key: nodeKey.batch(batch.note_id) }).trim()
-  return {
-    own,
-    decideAll: () => void desk.decideMany(cards, primaryAction(batch.stage), batch.note_id),
-    commentAll: async () => { for (const card of cards) await desk.sendComments(card.task_id, { noteId: batch.note_id, submissionId: card.submission_id }) },
-  }
+export function ReadyToClose({ onBusy }: { onBusy: (busy: boolean) => void }) {
+  const feed = useNotesFeed({ reviewCandidates: true })
+  const result = feed.data ? reviewCandidates(feed.data) : null
+  return (
+    <main className="hv-main">
+      {feed.isPending && <p className="hv-notice" role="status">{t('Loading review notes…')}</p>}
+      {feed.isError && <p className="hv-notice" role="alert">{t('Could not load the review notes.')}</p>}
+      {feed.data && !result && <p className="hv-notice">{t('No Ready to close review note.')}</p>}
+      {result && <ServerNoteEnv feed={feed.data}><Batch key={result.review.id} {...result} onBusy={onBusy} /></ServerNoteEnv>}
+    </main>
+  )
 }

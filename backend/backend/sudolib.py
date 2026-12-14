@@ -17,7 +17,7 @@ from . import memberships, sudoplan
 from .csvio import read_rows, rewrite_rows
 from .date_utils import now_iso
 from .db import ViewStore
-from .entities import ENTITIES, is_done
+from .entities import ENTITIES
 from .entitylib import project_codes
 from .file_safety import FileSafetyError, acquire_flock, atomic_write_json, lock_path, read_with_windows_retry
 from .hookshared import standalone_operator_tag
@@ -206,10 +206,6 @@ def _transact(
     token = f"{proposal['id']}/{'undo' if reverse else 'apply'}"
     active = "reverting" if reverse else "applying"
 
-    from . import taskreview
-
-    staged_sync_ops: list[tuple[str, str]] = []
-
     def mutate(tasks: list[dict[str, str]]) -> bool:
         plan = proposal.get(plan_key) or {}
         if plan:
@@ -218,7 +214,6 @@ def _transact(
                 return False  # The task rows landed before history was recorded.
             if marked:
                 raise sudoplan.Refused("The task ledger holds only part of a #sudo transaction.")
-        prior_by_id = {str(t.get("id") or ""): dict(t) for t in tasks if t.get("id")}
         at = now_iso()
         due = proposal.get("command") == "due"
         if reverse:
@@ -242,45 +237,13 @@ def _transact(
         proposal[plan_key] = {"token": token, "tasks": touched, "delta": delta, "turn": turn, "at": at}
         proposal["state"] = active
         _save(path, rows)  # Recovery knows the transaction before its rows replace the ledger.
-        for tid in touched:
-            t_changes = delta.get(tid) or {}
-            if "status" not in t_changes:
-                continue
-            old_st, new_st = t_changes["status"]
-            status_idx = next(i for i, f in enumerate(t_changes) if f == "status")
-            status_ev_id = "ev_" + hashlib.sha256(f"{token}|{tid}|{status_idx}".encode()).hexdigest()[:16]
-            sync_op_id = f"op_{status_ev_id}"
-            reason_txt = (
-                f"reverted via #undo-yes ({proposal['id']})"
-                if reverse
-                else f"applied via #sudo ({proposal['id']})"
-            )
-            staged_id = taskreview.stage_board_operator_sync_intent(
-                store,
-                tid,
-                closing=is_done(str(new_st)),
-                is_send_back=False,
-                old_board_status=str(old_st),
-                new_board_status=str(new_st),
-                always_record_state=True,
-                prior_row=prior_by_id.get(tid),
-                reason=reason_txt,
-                sync_op_id=sync_op_id,
-                actor="operator",
-                board_sync_guard={TRANSACTION: token},
-            )
-            if staged_id:
-                staged_sync_ops.append((tid, staged_id))
         for task in tasks:
             if task.get("id") in touched:
                 task[TRANSACTION] = token
         return bool(touched)
 
-    with taskreview.acquire_task_domain_lock(store.data_root), store.source_files_lock:
-        taskreview.resume_task_ops(store)
+    with store.source_files_lock:
         rewrite_rows(store.data_root / ent.csv, ent.columns, mutate)
-        for tid, op_id in staged_sync_ops:
-            taskreview.project_staged_op(store, tid, op_id)
         if proposal["state"] == active:
             _history(store, proposal, proposal[plan_key], reverse)
             proposal["state"] = "reverted" if reverse else "applied"
@@ -343,12 +306,10 @@ def _reconcile(store: ViewStore, path: Path, rows: list[dict], only_chat: Chat |
 
 
 def reconcile(store: ViewStore, only_chat: Chat | None = None) -> bool:
-    from . import taskreview
-
     path = store.data_root / STATE
     if not path.is_file():
         return False
-    with taskreview.acquire_task_domain_lock(store.data_root), acquire_flock(lock_path(path), mode="a"):
+    with acquire_flock(lock_path(path), mode="a"):
         changed = _reconcile(store, path, _ledger(path), only_chat)
     if changed:
         store.rebuild()
@@ -397,13 +358,11 @@ def capture_outcome(store: ViewStore, chat: Chat, number: int) -> dict:
 
 def undo_find(store: ViewStore, chat: Chat) -> dict | None:
     """A bare #undo in this chat offers the whole latest applied proposal."""
-    from . import taskreview
-
     path = store.data_root / STATE
     if not path.is_file():
         return None
     reconcile(store, chat)
-    with taskreview.acquire_task_domain_lock(store.data_root), acquire_flock(lock_path(path), mode="a"):
+    with acquire_flock(lock_path(path), mode="a"):
         rows = _ledger(path)
         turns = _turns(store, chat)
         if not turns or not _matches(turns[-1], "#undo"):

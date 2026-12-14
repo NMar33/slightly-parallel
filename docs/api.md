@@ -531,84 +531,16 @@ The board, its blocks, and everything hung off a task.
 
 An agent reports; the operator judges. The report is never the verdict.
 
-- `POST /api/tasks/{task_id}/report` — body: `agent_id`, `summary`, optional
-  `handover` (`done`, `not_promised`, `evidence`, `questions`), and optional
-  structured 4D handover fields `leftovers`, `questions`, `human_attention`
-  (`internal` · `may_need` · `critical`) and `reported_files_n`. The report
-  writes a note attached to the task and returns its `handover_note_id`,
-  `op_id`, `submission_id` and `agent_state`. Agent-origin `internal` tasks
-  without open items auto-close on the agent layer (`auto_close_internal`);
-  others enter `review` (`inspect` or `ready_to_close`). Answers:
+- `POST /api/tasks/{task_id}/report` — body: `agent_id`, `summary`, and
+  optional `handover` with text fields `done`, `not_promised`, `evidence`
+  and `questions`. The report writes a note attached to the task and returns
+  its `handover_note_id`. A changed report from the same agent writes another
+  version. The review queue exposes the note ID and committed version. Answers:
   `task_id`, `status`, `recorded`, `moved`, `auto_manage`, `evidence`,
   `evidence_extra`, `evidence_prompt`, `evidence_prompt_id`, `next` — the
   instructions for the evidence the report owes. Refused with every reason
   at once after the 404: no `agent_id`, the think mark, the summary's shape
   and length. An archived task is refused (409) on the file, under its lock.
-- `POST /api/tasks/{task_id}/agent-move` — MCP `task_agent_move`. Body:
-  `request_id`, `agent_status` (`todo` · `doing` · `review` · `done` · `parked`),
-  `agent_substage?`, `reason`, `role?`, `ball?`, `waiting_on?`, `worktree?`,
-  `branch?`, `sha?`, `next_step?`, `goal_check?`, `questions?`. Enforces the
-  looping Review invariant: when `ball` is `operator` or `questions` is
-  non-empty, the task enters `review` (`clarify`). Answers: `task_id`, `op_id`,
-  `agent_state`, `open_items`.
-- `POST /api/tasks/{task_id}/takeover` — MCP `task_takeover`. Body:
-  `request_id`, `expected_seq`, `expected_owner?`, `reason`, `role?`,
-  `worktree?`, `branch?`, `sha?`, `next_step?`. Compare-and-swap ownership
-  transfer on the agent board; 409 with `current_seq`, `owner_agent`,
-  `agent_status` when another transition landed first.
-- `POST /api/tasks/{task_id}/assess` — MCP `task_assess`. Body: `request_id`,
-  `complexity?` (`simple` · `complex`), `clarity?` (`clear` · `needs_answer` ·
-  `ambiguous`), `user_impact?` (`internal` · `user_facing`), `human_attention?`
-  (`internal` · `may_need` · `critical`), `comment?`. Disputing another actor's
-  non-empty axis without `comment` or lowering `critical` as an agent returns
-  422; human tasks without `#easy` have a `may_need` floor.
-- `GET /api/control-center` — `?project=` (optional). Snapshot of the Control
-  Center 3x3 matrix (`to_launch` · `doing_blocked` · `to_accept` by `critical`
-  · `may_need` · `internal`): active single-card task projections (`cards`),
-  coordinator summary batches (`batches`), and `counts` (`my_desk`,
-  `coordinator`). Synthesizes cards on read for existing `review` / pending-report
-  tasks without rows in `task_entries.csv`.
-- `POST /api/control-center/batches` — MCP (`control_center_batch`) or operator.
-  Body: `request_id`, `project?`, `stage`, `human_attention`, `title`,
-  `summary?`, `intro_md?`, `sections?` (`[{task_id, slice_md}]`), `body_md?`,
-  `task_ids`. Creates a summary note (`nt_…`, `kind: review`) with `### tk_…`
-  sections, records `control_center_batches.csv`, and packs matching open cards.
-- `POST /api/control-center/undo` — operator only. Body: `op_id`, `task_id?`,
-  `request_id?`. Compensates a batch verdict, a single task verdict, or a
-  Control Center batch creation.
-- `GET /api/tasks/{task_id}/thread` — MCP (`task_thread`). Full task thread:
-  `task_text`, chronological `entries` (`progress` and `decision`), per-task
-  `batch_slices` (`intro_md` + own `slice_md` only), `item_comments`,
-  `active_card`, and 4D state.
-- `POST /api/tasks/{task_id}/entries` — MCP (`task_entry_write`) or operator.
-  Body: `request_id`, `entry_class` (`progress` · `decision`), `kind`,
-  `stage?`, `ball?`, `headline?` (optional when `choices` is non-empty),
-  `body_md?`, `choices?`, `leftovers?`, `before_after?`, `evidence?`,
-  `supersedes_entry_id?`, `human_attention?`, `branch?`, `worktree?`, `sha?`,
-  `next_step?`. Appends to `task_entries.csv`; open `decision` entries merge
-  into one active Control Center card per task.
-- `POST /api/tasks/{task_id}/comments` — operator only. Body: `request_id`,
-  `batch_note_id?`, `request_details?`, `comments`
-  (`[{target_key, target_label, entry_id?, comment}]`). Records inline per-node
-  comments in `task_item_comments.csv` and delivers an `[SP]` message to the
-  responsible agent via `review_outbox` without changing task stage.
-- `POST /api/tasks/{task_id}/verdict` — operator only. Body: `request_id`,
-  `expected_submission_id`, `expected_seq?`, `action` (`launch_to_doing` ·
-  `answer_and_resume` · `pause_to_todo` · `archive_proposal` · `accept_to_done` ·
-  `send_back` · `set_attention`), `priority?`, `think?`, `comment?`,
-  `human_attention?`, `choice_answers?`, `item_comments?`,
-  `item_resolutions?` (`{item_id, resolution, comment?}`).
-  Resolves open handover items and decisions, optionally spawns follow-up tasks
-  (`new_task`, `think_task`), updates the board and queues agent notifications
-  in `sp.sqlite`.
-- `POST /api/tasks/batch-verdict` — operator only. Body: `request_id`,
-  `action?`, `items` (`[{task_id, expected_submission_id, action?, ...}]`).
-  Applies valid items and reports stale or locked ones per task without
-  aborting the batch. Answers: `op_id`, `committed_n`, `rejected_n`, `results`.
-- `POST /api/tasks/{task_id}/undo-verdict` — operator only. Body:
-  `verdict_op_id`, `request_id?`. Appends compensating state and item rows,
-  archives untouched spawned tasks, and atomically suppresses or compensates
-  pending notifications in `sp.sqlite`.
 - `POST /api/tasks/{task_id}/accept` — operator only. Body carries the
   selected `status` and `report` stamp (`by`, `at`, `note`, `note_id`,
   `version`). The normal action requires a pending handover. With
@@ -1514,8 +1446,10 @@ not apply here because agents never call these.
   Each row of `integrations` has `tools` (which tools record into this
   server's data folder) and `hooks_not_setups`: per tool, the hooks in the
   folder that run Slightly Parallel's capture script and are not this
-  server's Setup's — `file`, `edited` (a line changed by hand) and
-  `elsewhere` (Setup's line for another data folder). Setup leaves both.
+  server's Setup's — `file`, `edited` (a line changed by hand),
+  `elsewhere` (Setup's line for another data folder) and `unreadable`
+  (why Setup cannot read the file at all; empty when it can). Setup
+  leaves all three as they are.
 - `GET /api/setup/storage-safety` — reports `sync` (detected client and root,
   or null) and `conflicts` (paths of possible sync conflict copies).
 - `POST /api/setup/data-root` — switch the data root: persisted to `.env`
@@ -1557,7 +1491,18 @@ not apply here because agents never call these.
   stays beside Setup's, also when it only mentions the script's name.
   `tools` in `GET /api/setup/info`, this request and disconnect walk one
   list — tool, event, handler as Setup writes it — so a tool is shown as
-  recording exactly when disconnect would take a line out.
+  recording exactly when disconnect would take a line out. The three
+  also read a hooks file one way: as UTF-8, past a byte-order mark, which
+  is written back as it was. A file Setup cannot walk (not JSON, not an
+  object, the hooks not an object, an event of Setup's not a list) is
+  refused with one reason by all three: 422 here, `unreadable` in
+  `hooks_not_setups`, and `hooks: "unreadable"` with the reason in
+  `hooks_left` on disconnect, which leaves the file as it is. A key that
+  is absent is nothing for every tool. An explicit JSON `null` for the
+  hooks or for one event's entries reads as each file always did: as
+  nothing in Claude Code's, Codex's and Cursor's file (the install fills
+  it in, disconnect changes nothing), as a file Setup cannot walk in
+  Antigravity's, whose group is Setup's own.
 - `POST /api/setup/computer` — start at login and the shortcut on this
   computer (Settings › On this computer). Body: `autostart` and/or
   `shortcut`, each true or false. Answers: `changed` (the files written or

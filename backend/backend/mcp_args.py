@@ -19,7 +19,7 @@ SPRINT_DECK_DAYS_LIMIT = 120
 PROJECT_TOOLS: frozenset[str] = frozenset({
     "write_entry", "scan_material",
     "architecture_status", "architecture_material", "architecture_page", "map_material", "map_write",
-    "core_new", "note_write", "control_center_batch",
+    "core_new", "note_write",
     "tasks", "easy_tasks", "task_move", "cores", "pins", "entrypoints", "entrypoint_offer", "notes", "usage", "project",
 })
 
@@ -38,27 +38,7 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "propose_changes": ("changes",),
     "task_due": ("turn", "changes"),
     "task_story": ("id", "request_id", "body", "images"),
-    "task_report": ("id", "summary", "handover", "leftovers", "questions", "human_attention", "reported_files_n"),
-    "task_agent_move": (
-        "id", "agent_status", "agent_substage", "reason", "role", "ball",
-        "waiting_on", "worktree", "branch", "sha", "next_step", "goal_check", "questions",
-    ),
-    "task_takeover": (
-        "id", "expected_seq", "expected_owner", "reason", "role",
-        "worktree", "branch", "sha", "next_step",
-    ),
-    "task_assess": (
-        "id", "complexity", "clarity", "user_impact", "human_attention", "comment",
-    ),
-    "task_thread": ("id",),
-    "task_entry_write": (
-        "id", "entry_class", "kind", "stage", "ball", "headline", "body_md",
-        "choices", "leftovers", "before_after", "evidence", "supersedes_entry_id",
-        "human_attention", "branch", "worktree", "sha", "next_step",
-    ),
-    "control_center_batch": (
-        "stage", "human_attention", "title", "summary", "intro_md", "sections", "body_md", "task_ids",
-    ),
+    "task_report": ("id", "summary", "handover"),
     "task_commits": ("id", "shas"),
     "task_move": ("id",),
     "task_done": ("proposals",),
@@ -95,7 +75,7 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "entrypoint_answer": ("number", "name", "id"),
     "task_topic": ("id", "topic"),
     "task_evidence": ("id", "items"),
-    "task_update": ("id", "title", "description", "status", "priority", "comment", "request_id", "today_on"),
+    "task_update": ("id", "title", "description", "status", "comment", "request_id", "today_on"),
     "interpret": ("lens", "id", "text", "note"),
     "skill_draft": ("id", "skill_md", "files", "note"),
     "artifact_write": ("id", "name", "kind", "description"),
@@ -118,10 +98,7 @@ _ARGS: dict[str, tuple[str, ...]] = {
 }
 
 # These tools forward a caller's stable retry ID.
-WRITE_KEY_TOOLS = frozenset({
-    "write_entry", "message", "note_write", "map_write", "task_report",
-    "task_agent_move", "task_takeover", "task_assess", "task_entry_write", "control_center_batch",
-})
+WRITE_KEY_TOOLS = frozenset({"write_entry", "message", "note_write", "map_write", "task_report"})
 AUTOMATIC_REQUEST = "automatic_request"
 REQUEST_ID_MAX = 128
 REQUEST_ID_RULE = f"request_id must be 1–{REQUEST_ID_MAX} printable characters without surrounding whitespace"

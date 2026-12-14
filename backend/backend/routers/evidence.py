@@ -30,16 +30,17 @@ import re
 import shutil
 import time
 from pathlib import Path
+from time import localtime
 from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Response
 from fastapi.responses import FileResponse
 
-from .. import backup, evidence_items, gitwork, limits, story_images, taskevents, taskwork, writepackages
+from .. import backup, evidence_items, gitwork, limits, story_images, taskevents, taskretry, taskwork, writepackages
 from ..csvio import append_if_absent, read_rows, rewrite_rows
 from ..db import ViewStore
 from ..docs_md import resolve_under
-from ..entities import COMMIT_LINK_COLUMNS, TASK_EVENT_COLUMNS, TASK_EVIDENCE_COLUMNS, TASK_EVIDENCE_KINDS
+from ..entities import COMMIT_LINK_COLUMNS, TASK_EVENT_COLUMNS, TASK_EVIDENCE_COLUMNS, TASK_EVIDENCE_KINDS, is_done
 from ..file_safety import acquire_flock, atomic_write, edit_json, safe_read_json
 from ..hookshared import sync_directory
 from ..refusals import Reasons
@@ -269,6 +270,48 @@ def _handover_sections(body: dict, summary: str, why: Reasons) -> dict[str, str]
     return {key: str(raw.get(key) or (summary if key == "done" else "")).strip() for key in fields}
 
 
+def _write_handover(store: ViewStore, task: dict[str, str], agent: str, sections: dict[str, str], *,
+                    request_key: str = "") -> tuple[str, str]:
+    from .. import chatstore, notelib, writekeys
+    from ..actors import is_agent
+
+    project = str(task.get("project") or "")
+    if not is_agent(agent) or not chatstore.is_code(project) or not (store.data_root / "projects" / project).is_dir():
+        return "", ""
+    title = " ".join(str(task.get("title") or task["id"]).split())[:notelib.TITLE_MAX]
+    text = f"# {title}"
+    for key, heading in _HANDOVER_SECTIONS:
+        content = sections[key].replace("\r\n", "\n").replace("\r", "\n")
+        # The four section markers belong to the report format.
+        content = re.sub(r"(?m)^##(?=\s)", "###", content)
+        text += f"\n\n## {heading}\n\n{content}"
+    text = text.rstrip()
+    def same_report(row: dict[str, str]) -> bool:
+        return (not row.get("archived_at") and row.get("project") == project and row.get("task_id") == task["id"]
+                and row.get("agent_id") == agent and notelib.kind_of(row) == "report")
+
+    note_id = str(task.get("handover_note_id") or "")
+    old = notelib.row_of(store, note_id)
+    body = {"agent_id": agent, "project": project, "kind": "report", "task_id": task["id"], "text": text}
+    if request_key:
+        body["request_id"] = "task_report:" + writekeys.digest([task["id"], request_key])
+    if old and same_report(old):
+        if notelib.text_of(store, old) == text:
+            return note_id, str(len(notelib.versions_of(store, note_id)) or 1)
+        body["id"] = note_id
+    else:
+        # A first report can write its note before the tasks CSV replacement
+        # fails. Reuse that exact draft when the same report is retried.
+        for draft in reversed(notelib.all_rows(store)):
+            if same_report(draft) and notelib.text_of(store, draft) == text:
+                return draft["id"], str(len(notelib.versions_of(store, draft["id"])) or 1)
+    try:
+        written = notelib.write(store, body, report_for=task["id"])
+        return written["id"], str(written["version"])
+    except notelib.NoteRefused as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+
+
 @router.post("/api/tasks/{task_id}/report", status_code=200)
 def task_report(
     task_id: str,
@@ -279,11 +322,15 @@ def task_report(
     with ``auto_manage`` the card moves to *review*; without it only the
     badge appears. The response says whether evidence is wanted and, when
     it is, carries the operator's instructions."""
+    from ..taskevents import append_history, events_for
+    from .tasks_extra import after_status_change
+    from ..entities import ENTITIES
+
     # A missing task is the only reason; the others come together
     # (tk_90c1ba5f): who reports, the think mark, then the summary. An
     # archived task is refused in mutate, on the file under the lock: the
     # view read here can be a moment behind an un-archive.
-    _task(store, task_id)
+    task = _task(store, task_id)
     agent_id = identity_of(body)
     why = Reasons()
     if not agent_id:
@@ -297,42 +344,109 @@ def task_report(
     if len(summary) > 500:
         why.add("summary is at most 500 characters", code="length", field="summary")
     sections = _handover_sections(body, summary, why)
-    for list_field in ("leftovers", "questions"):
-        raw_list = body.get(list_field)
-        if raw_list is not None:
-            if not isinstance(raw_list, list) or not all(isinstance(x, str) for x in raw_list):
-                why.add(f"{list_field} must be a list of strings", code="shape", field=list_field)
-            elif len(raw_list) > 64:
-                why.add(f"{list_field} takes at most 64 items", code="length", field=list_field)
-            elif any(len(x.strip()) > 1000 for x in raw_list):
-                why.add(f"each item in {list_field} is at most 1000 characters", code="length", field=list_field)
-    raw_att = body.get("human_attention")
-    if raw_att not in (None, ""):
-        if not isinstance(raw_att, str):
-            why.add("human_attention must be text", code="shape", field="human_attention")
-        elif raw_att.strip() not in ("internal", "may_need", "critical"):
-            why.add(
-                "human_attention must be one of: internal, may_need, critical",
-                code="vocabulary",
-                field="human_attention",
-            )
-    raw_files_n = body.get("reported_files_n")
-    if raw_files_n is not None and not (type(raw_files_n) is int and raw_files_n >= 0):
-        why.add("reported_files_n must be a non-negative integer", code="shape", field="reported_files_n")
     why.raise_if_any()
 
-    from .. import taskreview
+    from .. import writekeys
 
-    return taskreview.report_task_staged(
-        store,
-        task_id,
-        body,
-        summary=summary,
-        sections=sections,
-        handover_headings=_HANDOVER_SECTIONS,
-        ask_evidence=_ask,
-        task_rewrite_rows=rewrite_rows,
-    )
+    ent = ENTITIES["task"]
+    key = writekeys.key(body, agent_id)
+    payload = taskretry.fingerprint(agent_id, summary, *sections.values())
+    fingerprint = f"request:{key}" if key else payload
+    automatic = bool(key) and body.get(writekeys.AUTOMATIC) is True
+    receipt: taskretry.Receipt | None = None
+    history_key = fingerprint
+    replayed = False
+    # Decided on the row as it is under the lock, not on the view read a
+    # moment ago: the operator may have moved or archived the card since.
+    seen = {"auto": False, "old": "", "moves": False, "handover_note_id": ""}
+
+    def mutate(rows: list[dict[str, str]]) -> bool:
+        nonlocal receipt, replayed, history_key
+        target = next((r for r in rows if r.get("id") == task_id), None)
+        if target is None:
+            raise HTTPException(
+                status_code=404,
+                detail=(
+                    f"task not found in tasks.csv: {task_id} — list the board with "
+                    "the MCP tool tasks and report the one you meant."
+                ),
+            )
+        if str(target.get("archived_at") or ""):
+            raise HTTPException(status_code=409, detail="the task is archived")
+        auto = str(target.get("auto_manage") or "") == "yes"
+        old_status = str(target.get("status") or "")
+        seen.update(auto=auto, old=old_status)
+        accepted_at = taskretry.now_ns()
+        receipts = taskretry.recent(target.get("report_receipts", ""), accepted_at, keep_prefix="request:")
+        receipt = receipts.get(fingerprint)
+        if receipt is not None:
+            saved_payload, _, saved_history = receipt.document_patch.partition(":")
+            if key and saved_payload != payload:
+                raise writekeys.conflict()
+            history_key = saved_history or fingerprint
+            replayed = True
+            seen["handover_note_id"] = receipt.result
+            return False
+        if automatic and (prior := receipts.get(payload)) is not None:
+            history_key = prior.document_patch.partition(":")[2] or payload
+            receipt = receipts[fingerprint] = prior._replace(document_patch=f"{payload}:{history_key}")
+            replayed = True
+            seen["handover_note_id"] = receipt.result
+            target["report_receipts"] = taskretry.dump(receipts)
+            return True
+
+        changes = [("agent_report", "", summary or "done")]
+        side_events: list[tuple[str, str, list[tuple[str, str, str]]]] = []
+        now = time.strftime("%Y-%m-%dT%H:%M:%S", localtime(accepted_at // 10**9))
+        moves = auto and not is_done(old_status) and old_status.lower() != "review"
+        seen["moves"] = moves
+        target["agent_done_at"] = now
+        target["agent_done_by"] = agent_id
+        target["agent_done_note"] = summary
+        note_id, version = _write_handover(store, target, agent_id, sections, request_key=key)
+        target["handover_note_id"] = note_id
+        target["handover_note_version"] = version
+        seen["handover_note_id"] = note_id
+        if moves:
+            target["status"] = "review"
+            target["agent_moved_at"] = now
+            changes.append(("status", old_status, "review"))
+            changes.append(("agent_moved_at", "", now))
+            # A card leaving its column advances its stack, whoever moved it.
+            after_status_change(store, rows, target, old_status, changes, deferred=side_events)
+        history = [event for batch in side_events for event in events_for(*batch)]
+        history.extend(events_for(task_id, agent_id, changes))
+        receipt = receipts[fingerprint] = taskretry.Receipt(accepted_at, note_id, history, payload if key else "")
+        if automatic:
+            receipts[payload] = receipt._replace(document_patch=f"{payload}:{fingerprint}")
+        target["report_receipts"] = taskretry.dump(receipts)
+        return True
+
+    rewrite_rows(store.data_root / ent.csv, ent.columns, mutate)
+    if receipt is not None:
+        append_history(store, receipt.events, receipt=(history_key, receipt.at))
+    store.rebuild()
+    auto, old_status, moves = seen["auto"], seen["old"], seen["moves"]
+
+    wants_evidence = str(task.get("evidence_required") or "") == "yes"
+    prompt_id, prompt, extra = _ask(store, task) if wants_evidence else ("", "", "")
+    return {
+        "task_id": task_id,
+        "recorded": True,
+        **({"existing": True} if key and replayed else {}),
+        "handover_note_id": seen["handover_note_id"],
+        "moved": moves,
+        "status": "review" if moves else old_status,
+        "auto_manage": auto,
+        "evidence": wants_evidence,
+        "evidence_prompt": prompt,
+        "evidence_prompt_id": prompt_id,
+        "evidence_extra": extra,
+        "next": (
+            f"MCP tool task_evidence {{id: \"{task_id}\", items}} — follow "
+            "evidence_prompt, then evidence_extra."
+        ) if wants_evidence else "",
+    }
 
 
 # ---------------------------------------------------------------------------

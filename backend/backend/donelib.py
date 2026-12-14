@@ -36,11 +36,10 @@ import re
 import threading
 from datetime import datetime
 from pathlib import Path
-from collections.abc import Sequence
 from typing import Any, Callable
 
 from . import nowlib
-from .csvio import as_int, read_rows, rewrite_rows as _csv_rewrite_rows
+from .csvio import as_int, read_rows, rewrite_rows
 from .db import ViewStore
 from .entities import DONE_MOVE_COLUMN, DONE_MOVE_REOPENED, ENTITIES, is_done
 from .date_utils import as_local, now_iso
@@ -63,20 +62,7 @@ DOUBT_REASONS = {
     "doubt_history": "history",
 }
 
-_adopt_lock = threading.RLock()
-_lock = threading.RLock()
-
-
-def rewrite_rows(
-    path: Path,
-    columns: Sequence[str],
-    mutate: Callable[[list[dict[str, str]]], bool],
-    **kwargs: Any,
-) -> bool:
-    from . import taskreview
-
-    with taskreview.acquire_task_domain_lock(path.parent), _lock:
-        return _csv_rewrite_rows(path, columns, mutate, **kwargs)
+_lock = threading.Lock()
 
 
 
@@ -95,85 +81,19 @@ def _id(agent_id: str, turn: int, task_id: str) -> str:
 
 def adopt(store: ViewStore) -> list[dict[str, str]]:
     """Apply every #done not applied yet. Idempotent; safe on every read."""
-    with _adopt_lock:
-        return _adopt_serialized(store)
+    with _lock:
+        return _adopt_locked(store)
 
 
-def _adopt_serialized(store: ViewStore) -> list[dict[str, str]]:
-    from . import taskreview
-
-    with taskreview.acquire_task_domain_lock(store.data_root), _lock:
-        taskreview.resume_board_sync_ops_if_pending(store)
-        plan = _plan_adopt_locked(store)
-        if plan is None:
-            return []
-        added, moves, moving, finishing, plans, journal_rows, journal_had_rows, wrote = plan
-        if not moves:
-            _finish_adopt_locked(
-                store,
-                added=added,
-                moving=moving,
-                finishing=finishing,
-                plans=plans,
-                wrote=wrote,
-                journal_had_rows=journal_had_rows,
-            )
-            return added
-
-    def keep_and_stage() -> None:
-        _keep_pending(store.data_root, journal_rows, plans)
-        for tid, row in moving.items():
-            rid = row["id"]
-            if row.get("result") != "moved" or rid not in plans:
-                continue
-            sync_op_id = "op_done_" + taskreview._hex_sha(f"{tid}:{rid}", 19)
-            where = f"{row.get('agent_id', '')}#{row.get('turn', '')}"
-            taskreview.stage_board_operator_sync_intent(
-                store,
-                tid,
-                closing=True,
-                is_send_back=False,
-                reason=f"closed via #done ({where})",
-                sync_op_id=sync_op_id,
-                actor="operator",
-                board_sync_guard={"done_move": rid},
-            )
-
-    _move(store, moves, moving, plans, keep_and_stage)
-
-    with taskreview.acquire_task_domain_lock(store.data_root), _lock:
-        _finish_adopt_locked(
-            store,
-            added=added,
-            moving=moving,
-            finishing=finishing,
-            plans=plans,
-            wrote=wrote,
-            journal_had_rows=journal_had_rows,
-        )
-    return added
-
-
-def _plan_adopt_locked(
-    store: ViewStore,
-) -> tuple[
-    list[dict[str, str]],
-    list[tuple[str, str, int]],
-    dict[str, dict[str, str]],
-    list[str],
-    dict[str, dict[str, Any]],
-    dict[str, dict[str, str]],
-    bool,
-    bool,
-] | None:
+def _adopt_locked(store: ViewStore) -> list[dict[str, str]]:
     start = since(store)
     if start is None:
-        return None
+        return []
     tags = store.query(
         "SELECT project, agent_id, session_id, turn, at_ts, excerpt, tasks, direct_tasks FROM done_tags "
         "WHERE at_ts >= ? ORDER BY agent_id, turn", (start,))
     if not tags:
-        return None
+        return []
     path = store.data_root / DONE_CSV
     ledger = read_rows(path)
     known = {r.get("id") for r in ledger}
@@ -183,10 +103,7 @@ def _plan_adopt_locked(
     settled = {(r.get("agent_id") or "", as_int(r.get("turn"))) for r in ledger}
     tags = [t for t in tags if (str(t["agent_id"] or ""), as_int(t["turn"])) not in settled]
     if not tags:
-        return None
-    from . import taskreview
-
-    taskreview.resume_task_ops(store)
+        return []
     # A #done whose writes failed midway: its decisions, kept before the
     # board was written, are applied as they were and never made again.
     journal = _pending(store.data_root)
@@ -348,37 +265,11 @@ def _plan_adopt_locked(
     if moving or finishing:
         _keep_pending(store.data_root, journal_rows, plans)
         wrote = True
-    return added, moves, moving, finishing, plans, journal_rows, bool(journal["rows"]), wrote
-
-
-def _finish_adopt_locked(
-    store: ViewStore,
-    *,
-    added: list[dict[str, str]],
-    moving: dict[str, dict[str, str]],
-    finishing: list[str],
-    plans: dict[str, dict[str, Any]],
-    wrote: bool,
-    journal_had_rows: bool,
-) -> None:
-    from . import taskreview
-
-    path = store.data_root / DONE_CSV
-    for r in moving.values():
-        if r["id"] in plans:
-            r["applied_at"] = str(plans[r["id"]].get("at") or r["applied_at"])
-    taskreview.resume_task_ops_if_pending(store)
-    if finishing:
-        board_now = _board(store, {})
-        finished_done = [
-            r for r in added
-            if r["id"] in finishing
-            and r.get("result") == "moved"
-            and r.get("task_id")
-            and is_done(str((board_now.get(r["task_id"]) or {}).get("status") or ""))
-        ]
-        if finished_done:
-            taskreview.sync_done_from_chat(store, finished_done)
+    if moves:
+        _move(store, moves, moving, plans, lambda: _keep_pending(store.data_root, journal_rows, plans))
+        for r in moving.values():
+            if r["id"] in plans:
+                r["applied_at"] = str(plans[r["id"]].get("at") or r["applied_at"])
     owed = {rid: plans[rid] for rid in [*finishing, *(r["id"] for r in moving.values())] if rid in plans}
     if owed:
         _history(store, owed)
@@ -391,13 +282,14 @@ def _finish_adopt_locked(
 
         rewrite_rows(path, DONE_COLUMNS, record)
         store.rebuild()
-    if wrote or journal_had_rows:
+    if wrote or journal["rows"]:
         # The rows are in: the decisions are done. A journal left by a
         # failure here is dropped at the next #done (its rows are in the ledger).
         try:
             _keep_pending(store.data_root, {}, {})
         except OSError:
             pass
+    return added
 
 
 def _pending(root: Path) -> dict[str, dict[str, dict[str, Any]]]:
@@ -532,8 +424,6 @@ def _move(store: ViewStore, moves: list[tuple[str, str, int]], by_task: dict[str
             old = r.get("status") or ""
             row = by_task[tid]
             rid = row["id"]
-            if r.get(DONE_MOVE_COLUMN) in (rid, rid + DONE_MOVE_REOPENED):
-                continue
             if is_done(old):
                 # The task may have closed since the retry read the board.
                 # Keep that decision before the report, even without a rewrite.

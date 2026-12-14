@@ -1,6 +1,6 @@
 import type { LucideIcon } from 'lucide-react'
 import {
-  CalendarDays, ClipboardCheck,
+  CalendarDays,
   BookOpenText, Clapperboard, Cog, DatabaseBackup, KanbanSquare,
   LayoutDashboard, MessagesSquare, NotebookText, Pin, PlugZap, Search, SlidersHorizontal, Users, Star, Activity, SquareTerminal, BarChart3, Timer, Gauge, Megaphone,
 } from 'lucide-react'
@@ -39,7 +39,6 @@ export const DEFAULT_GROUPS: ReadonlyArray<{ id: string; label: string }> = [
 export const CATALOG: NavEntry[] = [
   { key: '/', label: t('Overview'), icon: LayoutDashboard, end: true, home: 'views', blurb: t('all projects on one page') },
   { key: '/kanban', label: t('Kanban'), icon: KanbanSquare, home: 'views', blurb: t('the task boards of all projects') },
-  { key: '/handover', label: t('Control Center'), icon: ClipboardCheck, home: 'views', blurb: t('batch launch, decisions and task acceptance') },
   { key: '/calendar', label: t('Calendar'), icon: CalendarDays, home: 'views', blurb: t('due dates, plans, meetings and milestones') },
   { key: '/agent', label: t('Agents'), icon: Users, end: true, home: 'views', blurb: t('every agent and when it worked') },
   { key: '/messages', label: t('Messages'), icon: MessagesSquare, home: 'views', blurb: t('messages still waiting for delivery') },

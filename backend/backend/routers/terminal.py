@@ -73,7 +73,6 @@ TMUX_INPUT_MODE_POLL_S = 0.01
 # Tmux 3.8 can defer applying a successive resize to the pane's tty by 250 ms.
 TMUX_PANE_RESIZE_TIMEOUT_S = 0.4
 TMUX_PANE_RESIZE_POLL_S = 0.015
-_DisplayGen = tuple[Path, tuple[int, int, int] | None, int, int, str, float]
 
 # The folder rule moved to termlib; the old name stays for its callers.
 resolve_terminal_cwd = termlib.resolve_cwd
@@ -266,7 +265,7 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
             "projects": {k: str(v) for k, v in termlib.registered_project_dirs(boot.data_root).items()},
         }
 
-    display_cache: tuple[_DisplayGen, float, bytes, int] | None = None
+    display_cache: tuple[Path, tuple[int, int, int] | None, int, str, float, bytes, int] | None = None
 
     def registry_signature(root: Path) -> tuple[int, int, int] | None:
         try:
@@ -274,16 +273,6 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
         except OSError:
             return None
         return stamp.st_mtime_ns, stamp.st_size, stamp.st_ino
-
-    def display_generation(root: Path, store: ViewStore) -> _DisplayGen:
-        return (
-            root,
-            registry_signature(root),
-            termlib.registry_generation(),
-            hub.display_revision,
-            notelib.feed_stamp(store),
-            float(getattr(store, "view_mtime", 0.0) or 0.0),
-        )
 
     def read_sessions(root: Path, project: str, store: ViewStore, notes: str | None = None, *,
                       fresh: bool = False) -> tuple[Response, int, bool]:
@@ -301,53 +290,36 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
                              "notes_revision": notelib.feed_stamp(store) if notes is None else notes},
                             headers={"Cache-Control": "no-store"} if fresh or starting else None), len(items), starting
 
-    async def refresh_display(
-        root: Path, store: ViewStore, gen: _DisplayGen, started_at: float,
-    ) -> tuple[bytes, dict[str, str], int]:
-        nonlocal display_cache
-        notes = gen[4]
-        response, count, starting = await request_profile.timed_worker(read_sessions, root, "", store, notes)
-        body = bytes(response.body)
-        headers = {"Cache-Control": response.headers["Cache-Control"]} if "Cache-Control" in response.headers else {}
-        # A starting label requires current liveness and has a deadline.
-        # The cache is dated by when its read began, not when it ended: what a read saw
-        # is as old as its start (an agent can take a tab while it runs, with no part of
-        # the key changing), so a slow read's answer is never served as a fresh one, and
-        # of two reads the one begun later keeps the cache.
-        if not starting and display_generation(root, store) == gen:
-            if display_cache is None or display_cache[0] != gen or display_cache[1] <= started_at:
-                display_cache = (gen, started_at, body, count)
-        elif starting and display_cache is not None and display_cache[0] == gen and display_cache[1] <= started_at:
-            display_cache = None
-        return body, headers, count
-
     @router.get("/api/terminal/sessions", response_model=dict[str, Any])
     async def terminal_sessions(request: Request, project: str = Query(""), fresh: bool = Query(False)) -> Response:
+        nonlocal display_cache
         _guard(request)
         root = request.app.state.settings.data_root
         store = request.app.state.store
         profile = request_profile.counts.get()
         if profile is not None and not fresh:
             profile.observe_terminal_display()
-        if fresh or project or PLAIN_POLL_CACHE_S <= 0:
+        if fresh or project:
             response, count, _ = await request_profile.timed_worker(read_sessions, root, project, store, fresh=fresh)
             if profile is not None:
                 profile.response_rows = count
             return response
-        gen = display_generation(root, store)
-        now = time.monotonic()
+        signature, revision = registry_signature(root), hub.display_revision
+        notes = notelib.feed_stamp(store)
         if display_cache is not None:
-            cached_gen, sampled, body, count = display_cache
-            if cached_gen == gen and now - sampled < PLAIN_POLL_CACHE_S:
+            cached_root, recorded, sampled_revision, sampled_notes, sampled, body, count = display_cache
+            if ((root, signature, revision, notes) == (cached_root, recorded, sampled_revision, sampled_notes)
+                    and time.monotonic() - sampled < PLAIN_POLL_CACHE_S):
                 if profile is not None:
                     profile.response_rows = count
                 return Response(body, media_type="application/json")
-        # Every poll past the cache reads for itself: a read that began before
-        # an agent took a tab never answers a poll that began after it.
-        body, headers, count = await refresh_display(root, store, gen, now)
+        response, count, starting = await request_profile.timed_worker(read_sessions, root, project, store, notes)
         if profile is not None:
             profile.response_rows = count
-        return Response(body, media_type="application/json", headers=headers or None)
+        # A starting label requires current liveness and has a deadline.
+        if not starting and (registry_signature(root), hub.display_revision) == (signature, revision):
+            display_cache = (root, signature, revision, notes, time.monotonic(), bytes(response.body), count)
+        return response
 
     @router.get("/api/terminal/limit")
     def terminal_limit_status(request: Request, response: Response,
@@ -945,10 +917,9 @@ def _register_terminal_typing(router: APIRouter) -> None:
 
 
 def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
-    # Input and reconnect attaches each have their own bound. A burst from
-    # connected or reconnecting views cannot starve independent HTTP requests.
+    # Input to connected views has its own bound. A burst from those views
+    # cannot use every worker needed to answer independent HTTP requests.
     write_workers = CapacityLimiter(MAX_TERMINAL_VIEWS)
-    attach_workers = CapacityLimiter(MAX_TERMINAL_VIEWS)
 
     @router.websocket("/ws/terminal/{session_id}")
     async def terminal_ws(websocket: WebSocket, session_id: str) -> None:
@@ -987,9 +958,7 @@ def _register_terminal_socket(router: APIRouter, hub: TerminalHub) -> None:
         # Registry and PTY work share the terminal's lifecycle lock and stay
         # off the event loop, including when two views attach together.
         try:
-            row, key, session, fresh, pending = await to_thread.run_sync(
-                hub.attach, root, session_id, cols, rows, websocket, limiter=attach_workers,
-            )
+            row, key, session, fresh, pending = await run_in_threadpool(hub.attach, root, session_id, cols, rows, websocket)
             hub.note_opened(root, session_id)
         except asyncio.CancelledError:
             hub.abandon_attachment(websocket)

@@ -272,9 +272,6 @@ THINK_OFF_TAG_RE = re.compile(r"(?<![\w#])#think-off(?![\w-])", re.IGNORECASE)
 EASY_TAG_RE = re.compile(r"(?<![\w#])#easy(?![\w-])", re.IGNORECASE)
 EASY_OFF_TAG_RE = re.compile(r"(?<![\w#])#easy-off(?![\w-])", re.IGNORECASE)
 DUE_TAG_RE = re.compile(r"(?<![\w#])#due(?![\w-])", re.IGNORECASE)
-P1_TAG_RE = re.compile(r"(?<![\w#])#p1(?![\w-])", re.IGNORECASE)
-P2_TAG_RE = re.compile(r"(?<![\w#])#p2(?![\w-])", re.IGNORECASE)
-P3_TAG_RE = re.compile(r"(?<![\w#])#p3(?![\w-])", re.IGNORECASE)
 EASY_ORDER_MARKER = "sp-easy-order"
 #: A task id as the server reads one (task_refs.py); the parity test holds them equal.
 _THINK_ID_RE = re.compile(r"\b(tk_[a-z0-9][a-z0-9_-]{2,40})(?:\.\d{1,3})?\b")
@@ -299,11 +296,6 @@ def think_targets(command: str, creates: bool = False) -> dict[str, list[str]]:
 def easy_targets(command: str) -> dict[str, list[str]]:
     """The task IDs adjacent to each Easy command, using the Think grammar."""
     return _mark_targets(command, (("easy", EASY_TAG_RE), ("easy-off", EASY_OFF_TAG_RE)))
-
-
-def priority_targets(command: str) -> dict[str, list[str]]:
-    """The task IDs adjacent to #p1, #p2 and #p3 queue tags, using the Think grammar."""
-    return _mark_targets(command, (("p1", P1_TAG_RE), ("p2", P2_TAG_RE), ("p3", P3_TAG_RE)))
 
 
 def _mark_targets(command: str, marks: tuple[tuple[str, re.Pattern[str]], ...]) -> dict[str, list[str]]:

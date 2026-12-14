@@ -8,12 +8,12 @@ import { ChevronDown, ChevronRight, ChevronsDownUp, ChevronsUpDown } from 'lucid
 import { Button } from '../../../../components/primitives'
 import { LABEL } from '../../../../components/ui'
 import { STRIP_TONES, bulkPayload, foldStacks, isToday, taskLaneKey } from '../model'
+import type { SortMode } from '../model'
 import { TaskCard, StackCard, TodayCard } from './Card'
-import { BatchTools } from './controls'
+import { BatchTools, ColumnActions } from './controls'
 import { KanbanColumnDropZone, TaskDropSlot } from './drag'
 import { FoldCell, FoldHeader } from './folds'
 import { ARCHIVE, EMPTY_ROWS } from './model'
-import { FractalColumnHeader, columnBorderClass } from './Subcolumns'
 import type { LanesGridProps } from './types'
 import { t } from '../../../../i18n/scope/project'
 
@@ -191,8 +191,7 @@ function AgentLanesRow({ agentsOpen, toggleAgents, count }: {
  */
 export function LanesGrid(props: LanesGridProps) {
   const {
-    gridRef, layer, columns, toggleExpandCol, todoAxis, setTodoAxis,
-    openStrips, showArchiveCol, showArchived, tasksByStatus, toggleStrip,
+    gridRef, columns, openStrips, showArchiveCol, showArchived, tasksByStatus, toggleStrip,
     handleDrop, copyMode, sorts, setSort, setAddingStatus, archivedN, toggleArchived, todayTasks,
     byLaneCol, handleDropToday, linkProps, multi, axes, onCardToday, onCardEdit,
     onCardRelease, showDesc, today, selection, toggleSelect, tasks,
@@ -238,23 +237,26 @@ export function LanesGrid(props: LanesGridProps) {
         <KanbanColumnDropZone
           key={col.key}
           onDropTask={(id) => handleDrop(id, col.key)}
-          className={`px-6 pb-4 border-b-2 border-border-default ${columnBorderClass(col.className, true)} ${
-            col.expanded && !col.groupStart ? 'border-l border-dashed border-border-default' : ''
-          }`}
+          className={`text-11 uppercase tracking-wide font-mono px-6 pb-4 border-b-2 border-border-default ${col.className === 'state-doing' ? '!border-b-brand' : col.className === 'state-done' ? '!border-b-status-green' : col.className === 'state-review' ? '!border-b-status-purple' : col.className === 'state-todo' ? '!border-b-status-amber' : ''} flex items-baseline gap-6`}
           title={t("Drop here to move cards to {column} in their own lanes", { column: col.label })}
           hint={t('keeps lanes')}
         >
-          <FractalColumnHeader
-            col={col}
-            items={tasksByStatus[col.key] ?? []}
-            copyMode={copyMode}
-            sorts={sorts}
-            setSort={setSort}
+          <span>{col.label}</span>
+          <span className="text-tertiary">
+            {(tasksByStatus[col.key] ?? []).length}
+          </span>
+          {copyMode && (tasksByStatus[col.key] ?? []).length > 0 && (
+            <BatchTools
+              items={tasksByStatus[col.key] ?? []}
+              label={t('{column} (every lane)', { column: col.label })}
+              dragPayload={bulkPayload(col.key)}
+            />
+          )}
+          <ColumnActions
+            label={col.label}
+            mode={(sorts[col.key] ?? 'manual') as SortMode}
+            onSort={(mode) => setSort(col.key, mode)}
             onAdd={() => setAddingStatus(col.key)}
-            onToggleSubcolumns={toggleExpandCol}
-            todoAxis={todoAxis}
-            onTodoAxis={setTodoAxis}
-            batchLabel={t('{column} (every lane)', { column: col.label })}
           />
         </KanbanColumnDropZone>
         )
@@ -322,7 +324,7 @@ export function LanesGrid(props: LanesGridProps) {
                   onDropTask={(id) => handleDrop(id, col.key, row)}
                   render={(task) => (
                     <TaskDropSlot key={task.id} onDropTask={(id) => handleDrop(id, col.key, row, task.id)}>
-                      <TaskCard task={task} layer={layer} {...linkProps(task)} compact showDesc={showDesc} copyMode={copyMode} showProject={multi} axes={axes} today={isToday(task, today)} onToggleToday={onCardToday} selectedIndex={selection.indexOf(task.id) + 1 || null} onSelect={toggleSelect} onEdit={onCardEdit} onRelease={onCardRelease} />
+                      <TaskCard task={task} {...linkProps(task)} compact showDesc={showDesc} copyMode={copyMode} showProject={multi} axes={axes} today={isToday(task, today)} onToggleToday={onCardToday} selectedIndex={selection.indexOf(task.id) + 1 || null} onSelect={toggleSelect} onEdit={onCardEdit} onRelease={onCardRelease} />
                     </TaskDropSlot>
                   )}
                 />
@@ -400,7 +402,7 @@ export function LanesGrid(props: LanesGridProps) {
             onDropTask={(id) => handleDrop(id, ARCHIVE, row)}
             render={(task) => (
               <TaskDropSlot key={task.id} onDropTask={(id) => handleDrop(id, ARCHIVE, row)}>
-                <TaskCard task={task} layer={layer} {...linkProps(task)} compact showDesc={showDesc} copyMode={copyMode} showProject={multi} axes={axes} today={isToday(task, today)} onToggleToday={onCardToday} selectedIndex={selection.indexOf(task.id) + 1 || null} onSelect={toggleSelect} onEdit={onCardEdit} onRelease={onCardRelease} />
+                <TaskCard task={task} {...linkProps(task)} compact showDesc={showDesc} copyMode={copyMode} showProject={multi} axes={axes} today={isToday(task, today)} onToggleToday={onCardToday} selectedIndex={selection.indexOf(task.id) + 1 || null} onSelect={toggleSelect} onEdit={onCardEdit} onRelease={onCardRelease} />
               </TaskDropSlot>
             )}
           />

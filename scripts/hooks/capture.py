@@ -276,12 +276,8 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     **{f"now-{c}": ("write-a-task", f"MCP tool write_entry, lens task, status {s}, title and tags only: "
                     "the server keeps this message as the task's text. File it and go on: it is not "
                     "started in this chat")
-       for c, s in (("todo", "todo"), ("to-do", "todo"), ("next", "todo"), ("backlog", "todo"),
-                    ("todo-p1", "todo"), ("todo-1", "todo"), ("to-do-p1", "todo"), ("to-do-1", "todo"),
-                    ("todo-p2", "todo"), ("todo-2", "todo"), ("to-do-p2", "todo"), ("to-do-2", "todo"),
-                    ("todo-p3", "todo"), ("todo-3", "todo"), ("to-do-p3", "todo"), ("to-do-3", "todo"),
+       for c, s in (("todo", "todo"), ("to-do", "todo"), ("next", "next"), ("backlog", "backlog"),
                     ("review", "review"), ("parked", "parked"), ("done", "done"))},
-    **{f"p{n}": ("", "nothing to write: the server sets the task's queue priority") for n in ("1", "2", "3")},
     "now-doing": ("write-a-task", "MCP tool write_entry, lens task, status doing, title and tags only: "
                   "the server keeps this message as the task's text. Write it first, before the work"),
     "decision": ("log-a-decision", "MCP tool write_entry, lens decision, with a weight"),
@@ -354,7 +350,7 @@ _TASK_ID_RE = re.compile(r"\b(tk_[a-z0-9][a-z0-9_-]{2,40})(?:\.\d{1,3})?\b")
 # ``#task {ui} …`` and ``#now {ui} …`` name the board lane in braces. The
 # server's pattern (backend/backend/sessions.py TASK_CMD_RE); the parity
 # test holds the two equal.
-_TASK_CMD_RE = re.compile(r"(?<![\w#])#(task|now(?:-(?:to-?do(?:-(?:p?[123]))?|next|backlog|doing|review|parked|done))?)(?![\w-])(?:[ \t]*\{([^}\n]{1,80})\})?", re.IGNORECASE)
+_TASK_CMD_RE = re.compile(r"(?<![\w#])#(task|now(?:-(?:to-?do|next|backlog|doing|review|parked|done))?)(?![\w-])(?:[ \t]*\{([^}\n]{1,80})\})?", re.IGNORECASE)
 
 
 #: The commands the hook answers itself (format_signals, usage_answer).
