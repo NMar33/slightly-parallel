@@ -192,12 +192,26 @@ _DONE_LEFT_JOIN = re.compile(rf"{_DONE_LEFT_SEP}+(?:(?:and|и){_DONE_LEFT_SEP}+)
 # ``-doing``) files the operator's message straight into that column.
 # The hook (scripts/hooks/capture.py) holds the same pattern; the parity
 # test keeps the two equal.
-TASK_CMD_RE = re.compile(r"(?<![\w#])#(task|now(?:-(?:to-?do|next|backlog|doing|review|parked|done))?)(?![\w-])(?:[ \t]*\{([^}\n]{1,80})\})?", re.IGNORECASE)
+TASK_CMD_RE = re.compile(r"(?<![\w#])#(task|now(?:-(?:to-?do(?:-(?:p?[123]))?|next|backlog|doing|review|parked|done))?)(?![\w-])(?:[ \t]*\{([^}\n]{1,80})\})?", re.IGNORECASE)
 
 
 # The column each #now names: plain #now is the task the chat starts on.
-NOW_COLUMNS = {"": "doing", "doing": "doing", "todo": "todo", "to-do": "todo", "next": "next",
-               "backlog": "backlog", "review": "review", "parked": "parked", "done": "done"}
+NOW_COLUMNS = {
+    "": "doing", "doing": "doing",
+    "todo": "todo", "to-do": "todo",
+    "todo-p1": "todo", "todo-1": "todo", "to-do-p1": "todo", "to-do-1": "todo",
+    "todo-p2": "todo", "todo-2": "todo", "to-do-p2": "todo", "to-do-2": "todo",
+    "todo-p3": "todo", "todo-3": "todo", "to-do-p3": "todo", "to-do-3": "todo",
+    "next": "todo", "backlog": "todo",
+    "review": "review", "parked": "parked", "done": "done",
+}
+NOW_PRIORITIES = {
+    "todo": "p2", "to-do": "p2",
+    "todo-p1": "p1", "todo-1": "p1", "to-do-p1": "p1", "to-do-1": "p1",
+    "todo-p2": "p2", "todo-2": "p2", "to-do-p2": "p2", "to-do-2": "p2",
+    "todo-p3": "p3", "todo-3": "p3", "to-do-p3": "p3", "to-do-3": "p3",
+    "next": "p1", "backlog": "p3",
+}
 
 
 def task_hit(text: str) -> "re.Match[str] | None":
@@ -217,6 +231,30 @@ def task_command(text: str) -> tuple[str, str, str]:
     command, _, suffix = m.group(1).lower().partition("-")
     column = NOW_COLUMNS[suffix] if command == "now" else "agent"
     return command, " ".join((m.group(2) or "").split()), column
+
+
+def task_command_priority(text: str) -> str:
+    """Queue priority ('p1' | 'p2' | 'p3' | '') named by a #now-* suffix or bare #p1/#p2/#p3."""
+    from .hookshared import priority_targets
+
+    said = command_text(text or "")
+    m = task_hit(said)
+    if m is not None:
+        command, _, suffix = m.group(1).lower().partition("-")
+        if command == "now" and suffix in NOW_PRIORITIES:
+            return NOW_PRIORITIES[suffix]
+    targets = priority_targets(said)
+    bare = [kind for kind, ids in targets.items() if not ids]
+    return bare[-1] if bare else ""
+
+
+def task_command_legacy_column(text: str) -> str:
+    """Raw legacy suffix ('next' or 'backlog') if the operator typed #now-next or #now-backlog."""
+    m = task_hit(command_text(text or ""))
+    if m is None:
+        return ""
+    command, _, suffix = m.group(1).lower().partition("-")
+    return suffix if command == "now" and suffix in ("next", "backlog") else ""
 
 
 def normalise(text: str) -> str:
@@ -1040,6 +1078,40 @@ def chat_think_tags(path: Path, project: str, agent: str, gap: int) -> list[dict
             tag["at_ts"] = tag.pop("at")
             out.append(tag)
     return out
+
+
+def chat_priority_tags(path: Path, project: str, agent: str, gap: int) -> list[dict[str, Any]]:
+    """Read #p1 / #p2 / #p3 task tags from one chat with session IDs and capture order."""
+    from .hookshared import priority_targets
+
+    raw_text = path.read_text(encoding="utf-8", errors="replace")
+    lowered = raw_text.lower()
+    if "#p1" not in lowered and "#p2" not in lowered and "#p3" not in lowered:
+        return []
+    parsed_turns, line_total = _parse_chat_text(raw_text)
+    if not parsed_turns:
+        return []
+    _fill_turn_times(path, parsed_turns)
+    found_tags: list[dict[str, Any]] = []
+    for block, _, _, _ in _session_blocks(parsed_turns, gap, line_total):
+        sid = _session_id(project, agent, block[0].at)
+        for turn_obj in block:
+            prompt = operator_text(turn_obj)
+            if not prompt:
+                continue
+            for level, ids in priority_targets(command_text(prompt)).items():
+                if ids:
+                    found_tags.append({
+                        "kind": level,
+                        "project": project,
+                        "agent_id": agent,
+                        "session_id": sid,
+                        "turn": turn_obj.number,
+                        "at_ts": turn_obj.at.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "tasks": ",".join(ids),
+                        "capture_order": turn_obj.easy_order,
+                    })
+    return found_tags
 
 
 def first_operator_turn(agent: dict[str, Any]) -> float:

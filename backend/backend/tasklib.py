@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Any
 
 from fastapi import HTTPException
 
-from . import app_settings, hookshared, limits, mcp_args, thinklib, titlelib, writekeys
+from . import app_settings, hookshared, limits, mcp_args, taskreview, thinklib, titlelib, writekeys
 from .actors import HOUSE_ACTORS as _HOUSE_ACTORS
 from .actors import AGENT_REFUSED, identity_of, refuse_agent
 from .answers import create_answer, not_found
@@ -67,12 +67,14 @@ def set_archived(store: ViewStore, task_id: str, value: str, actor: str) -> dict
                 return True
         return False
 
-    changed = csv_path.exists() and rewrite_rows(csv_path, ent.columns, mutate)
-    if not hit:
-        raise not_found("task", task_id)
-    if changed:
-        _append_events(store, task_id, actor, [("archived", "" if value else "yes", "yes" if value else "")])
-        store.rebuild()
+    with taskreview.task_write_guard(store):
+        taskreview.resume_task_ops(store, task_id)
+        changed = csv_path.exists() and rewrite_rows(csv_path, ent.columns, mutate)
+        if not hit:
+            raise not_found("task", task_id)
+        if changed:
+            _append_events(store, task_id, actor, [("archived", "" if value else "yes", "yes" if value else "")])
+            store.rebuild()
     return {"task_id": task_id, "archived_at": value}
 
 
@@ -81,36 +83,81 @@ def resurface_sweep(store: ViewStore) -> int:
     the board — to ``resurface_to`` (todo by default) — clearing the date,
     stamping ``resurfaced_at`` (the card glows for a while), and logging
     the move in the task's history as actor ``resurface``. Returns how
-    many came back. Cheap when nothing is due."""
+    many came back.
+
+    A sweep with nothing to bring back takes no lock at all. It runs every
+    minute, and with the locks taken first it held ``task_domain.lock``
+    while it waited for ``source_files_lock`` behind a whole rebuild of the
+    catalogue (10–11 s on the operator's data): every task write stood in
+    that queue. So the tasks are read once without a lock; only when one is
+    due (or an operation of the task domain is unfinished and wants its
+    replay) are the locks taken, in the order every other writer takes them,
+    and each row is judged again under them: between the look and the locks
+    a card may have been given a later date, archived, or become due."""
     import datetime as _dt
     today = _dt.date.today().isoformat()
     now = now_iso()
     moved: list[tuple[str, str, str]] = []
+    staged_sync_ops: list[tuple[str, str]] = []
+    csv_path = store.data_root / "tasks.csv"
+
+    def is_due(r: dict[str, str]) -> bool:
+        due = str(r.get("resurface_on") or "").strip()
+        return bool(due) and due <= today and not (r.get("archived_at") or "")
+
+    try:
+        anything = csv_path.exists() and any(is_due(r) for r in read_rows(csv_path))
+    except (OSError, ValueError):
+        # The file could not be read as it lies (a restore replacing it): look again under the locks.
+        anything = True
+    if not anything and not taskreview.has_unfinished_task_ops(store.data_root):
+        return 0
 
     def mutate(rows: list[dict[str, str]]) -> bool:
         changed = False
         for r in rows:
-            due = str(r.get("resurface_on") or "").strip()
-            if not due or due > today or (r.get("archived_at") or ""):
+            if not is_due(r):
                 continue
             target = str(r.get("resurface_to") or "").strip() or "todo"
             if target not in TASK_STATUSES:
                 # The column is enum-checked on write; an old row may still
                 # hold a stray value, and a card must land where a filter finds it.
                 target = "todo"
+            prior_row = dict(r)
+            tid = str(r.get("id") or "")
             old = str(r.get("status") or "")
             r["status"] = target
             r["resurface_on"] = ""
             r["resurfaced_at"] = now
-            moved.append((str(r.get("id") or ""), old, target))
+            moved.append((tid, old, target))
+            if tid:
+                sync_op_id = "op_rsf_" + taskreview._hex_sha(f"{tid}:{now}:{old}:{target}", 19)
+                staged_id = taskreview.stage_board_operator_sync_intent(
+                    store,
+                    tid,
+                    closing=is_done(target),
+                    is_send_back=False,
+                    old_board_status=old,
+                    new_board_status=target,
+                    always_record_state=True,
+                    prior_row=prior_row,
+                    reason=f"resurfaced on {today}",
+                    sync_op_id=sync_op_id,
+                    actor="resurface",
+                    board_sync_guard={"status": target, "resurfaced_at": now},
+                )
+                if staged_id:
+                    staged_sync_ops.append((tid, staged_id))
             changed = True
         return changed
 
     # Restore takes this same lock while replacing the source files.
-    with store.source_files_lock:
-        csv_path = store.data_root / "tasks.csv"
+    with taskreview.acquire_task_domain_lock(store.data_root), store.source_files_lock:
+        taskreview.resume_task_ops(store)
         if csv_path.exists():
             rewrite_rows(csv_path, ENTITIES["task"].columns, mutate)
+        for tid, op_id in staged_sync_ops:
+            taskreview.project_staged_op(store, tid, op_id)
         for tid, old, new in moved:
             _append_events(store, tid, "resurface", [("status", old, new), ("resurface_on", "due", "")])
     if moved:
@@ -142,25 +189,11 @@ def after_status_change(store: ViewStore, rows: list[dict[str, str]], target: di
     Called inside a rewrite that can still be refused, pass ``deferred``:
     the events for other cards are put there instead of written.
     """
-    stack_id = str(target.get("stack_id") or "").strip()
-    if stack_id and old_status is not None:
-        def _pos(r: dict[str, str]) -> float:
-            try:
-                return float(r.get("position") or 0)
-            except ValueError:
-                return 0.0
-        waiting = [
-            r for r in rows
-            if r is not target
-            and str(r.get("stack_id") or "") == stack_id
-            and str(r.get("status") or "") == old_status
-            and not (r.get("archived_at") or "")
-        ]
-        if waiting:
-            head = min(waiting, key=_pos)
-            stamp = now_iso()
-            head["stack_head_at"] = stamp
-            event = (str(head.get("id") or ""), "stack", [("stack_head_at", "", stamp)])
+    if old_status is not None:
+        stamp = now_iso()
+        head_id = taskreview.advance_stack_head(rows, target, old_status, stamp)
+        if head_id:
+            event = (head_id, "stack", [("stack_head_at", "", stamp)])
             if deferred is not None:
                 # The caller writes it once its own rewrite has landed.
                 deferred.append(event)
@@ -230,9 +263,9 @@ AGENT_TAGS = ("ag_debt", "ag_bug", "ag_followup", "ag_idea", "ag_decision")
 AGENT_TAGS_MAX = 3
 AGENT_TITLE_MAX = limits.MAX_AGENT_TASK_TITLE
 
-#: What an agent changes only on a card it created: the words on the card and
-#: the day it is planned for. On anyone else's card they are that writer's.
-OWN_CARD_FIELDS = ("title", "description", "today_on")
+#: What an agent changes only on a card it created: the words on the card,
+#: its priority, and the day it is planned for. On anyone else's card they are that writer's.
+OWN_CARD_FIELDS = ("title", "description", "today_on", "priority")
 
 
 def own_card_refusal(row: dict, actor: str, task_id: str, fields: list[str]) -> tuple[str, str] | None:
@@ -278,7 +311,8 @@ def agent_tags(raw: object) -> list[str]:
 
 _AGENT_CREATE_FIELDS = frozenset({
     "created_date", "created_time", "project", "projects", "agent_id",
-    "title", "description", "tags", "lane", "assignee", "status", "today_on", "request_id", writekeys.AUTOMATIC,
+    "title", "description", "tags", "lane", "assignee", "status", "priority",
+    "today_on", "request_id", writekeys.AUTOMATIC,
 })
 
 
@@ -501,8 +535,10 @@ def promote_lane(store: ViewStore, project: str, lane: str) -> dict:
             raise HTTPException(status_code=404, detail=f"lane {lane!r} is not on the board")
         return bool(count)
 
-    if rewrite_rows(csv_path, ENTITIES["task"].columns, mutate):
-        store.rebuild_tasks()
+    with taskreview.task_write_guard(store):
+        taskreview.resume_task_ops(store)
+        if rewrite_rows(csv_path, ENTITIES["task"].columns, mutate):
+            store.rebuild_tasks()
     return {"project": project, "lane": lane, "promoted": count}
 
 
@@ -540,9 +576,11 @@ def choose_lane(store: ViewStore, task_id: str, lane: str) -> dict:
         card.update(lane=selected, assignee=selected, lane_kind="", lane_choice="")
         return True
 
-    if rewrite_rows(csv_path, ENTITIES["task"].columns, mutate):
-        _append_events(store, task_id, _DEFAULT_ACTOR, changes)
-        store.rebuild()
+    with taskreview.task_write_guard(store):
+        taskreview.resume_task_ops(store, task_id)
+        if rewrite_rows(csv_path, ENTITIES["task"].columns, mutate):
+            _append_events(store, task_id, _DEFAULT_ACTOR, changes)
+            store.rebuild()
     return {"task_id": task_id, "lane": lane}
 
 
@@ -668,10 +706,17 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
             + mcp_args.send_project(destination)))
     named = braces["lane"]
     _check_level(store, agent, body, braces["project"])
+    from .sessions import task_command_legacy_column, task_command_priority
+
+    cmd_text = hookshared.command_text(message) if command else ""
+    cmd_priority = task_command_priority(cmd_text) if command else ""
+    legacy_col = task_command_legacy_column(cmd_text) if command == "now" else ""
     # The rest are named together (tk_90c1ba5f): the status, the text, the
     # lane, the title, the tags.
     why = Reasons()
     status = str(body.get("status") or "").strip() or (column if command == "now" else "agent")
+    if command == "now" and legacy_col and status == legacy_col:
+        status = column
     if command == "now" and status != column:
         why.add(
             f"the operator's #now puts this task in `{column}`",
@@ -734,6 +779,30 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
                 kind = on_board.get(exact, "agent")
     if lane:
         body["lane"] = body["assignee"] = lane
+    if command == "now":
+        raw_prio = body.pop("priority", None)
+        if raw_prio not in (None, ""):
+            norm_sent = taskreview.PRIORITY_INPUT_MAP.get(str(raw_prio).strip().lower(), "") if isinstance(raw_prio, str) else ""
+            if not cmd_priority or norm_sent != cmd_priority:
+                dropped.add("priority")
+        if cmd_priority:
+            body["priority"] = cmd_priority
+    else:
+        raw_prio = body.get("priority")
+        if raw_prio in (None, ""):
+            body["priority"] = cmd_priority or "p2"
+        elif not isinstance(raw_prio, str):
+            why.add("priority is text, not a list or an object", code="shape", field="priority")
+        else:
+            mapped_prio = taskreview.PRIORITY_INPUT_MAP.get(raw_prio.strip().lower())
+            if mapped_prio is None:
+                why.add(
+                    f"task.priority={raw_prio!r} is outside vocabulary — allowed: p1, p2, p3",
+                    code="vocabulary",
+                    field="priority",
+                )
+            else:
+                body["priority"] = mapped_prio
     if command == "now" and column == "doing":
         body["today_on"] = date.today().isoformat()
     title = str(body.get("title") or "").strip()
@@ -755,6 +824,7 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
     ignored = sorted(k for k in list(body) if k not in _AGENT_CREATE_FIELDS)
     for k in ignored:
         body.pop(k, None)
+    body["origin"] = "human" if command == "now" else "agent"
     if kind == "agent":
         body["lane_kind"] = kind
     if choice := braces.get("lane_choice"):
@@ -901,16 +971,24 @@ def create_task(store: ViewStore, body: dict, *, text_max: int | None = DESCRIPT
         raise HTTPException(status_code=422, detail="the server sets lane_kind and lane_choice")
     from . import nowlib
 
+    from .sessions import task_command_legacy_column
+
     agent = identity_of(body)
+    request = writekeys.key(body, agent)
+    automatic = bool(request) and body.get(writekeys.AUTOMATIC) is True
+    request_payload = entry_fingerprint(body) if request else ""
     agent_create = agent not in _HOUSE_ACTORS and not chosen
     requested = str(body.get("status") or "").strip()
     said, previous = (_operator_turns(store, agent, look_back=requested != "agent") if agent_create
                       else (_NO_COMMAND, None))
-    with nowlib.card_writes if said[0] == "now" or previous else nullcontext():
+    guard = taskreview.acquire_task_domain_lock(store.data_root) if operator_braces is not None else taskreview.task_write_guard(store)
+    with guard, (nowlib.card_writes if said[0] == "now" or previous else nullcontext()):
+        taskreview.resume_task_ops(store)
         attempt = None
         pre_row = False
         candidate = previous or said
-        if candidate[0] == "now" and (not requested or requested == candidate[2]):
+        cand_legacy = task_command_legacy_column(hookshared.command_text(candidate[3])) if candidate[0] == "now" else ""
+        if candidate[0] == "now" and (not requested or _names_now_column(requested, candidate[2], cand_legacy)):
             target = nowlib.task_id_for(agent, candidate[4])
             attempt = nowlib.create_attempt(store, agent, target, body)
             row, pre_row = _unfinished_now(store, attempt, body)
@@ -918,13 +996,23 @@ def create_task(store: ViewStore, body: dict, *, text_max: int | None = DESCRIPT
                 result = _replay_create(store, row, now_message=candidate[3])
                 attempt.finish()
                 return result
-            if previous and (requested == candidate[2] or pre_row):
+            if previous and (_names_now_column(requested, candidate[2], cand_legacy) or pre_row):
                 said = previous
         result = _write_task(store, body, text_max, chosen, operator_braces, fallback_id, title_wait,
-                             said, requested, attempt, pre_row)
+                             said, requested, attempt, pre_row, request, automatic, request_payload)
         if attempt and result["metadata"]["id"] == attempt.target:
             attempt.finish()
         return result
+
+
+def _names_now_column(requested: str, column: str, legacy: str) -> bool:
+    """The create names the column the operator's #now gave, or the old name the operator typed for it.
+
+    Only a name that was sent counts. A plain #now and a #now-todo have no
+    old name, and a create that sends no status has none either: two empty
+    strings are not a match (a finding written beside a #now is its own card).
+    """
+    return bool(requested) and requested in (column, legacy or column)
 
 
 def _find_create_request(store: ViewStore, key: str, payload: str) -> dict[str, str] | None:
@@ -985,16 +1073,17 @@ def _replay_create(store: ViewStore, row: dict, *, now_message: str = "") -> dic
 
 def _write_task(store: ViewStore, body: dict, text_max: int | None, chosen: bool,
                 operator_braces: dict[str, Any] | None, fallback_id: str, title_wait: str,
-                said: _CommandTurn, requested: str, attempt: CreateAttempt | None, pre_row: bool) -> dict:
+                said: _CommandTurn, requested: str, attempt: CreateAttempt | None, pre_row: bool,
+                request: str, automatic: bool, request_payload: str) -> dict:
     from . import nowlib
 
+    from .sessions import task_command_legacy_column
+
     agent = identity_of(body)
-    request = writekeys.key(body, agent)
-    automatic = bool(request) and body.get(writekeys.AUTOMATIC) is True
-    request_payload = entry_fingerprint(body) if request else ""
     agent_create = agent not in _HOUSE_ACTORS and not chosen
     bound = nowlib.existing_card(store, agent, said[4]) if said[0] == "now" else ""
-    enrich_now = bool(bound and (requested == said[2] or pre_row))
+    said_legacy = task_command_legacy_column(hookshared.command_text(said[3])) if said[0] == "now" else ""
+    enrich_now = bool(bound and (_names_now_column(requested, said[2], said_legacy) or pre_row))
     started_now = said[0] == "now"
     # #think beside #now / #task: the card this message makes is the
     # operator's to think through (thinklib). Not a card written after the
@@ -1273,47 +1362,49 @@ def move_task(
             target["sprint_id"] = ""
         return True
 
-    rewrite_rows(store.data_root / ent.csv, ent.columns, mutate)
-    for ev_task, ev_actor, ev_changes in deferred:
-        _append_events(store, ev_task, ev_actor, ev_changes)
-    # Its notes, evidence, story requests and story images go with it (a
-    # later delete of A sweeps every row filed under A); a milestone is A's
-    # plan and lets it go.
-    for name, columns in (("task_notes.csv", TASK_NOTE_COLUMNS), ("task_evidence.csv", TASK_EVIDENCE_COLUMNS),
-                          ("story_requests.csv", STORY_REQUEST_COLUMNS), ("story_images.csv", STORY_IMAGE_COLUMNS)):
-        def follow(rs: list[dict[str, str]]) -> bool:
-            hit = [r for r in rs if r.get("task_id") == task_id and r.get("project") != to]
-            for r in hit:
-                r["project"] = to
-            return bool(hit)
-        if (store.data_root / name).exists():
-            rewrite_rows(store.data_root / name, columns, follow)
-    def drop_milestones(rows: list[dict[str, str]]) -> bool:
-        kept = []
-        for link in rows:
-            if link.get("task_id") == task_id:
-                milestones.append(str(link.get("milestone_id") or ""))
-            else:
-                kept.append(link)
-        if not milestones:
-            return False
-        rows[:] = kept
-        return True
+    with taskreview.task_write_guard(store):
+        taskreview.resume_task_ops(store, task_id)
+        rewrite_rows(store.data_root / ent.csv, ent.columns, mutate)
+        for ev_task, ev_actor, ev_changes in deferred:
+            _append_events(store, ev_task, ev_actor, ev_changes)
+        # Its notes, evidence, story requests and story images go with it (a
+        # later delete of A sweeps every row filed under A); a milestone is A's
+        # plan and lets it go.
+        for name, columns in (("task_notes.csv", TASK_NOTE_COLUMNS), ("task_evidence.csv", TASK_EVIDENCE_COLUMNS),
+                              ("story_requests.csv", STORY_REQUEST_COLUMNS), ("story_images.csv", STORY_IMAGE_COLUMNS)):
+            def follow(rs: list[dict[str, str]]) -> bool:
+                hit = [r for r in rs if r.get("task_id") == task_id and r.get("project") != to]
+                for r in hit:
+                    r["project"] = to
+                return bool(hit)
+            if (store.data_root / name).exists():
+                rewrite_rows(store.data_root / name, columns, follow)
+        def drop_milestones(rows: list[dict[str, str]]) -> bool:
+            kept = []
+            for link in rows:
+                if link.get("task_id") == task_id:
+                    milestones.append(str(link.get("milestone_id") or ""))
+                else:
+                    kept.append(link)
+            if not milestones:
+                return False
+            rows[:] = kept
+            return True
 
-    rewrite_rows(store.data_root / "milestone_tasks.csv", MILESTONE_TASK_COLUMNS, drop_milestones)
-    if drop_topic:
-        rewrite_rows(store.data_root / TOPICS_FILE, TASK_TOPIC_COLUMNS,
-                     lambda rs: bool([rs.remove(r) for r in list(rs) if r.get("task_id") == task_id]))
-    by = actor if actor not in _HOUSE_ACTORS else "the operator"
-    _append_events(store, task_id, actor or _DEFAULT_ACTOR, [
-        ("project", old, to),
-        ("moved", "", f"from {old} to {to}, by {by}"),
-    ] + ([("projects", prior_projects, moved_projects)] if projects is not None and prior_projects != moved_projects else [])
-      + ([("lane", lane, "")] if lane and not kept_lane else [])
-      + ([("stack_id", stack, "")] if stack else [])
-      + ([("sprint_id", sprint, "")] if sprint else [])
-      + [("milestone", m, "") for m in milestones])
-    store.rebuild_tasks()
+        rewrite_rows(store.data_root / "milestone_tasks.csv", MILESTONE_TASK_COLUMNS, drop_milestones)
+        if drop_topic:
+            rewrite_rows(store.data_root / TOPICS_FILE, TASK_TOPIC_COLUMNS,
+                         lambda rs: bool([rs.remove(r) for r in list(rs) if r.get("task_id") == task_id]))
+        by = actor if actor not in _HOUSE_ACTORS else "the operator"
+        _append_events(store, task_id, actor or _DEFAULT_ACTOR, [
+            ("project", old, to),
+            ("moved", "", f"from {old} to {to}, by {by}"),
+        ] + ([("projects", prior_projects, moved_projects)] if projects is not None and prior_projects != moved_projects else [])
+          + ([("lane", lane, "")] if lane and not kept_lane else [])
+          + ([("stack_id", stack, "")] if stack else [])
+          + ([("sprint_id", sprint, "")] if sprint else [])
+          + [("milestone", m, "") for m in milestones])
+        store.rebuild_tasks()
     said = [f"{task_id} → {to}" + (f" · lane {kept_lane}" if kept_lane else "")]
     if lane and not kept_lane:
         said.append(f"its lane {lane} is not on {to}'s board: cleared")

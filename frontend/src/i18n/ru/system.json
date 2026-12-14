@@ -1393,6 +1393,8 @@
   "no tool: no chat is recorded": "ни одного инструмента: чаты не пишутся",
   "{tool} is on this computer, but its chats in this project are not recorded.": "{tool} есть на этом компьютере, но его чаты в этом проекте не пишутся.",
   "Connect {tool}": "Подключить {tool}",
+  "{tool}: the Slightly Parallel hook in {file} was changed by hand, and Setup does not touch it. Put the line back as Setup wrote it, or delete it and connect again.": "{tool}: хук Slightly Parallel в {file} изменён вручную, Setup его не трогает. Верните строку к виду, в котором её записал Setup, или удалите её и подключите заново.",
+  "{tool}: {file} has a Slightly Parallel hook for another data folder: another installation, or this one before its data folder was changed. It goes on recording there. Setup leaves it; delete that line by hand if the folder is no longer used.": "{tool}: в {file} есть хук Slightly Parallel для другой папки данных: другой установки или этой до смены папки данных. Он продолжает писать туда. Setup его не трогает; удалите эту строку вручную, если та папка больше не нужна.",
   "Sessions of the last week that were never recorded.": "Сессии за последнюю неделю, которые так и не записались.",
   "the last {time}": "последняя {time}",
   "Connect it in Setup": "Подключить в Setup",

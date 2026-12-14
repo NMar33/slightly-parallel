@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TypedDict
 
-from . import memberships
+from . import memberships, taskreview
 from .db import ViewStore
 from .entitylib import project_codes, task_membership
 from .tasklib import RESURFACE_EVERY_MAX, after_status_change, refresh_lane_kind
@@ -47,6 +47,8 @@ def parse_changes(value: object) -> list[Change]:
         problems = enum_problems("task", {field: after})
         if problems:
             raise Refused(f"Change {number}: {problems[0][1]}")
+        if field == "priority" and isinstance(after, str) and after.strip():
+            after = taskreview.PRIORITY_INPUT_MAP.get(after.strip().lower(), after.strip())
         if field == "resurface_every_days" and isinstance(after, str) and after.isdigit() and int(after) > RESURFACE_EVERY_MAX:
             raise Refused(f"Change {number}: resurface_every_days is at most {RESURFACE_EVERY_MAX} days.")
         changes.append({"task": key[0], "field": field, "from": before, "to": after, "reason": reason.strip()})
@@ -79,6 +81,10 @@ def current(row: dict[str, str], field: str) -> str | bool:
 def same(field: str, expected: str | bool, actual: str | bool) -> bool:
     if field == "projects":
         return set(project_codes(str(expected))) == set(project_codes(str(actual)))
+    if field == "priority" and expected != "" and actual != "":
+        norm_exp = taskreview.PRIORITY_INPUT_MAP.get(str(expected).strip().lower(), str(expected))
+        norm_act = taskreview.PRIORITY_INPUT_MAP.get(str(actual).strip().lower(), str(actual))
+        return norm_exp == norm_act
     return expected == actual
 
 

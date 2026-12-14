@@ -1199,7 +1199,7 @@ def test_setup_info_flags_a_hook_whose_script_no_longer_exists(env, tmp_path: Pa
     from backend.routers import setup
     # Paths as the hook line writes them (forward slashes on Windows).
     old = setup._arg(setup._CAPTURE_SCRIPT)
-    moved = setup._arg(tmp_path / "old-place" / "claude-code-capture.py")
+    moved = setup._arg(tmp_path / "old-place" / "scripts" / "hooks" / "claude-code-capture.py")
     # The file is JSON: the path stands in it escaped.
     settings.write_text(settings.read_text(encoding="utf-8").replace(json.dumps(old)[1:-1], json.dumps(moved)[1:-1]), encoding="utf-8")
     row = client.get("/api/setup/info").json()["integrations"][0]
@@ -1340,27 +1340,34 @@ def test_existing_codex_and_claude_hooks_gain_role_events_without_changing_forei
     root.mkdir()
     (root / "integrations.csv").write_text(f"project,path,statusline\na,{project},off\n", encoding="utf-8")
     foreign = {"type": "command", "command": "echo mine"}
+    wrote: dict[str, tuple[str, str]] = {}
     for folder, name in ((".codex", "hooks.json"), (".claude", "settings.local.json")):
         path = project / folder / name
         path.parent.mkdir(parents=True)
-        command = "python /repo/scripts/hooks/claude-code-capture.py"
-        settings = json.loads(_upsert_hooks("", command)[0])
-        settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"] = command + " --prompt"
+        # Lines of three earlier Setups for this data folder, one an event.
+        script = '"/repo/scripts/hooks/claude-code-capture.py"'
+        tool = " --tool codex" if folder == ".codex" else ""      # as Setup writes it for each tool
+        command = f'python3 {script} --project a --data-root "{root}"{tool} || exit 0'
+        prompt, session = command.removesuffix(" || exit 0"), command.replace('/repo/', '/older/')
+        wrote[folder] = (prompt, session)
+        settings = json.loads(_upsert_hooks("", command, label=f"{folder}/{name}", data_root=str(root))[0])
+        settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"] = prompt
         settings["hooks"]["SessionStart"] = [
             {"matcher": "startup", "hooks": [foreign]},
-            {"matcher": "compact", "hooks": [foreign, {"type": "command", "command": command + " --session"}, foreign]},
+            {"matcher": "compact", "hooks": [foreign, {"type": "command", "command": session}, foreign]},
             {"matcher": "clear", "hooks": [foreign]},
         ]
         path.write_text(json.dumps(settings), encoding="utf-8")
     assert ensure_statuslines(root) == [str(project)]
     for path in (project / ".codex/hooks.json", project / ".claude/settings.local.json"):
         hooks = json.loads(path.read_text(encoding="utf-8"))["hooks"]
-        assert hooks["UserPromptSubmit"][0]["hooks"][0]["command"] == command + " --prompt"
+        prompt, session = wrote[path.parent.name]
+        assert hooks["UserPromptSubmit"][0]["hooks"][0]["command"] == prompt
         matcher = "startup|compact|resume" if path.parent.name == ".codex" else "compact|resume"
         assert hooks["SessionStart"] == [
             {"matcher": "startup", "hooks": [foreign]},
             {"matcher": "compact", "hooks": [foreign]},
-            {"matcher": matcher, "hooks": [{"type": "command", "command": command + " --session"}]},
+            {"matcher": matcher, "hooks": [{"type": "command", "command": session}]},
             {"matcher": "compact", "hooks": [foreign]},
             {"matcher": "clear", "hooks": [foreign]},
         ]

@@ -311,7 +311,10 @@ def propose(store: ViewStore, agent_id: str, ids: list[str]) -> dict[str, Any]:
 
 def apply(store: ViewStore, agent_id: str) -> dict[str, Any]:
     """Archive the proposal — only when the operator's next message says #undo-yes."""
-    with _lock:
+    from . import taskreview
+
+    with taskreview.task_write_guard(store), _lock:
+        taskreview.resume_task_ops(store)
         turns = _turns(store, agent_id)
         req = _request(store, agent_id, turns, for_write=True)
         if req.get("state") != "proposed":

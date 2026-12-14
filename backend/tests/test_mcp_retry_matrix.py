@@ -35,7 +35,11 @@ LENSES = {
     "task": {"title": "Keep one task", "description": "Fixture", "status": "agent", "tags": ["ag_bug"]},
     "vision": {"headline": "Keep one vision"},
 }
-KEYED = {"map_write", "message", "note_write", "task_report"}
+KEYED = {
+    "map_write", "message", "note_write", "task_report",
+    "task_agent_move", "task_takeover", "task_assess",
+    "task_entry_write", "control_center_batch",
+}
 UNKEYED = {
     "architecture_page", "artifact_write", "carry_brief", "core_attach", "core_new", "core_note", "core_off",
     "doc_version", "easy_take", "entrypoint_answer", "entrypoint_ask", "entrypoint_shot", "entrypoint_stop",
@@ -69,6 +73,25 @@ def _case(kind, tr, client):
         made.raise_for_status()
         field = "comment" if kind == "task_update" else "summary"
         return kind, {"id": made.json()["metadata"]["id"], field: "One intended write"}
+    if kind in {"task_agent_move", "task_takeover", "task_assess", "task_entry_write", "control_center_batch"}:
+        made = client.post("/api/tasks", json={"project": PROJECT, "actor": "operator", "title": f"4D {kind}"})
+        made.raise_for_status()
+        tid = made.json()["metadata"]["id"]
+        if kind == "task_agent_move":
+            return kind, {"id": tid, "agent_status": "doing", "agent_substage": "working", "reason": "One intended write"}
+        if kind == "task_takeover":
+            return kind, {"id": tid, "expected_seq": 0, "reason": "One intended write"}
+        if kind == "task_entry_write":
+            return kind, {"id": tid, "entry_class": "decision", "kind": "question", "headline": "One intended question"}
+        if kind == "control_center_batch":
+            return kind, {
+                "stage": "to_launch",
+                "human_attention": "may_need",
+                "title": "One intended batch",
+                "task_ids": [tid],
+                "sections": [{"task_id": tid, "slice_md": "One intended slice"}],
+            }
+        return kind, {"id": tid, "complexity": "simple", "comment": "One intended write"}
     return kind, {
         "map_write": {"map": MAP, "note": "One map"},
         "message": {"to": PEER, "text": "One message"},
@@ -85,6 +108,14 @@ def _records(root, kind):
     if kind in {"task_report", "task_update"}:
         field = "agent_report" if kind == "task_report" else "comment"
         return [row for row in _rows(root, "task_events.csv") if row["field"] == field]
+    if kind in {"task_agent_move", "task_takeover"}:
+        return list(_rows(root, "task_agent_state.csv"))
+    if kind == "task_assess":
+        return list(_rows(root, "task_assessments.csv"))
+    if kind == "task_entry_write":
+        return list(_rows(root, "task_entries.csv"))
+    if kind == "control_center_batch":
+        return list(_rows(root, "control_center_batches.csv"))
     path = "note_versions.csv" if kind == "note_write" else "scans.csv" if kind == "scan" else ENTITIES[kind].csv
     return [row for row in _rows(root, path) if kind != "architecture" or row["op"] == "check"]
 
@@ -102,6 +133,14 @@ def _target(kind, reply):
         return reply["task"]["id"]
     if kind == "task_report":
         return reply["handover_note_id"]
+    if kind in {"task_agent_move", "task_takeover"}:
+        return reply["op_id"], reply["agent_state"]["seq"]
+    if kind == "task_assess":
+        return reply["op_id"], reply["assessment"]["seq"]
+    if kind == "task_entry_write":
+        return reply["op_id"], reply["entry"]["entry_id"]
+    if kind == "control_center_batch":
+        return reply["op_id"], reply["batch_id"], reply["note_id"]
     return reply["metadata"]["id"]
 
 
@@ -183,6 +222,8 @@ def _separate(tr, tool, args, kind):
     elif kind == "standup":
         # The project has only one standup per covered day.
         args = {**args, "fields": {**args["fields"], "for_date": "2612-02"}}
+    elif kind == "task_takeover":
+        args = {**args, "expected_seq": 1}
     return tr.call(tool, {**args, "request_id": "deliberate-second-intent"})
 
 

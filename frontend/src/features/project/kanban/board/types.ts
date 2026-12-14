@@ -5,9 +5,10 @@
  */
 
 import type { ReactNode, RefObject } from 'react'
-import type { Axis, Glow, LinkInfo, MentionSummary, SortMode, TaskRow, BoardLane, LaneRef, LaneTarget } from '../model'
-
-type BoardColumn = { key: string; label: string; className?: string; strip?: boolean }
+import type {
+  Axis, BoardLane, BoardLayer, FractalColumn, Glow, LaneRef, LaneTarget,
+  LinkInfo, MentionSummary, SortMode, TaskRow, TodoAxis,
+} from '../model'
 
 /** The lane view's cells, the per-lane totals and the Today band's groups. */
 export type ByLaneCol = {
@@ -33,7 +34,12 @@ type LinkWiring = {
 
 export type GridProps = {
   gridRef: RefObject<HTMLDivElement>
-  columns: BoardColumn[]
+  layer: BoardLayer
+  columns: FractalColumn[]
+  expandedCols: Record<string, boolean>
+  toggleExpandCol: (macroKey: string) => void
+  todoAxis: TodoAxis
+  setTodoAxis: (axis: TodoAxis) => void
   openStrips: Record<string, boolean>
   showArchiveCol: boolean
   showArchived: boolean
@@ -97,4 +103,7 @@ export type ColumnsGridProps = GridProps & {
   doneLimit: number
   doneExpanded: boolean
   setDoneExpanded: (v: boolean) => void
+  reviewLimit: number
+  reviewExpanded: boolean
+  setReviewExpanded: (v: boolean) => void
 }

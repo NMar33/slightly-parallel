@@ -582,11 +582,11 @@ def test_hook_settings_of_another_shape(text: str) -> None:
 
     # Refused in words (a ValueError the server answers as 422), never a crash.
     try:
-        new, action = integration_text._upsert_hooks(text, "python3 claude-code-capture.py")
+        new, action = integration_text._upsert_hooks(text, "python3 claude-code-capture.py", data_root="/d")
         assert "claude-code-capture.py" in new
     except ValueError as exc:
         assert "settings.local.json" in str(exc)
-    assert integration_text._remove_hooks(text)[1] in ("unchanged", "updated")
+    assert integration_text._remove_hooks(text, "claude", "/d")[1] in ("unchanged", "updated")
 
 
 # 21 — what is typed into a terminal is written off the event loop ------------

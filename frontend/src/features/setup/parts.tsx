@@ -13,6 +13,7 @@ import { LABEL } from '../../components/ui'
 import { TOOL_KEYS, TOOL_NAMES, type IntegrateResult, type Integration, type ToolKey } from './data'
 import { IMPORTABLE, ImportSessions } from '../capture/ImportSessions'
 import { t, tn } from '../../i18n/scope/system'
+import { rich } from '../../i18n/rich'
 
 /**
  * StepCard — one numbered step of the Setup journey. `done` renders a green
@@ -296,9 +297,10 @@ export function AdapterBadge({ verified }: { verified: boolean }) {
  * has that do not: those lose their chats without a word, so each gets a
  * line and a Connect button.
  */
-function ToolsLine({ project, tools, installed, lost, importable, ignored, onConnect, onIgnore }: {
+function ToolsLine({ project, tools, installed, lost, importable, ignored, notSetups, onConnect, onIgnore }: {
   project: string
   tools: Record<ToolKey, boolean>
+  notSetups?: Integration['hooks_not_setups']
   installed?: Record<ToolKey, boolean>
   lost?: Partial<Record<ToolKey, number>>
   importable?: Partial<Record<ToolKey, number>>
@@ -311,7 +313,10 @@ function ToolsLine({ project, tools, installed, lost, importable, ignored, onCon
   // A tool to speak of: it ran here and nothing was recorded, or it is on
   // this computer and the project does not record it. Unless the operator
   // said it is not needed.
-  const missing = TOOL_KEYS.filter((k) => !off.has(k) && ((lost?.[k] ?? 0) > 0 || (!tools[k] && installed?.[k])))
+  // A hook changed by hand is neither connected nor missing: Setup refuses to connect over it, and says why below.
+  const edited = TOOL_KEYS.filter((k) => notSetups?.[k]?.edited)
+  const elsewhere = TOOL_KEYS.filter((k) => notSetups?.[k]?.elsewhere)
+  const missing = TOOL_KEYS.filter((k) => !edited.includes(k) && !off.has(k) && ((lost?.[k] ?? 0) > 0 || (!tools[k] && installed?.[k])))
   // Sessions from before the tool was connected: no longer a warning, still not recorded.
   const earlier = IMPORTABLE.filter((k) => !missing.includes(k) && (importable?.[k] ?? 0) > 0)
   return (
@@ -349,6 +354,17 @@ function ToolsLine({ project, tools, installed, lost, importable, ignored, onCon
           </div>
         )
       })}
+      {edited.map((k) => (
+        <div key={k} className="flex items-center gap-8 flex-wrap text-12 text-status-amber" role="status">
+          <CircleAlert size={12} aria-hidden />
+          <span className="min-w-0">{rich(t('{tool}: the Slightly Parallel hook in {file} was changed by hand, and Setup does not touch it. Put the line back as Setup wrote it, or delete it and connect again.'), { tool: TOOL_NAMES[k], file: <code>{notSetups?.[k]?.file}</code> })}</span>
+        </div>
+      ))}
+      {elsewhere.map((k) => (
+        <div key={k} className="flex items-center gap-8 flex-wrap text-12 text-secondary" role="status">
+          <span className="min-w-0">{rich(t('{tool}: {file} has a Slightly Parallel hook for another data folder: another installation, or this one before its data folder was changed. It goes on recording there. Setup leaves it; delete that line by hand if the folder is no longer used.'), { tool: TOOL_NAMES[k], file: <code>{notSetups?.[k]?.file}</code> })}</span>
+        </div>
+      ))}
       {earlier.map((k) => (
         <div key={k} className="flex items-center gap-8 flex-wrap text-12 text-secondary">
           <span className="min-w-0">{tn(importable?.[k] ?? 0, '{n} {tool} session from before it was connected was not recorded.', '{n} {tool} sessions from before it was connected were not recorded.', { tool: TOOL_NAMES[k] })}</span>
@@ -422,7 +438,7 @@ export function IntegrationRow({
       </Button>
       {it.tools && installed && (
         <ToolsLine project={it.project} tools={it.tools} installed={installed} lost={it.lost} importable={it.importable}
-          ignored={it.ignored} onConnect={onConnect} onIgnore={onIgnore} />
+          ignored={it.ignored} notSetups={it.hooks_not_setups} onConnect={onConnect} onIgnore={onIgnore} />
       )}
       <span className="flex items-center gap-2 shrink-0">
         <button

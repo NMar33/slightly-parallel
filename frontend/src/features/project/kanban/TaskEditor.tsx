@@ -1,5 +1,5 @@
 import { ProjectFolder } from '../../../lib/paths'
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { BOARD_KEY, BOARD_TASKS_KEY } from './boardData'
 import { useWork } from '../../../lib/timer'
@@ -47,6 +47,17 @@ import { t, tn } from '../../../i18n/scope/project'
 
 type TaskLifecycleAction = 'archive' | 'restore' | 'delete'
 
+/**
+ * Set by a host that draws the editor inside a window of its own (a tab of
+ * the Control Center prototype's task window): the editor then draws its
+ * fields in place, without the modal frame.
+ */
+export const TaskEditorEmbedded = createContext(false)
+
+function EmbeddedFrame({ className, children }: Pick<ComponentProps<typeof Modal>, 'className' | 'children'> & Partial<ComponentProps<typeof Modal>>) {
+  return <div role="group" aria-labelledby="task-modal-title" className={className}>{children}</div>
+}
+
 /*
  * The task window — add a task or edit one: the fields, the description,
  * and the sections under it (evidence, links, story, chat, history). Moved
@@ -56,7 +67,7 @@ type TaskLifecycleAction = 'archive' | 'restore' | 'delete'
  */
 
 export function TaskAddModal({
-  projectCode, boardProjects, initialStatus, initialAssignee, initialSprint, initialDue, initialTitle, initialDescription, initialCores, existingTask: givenTask, onClose, onSaved, onOpenOther, onLinksChanged, onRelease,
+  projectCode, boardProjects, initialStatus, initialPriority, initialAssignee, initialSprint, initialDue, initialTitle, initialDescription, initialCores, existingTask: givenTask, onClose, onSaved, onOpenOther, onLinksChanged, onRelease,
 }: {
   projectCode: string
   /** A core's page asked for a task: it belongs to that core. */
@@ -76,6 +87,8 @@ export function TaskAddModal({
   /** The projects a new task on this board starts in. */
   boardProjects?: string[]
   initialStatus: string
+  /** Subcolumn "+" on P1/P2/P3: pre-fills the new task's queue priority (defaults to P2). */
+  initialPriority?: string
   /** Swim-lane cell "+": the lane the new task starts in ('' = unassigned). */
   initialAssignee?: string
   existingTask?: TaskRow | null
@@ -99,9 +112,9 @@ export function TaskAddModal({
   const [evidenceRequired, setEvidenceRequired] = useState(() =>
     existingTask ? existingTask.evidence_required === 'yes' : readModalPrefs().evidenceNew)
   const [evidencePromptId, setEvidencePromptId] = useState(existingTask?.evidence_prompt ?? '')
-  // An existing task keeps its priority as it is (none included): the box
-  // showed "high" for a task with none, and a save wrote that in.
-  const [priority, setPriority] = useState(existingTask ? (existingTask.priority ?? '') : 'med')
+  // An existing task keeps its priority as it is (none and legacy high/med/low
+  // included); a new task defaults to P2 unless opened from P1 or P3.
+  const [priority, setPriority] = useState(existingTask ? (existingTask.priority ?? '') : (initialPriority ?? 'p2'))
   const [impact, setImpact] = useState(existingTask?.impact ?? '')
   const [effort, setEffort] = useState(existingTask?.effort ?? '')
   const [tokens, setTokens] = useState(existingTask?.tokens ?? '')
@@ -484,13 +497,15 @@ export function TaskAddModal({
     }
   }
   const close = () => { if (!saveInFlight.current) onClose() }
+  const embedded = useContext(TaskEditorEmbedded)
 
+  const Frame = embedded ? EmbeddedFrame : Modal
   return (
-    <Modal tone="window" labelledBy="task-modal-title" onClose={close}
+    <Frame tone="window" labelledBy="task-modal-title" onClose={close}
       width="w-full" maxWidth={MODAL_WIDTH_PX[prefs.width]} padding="p-14" className="flex flex-col gap-10">
         <EditorHeader isEdit={isEdit} existingTask={existingTask} onRelease={onRelease}
           thinkAt={thinkAt} onThinkOff={() => void thinkOff()}
-          tuning={tuning} setTuning={setTuning} onClose={close} />
+          tuning={tuning} setTuning={setTuning} onClose={embedded ? undefined : close} />
 
         {tuning && <WindowPrefs prefs={prefs} applyPrefs={applyPrefs} />}
         {existingTask && <TaskTimerReminder key={`timer-${existingTask.id}`}
@@ -602,6 +617,6 @@ export function TaskAddModal({
           onArchiveToggle={() => void save(false, existingTask?.archived_at ? 'restore' : 'archive')}
           onClose={close} save={save}
           canSave={canSave} saving={saving} chain={prefs.chain} />
-    </Modal>
+    </Frame>
   )
 }

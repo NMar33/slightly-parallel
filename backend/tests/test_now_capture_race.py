@@ -150,3 +150,20 @@ def test_an_uncaptured_chat_says_retry_and_its_first_capture_is_read_directly(en
     assert created.status_code == 201, created.text
     assert created.json()["metadata"]["status"] == "todo"
     assert "look at the import later" in _text(c, created.json()["metadata"]["id"])
+
+
+def test_only_a_status_that_was_sent_names_the_now_column() -> None:
+    """A create that sends no status does not match a #now that has no old column name."""
+    from backend.tasklib import _names_now_column
+
+    # A plain #now / #now-todo has no old name: an empty status is not a match.
+    assert _names_now_column("", "doing", "") is False
+    assert _names_now_column("", "todo", "") is False
+    assert _names_now_column("", "todo", "next") is False
+    # The column itself, or the old name the operator typed (#now-next, #now-backlog).
+    assert _names_now_column("todo", "todo", "") is True
+    assert _names_now_column("next", "todo", "next") is True
+    assert _names_now_column("backlog", "todo", "backlog") is True
+    # Another column, or an old name the operator did not type.
+    assert _names_now_column("agent", "todo", "") is False
+    assert _names_now_column("backlog", "todo", "next") is False

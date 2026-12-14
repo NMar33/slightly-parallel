@@ -42,13 +42,14 @@ from ..project_admin import (
 from ..date_utils import today_yymm_dd
 from ..db import ViewStore
 from ..file_safety import FileSafetyError, atomic_write_json, read_with_windows_retry, write_in_place
-from ..setup_work import OPENCODE_WATCH_IGNORES
+from ..setup_work import OPENCODE_WATCH_IGNORES, PROJECT_CODE_RE, EditedHook, hook_line
 from ..server_address import loopback_url
 from ..hookshared import (
     agent_tool_of, codex_home, git_read, is_sp_statusline, read_statusline_then, statusline_key, statusline_then_path,
 )
 from ..integration_text import (
-    BEGIN_MARK, BRIDGE_LINE, CLAUDE_EVENTS, CODEX_EVENTS, CODEX_NOTIFY_SCRIPT, END_MARK, MCP_SERVER, _drop_json_key,
+    ANTIGRAVITY_SCRIPT, BEGIN_MARK, BRIDGE_LINE, CLAUDE_EVENTS, CODEX_EVENTS, CODEX_NOTIFY_SCRIPT, END_MARK,
+    HOOK_TOOL_OF_FOLDER, MCP_SERVER, _drop_json_key,
     _is_our_codex_notify, antigravity_hooks, _insert_top_level, _marks_in, _ours, _remove_cursor_hooks,
     _remove_hooks, _upsert_block, _upsert_bridge, _upsert_codex_mcp, _upsert_cursor_hooks,
     _upsert_hooks, _upsert_json_key, _remove_statusline, _upsert_statusline,
@@ -63,7 +64,7 @@ from .deps import get_store, windows_reserved
 # (folderstate.py: a library, so the checkup imports no router).
 from ..folderstate import (  # noqa: E402,F401
     HOOK_FILES as _HOOK_FILES, OPENCODE_PLUGIN as _OPENCODE_PLUGIN, TOOLS, contract_path,
-    hooks_file_has as _hooks_file_has,
+    hooks_file_has as _hooks_file_has, hooks_not_setups as _hooks_not_setups,
     hooks_installed as _hooks_installed, integration_status as _integration_status,
     missing_hook_scripts as _missing_hook_scripts, tools_wired as _tools_wired,
     statusline_installed as _statusline_installed,
@@ -76,7 +77,7 @@ GIT_REPO_PROBE_TIMEOUT_S = 3
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
-_PROJECT_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_PROJECT_CODE_RE = PROJECT_CODE_RE   # one definition, with the hook lines' reader
 #: The project's note is one line in AGENTS.md.
 NOTES_MAX = 300
 
@@ -205,19 +206,14 @@ def _hook_command(project_code: str, data_root: Path, tool: str = "claude-code")
     deleted — python exits 2, and Claude Code reads exit 2 on
     UserPromptSubmit as "block this prompt" and on Stop as "keep going".
     A hook must never do either."""
-    suffix = "" if tool == "claude-code" else f" --tool {tool}"
+    # Built by the function the readers rebuild Setup's lines with (setup_work.hook_line).
+    name = {"claude-code": "claude", "codex": "codex"}[tool]
     if tool == "codex" and _windows():
         # Codex runs a hook in PowerShell on Windows: a quoted path there is a
         # string, not a command, without the call operator, and Windows
         # PowerShell 5.1 has no ||. The hook failed on every prompt.
-        return (
-            f'& {_hook_python()} {_q(_CAPTURE_SCRIPT)} '
-            f'--project {project_code} --data-root {_q(data_root)}{suffix}; exit 0'
-        )
-    return (
-        f'{_hook_python()} {_q(_CAPTURE_SCRIPT)} '
-        f'--project {project_code} --data-root {_q(data_root)}{suffix} || exit 0'
-    )
+        return hook_line(name, _hook_python(), _q(_CAPTURE_SCRIPT), project_code, _q(data_root), "powershell")
+    return hook_line(name, _hook_python(), _q(_CAPTURE_SCRIPT), project_code, _q(data_root))
 
 
 _STATUSLINE_SCRIPT = _REPO_ROOT / "scripts" / "hooks" / "statusline.py"
@@ -377,25 +373,27 @@ def ensure_statuslines(data_root: Path) -> list[str]:
             if codex.is_file():
                 try:
                     existing = codex.read_text(encoding="utf-8")
-                    command = our_hook_command(existing)
+                    command = our_hook_command(existing, "codex", str(data_root))
                     if command:
-                        updated, action = _upsert_hooks(existing, command, label=str(codex), events=("SessionStart",), preserve_commands=True)
+                        updated, action = _upsert_hooks(existing, command, label=str(codex), events=("SessionStart",),
+                                                        data_root=str(data_root), preserve_commands=True)
                         if action == "updated":
                             write_in_place(codex, updated)
                             changed.append(raw)
                 except (OSError, ValueError) as exc:
                     log.warning("Codex hooks not updated in %s: %s", raw, exc)
-            if not _hooks_installed(raw):
+            if not _hooks_installed(raw, str(data_root)):
                 continue
             hooks_path = project_dir / ".claude" / "settings.local.json"
             try:
                 existing = hooks_path.read_text(encoding="utf-8")
                 new_text, action = existing, "unchanged"
-                ours = our_hook_command(existing)
+                ours = our_hook_command(existing, "claude", str(data_root))
                 if ours:
                     # Preserve existing per-event commands. Older installs can
                     # also lack the three events from previous upgrades.
-                    new_text, action = _upsert_hooks(existing, ours, events=CLAUDE_EVENTS, preserve_commands=True)
+                    new_text, action = _upsert_hooks(existing, ours, events=CLAUDE_EVENTS, data_root=str(data_root),
+                                                     preserve_commands=True)
                 side = None
                 if str(r.get("statusline") or "").strip() != "off":
                     new_text, sl_action, side = _statusline_plan(new_text, project_dir, data_root)
@@ -419,6 +417,7 @@ def _cursor_hook_command(project_code: str, data_root: Path, *, script: Path = _
     """The Cursor hook line: its own adapter, which answers the JSON Cursor
     reads on stdout. The same ``|| exit 0`` tail as the other hooks: Cursor
     reads exit 2 as "block", and a moved repository must never block a prompt."""
+    name = "antigravity" if script.name == ANTIGRAVITY_SCRIPT else "cursor"
     if _windows():
         # The desktop client pipes JSON to this command in PowerShell.
         def quoted(path: Path) -> str:
@@ -427,12 +426,8 @@ def _cursor_hook_command(project_code: str, data_root: Path, *, script: Path = _
 
         python = _venv_python()
         interpreter = quoted(python) if python.exists() else "py -3"
-        return (f'& {interpreter} {quoted(script)} '
-                f'--data-root {quoted(data_root)} --project {project_code}; exit 0')
-    return (
-        f'{_hook_python()} {_q(script)} '
-        f'--data-root {_q(data_root)} --project {project_code} || exit 0'
-    )
+        return hook_line(name, interpreter, quoted(script), project_code, quoted(data_root), "powershell")
+    return hook_line(name, _hook_python(), _q(script), project_code, _q(data_root))
 
 
 def _write_or_remove(path: Path, text: str) -> None:
@@ -514,7 +509,8 @@ def setup_info(
     store: ViewStore = Depends(get_store),
 ) -> dict:
     """Everything the Setup page needs: detected paths + known integrations."""
-    codex = codex_status(_codex_data_root(request))
+    root = _codex_data_root(request)   # once: as the notify and the hook lines name it
+    codex = codex_status(root)
     from .. import capturewatch
     skip = capturewatch.ignored(store.data_root)
     gone = capturewatch.check(store).get("lost", [])
@@ -524,14 +520,18 @@ def setup_info(
             "path": r.get("path", ""),
             "created_date": r.get("created_date", ""),
             "status": _integration_status(r.get("path", "")),
-            "hooks": _hooks_installed(r.get("path", "")),
+            "hooks": _hooks_installed(r.get("path", ""), root),
             # Our status line, which reads Claude Code's plan limits.
             "statusline": _statusline_installed(r.get("path", "")),
             # The operator cleared the status line for this folder in Setup.
             "statusline_off": (r.get("statusline") or "").strip() == "off",
             # Which tools record their chats here; a tool this computer has
             # and the project lacks loses its chats without a word.
-            "tools": _tools_wired(r.get("path", ""), codex_global=codex["state"] == "installed"),
+            "tools": _tools_wired(r.get("path", ""), root, codex_global=codex["state"] == "installed"),
+            # Hooks here that run our script and are not this server's
+            # Setup's: changed by hand, or for another data folder. Setup
+            # leaves them, and the page says so.
+            "hooks_not_setups": _hooks_not_setups(r.get("path", ""), root),
             # Sessions of the last week the tool ran here and nothing recorded.
             "lost": {g["tool"]: g["sessions"] for g in gone if g["project"] == r.get("project") and g["sessions"] and not g["ignored"]},
             # Sessions nothing recorded that can still be imported from the tool's own log.
@@ -625,7 +625,11 @@ def integrate(
     disk — the page shows this as the preview.
     """
     with _FOLDER_LOCK:
-        return _integrate(request, body, store)
+        try:
+            return _integrate(request, body, store)
+        except EditedHook as exc:
+            # Raised while the edits are planned: nothing has been written.
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 def _write_planned_file(path: Path, data: str | bytes, *, mkdir: bool = False) -> None:
@@ -829,6 +833,9 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
             {"file": str(claude_path), "action": action, "content": BRIDGE_LINE}
         )
 
+    # This server's data folder, the one string every hook line of ours is
+    # compared with — here, on the Setup page and on disconnect.
+    hooks_root = str(request.app.state.settings.data_root)
     if write_hooks:
         hooks_path = project_dir / ".claude" / "settings.local.json"
         try:
@@ -844,7 +851,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         command = _hook_command(
             project_code, request.app.state.settings.data_root
         )
-        new_text, action = _upsert_hooks(existing, command, events=CLAUDE_EVENTS)
+        new_text, action = _upsert_hooks(existing, command, events=CLAUDE_EVENTS, data_root=hooks_root)
         data_root = request.app.state.settings.data_root
         if write_statusline:
             try:
@@ -878,7 +885,8 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         command = _hook_command(
             project_code, request.app.state.settings.data_root, tool="codex"
         )
-        new_text, action = _upsert_hooks(existing, command, label=".codex/hooks.json", events=CODEX_EVENTS)
+        new_text, action = _upsert_hooks(existing, command, label=".codex/hooks.json", events=CODEX_EVENTS,
+                                         data_root=hooks_root)
         if action != "unchanged":
             project_writes.append((codex_path, new_text, True, None, None))
         results.append(
@@ -912,7 +920,9 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
                                        script=_CURSOR_SCRIPT.with_name("antigravity_capture.py"))
         try:
             existing = hooks_path.read_text(encoding="utf-8") if hooks_path.exists() else ""
-            new_text, action = antigravity_hooks(existing, command)
+            new_text, action = antigravity_hooks(existing, command, hooks_root)
+        except EditedHook:
+            raise   # its own answer: 409, with what to do
         except (OSError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=f"cannot update {hooks_path}: {exc}")
         if action != "unchanged":
@@ -942,7 +952,7 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
         except (OSError, UnicodeDecodeError) as exc:
             raise HTTPException(status_code=422, detail=f"cannot read {cursor_path}: {exc}")
         new_text, action = _upsert_cursor_hooks(
-            existing, _cursor_hook_command(project_code, request.app.state.settings.data_root)
+            existing, _cursor_hook_command(project_code, request.app.state.settings.data_root), hooks_root,
         )
         if action != "unchanged":
             project_writes.append((cursor_path, new_text, True, None, None))
@@ -1155,18 +1165,21 @@ def _forget(body: dict, store: ViewStore) -> dict:
     # Claude Code's, Codex's and Cursor's. A file left with nothing in it
     # is removed, and so is its folder when Setup made it.
     hooks_action = "unchanged"
+    root = str(store.data_root)   # only this server's lines go
     for rel in _HOOK_FILES:
         hooks_path = Path(path) / rel
         if rel.parts[0] == ".agents" and (hooks_path.is_symlink() or hooks_path.parent.is_symlink()):
             continue
-        remove = _remove_cursor_hooks if rel.parts[0] == ".cursor" else _remove_hooks
+        tool = HOOK_TOOL_OF_FOLDER[rel.parts[0]]
         try:
             if hooks_path.exists():
                 text = hooks_path.read_text(encoding="utf-8")
-                if rel.parts[0] == ".agents":
-                    new_text, action = antigravity_hooks(text, None)
+                if tool == "antigravity":
+                    new_text, action = antigravity_hooks(text, None, root)
+                elif tool == "cursor":
+                    new_text, action = _remove_cursor_hooks(text, root)
                 else:
-                    new_text, action = remove(text)
+                    new_text, action = _remove_hooks(text, tool, root)
                 side: Path | None = None
                 if rel.parts[0] == ".claude":
                     # Our status line goes too; the one it wrapped comes back.
@@ -1243,6 +1256,9 @@ def _forget(body: dict, store: ViewStore) -> dict:
         "forgotten": project_code,
         "path": path,
         "hooks": hooks_action,
+        # Hooks left in place: they run our script and are not this server's
+        # Setup's (changed by hand, or another data folder's), per tool.
+        "hooks_left": _hooks_not_setups(path, root),
         "mcp": mcp_action,
         "agents_md": agents_action,
         "sets": sets_action,
@@ -1861,6 +1877,13 @@ def _notify_in_words(value: object) -> str:
     return "an empty list" if value == [] else "not a list of words"
 
 
+def _setup_wrote_top_notify(text: str, data_root: str) -> bool:
+    """Is Codex's top-level notify a statement this server's Setup wrote —
+    its value and the way it is written (a bare key), so that remove takes
+    it out? One answer for the status, the install and the removal."""
+    return any(is_top and is_ours for _, _, is_top, is_ours in codex_notify_spans(text, data_root))
+
+
 def codex_status(data_root: str) -> dict:
     """installed | foreign | absent | unreadable — the status of config.toml
     for the server whose data folder is ``data_root``. ``other_data_folder``
@@ -1874,9 +1897,9 @@ def codex_status(data_root: str) -> dict:
     # Setup's MCP table in a shape Setup leaves alone: the card says so.
     kept = {"mcp_table_kept": True} if codex_mcp_left_alone(text) else {}
     if top is not None:
-        if _is_our_codex_notify(top, data_root):
+        if _setup_wrote_top_notify(text, data_root):
             return {"state": "installed", "config": str(CODEX_CONFIG_PATH), **kept}
-        other = {"other_data_folder": True} if is_codex_notify_form(top) else {}
+        other = {"other_data_folder": True} if is_codex_notify_form(top) and not _is_our_codex_notify(top, data_root) else {}
         return {"state": "foreign", "config": str(CODEX_CONFIG_PATH), **other, **kept}
     if has_our_codex_notify(text, data_root):
         return {"state": "installed", "config": str(CODEX_CONFIG_PATH), **kept}
@@ -1989,8 +2012,15 @@ def _setup_codex(request: Request, body: dict) -> dict:
     block = ""  # our MCP block, which only install writes
     if action == "install":
         top = _top_notify(text)
-        if top is not None and not _is_our_codex_notify(top, root):
-            if is_codex_notify_form(top):
+        if top is not None and not _setup_wrote_top_notify(text, root):
+            if _is_our_codex_notify(top, root):
+                what = (
+                    f"{CODEX_CONFIG_PATH} already has a notify with the words Setup writes, but not written as "
+                    "Setup writes it (its key is in quotes), so Setup does not take it for its own and does not "
+                    "change or remove it; nothing was written. Write the key bare, or delete the line by hand "
+                    "and install again. The line: "
+                )
+            elif is_codex_notify_form(top):
                 what = (
                     f"{CODEX_CONFIG_PATH} already has a notify in the form Setup writes, and it "
                     f"points to another data folder, not this server's ({root}). Setup does not "

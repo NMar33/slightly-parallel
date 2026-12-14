@@ -723,20 +723,20 @@ def test_the_server_adds_the_status_line_to_folders_that_have_the_hooks(tmp_path
     with_hooks, without, gone = tmp_path / "a", tmp_path / "b", tmp_path / "c"
     for d in (with_hooks, without):
         (d / ".claude").mkdir(parents=True)
-    text, _ = _upsert_hooks("", "python3 /x/claude-code-capture.py --project a")
+    text, _ = _upsert_hooks("", f'python3 "/x/scripts/hooks/claude-code-capture.py" --project a --data-root "{root}"', data_root=str(root))
     (with_hooks / ".claude" / "settings.local.json").write_text(text, encoding="utf-8")
     (without / ".claude" / "settings.local.json").write_text("{}", encoding="utf-8")
     (root / "integrations.csv").write_text(
         "project,path,created_date\n" + "\n".join(f"{n},{p},2611-01" for n, p in (("a", with_hooks), ("b", without), ("c", gone))) + "\n",
         encoding="utf-8")
-    assert hooks_installed(str(with_hooks)) and not statusline_installed(str(with_hooks))
+    assert hooks_installed(str(with_hooks), str(root)) and not statusline_installed(str(with_hooks))
     assert setup_mod.ensure_statuslines(root) == [str(with_hooks)]
     assert statusline_installed(str(with_hooks))
     got = json.loads((with_hooks / ".claude" / "settings.local.json").read_text(encoding="utf-8"))
     side = hookshared.read_statusline_then(root, hookshared.statusline_key(with_hooks))
     assert side["from"] == "user" and hookshared.statusline_then_command(side) == "echo mine"   # runs after ours
     assert set(got["hooks"]) == {"UserPromptSubmit", "Stop", "SessionEnd", "StopFailure", "SessionStart"}
-    assert hooks_installed(str(with_hooks))                       # the hooks are kept
+    assert hooks_installed(str(with_hooks), str(root))                       # the hooks are kept
     assert not statusline_installed(str(without))
     assert setup_mod.ensure_statuslines(root) == []               # nothing to do the second time
 

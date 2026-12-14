@@ -43,6 +43,9 @@ const PromptPage = lazy(() => import('./pages/PromptPage'))
 const SessionsPage = lazy(() => import('./pages/SessionsPage'))
 const BackupsPage = lazy(() => import('./pages/BackupsPage'))
 const KanbanPage = lazy(() => import('./pages/KanbanPage'))
+const HandoverRoute = lazy(() =>
+  import('./features/handover/Handover').then((m) => ({ default: m.HandoverPage })),
+)
 const SetupPage = lazy(() => import('./pages/SetupPage'))
 const SidebarSettingsPage = lazy(() => import('./pages/SidebarSettingsPage'))
 const SettingsPage = lazy(() => import('./pages/SettingsPage'))
@@ -191,6 +194,7 @@ export function App() {
                 <Route path="/decisions" element={<DecisionsPage />} />
                 <Route path="/publish" element={<PublishPage />} />
                 <Route path="/kanban" element={<KanbanPage />} />
+                <Route path="/handover" element={<HandoverRoute />} />
                 <Route path="/sprints" element={<SprintsPage />} />
                 <Route path="/files" element={<FilesPage />} />
                 <Route path="/guide" element={<GuidePage />} />

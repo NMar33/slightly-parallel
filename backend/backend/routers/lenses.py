@@ -19,6 +19,7 @@ from typing import Any, Callable, Sequence
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 
+from .. import taskreview
 from ..taskreview import REVIEW_QUEUE
 from .. import (archpage, artifactlib, donelib, entry_fields, frontmatter, keeplib, memberships, nowlib, skilllib,
                repomap, thinklib, undolib)
@@ -157,7 +158,13 @@ FILTERS: dict[str, tuple[FilterSpec, ...]] = {
         _f("status", "status = ?"),
         _f("review_queue", REVIEW_QUEUE, flag=True),
         _f("assignee", "assignee = ?"),
-        _f("priority", "priority = ?"),
+        _f("priority",
+           "(CASE LOWER(TRIM(COALESCE(priority, ''))) "
+           "WHEN 'high' THEN 'p1' WHEN 'p1' THEN 'p1' "
+           "WHEN 'low' THEN 'p3' WHEN 'p3' THEN 'p3' "
+           "WHEN 'med' THEN 'p2' WHEN 'p2' THEN 'p2' ELSE '' END) = "
+           "(CASE LOWER(TRIM(?)) WHEN 'high' THEN 'p1' WHEN 'med' THEN 'p2' WHEN 'low' THEN 'p3' ELSE LOWER(TRIM(?)) END)",
+           repeat=2),
         _f("lane", "lane = ?"),
     ),
     "time_entry": _COMMON + (
@@ -552,12 +559,14 @@ def _register(ent: Entity) -> None:
             # Tagged messages join the ledger on the way past, as #prompt does.
             adopt_when_changed(store, "keep", keeplib.adopt)
         if ent.name == "task":
+            taskreview.resume_board_sync_ops_if_pending(store)
             # A #now card the agent did not write is written first, so a
             # #done after it finds it; the operator's #done then moves its
             # task on the board's next read.
             adopt_when_changed(store, "now", nowlib.adopt)
             adopt_when_changed(store, "done", donelib.adopt)
             adopt_when_changed(store, "think", thinklib.adopt)
+            adopt_when_changed(store, "priority", taskreview.adopt_priority_tags)
         qp = request.query_params
         clauses, params, fingerprint = _list_filters(specs, qp)
         if ent.name in undolib.HIDDEN_BY_DATE:
@@ -590,6 +599,8 @@ def _register(ent: Entity) -> None:
         flags = ("1", "true", "yes")
         if qp.get("with_l2", "").lower() in flags or qp.get("with_desc", "").lower() in flags:
             _attach_text(store, ent, rows)
+        if ent.name == "task":
+            taskreview.enrich_task_rows(store, rows)
         return json_response({"total": len(rows), ent.list_key: rows}, etag)
 
     list_endpoint.__doc__ = _filter_docs(ent)

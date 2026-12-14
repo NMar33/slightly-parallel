@@ -11,10 +11,13 @@ import re
 import shlex
 from itertools import groupby
 from pathlib import Path, PurePosixPath, PureWindowsPath
+from typing import NamedTuple
 
 # One rule for "a status line of ours", with statusline.py (hookshared).
 from .hookshared import STATUSLINE_SCRIPT, is_sp_statusline  # noqa: F401 — re-exported
-from .setup_work import BRIDGE_CREATED_MARK, BRIDGE_LINE as BRIDGE_LINE
+from .setup_work import (
+    BRIDGE_CREATED_MARK, BRIDGE_LINE as BRIDGE_LINE, EDITED, ELSEWHERE, HOOK_LINE, OTHER, OWN, EditedHook, hook_line_kind,
+)
 
 # A file of the wrong shape is refused with ValueError and its sentence; the
 # server answers it as 422 with that sentence (server.py _bad_value).
@@ -72,21 +75,113 @@ def _ours(text: str) -> bool:
     return "Slightly Parallel" in text
 
 
-def _is_sp_hook(entry: dict) -> bool:
-    hooks = entry.get("hooks")
-    return isinstance(hooks, list) and any(
-        "claude-code-capture.py" in str(h.get("command", ""))
-        for h in hooks
-        if isinstance(h, dict)
-    )
+CAPTURE_SCRIPT = HOOK_LINE["claude"][0]   # Claude Code's and Codex's hooks
+CURSOR_SCRIPT = HOOK_LINE["cursor"][0]
+ANTIGRAVITY_SCRIPT = HOOK_LINE["antigravity"][0]
+ANTIGRAVITY_GROUP = "slightly-parallel"
+ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
+
+
+class HookFile(NamedTuple):
+    """One tool's hooks file in a project, as Setup writes it. The merge,
+    the removal and the Setup page all walk a file by this one row."""
+    rel: str                    # the file, from the project folder
+    group: str                  # the key that holds the events
+    events: tuple[str, ...]     # every event Setup has written a line under
+    nested: bool                # Claude Code's shape: an entry holds a list of handlers
+    handler: frozenset[str]     # the keys of a handler as Setup writes it
+
+
+#: The tools whose hooks file Setup writes (setup_work.HOOK_LINE has each one's line).
+TOOL_HOOK_FILES: dict[str, HookFile] = {
+    "claude": HookFile(".claude/settings.local.json", "hooks", CLAUDE_EVENTS, True, frozenset({"type", "command"})),
+    # Codex's file got Claude Code's events from earlier Setups: they are all Setup's to take out.
+    "codex": HookFile(".codex/hooks.json", "hooks", CLAUDE_EVENTS, True, frozenset({"type", "command"})),
+    "cursor": HookFile(".cursor/hooks.json", "hooks", CURSOR_EVENTS, False, frozenset({"command"})),
+    "antigravity": HookFile(".agents/hooks.json", ANTIGRAVITY_GROUP, ANTIGRAVITY_EVENTS, False,
+                            frozenset({"type", "command"})),
+}
+HOOK_TOOL_OF_FOLDER = {Path(row.rel).parts[0]: tool for tool, row in TOOL_HOOK_FILES.items()}
+
+
+def handler_kind(tool: str, event: str, handler: object, data_root: str) -> str:
+    """What one handler of ``tool``'s hooks file is to this server's Setup
+    (``setup_work.hook_line_kind``). A line of Setup's counts as Setup's
+    only where Setup puts it: under an event Setup writes for the tool, in
+    a handler with exactly Setup's keys. Anywhere else it was put there by
+    hand: EDITED."""
+    row = TOOL_HOOK_FILES[tool]
+    command = handler.get("command") if isinstance(handler, dict) else None
+    kind = hook_line_kind(command, tool, data_root)
+    if kind in (OWN, ELSEWHERE):
+        assert isinstance(handler, dict)
+        as_setup = set(handler) == row.handler and handler.get("type", "command") == "command"
+        if event not in row.events or not as_setup:
+            return EDITED
+    return kind
+
+
+def hook_handlers(tool: str, settings: object):
+    """Every handler in ``tool``'s hooks file: (event, the handler). In
+    Claude Code's shape an entry's own ``command`` (Cursor's shape, put
+    there by hand) is given too, as the entry itself."""
+    row = TOOL_HOOK_FILES[tool]
+    hooks = settings.get(row.group) if isinstance(settings, dict) else None
+    for event, entries in hooks.items() if isinstance(hooks, dict) else []:
+        for entry in entries if isinstance(entries, list) else []:
+            if not isinstance(entry, dict):
+                continue
+            if not row.nested:
+                yield event, entry
+                continue
+            handlers = entry.get("hooks")
+            yield from ((event, h) for h in (handlers if isinstance(handlers, list) else []))
+            if "command" in entry:
+                yield "", entry   # no event of Setup's holds a line this way
+
+
+def hook_lines(tool: str, settings: object, data_root: str) -> dict[str, list[str]]:
+    """The lines of ``tool``'s hooks file that run its capture script, by
+    what each is to this server's Setup: OWN, ELSEWHERE (Setup's line for
+    another data folder) and EDITED (changed, or moved, by hand)."""
+    found: dict[str, list[str]] = {OWN: [], ELSEWHERE: [], EDITED: []}
+    for event, handler in hook_handlers(tool, settings):
+        kind = handler_kind(tool, event, handler, data_root)
+        if kind != OTHER and handler["command"] not in found[kind]:
+            found[kind].append(handler["command"])
+    return found
+
+
+def _refuse_edited(tool: str, settings: dict, data_root: str) -> None:
+    """Before any change: a line changed by hand stops the install. Setup's
+    own beside it would run the script twice a turn. Asked with the
+    server's data folder, like every other reader: a line of an earlier
+    Setup for it is this server's, also one a shell can no longer split."""
+    edited = hook_lines(tool, settings, data_root)[EDITED]
+    if edited:
+        raise EditedHook(TOOL_HOOK_FILES[tool].rel, edited[0])
+
+
+def _own_handler(tool: str, event: str, handler: object, data_root: str) -> bool:
+    return handler_kind(tool, event, handler, data_root) == OWN
+
+
+def _is_sp_hook(tool: str, event: str, entry: object, data_root: str) -> bool:
+    """A Claude Code or Codex entry that holds a handler this server's Setup wrote."""
+    hooks = entry.get("hooks") if isinstance(entry, dict) else None
+    return isinstance(hooks, list) and any(_own_handler(tool, event, h, data_root) for h in hooks)
 
 
 def _upsert_hooks(
     existing_text: str, command: str, label: str = ".claude/settings.local.json",
-    events: tuple[str, ...] = CAPTURE_EVENTS, *, preserve_commands: bool = False,
+    events: tuple[str, ...] = CAPTURE_EVENTS, *, data_root: str, preserve_commands: bool = False,
 ) -> tuple[str, str]:
     """Merge our hook entries (one per event of ``events``) into settings
-    JSON, preserving the rest.
+    JSON, preserving the rest. ``data_root``: this server's data folder as
+    Setup writes it (``str`` of the settings' path) — the same string the
+    removal and the Setup page are given, never one read back out of
+    ``command``: an earlier Setup spelled it another way on Windows, and
+    its line is still this server's to update in place.
 
     The same shape serves Claude Code (``.claude/settings.local.json``,
     CLAUDE_EVENTS) and Codex (``.codex/hooks.json``, CODEX_EVENTS):
@@ -106,8 +201,10 @@ def _upsert_hooks(
     hooks = settings["hooks"]
     if not isinstance(hooks, dict):
         raise ValueError(f"{label}: `hooks` is not an object")
+    tool = "codex" if Path(label).parent.name == ".codex" else "claude"
+    _refuse_edited(tool, settings, data_root)
     matchers = dict(HOOK_MATCHERS)
-    if Path(label).parent.name == ".codex":
+    if tool == "codex":
         matchers["SessionStart"] = "startup|compact|resume"
     changed = False
     for event in events:
@@ -116,14 +213,14 @@ def _upsert_hooks(
         entries = hooks[event]
         if not isinstance(entries, list):
             raise ValueError(f"{label}: `hooks.{event}` is not a list")
-        ours = [e for e in entries if isinstance(e, dict) and _is_sp_hook(e)]
+        ours = [e for e in entries if _is_sp_hook(tool, event, e, data_root)]
         if ours:
             for e in ours:
                 if event in matchers and e.get("matcher") != matchers[event]:
                     # Split in place, keeping every handler in execution order.
                     at = entries.index(e)
                     groups = []
-                    for owned, handlers in groupby(e["hooks"], key=lambda h: _is_sp_hook({"hooks": [h]})):
+                    for owned, handlers in groupby(e["hooks"], key=lambda h: _own_handler(tool, event, h, data_root)):
                         group = {**e, "hooks": list(handlers)}
                         if owned:
                             group["matcher"] = matchers[event]
@@ -131,7 +228,7 @@ def _upsert_hooks(
                     entries[at:at + 1] = groups
                     changed = True
                 for h in e["hooks"]:
-                    if isinstance(h, dict) and "claude-code-capture.py" in str(h.get("command", "")):
+                    if _own_handler(tool, event, h, data_root):
                         if not preserve_commands and h.get("command") != command:
                             h["command"] = command
                             changed = True
@@ -144,8 +241,8 @@ def _upsert_hooks(
     return new_text, ("updated" if changed else "unchanged")
 
 
-def our_hook_command(existing_text: str) -> str:
-    """The command of our Stop hook in a settings file ("" when there is none)."""
+def our_hook_command(existing_text: str, tool: str, data_root: str) -> str:
+    """The command of this server's Stop hook in ``tool``'s hooks file ("" when there is none)."""
     try:
         settings = json.loads(existing_text.lstrip("\ufeff") or "{}")
     except json.JSONDecodeError:
@@ -154,12 +251,14 @@ def our_hook_command(existing_text: str) -> str:
     entries = hooks.get("Stop") if isinstance(hooks, dict) else None
     for e in entries if isinstance(entries, list) else []:
         for h in (e.get("hooks") or []) if isinstance(e, dict) else []:
-            if isinstance(h, dict) and "claude-code-capture.py" in str(h.get("command", "")):
+            if _own_handler(tool, "Stop", h, data_root):
                 return str(h["command"])
     return ""
 
 
-def _remove_hooks(existing_text: str) -> tuple[str, str]:
+def _remove_hooks(existing_text: str, tool: str, data_root: str) -> tuple[str, str]:
+    """Take this server's capture hooks out of Claude Code's or Codex's
+    file (``tool``); every other line stays as it is."""
     existing_text = existing_text.lstrip("\ufeff")   # an editor's byte-order mark
     try:
         settings = json.loads(existing_text) if existing_text.strip() else {}
@@ -171,15 +270,20 @@ def _remove_hooks(existing_text: str) -> tuple[str, str]:
     if not isinstance(hooks, dict):
         return existing_text, "unchanged"  # not a shape we wrote: nothing of ours to take out
     changed = False
-    for event in CLAUDE_EVENTS:
+    for event in TOOL_HOOK_FILES[tool].events:
         entries = hooks.get(event, [])
         if not isinstance(entries, list):
             continue
-        kept = [
-            e for e in entries
-            if not (isinstance(e, dict) and _is_sp_hook(e))
-        ]
-        if len(kept) != len(entries):
+        kept = []
+        for e in entries:
+            if _is_sp_hook(tool, event, e, data_root):
+                # Our handler goes; one the operator put in the same entry stays.
+                theirs = [h for h in e["hooks"] if not _own_handler(tool, event, h, data_root)]
+                if theirs:
+                    kept.append({**e, "hooks": theirs})
+            else:
+                kept.append(e)
+        if kept != entries:
             changed = True
             if kept:
                 hooks[event] = kept
@@ -192,15 +296,17 @@ def _remove_hooks(existing_text: str) -> tuple[str, str]:
     return json.dumps(settings, indent=2, ensure_ascii=False) + "\n", "updated"
 
 
-ANTIGRAVITY_EVENTS = ("SessionStart", "PreInvocation", "Stop")
-
-
-def antigravity_hooks(text: str, command: str | None) -> tuple[str, str]:
-    """Own only our named group. Other project hooks survive install and forget."""
+def antigravity_hooks(text: str, command: str | None, data_root: str) -> tuple[str, str]:
+    """Own only this server's lines in our named group: replaced by
+    ``command``, or taken out when it is None. Other project hooks survive
+    install and forget. ``data_root``: this server's data folder, as for
+    ``_upsert_hooks``."""
     data = json.loads(text.lstrip("\ufeff")) if text.strip() else {}
     if not isinstance(data, dict):
         raise ValueError("Antigravity hooks must be a JSON object")
-    key = "slightly-parallel"
+    key = ANTIGRAVITY_GROUP
+    if command is not None:
+        _refuse_edited("antigravity", data, data_root)
     original = json.loads(json.dumps(data))
     group = data.get(key, {})
     if not isinstance(group, dict):
@@ -209,11 +315,12 @@ def antigravity_hooks(text: str, command: str | None) -> tuple[str, str]:
         entries = group.get(event, [])
         if not isinstance(entries, list):
             raise ValueError(f"invalid Antigravity hook list for {event}")
-        kept = [e for e in entries if not (isinstance(e, dict)
-                and "antigravity_capture.py" in str(e.get("command", ""))
-                and "--data-root" in str(e.get("command", "")))]
+        own = [_own_handler("antigravity", event, e, data_root) for e in entries]
+        kept = [e for e, ours in zip(entries, own, strict=True) if not ours]
         if command is not None:
-            kept.append({"type": "command", "command": command})
+            # In the place of the line it replaces: a second installation's
+            # line beside it keeps its place too, whichever connects last.
+            kept.insert(own.index(True) if True in own else len(kept), {"type": "command", "command": command})
         if kept:
             group[event] = kept
         elif entries:
@@ -227,11 +334,11 @@ def antigravity_hooks(text: str, command: str | None) -> tuple[str, str]:
     return json.dumps(data, indent=2, ensure_ascii=False) + "\n", "updated" if text.strip() else "created"
 
 
-def _is_sp_cursor_hook(entry) -> bool:
-    return isinstance(entry, dict) and "cursor-capture.py" in str(entry.get("command", ""))
+def _is_sp_cursor_hook(event: str, entry: object, data_root: str) -> bool:
+    return _own_handler("cursor", event, entry, data_root)
 
 
-def _upsert_cursor_hooks(existing_text: str, command: str) -> tuple[str, str]:
+def _upsert_cursor_hooks(existing_text: str, command: str, data_root: str) -> tuple[str, str]:
     """Merge our three hook entries into ``.cursor/hooks.json``, preserving
     the rest. Cursor's shape (schema version 1) is
     ``{"version": 1, "hooks": {"<event>": [{"command": "…"}]}}``: one
@@ -252,13 +359,14 @@ def _upsert_cursor_hooks(existing_text: str, command: str) -> tuple[str, str]:
     hooks = settings["hooks"]
     if not isinstance(hooks, dict):
         raise ValueError(f"{label}: `hooks` is not an object")
+    _refuse_edited("cursor", settings, data_root)
     for event in CURSOR_EVENTS:
         if hooks.get(event) is None:
             hooks[event] = []
         entries = hooks[event]
         if not isinstance(entries, list):
             raise ValueError(f"{label}: `hooks.{event}` is not a list")
-        ours = [e for e in entries if _is_sp_cursor_hook(e)]
+        ours = [e for e in entries if _is_sp_cursor_hook(event, e, data_root)]
         if ours:
             for e in ours:
                 if e.get("command") != command:
@@ -273,7 +381,7 @@ def _upsert_cursor_hooks(existing_text: str, command: str) -> tuple[str, str]:
     return new_text, ("updated" if changed else "unchanged")
 
 
-def _remove_cursor_hooks(existing_text: str) -> tuple[str, str]:
+def _remove_cursor_hooks(existing_text: str, data_root: str) -> tuple[str, str]:
     """Take our entries out of ``.cursor/hooks.json``; other hooks stay. A
     file left with only its version number is emptied, so the caller
     removes it."""
@@ -291,7 +399,7 @@ def _remove_cursor_hooks(existing_text: str) -> tuple[str, str]:
         entries = hooks.get(event, [])
         if not isinstance(entries, list):
             continue
-        kept = [e for e in entries if not _is_sp_cursor_hook(e)]
+        kept = [e for e in entries if not _is_sp_cursor_hook(event, e, data_root)]
         if len(kept) != len(entries):
             changed = True
             if kept:
@@ -713,39 +821,55 @@ def cut_toml_statements(text: str, spans: list[tuple[int, int]]) -> str:
     return out
 
 
+def _header_is_under_our_mcp(header: str) -> bool:
+    """Does this ``[table]`` or ``[[table]]`` header, as TOML reads it, name
+    our MCP server's table or one under it?"""
+    import tomllib
+    try:
+        servers = tomllib.loads(header + "\n").get("mcp_servers")
+    except tomllib.TOMLDecodeError:
+        return False
+    return isinstance(servers, dict) and MCP_SERVER in servers
+
+
 def codex_notify_spans(text: str, data_root: str) -> list[tuple[int, int, bool, bool]]:
     """Every real standalone ``notify = ...`` span outside strings/comments:
     ``(start, end, is_top_level, is_ours)``; ours for the server whose data
     folder is ``data_root``."""
     import tomllib
-    _, notifies, clean = _toml_scan(text)
+    headers, notifies, clean = _toml_scan(text)
     if not clean:
         return []
-    # A notify under our MCP server's table is a key of that table, whatever
-    # its value: Setup writes none there, and never lifts one out of it.
-    tables, _ = _our_codex_mcp_spans(text)
     out: list[tuple[int, int, bool, bool]] = []
     for start, end, is_top in notifies:
         try:
             val = tomllib.loads(text[start:end]).get("notify")
         except tomllib.TOMLDecodeError:
             val = None
-        in_our_table = any(t_start <= start < t_end for t_start, t_end in tables)
+        # A notify under our MCP server's table is a key of that table,
+        # whatever its value: Setup writes none there, and never lifts one
+        # out of it. The table is known by its header as TOML reads it —
+        # a quoted name, a sub-table, an array of tables are all ours.
+        above = [text[h_start:h_end] for h_start, h_end, _ in headers if h_start < start]
+        in_our_table = bool(above) and _header_is_under_our_mcp(above[-1])
         out.append((start, end, is_top, not in_our_table and _is_our_codex_notify(val, data_root)))
     return out
 
 
 def has_our_codex_notify(text: str, data_root: str) -> bool:
-    """True when ``text`` has our ``notify`` at top level (what Codex runs) or
-    as a standalone ``notify = ...`` line under a table (left by an older
-    Setup). Never matches strings, comments, dotted keys or inline tables."""
+    """True when ``text`` has a notify statement this server's Setup wrote
+    and can take out again: at top level (what Codex runs) or as a
+    standalone ``notify = ...`` line under a table (left by an older
+    Setup). The same answer for the status, the removal and the install:
+    what is shown as installed is exactly what remove takes out. Never
+    matches strings, comments, dotted keys or inline tables, nor a line
+    whose key is written in quotes: Setup writes a bare key, so that line
+    is not Setup's, whatever its value."""
     import tomllib
     try:
-        parsed = tomllib.loads(text) if text.strip() else {}
+        tomllib.loads(text)
     except tomllib.TOMLDecodeError:
         return False
-    if _is_our_codex_notify(parsed.get("notify"), data_root):
-        return True
     return any(is_ours for _, _, _, is_ours in codex_notify_spans(text, data_root))
 
 

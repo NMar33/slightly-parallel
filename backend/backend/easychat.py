@@ -79,8 +79,11 @@ def adopt(store: ViewStore, since: str) -> bool:
                 changed = True
         return changed
 
+    from . import taskreview
+
     # Restore takes the same source-files lock while replacing the ledger.
-    with store.source_files_lock:
+    with taskreview.acquire_task_domain_lock(store.data_root), store.source_files_lock:
+        taskreview.resume_task_ops(store)
         return path.is_file() and rewrite_rows(path, ent.columns, apply)
 
 

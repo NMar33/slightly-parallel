@@ -315,7 +315,7 @@ def test_codex_config_keeps_an_indented_table_after_ours_and_crlf_ends() -> None
 def test_a_settings_file_with_a_byte_order_mark_is_valid_json() -> None:
     from backend.integration_text import _upsert_hooks, _upsert_json_key
 
-    text, action = _upsert_hooks('\ufeff{"permissions": {}}', "python3 x.py")
+    text, action = _upsert_hooks('\ufeff{"permissions": {}}', "python3 x.py", data_root="/d")
     assert action == "updated" and '"permissions"' in text and "\ufeff" not in text
     text, action = _upsert_json_key("\ufeff{}", "mcpServers", "sp", {"command": "x"})
     assert action == "updated" and text.startswith("{")

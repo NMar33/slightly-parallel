@@ -3,7 +3,8 @@ import { render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 
 import { IntegrateStep } from './IntegrateStep'
-import type { SetupInfo } from './data'
+import { IntegrationRow } from './parts'
+import type { Integration, SetupInfo, ToolKey } from './data'
 
 const INFO: SetupInfo = {
   app_root: '/tmp/sp',
@@ -31,5 +32,44 @@ describe('IntegrateStep defaults (tk_2fa5ecc6)', () => {
     const agSurvey = screen.getByLabelText(/Disable Antigravity CLI feedback survey/i) as HTMLInputElement
     expect(agHooks.checked).toBe(true)
     expect(agSurvey.checked).toBe(false)
+  })
+})
+
+const ALL = { claude: true, codex: true, opencode: true, cursor: true, antigravity: true } as Record<ToolKey, boolean>
+const ROW: Integration = {
+  project: 'demo', path: '/work/demo', created_date: '2612-14', status: 'fresh', hooks: true, git: true,
+  tools: { ...ALL, codex: false, cursor: false, opencode: false, antigravity: false },
+}
+
+function row(it: Integration) {
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+  const none = () => {}
+  render(
+    <QueryClientProvider client={qc}>
+      <IntegrationRow it={it} installed={ALL} onRefresh={none} onConnect={none} onIgnore={none} onDisconnect={none} onDelete={none} />
+    </QueryClientProvider>,
+  )
+}
+
+describe('hooks Setup leaves as they are (tk_5de64022)', () => {
+  it('a hook changed by hand is named with its file, and Connect is not offered over it', () => {
+    row({ ...ROW, hooks_not_setups: { codex: { file: '/work/demo/.codex/hooks.json', edited: true, elsewhere: false } } })
+    expect(screen.getByText(/was changed by hand, and Setup does not touch it/).textContent).toContain('/work/demo/.codex/hooks.json')
+    expect(screen.queryByRole('button', { name: 'Connect Codex' })).toBeNull()
+    // A tool that is merely not connected still gets its button.
+    expect(screen.getByRole('button', { name: 'Connect Cursor' })).toBeTruthy()
+  })
+
+  it("another data folder's hook is named beside this server's own", () => {
+    row({ ...ROW, hooks_not_setups: { claude: { file: '/work/demo/.claude/settings.local.json', edited: false, elsewhere: true } } })
+    const said = screen.getByText(/for another data folder/).textContent ?? ''
+    expect(said).toContain('It goes on recording there')
+    expect(said).toContain('/work/demo/.claude/settings.local.json')
+  })
+
+  it('nothing is said when every hook is Setup\'s', () => {
+    row({ ...ROW, hooks_not_setups: {} })
+    expect(screen.queryByText(/changed by hand/)).toBeNull()
+    expect(screen.queryByText(/another data folder/)).toBeNull()
   })
 })
