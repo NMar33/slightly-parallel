@@ -35,7 +35,7 @@ import re
 import threading
 from typing import Any
 
-from .csvio import append_row, read_rows, rewrite_rows
+from .csvio import DamagedFile, read_rows, read_rows_for_write, rewrite_rows
 from .date_utils import now_iso, today_yymm_dd
 from .db import ViewStore
 from .entities import ENTITIES
@@ -105,8 +105,8 @@ def _hint(t: Turn) -> str:
     return " ".join(body.split())[:300]
 
 
-def _request(store: ViewStore, agent_id: str, turns: list[Turn]) -> dict[str, str]:
-    """The live request of this chat: the last #undo, in the ledger.
+def _request(store: ViewStore, agent_id: str, turns: list[Turn], *, for_write: bool = False) -> dict[str, str]:
+    """The live request of this chat: the last #undo, read-only.
     Refused when the chat has none, or the last one is finished."""
     asked = [t for t in turns if "ask" in _tags(t)]
     if not asked:
@@ -115,7 +115,8 @@ def _request(store: ViewStore, agent_id: str, turns: list[Turn]) -> dict[str, st
             "#undo and says what was the mistake")
     t = asked[-1]
     rid = _rid(agent_id, t.number)
-    row = next((r for r in _ledger(store) if r.get("id") == rid), None)
+    rows = read_rows_for_write(store.data_root / UNDO_CSV) if for_write else _ledger(store)
+    row = next((r for r in rows if r.get("id") == rid), None)
     if row is None:
         row = {
             "id": rid, "project": "", "agent_id": agent_id, "turn": str(t.number),
@@ -126,11 +127,42 @@ def _request(store: ViewStore, agent_id: str, turns: list[Turn]) -> dict[str, st
         for a in store.agents():
             if str(a.get("agent_id") or "") == agent_id:
                 row["project"] = str(a.get("project") or "")
-        append_row(store.data_root / UNDO_CSV, UNDO_COLUMNS, row)
     if row.get("state") in ("done", "cancelled"):
         raise UndoRefused(
             f"the last #undo request of this chat is {row['state']}: the operator types #undo again to start a new one")
     return row
+
+
+def _upsert(store: ViewStore, req: dict[str, str], changes: dict[str, str]) -> None:
+    def mutate(rows: list[dict[str, str]]) -> bool:
+        for r in rows:
+            if r.get("id") == req["id"]:
+                if r.get("state") in ("done", "cancelled"):
+                    raise UndoRefused(
+                        f"the last #undo request of this chat is {r['state']}: "
+                        "the operator types #undo again to start a new one")
+                r.update(changes)
+                return True
+        rows.append({**req, **changes})
+        return True
+    rewrite_rows(store.data_root / UNDO_CSV, UNDO_COLUMNS, mutate)
+
+
+def _archived_items(row: dict[str, str]) -> list[dict[str, Any]]:
+    raw = row.get("archived") or "[]"
+    try:
+        parsed = json.loads(raw)
+    except ValueError as exc:
+        raise DamagedFile(
+            f"{UNDO_CSV} is damaged: invalid archived list. Nothing was written. "
+            "Fix the file or restore the file from a backup."
+        ) from exc
+    if not isinstance(parsed, list) or any(not isinstance(item, dict) for item in parsed):
+        raise DamagedFile(
+            f"{UNDO_CSV} is damaged: invalid archived list. Nothing was written. "
+            "Fix the file or restore the file from a backup."
+        )
+    return parsed
 
 
 def _save(store: ViewStore, rid: str, changes: dict[str, str]) -> None:
@@ -251,7 +283,7 @@ def propose(store: ViewStore, agent_id: str, ids: list[str]) -> dict[str, Any]:
         raise UndoRefused("ids is empty: send the ids of the entries the operator chose")
     with _lock:
         turns = _turns(store, agent_id)
-        req = _request(store, agent_id, turns)
+        req = _request(store, agent_id, turns, for_write=True)
         entries: list[dict[str, Any]] = []
         for eid in dict.fromkeys(ids):
             kind = _kind_of(store, eid)
@@ -265,8 +297,8 @@ def propose(store: ViewStore, agent_id: str, ids: list[str]) -> dict[str, Any]:
                 raise UndoRefused(f"{eid}: already archived")
             entries.append(_entry(kind, row, agent_id))
         last = turns[-1].number if turns else 0
-        _save(store, req["id"], {"state": "proposed", "proposal": ",".join(e["id"] for e in entries),
-                                 "proposed_turn": str(last)})
+        _upsert(store, req, {"state": "proposed", "proposal": ",".join(e["id"] for e in entries),
+                             "proposed_turn": str(last)})
     lines = "\n".join(f"- {e['kind']} {e['id']} — {e['title']}" for e in entries)
     confirm = (
         f"⚠ These {len(entries)} entries go to the archive:\n{lines}\n\n"
@@ -281,7 +313,7 @@ def apply(store: ViewStore, agent_id: str) -> dict[str, Any]:
     """Archive the proposal — only when the operator's next message says #undo-yes."""
     with _lock:
         turns = _turns(store, agent_id)
-        req = _request(store, agent_id, turns)
+        req = _request(store, agent_id, turns, for_write=True)
         if req.get("state") != "proposed":
             raise UndoRefused("nothing is proposed yet: call undo_propose with the operator's choice first")
         after = int(req.get("proposed_turn") or 0)
@@ -293,12 +325,29 @@ def apply(store: ViewStore, agent_id: str) -> dict[str, Any]:
             raise UndoRefused(
                 f"not confirmed: the operator's answer has no {CONFIRM}, so the request is cancelled. "
                 "Nothing was archived")
-        done: list[dict[str, str]] = []
-        for eid in [i for i in (req.get("proposal") or "").split(",") if i]:
-            kind = _kind_of(store, eid)
-            row = _row(store, kind, eid) if kind else None
+        proposal_ids = [i for i in (req.get("proposal") or "").split(",") if i]
+        csv_rows_by_kind: dict[str, list[dict[str, str]]] = {}
+        events_checked = False
+        for eid in proposal_ids:
+            kind = KINDS.get(eid[:3], "")
+            if not kind:
+                continue
+            if kind not in csv_rows_by_kind:
+                csv_rows_by_kind[kind] = read_rows_for_write(store.data_root / ENTITIES[kind].csv)
+            if kind == "task" and not events_checked:
+                read_rows_for_write(store.data_root / "task_events.csv")
+                events_checked = True
+        targets: list[tuple[str, str, dict[str, Any]]] = []
+        for eid in proposal_ids:
+            kind = KINDS.get(eid[:3], "")
+            if not kind:
+                continue
+            row = next((r for r in csv_rows_by_kind[kind] if r.get("id") == eid), None)
             if row is None or _archived(kind, row):
                 continue
+            targets.append((kind, eid, row))
+        done: list[dict[str, str]] = []
+        for kind, eid, row in targets:
             _archive(store, kind, eid, agent_id)
             done.append({"kind": kind, "id": eid, "from_status": str(row.get("status") or "")})
         _save(store, req["id"], {"state": "done", "confirmed_turn": str(nxt.number),
@@ -337,22 +386,33 @@ def restore(store: ViewStore, eid: str, actor: str) -> dict[str, Any]:
     kind = _kind_of(store, eid)
     if not kind:
         raise UndoRefused(f"{eid}: not an entry #undo archives")
+    undo_rows = read_rows_for_write(store.data_root / UNDO_CSV)
+    archived_by_row = [(r, _archived_items(r)) for r in undo_rows]
     if is_agent(actor) and not any(
         r.get("agent_id") == actor and r.get("state") == "done"
-        and any(a.get("id") == eid for a in json.loads(r.get("archived") or "[]"))
-        for r in _ledger(store)
+        and any(a.get("id") == eid for a in items)
+        for r, items in archived_by_row
     ):
         raise UndoRefused(f"{eid}: not archived by #undo in this chat — the operator brings it back")
+    ent = ENTITIES[kind]
+    ent_path = store.data_root / ent.csv
+    ent_rows = read_rows_for_write(ent_path)
     if kind == "task":
+        from .answers import not_found
         from .tasklib import set_archived
+
+        if not any(r.get("id") == eid for r in ent_rows):
+            raise not_found("task", eid)
+        read_rows_for_write(store.data_root / "task_events.csv")
         set_archived(store, eid, "", actor)
         return {"restored": eid, "kind": kind}
+    if not any(r.get("id") == eid for r in ent_rows):
+        raise UndoRefused(f"{eid}: no such {kind}")
     before = ""
-    for r in _ledger(store):
-        for a in json.loads(r.get("archived") or "[]"):
+    for _r, items in archived_by_row:
+        for a in items:
             if a.get("id") == eid:
-                before = a.get("from_status") or ""
-    ent = ENTITIES[kind]
+                before = str(a.get("from_status") or "")
     hit: list[bool] = []
 
     def mutate(rows: list[dict[str, str]]) -> bool:
@@ -364,7 +424,7 @@ def restore(store: ViewStore, eid: str, actor: str) -> dict[str, Any]:
                 hit.append(True)
                 return True
         return False
-    rewrite_rows(store.data_root / ent.csv, ent.columns, mutate)
+    rewrite_rows(ent_path, ent.columns, mutate)
     if not hit:
         raise UndoRefused(f"{eid}: no such {kind}")
     store.rebuild()

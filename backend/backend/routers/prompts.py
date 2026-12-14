@@ -90,8 +90,10 @@ def save_prompt(key: str, request: Request, body: dict = Body(...)) -> dict:
     if not store.path(spec).exists():
         raise HTTPException(status_code=422, detail=f"{store.path(spec)} does not exist")
 
-    out: dict = {"action": "unchanged", "version": None}
     text = body.get("text")
+    has_enabled = "enabled" in body
+    if text is None and not has_enabled:
+        raise HTTPException(status_code=422, detail="send text and/or enabled")
     if text is not None:
         if not isinstance(text, str):
             raise HTTPException(status_code=422, detail="text must be a string")
@@ -99,17 +101,19 @@ def save_prompt(key: str, request: Request, body: dict = Body(...)) -> dict:
             raise HTTPException(status_code=422, detail="The text is empty. To go back to the original, restore it instead.")
         if len(text.encode("utf-8")) > MAX_BYTES:
             raise HTTPException(status_code=422, detail=f"text exceeds {MAX_BYTES // 1024} KB")
-        out = store.save(spec, text, str(body.get("note") or ""))
-    if "enabled" in body:
+    if has_enabled:
         if not spec.part:
             raise HTTPException(status_code=422, detail="only a part (contract.<part>) can be switched on or off")
         if not isinstance(body["enabled"], bool):
             raise HTTPException(status_code=422, detail="enabled must be true or false")
+
+    out: dict = {"action": "unchanged", "version": None}
+    if text is not None:
+        out = store.save(spec, text, str(body.get("note") or ""))
+    if has_enabled:
         switched = store.set_enabled(spec, body["enabled"])
         if switched["action"] != "unchanged":
             out = switched if out["action"] == "unchanged" else {**out, "switched": switched["version"]}
-    if text is None and "enabled" not in body:
-        raise HTTPException(status_code=422, detail="send text and/or enabled")
     return {**out, **store.detail(spec)}
 
 

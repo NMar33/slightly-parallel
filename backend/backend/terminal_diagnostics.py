@@ -148,20 +148,30 @@ def _write_at(folder: Path, dir_fd: int, name: str, text: str) -> None:
             os.unlink(temporary, dir_fd=dir_fd)
 
 
-def save(
-    root: Path, sid: str, backend: str, browser: dict[str, Any], plain_size: dict[str, int] | None,
-) -> Path:
-    folder = root.resolve() / "diagnostics"
+def _check_folder_path(folder: Path) -> None:
     if folder.is_symlink() or folder.resolve() != folder:
         raise HTTPException(status_code=409, detail="the diagnostics folder must be inside the data folder")
     if folder.exists() and not folder.is_dir():
         raise HTTPException(status_code=409, detail="the diagnostics folder is not a directory")
-    folder.mkdir(mode=0o700, exist_ok=True)
-    dir_fd = None
-    if os.open in os.supports_dir_fd and os.rename in os.supports_dir_fd:
-        dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def save(
+    root: Path, sid: str, backend: str, browser: dict[str, Any], plain_size: dict[str, int] | None,
+) -> Path:
     try:
-        opened = folder.stat(follow_symlinks=False) if dir_fd is None else None
+        json.dumps({"browser": browser, "plain_size": plain_size}, allow_nan=False)
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise HTTPException(status_code=422, detail="the browser snapshot has invalid values") from exc
+    folder = root.resolve() / "diagnostics"
+    _check_folder_path(folder)
+    dir_fd = None
+    opened: os.stat_result | None = None
+    if folder.exists():
+        if os.open in os.supports_dir_fd and os.rename in os.supports_dir_fd:
+            dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        else:
+            opened = folder.stat(follow_symlinks=False)
+    try:
         started = timestamp()
         server = _tmux_snapshot(root, sid) if backend == "tmux" else {
             "pane": None, "panePty": plain_size, "tmuxClients": [], "tmuxCapture": None,
@@ -171,8 +181,15 @@ def save(
         try:
             text = json.dumps({"version": 1, "terminal": sid, "backend": backend, "browser": browser, "server": server},
                               allow_nan=False, indent=2) + "\n"
-        except (ValueError, RecursionError) as exc:
+        except (TypeError, ValueError, RecursionError) as exc:
             raise HTTPException(status_code=422, detail="the browser snapshot has invalid values") from exc
+        if dir_fd is None and opened is None:
+            _check_folder_path(folder)
+            folder.mkdir(mode=0o700, exist_ok=True)
+            if os.open in os.supports_dir_fd and os.rename in os.supports_dir_fd:
+                dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            else:
+                opened = folder.stat(follow_symlinks=False)
         if dir_fd is not None:
             _write_at(folder, dir_fd, path.name, text)
         else:

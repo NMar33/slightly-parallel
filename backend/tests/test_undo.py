@@ -169,6 +169,136 @@ def test_an_unknown_or_archived_id_is_refused(env) -> None:
     assert r.status_code == 409 and "no such" in r.json()["detail"]
 
 
+def test_refused_undo_propose_or_apply_writes_nothing_to_undo_csv(env) -> None:
+    """Neither GET /api/undo/candidates nor a refused propose/apply may write an
+    'open' row to undo.csv; on refusal undo.csv stays absent or byte-for-byte identical."""
+    c, root = env
+    _chat(root, [PASTE, "#undo the paste"])
+    undo_csv = root / "undo.csv"
+    assert not undo_csv.exists()
+
+    # 1. GET candidates is read-only and creates no undo.csv.
+    got = c.get(f"/api/undo/candidates?agent_id={AGENT}")
+    assert got.status_code == 200
+    assert not undo_csv.exists()
+
+    # 2. Refused apply before propose -> 409, undo.csv still absent.
+    r_apply = c.post("/api/undo/apply", json={"agent_id": AGENT})
+    assert r_apply.status_code == 409 and "nothing is proposed" in r_apply.json()["detail"]
+    assert not undo_csv.exists()
+
+    # 3. Refused propose (bad kind, unknown id, mixed valid + invalid id) -> 409, undo.csv still absent.
+    for bad_ids in ([], ["dc_12345678"], ["vs_00000000"], [VS, "vs_00000000"]):
+        r_prop = c.post("/api/undo/propose", json={"agent_id": AGENT, "ids": bad_ids})
+        assert r_prop.status_code == 409, (bad_ids, r_prop.text)
+        assert not undo_csv.exists()
+
+    # 4. Complete one undo cycle so undo.csv exists, then start a second #undo and verify
+    #    refused propose / apply leave undo.csv byte-for-byte unchanged.
+    assert c.post("/api/undo/propose", json={"agent_id": AGENT, "ids": [VS]}).status_code == 200
+    _chat(root, [PASTE, "#undo the paste", "#undo-yes"])
+    assert c.post("/api/undo/apply", json={"agent_id": AGENT}).status_code == 200
+    assert undo_csv.exists()
+
+    _chat(root, [PASTE, "#undo the paste", "#undo-yes", "#undo second try"])
+    c.app.state.store.rebuild()
+    before_bytes = undo_csv.read_bytes()
+
+    assert c.post("/api/undo/apply", json={"agent_id": AGENT}).status_code == 409
+    assert undo_csv.read_bytes() == before_bytes
+    # VS is already archived -> propose must refuse without modifying undo.csv.
+    assert c.post("/api/undo/propose", json={"agent_id": AGENT, "ids": [VS]}).status_code == 409
+    assert undo_csv.read_bytes() == before_bytes
+    assert c.post("/api/undo/propose", json={"agent_id": AGENT, "ids": [RL, "vs_00000000"]}).status_code == 409
+    assert undo_csv.read_bytes() == before_bytes
+
+
+def test_apply_validates_all_target_csvs_before_archiving_any_entry(env) -> None:
+    """When a proposal spans multiple ledgers (e.g. visions.csv + rules.csv) and a later
+    CSV is damaged, apply() must return 409 before archiving the earlier CSV so nothing
+    is partially archived and agent restore permission is preserved after repair."""
+    c, root = env
+    turns = [PASTE, "#undo the paste"]
+    _chat(root, turns)
+    assert c.get(f"/api/undo/candidates?agent_id={AGENT}").status_code == 200
+    assert c.post("/api/undo/propose", json={"agent_id": AGENT, "ids": [VS, RL]}).status_code == 200
+    _chat(root, turns + ["#undo-yes"])
+
+    visions_csv = root / "visions.csv"
+    rules_csv = root / "rules.csv"
+    undo_csv = root / "undo.csv"
+    good_rules = rules_csv.read_bytes()
+    rules_csv.write_bytes(good_rules + b"\xff\n")
+
+    before_visions = visions_csv.read_bytes()
+    before_rules = rules_csv.read_bytes()
+    before_undo = undo_csv.read_bytes()
+
+    r_dmg = c.post("/api/undo/apply", json={"agent_id": AGENT})
+    assert r_dmg.status_code == 409, r_dmg.text
+    assert visions_csv.read_bytes() == before_visions
+    assert rules_csv.read_bytes() == before_rules
+    assert undo_csv.read_bytes() == before_undo
+
+    # Repair rules.csv -> retry apply archives both and agent can restore VS cleanly.
+    rules_csv.write_bytes(good_rules)
+    r_ok = c.post("/api/undo/apply", json={"agent_id": AGENT})
+    assert r_ok.status_code == 200, r_ok.text
+    assert {a["id"] for a in r_ok.json()["archived"]} == {VS, RL}
+    assert c.post("/api/undo/restore", json={"agent_id": AGENT, "id": VS}).status_code == 200
+
+
+def test_restore_refusals_do_not_create_locks_and_classify_damaged_undo_csv(env) -> None:
+    """restore() must not create .lock files before refusing missing vision/task IDs,
+    and must return 409 (never 500) when undo.csv has invalid UTF-8 or broken archived JSON."""
+    c, root = env
+    _chat(root, [PASTE, "#undo the paste"])
+    assert c.get(f"/api/undo/candidates?agent_id={AGENT}").status_code == 200
+    made_task = c.post("/api/tasks", json={
+        "created_date": "2609-01", "created_time": "10:00", "project": "alpha",
+        "agent_id": AGENT, "title": "Existing task", "status": "agent", "tags": "ag_idea",
+    })
+    assert made_task.status_code == 201
+    existing_tid = made_task.json()["metadata"]["id"]
+
+    visions_csv = root / "visions.csv"
+    tasks_csv = root / "tasks.csv"
+    visions_lock = root / "visions.csv.lock"
+    tasks_lock = root / "tasks.csv.lock"
+    visions_lock.unlink(missing_ok=True)
+    tasks_lock.unlink(missing_ok=True)
+    before_visions = visions_csv.read_bytes()
+    before_tasks = tasks_csv.read_bytes()
+
+    r_no_vs = c.post("/api/undo/restore", json={"id": "vs_99999999"})
+    assert r_no_vs.status_code == 409
+    assert not visions_lock.exists()
+    assert visions_csv.read_bytes() == before_visions
+
+    r_no_tk = c.post("/api/undo/restore", json={"id": "tk_99999999"})
+    assert r_no_tk.status_code == 404
+    assert not tasks_lock.exists()
+    assert tasks_csv.read_bytes() == before_tasks
+
+    # Corrupt undo.csv (invalid UTF-8 and broken archived JSON) -> 409 DamagedFile, never 500.
+    undo_csv = root / "undo.csv"
+    undo_csv.write_bytes(b"id,project,agent_id,turn,at,hint,state,proposal,proposed_turn,confirmed_turn,applied_at,archived\n\xff\n")
+    assert c.post("/api/undo/restore", json={"agent_id": AGENT, "id": VS}).status_code == 409
+    assert c.post("/api/undo/restore", json={"id": VS}).status_code == 409
+    assert c.post("/api/undo/restore", json={"id": existing_tid}).status_code == 409
+    assert tasks_csv.read_bytes() == before_tasks
+
+    undo_csv.write_text(
+        "id,project,agent_id,turn,at,hint,state,proposal,proposed_turn,confirmed_turn,applied_at,archived\n"
+        f"ud_11111111,alpha,{AGENT},2,2026-09-01T10:02:00,paste,done,{VS},2,3,2026-09-01T10:03:00,{{not-json\n",
+        encoding="utf-8",
+    )
+    assert c.post("/api/undo/restore", json={"agent_id": AGENT, "id": VS}).status_code == 409
+    assert c.post("/api/undo/restore", json={"id": VS}).status_code == 409
+    assert c.post("/api/undo/restore", json={"id": existing_tid}).status_code == 409
+    assert tasks_csv.read_bytes() == before_tasks
+
+
 def test_a_now_card_taken_back_with_undo_is_not_written_again(env) -> None:
     """A pasted reply said #now: the agent's card goes with #undo, and the
     server's fallback does not write another for that turn."""
