@@ -7,6 +7,13 @@ damaged), an interrupted backup is not offered as a restore point, and the
 next write works. A ledger kept outside the server says what to look for.
 This is a killed process, not a power cut: the operating system still
 writes what it was given. SP_CRASH_SEED picks other moments to kill at.
+
+A task write does not wait out a backup: the server answers 503 with
+Retry-After and the writer sends the same request again under the same
+request_id (the task contract; tests/test_backup_under_load.py holds the
+writer, ``Server.write``). The writers here do that. One that stopped at
+its first 503 left a slow machine, where a backup outlasts the server's
+short wait, with too few writes to test anything.
 """
 
 from __future__ import annotations
@@ -38,6 +45,11 @@ def _titles(root: Path) -> set[str]:
         return {str(r.get("title")) for r in csv.DictReader(fh)}
 
 
+def _title_rows(root: Path) -> list[str]:
+    with open(root / "tasks.csv", encoding="utf-8", newline="") as fh:
+        return [str(r.get("title")) for r in csv.DictReader(fh)]
+
+
 def _damaged(root: Path) -> list[dict]:
     with TestClient(create_app(data_root=root, watch=False, run_monitor=False, autoinstall_skills=False)) as c:
         return [i for i in c.get("/api/doctor").json().get("issues", []) if i.get("severity") == "error"]
@@ -48,19 +60,23 @@ def test_the_server_killed_mid_write_and_mid_backup_loses_nothing_acknowledged(t
     shutil.copytree(FIXTURES, root)
     rng = random.Random(int(os.environ.get("SP_CRASH_SEED", "7")))
     acked: list[str] = []
+    refused: list[str] = []               # bodies of the «busy, retry» answers a writer sent again after
     for round_ in range(4):
         server = Server(root, tmp_path)
         stop = threading.Event()
 
-        def write() -> None:
+        def write(lane: int) -> None:
             n = 0
             while not stop.is_set():
-                title = f"crash {round_}-{n}"
+                title = f"crash {round_}-{lane}-{n}"
+                body = {"project": "alpha-labs", "title": title, "status": "todo", "actor": "operator",
+                        "request_id": f"crash-{round_}-{lane}-{n}"}
                 try:
-                    server.post("/api/tasks", {"project": "alpha-labs", "title": title, "status": "todo", "actor": "operator"}, 10)
+                    # As a client of the contract: the same request again after each 503 that names a retry.
+                    server.write("/api/tasks", body, refused)
                     acked.append(title)
                 except OSError:
-                    return                # the server is gone: unacknowledged, not counted
+                    return                # the server is gone (or refused otherwise): unacknowledged, not counted
                 n += 1
 
         def back_up() -> None:
@@ -69,7 +85,7 @@ def test_the_server_killed_mid_write_and_mid_backup_loses_nothing_acknowledged(t
             except OSError:
                 pass
 
-        writers = [threading.Thread(target=write) for _ in range(2)] + [threading.Thread(target=back_up)]
+        writers = [threading.Thread(target=write, args=(lane,)) for lane in range(2)] + [threading.Thread(target=back_up)]
         start = len(acked)
         for w in writers:
             w.start()
@@ -89,6 +105,10 @@ def test_the_server_killed_mid_write_and_mid_backup_loses_nothing_acknowledged(t
         titles = _titles(root)
         lost = [t for t in acked if t not in titles]
         assert not lost, f"round {round_}: {len(lost)} acknowledged tasks lost: {lost[:5]}"
+        # A request sent again after 503, or cut by the kill and never acknowledged, made at most one task.
+        rows = _title_rows(root)
+        twice = sorted({t for t in rows if t.startswith("crash ") and rows.count(t) > 1})
+        assert not twice, f"round {round_}: written twice: {twice[:5]}"
         damaged = _damaged(root)
         assert not damaged, f"round {round_}: {damaged[:3]}"
         # An interrupted archive is a .part file: never listed as a backup, and
@@ -96,6 +116,10 @@ def test_the_server_killed_mid_write_and_mid_backup_loses_nothing_acknowledged(t
         for archive in backup.list_archives(tmp_path / "backups"):
             assert backup.verify(tmp_path / "backups", archive.name)["ok"], archive.name
     assert len(acked) >= 10, f"too little was written to test anything: {len(acked)}"
+    # The only refusal a writer sent again after is the one the contract names. (That a write during a
+    # backup IS refused, and writes nothing, is proved with a backup held on purpose in
+    # tests/test_backup_under_load.py; here it happens only when a backup outlasts the server's wait.)
+    assert all("backup or restore is in progress" in text for text in refused), refused[:3]
 
     # It starts again and takes a write.
     server = Server(root, tmp_path)

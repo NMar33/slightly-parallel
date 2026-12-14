@@ -58,7 +58,10 @@ def _scan_csv_structure(path: Path, issues: list[dict[str, Any]]) -> int:
                     _issue(issues, "error", "unreadable-header", path.name,
                            "file has bytes but no readable header row")
                 return 0
-            id_idx = header.index("id") if "id" in header else None
+            id_idx = (
+                header.index("id") if "id" in header
+                else (header.index("event_id") if "event_id" in header else None)
+            )
             ids: Counter[str] = Counter()
             n = 0
             for lineno, raw in enumerate(reader, start=2):
@@ -175,6 +178,18 @@ def check(store: ViewStore) -> dict:
         if n and reason not in QUIET_SKIPS:
             _issue(issues, "warning", "membership-skipped", LEDGER,
                    f"{n} row(s) skipped: {reason} — they change no agent's projects")
+
+    # 7. Staged task operations: quarantined (.corrupt.json) and stale intents.
+    from . import taskreview
+    for op_issue in taskreview.doctor_task_ops(root):
+        _issue(
+            issues,
+            str(op_issue["severity"]),
+            str(op_issue["kind"]),
+            str(op_issue["file"]),
+            str(op_issue["detail"]),
+            row_id=str(op_issue.get("id") or ""),
+        )
 
     errors = sum(1 for i in issues if i["severity"] == "error")
     warnings = sum(1 for i in issues if i["severity"] == "warning")

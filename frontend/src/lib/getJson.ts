@@ -56,33 +56,89 @@ export const refused = <F,>(fallback: F) => (e: unknown): F => {
 }
 
 /**
+ * How long a write goes on being sent again after "busy, retry" before its
+ * refusal is shown. A backup of the operator's data was measured at 53 s (a
+ * 702 MB copy, 15 Dec); before the server refused instead of waiting, a
+ * write simply waited that long.
+ */
+export const BUSY_WAIT_TOTAL_MS = 120_000
+/** The longest one wait between two sends, whatever the server names. */
+const BUSY_WAIT_MAX_MS = 5_000
+
+/**
+ * Task writes the page sends without a request_id and still sends again
+ * after «a backup or restore is in progress»: for each of them the server's
+ * refusal is proved to leave the data folder as it was, byte for byte, and
+ * the same request sent after the backup to write once
+ * (backend/tests/test_backup_under_load.py, _UNNAMED_ROUTES — the two lists
+ * are kept the same). A route not proved there is not here.
+ */
+export const BUSY_UNNAMED = /^\/api\/tasks(?:\/[^/?#]+\/(?:update|turn|archive|easy|move|delete))?$/
+/** The server's sentence for that refusal (backend/backend/taskreview.py, acquire_backup_busy_for_task). */
+const BUSY_SENTENCE = 'backup or restore is in progress'
+
+/** The wait a 503 names in Retry-After (seconds), or null when it names none. */
+function retryAfterMs(res: Response): number | null {
+  const raw = res.headers?.get('retry-after')
+  if (raw == null || raw.trim() === '') return null
+  const seconds = Number(raw)
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds * 1000, BUSY_WAIT_MAX_MS) : null
+}
+
+const pause = (ms: number, signal?: AbortSignal) => new Promise<void>((resolve, reject) => {
+  const timer = setTimeout(() => { signal?.removeEventListener('abort', stop); resolve() }, ms)
+  const stop = () => { clearTimeout(timer); reject(signal!.reason ?? new DOMException('Aborted', 'AbortError')) }
+  signal?.addEventListener('abort', stop, { once: true })
+})
+
+/**
  * POST a JSON body (an empty object when there is nothing to say); the
  * parsed answer, or an Error carrying the server's own sentence (`detail`)
  * — never a bare status code, which tells nobody anything. The answer is
  * `unknown` until the caller names its shape.
+ *
+ * A write that names itself (`request_id`) and is answered 503 with
+ * Retry-After — the server is busy, as while a backup runs — is sent again,
+ * the same body under the same id, after the wait the server names: the id
+ * makes the write happen once however many times it is sent. Once the waits
+ * add up to BUSY_WAIT_TOTAL_MS the refusal is thrown as any other.
+ *
+ * A write without an id is sent again only on the routes of BUSY_UNNAMED
+ * and only after exactly that refusal — the server's «a backup or restore
+ * is in progress», which it gives before it writes anything. After any
+ * other answer, or none (a timeout, a broken connection), it is never sent
+ * twice: the write may have happened.
  */
 export async function postJson<T = unknown>(path: string, body: unknown = {}, signal?: AbortSignal): Promise<T> {
   const payload = JSON.stringify(body)
-  let res: Response
-  let data: unknown
-  try {
-    res = await fetch(path, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: payload,
-      signal,
-    })
-    data = await res.json().catch((error: unknown) => {
-      const expectsJson = res.status !== 204 && res.headers?.get('content-type')?.includes('application/json')
-      if (res.ok && (expectsJson || !(error instanceof SyntaxError))) throw error
-      return {}
-    })
-  } catch (error) {
-    if (signal?.aborted || !(error instanceof TypeError || error instanceof SyntaxError)) throw error
-    throw new TypeError(t('The server did not confirm the write. Reconnect to Slightly Parallel. Check the saved data before retrying.'), { cause: error })
+  const named = typeof (body as { request_id?: unknown } | null)?.request_id === 'string'
+  for (let waited = 0; ;) {
+    let res: Response
+    let data: unknown
+    try {
+      res = await fetch(path, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: payload,
+        signal,
+      })
+      data = await res.json().catch((error: unknown) => {
+        const expectsJson = res.status !== 204 && res.headers?.get('content-type')?.includes('application/json')
+        if (res.ok && (expectsJson || !(error instanceof SyntaxError))) throw error
+        return {}
+      })
+    } catch (error) {
+      if (signal?.aborted || !(error instanceof TypeError || error instanceof SyntaxError)) throw error
+      throw new TypeError(t('The server did not confirm the write. Reconnect to Slightly Parallel. Check the saved data before retrying.'), { cause: error })
+    }
+    if (res.ok) return data as T
+    const again = named || (BUSY_UNNAMED.test(path) && detailOf(data).includes(BUSY_SENTENCE))
+    const wait = again && res.status === 503 && waited < BUSY_WAIT_TOTAL_MS ? retryAfterMs(res) : null
+    if (wait == null) throw new ApiError(detailOf(data) || t('{path} answered {status}', { path, status: res.status }), res.status, data)
+    // A wait of nothing still counts, so a server that names 0 cannot be asked for ever.
+    waited += Math.max(wait, 250)
+    await pause(wait, signal)
   }
-  if (!res.ok) throw new ApiError(detailOf(data) || t('{path} answered {status}', { path, status: res.status }), res.status, data)
-  return data as T
 }
 
 /** The sentence a refused write carries, whatever shape FastAPI put it in. */

@@ -15,6 +15,9 @@ type OpenTask = (id: string, project: string) => void
 
 const Ctx = createContext<OpenTask | null>(null)
 
+/** A surface with a task window of its own (the Control Center, the task window's stack) names its opener here. */
+export const SurfaceTaskOpener = Ctx.Provider
+
 /**
  * The task window drawn on document.body: the task editor mounts in place,
  * and a chip sits inside a <p>, where a dialog's <div> may not. React still
@@ -32,6 +35,9 @@ export function TaskOpenerProvider({ children }: { children: ReactNode }) {
   const latest = useRef(open)
   latest.current = open
   const go = useCallback<OpenTask>((id, p) => { setProject(p); latest.current(id) }, [])
+  // Inside a surface that already has its opener (a note read in the task window's stack), that one opens the task.
+  const outer = useContext(Ctx)
+  if (outer) return <>{children}</>
   return <Ctx.Provider value={go}>{children}{modal && <Contained>{modal}</Contained>}</Ctx.Provider>
 }
 

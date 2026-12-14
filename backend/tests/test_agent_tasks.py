@@ -80,11 +80,11 @@ def test_operator_metadata_is_dropped_and_named(client: TestClient) -> None:
         due_date="2609-09", position="7", auto_manage="yes", remember="yes",
     )
     assert out["ignored"] == [
-        "auto_manage", "due_date", "effort", "impact", "position", "priority",
+        "auto_manage", "due_date", "effort", "impact", "position",
         "remember", "sprint_id",
     ]
     meta = out["metadata"]
-    assert meta["priority"] in ("", None) and meta["sprint_id"] in ("", None)
+    assert meta["priority"] == "p1" and meta["sprint_id"] in ("", None)
     assert str(meta.get("auto_manage") or "") == ""
 
 
@@ -266,11 +266,21 @@ def test_a_now_task_text_written_by_the_agent_is_refused(tmp_path: Path) -> None
     c.__exit__(None, None, None)
 
 
-@pytest.mark.parametrize(("command", "column"), [
-    ("#now-todo", "todo"), ("#now-to-do", "todo"), ("#now-next", "next"), ("#now-backlog", "backlog"),
-    ("#now-review", "review"), ("#now-parked", "parked"), ("#now-done", "done"), ("#now-doing", "doing"),
+@pytest.mark.parametrize(("command", "column", "expected_prio"), [
+    ("#now-todo", "todo", "p2"),
+    ("#now-to-do", "todo", "p2"),
+    ("#now-todo-p1", "todo", "p1"),
+    ("#now-todo-p3", "todo", "p3"),
+    ("#now-next", "todo", "p1"),
+    ("#now-backlog", "todo", "p3"),
+    ("#now-review", "review", ""),
+    ("#now-parked", "parked", ""),
+    ("#now-done", "done", ""),
+    ("#now-doing", "doing", ""),
 ])
-def test_now_with_a_column_files_the_message_there(tmp_path: Path, command: str, column: str) -> None:
+def test_now_with_a_column_files_the_message_there(
+    tmp_path: Path, command: str, column: str, expected_prio: str,
+) -> None:
     message = f"the login drops after ten minutes, look later {command}"
     c = _board(tmp_path / "data", message)
     wrong = _post(c, expect=422, status="doing" if column != "doing" else "todo", description="")
@@ -278,6 +288,7 @@ def test_now_with_a_column_files_the_message_there(tmp_path: Path, command: str,
     out = _post(c, description="", created_time="21:13")
     meta = out["metadata"]
     assert meta["status"] == column and meta["lane"] == "Now" and out["description"] == message
+    assert str(meta.get("priority") or "") == expected_prio
     # Only the task the chat starts on is marked for today.
     assert bool(meta.get("today_on")) == (column == "doing")
     events = c.get(f"/api/tasks/{meta['id']}/events").json()
@@ -341,7 +352,7 @@ def test_a_helper_without_a_command_still_files_its_card_in_agent(tmp_path: Path
 
 def test_the_board_passes_untouched(client: TestClient) -> None:
     board = _post(client, agent_id="operator", status="todo", tags="", priority="high")
-    assert board["metadata"]["status"] == "todo" and board["metadata"]["priority"] == "high"
+    assert board["metadata"]["status"] == "todo" and board["metadata"]["priority"] == "p1"
     assert "ignored" not in board
 
 

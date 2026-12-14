@@ -17,6 +17,7 @@ describe('useBoardColumns', () => {
   it("reads the next board's view, sorts and columns when the board changes", () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })))
     localStorage.setItem('sp-kanban-view:beta', 'workflow')
+    localStorage.setItem('sp-kanban-view:gamma', 'lanes')
     localStorage.setItem('sp-kanban-sort:beta', JSON.stringify({ todo: 'priority' }))
     localStorage.setItem('sp-kanban-cols:beta', JSON.stringify({ review: true }))
     const qc = new QueryClient()
@@ -25,26 +26,32 @@ describe('useBoardColumns', () => {
     expect(result.current.view).toBe('classic')
     expect(result.current.sorts).toEqual({})
     rerender(props('beta'))
-    expect(result.current.view).toBe('workflow')
+    // Retired 5-col `workflow` stored prefs render cleanly as `classic` (Columns).
+    expect(result.current.view).toBe('classic')
     expect(result.current.sorts).toEqual({ todo: 'priority' })
     expect(result.current.hiddenCols).toEqual({ review: true })
     act(() => result.current.setSort('done', 'oldest'))
     expect(JSON.parse(localStorage.getItem('sp-kanban-sort:beta')!)).toEqual({ todo: 'priority', done: 'oldest' })
     expect(localStorage.getItem('sp-kanban-sort:alpha')).toBeNull()
+    rerender(props('gamma'))
+    expect(result.current.view).toBe('lanes')
   })
 })
 
 describe('a hidden fallback column', () => {
-  it('leaves out the cards it would have held instead of crashing the board', () => {
-    // Before: `map['unclassified']!.push` threw when Unclassified was unticked
-    // and a card had a status no visible column shows (backlog in the classic view).
+  it('leaves out unknown-status cards when Unclassified is hidden, while folding legacy backlog/next into To do', () => {
     vi.stubGlobal('fetch', vi.fn(async () => new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })))
     localStorage.setItem('sp-kanban-cols:b', JSON.stringify({ unclassified: true }))
     const qc = new QueryClient()
     const wrapper = ({ children }: { children: ReactNode }) => <QueryClientProvider client={qc}>{children}</QueryClientProvider>
-    const tasks = [{ id: 'tk_1', title: 'x', status: 'backlog', project: 'b' } as unknown as TaskRow]
+    const tasks = [
+      { id: 'tk_unknown', title: 'x', status: 'mystery-stage', project: 'b' } as unknown as TaskRow,
+      { id: 'tk_backlog', title: 'b', status: 'backlog', project: 'b' } as unknown as TaskRow,
+      { id: 'tk_next', title: 'n', status: 'next', project: 'b' } as unknown as TaskRow,
+    ]
     const { result } = renderHook(() => useBoardColumns({ ...props('b'), tasks }), { wrapper })
-    expect(Object.values(result.current.tasksByStatus).flat()).toHaveLength(0)
+    expect(result.current.tasksByStatus.todo?.map((t) => t.id)).toEqual(['tk_backlog', 'tk_next'])
+    expect(Object.values(result.current.tasksByStatus).flat().map((t) => t.id)).not.toContain('tk_unknown')
   })
 })
 

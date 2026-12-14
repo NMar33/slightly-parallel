@@ -57,7 +57,7 @@ from .keeplib import PartialWrite
 from .server_address import DEFAULT_PORT
 from . import __version__, app_settings, backup as backup_engine, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
 from .entitylib import project_codes
-from .csvio import CsvReadUnavailable, DamagedFile
+from .csvio import CsvReadUnavailable, DamagedFile, read_rows
 from .refusals import Reasons, Refused, refusal_response, refused_response
 from .config import Settings, lan_refusal
 from .db import FIXTURES, ViewStore
@@ -169,7 +169,42 @@ def _warm_git(store: ViewStore, stop: threading.Event | None = None) -> bool:
                 continue
             if repo is not None:
                 repos[repo] = None
+        data_root = getattr(store, "data_root", None)
+        repo_by_project: dict[str, Path] = {}
+        if isinstance(data_root, Path):
+            for row in read_rows(data_root / "integrations.csv"):
+                if stop.is_set():
+                    return False
+                p = given_path(row.get("path"))
+                if p is not None and p.is_dir():
+                    repo = gitwork.find_git_root_fast(p)
+                    if repo is not None:
+                        repos[repo] = None
+                        code = str(row.get("project") or "")
+                        if code and code not in repo_by_project:
+                            repo_by_project[code] = repo
         complete = gitwork.warm_histories(list(repos), stop)
+        if isinstance(data_root, Path) and repo_by_project and not stop.is_set():
+            project_of_task = {
+                str(r.get("id") or ""): str(r.get("project") or "")
+                for r in read_rows(data_root / "tasks.csv")
+                if r.get("id")
+            }
+            shas_by_repo: dict[Path, set[str]] = {}
+            for csv_name in ("commit_links.csv", "task_agent_state.csv"):
+                for r in read_rows(data_root / csv_name):
+                    sha = str(r.get("sha") or "").strip().lower()[:7]
+                    if not sha:
+                        continue
+                    code = project_of_task.get(str(r.get("task_id") or ""), "")
+                    repo = repo_by_project.get(code)
+                    if repo is not None:
+                        shas_by_repo.setdefault(repo, set()).add(sha)
+            for repo, shas in shas_by_repo.items():
+                if stop.is_set():
+                    return False
+                gitwork.warm_short_shas(repo, shas, stop)
+                gitwork.save_history_to_disk(repo)
     finally:
         gitwork.end_history_discovery(stop)
     log.info("git logs warm: %d repositories", len(repos),
@@ -177,8 +212,21 @@ def _warm_git(store: ViewStore, stop: threading.Event | None = None) -> bool:
     return complete
 
 
+def _keep_git_history(data_root: Path) -> None:
+    """Keep the confirmed git histories beside the catalogue on disk (gitwork.keep_history_on_disk).
+
+    Machine-local like that folder: left out of backups, ignored by the
+    watcher. Never in the shipped fixtures, which a run must not write to.
+    """
+    from . import disk_catalogue
+    on = Path(data_root).resolve() != FIXTURES.resolve()
+    gitwork.keep_history_on_disk(disk_catalogue.folder(data_root) / "git-history" if on else None)
+
+
 def _warm_startup(store: ViewStore, stop: threading.Event, git_done: threading.Event) -> None:
     try:
+        # What the last run knew of git, before the walk and before the first reads.
+        gitwork.load_histories_from_disk(stop)
         complete = _warm_git(store, stop)
     finally:
         gitwork.end_history_discovery(stop)
@@ -275,6 +323,7 @@ def _open_store(root: Path) -> ViewStore:
     storage = StorageSync(root)
     store = ViewStore(data_root=root, build=False)
     store.storage_sync = storage
+    from . import taskreview
     from .routers.evidence import resume_evidence_writes
     from .routers.story_release import resume_story_writes
 
@@ -282,7 +331,8 @@ def _open_store(root: Path) -> ViewStore:
     if root.resolve() != FIXTURES.resolve():
         recovered_evidence = resume_evidence_writes(store)
         recovered_story = resume_story_writes(store)
-        recovered = recovered_evidence or recovered_story
+        recovered_task_ops = taskreview.resume_task_ops_root(root)
+        recovered = recovered_evidence or recovered_story or recovered_task_ops
     if not recovered and root.resolve() != FIXTURES.resolve() and disk_catalogue.load(store):
         disk_catalogue.warm_in_background(store)
     else:
@@ -620,7 +670,9 @@ MCP_VIA_HEADER = b"x-sp-via"
 MCP_VIA_HEADERS = (MCP_VIA_HEADER, b"x-merkhet-via")
 from .mcp import TOOLS as _MCP_TOOLS  # noqa: E402 — the one tool list
 
-_WRITE_TOOLS = ("write_entry", "update_entry", "task_update", "task_report", "easy_take", "propose_changes", "task_due", "task_evidence",
+_WRITE_TOOLS = ("write_entry", "update_entry", "task_update", "task_report", "task_agent_move", "task_takeover", "task_assess",
+                "task_entry_write", "control_center_batch",
+                "easy_take", "propose_changes", "task_due", "task_evidence",
                 "task_story", "task_move", "interpret", "skill_draft", "artifact_write", "doc_version",
                 "architecture_page", "map_write", "standup_postpone", "undo_propose", "undo_apply", "undo_restore", "task_commits",
                 "task_done", "next_tasks",
@@ -652,7 +704,8 @@ _MCP_WRITE_PATHS = (
     r"/api/artifacts/[^/]+/write",
     r"/api/docs/[^/]+/versions",
     r"/api/skills/[^/]+/draft",
-    r"/api/tasks/[^/]+/(update|report|evidence|story|commits|move)",
+    r"/api/tasks/[^/]+/(update|report|evidence|story|commits|move|agent-move|takeover|assess|entries)",
+    r"/api/control-center/batches",
     r"/api/standups/(claim|postpone)",
     r"/api/architecture/page",
     r"/api/map",
@@ -1033,7 +1086,10 @@ def membership_refusal(store: ViewStore, path: str, data: Any, actor: str) -> Re
             out.add(line, status=403, code="unindexed" if unindexed else "not_member")
         return unindexed
 
-    fresh_capture = path == "/api/tasks" or bool(re.fullmatch(r"/api/tasks/[^/]+/(?:move|update)", path))
+    fresh_capture = (
+        path in ("/api/tasks", "/api/control-center/batches")
+        or bool(re.fullmatch(r"/api/tasks/[^/]+/(?:move|update|agent-move|takeover|assess|entries)", path))
+    )
     for code in codes:
         if deny(*memberships.may_write(store, actor, code, for_write=fresh_capture)):
             return out
@@ -1044,6 +1100,14 @@ def membership_refusal(store: ViewStore, path: str, data: Any, actor: str) -> Re
         if deny(*memberships.may_write_row(store, actor, group[0], row[1] if row else "", also=group[1:],
                                          for_write=fresh_capture)):
             return out
+    if path == "/api/control-center/batches" and isinstance(data.get("task_ids"), list):
+        for tid in data["task_ids"]:
+            if isinstance(tid, str) and tid.strip():
+                tproj = _task_project(store, tid.strip())
+                if tproj is not None and deny(
+                    *memberships.may_write_row(store, actor, tproj[0], "task", also=tproj[1:], for_write=True)
+                ):
+                    return out
     if _LINK_CREATE.fullmatch(path) and isinstance(data.get("to"), str):
         # A link joins two tasks: the other end is checked as the delete checks both.
         other = _task_project(store, data["to"].strip())
@@ -1653,6 +1717,7 @@ async def _running_app(
             app.state.codex_poller.start()
     app.state.tab_rhythm.start()
     if watch:
+        _keep_git_history(app.state.settings.data_root)
         gitwork.begin_history_discovery(git_warm_stop)
         threading.Thread(
             target=_warm_startup, args=(app.state.store, git_warm_stop, git_warm_done), daemon=True,
@@ -1876,7 +1941,10 @@ def _configure_root_switch(
         # moment (the search index held the old root's text until now).
         try:
             from . import gitwork, projectfacts, repomap, searchlib
+            kept_history = gitwork._history_disk is not None
             gitwork.forget()
+            if kept_history:
+                _keep_git_history(new_root)
             projectfacts.forget()
             repomap.forget()
             searchlib.forget()

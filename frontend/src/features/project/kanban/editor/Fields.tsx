@@ -37,8 +37,15 @@ export function MetaFields({
     <div className="grid grid-cols-2 md:grid-cols-4 gap-8">
       <PillGroup label={t('Priority')} value={priority} onChange={setPriority} clearable={false}
         options={[
-          ...(!['high', 'med', 'low'].includes(priority) ? [[priority, t('none')] as const] : []),
-          ['high', t('high')], ['med', t('med')], ['low', t('low')],
+          ...(priority === ''
+            ? [['', t('none')] as const]
+            : !['p1', 'p2', 'p3'].includes(priority)
+              ? [[
+                  priority,
+                  priority === 'high' ? t('high') : priority === 'med' ? t('med') : priority === 'low' ? t('low') : priority,
+                ] as const]
+              : []),
+          ['p1', 'P1'], ['p2', 'P2'], ['p3', 'P3'],
         ]} />
       <div className="flex flex-col gap-3">
         <label htmlFor="task-assignee" className={LABEL}>{t('Assignee')}</label>

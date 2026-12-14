@@ -17,6 +17,7 @@ import { LensDrawer } from '../../lenses/LensDrawer'
 import { LENSES } from '../../lenses/config'
 import { safeParseMs } from '../../utils/dateUtils'
 import { TaskAddModal } from '../project/kanban/TaskWindow'
+import { TaskWindowOrigin } from '../handover/contract'
 import type { TaskRow } from '../project/kanban/model'
 import { fetchTask } from '../tasks/data'
 import { fail } from '../../lib/getJson'
@@ -316,13 +317,14 @@ export function useTaskOpener(projectCode: string) {
     )
   }
   const modal = task ? (
-    <TaskAddModal
+    // A task named in a chat, a note or a table: the window opens on Review when the task waits for the operator.
+    <TaskWindowOrigin.Provider value="chip"><TaskAddModal
       projectCode={projectCode}
       initialStatus={task.status || 'unclassified'}
       existingTask={task}
       onClose={() => setTask(null)}
       onSaved={() => setTask(null)}
-    />
+    /></TaskWindowOrigin.Provider>
   ) : null
   return { open, modal }
 }

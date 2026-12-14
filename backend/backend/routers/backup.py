@@ -270,7 +270,7 @@ async def backup_restore(
 
     def restore_live() -> dict[str, Any]:
         # The example rebuilds the views before it releases its own slot.
-        with example.ready_for_restore(request.app), store.task_sources_lock, store.source_files_lock:
+        with backup.BUSY, example.ready_for_restore(request.app), store.task_sources_lock, store.source_files_lock:
             return _restore(data_root, backup_root, name)
 
     try:
