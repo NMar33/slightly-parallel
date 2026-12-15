@@ -113,7 +113,9 @@ def _exc_line(exc: str) -> str:
 
 
 def _json_lines(path: Path, max_bytes: int = 5_000_000) -> Iterable[dict[str, Any]]:
-    for line in _tail(path, 10**7, max_bytes):
+    # A compressed archive of the server's log is read whole, line by line; any other file by its tail.
+    lines = hookshared.server_log_lines(path) if path.suffix == ".gz" else _tail(path, 10**7, max_bytes)
+    for line in lines:
         try:
             rec = json.loads(line)
         except ValueError:
@@ -180,10 +182,18 @@ def memory_history(data_root: Path, now: float) -> list[str]:
 
 
 def server_log(log_file: Path, now: float) -> list[str]:
-    """From the rotating log: the memory lines, restarts, slow requests and
-    every warning and error of the last two days."""
-    files = sorted(Path(log_file).parent.glob(Path(log_file).name + "*"), key=lambda p: p.stat().st_mtime) \
-        if Path(log_file).parent.is_dir() else []
+    """From the server's log, archives and the live file (the one list every
+    reader uses, ``hookshared.server_log_files``): the memory lines,
+    restarts, slow requests and every warning and error of the last two
+    days. An archive last written before that is named, not read."""
+    every = hookshared.server_log_files(log_file)
+    files = []
+    for path in every:
+        try:
+            if path == Path(log_file) or path.stat().st_mtime >= now - 2 * DAY:
+                files.append(path)
+        except OSError:
+            continue
     memory: deque[str] = deque(maxlen=48)
     trouble: deque[str] = deque(maxlen=80)
     slow: Counter[str] = Counter()
@@ -206,7 +216,14 @@ def server_log(log_file: Path, now: float) -> list[str]:
                 starts.append(_when(ts))
             if rec.get("level") in ("WARNING", "ERROR", "CRITICAL") and rec.get("logger") != "sp.memory":
                 trouble.append(line + (f"\n      {_exc_line(str(rec['exc']))}" if rec.get("exc") else ""))
-    out = [f"log files: {', '.join(f'{p.name} ({_mb(p.stat().st_size)})' for p in files) or 'none'}",
+    sizes = []
+    for path in every[-8:]:
+        try:
+            sizes.append(f"{path.name} ({_mb(path.stat().st_size)})")
+        except OSError:
+            continue
+    older = f" (and {len(every) - 8} older)" if len(every) > 8 else ""
+    out = [f"log files: {', '.join(sizes) or 'none'}{older}",
            f"starts in the last 2 days: {len(starts)}" + (f" ({', '.join(starts[-8:])})" if starts else "")]
     out += ["", "memory, every 5 minutes (last 48):"] + ([f"  {m}" for m in memory] or ["  (none yet)"])
     out += ["", "slow requests by path (last 2 days):"]

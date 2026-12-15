@@ -1632,6 +1632,7 @@ async def _running_app(
     data_root = app.state.store.data_root
     app.state.message_storage_stopped = False
     start_settings = app_settings.load(data_root)
+    logbook.configure_retention(app_settings.server_log_limits(data_root))
     ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
     # Terminals kept by tmux from before this start wear the scheme in force now.
     from . import termlib
@@ -1888,6 +1889,7 @@ def _configure_root_switch(
                 log.warning("board lane migration skipped on swap: %s", exc)
         cfg = app_settings.load(new_root)
         app.state.profile_requests = bool(cfg[request_profile.KEY])
+        logbook.configure_retention(app_settings.server_log_limits(new_root))
         ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
         app.state.tab_rhythm.reset(new_store)
         _stop_disk_catalogue(app.state.store)

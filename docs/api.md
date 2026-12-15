@@ -1212,6 +1212,17 @@ more, a normal one its alternatives, a major one also what would undo it.
   Answers: `changed`, `metadata`, `text`.
 - `GET /api/logs?level=&limit=` — the server's log summed up (uptime, data root,
   rebuilds, requests by path with p50 and max, errors) and the last lines;
+  `log_file_bytes` is the live file, `log_archives` and `log_archive_bytes`
+  the files kept beside it (every one, also those not yet compressed and
+  the old rotation's), `log_archive_counted_bytes` the part the size limit
+  counts (the compressed archives), `log_archive_limit_mb` that limit
+  (0: none), `log_archive_limit_is_default` whether it is the default
+  (0, no limit) and `log_archive_limit_known` whether the server knows the limit at
+  all (false when the settings could not be read: no archive is removed
+  then), `log_lines_dropped` the lines this server
+  could not write to the file (they went to its stderr; see monitoring.md),
+  `log_cut_failures` the times cutting the full file failed after a line
+  was written (no line is lost by that);
   `GET /api/logs/text` is the same as plain text, for the health page's copy
   button and for `curl`.
 - `GET /api/logs/ultra?start=&end=&slow_limit=` reads all retained ultra-log
@@ -1514,8 +1525,10 @@ not apply here because agents never call these.
   Each row of `integrations` has `tools` (which tools record into this
   server's data folder) and `hooks_not_setups`: per tool, the hooks in the
   folder that run Slightly Parallel's capture script and are not this
-  server's Setup's — `file`, `edited` (a line changed by hand) and
-  `elsewhere` (Setup's line for another data folder). Setup leaves both.
+  server's Setup's — `file`, `edited` (a line changed by hand),
+  `elsewhere` (Setup's line for another data folder) and `unreadable`
+  (why Setup cannot read the file at all; empty when it can). Setup
+  leaves all three as they are.
 - `GET /api/setup/storage-safety` — reports `sync` (detected client and root,
   or null) and `conflicts` (paths of possible sync conflict copies).
 - `POST /api/setup/data-root` — switch the data root: persisted to `.env`
@@ -1557,7 +1570,18 @@ not apply here because agents never call these.
   stays beside Setup's, also when it only mentions the script's name.
   `tools` in `GET /api/setup/info`, this request and disconnect walk one
   list — tool, event, handler as Setup writes it — so a tool is shown as
-  recording exactly when disconnect would take a line out.
+  recording exactly when disconnect would take a line out. The three
+  also read a hooks file one way: as UTF-8, past a byte-order mark, which
+  is written back as it was. A file Setup cannot walk (not JSON, not an
+  object, the hooks not an object, an event of Setup's not a list) is
+  refused with one reason by all three: 422 here, `unreadable` in
+  `hooks_not_setups`, and `hooks: "unreadable"` with the reason in
+  `hooks_left` on disconnect, which leaves the file as it is. A key that
+  is absent is nothing for every tool. An explicit JSON `null` for the
+  hooks or for one event's entries reads as each file always did: as
+  nothing in Claude Code's, Codex's and Cursor's file (the install fills
+  it in, disconnect changes nothing), as a file Setup cannot walk in
+  Antigravity's, whose group is Setup's own.
 - `POST /api/setup/computer` — start at login and the shortcut on this
   computer (Settings › On this computer). Body: `autostart` and/or
   `shortcut`, each true or false. Answers: `changed` (the files written or

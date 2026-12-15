@@ -67,6 +67,14 @@ describe('hooks Setup leaves as they are (tk_5de64022)', () => {
     expect(said).toContain('/work/demo/.claude/settings.local.json')
   })
 
+  it('a hooks file Setup cannot read is named with the reason, and Connect is not offered over it', () => {
+    row({ ...ROW, hooks_not_setups: { cursor: { file: '/work/demo/.cursor/hooks.json', edited: false, elsewhere: false, unreadable: '.cursor/hooks.json exists but is not valid JSON' } } })
+    const said = screen.getByText(/Setup cannot read/).textContent ?? ''
+    expect(said).toContain('/work/demo/.cursor/hooks.json')
+    expect(said).toContain('exists but is not valid JSON')
+    expect(screen.queryByRole('button', { name: 'Connect Cursor' })).toBeNull()
+  })
+
   it('nothing is said when every hook is Setup\'s', () => {
     row({ ...ROW, hooks_not_setups: {} })
     expect(screen.queryByText(/changed by hand/)).toBeNull()

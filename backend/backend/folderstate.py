@@ -6,13 +6,13 @@ router so the checkup, a library, imports none."""
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
 from .contract_parts import CONTRACT_FILE
 from .integration_text import (
-    BEGIN_MARK, TOOL_HOOK_FILES, _hook_commands, _is_sp_hook, _marks_in, hook_lines, is_sp_statusline,
+    BEGIN_MARK, TOOL_HOOK_FILES, UnreadableHooks, _hook_commands, _is_sp_hook, _marks_in, hook_lines, is_sp_statusline,
+    read_hooks,
 )
 from .setup_work import EDITED, ELSEWHERE, OWN
 
@@ -33,12 +33,10 @@ def missing_hook_scripts(path_raw: str) -> list[str]:
     Cursor) name that no longer exist: the repository was moved, renamed
     or deleted after Setup wrote the hook. Such a hook records nothing."""
     missing: list[str] = []
-    for rel in HOOK_FILES:
-        try:
-            settings = json.loads((Path(path_raw) / rel).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        hooks = settings.get("slightly-parallel" if rel.parts[0] == ".agents" else "hooks") if isinstance(settings, dict) else None
+    for tool, row in TOOL_HOOK_FILES.items():
+        rel = Path(row.rel)
+        settings, _ = tool_hooks(path_raw, tool)   # an unreadable file is named by hooks_not_setups
+        hooks = (settings or {}).get(row.group)
         if not isinstance(hooks, dict):
             continue
         for entries in hooks.values():
@@ -60,16 +58,10 @@ def hooks_installed(path_raw: str, data_root: str) -> bool:
     only add tokens, and an install from before them still records.
     ``data_root``: the server's data folder, as Setup writes it
     (``setup_work.hook_line_kind``)."""
-    hooks_path = Path(path_raw) / ".claude" / "settings.local.json"
-    try:
-        settings = json.loads(hooks_path.read_text(encoding="utf-8-sig"))   # an editor's byte-order mark
-    except (OSError, json.JSONDecodeError):
-        return False
-    hooks = settings.get("hooks") if isinstance(settings, dict) else None
-    if not isinstance(hooks, dict):
-        return False
+    settings, _ = tool_hooks(path_raw, "claude")
+    hooks = (settings or {}).get("hooks") or {}
     return all(
-        any(_is_sp_hook("claude", ev, e, data_root) for e in hooks.get(ev, []) if isinstance(e, dict))
+        any(_is_sp_hook("claude", ev, e, data_root) for e in hooks.get(ev) or [] if isinstance(e, dict))
         for ev in ("UserPromptSubmit", "Stop")
     )
 
@@ -77,25 +69,32 @@ def hooks_installed(path_raw: str, data_root: str) -> bool:
 def statusline_installed(path_raw: str) -> bool:
     """Is our Claude Code status line (scripts/hooks/statusline.py) in this
     folder's local settings? It is what reads the plan limits."""
+    settings, _ = tool_hooks(path_raw, "claude")   # the same file as the hooks, read the same way
+    return settings is not None and is_sp_statusline(settings.get("statusLine"))
+
+
+def tool_hooks(path_raw: str, tool: str) -> tuple[dict | None, str]:
+    """This folder's hooks file of ``tool``, read the one way the install
+    and the removal read it (``integration_text.read_hooks``, the file
+    taken as UTF-8): (the settings, "") — an absent file is an empty
+    object — or (None, why Setup cannot read it). The reason is the one
+    the install and the removal refuse with."""
+    path = Path(path_raw) / TOOL_HOOK_FILES[tool].rel
     try:
-        settings = json.loads((Path(path_raw) / ".claude" / "settings.local.json").read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return False
-    return isinstance(settings, dict) and is_sp_statusline(settings.get("statusLine"))
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return {}, ""
+    except (OSError, UnicodeDecodeError) as exc:
+        return None, f"cannot read {path}: {exc}"
+    try:
+        return read_hooks(tool, text)[0], ""
+    except UnreadableHooks as exc:
+        return None, exc.why
 
 
 def _hook_lines(path_raw: str, tool: str, data_root: str) -> dict[str, list[str]]:
-    """This folder's hook lines of ``tool``, by kind (``integration_text.hook_lines``).
-    The file is read as that tool's install and removal read it: past an
-    editor's byte-order mark for Claude Code, Codex and Antigravity; not
-    for Cursor, whose install and removal refuse such a file — so the page
-    does not call connected what disconnect cannot take out."""
-    try:
-        encoding = "utf-8" if tool == "cursor" else "utf-8-sig"
-        data = json.loads((Path(path_raw) / TOOL_HOOK_FILES[tool].rel).read_text(encoding=encoding))
-    except (OSError, ValueError):
-        data = None
-    return hook_lines(tool, data, data_root)
+    """This folder's hook lines of ``tool``, by kind (``integration_text.hook_lines``)."""
+    return hook_lines(tool, tool_hooks(path_raw, tool)[0], data_root)
 
 
 def hooks_file_has(path_raw: str, tool: str, data_root: str) -> bool:
@@ -112,14 +111,17 @@ def hooks_not_setups(path_raw: str, data_root: str) -> dict[str, dict[str, objec
     line changed by hand (connecting is refused until it is put back or
     deleted); ``elsewhere`` — Setup's line for another data folder (a second
     installation, or this one before its data folder was changed: it goes on
-    recording there). Each with the file to open. Tools with neither are
-    left out."""
+    recording there); ``unreadable`` — why Setup cannot read the file at
+    all (then it neither connects nor disconnects the tool there, and says
+    so with this same reason). Each with the file to open. Tools with none
+    of these are left out."""
     out: dict[str, dict[str, object]] = {}
     for tool, row in TOOL_HOOK_FILES.items():
-        lines = _hook_lines(path_raw, tool, data_root)
-        if lines[EDITED] or lines[ELSEWHERE]:
+        settings, why = tool_hooks(path_raw, tool)
+        lines = hook_lines(tool, settings, data_root)
+        if lines[EDITED] or lines[ELSEWHERE] or why:
             out[tool] = {"file": str(Path(path_raw) / row.rel), "edited": bool(lines[EDITED]),
-                         "elsewhere": bool(lines[ELSEWHERE])}
+                         "elsewhere": bool(lines[ELSEWHERE]), "unreadable": why}
     return out
 
 

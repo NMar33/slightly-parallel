@@ -586,7 +586,11 @@ def test_hook_settings_of_another_shape(text: str) -> None:
         assert "claude-code-capture.py" in new
     except ValueError as exc:
         assert "settings.local.json" in str(exc)
-    assert integration_text._remove_hooks(text, "claude", "/d")[1] in ("unchanged", "updated")
+    # The removal reads the file the same way: the same refusal in words, or nothing to take out.
+    try:
+        assert integration_text._remove_hooks(text, "claude", "/d")[1] in ("unchanged", "updated")
+    except ValueError as exc:
+        assert "settings.local.json" in str(exc)
 
 
 # 21 — what is typed into a terminal is written off the event loop ------------

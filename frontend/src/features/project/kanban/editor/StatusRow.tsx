@@ -23,6 +23,9 @@ const STATUS_OPTS = [
   { k: 'done-archived', label: t('Done archived') },
 ]
 
+/** A status as the window's row names it. */
+export const statusLabel = (status: string): string => STATUS_OPTS.find((o) => o.k === status)?.label ?? status
+
 export function StatusRow({ status, setStatus, autoManage, setAutoManage, evidenceRequired, setEvidenceRequired }: {
   status: string
   setStatus: (s: string) => void

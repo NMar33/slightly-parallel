@@ -433,7 +433,7 @@ def _cursor_hook_command(project_code: str, data_root: Path, *, script: Path = _
 def _write_or_remove(path: Path, text: str) -> None:
     """Write the file, or remove it when all that is left is an empty object."""
     try:
-        empty = json.loads(text) == {}
+        empty = json.loads(text.removeprefix("\ufeff")) == {}   # a byte-order mark alone is no content
     except json.JSONDecodeError:
         empty = False
     if empty:
@@ -920,6 +920,9 @@ def _integrate(request: Request, body: dict, store: ViewStore) -> dict:
                                        script=_CURSOR_SCRIPT.with_name("antigravity_capture.py"))
         try:
             existing = hooks_path.read_text(encoding="utf-8") if hooks_path.exists() else ""
+        except (OSError, UnicodeDecodeError) as exc:   # the words of the other tools, and of the page
+            raise HTTPException(status_code=422, detail=f"cannot read {hooks_path}: {exc}")
+        try:
             new_text, action = antigravity_hooks(existing, command, hooks_root)
         except EditedHook:
             raise   # its own answer: 409, with what to do
@@ -1187,7 +1190,8 @@ def _forget(body: dict, store: ViewStore) -> dict:
                     new_text, sl_action = _remove_statusline(new_text, windows=_windows(), restore=restore)
                     action = "updated" if "updated" in (action, sl_action) else action
                 if action == "updated":
-                    hooks_action = action
+                    # One file Setup could not read is said, whatever came out of the others.
+                    hooks_action = hooks_action if hooks_action == "unreadable" else action
                     _write_or_remove(hooks_path, new_text)
                     _rmdir_if_empty(hooks_path.parent)
                 if side is not None:

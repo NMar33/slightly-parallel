@@ -31,6 +31,14 @@ def summary(store: ViewStore, request: Request) -> dict[str, Any]:
         size = log_file.stat().st_size if log_file else 0
     except OSError:
         size = 0
+    # The archives beside it, by the list every reader of the log uses.
+    kept = [path for path in logbook.log_files(log_file) if path != log_file] if log_file else []
+    kept_bytes = 0
+    for path in kept:
+        try:
+            kept_bytes += path.stat().st_size
+        except OSError:
+            continue
     fs = store.view_mtime
     return {
         **s,
@@ -39,6 +47,16 @@ def summary(store: ViewStore, request: Request) -> dict[str, Any]:
         "data_root": str(store.data_root),
         "log_file": str(log_file) if log_file else "",
         "log_file_bytes": size,
+        "log_archives": len(kept),
+        "log_archive_bytes": kept_bytes,
+        # What the size limit counts is less than what is kept: only the compressed archives.
+        "log_archive_counted_bytes": logbook.archives_counted(log_file)[1] if log_file else 0,
+        # Not known (the settings could not be read): no archive is removed, and the page says so.
+        "log_archive_limit_known": logbook.retention() is not None,
+        "log_archive_limit_mb": (logbook.retention() or (0, 0))[1],
+        "log_archive_limit_is_default": (logbook.retention() or (0, 0))[1] == logbook.DEFAULT_ARCHIVE_MAX_MB,
+        "log_lines_dropped": logbook.lines_dropped(),
+        "log_cut_failures": logbook.cut_failures(),
         "ultra_log": ultralog.status(),
         "view_age_ms": max(0, int((time.time() - fs) * 1000)) if fs else 0,
         "load_errors": list(getattr(store, "load_errors", [])),

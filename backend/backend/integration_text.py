@@ -90,18 +90,76 @@ class HookFile(NamedTuple):
     events: tuple[str, ...]     # every event Setup has written a line under
     nested: bool                # Claude Code's shape: an entry holds a list of handlers
     handler: frozenset[str]     # the keys of a handler as Setup writes it
+    null_is_empty: bool         # an explicit JSON null for the group or an event: nothing there (else unreadable)
 
 
 #: The tools whose hooks file Setup writes (setup_work.HOOK_LINE has each one's line).
 TOOL_HOOK_FILES: dict[str, HookFile] = {
-    "claude": HookFile(".claude/settings.local.json", "hooks", CLAUDE_EVENTS, True, frozenset({"type", "command"})),
+    # `"hooks": null` is seen in the wild in the three files that other programs share: it has
+    # always read as nothing. Antigravity's group is Setup's own name: a null there was always refused.
+    "claude": HookFile(".claude/settings.local.json", "hooks", CLAUDE_EVENTS, True, frozenset({"type", "command"}), True),
     # Codex's file got Claude Code's events from earlier Setups: they are all Setup's to take out.
-    "codex": HookFile(".codex/hooks.json", "hooks", CLAUDE_EVENTS, True, frozenset({"type", "command"})),
-    "cursor": HookFile(".cursor/hooks.json", "hooks", CURSOR_EVENTS, False, frozenset({"command"})),
+    "codex": HookFile(".codex/hooks.json", "hooks", CLAUDE_EVENTS, True, frozenset({"type", "command"}), True),
+    "cursor": HookFile(".cursor/hooks.json", "hooks", CURSOR_EVENTS, False, frozenset({"command"}), True),
     "antigravity": HookFile(".agents/hooks.json", ANTIGRAVITY_GROUP, ANTIGRAVITY_EVENTS, False,
-                            frozenset({"type", "command"})),
+                            frozenset({"type", "command"}), False),
 }
 HOOK_TOOL_OF_FOLDER = {Path(row.rel).parts[0]: tool for tool, row in TOOL_HOOK_FILES.items()}
+
+
+class UnreadableHooks(ValueError):
+    """A tool's hooks file that Setup cannot read as one: the same refusal,
+    with the same reason, for the Setup page, the install and the removal."""
+
+    def __init__(self, tool: str, why: str) -> None:
+        self.tool, self.why = tool, why
+        super().__init__(why)
+
+
+def read_hooks(tool: str, text: str) -> tuple[dict, str]:
+    """The one reader of a tool's hooks file, for the page, the install
+    and the removal alike: (the settings, the byte-order mark the text
+    began with). An empty file is an empty object. Anything Setup cannot
+    walk — not JSON, not an object, the hooks not an object, an event of
+    Setup's not a list — raises ``UnreadableHooks``; nobody reads such a
+    file another way and nobody passes over it in silence. A key that is
+    not there is nothing; a key that is there with JSON ``null`` is
+    nothing only for a tool whose row says so (``null_is_empty``)."""
+    row = TOOL_HOOK_FILES[tool]
+    mark = "\ufeff" if text.startswith("\ufeff") else ""   # an editor's; it goes back as it was
+    body = text[len(mark):]
+    if not body.strip():
+        return {}, mark
+    try:
+        settings = json.loads(body)
+    except (ValueError, RecursionError):
+        # Not only a JSON error: a number too long for Python is a plain ValueError,
+        # nesting past the parser's depth a RecursionError. Each is a file nobody reads.
+        settings = None
+    if not isinstance(settings, dict):
+        raise UnreadableHooks(tool, f"{row.rel} exists but is not valid JSON")
+    # Valid JSON of another shape is refused in words, not with a 500:
+    # `"hooks": null` and `"hooks": []` are both seen in the wild.
+    absent = object()
+
+    def nothing(value: object) -> bool:
+        return value is absent or (value is None and row.null_is_empty)
+
+    group = settings.get(row.group, absent)
+    if nothing(group):
+        return settings, mark
+    if not isinstance(group, dict):
+        raise UnreadableHooks(tool, f"{row.rel}: `{row.group}` is not an object")
+    for event in row.events:
+        entries = group.get(event, absent)
+        if not nothing(entries) and not isinstance(entries, list):
+            raise UnreadableHooks(tool, f"{row.rel}: `{row.group}.{event}` is not a list")
+    return settings, mark
+
+
+def hooks_text(settings: dict, mark: str) -> str:
+    """A hooks file as Setup writes it back: the mark it began with, the settings, a newline."""
+    return mark + json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
 
 
 def handler_kind(tool: str, event: str, handler: object, data_root: str) -> str:
@@ -187,21 +245,11 @@ def _upsert_hooks(
     CLAUDE_EVENTS) and Codex (``.codex/hooks.json``, CODEX_EVENTS):
     ``hooks.<Event>[].hooks[].command``.
     """
-    existing_text = existing_text.lstrip("\ufeff")   # an editor's byte-order mark
-    try:
-        settings = json.loads(existing_text) if existing_text.strip() else {}
-        if not isinstance(settings, dict):
-            raise ValueError
-    except (json.JSONDecodeError, ValueError):
-        raise ValueError(f"{label} exists but is not valid JSON")
-    # Valid JSON of another shape is refused in words, not with a 500:
-    # `"hooks": null` and `"hooks": []` are both seen in the wild.
+    tool = "codex" if Path(label).parent.name == ".codex" else "claude"
+    settings, mark = read_hooks(tool, existing_text)
     if settings.get("hooks") is None:
         settings["hooks"] = {}
     hooks = settings["hooks"]
-    if not isinstance(hooks, dict):
-        raise ValueError(f"{label}: `hooks` is not an object")
-    tool = "codex" if Path(label).parent.name == ".codex" else "claude"
     _refuse_edited(tool, settings, data_root)
     matchers = dict(HOOK_MATCHERS)
     if tool == "codex":
@@ -211,8 +259,8 @@ def _upsert_hooks(
         if hooks.get(event) is None:
             hooks[event] = []
         entries = hooks[event]
-        if not isinstance(entries, list):
-            raise ValueError(f"{label}: `hooks.{event}` is not a list")
+        if not isinstance(entries, list):   # an event beyond the tool's own list: asked for by the caller
+            raise UnreadableHooks(tool, f"{TOOL_HOOK_FILES[tool].rel}: `hooks.{event}` is not a list")
         ours = [e for e in entries if _is_sp_hook(tool, event, e, data_root)]
         if ours:
             for e in ours:
@@ -235,7 +283,7 @@ def _upsert_hooks(
         else:
             entries.append(_hook_entry(command, matchers.get(event, "")))
             changed = True
-    new_text = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    new_text = hooks_text(settings, mark)
     if not existing_text.strip():
         return new_text, "created"
     return new_text, ("updated" if changed else "unchanged")
@@ -243,11 +291,8 @@ def _upsert_hooks(
 
 def our_hook_command(existing_text: str, tool: str, data_root: str) -> str:
     """The command of this server's Stop hook in ``tool``'s hooks file ("" when there is none)."""
-    try:
-        settings = json.loads(existing_text.lstrip("\ufeff") or "{}")
-    except json.JSONDecodeError:
-        return ""
-    hooks = settings.get("hooks") if isinstance(settings, dict) else None
+    settings, _ = read_hooks(tool, existing_text)
+    hooks = settings.get("hooks")
     entries = hooks.get("Stop") if isinstance(hooks, dict) else None
     for e in entries if isinstance(entries, list) else []:
         for h in (e.get("hooks") or []) if isinstance(e, dict) else []:
@@ -259,21 +304,11 @@ def our_hook_command(existing_text: str, tool: str, data_root: str) -> str:
 def _remove_hooks(existing_text: str, tool: str, data_root: str) -> tuple[str, str]:
     """Take this server's capture hooks out of Claude Code's or Codex's
     file (``tool``); every other line stays as it is."""
-    existing_text = existing_text.lstrip("\ufeff")   # an editor's byte-order mark
-    try:
-        settings = json.loads(existing_text) if existing_text.strip() else {}
-        if not isinstance(settings, dict):
-            return existing_text, "unchanged"
-    except json.JSONDecodeError:
-        return existing_text, "unchanged"
-    hooks = settings.get("hooks", {})
-    if not isinstance(hooks, dict):
-        return existing_text, "unchanged"  # not a shape we wrote: nothing of ours to take out
+    settings, mark = read_hooks(tool, existing_text)
+    hooks = settings.get("hooks") or {}
     changed = False
     for event in TOOL_HOOK_FILES[tool].events:
-        entries = hooks.get(event, [])
-        if not isinstance(entries, list):
-            continue
+        entries = hooks.get(event) or []
         kept = []
         for e in entries:
             if _is_sp_hook(tool, event, e, data_root):
@@ -289,11 +324,11 @@ def _remove_hooks(existing_text: str, tool: str, data_root: str) -> tuple[str, s
                 hooks[event] = kept
             else:
                 hooks.pop(event, None)
-    if not hooks and "hooks" in settings:
-        settings.pop("hooks")
     if not changed:
         return existing_text, "unchanged"
-    return json.dumps(settings, indent=2, ensure_ascii=False) + "\n", "updated"
+    if not hooks and "hooks" in settings:
+        settings.pop("hooks")
+    return hooks_text(settings, mark), "updated"
 
 
 def antigravity_hooks(text: str, command: str | None, data_root: str) -> tuple[str, str]:
@@ -301,20 +336,14 @@ def antigravity_hooks(text: str, command: str | None, data_root: str) -> tuple[s
     ``command``, or taken out when it is None. Other project hooks survive
     install and forget. ``data_root``: this server's data folder, as for
     ``_upsert_hooks``."""
-    data = json.loads(text.lstrip("\ufeff")) if text.strip() else {}
-    if not isinstance(data, dict):
-        raise ValueError("Antigravity hooks must be a JSON object")
+    data, mark = read_hooks("antigravity", text)
     key = ANTIGRAVITY_GROUP
     if command is not None:
         _refuse_edited("antigravity", data, data_root)
     original = json.loads(json.dumps(data))
-    group = data.get(key, {})
-    if not isinstance(group, dict):
-        raise ValueError("the slightly-parallel hook group must be a JSON object")
+    group = data.get(key) or {}
     for event in ANTIGRAVITY_EVENTS:
-        entries = group.get(event, [])
-        if not isinstance(entries, list):
-            raise ValueError(f"invalid Antigravity hook list for {event}")
+        entries = group.get(event) or []
         own = [_own_handler("antigravity", event, e, data_root) for e in entries]
         kept = [e for e, ours in zip(entries, own, strict=True) if not ours]
         if command is not None:
@@ -327,11 +356,11 @@ def antigravity_hooks(text: str, command: str | None, data_root: str) -> tuple[s
             group.pop(event)
     if group:
         data[key] = group
-    elif key in data:
+    elif original.get(key):   # it held something and holds nothing now; an empty one stays as it was typed
         del data[key]
     if original == data:
         return text, "unchanged"
-    return json.dumps(data, indent=2, ensure_ascii=False) + "\n", "updated" if text.strip() else "created"
+    return hooks_text(data, mark), "updated" if text.strip() else "created"
 
 
 def _is_sp_cursor_hook(event: str, entry: object, data_root: str) -> bool:
@@ -343,13 +372,7 @@ def _upsert_cursor_hooks(existing_text: str, command: str, data_root: str) -> tu
     the rest. Cursor's shape (schema version 1) is
     ``{"version": 1, "hooks": {"<event>": [{"command": "…"}]}}``: one
     level flatter than Claude Code's, so it has its own merge."""
-    label = ".cursor/hooks.json"
-    try:
-        settings = json.loads(existing_text) if existing_text.strip() else {}
-        if not isinstance(settings, dict):
-            raise ValueError
-    except (json.JSONDecodeError, ValueError):
-        raise ValueError(f"{label} exists but is not valid JSON")
+    settings, mark = read_hooks("cursor", existing_text)
     changed = False
     if settings.get("version") is None:
         settings["version"] = 1
@@ -357,15 +380,11 @@ def _upsert_cursor_hooks(existing_text: str, command: str, data_root: str) -> tu
     if settings.get("hooks") is None:
         settings["hooks"] = {}
     hooks = settings["hooks"]
-    if not isinstance(hooks, dict):
-        raise ValueError(f"{label}: `hooks` is not an object")
     _refuse_edited("cursor", settings, data_root)
     for event in CURSOR_EVENTS:
         if hooks.get(event) is None:
             hooks[event] = []
         entries = hooks[event]
-        if not isinstance(entries, list):
-            raise ValueError(f"{label}: `hooks.{event}` is not a list")
         ours = [e for e in entries if _is_sp_cursor_hook(event, e, data_root)]
         if ours:
             for e in ours:
@@ -375,7 +394,7 @@ def _upsert_cursor_hooks(existing_text: str, command: str, data_root: str) -> tu
         else:
             entries.append({"command": command})
             changed = True
-    new_text = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    new_text = hooks_text(settings, mark)
     if not existing_text.strip():
         return new_text, "created"
     return new_text, ("updated" if changed else "unchanged")
@@ -385,20 +404,11 @@ def _remove_cursor_hooks(existing_text: str, data_root: str) -> tuple[str, str]:
     """Take our entries out of ``.cursor/hooks.json``; other hooks stay. A
     file left with only its version number is emptied, so the caller
     removes it."""
-    try:
-        settings = json.loads(existing_text) if existing_text.strip() else {}
-        if not isinstance(settings, dict):
-            return existing_text, "unchanged"
-    except json.JSONDecodeError:
-        return existing_text, "unchanged"
-    hooks = settings.get("hooks", {})
-    if not isinstance(hooks, dict):
-        return existing_text, "unchanged"
+    settings, mark = read_hooks("cursor", existing_text)
+    hooks = settings.get("hooks") or {}
     changed = False
     for event in CURSOR_EVENTS:
-        entries = hooks.get(event, [])
-        if not isinstance(entries, list):
-            continue
+        entries = hooks.get(event) or []
         kept = [e for e in entries if not _is_sp_cursor_hook(event, e, data_root)]
         if len(kept) != len(entries):
             changed = True
@@ -412,7 +422,7 @@ def _remove_cursor_hooks(existing_text: str, data_root: str) -> tuple[str, str]:
         settings.pop("hooks", None)
         if set(settings) <= {"version"}:
             settings = {}
-    return json.dumps(settings, indent=2, ensure_ascii=False) + "\n", "updated"
+    return hooks_text(settings, mark), "updated"
 
 
 def _drop_json_key(existing_text: str, top: str, name: str) -> tuple[str, str]:
@@ -1184,6 +1194,7 @@ def _upsert_statusline(existing_text: str, command: str, inherited: dict | None 
     or the user's, is then run by ours from where it stands, and its refresh
     and padding are copied, since ours hides it). A status line of ours
     already here keeps its other keys."""
+    mark = "\ufeff" if existing_text.startswith("\ufeff") else ""   # an editor's; it goes back as it was
     existing_text = existing_text.lstrip("\ufeff")
     settings = _load_settings_text(existing_text, label)
     current = settings.get("statusLine")
@@ -1204,9 +1215,9 @@ def _upsert_statusline(existing_text: str, command: str, inherited: dict | None 
                 if key in inherited:
                     entry[key] = inherited[key]
     if current == entry:
-        return existing_text, "unchanged", own
+        return mark + existing_text, "unchanged", own
     settings["statusLine"] = entry
-    new_text = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
+    new_text = mark + json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
     return new_text, ("created" if not existing_text.strip() else "updated"), own
 
 
@@ -1215,13 +1226,14 @@ def _remove_statusline(existing_text: str, windows: bool = False,
     """Take our statusLine out. ``restore``: the operator's own entry the
     side file kept, put back as it was; an older line of ours puts back the
     one it named with ``--was-local``."""
+    mark = "\ufeff" if existing_text.startswith("\ufeff") else ""   # an editor's; it goes back as it was
     existing_text = existing_text.lstrip("\ufeff")
     try:
         settings = json.loads(existing_text) if existing_text.strip() else {}
     except json.JSONDecodeError:
-        return existing_text, "unchanged"
+        return mark + existing_text, "unchanged"
     if not isinstance(settings, dict) or not is_sp_statusline(settings.get("statusLine")):
-        return existing_text, "unchanged"
+        return mark + existing_text, "unchanged"
     entry: dict = settings["statusLine"]
     old, was_local = statusline_then(str(entry.get("command", "")), windows)
     if isinstance(restore, dict) and str(restore.get("command") or "").strip():
@@ -1230,4 +1242,4 @@ def _remove_statusline(existing_text: str, windows: bool = False,
         settings["statusLine"] = {**entry, "command": old}
     else:
         settings.pop("statusLine")
-    return json.dumps(settings, indent=2, ensure_ascii=False) + "\n", "updated"
+    return mark + json.dumps(settings, indent=2, ensure_ascii=False) + "\n", "updated"

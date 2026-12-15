@@ -21,6 +21,40 @@ def report(client, task, agent="alpha-lead-2608-01", summary="Ready"):
     return client.get(f"/api/tasks/{task}").json()["metadata"]
 
 
+def same_second_for_every_report(monkeypatch):
+    """Two reports of one test carry the same moment, whatever the clock does between them.
+
+    The server takes a report's moment once (taskretry.now_ns) and writes it to the second. Two reports
+    made a few milliseconds apart carry the same second unless a second ends between them: then the
+    «same stamp, another version» these tests are about was two stamps (it failed once in CI that way).
+    Here the clock is made to do exactly that on every call, a whole second each time, and the moment
+    written is held: the tests run in the worst case each time, not once in a thousand.
+    """
+    import itertools
+    import time as real_time
+    from types import SimpleNamespace
+
+    from backend import taskretry, taskreview
+    from backend.routers import evidence
+
+    stamp = "2026-11-29T10:00:00"
+    ticks = itertools.count(real_time.time_ns(), 10**9)
+    monkeypatch.setattr(taskretry, "now_ns", lambda: next(ticks))
+    monkeypatch.setattr(evidence, "time", SimpleNamespace(strftime=lambda *_: stamp))
+
+    class HeldStamp:
+        """The time module, with the moment a report is written held."""
+
+        def __getattr__(self, name):
+            return getattr(real_time, name)
+
+        @staticmethod
+        def strftime(*_args):
+            return stamp
+
+    monkeypatch.setattr(taskreview, "time", HeldStamp())
+
+
 def expected(task):
     return {k: task.get(f"agent_done_{k}") or "" for k in ("by", "at", "note")}
 
@@ -31,10 +65,7 @@ def versioned_stamp(task):
 
 
 def test_accept_refuses_a_stale_or_done_report_and_a_caller_marked_as_agent(client, monkeypatch):
-    from types import SimpleNamespace
-    from backend.routers import evidence
-
-    monkeypatch.setattr(evidence, "time", SimpleNamespace(strftime=lambda *_: "2026-11-29T10:00:00"))
+    same_second_for_every_report(monkeypatch)
     task = make_task(client, "Replaceable handover", auto=True)
     old = report(client, task)
     response = client.post(f"/api/tasks/{task}/report", json={
@@ -69,10 +100,7 @@ def test_batch_can_accept_an_open_card_and_only_while_its_snapshot_is_current(cl
 
 
 def test_send_back_refuses_an_old_version_even_when_the_legacy_stamp_is_unchanged(client, data_root, monkeypatch):
-    from types import SimpleNamespace
-    from backend.routers import evidence
-
-    monkeypatch.setattr(evidence, "time", SimpleNamespace(strftime=lambda *_: "2026-11-29T10:00:00"))
+    same_second_for_every_report(monkeypatch)
     task = make_task(client, "Replaceable handover", auto=True)
     old = report(client, task)
     response = client.post(f"/api/tasks/{task}/report", json={

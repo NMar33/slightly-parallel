@@ -19,6 +19,10 @@
   "Service records": "Служебные записи",
   "Turn facts per chat": "Размер подробных наблюдений на чат",
   "Keep recent turn facts within this size. Older facts are combined into totals.": "Хранить недавние наблюдения в пределах этого размера. Старые наблюдения объединяются в итоги.",
+  "Keep archived server logs for": "Хранить архивы журнала сервера",
+  "Remove compressed sp.log archives older than this many days. Use 0 to keep all history.": "Удалять сжатые архивы sp.log старше этого числа дней. 0 — хранить всю историю.",
+  "Server log archive limit": "Предел архивов журнала сервера",
+  "Remove the oldest compressed sp.log archives above this total size; the newest one always stays. Use 0 to keep all history.": "При превышении общего размера удалять старейшие сжатые архивы sp.log; самый новый остаётся всегда. 0 — хранить всю историю.",
   "Keep unpinned Usage insights for": "Хранить незакреплённые наблюдения об использовании",
   "Combine older unpinned insights into counts. Pinned insights keep their full text and numbers.": "Старые незакреплённые наблюдения сводятся к счётчикам. Закреплённые сохраняются целиком.",
   "unit:KiB": "КиБ",
@@ -843,7 +847,11 @@
     "few": "{n} предупреждения",
     "many": "{n} предупреждений"
   },
-  "{n} warnings · log {kb} KB, rotates at 5 MB": "предупреждений: {n} · лог {kb} КБ, ротация на 5 МБ",
+  "{n} warnings · log {kb} KB, archived at 5 MB · {files} archives kept, {mb} MB": "предупреждений: {n} · лог {kb} КБ, в архив на 5 МБ · архивов: {files}, {mb} МБ",
+  "· the limit counts {counted} of {limit} MB (default)": "· в пределе учтено {counted} из {limit} МБ (по умолчанию)",
+  "· the limit counts {counted} of {limit} MB": "· в пределе учтено {counted} из {limit} МБ",
+  "· no size limit": "· без предела объёма",
+  "· the limit could not be read: no archive is removed": "· предел не удалось прочитать: архивы не удаляются",
   "{n} working day": {
     "one": "{n} рабочий день",
     "few": "{n} рабочих дня",

@@ -67,8 +67,8 @@ export interface Integration {
   hooks: boolean
   /** Which tools record their chats in this project. */
   tools?: Record<ToolKey, boolean>
-  /** Hooks that run our script and are not this server's Setup's, which Setup leaves: changed by hand, or for another data folder. */
-  hooks_not_setups?: Partial<Record<ToolKey, { file: string; edited: boolean; elsewhere: boolean }>>
+  /** Hooks files Setup leaves as they are: a line changed by hand, a line for another data folder, or a file Setup cannot read (`unreadable` is why). */
+  hooks_not_setups?: Partial<Record<ToolKey, { file: string; edited: boolean; elsewhere: boolean; unreadable?: string }>>
   /** Sessions of the last week a tool ran here and nothing recorded. */
   lost?: Partial<Record<ToolKey, number>>
   /** Sessions nothing recorded that can be imported from the tool's own log. */

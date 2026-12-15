@@ -37,7 +37,7 @@ export function columnBorderClass(className?: string, swimLanes = false): string
 /**
  * The dot (and the owner·role caption) of the other layer. With `onOpen` it
  * is a button of its own: it opens the task window on Review when the task
- * waits on the operator, on Task history otherwise; the card around it
+ * waits on the operator, on Task Thread otherwise; the card around it
  * still opens Task card.
  */
 export function SecondLayerBadge({
@@ -68,7 +68,7 @@ export function SecondLayerBadge({
     return <span data-layer-dot={mark.tone} title={mark.tooltip} className={box}>{dot}</span>
   }
   const tab = agentMacroStageOf(task) === 'review' ? 'review' : 'history'
-  const action = tab === 'review' ? t('Open the review') : t('Open the task history')
+  const action = tab === 'review' ? t('Open the review') : t('Open the Task Thread')
   return (
     <button
       type="button"

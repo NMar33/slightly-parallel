@@ -287,7 +287,8 @@ button.cc3-spine:hover {
 
 /* ---- The window over the desk: a task or a note, read at ease ---- */
 .cc3-window {
-  max-height: 86vh;
+  /* Hung from the top (Modal's 48 px): never past the page's foot in a short window. */
+  max-height: min(86vh, calc(100vh - 64px));
   font: 13px/1.45 var(--font-sans);
   color: var(--text-primary);
 }
@@ -318,16 +319,27 @@ button.cc3-spine:hover {
   background: var(--bg-surface);
 }
 
-/* The two tabs span the window. */
+/* The task's three tabs stand in the top bar, at one place whatever the task's text. */
+.cc3-tabslot {
+  flex: 0 1 432px;
+  min-width: 0;
+}
+
 .cc3-tabs {
   display: flex;
   width: 100%;
 }
 
+/* One width each: the thread's count arrives late and must not push the row.
+   In a narrow window the three share what the bar has. */
 .cc3-tabs > button {
-  flex: 1;
-  height: 28px;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
   font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* A note reads like the Notes page: larger text, more air. */

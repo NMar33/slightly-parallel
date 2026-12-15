@@ -5,11 +5,11 @@
  * window owns every value, these rows draw and change them.
  */
 
-import { Segmented } from '../../../../components/Segmented'
 import { PillGroup, ValueInfo } from '../parts'
 import type { ModalPrefs } from '../model'
 import { FIELD, LABEL } from '../../../../components/ui'
 import type { MilestoneOption } from './types'
+import { MilestoneField } from './MilestoneField'
 import type { CoreOption } from './cores'
 import { TypeDot } from '../../../architecture/cores/parts'
 import { t } from '../../../../i18n/scope/project'
@@ -69,36 +69,7 @@ export function MetaFields({
         />
       </div>
       {coreOptions.length > 0 && <CoreField options={coreOptions} cores={cores} setCores={setCores} />}
-      {milestones.length > 0 && milestones.length <= 5 && (
-        // A row of its own: a milestone's name is a sentence, not a word.
-        <div className="col-span-full flex flex-col gap-3 min-w-0">
-          <span className={LABEL} title={t('The milestone this task is for')}>{t('Milestone')}</span>
-          <div className="overflow-x-auto">
-            <Segmented label={t('Milestone')} value={milestoneId} onChange={setMilestoneId} clearable
-              options={milestones.map((m) => [m.id, `${m.title}${m.status === 'reached' ? t(' · reached') : ''}`] as const)} />
-          </div>
-        </div>
-      )}
-      {milestones.length > 5 && (
-        <div className="flex flex-col gap-3">
-          <label className={LABEL} title={t('The milestone this task is for')}>{t('Milestone')}</label>
-          <select
-            value={milestoneId}
-            onChange={(e) => setMilestoneId(e.target.value)}
-            aria-label={t('Milestone')}
-            className={`${FIELD} max-w-[220px]`}
-          >
-            <option value="">{t('none')}</option>
-            {Array.from(new Set(milestones.map((m) => m.project))).map((code) => (
-              <optgroup key={code} label={code}>
-                {milestones.filter((m) => m.project === code).map((m) => (
-                  <option key={m.id} value={m.id}>{m.title}{m.status === 'reached' ? t(' · reached') : ''}</option>
-                ))}
-              </optgroup>
-            ))}
-          </select>
-        </div>
-      )}
+      {milestones.length > 0 && <MilestoneField milestones={milestones} value={milestoneId} onChange={setMilestoneId} />}
       <div className="flex flex-col gap-3">
         <label htmlFor="task-tags" className={LABEL}>{t('Tags')}</label>
         <input

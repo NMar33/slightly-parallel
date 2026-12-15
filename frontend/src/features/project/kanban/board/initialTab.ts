@@ -2,7 +2,7 @@
  * Which tab the task window opens on, handed over without a shared file:
  * the board writes one session key before it opens a task, and the window
  * reads it. A click on a card's layer dot asks for Review (the task waits
- * on the operator) or Task history; a click on the card itself asks for
+ * on the operator) or Task Thread; a click on the card itself asks for
  * nothing, so the window opens on Task card.
  */
 

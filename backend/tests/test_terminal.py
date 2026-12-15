@@ -1551,6 +1551,24 @@ def test_restored_service_does_not_hold_its_associated_chat(env, monkeypatch, sa
 
 
 @needs_tmux
+def test_a_service_under_a_foreground_shell_wrapper_is_restored(env):
+    c, root, work = env
+    _on(c)
+    wrapper = work / "service.sh"
+    # The statement after sleep prevents the noninteractive shell from
+    # replacing itself with the foreground command as an optimization.
+    wrapper.write_text("printf 'server ready\\n'; sleep 30; printf 'server exited\\n'\n", encoding="utf-8")
+    tab = _open(c, role="server", command=shlex.join(["sh", str(wrapper)]), label="service wrapper")
+    assert "server ready" in _wait_screen(root, tab["id"], "server ready", timeout=15)
+    termlib.tmux(root, "kill-server")
+    reply = c.post("/api/terminal/restore", json={}).json()
+    assert reply["restored"] == 1, reply
+    assert "server ready" in _wait_screen(root, tab["id"], "server ready", timeout=15)
+    service = next(row for row in c.get("/api/terminal/services").json()["services"] if row["id"] == tab["id"])
+    assert service["state"] == "up"
+
+
+@needs_tmux
 def test_a_background_helper_does_not_verify_a_server_restore(service_shell):
     c, root, _ = service_shell
     _on(c)
@@ -3449,16 +3467,16 @@ def test_limit_close_sees_a_plain_view_attaching_before_replay(env, monkeypatch)
     ])
     attached = threading.Event()
     proceed = threading.Event()
-    run_in_threadpool = terminal.run_in_threadpool
+    run_sync = terminal.to_thread.run_sync
 
     async def pause_before_replay(function, *args, **kwargs):
-        result = await run_in_threadpool(function, *args, **kwargs)
+        result = await run_sync(function, *args, **kwargs)
         if function == c.app.state.terminal_hub.attach:
             attached.set()
-            await run_in_threadpool(proceed.wait, 15)
+            await run_sync(proceed.wait, 15)
         return result
 
-    monkeypatch.setattr(terminal, "run_in_threadpool", pause_before_replay)
+    monkeypatch.setattr(terminal.to_thread, "run_sync", pause_before_replay)
     token = c.get("/api/terminal/state").json()["token"]
     with c.websocket_connect(f"/ws/terminal/{sid}?token={token}"):
         try:
@@ -4707,3 +4725,223 @@ def test_plain_session_starts_with_a_controlling_tty_without_pty_fork(monkeypatc
         assert session.read_chunk().strip() == b"True 93"
     finally:
         session.close()
+
+
+@unix_pty
+def test_terminal_attach_uses_dedicated_capacity_limiter(env, monkeypatch) -> None:
+    """WS reconnect hub.attach runs under its own CapacityLimiter(MAX_TERMINAL_VIEWS),
+    distinct from write_workers and separate from the default HTTP threadpool limiter."""
+    from anyio import CapacityLimiter
+    from backend.routers import terminal
+
+    c, root, work = env
+    _on(c)
+    sid = "limtest1"
+    termlib.put(root, {"id": sid, "backend": "plain", "cwd": str(work)})
+    monkeypatch.setattr(termlib, "listing", lambda *_: [
+        {"id": sid, "backend": "plain", "state": "shell", "last_output": 0},
+    ])
+    seen: list[tuple[str, object]] = []
+    real_run_sync = terminal.to_thread.run_sync
+
+    async def spy_run_sync(func, *args, **kwargs):
+        if func == c.app.state.terminal_hub.attach:
+            seen.append(("attach", kwargs.get("limiter")))
+        elif getattr(func, "__name__", "") == "write":
+            seen.append(("write", kwargs.get("limiter")))
+        return await real_run_sync(func, *args, **kwargs)
+
+    monkeypatch.setattr(terminal.to_thread, "run_sync", spy_run_sync)
+    token = c.get("/api/terminal/state").json()["token"]
+    with c.websocket_connect(f"/ws/terminal/{sid}?token={token}") as ws:
+        ws.send_json({"type": "input", "data": "\r", "typed": True})
+        ws.receive_bytes()
+
+    attach_lims = [lim for kind, lim in seen if kind == "attach"]
+    write_lims = [lim for kind, lim in seen if kind == "write"]
+    assert len(attach_lims) == 1 and isinstance(attach_lims[0], CapacityLimiter)
+    assert attach_lims[0].total_tokens == terminal.MAX_TERMINAL_VIEWS
+    assert len(write_lims) >= 1 and isinstance(write_lims[0], CapacityLimiter)
+    assert attach_lims[0] is not write_lims[0]
+
+
+from backend.routers.terminal import PLAIN_POLL_CACHE_S as _POLL_CACHE_S  # noqa: E402
+
+
+class _BoundOutsideTheRegistry:
+    """A terminal whose agent is bound the way a chat's hook or Codex's
+    process proof binds it: nothing of the registry changes, so no part of
+    the list's cache key does. A read looks at the binding first and can
+    then be held (tmux and the processes taking their time)."""
+
+    def __init__(self, c, root: Path, work: Path, monkeypatch) -> None:
+        import threading
+
+        _on(c)
+        self.c, self.sid, self.agent = c, "tbind001", ""
+        self.reads: list[str] = []                    # what each read saw, in the order they began
+        self.hold: dict[int, threading.Event] = {}    # read number -> released when set
+        termlib.put(root, {"id": self.sid, "backend": "plain", "kind": "shell", "project": "alpha", "cwd": str(work)})
+        monkeypatch.setattr(c.app.state.terminal_hub, "listing", self._listing)
+
+    def _listing(self, data_root, *_a, **_kw):
+        seen = self.agent
+        self.reads.append(seen)
+        number = len(self.reads)
+        held = self.hold.get(number)
+        if held is not None:
+            assert held.wait(30), "the held read was never released"
+        return [{"id": self.sid, "backend": "plain", "state": "working" if seen else "shell", "agent_id": seen}]
+
+    def poll(self) -> str:
+        return self.c.get("/api/terminal/sessions").json()["sessions"][0]["agent_id"]
+
+    def poll_held(self) -> tuple[tuple, dict]:
+        """Start a poll whose read is held; returns when the read has begun."""
+        import threading
+
+        number, answer = len(self.reads) + 1, {}
+        self.hold[number] = threading.Event()
+        thread = threading.Thread(target=lambda: answer.update(agent=self.poll()))
+        thread.start()
+        deadline = time.monotonic() + 30
+        while len(self.reads) < number:
+            assert time.monotonic() < deadline, "the held read never began"
+            time.sleep(0.005)
+        return (thread, self.hold[number]), answer
+
+
+class _TickingRarely:
+    """The router's clock as Windows has it at its worst: it stands still
+    until the test moves it, so reads begun and ended within one tick get
+    equal times. Everything else of ``time`` is the real module."""
+
+    def __init__(self) -> None:
+        self.now = time.monotonic()
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def __getattr__(self, name: str):
+        return getattr(time, name)
+
+
+@pytest.mark.parametrize("clock", ("the system's", "one tick for it all"))
+def test_terminal_sessions_poll_begun_after_a_binding_is_not_answered_by_a_read_begun_before_it(env, monkeypatch, clock) -> None:
+    """A slow read is running; an agent takes the tab outside the registry;
+    a poll that begins after that reads for itself and shows the agent.
+
+    The promise is the route's: past its 0.25 s cache every request calls
+    hub.listing itself. How fresh that read's sources are is as on master
+    and not tested here (the listing is replaced): termlib keeps the agent
+    links for up to 3 s, longer while they are being refreshed."""
+    from backend.routers import terminal as router
+
+    tab = _BoundOutsideTheRegistry(*env, monkeypatch)
+    assert tab.poll() == ""                           # the page's earlier poll; cached
+    if clock == "the system's":
+        time.sleep(_POLL_CACHE_S + 0.1)
+    else:
+        # The order of the reads must not come from the clock: on Windows two reads within
+        # one tick (~16 ms) have equal times, and the older one took the cache (train 80).
+        ticking = _TickingRarely()
+        monkeypatch.setattr(router, "time", ticking)
+        ticking.now += _POLL_CACHE_S + 0.1            # the cache is over; from here the clock stands still
+    (thread, release), early = tab.poll_held()        # a poll begins a read, which is held
+    tab.agent = "codex-0000beef"                      # the agent takes the tab
+    try:
+        assert tab.poll() == "codex-0000beef"         # begun after the binding
+    finally:
+        release.set()
+        thread.join(30)
+    assert early == {"agent": ""} and tab.reads == ["", "", "codex-0000beef"]
+    assert tab.poll() == "codex-0000beef"             # the early read, ending last, did not put its answer in the cache
+
+
+def test_terminal_sessions_never_returns_empty_agent_after_binding_under_random_interleavings(env, monkeypatch) -> None:
+    """Property test: under random interleavings of agent bindings (registry
+    mutations and hub lifecycle changes) and concurrent GET /api/terminal/sessions
+    polls across threads, no GET started after a session is bound ever returns
+    an empty agent_id for that session."""
+    import random
+    import threading
+
+    c, root, work = env
+    _on(c)
+    hub = c.app.state.terminal_hub
+    rng = random.Random(20261214)
+
+    sid = "tprop001"
+    termlib.put(root, {"id": sid, "backend": "plain", "kind": "shell", "project": "alpha", "cwd": str(work), "agent_id": ""})
+
+    def fast_listing(data_root, *_a, **_kw):
+        time.sleep(rng.uniform(0.0005, 0.003))
+        rows = termlib.rows(data_root)
+        return [
+            {
+                "id": r["id"],
+                "backend": r.get("backend", "plain"),
+                "state": "working" if r.get("agent_id") else "shell",
+                "agent_id": r.get("agent_id") or "",
+            }
+            for r in rows
+        ]
+
+    monkeypatch.setattr(hub, "listing", fast_listing)
+
+    # Warm initial unbound cache.
+    assert c.get("/api/terminal/sessions").json()["sessions"][0]["agent_id"] == ""
+
+    bound_event_lock = threading.Lock()
+    bound_since: list[tuple[int, str]] = []  # (generation_seq, expected_agent)
+    stop = threading.Event()
+    violations: list[str] = []
+    polls_after_bind = {"count": 0}
+
+    def reader(worker_idx: int) -> None:
+        local_rng = random.Random(9000 + worker_idx)
+        while not stop.is_set():
+            with bound_event_lock:
+                min_seq = bound_since[-1][0] if bound_since else 0
+            resp = c.get("/api/terminal/sessions").json()
+            row = next((s for s in resp["sessions"] if s["id"] == sid), None)
+            if min_seq > 0:
+                with bound_event_lock:
+                    polls_after_bind["count"] += 1
+                if row is None or not row["agent_id"]:
+                    violations.append(f"worker={worker_idx} min_seq={min_seq} got={row!r}")
+                else:
+                    got_seq = int(row["agent_id"].rsplit("-", 1)[-1])
+                    if got_seq < min_seq:
+                        violations.append(f"worker={worker_idx} stale agent {row['agent_id']} < seq {min_seq}")
+            time.sleep(local_rng.uniform(0.0, 0.002))
+
+    readers = [threading.Thread(target=reader, args=(i,)) for i in range(4)]
+    for t in readers:
+        t.start()
+    try:
+        for step in range(1, 26):
+            time.sleep(rng.uniform(0.001, 0.006))
+            aid = f"codex-{step:08d}"
+            if step % 3 == 0:
+                termlib.put(root, {"id": sid, "backend": "plain", "kind": "shell", "project": "alpha", "cwd": str(work), "agent_id": aid})
+            else:
+                termlib.update(root, sid, {"agent_id": aid})
+            if step % 2 == 0:
+                hub.display_revision += 1
+            with bound_event_lock:
+                bound_since.append((step, aid))
+        wait_deadline = time.monotonic() + 5.0
+        while time.monotonic() < wait_deadline:
+            with bound_event_lock:
+                if polls_after_bind["count"] >= 60:
+                    break
+            time.sleep(0.01)
+    finally:
+        stop.set()
+        for t in readers:
+            t.join(timeout=10)
+            assert not t.is_alive()
+
+    assert polls_after_bind["count"] >= 60, f"expected >= 60 post-bind polls, got {polls_after_bind['count']}"
+    assert not violations, f"generation invariant violated: {violations[:5]}"

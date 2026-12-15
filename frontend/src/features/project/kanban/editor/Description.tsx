@@ -5,7 +5,8 @@
  * text and the rounds, this draws them.
  */
 
-import type { Dispatch, SetStateAction } from 'react'
+import { useRef, type Dispatch, type SetStateAction } from 'react'
+import { useFocusMode } from '../../../../components/FocusMode'
 import { TakeQuickNote } from '../../../note/TakeQuickNote'
 import { Button } from '../../../../components/primitives'
 import { type Turn, turnRef } from '../../../tasks/turns'
@@ -31,6 +32,8 @@ export function DescriptionField({
   cancelNextTurn: () => void
   minHeight: number
 }) {
+  const field = useRef<HTMLTextAreaElement>(null)
+  const focus = useFocusMode(field, priorTurns.length > 0 ? `${t('Turn')} ${turnNumber}` : t('Description'))
   return (
     <div className="flex flex-col gap-3">
       {/* A row, not a label: the quick-note and turn controls are
@@ -72,8 +75,12 @@ export function DescriptionField({
             {t('+ next turn')}
           </button>
         ) : null)}
+        {/* After the turn controls, or alone at the row's end. */}
+        <span className={isEdit && (newTurn || srcTurns.some((t) => t.text.trim())) ? '' : 'ml-auto'}>{focus.button}</span>
       </div>
+      {focus.frame(
       <textarea
+        ref={field}
         id="task-desc"
         value={body}
         readOnly={readOnly}
@@ -81,7 +88,8 @@ export function DescriptionField({
         placeholder={loading ? t('Loading description…') : priorTurns.length > 0 ? t('The next step on this task') : t('Context, links, what done means')}
         className="bg-elevated text-primary border border-border-default rounded-input px-10 py-6 text-13 resize-y"
         style={{ minHeight }}
-      />
+      />,
+      )}
       {isEdit && taskId && priorTurns.length > 0 && (
         <span className="text-10 font-mono text-tertiary">
           {t('copies as')} {turnRef(String(taskId), turnNumber)}

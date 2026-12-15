@@ -74,7 +74,7 @@ function stubBoardFetch(
     if (url.startsWith('/api/settings')) return Response.json({ groups: [] })
     if (url.startsWith('/api/tasks/lanes?')) return Response.json({ lanes: ['UI'] })
     if (url.startsWith('/api/tasks?')) return Response.json({ tasks: initialTasks })
-    // The task window's Review and Task history tabs read the task's thread.
+    // The task window's Review and Task Thread tabs read the task's thread.
     const thread = /^\/api\/tasks\/([^/?]+)\/thread/.exec(url)
     if (thread) {
       const task = initialTasks.find((row) => row.id === decodeURIComponent(thread[1]!))
@@ -767,7 +767,7 @@ describe('TasksKanban 4D component integration', () => {
     expect(dividers().map((el) => el.textContent)).toEqual(['Critical1', 'May need attention1', 'Internal3'])
   })
 
-  it('opens the task window on Review or Task history from the layer dot, and on Task card from the card', async () => {
+  it('opens the task window on Review or Task Thread from the layer dot, and on Task card from the card', async () => {
     renderBoard([
       {
         id: 'tk_waits', project: 'harbor', title: 'Waits on the operator', status: 'todo', origin: 'human',
@@ -801,7 +801,7 @@ describe('TasksKanban 4D component integration', () => {
         agent_state: makeAgentState({ agent_status: 'doing', agent_substage: 'working' }),
       },
     ])
-    fireEvent.click(await screen.findByRole('button', { name: 'Open the task history: Being built' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Open the Task Thread: Being built' }))
     expect(requests()).toEqual(['tk_waits:review', 'tk_runs:history'])
     expect(await openTab('tk_runs')).toBe('history')
 

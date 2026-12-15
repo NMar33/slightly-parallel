@@ -29,6 +29,10 @@ ALLOWED = {
     # supports dir_fd, which Windows does not; there the folder is written
     # by path through the patient replace.
     ("backend/backend/terminal_diagnostics.py", "_write_at"),
+    # The server's log cutting its full file, on the path of a line being
+    # written: it never waits. A refused cut is not an error: the file stays
+    # whole and the next line tries again (test_logbook).
+    ("backend/backend/logbook.py", "_cut"),
 }
 
 

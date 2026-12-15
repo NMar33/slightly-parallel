@@ -56,9 +56,10 @@ test('Handovers is a third Aqua space: the Control Center grid, a task window ov
   await expect(opened).toBeVisible()
   await expect(opened).toHaveAttribute('data-tab', 'review')
   await expect(opened.getByRole('heading', { name: 'Desktop handover' })).toBeVisible()
-  const tabs = opened.getByRole('radiogroup', { name: 'Task view' })
+  // The tabs stand in the window's top bar, beside its ×.
+  const tabs = page.locator('[data-overlay]').getByRole('radiogroup', { name: 'Task view' })
   await expect(tabs.getByRole('radio', { name: 'Review' })).toBeChecked()
-  await tabs.getByRole('radio', { name: /^Task history/ }).click()
+  await tabs.getByRole('radio', { name: /^Task Thread/ }).click()
   await expect(opened).toHaveAttribute('data-tab', 'history')
   await page.locator('[data-overlay]').getByRole('button', { name: 'Close', exact: true }).click()
   await expect(opened).toHaveCount(0)

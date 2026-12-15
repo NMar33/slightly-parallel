@@ -1155,7 +1155,7 @@ def tasks_thread(
     task_id: str,
     store: ViewStore = Depends(get_read_store),
 ) -> dict[str, Any]:
-    """Task history entries, clean batch note slices (nt_batch#tk_i), item comments, and active card."""
+    """Task Thread entries, clean batch note slices (nt_batch#tk_i), item comments, and active card."""
     return taskreview.get_task_thread(store, task_id)
 
 

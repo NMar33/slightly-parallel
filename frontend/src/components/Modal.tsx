@@ -50,6 +50,11 @@ export function Modal({
   const ref = useRef<HTMLDivElement>(null)
   useModalA11y(ref, onClose)
   const isWindow = tone === 'window'
+  // From the top the box starts 48 px down: its height is what is left under that and above the scrim's
+  // bottom padding, so its last row stays on the page in a short window. (Written out: Tailwind reads the names.)
+  const tall = top
+    ? (isWindow ? 'max-h-[min(92vh,calc(100vh-64px))]' : 'max-h-[min(90vh,calc(100vh-72px))]')
+    : (isWindow ? 'max-h-[92vh]' : 'max-h-[90vh]')
   const stop = (e: { stopPropagation: () => void }) => e.stopPropagation()
   // A text selection that starts in the dialog and ends on the backdrop
   // sends the click to the backdrop: it closed the window and lost the edit.
@@ -66,7 +71,7 @@ export function Modal({
     >
       <div ref={ref} role="dialog" aria-modal="true"
         aria-label={labelledBy ? undefined : label} aria-labelledby={labelledBy}
-        className={`${width} max-w-[94vw] ${isWindow ? 'max-h-[92vh]' : 'max-h-[90vh]'} overflow-y-auto rounded-card border bg-surface ${isWindow ? 'border-border-strong shadow-2xl' : 'border-border-default shadow-lg'} ${padding} ${className}`}
+        className={`${width} max-w-[94vw] ${tall} overflow-y-auto rounded-card border bg-surface ${isWindow ? 'border-border-strong shadow-2xl' : 'border-border-default shadow-lg'} ${padding} ${className}`}
         style={maxWidth !== undefined ? { maxWidth } : undefined}
         onClick={isWindow ? stop : undefined}>
         {children}
