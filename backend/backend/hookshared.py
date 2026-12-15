@@ -905,6 +905,59 @@ def replace_file(src: Any, dst: Any, *, before_replace: Callable[[], None] | Non
             time.sleep(WINDOWS_REPLACE_RETRY_DELAY_S)
 
 
+def server_log_patterns(log_file: Any) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    """(an archive of the server's log ``log_file``, plain or compressed;
+    a compression left unfinished). An archive is the live file renamed:
+    ``sp-<UTC moment>-<pid>-<n>.log``, then ``….log.gz``."""
+    path = Path(log_file)
+    stem, suffix = re.escape(path.stem), re.escape(path.suffix)
+    name = rf"{stem}-(\d{{8}}T\d{{6}}\.\d{{6}}Z)-\d+-\d+{suffix}"
+    return re.compile(rf"^{name}(\.gz)?$"), re.compile(rf"^{name}\.gz\.tmp$")
+
+
+def server_log_files(log_file: Any) -> list[Path]:
+    """Every file of the server's log, oldest first, for every reader (the
+    health report, the error report, the Monitor page, scripts/perf): the
+    files of the old rotation (``sp.log.3`` … ``sp.log.1``), the archives —
+    the plain one where both it and the compressed one are there: the
+    plain file goes only after the compressed one was checked against it,
+    so it is the whole one — and the live file. Here, and not in logbook,
+    so that the report run by path, without the package, reads the same
+    list."""
+    live = Path(log_file)
+    if not live.parent.is_dir():
+        return []
+    archive, _ = server_log_patterns(live)
+    legacy = re.compile(rf"^{re.escape(live.name)}\.(\d+)$")
+    old: list[tuple[int, Path]] = []
+    cut: dict[str, Path] = {}
+    for entry in live.parent.iterdir():
+        number, found = legacy.match(entry.name), archive.match(entry.name)
+        if number:
+            old.append((int(number.group(1)), entry))
+        elif found:
+            plain = entry.name.removesuffix(".gz")
+            if not found.group(2) or plain not in cut:
+                cut[plain] = entry
+    files = [path for _, path in sorted(old, key=lambda item: -item[0])]
+    files += [cut[name] for name in sorted(cut)]
+    return files + ([live] if live.is_file() else [])
+
+
+def server_log_lines(path: Any) -> Iterator[str]:
+    """The lines of one file of the server's log, compressed or not. A file
+    cut off in the middle gives what it has."""
+    import gzip
+    import zlib
+    target = Path(path)
+    try:
+        with (gzip.open(target, "rb") if target.suffix == ".gz" else open(target, "rb")) as stream:
+            for raw in stream:
+                yield raw.decode("utf-8", "replace").rstrip("\r\n")
+    except (OSError, EOFError, zlib.error):
+        return
+
+
 def try_lock(fh: Any) -> bool:
     """One non-blocking try at an exclusive lock on an open file; True when
     held. ``flock`` on Linux and macOS, the first byte on Windows (a lock may

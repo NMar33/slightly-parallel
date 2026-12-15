@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from .. import app_settings, example, request_profile, termlib, ultralog
+from .. import app_settings, example, logbook, request_profile, termlib, ultralog
 from ..db import ViewStore
 from .deps import get_store, operator_only
 from .terminal import enabled as terminal_on
@@ -69,6 +69,8 @@ def update_settings(
     # builds it or removes it (both do nothing when it already is so).
     if request_profile.KEY in updates:
         request.app.state.profile_requests = bool(values[request_profile.KEY])
+    # After every save, from the file itself: a save is also how limits that could not be read become known.
+    logbook.configure_retention(app_settings.server_log_limits(store.data_root))
     if ultralog.KEY in updates:
         ultralog.configure(bool(values[ultralog.KEY]), data_root=store.data_root)
     if example.SETTING in updates:

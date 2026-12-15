@@ -1,10 +1,12 @@
 """The server's log, kept small and readable: what ran, how long, what broke.
 
 Two homes for the same lines. A ring of the last few thousand records in
-memory, which the health page reads and sums up; and a rotating file of a
-few megabytes beside the server, for after a restart. Neither can fill a
-disk: the ring is a fixed length and the file rotates. Stdout keeps only
-warnings and errors, so the supervisor's own log stays short.
+memory, which the health page reads and sums up; and a file beside the
+server, for after a restart. The ring is a fixed length. The file is cut
+at a few megabytes: the full one is renamed into an archive and
+compressed, and archives are kept — all of them, of any size and age,
+unless Settings › Storage sets a limit. Stdout keeps only warnings and errors, so
+the supervisor's own log stays short.
 
 What a line holds: the time, the level, the logger, the message, and for
 a request its method, path, status and milliseconds. Never the content of
@@ -17,23 +19,44 @@ person who wrote the server would.
 
 from __future__ import annotations
 
+import gzip
 import logging
 import os
 import re
 import sys
 import threading
 import time
+import zlib
 from collections import Counter, deque
-from logging.handlers import RotatingFileHandler
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .hookshared import AGENT_PATH_ID_PATTERN
+from .hookshared import AGENT_PATH_ID_PATTERN, lock_file, lock_path, replace_file, server_log_files, server_log_patterns
+
+try:
+    import fcntl
+except ImportError:   # Windows
+    fcntl = None  # type: ignore[assignment]
 
 RING_SIZE = 4000
 DEFAULT_TAIL_ENTRIES = 300
+#: The live file is cut into an archive once it reaches this size.
 FILE_BYTES = 5 * 1024 * 1024
-FILE_KEEP = 3
+#: Archives are kept without a limit of age or of size until the operator sets one in
+#: Settings: 0 is no limit, and nothing is ever removed by a default. A size limit counts the
+#: compressed archives; the newest one stays whatever the limit.
+DEFAULT_ARCHIVE_DAYS = 0
+DEFAULT_ARCHIVE_MAX_MB = 0
+ARCHIVE_GZIP_LEVEL = 6
+#: How often an idle process looks whether its file was cut by another, and
+#: whether a cut file can be compressed by now.
+ARCHIVE_TICK_S = 30.0
+_REOPEN_TRIES = 8
+_COPY_BYTES = 1024 * 1024
+_DAY_S = 86_400
 # A request over this is named slow in the log; the rebuild has its own bar.
 SLOW_REQUEST_MS = 300
 SLOW_REBUILD_MS = 2000
@@ -147,6 +170,558 @@ def protect_uvicorn_logs() -> None:
 
 RING = RingHandler()
 LOG_FILE: Path | None = None
+
+
+# ---------------------------------------------------------------------------
+# The file: one write a line, no lock on the way; cut, compressed, kept
+# ---------------------------------------------------------------------------
+#
+# Several servers write one sp.log (two installations side by side, a restart
+# that overlaps the old process). What holds, and how:
+#
+# - A line is one append of the whole line to a file opened for appending
+#   only. The system puts each such write at the end, whole; nobody waits for
+#   anybody, so a stopped or slow neighbour cannot stop the log.
+# - Before a write a process checks that the file it holds is still sp.log
+#   (the file's number), and reopens if another process cut it. The check
+#   and the write are two steps: a line can still land in the file that was
+#   just renamed. It stays there, because of the next point.
+# - A cut file is compressed only by one who holds it alone: every writer
+#   keeps a shared hold on the file it writes (flock; on Windows the open
+#   handle is the hold), and compressing needs the exclusive one, without
+#   waiting. Not given — try again on the next tick.
+# - Cutting, compressing and pruning run under one maintenance lock, thread
+#   and process, taken without waiting and on a descriptor of its own each
+#   time: there is no shared descriptor through which one caller could drop
+#   another's lock.
+# - Every step is a rename or an append. A process killed at any point
+#   leaves at most a ``.tmp`` beside the files; the next maintenance pass
+#   removes it and finishes the job.
+#
+# Not promised: a power cut (no fsync a line), a full disk, a network disk,
+# the exact order of lines of different processes. And one case with
+# several writers: when on every one of the tries to open the live file
+# (``_REOPEN_TRIES``) another process cuts it, compresses it and removes
+# it between this process's opening and holding it, the line is not
+# written to the file. It is not dropped silently: it goes to stderr and
+# is counted (``log_lines_dropped`` on the Monitor's summary), and the next
+# line is tried anew. (The same run of cuts met after a line was written,
+# when this process cuts the file itself, loses nothing: it is counted
+# apart, ``log_cut_failures``.) A file cut that often is a file a megabyte-sized
+# line limit never gives; a test's limit of a few bytes does.
+
+
+def _stage(name: str) -> None:
+    """A named point between two steps. Nothing here; tests stop a process at one."""
+
+
+_archive_seq = 0
+
+
+def _archive_path(log_file: Path) -> Path:
+    """A new name for the file being cut: the moment, this process, a counter."""
+    global _archive_seq
+    _archive_seq += 1
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
+    return log_file.with_name(f"{log_file.stem}-{stamp}-{os.getpid()}-{_archive_seq}{log_file.suffix}")
+
+
+def _number(found: os.stat_result) -> tuple[int, int]:
+    """What tells one file from another: the device and the file's number.
+    On Windows the number alone — ``stat`` and ``fstat`` spell the volume apart there."""
+    return (0 if os.name == "nt" else found.st_dev, found.st_ino)
+
+
+def _open_append(path: Path) -> int:
+    """A descriptor that can only append to ``path``: every write goes to
+    the end of the file as one piece, whoever else writes."""
+    if os.name == "nt":   # pragma: no cover — Windows
+        return _windows_open(path, append=True)
+    return os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o644)
+
+
+def _windows_open(path: Path, *, append: bool) -> int:   # pragma: no cover — Windows
+    """Windows: for appending, a handle with the append right alone (the
+    system then appends each write atomically) that lets others read,
+    write, rename and delete the file — as an open file allows on POSIX.
+    For compressing, a handle nobody shares: it is given only while no
+    other process has the file open."""
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+    kernel32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                                     wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    file_append_data, file_read_attributes, synchronize, generic_read = 0x0004, 0x0080, 0x00100000, 0x80000000
+    share_all, open_existing, open_always, normal = 0x1 | 0x2 | 0x4, 3, 4, 0x80
+    if append:
+        handle = kernel32.CreateFileW(str(path), file_append_data | file_read_attributes | synchronize, share_all,
+                                      None, open_always, normal, None)
+    else:
+        handle = kernel32.CreateFileW(str(path), generic_read, 0, None, open_existing, normal, None)
+    if handle in (None, wintypes.HANDLE(-1).value):
+        raise ctypes.WinError(ctypes.get_last_error())  # type: ignore[attr-defined]
+    flags = (os.O_APPEND if append else os.O_RDONLY) | getattr(os, "O_BINARY", 0)
+    return msvcrt.open_osfhandle(handle, flags)  # type: ignore[attr-defined]
+
+
+def _hold_shared(fd: int) -> bool:
+    """A writer's hold on the file it writes. False when the file is being
+    compressed right now: it is an archive already, reopen the live one."""
+    if fcntl is None:   # pragma: no cover — Windows: the open handle is the hold
+        return True
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _still_named(fd: int) -> os.stat_result | None:
+    """The file behind a held ``fd``, unless it was compressed and removed
+    before the hold: such a file has no name left, and lines written to it
+    would be nobody's. (Windows: a file with an open handle is never
+    compressed, so there the question does not arise.)"""
+    try:
+        found = os.fstat(fd)
+    except OSError:
+        return None
+    return None if os.name != "nt" and found.st_nlink == 0 else found
+
+
+@contextmanager
+def _held_alone(path: Path) -> Iterator[int | None]:
+    """A descriptor to read ``path`` through, while no writer holds the
+    file; None when one does (or the file is gone). Never waits."""
+    try:
+        fd = _windows_open(path, append=False) if os.name == "nt" else os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        yield None
+        return
+    try:
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                yield None
+                return
+        yield fd
+    finally:
+        os.close(fd)
+
+
+_maintenance_thread_lock = threading.Lock()
+
+
+@contextmanager
+def _maintenance(log_file: Path) -> Iterator[bool]:
+    """The one lock for cutting, compressing and pruning: this process's
+    threads, then the processes. Taken without waiting — False means
+    somebody is at it, come back later — and through a descriptor opened
+    for this call alone."""
+    if not _maintenance_thread_lock.acquire(blocking=False):
+        yield False
+        return
+    try:
+        with ExitStack() as stack:
+            try:   # only taking the lock may fail quietly: what the caller's work raises is the caller's
+                _, held = stack.enter_context(lock_file(lock_path(log_file), timeout_s=0.0))
+            except OSError:
+                held = False
+            yield held
+    finally:
+        _maintenance_thread_lock.release()
+
+
+class FileKeptChanging(OSError):
+    """The live file was cut under every try to open and hold it."""
+
+
+class ArchivingFileHandler(logging.Handler):
+    """The log file: a line is one append; a full file is cut into an archive."""
+
+    def __init__(self, path: Path | str, *, max_bytes: int = FILE_BYTES) -> None:
+        super().__init__()
+        self.path = Path(path)
+        self.max_bytes = max_bytes
+        # No limit until the settings are read (set_retention): the handler exists from the
+        # import of the server, before anybody knows what the operator chose, and a default
+        # that deletes must not act in that gap. Compression needs no setting and goes on.
+        self.max_days, self.max_mb, self.limits_known = 0, 0, False
+        self._fd: int | None = None
+        self._file: tuple[int, int] | None = None   # the open file's number
+        self._wake = threading.Event()
+        self._stopped = False
+        self._keeper: threading.Thread | None = None
+        self.dropped = 0        # lines that went to stderr instead of the file
+        self.cut_failures = 0   # times cutting the full file failed after a line was written
+        try:
+            self._reopen()
+        except FileKeptChanging:
+            pass   # the first line opens it; a folder that cannot be written still raises
+
+    # -- writing ------------------------------------------------------------
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            line = self.format(record) + "\n"
+        except Exception:  # noqa: BLE001 — logging must not raise into the caller
+            self.handleError(record)
+            return
+        try:
+            self._append(line.encode("utf-8", "replace"))
+        except Exception as exc:  # noqa: BLE001 — as above; the line is not lost without a word
+            self._drop(line, exc)
+
+    def _cut_failed(self, why: BaseException) -> None:
+        """Cutting the file, or opening the new one, failed after a line
+        was written: counted apart from the lines not taken, and said on
+        stderr without the line (it is in the file)."""
+        self.cut_failures += 1
+        try:
+            sys.stderr.write(redact(f"sp.log: cutting the full file failed ({type(why).__name__}: {why}); the line is written\n"))
+        except Exception:  # noqa: BLE001 — stderr closed or broken: the count stays
+            pass
+
+    def _drop(self, line: str, why: BaseException) -> None:
+        """A line the file did not take: counted, and written to stderr
+        (masked once more) — by a plain write, not through logging."""
+        self.dropped += 1
+        try:
+            sys.stderr.write(redact(f"sp.log did not take a line ({type(why).__name__}: {why}): {line}"))
+        except Exception:  # noqa: BLE001 — stderr closed or broken: the count stays
+            pass
+
+    def _append(self, data: bytes) -> None:
+        size = self._live_size()
+        _stage("checked")   # the file can be cut between the check and the write: the line stays in the archive
+        assert self._fd is not None
+        done = os.write(self._fd, data)
+        while done < len(data):   # the system took a part (a disk filling up): the rest follows
+            done += os.write(self._fd, data[done:])
+        # The line is in the file from here on: what cutting the full file raises is a
+        # failure of maintenance, never a line that was not taken.
+        if self.max_bytes and size + len(data) >= self.max_bytes:
+            try:
+                self._cut()
+            except Exception as exc:  # noqa: BLE001 — the next line opens the file anew
+                self._cut_failed(exc)
+
+    def _live_size(self) -> int:
+        """The live file's size, after making sure the open file is the live one."""
+        try:
+            now = os.stat(self.path)
+        except OSError:
+            now = None
+        if self._fd is None or now is None or _number(now) != self._file:
+            self._reopen()
+            assert self._fd is not None
+            return os.fstat(self._fd).st_size
+        return now.st_size
+
+    def _reopen(self) -> None:
+        """Open the live file and hold it. A try fails only when another
+        process cut the file between this one's opening and holding it.
+        The last try settles for a file that was cut but still has its
+        name: held, it cannot be compressed, and a line written there
+        stays (the next line looks for the live file again). When even
+        that fails — cut, compressed and removed in the gap, every time —
+        ``FileKeptChanging``. Never waits for anybody."""
+        self._close_fd()
+        for attempt in range(_REOPEN_TRIES):
+            if self._open_held(cut_will_do=attempt == _REOPEN_TRIES - 1):
+                return
+        raise FileKeptChanging(f"cannot open {self.path} for appending: it was cut on each of {_REOPEN_TRIES} tries")
+
+    def _open_held(self, *, cut_will_do: bool) -> bool:
+        fd = _open_append(self.path)
+        _stage("opened")   # opening and holding are two steps: the file can be cut, compressed and removed between them
+        if _hold_shared(fd):
+            found = self._still_live(fd)
+            if found is None and cut_will_do:
+                found = _still_named(fd)
+            if found is not None:
+                self._fd, self._file = fd, _number(found)
+                return True
+        os.close(fd)   # cut, and compressed or being compressed: the path names a new file by now
+        return False
+
+    def _still_live(self, fd: int) -> os.stat_result | None:
+        """The file behind ``fd``, when it is the one the log's path names
+        now. Asked while holding it: from here on nobody compresses it, so
+        a file that passes takes lines that stay. One that was cut before
+        the hold — removed already, or about to be compressed — does not."""
+        try:
+            named = os.stat(self.path)
+        except OSError:
+            return None
+        found = _still_named(fd)
+        return found if found is not None and _number(found) == _number(named) else None
+
+    def _close_fd(self) -> None:
+        fd, self._fd, self._file = self._fd, None, None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    # -- cutting ------------------------------------------------------------
+
+    def _cut(self) -> None:
+        """Rename the full live file into an archive. Skipped when somebody
+        else is at maintenance, or cut it already; the next line tries again."""
+        with _maintenance(self.path) as held:
+            if not held:
+                return
+            try:
+                now = os.stat(self.path)
+            except OSError:
+                return
+            if _number(now) != self._file or now.st_size < self.max_bytes:
+                return
+            # Not the patient replace: a line being written never waits. A cut that
+            # Windows refuses (a reader has the file open without sharing) is tried
+            # again at the next line.
+            try:
+                os.replace(self.path, _archive_path(self.path))
+            except OSError:
+                return
+            _stage("cut")
+        self._reopen()
+        self._wake.set()
+
+    # -- keeping ------------------------------------------------------------
+
+    def start_keeper(self) -> None:
+        """The thread that compresses what was cut and prunes by the limits."""
+        if self._keeper is None:
+            self._keeper = threading.Thread(target=self._keep, name="sp-log-archive", daemon=True)
+            self._keeper.start()
+
+    def _keep(self) -> None:
+        while not self._stopped:
+            try:
+                self.tick()
+            except Exception as exc:  # noqa: BLE001 — the keeper must outlive one bad pass
+                sys.stderr.write(f"sp.log archive pass failed: {exc!r}\n")
+            self._wake.wait(ARCHIVE_TICK_S)
+            self._wake.clear()
+
+    def tick(self) -> dict[str, int]:
+        """One pass: let go of a file another process cut, then compress and prune."""
+        self.acquire()
+        try:
+            if not self._stopped:
+                self._live_size()
+        except OSError:
+            pass
+        finally:
+            self.release()
+        return keep_archives(self.path, max_days=self.max_days, max_mb=self.max_mb)
+
+    def set_retention(self, *, max_days: int, max_mb: int) -> None:
+        self.max_days, self.max_mb, self.limits_known = max(0, int(max_days)), max(0, int(max_mb)), True
+        self._wake.set()
+
+    def forget_retention(self) -> None:
+        """The limits are not known any more (the settings could not be read): remove nothing."""
+        self.max_days, self.max_mb, self.limits_known = 0, 0, False
+
+    def close(self) -> None:
+        self.acquire()
+        try:
+            self._stopped = True
+            self._close_fd()
+        finally:
+            self.release()
+        self._wake.set()
+        super().close()
+
+
+def _compress(fd: int, target: Path) -> None:
+    """Write ``target`` (.gz) from the archive read through ``fd``, by way
+    of a ``.tmp`` and a rename."""
+    temp = target.with_name(target.name + ".tmp")
+    size = 0
+    with open(temp, "wb") as raw:
+        with gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=ARCHIVE_GZIP_LEVEL, mtime=0) as packed:
+            while chunk := os.read(fd, _COPY_BYTES):
+                packed.write(chunk)
+                size += len(chunk)
+        raw.flush()
+        os.fsync(raw.fileno())
+    _stage("compressed")
+    if size != os.fstat(fd).st_size:   # held alone, so nobody can have appended: a guard, not a case
+        temp.unlink(missing_ok=True)
+        return
+    replace_file(temp, target)   # patient on Windows: a scan of the file just written
+    _stage("published")
+
+
+def _same_lines(fd: int, packed: Path) -> bool:
+    """Does the compressed file hold exactly the bytes of the plain one?"""
+    try:
+        with gzip.open(packed, "rb") as stream:
+            while True:
+                mine, theirs = os.read(fd, _COPY_BYTES), stream.read(_COPY_BYTES)
+                if mine != theirs:
+                    return False
+                if not mine:
+                    return True
+    except (OSError, EOFError, zlib.error):
+        return False
+
+
+def keep_archives(log_file: Path | str, *, max_days: int = 0, max_mb: int = 0,
+                  now: float | None = None) -> dict[str, int]:
+    """One maintenance pass over the archives of ``log_file``, under the
+    maintenance lock (nothing is done when it is taken): clear what a killed
+    pass left, compress every cut file no writer holds any more, then prune
+    compressed archives by the operator's limits — the oldest first, none
+    at all while both limits are 0. Answers what it did."""
+    live = Path(log_file)
+    done = {"compressed": 0, "waiting": 0, "pruned": 0, "busy": 0, "differ": 0}
+    with _maintenance(live) as held:
+        if not held:
+            done["busy"] = 1
+            return done
+        archive, unfinished = server_log_patterns(live)
+        try:
+            names = sorted(entry.name for entry in live.parent.iterdir())
+        except OSError:
+            return done
+        for name in names:
+            if unfinished.match(name):   # ours to clear: only a holder of this lock writes one
+                (live.parent / name).unlink(missing_ok=True)
+        for name in names:
+            found = archive.match(name)
+            if not found or found.group(2):
+                continue
+            plain, packed = live.parent / name, live.parent / (name + ".gz")
+            gone = False
+            with _held_alone(plain) as fd:
+                if fd is None:
+                    done["waiting"] += 1   # a writer still holds it: its lines are safe where they are
+                    continue
+                # A pass killed after the .gz was published left both. Either way the plain
+                # file goes only once the compressed one, read back, holds the same bytes;
+                # a pair that differs is left as it is (readers take the plain one).
+                if not packed.exists():
+                    _compress(fd, packed)
+                    os.lseek(fd, 0, os.SEEK_SET)
+                whole = packed.exists() and _same_lines(fd, packed)
+                if not whole:
+                    done["differ"] += 1
+                if whole and os.name != "nt":
+                    plain.unlink(missing_ok=True)   # still held alone: nobody appended in between
+                    gone = True
+            if whole and not gone:   # pragma: no cover — Windows: a file is removed once its handle is closed
+                try:
+                    plain.unlink()
+                except OSError:
+                    continue
+            if whole:
+                _stage("removed")
+                done["compressed"] += 1
+        done["pruned"] = _prune(live, max_days, max_mb, time.time() if now is None else now)
+    return done
+
+
+def _prune(live: Path, max_days: int, max_mb: int, now: float) -> int:
+    """Remove compressed archives past the limits, the oldest first. Called
+    under the maintenance lock. A compressed file whose plain one is still
+    there is not an archive yet — a writer holds the plain one, or the two
+    differ — and is neither removed nor counted. The size limit never takes
+    the newest archive: a limit smaller than one archive still leaves the
+    last of the history. The files of the old rotation (``sp.log.1`` …) are
+    not archives: never removed here and not counted."""
+    if max_days <= 0 and max_mb <= 0:
+        return 0
+    packed = _packed(live)
+    total, removed = sum(size for _, size, _ in packed), 0
+    for at, (when, size, path) in enumerate(packed):
+        too_old = max_days > 0 and now - when > max_days * _DAY_S
+        too_much = max_mb > 0 and total > max_mb * 1024 * 1024 and at < len(packed) - 1
+        if not (too_old or too_much):
+            break
+        try:
+            path.unlink()
+        except OSError:
+            break   # the oldest first, strictly: one that cannot go now is not passed over for a newer one
+        total -= size
+        removed += 1
+    return removed
+
+
+def _packed(live: Path) -> list[tuple[float, int, Path]]:
+    """The compressed archives of ``live`` the limits are about, as (cut at, bytes, file), oldest first."""
+    archive, _ = server_log_patterns(live)
+    packed: list[tuple[float, int, Path]] = []
+    try:
+        entries = list(live.parent.iterdir())
+    except OSError:
+        return packed
+    for entry in entries:
+        found = archive.match(entry.name)
+        if not found or not found.group(2):
+            continue
+        if entry.with_name(entry.name[:-len(found.group(2))]).exists():
+            continue
+        try:
+            when = datetime.strptime(found.group(1), "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=timezone.utc).timestamp()
+            packed.append((when, entry.stat().st_size, entry))
+        except (OSError, ValueError):
+            continue
+    packed.sort()
+    return packed
+
+
+#: Every file of the log, oldest first: the one list all readers use (hookshared has it,
+#: so the report run by path, without the package, reads the same files).
+log_files = server_log_files
+
+_FILE_HANDLER: ArchivingFileHandler | None = None
+
+
+def lines_dropped() -> int:
+    """Lines this process could not write to the log file (they went to stderr)."""
+    return _FILE_HANDLER.dropped if _FILE_HANDLER is not None else 0
+
+
+def cut_failures() -> int:
+    """Times this process failed to cut the full file after writing a line (the line is in the file)."""
+    return _FILE_HANDLER.cut_failures if _FILE_HANDLER is not None else 0
+
+
+def retention() -> tuple[int, int] | None:
+    """(days, megabytes) the archives are kept by now, 0 for no limit; None while
+    the limits are not known (not read yet, or the settings could not be read):
+    nothing is removed then."""
+    if _FILE_HANDLER is None or not _FILE_HANDLER.limits_known:
+        return None
+    return _FILE_HANDLER.max_days, _FILE_HANDLER.max_mb
+
+
+def archives_counted(log_file: Path | str) -> tuple[int, int]:
+    """(how many, bytes) of the archives the size limit counts: the compressed ones, by the
+    list the pruning itself walks. Not the files cut and not yet compressed, not the old rotation's."""
+    packed = _packed(Path(log_file))
+    return len(packed), sum(size for _, size, _ in packed)
+
+
+def configure_retention(limits: tuple[int, int] | None) -> None:
+    """The limits for the archives, as ``app_settings.server_log_limits`` knows
+    them — the only caller's source. (days, megabytes), 0 for none; ``None``
+    when they are not positively known: then nothing is removed."""
+    if _FILE_HANDLER is None:
+        return
+    if limits is None:
+        _FILE_HANDLER.forget_retention()
+    else:
+        _FILE_HANDLER.set_retention(max_days=limits[0], max_mb=limits[1])
 
 #: The memory line goes to the log this often, and warns past these.
 MEMORY_EVERY_S = 300
@@ -279,9 +854,9 @@ def log_dir() -> Path:
 
 
 def install(*, file: bool = True) -> None:
-    """Wire the root logger once: the ring, the rotating file, warnings to
+    """Wire the root logger once: the ring, the archiving file, warnings to
     stdout. On repeat, also protect any handlers Uvicorn has set up since."""
-    global LOG_FILE
+    global LOG_FILE, _FILE_HANDLER
     protect_uvicorn_logs()
     root = logging.getLogger()
     if any(getattr(h, "_sp_logbook", False) for h in root.handlers):
@@ -301,13 +876,13 @@ def install(*, file: bool = True) -> None:
             d = log_dir()
             d.mkdir(parents=True, exist_ok=True)
             LOG_FILE = d / "sp.log"
-            fh = RotatingFileHandler(
-                LOG_FILE, maxBytes=FILE_BYTES, backupCount=FILE_KEEP, encoding="utf-8",
-            )
+            fh = ArchivingFileHandler(LOG_FILE)
             fh.setFormatter(JsonFormatter())
             fh.setLevel(logging.INFO)
             fh._sp_logbook = True  # type: ignore[attr-defined]
             root.addHandler(fh)
+            fh.start_keeper()
+            _FILE_HANDLER = fh
         except OSError as exc:
             LOG_FILE = None
             root.warning("log file not writable (%s) — logging to memory and stdout", exc)

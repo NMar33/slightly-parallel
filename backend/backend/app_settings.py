@@ -13,14 +13,16 @@ point of use). The page needs no change.
 
 from __future__ import annotations
 
+import os
+import time
 import logging
 import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from . import msgledger, pingstate
-from .file_safety import edit_json, safe_read_json
+from . import logbook, msgledger, pingstate
+from .file_safety import READ_RETRY_DELAY_S, edit_json, safe_read_json
 
 log = logging.getLogger("sp.settings")
 
@@ -28,6 +30,8 @@ MESSAGE_CSV = "storage.message_csv"
 MESSAGE_CSV_MB = "storage.message_csv_limit_mb"
 MESSAGE_DB_MB = "storage.message_db_limit_mb"
 MESSAGE_PROTECTED_DAYS = "storage.message_protected_workdays"
+SERVER_LOG_KEEP_DAYS = "storage.server_log_days"
+SERVER_LOG_MAX_MB = "storage.server_log_max_mb"
 SETTINGS_FILENAME = "settings.json"
 DRAFT_IDLE_DEFAULT_SECONDS = 30
 TERMINAL_SESSION_LIMIT = "terminal.max_sessions"
@@ -140,6 +144,19 @@ SPECS: tuple[SettingSpec, ...] = (
         key="storage.insights_days", label="Keep unpinned Usage insights for",
         description="Combine older unpinned insights into counts. Pinned insights keep their full text and numbers.",
         type="int", default=90, group="Storage", unit="days", minimum=7, maximum=3650,
+    ),
+    # The server's log (logbook.py): every archive is kept, of any size and age, until a limit is set here.
+    SettingSpec(
+        key=SERVER_LOG_KEEP_DAYS, label="Keep archived server logs for",
+        description="Remove compressed sp.log archives older than this many days. Use 0 to keep all history.",
+        type="int", default=logbook.DEFAULT_ARCHIVE_DAYS, group="Storage", unit="days",
+        minimum=0, maximum=3650,
+    ),
+    SettingSpec(
+        key=SERVER_LOG_MAX_MB, label="Server log archive limit",
+        description="Remove the oldest compressed sp.log archives above this total size; the newest one always stays. Use 0 to keep all history.",
+        type="int", default=logbook.DEFAULT_ARCHIVE_MAX_MB, group="Storage", unit="MB",
+        minimum=0, maximum=102400,
     ),
     # ------------------------------------------------------------- agent ---
     SettingSpec(
@@ -879,6 +896,59 @@ def load(data_root: Path) -> dict[str, Any]:
         log.warning("settings.json unreadable (%s) — using defaults", exc)
         return defaults()
     return _merged(stored)
+
+
+def server_log_limits(data_root: Path) -> tuple[int, int] | None:
+    """(days, megabytes) the server log's archives may be removed by, or None
+    when that is not positively known. This is the one way a limit reaches
+    the log (logbook.configure_retention), because a limit deletes: ``load``
+    answers with defaults whenever it cannot read, and a default must never
+    delete what a stored "no limit" keeps.
+
+    Known: the data folder is there and holds no settings file (a new
+    install: the defaults; a folder that is missing or cannot be listed —
+    a drive not mounted — is not a new install), or the
+    file was read and parsed and each of the two keys is either absent (its
+    default) or a valid value. Not known — None, nothing is removed: the file
+    cannot be read, is not JSON, is not an object, its section is not an
+    object, or a stored value is not a valid one."""
+    path = Path(data_root) / SETTINGS_FILENAME
+    keys = (SERVER_LOG_KEEP_DAYS, SERVER_LOG_MAX_MB)
+    try:
+        with os.scandir(data_root):
+            pass
+    except OSError:
+        return None
+    for last in (False, True):
+        try:
+            os.stat(path)
+            break
+        except (FileNotFoundError, NotADirectoryError):
+            if last:   # looked twice: a writer swapping the file in is not "no file"
+                return tuple(_SPEC_BY_KEY[key].default for key in keys)  # type: ignore[return-value]
+            time.sleep(READ_RETRY_DELAY_S)   # the pause every reader gives a writer swapping a file in
+        except OSError:
+            return None
+    try:
+        stored = safe_read_json(path)
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(stored, dict):
+        return None
+    limits = []
+    for key in keys:
+        section, _, name = key.partition(".")
+        entries = stored.get(section, {})
+        if not isinstance(entries, dict):
+            return None
+        if name not in entries:
+            limits.append(_SPEC_BY_KEY[key].default)
+            continue
+        try:
+            limits.append(int(coerce(key, entries[name])))
+        except (ValueError, TypeError, OverflowError):
+            return None
+    return limits[0], limits[1]
 
 
 def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:

@@ -1212,6 +1212,17 @@ more, a normal one its alternatives, a major one also what would undo it.
   Answers: `changed`, `metadata`, `text`.
 - `GET /api/logs?level=&limit=` — the server's log summed up (uptime, data root,
   rebuilds, requests by path with p50 and max, errors) and the last lines;
+  `log_file_bytes` is the live file, `log_archives` and `log_archive_bytes`
+  the files kept beside it (every one, also those not yet compressed and
+  the old rotation's), `log_archive_counted_bytes` the part the size limit
+  counts (the compressed archives), `log_archive_limit_mb` that limit
+  (0: none), `log_archive_limit_is_default` whether it is the default
+  (0, no limit) and `log_archive_limit_known` whether the server knows the limit at
+  all (false when the settings could not be read: no archive is removed
+  then), `log_lines_dropped` the lines this server
+  could not write to the file (they went to its stderr; see monitoring.md),
+  `log_cut_failures` the times cutting the full file failed after a line
+  was written (no line is lost by that);
   `GET /api/logs/text` is the same as plain text, for the health page's copy
   button and for `curl`.
 - `GET /api/logs/ultra?start=&end=&slow_limit=` reads all retained ultra-log

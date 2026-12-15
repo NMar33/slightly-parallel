@@ -21,7 +21,7 @@ from profile_support import REBUILD_TABLES, read_records, segment_paths, verify_
 from terminal_poll import app_settings, server
 
 # isort: split
-from backend.logbook import FILE_KEEP
+from backend.logbook import log_files
 
 
 def telemetry(directory, windows, ready_wall):
@@ -49,17 +49,16 @@ def telemetry(directory, windows, ready_wall):
                             rows[name]["tables"] += int(tables.group(1))
     durations: dict[str, list[float]] = {name: [] for name in windows}
     regular_errors = Counter()
-    for index in range(FILE_KEEP + 1):
-        file = directory.parent / (f"sp.log.{index}" if index else "sp.log")
-        if file.is_file():
-            for row in read_records(file, regular_errors):
-                message, ms = row.get("msg"), row.get("ms")
-                if not (isinstance(message, str) and message.startswith("views rebuilt:")
-                        and isinstance(ms, (int, float)) and not isinstance(ms, bool) and math.isfinite(ms) and ms >= 0):
-                    continue
-                for name, (start, end) in windows.items():
-                    if start <= row["ts"] < end:
-                        durations[name].append(ms)
+    # Every file of the server's log, archives included: the list every reader uses.
+    for file in log_files(directory.parent / "sp.log"):
+        for row in read_records(file, regular_errors):
+            message, ms = row.get("msg"), row.get("ms")
+            if not (isinstance(message, str) and message.startswith("views rebuilt:")
+                    and isinstance(ms, (int, float)) and not isinstance(ms, bool) and math.isfinite(ms) and ms >= 0):
+                continue
+            for name, (start, end) in windows.items():
+                if start <= row["ts"] < end:
+                    durations[name].append(ms)
     published = {}
     for name, values in durations.items():
         latency = summarize(values) if values else {"p50": None, "p95": None, "max": None}
