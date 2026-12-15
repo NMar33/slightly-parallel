@@ -192,6 +192,7 @@ from backend import logbook
 cfg = json.loads(sys.argv[1])
 logbook.ARCHIVE_TICK_S = cfg.get("tick", 0.02)
 hits = {"n": 0}
+cuts = {"n": 0}
 
 
 def stage(name):
@@ -206,8 +207,14 @@ def stage(name):
     time.sleep(3600)                    # as a stopped process: it holds what it held and does nothing
 
 
-if cfg.get("at"):
-    logbook._stage = stage
+def staged(name):
+    if name == "cut":                   # this writer renamed the full file into an archive
+        cuts["n"] += 1
+    if cfg.get("at"):
+        stage(name)
+
+
+logbook._stage = staged
 handler = logbook.ArchivingFileHandler(Path(cfg["path"]), max_bytes=cfg.get("max_bytes", 4096))
 handler.setFormatter(logging.Formatter("%(message)s"))
 if cfg.get("keeper", True):
@@ -234,6 +241,7 @@ for t in threads:
 print("done", flush=True)
 time.sleep(cfg.get("linger", 0.05))
 handler.close()
+print("cuts", cuts["n"], flush=True)
 '''
 
 
@@ -247,6 +255,13 @@ def _end(writer: subprocess.Popen, timeout: float = 120) -> tuple[int, str]:
     """A writer's exit code and what it said on stderr; its pipes are closed."""
     _, said = writer.communicate(timeout=timeout)
     return writer.returncode, said
+
+
+def _end_counting_cuts(writer: subprocess.Popen, timeout: float = 120) -> tuple[int, str, int]:
+    """As _end, and how many times this writer cut the full file (what it says last)."""
+    said_out, said = writer.communicate(timeout=timeout)
+    cuts = [int(line.split()[1]) for line in said_out.splitlines() if line.startswith("cuts ")]
+    return writer.returncode, said, cuts[-1] if cuts else -1
 
 
 def _settle(path: Path) -> dict[str, int]:
@@ -285,13 +300,24 @@ def _nothing_left_behind(path: Path) -> None:
 def test_every_line_of_several_processes_is_in_the_log_once(tmp_path: Path, processes: int):
     path = tmp_path / "sp.log"
     writers = [_writer(path, "abcd"[k], 1500) for k in range(processes)]
-    ended = [_end(w, 120) for w in writers]
-    assert [code for code, _ in ended] == [0] * processes, ended
+    ended = [_end_counting_cuts(w, 120) for w in writers]
+    assert [code for code, _, _ in ended] == [0] * processes, ended
+    # One more writer, alone and with no maintenance thread of its own: nobody is at maintenance,
+    # so every full file it meets is cut — the cuts of this test do not wait on a fast machine.
+    alone = _end_counting_cuts(_writer(path, "z", 200, keeper=False), 120)
+    assert alone[0] == 0 and alone[2] >= 2, alone
+    ended.append(alone)
     _settle(path)
     found = _lines_of(path)
-    assert {who: sorted(numbers) for who, numbers in found.items()} == {f"{'abcd'[k]}.0": list(range(1500)) for k in range(processes)}
+    wrote = {f"{'abcd'[k]}.0": list(range(1500)) for k in range(processes)} | {"z.0": list(range(200))}
+    assert {who: sorted(numbers) for who, numbers in found.items()} == wrote
     assert all(numbers == sorted(numbers) for numbers in found.values())      # one writer's lines keep their order
-    assert len(logbook.log_files(path)) > 3                                   # it was cut, more than once
+    # How often the writers that run together cut the file is a matter of speed: a writer skips
+    # the cut while another is at maintenance, and on a slow machine that is nearly always. What
+    # does not depend on speed: every cut a writer made is an archive that is still there.
+    cuts = [made for _, _, made in ended]
+    assert min(cuts) >= 0, cuts
+    assert len(logbook.log_files(path)) == sum(cuts) + 1, (cuts, [file.name for file in logbook.log_files(path)])
     _nothing_left_behind(path)
 
 

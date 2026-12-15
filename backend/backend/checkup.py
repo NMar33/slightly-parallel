@@ -315,6 +315,26 @@ def mcp(via_mcp: bool, identity: str = "given") -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 
+def codex_tabs(store: ViewStore) -> dict[str, Any]:
+    """Tabs that run Codex and name no chat. Under Codex's shared process
+    (0.170 and later) a chat is linked to its tab by a mark on the screen at
+    its first prompt (tablink): before that, or when the mark was not found,
+    the tab looks nobody's and its chat is not found by its agent. Counted
+    from the list of tabs every page reads; a tab kept by the server itself
+    and not by tmux is not looked at."""
+    from . import termlib
+
+    rows = termlib.listing(store.data_root)
+    nobody = [row["id"] for row in rows
+              if row.get("state") not in ("ended", "asleep") and not row.get("agent_id")
+              and str(row.get("program") or "").replace("\\", "/").split("/")[-1].lstrip("-").lower() == "codex"]
+    if nobody:
+        return finding("tabs:codex_unlinked", "terminal", NOTE,
+                       f"{len(nobody)} Codex tab{'s' * (len(nobody) > 1)} without a chat", ", ".join(sorted(nobody)),
+                       "the chat works and gets its messages; the tab shows no agent and cannot be found by one")
+    return finding("tabs", "terminal", OK, "Every Codex tab names its chat")
+
+
 def run(store: ViewStore, *, cwd: str = "", agent_id: str = "", identity: str = "given", via_mcp: bool = False,
         now: float | None = None) -> dict[str, Any]:
     now = now or time.time()
@@ -341,6 +361,7 @@ def run(store: ViewStore, *, cwd: str = "", agent_id: str = "", identity: str = 
     safe(lambda: disk(store))
     safe(lambda: backup(store, now))
     safe(lambda: server(now))
+    safe(lambda: codex_tabs(store))
     found.sort(key=lambda f: ORDER.get(f["status"], 9))
     # Each finding that is not fine carries its recipe: how to confirm, who
     # acts, the steps, how to verify (checkup_fixes.md).

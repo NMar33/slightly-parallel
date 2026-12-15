@@ -1043,6 +1043,56 @@ def lock_file(path: Any, *, mode: str = "a", timeout_s: float | None = HOOK_LOCK
                 unlock(lock)
 
 
+#: A chat tells its tab who it is (tk_d7f5c7e3): the prompt hook prints one line
+#: with a one-time mark, the tool draws it on the screen of the tab the chat is
+#: in — whichever process ran the hook — and the server finds it there.
+#: Per tool: how the tool frames a line its prompt hook prints for the user, and
+#: the programs that hold a tab's foreground when the tool runs in it. One table:
+#: the hook and the server both read it.
+TAB_MARK_TOOLS: dict[str, tuple[str, tuple[str, ...]]] = {
+    "codex": ("↳ Hook · ", ("codex",)),
+    "claude-code": ("⎿ UserPromptSubmit says: ", ("claude", "node")),
+}
+#: A mark older than this is not accepted: the hook prints a new one on the next turn.
+TAB_MARK_S = 10.0
+#: Marks a chat prints for one start of its program before it stays silent: a
+#: chat that runs outside Slightly Parallel's tabs has no screen to be found on.
+TAB_MARK_TRIES = 3
+_TAB_MARK = re.compile(r"SP · sp:([a-z2-7]{16})(?![a-z0-9])")
+
+
+def tab_mark_new() -> str:
+    """A one-time mark: 80 random bits, in letters a screen does not garble."""
+    return base64.b32encode(os.urandom(10)).decode("ascii").lower()
+
+
+def tab_mark_line(mark: str) -> str:
+    """The line the hook prints; the tool puts its frame before it."""
+    return f"SP · sp:{mark}"
+
+
+def tab_mark_print(mark: str) -> str:
+    """What is kept of a mark in the chat's meta: the mark itself is on the screen only."""
+    return hashlib.sha256(mark.encode("ascii", "replace")).hexdigest()
+
+
+def tab_marks_on(screen: str, tool: str) -> set[str]:
+    """The prints of the marks ``tool``'s hook line shows on a screen: only a
+    mark that stands right after the tool's frame at the start of a line —
+    not one in a reply, a pasted text or a command's output."""
+    frame = TAB_MARK_TOOLS.get(tool, ("",))[0]
+    found: set[str] = set()
+    if not frame:
+        return found
+    for line in screen.splitlines():
+        text = " ".join(line.split())
+        if text.startswith(frame):
+            mark = _TAB_MARK.match(text, len(frame))
+            if mark:
+                found.add(tab_mark_print(mark.group(1)))
+    return found
+
+
 @contextmanager
 def locked(path: Any, timeout_s: float | None = HOOK_LOCK_TIMEOUT_S):
     """Hold the sidecar. Capture may continue on a timeout, or pass None to wait."""

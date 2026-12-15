@@ -83,3 +83,21 @@ API docs at `http://127.0.0.1:8123/docs`, and the in-app **Guide** page for
 what each page is and what an entry holds.
 
 Agents use the MCP tool `write_entry` to record a decision.
+
+## The line Codex shows on a first prompt
+
+Codex 0.170 and later runs every chat under one shared process, so no
+process of a chat is under the terminal tab it was started in. To learn
+which tab a chat is in, its prompt hook prints one short line for you —
+`↳ Hook · SP · sp:…` with a one-time mark — and Slightly Parallel finds
+that mark on the screen of the tab. The line is not sent to the model. It
+appears once, on the first prompt after Codex is started or resumed in a
+tab; a chat that could not be found prints it on at most three prompts and
+then stays silent. A mark is accepted only when it stands in the hook's
+line on the screen of exactly one tab, within ten seconds, and once, and
+only from the run of Codex that drew it: a prompt made in the first
+second after Codex starts is not linked, the next one is. When two chats
+prompt in one tab, the tab is the later prompt's. Until
+then the tab shows no agent, and Checkup counts it ("Codex tabs without a
+chat"). The link lasts as long as that run of Codex. Tabs kept without
+tmux (Windows) are not read yet: there the tab shows no agent.

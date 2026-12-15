@@ -761,12 +761,18 @@ def main() -> int:
     # context; on Stop Claude Code ignores stdout and shows stderr.
     say = sys.stderr if event == "Stop" else sys.stdout
 
+    #: The line with this turn's tab mark (TurnCapture.tab_mark), until it is printed.
+    tab_line: list[str] = []
+
     def tell(text: str) -> None:
         """A notice for the agent on a prompt. Claude Code reads plain stdout;
         Codex reads only JSON, as the prompt's additional context, and drops
         plain text without a word (checked with Codex 0.163)."""
         if args.tool == "codex" and event == "UserPromptSubmit":
-            print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}))
+            said: dict[str, object] = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
+            if tab_line:
+                said["systemMessage"] = tab_line.pop()   # one JSON answer: the notice and the tab's mark together
+            print(json.dumps(said))
         else:
             print(text, file=say)
     if not Path(args.data_root).is_dir():
@@ -784,6 +790,10 @@ def main() -> int:
                 kind, parent, by = helper_signal(args.tool, payload, session_id, args.data_root)
                 rebind_claude = args.tool == "claude-code" and (source == "resume" or cap.meta_path.exists())
                 rebind_codex = args.tool == "codex" and not shared.codex_daemon_above()
+                if args.tool == "codex" and not rebind_codex and not kind:
+                    # Under the shared process no process proves the tab: a link
+                    # by mark is proved again by the first prompt of this start.
+                    cap.tab_mark(new_start=True)
                 if not kind and (rebind_claude or rebind_codex):
                     cap.note_origin(args.tool, session_id, cwd, helper_kind=kind, helper_of=parent,
                                     helper_of_by=by, session_start=True)
@@ -834,6 +844,11 @@ def main() -> int:
             elif args.tool == "codex" and transcript and session_ref:
                 cap.complete_turn("", transcript=transcript, recover_session=session_ref)
             signals = cap.open_turn(prompt, deliver=True, session_ref=session_ref)
+            if args.tool == "codex" and not other_thread and not kind and shared.codex_daemon_above():
+                # After the turn is recorded: the mark's line is this answer's.
+                line = cap.tab_mark()
+                if line:
+                    tab_line.append(line)
             notice = format_signals(signals, args.tool)
             if args.tool == "claude-code" and not signals.get("ping") and not cap.is_helper():
                 # A compaction no SessionStart answered (a folder set up before
@@ -844,6 +859,8 @@ def main() -> int:
                     notice = "\n".join(filter(None, (notice, carried, cap.role_context(session_id))))
             if notice:
                 tell(notice)
+            if tab_line:
+                print(json.dumps({"systemMessage": tab_line.pop()}, ensure_ascii=False))
         elif event == "Stop" or event in _USAGE_ONLY_EVENTS:
             # The payload carries the reply itself; the transcript is not
             # guaranteed to hold the final message at Stop time (the docs say
