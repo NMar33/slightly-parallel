@@ -1,8 +1,13 @@
 /**
  * The one task window of Slightly Parallel: three tabs — Review (what waits
- * for the operator, or the last delivery), Task history (every record of the
+ * for the operator, or the last delivery), Task Thread (every record of the
  * task, with only its own cut of a summary note) and Task card (the task
- * editor itself). It opens over the page as a stack of views: a note opened
+ * editor itself). The tabs stand in the window's top bar, beside the ×, and
+ * do not move with the length of the task's text or of a tab (the window
+ * hangs from the top of the page and grows downward); one line under the bar
+ * says which task this is on every tab, and the task's title and text are
+ * read on Review and Task Thread — on Task card they are the editor's own
+ * fields. It opens over the page as a stack of views: a note opened
  * from a task, a task opened from that note; Escape and "Back" step one view
  * back to where the reading stopped, the scrim and × close the window.
  *
@@ -28,6 +33,7 @@ import { NoteText } from '../notes/render/blocks'
 import { ProjectMark } from '../notes/render/parts'
 import { SurfaceTaskOpener } from '../notes/render/taskOpener'
 import { Confirm } from '../../components/Confirm'
+import { statusLabel } from '../project/kanban/editor/StatusRow'
 import { hasPendingHandover } from '../project/kanban/model'
 import { TaskAddModal, TaskEditorEmbedded } from '../project/kanban/TaskEditor'
 import { AttentionSelect } from './cards'
@@ -249,7 +255,7 @@ function Foot({ card }: { card: ControlCenterCardView }) {
   )
 }
 
-function TaskView({ layer, shown, seed, given, onLayer, onClose }: {
+function TaskView({ layer, shown, seed, given, tabSlot, onLayer, onClose }: {
   layer: Extract<Layer, { kind: 'task' }>
   /** False under a note opened from it: nothing is drawn, the card's editor keeps what was typed. */
   shown: boolean
@@ -257,6 +263,8 @@ function TaskView({ layer, shown, seed, given, onLayer, onClose }: {
   seed?: ControlCenterCardView
   /** The editor's own props, when the window stands in for the task editor's window. */
   given?: EditorProps
+  /** The place for the tabs in the window's top bar. */
+  tabSlot: HTMLElement | null
   onLayer: (layer: Layer) => void
   onClose: () => void
 }) {
@@ -273,7 +281,7 @@ function TaskView({ layer, shown, seed, given, onLayer, onClose }: {
   }, [waits])
   const [metaOpen, setMetaOpen] = useState(false)
   // The editor is drawn when its tab is first opened and then stays, hidden under the other tabs:
-  // an edit that is not saved yet survives a look at Review, at the history or at a note.
+  // an edit that is not saved yet survives a look at Review, at the thread or at a note.
   const [editing, setEditing] = useState(layer.tab === 'card')
   if (layer.tab === 'card' && !editing) setEditing(true)
   const thread = got.data
@@ -282,6 +290,7 @@ function TaskView({ layer, shown, seed, given, onLayer, onClose }: {
   const title = thread?.task_title ?? seed?.task_title ?? given?.existingTask?.title ?? layer.id
   const text = thread?.task_text ?? seed?.task_text ?? given?.existingTask?.description ?? ''
   const project = thread?.project ?? seed?.project ?? given?.existingTask?.project ?? ''
+  const status = thread?.status ?? (given?.existingTask?.id === layer.id ? given.existingTask.status : undefined) ?? seed?.status ?? ''
   const at = layer.siblings.indexOf(layer.id)
   // Something was typed into the card's editor and not saved: the arrows ask before they leave it behind.
   const [typed, setTyped] = useState(false)
@@ -293,13 +302,17 @@ function TaskView({ layer, shown, seed, given, onLayer, onClose }: {
     else onLayer({ ...layer, id: next })
   }
   const meta = [thread?.lane ?? card?.lane, (thread?.priority_queue ?? card?.priority_queue)?.toUpperCase(), shortAgent(card?.owner_agent ?? thread?.agent_state?.owner_agent ?? ''),
-    card?.branch ?? thread?.agent_state?.branch, (card?.sha ?? thread?.agent_state?.sha ?? '').slice(0, 9), thread?.status].filter(Boolean).join(' · ')
+    card?.branch ?? thread?.agent_state?.branch, (card?.sha ?? thread?.agent_state?.sha ?? '').slice(0, 9)].filter(Boolean).join(' · ')
   return (
     <div className="flex flex-col min-w-0" {...(shown ? { 'data-window': layer.id, 'data-tab': layer.tab } : {})}>
-      {shown && <div className="flex flex-col gap-10 px-24 pt-16 pb-12 min-w-0">
+      {shown && tabSlot && createPortal(
+        <Segmented<TaskTab> label={t('Task view')} value={layer.tab} onChange={(tab) => onLayer({ ...layer, tab })} className="cc3-tabs"
+          options={[['review', t('Review')], ['history', thread ? `${t('Task Thread')} · ${thread.entries.length}` : t('Task Thread')], ['card', t('Task card')]]} />, tabSlot)}
+      {shown && <div className="flex flex-col gap-10 px-24 pt-12 pb-12 min-w-0">
         <div className="flex items-center gap-8 flex-wrap text-11 font-mono text-tertiary min-w-0">
           <span className="text-secondary">{layer.id}</span>
           {project && <ProjectMark code={project} />}
+          {status && <span className="text-secondary" data-status={status}>{statusLabel(status)}</span>}
           {card?.packed_in_batch_note_id && <NtChip id={card.packed_in_batch_note_id} />}
           {meta && <button type="button" className="hover:text-primary" aria-expanded={metaOpen} onClick={() => setMetaOpen(!metaOpen)}>{t('Card details')} {metaOpen ? '▾' : '▸'}</button>}
           {metaOpen && <span data-meta>{meta}</span>}
@@ -318,10 +331,9 @@ function TaskView({ layer, shown, seed, given, onLayer, onClose }: {
           <Confirm text={t('The edit of {id} is not saved. Another task opens without it.', { id: layer.id })} action={t('Go without saving')}
             onYes={() => step(leaving, true)} onNo={() => setLeaving(null)} />
         )}
-        <h2 className="m-0 text-20 font-semibold text-primary break-words">{title}</h2>
-        <TaskText text={text} />
-        <Segmented<TaskTab> label={t('Task view')} value={layer.tab} onChange={(tab) => onLayer({ ...layer, tab })} className="cc3-tabs"
-          options={[['review', t('Review')], ['history', thread ? `${t('Task history')} · ${thread.entries.length}` : t('Task history')], ['card', t('Task card')]]} />
+        {/* On its card the title and the text are the editor's own fields. */}
+        {layer.tab !== 'card' && <h2 className="m-0 text-20 font-semibold text-primary break-words">{title}</h2>}
+        {layer.tab !== 'card' && <TaskText text={text} />}
       </div>}
       <div className="px-24 pb-16 min-w-0" data-tabpanel={layer.tab}>
         {shown && layer.tab !== 'card' && got.isPending && !seed && <p className="m-0 text-13 text-tertiary" role="status">{t('Loading the task…')}</p>}
@@ -329,7 +341,9 @@ function TaskView({ layer, shown, seed, given, onLayer, onClose }: {
         {shown && layer.tab === 'review' && (thread || seed) && <Review card={card} thread={thread} />}
         {shown && layer.tab === 'history' && thread && <History thread={thread} />}
         {editing && (
-          <div hidden={!shown || layer.tab !== 'card'} onInput={() => setTyped(true)}>
+          <div hidden={!shown || layer.tab !== 'card'}
+            // A search box inside the card (the milestone list, the projects) looks for something; it edits nothing.
+            onInput={(event) => { if (!(event.target as HTMLElement).closest('input[type="search"]')) setTyped(true) }}>
             <CardTab taskId={layer.id} given={given?.existingTask?.id === layer.id ? given : undefined} onClose={onClose} onKept={() => { setTyped(false); setLeaving(null) }} />
           </div>
         )}
@@ -351,6 +365,7 @@ export function Overlay({ stack, onStack, cardOf, batchOf, given }: {
 }) {
   const desk = useDesk()
   const inside = useRef<HTMLDivElement>(null)
+  const [tabSlot, setTabSlot] = useState<HTMLElement | null>(null)
   const scrolls = useRef(new Map<string, number>())
   const top = stack.at(-1)!
   const below = stack.at(-2)
@@ -385,7 +400,7 @@ export function Overlay({ stack, onStack, cardOf, batchOf, given }: {
   }), [desk, stack])
 
   return (
-    <Modal {...(onCard ? { labelledBy: 'task-modal-title' } : { label: top.id })} tone="window" width="w-[920px]" padding="p-0" className="cc3-window"
+    <Modal {...(onCard ? { labelledBy: 'task-modal-title' } : { label: top.id })} tone="window" width="w-[920px]" padding="p-0" className="cc3-window" top
       onClose={() => go(stack.slice(0, -1))} onBackdrop={() => onStack([])}>
       <DeskProvider value={nested}>
         <SurfaceTaskOpener value={(id) => nested.openTask(id, 'auto')}>
@@ -394,6 +409,8 @@ export function Overlay({ stack, onStack, cardOf, batchOf, given }: {
               {below && (
                 <Button variant="ghost" size="sm" iconLeft={<ArrowLeft size={12} />} data-back onClick={() => go(stack.slice(0, -1))}>{t('Back to {id}', { id: below.id })}</Button>
               )}
+              {/* The tabs of the task in view, drawn here by its TaskView. */}
+              <div ref={setTabSlot} className="cc3-tabslot" hidden={top.kind !== 'task'} />
               <span className="flex-1" />
               <Button variant="ghost" size="sm" className="!px-4" aria-label={t('Close')} title={t('Close')} iconLeft={<X size={14} />} onClick={() => onStack([])} />
             </div>
@@ -401,7 +418,7 @@ export function Overlay({ stack, onStack, cardOf, batchOf, given }: {
             {stack.map((layer, i) => (layer.kind === 'task'
               ? (
                 <div key={keyOf(layer)} hidden={layer !== top}>
-                  <TaskView layer={layer} shown={layer === top} seed={cardOf?.(layer.id)} given={given}
+                  <TaskView layer={layer} shown={layer === top} seed={cardOf?.(layer.id)} given={given} tabSlot={tabSlot}
                     onLayer={(next) => go([...stack.slice(0, i), next, ...stack.slice(i + 1)])} onClose={() => onStack([])} />
                 </div>
               )

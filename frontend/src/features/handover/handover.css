@@ -318,16 +318,27 @@ button.cc3-spine:hover {
   background: var(--bg-surface);
 }
 
-/* The two tabs span the window. */
+/* The task's three tabs stand in the top bar, at one place whatever the task's text. */
+.cc3-tabslot {
+  flex: 0 1 432px;
+  min-width: 0;
+}
+
 .cc3-tabs {
   display: flex;
   width: 100%;
 }
 
+/* One width each: the thread's count arrives late and must not push the row.
+   In a narrow window the three share what the bar has. */
 .cc3-tabs > button {
-  flex: 1;
-  height: 28px;
+  flex: 1 1 0;
+  min-width: 0;
+  height: 26px;
+  padding: 0 8px;
   font-size: 12px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* A note reads like the Notes page: larger text, more air. */

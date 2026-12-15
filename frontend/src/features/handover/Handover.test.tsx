@@ -35,6 +35,8 @@ beforeEach(() => {
     if (path.startsWith('/api/control-center')) return json(board())
     const task = path.match(/^\/api\/tasks\/(tk_[0-9a-f]+)\/thread$/)
     if (task) return json(thread(task[1]!))
+    // Four milestones: past a row of buttons, so the card's milestone field has its list.
+    if (path.startsWith('/api/milestones')) return json({ milestones: ['Catalogue', 'Photos', 'Shopping list', 'Timers'].map((title, i) => ({ id: `ms_000${i}`, title, status: 'planned', tasks: [], project: 'demo-kitchen' })) })
     // The card tab reads the task itself.
     const row = path.match(/^\/api\/tasks\/(tk_[0-9a-f]+)(\?.*)?$/)
     if (row) return json({ metadata: { id: row[1], title: `Задача ${row[1]}`, project: 'demo-kitchen', status: 'review' }, description: 'Короткий текст.' })
@@ -157,7 +159,7 @@ describe('Control Center 3 × 3', () => {
     fireEvent.click(within(win.querySelector<HTMLElement>('[data-section="tk_0000a001"]')!).getByRole('button', { name: 'Details ▸' }))
     expect(win.querySelector('[data-overlay="task:tk_0000a001"]')).toBeTruthy()
     expect(within(win).getByRole('button', { name: 'Back to nt_801aa001' })).toBeTruthy()
-    await waitFor(() => expect(within(win.querySelector<HTMLElement>('.cc3-tabs')!).getAllByRole('radio').map((r) => r.textContent)).toEqual(['Review', 'Task history · 2', 'Task card']))
+    await waitFor(() => expect(within(win.querySelector<HTMLElement>('.cc3-tabs')!).getAllByRole('radio').map((r) => r.textContent)).toEqual(['Review', 'Task Thread · 2', 'Task card']))
     const text = () => win.querySelector<HTMLElement>('[data-window] [data-task-text]')!
     expect(text().dataset.taskText).toBe('cut')
     fireEvent.click(within(text()).getByRole('button', { name: 'Show all' }))
@@ -166,7 +168,7 @@ describe('Control Center 3 × 3', () => {
     expect(win.querySelector('[data-foot="tk_0000a001"]')).toBeTruthy()
     fireEvent.click(within(win).getByRole('button', { name: 'Next task' }))
     expect(win.querySelector('[data-overlay="task:tk_0000a002"]')).toBeTruthy()
-    fireEvent.click(within(win).getByRole('radio', { name: /^Task history/ }))
+    fireEvent.click(within(win).getByRole('radio', { name: /^Task Thread/ }))
     await waitFor(() => expect(win.querySelector('[data-cut="nt_801aa001"]')).toBeTruthy())
     expect(win.querySelectorAll('[data-entry]')).toHaveLength(2)
     fireEvent.keyDown(document, { key: 'Escape' })
@@ -252,7 +254,7 @@ describe('what the server really sends', () => {
     await ready()
     fireEvent.click(within(card('tk_0000a005')).getByRole('button', { name: 'tk_0000a005' }))
     const win = screen.getByRole('dialog')
-    fireEvent.click(within(win).getByRole('radio', { name: /^Task history/ }))
+    fireEvent.click(within(win).getByRole('radio', { name: /^Task Thread/ }))
     const record = await waitFor(() => { const el = win.querySelector<HTMLElement>('[data-entry="te_a1"]'); expect(el).toBeTruthy(); return el! })
     fireEvent.click(within(record).getByRole('button', { name: /^Comment on:/ }))
     fireEvent.change(within(record).getByRole('textbox'), { target: { value: 'какой круг?' } })
@@ -362,7 +364,7 @@ describe('marks and moves that must not reach the wrong thing', () => {
     const win = await screen.findByRole('dialog', { name: /Edit task/i })
     const tab = (name: string | RegExp) => fireEvent.click(within(win.querySelector<HTMLElement>('.cc3-tabs')!).getByRole('radio', { name }))
     fireEvent.change(await within(win).findByLabelText('Title'), { target: { value: 'Каталог в два списка' } })
-    tab(/^Task history/)
+    tab(/^Task Thread/)
     await waitFor(() => expect(win.querySelector('[data-entry="te_a1"]')).toBeTruthy())
     expect(within(win).getByLabelText('Title')).not.toBeVisible()
     tab('Task card')
@@ -378,6 +380,112 @@ describe('marks and moves that must not reach the wrong thing', () => {
     tab('Task card')
     expect(within(win).getByLabelText('Title')).toBeVisible()
     expect(within(win).getByLabelText('Title')).toHaveValue('Каталог в два списка')
+  })
+})
+
+describe('the task window: tabs in its top bar, the task named on every tab, focus mode', () => {
+  const open = async () => {
+    const { default: TaskWindow } = await import('./TaskWindow')
+    const task = { id: 'tk_0000a001', title: 'Каталог', project: 'demo-kitchen', status: 'review', description: 'Короткий текст.' } as never
+    render(<TaskWindow origin="board" projectCode="demo-kitchen" initialStatus="review" existingTask={task} onClose={() => undefined} onSaved={() => undefined} />)
+    const win = await screen.findByRole('dialog', { name: /Edit task/i })
+    const tab = (name: string | RegExp) => fireEvent.click(within(win.querySelector<HTMLElement>('.cc3-tabs')!).getByRole('radio', { name }))
+    return { win, tab }
+  }
+
+  it('has the three tabs in the bar with the ×; the title and the text are read on Review and Task Thread only, the task is named on all three', async () => {
+    const { win, tab } = await open()
+    const bar = win.querySelector<HTMLElement>('.cc3-wintop')!
+    expect(within(bar).getByRole('button', { name: 'Close' })).toBeTruthy()
+    const tabs = within(bar).getByRole('radiogroup', { name: 'Task view' })
+    expect(within(tabs).getAllByRole('radio').map((r) => r.textContent?.replace(/ · \d+$/, ''))).toEqual(['Review', 'Task Thread', 'Task card'])
+    const named = () => [...win.querySelector('[data-window]')!.firstElementChild!.firstElementChild!.querySelectorAll('span')].map((x) => x.textContent).join(' ')
+    const head = () => win.querySelector('[data-window] h2.text-20')
+    // Task card: the editor's own fields hold the title and the text.
+    expect(win.querySelector('[data-window]')!.getAttribute('data-tab')).toBe('card')
+    expect(head()).toBeNull()
+    expect(win.querySelector('[data-window] [data-task-text]')).toBeNull()
+    expect(named()).toContain('tk_0000a001')
+    expect(win.querySelector('[data-window] [data-status="review"]')!.textContent).toBe('Review')
+    for (const name of ['Review', /^Task Thread/] as const) {
+      tab(name)
+      await waitFor(() => expect(head()?.textContent).toBe('Каталог рецептов'))
+      expect(win.querySelector('[data-window] [data-task-text]')).toBeTruthy()
+      expect(named()).toContain('tk_0000a001')
+      expect(win.querySelector('[data-window] [data-status]')).toBeTruthy()
+      // The tabs did not leave the bar.
+      expect(within(bar).getByRole('radiogroup', { name: 'Task view' })).toBe(tabs)
+    }
+  })
+
+  it('opens the description over the whole window and puts it back on Escape: the same field, its text and caret, the window and the edit of the title stay', async () => {
+    const { win, tab } = await open()
+    fireEvent.change(await within(win).findByLabelText('Title'), { target: { value: 'Каталог в два списка' } })
+    const field = win.querySelector<HTMLTextAreaElement>('#task-desc')!
+    // The box takes typing once the stored text was read into it.
+    await waitFor(() => expect(field.readOnly).toBe(false))
+    fireEvent.change(field, { target: { value: 'Длинный текст описания' } })
+    field.focus()
+    field.setSelectionRange(7, 7)
+    expect(win.querySelector('[data-focus-mode="on"]')).toBeNull()
+    fireEvent.click(within(win).getByRole('button', { name: 'Focus mode' }))
+    const frame = win.querySelector<HTMLElement>('[data-focus-mode="on"]')!
+    expect(frame.contains(field)).toBe(true)
+    expect(win.querySelector('#task-desc')).toBe(field)
+    expect(field).toHaveValue('Длинный текст описания')
+    expect(document.activeElement).toBe(field)
+    expect([field.selectionStart, field.selectionEnd]).toEqual([7, 7])
+    fireEvent.change(field, { target: { value: 'Длинный текст описания, дописан в фокусе' } })
+    // Tab stays in the mode: the field, its icon, the field again — never the window under it.
+    fireEvent.keyDown(field, { key: 'Tab' })
+    expect(document.activeElement).toBe(within(frame).getByRole('button', { name: 'Leave focus mode (Esc)' }))
+    fireEvent.keyDown(document.activeElement!, { key: 'Tab' })
+    expect(document.activeElement).toBe(field)
+    // Escape leaves the mode only.
+    fireEvent.keyDown(field, { key: 'Escape' })
+    expect(win.querySelector('[data-focus-mode="on"]')).toBeNull()
+    expect(screen.getByRole('dialog')).toBe(win)
+    expect(win.querySelector('#task-desc')).toBe(field)
+    expect(field).toHaveValue('Длинный текст описания, дописан в фокусе')
+    expect(within(win).getByLabelText('Title')).toHaveValue('Каталог в два списка')
+    // The same icon leaves it too, and another tab does not lose what was typed in the mode.
+    fireEvent.click(within(win).getByRole('button', { name: 'Focus mode' }))
+    fireEvent.click(within(win).getByRole('button', { name: 'Leave focus mode (Esc)' }))
+    expect(win.querySelector('[data-focus-mode="on"]')).toBeNull()
+    tab(/^Task Thread/)
+    await waitFor(() => expect(win.querySelector('[data-entry="te_a1"]')).toBeTruthy())
+    tab('Task card')
+    expect(win.querySelector('#task-desc')).toBe(field)
+    expect(field).toHaveValue('Длинный текст описания, дописан в фокусе')
+    expect(within(win).getByLabelText('Title')).toHaveValue('Каталог в два списка')
+  })
+
+  it('has the same mode on a comment in the thread and on the acceptance comment in Review', async () => {
+    const { win, tab } = await open()
+    tab(/^Task Thread/)
+    await waitFor(() => expect(win.querySelector('[data-entry="te_a1"]')).toBeTruthy())
+    const entry = within(win.querySelector<HTMLElement>('[data-entry="te_a1"]')!)
+    fireEvent.click(entry.getByRole('button', { name: /^Comment on: Record of/ }))
+    const note = entry.getByRole('textbox')
+    fireEvent.change(note, { target: { value: 'какой круг?' } })
+    fireEvent.click(entry.getByRole('button', { name: 'Focus mode' }))
+    expect(win.querySelector('[data-focus-mode="on"]')!.contains(note)).toBe(true)
+    fireEvent.keyDown(note, { key: 'Escape' })
+    expect(win.querySelector('[data-focus-mode="on"]')).toBeNull()
+    expect(screen.getByRole('dialog')).toBe(win)
+    expect(entry.getByRole('textbox')).toBe(note)
+    expect(note).toHaveValue('какой круг?')
+    tab('Review')
+    const foot = within(await waitFor(() => win.querySelector<HTMLElement>('[data-foot="tk_0000a001"]')!))
+    fireEvent.click(foot.getByRole('button', { name: 'Comment on: The whole card' }))
+    const word = foot.getByRole('textbox')
+    fireEvent.change(word, { target: { value: 'принимаю, но поправьте подписи' } })
+    fireEvent.click(foot.getByRole('button', { name: 'Focus mode' }))
+    expect(win.querySelector('[data-focus-mode="on"]')!.contains(word)).toBe(true)
+    fireEvent.keyDown(word, { key: 'Escape' })
+    expect(win.querySelector('[data-focus-mode="on"]')).toBeNull()
+    expect(screen.getByRole('dialog')).toBe(win)
+    expect(word).toHaveValue('принимаю, но поправьте подписи')
   })
 })
 
@@ -409,6 +517,26 @@ describe('the window\'s arrows over an edit that is not saved', () => {
     fireEvent.click(within(within(win).getByRole('group', { name: 'Go without saving' })).getByRole('button', { name: 'Go without saving' }))
     expect(shown()).toBe('tk_3b8e1f56')
     expect(title.isConnected).toBe(false)
+  })
+})
+
+describe('a search inside the task card is not an edit of the task', () => {
+  it('lets the arrows go on after a look through the milestone list', async () => {
+    render(<Handover webPage />)
+    await ready()
+    fireEvent.click(screen.getByRole('button', { name: 'Unfold Internal' }))
+    fireEvent.click(within(card('tk_2f6c9d04')).getByRole('button', { name: 'tk_2f6c9d04' }))
+    const win = screen.getByRole('dialog')
+    fireEvent.click(within(win.querySelector<HTMLElement>('.cc3-tabs')!).getByRole('radio', { name: 'Task card' }))
+    fireEvent.click(await within(win).findByRole('button', { name: 'Milestone: none' }))
+    const search = within(win).getByRole('searchbox', { name: 'Find a milestone' })
+    fireEvent.input(search, { target: { value: 'Catalogue' } })
+    expect(within(within(win).getByRole('listbox', { name: 'Milestone' })).getAllByRole('option')).toHaveLength(1)
+    fireEvent.keyDown(search, { key: 'Escape' })
+    expect(within(win).queryByRole('listbox')).toBeNull()
+    fireEvent.click(within(win).getByRole('button', { name: 'Next task' }))
+    expect(within(win).queryByRole('group', { name: 'Go without saving' })).toBeNull()
+    expect(win.querySelector('[data-window]')!.getAttribute('data-window')).toBe('tk_3b8e1f56')
   })
 })
 

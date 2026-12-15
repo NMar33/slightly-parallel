@@ -15,7 +15,7 @@ import { TaskWindowOrigin } from '../../handover/contract'
 import type { TaskRow } from './model'
 
 const Window = lazy(() => import('./TaskEditor').then((m) => ({ default: m.TaskAddModal })))
-/** The three-tab task window (Review, Task history, Task card): every task that exists opens in it. */
+/** The three-tab task window (Review, Task Thread, Task card): every task that exists opens in it. */
 const Hub = lazy(() => import('../../handover/TaskWindow'))
 
 /**

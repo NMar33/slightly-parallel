@@ -9,6 +9,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { useQueryClient } from '@tanstack/react-query'
 import { MessageSquare } from 'lucide-react'
 
+import { useFocusMode } from '../../components/FocusMode'
 import { Button } from '../../components/primitives/Button'
 import { toast } from '../../components/primitives/Toast'
 import { t } from '../../i18n/scope/handover'
@@ -277,6 +278,7 @@ export function useNodeComment(node: Omit<Draft, 'comment'>): { button: ReactNod
   const shown = open || text !== ''
   useEffect(() => { if (open) input.current?.focus() }, [open])
   const title = t('Comment on: {label}', { label: node.target_label })
+  const focus = useFocusMode(input, title)
   const button = (
     <Button variant="ghost" size="sm" className={`shrink-0 !px-4 ${text ? '!text-brand' : ''}`} aria-label={title} title={title}
       aria-expanded={shown} iconLeft={<MessageSquare size={14} />}
@@ -284,15 +286,19 @@ export function useNodeComment(node: Omit<Draft, 'comment'>): { button: ReactNod
   )
   const panel = shown && (
     <div className="flex items-start gap-6 min-w-0" data-comment={node.target_key}>
-      <textarea ref={input} rows={1} value={text} maxLength={2000} aria-label={title} placeholder={t('Write a comment…')}
-        className="cc3-comment resize-y w-full min-w-0 rounded-input border border-border-default bg-base px-8 py-4 text-12 text-primary"
-        onChange={(event) => setDraft({ ...node, comment: event.target.value })}
-        onKeyDown={(event) => {
-          if (event.key !== 'Escape') return
-          event.stopPropagation()
-          if (!text) setOpen(false)
-          event.currentTarget.blur()
-        }} />
+      {focus.frame(
+        <textarea ref={input} rows={1} value={text} maxLength={2000} aria-label={title} placeholder={t('Write a comment…')}
+          className="cc3-comment resize-y w-full min-w-0 rounded-input border border-border-default bg-base px-8 py-4 text-12 text-primary"
+          onChange={(event) => setDraft({ ...node, comment: event.target.value })}
+          onKeyDown={(event) => {
+            // In focus mode Escape only puts the field back.
+            if (focus.keyDown(event) || event.key !== 'Escape') return
+            event.stopPropagation()
+            if (!text) setOpen(false)
+            event.currentTarget.blur()
+          }} />,
+      )}
+      <span className="mt-2">{focus.button}</span>
       {text && <Button variant="danger-text" size="bare" className="mt-4 shrink-0" onClick={() => { setDraft({ ...node, comment: '' }); setOpen(false) }}>{t('clear')}</Button>}
     </div>
   )

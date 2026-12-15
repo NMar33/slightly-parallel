@@ -2801,7 +2801,7 @@ def test_wave2_progress_vs_decision_entries_review_stage_vocab_and_legacy_synthe
         csvio.append_row(root / taskreview.TASK_AGENT_STATE_CSV, TASK_AGENT_STATE_COLUMNS, old_state_row)
         store.rebuild_tasks()
 
-        # 2. Task with ONLY progress entries stays in Task history and NEVER projects onto Control Center.
+        # 2. Task with ONLY progress entries stays in Task Thread and NEVER projects onto Control Center.
         tk_prog = make_task(client, "Background indexing job", project="ALPHA", status="doing")
         r_prog = client.post(
             f"/api/tasks/{tk_prog}/entries",
@@ -2954,7 +2954,7 @@ def test_wave2_single_card_merges_q1_and_q2_while_supersedes_replaces_v1_with_v2
         assert [c["question_id"] for c in merged_card["choices"]] == ["q_state", "q_pkce"]
         assert len(merged_card["leftovers"]) == 1
 
-        # Now supersede Q1 -> v2: v1 gets status='superseded' & superseded_by_entry_id=v2 in Task history;
+        # Now supersede Q1 -> v2: v1 gets status='superseded' & superseded_by_entry_id=v2 in Task Thread;
         # Control Center shows v2 + Q2 (no duplicate v1)!
         r_q1_v2 = client.post(
             f"/api/tasks/{tk_merge}/entries",

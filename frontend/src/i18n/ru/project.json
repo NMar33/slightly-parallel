@@ -1083,7 +1083,7 @@
   "− compact to accept": "− свернуть готовые к приёмке",
   "To accept · {n}": "На приёмку · {n}",
   "Open the review": "Открыть ревью",
-  "Open the task history": "Открыть историю задачи",
+  "Open the Task Thread": "Открыть тред задачи",
   "Control Center →": "Control Center →",
   "Board layer": "Слой доски",
   "Task origin": "Источник задач",
@@ -1095,5 +1095,8 @@
   "Reason": "Причина",
   "Next step": "Следующий шаг",
   "My board": "My board",
-  "priority P1→P3": "приоритет P1→P3"
+  "priority P1→P3": "приоритет P1→P3",
+  "Find a milestone": "Найти веху",
+  "Reached · {n}": "Достигнутые · {n}",
+  "No milestone by that name": "Вех с таким названием нет"
 }

@@ -283,7 +283,7 @@ export function useControlCenter() {
   })
 }
 
-/** Read when Review or Task history is in view; the task's card alone does not ask for it. */
+/** Read when Review or Task Thread is in view; the task's card alone does not ask for it. */
 export function useTaskThread(taskId: string, enabled = true) {
   return useQuery({
     queryKey: threadKey(taskId),

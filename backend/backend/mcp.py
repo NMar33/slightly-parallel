@@ -997,7 +997,7 @@ class Translator:
              "description": (
                  "Append a `progress` (`progress`, `handoff`, `critic_round`, `context`) or `decision` "
                  "(`question`, `proposal`, `blocker`, `delivery`) entry to a task's thread. `progress` entries stay "
-                 "in Task history only; `decision` entries project onto Control Center 3x3 as a single merged card "
+                 "in Task Thread only; `decision` entries project onto Control Center 3x3 as a single merged card "
                  "per task (`supersedes_entry_id` replaces an earlier open entry). When `choices` is non-empty, "
                  "`headline` is optional."),
              "inputSchema": {
