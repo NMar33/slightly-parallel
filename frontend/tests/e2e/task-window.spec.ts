@@ -231,3 +231,58 @@ test('in a 360 px window a row of milestones that does not fit is the field with
   await page.setViewportSize({ width: 1000, height: 800 })
   await expect(row.getByRole('radio', { name: 'Weigh the f C' })).toHaveAttribute('aria-checked', 'true')
 })
+
+test('the window of a new task hangs from the top of the page, where the window of an existing one does', async ({ page, request }) => {
+  await page.setViewportSize({ width: 1400, height: 800 })
+  const title = `A demo task to compare windows ${randomUUID()}`
+  await request.get('/api/health', { headers: { 'Sec-Fetch-Site': 'same-origin' } })
+  const created = await request.post('/api/tasks', { data: { project: PROJECT, title, status: 'todo', actor: 'operator' } })
+  expect(created.ok(), await created.text()).toBeTruthy()
+  await page.goto(`/project/${PROJECT}#tasks`)
+  await page.getByRole('button', { name: `Edit task: ${title}`, exact: true }).click()
+  const existing = await box(page.getByRole('dialog'))
+  await page.getByRole('dialog').getByRole('button', { name: 'Close', exact: true }).click()
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.getByRole('button', { name: 'Add task to To do', exact: true }).click()
+  const fresh = page.getByRole('dialog', { name: 'New task' })
+  await expect(fresh).toBeVisible()
+  expect((await box(fresh)).y).toBe(existing.y)
+  // Its description has focus mode too, over this window; Escape leaves the mode, not the window.
+  await fresh.getByRole('button', { name: 'Focus mode', exact: true }).click()
+  await expect(fresh.locator('[data-focus-mode="on"]')).toHaveCount(1)
+  await page.keyboard.press('Escape')
+  await expect(fresh.locator('[data-focus-mode="on"]')).toHaveCount(0)
+  await expect(fresh).toBeVisible()
+})
+
+test('a window hung from the top ends on the page at every height, its last row whole', async ({ page, request }) => {
+  // Four windows open and close at five heights.
+  test.setTimeout(120_000)
+  await page.setViewportSize({ width: 1000, height: 800 })
+  const title = `A demo task for a short window ${randomUUID()}`
+  await request.get('/api/health', { headers: { 'Sec-Fetch-Site': 'same-origin' } })
+  const created = await request.post('/api/tasks', { data: { project: PROJECT, title, status: 'todo', actor: 'operator' } })
+  expect(created.ok(), await created.text()).toBeTruthy()
+  await page.goto(`/project/${PROJECT}#tasks`)
+  // The frame's rule (Modal's `top`), on its two task windows: 240 px is the least height of the terminal
+  // window, 500 a small pane, 720 and 800 are where the rule stops biting, 1000 is past it.
+  for (const height of [240, 500, 720, 800, 1000]) {
+    for (const which of ['existing', 'new'] as const) {
+      await page.setViewportSize({ width: 1000, height: 800 })
+      if (which === 'existing') await page.getByRole('button', { name: `Edit task: ${title}`, exact: true }).click()
+      else await page.getByRole('button', { name: 'Add task to To do', exact: true }).click()
+      const dialog = page.getByRole('dialog')
+      await expect(dialog.getByLabel('Title')).toBeVisible()
+      await page.setViewportSize({ width: 700, height })
+      const frame = await box(dialog)
+      expect(frame.y, `${which} at ${height}px hangs from the top`).toBe(48)
+      expect(frame.y + frame.height, `${which} at ${height}px ends on the page`).toBeLessThanOrEqual(height)
+      // Scrolled to its end, the last button of the window is whole on the page.
+      await dialog.evaluate((el) => { el.scrollTop = el.scrollHeight })
+      const last = await box(dialog.getByRole('button').last())
+      expect(last.y + last.height, `${which} at ${height}px: the last button is whole`).toBeLessThanOrEqual(height)
+      await page.keyboard.press('Escape')
+      await expect(page.getByRole('dialog')).toHaveCount(0)
+    }
+  }
+})

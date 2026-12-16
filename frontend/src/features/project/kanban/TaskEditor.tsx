@@ -501,7 +501,8 @@ export function TaskAddModal({
 
   const Frame = embedded ? EmbeddedFrame : Modal
   return (
-    <Frame tone="window" labelledBy="task-modal-title" onClose={close}
+    // From the top of the page, as the window of an existing task (handover/TaskWindow) hangs.
+    <Frame tone="window" labelledBy="task-modal-title" onClose={close} top
       width="w-full" maxWidth={MODAL_WIDTH_PX[prefs.width]} padding="p-14" className="flex flex-col gap-10">
         <EditorHeader isEdit={isEdit} existingTask={existingTask} onRelease={onRelease}
           thinkAt={thinkAt} onThinkOff={() => void thinkOff()}

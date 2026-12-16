@@ -11,6 +11,10 @@ import { cellCards, cellItems, excerptOf, TEXT_CUT, TEXT_WHOLE, type ControlCent
 import Handover from './Handover'
 import { snapshot, thread } from './testing/fixtures'
 
+// These tests walk a page through many steps; alone each takes a second or two, and a full run on a busy
+// machine is three times slower. Their limit is for a test that hangs, not for a slow machine.
+vi.setConfig({ testTimeout: 20_000 })
+
 type Sent = { path: string; body: Record<string, unknown> }
 let sent: Sent[] = []
 let answer: (path: string, body: Record<string, unknown>) => unknown = () => ({ ok: true, op_id: 'op_1' })
@@ -278,6 +282,31 @@ describe('what the server really sends', () => {
     const idle = { id: 'tk_0000a007', title: 'Idle', status: 'todo' } as never
     render(<TaskWindow origin="chip" projectCode="demo-shop" initialStatus="todo" existingTask={idle} onClose={() => undefined} onSaved={() => undefined} />)
     expect((await screen.findByRole('dialog')).querySelector('[data-window]')!.getAttribute('data-tab')).toBe('card')
+  })
+})
+
+describe('focus mode needs a window to fill', () => {
+  it('is not offered on a comment in the grid; it is in a summary\'s window', async () => {
+    render(<Handover webPage />)
+    await ready()
+    // The grid: a comment on a question, on the whole card.
+    const question = card('tk_0000a005').querySelector<HTMLElement>('[data-question]')!
+    fireEvent.click(within(question).getByRole('button', { name: /^Comment on:/ }))
+    fireEvent.change(within(question).getByRole('textbox'), { target: { value: 'прямо в сетке' } })
+    expect(within(card('tk_0000a005')).queryAllByRole('button', { name: 'Focus mode' })).toHaveLength(0)
+    fireEvent.click(within(card('tk_0000a004')).getByRole('button', { name: 'Comment on: The whole card' }))
+    expect(screen.queryAllByRole('button', { name: 'Focus mode' })).toHaveLength(0)
+    expect(document.querySelector('[data-focus-mode="on"]')).toBeNull()
+    // The summary opened in a window: its comments have the mode, over that window.
+    fireEvent.click(within(card('nt_801aa001')).getByRole('button', { name: 'Сдача каталога и шапки' }))
+    const win = screen.getByRole('dialog')
+    const section = win.querySelector<HTMLElement>('[data-section="tk_0000a002"]')!
+    fireEvent.click(within(section).getAllByRole('button', { name: /^Comment on:/ })[0]!)
+    const note = within(section).getByRole('textbox')
+    fireEvent.click(within(section).getByRole('button', { name: 'Focus mode' }))
+    expect(win.querySelector('[data-focus-mode="on"]')!.contains(note)).toBe(true)
+    fireEvent.keyDown(note, { key: 'Escape' })
+    expect(screen.getByRole('dialog')).toBe(win)
   })
 })
 

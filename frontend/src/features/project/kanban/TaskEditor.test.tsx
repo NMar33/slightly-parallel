@@ -43,6 +43,17 @@ describe('TaskAddModal', () => {
     expect(done).toBeChecked()
   })
 
+  it('hangs the window of a new task from the top of the page, as the window of an existing one', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => json(200, {})))
+    render(<QueryClientProvider client={new QueryClient()}><MemoryRouter>
+      <TaskAddModal projectCode="p" initialStatus="todo" onClose={() => {}} onSaved={() => {}} />
+    </MemoryRouter></QueryClientProvider>)
+    const scrim = (await screen.findByRole('dialog', { name: 'New task' })).parentElement!
+    // Modal's `top`: from the top, not from the middle of the page.
+    expect(scrim.className).toContain('items-start')
+    expect(scrim.className).not.toContain('items-center')
+  })
+
   it('keeps the description read-only until its initial read arrives', async () => {
     const task = { id: 'tk_loading', title: 'Original title', status: 'todo', project: 'p' } as TaskRow
     let finishRead!: (response: Response) => void

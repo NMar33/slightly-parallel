@@ -6,7 +6,8 @@ import { t } from '../i18n/scope/shell'
 /**
  * Focus mode for a long text field: its icon opens the field over the whole
  * window it stands in (the dialog around it), Escape or the same icon puts
- * it back. The field is the same element in both states, so its text, its
+ * it back. A field that stands in no window (a comment in the Control
+ * Center's grid) has no window to fill and gets no icon. The field is the same element in both states, so its text, its
  * caret and its undo history stay.
  *
  *   const focus = useFocusMode(ref, 'Description')
@@ -26,6 +27,9 @@ export function useFocusMode(field: RefObject<HTMLTextAreaElement | null>, name:
 } {
   const [on, setOn] = useState(false)
   const [box, setBox] = useState<CSSProperties | null>(null)
+  // Whether there is a window around the field: read when the field's frame is drawn (a comment's field arrives late).
+  const [framed, setFramed] = useState(false)
+  const seat = useCallback((el: HTMLDivElement | null) => { if (el) setFramed(Boolean(el.closest('[role="dialog"]'))) }, [])
   const caret = useRef<[number, number] | null>(null)
 
   const set = useCallback((next: boolean) => {
@@ -85,7 +89,7 @@ export function useFocusMode(field: RefObject<HTMLTextAreaElement | null>, name:
   )
 
   const frame = (child: ReactNode) => (
-    <div data-focus-mode={on ? 'on' : undefined} className={on ? 'focus-mode' : 'contents'} style={on ? box ?? { inset: 0 } : undefined}
+    <div ref={seat} data-focus-mode={on ? 'on' : undefined} className={on ? 'focus-mode' : 'contents'} style={on ? box ?? { inset: 0 } : undefined}
       onKeyDown={(event) => { keyDown(event) }}>
       {on && (
         <div className="flex items-center gap-8 shrink-0">
@@ -99,5 +103,5 @@ export function useFocusMode(field: RefObject<HTMLTextAreaElement | null>, name:
   )
 
   // In the mode the icon stands in the frame's own top row.
-  return { on, button: on ? null : toggle, frame, keyDown }
+  return { on, button: on || !framed ? null : toggle, frame, keyDown }
 }
