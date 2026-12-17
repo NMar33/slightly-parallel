@@ -335,6 +335,25 @@ def codex_tabs(store: ViewStore) -> dict[str, Any]:
     return finding("tabs", "terminal", OK, "Every Codex tab names its chat")
 
 
+#: How far back Checkup looks for marks that could not be looked for.
+MARKS_UNREAD_S = 3600
+
+
+def tab_marks(store: ViewStore, now: float) -> dict[str, Any]:
+    """Could the server look for the marks Codex chats printed? A chat under
+    Codex's shared process is linked to its tab only by a mark the server
+    finds on the tab's screen (tablink); when the screens cannot be read the
+    chat prints its line and no tab ever gets it, and nothing else says so."""
+    from . import tablink
+
+    unread = tablink.unread_marks(store.data_root, now - MARKS_UNREAD_S)
+    if unread:
+        return finding("marks:unread", "terminal", CONCERN,
+                       f"{len(unread)} mark{'s' * (len(unread) > 1)} of Codex chats could not be looked for",
+                       unread[-1]["why"], "Codex tabs get no agent until the tabs' screens can be read")
+    return finding("marks", "terminal", OK, "The marks of Codex chats can be looked for")
+
+
 def run(store: ViewStore, *, cwd: str = "", agent_id: str = "", identity: str = "given", via_mcp: bool = False,
         now: float | None = None) -> dict[str, Any]:
     now = now or time.time()
@@ -362,6 +381,7 @@ def run(store: ViewStore, *, cwd: str = "", agent_id: str = "", identity: str = 
     safe(lambda: backup(store, now))
     safe(lambda: server(now))
     safe(lambda: codex_tabs(store))
+    safe(lambda: tab_marks(store, now))
     found.sort(key=lambda f: ORDER.get(f["status"], 9))
     # Each finding that is not fine carries its recipe: how to confirm, who
     # acts, the steps, how to verify (checkup_fixes.md).

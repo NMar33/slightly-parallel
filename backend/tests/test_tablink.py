@@ -511,3 +511,360 @@ def test_the_prompt_hook_prints_the_mark_only_where_no_process_proves_the_tab(tm
     # A second prompt before the first mark was found: a new mark, the old print gone.
     again = _hook(monkeypatch, capsys, root, tool, prompt | {"prompt": "a second prompt"}, shared_process=True)
     assert again[0]["systemMessage"] != lines[0]
+
+
+def test_the_servers_own_watcher_links_the_chat_with_nobody_calling_the_link(tmp_path: Path, capture, monkeypatch):
+    """The product's path, whole: the hook writes the chat's meta on the disk, the server's file
+    watcher sees the file change, and the server looks at the tabs' screens OF ITS DATA FOLDER
+    and links the chat. No look and no settle is called here — only the screens and the tab's
+    program are the test's. (The link was right in every test that called it by hand and never
+    happened on the server: the watcher's call worked the data folder out of the file's path,
+    wrongly.)"""
+    import functools
+    import time
+
+    from fastapi.testclient import TestClient
+
+    from backend.server import create_app
+
+    root = tmp_path / "data"
+    (root / "projects/alpha/chats").mkdir(parents=True)
+    termlib.registry_path(root).parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SP_TERMINAL", "tfirst001")
+    made = World(root, capture, "codex")
+    asked: list[Path] = []
+
+    def screens(data_root: Path, tool: str) -> dict[str, str]:
+        asked.append(Path(data_root))
+        return dict(made.screens) if tool == made.tool else {}
+
+    # The server's own settle, looking at the test's screens: everything before it is the server's.
+    monkeypatch.setattr(tablink, "settle", functools.partial(tablink.settle, screens=screens, program=made.program))
+    try:
+        with TestClient(create_app(data_root=root, watch=True)):
+            tab = made.tab("ttab00001")
+            chat = made.chat()
+            time.sleep(tablink.PROGRAM_START_SLACK_S + 0.3)          # the program runs for a second before its chat prompts
+            line = capture.TurnCapture(root, "alpha", chat).tab_mark()   # the hook: the file on the disk, nothing else
+            assert line
+            made.draw(tab, line)                                         # the tool draws the hook's line in the chat's tab
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not made.meta(chat).get("terminal"):
+                time.sleep(0.1)
+            meta = made.meta(chat)
+            assert (meta.get("terminal"), meta.get("terminal_by"), meta.get("tab_mark")) == (tab, "mark", ""), (meta, asked)
+            assert asked and set(asked) == {root}                        # the screens asked for are this data folder's
+            assert made.named(tab) == [chat] and made.shown() == {tab: chat}
+    finally:
+        made.close()
+
+
+@pytest.mark.parametrize("fault, said", [
+    ("tmux is gone", "tmux answers with no tab of this data folder (2 are listed)"),
+    ("tmux is not installed", "tmux is not installed, and 2 tab(s) are kept by it"),
+    ("no fault: the chat runs outside the tabs", ""),
+    ("no fault: no tab is kept by tmux", ""),
+])
+def test_a_mark_that_could_not_be_looked_for_is_said_and_one_nobody_drew_is_not(world: World, monkeypatch, fault, said):
+    """The server looked for a mark until it grew old. When the tabs' screens could not be read at
+    all that is a fault of the machine: the log has it and Checkup says it, with the reason. When
+    the screens were read and the mark was on none — a chat outside the tabs — nothing is wrong."""
+    from types import SimpleNamespace
+
+    from backend import checkup
+
+    store = SimpleNamespace(data_root=world.root)
+    tabs = [] if fault == "no fault: no tab is kept by tmux" else ["ttab00001", "ttab00002"]
+    for tab in tabs:
+        termlib.put(world.root, {"id": tab, "backend": "tmux", "kind": "shell", "project": "alpha"})
+    monkeypatch.setattr(termlib, "tmux_path", lambda: None if fault == "tmux is not installed" else "/usr/bin/tmux")
+    live = {tab: {"fg": "codex", "activity": 0.0, "dead": False, "pid": "1"} for tab in tabs}
+    monkeypatch.setattr(termlib, "tmux_panes", lambda data_root: {} if fault == "tmux is gone" else live)
+    monkeypatch.setattr(tablink, "_unread", type(tablink._unread)(maxlen=50))
+    chat = world.chat()
+    assert world.prompt(chat, None)
+    settled = tablink.settle(world.root, world.meta_path(chat), now=lambda: world.now, sleep=lambda seconds: None,
+                             screens=lambda data_root, tool: {}, program=world.program)
+    assert settled == "" and not world.meta(chat).get("terminal")
+    unread = tablink.unread_marks(world.root, 0)
+    line = checkup.tab_marks(store, tablink.time.time())
+    if said:
+        assert [(row["chat"], row["why"]) for row in unread] == [(chat, said)]
+        assert (line["status"], line["reason"], line["evidence"]) == ("concern", "marks.unread", said)
+        found = {f["id"]: f for f in checkup.run(store)["findings"]}
+        assert "Do not restart" in found["marks"]["recipe"]
+    else:
+        assert unread == [] and line["status"] == "ok"
+    assert tablink.unread_marks(world.root.parent, 0) == []          # another data folder's marks are not this one's
+
+
+class Server:
+    """The real server with its file watcher over a data folder, and a World whose screens and
+    programs the server's own settle looks at. Nothing of the link is called by the tests that use it."""
+
+    def __init__(self, tmp_path: Path, capture, monkeypatch):
+
+        from fastapi.testclient import TestClient
+
+        from backend.server import create_app
+
+        self.root = tmp_path / "data"
+        (self.root / "projects/alpha/chats").mkdir(parents=True)
+        termlib.registry_path(self.root).parent.mkdir(parents=True, exist_ok=True)
+        monkeypatch.setenv("SP_TERMINAL", "tfirst001")
+        self.world = World(self.root, capture, "codex")
+        self.capture = capture
+        self.settles: list[str] = []          # the mark each settle of the server began with
+        self.before_screens = None            # called with the number of each read of the screens
+        self.before_settle = None             # called with the number of each settle the server begins
+        self.reads = 0
+        real = tablink.settle
+
+        def screens(data_root: Path, tool: str):
+            self.reads += 1
+            if self.before_screens is not None:
+                self.before_screens(self.reads)
+            return dict(self.world.screens) if tool == self.world.tool else {}
+
+        def settle(data_root: Path, meta_path: Path):
+            self.settles.append(str(json.loads(meta_path.read_text(encoding="utf-8")).get("tab_mark")))
+            if self.before_settle is not None:
+                self.before_settle(len(self.settles))
+            return real(data_root, meta_path, screens=screens, program=self.world.program)
+
+        monkeypatch.setattr(tablink, "settle", settle)
+        self.client = TestClient(create_app(data_root=self.root, watch=True))
+
+    def __enter__(self):
+        self.client.__enter__()
+        return self
+
+    def __exit__(self, *exc):
+        self.world.close()
+        return self.client.__exit__(*exc)
+
+    def prompt(self, chat: str, tab: str) -> str:
+        """The hook writes the chat's meta on the disk (a real mark, the real time) and the tool draws its line."""
+        line = self.capture.TurnCapture(self.root, "alpha", chat).tab_mark()
+        if line:
+            self.world.draw(tab, line)
+        return line
+
+    def wait(self, what, seconds: float = 15):
+        import time
+
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and not what():
+            time.sleep(0.05)
+        return what()
+
+
+def test_a_mark_written_while_the_server_looks_for_the_one_before_is_looked_for_too(tmp_path: Path, capture, monkeypatch):
+    """The server's first read of the screens for the first mark is held. Meanwhile the chat
+    prompts twice more: two new marks, the last of its three, each a change of the meta the
+    watcher reports while the chat's thread is at work. The held read is let go: the first mark
+    is not the waiting one any more — and the thread does not end there. The last mark is looked
+    for and the chat is linked. (It ended there: the changes were dropped, the three tries were
+    spent, and the tab stayed nobody's though the mark was on its screen.)"""
+    import threading
+    import time
+
+    with Server(tmp_path, capture, monkeypatch) as server:
+        tab, chat = server.world.tab("ttab00001"), server.world.chat()
+        time.sleep(tablink.PROGRAM_START_SLACK_S + 0.3)
+        held, let_go = threading.Event(), threading.Event()
+
+        def hold_the_first_read(number: int) -> None:
+            if number == 1:
+                held.set()
+                assert let_go.wait(20)
+
+        server.before_screens = hold_the_first_read
+        first = server.prompt(chat, tab)
+        assert first and held.wait(10)
+        second, third = server.prompt(chat, tab), server.prompt(chat, tab)
+        assert second and third and len({first, second, third}) == 3
+        assert server.prompt(chat, tab) == ""                           # the three tries are spent
+        key = tablink.os.path.normcase(str(server.world.meta_path(chat)))
+        assert server.wait(lambda: tablink._settling.get(key) is True)  # the watcher's later changes were noted, not dropped
+        let_go.set()
+        assert server.wait(lambda: server.world.meta(chat).get("terminal") == tab), (server.world.meta(chat), server.settles)
+        meta = server.world.meta(chat)
+        assert (meta["terminal_by"], meta["tab_mark"]) == ("mark", "") and server.world.shown() == {tab: chat}
+        assert server.wait(lambda: key not in tablink._settling)        # and the thread is gone
+        assert len(server.settles) == len(set(server.settles)) <= 3     # no mark was settled twice
+
+
+def test_one_mark_is_looked_for_once_however_often_its_meta_changes(tmp_path: Path, capture, monkeypatch):
+    """The other side of "no change is lost": the meta of a chat changes many times with the same
+    mark in it (every hook of a turn writes it) — one settle, while the chat's thread works and after."""
+    import time
+
+    with Server(tmp_path, capture, monkeypatch) as server:
+        server.world.tab("ttab00001")
+        chat = server.world.chat()
+        assert server.capture.TurnCapture(server.root, "alpha", chat).tab_mark()      # drawn on no screen: it will grow old
+        path = server.world.meta_path(chat)
+        assert server.wait(lambda: len(server.settles) == 1)
+        for turn in range(6):
+            path.write_text(json.dumps(server.world.meta(chat) | {"last_active": f"turn {turn}"}), encoding="utf-8")
+            time.sleep(0.3)
+        key = tablink.os.path.normcase(str(path))
+        assert server.wait(lambda: key not in tablink._settling, 20)
+        for turn in range(3):
+            path.write_text(json.dumps(server.world.meta(chat) | {"last_active": f"later {turn}"}), encoding="utf-8")
+            time.sleep(0.3)
+        time.sleep(1.0)
+        assert len(server.settles) == 1 and key not in tablink._settling
+
+
+@pytest.mark.parametrize("fault", ["a screen cannot be read", "the list of terminals cannot be read",
+                                   "the mark was old before the server saw it", "seen in time, on no screen",
+                                   "old from before anybody could care"])
+def test_every_way_the_server_cannot_look_for_a_mark_reaches_checkup(world: World, monkeypatch, fault):
+    """"Could not read" is not "read, and nothing there": a tab whose screen capture fails, a list
+    of terminals that cannot be read, a mark the server first sees when it is already too old —
+    each is said in Checkup with its reason. A mark looked for in time and drawn on no screen, and
+    one hours old, are not."""
+    from subprocess import CompletedProcess
+    from types import SimpleNamespace
+
+    from backend import checkup
+
+    monkeypatch.setattr(tablink, "_unread", type(tablink._unread)(maxlen=50))
+    tab = "ttab00001"
+    termlib.put(world.root, {"id": tab, "backend": "tmux", "kind": "shell", "project": "alpha"})
+    monkeypatch.setattr(termlib, "tmux_path", lambda: "/usr/bin/tmux")
+    program = hookshared.TAB_MARK_TOOLS[world.tool][1][0]
+    monkeypatch.setattr(termlib, "tmux_panes", lambda data_root: {tab: {"fg": program, "activity": 0.0, "dead": False, "pid": "1"}})
+    chat = world.chat()
+    assert world.prompt(chat, None)
+    said = ""
+    if fault == "a screen cannot be read":
+        # The tab is listed and alive; reading its screen fails, every time.
+        monkeypatch.setattr(termlib, "tmux_read", lambda *args, **kwargs: CompletedProcess(args, 1, "", "can't find pane"))
+        assert tablink.tmux_screens(world.root, world.tool) == {tab: None}
+        tablink.settle(world.root, world.meta_path(chat), now=lambda: world.now, sleep=lambda seconds: None, program=world.program)
+        said = f"the screen of tab {tab} could not be read"
+    elif fault == "the list of terminals cannot be read":
+        termlib.registry_path(world.root).write_text("{ not json", encoding="utf-8")
+        tablink.settle(world.root, world.meta_path(chat), now=lambda: world.now, sleep=lambda seconds: None,
+                       screens=lambda data_root, tool: {}, program=world.program)
+        said = "the list of terminals cannot be read"
+    elif fault == "seen in time, on no screen":
+        tablink.settle(world.root, world.meta_path(chat), now=lambda: world.now, sleep=lambda seconds: None,
+                       screens=lambda data_root, tool: {tab: "› Ask anything\n"}, program=world.program)
+    else:
+        # The watcher's change comes late: the server was down or busy when the hook made the mark.
+        age = 30.0 if fault == "the mark was old before the server saw it" else tablink.NOT_LOOKED_FOR_S + 60
+        late = world.meta(chat) | {"tab_mark_at": tablink.time.time() - age}
+        world.meta_path(chat).write_text(json.dumps(late), encoding="utf-8")
+        tablink._deal_with(world.root, world.meta_path(chat))
+        tablink._deal_with(world.root, world.meta_path(chat))           # the same mark again: said once
+        said = "the server first saw it 30 s after it was made" if age == 30.0 else ""
+    unread = tablink.unread_marks(world.root, 0)
+    line = checkup.tab_marks(SimpleNamespace(data_root=world.root), tablink.time.time())
+    if said:
+        assert len(unread) == 1 and unread[0]["chat"] == chat and said in unread[0]["why"], unread
+        assert (line["status"], line["reason"]) == ("concern", "marks.unread") and said in line["evidence"]
+    else:
+        assert unread == [] and line["status"] == "ok"
+    assert not world.meta(chat).get("terminal")
+
+
+def test_a_pass_that_breaks_loses_neither_the_change_that_came_meanwhile_nor_the_chats_turn(tmp_path: Path, capture, monkeypatch):
+    """The server's look for the first mark breaks (the disk, a permission) after the chat has
+    prompted again and the watcher has reported it. The thread does not die with what waits behind
+    it: the second mark is looked for and the chat is linked; the break is said; nothing is left
+    that says the chat is being dealt with."""
+    import time
+
+    monkeypatch.setattr(tablink, "_unread", type(tablink._unread)(maxlen=50))
+    with Server(tmp_path, capture, monkeypatch) as server:
+        tab, chat = server.world.tab("ttab00001"), server.world.chat()
+        time.sleep(tablink.PROGRAM_START_SLACK_S + 0.3)
+        key = tablink.os.path.normcase(str(server.world.meta_path(chat)))
+
+        def break_the_first(number: int) -> None:
+            if number == 1:
+                assert server.prompt(chat, tab)                                   # a new mark, written while the first is dealt with
+                assert server.wait(lambda: tablink._settling.get(key) is True)    # the watcher reported it
+                raise OSError(5, "Input/output error")
+
+        server.before_settle = break_the_first
+        assert server.prompt(chat, tab)
+        assert server.wait(lambda: server.world.meta(chat).get("terminal") == tab), (server.world.meta(chat), server.settles)
+        assert len(server.settles) == 2 and server.world.shown() == {tab: chat}
+        assert server.wait(lambda: key not in tablink._settling)
+        assert [row["why"] for row in tablink.unread_marks(server.root, 0)] == ["the look for it failed (OSError)"]
+
+
+def test_no_thread_to_be_had_leaves_nothing_behind_and_the_next_change_starts_afresh(world: World, monkeypatch):
+    """The machine is out of threads when the watcher reports a chat's mark. The watcher is not
+    broken by it, it is said, and no note stays that the chat is being dealt with — the next
+    change of its meta starts a thread and the mark is looked for. (A note left behind turned
+    every later change into "already being dealt with", for good.)"""
+    import threading
+    import time
+
+    monkeypatch.setattr(tablink, "_unread", type(tablink._unread)(maxlen=50))
+    settled: list[Path] = []
+    monkeypatch.setattr(tablink, "settle", lambda data_root, meta_path: settled.append(Path(meta_path)) or "")
+    chat = world.chat()
+    assert world.capture.TurnCapture(world.root, "alpha", chat).tab_mark()        # a real mark, the real time
+    path = world.meta_path(chat)
+    key = tablink.os.path.normcase(str(path))
+
+    class NoThread(threading.Thread):
+        def start(self):
+            raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(tablink.threading, "Thread", NoThread)
+    tablink.meta_changed(world.root, str(path))                                   # does not raise into the watcher
+    assert key not in tablink._settling and settled == []
+    assert [row["why"] for row in tablink.unread_marks(world.root, 0)] == ["no thread could be started to look for it (RuntimeError)"]
+    monkeypatch.undo()
+    monkeypatch.setattr(tablink, "settle", lambda data_root, meta_path: settled.append(Path(meta_path)) or "")
+    tablink.meta_changed(world.root, str(path))
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline and (not settled or key in tablink._settling):
+        time.sleep(0.05)
+    assert settled == [path] and key not in tablink._settling
+
+
+def test_screens_that_fail_slowly_are_said_though_the_mark_grows_old_before_the_last_look(world: World, monkeypatch):
+    """Every read of the tab's screen fails and takes half a second: the mark is older than ten
+    seconds before the looks run out, and the last look ends on "too old" without reading
+    anything. The reads that did fail are still the reason, and Checkup says it. (The reason was
+    forgotten with every new look: slow failures were green, fast ones red.)"""
+    from subprocess import CompletedProcess
+    from types import SimpleNamespace
+
+    from backend import checkup
+
+    monkeypatch.setattr(tablink, "_unread", type(tablink._unread)(maxlen=50))
+    tab = "ttab00001"
+    termlib.put(world.root, {"id": tab, "backend": "tmux", "kind": "shell", "project": "alpha"})
+    program = hookshared.TAB_MARK_TOOLS[world.tool][1][0]
+    monkeypatch.setattr(termlib, "tmux_path", lambda: "/usr/bin/tmux")
+    monkeypatch.setattr(termlib, "tmux_panes", lambda data_root: {tab: {"fg": program, "activity": 0.0, "dead": False, "pid": "1"}})
+    reads = []
+
+    def slow_and_failing(*args, **kwargs):
+        reads.append(world.now)
+        world.now += 0.5
+        return CompletedProcess(args, 1, "", "no server running")
+
+    monkeypatch.setattr(termlib, "tmux_read", slow_and_failing)
+
+    def pass_time(seconds: float) -> None:
+        world.now += max(0.0, seconds)
+
+    chat = world.chat()
+    assert world.prompt(chat, None)
+    made = world.now
+    assert tablink.settle(world.root, world.meta_path(chat), now=lambda: world.now, sleep=pass_time, program=world.program) == ""
+    assert reads and world.now - made > hookshared.TAB_MARK_S         # the mark did grow old before the looks ran out
+    unread = tablink.unread_marks(world.root, 0)
+    assert [row["why"] for row in unread] == [f"the screen of tab {tab} could not be read"]
+    assert checkup.tab_marks(SimpleNamespace(data_root=world.root), tablink.time.time())["status"] == "concern"
