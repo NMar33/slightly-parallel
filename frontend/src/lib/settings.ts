@@ -16,7 +16,9 @@ export interface SettingSpec {
   options: string[]
   /** A choice whose options are suggestions: a typed value is accepted too. */
   free?: boolean
-  value: number | boolean | string
+  value: number | boolean | string | null
+  unknown?: boolean
+  unknown_reason?: string
 }
 
 interface EnvEntry {
@@ -59,7 +61,7 @@ export function useSettingsValues(): Record<string, number | boolean | string> |
   })
   if (!data) return undefined
   const out: Record<string, number | boolean | string> = {}
-  for (const g of data.groups) for (const s of g.settings) out[s.key] = s.value
+  for (const g of data.groups) for (const s of g.settings) if (s.value !== null) out[s.key] = s.value
   return out
 }
 

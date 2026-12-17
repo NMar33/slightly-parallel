@@ -13,18 +13,29 @@ point of use). The page needs no change.
 
 from __future__ import annotations
 
-import os
-import time
 import logging
+import os
 import re
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
 from . import logbook, msgledger, pingstate
-from .file_safety import GIT_BACKUP_FOLDER, READ_RETRY_DELAY_S, chosen_folder, edit_json, safe_read_json, store_folder
+from .file_safety import READ_RETRY_DELAY_S, edit_json, lock_path, safe_read_json
+from .hookshared import lock_file
+
+try:
+    import fcntl
+except ImportError:   # Windows
+    fcntl = None  # type: ignore[assignment]
 
 log = logging.getLogger("sp.settings")
+_SETTINGS_WRITE_LOCK = threading.Lock()
 
 MESSAGE_CSV = "storage.message_csv"
 MESSAGE_CSV_MB = "storage.message_csv_limit_mb"
@@ -145,7 +156,7 @@ SPECS: tuple[SettingSpec, ...] = (
         description="Combine older unpinned insights into counts. Pinned insights keep their full text and numbers.",
         type="int", default=90, group="Storage", unit="days", minimum=7, maximum=3650,
     ),
-    # The server's log (logbook.py): every archive is kept, of any size and age, until a limit is set here.
+    # The server's log (logbook.py): compressed archives are kept up to 50 MB (any age) until changed here (0 = no limit).
     SettingSpec(
         key=SERVER_LOG_KEEP_DAYS, label="Keep archived server logs for",
         description="Remove compressed sp.log archives older than this many days. Use 0 to keep all history.",
@@ -473,39 +484,6 @@ SPECS: tuple[SettingSpec, ...] = (
         ),
         type="int", default=10, group="Backups",
         unit="backups", minimum=1, maximum=100,
-    ),
-    # --------------------------------------------------------- git backup ---
-    SettingSpec(
-        key="mirror.enabled",
-        label="Git backup",
-        description=(
-            "Copy every branch of a project's git repository, unfinished ones "
-            "too, into a bare repository inside the data folder "
-            "(<data folder>/git-backup/<repository folder>-<id>.git), or in the folder "
-            "chosen below. This switch is the answer for "
-            "every project; below, a project can be given its own, on or off. A "
-            "branch that is deleted, renamed or rebuilt keeps its old version in the copy "
-            "for 30 days. The working repository is only read; a copy takes "
-            "about as much disk as the repository's own history."
-        ),
-        type="bool", default=False, group="Backups",
-    ),
-    SettingSpec(
-        key="mirror.folder",
-        label="Git backup folder",
-        description=(
-            "Where the copies are kept. Empty: inside the data folder, in its "
-            "subfolder git-backup. A full path keeps them elsewhere, on another "
-            "disk for one. Copies already made stay where they are when this changes."
-        ),
-        type="text", default="", group="Backups",
-    ),
-    SettingSpec(
-        key="mirror.every_minutes",
-        label="Git backup interval",
-        description="How long the server waits between two copies of the branches.",
-        type="int", default=15, group="Backups",
-        unit="min", minimum=1, maximum=1440,
     ),
     # ----------------------------------------------------------- overview ---
     SettingSpec(
@@ -871,12 +849,6 @@ def coerce(key: str, value: Any) -> Any:
         raise ValueError(f"{key} must be one of: {', '.join(spec.options)}")
     if spec.type == "text":
         if isinstance(value, str) and len(value.strip()) <= 200 and "\n" not in value:
-            # A folder for the copies is a full path or nothing: a relative one would hang on where the server was started.
-            if key == "mirror.folder" and value.strip():
-                try:
-                    chosen_folder(value)
-                except ValueError as exc:
-                    raise ValueError(f"{key} must be a full path (or empty: inside the data folder) — {exc}") from exc
             return value.strip()
         raise ValueError(f"{key} must be one line of text, at most 200 characters")
     # int
@@ -928,66 +900,218 @@ def load(data_root: Path) -> dict[str, Any]:
     """Current values (flat dict), defaults deep-merged with settings.json."""
     path = data_root / SETTINGS_FILENAME
     if not path.exists():
-        return defaults()
-    try:
-        stored = safe_read_json(path)
-    except (OSError, ValueError) as exc:
-        log.warning("settings.json unreadable (%s) — using defaults", exc)
-        return defaults()
-    return _merged(stored)
-
-
-def server_log_limits(data_root: Path) -> tuple[int, int] | None:
-    """(days, megabytes) the server log's archives may be removed by, or None
-    when that is not positively known. This is the one way a limit reaches
-    the log (logbook.configure_retention), because a limit deletes: ``load``
-    answers with defaults whenever it cannot read, and a default must never
-    delete what a stored "no limit" keeps.
-
-    Known: the data folder is there and holds no settings file (a new
-    install: the defaults; a folder that is missing or cannot be listed —
-    a drive not mounted — is not a new install), or the
-    file was read and parsed and each of the two keys is either absent (its
-    default) or a valid value. Not known — None, nothing is removed: the file
-    cannot be read, is not JSON, is not an object, its section is not an
-    object, or a stored value is not a valid one."""
-    path = Path(data_root) / SETTINGS_FILENAME
-    keys = (SERVER_LOG_KEEP_DAYS, SERVER_LOG_MAX_MB)
-    try:
-        with os.scandir(data_root):
-            pass
-    except OSError:
-        return None
-    for last in (False, True):
+        values = defaults()
+    else:
         try:
-            os.stat(path)
-            break
-        except (FileNotFoundError, NotADirectoryError):
-            if last:   # looked twice: a writer swapping the file in is not "no file"
-                return tuple(_SPEC_BY_KEY[key].default for key in keys)  # type: ignore[return-value]
-            time.sleep(READ_RETRY_DELAY_S)   # the pause every reader gives a writer swapping a file in
+            stored = safe_read_json(path)
+        except (OSError, ValueError) as exc:
+            log.warning("settings.json unreadable (%s) — using defaults", exc)
+            values = defaults()
+        else:
+            values = _merged(stored)
+    state = server_log_limit_state(data_root, retry_absent=False)
+    values[SERVER_LOG_KEEP_DAYS] = state.days
+    values[SERVER_LOG_MAX_MB] = state.max_mb
+    return values
+
+
+@contextmanager
+def _try_settings_guard(data_root: Path) -> Iterator[bool]:
+    """Non-blocking guard shared with ``save`` and cross-process ``edit_json``.
+
+    Holds both ``_SETTINGS_WRITE_LOCK`` (in-process) and ``settings.json.lock``
+    (cross-process, via ``hookshared.lock_file``) continuously from before the
+    final settings read until after ``path.unlink()``. Yields ``False`` (never
+    creating a missing data folder) when the folder cannot be listed or either
+    lock cannot be acquired immediately."""
+    root = Path(data_root)
+    acquired = _SETTINGS_WRITE_LOCK.acquire(blocking=False)
+    if not acquired:
+        yield False
+        return
+    try:
+        lock_file_path = lock_path(root / SETTINGS_FILENAME)
+        present, _, _ = _settings_entry_present(root, lock_file_path.name)
+        if present is None:
+            yield False
+            return
+        with ExitStack() as stack:
+            try:
+                _, held = stack.enter_context(lock_file(lock_file_path, timeout_s=0.0))
+            except OSError:
+                held = False
+            yield held
+    finally:
+        _SETTINGS_WRITE_LOCK.release()
+
+
+def _unknown_log_limit(reason: str) -> logbook.RetentionState:
+    return logbook.RetentionState(None, None, False, source="unknown", reason=reason)
+
+
+def _settings_entry_present(data_root: Path, lock_name: str) -> tuple[bool | None, bool, str]:
+    """Check whether ``SETTINGS_FILENAME`` appears in ``data_root`` via ``os.scandir``.
+
+    Reads directory entry names only (never follows symlinks):
+    - ``(True, lock_present, "")`` when the name exists in any form (file, live or dead link, directory);
+    - ``(False, lock_present, "")`` when the folder was listed whole and the name is absent;
+    - ``(None, False, reason)`` when ``os.scandir`` itself fails.
+    """
+    fold = sys.platform in ("win32", "darwin")
+    wanted = SETTINGS_FILENAME.casefold() if fold else SETTINGS_FILENAME
+    wanted_lock = lock_name.casefold() if fold else lock_name
+    present, lock_present = False, False
+    try:
+        with os.scandir(data_root) as entries:
+            for entry in entries:
+                name = entry.name.casefold() if fold else entry.name
+                if name == wanted:
+                    present = True
+                elif name == wanted_lock:
+                    lock_present = True
+        return present, lock_present, ""
+    except FileNotFoundError:
+        return None, False, "data folder does not exist"
+    except NotADirectoryError:
+        return None, False, "data folder path is not a directory"
+    except PermissionError:
+        return None, False, "data folder cannot be listed (permission denied)"
+    except OSError:
+        return None, False, "data folder cannot be listed"
+
+
+def _settings_lock_busy(data_root: Path, lock_name: str) -> bool:
+    """True when another writer currently holds ``settings.json.lock``; never creates files."""
+    if fcntl is None:
+        return False
+    try:
+        fd = os.open(data_root / lock_name, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except OSError:
-            return None
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def _is_dir_safe(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _is_symlink_safe(path: Path) -> bool:
+    try:
+        return path.is_symlink()
+    except OSError:
+        return False
+
+
+def server_log_limit_state(
+    data_root: Path,
+    *,
+    retry_absent: bool = True,
+    lock_held: bool = False,
+) -> logbook.RetentionState:
+    """Single source of truth for the server log's archive limits: known? what? why not?
+
+    Consulted by deletion (``logbook``), ``GET /api/logs``, and ``GET /api/settings``.
+    The 50 MB default applies ONLY when positively proven absent of a stored override:
+    either ``os.scandir(data_root)`` proves ``settings.json`` is not among the directory's
+    entries (checked twice when ``retry_absent`` is true), or ``settings.json`` exists,
+    parses cleanly as a JSON object, and omits the server log key. Only the top-level JSON
+    object, its ``storage`` section (when present), and the two ``server_log_*`` keys are
+    validated here; unrelated sections are ignored. When the name exists in any form
+    (regular file, live or broken symlink, directory), it is only read; any read, parse or
+    validation failure yields ``known=False`` so nothing is ever deleted.
+    """
+    root = Path(data_root)
+    path = root / SETTINGS_FILENAME
+    lock_name = lock_path(path).name
+    keys = (SERVER_LOG_KEEP_DAYS, SERVER_LOG_MAX_MB)
+
+    for last in ((True,) if not retry_absent else (False, True)):
+        present, lock_present, scan_reason = _settings_entry_present(root, lock_name)
+        if present is None:
+            return _unknown_log_limit(scan_reason)
+        if not lock_held and lock_present and _settings_lock_busy(root, lock_name):
+            return _unknown_log_limit("settings file is being saved")
+        if present:
+            break
+        if last:
+            return logbook.RetentionState(
+                days=logbook.DEFAULT_ARCHIVE_DAYS,
+                max_mb=logbook.DEFAULT_ARCHIVE_MAX_MB,
+                known=True,
+                source="new_install",
+            )
+        logbook._stage("settings_absent")
+        time.sleep(READ_RETRY_DELAY_S)
+
     try:
         stored = safe_read_json(path)
-    except (OSError, ValueError, RecursionError):
-        return None
+    except IsADirectoryError:
+        return _unknown_log_limit("settings path is a directory")
+    except PermissionError:
+        return _unknown_log_limit(
+            "settings path is a directory" if _is_dir_safe(path) else "settings file cannot be read (permission denied)"
+        )
+    except FileNotFoundError:
+        return _unknown_log_limit(
+            "settings path is a broken link" if _is_symlink_safe(path) else "settings file vanished while reading"
+        )
+    except OSError:
+        return _unknown_log_limit("settings file cannot be read")
+    except (ValueError, RecursionError):
+        return _unknown_log_limit("settings file is not valid JSON")
+
     if not isinstance(stored, dict):
-        return None
-    limits = []
+        return _unknown_log_limit("settings file is not a JSON object")
+
+    limits: list[int] = []
+    any_stored = False
     for key in keys:
         section, _, name = key.partition(".")
         entries = stored.get(section, {})
         if not isinstance(entries, dict):
-            return None
+            return _unknown_log_limit("storage section is not a JSON object")
         if name not in entries:
-            limits.append(_SPEC_BY_KEY[key].default)
+            limits.append(int(_SPEC_BY_KEY[key].default))
             continue
+        any_stored = True
+        raw = entries[name]
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return _unknown_log_limit("invalid server log limit value")
         try:
-            limits.append(int(coerce(key, entries[name])))
+            limits.append(int(coerce(key, raw)))
         except (ValueError, TypeError, OverflowError):
-            return None
-    return limits[0], limits[1]
+            return _unknown_log_limit("invalid server log limit value")
+    return logbook.RetentionState(
+        days=limits[0],
+        max_mb=limits[1],
+        known=True,
+        source="stored" if any_stored else "default",
+    )
+
+
+def server_log_limits(data_root: Path) -> tuple[int, int] | None:
+    """(days, megabytes) the server log's archives may be removed by, or None when unknown."""
+    return server_log_limit_state(data_root).limits
+
+
+def server_log_limit_source(data_root: Path) -> logbook.RetentionSource:
+    """Live retention source for ``logbook.configure_retention``, re-read under lock before every deletion."""
+    root = Path(data_root)
+    return logbook.RetentionSource(
+        read=lambda: server_log_limit_state(root),
+        read_locked=lambda: server_log_limit_state(root, lock_held=True),
+        guard=lambda: _try_settings_guard(root),
+    )
 
 
 def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
@@ -998,12 +1122,6 @@ def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
     first one's key at its old value.
     """
     patch = _nest({key: coerce(key, value) for key, value in updates.items()})
-    # A folder for the copies must be a place for this data folder: the same answer the page and the work give.
-    if str(updates.get("mirror.folder") or "").strip():
-        try:
-            store_folder(data_root, str(updates["mirror.folder"]), GIT_BACKUP_FOLDER)
-        except ValueError as exc:
-            raise ValueError(f"mirror.folder must be a full path to a folder that can hold the copies — {exc}") from exc
     saved: list[dict[str, Any]] = []
 
     def change(stored_raw: dict) -> dict:
@@ -1013,17 +1131,28 @@ def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
         saved.append(_merged(stored_raw, updated=tuple(updates)))
         return stored_raw
 
-    edit_json(data_root / SETTINGS_FILENAME, change)
-    return saved[0]
+    with _SETTINGS_WRITE_LOCK:
+        edit_json(data_root / SETTINGS_FILENAME, change)
+    result = saved[0]
+    state = server_log_limit_state(data_root, retry_absent=False)
+    result[SERVER_LOG_KEEP_DAYS] = state.days
+    result[SERVER_LOG_MAX_MB] = state.max_mb
+    return result
 
 
 def describe(data_root: Path) -> dict[str, Any]:
     """The Settings page payload: specs grouped, with current values."""
     values = load(data_root)
+    limit_state = server_log_limit_state(data_root)
+    values[SERVER_LOG_KEEP_DAYS] = limit_state.days
+    values[SERVER_LOG_MAX_MB] = limit_state.max_mb
     groups: dict[str, list[dict[str, Any]]] = {}
     for spec in SPECS:
         entry = asdict(spec)
         entry["value"] = values[spec.key]
+        if spec.key in (SERVER_LOG_KEEP_DAYS, SERVER_LOG_MAX_MB) and not limit_state.known:
+            entry["unknown"] = True
+            entry["unknown_reason"] = limit_state.reason
         groups.setdefault(spec.group, []).append(entry)
     try:
         history_bytes = (data_root / "terminal" / "typing.csv").stat().st_size
@@ -1031,6 +1160,13 @@ def describe(data_root: Path) -> dict[str, Any]:
         history_bytes = None
     return {
         "typing_history_bytes": history_bytes,
+        "server_log_limit": {
+            "known": limit_state.known,
+            "days": limit_state.days,
+            "max_mb": limit_state.max_mb,
+            "source": limit_state.source,
+            "reason": limit_state.reason,
+        },
         "groups": [
             {"name": name, "settings": entries}
             for name, entries in groups.items()
