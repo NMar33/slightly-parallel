@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 
-from .. import app_settings, example, logbook, request_profile, termlib, ultralog
+from .. import app_settings, example, request_profile, termlib, ultralog
 from ..db import ViewStore
 from .deps import get_store, operator_only
 from .terminal import enabled as terminal_on
@@ -65,20 +65,22 @@ def update_settings(
         values = app_settings.save(store.data_root, updates)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
-    # The example project is data, not a display choice: the setting
-    # builds it or removes it (both do nothing when it already is so).
-    if request_profile.KEY in updates:
-        request.app.state.profile_requests = bool(values[request_profile.KEY])
-    # After every save, from the file itself: a save is also how limits that could not be read become known.
-    logbook.configure_retention(app_settings.server_log_limits(store.data_root))
-    if ultralog.KEY in updates:
-        ultralog.configure(bool(values[ultralog.KEY]), data_root=store.data_root)
-    if example.SETTING in updates:
-        example.apply(request.app, bool(values.get(example.SETTING)))
-    # A new colour scheme reaches the open terminals' tmux at once (its
-    # panes and its answers to "what is the ground?" wear the scheme).
-    if "terminal.scheme" in updates:
-        termlib.apply_scheme(store.data_root, values)
+    # Signal that settings changed without passing any path/store: only the active data-root
+    # owner (server.py) assigns retention sources, so a delayed request can never install an old root.
+    refresh = getattr(request.app.state, "refresh_log_retention", None)
+    if refresh is not None:
+        refresh()
+    if store is request.app.state.store:
+        if request_profile.KEY in updates:
+            request.app.state.profile_requests = bool(values[request_profile.KEY])
+        if ultralog.KEY in updates:
+            ultralog.configure(bool(values[ultralog.KEY]), data_root=store.data_root)
+        if example.SETTING in updates:
+            example.apply(request.app, bool(values.get(example.SETTING)))
+        # A new colour scheme reaches the open terminals' tmux at once (its
+        # panes and its answers to "what is the ground?" wear the scheme).
+        if "terminal.scheme" in updates:
+            termlib.apply_scheme(store.data_root, values)
     return {"saved": True, "values": values}
 
 

@@ -24,8 +24,6 @@ from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
 from watchdog.observers.polling import PollingObserver
 
-from .file_safety import GIT_BACKUP_FOLDER, own_store
-
 if os.name == "nt":
     # Windows reports a read as a change too (the last-access time moved),
     # and a request reads the files this watches: the loop described at
@@ -184,12 +182,7 @@ class DebouncedHandler(FileSystemEventHandler):
         any part counts."""
         if root is None:
             return bool(cls.IGNORED_DIRS.intersection(parts))
-        if not parts:
-            return False
-        # The copies of the projects' git repositories (gitmirror.py): git writes hundreds of files there
-        # in a turn and no view reads one. Only the real folder of that name at the top of the data
-        # folder — a project so called, or a link of that name, is watched like anything else.
-        return parts[0] in cls.IGNORED_DIRS or own_store(root, root.joinpath(*parts), GIT_BACKUP_FOLDER)
+        return bool(parts) and parts[0] in cls.IGNORED_DIRS
 
     @classmethod
     def _relevant(cls, path: str | bytes, root: Path | None = None) -> bool:

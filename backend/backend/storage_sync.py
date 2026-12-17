@@ -11,8 +11,6 @@ import threading
 from pathlib import Path
 from xml.etree import ElementTree
 
-from .file_safety import GIT_BACKUP_FOLDER, own_store
-
 log = logging.getLogger(__name__)
 CONFIG_MAX_BYTES = 1024 * 1024
 MANAGED_SUFFIXES = (".csv", ".json", ".jsonl", ".sqlite", ".sqlite-wal", ".sqlite-shm", ".db", ".md", ".parquet")
@@ -182,10 +180,7 @@ class StorageSync:
             copies = set()
             for folder, directories, files in os.walk(self.root):
                 base = Path(folder)
-                # The copies of the projects' git repositories (gitmirror.py) are git's own files, none of
-                # them a record: the real folder of that name at the top of the data folder, and only that.
-                directories[:] = [name for name in directories if name not in EXCLUDED and self._physical(base / name)
-                                  and not own_store(self.root, base / name, GIT_BACKUP_FOLDER)]
+                directories[:] = [name for name in directories if name not in EXCLUDED and self._physical(base / name)]
                 for name in files:
                     path = base / name
                     if conflict_copy(path):
@@ -208,7 +203,7 @@ class StorageSync:
         try:
             candidate = candidate.parent.resolve() / candidate.name
             relative = candidate.relative_to(self.root)
-            if EXCLUDED.intersection(relative.parts) or own_store(self.root, candidate, GIT_BACKUP_FOLDER):
+            if EXCLUDED.intersection(relative.parts):
                 return
             with self._lock:
                 if candidate.is_file() and conflict_copy(candidate):

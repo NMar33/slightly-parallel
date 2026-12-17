@@ -1003,41 +1003,6 @@ def lock_path(path: Any) -> Path:
     return p.with_name(p.name + ".lock")
 
 
-GIT_BACKUP_FOLDER = "git-backup"      # the copies of the projects' git repositories (gitmirror.py), at the top of the data folder
-
-
-def is_link(path: Any) -> bool:
-    """A symbolic link or a Windows junction: a name that is another place."""
-    return os.path.islink(path) or bool(getattr(os.path, "isjunction", lambda _p: False)(path))
-
-
-def own_store(root: Path, path: Any, name: str) -> bool:
-    """Whether ``path`` is the server's own folder ``name`` at the top of the data folder ``root``, or lies in it.
-
-    The one answer for everything that walks or watches the data folder
-    and leaves such a store out: the FIRST part of the path below the data
-    folder is that name, and the entry of that name there is a real folder.
-    A folder of the same name deeper down (a project so called), a file of
-    that name, a link of that name to another place — none of these is the
-    store, and they are seen like anything else.
-    """
-    target = Path(path)
-    parts: tuple[str, ...] = ()
-    for here, top in ((target, root), (target.parent.resolve() / target.name if target.name else target, root.resolve())):
-        try:
-            parts = here.relative_to(top).parts
-            break
-        except (ValueError, OSError, RuntimeError):
-            continue
-    if not parts or parts[0] != name:
-        return False
-    own = root / name
-    try:
-        return not is_link(own) and own.is_dir()
-    except OSError:
-        return False
-
-
 _hook_deadline: ContextVar[float | None] = ContextVar("capture_lock_deadline", default=None)
 
 
