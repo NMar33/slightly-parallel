@@ -224,6 +224,37 @@ Rules for every recipe:
 - **Steps:** report the failure from the log. The operator presses Back up now on the Backups page.
 - **Verify:** "Backups run" with the last one minutes ago.
 
+## mirror.folder_missing
+
+- **Applies:** git backup is on for a project and its connected folder is not on the disk.
+- **Confirm:** the folder in the evidence; Setup's list of connected folders.
+- **Who:** operator.
+- **Steps:** report it. The operator connects the folder again or removes the row in Setup; the other repositories are mirrored meanwhile.
+
+## mirror.place
+
+- **Applies:** git backup is on for a project and its copy may not stand where the folder of the copies is: inside the repository it copies (a data folder that lies inside the project's repository), among the records of the data folder, or at a chosen path that is not a full one.
+- **Confirm:** `GET /api/mirror`: `root`, `root_source`, `root_error` and the row's `refused`.
+- **Who:** operator.
+- **Steps:** report it. The operator chooses a folder outside the repository in Settings, Backups, Git backup folder. Nothing was written and nothing needs removing.
+- **Verify:** "Git backup runs" after the next turn.
+
+## mirror.none
+
+- **Applies:** git backup is on for a project and its repository has had no good copy yet.
+- **Confirm:** `GET /api/mirror`: the row's `error`; the server log.
+- **Who:** agent for the reading; operator if a turn fails.
+- **Steps:** wait a minute after the server starts and check again; report an error that stays.
+- **Verify:** "Git backup runs".
+
+## mirror.behind
+
+- **Applies:** a repository's last good git backup is more than an hour old, or its last turn failed: branches made since are not in it.
+- **Confirm:** `GET /api/mirror`: `behind_seconds` and `error`; the server log's warnings (`python sp.py report`, "warnings and errors"); free disk space.
+- **Who:** agent for the reading; operator for the repair.
+- **Steps:** report the error. Do not delete or change anything in the mirror folder. "the clock is behind this mirror's record" passes by itself once the computer's clock is past the time it names. "belongs to another repository" and "no record of its repository" are the operator's to decide: the copy stays as it is and nothing is written into it.
+- **Verify:** "Git backup runs" with the last good copy minutes ago.
+
 ## memory.high
 
 - **Applies:** the server holds 1 GB or more now.

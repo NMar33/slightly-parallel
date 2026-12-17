@@ -1225,11 +1225,10 @@ more, a normal one its alternatives, a major one also what would undo it.
   the files kept beside it (every one, also those not yet compressed and
   the old rotation's), `log_archive_counted_bytes` the part the size limit
   counts (the compressed archives), `log_archive_limit_mb` that limit
-  (0: none; `null` when unknown), `log_archive_limit_is_default` whether it
-  is the default (50 MB), `log_archive_limit_known` whether the
-  server positively knows the limit at all (false when the settings could not
-  be read or validated: no archive is removed then), `log_archive_limit_reason`
-  the reason when not known, `log_lines_dropped` the lines this server
+  (0: none), `log_archive_limit_is_default` whether it is the default
+  (0, no limit) and `log_archive_limit_known` whether the server knows the limit at
+  all (false when the settings could not be read: no archive is removed
+  then), `log_lines_dropped` the lines this server
   could not write to the file (they went to its stderr; see monitoring.md),
   `log_cut_failures` the times cutting the full file failed after a line
   was written (no line is lost by that);
@@ -1673,10 +1672,7 @@ not apply here because agents never call these.
 ### Settings, preferences, doctor
 
 - `GET /api/settings?environment=` — the full schema, grouped, with current
-  values; the page renders from it. Also includes `server_log_limit` (`known`,
-  `days`, `max_mb`, `source`, `reason`); when `known` is false, the two
-  `storage.server_log_*` specs carry `value: null`, `unknown: true`, and
-  `unknown_reason` instead of a default number.
+  values; the page renders from it.
 - `POST /api/settings` — body: `values`, e.g.
   `{"agent.contract_refresh_turns": 30}`. Answers: `saved`, `values`.
 - `GET /api/prefs` — the UI's own preferences.
@@ -1714,6 +1710,58 @@ block, and kept current.
   `projects`.
 - `POST /api/integrations/all-rules/sync` — write it into every project now,
   for a copy changed by hand. Answers: `results`.
+
+### Git backup
+
+The server can copy every branch of a connected project's git repository,
+unfinished ones too, into a bare repository inside the data folder — its
+subfolder `git-backup` — every `mirror.every_minutes`. The setting
+`mirror.folder` (a full path) keeps the copies elsewhere; the variable
+`SP_MIRROR_ROOT` goes before it. The data's backups do not hold the copies
+and a restore leaves them as they are. The setting `mirror.enabled` (off by default) is the
+answer for every project; a project may have an answer of its own, on or off,
+and then that one counts. The working repository is only read. A copy belongs
+to one repository: its folder is named after the repository's folder with a
+short id of its place, so a project connected to another repository gets
+another copy and the earlier one stays.
+
+- `GET /api/mirror` — `enabled` (the setting), `every_minutes`, `root` (the
+  folder of the copies), `root_source` (`data folder`, `setting` or
+  `SP_MIRROR_ROOT`), `root_error` (why that folder cannot be used; empty when
+  it can), `default_root`, `kept_days`, `stale_seconds`, `general`,
+  `total_bytes`, and:
+  - `mirrors`: one row for each repository's copy, with `members` — every
+    project connected to that repository, each with `project`, `own` (its
+    own answer, or null when it follows the setting) and `on` (what it asks
+    for) — `copied` (whether the copy is made: any of them is on), `source`,
+    `mirror`, `exists`, `ok_at`, `behind_seconds` (null before the first
+    good copy), `error` (the last turn's, empty after a good one), `branches`,
+    `bytes`, and `kept` — the versions that left their branch (deleted,
+    renamed or rebuilt), each with `ref`, `branch`, `sha`, `kept_at`,
+    `days_left`, `alive_as` (branches that still hold that version) and
+    the way back: `restore_argv`, two git commands as argument lists (exact
+    on every system), and `restore`, the same two as lines to paste into the
+    shell `restore_shell` names — `sh` on Linux and macOS, `powershell` on
+    Windows (in single quotes; cmd.exe is not served, it expands `%NAME%`
+    inside any quotes). The first takes the version from the copy, the
+    second makes the new branch `restored/<branch>-<when>`. An existing
+    branch is never moved; git refuses the second when that name is taken.
+    `refused` says why no copy may be made at that place (inside the
+    repository it copies, among the records of the data folder), empty when
+    it may. `current` and `why` say whether the copy is known to be current, as a
+    deletion would ask it, and if not, why: a turn that is running or did
+    not finish, no good turn yet, one more than `stale_seconds` old, a last
+    turn that failed, a clock that went back, another repository's copy.
+  - `former`: the copies no connected folder points at any more, each with
+    `source`, `mirror`, `bytes`, `ok_at` and `kept`. Nothing is copied into
+    them; they are not removed.
+  - `missing_folders`: connected folders that are not on the disk, each with
+    `project`, `folder`, `on` and `own`.
+- `POST /api/mirror/projects/{project}` — the project's own answer. Body:
+  `enabled` — true, false, or null to follow the setting again. The
+  operator's to set. Answers as `GET /api/mirror`. Turning a project off stops
+  its copies (unless another project of the same repository is on); the copy
+  already made stays.
 
 ### Backups
 

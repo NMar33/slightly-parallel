@@ -36,18 +36,23 @@ from typing import Any, Callable, Iterator, TypeVar, Union
 
 # ``os.replace``, patient on Windows, and the one-try lock: the capture hook
 # replaces and locks files the same way, so the one copy is in hookshared.py.
+# ``own_store`` lives there too: ``diagnostics.py`` is loaded by path with no
+# package (``sp.py report``) and shares ``hookshared.py`` with the server.
 from . import hookshared, request_profile
-from .hookshared import lock_path, replace_file
+from .hookshared import GIT_BACKUP_FOLDER, is_link, lock_path, own_store, replace_file
 
 
 __all__ = [
+    "GIT_BACKUP_FOLDER",
     "atomic_write",
     "atomic_write_json",
     "safe_read_json",
     "acquire_flock",
     "edit_json",
     "given_path",
+    "is_link",
     "lock_path",
+    "own_store",
     "replace_file",
     "FileSafetyError",
 ]
@@ -163,6 +168,85 @@ def write_in_place(path: PathLike, text: str | bytes, *, before_replace: Callabl
     if crlf:
         text = text.replace("\r\n", "\n").replace("\n", "\r\n")
     atomic_write(target, text, mode=mode, before_replace=before_replace)
+
+
+def chosen_folder(text: str) -> Path:
+    """A folder someone named — in a setting or an environment variable — as a place: full and resolved.
+
+    Whatever stops the text from being a place is one kind of answer, a
+    ``ValueError`` with the reason: nothing in it, a NUL, a ``~user`` that
+    is nobody, a path that is not a full one (it would hang on where the
+    server was started), a path the system cannot even look at (too long),
+    a path where something that is not a folder already is.
+    Never another exception: the caller shows the reason and goes on.
+    """
+    picked = text.strip()
+    if not picked:
+        raise ValueError("no folder is named")
+    if "\0" in picked:
+        raise ValueError("the folder's name holds a NUL character")
+    try:
+        path = Path(picked).expanduser()
+    except (RuntimeError, KeyError, OSError, ValueError) as exc:
+        raise ValueError(f"the folder cannot be found from {picked}: {exc}") from exc
+    if not path.is_absolute():
+        raise ValueError(f"not a full path: {picked}")
+    try:
+        path = path.resolve()
+        there = os.stat(path)
+    except FileNotFoundError:
+        return path                             # not there yet: it will be made
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise ValueError(f"the folder cannot be used: {picked} ({type(exc).__name__}: {exc})") from exc
+    if not stat.S_ISDIR(there.st_mode):
+        raise ValueError(f"not a folder, something else is there: {picked}")
+    return path
+
+
+def store_folder(data_root: Path, text: str, name: str) -> Path:
+    """The folder of one of the server's own stores, or a ``ValueError`` saying why there is none.
+
+    ``text`` is the folder someone named (a setting, a variable); empty
+    means the default, the subfolder ``name`` of the data folder. Whether
+    the place is fit is a matter of the place alone — the same answer for
+    saving the setting, for the page, for the check-up and for the work
+    itself, with or without anything to store yet:
+
+    * the text reads as a place (``chosen_folder``);
+    * inside the data folder a store stands only in its own subfolder
+      ``name`` — anywhere else there it would be among the records, archived
+      and watched as one of them;
+    * that subfolder is a real folder or not there yet — not a link, not a
+      file;
+    * the folder is there, or the nearest folder above it is one that can
+      be written to, so it can be made.
+    """
+    root = data_root.resolve()
+    own = root / name
+    path = chosen_folder(text) if text.strip() else own
+
+    def below(child: Path, parent: Path) -> bool:
+        try:
+            child.relative_to(parent)
+            return True
+        except ValueError:
+            return False
+
+    try:
+        if below(path, own) and (is_link(own) or (os.path.lexists(own) and not own.is_dir())):
+            raise ValueError(f"{own} is a link or not a folder; a real folder of that name is needed in the data folder")
+        if below(path, root) and not below(path, own):
+            raise ValueError(f"{path} is among the records of the data folder; inside it only its subfolder {name} is for this")
+        above = path
+        while not os.path.lexists(above) and above != above.parent:
+            above = above.parent
+        if not above.is_dir():
+            raise ValueError(f"not a folder, something else is there: {above}")
+        if not os.access(above, os.W_OK | os.X_OK):
+            raise ValueError(f"the folder cannot be written to: {above}")
+    except OSError as exc:
+        raise ValueError(f"the folder cannot be used: {path} ({type(exc).__name__}: {exc})") from exc
+    return path
 
 
 def atomic_write_json(

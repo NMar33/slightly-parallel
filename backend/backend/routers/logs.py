@@ -14,7 +14,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
 
-from .. import app_settings, chatstore, logbook, ultralog
+from .. import chatstore, logbook, ultralog
 from ..db import ViewStore
 from .deps import get_store
 from .terminal import enabled as terminal_on
@@ -39,10 +39,6 @@ def summary(store: ViewStore, request: Request) -> dict[str, Any]:
             kept_bytes += path.stat().st_size
         except OSError:
             continue
-    limit_state = app_settings.server_log_limit_state(store.data_root)
-    handler_state = logbook.retention_state()
-    if handler_state is not None and handler_state.source == "uninitialized":
-        limit_state = handler_state
     fs = store.view_mtime
     return {
         **s,
@@ -55,11 +51,10 @@ def summary(store: ViewStore, request: Request) -> dict[str, Any]:
         "log_archive_bytes": kept_bytes,
         # What the size limit counts is less than what is kept: only the compressed archives.
         "log_archive_counted_bytes": logbook.archives_counted(log_file)[1] if log_file else 0,
-        # Not known (the settings could not be read): no archive is removed, and the page says so with the reason.
-        "log_archive_limit_known": limit_state.known,
-        "log_archive_limit_mb": limit_state.max_mb,
-        "log_archive_limit_is_default": limit_state.known and limit_state.max_mb == logbook.DEFAULT_ARCHIVE_MAX_MB,
-        "log_archive_limit_reason": limit_state.reason,
+        # Not known (the settings could not be read): no archive is removed, and the page says so.
+        "log_archive_limit_known": logbook.retention() is not None,
+        "log_archive_limit_mb": (logbook.retention() or (0, 0))[1],
+        "log_archive_limit_is_default": (logbook.retention() or (0, 0))[1] == logbook.DEFAULT_ARCHIVE_MAX_MB,
         "log_lines_dropped": logbook.lines_dropped(),
         "log_cut_failures": logbook.cut_failures(),
         "ultra_log": ultralog.status(),

@@ -72,7 +72,8 @@ test('real Codex in tmux owns its chat before the first prompt', async () => {
 test('real Codex under its shared process: each tab shows its own chat', async () => {
   // Codex 0.170 and later runs every chat under one shared process the first tab starts; the probe above
   // starts Codex with --no-daemon and cannot see it. Three tabs, a prompt in the second first, none in the
-  // third; then the two proofs of a tab's chat following each other in one tab (backend/tests/codex_daemon_probe.py).
+  // third; then the two proofs of a tab's chat following each other in one tab; then the server's own path —
+  // its watcher links the tab, and a message is typed into that tab (backend/tests/codex_daemon_probe.py).
   test.skip(WINDOWS || process.env.SP_E2E_REAL_CODEX !== '1', 'opt in with Codex CLI and tmux installed on Unix')
   test.setTimeout(900_000)   // a minute on a free machine, three on a loaded one; the probe's own waits are long
   const backend = path.resolve(__dirname, '../../backend')
@@ -81,8 +82,8 @@ test('real Codex under its shared process: each tab shows its own chat', async (
   const options = { cwd: backend, timeout: 840_000 }
   try {
     await run(python, ['-m', 'pytest', '-o', 'addopts=', '-q', '--junitxml', report, 'tests/codex_daemon_probe.py'], options)
-    // All three ran and passed: a probe that was skipped on a CI machine is a failure, not a pass.
-    await run(python, ['../scripts/ci/check_skips.py', report, '--minimum', '3'], options)
+    // All four ran and passed: a probe that was skipped on a CI machine is a failure, not a pass.
+    await run(python, ['../scripts/ci/check_skips.py', report, '--minimum', '4'], options)
   } catch (error) {
     if (!(error instanceof Error)) throw error
     const { stdout, stderr } = error as Error & { stdout?: string; stderr?: string }

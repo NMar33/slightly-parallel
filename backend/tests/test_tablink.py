@@ -131,8 +131,20 @@ class World:
             return None
         return process.pid, psutil.Process(process.pid).create_time()
 
+    def marked_in(self) -> dict[str, list[str]]:
+        """Tab → the chats whose own meta says a mark proved them in it: what is on disk, whoever reads it."""
+        out: dict[str, list[str]] = {}
+        for path in sorted((self.root / "projects/alpha/chats").glob("*/meta.json")):
+            meta = json.loads(path.read_text(encoding="utf-8"))
+            if meta.get("terminal_by") == "mark" and meta.get("terminal"):
+                out.setdefault(str(meta["terminal"]), []).append(path.parent.name)
+        return out
+
     def shown(self) -> dict[str, str]:
-        """Tab → agent, as every page reads it."""
+        """Tab → agent, as every page reads it. And at every such look, by the metas themselves:
+        no tab is named by two chats' marks — whatever order the looks came in, whatever broke."""
+        marked = self.marked_in()
+        assert all(len(chats) == 1 for chats in marked.values()), marked
         panes = {tid: {"fg": hookshared.TAB_MARK_TOOLS[self.tool][1][0], "activity": 0.0, "dead": False, "pid": "1"}
                  for tid in self.screens}
         return {tid: link["agent_id"] for tid, link in termlib.agent_links(self.root, fresh=True, panes=panes).items()}
@@ -165,11 +177,14 @@ def test_every_tab_gets_its_own_chat_whatever_process_ran_the_hook(world: World)
         assert (meta["terminal"], meta["terminal_by"], meta["tab_mark"]) == (tab, "mark", "") and meta["terminal_at"]
         assert world.prompt(chat, tab) == ""                                                     # linked: the hook is silent
     assert sum(screen.count("SP · sp:") for screen in world.screens.values()) == 3              # one line a chat, ever
-    # A link by mark names the tab; it is not the proof a message needs to be typed into it.
+    # A link by mark is a proof a message may be typed by: for the chat's own tab, and for no other.
     from backend import msgdeliver
 
     for tab, chat in zip(tabs, chats):
-        assert msgdeliver.occupant_why(world.root, chat, world.programs[tab].pid)
+        assert msgdeliver.occupant_why(world.root, chat, world.programs[tab].pid) == ""
+        for other in tabs:
+            if other != tab:
+                assert msgdeliver.occupant_why(world.root, chat, world.programs[other].pid)
 
 
 @pytest.mark.parametrize("case", ["on two screens", "older than ten seconds", "not in the hook's line",
@@ -401,6 +416,89 @@ def test_a_refused_mark_that_cannot_be_spent_now_is_looked_for_again_and_then_sp
         assert held and world.look(chat) is None
     assert world.meta(chat)["tab_mark"] != ""
     assert world.look(chat) == "" and world.meta(chat)["tab_mark"] == "" and world.named(tab) == []
+
+
+def test_a_message_may_be_typed_by_a_link_by_mark_only_while_the_mark_proves_the_tab(world: World):
+    """The proof for typing into a tab (msgdeliver.occupant_why) takes a link by mark — under the
+    tab's shell too, where the program is a child of the pane's process — and stops taking it the
+    moment the link is not good: the program quit or was started again, the chat was unseated by a
+    later prompt, the link was dropped by a new start, or the meta only says "mark" with no program."""
+    import os
+
+    from backend import msgdeliver
+
+    tab, elsewhere = world.tab("ttab00001"), world.tab("ttab00002")
+    chat, later = world.chat(), world.chat()
+    another_pane = world.programs[elsewhere].pid                 # a process that is not above the tab's program
+
+    def may_type(agent: str, pane: int | None = None) -> bool:
+        return msgdeliver.occupant_why(world.root, agent, world.programs[tab].pid if pane is None else pane) == ""
+
+    assert not may_type(chat)                                    # no proof yet
+    world.prompt(chat, tab)
+    assert world.look(chat) == tab
+    assert may_type(chat) and may_type(chat, os.getpid())        # the pane's own process, or a process under the pane's shell
+    assert not may_type(later) and not may_type(chat, another_pane)   # not another chat; not another pane
+    said_only = world.chat()
+    world.meta_path(said_only).write_text(json.dumps(world.meta(said_only) | {"terminal": tab, "terminal_by": "mark"}), encoding="utf-8")
+    assert not may_type(said_only)                               # "mark" with no program that drew it proves nothing
+    world.prompt(later, tab)
+    assert world.look(later) == tab
+    assert may_type(later) and not may_type(chat)                # the later prompt took the tab: the first chat may not be typed to there
+    world.capture.TurnCapture(world.root, "alpha", later).tab_mark(new_start=True)
+    assert not may_type(later)                                   # a new start dropped the link
+    world.prompt(later, tab)
+    assert world.look(later) == tab and may_type(later)
+    old = world.programs[tab].pid
+    world.tab(tab)                                               # the program was started again in the tab
+    assert not may_type(later) and not may_type(later, old)
+
+
+def test_a_mark_says_alone_where_its_chat_runs_whatever_the_processes_above_its_hook_say(world: World, monkeypatch):
+    """Codex's shared process, started from the first tab, runs the hooks of every chat: the
+    processes above a chat's hook are the first tab's, whichever tab the chat is in. On their own
+    they name the first tab. Once a mark proves the chat in the second tab, the mark alone
+    answers — for the question "may it be typed here" and for the choice of the one tab to type
+    into: the second tab, never the first, and never "two tabs, so none". (Either proof was enough:
+    with both tabs passing, nothing could be typed at all, and one tab less would have been the
+    wrong one.)"""
+    import os
+    import time
+
+    from backend import msgdeliver
+
+    first, second = world.tab("ttab00001"), world.tab("ttab00002")
+    panes = {tid: {"fg": "codex", "activity": 0.0, "dead": False, "pid": str(world.programs[tid].pid)} for tid in (first, second)}
+    for tid in panes:
+        termlib.put(world.root, {"id": tid, "backend": "tmux", "kind": "shell", "project": "alpha"})
+    monkeypatch.setattr(termlib, "tmux_panes", lambda data_root: panes)
+    chat = world.chat()
+    crumb = world.root / ".sessions" / "f0f0f0f0f0f0" / f"{chat}.json"
+    crumb.parent.mkdir(parents=True, exist_ok=True)
+    crumb.write_text(json.dumps({"agent_id": chat, "session_id": chat, "at": time.time(),
+                                 "pids": [os.getpid(), world.programs[first].pid]}), encoding="utf-8")
+
+    def why(tid: str) -> str:
+        return msgdeliver.occupant_why(world.root, chat, world.programs[tid].pid)
+
+    assert (why(first), msgdeliver._codex_terminal(world.root, chat)) == ("", first)   # the processes alone: the first tab
+    world.prompt(chat, second)
+    assert world.look(chat) == second
+    assert why(second) == "" and why(first) == msgdeliver.WHY_MARKED_ELSEWHERE
+    assert msgdeliver._codex_terminal(world.root, chat) == second
+    # Another chat with a mark of its own in the first tab: the first tab is its owner's alone.
+    owner = world.chat()
+    world.prompt(owner, first)
+    assert world.look(owner) == first
+    assert msgdeliver.occupant_why(world.root, owner, world.programs[first].pid) == ""
+    assert msgdeliver.occupant_why(world.root, owner, world.programs[second].pid) == msgdeliver.WHY_MARKED_ELSEWHERE
+    assert why(first) == msgdeliver.WHY_MARKED_ELSEWHERE and why(second) == ""
+    assert (msgdeliver._codex_terminal(world.root, owner), msgdeliver._codex_terminal(world.root, chat)) == (first, second)
+    # The other side: the program that drew the chat's mark is gone, the mark says nothing more,
+    # and the processes above its hook answer again, as before there was a mark.
+    world.quit(second)
+    assert not msgdeliver.linked_by_mark(world.meta(chat))
+    assert why(second) != "" and (why(first), msgdeliver._codex_terminal(world.root, chat)) == ("", first)
 
 
 def test_the_link_lasts_as_long_as_the_program_that_drew_the_mark(world: World):

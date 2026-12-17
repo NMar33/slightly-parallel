@@ -21,6 +21,7 @@ import json
 import os
 import shutil
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -33,10 +34,11 @@ from tests.conftest import need
 
 terminal_env = test_terminal.env
 
-TABS = ("tdaemon01", "tdaemon02", "tdaemon03")
+# Tab ids as the server makes them ("t" and eight hex digits): the delivery of messages takes no other.
+TABS = ("tdae00001", "tdae00002", "tdae00003")
 
 
-def _codex_home(tmp_path, work, monkeypatch):
+def _codex_home(tmp_path, work, monkeypatch, model_port: int = 1):
     home = tmp_path / "codex-home"
     home.mkdir()
     for name in list(os.environ):
@@ -46,7 +48,7 @@ def _codex_home(tmp_path, work, monkeypatch):
     monkeypatch.setenv("CODEX_HOME", str(home))
     (home / "config.toml").write_text(
         'model_provider = "fixture"\nmodel = "fixture"\ncheck_for_update_on_startup = false\n'
-        '[model_providers.fixture]\nname = "fixture"\nbase_url = "http://127.0.0.1:1/v1"\n'
+        f'[model_providers.fixture]\nname = "fixture"\nbase_url = "http://127.0.0.1:{model_port}/v1"\n'
         'wire_api = "responses"\n[features]\nplugins = false\n'
         f'[projects.{json.dumps(str(work))}]\ntrust_level = "trusted"\n', encoding="utf-8")
     return home
@@ -181,24 +183,61 @@ def _prompt_until_linked(root, chats, tab: str, text: str):
 
         found = _wait(marked)
         assert found, _screen(root, tab)
-        if tablink.settle(root, found[0]) == tab:
+        age = time.time() - float(_meta(found[0]).get("tab_mark_at") or 0)
+        got = tablink.settle(root, found[0])
+        print(f"tab {tab}: prompt {attempt}, the mark was {age:.1f} s old when looked for, settled as {got!r}")
+        assert got in (tab, ""), f"the chat was linked to another tab: {got}\n{_history(root, tab)}"
+        if got == tab:
             return found[0], attempt
         spent.add(found[1])
         time.sleep(1.0)
     raise AssertionError(f"not linked in {hookshared.TAB_MARK_TRIES} prompts\n{_history(root, tab)}")
 
 
+@pytest.fixture
+def watching_env(tmp_path, monkeypatch):
+    """As test_terminal's environment, with the server's file watcher running: what the hooks
+    write is seen by the server itself, as on the operator's machine."""
+    from fastapi.testclient import TestClient
+
+    from backend.server import create_app
+
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    root = tmp_path / "data"
+    (root / "projects" / "alpha").mkdir(parents=True)
+    work = tmp_path / "work"
+    work.mkdir()
+    (root / "integrations.csv").write_text(f"project,path\nalpha,{work}\n", encoding="utf-8")
+    with TestClient(create_app(data_root=root, watch=True)) as client:
+        yield client, root, work
+    termlib.tmux(root, "kill-server")
+
+
 @pytest.fixture(params=[TABS])
-def tabs(request, terminal_env, tmp_path, monkeypatch):
+def tabs(request, tmp_path, monkeypatch):
     """Three SP tabs at their shells; Codex is started in those the parameter names, as the
-    operator starts it: ``codex``, nothing more."""
+    operator starts it: ``codex``, nothing more. Words before the tabs ask for more: "watching"
+    for the server with its file watcher running, "answering" for a model that answers (the
+    repository's local stand-in, scripts/ci/stub_responses.py) — without it the model is out of
+    reach and no turn ever ends."""
     if termlib.tmux_path() is None:
         need("tmux")
     if not shutil.which("codex"):
         need("Codex CLI")
-    client, root, work = terminal_env
+    asked = {word for word in request.param if word in ("watching", "answering")}
+    start = tuple(word for word in request.param if word not in asked)
+    client, root, work = request.getfixturevalue("watching_env" if "watching" in asked else "terminal_env")
     test_terminal._on(client)
-    home = _codex_home(tmp_path, work, monkeypatch)
+    model = None
+    if "answering" in asked:
+        from tests.conftest import free_port
+
+        monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "scripts" / "ci"))
+        import stub_responses
+
+        model = stub_responses.serve(free_port(), str(tmp_path / "model.log"))
+        threading.Thread(target=model.serve_forever, daemon=True).start()
+    home = _codex_home(tmp_path, work, monkeypatch, model.server_address[1] if model else 1)
     # The project's own hooks, as Setup writes them, into this test's data folder.
     hook = Path(__file__).resolve().parents[2] / "scripts/hooks/claude-code-capture.py"
     command = f'{json.dumps(sys.executable)} {json.dumps(str(hook))} --project alpha --data-root {json.dumps(str(root))} --tool codex || exit 0'
@@ -211,7 +250,7 @@ def tabs(request, terminal_env, tmp_path, monkeypatch):
             termlib.put(root, {"id": tab, "backend": "tmux", "kind": "shell", "project": "alpha"})
             started = termlib.tmux(root, "new-session", "-d", "-s", termlib.PREFIX + tab, "-c", str(work), "/bin/sh", "-i")
             assert started.returncode == 0, started.stderr
-            if tab in request.param:
+            if tab in start:
                 # One tab at a time: the second starts under the shared process the first one made.
                 _start_codex(root, home, tab)
         yield client, root, work, home
@@ -230,6 +269,9 @@ def tabs(request, terminal_env, tmp_path, monkeypatch):
                 except psutil.Error:
                     pass
             time.sleep(0.5)
+        if model is not None:
+            model.shutdown()
+            model.server_close()
         assert not _ours(home), [process.cmdline() for process in _ours(home)]   # nothing of Codex is left behind
 
 
@@ -317,3 +359,85 @@ def test_a_tab_names_one_chat_when_codex_with_and_without_the_shared_process_fol
         seen.append(chat)
         _quit_codex(root, tab)
         assert _wait(lambda: shown() == ""), (how, shown(), seen)      # nobody: not this chat, not one before it
+
+
+def _naming(chats, tab: str) -> list[str]:
+    """Every chat whose meta says the tab is its own — the files, not what the pages choose to show."""
+    return sorted(path.parent.name for path in (chats.glob("*/meta.json") if chats.is_dir() else [])
+                  if tab in (_meta(path).get("terminal"), _meta(path).get("codex_tab")))
+
+
+def _links(chats: Path) -> dict[str, dict]:
+    """For a failure's text: what each chat's meta says of its mark and its tab."""
+    keys = ("tab_mark", "tab_mark_at", "tab_mark_tries", "terminal", "terminal_by", "terminal_mark_at", "tab_program", "tool")
+    return {path.parent.name: {key: _meta(path).get(key) for key in keys if key in _meta(path)}
+            for path in sorted(chats.glob("*/meta.json"))}
+
+
+def _proofs(root: Path, agent: str) -> dict[str, tuple[bool, str]]:
+    """For a failure's text: per tab, is the chat proved in it by a mark, and what the processes
+    above its hook say (the two proofs the server types by)."""
+    from backend import msgdeliver, termlib
+
+    meta, crumbs = msgdeliver.chat_meta(root, agent), msgdeliver.process_breadcrumbs(root)
+    return {sid: (msgdeliver.proved_by_mark(meta, int(pane["pid"])),
+                  msgdeliver.occupant_from_breadcrumbs(crumbs, agent, int(pane["pid"])))
+            for sid, pane in termlib.tmux_panes(root).items() if pane["pid"].isdecimal()}
+
+
+@pytest.mark.parametrize("tabs", [("watching", "answering", TABS[0], TABS[1])], indirect=True)
+def test_the_server_links_a_codex_tab_by_itself_and_types_a_message_into_it(tabs, monkeypatch):
+    """The product's own path, nobody calling the link by hand: the hook writes the chat's meta,
+    the server's file watcher sees it, the server reads the tabs' screens and links the chat. A
+    prompt in the SECOND tab: that tab shows the chat within three prompts, exactly one chat's meta
+    names it, and the first tab — Codex in it, no prompt — names nobody. Then a message for the chat
+    is typed by the server the way it types every message (a bracketed paste and Enter in one tmux
+    command): it comes to that chat as a turn."""
+    client, root, work, home = tabs
+    if _shared_process(home) is None:
+        need("a Codex with the shared process (0.170 or later)")
+    from backend import hookshared, msgdeliver, msgledger, tablink
+
+    tab, chats = TABS[1], root / "projects/alpha/chats"
+
+    def shown(which: str) -> str:
+        rows = client.get("/api/terminal/sessions", params={"fresh": "1"}).json()["sessions"]
+        return next(row["agent_id"] for row in rows if row["id"] == which)
+
+    for attempt in range(1, hookshared.TAB_MARK_TRIES + 1):
+        _turn(root, tab, f"probe {attempt}")
+        if _wait(lambda: shown(tab), 40):
+            break
+    agent = shown(tab)
+    assert agent, (f"not linked by the server in {hookshared.TAB_MARK_TRIES} prompts; "
+                   f"marks it could not look for: {tablink.unread_marks(root, 0)}; the chats: {_links(chats)}\n{_history(root, tab)}")
+    print(f"linked by the server itself at prompt {attempt}")
+    assert _naming(chats, tab) == [agent] and shown(TABS[0]) == "" and _naming(chats, TABS[0]) == []
+    meta = _meta(chats / agent / "meta.json")
+    assert (meta["terminal"], meta["terminal_by"], meta["tab_mark"]) == (tab, "mark", "")
+
+    # The server types only into a chat whose turn is over: the model answered, Codex said so.
+    assert _wait(lambda: "pending_turn" not in _meta(chats / agent / "meta.json"), 60), (
+        _links(chats), _meta(chats / agent / "meta.json").get("pending_turn"), _screen(root, tab)[-600:])
+    # The server types into a tab when Codex's own way in (the shared process's socket) cannot be
+    # reached; here that is arranged where the server finds the socket, and the rest is the
+    # server's own delivery, begun where it begins for every message.
+    from backend import codexdelivery
+
+    monkeypatch.setattr(codexdelivery, "_control_socket", lambda: home / "no-such-socket.sock")
+    before = {path.parent.name: _meta(path).get("pending_user_text") for path in chats.glob("*/meta.json")}
+    row = msgledger.add(root, project="alpha", from_agent="cc-0a0a0a0a", to_agent=agent, text="advice for the chat in this tab")
+    tries: list[tuple[bool, str]] = []
+
+    def delivered() -> str:
+        via = msgledger.find(root, row["id"])["delivered_via"]
+        if not via:
+            tries.append(msgdeliver.try_delivery(root, row["id"]))
+        return via
+
+    assert _wait(delivered, 60) == "terminal", (tries[-3:], _proofs(root, agent), _screen(root, tab)[-300:])
+    notice = msgledger.terminal_text(row)
+    assert _wait(lambda: _meta(chats / agent / "meta.json").get("pending_user_text") == notice), _screen(root, tab)
+    # It came as a turn to the chat of THIS tab and to no other chat.
+    after = {path.parent.name: _meta(path).get("pending_user_text") for path in chats.glob("*/meta.json")}
+    assert {name for name in after if after[name] != before.get(name)} == {agent}, (before, after)

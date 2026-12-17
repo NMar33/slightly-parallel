@@ -55,7 +55,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .file_safety import given_path
 from .keeplib import PartialWrite
 from .server_address import DEFAULT_PORT
-from . import __version__, app_settings, backup as backup_engine, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
+from . import __version__, app_settings, backup as backup_engine, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
 from .entitylib import project_codes
 from .csvio import CsvReadUnavailable, DamagedFile, read_rows
 from .refusals import Reasons, Refused, refusal_response, refused_response
@@ -69,6 +69,7 @@ from .routers import (
     architecture,
     artifacts,
     backup as backup_router,
+    mirror as mirror_router,
     boards,
     prompts,
     promptlib,
@@ -658,6 +659,44 @@ async def _backup_loop(app: FastAPI) -> None:
             raise
         except Exception:
             log.exception("scheduled backup failed — the schedule continues")
+
+
+async def _mirror_loop(app: FastAPI) -> None:
+    """Git backup (gitmirror.py): the branches of every project that is on, by the setting or by its own answer.
+
+    A turn is git reading each connected repository and writing its mirror:
+    in a thread, off the request path, as the backups are. The first turn
+    comes one tick after the start, so a restart catches up at once; a turn
+    that fails is on record for the check-up and the schedule goes on.
+    """
+    last = 0.0
+    while True:
+        await asyncio.sleep(gitmirror.TICK_SECONDS)
+        try:
+            root = app.state.store.data_root
+            values = app_settings.load(root)
+            general = bool(values.get("mirror.enabled", False))
+            every = max(1, int(values.get("mirror.every_minutes", 15))) * 60
+            if last and time.monotonic() - last < every - gitmirror.TICK_SECONDS / 2:
+                continue
+            from .checkup import _folders
+            folders = _folders(app.state.store)
+            # The setting is the answer for all; a project may have its own. Nothing on: nothing is looked at.
+            if not gitmirror.any_on(root, general, [code for code, _ in folders]):
+                continue
+            last = time.monotonic()
+            turns = await asyncio.to_thread(gitmirror.sync_all, root, folders, general=general,
+                                            chosen=str(values.get("mirror.folder") or ""))
+            for turn in turns:
+                if turn.error:
+                    log.warning("branch mirror of %s failed: %s", turn.source, turn.error)
+                elif turn.kept or turn.dropped:
+                    log.info("branch mirror of %s — %d branches, kept %d, dropped %d",
+                             turn.source, turn.branches, len(turn.kept), len(turn.dropped))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("the branch mirror's turn failed — the schedule continues")
 
 
 # The largest JSON body the server reads: a story with its pictures is the
@@ -1612,6 +1651,7 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(timelapse.router)
     app.include_router(tour.router)
     app.include_router(backup_router.router)
+    app.include_router(mirror_router.router)
 
     # The terminal is always routed and answers only while it is switched on
     # (setting terminal.enabled, or SP_ENABLE_TERMINAL); the token is
@@ -1633,9 +1673,7 @@ async def _running_app(
     data_root = app.state.store.data_root
     app.state.message_storage_stopped = False
     start_settings = app_settings.load(data_root)
-    with app.state.data_root_swap_lock:
-        app.state.retention_active = True
-        logbook.configure_retention(app_settings.server_log_limit_source(app.state.store.data_root))
+    logbook.configure_retention(app_settings.server_log_limits(data_root))
     ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
     # Terminals kept by tmux from before this start wear the scheme in force now.
     from . import termlib
@@ -1668,6 +1706,7 @@ async def _running_app(
         )
         _start_disk_catalogue(app.state.store)
         app.state.backup_task = asyncio.create_task(_backup_loop(app))
+        app.state.mirror_task = asyncio.create_task(_mirror_loop(app))
         app.state.memory_task = asyncio.create_task(_memory_loop(app))
         # Freed heap pages go back to the system once the rebuilds stop
         # (memtrim.py; Linux with glibc only).
@@ -1729,9 +1768,6 @@ async def _running_app(
     try:
         yield
     finally:
-        with app.state.data_root_swap_lock:
-            app.state.retention_active = False
-            logbook.configure_retention(None, reason="server stopped")
         background_stop.set()
         git_warm_stop.set()
         if watch:
@@ -1766,7 +1802,7 @@ async def _running_app(
                 log.exception("could not finish project message exports")
             held.close()
             app.state.root_lock = None
-        for name in ("backup_task", "memory_task", "trim_task", "message_task", "ping_task", "archive_task",
+        for name in ("backup_task", "mirror_task", "memory_task", "trim_task", "message_task", "ping_task", "archive_task",
                      "walk_task"):
             task = getattr(app.state, name, None)
             if task is not None:
@@ -1852,14 +1888,6 @@ def _configure_root_switch(
     from .tasklib import migrate_legacy_board_lanes
 
     app.state.data_root_swap_lock = threading.Lock()
-    app.state.retention_active = False
-
-    def refresh_log_retention() -> None:
-        """Re-read the active data root's retention source (no path argument)."""
-        with app.state.data_root_swap_lock:
-            if not app.state.retention_active:
-                return
-            logbook.refresh_retention()
 
     def swap_data_root(new_root: Path) -> None:
         # A pass must finish before the old data-root lock is released.
@@ -1874,14 +1902,10 @@ def _configure_root_switch(
         ever read the store/settings through ``app.state``, so the swap is
         visible immediately.
         """
-        previous_root = app.state.store.data_root
-        logbook.configure_retention(None, reason="switching data folder")
         held = None
         if watch:
             held = hold_data_root(new_root)
             if held is None:
-                if app.state.retention_active:
-                    logbook.configure_retention(app_settings.server_log_limit_source(previous_root))
                 raise ValueError(ROOT_TAKEN.format(root=new_root))
         try:
             backup_engine.resume_pending_restore(new_root)
@@ -1891,8 +1915,6 @@ def _configure_root_switch(
         except BaseException:
             if held is not None:
                 held.close()
-            if app.state.retention_active:
-                logbook.configure_retention(app_settings.server_log_limit_source(previous_root))
             raise
         for w in app.state.watchers:
             w.stop()
@@ -1909,6 +1931,7 @@ def _configure_root_switch(
                 log.warning("board lane migration skipped on swap: %s", exc)
         cfg = app_settings.load(new_root)
         app.state.profile_requests = bool(cfg[request_profile.KEY])
+        logbook.configure_retention(app_settings.server_log_limits(new_root))
         ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
         app.state.tab_rhythm.reset(new_store)
         _stop_disk_catalogue(app.state.store)
@@ -1918,8 +1941,6 @@ def _configure_root_switch(
         app.state.settings = dataclasses.replace(
             app.state.settings, data_root=new_root
         )
-        if app.state.retention_active:
-            logbook.configure_retention(app_settings.server_log_limit_source(new_root))
         app.state.watchers = (
             _start_watchers(new_root, new_store, _watch_commands(new_store)) if watch else []
         )
@@ -1976,7 +1997,6 @@ def _configure_root_switch(
         log.info("data root swapped to %s", new_root)
 
     app.state.swap_data_root = swap_data_root
-    app.state.refresh_log_retention = refresh_log_retention
 
 
 def create_app(
@@ -2126,6 +2146,7 @@ def create_app(
     app.state.prompt_root = Path(prompt_root) if prompt_root else None
     app.state.watchers = []
     app.state.backup_task = None
+    app.state.mirror_task = None
 
     _register_exception_handlers(app)
 

@@ -35,37 +35,3 @@ it.each([2, 3])('renders storage groups and checks the saved limit at %i MiB', (
   expect(headings.indexOf('Service records')).toBeGreaterThan(content)
   expect(Boolean(screen.queryByText(/Work history exceeds the limit/))).toBe(size > 2)
 })
-
-it('shows unknown server log limit with its reason instead of the default number', () => {
-  const client = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })
-  client.setQueryData(SETTINGS_QUERY_KEY, {
-    environment: [], file: '',
-    groups: [{ name: 'Storage', settings: [
-      {
-        key: 'storage.server_log_max_mb',
-        label: 'Server log archive limit',
-        description: 'Remove the oldest compressed sp.log archives above this total size; the newest one always stays. Use 0 to keep all history.',
-        type: 'int',
-        default: 50,
-        group: 'Storage',
-        unit: 'MB',
-        minimum: 0,
-        maximum: 102400,
-        options: [],
-        value: null,
-        unknown: true,
-        unknown_reason: 'settings file is not valid JSON',
-      },
-    ] }],
-  })
-  vi.stubGlobal('fetch', vi.fn(async () => new Response('{}')))
-  render(
-    <QueryClientProvider client={client}>
-      <ThemeProvider><MemoryRouter><SettingsPage /></MemoryRouter></ThemeProvider>
-    </QueryClientProvider>,
-  )
-  const input = screen.getByLabelText('Server log archive limit') as HTMLInputElement
-  expect(input.value).toBe('')
-  expect(input.placeholder).toBe('unknown')
-  expect(screen.getByText(/The limit is unknown \(settings file is not valid JSON\): no archive is removed\./)).toBeTruthy()
-})

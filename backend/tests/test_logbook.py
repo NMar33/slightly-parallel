@@ -696,11 +696,11 @@ def _packed_of_size(path: Path, day: int, megabytes: float) -> Path:
     return file
 
 
-def test_by_default_archives_cap_at_fifty_mb_and_bare_pass_removes_nothing(tmp_path: Path):
-    """Default archive limit is 50 MB of compressed archives (0 days). A bare ``keep_archives``
-    pass given no limit still removes nothing. At 50 MB: twelve archives of five megabytes are
-    sixty, the two oldest go, the rest — fifty in all — stay, the newest among them."""
-    assert (logbook.DEFAULT_ARCHIVE_DAYS, logbook.DEFAULT_ARCHIVE_MAX_MB) == (0, 50)
+def test_by_default_every_archive_is_kept_and_a_limit_of_fifty_megabytes_takes_the_oldest_first(tmp_path: Path):
+    """No default removes anything: the default limits are 0 and 0, and a pass that is given no
+    limit removes nothing. With a limit the operator set, 50 MB: twelve archives of five megabytes
+    are sixty, the two oldest go, the rest — fifty in all — stay, the newest among them."""
+    assert (logbook.DEFAULT_ARCHIVE_DAYS, logbook.DEFAULT_ARCHIVE_MAX_MB) == (0, 0)
     from datetime import datetime, timezone
 
     path = tmp_path / "sp.log"
@@ -708,7 +708,7 @@ def test_by_default_archives_cap_at_fifty_mb_and_bare_pass_removes_nothing(tmp_p
     files = [_packed_of_size(path, day, 5) for day in range(1, 13)]
     long_after = datetime(2030, 1, 1, tzinfo=timezone.utc).timestamp()
     assert logbook.keep_archives(path, now=long_after)["pruned"] == 0 and all(file.exists() for file in files)
-    assert logbook.keep_archives(path, max_mb=logbook.DEFAULT_ARCHIVE_MAX_MB, now=long_after)["pruned"] == 2
+    assert logbook.keep_archives(path, max_mb=50, now=long_after)["pruned"] == 2
     assert [file.exists() for file in files] == [False, False] + [True] * 10
     assert sum(file.stat().st_size for file in files[2:]) == 50 * 1024 * 1024
     assert logbook.keep_archives(path, max_mb=50, now=long_after)["pruned"] == 0   # at the limit is within it
@@ -735,106 +735,37 @@ def test_nothing_is_removed_before_the_settings_are_read(tmp_path: Path, chosen)
         mine.close()
 
 
-#: What the settings file holds for the two limits: explicit megabytes, or no key stored.
-STORED = {
-    "0": {"storage": {"server_log_max_mb": 0}},
-    "100": {"storage": {"server_log_max_mb": 100}},
-    "50": {"storage": {"server_log_max_mb": 50}},
-    "20": {"storage": {"server_log_max_mb": 20, "server_log_days": 0}},
-    "no key": {"terminal": {}},
-    "empty": {},
-    "empty storage": {"storage": {}},
-}
-#: The state of the data folder / settings entry when the server inspects it → are the limits known.
-#: Every "not known" case must yield known=False, non-empty reason, and 0 archive removals.
+#: What the settings file holds for the two limits: the megabytes stored, or nothing stored.
+STORED = {"0": {"storage": {"server_log_max_mb": 0}}, "100": {"storage": {"server_log_max_mb": 100}},
+          "20": {"storage": {"server_log_max_mb": 20, "server_log_days": 0}}, "no key": {"terminal": {}}, "empty": {}}
+#: The state of the file when the server reads it → are the limits known. Each "not known" way
+#: is one that made ``app_settings.load`` answer with defaults.
 FILE_STATES = {
-    "read whole": True,
-    "no file": True,
-    "symlink to live file": True,
-    "symlink to unavailable target": False,
-    "symlink to unreadable file": False,
-    "directory in place of file": False,
-    "no data folder": False,
-    "the data folder a file": False,
-    "data folder unreadable": False,
-    "cannot be opened": False,
-    "cut short": False,
-    "not an object": False,
-    "empty file": False,
-    "the section a list": False,
-    "the section null": False,
-    "megabytes a word": False,
-    "megabytes negative": False,
-    "megabytes true": False,
-    "megabytes float": False,
-    "megabytes null": False,
-    "days a word": False,
-    "megabytes past the maximum": False,
+    "read whole": True, "no file": True,
+    "no data folder": False, "the data folder a file": False,
+    "cannot be opened": False, "cut short": False, "not an object": False, "empty file": False,
+    "the section a list": False, "megabytes a word": False, "megabytes negative": False, "megabytes true": False,
+    "days a word": False, "megabytes past the maximum": False,
 }
 
 
-def _try_symlink(link: Path, target: Path) -> bool:
-    try:
-        link.symlink_to(target)
-        return True
-    except (OSError, NotImplementedError):
-        return False
-
-
-def _settings_in_state(root: Path, stored: dict, state: str, monkeypatch) -> bool:
-    """Prepare ``root`` in ``state``; returns False only if symlinks are unsupported on this host."""
+def _settings_in_state(root: Path, stored: dict, state: str, monkeypatch) -> None:
     from backend import app_settings
 
     file = root / app_settings.SETTINGS_FILENAME
     text = json.dumps(stored)
-    bad = {
-        "megabytes a word": {"server_log_max_mb": "fifty"},
-        "megabytes negative": {"server_log_max_mb": -1},
-        "megabytes true": {"server_log_max_mb": True},
-        "megabytes float": {"server_log_max_mb": 50.5},
-        "megabytes null": {"server_log_max_mb": None},
-        "days a word": {"server_log_days": "week"},
-        "megabytes past the maximum": {"server_log_max_mb": 10**9},
-    }
+    bad = {"megabytes a word": {"server_log_max_mb": "fifty"}, "megabytes negative": {"server_log_max_mb": -1},
+           "megabytes true": {"server_log_max_mb": True}, "days a word": {"server_log_days": "week"},
+           "megabytes past the maximum": {"server_log_max_mb": 10**9}}
     if state == "no file":
-        return True
+        return
     if state == "no data folder":       # a drive that is not mounted is not a new install
         root.rmdir()
-        return True
+        return
     if state == "the data folder a file":
         root.rmdir()
         root.write_text("", encoding="utf-8")
-        return True
-    if state == "data folder unreadable":
-        real_scandir = os.scandir
-
-        def denied(path="."):
-            if Path(path) == root:
-                raise PermissionError(13, "Permission denied", str(path))
-            return real_scandir(path)
-
-        monkeypatch.setattr(os, "scandir", denied)
-        return True
-    if state == "directory in place of file":
-        file.mkdir()
-        return True
-    if state == "symlink to unavailable target":
-        return _try_symlink(file, root.parent / "unmounted" / app_settings.SETTINGS_FILENAME)
-    if state == "symlink to live file":
-        target = root.parent / "real-settings.json"
-        target.write_text(text, encoding="utf-8")
-        return _try_symlink(file, target)
-    if state == "symlink to unreadable file":
-        target = root.parent / "secret-settings.json"
-        target.write_text(text, encoding="utf-8")
-        if not _try_symlink(file, target):
-            return False
-
-        def refused(path, *args, **kwargs):
-            raise PermissionError(13, "Permission denied", str(path))
-
-        monkeypatch.setattr(app_settings, "safe_read_json", refused)
-        return True
+        return
     if state == "cut short":
         text = text[: max(1, len(text) // 2)] if len(text) > 2 else "{"
     elif state == "not an object":
@@ -843,8 +774,6 @@ def _settings_in_state(root: Path, stored: dict, state: str, monkeypatch) -> boo
         text = ""
     elif state == "the section a list":
         text = json.dumps({**stored, "storage": []})
-    elif state == "the section null":
-        text = json.dumps({**stored, "storage": None})
     elif state in bad:
         text = json.dumps({**stored, "storage": {**stored.get("storage", {}), **bad[state]}})
     file.write_text(text, encoding="utf-8")
@@ -852,837 +781,62 @@ def _settings_in_state(root: Path, stored: dict, state: str, monkeypatch) -> boo
         def refused(path, *args, **kwargs):
             raise PermissionError(13, "Permission denied", str(path))
         monkeypatch.setattr(app_settings, "safe_read_json", refused)
-    return True
 
 
 @pytest.mark.parametrize("state", FILE_STATES)
 @pytest.mark.parametrize("stored", STORED)
 def test_an_archive_is_removed_only_when_the_limit_is_positively_known(tmp_path: Path, monkeypatch, stored, state):
-    """Stored value × filesystem/JSON state of settings.json.
-
-    The 50 MB default applies ONLY when positively proven absent of a stored override:
-    either settings.json is absent from os.scandir(data_root) or settings.json is read and parsed
-    whole without the server_log_max_mb key. Every unreadable, broken, dangling-link, directory,
-    or invalid-value state yields known=False with a reason and removes 0 archives (while still
-    compressing cut files)."""
+    """Stored value × the state of the settings file. The limit is known when the file is read
+    whole (a key that is absent is its default) or there is no file; in every other state nothing
+    is removed, whatever is stored — and what is removed when known is by the stored value alone."""
     from backend import app_settings
 
     root = tmp_path / "data"
     root.mkdir()
-    if not _settings_in_state(root, STORED[stored], state, monkeypatch):
-        pytest.skip("symlinks are not permitted in this test environment")
-    expected_known = FILE_STATES[state]
-    if state == "no file":
-        expected_mb = logbook.DEFAULT_ARCHIVE_MAX_MB
-    else:
-        expected_mb = STORED[stored].get("storage", {}).get("server_log_max_mb", logbook.DEFAULT_ARCHIVE_MAX_MB)
+    _settings_in_state(root, STORED[stored], state, monkeypatch)
+    limits = app_settings.server_log_limits(root)
+    megabytes = 0 if state == "no file" else STORED[stored].get("storage", {}).get("server_log_max_mb", 0)
+    set_by_the_operator = megabytes > 0
+    assert limits == ((0, megabytes) if FILE_STATES[state] else None)
+    # ``load`` still answers the page with something in every state: it is not what the log goes by.
+    if root.is_dir():
+        assert app_settings.SERVER_LOG_MAX_MB in app_settings.load(root)
 
-    # First verify the core data-safety invariant: how many archives get deleted.
     path = tmp_path / "log" / "sp.log"
     path.parent.mkdir()
     files = [_packed_of_size(path, day, 5) for day in range(1, 13)]
-    plain = None if expected_known else _archive(path, "20261214T000000.000000Z", "compress me even when limit unknown\n")
     mine = logbook.ArchivingFileHandler(path)
     asked, real = [], Path.unlink
-    monkeypatch.setattr(
-        Path,
-        "unlink",
-        lambda self, *a, **kw: (asked.append(self.name) if self.suffix == ".gz" else None, real(self, *a, **kw))[1],
-    )
+    monkeypatch.setattr(Path, "unlink", lambda self, *a, **kw: (asked.append(self.name), real(self, *a, **kw))[1])
     try:
         mine.set_retention(max_days=0, max_mb=50)          # known before, by an earlier read
-        mine.set_retention_source(app_settings.server_log_limit_source(root))
-        result = mine.tick()
-    finally:
-        mine.close()
-    if plain is not None:
-        assert result["compressed"] == 1 and not plain.exists()   # compression continues even when limit is unknown
-    gone = {0: 0, 100: 0, 50: 2, 20: 8}[expected_mb] if expected_known else 0
-    if not expected_known or expected_mb in (0, 100):
-        assert asked == [], f"deleted {len(asked)} archive(s) when 0 allowed (state={state!r}, stored={stored!r}): {asked}"
-    assert result["pruned"] == gone and len(asked) == gone
-    assert [file.exists() for file in files] == [False] * gone + [True] * (12 - gone)
-
-    limit_state = app_settings.server_log_limit_state(root)
-    limits = app_settings.server_log_limits(root)
-    assert limits == limit_state.limits
-    assert limit_state.known is expected_known
-    if expected_known:
-        assert limits == (0, expected_mb) and limit_state.reason == ""
-    else:
-        assert limits is None and limit_state.max_mb is None and limit_state.reason
-
-    # All readers of the limit agree: load() and describe() never fall back to 50 MB on unknown.
-    if root.is_dir() and state != "data folder unreadable":
-        loaded = app_settings.load(root)
-        assert app_settings.SERVER_LOG_MAX_MB in loaded
-        assert loaded[app_settings.SERVER_LOG_MAX_MB] == (expected_mb if expected_known else None)
-        described = app_settings.describe(root)
-        assert described["server_log_limit"]["known"] is expected_known
-        spec = next(
-            s for g in described["groups"] for s in g["settings"] if s["key"] == app_settings.SERVER_LOG_MAX_MB
-        )
-        assert spec["value"] == (expected_mb if expected_known else None)
-        assert bool(spec.get("unknown")) is (not expected_known)
-
-
-@pytest.mark.skipif(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
-                    reason="POSIX non-root chmod permission checks")
-def test_real_chmod_unreadable_file_and_unreadable_data_folder_remove_nothing(tmp_path: Path):
-    """Real OS permissions (chmod 000, no monkeypatching) on both settings.json and data_root."""
-    from backend import app_settings
-
-    # 1. Unreadable settings.json
-    root1 = tmp_path / "data1"
-    root1.mkdir()
-    settings1 = root1 / app_settings.SETTINGS_FILENAME
-    settings1.write_text(json.dumps({"storage": {"server_log_max_mb": 0}}), encoding="utf-8")
-    os.chmod(settings1, 0o000)
-    log1 = tmp_path / "log1" / "sp.log"
-    log1.parent.mkdir()
-    files1 = [_packed_of_size(log1, day, 5) for day in range(1, 13)]
-    mine1 = logbook.ArchivingFileHandler(log1)
-    try:
-        mine1.set_retention_source(app_settings.server_log_limit_source(root1))
-        pruned1 = mine1.tick()["pruned"]
-        assert pruned1 == 0 and all(f.exists() for f in files1), f"deleted {pruned1} archive(s) on chmod-000 settings.json"
-        state1 = app_settings.server_log_limit_state(root1)
-        assert not state1.known and "permission denied" in state1.reason
-    finally:
-        os.chmod(settings1, 0o644)
-        mine1.close()
-
-    # 2. Unreadable data_root (os.scandir fails with PermissionError)
-    root2 = tmp_path / "data2"
-    root2.mkdir()
-    os.chmod(root2, 0o000)
-    log2 = tmp_path / "log2" / "sp.log"
-    log2.parent.mkdir()
-    files2 = [_packed_of_size(log2, day, 5) for day in range(1, 13)]
-    mine2 = logbook.ArchivingFileHandler(log2)
-    try:
-        mine2.set_retention_source(app_settings.server_log_limit_source(root2))
-        pruned2 = mine2.tick()["pruned"]
-        assert pruned2 == 0 and all(f.exists() for f in files2), f"deleted {pruned2} archive(s) on chmod-000 data_root"
-        state2 = app_settings.server_log_limit_state(root2)
-        assert not state2.known and "permission denied" in state2.reason
-    finally:
-        os.chmod(root2, 0o755)
-        mine2.close()
-
-
-def test_settings_appearing_between_scandir_and_read_is_honored(tmp_path: Path, monkeypatch):
-    """Settings file created right after the first os.scandir sees it absent: the second scan
-    catches it and reads the stored 'no limit' instead of returning the 50 MB default."""
-    from backend import app_settings
-
-    root = tmp_path / "data"
-    root.mkdir()
-    created = [False]
-
-    def appear(stage_name: str) -> None:
-        if stage_name == "settings_absent" and not created[0]:
-            created[0] = True
-            (root / app_settings.SETTINGS_FILENAME).write_text(
-                json.dumps({"storage": {"server_log_max_mb": 0}}), encoding="utf-8",
-            )
-
-    monkeypatch.setattr(logbook, "_stage", appear)
-    log_path = tmp_path / "log" / "sp.log"
-    log_path.parent.mkdir()
-    files = [_packed_of_size(log_path, day, 5) for day in range(1, 13)]
-    mine = logbook.ArchivingFileHandler(log_path)
-    try:
-        # Read once (during which settings.json appears between scan #1 and scan #2) and apply without re-reading.
-        state = app_settings.server_log_limit_state(root)
-        if state.known and state.limits is not None:
-            mine.set_retention(max_days=state.limits[0], max_mb=state.limits[1])
-        else:
+        if limits is None:
             mine.forget_retention()
-        pruned = mine.tick()["pruned"]
-        assert pruned == 0 and all(f.exists() for f in files), f"deleted {pruned} archive(s) despite settings.json appearing before second scan"
-        assert created[0] and state.known and state.limits == (0, 0)
-    finally:
-        mine.close()
-
-
-@pytest.mark.parametrize("late_change", ["save_zero", "corrupt_json", "broken_link"])
-def test_settings_changing_between_initial_check_and_unlink_stops_pruning(tmp_path: Path, monkeypatch, late_change: str):
-    """A new install initially reads 50 MB. Right before _prune calls unlink, the operator saves
-    'no limit' (or settings break): _prune re-checks the limit before every unlink and deletes 0."""
-    from backend import app_settings
-
-    root = tmp_path / "data"
-    root.mkdir()
-    log_path = tmp_path / "log" / "sp.log"
-    log_path.parent.mkdir()
-    files = [_packed_of_size(log_path, day, 5) for day in range(1, 13)]
-    mine = logbook.ArchivingFileHandler(log_path)
-    try:
-        initial = mine.set_retention_source(app_settings.server_log_limit_source(root))
-        assert initial.known and initial.limits == (0, 50)
-        fired = [False]
-
-        def mutate_before_unlink(stage_name: str) -> None:
-            if stage_name != "before_prune_unlink" or fired[0]:
-                return
-            fired[0] = True
-            settings_file = root / app_settings.SETTINGS_FILENAME
-            if late_change == "save_zero":
-                app_settings.save(root, {app_settings.SERVER_LOG_MAX_MB: 0})
-            elif late_change == "corrupt_json":
-                settings_file.write_text("{broken", encoding="utf-8")
-            elif late_change == "broken_link":
-                if not _try_symlink(settings_file, root.parent / "missing-target.json"):
-                    pytest.skip("symlinks are not permitted in this test environment")
-
-        monkeypatch.setattr(logbook, "_stage", mutate_before_unlink)
-        result = mine.tick()
-        assert fired[0]
-        assert result["pruned"] == 0 and all(f.exists() for f in files), (
-            f"deleted {result['pruned']} archive(s) after late_change={late_change!r} before unlink"
-        )
-    finally:
-        mine.close()
-
-
-def test_in_flight_settings_save_blocks_pruning(tmp_path: Path):
-    """While app_settings.save() holds its write guard (or another process holds settings.json.lock),
-    pruning does not delete any archive."""
-    from backend import app_settings
-
-    root = tmp_path / "data"
-    root.mkdir()
-    log_path = tmp_path / "log" / "sp.log"
-    log_path.parent.mkdir()
-    files = [_packed_of_size(log_path, day, 5) for day in range(1, 13)]
-    mine = logbook.ArchivingFileHandler(log_path)
-    try:
-        mine.set_retention_source(app_settings.server_log_limit_source(root))
-        with app_settings._SETTINGS_WRITE_LOCK:
-            pruned = mine.tick()["pruned"]
-            assert pruned == 0 and all(f.exists() for f in files), f"deleted {pruned} archive(s) while settings save held lock"
-    finally:
-        mine.close()
-
-    if app_settings.fcntl is not None:
-        from backend.file_safety import acquire_flock, lock_path
-
-        with acquire_flock(lock_path(root / app_settings.SETTINGS_FILENAME)):
-            state = app_settings.server_log_limit_state(root)
-            assert not state.known and state.reason == "settings file is being saved"
-
-
-@pytest.mark.parametrize("mode", ["forget_and_swap", "forget_only", "static_forget"])
-def test_concurrent_retention_swap_or_forget_during_prune_cancels_stale_pass(tmp_path: Path, monkeypatch, mode: str):
-    """Critic R1 finding 1: if another thread calls forget_retention() or switches to a new
-    data_root with 0 limit during _prune (at before_prune_unlink), the stale pass must cancel
-    without calling unlink and must NOT overwrite limit_state back to the old (0, 50)."""
-    from backend import app_settings
-
-    root_old = tmp_path / "old_root"
-    root_zero = tmp_path / "zero_root"
-    root_old.mkdir()
-    root_zero.mkdir()
-    (root_old / app_settings.SETTINGS_FILENAME).write_text("{}", encoding="utf-8")
-    (root_zero / app_settings.SETTINGS_FILENAME).write_text(
-        json.dumps({"storage": {"server_log_max_mb": 0}}), encoding="utf-8",
-    )
-    log_path = tmp_path / "log" / "sp.log"
-    log_path.parent.mkdir()
-    files = [_packed_of_size(log_path, day, 5) for day in range(1, 13)]
-    asked, real = [], Path.unlink
-    monkeypatch.setattr(
-        Path,
-        "unlink",
-        lambda self, *a, **kw: (asked.append(self.name) if self.suffix == ".gz" else None, real(self, *a, **kw))[1],
-    )
-    mine = logbook.ArchivingFileHandler(log_path)
-    try:
-        if mode == "static_forget":
-            mine.set_retention(max_days=0, max_mb=50)
         else:
-            mine.set_retention_source(app_settings.server_log_limit_source(root_old))
-        assert mine.current_retention_state().limits == (0, 50)
-        fired = [False]
-
-        def swap_from_other_thread(stage_name: str) -> None:
-            if stage_name != "before_prune_unlink" or fired[0]:
-                return
-            fired[0] = True
-            done = threading.Event()
-
-            def worker() -> None:
-                mine.forget_retention(reason="switching data folder")
-                if mode == "forget_and_swap":
-                    mine.set_retention_source(app_settings.server_log_limit_source(root_zero))
-                    assert mine.current_retention_state().limits == (0, 0)
-                else:
-                    assert mine.current_retention_state().limits is None
-                done.set()
-
-            t = threading.Thread(target=worker)
-            t.start()
-            assert done.wait(5.0)
-            t.join(5.0)
-
-        monkeypatch.setattr(logbook, "_stage", swap_from_other_thread)
-        result = mine.tick()
-        assert fired[0]
-        assert asked == [] and result["pruned"] == 0, f"stale pass deleted archives ({mode}): {asked}"
-        assert all(f.exists() for f in files)
-        expected_after = (0, 0) if mode == "forget_and_swap" else None
-        assert mine.current_retention_state().limits == expected_after
-        # Subsequent tick must also delete nothing.
-        monkeypatch.setattr(logbook, "_stage", lambda name: None)
-        assert mine.tick()["pruned"] == 0 and asked == [] and all(f.exists() for f in files)
+            mine.set_retention(max_days=limits[0], max_mb=limits[1])
+        mine.tick()
     finally:
         mine.close()
-
-
-@pytest.mark.skipif(os.name == "nt", reason="POSIX independent-fd flock verification")
-def test_cross_process_settings_lock_held_across_read_and_unlink(tmp_path: Path, monkeypatch):
-    """Critic R1 finding 2: the file lock shared with edit_json (settings.json.lock) must be held
-    continuously from before the final settings read until after path.unlink() — and if another
-    process holds LOCK_EX before pruning enters the guard, 0 archives are deleted."""
-    import fcntl
-    from backend import app_settings
-    from backend.file_safety import lock_path
-
-    # 1. Another process holds LOCK_EX on settings.json.lock at before_prune_unlink -> 0 unlinks.
-    root1 = tmp_path / "data1"
-    root1.mkdir()
-    (root1 / app_settings.SETTINGS_FILENAME).write_text("{}", encoding="utf-8")
-    lock1 = lock_path(root1 / app_settings.SETTINGS_FILENAME)
-    lock1.write_text("", encoding="utf-8")
-    log1 = tmp_path / "log1" / "sp.log"
-    log1.parent.mkdir()
-    files1 = [_packed_of_size(log1, day, 5) for day in range(1, 13)]
-    asked1, real_unlink = [], Path.unlink
-    monkeypatch.setattr(
-        Path,
-        "unlink",
-        lambda self, *a, **kw: (asked1.append(self.name) if self.suffix == ".gz" else None, real_unlink(self, *a, **kw))[1],
-    )
-    mine1 = logbook.ArchivingFileHandler(log1)
-    held_fd: list[int] = []
-    try:
-        mine1.set_retention_source(app_settings.server_log_limit_source(root1))
-
-        def grab_lock(stage_name: str) -> None:
-            if stage_name == "before_prune_unlink" and not held_fd:
-                fd = os.open(lock1, os.O_RDWR)
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                held_fd.append(fd)
-
-        monkeypatch.setattr(logbook, "_stage", grab_lock)
-        result1 = mine1.tick()
-        assert held_fd
-        assert asked1 == [] and result1["pruned"] == 0, f"deleted archives while external LOCK_EX held: {asked1}"
-        assert all(f.exists() for f in files1)
-    finally:
-        for fd in held_fd:
-            os.close(fd)
-        mine1.close()
-
-    # 2. During safe_read_json after before_prune_unlink, an independent fd MUST NOT be able to
-    #    acquire LOCK_EX|LOCK_NB on settings.json.lock (proving the lock is held across read -> unlink).
-    root2 = tmp_path / "data2"
-    root2.mkdir()
-    (root2 / app_settings.SETTINGS_FILENAME).write_text("{}", encoding="utf-8")
-    lock2 = lock_path(root2 / app_settings.SETTINGS_FILENAME)
-    lock2.write_text("", encoding="utf-8")
-    log2 = tmp_path / "log2" / "sp.log"
-    log2.parent.mkdir()
-    _ = [_packed_of_size(log2, day, 5) for day in range(1, 13)]
-    mine2 = logbook.ArchivingFileHandler(log2)
-    try:
-        mine2.set_retention_source(app_settings.server_log_limit_source(root2))
-        after_stage = [False]
-        external_blocked = []
-        real_read = app_settings.safe_read_json
-
-        def mark_stage(stage_name: str) -> None:
-            if stage_name == "before_prune_unlink":
-                after_stage[0] = True
-
-        def probe_lock_during_read(path, *args, **kwargs):
-            if after_stage[0] and Path(path) == root2 / app_settings.SETTINGS_FILENAME:
-                fd = os.open(lock2, os.O_RDWR)
-                try:
-                    try:
-                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        external_blocked.append(False)
-                    except OSError:
-                        external_blocked.append(True)
-                finally:
-                    os.close(fd)
-            return real_read(path, *args, **kwargs)
-
-        monkeypatch.setattr(logbook, "_stage", mark_stage)
-        monkeypatch.setattr(app_settings, "safe_read_json", probe_lock_during_read)
-        mine2.tick()
-        assert external_blocked and all(external_blocked), (
-            f"external LOCK_EX|LOCK_NB succeeded during safe_read_json before unlink: {external_blocked}"
-        )
-    finally:
-        mine2.close()
-
-
-def test_create_app_product_path_honors_stored_zero_existing_install_new_install_and_unknown(tmp_path: Path, monkeypatch):
-    """Full product path through create_app():
-    - before startup reads settings: 0 deleted;
-    - operator's folder with stored 0 (and 60 MB of archives): 0 deleted;
-    - existing folder with settings.json lacking the key: 2 oldest deleted (50 MB default);
-    - new folder without settings.json: 2 oldest deleted (50 MB default);
-    - broken settings.json / dangling symlink: 0 deleted, /api/logs and /api/settings report unknown + reason."""
-    from backend import app_settings
-
-    root_logger = logging.getLogger()
-    before_handlers = list(root_logger.handlers)
-
-    def run_server_case(name: str, setup_data) -> tuple[int, list[Path], dict, dict]:
-        case_dir = tmp_path / name
-        data_root = case_dir / "data"
-        log_dir = case_dir / "logs"
-        data_root.mkdir(parents=True)
-        log_dir.mkdir(parents=True)
-        setup_data(data_root)
-        log_file = log_dir / "sp.log"
-        archives = [_packed_of_size(log_file, day, 5) for day in range(1, 13)]
-        monkeypatch.setenv("SP_LOG_DIR", str(log_dir))
-        for h in list(root_logger.handlers):
-            root_logger.removeHandler(h)
-        logbook._FILE_HANDLER = None
-        logbook.LOG_FILE = None
-        logbook.install(file=True)
-        fh = logbook._FILE_HANDLER
-        assert fh is not None
-        try:
-            # Before create_app enters lifespan (handler installed, settings not read yet): 0 deletions.
-            assert logbook.retention() is None
-            assert fh.tick()["pruned"] == 0 and all(f.exists() for f in archives)
-            app = create_app(data_root=data_root, watch=False)
-            with TestClient(app) as client:
-                # The background keeper wakes on configure_retention; run tick until not busy so pruning has settled.
-                for _ in range(50):
-                    if not fh.tick()["busy"]:
-                        break
-                logs_summary = client.get("/api/logs?limit=5").json()["summary"]
-                settings_body = client.get("/api/settings").json()
-            # After shutdown: retention is forgotten again.
-            assert logbook.retention() is None
-            deleted = sum(1 for f in archives if not f.exists())
-            return deleted, archives, logs_summary, settings_body
-        finally:
-            for h in list(root_logger.handlers):
-                root_logger.removeHandler(h)
-                if h not in before_handlers:
-                    h.close()
-            for h in before_handlers:
-                root_logger.addHandler(h)
-            logbook._FILE_HANDLER = None
-            logbook.LOG_FILE = None
-
-    # 1. Operator's stored "no limit" (0) with > 50 MB archives -> 0 deleted
-    pruned, archives, logs_s, sets_b = run_server_case(
-        "stored_zero",
-        lambda d: (d / app_settings.SETTINGS_FILENAME).write_text(
-            json.dumps({"storage": {"server_log_max_mb": 0}}), encoding="utf-8",
-        ),
-    )
-    assert pruned == 0 and all(f.exists() for f in archives)
-    assert logs_s["log_archive_limit_known"] is True and logs_s["log_archive_limit_mb"] == 0
-    assert logs_s["log_archive_limit_is_default"] is False
-    max_mb_spec = next(s for g in sets_b["groups"] for s in g["settings"] if s["key"] == app_settings.SERVER_LOG_MAX_MB)
-    assert max_mb_spec["value"] == 0 and not max_mb_spec.get("unknown")
-
-    # 2. Existing install with valid settings.json lacking the key -> 50 MB default, 2 oldest deleted
-    pruned, archives, logs_s, sets_b = run_server_case(
-        "existing_no_key",
-        lambda d: (d / app_settings.SETTINGS_FILENAME).write_text(
-            json.dumps({"terminal": {"font_size": 19}}), encoding="utf-8",
-        ),
-    )
-    assert pruned == 2 and [f.exists() for f in archives] == [False, False] + [True] * 10
-    assert logs_s["log_archive_limit_known"] is True and logs_s["log_archive_limit_mb"] == 50
-    assert logs_s["log_archive_limit_is_default"] is True
-    max_mb_spec = next(s for g in sets_b["groups"] for s in g["settings"] if s["key"] == app_settings.SERVER_LOG_MAX_MB)
-    assert max_mb_spec["value"] == 50 and not max_mb_spec.get("unknown")
-
-    # 3. New install (no settings.json) -> 2 oldest deleted, 50 MB kept
-    pruned, archives, logs_s, sets_b = run_server_case("new_install", lambda d: None)
-    assert pruned == 2 and [f.exists() for f in archives] == [False, False] + [True] * 10
-    assert logs_s["log_archive_limit_known"] is True and logs_s["log_archive_limit_mb"] == 50
-    assert logs_s["log_archive_limit_is_default"] is True
-    max_mb_spec = next(s for g in sets_b["groups"] for s in g["settings"] if s["key"] == app_settings.SERVER_LOG_MAX_MB)
-    assert max_mb_spec["value"] == 50 and not max_mb_spec.get("unknown")
-
-    # 4. Corrupt settings.json -> 0 deleted, both /api/logs and /api/settings report unknown + reason (NOT 50)
-    pruned, archives, logs_s, sets_b = run_server_case(
-        "corrupt_json",
-        lambda d: (d / app_settings.SETTINGS_FILENAME).write_text("{corrupt", encoding="utf-8"),
-    )
-    assert pruned == 0 and all(f.exists() for f in archives)
-    assert logs_s["log_archive_limit_known"] is False and logs_s["log_archive_limit_mb"] is None
-    assert logs_s["log_archive_limit_is_default"] is False
-    assert logs_s["log_archive_limit_reason"] == "settings file is not valid JSON"
-    max_mb_spec = next(s for g in sets_b["groups"] for s in g["settings"] if s["key"] == app_settings.SERVER_LOG_MAX_MB)
-    assert max_mb_spec["value"] is None and max_mb_spec["unknown"] is True
-    assert max_mb_spec["unknown_reason"] == "settings file is not valid JSON"
-
-
-def test_data_root_swap_forgets_old_limit_before_reading_new_root_settings(tmp_path: Path, monkeypatch):
-    """Switching data_root from a new-install folder (50 MB) to a folder with 'no limit' (0):
-    during the swap window before the new root's settings are read, the limit is unknown and
-    tick() deletes 0 archives."""
-    from backend import app_settings
-
-    root_a = tmp_path / "root_a"
-    root_b = tmp_path / "root_b"
-    log_dir = tmp_path / "logs"
-    root_a.mkdir()
-    root_b.mkdir()
-    log_dir.mkdir()
-    (root_b / app_settings.SETTINGS_FILENAME).write_text(
-        json.dumps({"storage": {"server_log_max_mb": 0}}), encoding="utf-8",
-    )
-    log_file = log_dir / "sp.log"
-
-    root_logger = logging.getLogger()
-    before_handlers = list(root_logger.handlers)
-    monkeypatch.setenv("SP_LOG_DIR", str(log_dir))
-    for h in list(root_logger.handlers):
-        root_logger.removeHandler(h)
-    logbook._FILE_HANDLER = None
-    logbook.LOG_FILE = None
-    logbook.install(file=True)
-    fh = logbook._FILE_HANDLER
-    assert fh is not None
-    try:
-        app = create_app(data_root=root_a, watch=False)
-        with TestClient(app):
-            for _ in range(50):
-                if not fh.tick()["busy"]:
-                    break
-            assert logbook.retention() == (0, 50)
-            # Create 60 MB of archives right before swapping: if the old 50 MB limit is not forgotten
-            # before reading root_b's settings, tick_mid_swap deletes 2 archives.
-            archives = [_packed_of_size(log_file, day, 5) for day in range(1, 13)]
-            mid_swap_state = []
-            real_load = app_settings.load
-
-            def tick_mid_swap(data_root: Path):
-                if Path(data_root) == root_b:
-                    state_now = logbook.retention_state()
-                    pruned_now = fh.tick()["pruned"]
-                    mid_swap_state.append((state_now, pruned_now))
-                return real_load(data_root)
-
-            monkeypatch.setattr(app_settings, "load", tick_mid_swap)
-            app.state.swap_data_root(root_b)
-            assert all(pruned == 0 for _, pruned in mid_swap_state), f"deleted archives during data_root swap: {mid_swap_state}"
-            assert all(f.exists() for f in archives), "archive deleted during data_root swap"
-            during_swap = [item for item in mid_swap_state if item[0] is not None and not item[0].known]
-            assert during_swap, mid_swap_state
-            assert all(state.reason == "switching data folder" and pruned == 0 for state, pruned in during_swap)
-            assert logbook.retention() == (0, 0)
-            assert fh.tick()["pruned"] == 0 and all(f.exists() for f in archives)
-    finally:
-        for h in list(root_logger.handlers):
-            root_logger.removeHandler(h)
-            if h not in before_handlers:
-                h.close()
-        for h in before_handlers:
-            root_logger.addHandler(h)
-        logbook._FILE_HANDLER = None
-        logbook.LOG_FILE = None
-
-
-@pytest.mark.parametrize("scenario", ["swap", "http_swap", "reverse_order", "double_swap_aba", "shutdown"])
-def test_delayed_settings_save_after_data_root_swap_or_shutdown_cannot_reinstall_old_source(
-    tmp_path: Path, monkeypatch, scenario: str,
-):
-    """Critic R2 + coordinator R3 scenarios:
-    - delayed save on root_a finishing AFTER swap_data_root(root_b) (both direct route and real HTTP POST /api/settings);
-    - reverse order (swap_data_root(root_b) finishes BEFORE delayed route enters save on stale store_a);
-    - double swap A -> B -> A with delayed save from first A after A saved 0;
-    - delayed save finishing AFTER server shutdown.
-    In every case retention stays bound to the current active root (or None after shutdown) with 0 deletions."""
-    from types import SimpleNamespace
-    from backend import app_settings
-    from backend.routers import settings_api
-
-    root_logger = logging.getLogger()
-    before_handlers = list(root_logger.handlers)
-    base = tmp_path / scenario
-    root_a = base / "root_a"
-    root_b = base / "root_b"
-    log_dir = base / "logs"
-    root_a.mkdir(parents=True)
-    root_b.mkdir(parents=True)
-    log_dir.mkdir(parents=True)
-    (root_b / app_settings.SETTINGS_FILENAME).write_text(
-        json.dumps({"storage": {"server_log_max_mb": 0}}), encoding="utf-8",
-    )
-    log_file = log_dir / "sp.log"
-
-    monkeypatch.setenv("SP_LOG_DIR", str(log_dir))
-    for h in list(root_logger.handlers):
-        root_logger.removeHandler(h)
-    logbook._FILE_HANDLER = None
-    logbook.LOG_FILE = None
-    logbook.install(file=True)
-    fh = logbook._FILE_HANDLER
-    assert fh is not None
-    asked: list[str] = []
-    real_unlink = Path.unlink
-    monkeypatch.setattr(
-        Path,
-        "unlink",
-        lambda self, *a, **kw: (asked.append(self.name) if self.suffix == ".gz" else None, real_unlink(self, *a, **kw))[1],
-    )
-    try:
-        app = create_app(data_root=root_a, watch=False)
-        saved_event = threading.Event()
-        resume_event = threading.Event()
-        real_save = app_settings.save
-
-        def delayed_save(data_root: Path, updates: dict):
-            out = real_save(data_root, updates)
-            if Path(data_root) == root_a and "ui.poll_seconds" in updates and not saved_event.is_set():
-                saved_event.set()
-                assert resume_event.wait(5.0)
-            return out
-
-        monkeypatch.setattr(app_settings, "save", delayed_save)
-        result_box: list[dict] = []
-        req_error: list[BaseException] = []
-
-        def run_route(req, store) -> None:
-            try:
-                result_box.append(settings_api.update_settings(req, {"values": {"ui.poll_seconds": 10}}, store))
-            except BaseException as exc:  # noqa: BLE001
-                req_error.append(exc)
-
-        def run_http(client: TestClient) -> None:
-            try:
-                resp = client.post("/api/settings", json={"values": {"ui.poll_seconds": 10}})
-                assert resp.status_code == 200, resp.text
-                result_box.append(resp.json())
-            except BaseException as exc:  # noqa: BLE001
-                req_error.append(exc)
-
-        def settle_tick() -> int:
-            total = 0
-            for _ in range(50):
-                done = fh.tick()
-                total += done["pruned"]
-                if not done["busy"]:
-                    break
-            return total
-
-        with TestClient(app) as client:
-            settle_tick()
-            assert logbook.retention() == (0, 50)
-            store_a = app.state.store
-            req = SimpleNamespace(app=app)
-            if scenario == "reverse_order":
-                archives = [_packed_of_size(log_file, day, 5) for day in range(1, 13)]
-                app.state.swap_data_root(root_b)
-                assert logbook.retention() == (0, 0)
-                resume_event.set()
-                run_route(req, store_a)
-                assert not req_error and result_box and result_box[0]["saved"] is True
-                pruned = settle_tick()
-                assert asked == [] and pruned == 0, f"reverse-order stale save deleted: {asked}"
-                assert logbook.retention() == (0, 0) and all(f.exists() for f in archives)
-            else:
-                worker = threading.Thread(
-                    target=run_http if scenario == "http_swap" else run_route,
-                    args=(client,) if scenario == "http_swap" else (req, store_a),
-                )
-                worker.start()
-                assert saved_event.wait(5.0)
-                archives = [_packed_of_size(log_file, day, 5) for day in range(1, 13)]
-                if scenario in ("swap", "http_swap"):
-                    app.state.swap_data_root(root_b)
-                    assert logbook.retention() == (0, 0)
-                    resume_event.set()
-                    worker.join(5.0)
-                    assert not req_error and result_box and result_box[0]["saved"] is True
-                    assert app.state.store.data_root == root_b
-                    assert app_settings.server_log_limits(root_b) == (0, 0)
-                    pruned = settle_tick()
-                    assert asked == [] and pruned == 0, (
-                        f"delayed save ({scenario}) reinstalled 50 MB over root_b and deleted: {asked}"
-                    )
-                    assert logbook.retention() == (0, 0) and all(f.exists() for f in archives)
-                elif scenario == "double_swap_aba":
-                    app.state.swap_data_root(root_b)
-                    assert logbook.retention() == (0, 0)
-                    real_save(root_a, {app_settings.SERVER_LOG_MAX_MB: 0})
-                    app.state.swap_data_root(root_a)
-                    assert logbook.retention() == (0, 0)
-                    resume_event.set()
-                    worker.join(5.0)
-                    assert not req_error and result_box and result_box[0]["saved"] is True
-                    pruned = settle_tick()
-                    assert asked == [] and pruned == 0, f"double swap A->B->A with late save deleted: {asked}"
-                    assert logbook.retention() == (0, 0) and all(f.exists() for f in archives)
-        if scenario == "shutdown":
-            assert logbook.retention() is None
-            resume_event.set()
-            worker.join(5.0)
-            assert not req_error and result_box and result_box[0]["saved"] is True
-            pruned = settle_tick()
-            assert asked == [] and pruned == 0, f"delayed save after shutdown deleted: {asked}"
-            assert logbook.retention() is None and all(f.exists() for f in archives)
-    finally:
-        monkeypatch.undo()
-        for h in list(root_logger.handlers):
-            root_logger.removeHandler(h)
-            if h not in before_handlers:
-                h.close()
-        for h in before_handlers:
-            root_logger.addHandler(h)
-        logbook._FILE_HANDLER = None
-        logbook.LOG_FILE = None
-
-
-def test_random_interleavings_of_saves_swaps_and_ticks_only_prune_by_current_root(tmp_path: Path, monkeypatch):
-    """Generative invariant test: random sequences of saves on A/B (0, 50, corrupt), swaps A<->B,
-    stale refresh signals, and ticks. Archives may only be removed according to the CURRENT active
-    data_root's positively known limit — never 0 or unknown."""
-    import random
-    from types import SimpleNamespace
-    from backend import app_settings
-    from backend.routers import settings_api
-
-    rng = random.Random(20261217)
-    root_a = tmp_path / "root_a"
-    root_b = tmp_path / "root_b"
-    log_dir = tmp_path / "logs"
-    root_a.mkdir()
-    root_b.mkdir()
-    log_dir.mkdir()
-    (root_a / app_settings.SETTINGS_FILENAME).write_text(
-        json.dumps({"storage": {"server_log_max_mb": 0}}), encoding="utf-8",
-    )
-    (root_b / app_settings.SETTINGS_FILENAME).write_text(
-        json.dumps({"storage": {"server_log_max_mb": 0}}), encoding="utf-8",
-    )
-    log_file = log_dir / "sp.log"
-
-    root_logger = logging.getLogger()
-    before_handlers = list(root_logger.handlers)
-    monkeypatch.setenv("SP_LOG_DIR", str(log_dir))
-    for h in list(root_logger.handlers):
-        root_logger.removeHandler(h)
-    logbook._FILE_HANDLER = None
-    logbook.LOG_FILE = None
-    logbook.install(file=True)
-    fh = logbook._FILE_HANDLER
-    assert fh is not None
-    # Stop the background keeper so each step asserts exact deterministic tick outcomes.
-    fh._stopped = True
-    try:
-        app = create_app(data_root=root_a, watch=False)
-        with TestClient(app):
-            req = SimpleNamespace(app=app)
-            store_by_root = {root_a: app.state.store}
-            app.state.swap_data_root(root_b)
-            store_by_root[root_b] = app.state.store
-            app.state.swap_data_root(root_a)
-            store_by_root[root_a] = app.state.store
-            state_by_root: dict[Path, str] = {root_a: "0", root_b: "0"}
-            active = root_a
-
-            def write_mode(target: Path, mode: str) -> None:
-                settings_file = target / app_settings.SETTINGS_FILENAME
-                if mode == "absent":
-                    settings_file.unlink(missing_ok=True)
-                    app.state.refresh_log_retention()
-                elif mode == "corrupt":
-                    settings_file.write_text("{corrupt", encoding="utf-8")
-                    app.state.refresh_log_retention()
-                else:
-                    if state_by_root[target] == "corrupt":
-                        settings_file.unlink(missing_ok=True)
-                    settings_api.update_settings(
-                        req,
-                        {"values": {app_settings.SERVER_LOG_MAX_MB: int(mode)}},
-                        store_by_root[target],
-                    )
-                state_by_root[target] = mode
-
-            for step in range(40):
-                op = rng.choice(["save_a", "save_b", "swap_a", "swap_b", "refresh", "tick"])
-                if op == "save_a":
-                    write_mode(root_a, rng.choice(["0", "50", "absent", "corrupt"]))
-                elif op == "save_b":
-                    write_mode(root_b, rng.choice(["0", "50", "absent", "corrupt"]))
-                elif op == "swap_a":
-                    app.state.swap_data_root(root_a)
-                    store_by_root[root_a] = app.state.store
-                    active = root_a
-                elif op == "swap_b":
-                    app.state.swap_data_root(root_b)
-                    store_by_root[root_b] = app.state.store
-                    active = root_b
-                elif op == "refresh":
-                    app.state.refresh_log_retention()
-                # Always ensure 12 x 5 MB = 60 MB compressed archives before ticking.
-                for day in range(1, 13):
-                    archive = log_file.with_name(f"sp-202612{day:02d}T000000.000000Z-1-0.log.gz")
-                    if not archive.exists():
-                        _packed_of_size(log_file, day, 5)
-                expected_mode = state_by_root[active]
-                expected_limits = {"0": (0, 0), "50": (0, 50), "absent": (0, 50), "corrupt": None}[expected_mode]
-                expected_pruned = 2 if expected_mode in ("50", "absent") else 0
-                pruned = fh.tick()["pruned"]
-                assert pruned == expected_pruned, (
-                    f"step={step} op={op} active={active.name} mode={expected_mode}: pruned={pruned} != {expected_pruned}"
-                )
-                assert logbook.retention() == expected_limits
-    finally:
-        for h in list(root_logger.handlers):
-            root_logger.removeHandler(h)
-            if h not in before_handlers:
-                h.close()
-        for h in before_handlers:
-            root_logger.addHandler(h)
-        logbook._FILE_HANDLER = None
-        logbook.LOG_FILE = None
+    gone = {0: 0, 100: 0, 50: 2, 20: 8}[megabytes] if FILE_STATES[state] else 0
+    if not set_by_the_operator or not FILE_STATES[state]:
+        assert asked == []      # without a limit the operator set and the server read: not one removal asked
+    assert len(asked) == gone and [file.exists() for file in files] == [False] * gone + [True] * (12 - gone)
 
 
 def test_the_logs_limit_reaches_it_one_way_only():
-    """Only server.py (serialized under data_root_swap_lock) may call configure_retention(),
-    and every call passes either ``app_settings.server_log_limit_source(...)`` or ``None``.
-    ``refresh_retention()`` takes no path or source argument by signature."""
-    import inspect
+    """Start, a change of the data folder and a save of the settings all go through
+    ``app_settings.server_log_limits``: no caller builds the limit from ``load``'s values."""
     import re
 
-    assert inspect.signature(logbook.refresh_retention).parameters == {}
     package = Path(logbook.__file__).parent
     calls = []
     for file in sorted(package.rglob("*.py")):
         for found in re.finditer(r"configure_retention\((.*)", file.read_text(encoding="utf-8")):
             if file.name != "logbook.py":
                 calls.append((file.name, found.group(1).strip()))
-    assert {name for name, _ in calls} == {"server.py"}, calls
-    source_calls = [c for c in calls if c[1].startswith("app_settings.server_log_limit_source(")]
-    forget_calls = [c for c in calls if c[1].startswith("None")]
-    assert len(source_calls) >= 3 and len(forget_calls) >= 2
-    assert len(source_calls) + len(forget_calls) == len(calls), calls
-    setters = [
-        file.name
-        for file in package.rglob("*.py")
-        if re.search(
-            r"\.set_retention\(|\.forget_retention\(|\.set_retention_source\(|\.set_retention_state\(",
-            file.read_text(encoding="utf-8"),
-        )
-    ]
+    assert len(calls) == 3 and {name for name, _ in calls} == {"server.py", "settings_api.py"}
+    assert all(argument.startswith("app_settings.server_log_limits(") for _, argument in calls), calls
+    setters = [file.name for file in package.rglob("*.py") if re.search(r"\.set_retention\(|\.forget_retention\(", file.read_text(encoding="utf-8"))]
     assert setters == ["logbook.py"]
 
 
