@@ -9,7 +9,7 @@ import { useState } from 'react'
 import { Segmented } from '../../../components/Segmented'
 import { t } from '../../../i18n/scope/notes'
 import { NoteBody, type Density } from './blocks'
-import { NoteEnvProvider, useNoteEnv } from './env'
+import { NoteEnvProvider, useNoteEnv, type Marks, type NoteComment } from './env'
 import type { Note } from './model'
 import { LinksLine, MetaLine, OpenWords, stampOf, useOpen } from './parts'
 
@@ -53,12 +53,22 @@ export function NoteHead({ note, size = 'big', omit, ver, onVer, older }: {
   )
 }
 
+const noVersionMarks = (): Marks | undefined => undefined
+const noVersionComments = (): NoteComment[] | undefined => undefined
+
 /** The head and the whole body, at reading width; the version switch reads an earlier version in place. */
 export function NoteRead({ note, density = 'read', size = 'big', omit }: { note: Note; density?: Density; size?: 'big' | 'mid'; /** An id the page already shows above the note. */ omit?: string }) {
   const env = useNoteEnv()
   const [n, setVersion] = useState<number | null>(null)
   const ver = String(n ?? note.versions)
   const older = env.useVersion(note, n)
+  const useVersionMarks = env.useVersionMarks ?? noVersionMarks
+  const olderMarks = useVersionMarks(note, n)
+  const useVersionComments = env.useVersionComments ?? noVersionComments
+  const olderComments = useVersionComments(note, n)
+  const comments = env.comments && olderComments
+    ? { ...env.comments, forNote: (id: string) => (id === note.id ? olderComments : env.comments!.forNote(id)) }
+    : env.comments
   const body = n != null && older ? older : note
   return (
     <article data-note={note.id} className="flex flex-col gap-16 min-w-0">
@@ -66,7 +76,7 @@ export function NoteRead({ note, density = 'read', size = 'big', omit }: { note:
         onVer={(next) => setVersion(next === String(note.versions) ? null : Number(next))} older={n != null ? older : undefined} />
       {n == null
         ? <NoteBody note={note} density={density} />
-        : <NoteEnvProvider value={{ ...env, readOnly: true, commentVersion: n }}><NoteBody note={body} density={density} /></NoteEnvProvider>}
+        : <NoteEnvProvider value={{ ...env, marks: olderMarks ?? env.marks, comments, readOnly: true, commentVersion: n }}><NoteBody note={body} density={density} /></NoteEnvProvider>}
     </article>
   )
 }

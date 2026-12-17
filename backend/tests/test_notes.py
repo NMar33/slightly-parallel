@@ -22,6 +22,7 @@ from backend import csvio, mcp
 from backend import notelib as N
 from backend import server as _server
 from backend.csvio import read_rows
+from backend.entities import NOTE_VERSION_COLUMNS
 from backend.db import ViewStore
 from backend.server import create_app
 from tests.conftest import make_task
@@ -76,6 +77,11 @@ Names tk_TASK and nothing else.
 
 @pytest.fixture()
 def env(tmp_path: Path, monkeypatch):
+    yield from notes_env(tmp_path, monkeypatch)
+
+
+def notes_env(tmp_path: Path, monkeypatch):
+    """Two projects with a chat each, a server and the MCP translator as AGENT (the fixture `env`)."""
     root = tmp_path / "data"
     for p in ("alpha", "beta"):
         (root / "projects" / p).mkdir(parents=True)
@@ -386,25 +392,37 @@ def test_comments_are_visible_on_the_page_and_to_agents_across_revisions(env) ->
     who.update(project="alpha", agent_id=AGENT)
 
     before_revision = c.get(feed).headers["ETag"]
+    tr.call("notes", {"id": nid})  # the agent reads the comments before its next version
     tr.call("note_write", {"id": nid, "base": 1, "kind": "actions", "text": "# Revised\n\n- [ ] An unrelated item"})
+    # The revision has neither point: both comments stand on v1 and say so (the page lists them as earlier).
+    after = [{**comment, "earlier_version": 1}, note_level, {**answered, "earlier_version": 1}]
     revised = c.get(feed, headers={"If-None-Match": before_revision})
     assert revised.status_code == 200
     assert revised.json()["notes"][0]["versions"] == 2
-    assert revised.json()["comments"] == [comment, note_level, answered]
+    assert revised.json()["comments"] == after
     assert c.post(endpoint, json=payload).json()["comment"] == comment
     assert c.post(endpoint, json={**payload, "request_id": "new"}).status_code == 422
-    assert c.get(full).json()["comments"] == [comment, note_level, answered]
-    assert tr.call("notes", {"id": nid})["comments"] == [comment, note_level, answered]
+    assert c.get(full).json()["comments"] == after
+    assert tr.call("notes", {"id": nid})["comments"] == after
     assert c.post(f"/api/notes/{nid}/archive", json={"archived": True}).status_code == 200
     assert c.post(endpoint, json={"text": "Closed"}).status_code == 422
     assert c.post(endpoint, json=payload).json()["comment"] == comment
-    assert c.get("/api/notes/feed?archived=true").json()["comments"] == [comment, note_level, answered]
+    assert c.get("/api/notes/feed?archived=true").json()["comments"] == after
 
 
 def test_comments_validate_the_writer_and_distinguish_identical_points_by_section(env) -> None:
     tr, c, root, task, _who = env
-    nid = tr.call("note_write", {"text": "# Review\n\n- [ ] Check\n\n## Again\n\n- [ ] Check",
-                                 "kind": "review"})["id"]
+    alike = "# Review\n\n- [ ] Check\n\n## Again\n\n- [ ] Check"
+    # note_write refuses two points that read the same (tk_0e955550); a note
+    # written before that may hold them: its version is written here directly.
+    with pytest.raises(mcp.ApiError, match="two checklist lines read the same"):
+        tr.call("note_write", {"text": alike, "kind": "review"})
+    nid = tr.call("note_write", {"text": "# Review\n\n- [ ] Check first", "kind": "review"})["id"]
+    rel = f"note_details/{nid}/v002-old.md"
+    (root / rel).write_text(alike, encoding="utf-8")
+    csvio.append_row(root / N.VERSIONS_FILE, NOTE_VERSION_COLUMNS, {
+        "id": f"{nid}#2", "note_id": nid, "n": "2", "at": "2026-12-15T23:00:00", "agent_id": AGENT,
+        "title": "Review", "kind": "review", "words": "4", "file": rel})
     other = _write(tr, task)["id"]
     point = f"{nid}:k:{N.hash_of('Check')}"
     endpoint = f"/api/notes/{nid}/comments"
@@ -601,10 +619,10 @@ def test_a_feed_reads_each_ledger_once_and_answers_what_reading_per_note_answers
         assert (reads.count(N.VERSIONS_FILE), reads.count(N.IMAGES_FILE)) == (1, 1), reads
         # Each note as the per-note readers build it (view with no shelf): what the feed gave before.
         rows = {r["id"]: r for r in N.all_rows(store)}
-        marks = N.marks_of(store, {r["id"] for r in rows.values() if bool(str(r.get("archived_at") or "").strip()) == archived})
+        marks = N.mark_rows(store, {r["id"] for r in rows.values() if bool(str(r.get("archived_at") or "").strip()) == archived})
         by = N._replaced_by(list(rows.values()))
-        assert got["notes"] == sorted((N.view(store, rows[n["id"]], marks=marks, replaced_by=by) for n in got["notes"]),
-                                      key=lambda n: n["updated"], reverse=True)
+        assert got["notes"] == sorted((N.view(store, rows[n["id"]], rows=marks.get(n["id"], []), replaced_by=by)[0]
+                                       for n in got["notes"]), key=lambda n: n["updated"], reverse=True)
         assert {n["id"] for n in got["notes"]} == {i for i in ids if bool(str(rows[i].get("archived_at") or "").strip()) == archived}
     live = {n["id"]: n for n in N.feed(store)["notes"]}
     assert live[ids[0]]["versions"] == 3 and len(live[ids[1]]["images"]) == 2 and live[ids[2]]["replaced_by"] == ids[3]

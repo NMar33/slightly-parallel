@@ -428,6 +428,8 @@ WALK: dict[str, Walk] = {
     "note_write": (lambda x, n: {"text": f"# Note {n}\n\nbody {n}", "kind": "context",
                                  "images": [{"path": _picture(x, n), "caption": f"c{n}"}]}, (("images", 0),)),
     "note_image": (lambda x, n: {"id": x.ids["note"], "path": _picture(x, n), "caption": f"c{n}"}, ()),
+    # A read, but it posts: the chat's read of the note (what a next version is checked against).
+    "notes": (lambda x, n: {"id": x.ids["note"]}, ()),
     "message": (lambda x, n: {"to": B, "text": f"hello {n}"}, ()),
     # Not a write tool by the list, but it posts: it claims the day for the helper.
     "standup_material": (lambda x, n: {"date": f"2610-{(n % 28) + 1:02d}", "claim": True}, ()),
@@ -465,7 +467,7 @@ def _cell(ctx: Ctx, tool: str, args: dict, value: str, before: dict[str, bytes])
 
 #: Matrix case labels and the MCP tools they call.
 WALKED = {
-    **{tool: tool for tool in (*_server._WRITE_TOOLS, "standup_material", "my_role")},
+    **{tool: tool for tool in (*_server._WRITE_TOOLS, "standup_material", "my_role", "notes")},
     "core_attach message": "core_attach",
 }
 
@@ -487,6 +489,9 @@ def _mcp_rows(ctx: Ctx) -> tuple[dict[str, dict[str, str]], list[tuple[str, str,
         wrote = _stored(ctx.root, before, "\0")[0]
         if tool == "my_role":
             assert result["role"] == "critic" and not wrote
+        elif tool == "notes":
+            # The chat's read is kept in the server's memory, not on disk.
+            assert result["id"] == args["id"] and not wrote
         else:
             assert wrote, f"{tool}: the valid call wrote nothing"
         posted += [(case, p, b or {}) for m, p, b in ctx.tr.api.calls[calls:] if m != "GET"]
@@ -518,7 +523,8 @@ def _capture_request(ctx: Ctx, tool: str, args: dict) -> tuple[str, str, dict]:
             ctx.tr.call(tool, args)
     finally:
         api.capture = False
-    method, path, body = api.calls[at]
+    # The request it was about to post (a read before it, as notes {id} makes, is not the one).
+    method, path, body = next(c for c in api.calls[at:] if c[0] != "GET")
     return method, path, body or {}
 
 

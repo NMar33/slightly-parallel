@@ -29,6 +29,8 @@ export interface WireNote {
   body: string
   /** Included when this note is read on its own. */
   comments?: NoteComment[]
+  /** Included when this note is read on its own: an earlier version's are the acts made on its own items. */
+  marks?: Marks
   images: Array<{ id: string; caption: string; width: number; height: number; src: string }>
 }
 
@@ -63,13 +65,16 @@ export function useNotesFeed(params: { task?: string; archived?: boolean; review
   })
 }
 
-/** An earlier version's text, read when the operator picks it. */
+/** An earlier version's text and the marks on it, read when the operator picks it; read again
+ *  when the notes change (lib/notesRevision): an answer can still be given on it. */
 export function useNoteVersionText(id: string, n: number | null) {
   return useQuery({
     queryKey: [...KEY, 'version', id, n],
     queryFn: ({ signal }) => getJson<WireNote>(`/api/notes/${id}/full?v=${n}`, signal),
     enabled: n != null,
-    staleTime: Infinity,
+    // Read again on opening it, not only on the next poll: an answer given on it
+    // while it was closed shows at once (the data critic's R4 addendum).
+    refetchOnMount: 'always',
   })
 }
 
@@ -79,8 +84,8 @@ export function useNoteWrites() {
   const qc = useQueryClient()
   const again = () => qc.invalidateQueries({ queryKey: KEY })
   const mark = useMutation({
-    mutationFn: (m: { item: string; kind: MarkKind; value: boolean | number | '' }) =>
-      postJson(`/api/notes/${m.item.split(':')[0]}/marks`, { item: m.item, kind: m.kind, value: m.value }),
+    mutationFn: (m: { item: string; kind: MarkKind; value: boolean | number | ''; version?: number }) =>
+      postJson(`/api/notes/${m.item.split(':')[0]}/marks`, { item: m.item, kind: m.kind, value: m.value, version: m.version }),
     onSettled: again,
   })
   const archive = useMutation({

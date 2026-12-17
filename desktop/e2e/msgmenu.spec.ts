@@ -329,6 +329,11 @@ test.describe('message menu', () => {
     await nd.getByRole('button', { name: 'Send comment' }).click()
     await expect(nd.getByRole('paragraph').filter({ hasText: 'Keep this linked to the current chat.' })).toBeVisible()
     await expect(nd.getByRole('checkbox', { name: 'read it in place' })).not.toBeChecked()
+    // The agent reads the operator's comment before its next version (notes {id}): one written over it unread is refused.
+    const read = await (await server.api.get(`/api/notes/${note}/agent`, { headers: { 'x-sp-via': 'mcp' } })).json()
+    expect((await server.api.post(`/api/notes/${note}/read`, {
+      headers: { 'x-sp-via': 'mcp' }, data: { agent_id: AGENT, seen: read.seen },
+    })).ok()).toBeTruthy()
     const revised = await server.api.post('/api/notes/write', {
       headers: { 'x-sp-via': 'mcp' },
       data: { id: note, base: 1, agent_id: AGENT, project: PROJECT, text: '# Revised from the chat\n\nThe new version.' },

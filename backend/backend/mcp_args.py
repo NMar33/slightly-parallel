@@ -111,7 +111,7 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "note_write": ("text", "kind", "title", "id", "base", "images", "task_id",
                    "entrypoint_id", "replaces"),
     "note_image": ("id", "path", "caption"),
-    "notes": ("id", "task_id"),
+    "notes": ("id", "task_id", "answers"),
     "message": ("to", "text", "reply_to"),
     "my_role": (),
     "messages": ("recent",),

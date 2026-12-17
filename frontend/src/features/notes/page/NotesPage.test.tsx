@@ -7,7 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { HIDE_KEY, BY_KEY } from '../render/state'
 import { hashOf } from '../render/model'
 import type { NoteComment } from '../render/env'
-import type { Feed, WireNote } from './data'
+import { toNote, type Feed, type WireNote } from './data'
+import { NoteRead } from '../render/reader'
+import { ServerNoteEnv } from './ServerEnv'
 import { NotesPage } from './NotesPage'
 import { TaskNotesSection } from './TaskNotesSection'
 
@@ -30,7 +32,7 @@ const FEED: Feed = {
 }
 
 let posts: Array<{ url: string; body: Record<string, unknown> }> = []
-function serve(feed: Feed, options: { failFirstComment?: boolean } = {}) {
+function serve(feed: Feed, options: { failFirstComment?: boolean; versions?: Record<string, Partial<WireNote>> } = {}) {
   posts = []
   const comments = [...(feed.comments ?? [])]
   let failComment = options.failFirstComment
@@ -53,6 +55,12 @@ function serve(feed: Feed, options: { failFirstComment?: boolean } = {}) {
         return json({ comment })
       }
       return json({ ok: true })
+    }
+    const version = url.match(/^\/api\/notes\/([^/]+)\/full\?v=(\d+)$/)
+    if (version) {
+      const note = feed.notes.find((n) => n.id === version[1])
+      const older = options.versions?.[`${version[1]}#${version[2]}`]
+      if (note && older) return json({ ...note, ...older, version: Number(version[2]) })
     }
     if (url.startsWith('/api/notes/feed')) {
       const task = new URL(url, 'http://x').searchParams.get('task')
@@ -107,11 +115,58 @@ describe('the Notes page on the server\'s notes', () => {
     const box = await screen.findByRole('checkbox', { name: 'Rotate the signing key' })
     fireEvent.click(box)
     await waitFor(() => expect(posts).toHaveLength(1))
-    expect(posts[0]).toEqual({ url: '/api/notes/nt_0a1b2c3d/marks', body: { item: `nt_0a1b2c3d:k:${hashOf('Rotate the signing key')}`, kind: 'tick', value: true } })
+    // With the version the page shows: the server keeps the act as made on it, whatever an agent wrote since.
+    expect(posts[0]).toEqual({ url: '/api/notes/nt_0a1b2c3d/marks', body: { item: `nt_0a1b2c3d:k:${hashOf('Rotate the signing key')}`, kind: 'tick', value: true, version: 2 } })
     expect((box as HTMLInputElement).checked).toBe(true)
     fireEvent.click(screen.getByRole('button', { name: /The moon/ }))
     await waitFor(() => expect(posts).toHaveLength(2))
-    expect(posts[1]!.body).toMatchObject({ kind: 'answer', value: 1 })
+    expect(posts[1]!.body).toMatchObject({ kind: 'answer', value: 1, version: 2 })
+  })
+
+  it('reads an earlier version with the answers and ticks made on it, as the server sends them', async () => {
+    const v1 = '# Release steps\n\n## By hand\n\n- [ ] Rotate the old key\n\n## Pick one\n\n```choice Which icon first?\n1. Go\n2. Stay\n```\n'
+    const recorded = { ticks: { [`${PLAN.id}:k:${hashOf('Rotate the old key')}`]: true },
+      answers: { [`${PLAN.id}:q:${hashOf('Which icon first?' + 'Go|Stay')}`]: 0 }, copied: {}, earlier: [] }
+    const said: NoteComment = { id: 'nc_v1', note_id: PLAN.id, item: `${PLAN.id}:q:${hashOf('Which icon first?' + 'Go|Stay')}`,
+      text: 'only in summer', at: '2026-11-16T09:20:00', version: 1, section: 'Pick one', label: 'Which icon first?' }
+    serve(FEED, { versions: { [`${PLAN.id}#1`]: { body: v1, marks: recorded, comments: [said] } } })
+    render(wrap(<NotesPage />))
+    const article = await waitFor(() => {
+      const found = document.querySelector(`article[data-note="${PLAN.id}"]`) as HTMLElement | null
+      expect(found).not.toBeNull()
+      return found!
+    })
+    fireEvent.click(within(within(article).getByRole('radiogroup', { name: 'Version' })).getByText('v1'))
+    expect(await within(article).findByRole('button', { name: /Go/ })).toHaveAttribute('aria-pressed', 'true')
+    expect(within(article).getByRole('checkbox', { name: 'Rotate the old key' })).toBeChecked()
+    // The comment v1's question had, under it (/full?v=1 sends it on v1's own id).
+    expect(within(article).getByRole('button', { name: 'Comment on: Which icon first?' })).toHaveTextContent('1 comment')
+  })
+
+  it('shows a note read on its own (the Control Center window) with the marks its /full sent', async () => {
+    const alone: WireNote = { ...PLAN, marks: { ticks: {}, copied: {},
+      answers: { [`${PLAN.id}:q:${hashOf('Which icon?' + 'The wave|The moon')}`]: 1 },
+      earlier: [{ note_id: PLAN.id, item: `${PLAN.id}:q:00000002`, kind: 'answer', version: 1, section: 'Pick one', at: '2026-11-16T09:30:00',
+        question: 'Which colour?', options: ['Sea green', 'Sand'], value: 0, answer: { number: 1, option: 'Sea green' } }] } }
+    render(wrap(<ServerNoteEnv feed={undefined} extraNote={alone}><NoteRead note={toNote(alone)} size="mid" /></ServerNoteEnv>))
+    expect(await screen.findByRole('button', { name: /The moon/ })).toHaveAttribute('aria-pressed', 'true')
+    const box = document.querySelector('[data-block="earlier"]') as HTMLElement
+    expect(within(box).getByText('Sea green')).toBeInTheDocument()
+  })
+
+  it('shows the answers left on an earlier version, as the feed sends them', async () => {
+    serve({ ...FEED, marks: { ticks: {}, answers: {}, copied: {}, earlier: [
+      { note_id: PLAN.id, item: `${PLAN.id}:q:00000001`, kind: 'answer', version: 1, section: 'Pick one', at: '2026-11-16T09:30:00',
+        question: 'Which colour?', options: ['Sea green', 'Sand'], value: 1, answer: { number: 2, option: 'Sand' } },
+    ] } })
+    render(wrap(<NotesPage />))
+    const box = await waitFor(() => {
+      const found = document.querySelector(`[data-note="${PLAN.id}"] [data-block="earlier"]`) as HTMLElement | null
+      expect(found).not.toBeNull()
+      return found!
+    })
+    expect(within(box).getByText('Which colour?')).toBeInTheDocument()
+    expect(within(box).getByText('Sand')).toBeInTheDocument()
   })
 
   it('keeps an item comment draft after a failed write and scopes replies to their section or note', async () => {

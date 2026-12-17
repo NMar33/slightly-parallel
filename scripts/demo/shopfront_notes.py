@@ -38,6 +38,10 @@ def write(sim, chat, key: str, kind: str, text: str, *, task: str = "", ep: str 
             body["entrypoint_id"] = sim.ids[ep]
         if version_of:
             body["id"] = sim.ids[version_of]
+            # An agent reads the operator's ticks and answers before its next
+            # version (notes {id}); one written over unread ones is refused.
+            got = sim.get(f"/api/notes/{body['id']}/agent", agent=True)
+            sim.post(f"/api/notes/{body['id']}/read", {"agent_id": chat.agent_id, "seen": got["seen"]}, agent=True)
         r = sim.post("/api/notes/write", body, agent=True)
         sim.ids[key] = r["id"]
         sim.store.rebuild()  # what the server's watcher does on the next change

@@ -697,7 +697,8 @@ NOTE_VERSION_COLUMNS: tuple[str, ...] = ("id", "note_id", "n", "at", "agent_id",
 NOTE_IMAGE_COLUMNS: tuple[str, ...] = (
     "id", "note_id", "file", "caption", "at", "agent_id", "width", "height", "removed_at",
 )
-NOTE_MARK_COLUMNS: tuple[str, ...] = ("id", "note_id", "item", "kind", "value", "at", "actor")
+# version: the note version the operator saw when acting (empty on rows written before it was kept).
+NOTE_MARK_COLUMNS: tuple[str, ...] = ("id", "note_id", "item", "kind", "value", "at", "actor", "version")
 NOTE_COMMENT_COLUMNS: tuple[str, ...] = ("id", "note_id", "item", "text", "at", "version", "section", "label")
 
 TASK_AGENT_STATE_COLUMNS: tuple[str, ...] = (

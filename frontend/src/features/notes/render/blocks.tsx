@@ -18,6 +18,7 @@ import { LABEL } from '../../../components/ui'
 import { useTaskOpener } from '../../agents/parts'
 import { t, tn } from '../../../i18n/scope/notes'
 import { CommentSection, CommentThread, NoteComments } from './comments'
+import { EarlierAnswers } from './earlier'
 import { isTicked, useMarks, useNoteEnv } from './env'
 import { blocksOf, ID_RE, type Block, type CheckItem, type Note, type Section } from './model'
 import { Contained, useSurfaceTaskOpener } from './taskOpener'
@@ -422,6 +423,7 @@ export function NoteBody({ note, density = 'read', from = 0, heading }: {
   return (
     <div className="flex flex-col gap-10 min-w-0">
       <NoteComments note={note} />
+      <EarlierAnswers note={note} />
       {note.sections.slice(from).map((s, i) => (
         <section key={s.id} id={anchorOf(note, s)} aria-label={s.title || note.title} className="flex flex-col gap-10 min-w-0 scroll-mt-[16px]">
           {s.title && (heading ? heading(s, i + from) : <h2 className="text-16 font-semibold text-primary mt-12 m-0">{s.title}</h2>)}

@@ -8,11 +8,13 @@ Reads:
   GET  /api/notes/feed?project=&task=&archived=   every note whole, with marks, open counts and chip titles
   GET  /api/notes/list?project=&task=             one line per note (the MCP `notes` tool)
   GET  /api/notes/{id}/full?v=                    one note (a version), its history and marks
-  GET  /api/notes/{id}/agent                      one note as an agent reads it back: what the operator ticked and answered
+  GET  /api/notes/{id}/agent?answers=            one note as an agent reads it back: what the operator ticked and answered
+                                                  (answers=1: only that, no text); marks no chat's read
   GET  /api/notes/images/{image_id}/file          a picture
 Writes:
   POST /api/notes/write                {agent_id, project, title?, kind, text, task_id?, entrypoint_id?, replaces?, id?, base?, images?}  MCP note_write
   POST /api/notes/{id}/images          {agent_id, data_base64, caption?}  MCP note_image
+  POST /api/notes/{id}/read            {agent_id, seen: [marks, comments]}  MCP notes {id}: the chat read it
   POST /api/notes/{id}/marks           {item, kind: tick|answer|copy, value}  the operator
   POST /api/notes/{id}/comments        {item?, section?, text, request_id?}  the operator
   POST /api/notes/{id}/archive         {archived: bool}  the operator
@@ -66,17 +68,17 @@ def note_image_file(image_id: str, store: ViewStore = Depends(get_store)) -> Fil
 @router.get("/api/notes/{note_id}/full")
 def note_full(note_id: str, v: int | None = Query(None), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
     try:
-        revision = N.feed_stamp(store) if v is None else None
-        note = N.one(store, note_id, v)
-        return {**note, "notes_revision": revision} if v is None else note
+        # An earlier version's text never changes; its marks do (an answer can
+        # still be given on it): it carries the revision like the current one.
+        return {**N.one(store, note_id, v), "notes_revision": N.feed_stamp(store)}
     except LookupError:
         raise not_found("note", note_id if v is None else f"{note_id} v{v}") from None
 
 
 @router.get("/api/notes/{note_id}/agent")
-def note_for_agent(note_id: str, store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+def note_for_agent(note_id: str, answers: bool = Query(False), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
     try:
-        return N.for_agent(store, note_id)
+        return N.for_agent(store, note_id, answers_only=answers)
     except LookupError:
         raise not_found("note", note_id) from None
 
@@ -87,6 +89,17 @@ def note_write(body: Any = Body(...), store: ViewStore = Depends(get_store)) -> 
         return N.write(store, body)
     except N.NoteRefused as exc:
         raise _refused(exc) from None
+
+
+@router.post("/api/notes/{note_id}/read")
+def note_read(note_id: str, body: Any = Body(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+    """A chat read the note through the notes tool (agent identity through the MCP gate)."""
+    try:
+        return N.mark_read(store, note_id, body)
+    except N.NoteRefused as exc:
+        raise _refused(exc) from None
+    except LookupError:
+        raise not_found("note", note_id) from None
 
 
 @router.post("/api/notes/{note_id}/images")
