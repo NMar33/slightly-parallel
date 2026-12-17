@@ -26,7 +26,15 @@ from pathlib import Path
 from typing import Any
 
 from . import logbook, msgledger, pingstate
-from .file_safety import READ_RETRY_DELAY_S, edit_json, lock_path, safe_read_json
+from .file_safety import (
+    GIT_BACKUP_FOLDER,
+    READ_RETRY_DELAY_S,
+    chosen_folder,
+    edit_json,
+    lock_path,
+    safe_read_json,
+    store_folder,
+)
 from .hookshared import lock_file
 
 try:
@@ -485,6 +493,39 @@ SPECS: tuple[SettingSpec, ...] = (
         type="int", default=10, group="Backups",
         unit="backups", minimum=1, maximum=100,
     ),
+    # --------------------------------------------------------- git backup ---
+    SettingSpec(
+        key="mirror.enabled",
+        label="Git backup",
+        description=(
+            "Copy every branch of a project's git repository, unfinished ones "
+            "too, into a bare repository inside the data folder "
+            "(<data folder>/git-backup/<repository folder>-<id>.git), or in the folder "
+            "chosen below. This switch is the answer for "
+            "every project; below, a project can be given its own, on or off. A "
+            "branch that is deleted, renamed or rebuilt keeps its old version in the copy "
+            "for 30 days. The working repository is only read; a copy takes "
+            "about as much disk as the repository's own history."
+        ),
+        type="bool", default=False, group="Backups",
+    ),
+    SettingSpec(
+        key="mirror.folder",
+        label="Git backup folder",
+        description=(
+            "Where the copies are kept. Empty: inside the data folder, in its "
+            "subfolder git-backup. A full path keeps them elsewhere, on another "
+            "disk for one. Copies already made stay where they are when this changes."
+        ),
+        type="text", default="", group="Backups",
+    ),
+    SettingSpec(
+        key="mirror.every_minutes",
+        label="Git backup interval",
+        description="How long the server waits between two copies of the branches.",
+        type="int", default=15, group="Backups",
+        unit="min", minimum=1, maximum=1440,
+    ),
     # ----------------------------------------------------------- overview ---
     SettingSpec(
         key="story.image_quality",
@@ -849,6 +890,12 @@ def coerce(key: str, value: Any) -> Any:
         raise ValueError(f"{key} must be one of: {', '.join(spec.options)}")
     if spec.type == "text":
         if isinstance(value, str) and len(value.strip()) <= 200 and "\n" not in value:
+            # A folder for the copies is a full path or nothing: a relative one would hang on where the server was started.
+            if key == "mirror.folder" and value.strip():
+                try:
+                    chosen_folder(value)
+                except ValueError as exc:
+                    raise ValueError(f"{key} must be a full path (or empty: inside the data folder) — {exc}") from exc
             return value.strip()
         raise ValueError(f"{key} must be one line of text, at most 200 characters")
     # int
@@ -1122,6 +1169,12 @@ def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
     first one's key at its old value.
     """
     patch = _nest({key: coerce(key, value) for key, value in updates.items()})
+    # A folder for the copies must be a place for this data folder: the same answer the page and the work give.
+    if str(updates.get("mirror.folder") or "").strip():
+        try:
+            store_folder(data_root, str(updates["mirror.folder"]), GIT_BACKUP_FOLDER)
+        except ValueError as exc:
+            raise ValueError(f"mirror.folder must be a full path to a folder that can hold the copies — {exc}") from exc
     saved: list[dict[str, Any]] = []
 
     def change(stored_raw: dict) -> dict:
