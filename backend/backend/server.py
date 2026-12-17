@@ -725,6 +725,7 @@ _MCP_WRITE_PATHS = (
     r"/api/carries/brief",
     r"/api/notes/write",
     r"/api/notes/[^/]+/images",
+    r"/api/notes/[^/]+/read",
     r"/api/messages",
     r"/api/messages/inbox",
     r"/api/roles/current",

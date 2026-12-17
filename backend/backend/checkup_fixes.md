@@ -253,6 +253,13 @@ Rules for every recipe:
 - **Who:** agent.
 - **Steps:** name the slowest pages; attach the report if it lasts.
 
+## tabs.codex_unlinked
+
+- **Applies:** a tab of the Terminal runs Codex and shows no agent. Codex 0.170 and later runs every chat under one shared process; the chat tells its tab who it is with a line on its first prompt (`docs/integration.md`), so a tab is without a chat before that prompt, when the line was not found on its screen, or when the tab is not kept by tmux.
+- **Who:** nobody has to act. The chat is recorded and receives its messages by Codex's own path.
+- **Steps:** tell the operator which tabs (the evidence lists them): such a tab has no name and is not found by its agent. The next prompt made in it links it. Do not close it and do not type into it to find out.
+- **Stop if:** you would close or restart a tab to "fix" it: never.
+
 ## mcp.untested
 
 - **Applies:** the check did not come through the chat's MCP tool, so MCP from this chat is not proven.

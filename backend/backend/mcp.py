@@ -1697,7 +1697,9 @@ class Translator:
                  "`![caption](file.png)`; `:::fold Title` … `:::` (folded); ```mermaid. Ids like tk_… "
                  "ep_… dc_… show as live chips. `images`: the picture files the text names, read here. "
                  "`id` writes the next version of a note (any chat of the project); `base` is the "
-                 "version you read. Then say one line in the chat and the note's id." + REPEAT_WHERE),
+                 "version you read. Refused: two questions or two checklist lines that read the same, and a "
+                 "version over the operator's answers you have not read (the refusal lists them). "
+                 "Then say one line in the chat and the note's id." + REPEAT_WHERE),
              "inputSchema": {"type": "object", "properties": {
                  "text": {"type": "string", "description": "the markdown, first line `# Title`"},
                  "kind": {"type": "string", "enum": ["context", "paste", "review", "plan", "report", "actions"],
@@ -1726,10 +1728,13 @@ class Translator:
              "description": (
                  "The project's notes, one line each with what waits on the operator; with `task_id` the "
                  "notes of that task. With `id`: one note whole, and `operator` — each checklist item "
-                 "ticked or not, each choice's answer, plus `comments` on the note and its items. "
-                 "A comment carries the original item label, section and note version. Reads only."),
+                 "ticked or not, each choice's answer, plus `comments` on the note and its items, and "
+                 "`earlier`: answers and ticks on questions a later version no longer has. "
+                 "A comment carries the original item label, section and note version. With `answers`: "
+                 "only what the operator answered, ticked and commented, without the text. Reads only."),
              "inputSchema": {"type": "object", "properties": {
-                 "id": {"type": "string"}, "task_id": {"type": "string"}}}},
+                 "id": {"type": "string"}, "task_id": {"type": "string"},
+                 "answers": {"type": "boolean", "description": "with id: only the operator's answers, ticks and comments"}}}},
             {"name": "message",
              "description": (
                  "Send a message to another chat — an agent, by its agent_id (cc-…, codex-…). Loaded Codex threads receive a wake to read messages. "
@@ -2223,7 +2228,26 @@ class Translator:
 
         if name == "notes":
             if _text(args, "id"):
-                return self.api.get(f"/api/notes/{_id(args)}/agent")
+                q = "?answers=true" if args.get("answers") is True else ""
+                got = self.api.get(f"/api/notes/{_id(args)}/agent{q}")
+                seen = got.pop("seen", None) if isinstance(got, dict) else None
+                try:
+                    reader = str(self.identity().get("agent_id") or "")
+                except ApiError:
+                    reader = ""  # a read needs no identity; without one it is no chat's read
+                if reader and isinstance(seen, list):
+                    # The chat has read what this answer holds: a next version is
+                    # refused only over acts of the operator after it (notelib._SEEN).
+                    named = _project_arg(args)
+                    read = {"agent_id": reader, "seen": seen, **({"project": named} if named else {})}
+                    try:
+                        self.api.post(f"/api/notes/{_id(args)}/read", read)
+                    except ApiError:
+                        if named:
+                            raise  # a project the chat named and may not use: said, as every tool says it
+                        # A note of a project the chat is not in reads all the same;
+                        # its read is not kept (the chat could not write a version of it).
+                return got
             project = self._target(args)
             q = urllib.parse.urlencode({"project": project, "task": _text(args, "task_id")})
             return self.api.get(f"/api/notes/list?{q}")

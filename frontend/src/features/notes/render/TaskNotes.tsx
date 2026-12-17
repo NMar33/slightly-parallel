@@ -17,6 +17,7 @@ import { LABEL } from '../../../components/ui'
 import { t, tn } from '../../../i18n/scope/notes'
 import { Checklist, Choice, CopyBlock, Gallery, NoteBody } from './blocks'
 import { CommentSection, NoteComments } from './comments'
+import { EarlierAnswers } from './earlier'
 import { isTicked, openOf, useMarks, useNoteEnv } from './env'
 import { allBlocks, type Block, type Note } from './model'
 import { KindMark, OpenWords, Outline, goTo, stampOf, useOpen } from './parts'
@@ -48,6 +49,7 @@ function Entry({ note, own, taskId, others }: { note: Note; own: boolean; taskId
       <p className="m-0 text-12 text-secondary leading-relaxed line-clamp-3">{note.lead}</p>
       {gallery && <Gallery block={gallery} size="strip" />}
       {!read && <NoteComments note={note} />}
+      {!read && <EarlierAnswers note={note} />}
       {!read && choices.map((c) => <CommentSection.Provider key={c.id} value={sectionOf(c)}><Choice block={c} /></CommentSection.Provider>)}
       {!read && check && <CommentSection.Provider value={sectionOf(check)}><Checklist block={check} limit={3} /></CommentSection.Provider>}
       {!read && paste && <CopyBlock block={paste} density="compact" lines={4} />}

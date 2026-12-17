@@ -821,6 +821,27 @@ class _StubHub:
     def paths(self):
         return [path for path, _ in self.calls]
 
+    def released(self, lease="ls_test"):
+        """What the runner said when it gave the slot back: the body of its one release.
+
+        Not "the last call": the runner's heartbeat thread may have a call on its way when
+        the job ends, and on a slow machine the hub takes it after the release. Whatever
+        follows the release is a heartbeat and nothing else."""
+        path = f"/api/slots/{lease}/release"
+        calls = list(self.calls)
+        at = [number for number, (called, _) in enumerate(calls) if called == path]
+        assert len(at) == 1, [called for called, _ in calls]
+        late = [called for called, _ in calls[at[0] + 1:]]
+        assert all(called == f"/api/slots/{lease}/heartbeat" for called in late), late
+        return calls[at[0]][1]
+
+    def since(self, before, lease="ls_test"):
+        """What the runner asked the hub after its first ``before`` calls, a heartbeat of the
+        slot it held before apart: one that was on its way when that job ended may be taken
+        any time later, and it is no new question to the hub. "The hub is not asked" is
+        ``since(before) == []`` — not a count of the calls that stands still."""
+        return [called for called, _ in list(self.calls)[before:] if called != f"/api/slots/{lease}/heartbeat"]
+
     def close(self):
         self.server.shutdown()
 
@@ -910,8 +931,7 @@ def test_unavailable_scope_manager_releases_admission_before_start(tmp_path, mon
     assert "Failed to connect to bus" in capsys.readouterr().err
     assert runner.testhub.snapshot() == []
     if hub:
-        assert hub.paths()[-1] == "/api/slots/ls_test/release"
-        assert hub.calls[-1][1]["exit"] == 1
+        assert hub.released()["exit"] == 1
     else:
         with runner.machine_queue(runner.LOCK, deadline=time.monotonic() + 1):
             pass
@@ -943,10 +963,10 @@ def test_a_granted_slot_runs_beside_the_lock_holder_and_is_released(monkeypatch,
                     "VERIFY_LANE_RUN": "slot", "VERIFY_FLOOR_MIB": str(runner.NEED_MIB + runner.SCREEN_MIB),
                     "LD_PRELOAD": os.environ.get("LD_PRELOAD"), "HOME": os.environ.get("HOME")}
     request = hub.calls[0][1]
-    assert hub.paths()[0] == "/api/slots/request" and hub.paths()[-1] == "/api/slots/ls_test/release"
+    assert hub.paths()[0] == "/api/slots/request"
     assert (request["cpu"], request["mem_mib"], request["priority"], request["kind"]) == (4.0, 4096, "normal", "script")
     assert request["pid"] == os.getpid() and "--" not in request["command"]
-    assert hub.calls[-1][1]["exit"] == 0
+    assert hub.released()["exit"] == 0
     rows = [json.loads(line) for line in runner.testhub.log_path().read_text().splitlines()]
     assert [r["event"] for r in rows if r.get("lease") == "ls_test"] == ["enqueue", "start", "end"]
     assert rows[-1]["exit"] == 0 and rows[0]["via"] == "hub"
@@ -1001,7 +1021,7 @@ def test_the_light_lane_declares_its_own_need_and_verify_hub_0_skips_the_hub(mon
     assert (asked["cpu"], asked["mem_mib"]) == (6.0, 6144)
     before = len(hub.calls)
     monkeypatch.setenv("VERIFY_HUB", "0")
-    assert runner.queue_command(command, 60) == 0 and len(hub.calls) == before
+    assert runner.queue_command(command, 60) == 0 and hub.since(before) == []
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="the ticket order reads /proc (Linux)")
@@ -1023,7 +1043,7 @@ def test_below_2_gib_available_the_queue_goes_back_to_one_heavy_job(monkeypatch,
     ran, command = _touch(tmp_path)
     with runner.machine_queue(runner.LOCK):
         assert runner.queue_command(command, 60) == 124
-    assert len(hub.calls) == before and not ran.exists()
+    assert hub.since(before) == [] and not ran.exists()
     monkeypatch.setattr(sys, "argv", ["verify.py", "hub-on"])
     assert runner.main() == 0 and not mark.exists()
 
@@ -1087,7 +1107,7 @@ def test_admit_runs_in_exactly_one_slot(monkeypatch, stub_hub, capsys, first):
         assert hub.paths().index("/api/slots/ls_first/release") < hub.paths().index("/api/slots/request")
     if first == "wait":
         assert "short lane busy" in capsys.readouterr().out
-    assert hub.calls[-1] == ("/api/slots/ls_test/release", {"exit": 7, "reason": "done"})
+    assert hub.released() == {"exit": 7, "reason": "done"}
 
 
 @pytest.mark.parametrize("state, code, output", [("done", 17, b"test output\n"), ("reused", 0, b"")])
@@ -1124,7 +1144,7 @@ def test_admit_runs_pytest_environment_selection_locally(monkeypatch, tmp_path, 
     assert (path, body["args"]) == ("/api/admit", ["-q"])
     assert (body["allow_redirect"], body["reuse"], body["in_slot"]) == (False, False, True)
     assert reuse.call_args.args[-1] is False
-    assert hub.calls[-1][1]["exit"] == 0
+    assert hub.released()["exit"] == 0
 
 
 @pytest.mark.parametrize("area,command,variable", [
@@ -1178,8 +1198,12 @@ def test_admit_reuses_only_exact_selected_pytest_ids(monkeypatch, tmp_path, stub
     hub = stub_hub({"run": "now", "slot": {**GRANTED, "env": {"VERIFY_HUB_SLOT": "hub-ls_test"}},
                     "key": {"tree": tree}, "reused_failed" if failed else "reused":
                     [{"source": "invented report", "tests": ["test_names.py::test_one"]}]})
-    assert runner.queue_command([sys.executable, "-m", "pytest", "-q", *args], timeout=30) == code
-    assert hub.calls[-1][1]["exit"] == code
+    # A real pytest starts here, once with a worker process: a loaded runner needs more than the
+    # half minute this had. 124 is the queue's own "ran out of time", said as such.
+    got = runner.queue_command([sys.executable, "-m", "pytest", "-q", *args], timeout=180)
+    assert got != 124, "the inner pytest did not finish in 180 s"
+    assert got == code
+    assert hub.released()["exit"] == code
 
 
 

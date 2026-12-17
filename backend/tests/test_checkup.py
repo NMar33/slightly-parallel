@@ -168,3 +168,28 @@ def test_the_folder_is_owned_by_the_same_rule_as_capture(tmp_path: Path) -> None
     assert fold(second / "sub")[1:] == ("alpha", _norm(str(second)))   # a project's second folder is its own too
     f, code, path = fold(other)
     assert (f["status"], code, path) == ("concern", "", "") and f["evidence"] == "3 folders are, this one is not"
+
+
+def test_a_tab_running_codex_without_a_chat_is_counted_and_named(client: TestClient, monkeypatch) -> None:
+    """The class: whatever stops the server from proving a Codex tab's chat, the tab is counted —
+    not a tab with its chat, not another program's, not one that ended or sleeps."""
+    from backend import termlib
+
+    store = client.app.state.store
+    rows = [
+        {"id": "tcodex001", "state": "waiting", "program": "codex", "agent_id": ""},
+        {"id": "tcodex002", "state": "working", "program": "/usr/local/bin/codex", "agent_id": ""},
+        {"id": "tcodex003", "state": "waiting", "program": "codex", "agent_id": "codex-0000beef"},
+        {"id": "tclaude01", "state": "waiting", "program": "claude", "agent_id": ""},
+        {"id": "tshell001", "state": "shell", "program": "bash", "agent_id": ""},
+        {"id": "tcodex004", "state": "ended", "program": "codex", "agent_id": ""},
+        {"id": "tcodex005", "state": "asleep", "program": "codex", "agent_id": ""},
+    ]
+    monkeypatch.setattr(termlib, "listing", lambda data_root, *a, **kw: rows)
+    said = checkup.codex_tabs(store)
+    assert (said["status"], said["reason"]) == ("note", "tabs.codex_unlinked")
+    assert said["title"] == "2 Codex tabs without a chat" and said["evidence"] == "tcodex001, tcodex002"
+    found = {f["id"]: f for f in checkup.run(store)["findings"]}
+    assert found["tabs"]["recipe"] and "Do not close it" in found["tabs"]["recipe"]
+    monkeypatch.setattr(termlib, "listing", lambda data_root, *a, **kw: rows[2:])
+    assert checkup.codex_tabs(store)["status"] == "ok"

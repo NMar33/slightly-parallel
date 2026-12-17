@@ -55,7 +55,9 @@ export function CommentThread({ noteId, item = null, label, missing, children }:
   const commentEnv = env.comments
   const canWrite = !env.readOnly && commentEnv?.canPost(noteId)
   const visible = commentEnv?.forNote(noteId).filter((c) => env.commentVersion == null || c.version <= env.commentVersion) ?? []
-  const rows = visible.filter((c) => c.item === item && (item === null || c.section === section))
+  // A comment the server says stands on an earlier version is never drawn under an item: two
+  // questions of two versions can share an id and a section (backend notecarry.settle_comments).
+  const rows = visible.filter((c) => c.earlier_version == null && c.item === item && (item === null || c.section === section))
   const historical = missing ? visible.filter(missing) : []
   const count = rows.length + historical.length
   const title = item === null ? t('Comment on the note') : t('Comment on: {label}', { label: label ?? '' })
@@ -137,7 +139,7 @@ export function NoteComments({ note }: { note: Note }) {
     } else if (block.type === 'choice') active.add(JSON.stringify([block.id, section.title]))
   }
   return (
-    <CommentThread noteId={note.id} missing={(c) => c.item !== null && !active.has(JSON.stringify([c.item, c.section]))}>
+    <CommentThread noteId={note.id} missing={(c) => c.item !== null && (c.earlier_version != null || !active.has(JSON.stringify([c.item, c.section])))}>
       {(button, panel) => (button || panel) && (
         <div className="flex min-w-0 flex-col items-stretch gap-6">
           <div className="flex">{button}</div>

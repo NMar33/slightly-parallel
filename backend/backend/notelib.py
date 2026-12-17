@@ -260,15 +260,13 @@ def image_file(store: ViewStore, image_id: str) -> Path | None:
 # ---------------------------------------------------------------------------
 
 
-def marks_of(store: Any, note_ids: set[str] | None = None, *, for_write: bool = False) -> dict[str, dict[str, Any]]:
+def _fold_marks(rows: list[dict[str, str]]) -> dict[str, Any]:
     """{ticks: {item: bool}, answers: {item: int}, copied: {item: at}} —
     the latest act per item wins; an untick or a taken-back answer clears."""
     ticks: dict[str, bool] = {}
     answers: dict[str, int] = {}
     copied: dict[str, str] = {}
-    for r in _rows(store, MARKS_FILE, for_write=for_write):
-        if note_ids is not None and r.get("note_id") not in note_ids:
-            continue
+    for r in rows:
         item, kind, value = str(r.get("item") or ""), r.get("kind"), str(r.get("value") or "")
         if kind == "tick":
             ticks[item] = value == "1"
@@ -280,6 +278,55 @@ def marks_of(store: Any, note_ids: set[str] | None = None, *, for_write: bool = 
         elif kind == "copy":
             copied[item] = str(r.get("at") or "")
     return {"ticks": ticks, "answers": answers, "copied": copied}
+
+
+def mark_rows(store: Any, note_ids: set[str] | None = None, *, for_write: bool = False) -> dict[str, list[dict[str, str]]]:
+    """The operator's acts per note, in the order they were made."""
+    out: dict[str, list[dict[str, str]]] = {}
+    for r in _rows(store, MARKS_FILE, for_write=for_write):
+        nid = str(r.get("note_id") or "")
+        if note_ids is None or nid in note_ids:
+            out.setdefault(nid, []).append(r)
+    return out
+
+
+def marks_of(store: Any, note_ids: set[str] | None = None, *, for_write: bool = False) -> dict[str, Any]:
+    """The marks of these notes as they stand on each note's current text:
+    an act made on an earlier version follows its item to the current one
+    (carry.py's chain); one whose item is gone is listed under ``earlier``."""
+    rows = mark_rows(store, note_ids, for_write=for_write)
+    ids = set(rows) if note_ids is None else set(note_ids)
+    by_id = {str(r.get("id")): r for r in all_rows(store, for_write=for_write)} if ids else {}
+    out: dict[str, Any] = {"ticks": {}, "answers": {}, "copied": {}, "earlier": []}
+    for nid in sorted(ids):
+        row = by_id.get(nid)
+        if row is None:
+            folded = _fold_marks(rows.get(nid, []))
+            for k in ("ticks", "answers", "copied"):
+                out[k].update(folded[k])
+            continue
+        merge_marks(out, settled_marks(store, row, rows.get(nid, []), for_write=for_write))
+    return out
+
+
+def merge_marks(into: dict[str, Any], one: dict[str, Any]) -> None:
+    for k in ("ticks", "answers", "copied"):
+        into[k].update(one[k])
+    into["earlier"].extend(one["earlier"])
+
+
+def settled_marks(store: Any, row: dict[str, Any], rows: list[dict[str, str]], *,
+                  versions: list[dict[str, str]] | None = None, items: list[dict[str, Any]] | None = None,
+                  for_write: bool = False) -> dict[str, Any]:
+    """One note's marks on its current text (see marks_of)."""
+    from . import notecarry
+    nid = str(row.get("id") or "")
+    if not rows:
+        return {"ticks": {}, "answers": {}, "copied": {}, "earlier": []}
+    vs = versions_of(store, nid, for_write=for_write) if versions is None else versions
+    current: list[dict[str, Any]] = (items if items is not None
+                                     else parse(nid, text_of(store, row, versions=vs, for_write=for_write))["items"])
+    return notecarry.settle(store, nid, vs, current, rows)
 
 
 def open_of(kind: str, items: list[dict[str, Any]], marks: dict[str, dict[str, Any]]) -> dict[str, int]:
@@ -300,37 +347,53 @@ def open_of(kind: str, items: list[dict[str, Any]], marks: dict[str, dict[str, A
 
 def mark(store: ViewStore, note_id: str, body: Any) -> dict[str, Any]:
     """The operator ticks an item, answers a choice (value = option index,
-    "" takes it back) or copies a block. The item must be one of the note's
-    current text."""
+    "" takes it back) or copies a block, on the version the page showed
+    (``version``; the current one when not given). Under the lock a version
+    is written by: the act is kept with the version it was made on, so one
+    an agent replaced a moment before is not refused, nor put on a question
+    the operator did not see — it follows the version chain (notecarry)."""
     if not isinstance(body, dict):
         raise NoteRefused("send the body as a JSON object")
-    row = _need(store, note_id, for_write=True)
     kind = _text(body, "kind", 10, required=True)
     if kind not in MARK_KINDS:
         raise NoteRefused(f"kind is one of {', '.join(MARK_KINDS)}")
     item = _text(body, "item", 80, required=True)
+    seen = body.get("version")
+    if seen not in (None, "") and (isinstance(seen, bool) or not str(seen).isdigit() or int(str(seen)) < 1):
+        raise NoteRefused("version is the note version the page shows, a whole number from 1")
     want = {"tick": "check", "answer": "choice", "copy": "copy"}[kind]
-    # A gallery has no id: it is shown, not marked.
-    found = next((it for it in parse(note_id, text_of(store, row, for_write=True))["items"] if it.get("id") == item), None)
-    if found is None or found["type"] != want:
-        raise NoteRefused(f"{item} is not a {want} of {note_id} as it reads now")
-    raw = body.get("value")
-    if kind == "tick":
-        value = "1" if raw in (True, 1, "1", "true") else "0"
-    elif kind == "answer":
-        # Option 0 is an answer (0 == False in Python: compared by identity).
-        if raw is None or raw is False or raw == "":
-            value = ""
-        elif isinstance(raw, bool) or not str(raw).isdigit() or int(str(raw)) >= len(found["options"]):
-            raise NoteRefused(f"value is the option's index, 0 to {len(found['options']) - 1}, or empty to take it back")
+    with acquire_flock(store.data_root / WRITE_LOCK, mode="a"):
+        row = _need(store, note_id, for_write=True)
+        now_n = len(versions_of(store, note_id, for_write=True)) or 1
+        n = int(str(seen)) if seen not in (None, "") else now_n
+        if n > now_n:
+            raise NoteRefused(f"{note_id} has no v{n}; it is at v{now_n}")
+        try:
+            text = text_of(store, row, n if n != now_n else None, for_write=True)
+        except LookupError:
+            raise NoteRefused(f"{note_id} has no v{n}") from None
+        # A gallery has no id: it is shown, not marked.
+        found = next((it for it in parse(note_id, text)["items"] if it.get("id") == item), None)
+        if found is None or found["type"] != want:
+            raise NoteRefused(f"{item} is not a {want} of {note_id} v{n}")
+        raw = body.get("value")
+        if kind == "tick":
+            value = "1" if raw in (True, 1, "1", "true") else "0"
+        elif kind == "answer":
+            # Option 0 is an answer (0 == False in Python: compared by identity).
+            if raw is None or raw is False or raw == "":
+                value = ""
+            elif isinstance(raw, bool) or not str(raw).isdigit() or int(str(raw)) >= len(found["options"]):
+                raise NoteRefused(f"value is the option's index, 0 to {len(found['options']) - 1}, or empty to take it back")
+            else:
+                value = str(int(str(raw)))
         else:
-            value = str(int(str(raw)))
-    else:
-        value = "1"
-    at = now_iso()
-    rec = {"id": _mint("nm_", 12, note_id, item, kind, value, at, str(len(_rows(store, MARKS_FILE, for_write=True)))),
-           "note_id": note_id, "item": item, "kind": kind, "value": value, "at": at, "actor": "operator"}
-    append_row(store.data_root / MARKS_FILE, NOTE_MARK_COLUMNS, rec)
+            value = "1"
+        at = now_iso()
+        rec = {"id": _mint("nm_", 12, note_id, item, kind, value, at, str(len(_rows(store, MARKS_FILE, for_write=True)))),
+               "note_id": note_id, "item": item, "kind": kind, "value": value, "at": at, "actor": "operator",
+               "version": str(n)}
+        append_row(store.data_root / MARKS_FILE, NOTE_MARK_COLUMNS, rec)
     return {"mark": rec, "marks": marks_of(store, {note_id})}
 
 
@@ -508,12 +571,14 @@ class _Shelf:
         return self._images.get(note_id, [])
 
 
-def view(store: ViewStore, row: dict[str, str], *, marks: dict[str, Any], replaced_by: dict[str, str],
-         text: str | None = None, shelf: _Shelf | None = None) -> dict[str, Any]:
+def view(store: ViewStore, row: dict[str, str], *, rows: list[dict[str, str]], replaced_by: dict[str, str],
+         text: str | None = None, shelf: _Shelf | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The note as the page draws it, and its marks on that text."""
     nid = str(row["id"])
     vs = versions_of(store, nid) if shelf is None else shelf.versions(nid)
     body = text_of(store, row, versions=vs) if text is None else text
     p = parse(nid, body)
+    marks = settled_marks(store, row, rows, versions=vs, items=p["items"])
     imgs = images_of(store, nid) if shelf is None else shelf.images(nid)
     replaces = [x for x in str(row.get("replaces") or "").split(",") if x.strip()]
     created = vs[0]["at"] if vs else _stamp(row)
@@ -530,7 +595,7 @@ def view(store: ViewStore, row: dict[str, str], *, marks: dict[str, Any], replac
         "images": [{"id": i["id"], "caption": i.get("caption") or "", "width": int(i.get("width") or 0),
                     "height": int(i.get("height") or 0), "src": f"/api/notes/images/{i['id']}/file"} for i in imgs],
         "body": body,
-    }
+    }, marks
 
 
 def _stamp(row: dict[str, Any]) -> str:
@@ -551,7 +616,7 @@ def _replaced_by(rows: list[dict[str, str]]) -> dict[str, str]:
     return out
 
 
-def _notes(store: ViewStore, project: str, task: str, archived: bool) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
+def _notes(store: ViewStore, project: str, task: str, archived: bool) -> tuple[list[dict[str, Any]], dict[str, Any], _Shelf]:
     """The notes of a feed, newest first, and the marks they were read with."""
     rows = all_rows(store)
     by = _replaced_by(rows)
@@ -563,70 +628,199 @@ def _notes(store: ViewStore, project: str, task: str, archived: bool) -> tuple[l
             continue
         picked.append(r)
     ids = {str(r["id"]) for r in picked}
-    marks = marks_of(store, ids)
+    rows_by = mark_rows(store, ids)
     shelf = _Shelf(store)
-    notes = [view(store, r, marks=marks, replaced_by=by, shelf=shelf) for r in picked]
-    if task:
-        notes = [n for n in notes if n["task"] == task or task in n["refs"]]
+    marks: dict[str, Any] = {"ticks": {}, "answers": {}, "copied": {}, "earlier": []}
+    notes = []
+    for r in picked:
+        note, m = view(store, r, rows=rows_by.get(str(r["id"]), []), replaced_by=by, shelf=shelf)
+        if task and not (note["task"] == task or task in note["refs"]):
+            continue
+        notes.append(note)
+        merge_marks(marks, m)
     notes.sort(key=lambda n: n["updated"], reverse=True)
-    return notes, marks
+    return notes, marks, shelf
 
 
 def feed(store: ViewStore, *, project: str = "", task: str = "", archived: bool = False,
          review_candidates: bool = False) -> dict[str, Any]:
     """Every live note (of a project, or naming a task) with its text, its
     pictures and what waits on the operator; the marks; the chips' titles."""
-    notes, marks = _notes(store, project, task, archived)
+    notes, marks, shelf = _notes(store, project, task, archived)
     named: set[str] = set()
     for n in notes:
         named.update(n["refs"])
         named.update(x for x in (n["task"], n["entrypoint"]) if x)
-    keep = {n["id"] for n in notes}
     return {"notes": notes,
-            "marks": {k: {i: v for i, v in m.items() if i.split(":", 1)[0] in keep} for k, m in marks.items()},
-            "comments": comments_of(store, keep),
+            "marks": marks,
+            "comments": _settled_comments(store, notes, shelf),
             "entities": entities_of(store, named, review_candidates=review_candidates),
             "projects": sorted({n["project"] for n in notes})}
 
 
 def one(store: ViewStore, note_id: str, n: int | None = None) -> dict[str, Any]:
     row = _need(store, note_id)
-    marks = marks_of(store, {note_id})
+    rows = mark_rows(store, {note_id}).get(note_id, [])
     text = text_of(store, row, n) if n is not None else None
-    out = view(store, row, marks=marks, replaced_by=_replaced_by(all_rows(store)), text=text)
+    out, marks = view(store, row, rows=rows, replaced_by=_replaced_by(all_rows(store)), text=text)
+    to: int | None = None
+    if n is not None:
+        # An earlier version read as it was: the acts made on it or before
+        # it, placed on its items by the same path as the current one; not
+        # an act made later, whose item may have the same id here.
+        from . import notecarry
+        vs = versions_of(store, note_id)
+        items = parse(note_id, out["body"])["items"]
+        to = notecarry.Chain(store, note_id, vs, items).index(n)
+        marks = notecarry.settle(store, note_id, vs, items, rows, to=to)
+        out["open"] = open_of(kind_of(row), items, marks)
     out["version"] = n or out["versions"]
     out["history"] = [{"n": int(v.get("n") or 0), "at": v.get("at") or "", "agent_id": v.get("agent_id") or "",
                        "title": v.get("title") or "", "words": int(v.get("words") or 0)} for v in versions_of(store, note_id)]
     out["marks"] = marks
-    out["comments"] = comments_of(store, {note_id})
+    out["comments"] = _settled_comments(store, [out], to=to)
     return out
 
 
-def for_agent(store: ViewStore, note_id: str) -> dict[str, Any]:
+def _settled_comments(store: ViewStore, notes: list[dict[str, Any]], shelf: _Shelf | None = None,
+                      to: int | None = None) -> list[dict[str, Any]]:
+    """The comments of these notes, each under its item as the note reads now
+    (or, ``to``, as that earlier version read: notecarry)."""
+    from . import notecarry
+    by_note: dict[str, list[dict[str, Any]]] = {}
+    for c in comments_of(store, {n["id"] for n in notes}):
+        by_note.setdefault(str(c.get("note_id") or ""), []).append(c)
+    out: list[dict[str, Any]] = []
+    for note in notes:
+        cs = by_note.get(note["id"])
+        if not cs:
+            continue
+        if to is None and all(not c.get("item") for c in cs):
+            out.extend(cs)
+            continue
+        vs = versions_of(store, note["id"]) if shelf is None else shelf.versions(note["id"])
+        out.extend(notecarry.settle_comments(store, note["id"], vs, parse(note["id"], note["body"])["items"], cs, to=to))
+    return out
+
+
+def _earlier_line(e: dict[str, Any]) -> dict[str, Any]:
+    """An act left on an earlier version, as an agent reads it."""
+    out: dict[str, Any] = {"version": e["version"], "section": e["section"], "at": e["at"]}
+    if e["kind"] == "answer":
+        out.update(question=e["question"], options=e["options"], answer=e["answer"])
+    else:
+        out.update(item=e["text"], ticked=e["value"])
+    return out
+
+
+def for_agent(store: ViewStore, note_id: str, *, answers_only: bool = False) -> dict[str, Any]:
     """One note as an agent reads it back: the text and what the operator did —
-    each checklist item ticked or not, each choice's answer and comments."""
+    each checklist item ticked or not, each choice's answer and comments, and
+    (``earlier``) what the operator answered or ticked on a version whose
+    question or item the current text no longer has. ``answers_only``: the
+    answered questions, the operator's ticks and the comments, no text.
+    ``seen``: how many acts of the operator this read holds; the MCP tool
+    hands it back as the chat's read (mark_read). A read here marks nothing:
+    it names no chat it could trust."""
+    seen = acts_count(store, note_id)
     full = one(store, note_id)
     items = parse(note_id, full["body"])["items"]
     m = full["marks"]
     did = []
     for it in items:
         if it["type"] == "check":
+            if answers_only and it["id"] not in m["ticks"]:
+                continue
             did.append({"item": it["text"], "section": it["section"], "ticked": bool(m["ticks"].get(it["id"], it["done"]))})
         elif it["type"] == "choice":
             a = m["answers"].get(it["id"])
+            if answers_only and a is None:
+                continue
             did.append({"question": it["question"], "section": it["section"], "options": it["options"],
                         "answer": None if a is None else {"number": a + 1, "option": it["options"][a] if a < len(it["options"]) else ""}})
-        elif it["type"] == "copy":
+        elif it["type"] == "copy" and not answers_only:
             did.append({"copy": it["title"], "copied_at": m["copied"].get(it["id"], "")})
+    earlier = [_earlier_line(e) for e in m.get("earlier", [])]
+    if answers_only:
+        return {"id": note_id, "title": full["title"], "version": full["versions"], "operator": did,
+                "earlier": earlier, "comments": full["comments"], "seen": list(seen)}
     keep = ("id", "project", "kind", "title", "task", "entrypoint", "versions", "updated", "chat", "open",
             "replaced_by", "replaces", "archived_at", "body", "comments")
     return {**{k: full[k] for k in keep}, "images": [{"id": i["id"], "caption": i["caption"]} for i in full["images"]],
-            "operator": did}
+            "operator": did, "earlier": earlier, "seen": list(seen)}
+
+
+# What each chat had seen of the operator's acts on a note when it last read
+# it: (marks, comments) row counts of the note — both ledgers only grow, so
+# an act is new to a chat when its place in the ledger is past the count the
+# chat saw. Order by count, never by clock: two events of one second are not
+# ordered by their stamps. Set only by a call that carries the chat's
+# identity through the MCP gate: its read (mark_read) or its refused write.
+# Kept in memory: after a restart a chat has seen nothing, so its next
+# version is refused once, with every act of the operator on the note listed.
+_SEEN: dict[tuple[str, str, str], tuple[int, int]] = {}
+
+
+def mark_read(store: ViewStore, note_id: str, body: Any) -> dict[str, Any]:
+    """A chat read the note (notes {id}): it has seen the acts the read held
+    (``seen``, as for_agent gave it, at most what the ledgers hold now)."""
+    if not isinstance(body, dict):
+        raise NoteRefused("send the body as a JSON object")
+    who = identity_of(body)
+    if not is_agent(who):
+        raise NoteRefused("agent_id is required: the chat that read the note")
+    row = _need(store, note_id)
+    named = _text(body, "project", 80)
+    if named:
+        _member_of_row(store, {"project": named}, who)
+        if named != str(row.get("project") or ""):
+            raise NoteRefused(f"{note_id} is a note of {row.get('project')}, not of {named}")
+    _member_of_row(store, row, who)
+    raw = body.get("seen")
+    if (not isinstance(raw, list) or len(raw) != 2
+            or any(isinstance(x, bool) or not isinstance(x, int) or x < 0 for x in raw)):
+        raise NoteRefused("seen is the pair notes {id} gave: [marks, comments]")
+    now = acts_count(store, note_id)
+    got = (min(raw[0], now[0]), min(raw[1], now[1]))
+    key = (str(store.data_root), note_id, who)
+    old = _SEEN.get(key, (0, 0))
+    _SEEN[key] = (max(old[0], got[0]), max(old[1], got[1]))
+    return {"id": note_id, "seen": list(_SEEN[key])}
+
+
+def acts_count(store: Any, note_id: str, *, for_write: bool = False) -> tuple[int, int]:
+    return (sum(1 for r in _rows(store, MARKS_FILE, for_write=for_write) if r.get("note_id") == note_id),
+            sum(1 for r in _rows(store, COMMENTS_FILE, for_write=for_write) if r.get("note_id") == note_id))
+
+
+def _unread_acts(store: ViewStore, row: dict[str, Any], who: str) -> tuple[list[dict[str, Any]], tuple[int, int]]:
+    """The operator's acts on a note this chat has not read: past what it
+    saw at its last read (all of them when no read is known). Copies are not
+    news. Each as the agent reads it: the question and the answer, the item
+    and its tick, the comment and what it was on."""
+    nid = str(row["id"])
+    marks = [r for r in _rows(store, MARKS_FILE, for_write=True) if r.get("note_id") == nid]
+    comments = [r for r in _rows(store, COMMENTS_FILE, for_write=True) if r.get("note_id") == nid]
+    now = (len(marks), len(comments))
+    seen = _SEEN.get((str(store.data_root), nid, who), (0, 0))
+    new_marks, new_comments = marks[seen[0]:], comments[seen[1]:]
+    new_marks = [r for r in new_marks if r.get("kind") in ("tick", "answer")]
+    if not new_marks and not new_comments:
+        return [], now
+    vs = versions_of(store, nid, for_write=True)
+    items = parse(nid, text_of(store, row, versions=vs, for_write=True))["items"]
+    from . import notecarry
+    # Placed and shown as the page does (notecarry.describe): the same item, the same option.
+    out = notecarry.describe(notecarry.Chain(store, nid, vs, items), marks, new_marks)
+    for c in new_comments:
+        out.append({"comment": c.get("text") or "", "on": c.get("label") or "the note", "section": c.get("section") or "",
+                    "version": as_int(c.get("version"), 1), "at": c.get("at") or ""})
+    return out, now
 
 
 def listing(store: ViewStore, project: str = "", task: str = "") -> dict[str, Any]:
     # The notes only: a list shows no comments and no chips, so it does not read them (a feed does).
-    notes, _marks = _notes(store, project, task, False)
+    notes, _marks, _shelf = _notes(store, project, task, False)
     return {"notes": [{k: n[k] for k in ("id", "project", "kind", "title", "task", "entrypoint", "versions", "updated",
                                          "chat", "open", "replaced_by", "words")} for n in notes]}
 
@@ -898,6 +1092,8 @@ def _write(store: ViewStore, body: dict[str, Any], *, report_for: str = "",
         text = f"# {title}\n\n{text}"
     else:
         raise NoteRefused("a note has a title: the text's first line `# Title`, or title")
+    if not report_for:
+        _refuse_alike(text)
     write_lock = nullcontext() if (request or locked) else acquire_flock(store.data_root / WRITE_LOCK, mode="a")
     unkeyed_recovered = False
     with write_lock, ExitStack() as locks:
@@ -915,6 +1111,8 @@ def _write(store: ViewStore, body: dict[str, Any], *, report_for: str = "",
             if int(str(base)) != expected_base:
                 raise NoteRefused(f"{note_id} is at v{now_n} now, not v{base}: another chat wrote a version since. "
                                   "Read it with notes {id} and write yours on top of it. Nothing was written")
+        if row is not None and recovery is None and not report_for:
+            _refuse_unread(store, row, who)
         at = recovery["at"] if recovery is not None else now_iso()
         if recovery is not None:
             note_id = recovery["note_id"]
@@ -996,8 +1194,71 @@ def _write(store: ViewStore, body: dict[str, Any], *, report_for: str = "",
 
             if not rewrite_rows(note_path, ent.columns, change):
                 raise NoteRefused(f"{note_id} is no longer a note")
-    answer = _note_answer(note_id, n, title, kind, project, task_id, ep_id, p, marks)
+        after = marks
+        if row is not None:
+            after = settled_marks(store, {"id": note_id}, mark_rows(store, {note_id}, for_write=True).get(note_id, []),
+                                  versions=versions_of(store, note_id, for_write=True), items=p["items"])
+    answer = _note_answer(note_id, n, title, kind, project, task_id, ep_id, p, after)
+    was = {(e["kind"], e["item"], e["version"]) for e in marks.get("earlier", [])}
+    left = [_earlier_line(e) for e in after.get("earlier", []) if (e["kind"], e["item"], e["version"]) not in was]
+    if left:
+        answer["orphaned"] = left
+        answer["orphaned_line"] = (
+            f"{len(left)} of the operator's answers or ticks were on questions or items this version no longer has "
+            "(or has with other options). The page shows them as answers to the earlier version; ask the "
+            "operator again in the note if they still matter.")
     return {**answer, "existing": True} if unkeyed_recovered else answer
+
+
+def _refuse_alike(text: str) -> None:
+    """Two questions (or two checklist lines) of one version that read the
+    same — the same text and options, in any sections — are one item to the
+    page and to a mark: the operator could not answer them apart. Such a
+    version is refused, both places named. Notes written before this keep
+    theirs; answers on them show in the history (notecarry.place)."""
+    seen: dict[str, dict[str, Any]] = {}
+    for it in parse("nt_check", text)["items"]:
+        if it["type"] not in ("choice", "check"):
+            continue
+        other = seen.setdefault(it["id"], it)
+        if other is not it:
+            what = "question" if it["type"] == "choice" else "checklist line"
+            said = it.get("question") or it.get("text") or ""
+            where = " and ".join(f"«{x.get('section') or '(before the first section)'}»" for x in (other, it))
+            raise NoteRefused(
+                f"two {what}s read the same: «{said}» in {where}. The operator could not answer them apart. "
+                f"Make the texts differ, for example name the section in the {what}. Nothing was written")
+
+
+def _act_line(a: dict[str, Any]) -> str:
+    when = str(a.get("at") or "")[11:16]
+    where = " · ".join(x for x in (f"in «{a['section']}»" if a.get("section") else "",
+                                   f"an answer to {a['earlier_version']}, not carried to this one"
+                                   if a.get("earlier_version") else "") if x)
+    where = f" ({where})" if where else ""
+    if "question" in a:
+        ans = a.get("answer")
+        said = f"{ans['number']}. {ans['option']}" if ans else "answer taken back"
+        return f"- {when} «{a['question']}»{where} → {said}"
+    if "comment" in a:
+        on = a.get("on") or "the note"
+        return f"- {when} comment on «{on}» (v{a.get('version')}): {a['comment']}"
+    return f"- {when} «{a.get('item')}»{where} {'ticked' if a.get('ticked') else 'unticked'}"
+
+
+def _refuse_unread(store: ViewStore, row: dict[str, Any], who: str) -> None:
+    """A next version over acts of the operator this chat has not read is
+    refused, and the refusal carries them: it counts as the read, so the
+    same write again goes through."""
+    nid = str(row["id"])
+    acts, now = _unread_acts(store, row, who)
+    _SEEN[(str(store.data_root), nid, who)] = now
+    if not acts:
+        return
+    lines = "\n".join(_act_line(a) for a in acts)
+    raise NoteRefused(
+        f"{nid}: the operator answered in the note after you last read it. Nothing was written. "
+        f"What they did:\n{lines}\nTake it into your version, then write it again (the same call goes through now).")
 
 
 def _note_answer(note_id: str, n: int, title: str, kind: str, project: str, task_id: str, ep_id: str,

@@ -30,12 +30,21 @@ answer stays in the chat.
    - `:::fold Title` … `:::` — a section folded until opened;
    - ```` ```mermaid ```` — a diagram (`flowchart LR`, `A[x] --> B[y]`);
    - task, entry point, decision and note ids (`tk_…`, `ep_…`, `dc_…`, `nt_…`) show as live chips.
+   Two questions, or two checklist lines, that read the same (the same
+   text and options, in any sections) are refused: the operator could not
+   answer them apart. Make the texts differ, for example name the section.
 3. In the chat, say in one line what the note is for and give its id.
 4. To change it, write its next version: `note_write {id, base, text, kind}`
    with `base` the version you read (`notes {id}` reads it). Any chat of
-   the project may. A newer note that takes an older one's place says so
+   the project may. A version over answers, ticks or comments of the
+   operator you have not read is refused, and the refusal lists them: take
+   them into the version, then write it again. An answer stays with its
+   question only while the question keeps its section, text and options;
+   one you rewrite leaves the answer on the earlier version (the answer
+   lists it under `orphaned`). A newer note that takes an older one's place says so
    with `replaces`. `note_image {id, path, caption}` adds a picture and
    answers the line to put in the next version.
-5. Read the operator's ticks, answers and comments with `notes {id}`.
+5. Read the operator's ticks, answers and comments with `notes {id}`
+   (`notes {id, answers: true}`: only those, without the text).
    Item comments carry the original label, section and note version even
    when the item changes or disappears.

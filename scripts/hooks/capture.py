@@ -2064,6 +2064,44 @@ class TurnCapture:
         _atomic_write_json(self.meta_path, meta)
 
     @_with_meta_lock
+    def tab_mark(self, *, new_start: bool = False) -> str:
+        """The line this prompt's hook prints so that the server can find the
+        chat's tab on a screen (hookshared.TAB_MARK_TOOLS; backend/tablink.py),
+        or "" when there is nothing to print. For a chat whose tab no process
+        proves: Codex under its shared process.
+
+        A new mark is made while the chat has no tab proved by a mark, at most
+        ``TAB_MARK_TRIES`` times for one start of the program: only its print
+        and the time go into the meta. ``new_start`` (SessionStart): the
+        program was started or resumed — maybe in another tab — so a link by
+        mark is dropped and has to be proved again; nothing is printed."""
+        if not self.meta_path.exists():
+            return ""
+        meta = self._load_meta()
+        if meta.get("helper"):
+            return ""
+        proved = bool(meta.get("terminal")) and meta.get("terminal_by") == "mark"
+        if new_start:
+            updates: dict = {"tab_mark_tries": 0, "tab_mark": ""}
+            if proved:
+                at = shared.now_dt().isoformat(timespec="microseconds")
+                updates.update({"terminal": "", "terminal_at": at, "terminal_by": "", "codex_tab": "", "codex_tab_at": at})
+            if any(meta.get(key) != value for key, value in updates.items()):
+                meta.update(updates)
+                _atomic_write_json(self.meta_path, meta)
+            return ""
+        try:
+            tries = int(meta.get("tab_mark_tries") or 0)
+        except (TypeError, ValueError):
+            tries = 0
+        if proved or tries >= shared.TAB_MARK_TRIES:
+            return ""
+        mark = shared.tab_mark_new()
+        meta.update({"tab_mark": shared.tab_mark_print(mark), "tab_mark_at": time.time(), "tab_mark_tries": tries + 1})
+        _atomic_write_json(self.meta_path, meta)
+        return shared.tab_mark_line(mark)
+
+    @_with_meta_lock
     def note_stop(self, payload_keys: list[str], *, found_text: bool,
                   transcript: tuple[str, int] | None = None) -> None:
         """Record the shape of the last Stop event: which keys the tool sent

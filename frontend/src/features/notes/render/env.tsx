@@ -21,7 +21,15 @@ export interface Marks {
   ticks: Record<string, boolean>
   answers: Record<string, number>
   copied: Record<string, string>
+  /** Acts on a question or line a later version no longer has (backend notecarry.py): shown as answers to that version. */
+  earlier?: EarlierMark[]
 }
+
+/** An answer or a tick left on an earlier version, with the question (or line) as it read there. */
+export type EarlierMark = { note_id: string; item: string; version: number; section: string; at: string } & (
+  | { kind: 'answer'; question: string; options: string[]; value: number; answer: { number: number; option: string } }
+  | { kind: 'tick'; text: string; value: boolean }
+)
 
 export const NO_MARKS: Marks = { ticks: {}, answers: {}, copied: {} }
 
@@ -34,6 +42,10 @@ export interface NoteComment {
   version: number
   section: string
   label: string
+  /** The item it was written on, when a later version carries it to another (backend notecarry.py). */
+  item_was?: string
+  /** The version it stands on when no later version carries its item: shown among the comments from earlier versions only. */
+  earlier_version?: number
 }
 
 export interface NewNoteComment {
@@ -68,6 +80,10 @@ export interface NoteEnv {
   readOnly?: boolean
   /** An earlier version of a note, parsed; undefined while loading or where there are none to read (the mock). */
   useVersion: (note: Note, n: number | null) => Note | undefined
+  /** The marks an earlier version was read with: the acts made on its own items, as recorded. Left out, the current marks show. */
+  useVersionMarks?: (note: Note, n: number | null) => Marks | undefined
+  /** The comments as an earlier version was read: each on its item there. Left out, the current threads show. */
+  useVersionComments?: (note: Note, n: number | null) => NoteComment[] | undefined
   /** Beside the version switch in a note's head: the page's acts on a note. */
   HeadTools?: ComponentType<{ note: Note }>
 }

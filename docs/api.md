@@ -1003,11 +1003,20 @@ the marks, comments and the archive are the operator's.
 - `POST /api/notes/{note_id}/images` — adds a picture: `{agent_id,
   data_base64, caption?}`. MCP `note_image`.
 - `POST /api/notes/{note_id}/marks` — the operator's tick, answer or copy on
-  an item: `{item, kind: tick|answer|copy, value}`.
+  an item: `{item, kind: tick|answer|copy, value, version?}`; `version` is the
+  note version the page shows, kept with the mark (the act follows its item to
+  later versions, or shows as an answer to that one).
+- `POST /api/notes/{note_id}/read` — `{agent_id, seen: [marks, comments]}`:
+  the chat read the note (MCP `notes {id}`, with the `seen` that
+  `GET /api/notes/{note_id}/agent` answered). A next version is refused only
+  over the operator's acts past what the chat has read.
 - `POST /api/notes/{note_id}/archive` — `{archived: bool}`, the operator's.
 - `GET /api/notes/feed` and `GET /api/notes/{note_id}/full` include a
   `comments` array for the notes returned. `GET /api/notes/{note_id}/agent`
-  includes the same comments for the MCP `notes` tool.
+  includes the same comments for the MCP `notes` tool, `earlier` (answers and
+  ticks on questions a later version no longer has) and `seen`; with
+  `answers=true` only the operator's answers, ticks and comments, no text.
+  It marks no chat's read.
   With `review_candidates=true`, the feed includes the review snapshot of
   referenced tasks for guarded batch acceptance.
 - `POST /api/notes/{note_id}/comments` adds an operator comment. Send

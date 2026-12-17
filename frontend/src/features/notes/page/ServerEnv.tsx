@@ -35,6 +35,16 @@ function useVersion(note: Note, n: number | null): Note | undefined {
   return useMemo(() => (n != null && got.data ? toNote({ ...got.data, id: note.id }, got.data.body) : undefined), [got.data, n, note.id])
 }
 
+function useVersionMarks(note: Note, n: number | null): Marks | undefined {
+  const got = useNoteVersionText(note.id, n)
+  return n != null ? got.data?.marks : undefined
+}
+
+function useVersionComments(note: Note, n: number | null): NoteComment[] | undefined {
+  const got = useNoteVersionText(note.id, n)
+  return n != null ? got.data?.comments : undefined
+}
+
 function HeadTools({ note }: { note: Note }) {
   const { archive } = useNoteWrites()
   const archived = !!note.archivedAt
@@ -51,12 +61,18 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
   const { mark, comment } = useNoteWrites()
   // A mark shows at once; the server's answer replaces it when the notes are read again.
   const [mine, setMine] = useState<Marks>({ ticks: {}, answers: {}, copied: {} })
-  const server = feed?.marks
+  // The feed's marks, and a note read on its own (the Control Center's note window) with its own.
+  const fromFeed = feed?.marks
+  const fromNote = extraNote?.marks
   const marks = useMemo<Marks>(() => {
-    const answers = { ...(server?.answers ?? {}), ...mine.answers }
+    const answers = { ...(fromFeed?.answers ?? {}), ...(fromNote?.answers ?? {}), ...mine.answers }
     for (const [k, v] of Object.entries(answers)) if (v < 0) delete answers[k]
-    return { ticks: { ...(server?.ticks ?? {}), ...mine.ticks }, answers, copied: { ...(server?.copied ?? {}), ...mine.copied } }
-  }, [server, mine])
+    return {
+      ticks: { ...(fromFeed?.ticks ?? {}), ...(fromNote?.ticks ?? {}), ...mine.ticks }, answers,
+      copied: { ...(fromFeed?.copied ?? {}), ...(fromNote?.copied ?? {}), ...mine.copied },
+      earlier: [...(fromFeed?.earlier ?? []).filter((e) => e.note_id !== extraNote?.id), ...(fromNote?.earlier ?? [])],
+    }
+  }, [fromFeed, fromNote, extraNote?.id, mine])
   const postComment = comment.mutateAsync
   const comments = useMemo<NoteEnv['comments']>(() => {
     const byNote = new Map<string, NoteComment[]>()
@@ -71,28 +87,37 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
     )
     return { forNote: (id) => byNote.get(id) ?? [], canPost: (id) => writable.has(id), post: postComment }
   }, [extraNote, feed?.comments, feed?.notes, postComment])
+  // The version the operator sees: a mark is kept as made on it, whatever an agent wrote since.
+  const versionOf = useMemo(() => {
+    const by = new Map<string, number>()
+    for (const n of feed?.notes ?? []) by.set(n.id, n.versions)
+    if (extraNote) by.set(extraNote.id, extraNote.versions)
+    return (item: string) => by.get(item.split(':')[0]!)
+  }, [feed?.notes, extraNote])
   const env = useMemo<NoteEnv>(() => ({
     entity: (id) => { const e = feed?.entities[id]; return e ? { id, ...e } : undefined },
     marks,
     comments,
     tick: (item, on) => {
       setMine((m) => ({ ...m, ticks: { ...m.ticks, [item]: on } }))
-      mark.mutate({ item, kind: 'tick', value: on }, { onError: fail })
+      mark.mutate({ item, kind: 'tick', value: on, version: versionOf(item) }, { onError: fail })
     },
     answer: (item, option) => {
       setMine((m) => ({ ...m, answers: { ...m.answers, [item]: option ?? -1 } }))
-      mark.mutate({ item, kind: 'answer', value: option ?? '' }, { onError: fail })
+      mark.mutate({ item, kind: 'answer', value: option ?? '', version: versionOf(item) }, { onError: fail })
     },
     copied: (item) => {
       setMine((m) => ({ ...m, copied: { ...m.copied, [item]: new Date().toISOString().slice(0, 19) } }))
-      mark.mutate({ item, kind: 'copy', value: true }, { onError: fail })
+      mark.mutate({ item, kind: 'copy', value: true, version: versionOf(item) }, { onError: fail })
     },
     Picture,
     pictureUrl: (src) => (IMAGE.test(src) ? `/api/notes/images/${src}/file` : null),
     now: () => new Date(),
     noteHref: (id) => `/notes?note=${id}`,
     useVersion,
+    useVersionMarks,
+    useVersionComments,
     HeadTools,
-  }), [feed?.entities, marks, mark, comments])
+  }), [feed?.entities, marks, mark, comments, versionOf])
   return <NoteEnvProvider value={env}><TaskOpenerProvider>{children}</TaskOpenerProvider></NoteEnvProvider>
 }

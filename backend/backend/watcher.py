@@ -250,6 +250,8 @@ class DebouncedHandler(FileSystemEventHandler):
             if os.path.basename(name) == "meta.json" and os.path.basename(os.path.dirname(os.path.dirname(name))) == "chats":
                 from .termlib import link_file_changed
                 link_file_changed(name)
+                from . import tablink
+                tablink.meta_changed(name)   # a mark waiting in it is looked for on the tabs' screens
 
     def on_any_event(self, event: FileSystemEvent) -> None:  # type: ignore[override]
         if event.event_type not in self.CHANGES:

@@ -2372,7 +2372,7 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
     ``walk`` keeps the folders' listings between reads. ``recent``: a poll's
     read by recency (see LINK_HOT_S); without it every chat is looked at.
     ``touched``: the meta.json paths the watcher reported since the last read."""
-    from . import msgdeliver
+    from . import msgdeliver, tablink
 
     next_cache: _LinkMetadataCache = {}
     out = _AgentLinks()
@@ -2413,7 +2413,10 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
         tid = str(meta["terminal"])
         agent = str(meta.get("agent_id") or folder_name)
         activity = max(str(meta.get("last_active") or ""), str(meta.get("terminal_at") or ""))
-        if meta.get("tool") == "codex" or agent.startswith("codex-"):
+        codex = meta.get("tool") == "codex" or agent.startswith("codex-")
+        if not codex and meta.get("terminal_by") == "mark" and not tablink.program_runs(meta):
+            continue   # a link by mark lasts as long as the program that drew the mark (tablink)
+        if codex:
             if panes is None:
                 panes = tmux_panes(root)
             pane = panes.get(tid)
@@ -2422,7 +2425,13 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
                 activity = max(activity, str(meta.get("codex_tab_at") or ""))
                 if tid not in out.remembered or out.remembered[tid][0] < activity:
                     out.remembered[tid] = (activity, agent)
-            if not (recorded and (not pane or pane.get("dead"))):
+            if recorded and meta.get("terminal_by") == "mark" and pane and not pane.get("dead"):
+                # Proved by a mark on the tab's screen (tablink): no process of the
+                # chat is under the tab. The link lasts as long as the program
+                # that drew the mark.
+                if not tablink.program_runs(meta):
+                    continue
+            elif not (recorded and (not pane or pane.get("dead"))):
                 try:
                     pid = int((pane or {}).get("pid") or 0)
                 except ValueError:
