@@ -1711,6 +1711,58 @@ block, and kept current.
 - `POST /api/integrations/all-rules/sync` — write it into every project now,
   for a copy changed by hand. Answers: `results`.
 
+### Git backup
+
+The server can copy every branch of a connected project's git repository,
+unfinished ones too, into a bare repository inside the data folder — its
+subfolder `git-backup` — every `mirror.every_minutes`. The setting
+`mirror.folder` (a full path) keeps the copies elsewhere; the variable
+`SP_MIRROR_ROOT` goes before it. The data's backups do not hold the copies
+and a restore leaves them as they are. The setting `mirror.enabled` (off by default) is the
+answer for every project; a project may have an answer of its own, on or off,
+and then that one counts. The working repository is only read. A copy belongs
+to one repository: its folder is named after the repository's folder with a
+short id of its place, so a project connected to another repository gets
+another copy and the earlier one stays.
+
+- `GET /api/mirror` — `enabled` (the setting), `every_minutes`, `root` (the
+  folder of the copies), `root_source` (`data folder`, `setting` or
+  `SP_MIRROR_ROOT`), `root_error` (why that folder cannot be used; empty when
+  it can), `default_root`, `kept_days`, `stale_seconds`, `general`,
+  `total_bytes`, and:
+  - `mirrors`: one row for each repository's copy, with `members` — every
+    project connected to that repository, each with `project`, `own` (its
+    own answer, or null when it follows the setting) and `on` (what it asks
+    for) — `copied` (whether the copy is made: any of them is on), `source`,
+    `mirror`, `exists`, `ok_at`, `behind_seconds` (null before the first
+    good copy), `error` (the last turn's, empty after a good one), `branches`,
+    `bytes`, and `kept` — the versions that left their branch (deleted,
+    renamed or rebuilt), each with `ref`, `branch`, `sha`, `kept_at`,
+    `days_left`, `alive_as` (branches that still hold that version) and
+    the way back: `restore_argv`, two git commands as argument lists (exact
+    on every system), and `restore`, the same two as lines to paste into the
+    shell `restore_shell` names — `sh` on Linux and macOS, `powershell` on
+    Windows (in single quotes; cmd.exe is not served, it expands `%NAME%`
+    inside any quotes). The first takes the version from the copy, the
+    second makes the new branch `restored/<branch>-<when>`. An existing
+    branch is never moved; git refuses the second when that name is taken.
+    `refused` says why no copy may be made at that place (inside the
+    repository it copies, among the records of the data folder), empty when
+    it may. `current` and `why` say whether the copy is known to be current, as a
+    deletion would ask it, and if not, why: a turn that is running or did
+    not finish, no good turn yet, one more than `stale_seconds` old, a last
+    turn that failed, a clock that went back, another repository's copy.
+  - `former`: the copies no connected folder points at any more, each with
+    `source`, `mirror`, `bytes`, `ok_at` and `kept`. Nothing is copied into
+    them; they are not removed.
+  - `missing_folders`: connected folders that are not on the disk, each with
+    `project`, `folder`, `on` and `own`.
+- `POST /api/mirror/projects/{project}` — the project's own answer. Body:
+  `enabled` — true, false, or null to follow the setting again. The
+  operator's to set. Answers as `GET /api/mirror`. Turning a project off stops
+  its copies (unless another project of the same repository is on); the copy
+  already made stays.
+
 ### Backups
 
 Every backup endpoint requires the operator’s authenticated page.
