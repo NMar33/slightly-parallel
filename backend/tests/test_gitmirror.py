@@ -2152,6 +2152,30 @@ def test_nothing_that_publishes_knows_the_mirror() -> None:
 # submodules, foreign repos, unreadable/broken ancestors, generative check)
 # ---------------------------------------------------------------------------
 
+def _rmtree_readonly(path: Path) -> None:
+    """Remove a directory tree that may contain read-only Git objects (Windows PermissionError)."""
+    import shutil
+    import stat
+
+    def _clear_ro(func: Any, target: str, _exc: Any) -> None:
+        os.chmod(target, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        func(target)
+
+    for root, dirs, files in os.walk(path, topdown=False):
+        for name in files:
+            target = os.path.join(root, name)
+            if not os.path.islink(target):
+                os.chmod(target, stat.S_IWRITE | stat.S_IREAD)
+        for name in dirs:
+            target = os.path.join(root, name)
+            if not os.path.islink(target):
+                os.chmod(target, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(path, onexc=_clear_ro)
+    else:
+        shutil.rmtree(path, onerror=_clear_ro)
+
+
 def _assert_place_refused_everywhere(
     scratch: Path,
     source_git: Path,
@@ -2190,7 +2214,7 @@ def _assert_place_refused_everywhere(
     assert gitmirror.fresh(moved, sha, source_git, now=T0 + 60)[0] is False
     assert not gitmirror.lock_path(moved).exists()
     assert gitmirror.fresh_locked(moved, sha, source_git, now=T0 + 60)[0] is False
-    shutil.rmtree(data_root / gitmirror.FOLDER)
+    _rmtree_readonly(data_root / gitmirror.FOLDER)
 
 
 def test_separate_git_dir_and_its_linked_worktree_refuse_copies_everywhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
