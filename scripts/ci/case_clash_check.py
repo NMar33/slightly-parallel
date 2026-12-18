@@ -2,8 +2,8 @@
 
 macOS and Windows do not tell `Health.tsx` from `health.tsx`, and an import
 names a module without its extension, so `./Health` and `./health` are one
-file there when `Health.tsx` and `health.ts` sit side by side (tk_a9306fb1:
-the type check failed on macOS and Windows only). Linux keeps them apart, so
+file there when `Health.tsx` and `health.ts` sit side by side (which broke
+the type check on macOS and Windows only). Linux keeps them apart, so
 nothing else notices. This lists every group of tracked paths that differ
 only by case:
 

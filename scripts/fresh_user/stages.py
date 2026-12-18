@@ -1176,7 +1176,7 @@ def upgrade(space: Space, report: Report, source: Path, base: str, boot_seconds:
 
 
 def membership_after_upgrade(old: Space, report: Report, s: str, session: str, chat: Path) -> None:
-    """An install from before the membership ledger (tk_d1d25a4d step 2): the
+    """An install from before the membership ledger: the
     chat joins a second project through the API, is listed there, and its
     next hook turn lands in the folder it always had."""
     import urllib.error
@@ -1225,7 +1225,7 @@ def _mcp_post(url: str, body: dict) -> tuple[int, Any]:
 
 
 def routing_after_upgrade(old: Space, report: Report, s: str, session: str, agent: str, second: Path) -> None:
-    """tk_d1d25a4d step 3 (note nt_258a7ed7 §8): the joined chat's task goes to
+    """After joining, the chat's task goes to
     the member project, its `Task:` commit is the task's, the hook notice
     names where the task went, and #done closes it."""
     said = fire_hook(old, {"hook_event_name": "UserPromptSubmit", "session_id": session, "cwd": str(old.sample),

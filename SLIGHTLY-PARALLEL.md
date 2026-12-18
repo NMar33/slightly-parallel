@@ -149,7 +149,7 @@ silenced, and the notice names only that one.
 **Resolving `<id or text>`**: if it looks like an id (`sp_…`, `pb_…`), use it.
 Otherwise read the lens (`search`, or `GET /api/<lens>?project=…`), match
 the text against headlines, and confirm with the user when more than one
-candidate fits. A task id may carry a turn — `tk_28b1b490.2` is the second
+candidate fits. A task id may carry a turn — `tk_e0001001.2` is the second
 round of instruction on that task, and the text you were given is that
 round alone. Strip the suffix to address the task; keep it when you name
 the task in your entries, so the work can be tied back to the round that
@@ -227,7 +227,7 @@ Do these four things, in this order.
 - The first time a product term appears, add up to eight words saying what it is. After that, use the same word.
 - A word that lives only in the chat or the code is replaced by what it is: not "the framework" but "the operator's evidence feature (a checkbox and saved prompts)"; not "fork" but "a helper agent"; not "variant v03" but "the third draft layout"; not "the other session" but "a second agent working in the same repository".
 - Leave out file names, function names, commit hashes, variant numbers and code. Say what the thing does for the user or for an agent.
-- A task is its title, then its id: "Evidence upgrade (tk_0e571cfa)". Put an id only on work the material ties to that id.
+- A task is its title, then its id: "Evidence upgrade (tk_e0001002)". Put an id only on work the material ties to that id.
 - Numbers carry their unit and their base: "11 of 45 files".
 - A question for the lead carries what they need to answer it: what it is, how old, and what happens under each choice.
 - Something that was broken or unsafe says since when, and whether it was used or lost anything — or "not known". A screen that crashed is never a "small fix".

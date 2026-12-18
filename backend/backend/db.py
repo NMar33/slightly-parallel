@@ -669,11 +669,11 @@ class ViewStore:
                 out.append(ProjectFolder.discover(p))
         return out
 
-    # The files of a chat that session derivation reads. Not usage.jsonl: no
-    # session is derived from it, and the hook appends to it every turn (it
-    # moves view_mtime through _collect_stamps, which is all the turns'
-    # usage needs).
-    _SIGNED_CHAT_FILES = ("meta.json", "chat.md", "skills.jsonl", "work.jsonl", "turns.jsonl")
+    # The files of a chat that session derivation reads. Not usage.jsonl or
+    # quote-index.jsonl: no session is derived from them, and the hook appends
+    # to them every turn. quote-spans.jsonl IS signed because it changes which
+    # #tags fire when sessions.py parses chat.md.
+    _SIGNED_CHAT_FILES = ("meta.json", "chat.md", "skills.jsonl", "work.jsonl", "turns.jsonl", "quote-spans.jsonl")
 
     def _chat_entries(self, chat: Path, into: dict[str, tuple[tuple, tuple[str, float, int]]]) -> None:
         project, agent = chatstore.project_folder_of(chat), chat.name

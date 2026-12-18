@@ -104,8 +104,8 @@ with a blank line, then `Task: tk_…` (one line per task it serves) and
 ```
 Hook: append a cut-off line on its own line
 
-Task: tk_54406e4e
-Agent: cc-25eaa814
+Task: tk_e0001003
+Agent: cc-e0001001
 ```
 
 That line is how the task's commits, files and time are counted, and with

@@ -178,8 +178,8 @@ noted writes.
 - `GET /api/agents/{agent_id}/profile` — everything one agent left behind,
   `helpers` (the runs it started) included. A helper's own profile carries
   `helper`, `helper_kind` and `helper_of` in `agent`.
-- `GET /api/agents/{agent_id}/membership` — the agent's projects
-  (tk_d1d25a4d): `origin` (the project of the folder its chat started in),
+- `GET /api/agents/{agent_id}/membership` — the agent's projects:
+  `origin` (the project of the folder its chat started in),
   `home`, `members` (origin first), `joined`, `projects` (the same as a comma
   string, the shape tasks carry), `level` 1–3 with `level_words`,
   `runs_from_folder`, `helper`, and `summary`, the operator summary in three
@@ -428,7 +428,7 @@ The board, its blocks, and everything hung off a task.
   before the re-mark. A temporarily unavailable re-mark defers the release
   until its captured turn can be read. When the claim and the re-mark have
   the same recorded second, the claim stays because the saved time cannot distinguish their
-  order (tk_6d379f4c). The operator can release it in the task window.
+  order. The operator can release it in the task window.
 - `POST /api/tasks/{task_id}/update` — body: `title`, `description`,
   `status`, `turn` (which round to rewrite), plus the mutable columns
   (`assignee`, `priority`, `lane`, `sprint_id`, `remember`, `today_on`,
@@ -2632,7 +2632,7 @@ Every route refuses a foreign `Origin` or a cross-site request.
   `commits` — the chat's repository, signed `Agent:` by it, or unsigned and
   naming one of its tasks or listed in its own turn stamps —, `tasks` — its
   tasks moved to done —, `tokens` — the main agent's new input + output; the
-  tab's six dots, tk_d2e11125). A background worker refreshes `rhythm`.
+  tab's six dots). A background worker refreshes `rhythm`.
   The field is absent until its first result and the previous result
   stays visible while a refresh is running.
 - `GET /api/terminal/agents` — `agents: {claude, codex, opencode}`: which of
@@ -2640,8 +2640,8 @@ Every route refuses a foreign `Origin` or a cross-site request.
 - `GET /api/terminal/resumable?project=` — `chats`: the newest chats of the
   project (at most 12) that a terminal can resume and no open terminal
   holds: `agent_id`, `name`, `tool`, `last_active`.
-- `GET /api/terminal/project-agents?project=` — the window's «Agents» tab
-  (tk_9eaeace2): `days` (14) and `agents`, every chat of the project,
+- `GET /api/terminal/project-agents?project=` — the window's «Agents» tab:
+  `days` (14) and `agents`, every chat of the project,
   helpers left out, newest first: `agent_id`, `name` (a Codex chat's is its
   latest thread name in `$CODEX_HOME/session_index.jsonl`; `""` when
   none is known), `tool`, `resumable`
@@ -2738,7 +2738,7 @@ uncaptured conversation returns 404). Without `conversation`, Antigravity
 resolves by process breadcrumbs while ignoring helper chats, and returns
 409 when no single non-helper chat can be identified.
 
-Agents write in their member projects only (tk_d1d25a4d step 3). Every agent
+Agents write in their member projects only. Every agent
 write, through the MCP or over HTTP with `agents.mcp_only` off, is checked at
 the gate: a body's `project` and every code in `projects` must be one of the
 agent's projects, and a write on a task by its id (`/api/tasks/{id}/…`) must
@@ -2850,7 +2850,7 @@ refers the recipient to the `my_role` MCP tool. The translator resolves the call
 `write_entry` and `message`, and posts the stamped agent ID and home project
 with `POST /api/roles/current` on the MCP path. The assignment must match both.
 Built-in role cards are public product text. This local trust model assumes
-processes on the machine respect MCP identity stamping (tk_f72ff4c0). An unassigned chat
+processes on the machine respect MCP identity stamping. An unassigned chat
 or a disabled installation receives an empty object.
 
 The tool list reflects the setting when the MCP session opens. Each call checks the current setting, including calls from an already open session. Claude Code and Codex read the current role again when the chat resumes or its context is compacted. This works even when the MCP session opened with the switch off. The hook checks the project, chat and captured session before returning the role text. Role re-delivery for the Cursor and OpenCode adapters is outside this stage.

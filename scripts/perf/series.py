@@ -1,5 +1,5 @@
-"""The special test series for the store and the server's processes
-(tk_f6cf2e16). Outside pytest and CI.
+"""The special test series for the store and the server's processes.
+Outside pytest and CI.
 
 A scratch data root of invented chats, a scratch server over it, a load of
 writes and reads drawn from the operator's usage profile, failures on a

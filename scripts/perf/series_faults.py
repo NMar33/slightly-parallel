@@ -1,4 +1,4 @@
-"""Failures for the store and processes series (tk_f6cf2e16): the series' failures.
+"""Failures for the store and processes series: the series' failures.
 
 Each fault is injected into a scratch server on an invented data root, never
 the live one; then the server is started again, the time until it answers
@@ -550,7 +550,7 @@ def _memory_cap(run: _Run) -> None:
 FULL_DISK = "needs a mount (sudo, or unprivileged user namespaces)"
 
 
-# -- the catalogue on disk (tk_f6cf2e16, step 2) ----------------------------------
+# -- the catalogue on disk ---------------------------------------------------------
 
 def _get(server: Any, path: str, data_root: Path) -> dict:
     req = urllib.request.Request(server.url + path, headers={"Cookie": _operator_cookie(server, data_root),

@@ -1,6 +1,6 @@
 name: Store series
 
-# The store and process series (scripts/perf/series.py, tk_f6cf2e16): a
+# The store and process series (scripts/perf/series.py): a
 # scratch server on an invented data root under the operator's usage
 # profile, with failures, checking that the catalogue equals a cold build of
 # the same files and that every acknowledged write stays visible. Not a

@@ -89,7 +89,7 @@ what the operator said themselves.
   "story":"The day finished the move from numbered levels to named fields. Each kind of entry now has its own names, such as a decision's alternatives, and the contract and the skills say them. On the way an agent found that a raw request naming both the operator and an agent was treated as the operator's; the server now treats it as the agent's.\n\nThe task window crashed once on evidence that listed a missed file. It was fixed the same hour.",
   "deviation":["The task window crashed when evidence listed a missed file. The panel expected file names and got records. Fixed."],
   "movement":[
-    "Changed: Evidence upgrade (tk_0e571cfa): typing #evidence now sends the agent the operator's own saved prompt, the same as a done-report does.",
+    "Changed: Evidence upgrade (tk_e0001002): typing #evidence now sends the agent the operator's own saved prompt, the same as a done-report does.",
     "Fixed: A raw request naming both the operator and an agent passed as the operator. The server now treats it as the agent's."],
   "decisions":["Agents write every entry by field name; the numbered levels stay only as storage — the pages show different things per kind · operator, 14:10"],
   "forgotten":[],
