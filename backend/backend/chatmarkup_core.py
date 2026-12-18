@@ -278,180 +278,6 @@ def _coerce_setting(key: str, raw: Any) -> Any:
     return val
 
 
-_MF_CACHE: Any = None
-_CS_CACHE: Any = None
-
-
-def _load_membership_fold() -> Any:
-    global _MF_CACHE
-    if _MF_CACHE is not None:
-        return _MF_CACHE
-    for mod_name in ("backend.membership_fold", "sp_membership_fold"):
-        mod = sys.modules.get(mod_name)
-        if mod is not None:
-            _MF_CACHE = mod
-            return mod
-    path = Path(__file__).with_name("membership_fold.py")
-    spec = importlib.util.spec_from_file_location("sp_membership_fold", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["sp_membership_fold"] = mod
-    spec.loader.exec_module(mod)
-    _MF_CACHE = mod
-    return mod
-
-
-def _load_chatstore() -> Any:
-    global _CS_CACHE
-    if _CS_CACHE is not None:
-        return _CS_CACHE
-    for mod_name in ("backend.chatstore", "sp_chatstore"):
-        mod = sys.modules.get(mod_name)
-        if mod is not None:
-            _CS_CACHE = mod
-            return mod
-    path = Path(__file__).with_name("chatstore.py")
-    spec = importlib.util.spec_from_file_location("sp_chatstore", path)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["sp_chatstore"] = mod
-    spec.loader.exec_module(mod)
-    _CS_CACHE = mod
-    return mod
-
-
-def _resolve_home_project(data_root: Path, fallback_project: str, agent_id: str) -> str:
-    """Resolve ``agent_id``'s home project from ``agent_memberships.csv`` (P10-pure, stdlib-only)."""
-    clean_fallback = (fallback_project or "").strip()
-    aid = (agent_id or "").strip()
-    if not aid:
-        return clean_fallback
-    cs = _load_chatstore()
-    codes: set[str] = {name for name in cs.folder_names(str(data_root / cs.PROJECTS)) if not name.startswith(".")}
-    origins: list[str] = []
-    try:
-        for _proj_name, folder in cs.folders_of(data_root, aid, has="meta.json"):
-            m_proj = str(cs.project_of(folder) or "").strip()
-            if m_proj and m_proj not in origins:
-                origins.append(m_proj)
-    except OSError:
-        pass
-    if clean_fallback:
-        codes.add(clean_fallback)
-        if not origins:
-            origins.append(clean_fallback)
-    try:
-        mf = _load_membership_fold()
-        rows, cut = mf.read(mf.path(data_root))
-        agent_rows = [r for r in rows if str(r.get("agent_id") or "").strip() == aid]
-        if agent_rows or origins:
-            folded = mf.fold(agent_rows, codes or None, {aid: tuple(origins) or (clean_fallback,)}, cut)
-            home = folded.home(aid)
-            if home:
-                return home
-    except (OSError, ValueError):
-        pass
-    return origins[0] if origins else clean_fallback
-
-
-def resolve_chat_memory_state(
-    data_root: Path,
-    *,
-    project: str = "",
-    agent_id: str = "",
-) -> dict[str, Any]:
-    """Single source of truth for 3-level chat memory activation (``chats -> projects -> memory.enabled``).
-
-    Reads ``<data_root>/settings.json`` once (P10-pure, zero writes) and resolves:
-    - ``enabled``: effective boolean
-    - ``source``: ``"chat"`` | ``"project"`` | ``"global"``
-    - ``chat_mode``: ``"inherit"`` | ``"on"`` | ``"off"``
-    - ``project_mode``: ``"inherit"`` | ``"on"`` | ``"off"``
-    - ``global_enabled``: boolean ``memory.enabled``
-    - ``project``: resolved home project code for this chat (or ``project`` when ``agent_id`` is omitted)
-    """
-    root = Path(data_root)
-    home = _resolve_home_project(root, project, agent_id) if agent_id else (project or "").strip()
-    stored = read_json_dict(root / SETTINGS_FILENAME)
-
-    global_enabled = bool(DEFAULT_MEMORY_SETTINGS["memory.enabled"])
-    mem_sec = stored.get("memory")
-    if isinstance(mem_sec, dict) and isinstance(mem_sec.get("enabled"), bool):
-        global_enabled = mem_sec["enabled"]
-    elif isinstance(stored.get("memory.enabled"), bool):
-        global_enabled = stored["memory.enabled"]
-
-    proj_choice: bool | None = None
-    if home:
-        projects_sec = stored.get("projects")
-        if isinstance(projects_sec, dict):
-            proj_entry = projects_sec.get(home)
-            if isinstance(proj_entry, dict) and isinstance(proj_entry.get("memory"), bool):
-                proj_choice = proj_entry["memory"]
-
-    chat_choice: bool | None = None
-    aid = (agent_id or "").strip()
-    if aid:
-        chats_sec = stored.get("chats")
-        if isinstance(chats_sec, dict):
-            chat_entry = chats_sec.get(aid)
-            if isinstance(chat_entry, dict) and isinstance(chat_entry.get("memory"), bool):
-                chat_choice = chat_entry["memory"]
-
-    if chat_choice is not None:
-        enabled = chat_choice
-        source = "chat"
-    elif proj_choice is not None:
-        enabled = proj_choice
-        source = "project"
-    else:
-        enabled = global_enabled
-        source = "global"
-
-    return {
-        "enabled": enabled,
-        "source": source,
-        "chat_mode": "inherit" if chat_choice is None else ("on" if chat_choice else "off"),
-        "project_mode": "inherit" if proj_choice is None else ("on" if proj_choice else "off"),
-        "global_enabled": global_enabled,
-        "project": home,
-    }
-
-
-def resolve_project_memory_state(data_root: Path, project: str) -> dict[str, Any]:
-    """Resolve project-level memory setting for ``project`` from ``settings.json`` (P10-pure)."""
-    st = resolve_chat_memory_state(Path(data_root), project=project, agent_id="")
-    own: bool | None = None
-    if st["project_mode"] == "on":
-        own = True
-    elif st["project_mode"] == "off":
-        own = False
-    return {
-        "project": (project or "").strip(),
-        "own": own,
-        "mode": st["project_mode"],
-        "enabled": st["enabled"],
-        "source": st["source"],
-        "global_enabled": st["global_enabled"],
-    }
-
-
-def memory_tag_notice(enabled: bool) -> str:
-    """Hook confirmation notice emitted when the operator types ``#memory`` or ``#memory-off``."""
-    if enabled:
-        return (
-            "[slightly-parallel] #memory — chat memory is now ON for this chat. "
-            "Emit standalone micro-markup lines outside code blocks: #u(<weight>; <coords>) at the top of your reply "
-            "(and #m(...) when inter-agent messages arrived) and #a(<weight>; <coords>) at the end (weights 0–4; "
-            "< links back, > links forward). Group settled stretches of turns into immutable fragments with MCP tool "
-            "chat_mark {mark: [{topic, turns, importance, log, tasks?, cores?, work?}], skipped_turns?}."
-        )
-    return (
-        "[slightly-parallel] #memory-off — chat memory is now OFF for this chat. "
-        "Existing topics and fragments stay readable; stop emitting #u/#m/#a micro-markup and do not call chat_mark."
-    )
-
-
 def load_memory_settings(data_root: Path) -> dict[str, Any]:
     """Load ``memory.*`` settings from ``<data_root>/settings.json`` with safe fallback."""
     out = dict(DEFAULT_MEMORY_SETTINGS)
@@ -1117,21 +943,17 @@ def check_pre_turn_reminder(
     current_turn: int,
     *,
     operator_tagged_turns: set[int] | None = None,
-    project: str = "",
-    agent_id: str = "",
 ) -> str:
     """Return a single batched ``[SP Memory]`` reminder for a natural turn, or ``""``.
 
     Strictly performs read -> decide -> write under ``memory_lock(chat_folder)``;
     if the lock cannot be acquired or a state file is damaged, returns ``""`` without writing.
     """
-    folder = Path(chat_folder)
-    aid = (agent_id or folder.name).strip()
-    proj = (project or (folder.parents[1].name if len(folder.parents) >= 2 else "")).strip()
-    state = resolve_chat_memory_state(data_root, project=proj, agent_id=aid)
-    if not state["enabled"]:
-        return ""
     cfg = load_memory_settings(data_root)
+    if not cfg["memory.enabled"]:
+        return ""
+
+    folder = Path(chat_folder)
     turns = parse_chat_turns(folder / "chat.md")
     completed = [t for t in turns if int(t["turn"]) < current_turn and (t["user"] or t["agent"])]
     if len(completed) < cfg["memory.grace_turns"]:

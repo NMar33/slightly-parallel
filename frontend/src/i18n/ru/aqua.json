@@ -1037,16 +1037,5 @@
   "no reading since the reset": "нет данных после сброса",
   "an old reading from {time}": "старые данные на {time}",
   "read {time}": "данные на {time}",
-  "Open the Usage page": "Открыть страницу «Расход»",
-  "Chat memory": "Память чата",
-  "Memory: on": "Память: вкл",
-  "Memory: off": "Память: выкл",
-  "enabled in this chat": "включено в этом чате",
-  "disabled in this chat": "выключено в этом чате",
-  "as in project": "как в проекте",
-  "as in all projects": "как во всех проектах",
-  "As in project": "Как в проекте",
-  "memory|On": "Вкл",
-  "memory|Off": "Выкл",
-  "Could not update chat memory": "Не удалось обновить память чата"
+  "Open the Usage page": "Открыть страницу «Расход»"
 }

@@ -1,4 +1,4 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query'
 import { useEffect, useRef } from 'react'
 import { refreshChangedNotes } from './notesRevision'
 import { getJson, postJson } from './getJson'
@@ -27,7 +27,7 @@ interface EnvEntry {
   value: string
 }
 
-interface SettingsPayload {
+export interface SettingsPayload {
   typing_history_bytes?: number | null
   groups: Array<{ name: string; settings: SettingSpec[] }>
   environment: EnvEntry[]
@@ -40,13 +40,40 @@ export async function fetchSettings(signal?: AbortSignal): Promise<SettingsPaylo
 
 export async function saveSettings(
   values: Record<string, number | boolean | string>,
-): Promise<void> {
-  await postJson('/api/settings', { values })
+  signal?: AbortSignal,
+): Promise<Record<string, number | boolean | string> | undefined> {
+  const res = await postJson<{ saved?: boolean; values?: Record<string, number | boolean | string> }>(
+    '/api/settings',
+    { values },
+    signal,
+  )
   try {
     const channel = new BroadcastChannel(SETTINGS_CHANNEL)
     channel.postMessage(null)
     channel.close()
   } catch { /* windows can still reload settings on focus */ }
+  return res?.values
+}
+
+export type DataRootSwitchPhase = 'begin' | 'commit' | 'cancel'
+
+const dataRootSwitchListeners = new Set<
+  (queryClient: QueryClient, phase: DataRootSwitchPhase) => void
+>()
+
+/** Subscribe to data-folder switch lifecycle events for a QueryClient. */
+export function onDataRootSwitch(
+  listener: (queryClient: QueryClient, phase: DataRootSwitchPhase) => void,
+): () => void {
+  dataRootSwitchListeners.add(listener)
+  return () => {
+    dataRootSwitchListeners.delete(listener)
+  }
+}
+
+/** Notify subscribers of a data-folder switch phase (begin, commit, or cancel on error). */
+export function notifyDataRootSwitch(queryClient: QueryClient, phase: DataRootSwitchPhase): void {
+  for (const listener of dataRootSwitchListeners) listener(queryClient, phase)
 }
 
 export const SETTINGS_QUERY_KEY = ['settings'] as const

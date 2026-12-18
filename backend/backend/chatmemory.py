@@ -16,7 +16,7 @@ from uuid import uuid4
 
 from fastapi import HTTPException
 
-from . import actors, chatmarkup_core, chatstore, corelib, hookshared, memberships, msgledger, writekeys
+from . import actors, chatmarkup_core, chatstore, corelib, memberships, msgledger, writekeys
 from .date_utils import now_iso
 from .db import ViewStore
 
@@ -575,17 +575,6 @@ def mark_chat_memory(store: ViewStore, url_agent_id: str, body: Any) -> dict[str
         ok, reason = memberships.may_write(store, who, code)
         if not ok:
             raise ChatMemoryRefused(reason, status_code=403)
-
-    mem_state = chatmarkup_core.resolve_chat_memory_state(
-        store.data_root,
-        project=code,
-        agent_id=aid,
-    )
-    if not mem_state["enabled"]:
-        raise ChatMemoryRefused(
-            "chat memory is off for this chat (enable it with #memory, on the chat or project in the dashboard, or in Settings › Chat memory)",
-            status_code=409,
-        )
 
     req_key = writekeys.key(body, who)
     fingerprint = (
@@ -1757,11 +1746,6 @@ def read_chat_memory(
 
     aid = _validate_agent_id(agent_id)
     code, folder = _resolve_chat_folder(store, aid, project)
-    mem_state = chatmarkup_core.resolve_chat_memory_state(
-        store.data_root,
-        project=code,
-        agent_id=aid,
-    )
     built = _build_chat_views(
         data_root=store.data_root,
         chat_folder=folder,
@@ -1776,87 +1760,8 @@ def read_chat_memory(
         "project": code,
         "agent_id": aid,
         "depth": eff_depth,
-        "state": mem_state,
         **built,
     }
-
-
-def set_chat_memory_mode_operator(store: ViewStore, agent_id: str, body: Any) -> dict[str, Any]:
-    """POST /api/chats/{agent_id}/memory/mode — operator-only toggle of ``settings.json["chats"][agent_id]["memory"]``."""
-    if not isinstance(body, dict):
-        raise ChatMemoryRefused("send the body as a JSON object")
-    if "enabled" not in body or not (body["enabled"] is None or isinstance(body["enabled"], bool)):
-        raise ChatMemoryRefused("enabled must be true, false or null")
-    req_proj = body.get("project")
-    if req_proj not in (None, "") and not isinstance(req_proj, str):
-        raise ChatMemoryRefused("project is one project code, as text")
-    aid = _validate_agent_id(agent_id)
-    code, _folder = _resolve_chat_folder(store, aid, str(req_proj or ""))
-    try:
-        hookshared.set_chat_feature_choice(store.data_root, aid, "memory", body["enabled"])
-    except (OSError, ValueError, TimeoutError) as exc:
-        raise ChatMemoryRefused(f"cannot update settings.json: {exc}", status_code=409) from exc
-    state = chatmarkup_core.resolve_chat_memory_state(store.data_root, project=code, agent_id=aid)
-    return {"project": code, "agent_id": aid, "state": state}
-
-
-def _known_project_codes(store: ViewStore) -> set[str]:
-    codes: set[str] = {pf.code for pf in store.projects if pf.code}
-    proj_root = store.data_root / "projects"
-    try:
-        if proj_root.is_dir():
-            for p in proj_root.iterdir():
-                if not p.name.startswith(".") and p.is_dir() and chatstore.is_code(p.name):
-                    codes.add(p.name)
-    except OSError:
-        pass
-    return codes
-
-
-def project_memory_state(store: ViewStore, project: str) -> dict[str, Any]:
-    """GET /api/projects/{project}/memory (P10-pure)."""
-    code = (project or "").strip()
-    if not chatstore.is_code(code):
-        raise ChatMemoryRefused(f"invalid project code: {code}")
-    if code not in _known_project_codes(store):
-        raise LookupError(f"project not found: {code}")
-    return chatmarkup_core.resolve_project_memory_state(store.data_root, code)
-
-
-def project_memory_overview(store: ViewStore) -> dict[str, Any]:
-    """GET /api/projects/memory — all known projects with their memory setting (P10-pure)."""
-    cfg = chatmarkup_core.load_memory_settings(store.data_root)
-    general = bool(cfg.get("memory.enabled", False))
-    own = hookshared.project_feature_choices(store.data_root, "memory")
-    rows = []
-    for code in sorted(_known_project_codes(store)):
-        choice = own.get(code)
-        rows.append({
-            "project": code,
-            "own": choice,
-            "mode": "inherit" if choice is None else ("on" if choice else "off"),
-            "enabled": choice if choice is not None else general,
-            "source": "project" if choice is not None else "global",
-        })
-    return {"global_enabled": general, "projects": rows}
-
-
-def set_project_memory_mode_operator(store: ViewStore, project: str, body: Any) -> dict[str, Any]:
-    """POST /api/projects/{project}/memory — operator-only toggle of ``settings.json["projects"][code]["memory"]``."""
-    if not isinstance(body, dict):
-        raise ChatMemoryRefused("send the body as a JSON object")
-    if "enabled" not in body or not (body["enabled"] is None or isinstance(body["enabled"], bool)):
-        raise ChatMemoryRefused("enabled must be true, false or null")
-    code = (project or "").strip()
-    if not chatstore.is_code(code):
-        raise ChatMemoryRefused(f"invalid project code: {code}")
-    if code not in _known_project_codes(store):
-        raise LookupError(f"project not found: {code}")
-    try:
-        hookshared.set_project_feature_choice(store.data_root, code, "memory", body["enabled"])
-    except (OSError, ValueError, TimeoutError) as exc:
-        raise ChatMemoryRefused(f"cannot update settings.json: {exc}", status_code=409) from exc
-    return chatmarkup_core.resolve_project_memory_state(store.data_root, code)
 
 
 def _task_matches(task_id: str, candidate_tasks: list[str]) -> bool:

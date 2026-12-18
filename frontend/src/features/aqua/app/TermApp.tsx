@@ -88,17 +88,9 @@ import { useCloseMany } from './pages/useCloseMany'
 import type { InputLine } from './pages/closeList'
 import type { Live } from './pages/agentsList'
 import { getJson } from '../../../lib/getJson'
-import { SETTINGS_CHANNEL } from '../../../lib/settings'
-import {
-  fetchChatMemory,
-  modeToEnabled,
-  setChatMemoryMode,
-  type ChatMemoryResponse,
-  type MemoryChoiceMode,
-} from '../../chats/chatMarkup'
 import { pingDraftWait } from '../../agents/PingStatus'
 import { useWaitingMessages, type WaitingMessage } from '../../../lib/waitingMessages'
-import { t, tc, tn } from '../../../i18n/scope/aqua'
+import { t, tn } from '../../../i18n/scope/aqua'
 
 const CLOCK_REFRESH_INTERVAL_MS = 30_000
 const CHAT_LAYOUT_SETTLE_MS = 260
@@ -1526,32 +1518,6 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
                 ? <Item onClick={() => void newTerminalOnRight(tabMenuS)}>{t('Open a new terminal on the right')}</Item>
                 : right?.id !== tabMenuS.id && screenable(tabMenuS) && <Item onClick={() => showRight(tabMenuS.id)}>{t('Open on the right')}</Item>)}
               {kind !== 'chat' && <Item onClick={() => detachChat(tabMenuS.id)}>{t('Detach into its own window')}</Item>}
-              {(tabInfo?.[tabMenuS.id]?.agent_id || tabMenuS.agent_id) && (() => {
-                const openedMenu = menu
-                const menuAgentId = tabInfo?.[tabMenuS.id]?.agent_id || tabMenuS.agent_id || ''
-                const menuProject = tabMenuS.project
-                return (
-                  <TabMemoryItems
-                    key={`${tabMenuS.id}:${menuProject}:${menuAgentId}`}
-                    agentId={menuAgentId}
-                    project={menuProject}
-                    onPicked={(msg, stillMounted) => {
-                      if (stillMounted) {
-                        let shouldRefocus = false
-                        setMenu((cur) => {
-                          if (cur === openedMenu) {
-                            shouldRefocus = true
-                            return null
-                          }
-                          return cur
-                        })
-                        if (shouldRefocus) refocus()
-                      }
-                      flash(msg)
-                    }}
-                  />
-                )
-              })()}
               <Item onClick={() => { setMenu(null); void act.close(tabMenuS.id).then(refocus) }}>{t('Close the terminal')}</Item>
             </>
           )}
@@ -1665,113 +1631,6 @@ function KeyHints({ compact = false }: { compact?: boolean }) {
         </div>
       ))}
     </dl>
-  )
-}
-
-function TabMemoryItems({
-  agentId,
-  project,
-  onPicked,
-}: {
-  agentId: string
-  project: string
-  onPicked: (notice: string, stillMounted: boolean) => void
-}) {
-  const [mem, setMem] = useState<ChatMemoryResponse | null>(null)
-  const [loadErr, setLoadErr] = useState<string | null>(null)
-  const [saving, setSaving] = useState(false)
-  const mountedRef = useRef(true)
-
-  useEffect(() => {
-    mountedRef.current = true
-    return () => { mountedRef.current = false }
-  }, [])
-
-  useEffect(() => {
-    let activeCtrl = new AbortController()
-    const load = () => {
-      activeCtrl.abort()
-      const ctrl = new AbortController()
-      activeCtrl = ctrl
-      void fetchChatMemory(agentId, project, { depth: 'log' }, ctrl.signal)
-        .then((res) => {
-          if (!ctrl.signal.aborted) {
-            setMem(res)
-            setLoadErr(null)
-          }
-        })
-        .catch((err: unknown) => {
-          if (!ctrl.signal.aborted) {
-            setLoadErr(err instanceof Error && err.message ? err.message : t('Could not update chat memory'))
-          }
-        })
-    }
-    load()
-    let channel: BroadcastChannel | undefined
-    try { channel = new BroadcastChannel(SETTINGS_CHANNEL) } catch { /* ignore */ }
-    channel?.addEventListener('message', load)
-    return () => {
-      activeCtrl.abort()
-      channel?.removeEventListener('message', load)
-      channel?.close()
-    }
-  }, [agentId, project])
-
-  const state = mem?.state
-  const curMode: MemoryChoiceMode | null = state ? state.chat_mode : null
-  const statusText = state ? (state.enabled ? t('Memory: on') : t('Memory: off')) : t('Chat memory')
-  const tip = !state
-    ? (loadErr ?? undefined)
-    : state.source === 'chat'
-      ? (state.enabled ? t('enabled in this chat') : t('disabled in this chat'))
-      : state.source === 'project'
-        ? t('as in project')
-        : t('as in all projects')
-
-  const pick = async (mode: MemoryChoiceMode, label: string) => {
-    if (saving) return
-    setSaving(true)
-    try {
-      const res = await setChatMemoryMode(agentId, modeToEnabled(mode), project)
-      try {
-        const ch = new BroadcastChannel(SETTINGS_CHANNEL)
-        ch.postMessage(null)
-        ch.close()
-      } catch { /* ignore */ }
-      onPicked(`${res.state.enabled ? t('Memory: on') : t('Memory: off')} (${label})`, mountedRef.current)
-    } catch {
-      onPicked(t('Could not update chat memory'), mountedRef.current)
-    } finally {
-      if (mountedRef.current) setSaving(false)
-    }
-  }
-
-  return (
-    <div className="border-t border-[var(--aq-line)] mt-2 pt-2 flex flex-col" data-tab-memory={agentId}>
-      <span className="aq-label px-6 py-2 flex items-center justify-between gap-6" title={tip}>
-        <span>{statusText}</span>
-      </span>
-      <div className="flex items-center gap-4 px-6 pb-4">
-        {([
-          ['inherit', t('As in project')],
-          ['on', tc('memory', 'On')],
-          ['off', tc('memory', 'Off')],
-        ] as const).map(([mode, label]) => (
-          <button
-            key={mode}
-            type="button"
-            disabled={saving}
-            aria-pressed={curMode === mode}
-            data-tab-memory-choice={mode}
-            onClick={() => void pick(mode, label)}
-            className={`aq-btn line !h-[22px] text-11 flex-1 justify-center ${curMode === mode ? 'font-semibold' : 'opacity-80'}`}
-            style={curMode === mode ? { borderColor: 'var(--brand)', color: 'var(--text-primary)' } : undefined}
-          >
-            {label}
-          </button>
-        ))}
-      </div>
-    </div>
   )
 }
 

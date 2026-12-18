@@ -261,7 +261,6 @@ def test_intended_write_retry_matrix(tmp_path, monkeypatch, kind, scenario):
     root = tmp_path / "data"
     for agent in (ACTOR, PEER):
         make_chat(root, PROJECT, agent, [("2026-12-03T00:10:00", "start", "ok")])
-    (root / "settings.json").write_text('{"memory": {"enabled": true}}\n', encoding="utf-8")
     _configure(monkeypatch)
     with TestClient(_app(root)) as client:
         tr = mcp.Translator(_GatedApi(client), cwd=str(root))
