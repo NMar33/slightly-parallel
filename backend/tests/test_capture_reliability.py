@@ -40,7 +40,7 @@ def _chat_folder(root: Path, project: str, session_id: str, prefix: str = "cc") 
     return root / "projects" / project / "chats" / f"{prefix}-{session_id[:8]}"
 
 
-@pytest.mark.skipif(os.name == "nt", reason="POSIX flock shared lock semantics")
+@pytest.mark.skipif(os.name == "nt", reason="fcntl.flock is POSIX only")
 def test_restore_lock_allows_parallel_hooks_and_blocks_new_hooks_for_restore(tmp_path: Path):
     messagedb.initialize(tmp_path)
 
