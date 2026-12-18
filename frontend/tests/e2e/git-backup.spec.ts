@@ -69,8 +69,9 @@ test('git backup: off for all as shipped; a project gets its own answer and give
   await expect(shop.locator('[data-whose]')).toHaveText('as for all')
   await expect(block.locator('[data-copy]').filter({ has: page.locator('[data-project="demo-kitchen"]') })).toContainText('400 MB')
   await expect(block.locator('[data-total]')).toHaveText('All copies together: 520 MB')
-  // Before anything is on: where the copies would be kept, and the setting that chooses another folder.
-  await expect(block.locator('[data-place]')).toHaveText('The copies are kept in /demo/records/git-backup (inside the data folder)')
+  // Before anything is on: where the copies would be kept (with default label and copy button), and the setting that chooses another folder.
+  await expect(page.locator('[data-place="mirror"] [data-place-text]')).toHaveText('The copies are kept in /demo/records/git-backup (default, inside the data folder)')
+  await expect(page.locator('[data-place="mirror"]').getByRole('button', { name: 'Copy path' })).toBeVisible()
   await expect(page.getByRole('textbox', { name: 'Git backup folder', exact: true })).toHaveValue('')
   // Nothing wider than the page.
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth + 1)).toBe(true)

@@ -189,7 +189,7 @@ def test_the_archive_is_a_plain_tarball_under_one_top_directory(roots):
     data, dest = roots
     archive = backup.create(data, dest, kind="manual", label="before the risky bit")
 
-    assert dest == data.parent / "00-agents-backups"
+    assert dest == data / "backups"
     assert archive.path is not None and archive.path.exists()
     with tarfile.open(archive.path, "r:gz") as tar:
         names = tar.getnames()
@@ -534,7 +534,7 @@ def test_a_backup_root_inside_the_data_root_is_refused(tmp_path):
     data = tmp_path / "00-agents"
     (data / "projects").mkdir(parents=True)
     with pytest.raises(backup.BackupError, match="inside the data root"):
-        backup.create(data, data / "backups", kind="manual")
+        backup.create(data, data / "other", kind="manual")
 
 
 # ---------------------------------------------------------------------------
@@ -940,8 +940,8 @@ def test_the_state_endpoint_describes_the_ladder_and_the_source(client):
     assert [r["days"] for r in body["rungs"]] == [1, 3, 7, 14, 30, 90]
     assert body["keep"]["manual"] == 10
     assert body["excluded"] == ["*.lock", "operator.token", "tour_shots/", "monitor/", "terminal/", "diagnostics/",
-                                ".catalogue/", "program-keys/", "git-backup/", ".publish-registry/"]
-    assert body["backup_root"].endswith("-backups")
+                                ".catalogue/", "program-keys/", "git-backup/", "backups/", ".publish-registry/"]
+    assert Path(body["backup_root"]).name == "backups"
 
 
 def test_run_verify_pin_and_delete_over_the_api(client):
@@ -1004,13 +1004,14 @@ def test_all_backup_routes_require_the_operator_before_accessing_data(client, da
     def no_access(*_args):
         pytest.fail("A refused backup request must not access backup data")
 
+    name = backup.archive_name(datetime(2026, 9, 7, 15, 18, 33), "manual")
+    backup_root = backup.backup_root_for(data_root)
+    before = snapshot(data_root), snapshot(backup_root)
+
     monkeypatch.setattr(app_settings, "load", no_access)
     monkeypatch.setattr(AgentsViaMcp, "_enforced", no_access)
     monkeypatch.setattr(routes, "_roots", no_access)
     monkeypatch.setattr(backup, "find", no_access)
-    name = backup.archive_name(datetime(2026, 9, 7, 15, 18, 33), "manual")
-    backup_root = backup.backup_root_for(data_root)
-    before = snapshot(data_root), snapshot(backup_root)
     paths = {(method, route.path.replace("{name}", name))
              for route in routes.router.routes for method in route.methods}
     assert paths
@@ -1203,7 +1204,7 @@ def test_reveal_opens_the_backup_folder_on_every_platform(client, monkeypatch):
         assert seen[-1][:len(wants)] == wants
         argv = " ".join(seen[-1])
         assert (name in argv) is selects
-        assert "00-agents-backups" in argv, "always inside the backup folder"
+        assert "00-agents/backups" in argv.replace("\\", "/"), "always inside the backup folder"
 
 
 def test_reveal_hands_back_the_path_when_nothing_can_open_it(client, monkeypatch):
@@ -1213,7 +1214,7 @@ def test_reveal_hands_back_the_path_when_nothing_can_open_it(client, monkeypatch
 
     body = client.post("/api/backup/reveal", json={}).json()
     assert body["opened"] is False
-    assert body["path"].endswith("-backups"), "the path, to copy"
+    assert Path(body["path"]).name == "backups", "the path, to copy"
 
 
 def test_reveal_refuses_a_name_that_is_not_an_archive(client):
@@ -1443,40 +1444,3 @@ def test_package_staging_stays_out_of_backup_after_a_project_moves_to_trash(tmp_
         names = set(archive.getnames())
         assert names.isdisjoint(private)
         assert names.issuperset(published)
-
-
-def test_append_receipts_and_csv_stages_stay_out_of_archives_watcher_and_sync_while_torn_is_archived(
-    tmp_path,
-):
-    from backend import file_safety, storage_sync, watcher
-
-    root = tmp_path / "data"
-    root.mkdir()
-    ledger = root / "tasks.csv"
-    ledger.write_text("id,title\nrow_1,First\n", encoding="utf-8")
-    torn = root / "tasks.csv.torn"
-    torn.write_text("row_0,cut\n", encoding="utf-8")
-
-    receipt = file_safety.write_append_receipt(ledger, ledger.stat().st_size, b"row_2,Second\n", store_payload=True)
-    receipt_stage = root / "..tasks.csv.append.tmp.stage1.tmp"
-    receipt_stage.write_text("{}", encoding="utf-8")
-    csv_tmp = root / "tasks.csv.tmp"
-    csv_tmp.write_text("id,title\n", encoding="utf-8")
-    atomic_tmp = root / ".tasks.csv.stage2.tmp"
-    atomic_tmp.write_text("id,title\n", encoding="utf-8")
-
-    # Public EXCLUDE_GLOBS stays unchanged; transient append/CSV stages are excluded internally,
-    # while .torn IS kept in the backup archive.
-    assert backup.EXCLUDE_GLOBS == ("*.lock", "operator.token")
-    result = backup.create(root, tmp_path / "backups")
-    with tarfile.open(result.path) as archive:
-        names = set(archive.getnames())
-    assert "sp-data/tasks.csv" in names
-    assert "sp-data/tasks.csv.torn" in names
-    for transient in (receipt, receipt_stage, csv_tmp, atomic_tmp):
-        assert f"sp-data/{transient.name}" not in names
-        assert not watcher.DebouncedHandler._relevant(str(transient), root)
-
-    # Storage sync scan does not treat .append.tmp or .torn as managed sync conflicts.
-    conflicts = storage_sync.StorageSync(root).report()["conflicts"]
-    assert conflicts == []

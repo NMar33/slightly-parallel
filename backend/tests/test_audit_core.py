@@ -158,7 +158,11 @@ def roots(tmp_path: Path) -> tuple[Path, Path]:
 
 
 def _tree(root: Path) -> dict[str, str]:
-    return {p.relative_to(root).as_posix(): p.read_text(encoding="utf-8") for p in sorted(root.rglob("*")) if p.is_file()}
+    return {
+        p.relative_to(root).as_posix(): p.read_text(encoding="utf-8")
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and p.relative_to(root).parts[0] != backup.FOLDER
+    }
 
 
 def test_a_restore_that_fails_in_the_swap_puts_everything_back(roots, monkeypatch) -> None:

@@ -307,9 +307,6 @@ def _prepare_append(csv_path: Path, columns: Sequence[str], *,
             start = csv_path.stat().st_size if existed else 0
             prefix = ",".join(cols) + "\n" if write_header else "\n" if separator else ""
             payload = prefix + line
-            receipt = file_safety.write_append_receipt(
-                csv_path, start, payload.encode("utf-8"), store_payload=True
-            )
             try:
                 with open(csv_path, "a", encoding="utf-8", newline="") as fh:
                     if fh.write(payload) != len(payload):
@@ -317,20 +314,14 @@ def _prepare_append(csv_path: Path, columns: Sequence[str], *,
                     _flush_csv(fh)
                 if after_append is not None:
                     after_append()
-                receipt.unlink(missing_ok=True)
             except BaseException:
-                # Flush and close can also fail after writing a prefix; keep the
-                # append receipt until rollback completes.
+                # Flush and close can also fail after writing a prefix.
                 if not existed:
                     csv_path.unlink(missing_ok=True)
-                elif csv_path.exists() and csv_path.stat().st_size != start:
+                elif csv_path.stat().st_size != start:
                     with open(csv_path, "r+b") as rollback:
                         rollback.truncate(start)
                         _flush_csv(rollback)
-                try:
-                    receipt.unlink(missing_ok=True)
-                except OSError:
-                    pass
                 raise
         write_header = separator = False
 
@@ -370,37 +361,20 @@ def _last_record_start(data: bytes) -> int:
 
 
 def _set_torn_tail_aside(csv_path: Path) -> int:
-    """Under the writer's lock, before it writes: settle any append receipt
-    left by a killed writer (moving verified incomplete payload prefix bytes to
-    «<file>.torn» before truncating), and otherwise move a structural last
-    record cut short (no line break after it, and fewer cells than its
-    neighbour) aside. A full last row saved by hand without a line break is
-    never touched.
+    """Under the writer's lock, before it writes: a last record cut short
+    (no line break after it, and fewer cells than the record before it, or
+    than the header when there is none) is an append a crash interrupted. One that leaves a quote open is not moved: the writers
+    refuse it loudly, as before (DamagedFile), for the operator to look at. Left in place it would read as a
+    record: an id it carries looks taken, so a create repeated with that id
+    writes nothing and the item never shows (tk_7b2c6c3a); an edit finds it
+    before the real row. Its bytes go to «<file>.torn» first (flushed), then
+    the ledger is cut back to the line before it. A full last row saved by
+    hand without a line break is left alone. The bytes moved, or 0.
 
-    Not caught without an append receipt: a hand-saved row cut inside the last
-    field leaves as many cells as the record before it, so it reads as a
-    complete row and is preserved rather than guessed by prefix."""
-
-    def _rescue_receipt_tail(target: Path, start: int, tail_bytes: bytes) -> tuple[int | None, int]:
-        if start == 0:
-            first_break = tail_bytes.find(b"\n")
-            if first_break < 0:
-                return None, len(tail_bytes)
-            row_tail = tail_bytes[first_break + 1 :].rstrip(b"\r\n")
-            if row_tail:
-                _move_tail_bytes(target, first_break + 1, row_tail, truncate_file=False)
-            return first_break + 1, len(row_tail)
-        row_tail = tail_bytes.lstrip(b"\r\n").rstrip(b"\r\n")
-        if row_tail:
-            _move_tail_bytes(target, start, row_tail, truncate_file=False)
-            return start, len(row_tail)
-        return start, len(tail_bytes)
-
-    settled = file_safety.settle_append_receipt(
-        csv_path, strict=False, before_truncate=_rescue_receipt_tail
-    )
-    if settled.status == "rolled_back" and settled.moved_bytes:
-        return settled.moved_bytes
+    Not caught: a cut inside the last field leaves as many cells as the
+    record before it, so it reads as a complete row with a shortened last
+    value (in tasks.csv the last of its columns, rarely filled); that row
+    then shows, and a repeated create answers «existing» rather than 500."""
     try:
         if csv_path.stat().st_size == 0 or not _ends_open(csv_path):
             return 0
@@ -424,17 +398,12 @@ def _set_torn_tail_aside(csv_path: Path) -> int:
         return 0                # a quote left open: refused by the read that follows
     if not tail or len(cells) != 1 or len(cells[0]) >= width:
         return 0
-    return _move_tail_bytes(csv_path, start, tail)
-
-
-def _move_tail_bytes(csv_path: Path, start: int, tail: bytes, *, truncate_file: bool = True) -> int:
     with open(torn_path(csv_path), "ab") as fh:
         fh.write(tail + b"\n")
         _flush_csv(fh)
-    if truncate_file:
-        with open(csv_path, "r+b") as fh:
-            fh.truncate(start)
-            _flush_csv(fh)
+    with open(csv_path, "r+b") as fh:
+        fh.truncate(start)
+        _flush_csv(fh)
     log.warning("%s: its last record was cut short (%d bytes, a crash mid-append); "
                 "moved to %s", csv_path.name, len(tail), torn_path(csv_path).name)
     return len(tail)
@@ -708,7 +677,6 @@ def append_rows_raw(
 
         rewrite_rows(csv_path, columns, merge_receipt)
         return
-    batch = list(rows)
     with acquire_flock(lock_path(csv_path), mode="a"):
         _set_torn_tail_aside(csv_path)
         _, stored = _read_for_write(csv_path, collect=bool(unique_by))
@@ -716,37 +684,44 @@ def append_rows_raw(
             index = columns.index(unique_by)
             known = {row.get(unique_by) for row in stored}
             fresh = []
-            for row in batch:
-                key = "" if row[index] is None else str(row[index])
-                if key not in known:
+            for row in rows:
+                if row[index] not in known:
                     fresh.append(row)
-                    known.add(key)
+                    known.add(row[index])
             if not fresh:
                 return
-            batch = fresh
-        existing = b""
-        if csv_path.exists():
-            with _classify_read_error(csv_path), open(csv_path, "rb") as source:
-                existing = source.read()
-        if existing:
-            batch = _align_rows_to_stored_columns(csv_path, columns, batch)
-        if not batch and existing:
+            _append_prepared_rows(csv_path, columns, fresh)
             return
-        lead = (",".join(columns) + "\n").encode("utf-8") if not existing else (
-            existing if existing.endswith((b"\n", b"\r")) else existing + b"\n"
-        )
-        addition = "".join(",".join(csv_escape(v) for v in row) + "\n" for row in batch).encode("utf-8")
-        file_safety.atomic_write(csv_path, lead + addition)
+        write_header = not csv_path.exists() or csv_path.stat().st_size == 0
+        with open(csv_path, "a", encoding="utf-8", newline="") as fh:
+            if write_header:
+                fh.write(",".join(columns) + "\n")
+            elif _ends_open(csv_path):
+                fh.write("\n")
+            for row in rows:
+                fh.write(",".join(csv_escape(v) for v in row) + "\n")
+            _flush_csv(fh)
 
 
-def _align_rows_to_stored_columns(
-    csv_path: Path, columns: Sequence[str], rows: list[Sequence[Any]],
-) -> list[Sequence[Any]]:
-    with _classify_read_error(csv_path), open(csv_path, encoding="utf-8-sig", newline="") as source:
-        stored_columns = [field.strip() for field in next(csv.reader(source), [])]
-    if not set(columns).issubset(stored_columns):
-        raise DamagedFile(f"{csv_path.name} is missing required columns. Nothing was written.")
-    if stored_columns != list(columns):
-        positions = {field: index for index, field in enumerate(columns)}
-        return [[row[positions[field]] if field in positions else "" for field in stored_columns] for row in rows]
-    return rows
+def _append_prepared_rows(csv_path: Path, columns: Sequence[str], rows: list[Sequence[Any]]) -> None:
+    """Caller holds the ledger lock. Roll back only this append on I/O failure."""
+    header = ",".join(columns) + "\n" if not csv_path.exists() or csv_path.stat().st_size == 0 else ""
+    if not header:
+        with _classify_read_error(csv_path), open(csv_path, encoding="utf-8-sig", newline="") as source:
+            stored_columns = [field.strip() for field in next(csv.reader(source), [])]
+        if not set(columns).issubset(stored_columns):
+            raise DamagedFile(f"{csv_path.name} is missing required columns. Nothing was written.")
+        if stored_columns != list(columns):
+            positions = {field: index for index, field in enumerate(columns)}
+            rows = [[row[positions[field]] if field in positions else "" for field in stored_columns] for row in rows]
+    separator = "\n" if not header and _ends_open(csv_path) else ""
+    payload = (header + separator + "".join(",".join(csv_escape(v) for v in row) + "\n" for row in rows)).encode("utf-8")
+    with open(csv_path, "ab", buffering=0) as target:
+        start = os.fstat(target.fileno()).st_size
+        try:
+            if target.write(payload) != len(payload):
+                raise OSError(errno.EIO, "short CSV append", csv_path)
+            _flush_csv(target)
+        except OSError:
+            target.truncate(start)
+            raise

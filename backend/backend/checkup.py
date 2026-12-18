@@ -248,13 +248,21 @@ def disk(store: ViewStore) -> dict[str, Any]:
 
 
 def backup(store: ViewStore, now: float) -> dict[str, Any]:
-    from . import app_settings, backup as engine
-    values = app_settings.load(store.data_root)
-    if not values.get("backup.enabled", True):
-        return finding("backup:off", "data", NOTE, "Backups are off", "", "Settings › Backups")
-    every = int(values.get("backup.every_hours", 6))
+    from . import backup as engine
     try:
-        archives = engine.list_archives(engine.backup_root_for(store.data_root))
+        enabled, every = engine.strict_auto_settings(store.data_root)
+    except engine.BackupError as exc:
+        return finding("backup:place", "data", CONCERN, "Data backups folder is unusable", str(exc),
+                       "Settings › Backups")
+    if not enabled:
+        return finding("backup:off", "data", NOTE, "Backups are off", "", "Settings › Backups")
+    try:
+        dest = engine.backup_root_for(store.data_root)
+        engine.check_roots(store.data_root, dest)
+        archives = engine.list_archives(dest)
+    except engine.BackupError as exc:
+        return finding("backup:place", "data", CONCERN, "Data backups folder is unusable", str(exc),
+                       "Settings › Backups")
     except Exception as exc:  # noqa: BLE001
         return finding("backup:list_failed", "data", UNKNOWN, "Backups could not be listed", str(exc))
     if not archives:

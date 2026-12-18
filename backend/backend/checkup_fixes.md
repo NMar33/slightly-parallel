@@ -209,6 +209,14 @@ Rules for every recipe:
 - **Who:** operator.
 - **Steps:** report it.
 
+## backup.place
+
+- **Applies:** the data backups folder cannot be used: the existing sibling folder cannot be read, a chosen path is not a full usable path, or the chosen folder lies inside the data folder outside the excluded `backups/` subfolder (or contains the data folder).
+- **Confirm:** `GET /api/backup`: `backup_root`, `root_source`, `root_error`.
+- **Who:** operator.
+- **Steps:** report it. Check permissions/mount on the existing folder or choose a valid full path in Settings › Backups › Data backups folder. Nothing was silently written into another folder.
+- **Verify:** "Backups run".
+
 ## backup.none
 
 - **Applies:** backups are on and there is none yet.

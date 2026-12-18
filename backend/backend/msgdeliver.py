@@ -2145,9 +2145,32 @@ def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float
     _backoff[key] = _Backoff(reason, fails, now + pause, held_since)
 
 
+@functools.lru_cache(maxsize=1)
+def _capture_module():
+    import importlib.util
+    path = Path(__file__).resolve().parents[2] / "scripts" / "hooks" / "capture.py"
+    spec = importlib.util.spec_from_file_location("sp_capture_for_server", path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def drain_capture_spools(data_root: Path) -> int:
+    """Replay any spooled hook capture events across chats in ``data_root``."""
+    try:
+        mod = _capture_module()
+        return int(mod.drain_all_spools(data_root)) if mod is not None else 0
+    except Exception:  # noqa: BLE001 — spool replay must never break message delivery
+        log.exception("capture spool replay failed")
+        return 0
+
+
 @ultralog.measured("loop", "retry_messages")
 def retry_waiting(data_root: Path) -> int:
     """Import hook observations before attempting pending terminal deliveries."""
+    drain_capture_spools(data_root)
     for sid, automatic in draftdelivery.awaiting_automatic_restore(data_root):
         try:
             with acquire_flock(termlib.delivery_lock(data_root, sid), timeout_s=0):

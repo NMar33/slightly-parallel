@@ -16,6 +16,8 @@ import time
 from pathlib import Path
 from typing import Callable
 
+from . import chatstore
+
 from watchdog.events import (
     DirCreatedEvent, DirDeletedEvent, DirModifiedEvent, DirMovedEvent, FileCreatedEvent, FileDeletedEvent,
     FileModifiedEvent, FileMovedEvent, FileSystemEvent, FileSystemEventHandler,
@@ -24,7 +26,7 @@ from watchdog.observers import Observer
 from watchdog.observers.api import BaseObserver
 from watchdog.observers.polling import PollingObserver
 
-from .file_safety import GIT_BACKUP_FOLDER, own_store
+from .file_safety import DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER, own_store
 
 if os.name == "nt":
     # Windows reports a read as a change too (the last-access time moved),
@@ -182,14 +184,21 @@ class DebouncedHandler(FileSystemEventHandler):
         at the top of the data root; a project that happens to be called
         timer or monitor is not one of them. With no root to measure from,
         any part counts."""
+        if root is not None and (chatstore.is_chat_memory_parts(parts) or chatstore.is_chat_spool_parts(parts)):
+            return True
         if root is None:
             return bool(cls.IGNORED_DIRS.intersection(parts))
         if not parts:
             return False
-        # The copies of the projects' git repositories (gitmirror.py): git writes hundreds of files there
-        # in a turn and no view reads one. Only the real folder of that name at the top of the data
-        # folder — a project so called, or a link of that name, is watched like anything else.
-        return parts[0] in cls.IGNORED_DIRS or own_store(root, root.joinpath(*parts), GIT_BACKUP_FOLDER)
+        # The server's own store folders (gitmirror.py and backup.py): writing copies/archives there
+        # is not a record change. Only the real top-level folder of each name — a project so called,
+        # or a link of that name, is watched like anything else.
+        target = root.joinpath(*parts)
+        return (
+            parts[0] in cls.IGNORED_DIRS
+            or own_store(root, target, GIT_BACKUP_FOLDER)
+            or own_store(root, target, DATA_BACKUP_FOLDER)
+        )
 
     @classmethod
     def _relevant(cls, path: str | bytes, root: Path | None = None) -> bool:

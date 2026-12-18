@@ -21,11 +21,8 @@ the moment Windows refuses a replace.
 
 from __future__ import annotations
 
-import base64
-import binascii
 import copy
 import errno
-import hashlib
 import json
 import logging
 import os
@@ -34,7 +31,6 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterator, TypeVar, Union
 
@@ -43,10 +39,11 @@ from typing import Any, Callable, Iterator, TypeVar, Union
 # ``own_store`` lives there too: ``diagnostics.py`` is loaded by path with no
 # package (``sp.py report``) and shares ``hookshared.py`` with the server.
 from . import hookshared, request_profile
-from .hookshared import GIT_BACKUP_FOLDER, is_link, lock_path, own_store, replace_file
+from .hookshared import DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER, is_link, lock_path, own_store, replace_file
 
 
 __all__ = [
+    "DATA_BACKUP_FOLDER",
     "GIT_BACKUP_FOLDER",
     "atomic_write",
     "atomic_write_json",
@@ -61,14 +58,6 @@ __all__ = [
     "replace_file",
     "walk_path_hops",
     "FileSafetyError",
-    "APPEND_RECEIPT_GLOB",
-    "APPEND_RECEIPT_SUFFIX",
-    "AppendSettlement",
-    "append_receipt_path",
-    "append_receipt_target_name",
-    "inspect_append_receipt",
-    "settle_append_receipt",
-    "write_append_receipt",
 ]
 
 
@@ -135,8 +124,7 @@ def atomic_write(
     )
     try:
         with os.fdopen(fd, "wb") as f:
-            if f.write(data) != len(data):
-                raise OSError(errno.EIO, "short atomic write", p)
+            f.write(data)
             f.flush()
             if fsync and DURABLE:
                 os.fsync(f.fileno())
@@ -577,303 +565,3 @@ def contains_linux_mount(path: Path) -> bool:
     if not mounts:
         raise OSError("empty mount table")
     return any((target := row.split()[4]) == base or target.startswith(base + b"/") for row in mounts)
-
-
-# ---------------------------------------------------------------------------
-# Shared append-receipt crash recovery (csvio, termlog)
-# ---------------------------------------------------------------------------
-
-APPEND_RECEIPT_SUFFIX = ".append.tmp"
-APPEND_RECEIPT_GLOB = ".*.append.tmp"
-APPEND_RECEIPT_HASH_CHUNK_BYTES = 65_536
-APPEND_RECEIPT_INLINE_MAX_BYTES = 65_536
-
-
-@dataclass(frozen=True)
-class AppendSettlement:
-    status: str
-    moved_bytes: int = 0
-    error: str = ""
-
-
-def append_receipt_path(path: PathLike) -> Path:
-    p = Path(path)
-    return p.parent / f".{p.name}{APPEND_RECEIPT_SUFFIX}"
-
-
-def append_receipt_target_name(receipt: PathLike) -> str | None:
-    name = Path(receipt).name
-    if not (name.startswith(".") and name.endswith(APPEND_RECEIPT_SUFFIX)):
-        return None
-    target_name = name[1 : -len(APPEND_RECEIPT_SUFFIX)]
-    if not target_name or target_name.startswith(".") or "/" in target_name or "\\" in target_name:
-        return None
-    return target_name
-
-
-def write_append_receipt(
-    path: PathLike,
-    start: int,
-    payload: bytes,
-    *,
-    store_payload: bool = False,
-) -> Path:
-    """Atomically record an in-flight append ``[start, start + len(payload))``."""
-    target = Path(path)
-    receipt = append_receipt_path(target)
-    record: dict[str, Any] = {
-        "v": 1,
-        "file": target.name,
-        "start": start,
-        "end": start + len(payload),
-        "sha256": hashlib.sha256(payload).hexdigest(),
-    }
-    if store_payload and len(payload) <= APPEND_RECEIPT_INLINE_MAX_BYTES:
-        record["payload_b64"] = base64.b64encode(payload).decode("ascii")
-    atomic_write(
-        receipt,
-        json.dumps(record, separators=(",", ":")) + "\n",
-        mode=0o600,
-        fsync=True,
-    )
-    return receipt
-
-
-def _stream_sha256(path: Path, start: int, end: int) -> str:
-    digest = hashlib.sha256()
-    remaining = end - start
-    with open(path, "rb") as fh:
-        fh.seek(start)
-        while remaining > 0:
-            chunk = fh.read(min(APPEND_RECEIPT_HASH_CHUNK_BYTES, remaining))
-            if not chunk:
-                break
-            digest.update(chunk)
-            remaining -= len(chunk)
-    return digest.hexdigest()
-
-
-def _read_slice(path: Path, start: int, length: int) -> bytes:
-    with open(path, "rb") as fh:
-        fh.seek(start)
-        return fh.read(length)
-
-
-def _parse_append_receipt(
-    receipt: Path,
-    expected_name: str,
-    *,
-    raise_on_io_error: bool,
-) -> tuple[tuple[int, int, str, bytes | None] | None, str | None]:
-    if receipt.is_symlink():
-        return None, f"refused to recover {expected_name}: invalid inflight marker"
-    try:
-        raw_text = receipt.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        return None, None
-    except UnicodeError:
-        return None, f"refused to recover {expected_name}: invalid inflight marker"
-    except OSError as exc:
-        if raise_on_io_error:
-            raise
-        return None, f"refused to recover {expected_name}: {exc}"
-    try:
-        info = json.loads(raw_text)
-    except ValueError:
-        return None, f"refused to recover {expected_name}: invalid inflight marker"
-    if not isinstance(info, dict) or info.get("file") != expected_name:
-        return None, f"refused to recover {expected_name}: invalid inflight marker"
-    start = info.get("start")
-    end = info.get("end")
-    digest = info.get("sha256")
-    if (
-        not isinstance(start, int)
-        or isinstance(start, bool)
-        or not isinstance(end, int)
-        or isinstance(end, bool)
-        or not (0 <= start < end)
-        or not isinstance(digest, str)
-        or not digest
-    ):
-        return None, f"refused to recover {expected_name}: invalid inflight marker"
-    expected_payload: bytes | None = None
-    raw_b64 = info.get("payload_b64")
-    if raw_b64 is not None:
-        if not isinstance(raw_b64, str):
-            return None, f"refused to recover {expected_name}: invalid inflight marker"
-        try:
-            expected_payload = base64.b64decode(raw_b64.encode("ascii"), validate=True)
-        except (ValueError, binascii.Error):
-            return None, f"refused to recover {expected_name}: invalid inflight marker"
-        if len(expected_payload) != end - start:
-            return None, f"refused to recover {expected_name}: invalid inflight marker"
-    return (start, end, digest, expected_payload), None
-
-
-def inspect_append_receipt(
-    path: PathLike,
-    *,
-    max_rollback_bytes: int | None = None,
-) -> str | None:
-    """Read-only check whether settling ``path``'s append receipt would be refused."""
-    target = Path(path)
-    receipt = append_receipt_path(target)
-    if not (receipt.exists() or receipt.is_symlink()):
-        return None
-    parsed, err = _parse_append_receipt(receipt, target.name, raise_on_io_error=False)
-    if err is not None or parsed is None:
-        return err
-    start, end, digest, expected_payload = parsed
-    try:
-        file_bytes = target.stat().st_size if target.is_file() else 0
-    except OSError as exc:
-        return f"failed to inspect {target.name}: {exc}"
-    if file_bytes == start:
-        return None
-    if file_bytes < start:
-        return f"refused to truncate {target.name}: size {file_bytes} is below marker start {start}"
-    if file_bytes > end:
-        return f"refused to truncate {target.name}: size {file_bytes} exceeds marker end {end}"
-    if file_bytes == end:
-        try:
-            if _stream_sha256(target, start, end) == digest:
-                return None
-        except OSError as exc:
-            return f"failed to inspect {target.name}: {exc}"
-        return f"refused to truncate {target.name}: bytes at [{start}, {end}) do not match marker"
-    tail_len = file_bytes - start
-    if max_rollback_bytes is not None and (
-        tail_len > max_rollback_bytes or (end - start) > max_rollback_bytes
-    ):
-        return (
-            f"refused to truncate {target.name}: incomplete tail {tail_len} bytes "
-            f"exceeds {max_rollback_bytes} byte limit"
-        )
-    if expected_payload is not None:
-        try:
-            tail = _read_slice(target, start, tail_len)
-        except OSError as exc:
-            return f"failed to inspect {target.name}: {exc}"
-        if not expected_payload.startswith(tail):
-            return f"refused to truncate {target.name}: partial bytes do not match marker"
-    return None
-
-
-def settle_append_receipt(
-    path: PathLike,
-    *,
-    max_rollback_bytes: int | None = None,
-    strict: bool = True,
-    force_fsync: bool = False,
-    before_truncate: Callable[[Path, int, bytes], tuple[int | None, int]] | None = None,
-) -> AppendSettlement:
-    """Settle an in-flight append receipt before reading or appending ``path``."""
-    target = Path(path)
-    receipt = append_receipt_path(target)
-    if not (receipt.exists() or receipt.is_symlink()):
-        return AppendSettlement("none")
-    parsed, err = _parse_append_receipt(receipt, target.name, raise_on_io_error=not strict)
-    if err is not None or parsed is None:
-        if strict:
-            return AppendSettlement("refused", error=err or f"refused to recover {target.name}")
-        receipt.unlink(missing_ok=True)
-        return AppendSettlement("stale")
-    start, end, digest, expected_payload = parsed
-    try:
-        target_stat = target.stat() if target.is_file() else None
-        file_bytes = target_stat.st_size if target_stat is not None else 0
-    except OSError as exc:
-        if not strict:
-            raise
-        return AppendSettlement("refused", error=f"failed to inspect {target.name}: {exc}")
-
-    def _clear_receipt(status: str, moved: int = 0) -> AppendSettlement:
-        try:
-            receipt.unlink(missing_ok=True)
-        except OSError as exc:
-            if not strict:
-                raise
-            return AppendSettlement("refused", error=f"failed to clear marker for {target.name}: {exc}")
-        return AppendSettlement(status, moved_bytes=moved)
-
-    if file_bytes == start:
-        return _clear_receipt("clean")
-    if file_bytes < start or file_bytes > end:
-        if strict:
-            msg = (
-                f"refused to truncate {target.name}: size {file_bytes} is below marker start {start}"
-                if file_bytes < start
-                else f"refused to truncate {target.name}: size {file_bytes} exceeds marker end {end}"
-            )
-            return AppendSettlement("refused", error=msg)
-        return _clear_receipt("stale")
-    if file_bytes == end:
-        try:
-            matched = _stream_sha256(target, start, end) == digest
-        except OSError as exc:
-            if not strict:
-                raise
-            return AppendSettlement("refused", error=f"failed to inspect {target.name}: {exc}")
-        if matched:
-            return _clear_receipt("committed")
-        if strict:
-            return AppendSettlement(
-                "refused",
-                error=f"refused to truncate {target.name}: bytes at [{start}, {end}) do not match marker",
-            )
-        return _clear_receipt("stale")
-
-    tail_len = file_bytes - start
-    if max_rollback_bytes is not None and (
-        tail_len > max_rollback_bytes or (end - start) > max_rollback_bytes
-    ):
-        return AppendSettlement(
-            "refused",
-            error=(
-                f"refused to truncate {target.name}: incomplete tail {tail_len} bytes "
-                f"exceeds {max_rollback_bytes} byte limit"
-            ),
-        )
-    tail_bytes = b""
-    if expected_payload is not None or before_truncate is not None:
-        try:
-            tail_bytes = _read_slice(target, start, tail_len)
-        except OSError as exc:
-            if not strict:
-                raise
-            return AppendSettlement("refused", error=f"failed to inspect {target.name}: {exc}")
-    if expected_payload is not None and not expected_payload.startswith(tail_bytes):
-        if strict:
-            return AppendSettlement(
-                "refused",
-                error=f"refused to truncate {target.name}: partial bytes do not match marker",
-            )
-        return _clear_receipt("stale")
-
-    if before_truncate is not None:
-        try:
-            truncate_to, moved = before_truncate(target, start, tail_bytes)
-        except OSError as exc:
-            if not strict:
-                raise
-            return AppendSettlement("refused", error=f"failed to recover {target.name}: {exc}")
-    else:
-        truncate_to, moved = start, tail_len
-
-    try:
-        if truncate_to is None:
-            target.unlink(missing_ok=True)
-        else:
-            with open(target, "r+b") as fh:
-                fh.truncate(truncate_to)
-                fh.flush()
-                if force_fsync or DURABLE:
-                    os.fsync(fh.fileno())
-            if target_stat is not None:
-                os.utime(target, ns=(target_stat.st_atime_ns, target_stat.st_mtime_ns))
-    except OSError as exc:
-        if not strict:
-            raise
-        return AppendSettlement("refused", error=f"failed to recover {target.name}: {exc}")
-
-    return _clear_receipt("rolled_back", moved=moved)

@@ -161,4 +161,138 @@ describe('BackupsPage', () => {
     await waitFor(() => expect(said).toHaveBeenCalled())
     expect(said.mock.calls[0]![0]).toBe('No file manager here.')
   })
+
+  it('shows count, size, and path for former backup folders and refuses rejected places clearly', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          ...STATE,
+          backup_root: '/invented/data',
+          root_source: 'SP_BACKUP_ROOT',
+          root_error: 'the data root (/invented/data) is inside the backup root — refusing',
+          archives: [],
+          count: 0,
+          total_bytes: 0,
+          former: [{ path: '/invented/prior-archive-folder', count: 2, bytes: 3_145_728 }],
+        }),
+      ),
+    )
+    renderPage()
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('Data backups cannot use /invented/data')
+    expect(alert.textContent).toContain('is inside the backup root')
+    expect(screen.queryByText(/Archives are written to/)).toBeNull()
+    expect(screen.queryByText(/saved beside it/)).toBeNull()
+    expect(screen.getByText(/Copies of the data folder as \.tar\.gz files\./)).toBeTruthy()
+    expect(screen.getByText('automatic backups paused until the folder is fixed')).toBeTruthy()
+
+    const former = document.querySelector('[data-former-backups]')!
+    expect(former.textContent).toBe('2 backups (3.0 MB) remain in the previous folder /invented/prior-archive-folder.')
+
+    const empty = document.querySelector('[data-empty-archives]')!
+    expect(empty.textContent).toBe(
+      'Cannot read or write backups in the current folder until its path is fixed. Earlier backups remain in the previous folder listed above.',
+    )
+    expect(screen.queryByText(/No backups yet\. Back up now/)).toBeNull()
+  })
+
+  it('derives the page tagline from the active server place source without claiming beside it for new installs', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          ...STATE,
+          data_root: '/invented/new-data',
+          backup_root: '/invented/new-data/backups',
+          root_source: 'data folder',
+          root_error: '',
+          archives: [],
+          count: 0,
+          total_bytes: 0,
+          former: [],
+        }),
+      ),
+    )
+    const r1 = renderPage()
+    await screen.findByText(/\/invented\/new-data\/backups/)
+    expect(screen.queryByText(/saved beside it/)).toBeNull()
+    expect(screen.getByText(/saved inside it as \.tar\.gz files/)).toBeTruthy()
+    expect(document.querySelector('[data-empty-archives]')!.textContent).toBe(
+      'No backups yet. Back up now, or wait for the automatic backup.',
+    )
+    r1.unmount()
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          ...STATE,
+          backup_root: '/invented/custom-backups',
+          root_source: 'setting',
+          root_error: '',
+          archives: [],
+          count: 0,
+          total_bytes: 0,
+          former: [{ path: '/invented/old-backups', count: 1, bytes: 1_048_576 }],
+        }),
+      ),
+    )
+    const r2 = renderPage()
+    await screen.findByText(/\/invented\/custom-backups/)
+    expect(screen.queryByText(/saved beside it/)).toBeNull()
+    expect(screen.getByText(/saved in the configured backup folder as \.tar\.gz files/)).toBeTruthy()
+    expect(document.querySelector('[data-former-backups]')!.textContent).toBe(
+      '1 backup (1.0 MB) remains in the previous folder /invented/old-backups.',
+    )
+    expect(document.querySelector('[data-empty-archives]')!.textContent).toBe(
+      'No backups in the current folder yet. Earlier backups remain in the previous folder listed above. Back up now, or wait for the automatic backup.',
+    )
+    r2.unmount()
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          ...STATE,
+          backup_root: '/invented/data-backups',
+          root_source: 'sibling',
+          root_error: '',
+          archives: [],
+          count: 0,
+          total_bytes: 0,
+          former: [],
+        }),
+      ),
+    )
+    const r3 = renderPage()
+    await screen.findByText(/\/invented\/data-backups/)
+    expect(screen.getByText(/saved beside it as \.tar\.gz files/)).toBeTruthy()
+    r3.unmount()
+  })
+
+  it('keeps the empty state free of former-folder claims when a folder is refused with no former backups', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          ...STATE,
+          backup_root: '/invented/data-backups',
+          root_source: 'sibling',
+          root_error: 'existing backup folder /invented/data-backups is a symbolic link — refusing',
+          archives: [],
+          count: 0,
+          total_bytes: 0,
+          former: [],
+        }),
+      ),
+    )
+    renderPage()
+    await screen.findByRole('alert')
+    expect(screen.queryByText(/saved beside it/)).toBeNull()
+    expect(document.querySelector('[data-empty-archives]')!.textContent).toBe(
+      'Cannot read or write backups in the current folder until its path is fixed.',
+    )
+    expect(screen.queryByText(/No backups yet/)).toBeNull()
+  })
 })

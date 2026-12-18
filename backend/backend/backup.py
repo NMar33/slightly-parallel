@@ -50,6 +50,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tarfile
@@ -62,7 +63,18 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Literal
 
 from . import limits, messagedb
-from .file_safety import GIT_BACKUP_FOLDER, acquire_flock, atomic_write, atomic_write_json, lock_path, replace_file
+from .file_safety import (
+    DATA_BACKUP_FOLDER,
+    GIT_BACKUP_FOLDER,
+    acquire_flock,
+    atomic_write,
+    atomic_write_json,
+    is_link,
+    lock_path,
+    path_touches,
+    replace_file,
+    store_folder,
+)
 from .terminal_diagnostic_name import is_snapshot_filename
 
 log = logging.getLogger("sp.backup")
@@ -78,7 +90,6 @@ PART_SUFFIX = ".part"
 # (server.OperatorCookie): a restore elsewhere makes its own.
 EXCLUDE_GLOBS: tuple[str, ...] = ("*.lock", "operator.token")
 _CHAT_MOVE_CONTROL_GLOBS = (".sp-chat-move.json", "..sp-chat-move.json.*.tmp")
-_APPEND_CONTROL_GLOBS = (".*.append.tmp", "..*.append.tmp.*.tmp", "*.csv.tmp", ".*.csv.*.tmp")
 
 # Folders left out wholesale. ``tour_shots`` is the tour's page photographs:
 # two thirds of the archive by size, PNGs that gzip barely touches, and
@@ -98,7 +109,7 @@ _APPEND_CONTROL_GLOBS = (".*.append.tmp", "..*.append.tmp.*.tmp", "*.csv.tmp", "
 # this feature exists against, so both lists are reported by the API and
 # shown on the page rather than living only in this file.
 DIAGNOSTICS_DIR = "diagnostics"
-EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR, ".catalogue", "program-keys", GIT_BACKUP_FOLDER, messagedb.REGISTRY_WORK_DIR)
+EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR, ".catalogue", "program-keys", GIT_BACKUP_FOLDER, DATA_BACKUP_FOLDER, messagedb.REGISTRY_WORK_DIR)
 _RESTORE_WORK_PREFIX = ".sp-restore-"
 _ACTIVE_RESTORE = ".active-restore"
 
@@ -150,20 +161,75 @@ RUNGS: tuple[Rung, ...] = (
 DEFAULT_KEEP: dict[str, int] = {"horizon_days": 90, "manual": 10}
 
 
-def keep_budget(data_root: Path) -> dict[str, int]:
-    """The operator's rotation budget from Settings, for every pruner.
+def _read_backup_section(data_root: Path) -> dict[str, Any]:
+    """Strictly read the ``backup`` object from ``settings.json`` in one read without fallback.
 
-    The server's schedule, the page's Back up now and ``scripts/backup.py``
-    all prune; one that fell back to the defaults would delete the manual
-    archives and the deep restore points the operator asked to keep.
+    Distinguishes a genuinely absent ``settings.json`` or absent ``backup`` key
+    (returns ``{}``) from any read error, symlink, broken JSON, or explicit
+    non-object value such as ``{"backup": null}`` (raises ``BackupError``).
     """
     from . import app_settings
 
-    values = app_settings.load(data_root)
-    return {
-        "horizon_days": int(values.get("backup.horizon_days", DEFAULT_KEEP["horizon_days"])),
-        "manual": int(values.get("backup.keep_manual", DEFAULT_KEEP["manual"])),
-    }
+    path = data_root / app_settings.SETTINGS_FILENAME
+    if is_link(path):
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is a symbolic link — refusing")
+    try:
+        stored = app_settings.safe_read_json(path)
+    except FileNotFoundError as exc:
+        if is_link(path):
+            raise BackupError(f"{app_settings.SETTINGS_FILENAME} is a symbolic link — refusing") from exc
+        return {}
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise BackupError(f"cannot read {app_settings.SETTINGS_FILENAME}: {exc}") from exc
+    if not isinstance(stored, dict):
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: expected a JSON object")
+    section = stored.get("backup", {})
+    if not isinstance(section, dict):
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: 'backup' must be an object")
+    return section
+
+
+def strict_keep_budget(data_root: Path) -> dict[str, int]:
+    """Strictly read ``backup.horizon_days`` and ``backup.keep_manual`` without default fallback on error/null."""
+    from . import app_settings
+
+    section = _read_backup_section(data_root)
+    raw_horizon = section.get("horizon_days", DEFAULT_KEEP["horizon_days"])
+    raw_manual = section.get("keep_manual", DEFAULT_KEEP["manual"])
+    try:
+        horizon = int(app_settings.coerce("backup.horizon_days", raw_horizon))
+        manual = int(app_settings.coerce("backup.keep_manual", raw_manual))
+    except ValueError as exc:
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: {exc}") from exc
+    return {"horizon_days": horizon, "manual": manual}
+
+
+def strict_auto_settings(data_root: Path) -> tuple[bool, int]:
+    """Strictly read ``backup.enabled`` and ``backup.every_hours`` without default fallback on error/null."""
+    from . import app_settings
+
+    section = _read_backup_section(data_root)
+    raw_enabled = section.get("enabled", True)
+    raw_every = section.get("every_hours", 6)
+    try:
+        enabled = bool(app_settings.coerce("backup.enabled", raw_enabled))
+        every = int(app_settings.coerce("backup.every_hours", raw_every))
+    except ValueError as exc:
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: {exc}") from exc
+    return enabled, every
+
+
+def keep_budget(data_root: Path) -> dict[str, int]:
+    """The operator's rotation budget from Settings (non-raising display helper).
+
+    Destructive pruners call ``strict_keep_budget`` under the settings lock so
+    unreadable, malformed, or explicit-``null`` retention values refuse pruning
+    instead of falling back to shorter defaults.
+    """
+    try:
+        return strict_keep_budget(data_root)
+    except BackupError:
+        return dict(DEFAULT_KEEP)
 
 
 # ---------------------------------------------------------------------------
@@ -250,18 +316,208 @@ def parse_name(name: str) -> tuple[datetime, str] | None:
 # Where they live
 # ---------------------------------------------------------------------------
 
+FOLDER = DATA_BACKUP_FOLDER  # default subfolder inside data_root for new installs
 
-def backup_root_for(data_root: Path) -> Path:
-    """``SP_BACKUP_ROOT``, else a sibling of the data root.
 
-    A sibling, not a child: same disk (the operator's job to mirror it off
-    the machine — that is what download is for), but never inside the folder
-    a backup is supposed to survive.
+def default_subfolder(data_root: Path) -> Path:
+    """Default backup folder inside the data root for new installations.
+
+    Resolves ``data_root`` (e.g. macOS ``/var -> /private/var``) without
+    following a link at ``backups`` itself, so a symlink loop there never
+    raises ``RuntimeError`` before safety checks run.
+    """
+    return data_root.resolve() / FOLDER
+
+
+def sibling_folder(data_root: Path) -> Path:
+    """Legacy backup folder beside the data root (never follows a link at ``<name>-backups``)."""
+    root = data_root.resolve()
+    return root.parent / f"{root.name}-backups"
+
+
+def _configured_folder(data_root: Path) -> str:
+    """Strictly read ``backup.folder`` from ``settings.json`` in one read with no fallback.
+
+    Distinguishes a genuinely absent ``settings.json`` or absent ``backup`` / ``folder``
+    keys (returns ``""``) from any read error, symlink, broken JSON, explicit JSON ``null``,
+    or wrong type (raises ``BackupError``).
+    """
+    from . import app_settings
+
+    section = _read_backup_section(data_root)
+    raw = section.get("folder", "")
+    if not isinstance(raw, str):
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: 'backup.folder' must be text")
+    text = raw.strip()
+    if "\n" in raw or len(text) > 200:
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: 'backup.folder' must be one line of text")
+    return text
+
+
+def _sibling_has_archives(sibling: Path) -> bool:
+    """Whether the legacy sibling backup folder exists and holds at least one archive.
+
+    A symlink or an unreadable sibling (permissions, broken mount, I/O error) is NOT
+    treated as empty: it raises ``BackupError`` so a link or transient failure never
+    silently redirects or splits backups into the new subfolder.
+    """
+    try:
+        if is_link(sibling):
+            raise BackupError(f"existing backup folder {sibling} is a symbolic link — refusing")
+        st = os.stat(sibling)
+    except BackupError:
+        raise
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise BackupError(f"cannot read existing backup folder {sibling}: {exc}") from exc
+    if not stat.S_ISDIR(st.st_mode):
+        return False
+    try:
+        entries = list(sibling.iterdir())
+    except OSError as exc:
+        raise BackupError(f"cannot read existing backup folder {sibling}: {exc}") from exc
+    for entry in entries:
+        if not entry.name.endswith(ARCHIVE_SUFFIX):
+            continue
+        name = entry.name[: -len(ARCHIVE_SUFFIX)]
+        if parse_name(name) is None:
+            continue
+        try:
+            if entry.is_file():
+                return True
+        except OSError as exc:
+            raise BackupError(f"cannot read existing backup folder {sibling}: {exc}") from exc
+    return False
+
+
+def _parse_chosen_path(data_root: Path, raw: str) -> Path:
+    try:
+        return store_folder(data_root, raw, FOLDER)
+    except ValueError as exc:
+        raise BackupError(f"the folder of the data backups cannot be used — {exc}") from exc
+
+
+def _place_status(data_root: Path) -> tuple[Path, str, str]:
+    """Single source of truth for where data backups live: ``(path, source, error)``.
+
+    Reads ``SP_BACKUP_ROOT`` once and tracks the exact source that succeeded or failed.
     """
     env = os.environ.get("SP_BACKUP_ROOT", "").strip()
     if env:
-        return Path(env).expanduser().resolve()
-    return (data_root.parent / f"{data_root.name}-backups").resolve()
+        try:
+            dest = _parse_chosen_path(data_root, env)
+            check_roots(data_root, dest)
+            return dest, "SP_BACKUP_ROOT", ""
+        except BackupError as exc:
+            return Path(env), "SP_BACKUP_ROOT", str(exc)
+
+    try:
+        chosen = _configured_folder(data_root)
+    except BackupError as exc:
+        from . import app_settings
+
+        return data_root / app_settings.SETTINGS_FILENAME, "setting", str(exc)
+    if chosen:
+        try:
+            dest = _parse_chosen_path(data_root, chosen)
+            check_roots(data_root, dest)
+            return dest, "setting", ""
+        except BackupError as exc:
+            return Path(chosen), "setting", str(exc)
+
+    try:
+        sibling = sibling_folder(data_root)
+    except (OSError, ValueError, RuntimeError) as exc:
+        return data_root.parent / f"{data_root.name}-backups", "sibling", f"the folder of the data backups cannot be used — {exc}"
+    try:
+        has_sibling = _sibling_has_archives(sibling)
+    except BackupError as exc:
+        return sibling, "sibling", str(exc)
+    if has_sibling:
+        try:
+            check_roots(data_root, sibling)
+            return sibling, "sibling", ""
+        except BackupError as exc:
+            return sibling, "sibling", str(exc)
+
+    default_path = data_root / FOLDER
+    try:
+        dest = _parse_chosen_path(data_root, "")
+        check_roots(data_root, dest)
+        return dest, "data folder", ""
+    except BackupError as exc:
+        return default_path, "data folder", str(exc)
+
+
+def resolve_place(data_root: Path) -> tuple[Path, str]:
+    """Resolve the active backup root and its source: ``SP_BACKUP_ROOT``, ``setting``,
+    ``sibling`` (existing sibling with archives), or ``data folder`` (subfolder ``backups``).
+
+    Raises ``BackupError`` when an explicitly configured path is unusable or when
+    an existing sibling folder cannot be read.
+    """
+    dest, source, error = _place_status(data_root)
+    if error:
+        raise BackupError(error)
+    return dest, source
+
+
+def backup_root_for(data_root: Path) -> Path:
+    """The one place that decides where data backups live for ``data_root``.
+
+    Order: ``SP_BACKUP_ROOT`` -> ``backup.folder`` setting -> existing sibling
+    ``<data_root>-backups`` if it already contains at least one archive ->
+    subfolder ``<data_root>/backups``.
+    """
+    return resolve_place(data_root)[0]
+
+
+def place(data_root: Path) -> tuple[Path, str, str]:
+    """Non-raising view of the backup folder for UI/API: ``(path, source, error)``."""
+    return _place_status(data_root)
+
+
+def former_places(data_root: Path, active: Path | None) -> list[dict[str, Any]]:
+    """Other known default locations (sibling / subfolder) that still hold archives.
+
+    Does not keep a history of custom paths; never moves, modifies, or prunes them.
+    """
+    active_resolved: Path | None = None
+    if active is not None:
+        try:
+            active_resolved = active.resolve()
+        except (OSError, ValueError, RuntimeError):
+            active_resolved = None
+    candidates: list[Path] = []
+    for builder in (sibling_folder, default_subfolder):
+        try:
+            candidates.append(builder(data_root))
+        except (OSError, ValueError, RuntimeError):
+            continue
+    out: list[dict[str, Any]] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            if is_link(candidate):
+                continue
+            cand_resolved = candidate.resolve()
+        except (OSError, ValueError, RuntimeError):
+            continue
+        if cand_resolved == active_resolved or cand_resolved in seen:
+            continue
+        seen.add(cand_resolved)
+        try:
+            archives = list_archives(cand_resolved)
+        except OSError:
+            continue
+        if archives:
+            out.append({
+                "path": str(cand_resolved),
+                "count": len(archives),
+                "bytes": sum(a.bytes for a in archives),
+            })
+    return out
 
 
 def _is_inside(child: Path, parent: Path) -> bool:
@@ -281,15 +537,34 @@ class BackupMetadataError(BackupError):
 
 
 def check_roots(data_root: Path, backup_root: Path) -> None:
-    if _is_inside(backup_root, data_root):
-        raise BackupError(
-            f"the backup root ({backup_root}) is inside the data root — "
-            "each archive would swallow the last one; set SP_BACKUP_ROOT"
-        )
-    if _is_inside(data_root, backup_root):
-        raise BackupError(
-            f"the data root ({data_root}) is inside the backup root — refusing"
-        )
+    try:
+        if is_link(backup_root):
+            raise BackupError(
+                f"the backup root ({backup_root}) is a symbolic link — refusing"
+            )
+        own = data_root.resolve() / FOLDER
+        if is_link(own) and (path_touches(backup_root, own) or _is_inside(backup_root, data_root)):
+            raise BackupError(
+                f"the backup subfolder ({own}) is a symbolic link — refusing"
+            )
+        if _is_inside(data_root, backup_root):
+            raise BackupError(
+                f"the data root ({data_root}) is inside the backup root — refusing"
+            )
+        if _is_inside(backup_root, data_root):
+            if FOLDER not in EXCLUDE_DIRS or not _is_inside(backup_root, own):
+                raise BackupError(
+                    f"the backup root ({backup_root}) is inside the data root outside an excluded {FOLDER}/ subfolder — "
+                    "each archive would swallow the last one; choose another folder (Settings, Data backups folder)"
+                )
+            if is_link(own):
+                raise BackupError(
+                    f"the backup subfolder ({own}) is a symbolic link — refusing"
+                )
+    except BackupError:
+        raise
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise BackupError(f"the folder of the data backups cannot be used — {exc}") from exc
 
 
 # ---------------------------------------------------------------------------
@@ -312,7 +587,7 @@ def _excluded(rel: Path) -> bool:
         folder = rel.parts[0]
         if _is_diagnostics(folder) or folder in EXCLUDE_DIRS or _is_restore_control(folder):
             return True
-    return any(rel.match(g) for g in (*EXCLUDE_GLOBS, *_CHAT_MOVE_CONTROL_GLOBS, *_APPEND_CONTROL_GLOBS))
+    return any(rel.match(g) for g in (*EXCLUDE_GLOBS, *_CHAT_MOVE_CONTROL_GLOBS))
 
 
 def _is_restore_control(name: str) -> bool:
@@ -355,8 +630,8 @@ def walk_source(data_root: Path) -> Iterator[tuple[Path, str]]:
         if not path.is_file() or path.is_symlink():
             continue
         rel = path.relative_to(data_root)
-        # A plain file that only bears the name of the copies' folder is a file of the data like any other.
-        if rel.parts != (GIT_BACKUP_FOLDER,) and (
+        # A plain file that only bears the name of a store folder is a file of the data like any other.
+        if rel.parts not in ((GIT_BACKUP_FOLDER,), (FOLDER,)) and (
                 _excluded(rel) or rel.as_posix() in ("sp.sqlite-wal", "sp.sqlite-shm", "sp.sqlite-journal")):
             continue
         yield path, f"{ARCHIVE_ROOT}/{rel.as_posix()}"
@@ -569,14 +844,43 @@ def plan_prune(
     return [a for a in ordered if a.name in kept], drop
 
 
+def _active_matches(data_root: Path, backup_root: Path) -> bool:
+    """Whether ``backup_root`` is still the active backup folder for ``data_root``.
+
+    Called under the settings lock before pruning or cleaning leftovers so a
+    concurrent change of ``backup.folder`` never deletes anything from a
+    now-former folder.
+    """
+    try:
+        active, _source = resolve_place(data_root)
+        return active.resolve() == backup_root.resolve()
+    except (BackupError, OSError, ValueError, RuntimeError):
+        return False
+
+
+def _settings_lock_path(data_root: Path) -> Path:
+    from . import app_settings
+
+    return lock_path(data_root / app_settings.SETTINGS_FILENAME)
+
+
 def prune(
-    backup_root: Path, now: datetime, keep: dict[str, int] | None = None,
+    backup_root: Path,
+    now: datetime,
+    keep: dict[str, int] | None = None,
+    *,
+    data_root: Path | None = None,
 ) -> list[str]:
     """Apply the ladder, and remove stale leftovers (``clean_leftovers``).
-    Returns the archive names deleted."""
-    with BUSY:
-        clean_leftovers(backup_root)
-        _, drop = plan_prune(list_archives(backup_root), now, keep)
+    Returns the archive names deleted.
+
+    When ``data_root`` is supplied, holds the settings lock across the active-place
+    check and deletions so a concurrent ``backup.folder`` change never prunes a
+    former location.
+    """
+    def _do_prune(effective_keep: dict[str, int] | None) -> list[str]:
+        _clean_leftovers_locked(backup_root)
+        _, drop = plan_prune(list_archives(backup_root), now, effective_keep)
         gone: list[str] = []
         for a in drop:
             if a.path is None:
@@ -590,15 +894,20 @@ def prune(
             gone.append(a.name)
         return gone
 
+    with BUSY:
+        if data_root is not None:
+            with acquire_flock(_settings_lock_path(data_root)):
+                if not _active_matches(data_root, backup_root):
+                    return []
+                try:
+                    strict_keep = strict_keep_budget(data_root)
+                except BackupError:
+                    return []
+                return _do_prune(strict_keep if keep is None else keep)
+        return _do_prune(keep)
 
-def clean_leftovers(backup_root: Path, now: float | None = None) -> list[str]:
-    """Remove what an interrupted run left in the backup folder and nobody
-    will finish: ``.part`` files (an archive or a sidecar being written) and
-    the ``sp-restore-`` / ``sp-trial-`` unpacking folders, once older than
-    an hour — younger ones may belong to a run still going (the command
-    line runs in another process). ``sp-replaced-`` and ``sp-arrived-``
-    folders are the operator's data and are left alone (``kept_aside``).
-    Returns the names removed."""
+
+def _clean_leftovers_locked(backup_root: Path, now: float | None = None) -> list[str]:
     if not backup_root.is_dir():
         return []
     cutoff = (now if now is not None else time.time()) - STALE_SECONDS
@@ -629,6 +938,27 @@ def clean_leftovers(backup_root: Path, now: float | None = None) -> list[str]:
     if gone:
         log.info("removed %d leftovers from %s: %s", len(gone), backup_root, ", ".join(sorted(gone)))
     return gone
+
+
+def clean_leftovers(
+    backup_root: Path,
+    now: float | None = None,
+    *,
+    data_root: Path | None = None,
+) -> list[str]:
+    """Remove what an interrupted run left in the backup folder and nobody
+    will finish: ``.part`` files (an archive or a sidecar being written) and
+    the ``sp-restore-`` / ``sp-trial-`` unpacking folders, once older than
+    an hour — younger ones may belong to a run still going (the command
+    line runs in another process). ``sp-replaced-`` and ``sp-arrived-``
+    folders are the operator's data and are left alone (``kept_aside``).
+    Returns the names removed."""
+    if data_root is not None:
+        with acquire_flock(_settings_lock_path(data_root)):
+            if not _active_matches(data_root, backup_root):
+                return []
+            return _clean_leftovers_locked(backup_root, now)
+    return _clean_leftovers_locked(backup_root, now)
 
 
 def kept_aside(backup_root: Path) -> list[dict[str, Any]]:
@@ -1115,6 +1445,28 @@ def _ledger_names(entries: list[Path]) -> set[Path]:
             if entry.name.endswith((".csv", ".csv.lock"))}
 
 
+_STORE_FOLDER_NAMES: frozenset[str] = frozenset((GIT_BACKUP_FOLDER, FOLDER))
+
+
+def _is_excluded_live_entry(path: Path) -> bool:
+    """Whether a top-level entry in ``data_root`` is excluded from backup/restore swap.
+
+    A plain file (not a real directory) bearing the name of a store folder
+    (``backups`` or ``git-backup``) is ordinary user data — archived by
+    ``walk_source`` and swapped/restored like any other file. Only a real
+    directory of that name (or any other excluded directory/glob) is kept in place.
+    """
+    if path.name in _STORE_FOLDER_NAMES:
+        return path.is_dir() and not is_link(path)
+    return _excluded(Path(path.name))
+
+
+def _is_excluded_recorded_part(piece: str, stamp: str) -> bool:
+    if piece in _STORE_FOLDER_NAMES:
+        return stamp.startswith("tree:")
+    return _excluded(Path(piece))
+
+
 def _restore_receipt(data_root: Path) -> Path:
     root = data_root.resolve()
     key = hashlib.sha256(os.fsencode(root)).hexdigest()[:24]
@@ -1213,7 +1565,7 @@ def _restore(backup_root: Path, name: str, data_root: Path, *,
                 raise BackupError(f"restore of {plan['archive']} is incomplete; retry that restore first")
             return _resume_restore(backup_root, data_root, receipt, plan)
         if matching and plan and (not save_safety or plan["safety"]):
-            names = set(plan["result_parts"]) | {p.name for p in data_root.iterdir() if not _excluded(Path(p.name))}
+            names = set(plan["result_parts"]) | {p.name for p in data_root.iterdir() if not _is_excluded_live_entry(p)}
             current = _restore_parts(data_root, sorted(names))
             if current == plan["result_parts"]:
                 _verified_restore_archive(backup_root, plan)
@@ -1272,7 +1624,7 @@ def _stage_restore(backup_root: Path, name: str, data_root: Path, receipt: Path,
         raise
 
     source_names = [p.name for p in sorted(source.iterdir(), key=lambda p: p.name == messagedb.NAME)
-                    if p.name != messagedb.RESTORE_LOCK and not _is_restore_control(p.name)]
+                    if p.name not in (messagedb.RESTORE_LOCK, messagedb.RESTORE_GATE_LOCK) and not _is_restore_control(p.name)]
     aside = Path(tempfile.mkdtemp(prefix=f"{prefix}replaced-", dir=work))
     published = False
     try:
@@ -1290,7 +1642,7 @@ def _stage_restore(backup_root: Path, name: str, data_root: Path, receipt: Path,
                 safety = set_pinned(backup_root, safety.name, True)
                 if not verify(backup_root, safety.name)["ok"]:
                     raise BackupError(f"could not verify the safety archive {safety.name}")
-            live = [p.name for p in data_root.iterdir() if not _excluded(Path(p.name))]
+            live = [p.name for p in data_root.iterdir() if not _is_excluded_live_entry(p)]
             plan = {"version": 1, "phase": "active", "archive": name, "archive_sha256": report["sha256"],
                     "backups": str(backup_root), "safety": safety.name if safety else "",
                     "safety_sha256": safety.sha256 if safety else "", "work_in_data": work == data_root,
@@ -1316,7 +1668,7 @@ def _restore_handles(data_root: Path, incoming: list[str]):
     with ExitStack() as held:
         open_replacement = held.enter_context(messagedb.restoring(data_root))
         if (data_root / messagedb.NAME).exists() or (data_root / messagedb.RESTORE_LOCK).exists():
-            held.enter_context(msgledger.hook_restore_lock(data_root, timeout=None))
+            held.enter_context(msgledger.hook_restore_lock(data_root, timeout=None, exclusive=True))
         ledgers = _ledger_names([*data_root.iterdir(), *map(Path, incoming)])
         for ledger in sorted(ledgers):
             try:
@@ -1377,7 +1729,8 @@ def _finish_restore(data_root: Path, receipt: Path, plan: dict[str, Any], source
     work = aside.parent
     old = {_restore_name(piece): stamp for piece, stamp in plan["old"].items()}
     incoming = {_restore_name(piece): stamp for piece, stamp in plan["incoming"].items()}
-    if any(_excluded(Path(piece)) for piece in old) or messagedb.RESTORE_LOCK in incoming:
+    if (any(_is_excluded_recorded_part(piece, stamp) for piece, stamp in old.items())
+            or messagedb.RESTORE_LOCK in incoming or messagedb.RESTORE_GATE_LOCK in incoming):
         raise BackupError(f"the restore receipt at {receipt} lists excluded entries")
     out: list[str] = []      # what left the data root, in order
     came: list[str] = []     # what arrived in it
@@ -1404,8 +1757,8 @@ def _finish_restore(data_root: Path, receipt: Path, plan: dict[str, Any], source
             if staged_stamp != stamp:
                 raise BackupError(f"the prepared restore part changed at {child}")
             if here.exists() or here.is_symlink():
-                if _excluded(Path(piece)):
-                    # A kept entry (an archive from before it was excluded):
+                if _is_excluded_live_entry(here):
+                    # A kept entry (e.g. a real store folder or an archive from before it was excluded):
                     # the machine's own copy wins.
                     continue
                 # Written into the data root after it was emptied — a hook

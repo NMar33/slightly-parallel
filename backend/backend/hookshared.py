@@ -48,7 +48,10 @@ PROCESS_LOOKUP_TIMEOUT_S = 2
 WINDOWS_REPLACE_MAX_ATTEMPTS = 40
 WINDOWS_REPLACE_RETRY_DELAY_S = 0.025
 HOOK_LOCK_TIMEOUT_S = 2.0
+HOOK_PROMPT_LOCK_TIMEOUT_S = 0.075
+HOOK_STOP_LOCK_TIMEOUT_S = 3.0
 HOOK_LOCK_POLL_INTERVAL_S = 0.01
+PENDING_CAPTURE_DIR = "pending-capture"
 PROCESS_ANCESTOR_LIMIT = 12
 
 try:  # pragma: no cover — non-Unix platforms
@@ -986,6 +989,21 @@ def try_lock(fh: Any) -> bool:
         raise
 
 
+def try_lock_shared(fh: Any) -> bool:
+    """One non-blocking try at a shared lock (``LOCK_SH`` on POSIX, exclusive fallback on Windows)."""
+    if fcntl is not None:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+        except OSError as exc:
+            if exc.errno == errno.EWOULDBLOCK:
+                return False
+            raise
+    return try_lock(fh)
+
+
 def unlock(fh: Any) -> None:
     try:
         if fcntl is not None:
@@ -1004,6 +1022,7 @@ def lock_path(path: Any) -> Path:
 
 
 GIT_BACKUP_FOLDER = "git-backup"      # the copies of the projects' git repositories (gitmirror.py), at the top of the data folder
+DATA_BACKUP_FOLDER = "backups"        # the rotating data archives (backup.py), at the top of the data folder for new installs
 
 
 def is_link(path: Any) -> bool:
@@ -1052,7 +1071,7 @@ def hook_lock_budget(deadline: float):
 
 @contextmanager
 def lock_file(path: Any, *, mode: str = "a", timeout_s: float | None = HOOK_LOCK_TIMEOUT_S,
-              poll_s: float = HOOK_LOCK_POLL_INTERVAL_S):
+              poll_s: float = HOOK_LOCK_POLL_INTERVAL_S, shared: bool = False):
     """Yield the open lock file and whether it was acquired by the deadline."""
     if timeout_s is None and fcntl is None and msvcrt is None:
         raise OSError("file locking is unavailable")
@@ -1064,13 +1083,14 @@ def lock_file(path: Any, *, mode: str = "a", timeout_s: float | None = HOOK_LOCK
         # On Windows use a finite synchronization wait even when a deadline
         # is set. Contended writes have stalled in time.sleep there.
         wait = time.sleep if fcntl is not None else threading.Event().wait
-        held = try_lock(lock)
+        attempt = try_lock_shared if (shared and fcntl is not None) else try_lock
+        held = attempt(lock)
         while not held:
             remaining = poll_s if deadline is None else deadline - time.monotonic()
             if remaining <= 0:
                 break
             wait(min(poll_s, remaining))
-            held = try_lock(lock)
+            held = attempt(lock)
         try:
             yield lock, held
         finally:
@@ -1129,9 +1149,9 @@ def tab_marks_on(screen: str, tool: str) -> set[str]:
 
 
 @contextmanager
-def locked(path: Any, timeout_s: float | None = HOOK_LOCK_TIMEOUT_S):
+def locked(path: Any, timeout_s: float | None = HOOK_LOCK_TIMEOUT_S, *, shared: bool = False):
     """Hold the sidecar. Capture may continue on a timeout, or pass None to wait."""
-    with lock_file(lock_path(path), timeout_s=timeout_s) as (_, held):
+    with lock_file(lock_path(path), timeout_s=timeout_s, shared=shared) as (_, held):
         yield held
 
 
@@ -3222,17 +3242,19 @@ def ping_turn_numbers(chat_path: Any) -> set[int]:
                     continue
                 try:
                     datetime.fromisoformat(header.group(2))
+                    turn_n = int(header.group(1))
                 except ValueError:
                     continue
-                pings.add(int(header.group(1)))
+                pings.add(turn_n)
     except OSError:
         return set()
     return pings
 
 
-def chat_turns(chat_path: Any) -> list[tuple[int, str, str, str]]:
+def chat_turns(chat_path: Any, *, strip: bool = True) -> list[tuple[int, str, str, str]]:
     """(turn, at, user, agent) of every turn of a chat.md — the server's
-    sessions.parse_chat, read the same way (a test holds the two equal)."""
+    sessions.parse_chat, read the same way (a test holds the two equal).
+    With ``strip=False``, leading horizontal indentation on line 1 is kept."""
     try:
         text = Path(chat_path).read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -3245,7 +3267,9 @@ def chat_turns(chat_path: Any) -> list[tuple[int, str, str, str]]:
 
     def flush() -> None:
         if head is not None:
-            out.append((head[0], head[1], "\n".join(user).strip(), "\n".join(agent).strip()))
+            u_txt = "\n".join(user).strip() if strip else "\n".join(user).rstrip()
+            a_txt = "\n".join(agent).strip() if strip else "\n".join(agent).rstrip()
+            out.append((head[0], head[1], u_txt, a_txt))
 
     lines = text.split("\n")
     if lines and lines[-1] == "":
@@ -3255,10 +3279,11 @@ def chat_turns(chat_path: Any) -> list[tuple[int, str, str, str]]:
         if m:
             try:
                 datetime.fromisoformat(m.group(2))
+                turn_n = int(m.group(1))
             except ValueError:
                 continue
             flush()
-            head, user, agent, mode = (int(m.group(1)), m.group(2)), [], [], ""
+            head, user, agent, mode = (turn_n, m.group(2)), [], [], ""
             continue
         if head is None:
             continue

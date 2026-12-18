@@ -24,7 +24,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Depends, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 
-from .. import app_settings, backup, example, limits
+from .. import backup, example, limits
 from ..db import ViewStore
 from .deps import get_read_store, get_store, not_found
 
@@ -32,7 +32,12 @@ router = APIRouter()
 
 
 def _roots(store: ViewStore) -> tuple[Path, Path]:
-    return store.data_root, backup.backup_root_for(store.data_root)
+    try:
+        dest = backup.backup_root_for(store.data_root)
+        backup.check_roots(store.data_root, dest)
+    except backup.BackupError as exc:
+        raise _fail(exc) from exc
+    return store.data_root, dest
 
 
 def keep_budget(data_root: Path) -> dict[str, int]:
@@ -55,20 +60,53 @@ def _fail(exc: backup.BackupError) -> HTTPException:
 # ---------------------------------------------------------------------------
 
 
-def _state(data_root: Path, backup_root: Path) -> dict[str, Any]:
-    values = app_settings.load(data_root)
-    every = int(values.get("backup.every_hours", 6))
-    enabled = bool(values.get("backup.enabled", True))
-    archives = backup.list_archives(backup_root)
-    keep, drop = backup.plan_prune(archives, datetime.now(), keep_budget(data_root))
+def _state(data_root: Path) -> dict[str, Any]:
+    backup_root, root_source, root_error = backup.place(data_root)
+    try:
+        enabled, every = backup.strict_auto_settings(data_root)
+        budget = backup.strict_keep_budget(data_root)
+    except backup.BackupError as exc:
+        enabled, every = False, 6
+        budget = dict(backup.DEFAULT_KEEP)
+        if not root_error:
+            root_source = "setting"
+            root_error = str(exc)
     src_files, src_bytes, src_mtime = backup.source_stats(data_root)
+    former = backup.former_places(data_root, None if root_error else backup_root)
+    if root_error:
+        return {
+            "data_root": str(data_root),
+            "backup_root": str(backup_root),
+            "root_source": root_source,
+            "root_error": root_error,
+            "former": former,
+            "enabled": enabled,
+            "every_hours": every,
+            "keep": budget,
+            "excluded": list(backup.EXCLUDE_GLOBS) + [d + "/" for d in backup.EXCLUDE_DIRS],
+            "rungs": [{"name": r.name, "days": r.age.days} for r in backup.RUNGS],
+            "source": {"files": src_files, "bytes": src_bytes, "mtime": src_mtime,
+                       "skipped_links": len(backup.skipped_links(data_root))},
+            "kept_aside": [],
+            "due": False,
+            "due_reason": root_error,
+            "archives": [],
+            "expiring": [],
+            "total_bytes": 0,
+            "count": 0,
+        }
+    archives = backup.list_archives(backup_root)
+    keep, drop = backup.plan_prune(archives, datetime.now(), budget)
     ready, why = backup.due(archives, datetime.now(), every if enabled else 0, src_mtime)
     return {
         "data_root": str(data_root),
         "backup_root": str(backup_root),
+        "root_source": root_source,
+        "root_error": "",
+        "former": former,
         "enabled": enabled,
         "every_hours": every,
-        "keep": keep_budget(data_root),
+        "keep": budget,
         "excluded": list(backup.EXCLUDE_GLOBS) + [d + "/" for d in backup.EXCLUDE_DIRS],
         "rungs": [{"name": r.name, "days": r.age.days} for r in backup.RUNGS],
         "source": {"files": src_files, "bytes": src_bytes, "mtime": src_mtime,
@@ -94,8 +132,7 @@ def _state(data_root: Path, backup_root: Path) -> dict[str, Any]:
 @router.get("/api/backup")
 async def backup_state(store: ViewStore = Depends(get_read_store)) -> dict:
     """Everything the Backups page needs: the ladder, the archives, the clock."""
-    data_root, backup_root = _roots(store)
-    return await asyncio.to_thread(_state, data_root, backup_root)
+    return await asyncio.to_thread(_state, store.data_root)
 
 
 @router.get("/api/backup/{name}/download")
@@ -158,7 +195,7 @@ def _run(data_root: Path, backup_root: Path, kind: str, label: str) -> dict[str,
     # One hold for both: a second Back up now waits for this one to finish.
     with backup.BUSY:
         archive = backup.create(data_root, backup_root, kind=kind, label=label)
-        pruned = backup.prune(backup_root, datetime.now(), keep_budget(data_root))
+        pruned = backup.prune(backup_root, datetime.now(), data_root=data_root)
     return {"archive": archive.as_dict(), "pruned": pruned}
 
 
@@ -180,7 +217,7 @@ async def backup_run(
         result = await asyncio.to_thread(_run, data_root, backup_root, kind, label)
     except backup.BackupError as exc:
         raise _fail(exc) from exc
-    result["state"] = await asyncio.to_thread(_state, data_root, backup_root)
+    result["state"] = await asyncio.to_thread(_state, data_root)
     return result
 
 
@@ -188,7 +225,7 @@ async def backup_run(
 async def backup_trial(name: str, store: ViewStore = Depends(get_store)) -> dict:
     """Restore the archive into a temporary folder and read it as the
     dashboard would (backup.trial); the result is kept as the last check."""
-    backup_root = backup.backup_root_for(store.data_root)
+    _, backup_root = _roots(store)
     try:
         return await asyncio.to_thread(backup.trial, backup_root, name)
     except backup.BackupError as exc:
@@ -198,7 +235,10 @@ async def backup_trial(name: str, store: ViewStore = Depends(get_store)) -> dict
 @router.get("/api/backup/checked")
 def backup_checked(store: ViewStore = Depends(get_read_store)) -> dict:
     """The last trial restore: which archive, when, and what it found."""
-    return {"checked": backup.last_trial(backup.backup_root_for(store.data_root))}
+    dest, _, root_error = backup.place(store.data_root)
+    if root_error:
+        return {"checked": None}
+    return {"checked": backup.last_trial(dest)}
 
 
 @router.post("/api/backup/{name}/verify")
@@ -227,7 +267,7 @@ async def backup_pin(
     except backup.BackupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"archive": archive.as_dict(),
-            "state": await asyncio.to_thread(_state, data_root, backup_root)}
+            "state": await asyncio.to_thread(_state, data_root)}
 
 
 @router.post("/api/backup/{name}/delete")
@@ -239,7 +279,7 @@ async def backup_delete(name: str, store: ViewStore = Depends(get_store)) -> dic
     except backup.BackupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     return {"deleted": name,
-            "state": await asyncio.to_thread(_state, data_root, backup_root)}
+            "state": await asyncio.to_thread(_state, data_root)}
 
 
 def _restore(data_root: Path, backup_root: Path, name: str) -> dict[str, Any]:
@@ -281,5 +321,5 @@ async def backup_restore(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     # The views are a cache of a directory that just changed underneath them.
     await asyncio.to_thread(request.app.state.store.rebuild)
-    result["state"] = await asyncio.to_thread(_state, data_root, backup_root)
+    result["state"] = await asyncio.to_thread(_state, data_root)
     return result

@@ -42,22 +42,39 @@ interface CopyOptions {
 
 export function useCopy(options: CopyOptions = {}): {
   copied: boolean
-  copy: (text: string) => Promise<boolean>
+  copy: (text: string, stillCurrent?: () => boolean) => Promise<boolean>
+  reset: () => void
 } {
   const [copied, setCopied] = useState(false)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const latest = useRef(options)
   latest.current = options
-  // The clipboard answers later: a control gone by then sets no tick and no timer.
+  // The clipboard answers later: a control gone or reset by then sets no tick and no timer.
   const mounted = useRef(true)
+  const gen = useRef(0)
   useEffect(() => {
     mounted.current = true
-    return () => { mounted.current = false; if (timer.current) clearTimeout(timer.current) }
+    return () => {
+      mounted.current = false
+      gen.current += 1
+      if (timer.current) clearTimeout(timer.current)
+    }
   }, [])
 
-  const copy = useCallback(async (text: string) => {
+  const reset = useCallback(() => {
+    gen.current += 1
+    if (timer.current) {
+      clearTimeout(timer.current)
+      timer.current = null
+    }
+    setCopied(false)
+  }, [])
+
+  const copy = useCallback(async (text: string, stillCurrent?: () => boolean) => {
+    const attempt = gen.current
     const ok = await writeClipboard(text)
-    if (!mounted.current) return ok
+    if (!mounted.current || gen.current !== attempt) return false
+    if (stillCurrent && !stillCurrent()) return false
     if (!ok) {
       latest.current.onFailed?.()
       return false
@@ -69,5 +86,5 @@ export function useCopy(options: CopyOptions = {}): {
     return true
   }, [])
 
-  return { copied, copy }
+  return { copied, copy, reset }
 }

@@ -87,7 +87,7 @@ def test_a_short_append_leaves_other_task_history_bytes_in_place(data_root, monk
     from contextlib import contextmanager
     from types import SimpleNamespace
 
-    from backend import file_safety, taskevents
+    from backend import csvio, taskevents
     from backend.db import ViewStore
 
     store = ViewStore(data_root)
@@ -96,24 +96,22 @@ def test_a_short_append_leaves_other_task_history_bytes_in_place(data_root, monk
     entry = ["ev_second", "tk_sudo", "2026-11-29T10:30:00", "operator", "status", "todo", "done"]
     taskevents.append_prepared_history(store, [earlier])
     previous = path.read_bytes()
-    real_fdopen = file_safety.os.fdopen
 
     @contextmanager
-    def short_fdopen(fd, mode="r", *args, **kwargs):
-        with real_fdopen(fd, mode, *args, **kwargs) as handle:
-            if mode == "wb":
-                yield SimpleNamespace(fileno=handle.fileno, flush=handle.flush,
+    def short_open(file, mode="r", **kwargs):
+        with open(file, mode, **kwargs) as handle:
+            if mode == "ab":
+                yield SimpleNamespace(fileno=handle.fileno, truncate=handle.truncate,
                                       write=lambda payload: handle.write(payload[:len(payload) // 2]))
             else:
                 yield handle
 
     with monkeypatch.context() as patch:
-        patch.setattr(file_safety.os, "fdopen", short_fdopen)
-        with pytest.raises(OSError, match="short atomic write"):
+        patch.setattr(csvio, "open", short_open, raising=False)
+        with pytest.raises(OSError, match="short CSV append"):
             taskevents.append_prepared_history(store, [entry])
 
     assert path.read_bytes() == previous
-    assert list(data_root.glob(".*task_events.csv*.tmp")) == []
     taskevents.append_prepared_history(store, [entry])
     assert [row["event_id"] for row in read_rows(path)[-2:]] == ["ev_first", "ev_second"]
 

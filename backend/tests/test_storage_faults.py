@@ -89,17 +89,10 @@ def test_csv_writers_sync_flushed_bytes_only_in_durable_mode(tmp_path, monkeypat
     monkeypatch.setattr(os, "fsync", lambda fd: sizes.append(os.fstat(fd).st_size))
     path = tmp_path / "ledger.csv"
     _csv_writers(path)[writer]()
-    if not durable:
-        assert sizes == []
-    elif writer in ("append", "unique", "checked"):
-        assert len(sizes) == 2 and sizes[0] > 0 and sizes[1] == path.stat().st_size
-        assert not file_safety.append_receipt_path(path).exists()
-    else:
-        assert sizes == [path.stat().st_size]
+    assert sizes == ([path.stat().st_size] if durable else [])
 
 
-@pytest.mark.parametrize("fail_sync", [1, 2])
-def test_failed_append_sync_does_not_publish_the_document_or_keep_its_row(tmp_path, monkeypatch, fail_sync) -> None:
+def test_failed_append_sync_does_not_publish_the_document_or_keep_its_row(tmp_path, monkeypatch) -> None:
     path = tmp_path / "ledger.csv"
     previous = b"id,title\ntk_prior,Already written\n"
     path.write_bytes(previous)
@@ -107,22 +100,17 @@ def test_failed_append_sync_does_not_publish_the_document_or_keep_its_row(tmp_pa
     published = []
     monkeypatch.setattr(file_safety, "DURABLE", True)
 
-    def fail_selected_sync(fd):
+    def fail_first_sync(fd):
         sizes.append(os.fstat(fd).st_size)
-        if len(sizes) == fail_sync:
+        if len(sizes) == 1:
             raise OSError(errno.EIO, "injected sync failure")
 
-    monkeypatch.setattr(os, "fsync", fail_selected_sync)
+    monkeypatch.setattr(os, "fsync", fail_first_sync)
     with pytest.raises(OSError, match="injected sync failure"):
         csvio.append_if_absent(path, ("id", "title"), {"id": "tk_new", "title": "New entry"},
                               after_append=lambda: published.append(True))
     assert not published and path.read_bytes() == previous
-    assert not file_safety.append_receipt_path(path).exists()
-    assert list(tmp_path.glob(".*.tmp")) == []
-    if fail_sync == 1:
-        assert len(sizes) == 1 and sizes[0] > 0
-    else:
-        assert sizes[0] > 0 and sizes[1] > len(previous) and sizes[2:] == [len(previous)]
+    assert sizes[0] > len(previous) and sizes[1:] == [len(previous)]
 
 
 @pytest.fixture()

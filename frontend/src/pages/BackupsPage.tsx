@@ -3,6 +3,7 @@ import { useEffect, useState } from 'react'
 import { getJson, postJson } from '../lib/getJson'
 import { writeClipboard } from '../lib/useCopy'
 import { BackupProof, PROOF_KEY } from '../features/capture/BackupProof'
+import { resolveSourceKind } from '../features/settings/StoredIn'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   Check,
@@ -60,9 +61,18 @@ interface Rung {
   days: number
 }
 
+interface FormerBackupPlace {
+  path: string
+  count: number
+  bytes: number
+}
+
 interface BackupState {
   data_root: string
   backup_root: string
+  root_source?: string
+  root_error?: string
+  former?: FormerBackupPlace[]
   enabled: boolean
   every_hours: number
   keep: { horizon_days: number; manual: number }
@@ -85,6 +95,42 @@ function ageOf(iso: string): string {
   const h = Math.round(min / 60)
   if (h < 48) return t('{n}h ago', { n: h })
   return t('{n}d ago', { n: Math.round(h / 24) })
+}
+
+/** Page header description derived from the same server place/source fields as Settings. */
+function backupsTagline(state?: BackupState): string {
+  if (state && !state.root_error) {
+    const source = resolveSourceKind(state.root_source, 'SP_BACKUP_ROOT')
+    if (source === 'default') {
+      return t('Copies of the data folder, saved inside it as .tar.gz files. Restore replaces the current data with a copy. Download saves the file.')
+    }
+    if (source === 'sibling') {
+      return t('Copies of the data folder, saved beside it as .tar.gz files. Restore replaces the current data with a copy. Download saves the file.')
+    }
+    if (source === 'setting' || source === 'variable') {
+      return t('Copies of the data folder, saved in the configured backup folder as .tar.gz files. Restore replaces the current data with a copy. Download saves the file.')
+    }
+  }
+  return t('Copies of the data folder as .tar.gz files. Restore replaces the current data with a copy. Download saves the file.')
+}
+
+/** Empty archive list copy that accounts for a refused folder and any former backup folders. */
+function emptyArchivesText(state: BackupState): string {
+  const formerCount = (state.former ?? []).length
+  if (state.root_error) {
+    if (formerCount > 0) {
+      return formerCount === 1
+        ? t('Cannot read or write backups in the current folder until its path is fixed. Earlier backups remain in the previous folder listed above.')
+        : t('Cannot read or write backups in the current folder until its path is fixed. Earlier backups remain in the previous folders listed above.')
+    }
+    return t('Cannot read or write backups in the current folder until its path is fixed.')
+  }
+  if (formerCount > 0) {
+    return formerCount === 1
+      ? t('No backups in the current folder yet. Earlier backups remain in the previous folder listed above. Back up now, or wait for the automatic backup.')
+      : t('No backups in the current folder yet. Earlier backups remain in the previous folders listed above. Back up now, or wait for the automatic backup.')
+  }
+  return t('No backups yet. Back up now, or wait for the automatic backup.')
 }
 
 /** What the backup writes answer with. */
@@ -194,7 +240,7 @@ export default function BackupsPage() {
       <PageHeader
         icon={DatabaseBackup}
         title={t('Backups')}
-        tagline={t('Copies of the data folder, saved beside it as .tar.gz files. Restore replaces the current data with a copy. Download saves the file.')}
+        tagline={backupsTagline(state)}
       />
 
       {query.isLoading && !query.data && <LoadingSkeleton variant="card" count={2} />}
@@ -217,10 +263,14 @@ export default function BackupsPage() {
               </span>
               <span className="ml-auto text-12 text-tertiary">
                 {state.enabled ? (
-                  <>
-                    {t('automatic, every {n}h', { n: state.every_hours })} ·{' '}
-                    <span className={state.due ? 'text-brand' : ''}>{state.due_reason}</span>
-                  </>
+                  state.root_error ? (
+                    t('automatic backups paused until the folder is fixed')
+                  ) : (
+                    <>
+                      {t('automatic, every {n}h', { n: state.every_hours })} ·{' '}
+                      <span className={state.due ? 'text-brand' : ''}>{state.due_reason}</span>
+                    </>
+                  )
                 ) : (
                   t('automatic backups are off')
                 )}
@@ -246,12 +296,30 @@ export default function BackupsPage() {
               </Button>
             </div>
             <BackupProof />
-            <p className="text-12 text-tertiary max-w-reading">
-              {t('Archives are written to')}{' '}
-              <code className="font-mono text-11 text-secondary">{state.backup_root}</code>
-              {': '}
-              {t('{n} on disk, {size}. Everything in the data folder goes in except {excluded}.', { n: state.count, size: bytes(state.total_bytes), excluded: state.excluded.join(', ') })}
-            </p>
+            {state.root_error ? (
+              <p className="text-12 max-w-reading" style={{ color: 'var(--status-amber)' }} role="alert">
+                {t('Data backups cannot use {folder}', { folder: state.backup_root })}
+                {' · '}
+                {state.root_error}
+              </p>
+            ) : (
+              <p className="text-12 text-tertiary max-w-reading">
+                {t('Archives are written to')}{' '}
+                <code className="font-mono text-11 text-secondary">{state.backup_root}</code>
+                {': '}
+                {t('{n} on disk, {size}. Everything in the data folder goes in except {excluded}.', { n: state.count, size: bytes(state.total_bytes), excluded: state.excluded.join(', ') })}
+              </p>
+            )}
+            {(state.former ?? []).map((item) => (
+              <p key={item.path} className="text-12 text-tertiary max-w-reading" data-former-backups>
+                {tn(
+                  item.count,
+                  '{n} backup ({size}) remains in the previous folder {folder}.',
+                  '{n} backups ({size}) remain in the previous folder {folder}.',
+                  { n: item.count, size: bytes(item.bytes), folder: item.path },
+                )}
+              </p>
+            ))}
           </section>
 
           {/* --------------------------------------------------- ladder --- */}
@@ -265,7 +333,7 @@ export default function BackupsPage() {
                 size="sm"
                 variant="ghost"
                 className="ml-auto"
-                disabled={state.count === 0}
+                disabled={state.count === 0 || Boolean(state.root_error)}
                 onClick={() => reveal.mutate(undefined)}
                 title={state.backup_root}
               >
@@ -287,8 +355,8 @@ export default function BackupsPage() {
               </span>
             </h2>
             {state.archives.length === 0 && (
-              <p className="text-13 text-tertiary max-w-reading">
-                {t('No backups yet. Back up now, or wait for the automatic backup.')}
+              <p className="text-13 text-tertiary max-w-reading" data-empty-archives>
+                {emptyArchivesText(state)}
               </p>
             )}
             {state.archives.map((a) => (

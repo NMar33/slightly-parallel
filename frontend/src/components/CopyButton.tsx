@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useEffect, useRef, type ReactNode } from 'react'
 import { Check, Copy } from 'lucide-react'
 
 import { useCopy } from '../lib/useCopy'
@@ -31,7 +31,29 @@ export function CopyButton({
   /** False where the caller says it another way (a toast) and nothing on the button moves. */
   tick?: boolean
 }) {
-  const { copied: landed, copy } = useCopy({ onCopied, onFailed })
+  const latestText = useRef(text)
+  latestText.current = text
+  const activeValue = useRef<string | null>(null)
+  const pending = useRef(0)
+  const wasLanded = useRef(false)
+  const readText = () => (typeof latestText.current === 'function' ? latestText.current() : latestText.current)
+
+  const { copied: landed, copy, reset } = useCopy({ onCopied, onFailed })
+  // Stop tracking once the tick expires with no copy in flight, so idle renders never call function text().
+  useEffect(() => {
+    if (wasLanded.current && !landed && pending.current === 0) {
+      activeValue.current = null
+    }
+    wasLanded.current = landed
+  }, [landed])
+  // Whenever the text to copy (string or function result) changes while a copy is pending or ticked, clear it.
+  useEffect(() => {
+    if (activeValue.current === null) return
+    if (readText() !== activeValue.current) {
+      activeValue.current = null
+      reset()
+    }
+  })
   const copied = tick && landed
   return (
     <button
@@ -40,7 +62,15 @@ export function CopyButton({
       aria-label={ariaLabel ?? title}
       onClick={(e) => {
         e.stopPropagation()
-        void copy(typeof text === 'function' ? text() : text)
+        const value = readText()
+        activeValue.current = value
+        pending.current += 1
+        void copy(value, () => activeValue.current === value && readText() === value).then((accepted) => {
+          pending.current -= 1
+          if (!accepted && pending.current === 0 && !wasLanded.current) {
+            activeValue.current = null
+          }
+        })
       }}
       className={className}
     >

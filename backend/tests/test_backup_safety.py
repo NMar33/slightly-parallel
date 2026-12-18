@@ -180,7 +180,12 @@ def test_a_write_in_the_gap_fails_the_restore_and_leaves_the_data_as_it_was(root
     assert planted
     assert "while the restore ran" in str(err.value)
     assert "The data is as it was before." in str(err.value)
-    assert _snapshot(data) == before
+    # Live data outside the backups/ subfolder is byte-for-byte as it was before;
+    # sp-arrived-* is preserved inside backups/ beside the archives.
+    def _strip_backups(snap: dict) -> dict:
+        return {k: v for k, v in snap.items() if k != "backups" and not k.startswith("backups/")}
+
+    assert _strip_backups(_snapshot(data)) == _strip_backups(before)
     # What was written in the gap is kept, and shown.
     aside = backup.kept_aside(dest)
     assert [a["name"][:11] for a in aside] == ["sp-arrived-"]

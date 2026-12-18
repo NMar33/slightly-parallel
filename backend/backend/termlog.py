@@ -25,7 +25,6 @@ left out of backups with the rest of ``terminal/`` (backup.EXCLUDE_DIRS).
 from __future__ import annotations
 
 import json
-import logging
 import os
 import platform
 import sys
@@ -37,17 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from . import app_settings
-from .file_safety import (
-    APPEND_RECEIPT_GLOB,
-    acquire_flock,
-    append_receipt_path,
-    append_receipt_target_name,
-    atomic_write_json,
-    inspect_append_receipt,
-    safe_read_json,
-    settle_append_receipt,
-    write_append_receipt,
-)
+from .file_safety import atomic_write_json, safe_read_json
 from .hookshared import _append_bytes
 
 MODES = ("off", "light", "full")
@@ -73,8 +62,7 @@ STALL_MS = 200
 SLOW_CALL_MS = 500
 SLOW_SEND_MS = 100
 
-_lock = threading.RLock()
-_log = logging.getLogger(__name__)
+_lock = threading.Lock()
 
 
 # ------------------------------------------------------------------ places
@@ -89,10 +77,6 @@ def _state_path(data_root: Path) -> Path:
 
 def _light_path(data_root: Path, day: str) -> Path:
     return log_dir(data_root) / f"light-{day}.jsonl"
-
-
-def _inflight_path(path: Path) -> Path:
-    return append_receipt_path(path)
 
 
 def _day(ts: float) -> str:
@@ -171,11 +155,6 @@ def housekeep(data_root: Path, now: float | None = None) -> None:
     _prune(data_root, now)
 
 
-def _is_protected_from_prune(path: Path) -> bool:
-    marker = _inflight_path(path)
-    return marker.exists() or marker.is_symlink() or _inspect_path_recovery(path) is not None
-
-
 def _prune(data_root: Path, now: float) -> None:
     d = log_dir(data_root)
     if not d.exists():
@@ -185,7 +164,7 @@ def _prune(data_root: Path, now: float) -> None:
     for p in d.iterdir():
         name = p.name
         if name.startswith("light-") and name.endswith(".jsonl"):
-            if name[6:16] < oldest_light and not _is_protected_from_prune(p):
+            if name[6:16] < oldest_light:
                 p.unlink(missing_ok=True)
         elif name.startswith("full-") and name.endswith(".jsonl"):
             try:
@@ -193,15 +172,14 @@ def _prune(data_root: Path, now: float) -> None:
             except OSError:
                 continue
             if st.st_mtime < now - FULL_KEEP_DAYS * 86400:
-                if not _is_protected_from_prune(p):
-                    p.unlink(missing_ok=True)
+                p.unlink(missing_ok=True)
             else:
                 fulls.append((st.st_mtime, p, st.st_size))
     # The newest files up to the cap; older ones go.
     total = 0
     for _, p, size in sorted(fulls, key=lambda x: -x[0]):
         total += size
-        if total > FULL_TOTAL_BYTES and not _is_protected_from_prune(p):
+        if total > FULL_TOTAL_BYTES:
             p.unlink(missing_ok=True)
 
 
@@ -229,15 +207,13 @@ ROW_KEYS = ("t", "src", "page", "where", "frames", "longtasks", "terms", "scroll
             "errors", "fetch", "mem", "findings", "self", "keys", "inputs")
 
 
-def _row(raw: Any, default_page: str = "") -> dict[str, Any]:
+def _row(raw: Any) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError("a row is an object")
     t = raw.get("t")
     if not isinstance(t, (int, float)) or isinstance(t, bool):
         raise ValueError("a row needs its minute, t")
     row = {k: _clean(raw[k]) for k in ROW_KEYS if k in raw}
-    if "page" not in row and default_page:
-        row["page"] = default_page
     row["src"] = "page"
     if len(json.dumps(row)) > MAX_ROW_BYTES:
         raise ValueError(f"a row is at most {MAX_ROW_BYTES // 1000} KB")
@@ -271,192 +247,17 @@ def validate(batch: Any) -> tuple[list[dict[str, Any]], list[list[Any]], str]:
     if len(events) > MAX_EVENTS:
         raise ValueError(f"at most {MAX_EVENTS} events a batch")
     page = str(batch.get("page") or "")[:24]
-    return [_row(r, page) for r in rows], [_event(e) for e in events], page
+    return [_row(r) for r in rows], [_event(e) for e in events], page
 
 
 # ------------------------------------------------------------------ writing
-
-def _interprocess_lock(data_root: Path):
-    lock_file = log_dir(data_root) / ".accept.lock"
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    return acquire_flock(lock_file, mode="a")
-
-
-def _ends_with_newline(path: Path) -> bool:
-    try:
-        with open(path, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            if fh.tell() == 0:
-                return True
-            fh.seek(-1, os.SEEK_END)
-            return fh.read(1) == b"\n"
-    except OSError:
-        return True
-
-
-def _unterminated_tail_exceeds_limit(path: Path) -> bool:
-    try:
-        with open(path, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            file_bytes = fh.tell()
-            if file_bytes < MAX_BATCH_BYTES:
-                return False
-            fh.seek(-1, os.SEEK_END)
-            if fh.read(1) == b"\n":
-                return False
-            fh.seek(file_bytes - MAX_BATCH_BYTES)
-            chunk = fh.read(MAX_BATCH_BYTES)
-    except OSError:
-        return False
-    return chunk.rfind(b"\n") < 0
-
-
-def _inspect_path_recovery(path: Path) -> str | None:
-    """Read-only check whether recovery of ``path`` is refused."""
-    err = inspect_append_receipt(path, max_rollback_bytes=MAX_BATCH_BYTES)
-    if err is not None:
-        return err
-    marker = _inflight_path(path)
-    if not (marker.exists() or marker.is_symlink()) and path.is_file() and _unterminated_tail_exceeds_limit(path):
-        return f"refused to truncate {path.name}: unterminated tail reaches {MAX_BATCH_BYTES} byte limit without marker"
-    return None
-
-
-def _recover_inflight(path: Path) -> str | None:
-    """Recover only an explicitly marked incomplete write within (start, end]."""
-    settled = settle_append_receipt(
-        path, max_rollback_bytes=MAX_BATCH_BYTES, strict=True, force_fsync=True
-    )
-    if settled.status == "refused":
-        return settled.error
-    if settled.status == "none" and path.is_file() and _unterminated_tail_exceeds_limit(path):
-        return f"refused to truncate {path.name}: unterminated tail reaches {MAX_BATCH_BYTES} byte limit without marker"
-    return None
-
-
-def _recover_all_receipts(data_root: Path) -> dict[Path, str]:
-    refusals: dict[Path, str] = {}
-    d = log_dir(data_root)
-    if not d.exists():
-        return refusals
-    for receipt in sorted(d.glob(APPEND_RECEIPT_GLOB)):
-        target_name = append_receipt_target_name(receipt)
-        if not target_name:
-            continue
-        target = d / target_name
-        err = _recover_inflight(target)
-        if err is not None:
-            refusals[target] = err
-    return refusals
-
-
-def _read_recent_lines(path: Path, min_bytes: int = MAX_BATCH_BYTES) -> list[str]:
-    """Read complete JSONL lines from the tail window without mutating the file."""
-    if not path.is_file():
-        return []
-    read_span = max(MAX_BATCH_BYTES, min_bytes)
-    try:
-        with open(path, "rb") as fh:
-            fh.seek(0, os.SEEK_END)
-            file_bytes = fh.tell()
-            if file_bytes == 0:
-                return []
-            start = max(0, file_bytes - read_span)
-            fh.seek(start)
-            chunk = fh.read()
-    except OSError:
-        return []
-    if not chunk:
-        return []
-    if not chunk.endswith(b"\n"):
-        last_nl = chunk.rfind(b"\n")
-        chunk = b"" if last_nl < 0 else chunk[: last_nl + 1]
-    if not chunk:
-        return []
-    if start > 0:
-        first_nl = chunk.find(b"\n")
-        chunk = b"" if first_nl < 0 else chunk[first_nl + 1 :]
-    out: list[str] = []
-    for raw_line in chunk.decode("utf-8", errors="replace").splitlines():
-        if not raw_line:
-            continue
-        try:
-            json.loads(raw_line)
-        except ValueError:
-            continue
-        out.append(raw_line)
-    return out
-
-
-def _recent_light_for_pages(raw_lines: list[str], pages: set[str]) -> list[str]:
-    out: list[str] = []
-    for line in raw_lines:
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(obj, dict) and obj.get("src") == "page" and str(obj.get("page") or "") in pages:
-            out.append(line)
-    return out
-
-
-def _recent_full_for_page(raw_lines: list[str], page: str) -> list[str]:
-    out: list[str] = []
-    for line in raw_lines:
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(obj, dict) and obj.get("src") != "server" and str(obj.get("page") or "") == page:
-            out.append(line)
-    return out
-
-
-def _uncommitted_batch_lines(recent: list[str], incoming: list[str]) -> list[str]:
-    if not incoming or not recent:
-        return incoming
-    width = len(incoming)
-    first = incoming[0]
-    if width <= len(recent):
-        for idx in range(len(recent) - width, -1, -1):
-            if recent[idx] == first and recent[idx : idx + width] == incoming:
-                return []
-    last_recent = recent[-1]
-    for overlap in range(min(width - 1, len(recent)), 0, -1):
-        if incoming[overlap - 1] == last_recent and recent[-overlap] == first and recent[-overlap:] == incoming[:overlap]:
-            return incoming[overlap:]
-    return incoming
-
 
 def _append(path: Path, lines: list[str]) -> None:
     if not lines:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with _lock:
-        idx = 0
-        while idx < len(lines):
-            start = path.stat().st_size if path.exists() else 0
-            prefix = b"\n" if (start > 0 and not _ends_with_newline(path)) else b""
-            budget = MAX_BATCH_BYTES - len(prefix)
-            chunk_parts: list[str] = []
-            chunk_len = 0
-            while idx < len(lines):
-                entry = lines[idx] + "\n"
-                entry_len = len(entry.encode("utf-8"))
-                if chunk_parts and chunk_len + entry_len > budget:
-                    break
-                chunk_parts.append(entry)
-                chunk_len += entry_len
-                idx += 1
-            text = "".join(chunk_parts)
-            expected = prefix + text.encode("utf-8")
-            end = start + len(expected)
-            receipt = write_append_receipt(path, start, expected)
-            _append_bytes(path, text)
-            if path.is_file() and path.stat().st_size == end:
-                receipt.unlink(missing_ok=True)
-            else:
-                break
+        _append_bytes(path, "".join(line + "\n" for line in lines))
 
 
 def _full_file(data_root: Path, now: float) -> Path:
@@ -469,142 +270,32 @@ def _full_file(data_root: Path, now: float) -> Path:
     return d / f"full-{datetime.fromtimestamp(now).strftime('%Y%m%d-%H%M%S')}.jsonl"
 
 
-def _scan_disk_recovery_errors(data_root: Path) -> list[str]:
-    errors: list[str] = []
-    d = log_dir(data_root)
-    if not d.exists():
-        return errors
-    seen: set[Path] = set()
-    for receipt in sorted(d.glob(APPEND_RECEIPT_GLOB)):
-        target_name = append_receipt_target_name(receipt)
-        if target_name:
-            target = d / target_name
-            seen.add(target)
-            err = _inspect_path_recovery(target)
-            if err and err not in errors:
-                errors.append(err)
-    for p in sorted(list(d.glob("light-*.jsonl")) + list(d.glob("full-*.jsonl"))):
-        if p in seen:
-            continue
-        err = _inspect_path_recovery(p)
-        if err and err not in errors:
-            errors.append(err)
-    return errors
-
-
-def _inspect_recovery_error(data_root: Path) -> str:
-    errors: list[str] = []
-    rec_err = REC.error_for(data_root)
-    if rec_err:
-        errors.append(rec_err)
-    for err in _scan_disk_recovery_errors(data_root):
-        if err not in errors:
-            errors.append(err)
-    return " · ".join(errors)
-
-
 def accept(data_root: Path, batch: Any, now: float | None = None) -> dict[str, Any]:
     """Store a page's batch (validated first: a refused one writes nothing),
     the server's own minute with it, and answer the mode in force."""
     now = time.time() if now is None else now
     rows, events, page = validate(batch)
-    with _interprocess_lock(data_root), _lock:
-        refusals = _recover_all_receipts(data_root)
-        housekeep(data_root, now)
-        m = mode(data_root, now)
-        if m["mode"] == "off":
-            REC.take()
-            return {**m, "kept": 0}
-        errors: list[str] = []
-        for err in refusals.values():
-            if err not in errors:
-                errors.append(err)
-        light_path = _light_path(data_root, _day(now))
-        light_err = refusals.get(light_path) or _recover_inflight(light_path)
-        kept = 0
-        if light_err is not None:
-            if light_err not in errors:
-                errors.append(light_err)
-        else:
-            page_lines = [json.dumps(r, separators=(",", ":")) for r in rows]
-            light_span = sum(len(s.encode("utf-8")) + 1 for s in page_lines) + MAX_BATCH_BYTES
-            raw_recent_light = _read_recent_lines(light_path, light_span)
-            if page_lines:
-                row_pages = {str(r.get("page") or "") for r in rows}
-                recent_light = _recent_light_for_pages(raw_recent_light, row_pages)
-                page_lines = _uncommitted_batch_lines(recent_light, page_lines)
-            lines = list(page_lines)
-            server = REC.take(now)
-            if server:
-                lines.append(json.dumps(server, separators=(",", ":")))
-            _append(light_path, lines)
-            kept += len(rows)
-        if m["mode"] == "full":
-            page_evs = [[e[0], e[1], e[2] if len(e) > 2 else None, *(e[3:5])] for e in events]
-            if page_evs or REC.has_events():
-                page_full_lines = [
-                    json.dumps({"page": page, "e": e} if page else {"e": e}, separators=(",", ":"))
-                    for e in page_evs
-                ]
-                full_span = sum(len(s.encode("utf-8")) + 1 for s in page_full_lines) + MAX_BATCH_BYTES
-                d = log_dir(data_root)
-                prev_fulls = sorted(d.glob("full-*.jsonl")) if d.exists() else []
-                recent_segments: list[list[str]] = []
-                covered_bytes = 0
-                inspected: set[Path] = set()
-                for prev in reversed(prev_fulls):
-                    inspected.add(prev)
-                    prev_err = refusals.get(prev) or _recover_inflight(prev)
-                    if prev_err is not None:
-                        refusals[prev] = prev_err
-                        if prev_err not in errors:
-                            errors.append(prev_err)
-                        continue
-                    try:
-                        prev_bytes = prev.stat().st_size if prev.is_file() else 0
-                    except OSError:
-                        prev_bytes = 0
-                    recent_segments.append(_read_recent_lines(prev, full_span))
-                    covered_bytes += prev_bytes
-                    if covered_bytes >= full_span:
-                        break
-                raw_recent_full: list[str] = []
-                for seg_lines in reversed(recent_segments):
-                    raw_recent_full.extend(seg_lines)
-                full_path = _full_file(data_root, now)
-                full_refused = full_path in refusals
-                if not full_refused and full_path not in inspected:
-                    cur_err = _recover_inflight(full_path)
-                    if cur_err is not None:
-                        if cur_err not in errors:
-                            errors.append(cur_err)
-                        full_refused = True
-                    else:
-                        raw_recent_full.extend(_read_recent_lines(full_path, full_span))
-                if not full_refused:
-                    if page_full_lines:
-                        recent_full = _recent_full_for_page(raw_recent_full, page)
-                        page_full_lines = _uncommitted_batch_lines(recent_full, page_full_lines)
-                    server_evs = REC.drain_events()
-                    server_full_lines = [
-                        json.dumps({"src": "server", "e": e}, separators=(",", ":"))
-                        for e in server_evs
-                    ]
-                    _append(full_path, page_full_lines + server_full_lines)
-                    kept += len(page_evs) + len(server_evs)
-        else:
-            REC.drain_events()
-        for err in _scan_disk_recovery_errors(data_root):
-            if err not in errors:
-                errors.append(err)
-        err_text = " · ".join(errors)
-        REC.set_error(data_root, err_text)
-        if err_text:
-            _log.warning("terminal log recovery refused: %s", err_text)
-        out: dict[str, Any] = {**m, "kept": kept}
-        if err_text:
-            out["error"] = err_text
-        return out
+    housekeep(data_root, now)
+    m = mode(data_root, now)
+    if m["mode"] == "off":
+        REC.take()
+        return {**m, "kept": 0}
+    lines = [json.dumps(r, separators=(",", ":")) for r in rows]
+    server = REC.take(now)
+    if server:
+        lines.append(json.dumps(server, separators=(",", ":")))
+    _append(_light_path(data_root, _day(now)), lines)
+    kept = len(rows)
+    if m["mode"] == "full":
+        evs = [[e[0], e[1], e[2] if len(e) > 2 else None, *(e[3:5])] for e in events]
+        evs += REC.drain_events()
+        if evs:
+            _append(_full_file(data_root, now),
+                    [json.dumps({"page": page, "e": e} if page else {"e": e}, separators=(",", ":")) for e in evs])
+            kept += len(evs)
+    else:
+        REC.drain_events()
+    return {**m, "kept": kept}
 
 
 # --------------------------------------------------------- the server's own
@@ -617,24 +308,8 @@ class Recorder:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.mode = "light"
-        self.error = ""
-        self._errors_by_root: dict[Path, str] = {}
         self.events: deque[list[Any]] = deque(maxlen=20_000)
         self._reset(time.time())
-
-    def set_error(self, data_root: Path, msg: str) -> None:
-        key = Path(data_root).resolve()
-        with self.lock:
-            self.error = msg
-            if msg:
-                self._errors_by_root[key] = msg
-            else:
-                self._errors_by_root.pop(key, None)
-
-    def error_for(self, data_root: Path) -> str:
-        key = Path(data_root).resolve()
-        with self.lock:
-            return self._errors_by_root.get(key, "")
 
     def _reset(self, now: float) -> None:
         self.since = now
@@ -716,10 +391,6 @@ class Recorder:
         with self.lock:
             return {"since": self.since, "tmux": {k: list(v) for k, v in self.tmux.items()},
                     "writes": list(self.writes), "sends": list(self.sends), "events": len(self.events)}
-
-    def has_events(self) -> bool:
-        with self.lock:
-            return bool(self.events)
 
     def drain_events(self) -> list[list[Any]]:
         with self.lock:
@@ -900,8 +571,7 @@ def summary(data_root: Path, day: str = "", now: float | None = None) -> dict[st
         out_hours.append(hr)
     findings.sort(key=lambda f: -(f.get("t") or 0))
     files = _files(data_root)
-    recovery_err = _inspect_recovery_error(data_root)
-    out: dict[str, Any] = {
+    return {
         "day": day,
         **mode(data_root, now),
         "totals": {**totals, "p50": percentile(hist, 0.5), "p95": percentile(hist, 0.95), "max": round(top, 1),
@@ -918,9 +588,6 @@ def summary(data_root: Path, day: str = "", now: float | None = None) -> dict[st
                    "writes": writes, "sends": sends},
         "files": files,
     }
-    if recovery_err:
-        out["error"] = recovery_err
-    return out
 
 
 def _files(data_root: Path) -> dict[str, Any]:
@@ -972,8 +639,7 @@ def report(data_root: Path, now: float | None = None, tmux_version: str = "") ->
                 break
     today = _day(now)
     yesterday = _day(now - 86400)
-    recovery_err = _inspect_recovery_error(data_root)
-    out: dict[str, Any] = {
+    return {
         "made": datetime.fromtimestamp(now).isoformat(timespec="seconds"),
         "what": "Slightly Parallel terminal log: counts, sizes and times only — no typed, pasted or printed text.",
         "versions": {"slightly_parallel": __version__, "python": platform.python_version(), "tmux": tmux_version},
@@ -986,9 +652,6 @@ def report(data_root: Path, now: float | None = None, tmux_version: str = "") ->
         "full_last_hour": full,
         "server_now": REC.peek(),
     }
-    if recovery_err:
-        out["error"] = recovery_err
-    return out
 
 
 def days_kept(data_root: Path) -> list[str]:
