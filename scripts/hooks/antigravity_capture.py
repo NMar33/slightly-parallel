@@ -252,6 +252,9 @@ def _pre_turn_signals(
     commands = list(dict.fromkeys(" ".join(m.group(1).lower().split()) for m in _COMMAND_RE.finditer(said)))
     if "sudo" in commands and not shared.standalone_operator_tag(operator_prompt, "#sudo"):
         commands.remove("sudo")
+    memory_toggle = shared.memory_tag_command(operator_prompt) if operator_prompt else None
+    if memory_toggle is not None and not same_active_signal:
+        cap.apply_memory_tag(memory_toggle)
     task_cmd = any(c == "task" or c.startswith("now") for c in commands)
     where_sig = cap._task_where(said) if task_cmd else None
     waiting = msgs.claim_for_hook(root, agent, folder=cap.folder) if operator_prompt else []
@@ -265,6 +268,7 @@ def _pre_turn_signals(
         "task_where": where_sig,
         "messages": waiting,
         "memory_reminder": memory_rem or None,
+        "memory_toggle": memory_toggle,
     }
 
 

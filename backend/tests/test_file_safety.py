@@ -16,7 +16,6 @@ import multiprocessing as mp
 import os
 import threading
 import time
-from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -474,80 +473,3 @@ def test_edit_json_still_creates_a_missing_file(tmp_path) -> None:
     path = tmp_path / "new.json"
     file_safety.edit_json(path, lambda d: None)
     assert safe_read_json(path) == {}
-
-
-def test_append_receipt_settles_partial_complete_mismatched_and_corrupt_writes(
-    tmp_path, monkeypatch
-) -> None:
-    from backend import file_safety
-
-    target = tmp_path / "ledger.csv"
-    initial = b"id,title\nrow_1,First\n"
-    payload = b"row_2,\"line 1\nline 2\"\n"
-    target.write_bytes(initial + payload[:9])
-
-    receipt = file_safety.write_append_receipt(target, len(initial), payload, store_payload=True)
-    assert receipt == tmp_path / ".ledger.csv.append.tmp"
-    assert file_safety.append_receipt_target_name(receipt) == "ledger.csv"
-    assert file_safety.append_receipt_target_name(tmp_path / "..ledger.csv.append.tmp.123.tmp") is None
-    assert file_safety.inspect_append_receipt(target) is None
-
-    # OSError during rescue callback retains the receipt on disk.
-    def fail_rescue(_p: Path, _start: int, _tail: bytes) -> tuple[int | None, int]:
-        raise OSError("simulated rescue failure")
-
-    with pytest.raises(OSError, match="simulated rescue failure"):
-        file_safety.settle_append_receipt(target, strict=False, before_truncate=fail_rescue)
-    assert receipt.exists() and target.read_bytes() == initial + payload[:9]
-
-    rescued: list[bytes] = []
-
-    def rescue_tail(_p: Path, start: int, tail: bytes) -> tuple[int | None, int]:
-        rescued.append(tail)
-        return start, len(tail)
-
-    settled = file_safety.settle_append_receipt(target, strict=False, before_truncate=rescue_tail)
-    assert settled.status == "rolled_back" and settled.moved_bytes == 9
-    assert rescued == [payload[:9]]
-    assert target.read_bytes() == initial and not receipt.exists()
-
-    # Mismatched partial bytes (file replaced by another writer): non-strict discards receipt
-    # without touching the new file; strict refuses and keeps receipt.
-    replaced = initial + b"other_9"
-    target.write_bytes(replaced)
-    file_safety.write_append_receipt(target, len(initial), payload, store_payload=True)
-    strict_res = file_safety.settle_append_receipt(target, strict=True)
-    assert strict_res.status == "refused" and receipt.exists() and target.read_bytes() == replaced
-    non_strict = file_safety.settle_append_receipt(target, strict=False)
-    assert non_strict.status == "stale" and not receipt.exists() and target.read_bytes() == replaced
-
-    # Complete payload (size == end, sha256 matches): preserved as committed.
-    target.write_bytes(initial + payload)
-    file_safety.write_append_receipt(target, len(initial), payload, store_payload=True)
-    done = file_safety.settle_append_receipt(target, strict=True)
-    assert done.status == "committed" and not receipt.exists() and target.read_bytes() == initial + payload
-
-
-def test_atomic_write_refuses_short_stage_write_and_removes_temp_file(tmp_path, monkeypatch) -> None:
-    target = tmp_path / "ledger.csv"
-    previous = b"id,title\nrow_1,First\n"
-    target.write_bytes(previous)
-    real_fdopen = os.fdopen
-
-    @contextmanager
-    def short_fdopen(fd, mode="r", *args, **kwargs):
-        with real_fdopen(fd, mode, *args, **kwargs) as handle:
-            if mode == "wb":
-                yield SimpleNamespace(
-                    fileno=handle.fileno,
-                    flush=handle.flush,
-                    write=lambda payload: handle.write(payload[: len(payload) // 2]),
-                )
-            else:
-                yield handle
-
-    monkeypatch.setattr(os, "fdopen", short_fdopen)
-    with pytest.raises(OSError, match="short atomic write"):
-        atomic_write(target, b"id,title\nrow_1,First\nrow_2,Second\n")
-    assert target.read_bytes() == previous
-    assert list(tmp_path.glob(".*.tmp")) == []

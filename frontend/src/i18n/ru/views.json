@@ -1193,5 +1193,18 @@
   "No fragments yet": "Фрагментов пока нет",
   "Marked chat fragments will appear here grouped by topic.": "Размеченные фрагменты чата появятся здесь с группировкой по топикам.",
   "Chat view": "Вид чата",
-  "Topics / Fragments": "Топики / Фрагменты"
+  "Topics / Fragments": "Топики / Фрагменты",
+  "Chat memory": "Память чата",
+  "Memory: on": "Память: вкл",
+  "Memory: off": "Память: выкл",
+  "Memory: unavailable": "Память: недоступно",
+  "Chat memory status unavailable": "Состояние памяти чата недоступно",
+  "enabled in this chat": "включено в этом чате",
+  "disabled in this chat": "выключено в этом чате",
+  "as in project": "как в проекте",
+  "as in all projects": "как во всех проектах",
+  "As in project": "Как в проекте",
+  "As for all": "Как у всех",
+  "memory|On": "Вкл",
+  "memory|Off": "Выкл"
 }

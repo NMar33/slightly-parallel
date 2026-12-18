@@ -1974,6 +1974,10 @@ def _configure_root_switch(
                 migrate_legacy_board_lanes(new_store)
             except OSError as exc:
                 log.warning("board lane migration skipped on swap: %s", exc)
+            try:
+                gitmirror.migrate_legacy_choices(new_root)
+            except OSError as exc:
+                log.warning("git backup choices migration skipped on swap: %s", exc)
         cfg = app_settings.load(new_root)
         app.state.profile_requests = bool(cfg[request_profile.KEY])
         ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
@@ -2095,6 +2099,10 @@ def create_app(
             migrate_legacy_board_lanes(store)
         except OSError as exc:
             log.warning("board lane migration skipped: %s", exc)
+        try:
+            gitmirror.migrate_legacy_choices(root)
+        except OSError as exc:
+            log.warning("git backup choices migration skipped: %s", exc)
     # The moments #now, #done, #think and #easy became commands here, made now if
     # missing (nowlib.stamp_starts); never on the shipped fixtures.
     if root.resolve() != FIXTURES.resolve():

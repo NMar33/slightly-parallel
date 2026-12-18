@@ -8,6 +8,7 @@ import { LABEL } from '../../components/ui'
 import { agentLabel, toolOf } from '../../utils/agentLabel'
 import { fetchGroups, useAgentEdits } from './links'
 import { MembershipEditor } from './MembershipEditor'
+import { ChatMemoryModeControl } from '../chats/ChatMemoryPanel'
 
 import { t } from '../../i18n/scope/views'
 const NO_GROUPS: string[] = []
@@ -135,6 +136,7 @@ export function AgentEditDialog({
             {t('Both are labels. Grouped lanes sit together on the timeline under the group\'s name; the id stays the key everywhere.')}
           </p>
           <MembershipEditor agentId={agent.agent_id} />
+          <ChatMemoryModeControl agentId={agent.agent_id} project={code} />
           <div className="flex items-center gap-8 justify-end">
             <Button variant="ghost" size="sm" type="button" onClick={onClose}>{t('Cancel')}</Button>
             <Button

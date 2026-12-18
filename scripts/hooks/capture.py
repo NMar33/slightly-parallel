@@ -341,6 +341,8 @@ _COMMANDS: dict[str, tuple[str, str]] = {
     # The brief is the agent's: the notice of the briefs owed names the message (format_signals).
     "carry-brief": ("", "MCP tool carry_brief {message, text}: now, a short brief of this message with the "
                     "context needed to understand it; after a compaction the brief is given back instead of the message"),
+    "memory": ("", "chat memory is now ON for this chat"),
+    "memory-off": ("", "chat memory is now OFF for this chat"),
 }
 # Built from the table, so a command is added in one place. Longest first,
 # so `#important-task` is not read as `#important`; a space in a command
@@ -1885,10 +1887,20 @@ class TurnCapture:
         if chatmarkup is None:
             return False
         try:
-            return bool(chatmarkup.load_memory_settings(self.data_root).get("memory.enabled"))
+            st = chatmarkup.resolve_chat_memory_state(
+                self.data_root, project=self.project, agent_id=self.agent_name,
+            )
+            return bool(st.get("enabled"))
         except Exception as exc:  # noqa: BLE001 — capture must never break the tool
             self._lost("chat memory settings not read", exc)
             return False
+
+    def apply_memory_tag(self, enabled: bool) -> None:
+        """Persist operator ``#memory`` / ``#memory-off`` for this chat in ``settings.json["chats"][agent_id]["memory"]``."""
+        try:
+            shared.set_chat_feature_choice(self.data_root, self.agent_name, "memory", bool(enabled))
+        except Exception as exc:  # noqa: BLE001 — capture must never break the tool
+            self._lost("chat memory tag not saved", exc)
 
     def _turn_incoming_path(self) -> Path:
         dirname = getattr(chatmarkup, "MEMORY_DIRNAME", "memory") if chatmarkup is not None else "memory"
@@ -1955,7 +1967,16 @@ class TurnCapture:
         if chatmarkup is None or turn_number <= 1:
             return ""
         try:
-            return str(chatmarkup.check_pre_turn_reminder(self.folder, self.data_root, turn_number) or "")
+            return str(
+                chatmarkup.check_pre_turn_reminder(
+                    self.folder,
+                    self.data_root,
+                    turn_number,
+                    project=self.project,
+                    agent_id=self.agent_name,
+                )
+                or ""
+            )
         except Exception as exc:  # noqa: BLE001 — capture must never break the tool
             self._lost("chat memory reminder failed", exc)
             return ""
@@ -3595,6 +3616,46 @@ def _think_notice(name: str, ids: list[str], creates: bool, doing: bool = False,
             "with #think tk_…. Nothing to write. " + THINK_RULE)
 
 
+_raw_open_turn = TurnCapture.open_turn
+
+
+@functools.wraps(_raw_open_turn)
+def _open_turn_with_memory_tag(
+    self: TurnCapture,
+    user_text: str,
+    *,
+    quiet: bool = False,
+    deliver: bool = False,
+    **kwargs,
+) -> dict:
+    signals = _raw_open_turn(self, user_text, quiet=quiet, deliver=deliver, **kwargs)
+    if (
+        not quiet
+        and not signals.get("codex_duplicate")
+        and not signals.get("ping")
+        and not signals.get("mid_turn_wake")
+        and signals.get("message_stray") is None
+        and not self.is_helper()
+    ):
+        cmds = signals.get("commands") or ()
+        spooled_prompt = bool(signals.get("spooled")) and not msgs.MARKER_RE.match(user_text or "")
+        if "memory" in cmds or "memory-off" in cmds or spooled_prompt:
+            toggle = shared.memory_tag_command(user_text or "")
+            if toggle is not None:
+                signals["memory_toggle"] = toggle
+                self.apply_memory_tag(toggle)
+                if deliver and not toggle:
+                    signals["memory_reminder"] = None
+                elif deliver and toggle and not signals.get("spooled") and not signals.get("memory_reminder"):
+                    turn_no = int(signals.get("turn_number") or 0)
+                    if turn_no > 1:
+                        signals["memory_reminder"] = self.memory_reminder(turn_no) or None
+    return signals
+
+
+TurnCapture.open_turn = _open_turn_with_memory_tag  # type: ignore[method-assign]
+
+
 def format_signals(signals: dict, tool: str = "claude-code") -> str:
     """Human-readable context notice; empty when nothing is due. ``tool``:
     the one the notice is for, so a helper is offered the way it starts one."""
@@ -3655,6 +3716,16 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
                 "Then stop and wait for the answer. Do not call standup_material and do not start a helper "
                 f"before it. Then: the skill {skill} holds the steps (from its step 2), on the model the user named."
             )
+            continue
+        if name in ("memory", "memory-off"):
+            toggle_val = signals.get("memory_toggle")
+            if toggle_val is None:
+                toggle_val = name == "memory"
+            if (name == "memory") == bool(toggle_val):
+                if chatmarkup is not None and hasattr(chatmarkup, "memory_tag_notice"):
+                    notes.append(chatmarkup.memory_tag_notice(bool(toggle_val)))
+                else:
+                    notes.append(f"[slightly-parallel] #{name} — {start}.")
             continue
         if name == "due":
             notes.append(

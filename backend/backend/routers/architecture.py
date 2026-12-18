@@ -28,8 +28,8 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, Response
 
-from .. import csvio, writekeys
-from ..csvio import append_rows_raw, lock_path, read_rows, read_rows_for_write
+from .. import writekeys
+from ..csvio import append_checked, lock_path, read_rows, read_rows_for_write
 from ..file_safety import acquire_flock
 from ..db import ViewStore
 from ..entitylib import entry_fingerprint, project_canonical, project_code, project_problem
@@ -385,8 +385,14 @@ def architecture_form(
     # ledger's lock: two forms at once that say one change two ways cannot
     # both pass the look (critic-b, round 2).
     with acquire_flock(lock_path(csv_path), mode="a"):
-        csvio._set_torn_tail_aside(csv_path)
-        read_rows_for_write(csv_path)
+        # A change already written under its id (project, scan, op, type,
+        # name) that this form says otherwise is refused, the whole form with
+        # it: it was skipped, and the writer took it for written (tk_103fef81).
+        # A change's fields are the form's schema and are compared as sent,
+        # an empty one included: «note: ""» over a note is a difference. The
+        # generic lenses compare only what the client gave a value
+        # (entitylib.repost_differs): the MCP and the pages leave keys out or
+        # send them empty without meaning to change them.
         stored = {r.get("id"): r for r in read_rows(csv_path)}
         why = Reasons()
         for row in rows:
@@ -406,21 +412,17 @@ def architecture_form(
             check_id = writekeys.reserve(store.data_root, "architecture", request_key, payload, candidate,
                                          detail=check_fields)
             receipt["id"] = check_id
-        seen_ids: set[str] = {k for k in stored if k}
-        batch_rows: list[list[str]] = []
         for row in rows + [receipt]:
-            rid = str(row["id"])
-            if rid in seen_ids:
+            rid = row["id"]
+            kept = append_checked(
+                csv_path, _ENT.columns, row,
+                lambda rs, rid=rid: "kept" if any(r.get("id") == rid for r in rs) else None,
+                held=True,
+            )
+            if kept:
                 skipped += 1
                 continue
-            seen_ids.add(rid)
-            batch_rows.append([str(row.get(col) or "") for col in _ENT.columns])
             posted += 1
-        if batch_rows:
-            append_rows_raw(
-                csv_path, _ENT.columns, batch_rows,
-                unique_by="id", replace_receipt=False, held=True,
-            )
 
     if posted or request_key:
         store.rebuild()
