@@ -187,7 +187,7 @@ class DebouncedHandler(FileSystemEventHandler):
         at the top of the data root; a project that happens to be called
         timer or monitor is not one of them. With no root to measure from,
         any part counts."""
-        if root is not None and (chatstore.is_chat_memory_parts(parts) or chatstore.is_chat_spool_parts(parts)):
+        if root is not None and chatstore.is_chat_memory_parts(parts):
             return True
         if root is None:
             return bool(cls.IGNORED_DIRS.intersection(parts))

@@ -515,8 +515,6 @@ def _final_message_export(app):
         app.state.message_storage_stopped = True
         root = app.state.store.data_root
         if msgledger.ledger_path(root).exists():
-            from . import msgdeliver
-            msgdeliver.drain_capture_spools(root)
             msgledger.reconcile(root)
             msgarchive.export_completed(root)
 
@@ -1706,8 +1704,6 @@ async def _running_app(
         app.state.root_lock = held
     try:
         if data_root.resolve() != FIXTURES.resolve():
-            from . import msgdeliver
-            msgdeliver.drain_capture_spools(data_root)
             msgledger.messagedb.initialize(data_root)
             msgledger.reconcile(data_root)
             app.state.message_wal.point_at(data_root)
@@ -1957,8 +1953,6 @@ def _configure_root_switch(
         try:
             backup_engine.resume_pending_restore(new_root)
             if new_root.resolve() != FIXTURES.resolve():
-                from . import msgdeliver
-                msgdeliver.drain_capture_spools(new_root)
                 msgledger.messagedb.initialize(new_root)
                 msgledger.reconcile(new_root)
         except BaseException:
