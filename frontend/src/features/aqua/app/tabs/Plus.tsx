@@ -1,16 +1,16 @@
 /**
- * The "+" after the last tab (tk_c50ff865 in tk_a9306fb1): button a «split»
+ * The "+" after the last tab: button a «split»
  * and menu a «list» from the round 3 lab (`design/round3/lab/Plus.tsx`).
  *
  * "+" and "⌄" side by side, flat, one hairline between them, as in Windows
  * Terminal. A plain click on "+" opens a plain terminal at once: the
- * operator's shell in the project's folder, as any terminal does
- * (tk_e7649e7c). Ctrl+click on "+", a click on "⌄" or alt+N opens the
+ * operator's shell in the project's folder, as any terminal does.
+ * Ctrl+click on "+", a click on "⌄" or alt+N opens the
  * list: a new chat (a tab that offers each agent this computer has), a dev
  * server, a branch of the current chat, resume (a tab listing every chat of
- * the project), a chat from a board task (tk_9eaeace2), and «Close
+ * the project), a chat from a board task, and «Close
  * unneeded…» (a tab listing the window's terminals, the most unneeded
- * first, to close several at once: tk_62ac0568). Rows carry a line
+ * first, to close several at once). Rows carry a line
  * of hint and a key; keys 1–9 pick, Esc closes; sub-choices open in place.
  * The left sidebar draws the same split as «New terminal ⌄» (look "side").
  */

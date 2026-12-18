@@ -1,5 +1,5 @@
 /**
- * The link under a right click in the terminal (tk_b3edbd84, the operator:
+ * The link under a right click in the terminal (the operator:
  * «при щелчке правой клавишей мыши по ссылке нет варианта скопировать»):
  * a web address (what xterm's web-links addon underlines), a printed path
  * that Ctrl+click opens in the editor, or a record of Slightly Parallel the

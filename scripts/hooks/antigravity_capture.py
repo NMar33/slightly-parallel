@@ -281,7 +281,7 @@ def _pre_turn_signals(
     if waiting:
         cap.note_turn_incoming(turn_number, [str(m.get("id") or "") for m in waiting])
     memory_rem = cap.memory_reminder(turn_number) if (operator_prompt and not same_active_signal) else ""
-    return {
+    out = {
         "turn_number": turn_number,
         "identity": ident,
         "commands": commands,
@@ -290,6 +290,9 @@ def _pre_turn_signals(
         "memory_reminder": memory_rem or None,
         "memory_toggle": memory_toggle,
     }
+    if "carry-brief" in commands:
+        cap.apply_carry_brief_gate(out)
+    return out
 
 
 def _helper_signal(event: dict, conversation: str) -> tuple[str, str, str]:

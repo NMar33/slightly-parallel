@@ -1,5 +1,5 @@
 /**
- * The tab's six dots «f1 · ритм» (tk_d2e11125; what they show: ./rhythm.ts),
+ * The tab's six dots «f1 · ритм» (what they show: ./rhythm.ts),
  * their tooltip, and the «Состояние вкладки» setting (rhythm, the dotted
  * strip, off) in the strip's popover and in Settings › Terminal.
  */

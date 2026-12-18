@@ -85,7 +85,7 @@ const ROWS = [
 ]
 const SCREENS = { typed: 'nick@box:~$ rm -rf build', bare: 'nick@box:~$ ', other: '$' }
 
-describe('the «Close unneeded» page (tk_62ac0568)', () => {
+describe('the «Close unneeded» page', () => {
   it('lists this workspace\'s terminals, the most unneeded first, with what each is and why; ticks only the empty and the ended ones', async () => {
     mount(ROWS, fake(ROWS, SCREENS))
     await waitFor(() => expect(order()).toEqual(['bare', 'gone', 'nap', 'typed', 'vim', 'chat']))

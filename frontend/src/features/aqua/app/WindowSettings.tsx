@@ -13,7 +13,7 @@ import { MAX_ZONES, ZoneEditor } from './Clock'
 const SCALES = [1, 1.5, 2] as const
 type Scale = typeof SCALES[number]
 export type TimerSource = 'operator' | 'agents' | 'off'
-/** What the session-timer place shows (tk_79327ab4): the health counter, the countdown, the alarm, the pomodoro. */
+/** What the session-timer place shows: the health counter, the countdown, the alarm, the pomodoro. */
 export const SESSION_TIMER_MODES = ['auto', 'timer', 'alarm', 'pomo', 'sport'] as const
 export type SessionTimerMode = typeof SESSION_TIMER_MODES[number]
 
@@ -194,7 +194,7 @@ function TimerSettings({ prefs, update }: ReturnType<typeof useWindowPreferences
   )
 }
 
-/** What the session-timer place shows, and whether its calls sound (tk_79327ab4). */
+/** What the session-timer place shows, and whether its calls sound. */
 function SessionTimerSettings({ prefs, update }: ReturnType<typeof useWindowPreferences>) {
   const modes = [['auto', t('Auto')], ['timer', t('Timer')], ['alarm', t('Alarm')], ['pomo', t('Pomodoro')], ['sport', t('Sport')]] as const
   return (

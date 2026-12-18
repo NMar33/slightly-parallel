@@ -16,11 +16,11 @@ const way = (id: string, more: Partial<Topic['ways'][number]> = {}) => ({
 const FILMS: Topic = {
   id: 'ep_films', project: 'lantern-studio', name: 'The films and the lantern festival', title: 'с темой «видео к фестивалю»', state: 'active',
   no_project: false, home: '', what: 'The Lantern Studio films and the release of v1.2.0.', has_record: true, versions: 2,
-  created: '2026-10-16T19:13:00', agent_id: 'cc-c6939458',
+  created: '2026-10-16T19:13:00', agent_id: 'cc-e0001002',
   ways: [way('ew_1'), way('ew_2', { name: 'The repository', kind: 'site', url: 'https://github.com/x/y', command: '', folder: '', port: null })],
-  stops: [{ id: 'es_1', at: '2026-11-05T18:52:00', author: 'cc-9da6becb', text: 'Preview verified, programme submitted.', task_id: '', turn: 12 }],
+  stops: [{ id: 'es_1', at: '2026-11-05T18:52:00', author: 'cc-e0001003', text: 'Preview verified, programme submitted.', task_id: '', turn: 12 }],
   stops_n: 1,
-  shots: [{ id: 'eh_1', way_id: 'ew_1', caption: 'The console', at: '2026-11-05T18:45:00', author: 'cc-9da6becb', agent_id: 'cc-9da6becb', width: 2, height: 3, src: '/api/entrypoints/shots/eh_1/file' }],
+  shots: [{ id: 'eh_1', way_id: 'ew_1', caption: 'The console', at: '2026-11-05T18:45:00', author: 'cc-e0001003', agent_id: 'cc-e0001003', width: 2, height: 3, src: '/api/entrypoints/shots/eh_1/file' }],
   open_tasks: 1, chats: 2, last_at: '2026-11-05T18:52:00',
 }
 const THIN: Topic = {
@@ -34,18 +34,18 @@ const CONTEXT: Context = {
   id: 'ep_films',
   stops: [...STOPS].reverse(),
   chats: [
-    { id: 'cc-c6939458', name: 'films', tool: 'claude-code', session_ref: 'aaaa-1111', cwd: '/w/lantern-studio', first: '2026-10-16T19:13:00', last: '2026-10-16T19:13:00',
+    { id: 'cc-e0001002', name: 'films', tool: 'claude-code', session_ref: 'aaaa-1111', cwd: '/w/lantern-studio', first: '2026-10-16T19:13:00', last: '2026-10-16T19:13:00',
       messages: 1, turns: [3], origin: true, did: 'made this entry point', tail: [], commits: 0, live: false, from: null, waiting: false, waiting_text: '', waiting_at: '' },
-    { id: 'cc-9da6becb', name: 'wt-seo-guy', tool: 'claude-code', session_ref: 'bbbb-2222', cwd: '/w/site', first: '2026-11-05T18:00:00', last: '2026-11-05T18:52:00',
-      messages: 4, turns: [9, 10, 11, 12], origin: false, did: 'Preview verified, programme submitted.', commits: 2, live: true, from: { id: 'cc-c6939458', how: 'handoff' },
+    { id: 'cc-e0001003', name: 'site-editor', tool: 'claude-code', session_ref: 'bbbb-2222', cwd: '/w/site', first: '2026-11-05T18:00:00', last: '2026-11-05T18:52:00',
+      messages: 4, turns: [9, 10, 11, 12], origin: false, did: 'Preview verified, programme submitted.', commits: 2, live: true, from: { id: 'cc-e0001002', how: 'handoff' },
       tail: [{ who: 'you', at: '2026-11-05T18:50:00', text: 'deploy it', turn: 12, unanswered: true }], waiting: true, waiting_text: 'deploy it', waiting_at: '2026-11-05T18:50:00' },
   ],
   open: [{ id: 'tk_1', title: 'Upload the install film', status: 'todo' }],
-  done: [{ id: 'tk_2', title: 'Voice the film', done: '2026-11-01T10:00:00', chat: 'cc-9da6becb', report: 'Voiced, 27 lines.' }],
-  decisions: [{ id: 'dc_1', at: '2026-11-01T09:00:00', weight: 'major', title: 'Films stay Unlisted until the release', chat: 'cc-9da6becb' }],
-  commits: [{ sha: 'abc1234', at: '2026-11-01T09:30:00', subject: 'voice', chat: 'cc-9da6becb', files: 2, add: 10, del: 3, tasks: ['tk_2'] }],
+  done: [{ id: 'tk_2', title: 'Voice the film', done: '2026-11-01T10:00:00', chat: 'cc-e0001003', report: 'Voiced, 27 lines.' }],
+  decisions: [{ id: 'dc_1', at: '2026-11-01T09:00:00', weight: 'major', title: 'Films stay Unlisted until the release', chat: 'cc-e0001003' }],
+  commits: [{ sha: 'abc1234', at: '2026-11-01T09:30:00', subject: 'voice', chat: 'cc-e0001003', files: 2, add: 10, del: 3, tasks: ['tk_2'] }],
   commits_n: 1, files: [{ path: 'brand/voice.md', add: 10, del: 3 }], files_n: 1, made: [],
-  spend: { tokens: 1200000, dollars: 3.5, by_chat: { 'cc-9da6becb': { tokens: 1200000, dollars: 3.5, turns: 4 } } },
+  spend: { tokens: 1200000, dollars: 3.5, by_chat: { 'cc-e0001003': { tokens: 1200000, dollars: 3.5, turns: 4 } } },
   tasks_n: 2, tasks_truncated: false, briefing: '# The films and the lantern festival\n\nStart in: `cd "/w/lantern-studio"`\n\n## Ways in\n- Text console: http://localhost:8120\n',
 }
 const EMPTY_CX: Context = { ...CONTEXT, id: 'ep_thin', chats: [], open: [], done: [], decisions: [], commits: [], commits_n: 0, files: [], files_n: 0, spend: null, tasks_n: 0, briefing: '# Уточнить пример\n' }
@@ -54,13 +54,13 @@ let posts: Array<{ url: string; body: unknown }> = []
 
 // Two chats wrote the record: the one that kept it, then one where the operator typed the name again.
 const VERSIONS = [
-  { n: 1, at: '2610-16 19:20', how: 'interpreted', note: '', text: '## What\nThe films.\n\n## State\nVoiced.', by: 'cc-c6939458' },
-  { n: 2, at: '2611-05 18:40', how: 'interpreted', note: '', text: '## What\nThe films.\n\n## State\nUploaded.', by: 'cc-9da6becb' },
+  { n: 1, at: '2610-16 19:20', how: 'interpreted', note: '', text: '## What\nThe films.\n\n## State\nVoiced.', by: 'cc-e0001002' },
+  { n: 2, at: '2611-05 18:40', how: 'interpreted', note: '', text: '## What\nThe films.\n\n## State\nUploaded.', by: 'cc-e0001003' },
 ]
 // The topic was named from the first chat's answer, then renamed from the second's.
 const RENAMES = [
-  { at: '2026-10-16T19:21:00', old: '', new: 'The films', agent_id: 'cc-c6939458', command_id: 'ep_1' },
-  { at: '2026-11-05T18:41:00', old: 'The films', new: 'The films and the lantern festival', agent_id: 'cc-9da6becb', command_id: 'ep_2' },
+  { at: '2026-10-16T19:21:00', old: '', new: 'The films', agent_id: 'cc-e0001002', command_id: 'ep_1' },
+  { at: '2026-11-05T18:41:00', old: 'The films', new: 'The films and the lantern festival', agent_id: 'cc-e0001003', command_id: 'ep_2' },
 ]
 
 function serve(desk: Desk) {
@@ -257,7 +257,7 @@ describe('Entry points, the desk on the real routes', () => {
     mount()
     const chats = within(await screen.findByTestId('ep-card-chats'))
     fireEvent.click(await chats.findByText('deploy it', { selector: 'button span' }))
-    expect(chats.getByRole('button', { name: /wt-seo-guy/, expanded: true })).toBeTruthy()
+    expect(chats.getByRole('button', { name: /site-editor/, expanded: true })).toBeTruthy()
   })
 
   it('the record shows each version with the chat that wrote it', async () => {
@@ -265,13 +265,13 @@ describe('Entry points, the desk on the real routes', () => {
     mount()
     const card = await screen.findByTestId('ep-card')
     fireEvent.click(within(card).getByRole('radio', { name: 'Record' }))
-    expect(await within(card).findByText('written by cc-9da6becb')).toBeTruthy()
-    expect(within(card).getByRole('option', { name: 'version 1 · 2610-16 19:20 · cc-c6939458' })).toBeTruthy()
+    expect(await within(card).findByText('written by cc-e0001003')).toBeTruthy()
+    expect(within(card).getByRole('option', { name: 'version 1 · 2610-16 19:20 · cc-e0001002' })).toBeTruthy()
     fireEvent.change(within(card).getByLabelText('Version'), { target: { value: '1' } })
-    expect(await within(card).findByText('written by cc-c6939458')).toBeTruthy()
+    expect(await within(card).findByText('written by cc-e0001002')).toBeTruthy()
     // Each change of the name, with when and the chat whose answer gave it.
-    expect(within(card).getByText('Named «The films» · 2026-10-16 19:21 · cc-c6939458')).toBeTruthy()
-    expect(within(card).getByText('Renamed «The films» → «The films and the lantern festival» · 2026-11-05 18:41 · cc-9da6becb')).toBeTruthy()
+    expect(within(card).getByText('Named «The films» · 2026-10-16 19:21 · cc-e0001002')).toBeTruthy()
+    expect(within(card).getByText('Renamed «The films» → «The films and the lantern festival» · 2026-11-05 18:41 · cc-e0001003')).toBeTruthy()
   })
 
   it('the briefing as text is the server\'s text', async () => {

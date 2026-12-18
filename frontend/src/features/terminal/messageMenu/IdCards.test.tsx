@@ -10,7 +10,7 @@ import { resetKept } from './data'
 import { MessageLayer, type LayerSlot } from './MessageMenu'
 
 /*
- * The record cards over the terminal (tk_b3edbd84): a row of the terminal
+ * The record cards over the terminal: a row of the terminal
  * names a record, its link opens the card, the card reads the record by
  * its page's route and acts by the operator's.
  */
@@ -31,36 +31,36 @@ function answer(body: unknown, status = 200) {
 }
 
 const DECISION = {
-  metadata: { id: 'dc_0badc0de', decision_text: 'x', weight: 'major', created_date: '2611-18', created_time: '10:42:00', project: 'harbor', agent_id: 'cc-676175ea' },
+  metadata: { id: 'dc_0badc0de', decision_text: 'x', weight: 'major', created_date: '2611-18', created_time: '10:42:00', project: 'harbor', agent_id: 'cc-e0001005' },
   text: { decision: 'Hashes are checked before they underline', why: 'A hex word is not a commit.', alternatives: ['Underline every hex run — rejected: false links'] },
 }
 const CARD = { id: 'pu_1a2b3c4d', project: 'harbor', at: '2026-11-18T10:00:00', message: '', text: 'Records open in place in the terminal', context: 'Why it matters: fewer windows',
   tasks: [{ id: 'tk_1' }], notes: [], cores: [], commits: [{ sha: 'a' }], images: [{ url: 'x' }], links: [], files: [], placements: [] }
 const CORE = { id: 'cr_00ff00aa', project: 'harbor', name: 'Terminal window', type: 'interface', reason: 'Where the operator works', status: 'view',
   notes: [{ id: 'cn_1', at: '2026-11-17T10:00:00', author: 'operator', text: 'Menus came first', comment: '' }],
-  tasks: [{ id: 'tk_a9306fb1', title: 'Message menu', status: 'done', archived_at: '' }] }
+  tasks: [{ id: 'tk_e0001008', title: 'Message menu', status: 'done', archived_at: '' }] }
 const SKILL = { metadata: { id: 'sk_abcdef01', name: 'write-a-note', description: 'Write a note for the operator', status: 'active' },
   skill: { current: { n: 2, skill_md: '---\nname: write-a-note\ndescription: Write a note for the operator\n---\n# Steps\n\nWrite **the note** first.' }, installs: [{ project: 'other', status: 'fresh' }] } }
-const AGENT = { agent: { agent_id: 'cc-676175ea', agent_name: 'messages', tool: 'claude-code', session_ref: 'abc-123', project: 'harbor', last_active: '2026-11-18T10:00:00', message_count: 12 } }
+const AGENT = { agent: { agent_id: 'cc-e0001005', agent_name: 'messages', tool: 'claude-code', session_ref: 'abc-123', project: 'harbor', last_active: '2026-11-18T10:00:00', message_count: 12 } }
 const TOPIC = { id: 'ep_12345678', project: 'harbor', name: 'Sandbox', title: 'How do I run the sandbox?', what: 'The sandbox server.', state: 'active',
   stops: [{ id: 's1', at: '2026-11-18T09:00:00', author: 'cc-1', text: 'Started it on 8133', task_id: '', turn: 1 }],
   shots: [{ id: 'sh1', src: '/api/entrypoints/shots/sh1/file', caption: 'Home' }], open_tasks: 1 }
 const COMMIT = { sha: SHA, short: SHA.slice(0, 7), project: 'harbor', subject: 'Records open in place', author: 'nick', at: '2026-11-18T10:00:00',
-  files: [{ path: 'frontend/a.ts', add: 10, del: 2 }], files_n: 1, add: 10, del: 2, tasks: ['tk_b3edbd84'], agent: 'cc-676175ea' }
+  files: [{ path: 'frontend/a.ts', add: 10, del: 2 }], files_n: 1, add: 10, del: 2, tasks: ['tk_e0001004'], agent: 'cc-e0001005' }
 
 /* A message as GET /api/messages/{id} gives it (every field of the ledger row), one per state. */
 const MSG = {
-  project: 'harbor', from_agent: 'cc-676175ea', to_agent: 'codex-9f3e21b0', text: '', sent_at: '2026-11-18T10:00:00', reply_to: '',
+  project: 'harbor', from_agent: 'cc-e0001005', to_agent: 'codex-9f3e21b0', text: '', sent_at: '2026-11-18T10:00:00', reply_to: '',
   delivered_at: '', delivered_via: '', landed_at: '', landed_turn: '', read_at: '', strayed: '', codex_thread: '', codex_checked: '',
   terminal_sid: '', terminal_state: '', wait_reason: '', wait_reported_at: '', wait_reminded_at: '',
 }
 const READ = { ...MSG, id: 'msg_aaaa1111', text: 'A message the agent has read', delivered_at: '2026-11-18T10:01:00', delivered_via: 'terminal',
   landed_at: '2026-11-18T10:01:00', landed_turn: '4', read_at: '2026-11-18T10:05:00' }
-const READ_REPLY = { ...MSG, id: 'msg_aaaa2222', from_agent: 'codex-9f3e21b0', to_agent: 'cc-676175ea', text: 'Its reply', reply_to: 'msg_aaaa1111' }
+const READ_REPLY = { ...MSG, id: 'msg_aaaa2222', from_agent: 'codex-9f3e21b0', to_agent: 'cc-e0001005', text: 'Its reply', reply_to: 'msg_aaaa1111' }
 const QUEUED = { ...MSG, id: 'msg_bbbb1111', text: 'A message still waiting for its turn', wait_reason: 'busy', wait_reported_at: '2026-11-18T10:02:00' }
 const LONE = { ...MSG, id: 'msg_cccc1111', text: 'A message nobody answered', delivered_at: '2026-11-18T10:01:00', delivered_via: 'terminal' }
 /* A program's answer (backend/programs.py): its sender is labelled as a program. */
-const FROM_PROGRAM = { ...MSG, id: 'msg_dddd1111', from_agent: 'prog-test-hub', to_agent: 'cc-676175ea', text: 'Suite queued as job 4',
+const FROM_PROGRAM = { ...MSG, id: 'msg_dddd1111', from_agent: 'prog-test-hub', to_agent: 'cc-e0001005', text: 'Suite queued as job 4',
   reply_to: 'msg_aaaa1111', delivered_at: '2026-11-18T10:01:00', delivered_via: 'terminal' }
 const MESSAGES: Record<string, { message: typeof MSG & { id: string }; thread: Array<typeof MSG & { id: string }> }> = {
   '/api/messages/msg_aaaa1111': { message: READ, thread: [READ, READ_REPLY] },
@@ -95,21 +95,21 @@ beforeEach(() => {
     if (path === '/api/problems/pb_deadbeef') return answer({ metadata: { id: 'pb_deadbeef', l1: 'Prompt lost', status: 'open' }, l2: 'The problem body' })
     if (path === '/api/visions/vs_0123abcd') return answer({ metadata: { id: 'vs_0123abcd', l1: 'A shared terminal', archived_at: visionArchived }, l2: 'The vision body' })
     if (path === '/api/messages/msg_12345678') {
-      const message = { id: 'msg_12345678', from_agent: 'cc-676175ea', to_agent: 'codex-9f3e21b0', text: 'The actual message body', delivered_via: 'terminal', read_at: '' }
+      const message = { id: 'msg_12345678', from_agent: 'cc-e0001005', to_agent: 'codex-9f3e21b0', text: 'The actual message body', delivered_via: 'terminal', read_at: '' }
       return answer({ message, thread: [message, { ...message, id: 'msg_abcdef01', text: 'The reply' }] })
     }
     if (path === '/api/publishing/cards/pu_1a2b3c4d') return answer(CARD)
     if (path === '/api/cores/cr_00ff00aa') return answer(CORE)
     if (path === '/api/skills/sk_abcdef01') return answer(SKILL)
-    if (path === '/api/agent/cc-676175ea') return answer(AGENT)
-    if (path.startsWith('/api/tasks/mentions/by-agent')) return answer({ agents: { 'cc-676175ea': [{ task_id: 'tk_b3edbd84', title: 'Clickable ids', at: '2026-11-18T10:00' }] } })
+    if (path === '/api/agent/cc-e0001005') return answer(AGENT)
+    if (path.startsWith('/api/tasks/mentions/by-agent')) return answer({ agents: { 'cc-e0001005': [{ task_id: 'tk_e0001004', title: 'Clickable ids', at: '2026-11-18T10:00' }] } })
     if (path === '/api/terminal/sessions') return answer({ sessions: terminals })
     if (path === '/api/terminal/tabs') return answer({ tabs: {} })
     if (path === '/api/terminal/state') return answer({ enabled: true })
-    if (path === '/api/terminal/branch/cc-676175ea') return answer({ command: 'cd /w && claude -r abc-123 --fork-session', project: 'harbor', cwd: '/w', name: 'messages' })
+    if (path === '/api/terminal/branch/cc-e0001005') return answer({ command: 'cd /w && claude -r abc-123 --fork-session', project: 'harbor', cwd: '/w', name: 'messages' })
     if (path.startsWith('/api/entrypoints/desk')) return answer({ topics: [TOPIC], projects: ['harbor'] })
     if (path.startsWith('/api/git/commit?repo=harbor&sha=47feacd0')) return answer(path.includes('diff=1') ? { ...COMMIT, diff: 'diff --git a/frontend/a.ts b/frontend/a.ts\n+added line\n-removed line', diff_cut: false } : COMMIT)
-    if (path.startsWith('/api/tasks/tk_')) return answer({ metadata: { id: 'tk_b3edbd84', title: 'Clickable ids', status: 'doing', project: 'harbor' } })
+    if (path.startsWith('/api/tasks/tk_')) return answer({ metadata: { id: 'tk_e0001004', title: 'Clickable ids', status: 'doing', project: 'harbor' } })
     return answer({ detail: 'Not Found' }, 404)
   }))
 })
@@ -200,9 +200,9 @@ describe('the record cards', () => {
 
   it('shows the message, sender and status, and opens its replies in the card', async () => {
     const r = rig()
-    const card = await open(r, '[SP · from cc-676175ea · msg_12345678] Read messages', 'msg_12345678')
+    const card = await open(r, '[SP · from cc-e0001005 · msg_12345678] Read messages', 'msg_12345678')
     await within(card).findByText('The actual message body')
-    expect(within(card).getByText('cc-676175ea')).toBeTruthy()
+    expect(within(card).getByText('cc-e0001005')).toBeTruthy()
     expect(within(card).getByText('Delivered')).toBeTruthy()
     fireEvent.click(button(card, 'Open thread'))
     expect(await within(card).findByText('The reply')).toBeTruthy()
@@ -272,7 +272,7 @@ describe('the record cards', () => {
     const card = await open(r, 'ядро cr_00ff00aa', 'cr_00ff00aa')
     await within(card).findByText('Terminal window')
     expect(within(card).getByText('Menus came first')).toBeTruthy()
-    expect(within(card).getByRole('button', { name: 'tk_a9306fb1' })).toBeTruthy()
+    expect(within(card).getByRole('button', { name: 'tk_e0001008' })).toBeTruthy()
     fireEvent.click(button(card, 'Add a note'))
     fireEvent.change(within(card).getByRole('textbox', { name: 'The note' }), { target: { value: 'Ids open cards now' } })
     fireEvent.click(button(card, 'Save'))
@@ -286,8 +286,8 @@ describe('the record cards', () => {
   it('a task id inside a card opens that task\'s menu', async () => {
     const r = rig()
     const card = await open(r, 'ядро cr_00ff00aa', 'cr_00ff00aa')
-    fireEvent.click(await within(card).findByRole('button', { name: 'tk_a9306fb1' }))
-    await waitFor(() => expect(screen.getByRole('dialog')).toHaveAccessibleName('Task tk_a9306fb1'))
+    fireEvent.click(await within(card).findByRole('button', { name: 'tk_e0001008' }))
+    await waitFor(() => expect(screen.getByRole('dialog')).toHaveAccessibleName('Task tk_e0001008'))
   })
 
   it('a skill: SKILL.md rendered; installs into the terminal\'s project by the Skills page\'s route', async () => {
@@ -315,29 +315,29 @@ describe('the record cards', () => {
 
   it('a chat with no terminal open: its tasks; Resume opens it as the left sidebar does', async () => {
     const r = rig()
-    const card = await open(r, 'чат cc-676175ea ждёт', 'cc-676175ea')
+    const card = await open(r, 'чат cc-e0001005 ждёт', 'cc-e0001005')
     await within(card).findByText('messages')
     expect(within(card).getByText('No terminal of this chat is open.')).toBeTruthy()
-    await within(card).findByRole('button', { name: 'tk_b3edbd84' })
+    await within(card).findByRole('button', { name: 'tk_e0001004' })
     expect(within(card).queryByRole('button', { name: 'Go to its tab' })).toBeNull()
     fireEvent.click(button(card, 'Resume'))
-    await waitFor(() => expect(posts).toContainEqual(['/api/terminal/sessions', { kind: 'resume', agent: 'cc-676175ea', role: 'chat', actor: 'operator' }]))
+    await waitFor(() => expect(posts).toContainEqual(['/api/terminal/sessions', { kind: 'resume', agent: 'cc-e0001005', role: 'chat', actor: 'operator' }]))
     await waitFor(() => expect(r.went).toEqual(['t-new']))
   })
 
   it('a chat with its terminal open: its state, «Go to its tab»; a branch opens in a window of its own', async () => {
-    terminals = [{ id: 't-7', agent_id: 'cc-676175ea', state: 'waiting', kind: 'resume', label: 'messages', project: 'harbor' }]
+    terminals = [{ id: 't-7', agent_id: 'cc-e0001005', state: 'waiting', kind: 'resume', label: 'messages', project: 'harbor' }]
     const r = rig()
-    const card = await open(r, 'чат cc-676175ea ждёт', 'cc-676175ea')
+    const card = await open(r, 'чат cc-e0001005 ждёт', 'cc-e0001005')
     await within(card).findByText('your turn')
     expect(within(card).queryByRole('button', { name: 'Resume' })).toBeNull()
     fireEvent.click(button(card, 'Go to its tab'))
     expect(r.went).toEqual(['t-7'])
-    const again = await open(r, 'чат cc-676175ea ждёт', 'cc-676175ea')
+    const again = await open(r, 'чат cc-e0001005 ждёт', 'cc-e0001005')
     fireEvent.click(await within(again).findByRole('button', { name: 'Branch into a new window' }))
     await waitFor(() => expect(posts).toContainEqual(['/api/terminal/sessions', { kind: 'shell', project: 'harbor', label: 'messages ⑂', command: 'cd /w && claude -r abc-123 --fork-session', role: 'chat', actor: 'operator' }]))
     await waitFor(() => expect(opened.at(-1)).toMatch(/\/term\?detached=t-new$/))
-    expect(gets).toContain('/api/terminal/branch/cc-676175ea')
+    expect(gets).toContain('/api/terminal/branch/cc-e0001005')
   })
 
   it('a commit of the project: subject, files, its Task: line; «Show the changes» reads the diff; copy the hash', async () => {
@@ -346,7 +346,7 @@ describe('the record cards', () => {
     expect(card).toHaveAccessibleName(/^Commit /)
     await within(card).findByText('Records open in place')
     expect(within(card).getByTestId('commit-files').textContent).toContain('frontend/a.ts+10−2')
-    expect(within(card).getByRole('button', { name: 'tk_b3edbd84' })).toBeTruthy()
+    expect(within(card).getByRole('button', { name: 'tk_e0001004' })).toBeTruthy()
     fireEvent.click(button(card, 'Show the changes'))
     const diff = await within(card).findByRole('region', { name: 'Changes' })
     await within(diff).findByText('+added line')
@@ -392,7 +392,7 @@ describe('a message card, by its state', () => {
 
   it('read: «Read» even though it was delivered; the reply is in its thread; it only reads', async () => {
     const r = rig()
-    const card = await open(r, '[SP · from cc-676175ea · msg_aaaa1111] Read messages', 'msg_aaaa1111')
+    const card = await open(r, '[SP · from cc-e0001005 · msg_aaaa1111] Read messages', 'msg_aaaa1111')
     expect(card).toHaveAccessibleName('Agent message msg_aaaa1111')
     await within(card).findByText('A message the agent has read')
     expect(chips(card)).toEqual(['Read'])
@@ -411,19 +411,19 @@ describe('a message card, by its state', () => {
     const card = await open(r, '[SP · from prog-test-hub (программа) · msg_dddd1111] Read messages', 'msg_dddd1111')
     await within(card).findByText('Suite queued as job 4')
     expect(within(card).getByText('prog-test-hub · program')).toBeTruthy()
-    expect(within(card).getByText('cc-676175ea')).toBeTruthy()
+    expect(within(card).getByText('cc-e0001005')).toBeTruthy()
     await quiet('the card was only read')
   })
 
   it('queued: not delivered yet, «Queued»; the same two actions', async () => {
     const r = rig()
-    const card = await open(r, '[SP · from cc-676175ea · msg_bbbb1111] Read messages', 'msg_bbbb1111')
+    const card = await open(r, '[SP · from cc-e0001005 · msg_bbbb1111] Read messages', 'msg_bbbb1111')
     await within(card).findByText('A message still waiting for its turn')
     expect(chips(card)).toEqual(['Queued'])
     expect(within(card).queryByText('Delivered')).toBeNull()
     expect(within(card).queryByText('Read')).toBeNull()
     expect(buttons(card)).toEqual(['Close', 'Open thread', 'Copy the id'])
-    expect(within(card).getByText('cc-676175ea')).toBeTruthy()
+    expect(within(card).getByText('cc-e0001005')).toBeTruthy()
     expect(within(card).getByText('codex-9f3e21b0')).toBeTruthy()
     fireEvent.click(button(card, 'Copy the id'))
     await waitFor(() => expect(clip).toEqual(['msg_bbbb1111']))
@@ -432,7 +432,7 @@ describe('a message card, by its state', () => {
 
   it('no reply: «Delivered»; its thread says «No replies» and lists no other message', async () => {
     const r = rig()
-    const card = await open(r, '[SP · from cc-676175ea · msg_cccc1111] Read messages', 'msg_cccc1111')
+    const card = await open(r, '[SP · from cc-e0001005 · msg_cccc1111] Read messages', 'msg_cccc1111')
     await within(card).findByText('A message nobody answered')
     expect(chips(card)).toEqual(['Delivered'])
     fireEvent.click(button(card, 'Open thread'))
@@ -495,7 +495,7 @@ function rightClickAt(r: Rig, text: string, want: string): boolean {
 }
 
 describe('a right click on a link', () => {
-  const ROW = 'see https://example.com/a?b=1. card tk_b3edbd84 in src/app.ts:42 and plain words'
+  const ROW = 'see https://example.com/a?b=1. card tk_e0001004 in src/app.ts:42 and plain words'
 
   it('a web address in a shell: copy it as printed, or open it', async () => {
     const r = rig('harbor', '')
@@ -512,18 +512,18 @@ describe('a right click on a link', () => {
 
   it('a task id: copy the id, copy its page\'s address, open its card', async () => {
     const r = rig('harbor', '')
-    rightClickAt(r, ROW, 'tk_b3edbd84')
+    rightClickAt(r, ROW, 'tk_e0001004')
     const menu = await screen.findByRole('menu', { name: 'Link' })
     expect(within(menu).getAllByRole('menuitem').map((b) => b.textContent)).toEqual(['Copy the link', 'Copy the page address', 'Open', 'Terminal menu…'])
     fireEvent.click(within(menu).getByRole('menuitem', { name: 'Copy the link' }))
-    await waitFor(() => expect(clip).toEqual(['tk_b3edbd84']))
-    rightClickAt(r, ROW, 'tk_b3edbd84')
+    await waitFor(() => expect(clip).toEqual(['tk_e0001004']))
+    rightClickAt(r, ROW, 'tk_e0001004')
     fireEvent.click(within(await screen.findByRole('menu')).getByRole('menuitem', { name: 'Copy the page address' }))
-    await waitFor(() => expect(clip.at(-1)).toBe(`${window.location.origin}/kanban?task=tk_b3edbd84`))
+    await waitFor(() => expect(clip.at(-1)).toBe(`${window.location.origin}/kanban?task=tk_e0001004`))
     expect(r.said.at(-1)).toBe('Page address copied')
-    rightClickAt(r, ROW, 'tk_b3edbd84')
+    rightClickAt(r, ROW, 'tk_e0001004')
     fireEvent.click(within(await screen.findByRole('menu')).getByRole('menuitem', { name: 'Open' }))
-    await waitFor(() => expect(screen.getByRole('dialog')).toHaveAccessibleName('Task tk_b3edbd84'))
+    await waitFor(() => expect(screen.getByRole('dialog')).toHaveAccessibleName('Task tk_e0001004'))
   })
 
   it('a decision id: its page address is its project\'s and day\'s', async () => {
@@ -550,8 +550,8 @@ describe('a right click on a link', () => {
   })
 
   it('in a chat: the link\'s items first, then the message\'s', async () => {
-    const r = rig('harbor', 'cc-676175ea')
-    rightClickAt(r, ROW, 'tk_b3edbd84')
+    const r = rig('harbor', 'cc-e0001005')
+    rightClickAt(r, ROW, 'tk_e0001004')
     const menu = await screen.findByRole('menu')
     await waitFor(() => expect(menu).toHaveAccessibleName('Message not found in the chat record'))
     expect(within(menu).getAllByRole('menuitem').map((b) => b.textContent)).toEqual(['Copy the link', 'Copy the page address', 'Open', 'Copy', 'Terminal menu…'])

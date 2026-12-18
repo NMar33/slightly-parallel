@@ -141,7 +141,7 @@ TOOLS: dict[str, str] = {
     "core_attach": "After #core: attach this message, and this chat's task, to the matching core.",
     "core_off": "After #core-off, confirmed by the operator: remove a core from view; its notes and links are kept.",
     "pins": "The messages the operator pinned (or carried, or kept to fork later), each whole: this chat's or the project's.",
-    "carry_brief": "After #carry-brief: the brief of the message, given back after a compaction instead of it.",
+    "carry_brief": "After #carry-brief (when chat memory is off): the brief of the message, given back after a compaction instead of it.",
     "publish_write": "After the operator's #publish: write the card — text if asked, context, and what belongs to it (tasks, commits, files, images, links, notes).",
     "entrypoints": "The project's entry points: the topics the operator comes back to, with their ways in.",
     "entrypoint_stop": "One line of where a topic stopped: at #done for a task of the topic.",
@@ -1164,7 +1164,8 @@ class Translator:
                  "characters. After the next compaction it is given back to you instead of the message. "
                  "`message` is <agent_id>#<turn> (or …/reply), as the notice names it. "
                  "Only a message of this chat: another chat's, a branch's parent included, "
-                 "is refused. Writing it again replaces it."),
+                 "is refused. Writing it again replaces it. Only needed when chat memory is off for "
+                 "this chat; when chat memory is on, #carry-brief works automatically like #carry."),
              "inputSchema": {"type": "object", "properties": {
                  "message": {"type": "string"}, "text": {"type": "string"}},
                  "required": ["message", "text"]}},
@@ -1774,7 +1775,8 @@ class Translator:
                  "or retrospectively attach `tasks` and real project `cores` (`cr_…`) to existing fragments via "
                  "`link_fragments`. Each item in `mark` has `topic` (`\"new\"`, `\"new:<alias>\"`, or `\"tp_…\"`), "
                  "`turns` (`[38, 39]` or `\"38-39\"`), `importance` (`0..4`), factual `log`, optional `tasks` (`tk_…`), "
-                 "optional `cores` (`cr_…`), and optional `work` (`{desc, where?, findings?}`). Fragments have no "
+                 "optional `cores` (`cr_…`), optional `work` (`{desc, where?, findings?}`), and optional `invalidates` "
+                 "(bare list of fragment IDs explicitly overturned). Fragments have no "
                  "titles or domains." + REPEAT_WHERE),
              "inputSchema": {"type": "object", "properties": {
                  "mark": {"type": "array", "items": {
@@ -1791,6 +1793,15 @@ class Translator:
                              "where": {"type": "array", "items": {"type": "string"}},
                              "findings": {"type": "array", "items": {"type": "string"}},
                          }, "required": ["desc"]},
+                         "invalidates": {
+                             "type": "array",
+                             "items": {"type": "string"},
+                             "description": (
+                                 "List fragment IDs (`fr_04` or `<chat_id>/fr_06`) whose decisions or conclusions "
+                                 "were explicitly overturned or disproved. Leave empty for normal continuation, "
+                                 "refinement, or next work steps."
+                             ),
+                         },
                      },
                      "required": ["topic", "turns", "importance", "log"],
                  }},

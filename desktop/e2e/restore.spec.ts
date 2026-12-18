@@ -5,7 +5,7 @@ import { _electron, type APIRequestContext, type ElectronApplication, type Page 
 import { test, expect, DESKTOP, ELECTRON, HEADLESS, HIDDEN, PROJECT, catchLinksOut, launchArgs, launchEnv, mainTerminalPage, ready, sessionTab } from './fixtures'
 
 /**
- * Windows after a restart (tk_f5b4a9d3): the windows besides the main one,
+ * Windows after a restart: the windows besides the main one,
  * open when the app is closed, come back at its next start, as a browser
  * restores its session. desktop/main.js keeps them in windows.json in the
  * app's user-data folder; Settings › Terminal › On start decides at start.

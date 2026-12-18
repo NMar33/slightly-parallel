@@ -5,7 +5,7 @@ import { test, expect, ROOT, URL_, WINDOWS, printFile, ready, typeLine, lines } 
 import { runPlan, touchpad } from './scrollProbe'
 
 /**
- * The terminal log (tk_f89e84c4) in the real window.
+ * The terminal log in the real window.
  *
  * Full on: a paste that reaches the socket twice (two paste events 0 ms
  * apart, as Ctrl+Shift+V did when the page and Chromium both pasted) and a

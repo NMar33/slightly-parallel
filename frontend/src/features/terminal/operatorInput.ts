@@ -57,7 +57,7 @@ export class InputMarker {
 /**
  * What the operator typed while the terminal's view was not attached yet
  * (the tab just opened, or the connection blinked): held, and delivered in
- * order once the view attaches (tk_6eb39d88). Before, those keys were
+ * order once the view attaches. Before, those keys were
  * dropped, and the first characters typed into a new tab were lost.
  *
  * The hold is bounded, and it is all or nothing: half a command is never

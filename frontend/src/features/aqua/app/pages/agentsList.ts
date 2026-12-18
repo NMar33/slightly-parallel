@@ -1,5 +1,5 @@
 /**
- * The «Agents» page's list (tk_9eaeace2): the project's chats as rows, then
+ * The «Agents» page's list: the project's chats as rows, then
  * filtered, sorted and grouped. Pure; tested in pages.test.tsx.
  */
 

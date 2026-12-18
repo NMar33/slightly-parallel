@@ -1,5 +1,5 @@
 /**
- * The cards a click on a record's id opens over the terminal (tk_b3edbd84):
+ * The cards a click on a record's id opens over the terminal:
  * a decision, a Publish card, a core, a skill, an entry point, a chat (its
  * agent id) and a commit (its hash). Each shows what its page shows of it,
  * read through that page's route (records.ts), and offers what the page

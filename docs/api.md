@@ -254,24 +254,35 @@ together, every refusal in one answer.
 - `GET /api/chat/{agent_id}?range=a-b` — a raw `chat.md` line slice.
 - `GET /api/chats/{agent_id}/memory?project=&depth=&topic=&fragment=&expand=&include_markup=` —
   the chat's memory views (`log`, `quotes`, `highlights`), 3-level `state`
-  (`enabled`, `source`, `chat_mode`, `project_mode`, `global_enabled`, `project`),
+  (`state`, `enabled`, `source`, `chat_mode`, `project_mode`, `global_enabled`, `project`),
   turn coverage, and selectively `expanded` full items (`38/u`, `38/a`,
   `38/m:msg_…`, `fr_01/work`, `fr_01`), plus `markup_by_turn` when
   `include_markup=1`. Pure read: writes nothing to disk.
 - `POST /api/chats/{agent_id}/memory/mark` — agent batch session write (MCP
   `chat_mark {mark?, skipped_turns?, link_fragments?, project?, request_id?}`):
   groups turns into topics (`tp_…`) and fragments (`fr_…`) with factual `log`,
-  `importance` (`0..4`), `tasks` (`tk_…`), validated project `cores` (`cr_…`),
-  and optional technical `work` (`{desc, where?, findings?}`), records
-  `skipped_turns`, or attaches `tasks` and `cores` to existing fragments via
-  `link_fragments`. Refused with `409` when chat memory is disabled for this chat.
+  `importance` (`0..4`), `tasks`, validated project `cores`,
+  optional technical `work` (`{desc, where?, findings?}`), and optional
+  `invalidates` (bare list of fragment IDs explicitly overturned, validated by
+  scope guard and frozen per scope), records `skipped_turns`, or attaches
+  `tasks` and `cores` to existing fragments via `link_fragments`. Refused with
+  `409` when chat memory is disabled or its state is `unknown`.
 - `POST /api/chats/{agent_id}/memory/mode` — the operator's only. Body:
   `enabled` (`true`, `false`, or `null` to follow the project again) and
   optional `project`. Updates `settings.json["chats"][agent_id]["memory"]` and
   answers the resolved `state`.
 - `PATCH /api/chats/{agent_id}/memory/fragments/{fragment_id}?project=` — the
-  operator's only. Body: any of `turns`, `importance`, `tasks`, `cores`.
-  Updates the fragment (and keeps its topic's `tasks`/`cores` union in sync).
+  operator's only. Body: any of `turns`, `weight_override` (`0..6` or `null`;
+  legacy `importance` maps onto `weight_override` while preserving raw agent
+  `importance`), `tasks`, `cores`, `revoked_invalidations`. Updates the fragment
+  (and keeps its topic's `tasks`/`cores` union in sync).
+- `GET /api/chats/{agent_id}/memory/lineage?project=` — the chat's inheritance
+  lineage (`snapshot_id`, `inherited_from`, `suppressed_auto_forks`) and resolved
+  `effective_cutoffs`. Pure read: writes nothing to disk.
+- `PATCH /api/chats/{agent_id}/memory/lineage?project=` — the operator's only.
+  Body: `inherited_from` (list of `{chat, up_to_turn?}`). Validates the DAG and
+  project boundaries under `.lineage.lock`, freezes `frozen_edges`, and answers
+  the updated lineage and `effective_cutoffs`.
 - `GET /api/projects/memory` — every known project's chat memory choice (`own`,
   `mode`, `enabled`, `source`) alongside `global_enabled`. Pure read.
 - `GET /api/projects/{project}/memory` — one project's chat memory choice and

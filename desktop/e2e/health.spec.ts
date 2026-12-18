@@ -3,8 +3,8 @@ import path from 'node:path'
 import { test, expect, PROJECT, ROOT, ready, typeLine, printFile, fullSize, lines } from './fixtures'
 
 /**
- * Health and time in the window, variant a «quiet» (tk_810245f2,
- * tk_caf2b06a): the work counter is the modes square's value in Auto (a
+ * Health and time in the window, variant a «quiet»:
+ * the work counter is the modes square's value in Auto (a
  * small label when the row is folded), the square's card holds the
  * suggestion and the day's health, and «Перерыв» stops the project's time on the
  * server — the smart timer's span closes and a running manual timer pauses

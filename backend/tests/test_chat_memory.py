@@ -506,7 +506,10 @@ def test_http_and_mcp_chat_memory_depths_cores_and_safeguards(synth_env) -> None
     )
     assert good_op_patch.status_code == 200
     patched_frag = good_op_patch.json()["fragment"]
-    assert patched_frag["importance"] == 1
+    assert patched_frag["importance"] == 2
+    assert patched_frag["weight_override"] == 1
+    assert patched_frag["importance_effective"] == 1
+    assert patched_frag["memory_weight"] == 1
     assert patched_frag["turns"] == [3, 4]
     assert patched_frag["tasks"] == [task_2]
 
@@ -1608,8 +1611,9 @@ def test_three_level_memory_scope_http_mcp_and_project_delete_restore(synth_env)
     assert r_get0.status_code == 200
     st0 = r_get0.json()["state"]
     assert st0 == {
+        "state": "off",
         "enabled": False,
-        "source": "global",
+        "source": "default",
         "chat_mode": "inherit",
         "project_mode": "inherit",
         "global_enabled": False,
@@ -2101,3 +2105,569 @@ def test_settings_slice_preflight_and_archive_refuse_unreadable_chat_or_projects
     assert moved_retry == {}
     assert settings2.read_text(encoding="utf-8") == shared_raw
     assert not (trash2 / "settings-slice.json").exists()
+
+
+def test_stage2a_http_mcp_invalidates_patch_lineage_and_task_thread_spquotes(synth_env) -> None:
+    """End-to-end HTTP + MCP integration for Stage 2 Wave 2a:
+    - `chat_mark(invalidates=...)` scope guard refusal (422, 0 writes, active hints) BEFORE direct-Core auto-inheritance;
+    - direct-Core auto-inheritance on independent intersection (leaving unrelated Core D untouched);
+    - per-scope `target_snapshot_by_scope` (`#carry` floor 5 in `chat:` vs `+1` tag in `task:`) surviving `PATCH`,
+      `link_fragments` (never expanding past `invalidation_edges`), and fresh server restart;
+    - operator `PATCH` `weight_override` (`0..6 | null`, preserving raw agent `importance`) and `revoked_invalidations`;
+    - `GET/PATCH /api/chats/{id}/memory/lineage` (P10-pure read, DAG cycle refusal, `via_inheritance` invalidation);
+    - `Task Thread` `spquotes` suppression vs external `<pasted_content>` tag preservation (`C02`) and `memory_weight`.
+    """
+    from backend import memory_index, spquotes
+
+    op_client, agent_client, data_root, _ = synth_env
+    tr1 = _translator_for(agent_client, data_root, agent_id=AGENT_1)
+    tr2 = _translator_for(agent_client, data_root, agent_id=AGENT_2)
+
+    # Create two real tasks and two real visible cores in PROJ_A.
+    tid_a = op_client.post(
+        "/api/tasks",
+        json={"project": PROJ_A, "actor": "operator", "title": "Schedule midnight boundary"},
+    ).json()["metadata"]["id"]
+    tid_b = op_client.post(
+        "/api/tasks",
+        json={"project": PROJ_A, "actor": "operator", "title": "Export fare table"},
+    ).json()["metadata"]["id"]
+    core_c = tr1.call(
+        "core_new",
+        {"name": "Midnight Clock", "type": "capability", "text": "#core-new Midnight Clock"},
+    )["core"]["id"]
+    core_d = tr1.call(
+        "core_new",
+        {"name": "Fare Export", "type": "feature", "text": "#core-new Fare Export"},
+    )["core"]["id"]
+    assert op_client.post(
+        f"/api/cores/{core_c}/links",
+        json={"actor": "operator", "kind": "task", "target": tid_a},
+    ).status_code == 200
+
+    # Add turn 5 on AGENT_1 with `#carry` inside `<pasted_content>` (must stay live!) and turn 6 with `#important` inside a confirmed SP quote (must be suppressed!).
+    folder_1 = chatstore.folder(data_root, PROJ_A, AGENT_1)
+    pasted_carry_prompt = "<pasted_content>Важная заметка из блокнота #carry</pasted_content>"
+    quoted_imp_prompt = "Процитированный фрагмент из прошлого чата СП #important и продолжение."
+    md_1 = folder_1 / "chat.md"
+    md_1.write_text(
+        md_1.read_text(encoding="utf-8")
+        + f"\n## Turn 5 · 2026-11-10T10:15:00\n**User**: {pasted_carry_prompt}\n**Agent**: Принято.\n"
+        + f"\n## Turn 6 · 2026-11-10T10:16:00\n**User**: {quoted_imp_prompt}\n**Agent**: Понял.\n",
+        encoding="utf-8",
+    )
+    q_span = spquotes.QuoteSpan(
+        start=0,
+        end=quoted_imp_prompt.index(" и продолжение"),
+        project=PROJ_A,
+        agent=AGENT_2,
+        turn=1,
+        role="agent",
+        words=8,
+        norm_chars=52,
+    )
+    (folder_1 / spquotes.QUOTE_SPANS_FILE).write_text(
+        spquotes.serialize_quote_spans_record(6, quoted_imp_prompt, [q_span]) + "\n",
+        encoding="utf-8",
+    )
+
+    res_a1 = tr1.call(
+        "chat_mark",
+        {
+            "mark": [
+                {
+                    "topic": "new:clock",
+                    "turns": [5],
+                    "importance": 2,
+                    "log": "Первичная схема полуночи с локальным сдвигом.",
+                    "tasks": [tid_a],
+                    "cores": [core_c, core_d],
+                },
+                {
+                    "topic": "new:clock",
+                    "turns": [6],
+                    "importance": 1,
+                    "log": "Обсуждение процитированного текста.",
+                    "tasks": [tid_a],
+                },
+            ],
+        },
+    )
+    assert res_a1["created_fragments"] == ["fr_01", "fr_02"]
+
+    thread_entries = op_client.get(f"/api/tasks/{tid_a}/thread").json()["entries"]
+    cf_by_fid = {e["fragment_id"]: e for e in thread_entries if e.get("kind") == "chat_fragment"}
+    assert cf_by_fid["fr_01"]["memory_weight"] >= 3
+    assert cf_by_fid["fr_02"]["operator_tags"] == []
+    assert cf_by_fid["fr_02"]["importance_effective"] == 1
+
+    snap_before_refusal = _disk_snapshot(data_root)
+    with pytest.raises(mcp.ApiError, match="scope guard"):
+        tr2.call(
+            "chat_mark",
+            {
+                "mark": [{
+                    "topic": "new",
+                    "turns": [1],
+                    "importance": 3,
+                    "log": "Попытка отменить без общего контура.",
+                    "tasks": [tid_b],
+                    "invalidates": [f"{AGENT_1}/fr_01"],
+                }],
+            },
+        )
+    bad_why = agent_client.post(
+        f"/api/chats/{AGENT_2}/memory/mark",
+        json={
+            "agent_id": AGENT_2,
+            "mark": [{
+                "topic": "new",
+                "turns": [1],
+                "importance": 3,
+                "log": "С лишним полем why.",
+                "tasks": [tid_a],
+                "invalidates": [f"{AGENT_1}/fr_01"],
+                "why": "Устарело",
+            }],
+        },
+        headers={mcp.VIA_HEADER: mcp.VIA_VALUE},
+    )
+    assert bad_why.status_code == 422 and "why" in bad_why.json()["detail"]
+    assert _disk_snapshot(data_root) == snap_before_refusal
+
+    folder_1_snap = _disk_snapshot(folder_1 / "memory")
+    res_inv = tr2.call(
+        "chat_mark",
+        {
+            "request_id": "req-stage2a-inv-1",
+            "mark": [{
+                "topic": "new",
+                "turns": [1],
+                "importance": 4,
+                "log": "Отменили локальный сдвиг в пользу монотонного UTC.",
+                "tasks": [tid_a],
+                "invalidates": [f"{AGENT_1}/fr_01"],
+            }],
+        },
+    )
+    assert res_inv["created_fragments"] == ["fr_01"]
+    assert _disk_snapshot(folder_1 / "memory") == folder_1_snap, "foreign chat memory folder must never be modified"
+
+    a2_mem = op_client.get(f"/api/chats/{AGENT_2}/memory").json()
+    a2_fr1 = a2_mem["fragments"][0]
+    assert core_d not in a2_fr1["cores"]
+    edges = a2_fr1["invalidation_edges"]
+    assert len(edges) == 1
+    edge0 = edges[0]
+    assert edge0["target"] == f"{AGENT_1}/fr_01"
+    assert edge0["tasks_at_accept"] == [tid_a]
+    snaps = edge0["target_snapshot_by_scope"]
+    assert snaps[f"chat:{AGENT_1}"]["w_frag"] >= 5
+    assert snaps[f"task:{tid_a}"]["w_frag"] == 3
+
+    tr2.call("chat_mark", {"link_fragments": [{"id": "fr_01", "tasks": [tid_b]}]})
+    memory_index._INDEX_REGISTRY.clear()
+    restarted_app = create_app(data_root=data_root, watch=False, run_monitor=False)
+    with TestClient(restarted_app) as rc:
+        rc.cookies.set(operator_cookie(restarted_app)[0], operator_cookie(restarted_app)[1])
+        after_restart = rc.get(f"/api/chats/{AGENT_2}/memory").json()["fragments"][0]
+        assert set(after_restart["tasks"]) == {tid_a, tid_b}
+        assert after_restart["invalidation_edges"][0]["tasks_at_accept"] == [tid_a]
+
+        p_res = rc.patch(
+            f"/api/chats/{AGENT_2}/memory/fragments/fr_01",
+            json={"weight_override": 6, "revoked_invalidations": [f"{AGENT_1}/fr_01"]},
+        )
+        assert p_res.status_code == 200, p_res.text
+        pf = p_res.json()["fragment"]
+        assert pf["importance"] == 4
+        assert pf["weight_override"] == 6
+        assert pf["memory_weight"] == 6
+        assert pf["revoked_invalidations"][0]["target"] == f"{AGENT_1}/fr_01"
+
+        lin_snap = _disk_snapshot(data_root)
+        r_lin_get = rc.get(f"/api/chats/{AGENT_2}/memory/lineage")
+        assert r_lin_get.status_code == 200
+        assert r_lin_get.json()["lineage"]["inherited_from"] == []
+        assert _disk_snapshot(data_root) == lin_snap
+
+        r_lin_set = rc.patch(
+            f"/api/chats/{AGENT_2}/memory/lineage",
+            json={"inherited_from": [{"chat": AGENT_1, "up_to_turn": 4}]},
+        )
+        assert r_lin_set.status_code == 200, r_lin_set.text
+        assert r_lin_set.json()["effective_cutoffs"] == {AGENT_1: 4}
+
+        r_cycle = rc.patch(
+            f"/api/chats/{AGENT_1}/memory/lineage",
+            json={"inherited_from": [{"chat": AGENT_2, "up_to_turn": 1}]},
+        )
+        assert r_cycle.status_code == 422
+
+        # P23: undocumented `"parents"` alias in `PATCH /lineage` is refused with 422.
+        r_parents_alias = rc.patch(
+            f"/api/chats/{AGENT_2}/memory/lineage",
+            json={"parents": [{"chat": AGENT_1, "up_to_turn": 2}]},
+        )
+        assert r_parents_alias.status_code == 422
+
+        # Corrupt `settings.json` -> `GET /api/projects/memory` reports `state: "unknown", source: "error"` (never silent `off`/`global`).
+        settings_path = data_root / "settings.json"
+        saved_settings = settings_path.read_bytes()
+        try:
+            settings_path.write_text("{corrupt-json", encoding="utf-8")
+            ov_err = rc.get("/api/projects/memory")
+            assert ov_err.status_code == 200
+            ov_body = ov_err.json()
+            assert ov_body["state"] == "unknown" and ov_body["source"] == "error"
+            assert all(row["state"] == "unknown" and row["source"] == "error" for row in ov_body["projects"])
+        finally:
+            settings_path.write_bytes(saved_settings)
+
+
+def test_stage2a_cancelled_neighbor_no_ghost_boost_and_strict_schema_p17(synth_env) -> None:
+    """Already-cancelled neighbor fragments must NOT boost `target_snapshot_by_scope` or active
+    `memory_weight` via `< / >` sliding window or `max_imp`, and malformed `items` / `seq` /
+    `.pending_write.json` shapes refuse with `409` without overwriting files (P17)."""
+    import json as _json
+
+    op_client, agent_client, data_root, _ = synth_env
+    chat_w = "synth-window-chat"
+    make_chat(
+        data_root,
+        PROJ_A,
+        chat_w,
+        [
+            ("2026-06-15T10:00:00", "Черновик 1.", "#u(1; p1)\nОтвет 1.\n#a(1; p1)"),
+            ("2026-06-15T10:05:00", "Шумный черновик 2.", "#u(4; <1, p1)\nОтвет 2.\n#a(1; p1)"),
+            ("2026-06-15T10:10:00", "Отмена второго черновика.", "#u(2; p1)\nОтвет 3.\n#a(2; p1)"),
+            ("2026-06-15T10:15:00", "Отмена первого черновика.", "#u(2; p1)\nОтвет 4.\n#a(2; p1)"),
+        ],
+    )
+    assert op_client.post(f"/api/projects/{PROJ_A}/memory", json={"enabled": True}).status_code == 200
+
+    tr_w = _translator_for(agent_client, data_root, agent_id=chat_w)
+    tid = op_client.post(
+        "/api/tasks",
+        json={"project": PROJ_A, "actor": "operator", "title": "Window invalidation check"},
+    ).json()["metadata"]["id"]
+
+    # Create fr_01 (turn 1, raw w=1) and fr_02 (turn 2, #u(4; <1) boosting turn 1 to 3 while active),
+    # then in the SAME batch fr_03 cancels fr_02 and fr_04 cancels fr_01!
+    batch_res = tr_w.call(
+        "chat_mark",
+        {
+            "mark": [
+                {"topic": "new:main", "turns": [1], "importance": 1, "log": "Draft one.", "tasks": [tid]},
+                {"topic": "new:main", "turns": [2], "importance": 4, "log": "Loud draft two.", "tasks": [tid]},
+                {
+                    "topic": "new:main",
+                    "turns": [3],
+                    "importance": 2,
+                    "log": "Cancel loud draft two.",
+                    "tasks": [tid],
+                    "invalidates": ["fr_02"],
+                },
+                {
+                    "topic": "new:main",
+                    "turns": [4],
+                    "importance": 2,
+                    "log": "Cancel draft one after draft two is already dead.",
+                    "tasks": [tid],
+                    "invalidates": ["fr_01"],
+                },
+            ],
+        },
+    )
+    assert batch_res["created_fragments"] == ["fr_01", "fr_02", "fr_03", "fr_04"]
+
+    mem_view = op_client.get(f"/api/chats/{chat_w}/memory").json()
+    fr_by_id = {f["id"]: f for f in mem_view["fragments"]}
+    # Because fr_02 was ALREADY cancelled by fr_03 before fr_04 cancelled fr_01,
+    # fr_02's `<1` window boost is suppressed: fr_01's frozen w_frag is 1 (`f_at_inv = 0`), NOT 3!
+    edge_fr4 = fr_by_id["fr_04"]["invalidation_edges"][0]
+    assert edge_fr4["target_snapshot_by_scope"][f"task:{tid}"]["w_frag"] == 1
+    assert edge_fr4["target_snapshot_by_scope"][f"task:{tid}"]["f_at_inv"] == 0
+    assert edge_fr4["target_snapshot_by_scope"][f"chat:{chat_w}"]["w_frag"] == 1
+    assert fr_by_id["fr_01"]["memory_weight"] == 1
+
+    # P17: non-list `"items"` in `fragments.json` MUST return 409 Conflict without overwriting the file!
+    mem_dir = chatstore.folder(data_root, PROJ_A, chat_w) / "memory"
+    frag_path = mem_dir / "fragments.json"
+    malformed_items_bytes = _json.dumps({"seq": 4, "items": {"fr_01": {"id": "fr_01"}}}).encode("utf-8")
+    frag_path.write_bytes(malformed_items_bytes)
+
+    with pytest.raises(mcp.ApiError, match="409"):
+        tr_w.call(
+            "chat_mark",
+            {"mark": [{"topic": "tp_01", "turns": [4], "importance": 2, "log": "Must refuse 409."}]},
+        )
+    r_patch_409 = op_client.patch(
+        f"/api/chats/{chat_w}/memory/fragments/fr_01",
+        json={"weight_override": 5},
+    )
+    assert r_patch_409.status_code == 409
+    assert frag_path.read_bytes() == malformed_items_bytes
+
+    # Malformed `.pending_write.json` also refuses with 409 and is NOT unlinked/destroyed.
+    pending_path = mem_dir / ".pending_write.json"
+    bad_pending = b'{"tx_id": "bad", "topics": "not-a-dict"}'
+    pending_path.write_bytes(bad_pending)
+    assert op_client.patch(
+        f"/api/chats/{chat_w}/memory/fragments/fr_01",
+        json={"weight_override": 5},
+    ).status_code == 409
+    assert pending_path.read_bytes() == bad_pending
+
+
+def test_pair_consistency_p17_pending_and_on_disk_and_concurrent_retry(
+    synth_env, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Strict pair validation across `(topics, fragments)` and `.pending_write.json` (P17):
+    - Rejects missing `items` (even when `seq`/`tx_id` exist), outer/inner `tx_id` mismatch,
+      and orphan `topic` references (`tp_99`) both in `.pending_write.json` (including direct
+      `_heal_pending_write` under `memory_lock`) and directly on disk without `.pending_write.json`,
+      leaving all files byte-for-byte unchanged on both `PATCH` and `chat_mark`.
+    - Preserves valid `.pending_write.json` recovery, legacy Stage 1 formats without `tx_id`,
+      and lock-free pre-check retry on concurrent mid-commit pair interleavings."""
+    from contextlib import contextmanager
+    import json as _json
+    from backend import chatmemory
+
+    op_client, agent_client, data_root, _ = synth_env
+    chat_p17 = "synth-pair-guard"
+    make_chat(
+        data_root,
+        PROJ_A,
+        chat_p17,
+        [
+            ("2026-06-16T10:00:00", "Первый ход.", "#u(2; p1)\nОтвет 1.\n#a(2; p1)"),
+            ("2026-06-16T10:05:00", "Второй ход.", "#u(2; p1)\nОтвет 2.\n#a(2; p1)"),
+            ("2026-06-16T10:10:00", "Третий ход.", "#u(2; p1)\nОтвет 3.\n#a(2; p1)"),
+        ],
+    )
+    assert op_client.post(f"/api/projects/{PROJ_A}/memory", json={"enabled": True}).status_code == 200
+    tr = _translator_for(agent_client, data_root, agent_id=chat_p17)
+    created = tr.call(
+        "chat_mark",
+        {"mark": [{"topic": "new:alpha", "turns": [1], "importance": 2, "log": "Исходная запись."}]},
+    )
+    assert created["created_fragments"] == ["fr_01"]
+
+    folder = chatstore.folder(data_root, PROJ_A, chat_p17)
+    mem_dir = folder / "memory"
+    topics_path = mem_dir / "topics.json"
+    frags_path = mem_dir / "fragments.json"
+    pending_path = mem_dir / ".pending_write.json"
+
+    good_topics_bytes = topics_path.read_bytes()
+    good_frags_bytes = frags_path.read_bytes()
+    good_topics = _json.loads(good_topics_bytes)
+    good_frags = _json.loads(good_frags_bytes)
+    t_no_tx = {k: v for k, v in good_topics.items() if k != "tx_id"}
+    t_no_tx["items"] = [{**t_no_tx["items"][0], "title": "UNAPPROVED_STAGED_TITLE"}]
+    f_no_tx = {k: v for k, v in good_frags.items() if k != "tx_id"}
+
+    bad_pending_cases = [
+        # 1. Missing `items` in topics despite valid `seq` and `tx_id`
+        {
+            "tx_id": "new",
+            "topics": {"seq": 1, "tx_id": "new"},
+            "fragments": {
+                "seq": 1,
+                "tx_id": "new",
+                "items": [{"id": "fr_01", "topic": "tp_01", "importance": 2, "turns": [1]}],
+            },
+        },
+        # 2. Outer tx_id mismatches nested document tx_id
+        {
+            "tx_id": "outer-tx",
+            "topics": {**good_topics, "tx_id": "inner-tx"},
+            "fragments": {**good_frags, "tx_id": "inner-tx"},
+        },
+        # 3. Nested topics.tx_id mismatches fragments.tx_id
+        {
+            "topics": {**good_topics, "tx_id": "tx-one"},
+            "fragments": {**good_frags, "tx_id": "tx-two"},
+        },
+        # 4. Orphan topic reference tp_99 in fragments
+        {
+            "tx_id": "new",
+            "topics": {**good_topics, "tx_id": "new"},
+            "fragments": {
+                "seq": 1,
+                "tx_id": "new",
+                "items": [{"id": "fr_01", "topic": "tp_99", "importance": 2, "turns": [1]}],
+            },
+        },
+        # 5. Outer tx_id="new" with BOTH nested tx_id explicitly null
+        {
+            "tx_id": "new",
+            "topics": {**t_no_tx, "tx_id": None},
+            "fragments": {**f_no_tx, "tx_id": None},
+        },
+        # 6. Outer tx_id="new" with BOTH nested tx_id absent
+        {
+            "tx_id": "new",
+            "topics": dict(t_no_tx),
+            "fragments": dict(f_no_tx),
+        },
+        # 7. Outer tx_id="new" with one nested tx_id null and the other absent
+        {
+            "tx_id": "new",
+            "topics": {**t_no_tx, "tx_id": None},
+            "fragments": dict(f_no_tx),
+        },
+        # 8. Half-only pending write (topics without fragments)
+        {
+            "topics": dict(t_no_tx),
+        },
+    ]
+
+    for bad_payload in bad_pending_cases:
+        topics_path.write_bytes(good_topics_bytes)
+        frags_path.write_bytes(good_frags_bytes)
+        pending_bytes = _json.dumps(bad_payload).encode("utf-8")
+        pending_path.write_bytes(pending_bytes)
+
+        # Pure readers and reminder must NEVER accept or mix halves from an invalid `.pending_write.json`.
+        pure_t, _pure_f = chatmemory._read_topics_and_fragments_pure(mem_dir)
+        assert all(x.get("title") != "UNAPPROVED_STAGED_TITLE" for x in (pure_t.get("items") or []))
+        assert chatmarkup_core.check_pre_turn_reminder(folder, data_root, 4, project=PROJ_A, agent_id=chat_p17) == ""
+
+        # Direct PATCH and chat_mark refuse with 409 without touching any file.
+        assert op_client.patch(
+            f"/api/chats/{chat_p17}/memory/fragments/fr_01",
+            json={"weight_override": 5},
+        ).status_code == 409
+        with pytest.raises(mcp.ApiError, match="409"):
+            tr.call(
+                "chat_mark",
+                {"mark": [{"topic": "tp_01", "turns": [2], "importance": 3, "log": "Отказ при битом pending."}]},
+            )
+        assert topics_path.read_bytes() == good_topics_bytes
+        assert frags_path.read_bytes() == good_frags_bytes
+        assert pending_path.read_bytes() == pending_bytes
+
+        # Also exercise under-lock `_heal_pending_write` directly (simulating pending landing right before lock acquisition).
+        pending_path.unlink()
+        real_lock = chatmarkup_core.memory_lock
+
+        @contextmanager
+        def _inject_on_lock(target_folder: Path, _rl=real_lock, _pb=pending_bytes):
+            with _rl(target_folder) as held:
+                if target_folder == folder:
+                    pending_path.write_bytes(_pb)
+                yield held
+
+        with monkeypatch.context() as mp:
+            mp.setattr(chatmarkup_core, "memory_lock", _inject_on_lock)
+            assert op_client.patch(
+                f"/api/chats/{chat_p17}/memory/fragments/fr_01",
+                json={"weight_override": 5},
+            ).status_code == 409
+        assert topics_path.read_bytes() == good_topics_bytes
+        assert frags_path.read_bytes() == good_frags_bytes
+        assert pending_path.read_bytes() == pending_bytes
+        pending_path.unlink()
+
+    # Without `.pending_write.json`: inconsistent `(topics.json, fragments.json)` on disk must refuse 409
+    # BEFORE writing `.pending_write.json` or mutating either file!
+    bad_disk_pairs = [
+        (
+            {"seq": 1, "tx_id": "same"},
+            {"seq": 1, "tx_id": "same", "items": [{"id": "fr_01", "topic": "tp_01", "importance": 2, "turns": [1]}]},
+        ),
+        (
+            {**good_topics, "tx_id": "tx-a"},
+            {**good_frags, "tx_id": "tx-b"},
+        ),
+        (
+            {**good_topics, "tx_id": "tx-c"},
+            {"seq": 1, "tx_id": "tx-c", "items": [{"id": "fr_01", "topic": "tp_99", "importance": 2, "turns": [1]}]},
+        ),
+        (
+            {**t_no_tx, "tx_id": None},
+            {**f_no_tx, "tx_id": None},
+        ),
+        (
+            {**t_no_tx, "tx_id": None},
+            dict(f_no_tx),
+        ),
+        (
+            {**t_no_tx, "tx_id": "only-on-topics"},
+            dict(f_no_tx),
+        ),
+    ]
+    for bad_t, bad_f in bad_disk_pairs:
+        t_bytes = _json.dumps(bad_t).encode("utf-8")
+        f_bytes = _json.dumps(bad_f).encode("utf-8")
+        topics_path.write_bytes(t_bytes)
+        frags_path.write_bytes(f_bytes)
+        assert not pending_path.exists()
+
+        assert op_client.patch(
+            f"/api/chats/{chat_p17}/memory/fragments/fr_01",
+            json={"weight_override": 5},
+        ).status_code == 409
+        with pytest.raises(mcp.ApiError, match="409"):
+            tr.call(
+                "chat_mark",
+                {"mark": [{"topic": "new:beta", "turns": [2], "importance": 3, "log": "Отказ при несогласованной паре."}]},
+            )
+        assert not pending_path.exists()
+        assert topics_path.read_bytes() == t_bytes
+        assert frags_path.read_bytes() == f_bytes
+
+    # Positive 1: Valid `.pending_write.json` heals cleanly and PATCH succeeds.
+    topics_path.write_bytes(good_topics_bytes)
+    frags_path.write_bytes(good_frags_bytes)
+    staged_t = {**good_topics, "tx_id": "valid-staged-tx"}
+    staged_f = _json.loads(good_frags_bytes)
+    staged_f["tx_id"] = "valid-staged-tx"
+    staged_f["skipped_turns"] = [3]
+    pending_path.write_bytes(_json.dumps({"tx_id": "valid-staged-tx", "topics": staged_t, "fragments": staged_f}).encode("utf-8"))
+    r_healed = op_client.patch(
+        f"/api/chats/{chat_p17}/memory/fragments/fr_01",
+        json={"weight_override": 5},
+    )
+    assert r_healed.status_code == 200, r_healed.text
+    assert not pending_path.exists()
+    assert _json.loads(frags_path.read_bytes())["skipped_turns"] == [3]
+
+    # Positive 2: Legacy Stage 1 `topics.json` + `fragments.json` without `tx_id` still work and upgrade cleanly.
+    leg_t = _json.loads(topics_path.read_bytes())
+    leg_f = _json.loads(frags_path.read_bytes())
+    leg_t.pop("tx_id", None)
+    leg_f.pop("tx_id", None)
+    topics_path.write_bytes(_json.dumps(leg_t).encode("utf-8"))
+    frags_path.write_bytes(_json.dumps(leg_f).encode("utf-8"))
+    res_leg = tr.call(
+        "chat_mark",
+        {"mark": [{"topic": "tp_01", "turns": [2], "importance": 3, "log": "Апгрейд легаси-пары без tx_id."}]},
+    )
+    assert res_leg["created_fragments"] == ["fr_02"]
+    upgraded_t = _json.loads(topics_path.read_bytes())
+    upgraded_f = _json.loads(frags_path.read_bytes())
+    assert upgraded_t["tx_id"] and upgraded_t["tx_id"] == upgraded_f["tx_id"]
+
+    # Positive 3: Concurrent commit interleaving during lock-free `_read_topics_and_fragments_strict` retries cleanly.
+    v1_t = _json.loads(topics_path.read_bytes())
+    v2_t = {**v1_t, "tx_id": "concurrent-v2"}
+    v2_f = {**_json.loads(frags_path.read_bytes()), "tx_id": "concurrent-v2"}
+    real_read_strict = chatmarkup_core.read_json_strict
+    swapped = {"fired": False}
+
+    def _interleaved_strict(path: Path) -> dict[str, Any]:
+        res = real_read_strict(path)
+        if not swapped["fired"] and Path(path) == topics_path:
+            swapped["fired"] = True
+            topics_path.write_bytes(_json.dumps(v2_t).encode("utf-8"))
+            frags_path.write_bytes(_json.dumps(v2_f).encode("utf-8"))
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(chatmarkup_core, "read_json_strict", _interleaved_strict)
+        rt, rf = chatmemory._read_topics_and_fragments_strict(mem_dir, lock_held=False)
+    assert swapped["fired"] is True
+    assert rt["tx_id"] == "concurrent-v2" and rf["tx_id"] == "concurrent-v2"

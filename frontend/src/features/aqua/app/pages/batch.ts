@@ -1,10 +1,10 @@
 /**
- * Resume several chats from the «Agents» tab (tk_9eaeace2). Pure, with its
+ * Resume several chats from the «Agents» tab. Pure, with its
  * world passed in (`BatchDeps`); tested in batch.test.ts.
  *
  * - At most CONCURRENCY at a time, never all at once: a burst of new
  *   shells loses typed commands (the operator's .bashrc asks for sudo and
- *   swallows input, tk_3a7534d8).
+ * swallows input).
  * - Each opens in its own new tab through the single Resume's path (POST a
  *   `resume` terminal with the confirmed folder and revision). Right before
  *   each launch the live tabs are read again (`guarded`): a chat a tab took

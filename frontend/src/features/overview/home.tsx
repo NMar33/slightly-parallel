@@ -1,5 +1,5 @@
 /*
- * The home page (tk_f5eb92ff): a line on the state of things, a box that
+ * The home page: a line on the state of things, a box that
  * starts an agent, the day's agent time drawn against a usual working day,
  * what runs now, the latest standups, what waits on the operator, the year
  * with agents and the projects. Colour only for state and the one accent;

@@ -45,7 +45,7 @@ export function agentTerminals(agent: string, sessions: AquaSession[], tabs: Rec
   }).sort((a, b) => recent(b) - recent(a) || (b.created || '').localeCompare(a.created || '') || b.id.localeCompare(a.id))
 }
 
-/** `command`: what the terminal will run (servers before tk_9eaeace2's batch resume do not send it). */
+/** `command`: what the terminal will run (servers without batch resume do not send it). */
 export interface AgentResumePreview { cwd: string; command?: string; resume_revision: string }
 export const readAgentResume = (agent: string) =>
   getJson<AgentResumePreview>(`/api/terminal/resume/${encodeURIComponent(agent)}`)

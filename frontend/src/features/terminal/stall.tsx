@@ -1,5 +1,5 @@
 /**
- * Why an agent's tab stands still (backend stall.py, tk_2a3fd762): one short
+ * Why an agent's tab stands still (backend stall.py): one short
  * amber word beside the agent's name — «no network», «sign-in», «question»,
  * «asleep», «not running» — and, on hover, what its screen shows, since when
  * and what to do. For «sign-in» and «question» the existing amber alert icon

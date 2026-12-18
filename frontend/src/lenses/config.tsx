@@ -203,7 +203,7 @@ lens({
     for_date: '2608-18',
     summary: 'Login with tokens works. Rate limiting is not started: the staging Redis credentials are missing.',
     deviation: ['Rate limiting was planned and did not start. The staging Redis credentials are missing.'],
-    movement: ['Token login (tk_5d2c1a90): users stay signed in for 30 days.', 'Rate limiting (tk_91530f2f). Left: all of it. It waits on the Redis credentials.'],
+    movement: ['Token login (tk_5d2c1a90): users stay signed in for 30 days.', 'Rate limiting (tk_e0001013). Left: all of it. It waits on the Redis credentials.'],
     detail: '**Needs an answer:** who can issue the staging Redis credentials.\n**Next:** rate limiting.\n**State:** tests pass; pushed.',
     goals_open_n: 3, goals_closed_n: 1, blockers_n: 1, hours_today: 4.0,
   },

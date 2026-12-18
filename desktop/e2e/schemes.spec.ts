@@ -4,7 +4,7 @@ import type { Page } from '@playwright/test'
 import { test, expect, ROOT, WINDOWS, ready, typeLine, expectLine } from './fixtures'
 
 /**
- * The terminal's colour schemes (tk_83077846) in the real window.
+ * The terminal's colour schemes in the real window.
  *
  * Settings › Terminal › Colour scheme writes `terminal.scheme` and
  * `terminal.scheme_scope`. Here the route sets them, and the window, told

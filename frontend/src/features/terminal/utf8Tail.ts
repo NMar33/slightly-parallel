@@ -1,5 +1,5 @@
 /**
- * Whole UTF-8 characters for xterm (tk_d48702cb).
+ * Whole UTF-8 characters for xterm.
  *
  * A PTY read, and so a WebSocket frame, can end inside a character. xterm.js
  * 5.3 keeps the partial bytes for its next write but drops a three-byte

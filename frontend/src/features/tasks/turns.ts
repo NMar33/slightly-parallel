@@ -7,7 +7,7 @@
  * `## Turn N · date time` sections) and hands the rounds over as a list —
  * `GET /api/tasks/{id}` → `turns`, the board list → `turn_last` /
  * `turns_n`. This module only carries the list around and names a turn
- * the way it is copied: `tk_28b1b490.2` — turn 1 keeps the bare id, so a
+ * the way it is copied: `tk_e0001001.2` — turn 1 keeps the bare id, so a
  * single-turn copy reads exactly as before, and the chat-mention
  * harvester ties the suffix back to the round that asked for it.
  */

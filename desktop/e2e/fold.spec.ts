@@ -5,7 +5,7 @@ import type { Page } from '@playwright/test'
 import { test, expect, ROOT, PROJECT, URL_, WINDOWS, expectLine, fullSize, ready, sessions, typeLine } from './fixtures'
 
 /**
- * A message collapsed to one line in the terminal's history (tk_a2bb64a1).
+ * A message collapsed to one line in the terminal's history.
  *
  * A chat is recorded as the capture hook records one (msgmenu.spec.ts) and
  * the terminal prints it as Claude Code draws it, a reply of many rows with

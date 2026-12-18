@@ -25,7 +25,7 @@ const test = base.extend({
 
 const PROJECT = 'alpha-labs'
 // A chat the demo data recorded in alpha-labs: an agent with no chat writes
-// nothing (tk_d1d25a4d step 3), so the agent's doc version is this chat's.
+// nothing, so the agent's doc version is this chat's.
 const WRITER = 'agent-genesis-2608-01'
 
 /** A title no other test (or earlier run on this server) can share. */

@@ -10,7 +10,7 @@ const test = base.extend({
 })
 
 /**
- * An agent in a second project (tk_d1d25a4d step 2): the demo's cutover cell
+ * An agent in a second project: the demo's cutover cell
  * (a chat with timed turns, so it has sessions) starts in beta-corp and joins
  * alpha-labs. The member project's Chats, Agents and Pins pages show it. One
  * test, joined and left inside it, so no other flow sees alpha-labs with a

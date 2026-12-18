@@ -1284,6 +1284,9 @@ def _delete_project_data(store: ViewStore, code: str, trash: Path,
 
     moved["detail_docs"] = docs
     moved["kept_versions"] = versions
+    from . import memory_index
+
+    memory_index.bump_access_epoch(data_root)
     store.rebuild()
     return {"project": code, "trash": str(trash), "moved": moved}
 
@@ -1380,6 +1383,9 @@ def _restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
                 kept += 1
                 continue
         files += 1
+    from . import memory_index
+
+    memory_index.bump_access_epoch(data_root)
     store.rebuild()
     return {"rows": rows_in, "files": files, "already_there": kept}
 

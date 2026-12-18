@@ -11,12 +11,25 @@ import json
 import re
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
 from fastapi import HTTPException
 
-from . import actors, chatmarkup_core, chatstore, corelib, hookshared, memberships, msgledger, writekeys
+from . import (
+    actors,
+    chatmarkup_core,
+    chatstore,
+    corelib,
+    hookshared,
+    memberships,
+    memory_index,
+    memory_invalidation,
+    memory_lineage,
+    memory_scoring,
+    msgledger,
+    writekeys,
+)
 from .date_utils import now_iso
 from .db import ViewStore
 
@@ -269,31 +282,89 @@ def _latest_git_sha(chat_folder: Path) -> str:
 
 def _docs_consistent(t_doc: dict[str, Any], f_doc: dict[str, Any]) -> bool:
     """True when ``topics_doc`` and ``frags_doc`` come from the same commit generation and have no orphan topic refs."""
-    t_tx = str(t_doc.get("tx_id") or "")
-    f_tx = str(f_doc.get("tx_id") or "")
-    if t_tx != f_tx:
-        return False
-    if bool(t_doc) != bool(f_doc) and (t_doc.get("items") or f_doc.get("items")):
-        return False
-    t_ids = {str(x.get("id")) for x in (t_doc.get("items") or []) if isinstance(x, dict) and x.get("id")}
-    for fr in f_doc.get("items") or []:
-        if isinstance(fr, dict) and fr.get("topic") and str(fr["topic"]) not in t_ids:
-            return False
-    return True
+    return chatmarkup_core.memory_pair_consistent(t_doc, f_doc)
 
 
-def _read_topics_and_fragments_strict(mem_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Read consistent ``(topics_doc, frags_doc)`` strictly, honoring an uncommitted ``.pending_write.json``."""
+def _pending_pair_consistent(pending: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Return ``(topics_doc, frags_doc)`` from ``pending`` only when both documents and ``tx_id`` are consistent."""
+    return chatmarkup_core.pending_memory_pair_consistent(pending)
+
+
+def _validate_memory_store_doc(doc: Any, *, label: str, is_fragments: bool) -> dict[str, Any]:
+    """Strictly validate ``topics.json`` / ``fragments.json`` structure (P17: refuse malformed shapes)."""
+    return chatmarkup_core.validate_memory_store_doc_strict(doc, label=label, is_fragments=is_fragments)
+
+
+def _validate_memory_pair_strict(
+    t_doc: Any,
+    f_doc: Any,
+    *,
+    label: str,
+    outer_tx_id: Any = None,
+    has_outer_tx_id: bool = False,
+    require_both_present: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate individual schemas AND cross-document consistency of ``(topics_doc, frags_doc)``."""
+    return chatmarkup_core.validate_memory_pair_strict(
+        t_doc,
+        f_doc,
+        label=label,
+        outer_tx_id=outer_tx_id,
+        has_outer_tx_id=has_outer_tx_id,
+        require_both_present=require_both_present,
+    )
+
+
+def _read_pending_pair_strict(pending_path: Path) -> tuple[dict[str, Any], dict[str, Any], str] | None:
+    """Strictly read and validate ``.pending_write.json`` if present on disk."""
+    return chatmarkup_core.read_pending_memory_pair_strict(pending_path)
+
+
+def _read_topics_and_fragments_strict(
+    mem_dir: Path,
+    *,
+    lock_held: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read consistent ``(topics_doc, frags_doc)`` strictly, honoring an uncommitted ``.pending_write.json``.
+
+    When ``lock_held=False``, retries transient mid-commit pair interleavings across ``topics.json`` and
+    ``fragments.json`` while still failing closed with ``MemoryStorageError`` on any malformed document or
+    persistently inconsistent pair.
+    """
     pending_path = mem_dir / _PENDING_WRITE_FILENAME
-    if pending_path.exists():
-        pending = chatmarkup_core.read_json_strict(pending_path)
-        t_doc = pending.get("topics")
-        f_doc = pending.get("fragments")
-        if isinstance(t_doc, dict) and isinstance(f_doc, dict):
-            return dict(t_doc), dict(f_doc)
-    topics_doc = chatmarkup_core.read_json_strict(mem_dir / chatmarkup_core.TOPICS_FILENAME)
-    frags_doc = chatmarkup_core.read_json_strict(mem_dir / chatmarkup_core.FRAGMENTS_FILENAME)
-    return topics_doc, frags_doc
+    topics_path = mem_dir / chatmarkup_core.TOPICS_FILENAME
+    frags_path = mem_dir / chatmarkup_core.FRAGMENTS_FILENAME
+    attempts = 1 if lock_held else _SNAPSHOT_READ_ATTEMPTS
+
+    for attempt in range(attempts):
+        p1 = _read_pending_pair_strict(pending_path)
+        if p1 is not None:
+            return p1[0], p1[1]
+
+        topics_raw = _validate_memory_store_doc(
+            chatmarkup_core.read_json_strict(topics_path),
+            label=str(topics_path),
+            is_fragments=False,
+        )
+        frags_raw = _validate_memory_store_doc(
+            chatmarkup_core.read_json_strict(frags_path),
+            label=str(frags_path),
+            is_fragments=True,
+        )
+
+        if not lock_held:
+            p2 = _read_pending_pair_strict(pending_path)
+            if p2 is not None:
+                return p2[0], p2[1]
+
+        try:
+            return _validate_memory_pair_strict(topics_raw, frags_raw, label=str(mem_dir))
+        except chatmarkup_core.MemoryStorageError:
+            if attempt + 1 < attempts:
+                time.sleep(chatmarkup_core.READ_RETRY_DELAY_S)
+                continue
+            raise
+    raise AssertionError("unreachable")
 
 
 def _read_topics_and_fragments_pure(mem_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -303,18 +374,16 @@ def _read_topics_and_fragments_pure(mem_dir: Path) -> tuple[dict[str, Any], dict
     frags_path = mem_dir / chatmarkup_core.FRAGMENTS_FILENAME
     last_pair: tuple[dict[str, Any], dict[str, Any]] = ({}, {})
     for attempt in range(_SNAPSHOT_READ_ATTEMPTS):
-        pending1 = chatmarkup_core.read_json_dict(pending_path)
-        t1, f1 = pending1.get("topics"), pending1.get("fragments")
-        if isinstance(t1, dict) and isinstance(f1, dict):
-            return t1, f1
+        p1 = _pending_pair_consistent(chatmarkup_core.read_json_dict(pending_path))
+        if p1 is not None:
+            return p1
 
         topics_doc = chatmarkup_core.read_json_dict(topics_path)
         frags_doc = chatmarkup_core.read_json_dict(frags_path)
 
-        pending2 = chatmarkup_core.read_json_dict(pending_path)
-        t2, f2 = pending2.get("topics"), pending2.get("fragments")
-        if isinstance(t2, dict) and isinstance(f2, dict):
-            return t2, f2
+        p2 = _pending_pair_consistent(chatmarkup_core.read_json_dict(pending_path))
+        if p2 is not None:
+            return p2
 
         last_pair = (topics_doc, frags_doc)
         if _docs_consistent(topics_doc, frags_doc):
@@ -326,19 +395,25 @@ def _read_topics_and_fragments_pure(mem_dir: Path) -> tuple[dict[str, Any], dict
 
 
 def _heal_pending_write(mem_dir: Path) -> None:
-    """Finish applying an interrupted staged write under ``memory_lock``."""
+    """Finish applying an interrupted staged write under ``memory_lock`` AFTER full pair validation."""
     pending_path = mem_dir / _PENDING_WRITE_FILENAME
-    if not pending_path.exists():
+    parsed = _read_pending_pair_strict(pending_path)
+    if parsed is None:
         return
-    pending = chatmarkup_core.read_json_strict(pending_path)
-    t_doc = pending.get("topics")
-    f_doc = pending.get("fragments")
-    if isinstance(t_doc, dict) and isinstance(f_doc, dict):
-        tx_id = str(pending.get("tx_id") or t_doc.get("tx_id") or f_doc.get("tx_id") or uuid4().hex)
-        t_out = {**t_doc, "tx_id": tx_id}
-        f_out = {**f_doc, "tx_id": tx_id}
-        chatmarkup_core.atomic_write_json(mem_dir / chatmarkup_core.TOPICS_FILENAME, t_out)
-        chatmarkup_core.atomic_write_json(mem_dir / chatmarkup_core.FRAGMENTS_FILENAME, f_out)
+    t_doc, f_doc, resolved_tx = parsed
+    tx_id = resolved_tx or uuid4().hex
+    t_out = {**t_doc, "tx_id": tx_id}
+    f_out = {**f_doc, "tx_id": tx_id}
+    _validate_memory_pair_strict(
+        t_out,
+        f_out,
+        label=str(pending_path),
+        outer_tx_id=tx_id,
+        has_outer_tx_id=True,
+        require_both_present=True,
+    )
+    chatmarkup_core.atomic_write_json(mem_dir / chatmarkup_core.TOPICS_FILENAME, t_out)
+    chatmarkup_core.atomic_write_json(mem_dir / chatmarkup_core.FRAGMENTS_FILENAME, f_out)
     pending_path.unlink(missing_ok=True)
 
 
@@ -352,6 +427,14 @@ def _commit_topics_and_fragments(
     tx_id = uuid4().hex
     staged_topics = {**topics_doc, "tx_id": tx_id}
     staged_frags = {**frags_doc, "tx_id": tx_id}
+    _validate_memory_pair_strict(
+        staged_topics,
+        staged_frags,
+        label=str(mem_dir),
+        outer_tx_id=tx_id,
+        has_outer_tx_id=True,
+        require_both_present=True,
+    )
     pending_path = mem_dir / _PENDING_WRITE_FILENAME
     chatmarkup_core.atomic_write_json(
         pending_path,
@@ -581,6 +664,11 @@ def mark_chat_memory(store: ViewStore, url_agent_id: str, body: Any) -> dict[str
         project=code,
         agent_id=aid,
     )
+    if mem_state.get("state") == "unknown":
+        raise ChatMemoryRefused(
+            "chat memory configuration cannot be read (state is unknown); fix settings.json or membership records before writing",
+            status_code=409,
+        )
     if not mem_state["enabled"]:
         raise ChatMemoryRefused(
             "chat memory is off for this chat (enable it with #memory, on the chat or project in the dashboard, or in Settings › Chat memory)",
@@ -638,7 +726,11 @@ def mark_chat_memory(store: ViewStore, url_agent_id: str, body: Any) -> dict[str
             raise ChatMemoryRefused(f"mark[{idx}]: use cores (real cr_… IDs of the project), not domains")
         if "title" in item or "summary" in item or "l1" in item:
             raise ChatMemoryRefused(f"mark[{idx}]: fragments have no title, summary, or l1 — use log")
-        allowed_item = {"topic", "turns", "importance", "log", "tasks", "cores", "work"}
+        if "why" in item:
+            raise ChatMemoryRefused(f"mark[{idx}]: invalidates takes a bare list of fragment IDs without 'why' — put rationale in log")
+        if "supersedes" in item:
+            raise ChatMemoryRefused(f"mark[{idx}]: use invalidates (bare list of fragment IDs), not supersedes")
+        allowed_item = {"topic", "turns", "importance", "log", "tasks", "cores", "work", "invalidates"}
         extra_item = sorted(set(item) - allowed_item)
         if extra_item:
             raise ChatMemoryRefused(f"mark[{idx}] has unexpected field(s): {', '.join(extra_item)}")
@@ -678,6 +770,18 @@ def mark_chat_memory(store: ViewStore, url_agent_id: str, body: Any) -> dict[str
         cores_explicit = item.get("cores") is not None
         cores_val = _validate_cores(store, code, item.get("cores"), field_name=f"mark[{idx}].cores")
         work_val = _validate_work(item.get("work"))
+        raw_inv = item.get("invalidates")
+        inv_val: list[str] | None = None
+        if raw_inv is not None:
+            if not isinstance(raw_inv, list):
+                raise ChatMemoryRefused(f"mark[{idx}].invalidates must be a list of fragment IDs")
+            inv_val = []
+            for inv_entry in raw_inv:
+                try:
+                    t_chat, t_fid = memory_invalidation.parse_invalidation_ref(inv_entry, aid)
+                except memory_invalidation.InvalidationRefused as exc:
+                    raise ChatMemoryRefused(f"mark[{idx}].invalidates: {exc}", status_code=exc.status_code) from exc
+                inv_val.append(f"{t_chat}/{t_fid}" if t_chat != aid else t_fid)
 
         validated_marks.append({
             "topic_spec": topic_spec,
@@ -689,6 +793,7 @@ def mark_chat_memory(store: ViewStore, url_agent_id: str, body: Any) -> dict[str
             "cores": cores_val,
             "cores_explicit": cores_explicit,
             "work": work_val,
+            "invalidates": inv_val,
         })
 
     validated_links: list[dict[str, Any]] = []
@@ -743,84 +848,96 @@ def mark_chat_memory(store: ViewStore, url_agent_id: str, body: Any) -> dict[str
                 if vl["id"] not in known_fr:
                     raise ChatMemoryRefused(f"link_fragments[{idx}].id does not exist in this chat: {vl['id']}")
 
-    # Acquire lock ONLY after all validations succeeded; heal any interrupted write and re-verify under lock.
-    with chatmarkup_core.memory_lock(folder) as held:
-        if not held:
-            raise HTTPException(status_code=503, detail="chat memory state is busy; retry in a moment")
+    # Pre-read P10-pure project index, lineage cutoffs, tasks, and visible cores BEFORE acquiring per-chat memory_lock
+    # so per-chat memory_lock is never nested inside any other lock.
+    idx_snapshot = memory_index.get_memory_index(store.data_root)
+    try:
+        cutoffs_info = memory_lineage.resolve_effective_cutoffs(
+            store.data_root,
+            reader_chat=aid,
+            reader_project=code,
+        )
+        effective_cutoffs: dict[str, int] = dict(cutoffs_info.get("ancestors") or {})
+    except chatmarkup_core.MemoryStorageError as exc:
+        raise ChatMemoryRefused(str(exc), status_code=409) from exc
+    existing_task_ids, task_statuses = memory_invalidation.load_project_tasks(store, code)
+    visible_core_ids, task_to_visible_cores, core_to_tasks = memory_invalidation.load_visible_cores(store, code)
+    visible_project_agents = memberships.listed_in(store, code) | {aid} | set(effective_cutoffs)
+    marks_index_cache = memory_scoring.index_marks_rows(memory_scoring.load_marks_rows(store.data_root))
+    by_chat_map = idx_snapshot.by_chat
+    cutoffs_by_chat: dict[str, dict[str, int]] = {aid: effective_cutoffs}
+    chat_folders_cache: dict[str, Path | None] = {aid: folder}
 
-        try:
-            _heal_pending_write(mem_dir)
-            topics_doc, frags_doc = _read_topics_and_fragments_strict(mem_dir)
-        except chatmarkup_core.MemoryStorageError as exc:
-            raise ChatMemoryRefused(str(exc), status_code=409) from exc
+    def _folder_for_agent(target_aid: str) -> Path | None:
+        if target_aid in chat_folders_cache:
+            return chat_folders_cache[target_aid]
+        direct = chatstore.folder(store.data_root, code, target_aid)
+        if (direct / "chat.md").is_file() or (direct / "meta.json").is_file():
+            chat_folders_cache[target_aid] = direct
+            return direct
+        first_hit = next(iter(chatstore.folders_of(store.data_root, target_aid)), None)
+        chosen = first_hit[1] if first_hit is not None else None
+        chat_folders_cache[target_aid] = chosen
+        return chosen
 
-        frag_receipts = dict(frags_doc.get("receipts") or {}) if isinstance(frags_doc.get("receipts"), dict) else {}
-        if req_key and req_key in frag_receipts:
-            saved = frag_receipts[req_key]
-            if not isinstance(saved, dict) or saved.get("fingerprint") != fingerprint:
-                raise writekeys.conflict()
-            return {**dict(saved["answer"]), "existing": True}
+    def _prepare_batch(
+        base_topics_doc: dict[str, Any],
+        base_frags_doc: dict[str, Any],
+        *,
+        stamp_val: str,
+        git_sha_val: str,
+        actor_val: str,
+    ) -> tuple[int, list[dict[str, Any]], dict[str, dict[str, Any]], int, list[dict[str, Any]], dict[str, dict[str, Any]], list[str], list[str]]:
+        t_seq = int(base_topics_doc.get("seq") or 0)
+        t_items = [dict(x) for x in (base_topics_doc.get("items") or []) if isinstance(x, dict)]
+        t_by_id = {str(t["id"]): t for t in t_items if t.get("id")}
 
-        topic_seq = int(topics_doc.get("seq") or 0)
-        topic_items: list[dict[str, Any]] = [
-            dict(x) for x in (topics_doc.get("items") or []) if isinstance(x, dict)
-        ]
-        topics_by_id: dict[str, dict[str, Any]] = {str(t["id"]): t for t in topic_items if t.get("id")}
+        f_seq = int(base_frags_doc.get("seq") or 0)
+        f_items = [dict(x) for x in (base_frags_doc.get("items") or []) if isinstance(x, dict)]
+        f_by_id = {str(f["id"]): f for f in f_items if f.get("id")}
 
-        frag_seq = int(frags_doc.get("seq") or 0)
-        frag_items: list[dict[str, Any]] = [
-            dict(x) for x in (frags_doc.get("items") or []) if isinstance(x, dict)
-        ]
-        frags_by_id: dict[str, dict[str, Any]] = {str(f["id"]): f for f in frag_items if f.get("id")}
-
-        # Validate existing topic and fragment references BEFORE mutating anything!
         for idx, vm in enumerate(validated_marks):
             tspec = vm["topic_spec"]
-            if _TOPIC_ID_RE.fullmatch(tspec) and tspec not in topics_by_id:
+            if _TOPIC_ID_RE.fullmatch(tspec) and tspec not in t_by_id:
                 raise ChatMemoryRefused(f"mark[{idx}].topic does not exist in this chat: {tspec}")
         for idx, vl in enumerate(validated_links):
-            if vl["id"] not in frags_by_id:
+            if vl["id"] not in f_by_id:
                 raise ChatMemoryRefused(f"link_fragments[{idx}].id does not exist in this chat: {vl['id']}")
 
-        stamp = now_iso()
-        git_sha = _latest_git_sha(folder)
-        actor_stamp = who if actors.is_agent(who) else aid
-
-        alias_map: dict[str, str] = {}
-        created_topics: list[str] = []
-        created_fragments: list[str] = []
-        updated_fragments: list[str] = []
+        a_map: dict[str, str] = {}
+        c_topics: list[str] = []
+        c_frags: list[str] = []
+        staged: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
 
         for vm in validated_marks:
             tspec = vm["topic_spec"]
             if _TOPIC_ID_RE.fullmatch(tspec):
                 tid = tspec
-                t_obj = topics_by_id[tid]
+                t_obj = t_by_id[tid]
             else:
                 m_new = _NEW_TOPIC_RE.fullmatch(tspec)
                 alias = m_new.group(1) if m_new else None
-                if alias and alias in alias_map:
-                    tid = alias_map[alias]
-                    t_obj = topics_by_id[tid]
+                if alias and alias in a_map:
+                    tid = a_map[alias]
+                    t_obj = t_by_id[tid]
                 else:
-                    topic_seq += 1
-                    tid = f"tp_{topic_seq:02d}"
-                    while tid in topics_by_id:
-                        topic_seq += 1
-                        tid = f"tp_{topic_seq:02d}"
+                    t_seq += 1
+                    tid = f"tp_{t_seq:02d}"
+                    while tid in t_by_id:
+                        t_seq += 1
+                        tid = f"tp_{t_seq:02d}"
                     t_obj = {
                         "id": tid,
-                        "created_at": stamp,
+                        "created_at": stamp_val,
                         "tasks": list(vm["tasks"]),
                         "cores": list(vm["cores"]),
                     }
-                    topic_items.append(t_obj)
-                    topics_by_id[tid] = t_obj
-                    created_topics.append(tid)
+                    t_items.append(t_obj)
+                    t_by_id[tid] = t_obj
+                    c_topics.append(tid)
                     if alias:
-                        alias_map[alias] = tid
+                        a_map[alias] = tid
 
-            # Inheritance from single-task / single-core topic when omitted on fragment.
             fr_tasks = list(vm["tasks"])
             if not vm["tasks_explicit"] and len(t_obj.get("tasks") or []) == 1:
                 fr_tasks = list(t_obj["tasks"])
@@ -837,11 +954,11 @@ def mark_chat_memory(store: ViewStore, url_agent_id: str, body: Any) -> dict[str
                     if cr not in t_obj.setdefault("cores", []):
                         t_obj["cores"].append(cr)
 
-            frag_seq += 1
-            fid = f"fr_{frag_seq:02d}"
-            while fid in frags_by_id:
-                frag_seq += 1
-                fid = f"fr_{frag_seq:02d}"
+            f_seq += 1
+            fid = f"fr_{f_seq:02d}"
+            while fid in f_by_id or any(sf[0]["id"] == fid for sf in staged):
+                f_seq += 1
+                fid = f"fr_{f_seq:02d}"
 
             f_obj: dict[str, Any] = {
                 "id": fid,
@@ -854,13 +971,250 @@ def mark_chat_memory(store: ViewStore, url_agent_id: str, body: Any) -> dict[str
                 "cores": fr_cores,
                 "cores_explicit": True,
                 "work": vm["work"],
-                "created_at": stamp,
-                "created_by": actor_stamp,
-                "git_sha": git_sha,
+                "created_at": stamp_val,
+                "created_by": actor_val,
+                "git_sha": git_sha_val,
             }
-            frag_items.append(f_obj)
-            frags_by_id[fid] = f_obj
-            created_fragments.append(fid)
+            staged.append((f_obj, t_obj, vm))
+
+        if staged:
+            existing_pool: dict[str, dict[str, Any]] = {}
+            max_ns_seen = 0
+            for cand_agent in sorted(visible_project_agents):
+                if cand_agent == aid:
+                    continue
+                for idx_fr in by_chat_map.get(cand_agent, ()):
+                    if idx_fr.project != code and cand_agent not in visible_project_agents:
+                        continue
+                    f_dict = {
+                        "id": idx_fr.fragment_id,
+                        "chat_id": idx_fr.chat_id,
+                        "topic": idx_fr.topic_id,
+                        "turns": list(idx_fr.turns),
+                        "importance": idx_fr.importance,
+                        "weight_override": idx_fr.weight_override,
+                        "log": idx_fr.log,
+                        "tasks": list(idx_fr.tasks),
+                        "cores": list(idx_fr.cores),
+                        "created_at": idx_fr.created_at,
+                        "accepted_at_ns": idx_fr.accepted_at_ns,
+                        "invalidation_edges": [dict(e) for e in idx_fr.invalidation_edges],
+                    }
+                    existing_pool[idx_fr.qualified_id] = f_dict
+                    if idx_fr.accepted_at_ns > max_ns_seen:
+                        max_ns_seen = idx_fr.accepted_at_ns
+
+            for local_f in f_items:
+                lf_id = str(local_f.get("id") or "")
+                if not lf_id:
+                    continue
+                lf_tp = t_by_id.get(str(local_f.get("topic") or ""))
+                lf_copy = dict(local_f)
+                lf_copy["chat_id"] = aid
+                lf_copy["tasks"] = _effective_frag_links(local_f, lf_tp, "tasks")
+                lf_copy["cores"] = _effective_frag_links(local_f, lf_tp, "cores")
+                existing_pool[f"{aid}/{lf_id}"] = lf_copy
+                ts_ns = memory_scoring.fragment_timestamp_ns(lf_copy)
+                if ts_ns > max_ns_seen:
+                    max_ns_seen = ts_ns
+
+            locally_suppressed: set[str] = set()
+            for pf in existing_pool.values():
+                if pf.get("chat_id") == aid:
+                    rev_set = {
+                        memory_index.canonical_fragment_ref(aid, str(r.get("target") if isinstance(r, dict) else r))[0]
+                        for r in (pf.get("revoked_invalidations") or ())
+                        if r
+                    }
+                    for ed in pf.get("invalidation_edges") or ():
+                        if isinstance(ed, dict) and ed.get("target"):
+                            qt = memory_index.canonical_fragment_ref(aid, str(ed["target"]))[0]
+                            if qt and qt not in rev_set:
+                                locally_suppressed.add(qt)
+            active_hints = [
+                str(lf["id"])
+                for lf in f_items
+                if lf.get("id") and f"{aid}/{lf['id']}" not in locally_suppressed and lf.get("weight_override") != 0
+            ]
+
+            def _resolve_w_frag_for_snapshot(
+                scope_key: str,
+                target_frag: Any,
+                pool_frags: Sequence[Mapping[str, Any]] | None = None,
+            ) -> int:
+                t_chat = str(target_frag.get("chat_id") or aid).strip()
+                t_fid = str(target_frag.get("id") or "").strip()
+                t_folder = _folder_for_agent(t_chat)
+                if t_folder is None or not t_fid:
+                    return int(target_frag.get("importance") or 0)
+                sk_kind, _, sk_ident = scope_key.partition(":")
+                cutoff_val: int | None = None
+                if sk_kind == "chat":
+                    if sk_ident not in cutoffs_by_chat:
+                        try:
+                            ci = memory_lineage.resolve_effective_cutoffs(
+                                store.data_root,
+                                reader_chat=sk_ident,
+                                reader_project=code,
+                            )
+                            cutoffs_by_chat[sk_ident] = dict(ci.get("ancestors") or {})
+                        except chatmarkup_core.MemoryStorageError:
+                            cutoffs_by_chat[sk_ident] = {}
+                    if sk_ident != t_chat:
+                        cutoff_val = cutoffs_by_chat[sk_ident].get(t_chat)
+                active_pool = [dict(pf) for pf in pool_frags] if pool_frags is not None else list(existing_pool.values())
+                chat_pool = [pf for pf in active_pool if str(pf.get("chat_id") or "") == t_chat]
+                if not any(str(pf.get("id") or "") == t_fid for pf in chat_pool):
+                    chat_pool.append(dict(target_frag))
+                scoped_chat_frags = memory_invalidation._scope_fragments(
+                    scope_key,
+                    chat_pool,
+                    core_to_tasks=core_to_tasks,
+                    effective_cutoffs_by_chat=cutoffs_by_chat,
+                )
+                if not any(str(pf.get("id") or "") == t_fid for pf in scoped_chat_frags):
+                    scoped_chat_frags.append(dict(target_frag))
+
+                all_pool_edges: list[dict[str, Any]] = []
+                frags_by_key: dict[str, dict[str, Any]] = {}
+                for pf in active_pool:
+                    p_cid = str(pf.get("chat_id") or aid).strip()
+                    p_fid = str(pf.get("id") or "").strip()
+                    if not p_cid or not p_fid:
+                        continue
+                    frags_by_key[f"{p_cid}/{p_fid}"] = pf
+                    for ed in pf.get("invalidation_edges") or ():
+                        if isinstance(ed, Mapping) and ed.get("target"):
+                            ec = dict(ed)
+                            ec.setdefault("from_chat", p_cid)
+                            ec.setdefault("from_frag", p_fid)
+                            all_pool_edges.append(ec)
+                revs_by_from = memory_invalidation.collect_revocations(active_pool, default_chat=aid)
+                sk_cutoffs = cutoffs_by_chat.get(sk_ident) if sk_kind == "chat" else None
+                sk_line_chats = ({sk_ident} | set(sk_cutoffs or {})) if sk_kind == "chat" else None
+
+                inv_neighbor_ids: set[str] = set()
+                if all_pool_edges:
+                    for pf in scoped_chat_frags:
+                        pf_id = str(pf.get("id") or "").strip()
+                        if not pf_id or pf_id == t_fid:
+                            continue
+                        st_nb = memory_invalidation.evaluate_invalidation_status(
+                            target_frag=pf,
+                            target_chat=t_chat,
+                            scope_key=scope_key,
+                            all_edges=all_pool_edges,
+                            revocations_by_from=revs_by_from,
+                            visible_core_ids=visible_core_ids,
+                            core_to_tasks=core_to_tasks,
+                            line_chats=sk_line_chats,
+                            allowed_cutoffs=sk_cutoffs,
+                            fragments_by_key=frags_by_key,
+                        )
+                        if st_nb.suppressed:
+                            inv_neighbor_ids.add(pf_id)
+
+                scored = memory_scoring.score_chat_fragments_on_disk(
+                    store.data_root,
+                    t_folder,
+                    t_chat,
+                    scoped_chat_frags,
+                    target_kind=sk_kind if sk_kind in ("chat", "task", "core") else "chat",
+                    effective_cutoff=cutoff_val,
+                    invalidated_frag_ids=inv_neighbor_ids,
+                    marks_index=marks_index_cache,
+                )
+                return scored.get(t_fid, int(target_frag.get("importance") or 0))
+
+            mark_inputs_for_inv = [
+                {
+                    "id": sf_obj["id"],
+                    "topic": sf_obj["topic"],
+                    "turns": sf_obj["turns"],
+                    "importance": sf_obj["importance"],
+                    "tasks": sf_obj["tasks"],
+                    "cores": sf_obj["cores"],
+                    "invalidates": sf_vm["invalidates"],
+                }
+                for sf_obj, _st_obj, sf_vm in staged
+            ]
+            try:
+                prepared_items = memory_invalidation.validate_and_prepare_invalidations(
+                    from_chat=aid,
+                    mark_items=mark_inputs_for_inv,
+                    existing_fragments=existing_pool,
+                    existing_task_ids=existing_task_ids,
+                    visible_core_ids=visible_core_ids,
+                    task_to_visible_cores=task_to_visible_cores,
+                    core_to_tasks=core_to_tasks,
+                    task_statuses=task_statuses,
+                    effective_cutoffs=effective_cutoffs,
+                    effective_cutoffs_by_chat=cutoffs_by_chat,
+                    w_frag_resolver=_resolve_w_frag_for_snapshot,
+                    active_hints=active_hints,
+                    prev_max_ns=max_ns_seen,
+                )
+            except memory_invalidation.InvalidationRefused as exc:
+                raise ChatMemoryRefused(str(exc), status_code=exc.status_code) from exc
+
+            for (f_obj, t_obj, vm), prep in zip(staged, prepared_items, strict=True):
+                f_obj["accepted_at_ns"] = prep.accepted_at_ns
+                f_obj["cores"] = prep.cores
+                for cr in prep.inherited_cores:
+                    if cr not in t_obj.setdefault("cores", []):
+                        t_obj["cores"].append(cr)
+                if vm["invalidates"] is not None:
+                    f_obj["invalidates"] = [str(e["target"]) for e in prep.invalidation_edges]
+                    f_obj["invalidation_edges"] = prep.invalidation_edges
+                f_items.append(f_obj)
+                f_by_id[f_obj["id"]] = f_obj
+                c_frags.append(f_obj["id"])
+
+        return t_seq, t_items, t_by_id, f_seq, f_items, f_by_id, c_topics, c_frags
+
+    # Full optimistic pre-validation BEFORE acquiring memory_lock(folder) so ANY 4xx refusal
+    # leaves the data folder byte-for-byte unchanged (never creating memory/ or state.lock).
+    if not (req_key and isinstance(pre_frags.get("receipts"), dict) and req_key in pre_frags["receipts"]):
+        _prepare_batch(pre_topics, pre_frags, stamp_val=now_iso(), git_sha_val="", actor_val=aid)
+
+    # Acquire lock ONLY after all pre-checks succeeded; heal any interrupted write and re-verify under lock.
+    with chatmarkup_core.memory_lock(folder) as held:
+        if not held:
+            raise HTTPException(status_code=503, detail="chat memory state is busy; retry in a moment")
+
+        try:
+            _heal_pending_write(mem_dir)
+            topics_doc, frags_doc = _read_topics_and_fragments_strict(mem_dir, lock_held=True)
+        except chatmarkup_core.MemoryStorageError as exc:
+            raise ChatMemoryRefused(str(exc), status_code=409) from exc
+
+        frag_receipts = dict(frags_doc.get("receipts") or {}) if isinstance(frags_doc.get("receipts"), dict) else {}
+        if req_key and req_key in frag_receipts:
+            saved = frag_receipts[req_key]
+            if not isinstance(saved, dict) or saved.get("fingerprint") != fingerprint:
+                raise writekeys.conflict()
+            return {**dict(saved["answer"]), "existing": True}
+
+        stamp = now_iso()
+        git_sha = _latest_git_sha(folder)
+        actor_stamp = who if actors.is_agent(who) else aid
+        (
+            topic_seq,
+            topic_items,
+            topics_by_id,
+            frag_seq,
+            frag_items,
+            frags_by_id,
+            created_topics,
+            created_fragments,
+        ) = _prepare_batch(
+            topics_doc,
+            frags_doc,
+            stamp_val=stamp,
+            git_sha_val=git_sha,
+            actor_val=actor_stamp,
+        )
+        updated_fragments: list[str] = []
 
         for vl in validated_links:
             f_obj = frags_by_id[vl["id"]]
@@ -921,7 +1275,8 @@ def mark_chat_memory(store: ViewStore, url_agent_id: str, body: Any) -> dict[str
         }
         _commit_topics_and_fragments(mem_dir, new_topics_doc, new_frags_doc)
 
-        return answer
+    memory_index.invalidate_chat(store.data_root, code, aid)
+    return answer
 
 
 def patch_fragment_operator(
@@ -937,12 +1292,16 @@ def patch_fragment_operator(
     if "domains" in body:
         raise ChatMemoryRefused("use cores (real cr_… IDs of the project), not domains")
 
-    allowed = {"turns", "importance", "tasks", "cores"}
+    allowed = {"turns", "importance", "weight_override", "tasks", "cores", "revoked_invalidations"}
     extra = sorted(set(body) - allowed)
     if extra:
-        raise ChatMemoryRefused(f"operator PATCH accepts only turns, importance, tasks, cores (got {', '.join(extra)})")
+        raise ChatMemoryRefused(
+            f"operator PATCH accepts only turns, importance, weight_override, tasks, cores, revoked_invalidations (got {', '.join(extra)})",
+        )
     if not any(k in body for k in allowed):
-        raise ChatMemoryRefused("provide at least one of turns, importance, tasks, or cores")
+        raise ChatMemoryRefused(
+            "provide at least one of turns, importance, weight_override, tasks, cores, or revoked_invalidations",
+        )
 
     aid = _validate_agent_id(url_agent_id)
     fid = (fragment_id or "").strip()
@@ -956,12 +1315,6 @@ def patch_fragment_operator(
         chat_turns = chatmarkup_core.parse_chat_turns(folder / "chat.md")
         turns_by_n = {int(t["turn"]): t for t in chat_turns}
         _ensure_turns_exist(new_turns, turns_by_n, field_name="turns")
-    new_imp: int | None = None
-    if "importance" in body:
-        imp = body["importance"]
-        if isinstance(imp, bool) or not isinstance(imp, int) or imp < 0 or imp > _MAX_IMPORTANCE:
-            raise ChatMemoryRefused(f"importance must be an integer 0..{_MAX_IMPORTANCE}")
-        new_imp = imp
     new_tasks = _validate_tasks(body["tasks"], field_name="tasks") if "tasks" in body else None
     new_cores = _validate_cores(store, code, body["cores"], field_name="cores") if "cores" in body else None
 
@@ -973,8 +1326,13 @@ def patch_fragment_operator(
     except chatmarkup_core.MemoryStorageError as exc:
         raise ChatMemoryRefused(str(exc), status_code=409) from exc
     pre_items = pre_doc.get("items") if isinstance(pre_doc.get("items"), list) else []
-    if not any(isinstance(x, dict) and x.get("id") == fid for x in pre_items):
+    pre_target = next((x for x in pre_items if isinstance(x, dict) and x.get("id") == fid), None)
+    if pre_target is None:
         raise LookupError(f"fragment not found: {fid}")
+    try:
+        memory_invalidation.validate_operator_patch(body, pre_target, default_chat=aid, stamp=now_iso())
+    except memory_invalidation.InvalidationRefused as exc:
+        raise ChatMemoryRefused(str(exc), status_code=exc.status_code) from exc
 
     with chatmarkup_core.memory_lock(folder) as held:
         if not held:
@@ -982,7 +1340,7 @@ def patch_fragment_operator(
         # Heal any pending write and read BOTH files under lock BEFORE writing anything.
         try:
             _heal_pending_write(mem_dir)
-            topics_doc, frags_doc = _read_topics_and_fragments_strict(mem_dir)
+            topics_doc, frags_doc = _read_topics_and_fragments_strict(mem_dir, lock_held=True)
         except chatmarkup_core.MemoryStorageError as exc:
             raise ChatMemoryRefused(str(exc), status_code=409) from exc
 
@@ -993,6 +1351,17 @@ def patch_fragment_operator(
         target = next((x for x in frag_items if x.get("id") == fid), None)
         if target is None:
             raise LookupError(f"fragment not found: {fid}")
+
+        stamp = now_iso()
+        try:
+            stage2_updates = memory_invalidation.validate_operator_patch(
+                body,
+                target,
+                default_chat=aid,
+                stamp=stamp,
+            )
+        except memory_invalidation.InvalidationRefused as exc:
+            raise ChatMemoryRefused(str(exc), status_code=exc.status_code) from exc
 
         parent_topic = topics_by_id.get(str(target.get("topic") or ""))
         # Materialize inherited links on sibling fragments before recomputing topic unions,
@@ -1006,11 +1375,12 @@ def patch_fragment_operator(
                     sib["cores"] = _effective_frag_links(sib, parent_topic, "cores")
                     sib["cores_explicit"] = True
 
-        stamp = now_iso()
         if new_turns is not None:
             target["turns"] = new_turns
-        if new_imp is not None:
-            target["importance"] = new_imp
+        if "weight_override" in stage2_updates:
+            target["weight_override"] = stage2_updates["weight_override"]
+        if "revoked_invalidations" in stage2_updates:
+            target["revoked_invalidations"] = stage2_updates["revoked_invalidations"]
         if new_tasks is not None:
             target["tasks"] = new_tasks
             target["tasks_explicit"] = True
@@ -1034,10 +1404,70 @@ def patch_fragment_operator(
         new_frags_doc["items"] = frag_items
         _commit_topics_and_fragments(mem_dir, new_topics_doc, new_frags_doc)
 
+    memory_index.invalidate_chat(store.data_root, code, aid)
     # Return updated fragment view via pure read.
     view = read_chat_memory(store, aid, project=code, depth="highlights", fragment=fid)
     updated_view = next((f for f in view["fragments"] if f["id"] == fid), target)
     return {"project": code, "agent_id": aid, "fragment": updated_view}
+
+
+def get_chat_lineage(store: ViewStore, url_agent_id: str, *, project: str = "") -> dict[str, Any]:
+    """GET /api/chats/{agent_id}/memory/lineage — P10-pure read of lineage.json + effective cutoffs."""
+    aid = _validate_agent_id(url_agent_id)
+    code, folder = _resolve_chat_folder(store, aid, project)
+    try:
+        doc = memory_lineage.read_lineage_strict(folder)
+        cutoffs = memory_lineage.resolve_effective_cutoffs(
+            store.data_root,
+            reader_chat=aid,
+            reader_project=code,
+        )
+    except chatmarkup_core.MemoryStorageError as exc:
+        raise ChatMemoryRefused(str(exc), status_code=409) from exc
+    return {
+        "project": code,
+        "agent_id": aid,
+        "lineage": doc,
+        "effective_cutoffs": cutoffs.get("ancestors") or {},
+        "ancestor_order": cutoffs.get("ancestor_order") or [],
+    }
+
+
+def patch_chat_lineage_operator(
+    store: ViewStore,
+    url_agent_id: str,
+    project: str,
+    body: Any,
+) -> dict[str, Any]:
+    """PATCH /api/chats/{agent_id}/memory/lineage — operator-only management of inherited_from (§3.4)."""
+    if not isinstance(body, dict):
+        raise ChatMemoryRefused("send the body as a JSON object")
+    allowed = {"inherited_from"}
+    extra = sorted(set(body) - allowed)
+    if extra:
+        raise ChatMemoryRefused(f"lineage PATCH accepts only inherited_from (got {', '.join(extra)})")
+    raw_parents = body.get("inherited_from")
+    if not isinstance(raw_parents, list):
+        raise ChatMemoryRefused("inherited_from must be a list of {chat, up_to_turn?} objects")
+
+    aid = _validate_agent_id(url_agent_id)
+    code, _folder = _resolve_chat_folder(store, aid, project)
+    try:
+        memory_lineage.set_lineage_operator(
+            store.data_root,
+            self_agent_id=aid,
+            self_project=code,
+            parents=raw_parents,
+        )
+    except chatmarkup_core.MemoryStorageError as exc:
+        raise ChatMemoryRefused(str(exc), status_code=409) from exc
+    except memory_lineage.LineageRefused as exc:
+        if exc.status_code == 503:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        raise ChatMemoryRefused(str(exc), status_code=exc.status_code) from exc
+
+    memory_index.invalidate_chat(store.data_root, code, aid)
+    return get_chat_lineage(store, aid, project=code)
 
 
 def _resolve_neighbor_context(
@@ -1171,6 +1601,9 @@ def _build_chat_views(
     fragment_filter: str = "",
     expand_addrs: list[str] | None = None,
     include_markup: bool = False,
+    scoring_target_kind: str = "chat",
+    scoring_scope_id: str = "",
+    store: ViewStore | None = None,
 ) -> dict[str, Any]:
     """Pure in-memory builder for ``GET /api/chats/{agent_id}/memory`` and Task Thread fragments."""
     mem_dir = chat_folder / chatmarkup_core.MEMORY_DIRNAME
@@ -1222,6 +1655,7 @@ def _build_chat_views(
     # Prepare clean text + live fallback parse of inline #u/#m/#a in chat.md (passing verified incoming_messages!).
     clean_turns: dict[int, dict[str, Any]] = {}
     ordered_turn_nums: list[int] = []
+    quote_spans_map = chatmarkup_core.spquotes.read_quote_spans(chat_folder)
 
     for t in raw_turns:
         tnum = int(t["turn"])
@@ -1234,7 +1668,8 @@ def _build_chat_views(
             v_by_turn_list.get(tnum, []),
         )
         a_clean = parsed_inline["clean_agent_text"]
-        op_tags = chatmarkup_core.detect_operator_tags(u_raw)
+        t_spans = chatmarkup_core.spquotes.spans_for_text(None, tnum, u_raw, cache=quote_spans_map)
+        op_tags = chatmarkup_core.detect_operator_tags(u_raw, quote_spans=t_spans)
 
         clean_turns[tnum] = {
             "turn": tnum,
@@ -1293,7 +1728,84 @@ def _build_chat_views(
                 right_s = base_scores[str(group[idx + 1]["id"])]
                 if right_s >= _HIGH_WEIGHT_MIN:
                     score = max(score, right_s - 1)
-            effective_scores[fid] = min(_MAX_IMPORTANCE, score)
+            raw_wo = fr.get("weight_override")
+            if isinstance(raw_wo, int) and not isinstance(raw_wo, bool):
+                effective_scores[fid] = min(_MAX_IMPORTANCE, max(0, raw_wo))
+            else:
+                effective_scores[fid] = min(_MAX_IMPORTANCE, score)
+
+    topics_map = {str(tp["id"]): tp for tp in topic_items}
+    view_inv_ids: set[str] = set()
+    proj_for_views = chatstore.project_of(chat_folder) or ""
+    if proj_for_views and frag_items:
+        idx_snap = memory_index.get_memory_index(data_root)
+        if any(f"{agent_id}/{fr['id']}" in idx_snap.invalidated_by for fr in frag_items):
+            eval_scope = (
+                f"task:{memory_scoring.normalize_task_id(scoring_scope_id)}"
+                if scoring_target_kind == "task" and scoring_scope_id
+                else f"chat:{agent_id}"
+            )
+            all_idx_edges = [ed for edge_list in idx_snap.invalidated_by.values() for ed in edge_list]
+            idx_frags_map = {
+                ifr.qualified_id: {
+                    "id": ifr.fragment_id,
+                    "chat_id": ifr.chat_id,
+                    "turns": list(ifr.turns),
+                    "tasks": list(ifr.tasks),
+                    "cores": list(ifr.cores),
+                    "log": ifr.log,
+                }
+                for ifr_list in idx_snap.by_chat.values()
+                for ifr in ifr_list
+            }
+            if store is not None:
+                vis_c, _t2c, c2t_map = memory_invalidation.load_visible_cores(store, proj_for_views)
+            else:
+                vis_c, c2t_map = set(), {}
+            anc_cut: dict[str, int] | None = None
+            l_chats: set[str] | None = None
+            if eval_scope.startswith("chat:"):
+                try:
+                    ci_v = memory_lineage.resolve_effective_cutoffs(
+                        data_root,
+                        reader_chat=agent_id,
+                        reader_project=proj_for_views,
+                    )
+                    anc_cut = dict(ci_v.get("ancestors") or {})
+                except chatmarkup_core.MemoryStorageError:
+                    anc_cut = {}
+                l_chats = {agent_id} | set(anc_cut)
+            for fr in frag_items:
+                fid_v = str(fr["id"])
+                tp_v = topics_map.get(str(fr.get("topic") or ""))
+                fr_eff = {
+                    **fr,
+                    "chat_id": agent_id,
+                    "tasks": _effective_frag_links(fr, tp_v, "tasks"),
+                    "cores": _effective_frag_links(fr, tp_v, "cores"),
+                }
+                st_v = memory_invalidation.evaluate_invalidation_status(
+                    target_frag=fr_eff,
+                    target_chat=agent_id,
+                    scope_key=eval_scope,
+                    all_edges=all_idx_edges,
+                    visible_core_ids=vis_c,
+                    core_to_tasks=c2t_map,
+                    line_chats=l_chats,
+                    allowed_cutoffs=anc_cut,
+                    fragments_by_key=idx_frags_map,
+                )
+                if st_v.suppressed:
+                    view_inv_ids.add(fid_v)
+
+    memory_weights = memory_scoring.score_chat_fragments_on_disk(
+        data_root,
+        chat_folder,
+        agent_id,
+        frag_items,
+        target_kind=scoring_target_kind,
+        invalidated_frag_ids=view_inv_ids,
+    )
 
     topics_out: list[dict[str, Any]] = []
     for tp in topic_items:
@@ -1307,8 +1819,6 @@ def _build_chat_views(
             "cores": list(tp.get("cores") or []),
             "fragment_ids": [str(f["id"]) for f in frags_by_topic.get(tid, [])],
         })
-
-    topics_map = {str(tp["id"]): tp for tp in topic_items}
 
     def build_message_items(t_nums: list[int]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         quotes_out: list[dict[str, Any]] = []
@@ -1522,18 +2032,26 @@ def _build_chat_views(
                 first_turn_at = clean_turns[n]["at"]
                 break
 
+        raw_wo = fr.get("weight_override")
+        wo_val = int(raw_wo) if isinstance(raw_wo, int) and not isinstance(raw_wo, bool) else None
         f_view: dict[str, Any] = {
             "id": fid,
             "topic": tid,
             "turns": t_nums,
             "importance": int(fr.get("importance") or 0),
+            "weight_override": wo_val,
             "importance_effective": effective_scores.get(fid, int(fr.get("importance") or 0)),
+            "memory_weight": memory_weights.get(fid, int(fr.get("importance") or 0)),
             "operator_tags": frag_tags_map.get(fid, []),
             "tasks": fr_tasks,
             "cores": fr_cores,
             "created_at": str(fr.get("created_at") or ""),
+            "accepted_at_ns": memory_scoring.fragment_timestamp_ns(fr),
             "first_turn_at": first_turn_at or str(fr.get("created_at") or ""),
             "git_sha": str(fr.get("git_sha") or ""),
+            "invalidates": [str(x) for x in (fr.get("invalidates") or []) if isinstance(x, str)],
+            "invalidation_edges": [dict(x) for x in (fr.get("invalidation_edges") or []) if isinstance(x, dict)],
+            "revoked_invalidations": [dict(x) for x in (fr.get("revoked_invalidations") or []) if isinstance(x, dict)],
             "tokens_est": total_frag_tokens,
             "log": str(fr.get("log") or ""),
         }
@@ -1771,6 +2289,7 @@ def read_chat_memory(
         fragment_filter=(fragment or "").strip(),
         expand_addrs=expand,
         include_markup=include_markup,
+        store=store,
     )
     return {
         "project": code,
@@ -1825,20 +2344,17 @@ def project_memory_state(store: ViewStore, project: str) -> dict[str, Any]:
 
 def project_memory_overview(store: ViewStore) -> dict[str, Any]:
     """GET /api/projects/memory — all known projects with their memory setting (P10-pure)."""
-    cfg = chatmarkup_core.load_memory_settings(store.data_root)
-    general = bool(cfg.get("memory.enabled", False))
-    own = hookshared.project_feature_choices(store.data_root, "memory")
-    rows = []
-    for code in sorted(_known_project_codes(store)):
-        choice = own.get(code)
-        rows.append({
-            "project": code,
-            "own": choice,
-            "mode": "inherit" if choice is None else ("on" if choice else "off"),
-            "enabled": choice if choice is not None else general,
-            "source": "project" if choice is not None else "global",
-        })
-    return {"global_enabled": general, "projects": rows}
+    base_state = chatmarkup_core.resolve_project_memory_state(store.data_root, "")
+    rows = [
+        chatmarkup_core.resolve_project_memory_state(store.data_root, code)
+        for code in sorted(_known_project_codes(store))
+    ]
+    return {
+        "state": base_state["state"],
+        "source": base_state["source"],
+        "global_enabled": base_state["global_enabled"],
+        "projects": rows,
+    }
 
 
 def set_project_memory_mode_operator(store: ViewStore, project: str, body: Any) -> dict[str, Any]:
@@ -1926,6 +2442,9 @@ def task_chat_fragment_entries(store: ViewStore, task_id: str, project: str = ""
             chat_folder=folder,
             agent_id=agent_id,
             depth="highlights",
+            scoring_target_kind="task",
+            scoring_scope_id=task_id,
+            store=store,
         )
         sess_map = _sessions_by_turn(store, agent_id)
         for f_view in built["fragments"]:
@@ -1963,7 +2482,9 @@ def task_chat_fragment_entries(store: ViewStore, task_id: str, project: str = ""
                 "topic_id": str(f_view.get("topic") or ""),
                 "turns": t_nums,
                 "importance": f_view["importance"],
+                "weight_override": f_view.get("weight_override"),
                 "importance_effective": f_view["importance_effective"],
+                "memory_weight": f_view["memory_weight"],
                 "operator_tags": f_view["operator_tags"],
                 "cores": f_view["cores"],
                 "tokens_est": f_view["tokens_est"],

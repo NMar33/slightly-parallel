@@ -12,9 +12,9 @@ describe('the link under a right click', () => {
   })
 
   it('an id, then an address, then a path the editor opens; nothing between them', () => {
-    const row = 'tk_a9306fb1 at http://127.0.0.1:8123/kanban?task=tk_a9306fb1 in src/app.ts:42 47feacd0'
-    expect(linkAt(row, 3, no)).toMatchObject({ kind: 'id', text: 'tk_a9306fb1' })
-    expect(linkAt(row, row.indexOf('127'), no)).toMatchObject({ kind: 'url', text: 'http://127.0.0.1:8123/kanban?task=tk_a9306fb1' })
+    const row = 'tk_e0001008 at http://127.0.0.1:8123/kanban?task=tk_e0001008 in src/app.ts:42 47feacd0'
+    expect(linkAt(row, 3, no)).toMatchObject({ kind: 'id', text: 'tk_e0001008' })
+    expect(linkAt(row, row.indexOf('127'), no)).toMatchObject({ kind: 'url', text: 'http://127.0.0.1:8123/kanban?task=tk_e0001008' })
     // The id inside the address is the address's.
     expect(linkAt(row, row.lastIndexOf('tk_') + 2, no)).toMatchObject({ kind: 'url' })
     expect(linkAt(row, row.indexOf('app.ts'), no)).toMatchObject({ kind: 'path', text: 'src/app.ts:42' })

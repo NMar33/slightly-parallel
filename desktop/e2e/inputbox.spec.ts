@@ -5,7 +5,7 @@ import { test, expect, KEEP_PLAIN, PROJECT, WINDOWS, expectLine, fullSize, lines
 
 /**
  * The input box an agent draws, in a terminal its program started in before
- * the window attached (tk_11bd239e).
+ * the window attached.
  *
  * Codex asks the terminal for its text and ground colours (OSC 10/11) once,
  * as it starts, and draws its input box as a band in a shade of the ground;
@@ -100,7 +100,7 @@ async function agentTab(app: ElectronApplication, page: Page, api: import('@play
   await expect(tab).toHaveAttribute('aria-selected', 'true')
 }
 
-test.describe('an agent\'s input box (tk_11bd239e)', () => {
+test.describe('an agent\'s input box', () => {
   test.skip(WINDOWS, 'a Unix tty and python3')
   // A plain terminal is a pty the server holds: before the window attaches,
   // nobody answers the questions there; tmux is the Linux and macOS default.

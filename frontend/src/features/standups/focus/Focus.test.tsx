@@ -18,7 +18,7 @@ const DOCS: Record<string, unknown> = {
     summary: 'Seventh: scans cover their own chat',
     story: 'A scan now covers only its own chat.',
     deviation: '- The evening scan counted other chats.\n- The wordmark was dark on dark.',
-    movement: ['New: a Russian interface (tk_7c30e989)', 'Fixed: the wordmark'],
+    movement: ['New: a Russian interface (tk_e0001007)', 'Fixed: the wordmark'],
     decisions: ['Keep the sections · operator, 12:02'],
     forgotten: [],
     detail: '**Needs an answer:** install Codex, or release as tested on Claude Code only.\n**Next:** the map.',
@@ -39,7 +39,7 @@ vi.mock('../../../lib/getJson', () => ({
     if (u.pathname === '/api/standups/calendar') return { project: 'p', month: '2026-10', days: { '2610-07': day(47, 20), '2610-06': day(37, 31), '2610-05': day(3, 11) } }
     if (u.pathname === '/api/standups/day') {
       return u.searchParams.get('date') === '2610-07'
-        ? { tasks: [{ id: 'tk_7c30e989', title: 'Russian interface', status: 'review', moves: [], agents: [] }], agents: [], created: [] }
+        ? { tasks: [{ id: 'tk_e0001007', title: 'Russian interface', status: 'review', moves: [], agents: [] }], agents: [], created: [] }
         : { tasks: [], agents: [], created: [] }
     }
     const id = u.pathname.split('/').pop() ?? ''
@@ -97,8 +97,8 @@ describe('standup focus', () => {
     expect(await screen.findByText(/Tasks of the day · 1/)).toBeInTheDocument()
     // "More" keeps the rest of the detail, without the question.
     expect(screen.getByText(/the map\./)).toBeInTheDocument()
-    fireEvent.click(screen.getAllByRole('button', { name: 'tk_7c30e989' })[0]!)
-    expect(onOpenTask).toHaveBeenCalledWith('tk_7c30e989')
+    fireEvent.click(screen.getAllByRole('button', { name: 'tk_e0001007' })[0]!)
+    expect(onOpenTask).toHaveBeenCalledWith('tk_e0001007')
   })
 
   it('walks the sections with j and k', async () => {

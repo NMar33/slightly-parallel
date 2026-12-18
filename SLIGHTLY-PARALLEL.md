@@ -123,7 +123,7 @@ silenced, and the notice names only that one.
 | `#important` | Nothing to write — the server stars the message, its agent and the tasks it names; `#important-agent`, `-task` or `-message` stars one of them |
 | `#pin` | Nothing to write — the server pins the message for the operator to come back to; when told to go back to a pin, read it with `pins` |
 | `#carry` | Nothing to write — after a context compaction the hook gives this message and your reply to it back to you whole |
-| `#carry-brief` | `carry_brief {message, text}` now: a short brief of the message with the context needed to understand it; after a compaction the brief is given back instead |
+| `#carry-brief` | When chat memory is off: `carry_brief {message, text}` now (a short brief given back after compaction); when chat memory is on, works automatically like `#carry` with nothing to write |
 | `#fork-later` | Nothing to write — the server lists the message as work another agent could take later, with the command that starts it |
 | `#skill` | Write the skill from what was done in this chat (Skill, section 4) |
 | `#artifact <what>` | Write the folder under the project's artifacts/, then make its record with artifact_write (Artifact, section 4) |
@@ -399,13 +399,16 @@ in that turn is `<agent_id>#<turn>/reply`.
 - `#carry` — the message survives a context compaction: right after one,
   the capture hook gives it back to you whole, with your reply to it (the
   first 4,000 characters). Nothing to write.
-- `#carry-brief` — the message survives as a brief you write now:
-  `carry_brief {message, text}` (`message` as the notice names it,
-  in the form `<agent_id>#<turn>` or `<agent_id>#<turn>/reply`). The brief is what the message says and
-  the context needed to understand it after the chat is compacted: who
-  asked, what for, what was decided — a few sentences, at most 4,000
-  characters. When the operator marks a message this way by hand, the next
-  notice names it: write its brief then.
+- `#carry-brief` — when chat memory is off, the message survives as a
+  brief you write now: `carry_brief {message, text}` (`message` as the
+  notice names it, in the form `<agent_id>#<turn>` or
+  `<agent_id>#<turn>/reply`). The brief is what the message says and the
+  context needed to understand it after the chat is compacted: who asked,
+  what for, what was decided — a few sentences, at most 4,000 characters.
+  When the operator marks a message this way by hand while chat memory is
+  off, the next notice names it: write its brief then. When chat memory is
+  on for this chat, no `carry_brief` call is needed: `#carry-brief` works
+  automatically like `#carry`.
 - `#fork-later` — work another agent could take later, in parallel. Go on
   with the message as usual; the operator starts the fork from the list.
 

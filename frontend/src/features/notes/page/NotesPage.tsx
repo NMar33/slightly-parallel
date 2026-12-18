@@ -1,5 +1,5 @@
 /**
- * Notes — the long texts agents write for the operator (tk_3e544086): context
+ * Notes — the long texts agents write for the operator: context
  * to come back to, a text to paste, a review with pictures, a plan for
  * helpers, a report, the steps only the operator can do. An agent writes
  * one with the MCP tool note_write; the operator reads, ticks, answers and

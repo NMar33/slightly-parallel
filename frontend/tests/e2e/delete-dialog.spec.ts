@@ -12,8 +12,8 @@ const test = base.extend({
 })
 
 /**
- * A project delete that a member's chat holds back (tk_d1d25a4d step 2,
- * note nt_9de63b9e §5), in the sandbox copy of the demo data: a chat of
+ * A project delete that a member's chat holds back, in the sandbox copy
+ * of the demo data: a chat of
  * pdr-framework-dev joins alpha-labs; the delete dialog lists it with a
  * «Move to alpha-labs» button; the delete is refused; the move goes through;
  * then the delete does. It deletes a demo project, so it runs last, alone

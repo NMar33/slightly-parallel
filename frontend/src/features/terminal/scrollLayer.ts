@@ -66,7 +66,7 @@ type ViewportCore = { _core?: { viewport?: { _innerRefresh?: () => void; syncScr
  * _innerRefresh) and does not cancel it on dispose: a reader closed in the
  * frame it scrolled in (the wheel down at the newest line, a key, the swap to
  * the longer history) ran that frame on a disposed renderer — "Cannot read
- * properties of undefined (reading 'dimensions')" (tk_988aeb37, found by the
+ * properties of undefined (reading 'dimensions')" (found by the
  * terminal log). The pending frame is cancelled and the instance's two
  * callbacks become no-ops before the dispose, so a frame already queued finds
  * nothing to do. Private internals, looked up defensively.

@@ -7,7 +7,7 @@ import { tmuxSockets } from './sockets'
 import { fmt, notches, offsetNow, runPlan, runTrusted, slowFinger, stats, touchpad, type Stats, type Wheel } from './scrollProbe'
 
 /**
- * Scrolling the terminal (tk_407be124, tk_56f11eb5).
+ * Scrolling the terminal.
  *
  * Found by the operator: the text moved in jerks, a whole line at a time
  * ("I cannot scroll so that half a line shows"), and in tmux five lines a
@@ -313,7 +313,7 @@ async function closeReader(page: Page) {
   await expect(page.locator('.sp-reader')).toHaveCount(0)
 }
 
-test('tmux: the first frame after the first wheel event already moves, the terminal rested or busy (tk_0d123cd5)', async ({ win, shell }) => {
+test('tmux: the first frame after the first wheel event already moves, the terminal rested or busy', async ({ win, shell }) => {
   test.skip(shell.backend !== 'tmux', 'the reader is for tmux terminals')
   test.skip(MODE === 'rows', 'the smooth view only')
   const { page } = win
@@ -409,7 +409,7 @@ test('the first wheel frame moves while terminal output is streaming', async ({ 
   }
 })
 
-test('tmux: a reader closed in the frame it scrolled in throws nothing (tk_988aeb37)', async ({ win, shell }) => {
+test('tmux: a reader closed in the frame it scrolled in throws nothing', async ({ win, shell }) => {
   test.skip(shell.backend !== 'tmux', 'the reader is for tmux terminals')
   test.skip(MODE === 'rows', 'the smooth view only')
   const { page } = win

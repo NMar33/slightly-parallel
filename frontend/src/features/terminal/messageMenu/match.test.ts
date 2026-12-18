@@ -154,9 +154,9 @@ describe('a click matched to a recorded message', () => {
   it('Claude Code\'s own rows under a message do not count for it ("Interrupted")', () => {
     const r = new Record([
       { n: 3, sid: 's', user: 'Interrupted · What should Claude do instead? пример из вставки длиннее строки', agent: '' },
-      { n: 4, sid: 's', user: 'делай tk_bba7c02c', agent: '' },
+      { n: 4, sid: 's', user: 'делай tk_e0001011', agent: '' },
     ])
-    expect(messageAt(['❯ делай tk_bba7c02c', '  ⎿  Interrupted · What should Claude do instead?'], 0, r)?.n).toBe(4)
+    expect(messageAt(['❯ делай tk_e0001011', '  ⎿  Interrupted · What should Claude do instead?'], 0, r)?.n).toBe(4)
   })
 
   it('copies the block as shown when no message is found', () => {
@@ -165,7 +165,7 @@ describe('a click matched to a recorded message', () => {
 })
 
 /*
- * Rows shaped like Codex's screen (tk_86712550; read from real Codex chats
+ * Rows shaped like Codex's screen (read from real Codex chats
  * resumed in a sandbox tmux, read only, 2026-11-18; the words here are made
  * up): the operator's message after "› " with its next lines indented, the
  * agent's text and tool calls after "• ", tool output after "└", "Worked
@@ -210,7 +210,7 @@ const CODEX_TURNS: CapturedTurn[] = [
 const codexRec = new Record(CODEX_TURNS)
 const crow = (text: string) => { const i = CODEX.indexOf(text); expect(i, text).toBeGreaterThanOrEqual(0); return i }
 
-describe('a click in a Codex chat (tk_86712550)', () => {
+describe('a click in a Codex chat', () => {
   it('knows Codex\'s marks; Claude Code\'s "› Message from" stays a status line', () => {
     expect(rowKind('› ок, делай')).toBe('user')
     expect(rowKind('• Ran npm test')).toBe('agent')

@@ -51,7 +51,7 @@ it('allows input immediately when a quiet terminal confirms attachment, before a
   expect(terminal.buffer.active.getLine(0)?.translateToString(true)).not.toContain('terminal-ready')
 })
 
-it('holds what is typed before attach and sends it in order when the view attaches (tk_6eb39d88)', async () => {
+it('holds what is typed before attach and sends it in order when the view attaches', async () => {
   const { sockets, terminal, onInput } = await view()
   const s = sockets[0]!
   // Typed while the socket is still connecting, and again after it opened: no view yet.

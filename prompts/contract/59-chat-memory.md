@@ -27,4 +27,4 @@ Each working agent marks its own conversation directly so the originals stay int
 - **Reading memory — `chat_memory` and `task_thread`:**
   - `chat_memory {chat?, topic?, fragment?, depth?, expand?, project?}` reads a chat's topics and fragments (defaults to this chat; pass `chat` to read another chat) at `depth` ∈ `log` · `quotes` · `highlights`, and fetches specific items at `full` via `expand` (e.g. `["38/a", "fr_01/work"]` or `["fr_01"]`).
   - Cross-chat fragments linked to a task appear directly inside the task's `task_thread` as `chat_fragment` entries.
-  - `[SP Memory]` reminders arrive only on natural turns and never wake an idle agent.
+  - `[SP Memory]` reminders arrive only on natural turns, include this chat's active topics and recent fragments, and never wake an idle agent. While chat memory is on, `#carry-brief` works automatically like `#carry` (no `carry_brief` call is needed).

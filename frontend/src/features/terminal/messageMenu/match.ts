@@ -1,6 +1,6 @@
 /**
- * Which recorded chat message a row of the terminal belongs to
- * (tk_a9306fb1): the right-click menu on a message in the real terminal.
+ * Which recorded chat message a row of the terminal belongs to:
+ * the right-click menu on a message in the real terminal.
  *
  * The terminal holds text, not messages. Claude Code prints the chat into
  * the normal screen and wraps it itself:
@@ -12,7 +12,7 @@
  *   ✻ Worked for 42s · done             (a status line)
  *   ──────── / ❯ draft / ────────       (the input box: never a message)
  *
- * Codex draws the same parts with its own marks (tk_86712550):
+ * Codex draws the same parts with its own marks:
  *
  *   › the operator's message            (its next lines indented)
  *   • the agent's text, • Ran …, • Edited …, └ output, indented
@@ -246,8 +246,8 @@ function userTurn(rows: string[], blocks: Block[], bi: number, rec: Record, focu
 /**
  * The operator's message block `bi` as a turn, and whether only its first
  * row is the message. Codex, scrolled up, pins the prompt of the turn on
- * view to the screen's top row while the turn's output scrolls under it
- * (tk_86712550): the output's indented rows join the prompt's block, and
+ * view to the screen's top row while the turn's output scrolls under it:
+ * the output's indented rows join the prompt's block, and
  * the block as a whole is no message. Its first row alone, when that is
  * one, is the message; the rows under it are that turn's.
  */

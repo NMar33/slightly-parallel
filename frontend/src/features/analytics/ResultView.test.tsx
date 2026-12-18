@@ -7,7 +7,7 @@ import { ResultView } from './ResultView'
 
 afterEach(() => { setLangForTests('en') })
 
-describe('ResultView null handling (tk_075170f1)', () => {
+describe('ResultView null handling', () => {
   it('renders no data instead of 0 in BarChart', async () => {
     await loadDictionaries()
     setLangForTests('ru')

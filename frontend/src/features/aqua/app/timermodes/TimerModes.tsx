@@ -1,5 +1,5 @@
 /**
- * The title row's timer modes in the terminal window (tk_79327ab4), drawn
+ * The title row's timer modes in the terminal window, drawn
  * with the health parts (the label, the day's card, the break's notice).
  *
  * - TimerSlot: the third square of the title row, after the clock and the

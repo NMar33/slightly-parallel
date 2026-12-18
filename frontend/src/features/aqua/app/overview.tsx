@@ -6,7 +6,7 @@ import { PingMark } from './PingMark'
  * as a row. Level 2, every workspace: a pool each with its counts,
  * sleeping ones dimmed, waiting chats with an amber edge; then every
  * registered project without a terminal as a quiet tile, the most recently
- * active first, and a tile that makes a new workspace (tk_2ac8748d).
+ * active first, and a tile that makes a new workspace.
  */
 
 import { useState } from 'react'

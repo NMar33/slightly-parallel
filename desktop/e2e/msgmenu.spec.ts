@@ -5,7 +5,7 @@ import type { APIRequestContext, Page } from '@playwright/test'
 import { test, expect, ROOT, PROJECT, URL_, WINDOWS, echoCalc, expectClickTarget, expectLine, expectTerminalAncestorsUnscrolled, fullSize, lines, printFile, ready, sessions, typeLine } from './fixtures'
 
 /**
- * The message menu on the real terminal (tk_a9306fb1, variant b «list»).
+ * The message menu on the real terminal (variant b «list»).
  *
  * A chat is recorded the way the capture hook records one — its own CLI
  * (scripts/hooks/capture-cli.py) writes the turns into the sandbox's data

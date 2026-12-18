@@ -1,6 +1,6 @@
 /**
  * The commands in an agent's reply, to copy or paste them from the terminal
- * (tk_29b870f1, the operator: «хорошо бы иметь возможность копировать
+ * (the operator: «хорошо бы иметь возможность копировать
  * команды, как и ссылки»).
  *
  * Claude Code draws markdown: a fenced block loses its fence and a code span

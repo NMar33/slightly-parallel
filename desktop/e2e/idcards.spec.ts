@@ -5,7 +5,7 @@ import type { APIRequestContext, Page } from '@playwright/test'
 import { test, expect, ROOT, PROJECT, URL_, WINDOWS, expectClickTarget, expectLine, fullSize, lines, ready, sessions, typeLine } from './fixtures'
 
 /**
- * Records named in the terminal open their card in place (tk_b3edbd84).
+ * Records named in the terminal open their card in place.
  *
  * The sandbox holds a decision (the fixtures' dc_cc266f82), a Publish card
  * and a core made here as the operator, a chat recorded the way the capture
@@ -99,7 +99,7 @@ test.describe('record cards', () => {
     try {
       fs.writeFileSync(path.join(repoDir, 'cards.txt'), 'one\ntwo\n')
       git(repoDir, 'add', 'cards.txt')
-      git(repoDir, 'commit', '-q', '-m', 'Records open in place\n\nTask: tk_b3edbd84')
+      git(repoDir, 'commit', '-q', '-m', 'Records open in place\n\nTask: tk_e0001004')
       const sha = git(repoDir, 'rev-parse', 'HEAD')
       const short = printable(sha)
       await expect.poll(async () => (await sessions(server.api)).find((s) => s.id === shell.id && (s as { agent_id?: string }).agent_id === AGENT),
@@ -163,7 +163,7 @@ test.describe('record cards', () => {
       // 5. The commit, and its changes.
       const m = await openCard(short, /^Commit /)
       await expect(m.getByText('Records open in place', { exact: true })).toBeVisible()
-      await expect(m.getByRole('button', { name: 'tk_b3edbd84' })).toBeVisible()
+      await expect(m.getByRole('button', { name: 'tk_e0001004' })).toBeVisible()
       await expect(m.getByTestId('commit-files')).toContainText('cards.txt')
       await m.getByRole('button', { name: 'Show the changes' }).click()
       await expect(m.getByRole('region', { name: 'Changes' })).toContainText('+two')
@@ -201,7 +201,7 @@ test.describe('record cards', () => {
     await typeLine(page, `PS1='$ '; printf '%s\\n' '${promptReady}'`)
     await expect.poll(async () => (await lines(page)).filter(Boolean).slice(-2)).toEqual([promptReady, '$'])
     const url = 'https://example.com/docs/a?b=1'
-    await typeLine(page, `printf '%s\\n' 'open ${url}. now' 'task tk_b3edbd84 here' 'links printed'`)
+    await typeLine(page, `printf '%s\\n' 'open ${url}. now' 'task tk_e0001004 here' 'links printed'`)
     await expectLine(page, 'links printed')
     const clipboard = () => app.evaluate(({ clipboard }) => clipboard.readText())
 
@@ -210,18 +210,18 @@ test.describe('record cards', () => {
     await expectClickTarget(terminal, u)
     await page.mouse.click(u.x, u.y, { button: 'right' })
     const menu = page.getByRole('menu', { name: 'Link' })
-    // The row is the typed `$ printf …` line: a command too (tk_29b870f1), its items after the link's.
+    // The row is the typed `$ printf …` line: a command too, its items after the link's.
     await expect(menu.getByRole('menuitem')).toHaveText(['Copy the link', 'Open', 'Copy the command', 'Copy for Claude Code', 'Paste into the terminal', 'Terminal menu…'])
     await menu.getByRole('menuitem', { name: 'Copy the link' }).click()
     await expect.poll(clipboard).toBe(url)
     await expect(menu).toHaveCount(0)
 
-    const t = await pointOf(page, 'tk_b3edbd84', '$ printf')
+    const t = await pointOf(page, 'tk_e0001004', '$ printf')
     await expectClickTarget(terminal, t)
     await page.mouse.click(t.x, t.y, { button: 'right' })
     await expect(menu.getByRole('menuitem')).toHaveText(['Copy the link', 'Copy the page address', 'Open', 'Copy the command', 'Copy for Claude Code', 'Paste into the terminal', 'Terminal menu…'])
     await menu.getByRole('menuitem', { name: 'Copy the link' }).click()
-    await expect.poll(clipboard).toBe('tk_b3edbd84')
+    await expect.poll(clipboard).toBe('tk_e0001004')
     // tmux drew no pane menu of its own under ours.
     expect(await page.locator('.aqua-screen .xterm-rows').innerText()).not.toMatch(/Horizontal Split|Swap Up/)
 

@@ -1,5 +1,5 @@
 /**
- * The tab strip's facts (tk_a9306fb1, from the round 3 lab's `live.ts`, on
+ * The tab strip's facts (from the round 3 lab's `live.ts`, on
  * real data).
  *
  * - A tab's title is the chat's own name: the title the program in the
@@ -12,7 +12,7 @@
  *   counts them), minutes waited for an answer (since the terminal last
  *   printed, while it waits), context used (Claude Code's status line; null
  *   when not known), and the chat's last six hours for the six dots
- *   (tk_d2e11125, ./rhythm.ts).
+ * (./rhythm.ts).
  */
 
 import { useQuery } from '@tanstack/react-query'
@@ -35,7 +35,7 @@ export interface ChatFacts {
   ctx_pct: number | null
   ctx_size: number | null
   ctx_at: string
-  /** The last six clock hours (tk_d2e11125); absent on an older server. */
+  /** The last six clock hours; absent on an older server. */
   rhythm?: Rhythm
 }
 export interface TabInfo { title: string; agent_id: string; chat: ChatFacts | null }

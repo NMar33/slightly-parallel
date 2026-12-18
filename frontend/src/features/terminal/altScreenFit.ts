@@ -10,7 +10,7 @@ import type { Terminal } from 'xterm'
  * the old height. tmux's scrolling then moves its ybase off 0, and once the
  * view grows back its rows alias each other: duplicated rows, a lost
  * spinner line, and a TypeError on the next resize (issue 6063,
- * https://github.com/xtermjs/xterm.js/issues/6063). tk_d48702cb.
+ * https://github.com/xtermjs/xterm.js/issues/6063).
  *
  * Called after every resize: while the normal screen shows and the
  * alternate buffer is empty, its room is set to the screen's rows.

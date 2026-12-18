@@ -1,6 +1,6 @@
 /**
- * Health and time in the terminal window, variant a «quiet» (tk_810245f2,
- * tk_caf2b06a). The look was chosen in the mockup
+ * Health and time in the terminal window, variant a «quiet».
+ * The look was chosen in the mockup
  * (design/round3/lab3/healthModel.ts, Health.tsx); this is the product's state,
  * on real time and real activity.
  *
@@ -61,7 +61,7 @@ export const HEALTH_DEFAULT: HealthSettings = {
 }
 export const LATER_MIN = 15
 export const AGAIN_MIN = 30
-/** The title row's timer (tk_79327ab4): its length before one is set, the quick lengths, and «+5 мин» on a call. */
+/** The title row's timer: its length before one is set, the quick lengths, and «+5 мин» on a call. */
 export const TIMER_DEFAULT_MIN = 20
 export const TIMER_QUICK_MIN = [5, 10, 20, 45] as const
 export const SNOOZE_MIN = 5
@@ -407,7 +407,7 @@ export function setHealthSettings(patch: Partial<HealthSettings>) {
   put({ s })
 }
 
-/** The pomodoro switched on from the title row's timer modes: its work interval starts now (tk_79327ab4). */
+/** The pomodoro switched on from the title row's timer modes: its work interval starts now. */
 export function startPomo() {
   const h = snap()
   setHealthSettings({ pomo: { ...h.s.pomo, on: true } })

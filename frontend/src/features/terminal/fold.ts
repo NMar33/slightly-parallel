@@ -1,5 +1,5 @@
 /**
- * A message collapsed to one line in the terminal's history (tk_a2bb64a1):
+ * A message collapsed to one line in the terminal's history:
  * «▸ A · 48 строк · first line».
  *
  * The live terminal is drawn by the program in it and stays as it is. The

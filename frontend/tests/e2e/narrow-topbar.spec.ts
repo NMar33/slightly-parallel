@@ -3,7 +3,7 @@ import { test, expect, type Page } from '@playwright/test'
 type Look = 'sparks' | 'numbers' | 'dot'
 
 /**
- * The top bar when it does not fit (tk_b9d789c6). A busy bar (monitor on,
+ * The top bar when it does not fit. A busy bar (monitor on,
  * timers, a capture alert) is wider than most windows; its row stayed one
  * line, so its last controls ran off the screen, and the theme button's
  * sr-only label (absolute, no positioned ancestor) hung off the page past

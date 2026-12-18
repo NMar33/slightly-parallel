@@ -1,5 +1,5 @@
 /**
- * Notes (tk_3e544086): the shape of a note and the parser for its light
+ * Notes: the shape of a note and the parser for its light
  * markup, shared by the Notes page, the task window and the design round.
  * The server parses the same way (backend notelib.py: the same item ids,
  * the same hash), so a tick it keeps is the tick drawn here.

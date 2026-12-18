@@ -96,7 +96,7 @@ export interface ScreenApi {
   paste?: (text: string) => void
   /** The shell asked for bracketed paste (a plain terminal; never under tmux): a pasted line break waits for Enter instead of running. */
   bracketed?: () => boolean
-  /** Messages collapsed to one line in the history (fold.ts, tk_a2bb64a1). */
+  /** Messages collapsed to one line in the history (fold.ts). */
   fold?: FoldApi
 }
 
@@ -806,7 +806,7 @@ export function Screen({ sid, token, fontSize = 13, scrollback = 10000, editor =
 
       // While the reader loads (a round trip and an xterm: 4–5 frames), the
       // live screen moves with the finger at once, so the first frame of a
-      // gesture already moves (tk_0d123cd5). The rows above the screen are
+      // gesture already moves. The rows above the screen are
       // not in the page yet: the band that opens at the top stays empty until
       // the reader takes over at the very same pixel. Only when the pane is
       // known to show its history (paneKind): a full-screen program gets the

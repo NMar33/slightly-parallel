@@ -8,14 +8,14 @@ import { agentTasks, agentView, CommitCheck, coreView, decisionView, entryView, 
 describe('what each card shows of its record', () => {
   it('a decision: what was decided, why, the options not taken, its weight and day', () => {
     const d = decisionView({
-      metadata: { id: 'dc_0badc0de', decision_text: 'row text', rationale: 'row why', weight: 'major', created_date: '2611-18', created_time: '10:42:00', project: 'merkhet', agent_id: 'cc-676175ea' },
+      metadata: { id: 'dc_0badc0de', decision_text: 'row text', rationale: 'row why', weight: 'major', created_date: '2611-18', created_time: '10:42:00', project: 'merkhet', agent_id: 'cc-e0001005' },
       text: {
         decision: 'Hashes are checked by the server before they underline',
         why: 'A hex word is not a commit.',
         alternatives: ['Underline every hex run — rejected: false links', 'Chosen: ask the repository', 'Something in no shape'],
       },
     })
-    expect(d).toMatchObject({ decision: 'Hashes are checked by the server before they underline', why: 'A hex word is not a commit.', weight: 'major', day: '2611-18', project: 'merkhet', agent: 'cc-676175ea' })
+    expect(d).toMatchObject({ decision: 'Hashes are checked by the server before they underline', why: 'A hex word is not a commit.', weight: 'major', day: '2611-18', project: 'merkhet', agent: 'cc-e0001005' })
     expect(d.rejected).toEqual([
       { option: 'Underline every hex run', verdict: 'rejected', reason: 'false links' },
       { option: 'Something in no shape', verdict: 'other', reason: '' },
@@ -60,7 +60,7 @@ describe('what each card shows of its record', () => {
   })
 
   it('a chat: its name, and whether it can be resumed and branched', () => {
-    const a = (tool: string, ref = 'abc-123') => agentView({ agent: { agent_id: 'cc-676175ea', agent_name: 'messages', tool, session_ref: ref, project: 'merkhet', last_active: '2026-11-18T10:00' } })
+    const a = (tool: string, ref = 'abc-123') => agentView({ agent: { agent_id: 'cc-e0001005', agent_name: 'messages', tool, session_ref: ref, project: 'merkhet', last_active: '2026-11-18T10:00' } })
     expect(a('claude-code')).toMatchObject({ name: 'messages', project: 'merkhet', canResume: true, canBranch: true })
     expect(a('opencode')).toMatchObject({ canResume: true, canBranch: false })
     expect(a('cursor')).toMatchObject({ canResume: false, canBranch: false })
@@ -80,7 +80,7 @@ describe('what each card shows of its record', () => {
     expect(pageOf.core('merkhet', 'cr_00ff00aa')).toBe('/architecture#project=merkhet&core=cr_00ff00aa')
     expect(pageOf.skill('sk_abcdef01')).toBe('/skills#skill=sk_abcdef01')
     expect(pageOf.entrypoint('ep_12345678')).toBe('/entrypoints?topic=ep_12345678')
-    expect(pageOf.agent('cc-676175ea')).toBe('/agent/cc-676175ea')
+    expect(pageOf.agent('cc-e0001005')).toBe('/agent/cc-e0001005')
   })
 })
 

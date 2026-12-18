@@ -2,7 +2,7 @@ import { PingMark, usePingDescription } from '../PingMark'
 import { StallWord, showsAlertIcon, stallLine } from '../../../terminal/stall'
 import { waitingCount, waitingTitle, type WaitingMessage } from '../../../../lib/waitingMessages'
 /**
- * One tab of the window's strip (tk_a9306fb1), the operator's picks from the
+ * One tab of the window's strip, the operator's picks from the
  * round 3 lab (`design/round3/lab/Tabs.tsx`):
  *
  * - the title is the chat's own name (facts.ts `tabTitle`); a double click
@@ -13,7 +13,7 @@ import { waitingCount, waitingTitle, type WaitingMessage } from '../../../../lib
  *   place on the left. Releasing Alt, or the window losing focus, brings the
  *   tab back;
  * - the tab's state on top (Settings › Terminal «Состояние вкладки»): the
- *   six dots «ритм» of tk_d2e11125 (./RhythmDots.tsx, the default), the
+ * six dots «ритм» (./RhythmDots.tsx, the default), the
  *   status strip c «dots» (per part five dots that fill slowly), or nothing.
  */
 

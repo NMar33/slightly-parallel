@@ -4,12 +4,12 @@ import { _electron } from '@playwright/test'
 import { test, expect, ELECTRON, PROJECT, ROOT, echoCalc, expectLine, fullSize, launchArgs, launchEnv, mainTerminalPage, openShell, ready, sessionTab, sessions, typeLine, WINDOWS } from './fixtures'
 
 /**
- * The tab strip of tk_a9306fb1 in the real window: the tab is titled by the
+ * The tab strip in the real window: the tab is titled by the
  * program in the terminal (OSC 0/2), held Alt shows each tab's facts, the
  * "+" list opens with Ctrl+click and a key picks, the status strip draws
- * its dots; by default each tab draws six dots, the chat's last six hours
- * (tk_d2e11125). A plain "+" opens a plain shell (tk_e7649e7c); the top
- * level shows the projects without terminals (tk_2ac8748d).
+ * its dots; by default each tab draws six dots, the chat's last six hours.
+ * A plain "+" opens a plain shell; the top
+ * level shows the projects without terminals.
  */
 
 /** A moment as the server reads it: local, naive ISO. */
@@ -245,7 +245,7 @@ test.describe('tab strip', () => {
     await expectLine(page, 'waiting-shell-42')
   })
 
-  test('six dots on each tab: the chat\'s last six hours; work fills them, a full context warms them (tk_d2e11125)', async ({ win, shell }) => {
+  test('six dots on each tab: the chat\'s last six hours; work fills them, a full context warms them', async ({ win, shell }) => {
     const { page } = win
     await ready(page)
     const row = page.locator(`[data-tab="${shell.id}"] [data-tabstate="rhythm"]`)
@@ -278,7 +278,7 @@ test.describe('tab strip', () => {
     expect(await row.locator('[data-dot="0"]').getAttribute('data-k')).toBe('1.00')
   })
 
-  test('a chat that waits for the operator over 5 minutes warms its six dots from the right (tk_d2e11125)', async ({ win, shell }) => {
+  test('a chat that waits for the operator over 5 minutes warms its six dots from the right', async ({ win, shell }) => {
     test.skip(WINDOWS, 'sh sleep')
     const { page } = win
     await ready(page)
@@ -305,7 +305,7 @@ test.describe('tab strip', () => {
     await expect(row).toHaveAttribute('title', /Waits for your answer 1[456] min/)
   })
 
-  test('a workspace opens on the tab last in front there, not its first (tk_f7a924a6)', async ({ win, shell, server }) => {
+  test('a workspace opens on the tab last in front there, not its first', async ({ win, shell, server }) => {
     const { page } = win
     const other = 'beta-e2e'
     const dir = path.join(server.dir, '..', other)
@@ -421,7 +421,7 @@ test.describe('tab strip', () => {
     }
   })
 
-  test('a plain "+" opens a shell in the project, no agent (tk_e7649e7c)', async ({ win, shell, server }) => {
+  test('a plain "+" opens a shell in the project, no agent', async ({ win, shell, server }) => {
     const { page } = win
     test.skip(WINDOWS, 'sh pwd')
     await ready(page)
@@ -439,7 +439,7 @@ test.describe('tab strip', () => {
   })
 })
 
-test.describe('every workspace (tk_2ac8748d)', () => {
+test.describe('every workspace', () => {
   test('a project without terminals has a tile; its «New terminal» opens a shell in its folder', async ({ win, shell: _shell, server }) => {
     test.skip(WINDOWS, 'sh pwd')
     const { page } = win

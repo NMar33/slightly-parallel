@@ -1,6 +1,6 @@
 /**
  * Control Center 3 × 3 and the task window: the shapes the server answers
- * with (the frozen contract of note nt_34ba2cd5 v7) and the pure reading of
+ * with (the frozen contract) and the pure reading of
  * them — what a cell holds, what a task's text shows, how a node is named
  * when a comment travels with it.
  */

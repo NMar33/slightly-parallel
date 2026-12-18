@@ -2657,17 +2657,35 @@ class TurnCapture:
         self._last_closed_markup = None
         return item
 
-    def _memory_enabled(self) -> bool:
+    def _memory_state(self) -> str:
+        """Return ``'on' | 'off' | 'unknown'`` via ``resolve_chat_memory_state``."""
         if chatmarkup is None:
-            return False
+            return "off"
         try:
             st = chatmarkup.resolve_chat_memory_state(
                 self.data_root, project=self.project, agent_id=self.agent_name,
             )
-            return bool(st.get("enabled"))
+            val = str(st.get("state") or "")
+            if val in ("on", "off", "unknown"):
+                return val
+            return "on" if st.get("enabled") else "off"
         except Exception as exc:  # noqa: BLE001 — capture must never break the tool
             self._lost("chat memory settings not read", exc)
-            return False
+            return "unknown"
+
+    def _memory_enabled(self) -> bool:
+        return self._memory_state() == "on"
+
+    def apply_carry_brief_gate(self, signals: dict) -> None:
+        """Suppress both `_briefs_owed` and `_COMMANDS['carry-brief']` notices when chat memory state is `'on'`.
+
+        Never drops the `#carry-brief` mark itself from chat.md or marks.csv.
+        """
+        if self._memory_state() == "on":
+            signals["briefs_owed"] = []
+            signals["suppress_carry_brief"] = True
+        else:
+            signals.pop("suppress_carry_brief", None)
 
     def apply_memory_tag(self, enabled: bool) -> None:
         """Persist operator ``#memory`` / ``#memory-off`` for this chat in ``settings.json["chats"][agent_id]["memory"]``."""
@@ -4461,6 +4479,8 @@ def _open_turn_with_memory_tag(
                     turn_no = int(signals.get("turn_number") or 0)
                     if turn_no > 1:
                         signals["memory_reminder"] = self.memory_reminder(turn_no) or None
+        if "carry-brief" in cmds or signals.get("briefs_owed"):
+            self.apply_carry_brief_gate(signals)
     return signals
 
 
@@ -4492,8 +4512,8 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
                     f"[slightly-parallel] #{name} — the hook's answer is below; show it to the user as it is "
                     "and add nothing to it.\n" + str(signals["usage_answer"]))
             continue
-        if name == "carry-brief" and signals.get("briefs_owed"):
-            continue  # the briefs owed, below, name this message
+        if name == "carry-brief" and (signals.get("briefs_owed") or signals.get("suppress_carry_brief")):
+            continue  # briefs_owed names this message, or chat memory is on so #carry-brief needs no brief
         if name == "ping":
             notes.extend(f"[slightly-parallel] #ping — {line}." for line in signals.get("ping_commands") or [])
             continue
@@ -4560,7 +4580,7 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
         where = (signals.get("task_where") or {}).get("task" if name == "task" else "now")
         if (name == "task" or name.startswith("now")) and where:
             notes[-1] += " " + where_notice(where)
-    owed = signals.get("briefs_owed") or []
+    owed = [] if signals.get("suppress_carry_brief") else (signals.get("briefs_owed") or [])
     if owed:
         named = ", ".join(f"\"{t}\"" for t in owed[:8])
         notes.append(

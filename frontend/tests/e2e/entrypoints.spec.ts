@@ -1,7 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 
 /**
- * Entry points on the server's data (tk_51b87348): the topic made from the
+ * Entry points on the server's data: the topic made from the
  * #entrypoint the config seeds in alpha-labs (playwright.config.ts
  * addEntryPoint) once the operator's answer is sent, as the agent's
  * entrypoint_answer sends it. The operator renames it, adds a way in and a

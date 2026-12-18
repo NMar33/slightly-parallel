@@ -1,5 +1,5 @@
 /**
- * The Notes page's workspace (tk_3e544086). The dashboard uses the Zoom layout:
+ * The Notes page's workspace. The dashboard uses the Zoom layout:
  * the list, an endless feed of whole notes, the outline rail following the
  * note in view. Common to the three variants:
  *

@@ -57,7 +57,7 @@ export const currentLang = (): Lang => lang
 /**
  * Keep every open tab in the language last chosen. A tab reads the language
  * once, when it loads; a tab opened before the switch would go on showing
- * the old one (tk_363ccee7). So: another tab of this address changing the
+ * the old one. So: another tab of this address changing the
  * choice reloads this one at once (`storage` event), and a tab coming back
  * into view asks the server for the choice — which also covers a tab opened
  * on another address (localhost against 127.0.0.1), whose storage is apart.

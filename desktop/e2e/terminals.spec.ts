@@ -31,7 +31,7 @@ test.describe('tabs', () => {
       : "printf '\\033]2;source-shell-title\\007'")
     await expect(strip.getByRole('tab').locator('[data-tab-title]')).toHaveText('source-shell-title', { timeout: 15_000 })
 
-    // a plain click on "+": the shell, no list (tk_e7649e7c)
+    // a plain click on "+": the shell, no list
     await page.getByRole('button', { name: 'New terminal', exact: true }).click()
     await expect(strip.getByRole('tab')).toHaveCount(2)
     const secondId = async () => (await sessions(server.api)).filter((row) => row.id !== shell.id).map((row) => row.id)
@@ -45,7 +45,7 @@ test.describe('tabs', () => {
     await typeLine(page, echoCalc('in-', '1+1', '-second'))
     await expectLine(page, 'in-2-second')
 
-    // One terminal in front; the tab left stays mounted, hidden (TermApp KEEP_SCREENS, tk_74f2d3ba).
+    // One terminal in front; the tab left stays mounted, hidden (TermApp KEEP_SCREENS).
     await first.click()
     await expect(first).toHaveAttribute('aria-selected', 'true')
     await expect(page.locator('.aqua-screen .xterm')).toHaveCount(1)

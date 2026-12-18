@@ -1,5 +1,5 @@
 /**
- * The terminal log (tk_f89e84c4): each rule catches its bug of 18 Nov and
+ * The terminal log: each rule catches its bug of 18 Nov and
  * stays quiet on the good case; the minute's counters add up; Full's ring is
  * bounded; and nothing typed, pasted or printed ever leaves the page.
  */
@@ -287,7 +287,7 @@ describe('the collector', () => {
   })
 })
 
-describe('keys-lost (tk_184f61e4): keys pressed, no input sent', () => {
+describe('keys-lost: keys pressed, no input sent', () => {
   const rulesOnly = () => { const got: Finding[] = []; return { r: new Rules((f) => got.push(f)), got } }
 
   it('the known case: back from another window, "#" pressed, nothing reaches the socket', () => {

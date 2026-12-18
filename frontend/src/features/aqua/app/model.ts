@@ -1,11 +1,11 @@
 /**
- * SP Aqua's pure logic (tk_bbb84183): what the window derives from the
+ * SP Aqua's pure logic: what the window derives from the
  * server's terminal rows — the workspaces, the tab strip with the other
  * workspaces folded behind "+N", the overview's levels, where a sidebar
  * opens — kept apart from React so each rule is tested on its own.
  *
  * The server's rows may carry `role`, `group` and `asleep` (the backend
- * additions of tk_bbb84183); rows from a server without them read as
+ * additions); rows from a server without them read as
  * before: a chat is a terminal with an agent or a command, a shell is a
  * plain shell, nothing is asleep, every terminal lives in its project.
  */
@@ -132,7 +132,7 @@ export function deriveWorkspaces(sessions: AquaSession[], projects: string[], gr
 export const isLive = (w: Workspace) => w.sessions.length > 0 || w.kind === 'group'
 
 /**
- * The top level's tiles (tk_2ac8748d): the live workspaces as before, then
+ * The top level's tiles: the live workspaces as before, then
  * every registered project without a terminal, the most recently active
  * first (`lastActivity`: project code → the snapshot's last_activity), then
  * by name. A project the Setup page removed (the example project, hidden)
@@ -330,7 +330,7 @@ export function chordOf(e: Pick<KeyboardEvent, 'ctrlKey' | 'metaKey' | 'altKey' 
 
 /* ------------------------------------------------- the last tab per workspace */
 
-/** workspace id → the terminal last in front there (tk_f7a924a6). */
+/** workspace id → the terminal last in front there. */
 export type LastTabs = Record<string, string>
 
 /**

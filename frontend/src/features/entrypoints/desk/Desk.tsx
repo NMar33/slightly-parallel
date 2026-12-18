@@ -1,6 +1,6 @@
 /**
  * Entry points — the outside of a project: the topics the operator opens
- * and comes back to (tk_51b87348, the design round's variant L "Desk").
+ * and comes back to (the design round's variant L "Desk").
  *
  * Left: the topic list (the newest screenshot small, the name, the state or
  * how long ago, by project; a find box over names, ways in, stops and

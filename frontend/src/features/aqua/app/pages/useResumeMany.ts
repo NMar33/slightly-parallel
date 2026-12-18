@@ -1,5 +1,5 @@
 /**
- * The state of resuming several chats (tk_9eaeace2), held by the window, not
+ * The state of resuming several chats, held by the window, not
  * by the «Agents» tab: a batch runs on while the tab is hidden or closed,
  * the tab shows its live results when opened again, and a second batch
  * cannot start while one runs.

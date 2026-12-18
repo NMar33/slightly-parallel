@@ -1,5 +1,5 @@
 /**
- * Settings › Terminal, the window's part (tk_a9306fb1): the status strip on
+ * Settings › Terminal, the window's part: the status strip on
  * the tabs, and health and time. The same rows the window's own popovers
  * show; the values are the operator's preferences, shared with the window
  * through the server (ui_prefs).

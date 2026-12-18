@@ -51,7 +51,7 @@ export type Film = {
   agents: string[]
   /** The project's own sessions: the ones the film plays and counts. */
   sessions: Session[]
-  /** Members' sessions (tk_d1d25a4d), each with its `from`: named beside
+  /** Members' sessions, each with its `from`: named beside
    *  the film, never in its numbers — as the server's stats.turns. */
   members: Session[]
   marks: Mark[]

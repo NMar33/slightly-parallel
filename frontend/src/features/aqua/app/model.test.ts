@@ -64,7 +64,7 @@ describe('the workspaces', () => {
     expect(ws.filter(isLive).map((w) => w.id)).toEqual(['g:g1'])
   })
 
-  it('the top level: live workspaces as before, then every project without a terminal, the most recently active first (tk_2ac8748d)', () => {
+  it('the top level: live workspaces as before, then every project without a terminal, the most recently active first', () => {
     const a = row({ project: 'kelp' })
     const ws = deriveWorkspaces([a], ['harbor', 'kelp', 'lumen', 'otter', 'reed'], groups)
     const { live, idle } = allLevelOrder(ws, { harbor: '2611-02', otter: '2611-17', lumen: '' })
@@ -169,7 +169,7 @@ describe('chords', () => {
   })
 })
 
-describe('the tab a workspace opens on (tk_f7a924a6)', () => {
+describe('the tab a workspace opens on', () => {
   it('is the one last in front there; else the one that printed last; else the first', () => {
     const a = row({ last_output: 100 })
     const b = row({ last_output: 300 })

@@ -129,7 +129,7 @@ describe('the home page numbers', () => {
     const now = at(16, 0, 0).getTime()
     const entries = [
       short(9, 0, 40), short(9, 5, 70), short(9, 10, 20, { share_pct: 60 }),
-      // Hand-edited: 7 s of wall time, a 30-minute duration (tm_58758436). The Timer page counts the 7 s.
+      // Hand-edited: 7 s of wall time, a 30-minute duration. The Timer page counts the 7 s.
       short(10, 0, 7, { duration_min: 30 }),
       short(11, 0, 1800, { paused_total_sec: 300 }),
       te(15, 30, 0, { ended_at: undefined, duration_min: 0 }),

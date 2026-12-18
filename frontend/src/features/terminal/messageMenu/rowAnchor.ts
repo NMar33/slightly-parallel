@@ -6,7 +6,7 @@
  * element) moves them with the text. What is left is the whole row: the
  * layer moves xterm by `scrollToLine`, a row at a time, while the pixels go
  * on. A mark placed by the row it had on the screen half a second ago stays
- * there while its text moves up a row, then jumps back (tk_49c10a34: «при
+ * there while its text moves up a row, then jumps back («при
  * прокрутке метка «закреплено» отстаёт от строки сообщения»).
  *
  * So a mark keeps its line in the buffer (absolute), and its top is worked

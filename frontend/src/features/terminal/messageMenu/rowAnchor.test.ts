@@ -10,7 +10,7 @@ import { rowTop, useView, type View } from './rowAnchor'
  * `.xterm-screen`, which the smooth scroll shifts up by `frac` pixels while
  * xterm stands on whole row `line` (scrollLayer.ts). On the screen it is at
  * rowTop − frac; its text is at abs·h − pos. They must be the same on every
- * frame of a glide (tk_49c10a34: the pin mark lagged behind its row).
+ * frame of a glide (the pin mark lagged behind its row).
  */
 describe('a mark on a row during a smooth scroll', () => {
   const h = 16.8, rows = 30, abs = 120

@@ -17,7 +17,7 @@ const at = (daysAgo: number, hh: number, mm = 0) => new Date(2026, 11, 1 - daysA
 /** «Now»: 1 Dec 2026, 10:00 local. */
 const NOW = at(0, 10)
 
-describe('the activity index (tk_9eaeace2)', () => {
+describe('the activity index', () => {
   it('the last stop is the end of the last stretch before the most recent long silence across the project', () => {
     // Worked yesterday until 23:30, back at 09:00 today: the stop is 23:30 yesterday.
     expect(lastStop([at(1, 14), at(1, 23, 30), at(0, 9), at(0, 9, 30)], NOW)).toBe(at(1, 23, 30))
@@ -415,7 +415,7 @@ describe('the «Agents» page: resume several at once', () => {
     expect(box('cc-steady').checked).toBe(true)
   })
 
-  it('shows stopped-on-error timestamp and tooltip on the agent row when its live tab hit an error (tk_653de388)', async () => {
+  it('shows stopped-on-error timestamp and tooltip on the agent row when its live tab hit an error', async () => {
     const at = Math.floor(new Date(2026, 11, 10, 14, 5, 0).getTime() / 1000)
     const liveOf = (id: string) => id === 'cc-steady'
       ? { sid: 't11223344', title: 'worker', asleep: false, error: { text: '⚠ NOT_FOUND (code 404)', at } }
@@ -427,7 +427,7 @@ describe('the «Agents» page: resume several at once', () => {
     expect(errEl.getAttribute('title')).toBe('⚠ NOT_FOUND (code 404)')
   })
 
-  it('shows waiting-for-permission timestamp and first command line on the agent row (tk_91e72c49)', async () => {
+  it('shows waiting-for-permission timestamp and first command line on the agent row', async () => {
     const at = Math.floor(new Date(2026, 11, 10, 14, 34, 0).getTime() / 1000)
     const cmd = 'cd "/tmp/demo-app" && pytest -q'
     const liveOf = (id: string) => id === 'cc-steady'
@@ -440,7 +440,7 @@ describe('the «Agents» page: resume several at once', () => {
     expect(permEl.getAttribute('title')).toBe(cmd)
   })
 
-  it('shows waiting-for-action label for unknown agy modal and feedback survey on the agent row (tk_91e72c49, tk_653de388)', async () => {
+  it('shows waiting-for-action label for unknown agy modal and feedback survey on the agent row', async () => {
     const at = Math.floor(new Date(2026, 11, 11, 2, 46, 0).getTime() / 1000)
     const title = "How's the CLI experience so far? Help us improve:"
     const liveOf = (id: string) => id === 'cc-steady'

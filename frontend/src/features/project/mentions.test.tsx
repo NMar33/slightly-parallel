@@ -16,7 +16,7 @@ vi.mock('../agents/dossier', () => ({
 import { MentionChat, MentionRow, mentionResume, mentionWho, type Mention } from './mentions'
 
 const AGENT = {
-  agent_id: 'cc-c0b0e20f',
+  agent_id: 'cc-e0001004',
   agent_name: 'Отладчик',
   chat_title: '',
   created_date: '2609-10',
@@ -28,10 +28,10 @@ const AGENT = {
 const MENTION: Mention = {
   at: '2026-09-14T16:15:00',
   role: 'user',
-  agent_id: 'cc-c0b0e20f',
+  agent_id: 'cc-e0001004',
   session_id: 'ses_b4465b20',
   turn: 12,
-  excerpt: 'tk_3f49b8bc · Review the lighthouse signal map',
+  excerpt: 'tk_e0001006 · Review the lighthouse signal map',
   project: 'slightly-parallel',
   agent: AGENT,
 }
@@ -59,7 +59,7 @@ describe('MentionRow', () => {
   it('names the agent and keeps the id beside it', () => {
     renderQ(<MentionRow m={MENTION} onOpen={() => {}} />)
     expect(screen.getByText('Отладчик')).toBeInTheDocument()
-    expect(screen.getByText('cc-c0b0e20f')).toBeInTheDocument()
+    expect(screen.getByText('cc-e0001004')).toBeInTheDocument()
     expect(screen.getByText('◆ sent to')).toBeInTheDocument()
     expect(screen.getByText(/turn 12/)).toBeInTheDocument()
   })
@@ -69,8 +69,8 @@ describe('MentionRow', () => {
     renderQ(<MentionRow m={MENTION} onOpen={onOpen} />)
     fireEvent.click(screen.getByRole('button', { name: 'Copy Отладчик' }))
     await waitFor(() => expect(written).toEqual(['Отладчик']))
-    fireEvent.click(screen.getByRole('button', { name: 'Copy cc-c0b0e20f' }))
-    await waitFor(() => expect(written).toEqual(['Отладчик', 'cc-c0b0e20f']))
+    fireEvent.click(screen.getByRole('button', { name: 'Copy cc-e0001004' }))
+    await waitFor(() => expect(written).toEqual(['Отладчик', 'cc-e0001004']))
     expect(onOpen).not.toHaveBeenCalled()
   })
 
@@ -109,13 +109,13 @@ describe('MentionRow', () => {
   it('falls back to the tool and the id when the server carries no agent', () => {
     renderQ(<MentionRow m={{ ...MENTION, agent: null }} onOpen={() => {}} />)
     expect(screen.getByText('Claude Code')).toBeInTheDocument()
-    expect(screen.getByText('cc-c0b0e20f')).toBeInTheDocument()
+    expect(screen.getByText('cc-e0001004')).toBeInTheDocument()
   })
 })
 
 describe('mentionWho / mentionResume', () => {
   it('reads name then id, and the id alone when there is no name', () => {
-    expect(mentionWho({ agent_id: 'cc-c0b0e20f', agent: AGENT })).toBe('Отладчик · cc-c0b0e20f')
+    expect(mentionWho({ agent_id: 'cc-e0001004', agent: AGENT })).toBe('Отладчик · cc-e0001004')
     expect(mentionWho({ agent_id: 'who-knows' })).toBe('who-knows')
   })
 
@@ -185,7 +185,7 @@ describe('MentionsPanel, full', () => {
 
   it('adds the #done stretch by default, the turns up to the next task on request', async () => {
     const { MentionsPanel } = await import('./mentions')
-    wrap(<MentionsPanel taskId="tk_3f49b8bc" />)
+    wrap(<MentionsPanel taskId="tk_e0001006" />)
     fireEvent.click(await screen.findByRole('radio', { name: 'full' }))
     expect(await screen.findAllByRole('article')).toHaveLength(3)
     expect(screen.getByText('in the stretch up to #done')).toBeInTheDocument()
@@ -199,7 +199,7 @@ describe('MentionsPanel, full', () => {
 
   it('offers no chat to open for a turn in no recorded session', async () => {
     const { MentionsPanel } = await import('./mentions')
-    wrap(<MentionsPanel taskId="tk_3f49b8bc" />)
+    wrap(<MentionsPanel taskId="tk_e0001006" />)
     fireEvent.click(await screen.findByRole('radio', { name: 'full' }))
     const opens = await screen.findAllByRole('button', { name: 'open in chat' })
     expect(opens.map((b) => (b as HTMLButtonElement).disabled)).toEqual([false, true, false])
@@ -208,7 +208,7 @@ describe('MentionsPanel, full', () => {
 
   it('reads each turn once, oldest first, a long message folded to its start', async () => {
     const { MentionsPanel } = await import('./mentions')
-    wrap(<MentionsPanel taskId="tk_3f49b8bc" />)
+    wrap(<MentionsPanel taskId="tk_e0001006" />)
     fireEvent.click(await screen.findByRole('radio', { name: 'full' }))
     const cards = (await screen.findAllByRole('article')).filter((c) => !c.textContent?.includes('in the stretch'))
     expect(cards).toHaveLength(2)

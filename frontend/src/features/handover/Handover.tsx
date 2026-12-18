@@ -1,5 +1,5 @@
 /**
- * Control Center 3 × 3 (tk_b9411406; note nt_34ba2cd5 v7): everything that
+ * Control Center 3 × 3: everything that
  * waits for the operator on one screen. Columns are the three phases a task
  * meets the operator in (To launch · Doing · To accept), rows are how much
  * attention it asks (Critical · May need · Internal). Read from

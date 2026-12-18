@@ -9,7 +9,7 @@ const test = base.extend({
 })
 
 /**
- * The agent card's projects (tk_d1d25a4d step 3): the operator joins a chat
+ * The agent card's projects: the operator joins a chat
  * to a second project from its card, and the second project's Chats page
  * lists it. The chat is pdr-framework-dev's lenses chat, which no other
  * flow joins; it leaves again at the end.
