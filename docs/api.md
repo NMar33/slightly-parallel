@@ -1221,14 +1221,17 @@ more, a normal one its alternatives, a major one also what would undo it.
   Answers: `changed`, `metadata`, `text`.
 - `GET /api/logs?level=&limit=` — the server's log summed up (uptime, data root,
   rebuilds, requests by path with p50 and max, errors) and the last lines;
-  `log_file_bytes` is the live file, `log_archives` and `log_archive_bytes`
+  `log_file` is the active file handler's `sp.log` path, `log_root` its folder
+  (where `sp.log` and its archives live), `log_root_source` how that folder was
+  chosen (`"program"` or `"SP_LOG_DIR"`), `log_file_bytes` is the live file, `log_archives` and `log_archive_bytes`
   the files kept beside it (every one, also those not yet compressed and
   the old rotation's), `log_archive_counted_bytes` the part the size limit
   counts (the compressed archives), `log_archive_limit_mb` that limit
-  (0: none), `log_archive_limit_is_default` whether it is the default
-  (0, no limit) and `log_archive_limit_known` whether the server knows the limit at
-  all (false when the settings could not be read: no archive is removed
-  then), `log_lines_dropped` the lines this server
+  (0: none; `null` when unknown), `log_archive_limit_is_default` whether it
+  is the default (50 MB), `log_archive_limit_known` whether the
+  server positively knows the limit at all (false when the settings could not
+  be read or validated: no archive is removed then), `log_archive_limit_reason`
+  the reason when not known, `log_lines_dropped` the lines this server
   could not write to the file (they went to its stderr; see monitoring.md),
   `log_cut_failures` the times cutting the full file failed after a line
   was written (no line is lost by that);
@@ -1672,7 +1675,10 @@ not apply here because agents never call these.
 ### Settings, preferences, doctor
 
 - `GET /api/settings?environment=` — the full schema, grouped, with current
-  values; the page renders from it.
+  values; the page renders from it. Also includes `server_log_limit` (`known`,
+  `days`, `max_mb`, `source`, `reason`); when `known` is false, the two
+  `storage.server_log_*` specs carry `value: null`, `unknown: true`, and
+  `unknown_reason` instead of a default number.
 - `POST /api/settings` — body: `values`, e.g.
   `{"agent.contract_refresh_turns": 30}`. Answers: `saved`, `values`.
 - `GET /api/prefs` — the UI's own preferences.

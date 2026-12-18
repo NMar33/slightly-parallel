@@ -260,6 +260,13 @@ Rules for every recipe:
 - **Steps:** tell the operator which tabs (the evidence lists them): such a tab has no name and is not found by its agent. The next prompt made in it links it. Do not close it and do not type into it to find out.
 - **Stop if:** you would close or restart a tab to "fix" it: never.
 
+## marks.unread
+
+- **Applies:** a Codex chat printed its line `SP · sp:…` and the server could not read the screens of the Terminal's tabs to find it (the evidence says why: tmux gone or not installed, the data folder not there).
+- **Who:** operator.
+- **Steps:** tell the operator the reason from the evidence. With tmux gone: the tabs kept by it are gone too — the Terminal page offers to restore them. Do not restart the server or tmux yourself.
+- **Stop if:** you would restart anything or close a tab: never.
+
 ## mcp.untested
 
 - **Applies:** the check did not come through the chat's MCP tool, so MCP from this chat is not proven.

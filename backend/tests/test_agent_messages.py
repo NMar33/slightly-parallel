@@ -8,6 +8,7 @@ import subprocess
 import sqlite3
 import errno
 import json
+import re
 import shlex
 import sys
 import time
@@ -564,6 +565,273 @@ def test_codex_wrapped_status_preserves_empty_composer_proof(fixture):
     for replacement in ("› \n  a multiline draft", "› Ask Codex to do anything"):
         draft = replacement + "\n" + screen.split("\n", 1)[1]
         assert msgdeliver._input_state(draft, "codex", cursor_column=column) is False
+
+
+_BETWEEN_RULES = json.loads(
+    (Path(__file__).parent / "fixtures" / "codex_composer_between_rules.json").read_text(encoding="utf-8"))
+_TOP, _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS = _BETWEEN_RULES["screen"].rstrip("\n").split("\n")
+_GREY, _DIM_HINT = "\x1b[38;5;244m", "\x1b[2mAsk Codex to do anything"
+
+
+def _between_rules(*rows: str, column: int | None = _BETWEEN_RULES["column"]) -> bool | None:
+    """What the server says of the screen. It types only when two readings both say "empty": of
+    the whole screen, and of the screen from the row above the cursor's. Here the cursor may be
+    on any row: True when some row passes both, else the whole screen's answer (never True)."""
+    whole = msgdeliver._input_state("\n".join(rows) + "\n", "codex", cursor_column=column)
+    for at in range(len(rows)):
+        above = 1 if at else 0
+        if whole is True and msgdeliver._input_state("\n".join(rows[at - above:]) + "\n", "codex",
+                                                     cursor_row=above, cursor_column=column) is True:
+            return True
+    return whole if whole is not True else None
+
+
+_SGR = re.compile(r"\x1b\[[0-9;:]*m")
+
+
+def _visible(raw: str) -> list[tuple[int, bool]]:
+    """Where each visible character of a captured row is in the raw text, and whether it is dim."""
+    out, dim, k = [], False, 0
+    while k < len(raw):
+        code = _SGR.match(raw, k)
+        if code:
+            for part in code.group()[2:-1].split(";") or [""]:
+                dim = True if part == "2" else False if part in ("", "0", "22") else dim
+            k = code.end()
+        else:
+            out.append((k, dim))
+            k += 1
+    return out
+
+
+def _put(raw: str, column: int, text: str, *, over: bool = False) -> str:
+    """The row with ``text`` typed — never dim — at a visible column (``over``: in place of the
+    character there). Column len(row) is the row's end."""
+    cells = _visible(raw)
+    k, dim = cells[column] if column < len(cells) else (len(raw), cells[-1][1] if cells else False)
+    return raw[:k] + ("\x1b[22m" + text + "\x1b[2m" if dim else text) + raw[k + (1 if over and column < len(cells) else 0):]
+
+
+def _cut(raw: str, column: int) -> str:
+    """The row cut off on the right after ``column`` visible characters, keeping its escapes up to there."""
+    cells = _visible(raw)
+    if column >= len(cells):
+        return raw
+    return raw[:cells[0][0]] if column == 0 else raw[:cells[column - 1][0] + 1]
+
+
+def _single_edits_of_the_composer_between_rules():
+    """Every single edit of the real frame, with whether the frame is still Codex's empty
+    composer. Still empty: spaces at the right end of a row, and what Codex itself varies — the
+    words of its status (its shape is checked: two spaces in, the " · " of the first row) and the
+    gap before the warnings in its shortcuts. Everything else is not empty."""
+    frame = [_TOP, _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS]
+    names = ["top rule", "composer", "bottom rule", "status", "shortcuts"]
+    texts = [msgdeliver._text(msgdeliver._cells(row)) for row in frame]
+    gap = range(texts[4].index("shortcuts") + len("shortcuts"), texts[4].index("⚠") + 1)   # the run of spaces before ⚠
+    dot = texts[3].index(" · ")
+
+    def with_row(i: int, row: str) -> tuple[str, ...]:
+        return tuple(frame[:i] + [row] + frame[i + 1:])
+
+    for i, name in enumerate(names):
+        yield f"{name} deleted", tuple(frame[:i] + frame[i + 1:]), False
+        for shift in (1, 2):
+            yield f"{name} shifted right by {shift}", with_row(i, " " * shift + frame[i]), False
+        for column in range(len(texts[i]) + 1):
+            at_end = column == len(texts[i])
+            yield (f"{name} cut at {column} with ANSI", with_row(i, _cut(frame[i], column)),
+                   at_end or i == 1 and column > msgdeliver._INPUT_START_COLUMN
+                   or i == 3 and column >= dot + 3 or i == 4 and column in gap)
+            yield (f"{name} cut at {column} without ANSI", with_row(i, texts[i][:column]),
+                   at_end and i in (0, 2) or i == 3 and column >= dot + 3)
+            yield (f"a space typed into {name} at {column}", with_row(i, _put(frame[i], column, " ")),
+                   at_end or i == 3 and column > 2 or i == 4 and column in gap)
+            yield (f"x typed into {name} at {column}", with_row(i, _put(frame[i], column, "x")),
+                   i == 3 and column >= 2 and column not in (dot + 1, dot + 2))
+        for column in range(len(texts[i])):
+            yield (f"x over {name} at {column}", with_row(i, _put(frame[i], column, "x", over=True)),
+                   i == 3 and column >= 2 and column not in (dot, dot + 1, dot + 2))
+            if not texts[i][column].isspace():
+                yield (f"a space over {name} at {column}", with_row(i, _put(frame[i], column, " ", over=True)),
+                       i == 3 and column > 2 and texts[i][column] != "·"
+                       or i == 1 and column == len(texts[i]) - 1)       # the hint is a letter shorter: its words are Codex's
+    for k in range(1, len(frame)):
+        yield f"the screen cut above row {k}", tuple(frame[k:]), False
+        yield f"the screen cut below row {k}", tuple(frame[:k]), False
+    for k in range(len(frame) + 1):
+        for row, what in (("", "an empty row"), ("   ", "a row of spaces"), ("x", "a row of text")):
+            still = k == len(frame) and what == "an empty row" or k == 0     # above the frame is history; an empty row under it is no row
+            yield f"{what} put in before row {k}", tuple(frame[:k] + [row] + frame[k:]), still
+    yield "the hint not dim", with_row(1, _COMPOSER.replace("\x1b[2m", "")), False
+    yield "no hint", with_row(1, _COMPOSER.replace(_DIM_HINT, "")), False
+    yield "a dim space before the hint", with_row(1, _COMPOSER.replace(_DIM_HINT, "\x1b[2m Ask Codex to do anything")), False
+    yield "a dim tab before the hint", with_row(1, _COMPOSER.replace(_DIM_HINT, "\x1b[2m\tAsk Codex to do anything")), False
+    yield "no rule above, all under the composer dim", (_COMPOSER, "\x1b[2m" + "─" * 80, "\x1b[2m  model · ~/x"), False
+    yield "no rule above, a dim rule the last row", (_COMPOSER, "\x1b[2m" + "─" * 80), False
+    for n in (1, 3, 8, 19):
+        yield f"both rules {n} long", (_GREY + "─" * n, _COMPOSER, _GREY + "─" * n, _STATUS, _SHORTCUTS), False
+    for ch in ("x", "=", "-", "━", "—", "_"):
+        yield f"both rules made of {ch}", (_GREY + ch * 80, _COMPOSER, _GREY + ch * 80, _STATUS, _SHORTCUTS), False
+    yield "the status deleted and the shortcuts twice", (_TOP, _COMPOSER, _BOTTOM, _SHORTCUTS, _SHORTCUTS), False
+
+
+def test_only_the_real_frame_and_its_free_edits_are_an_empty_codex_composer_between_rules():
+    """Generated, not chosen: every row deleted, shifted, cut off; a space and a character typed
+    into, and over, every column of every row; rows put in between; the hint undimmed. "Empty" is
+    said of the frame itself and of the edits that leave it Codex's empty composer, and of no
+    other — whichever row the cursor is on. And with the cursor anywhere but the input start, or
+    unknown, of none at all."""
+    edits = list(_single_edits_of_the_composer_between_rules())
+    assert len(edits) > 1000 and len({rows for _, rows, _ in edits}) > 900
+    wrong = [name for name, rows, still in edits if (_between_rules(*rows) is True) != still]
+    assert not wrong, (len(wrong), wrong[:12])
+    for column in (None, 0, 1, 3, 40):
+        said = [name for name, rows, _ in edits if _between_rules(*rows, column=column) is True]
+        assert not said and _between_rules(_TOP, _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS, column=column) is not True, (column, said[:5])
+
+
+def test_codex_empty_composer_between_two_rules_is_empty():
+    """Codex 0.177 in a tab with no window attached cannot learn the terminal's background and
+    draws its composer between two grey rules (a real pane on a clean home, the path anonymized).
+    Empty, the cursor at the input start, Codex's status and shortcuts under it: empty — with
+    earlier output above it too."""
+    assert "Ask Codex to do anything" in _COMPOSER and set(msgdeliver._text(msgdeliver._cells(_TOP)).strip()) == {"─"}
+    assert _between_rules(_TOP, _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS) is True
+    assert _between_rules("earlier output", "", _TOP, _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS) is True
+
+
+@pytest.mark.parametrize("rows, column", [
+    ((_TOP, _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS), 3),                                       # the cursor is not at the input start
+    ((_TOP, _COMPOSER.replace(_DIM_HINT, "x"), _BOTTOM, _STATUS, _SHORTCUTS), 2),               # one character typed
+    ((_TOP, _COMPOSER.replace(_DIM_HINT, "x"), _BOTTOM, _STATUS, _SHORTCUTS), 3),
+    ((_TOP, _COMPOSER.replace(_DIM_HINT, "Ask Codex to do anything"), _BOTTOM, _STATUS, _SHORTCUTS), 2),   # the hint's words, typed
+    ((_TOP, _COMPOSER + "\x1b[0mx", _BOTTOM, _STATUS, _SHORTCUTS), 2),                           # a character after the hint
+    ((_TOP, _COMPOSER.replace(_DIM_HINT, " "), _BOTTOM, _STATUS, _SHORTCUTS), 2),               # a space
+    ((_TOP, _COMPOSER.replace(_DIM_HINT, "    "), _BOTTOM, _STATUS, _SHORTCUTS), 2),
+    ((_TOP, _COMPOSER.replace(_DIM_HINT, ""), _BOTTOM, _STATUS, _SHORTCUTS), 2),                # no hint and nothing typed: not the empty look
+    ((_TOP, _COMPOSER, "\x1b[0m  a second line", _BOTTOM, _STATUS, _SHORTCUTS), 2),              # a second line of a draft
+    ((_TOP, _COMPOSER, "\x1b[0m", "  a pasted line", _BOTTOM, _STATUS, _SHORTCUTS), 2),          # a paste under a blank row
+    ((_TOP, _COMPOSER.replace(_DIM_HINT, ""), "\x1b[0m  a second line", _BOTTOM, _STATUS, _SHORTCUTS), 2),
+    ((_COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS), 2),                                             # one rule, not two: none above
+    (("", _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS), 2),
+    (("some text", _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS), 2),
+    ((_TOP, _COMPOSER, _STATUS, _SHORTCUTS), 2),                                                # one rule, not two: none below
+    ((_TOP, _COMPOSER, _GREY + "─" * 79, _STATUS, _SHORTCUTS), 2),                              # rules of different lengths
+    ((_GREY + "─" * 79, _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS), 2),
+    ((_TOP, _COMPOSER, _GREY + "─" * 40 + " " + "─" * 39, _STATUS, _SHORTCUTS), 2),             # a rule with a gap
+    ((_GREY + "─" * 8, _COMPOSER, _GREY + "─" * 8, _STATUS, _SHORTCUTS), 2),                    # short runs of ─: somebody's text
+    (("=" * 80, _COMPOSER, "=" * 80, _STATUS, _SHORTCUTS), 2),                                  # twin rows that are not rules
+    (("x" * 80, _COMPOSER, "x" * 80, _STATUS, _SHORTCUTS), 2),
+    ((_GREY + "┌" + "─" * 78 + "┐", _COMPOSER, _GREY + "└" + "─" * 78 + "┘", _STATUS, _SHORTCUTS), 2),   # another frame
+    ((_GREY + "╭" + "─" * 78 + "╮", "│ " + _COMPOSER, _GREY + "╰" + "─" * 78 + "╯", _STATUS, _SHORTCUTS), 2),
+    ((_TOP, _COMPOSER, _BOTTOM), 2),                                                            # the screen cut: nothing of Codex under it
+    ((_TOP, _COMPOSER, _BOTTOM, _STATUS), 2),
+    ((_TOP, _COMPOSER, _BOTTOM, _SHORTCUTS[:30]), 2),
+    ((_TOP, _COMPOSER), 2),
+    ((_TOP, _COMPOSER, _BOTTOM, "  another program's status", "  q quit · h help"), 2),           # another program with rules like these
+    ((_TOP, _COMPOSER, _BOTTOM, _STATUS, "  press ? for shortcuts"), 2),
+    ((_TOP, _COMPOSER, _BOTTOM, "not indented · status", _SHORTCUTS), 2),
+    ((_TOP, _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS, "a row under the shortcuts"), 2),
+])
+def test_codex_composer_between_two_rules_is_never_called_empty_when_anything_differs(rows, column):
+    """The error here would be to type over the operator's draft: every look that is not exactly
+    the empty one — a character, a space, a second line, a paste, one rule or rules that are not
+    twins, another frame, a cut screen, another program's rows — is a draft or unreadable."""
+    assert _between_rules(*rows, column=column) is not True
+
+
+def test_screen_readers_never_raise_on_truncated_or_malformed_frames(tmp_path: Path, monkeypatch) -> None:
+    """Truncated prompt rows, unexpected types and internal parse faults never escape screen reading
+    or _check: any frame that cannot be parsed refuses typing with WHY_UNREADABLE_INPUT."""
+    sid = "t12345678"
+    _chat(tmp_path, CODEX, terminal=sid, prompt_hook=True)
+    pane = {
+        "id": "%1", "session": "$1", "pid": "12345", "fg": "codex",
+        "active": "1", "window_active": "1", "linked": "0", "sync": "0",
+        "input_off": "0", "in_mode": "0", "dead": "0",
+        "cursor_x": "2", "cursor_y": "1", "width": "80",
+        "attached": "1", "clients": "",
+    }
+    state = {"rows": [_TOP, _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS]}
+    monkeypatch.setattr(termlib, "tmux_path", lambda: "/usr/bin/tmux")
+    monkeypatch.setattr(termlib, "get", lambda _r, _s: {"id": sid, "backend": "tmux"})
+    monkeypatch.setattr(termlib, "operator_editing", lambda _r, _s: False)
+    monkeypatch.setattr(msgdeliver, "_pane", lambda _r, _s: pane)
+    monkeypatch.setattr(msgdeliver, "occupant_why", lambda _r, _a, _p: "")
+    monkeypatch.setattr(msgdeliver, "_clients_owned", lambda _r, _s, _p: True)
+
+    def fake_tmux_read(_root, *args):
+        start = int(args[args.index("-S") + 1]) if "-S" in args else 0
+        out = "\n".join(state["rows"][max(0, start):]) + "\n"
+        return subprocess.CompletedProcess([], 0, out)
+
+    monkeypatch.setattr(termlib, "tmux_read", fake_tmux_read)
+    assert msgdeliver._check(tmp_path, CODEX, idle_only=True, terminal_sid=sid) == (sid, pane, "")
+
+    # The critic's R2 frame: composer row truncated to "›" (plain and with ANSI) must refuse, never raise.
+    for short in ("›", _cut(_COMPOSER, 1), "", _cut(_COMPOSER, 0)):
+        state["rows"] = [_TOP, short, _BOTTOM, _STATUS, _SHORTCUTS]
+        assert msgdeliver._check(tmp_path, CODEX, idle_only=True, terminal_sid=sid) == (
+            sid, None, msgdeliver.WHY_UNREADABLE_INPUT,
+        )
+    state["rows"] = [_TOP, "› ", _BOTTOM, _STATUS, _SHORTCUTS]
+    assert msgdeliver._check(tmp_path, CODEX, idle_only=True, terminal_sid=sid) == (
+        sid, None, msgdeliver.WHY_INPUT,
+    )
+
+    # Named parse errors inside _check become WHY_UNREADABLE_INPUT; TmuxError still propagates.
+    state["rows"] = [_TOP, _COMPOSER, _BOTTOM, _STATUS, _SHORTCUTS]
+    real_input_state = msgdeliver._input_state
+    for err in (IndexError("short row"), KeyError("row"), TypeError("bad cell"), ValueError("bad int"), AttributeError("none")):
+        monkeypatch.setattr(msgdeliver, "_input_state", lambda *_a, _e=err, **_kw: (_ for _ in ()).throw(_e))
+        assert msgdeliver._check(tmp_path, CODEX, idle_only=True, terminal_sid=sid) == (
+            sid, None, msgdeliver.WHY_UNREADABLE_INPUT,
+        )
+    monkeypatch.setattr(msgdeliver, "_input_state", real_input_state)
+    monkeypatch.setattr(termlib, "tmux_read", lambda *_a, **_kw: (_ for _ in ()).throw(termlib.TmuxError("tmux timeout")))
+    with pytest.raises(termlib.TmuxError):
+        msgdeliver._check(tmp_path, CODEX, idle_only=True, terminal_sid=sid)
+
+    # Unexpected argument types across screen readers never raise and never authorize typing.
+    for bad in (None, 123, b"bytes", ["lines"]):
+        for tool in msgdeliver.TOOLS:
+            assert msgdeliver._input_state(bad, tool) is None  # type: ignore[arg-type]
+            assert msgdeliver.input_empty(bad, tool) is False  # type: ignore[arg-type]
+            assert msgdeliver.draft_matches(bad, tool, 1, 5, "abc") is False  # type: ignore[arg-type]
+            assert msgdeliver._framed_draft_frame(bad, 2, 1, tool=tool) == ""  # type: ignore[arg-type]
+        assert msgdeliver._opencode_draft_frame(bad, 5, 1) == ""  # type: ignore[arg-type]
+        assert msgdeliver._antigravity_modal(bad) is None  # type: ignore[arg-type]
+        assert msgdeliver._antigravity_busy(bad) is False  # type: ignore[arg-type]
+        assert msgdeliver._antigravity_error(bad) == ""  # type: ignore[arg-type]
+        assert msgdeliver._opencode_busy(bad) is False  # type: ignore[arg-type]
+    for bad_cursor in ("2", True, False, 1.5):
+        for tool in msgdeliver.TOOLS:
+            assert msgdeliver._input_state(_BETWEEN_RULES["screen"], tool, cursor_column=bad_cursor) is None  # type: ignore[arg-type]
+            assert msgdeliver._input_state(_BETWEEN_RULES["screen"], tool, cursor_row=bad_cursor) is None  # type: ignore[arg-type]
+
+    # Right-truncation at every column (with ANSI and without) across neighboring screen readers never raises.
+    samples = [
+        *[(row["screen"], "claude-code") for row in _CLAUDE_COMPOSERS],
+        *[(row["screen"], "codex") for row in _CODEX_WRAPPED_COMPOSERS],
+        ("history\n" + "─" * 40 + "\n> \x1b[2mAsk anything\x1b[0m\n" + "─" * 40 + "\n  Gemini 4 · ? for shortcuts\n", "antigravity"),
+        ("Requesting permission for: ls\n> 1. Yes\n  2. No\n↑/↓ Navigate · esc to cancel\n", "antigravity"),
+        ("─" * 30 + "\nHow was this?\n[1] Good  [2] Fine  [0] Skip\n" + "─" * 30 + "\n? for shortcuts\n", "antigravity"),
+        ("  ┃  \x1b[2mAsk anything...\x1b[0m\n  ┃  build · gpt-5\n  ╹" + "▀" * 30 + "\n", "opencode"),
+    ]
+    for sample, tool in samples:
+        lines = sample.rstrip("\n").split("\n")
+        for i, line in enumerate(lines):
+            plain = msgdeliver._text(msgdeliver._cells(line))
+            for col in range(len(plain) + 1):
+                for cut_line in (_cut(line, col), plain[:col]):
+                    frame = "\n".join(lines[:i] + [cut_line] + lines[i + 1:]) + "\n"
+                    assert msgdeliver._input_state(frame, tool, cursor_row=i, cursor_column=2) in (True, False, None)
+                    assert isinstance(msgdeliver.draft_matches(frame, tool, i, 5, "abc", reject_stash=True), bool)
+                    assert isinstance(msgdeliver._framed_draft_frame(frame, 2, i, tool=tool), str)
+                    assert isinstance(msgdeliver._opencode_draft_frame(frame, 5, i), str)
+                    assert msgdeliver._antigravity_modal(frame) is None or len(msgdeliver._antigravity_modal(frame) or ()) == 2
+                    assert isinstance(msgdeliver._antigravity_error(frame), str)
 
 
 @pytest.mark.parametrize("screen", [

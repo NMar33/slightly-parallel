@@ -56,7 +56,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, TypeGuard
 
 from . import ultralog
 from . import app_settings, chatstore, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, termlib
@@ -115,8 +115,19 @@ _CODEX_SHORTCUTS = re.compile(
     r" {2}(?:\x1b\[1m←\x1b\[0m for agents · )?\x1b\[1m\?\x1b\[0m for shortcuts"
     r"(?: +⚠ [0-9]+ warnings? · \x1b\[1mf2\x1b\[0m to view)? *"
 )
+_CODEX_RULE_MIN = 20     # a rule of Codex's composer spans the pane; a shorter run of ─ is somebody's text
 _SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
 _OTHER_ESC_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|.)")
+#: Named parse faults caught at _check's screen-reading boundary (never TmuxError or OSError).
+_SCREEN_PARSE_ERRORS = (IndexError, KeyError, TypeError, ValueError, AttributeError)
+
+
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _valid_cursor(value: object) -> TypeGuard[int | None]:
+    return value is None or _is_int(value)
 
 
 def _styled_cells(line: str) -> list[tuple[str, bool, str]]:
@@ -227,6 +238,8 @@ def _prompt_glyph(tool: str) -> str:
 
 def _antigravity_busy(display: str) -> bool:
     """True when Antigravity CLI shows active turn work (esc to cancel or Braille spinner)."""
+    if not isinstance(display, str):
+        return False
     for line in display.split("\n"):
         plain = _text(_cells(line))
         if "esc to cancel" in plain.lower():
@@ -455,6 +468,8 @@ def _antigravity_modal(display: str) -> tuple[str, str] | None:
     bracketed numbered choice row (``[1] … [2] … [0] …``) in the input area without
     Navigate/esc. Returns ``(kind, title)`` where ``kind`` is ``'permission'`` for
     Yes/No confirmation prompts and ``'action'`` for any other/unknown agy modal."""
+    if not isinstance(display, str):
+        return None
     plain = [_text(_cells(line)).strip() for line in display.split("\n")]
     items = _agy_modal_option_block(plain)
     if items is None:
@@ -510,7 +525,7 @@ def _antigravity_permission(display: str) -> str:
 
 def _antigravity_error(display: str) -> str:
     """Return the trailing ``⚠ … (code 4xx/5xx)`` error line when Antigravity stopped on it."""
-    if _antigravity_busy(display):
+    if not isinstance(display, str) or _antigravity_busy(display):
         return ""
     plain = [_text(_cells(line)).strip() for line in display.split("\n")]
     cutoff = len(plain)
@@ -537,6 +552,8 @@ def _antigravity_error(display: str) -> str:
 
 
 def _opencode_busy(display: str) -> bool:
+    if not isinstance(display, str):
+        return False
     for line in display.split("\n"):
         low = _text(_cells(line)).lower()
         if "esc" in low and "interrupt" in low:
@@ -593,6 +610,8 @@ def _opencode_placeholder_state(
 
 def _opencode_input_state(rows: list[list[tuple[str, bool, str]]], *, cursor_row: int | None = None,
                           cursor_column: int | None = None) -> bool | None:
+    if not (_valid_cursor(cursor_row) and _valid_cursor(cursor_column)):
+        return None
     bounds = _opencode_composer_bounds(rows)
     if bounds is None:
         return None
@@ -638,6 +657,9 @@ def _antigravity_bottom_rule(rows: list[list[tuple[str, bool]]], at: int, width:
 def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
                  cursor_column: int | None = None) -> bool | None:
     """True for an empty composer, False for a draft, None when unreadable."""
+    if not (isinstance(screen, str) and isinstance(tool, str)
+            and _valid_cursor(cursor_row) and _valid_cursor(cursor_column)):
+        return None
     raw_rows = screen.split("\n")
     if tool == "opencode":
         return _opencode_input_state([_styled_cells(r) for r in raw_rows], cursor_row=cursor_row, cursor_column=cursor_column)
@@ -650,7 +672,7 @@ def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
         return None
     rest = _after_prompt(rows[at], glyph) or []
     if tool in ("claude-code", "antigravity"):
-        if at == 0 or rows[at][0][0] != glyph or not _is_rule(rows[at - 1]):
+        if at == 0 or not rows[at] or rows[at][0][0] != glyph or not _is_rule(rows[at - 1]):
             return None
         top_rule = _text(rows[at - 1]).strip()
         width = len(top_rule)
@@ -684,6 +706,14 @@ def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
             elif cursor_column != _INPUT_START_COLUMN:
                 return False
         return all(_blank(ch) for row in rows[at + 1:bottom] for ch, _ in row)
+    end = len(rows)
+    while end > at + 1 and not rows[end - 1]:
+        end -= 1
+    if _codex_rule_like(rows, at - 1) or at + 1 < end and _codex_rule_like(rows, at + 1):
+        # A rule next to the composer: the look Codex draws where it cannot
+        # learn the terminal's background. It is taken whole or not at all,
+        # and never reaches the looser reading below.
+        return _codex_between_rules(rows, raw_rows, at, end, cursor_column)
     # Codex may put a blank row before a later line of the draft. A footer
     # that the TUI did not draw dim is ambiguous, so we leave it alone.
     if _text(rest).strip():
@@ -695,9 +725,6 @@ def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
         # color the shortcut keys. Keep their bold styling as proof of the
         # footer. tmux can keep plain padding after the dim hint when a
         # draft was erased. Multiline input omits the empty placeholder.
-        end = len(rows)
-        while end > at + 1 and not rows[end - 1]:
-            end -= 1
         if end > at + 2 and not _text(rows[at + 1]).strip():
             shortcuts = _CODEX_COLOR.sub("", raw_rows[end - 1])
             status = [_text(row) for row in rows[at + 2:end - 1]]
@@ -716,8 +743,63 @@ def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
     return True
 
 
+def _codex_rule(text: str) -> bool:
+    """A rule of Codex's composer: a long run of ─ and nothing else."""
+    return len(text) >= _CODEX_RULE_MIN and set(text) == {_RULE}
+
+
+def _codex_rule_like(rows: list[list[tuple[str, bool]]], i: int) -> bool:
+    """Is row ``i`` a rule of Codex's composer, wherever in the row it stands?
+    Loose on purpose: it only sends the screen to the strict reading."""
+    return 0 <= i < len(rows) and _codex_rule(_text(rows[i]).strip())
+
+
+_CODEX_STATUS_ROW = re.compile(r" {2}\S.*")
+
+
+def _codex_between_rules(rows: list[list[tuple[str, bool]]], raw_rows: list[str], at: int, end: int,
+                         cursor_column: int | None) -> bool | None:
+    """Is this exactly Codex's empty composer between two rules? A list of
+    what must be there, each thing in its place; nothing is allowed for.
+    To call a draft empty is to type over it.
+
+        ────────────────   a rule from the first column, nothing but ─
+        › hint             the glyph, one space, a dim hint from the input start; the cursor there
+        ────────────────   the same rule, in the same columns
+          model · folder   Codex's status: one row or more, each two spaces in
+          ? for shortcuts  Codex's shortcuts, the last thing on the screen
+
+    Only spaces to the right of a row are free. Frames too short or missing
+    the composer prompt prefix return None (unreadable)."""
+    if (cursor_column is None or not _is_int(cursor_column) or cursor_column < _INPUT_START_COLUMN
+            or at < 1 or end < at + 4 or end > len(rows) or end > len(raw_rows)):
+        return None
+    if cursor_column != _INPUT_START_COLUMN:
+        return False
+    row = rows[at]
+    if len(row) < _INPUT_START_COLUMN or row[0][0] != _CODEX_PROMPT or row[1][0] != " ":
+        return None
+    rule = _text(rows[at - 1]).rstrip(" ")
+    if not _codex_rule(rule) or _text(rows[at + 1]).rstrip(" ") != rule:
+        return False
+    hint = _text(row[_INPUT_START_COLUMN:]).rstrip(" ")
+    if (not hint or _blank(hint[0])
+            or not all(dim for _, dim in row[_INPUT_START_COLUMN:_INPUT_START_COLUMN + len(hint)])):
+        return False
+
+    def shortcuts(i: int) -> bool:
+        return 0 <= i < len(raw_rows) and _CODEX_SHORTCUTS.fullmatch(_CODEX_COLOR.sub("", raw_rows[i])) is not None
+
+    status = [_text(r) for r in rows[at + 2:end - 1]]
+    return (bool(status) and " · " in status[0] and all(_CODEX_STATUS_ROW.fullmatch(r) for r in status)
+            and shortcuts(end - 1) and not any(shortcuts(i) for i in range(at + 2, end - 1)))
+
+
 def draft_matches(screen: str, tool: str, row: int, column: int, text: str, *, reject_stash: bool = False) -> bool:
     """A plain, unwrapped line must equal the operator bytes and have no hidden continuation."""
+    if not (isinstance(screen, str) and isinstance(tool, str) and isinstance(text, str)
+            and _is_int(row) and _is_int(column)):
+        return False
     lines = screen.split("\n")
     if not 0 <= row < len(lines) or column != _INPUT_START_COLUMN + len(text):
         return False
@@ -740,11 +822,13 @@ def draft_matches(screen: str, tool: str, row: int, column: int, text: str, *, r
 
 def _framed_draft_frame(screen: str, column: int, row: int, *, tool: str = "claude-code") -> str:
     """Capture only the composer, relative to its cursor, independent of chat output."""
+    if not (isinstance(screen, str) and isinstance(tool, str) and _is_int(row) and _is_int(column)):
+        return ""
     raw = screen.splitlines()
     rows = [_cells(line) for line in raw]
-    if not 0 < row < len(rows):
-        return ""
     glyph = _prompt_glyph(tool)
+    if not glyph or not 0 < row < len(rows):
+        return ""
     top = next((i for i in range(row, 0, -1)
                 if _after_prompt(rows[i], glyph) is not None and _is_rule(rows[i - 1])), None)
     if top is None:
@@ -765,6 +849,8 @@ def _claude_draft_frame(screen: str, column: int, row: int) -> str:
 
 
 def _opencode_draft_frame(screen: str, column: int, row: int) -> str:
+    if not (isinstance(screen, str) and _is_int(row) and _is_int(column)):
+        return ""
     raw = screen.splitlines()
     rows = [_styled_cells(line) for line in raw]
     bounds = _opencode_composer_bounds(rows)
@@ -944,12 +1030,51 @@ def _agent_is_helper(data_root: Path, cache: dict[str, bool], agent_id: str) -> 
     return ans
 
 
+def linked_by_mark(meta: dict[str, Any] | None) -> bool:
+    """Does a mark on a tab's screen (tablink) say now which tab the chat runs
+    in? Its meta says the tab was proved by a mark, and the very program that
+    drew the mark still runs. While that holds the mark alone says where the
+    chat is: under Codex's shared process the processes above every chat's
+    hook are those of the tab the shared process was started from, whichever
+    tab the chat is in."""
+    if not meta or meta.get("terminal_by") != "mark" or meta.get("helper"):
+        return False
+    from . import tablink
+
+    return tablink.program_runs(meta)
+
+
+def proved_by_mark(meta: dict[str, Any] | None, pane_pid: int) -> bool:
+    """Is the chat the one in the pane whose shell is ``pane_pid``, by a mark
+    on the tab's screen? The chat is linked by a mark (linked_by_mark) and the
+    program that drew it is this pane's — the pane's own process or one under
+    it."""
+    if not linked_by_mark(meta):
+        return False
+    import psutil
+
+    try:
+        program = psutil.Process(int(meta["tab_program"][0]))   # type: ignore[index]
+        return program.pid == pane_pid or any(parent.pid == pane_pid for parent in program.parents())
+    except (psutil.Error, OSError, KeyError, IndexError, TypeError, ValueError):
+        return False
+
+
+WHY_MARKED_ELSEWHERE = "the chat does not run in this terminal (a mark on another tab's screen says where it runs)"
+
+
 def occupant_why(data_root: Path, agent_id: str, pane_pid: int,
                  crumbs: list[dict[str, Any]] | None = None) -> str:
     """'' when the chat is the one running in the pane whose shell is
     ``pane_pid``; else why that cannot be said (nothing is typed then).
+    Two proofs, never mixed for one chat: while a mark says which tab the
+    chat runs in (linked_by_mark) the mark alone answers; otherwise the
+    processes above the chat's hook do (occupant_from_breadcrumbs).
     ``crumbs``: the breadcrumbs already read by a caller asking for
     several chats at once."""
+    meta = chat_meta(data_root, agent_id)
+    if linked_by_mark(meta):
+        return "" if proved_by_mark(meta, pane_pid) else WHY_MARKED_ELSEWHERE
     if crumbs is None:
         crumbs = process_breadcrumbs(data_root)
     cache: dict[str, bool] = {}
@@ -1089,16 +1214,21 @@ def occupant_from_breadcrumbs(crumbs: list[dict[str, Any]], agent_id: str, pane_
 
 
 def _codex_terminal(data_root: Path, agent: str) -> str:
-    """A conflicting or missing process breadcrumb cannot select a tab."""
+    """The one tab the chat is proved to run in — by a mark on its screen or
+    by the processes above its hook. A conflicting or missing proof cannot
+    select a tab."""
     panes = termlib.tmux_panes(data_root)
     crumbs = process_breadcrumbs(data_root) if panes else []
+    meta = chat_meta(data_root, agent) if panes else None
+    marked = linked_by_mark(meta)      # then the mark alone answers, as in occupant_why
     cache: dict[str, bool] = {}
     matches = []
     token = _HELPER_CHECK.set(lambda aid: _agent_is_helper(data_root, cache, aid))
     try:
         for sid, pane in panes.items():
             pid = pane["pid"]
-            if not pane["dead"] and pid.isdecimal() and not occupant_from_breadcrumbs(crumbs, agent, int(pid)):
+            if not pane["dead"] and pid.isdecimal() and (
+                    proved_by_mark(meta, int(pid)) if marked else not occupant_from_breadcrumbs(crumbs, agent, int(pid))):
                 row = termlib.get(data_root, sid)
                 if row is not None and row.get("backend") == "tmux":
                     matches.append(sid)
@@ -1174,6 +1304,21 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
         return sid, None, WHY_FOREIGN
     if not recording and termlib.operator_editing(data_root, sid):
         return sid, None, WHY_BUSY
+    try:
+        return _check_screen(
+            data_root, sid, pane, meta, tool,
+            idle_only=idle_only, draft_text=draft_text,
+            reject_stash=reject_stash, draft_probe=draft_probe,
+        )
+    except _SCREEN_PARSE_ERRORS:
+        log.warning("screen of %s (%s) could not be parsed; refusing input", sid, agent_id, exc_info=True)
+        return sid, None, WHY_UNREADABLE_INPUT
+
+
+def _check_screen(
+    data_root: Path, sid: str, pane: dict[str, str], meta: dict[str, Any], tool: str,
+    *, idle_only: bool, draft_text: str | None, reject_stash: bool, draft_probe: bool,
+) -> tuple[str, dict[str, str] | None, str]:
     # -J joins wrapped rows and keeps trailing spaces for Codex's draft check.
     screen = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"])
     display = screen.stdout or ""
@@ -1196,10 +1341,11 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
         physical = termlib.tmux_read(data_root, "capture-pane", "-pe", "-t", pane["id"])
         y = int(pane["cursor_y"])
         frame = (physical.stdout or "").rstrip("\n")
-        if (physical.returncode or column + 1 >= int(pane["width"])
+        lines = frame.split("\n")
+        if (physical.returncode or column + 1 >= int(pane["width"]) or not 0 <= y < len(lines)
                 or not draft_matches(frame, tool, y, column, draft_text, reject_stash=reject_stash)):
             return sid, None, WHY_INPUT
-        return sid, {**pane, "draft_row": frame.split("\n")[y]}, ""
+        return sid, {**pane, "draft_row": lines[y]}, ""
     state = _input_state(display, tool, cursor_column=column) if screen.returncode == 0 else None
     if draft_probe:
         if tool in ("claude-code", "antigravity"):
@@ -1224,25 +1370,27 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
         # history or frame rules above the cursor can shift its joined index.
         cursor = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"], "-S", pane["cursor_y"])
         tail = (cursor.stdout or "").split("\n")
-        first = _cells(tail[0])
+        first = _cells(tail[0]) if tail else []
         at = display.count("\n") + 1 - len(tail)
-        if (cursor.returncode != 0 or not first or first[0][0] != prompt_glyph
+        if (cursor.returncode != 0 or at < 0 or not first or first[0][0] != prompt_glyph
                 or _input_state(display, tool, cursor_row=at, cursor_column=column) is not True):
             state = None
     elif state is True and tool == "opencode":
         cursor = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"], "-S", pane["cursor_y"])
         tail = (cursor.stdout or "").split("\n")
         at = display.count("\n") + 1 - len(tail)
-        if (cursor.returncode != 0
+        if (cursor.returncode != 0 or at < 0
                 or _input_state(display, tool, cursor_row=at, cursor_column=column) is not True):
             state = None
     elif state is True and idle_only and tool == "codex":
         # The joined screen above can contain wrapped history. Verify the
-        # actual cursor row independently of the logical capture indices.
-        y = pane["cursor_y"]
-        cursor = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"], "-S", y)
+        # actual cursor row independently of the logical capture indices —
+        # read from the row above it, where the composer's top rule is when
+        # Codex draws it between two rules.
+        above = 1 if int(pane["cursor_y"]) else 0
+        cursor = termlib.tmux_read(data_root, "capture-pane", "-peJ", "-t", pane["id"], "-S", str(int(pane["cursor_y"]) - above))
         if (cursor.returncode != 0
-                or _input_state(cursor.stdout or "", tool, cursor_row=0, cursor_column=column) is not True):
+                or _input_state(cursor.stdout or "", tool, cursor_row=above, cursor_column=column) is not True):
             state = None
     if state is None:
         return sid, None, WHY_UNREADABLE_INPUT

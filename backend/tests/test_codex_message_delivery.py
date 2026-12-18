@@ -196,10 +196,10 @@ def codex_pane(delivery, tmp_path, monkeypatch):
     meta = root / "projects" / "demo" / "chats" / agent / "meta.json"
     meta.write_text(json.dumps({**json.loads(meta.read_text()), "prompt_hook": True}))
 
-    def start(draft=""):
+    def start(draft="", look=""):
         command = " ".join((
             f"SP_FAKE_CRUMB={shlex.quote(str(crumb))}", f"SP_FAKE_AGENT={agent}",
-            "SP_FAKE_LIVE_INPUT=1",
+            "SP_FAKE_LIVE_INPUT=1", f"SP_FAKE_CODEX_LOOK={shlex.quote(look)}",
             shlex.join([sys.executable, str(program), str(log), "codex", draft]),
         ))
         result = c.post("/api/terminal/sessions", json={
@@ -284,6 +284,34 @@ def test_offline_codex_leaves_an_unsafe_pane_untouched(delivery, codex_pane, con
     assert termlib.capture(root, sid)["text"] == before
     messages = c.get("/api/messages/waiting").json()["messages"]
     assert [(row["id"], row["reason"]) for row in messages] == ([(queued["id"], "draft")] if condition == "draft" else [])
+
+
+@pytest.mark.parametrize(("look", "reason"), [
+    ("rules", ""), ("rules-space", "draft"), ("rules-cursor-above", "unreadable"),
+])
+def test_a_message_is_typed_into_codexs_composer_between_rules_only_when_it_is_empty_under_the_cursor(
+        delivery, codex_pane, look, reason):
+    """The delivery of a message itself, in a real tmux pane where Codex draws its composer between
+    two rules (as it does with no window attached). Empty, the cursor in it: the message is typed.
+    One space where the hint should begin: a draft, nothing typed. The cursor on another row while
+    the composer below looks empty: not readable, nothing typed — the server asks the screen twice,
+    the second time from the row above the cursor, and both must say "empty"."""
+    root, c, _, agent, _, sock = delivery
+    sock.unlink()
+    start, log, _ = codex_pane
+    sid = start(look=look)
+    before = termlib.capture(root, sid)["text"]
+    assert "─" * 40 in before and "Ask Codex to do anything" in before
+    queued = c.post("/api/messages", json=dict(to=agent, text="message")).json()["message"]
+    if not reason:
+        if not queued["delivered_via"]:
+            assert msgdeliver.retry_waiting(root) == 1
+        assert _submitted(log) == [msgledger.wake_text(queued)]
+        assert msgledger.find(root, queued["id"])["delivered_via"] == "terminal"
+    else:
+        assert queued["wait_reason"] == reason and not queued["delivered_via"], queued
+        assert msgdeliver.retry_waiting(root) == 0
+        assert not log.exists() and termlib.capture(root, sid)["text"] == before
 
 
 def test_service_status_distinguishes_refused_socket_from_protocol_failure(delivery):

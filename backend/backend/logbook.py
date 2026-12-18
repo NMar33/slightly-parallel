@@ -4,9 +4,9 @@ Two homes for the same lines. A ring of the last few thousand records in
 memory, which the health page reads and sums up; and a file beside the
 server, for after a restart. The ring is a fixed length. The file is cut
 at a few megabytes: the full one is renamed into an archive and
-compressed, and archives are kept — all of them, of any size and age,
-unless Settings › Storage sets a limit. Stdout keeps only warnings and errors, so
-the supervisor's own log stays short.
+compressed, and archives are kept — up to 50 MB of them and of any age,
+unless Settings › Storage sets another limit (0 keeps all). Stdout keeps
+only warnings and errors, so the supervisor's own log stays short.
 
 What a line holds: the time, the level, the logger, the message, and for
 a request its method, path, status and milliseconds. Never the content of
@@ -19,17 +19,20 @@ person who wrote the server would.
 
 from __future__ import annotations
 
+import errno
 import gzip
 import logging
 import os
 import re
+import stat
 import sys
 import threading
 import time
 import zlib
 from collections import Counter, deque
-from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -45,11 +48,11 @@ RING_SIZE = 4000
 DEFAULT_TAIL_ENTRIES = 300
 #: The live file is cut into an archive once it reaches this size.
 FILE_BYTES = 5 * 1024 * 1024
-#: Archives are kept without a limit of age or of size until the operator sets one in
-#: Settings: 0 is no limit, and nothing is ever removed by a default. A size limit counts the
-#: compressed archives; the newest one stays whatever the limit.
+#: Archives are kept without an age limit and up to 50 MB in all (compressed), until the
+#: operator saves another limit in Settings › Storage (0 is no limit). The live sp.log is not
+#: counted and the newest archive always stays.
 DEFAULT_ARCHIVE_DAYS = 0
-DEFAULT_ARCHIVE_MAX_MB = 0
+DEFAULT_ARCHIVE_MAX_MB = 50
 ARCHIVE_GZIP_LEVEL = 6
 #: How often an idle process looks whether its file was cut by another, and
 #: whether a cut file can be compressed by now.
@@ -170,6 +173,7 @@ def protect_uvicorn_logs() -> None:
 
 RING = RingHandler()
 LOG_FILE: Path | None = None
+LOG_ROOT_SOURCE: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -335,6 +339,32 @@ def _maintenance(log_file: Path) -> Iterator[bool]:
         _maintenance_thread_lock.release()
 
 
+@dataclass(frozen=True)
+class RetentionState:
+    """Whether compressed archive limits are positively known, their values, and why not."""
+
+    days: int | None
+    max_mb: int | None
+    known: bool
+    source: str = "unknown"     # "new_install" | "default" | "stored" | "uninitialized" | "unknown"
+    reason: str = ""
+
+    @property
+    def limits(self) -> tuple[int, int] | None:
+        if not self.known or self.days is None or self.max_mb is None:
+            return None
+        return (self.days, self.max_mb)
+
+
+@dataclass(frozen=True)
+class RetentionSource:
+    """Live source of archive limits, consulted afresh before every deletion."""
+
+    read: Callable[[], RetentionState]
+    guard: Callable[[], AbstractContextManager[bool]] | None = None
+    read_locked: Callable[[], RetentionState] | None = None
+
+
 class FileKeptChanging(OSError):
     """The live file was cut under every try to open and hold it."""
 
@@ -346,10 +376,14 @@ class ArchivingFileHandler(logging.Handler):
         super().__init__()
         self.path = Path(path)
         self.max_bytes = max_bytes
-        # No limit until the settings are read (set_retention): the handler exists from the
+        # No limit until the settings are read (configure_retention): the handler exists from the
         # import of the server, before anybody knows what the operator chose, and a default
         # that deletes must not act in that gap. Compression needs no setting and goes on.
+        self._retention_lock = threading.RLock()
+        self._retention_gen = 0
         self.max_days, self.max_mb, self.limits_known = 0, 0, False
+        self.limit_state = RetentionState(None, None, False, source="uninitialized", reason="settings not loaded yet")
+        self._limit_source: RetentionSource | None = None
         self._fd: int | None = None
         self._file: tuple[int, int] | None = None   # the open file's number
         self._wake = threading.Event()
@@ -510,6 +544,36 @@ class ArchivingFileHandler(logging.Handler):
             self._wake.wait(ARCHIVE_TICK_S)
             self._wake.clear()
 
+    def _apply_state_locked(self, state: RetentionState) -> RetentionState:
+        if state.known and state.days is not None and state.max_mb is not None:
+            days, max_mb = max(0, int(state.days)), max(0, int(state.max_mb))
+            normalized = RetentionState(days=days, max_mb=max_mb, known=True, source=state.source, reason="")
+            self.max_days, self.max_mb, self.limits_known, self.limit_state = days, max_mb, True, normalized
+            return normalized
+        unknown = RetentionState(None, None, False, source=state.source, reason=state.reason)
+        self.max_days, self.max_mb, self.limits_known, self.limit_state = 0, 0, False, unknown
+        return unknown
+
+    def current_retention_state(self) -> RetentionState:
+        with self._retention_lock:
+            return self.limit_state
+
+    @contextmanager
+    def _prune_guard(self, gen: int, source: RetentionSource | None) -> Iterator[bool]:
+        """Hold ``_retention_lock`` (and the source's file lock) across the final check and unlink.
+
+        If retention changed or was forgotten since this pass began (``_retention_gen != gen``),
+        cancel the stale pass without reading the old source or mutating ``limit_state``."""
+        with self._retention_lock:
+            if self._retention_gen != gen or self._limit_source is not source:
+                yield False
+                return
+            if source is not None and source.guard is not None:
+                with source.guard() as clear:
+                    yield clear
+            else:
+                yield True
+
     def tick(self) -> dict[str, int]:
         """One pass: let go of a file another process cut, then compress and prune."""
         self.acquire()
@@ -520,15 +584,93 @@ class ArchivingFileHandler(logging.Handler):
             pass
         finally:
             self.release()
-        return keep_archives(self.path, max_days=self.max_days, max_mb=self.max_mb)
+        with self._retention_lock:
+            gen = self._retention_gen
+            source = self._limit_source
+            static_known = self.limits_known
+            static_days, static_mb = self.max_days, self.max_mb
+        if source is not None:
+            fresh = source.read()
+            with self._retention_lock:
+                if self._retention_gen != gen or self._limit_source is not source:
+                    return keep_archives(self.path, max_days=0, max_mb=0)
+                state = self._apply_state_locked(fresh)
+            if not state.known:
+                return keep_archives(self.path, max_days=0, max_mb=0)
+            read_for_prune = source.read_locked or source.read
+
+            def check_source_locked() -> tuple[int, int] | None:
+                if self._retention_gen != gen or self._limit_source is not source:
+                    return None
+                return self._apply_state_locked(read_for_prune()).limits
+
+            return keep_archives(
+                self.path,
+                max_days=state.days or 0,
+                max_mb=state.max_mb or 0,
+                check_limits=check_source_locked,
+                guard=lambda: self._prune_guard(gen, source),
+            )
+        if not static_known:
+            return keep_archives(self.path, max_days=0, max_mb=0)
+
+        def check_static_locked() -> tuple[int, int] | None:
+            if self._retention_gen != gen or self._limit_source is not None or not self.limits_known:
+                return None
+            return (self.max_days, self.max_mb)
+
+        return keep_archives(
+            self.path,
+            max_days=static_days,
+            max_mb=static_mb,
+            check_limits=check_static_locked,
+            guard=lambda: self._prune_guard(gen, None),
+        )
 
     def set_retention(self, *, max_days: int, max_mb: int) -> None:
-        self.max_days, self.max_mb, self.limits_known = max(0, int(max_days)), max(0, int(max_mb)), True
+        with self._retention_lock:
+            self._retention_gen += 1
+            self._limit_source = None
+            self._apply_state_locked(RetentionState(days=max_days, max_mb=max_mb, known=True, source="stored"))
         self._wake.set()
 
-    def forget_retention(self) -> None:
-        """The limits are not known any more (the settings could not be read): remove nothing."""
-        self.max_days, self.max_mb, self.limits_known = 0, 0, False
+    def set_retention_state(self, state: RetentionState) -> RetentionState:
+        with self._retention_lock:
+            self._retention_gen += 1
+            self._limit_source = None
+            applied = self._apply_state_locked(state)
+        if applied.known:
+            self._wake.set()
+        return applied
+
+    def set_retention_source(self, source: RetentionSource) -> RetentionState:
+        with self._retention_lock:
+            self._retention_gen += 1
+            self._limit_source = source
+            state = self._apply_state_locked(source.read())
+        self._wake.set()
+        return state
+
+    def refresh_retention(self) -> RetentionState | None:
+        """Re-read the currently installed retention source (if any) without changing ownership.
+
+        Takes no path or source argument: callers outside the data-root owner can only signal
+        that settings changed, never install or restore an earlier data root's source."""
+        with self._retention_lock:
+            source = self._limit_source
+            if source is None:
+                return None
+            self._retention_gen += 1
+            state = self._apply_state_locked(source.read())
+        self._wake.set()
+        return state
+
+    def forget_retention(self, *, reason: str = "settings not loaded yet", source: str = "uninitialized") -> None:
+        """The limits are not known any more (before start, mid-swap, or unreadable settings): remove nothing."""
+        with self._retention_lock:
+            self._retention_gen += 1
+            self._limit_source = None
+            self._apply_state_locked(RetentionState(None, None, False, source=source, reason=reason))
 
     def close(self) -> None:
         self.acquire()
@@ -575,8 +717,15 @@ def _same_lines(fd: int, packed: Path) -> bool:
         return False
 
 
-def keep_archives(log_file: Path | str, *, max_days: int = 0, max_mb: int = 0,
-                  now: float | None = None) -> dict[str, int]:
+def keep_archives(
+    log_file: Path | str,
+    *,
+    max_days: int = 0,
+    max_mb: int = 0,
+    now: float | None = None,
+    check_limits: Callable[[], tuple[int, int] | None] | None = None,
+    guard: Callable[[], AbstractContextManager[bool]] | None = None,
+) -> dict[str, int]:
     """One maintenance pass over the archives of ``log_file``, under the
     maintenance lock (nothing is done when it is taken): clear what a killed
     pass left, compress every cut file no writer holds any more, then prune
@@ -626,18 +775,38 @@ def keep_archives(log_file: Path | str, *, max_days: int = 0, max_mb: int = 0,
             if whole:
                 _stage("removed")
                 done["compressed"] += 1
-        done["pruned"] = _prune(live, max_days, max_mb, time.time() if now is None else now)
+        done["pruned"] = _prune(
+            live,
+            max_days,
+            max_mb,
+            time.time() if now is None else now,
+            check_limits=check_limits,
+            guard=guard,
+        )
     return done
 
 
-def _prune(live: Path, max_days: int, max_mb: int, now: float) -> int:
+def _prune(
+    live: Path,
+    max_days: int,
+    max_mb: int,
+    now: float,
+    *,
+    check_limits: Callable[[], tuple[int, int] | None] | None = None,
+    guard: Callable[[], AbstractContextManager[bool]] | None = None,
+) -> int:
     """Remove compressed archives past the limits, the oldest first. Called
     under the maintenance lock. A compressed file whose plain one is still
     there is not an archive yet — a writer holds the plain one, or the two
     differ — and is neither removed nor counted. The size limit never takes
     the newest archive: a limit smaller than one archive still leaves the
     last of the history. The files of the old rotation (``sp.log.1`` …) are
-    not archives: never removed here and not counted."""
+    not archives: never removed here and not counted.
+
+    When ``check_limits`` is supplied, limits are re-read right before every
+    ``unlink`` while holding ``guard`` (the retention lock and the settings
+    file lock shared with ``edit_json``): a stale source, an unknown limit, a
+    limit lowered to keep the archive, or a busy settings lock stops removal."""
     if max_days <= 0 and max_mb <= 0:
         return 0
     packed = _packed(live)
@@ -647,10 +816,23 @@ def _prune(live: Path, max_days: int, max_mb: int, now: float) -> int:
         too_much = max_mb > 0 and total > max_mb * 1024 * 1024 and at < len(packed) - 1
         if not (too_old or too_much):
             break
-        try:
-            path.unlink()
-        except OSError:
-            break   # the oldest first, strictly: one that cannot go now is not passed over for a newer one
+        _stage("before_prune_unlink")
+        with (guard() if guard is not None else nullcontext(True)) as clear:
+            if not clear:
+                break
+            if check_limits is not None:
+                fresh = check_limits()
+                if fresh is None:
+                    break
+                max_days, max_mb = fresh
+                too_old = max_days > 0 and now - when > max_days * _DAY_S
+                too_much = max_mb > 0 and total > max_mb * 1024 * 1024 and at < len(packed) - 1
+                if not (too_old or too_much):
+                    break
+            try:
+                path.unlink()
+            except OSError:
+                break   # the oldest first, strictly: one that cannot go now is not passed over for a newer one
         total -= size
         removed += 1
     return removed
@@ -686,6 +868,42 @@ log_files = server_log_files
 _FILE_HANDLER: ArchivingFileHandler | None = None
 
 
+def active_log_file() -> Path | None:
+    """The actual path the live file handler writes to (never reconstructed by hand)."""
+    if _FILE_HANDLER is not None:
+        return _FILE_HANDLER.path
+    return LOG_FILE
+
+
+def _safe_abs_dir(p: Path) -> Path:
+    """Return the absolute path of directory ``p``, resolving symlinks when
+    possible and falling back to ``os.path.abspath`` on symlink loops or OSError."""
+    try:
+        return p.resolve()
+    except (OSError, RuntimeError):
+        return Path(os.path.abspath(p))
+
+
+def active_log_place() -> tuple[Path | None, str]:
+    """(folder, source) where the live sp.log and its archives actually live.
+
+    Resolves ``live.parent`` (never dereferencing ``sp.log`` itself, because
+    rotation and archive listing happen in ``live.parent``) and falls back to
+    ``os.path.abspath`` on symlink loops or OSError so reading never raises 500.
+    ``source`` is ``"SP_LOG_DIR"`` when set by the environment variable at
+    install time, ``"program"`` for the default program folder (written from
+    the first second of start, before the data folder is known), or ``""``
+    when file logging is off.
+    """
+    live = active_log_file()
+    if live is None:
+        return None, ""
+    folder = _safe_abs_dir(live.parent)
+    if LOG_ROOT_SOURCE:
+        return folder, LOG_ROOT_SOURCE
+    return folder, "SP_LOG_DIR" if os.environ.get("SP_LOG_DIR") else "program"
+
+
 def lines_dropped() -> int:
     """Lines this process could not write to the log file (they went to stderr)."""
     return _FILE_HANDLER.dropped if _FILE_HANDLER is not None else 0
@@ -700,9 +918,14 @@ def retention() -> tuple[int, int] | None:
     """(days, megabytes) the archives are kept by now, 0 for no limit; None while
     the limits are not known (not read yet, or the settings could not be read):
     nothing is removed then."""
-    if _FILE_HANDLER is None or not _FILE_HANDLER.limits_known:
+    if _FILE_HANDLER is None:
         return None
-    return _FILE_HANDLER.max_days, _FILE_HANDLER.max_mb
+    return _FILE_HANDLER.current_retention_state().limits
+
+
+def retention_state() -> RetentionState | None:
+    """Current RetentionState of the installed file handler, or None if no file handler."""
+    return _FILE_HANDLER.current_retention_state() if _FILE_HANDLER is not None else None
 
 
 def archives_counted(log_file: Path | str) -> tuple[int, int]:
@@ -712,14 +935,37 @@ def archives_counted(log_file: Path | str) -> tuple[int, int]:
     return len(packed), sum(size for _, size, _ in packed)
 
 
-def configure_retention(limits: tuple[int, int] | None) -> None:
-    """The limits for the archives, as ``app_settings.server_log_limits`` knows
-    them — the only caller's source. (days, megabytes), 0 for none; ``None``
-    when they are not positively known: then nothing is removed."""
+def refresh_retention() -> None:
+    """Signal that settings may have changed: re-read the active retention source, if any.
+
+    Takes no path or source argument by design, so a stale request can never replace the
+    active data root's retention source."""
+    if _FILE_HANDLER is None:
+        return
+    _FILE_HANDLER.refresh_retention()
+
+
+def configure_retention(
+    limits: RetentionSource | RetentionState | tuple[int, int] | None,
+    *,
+    reason: str = "settings not loaded yet",
+) -> None:
+    """Configure archive retention on the installed handler.
+
+    Production callers pass ``app_settings.server_log_limit_source(data_root)`` so
+    limits are re-read afresh before every deletion, or ``None`` during startup,
+    data-root switches and shutdown so nothing is removed while unknown."""
     if _FILE_HANDLER is None:
         return
     if limits is None:
-        _FILE_HANDLER.forget_retention()
+        _FILE_HANDLER.forget_retention(reason=reason)
+    elif isinstance(limits, RetentionSource):
+        _FILE_HANDLER.set_retention_source(limits)
+    elif isinstance(limits, RetentionState):
+        if limits.known and limits.limits is not None:
+            _FILE_HANDLER.set_retention_state(limits)
+        else:
+            _FILE_HANDLER.forget_retention(reason=limits.reason or reason, source=limits.source)
     else:
         _FILE_HANDLER.set_retention(max_days=limits[0], max_mb=limits[1])
 
@@ -853,10 +1099,37 @@ def log_dir() -> Path:
     return old if old.is_dir() and not (root / ".sp").exists() else root / ".sp"
 
 
+def _validate_traversal(path: Path) -> None:
+    """Ensure every component crossed by '..' resolves to an existing directory.
+
+    POSIX kernels enforce this in mkdir()/stat(); Win32 lexically collapses
+    'loop\\..\\other' before hitting NTFS, so checking each component preceding
+    '..' gives identical behaviour on Linux, macOS and Windows.
+    """
+    if ".." not in path.parts:
+        return
+    if path.anchor:
+        cur = Path(path.anchor)
+        parts = path.parts[1:]
+    else:
+        cur = Path(os.getcwd())
+        parts = path.parts
+    for part in parts:
+        if part == ".":
+            continue
+        if part == "..":
+            st = os.stat(cur)
+            if not stat.S_ISDIR(st.st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(cur))
+            cur = cur.resolve(strict=True).parent
+        else:
+            cur = cur / part
+
+
 def install(*, file: bool = True) -> None:
     """Wire the root logger once: the ring, the archiving file, warnings to
     stdout. On repeat, also protect any handlers Uvicorn has set up since."""
-    global LOG_FILE, _FILE_HANDLER
+    global LOG_FILE, LOG_ROOT_SOURCE, _FILE_HANDLER
     protect_uvicorn_logs()
     root = logging.getLogger()
     if any(getattr(h, "_sp_logbook", False) for h in root.handlers):
@@ -873,8 +1146,14 @@ def install(*, file: bool = True) -> None:
 
     if file:
         try:
+            source = "SP_LOG_DIR" if os.environ.get("SP_LOG_DIR") else "program"
             d = log_dir()
+            _validate_traversal(d)
             d.mkdir(parents=True, exist_ok=True)
+            # Resolve strictly ONLY after traversal validation and mkdir accepted
+            # the raw path, so relative paths become absolute without lexically
+            # collapsing unresolvable components like loop/../other on any OS.
+            d = d.resolve(strict=True)
             LOG_FILE = d / "sp.log"
             fh = ArchivingFileHandler(LOG_FILE)
             fh.setFormatter(JsonFormatter())
@@ -883,8 +1162,11 @@ def install(*, file: bool = True) -> None:
             root.addHandler(fh)
             fh.start_keeper()
             _FILE_HANDLER = fh
-        except OSError as exc:
+            LOG_ROOT_SOURCE = source
+        except (OSError, RuntimeError) as exc:
+            _FILE_HANDLER = None
             LOG_FILE = None
+            LOG_ROOT_SOURCE = ""
             root.warning("log file not writable (%s) — logging to memory and stdout", exc)
     root.setLevel(logging.INFO)
     # uvicorn writes its own access line per request; the server's "req"
@@ -980,12 +1262,22 @@ def line(r: dict[str, Any]) -> str:
 def text(summary: dict[str, Any], tail: list[dict[str, Any]]) -> str:
     """The health page as plain text — what the operator copies for an AI."""
     s = summary
+    ultra_lines: list[str] = []
+    if ultra := s.get("ultra_log"):
+        from .ultralog import describe
+        ultra_lines.append(describe(ultra))
+    folder_lines: list[str] = []
+    if s.get("log_root"):
+        src = s.get("log_root_source")
+        folder_lines.append(f"log folder: {s['log_root']}" + (f" ({src})" if src else ""))
     out = [
         "# Slightly Parallel health",
         f"generated: {_when(time.time())}",
         f"server started: {_when(s['started_at'])}  (up {int(s['uptime_s'] // 60)} min)",
         f"data root: {s['data_root']}",
         f"log file: {s.get('log_file') or 'none'} ({s.get('log_file_bytes', 0)} bytes)",
+        *folder_lines,
+        *ultra_lines,
         f"views: age {s['view_age_ms']} ms, load errors {len(s['load_errors'])}",
         f"memory: rss {s.get('rss_mb', 0)} MB, peak {s.get('peak_mb', 0)} MB, threads {s.get('threads', 0)}, open files {s.get('open_files', 0)}",
         "",
@@ -999,9 +1291,6 @@ def text(summary: dict[str, Any], tail: list[dict[str, Any]]) -> str:
         "",
         f"{'n':>6} {'p50 ms':>7} {'max ms':>7} {'errors':>6}  path",
     ]
-    if ultra := s.get("ultra_log"):
-        from .ultralog import describe
-        out.insert(5, describe(ultra))
     for p in s["requests"]["by_path"]:
         out.append(f"{p['n']:>6} {p['p50_ms']:>7} {p['max_ms']:>7} {p['errors']:>6}  {p['path']}")
     if s["load_errors"]:

@@ -29,13 +29,14 @@ interface LogRecord {
 }
 interface LogsAnswer {
   summary: {
-    started_at: number; uptime_s: number; data_root: string; log_file: string; log_file_bytes: number; log_archives?: number; log_archive_bytes?: number; log_archive_counted_bytes?: number; log_archive_limit_known?: boolean; log_archive_limit_mb?: number; log_archive_limit_is_default?: boolean
+    started_at: number; uptime_s: number; data_root: string; log_file: string; log_file_bytes: number; log_archives?: number; log_archive_bytes?: number; log_archive_counted_bytes?: number; log_archive_limit_known?: boolean; log_archive_limit_mb?: number | null; log_archive_limit_is_default?: boolean; log_archive_limit_reason?: string
     view_age_ms: number; load_errors: Array<{ file: string; stage: string; error: string }>
     rss_mb: number; threads: number; records_n: number; since: number
     requests: { n: number; slow_n: number; by_path: PathStat[] }
     rebuilds: { n: number; p50_ms: number; max_ms: number; last_ms: number }
     errors_n: number; warnings_n: number; slow_request_ms: number
     ultra_log?: { enabled: boolean; bytes: number; first_ts: number; last_ts: number; error: string }
+    log_root?: string; log_root_source?: string
   }
   records: LogRecord[]
 }
@@ -43,9 +44,13 @@ interface LogsAnswer {
 const LEVELS: Array<[string, string]> = [['INFO', t('all')], ['WARNING', t('warnings')], ['ERROR', t('errors')]]
 
 /** The size limit of the log's archives and what it counts — the compressed ones only, less than what is kept. */
-function archiveLimit(countedBytes?: number, mb?: number, isDefault?: boolean, known?: boolean): string {
-  if (mb === undefined) return ''
-  if (known === false) return t('· the limit could not be read: no archive is removed')
+function archiveLimit(countedBytes?: number, mb?: number | null, isDefault?: boolean, known?: boolean, reason?: string): string {
+  if (known === false) {
+    return reason
+      ? t('· the limit is unknown ({reason}): no archive is removed', { reason: t(reason) })
+      : t('· the limit could not be read: no archive is removed')
+  }
+  if (mb === undefined || mb === null) return ''
   if (mb <= 0) return t('· no size limit')
   const counted = Math.round((countedBytes ?? 0) / 1024 / 1024 * 10) / 10
   return isDefault
@@ -142,7 +147,7 @@ export function ServerSection() {
             <Stat label={t('Requests')} value={String(s.requests.n)} valueClass="text-primary"
               sub={t('{slow} slow (over {ms} ms) in the last {lines} lines', { slow: s.requests.slow_n, ms: s.slow_request_ms, lines: s.records_n })} />
             <Stat label={t('Errors')} value={String(s.errors_n)} valueClass={tone(s.errors_n, 3)}
-              sub={`${t('{n} warnings · log {kb} KB, archived at 5 MB · {files} archives kept, {mb} MB', { n: s.warnings_n, kb: Math.round(s.log_file_bytes / 1024), files: s.log_archives ?? 0, mb: Math.round((s.log_archive_bytes ?? 0) / 1024 / 1024 * 10) / 10 })} ${archiveLimit(s.log_archive_counted_bytes, s.log_archive_limit_mb, s.log_archive_limit_is_default, s.log_archive_limit_known)}`} />
+              sub={`${t('{n} warnings · log {kb} KB, archived at 5 MB · {files} archives kept, {mb} MB', { n: s.warnings_n, kb: Math.round(s.log_file_bytes / 1024), files: s.log_archives ?? 0, mb: Math.round((s.log_archive_bytes ?? 0) / 1024 / 1024 * 10) / 10 })} ${archiveLimit(s.log_archive_counted_bytes, s.log_archive_limit_mb, s.log_archive_limit_is_default, s.log_archive_limit_known, s.log_archive_limit_reason)}`} />
           </div>
 
           {s.ultra_log && (s.ultra_log.enabled || s.ultra_log.bytes > 0 || s.ultra_log.error) && (
@@ -232,6 +237,25 @@ export function ServerSection() {
               />
               <span className="ml-auto text-11 font-mono text-tertiary">{t('{n} lines, newest first', { n: rows.length })}{s.log_file ? ` · ${t('file {path}', { path: s.log_file })}` : ''}</span>
             </div>
+            {s.log_root && (
+              <p
+                className="m-0 text-12 text-secondary break-words"
+                data-place="server-log"
+                data-source={s.log_root_source === 'SP_LOG_DIR' ? 'variable' : s.log_root_source === 'program' ? 'program' : 'unknown'}
+              >
+                {t('The server log and its archives are kept in {folder}', { folder: s.log_root })}
+                {(s.log_root_source === 'SP_LOG_DIR' || s.log_root_source === 'program') && (
+                  <>
+                    {' '}
+                    <span className="text-tertiary">
+                      ({s.log_root_source === 'SP_LOG_DIR'
+                        ? t('set by the variable {name}', { name: 'SP_LOG_DIR' })
+                        : t('program folder: written from the first second of start, before the data folder is known')})
+                    </span>
+                  </>
+                )}
+              </p>
+            )}
             <ol className="rounded-card border border-border-subtle bg-surface max-h-[60vh] overflow-y-auto font-mono text-11 leading-relaxed" aria-label={t('Log lines')}>
               {rows.map((r, i) => (
                 <li key={`${r.ts}-${i}`} className={`px-10 py-2 border-b border-border-subtle last:border-b-0 flex gap-8 ${

@@ -1633,7 +1633,9 @@ async def _running_app(
     data_root = app.state.store.data_root
     app.state.message_storage_stopped = False
     start_settings = app_settings.load(data_root)
-    logbook.configure_retention(app_settings.server_log_limits(data_root))
+    with app.state.data_root_swap_lock:
+        app.state.retention_active = True
+        logbook.configure_retention(app_settings.server_log_limit_source(app.state.store.data_root))
     ultralog.configure(bool(start_settings[ultralog.KEY]), data_root=data_root)
     # Terminals kept by tmux from before this start wear the scheme in force now.
     from . import termlib
@@ -1727,6 +1729,9 @@ async def _running_app(
     try:
         yield
     finally:
+        with app.state.data_root_swap_lock:
+            app.state.retention_active = False
+            logbook.configure_retention(None, reason="server stopped")
         background_stop.set()
         git_warm_stop.set()
         if watch:
@@ -1847,6 +1852,14 @@ def _configure_root_switch(
     from .tasklib import migrate_legacy_board_lanes
 
     app.state.data_root_swap_lock = threading.Lock()
+    app.state.retention_active = False
+
+    def refresh_log_retention() -> None:
+        """Re-read the active data root's retention source (no path argument)."""
+        with app.state.data_root_swap_lock:
+            if not app.state.retention_active:
+                return
+            logbook.refresh_retention()
 
     def swap_data_root(new_root: Path) -> None:
         # A pass must finish before the old data-root lock is released.
@@ -1861,10 +1874,14 @@ def _configure_root_switch(
         ever read the store/settings through ``app.state``, so the swap is
         visible immediately.
         """
+        previous_root = app.state.store.data_root
+        logbook.configure_retention(None, reason="switching data folder")
         held = None
         if watch:
             held = hold_data_root(new_root)
             if held is None:
+                if app.state.retention_active:
+                    logbook.configure_retention(app_settings.server_log_limit_source(previous_root))
                 raise ValueError(ROOT_TAKEN.format(root=new_root))
         try:
             backup_engine.resume_pending_restore(new_root)
@@ -1874,6 +1891,8 @@ def _configure_root_switch(
         except BaseException:
             if held is not None:
                 held.close()
+            if app.state.retention_active:
+                logbook.configure_retention(app_settings.server_log_limit_source(previous_root))
             raise
         for w in app.state.watchers:
             w.stop()
@@ -1890,7 +1909,6 @@ def _configure_root_switch(
                 log.warning("board lane migration skipped on swap: %s", exc)
         cfg = app_settings.load(new_root)
         app.state.profile_requests = bool(cfg[request_profile.KEY])
-        logbook.configure_retention(app_settings.server_log_limits(new_root))
         ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
         app.state.tab_rhythm.reset(new_store)
         _stop_disk_catalogue(app.state.store)
@@ -1900,6 +1918,8 @@ def _configure_root_switch(
         app.state.settings = dataclasses.replace(
             app.state.settings, data_root=new_root
         )
+        if app.state.retention_active:
+            logbook.configure_retention(app_settings.server_log_limit_source(new_root))
         app.state.watchers = (
             _start_watchers(new_root, new_store, _watch_commands(new_store)) if watch else []
         )
@@ -1956,6 +1976,7 @@ def _configure_root_switch(
         log.info("data root swapped to %s", new_root)
 
     app.state.swap_data_root = swap_data_root
+    app.state.refresh_log_retention = refresh_log_retention
 
 
 def create_app(

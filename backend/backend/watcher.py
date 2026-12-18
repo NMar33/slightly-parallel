@@ -240,18 +240,20 @@ class DebouncedHandler(FileSystemEventHandler):
     # with the server at full CPU and nobody asking it anything.
     CHANGES = frozenset({"created", "modified", "deleted", "moved"})
 
-    @staticmethod
-    def _chat_meta_changed(event: FileSystemEvent) -> None:
+    def _chat_meta_changed(self, event: FileSystemEvent) -> None:
         """Tell the terminals' chat links which chat's meta.json changed:
         their polls look at it on the next read instead of within their
-        30 seconds (termlib.LINK_COLD_S)."""
+        30 seconds (termlib.LINK_COLD_S). And the link by mark (tablink),
+        with the data folder this watcher watches: the folder is known here
+        and is never worked out again from the file's path."""
         for path in (event.src_path, getattr(event, "dest_path", "")):
             name = os.fsdecode(path) if path else ""
             if os.path.basename(name) == "meta.json" and os.path.basename(os.path.dirname(os.path.dirname(name))) == "chats":
                 from .termlib import link_file_changed
                 link_file_changed(name)
-                from . import tablink
-                tablink.meta_changed(name)   # a mark waiting in it is looked for on the tabs' screens
+                if self._root is not None:
+                    from . import tablink
+                    tablink.meta_changed(self._root, name)   # a mark waiting in it is looked for on the tabs' screens
 
     def on_any_event(self, event: FileSystemEvent) -> None:  # type: ignore[override]
         if event.event_type not in self.CHANGES:

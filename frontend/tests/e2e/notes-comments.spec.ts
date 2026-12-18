@@ -14,13 +14,16 @@ test('Notes keeps separate comments on a checklist item and on the whole note', 
   const { id } = await created.json() as { id: string }
 
   await page.goto(`/notes?note=${id}`)
-  const note = page.getByRole('article', { name: 'Comment review', exact: true })
+  // This attempt's note by its id: a retry writes another «Comment review» into the same data.
+  const note = page.locator(`article[data-note="${id}"]`)
   const rowComment = note.getByRole('button', { name: 'Comment on: Keep this item', exact: true })
   const noteComment = note.getByRole('button', { name: 'Comment on the note', exact: true })
   const tick = note.getByRole('checkbox', { name: 'Keep this item' })
   const input = note.getByRole('textbox', { name: 'Comment', exact: true })
   const send = note.getByRole('button', { name: 'Send comment', exact: true })
 
+  // One item, one comment button: in this attempt the page draws it once.
+  await expect(rowComment).toHaveCount(1)
   await rowComment.click()
   await input.fill('Keep the desktop layout.\nCheck the mobile layout separately.')
   await send.click()
@@ -45,10 +48,19 @@ test('Notes keeps separate comments on a checklist item and on the whole note', 
   await rowComment.click()
   await expect(note.getByRole('paragraph').filter({ hasText: 'Keep the desktop layout.' })).toBeVisible()
 
+  // The chat reads the operator's comments before its next version, as the notes tool does
+  // (a GET marks no chat's read; the read is the chat's own, through MCP): a version over
+  // comments it has not read is refused.
+  const read = await request.post(`/api/notes/${id}/read`, {
+    headers: { 'X-SP-Via': 'mcp' }, data: { agent_id: agent.agent_id, seen: detail.seen },
+  })
+  expect(read.ok(), await read.text()).toBeTruthy()
   const rewritten = await write({ id, base: 1, text: '# Comment review\n\n## Checklist\n\n- [ ] Check a different item' })
   expect(rewritten.ok(), await rewritten.text()).toBeTruthy()
   await page.reload()
   await expect(note.getByRole('checkbox', { name: 'Check a different item' })).toBeVisible()
+  // The new version's one item has the one item comment button; the old item's comment is not drawn under it.
+  await expect(note.getByRole('button', { name: /^Comment on: / })).toHaveCount(1)
   await noteComment.click()
   await expect(note.getByRole('paragraph').filter({ hasText: 'Keep the desktop layout.' })).toBeVisible()
   await expect(page.getByText('Keep this item', { exact: false })).toBeVisible()

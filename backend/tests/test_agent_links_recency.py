@@ -1,5 +1,6 @@
 """The page's polls read the terminals' chat links by recency; every other caller looks at every chat."""
 
+from types import SimpleNamespace
 import json
 import os
 from pathlib import Path
@@ -128,7 +129,7 @@ def test_the_watcher_makes_an_old_chat_looked_at_by_the_next_poll(world):
     event = type("Event", (), {"src_path": str(world.none) + ".tmp", "dest_path": str(world.none),
                                "event_type": "moved", "is_directory": False})()
 
-    DebouncedHandler._chat_meta_changed(event)
+    DebouncedHandler._chat_meta_changed(SimpleNamespace(_root=world.root), event)   # the watcher of this data folder
 
     assert _agents(world.poll())["t-new"] == "cc-none0003"
     assert world.metas_looked() == {"cc-live0001", "cc-none0003"}

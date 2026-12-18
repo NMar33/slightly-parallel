@@ -222,10 +222,11 @@ function SettingRow({
   onChange,
 }: {
   spec: SettingSpec
-  value: number | boolean | string
+  value: number | boolean | string | null
   onChange: (v: number | boolean | string) => void
 }) {
-  const isDefault = value === spec.default
+  const isUnknown = Boolean(spec.unknown) && value === null
+  const isDefault = !isUnknown && value === spec.default
   return (
     <div className="flex gap-16 items-start">
       <div className="flex-1 min-w-0">
@@ -246,6 +247,13 @@ function SettingRow({
         <p className="text-12 text-tertiary leading-relaxed mt-2 max-w-reading">
           {t(spec.description)}
         </p>
+        {isUnknown && (
+          <p role="status" className="text-12 text-status-amber mt-4">
+            {spec.unknown_reason
+              ? t('The limit is unknown ({reason}): no archive is removed.', { reason: t(spec.unknown_reason) })
+              : t('The limit is unknown: no archive is removed.')}
+          </p>
+        )}
       </div>
       <div className="shrink-0 w-[140px] flex items-center justify-end gap-8">
         {spec.type === 'choice' && spec.free ? (
@@ -299,10 +307,12 @@ function SettingRow({
           <>
             <Input
               type="number"
-              value={String(value)}
+              value={value === null ? '' : String(value)}
+              placeholder={isUnknown ? t('unknown') : undefined}
               min={spec.minimum ?? undefined}
               max={spec.maximum ?? undefined}
               onChange={(e) => {
+                if (e.currentTarget.value === '') return
                 const n = Number(e.currentTarget.value)
                 if (Number.isFinite(n)) onChange(Math.trunc(n))
               }}

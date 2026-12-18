@@ -42,6 +42,7 @@ if crumb and agent:
 
 
 live_input = os.environ.get("SP_FAKE_LIVE_INPUT") == "1"
+look = os.environ.get("SP_FAKE_CODEX_LOOK", "")
 if live_input:
     import tty
 
@@ -57,14 +58,25 @@ def draw(text: str) -> None:
         cols = 80
     rule = "\x1b[38;5;244m" + "─" * max(10, cols - 2) + "\x1b[39m\n"
     out = "\x1b[2J\x1b[Hfake agent ready\n" + "".join(f"got: {g}\n" for g in got[-5:]) + "\n"
-    if tool == "codex":
+    between_rules = tool == "codex" and look.startswith("rules")
+    if between_rules:
+        # Codex where it cannot learn the terminal's background: the composer between two rules
+        # that span the pane. "rules-space": a space where the hint should begin, the cursor
+        # still at the input start. "rules-cursor-above": the cursor on the screen's first row.
+        hint = (" " if look == "rules-space" else "") + "\x1b[2mAsk Codex to do anything\x1b[0m"
+        line = "\x1b[38;5;244m" + "─" * cols + "\x1b[39m\r\n"
+        out += line + f"\x1b[1m›\x1b[0m {text or hint}\n" + line + "  fake-model · ~/work\n"
+        out += "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts\n"
+    elif tool == "codex":
         shown = text or "\x1b[2mAsk Codex to do anything\x1b[0m"
         out += f"\x1b[1m›\x1b[0m {shown}\n \n  fake-model · ~/work\n"
         out += "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts\n"
     else:
         out += rule + f"\x1b[39m❯ {text}\n" + rule + "  ? for shortcuts\n"
     if live_input or tool == "claude-code":
-        row = (3 if tool == "codex" else 4) + min(len(got), 5)
+        row = (4 if between_rules or tool != "codex" else 3) + min(len(got), 5)
+        if look == "rules-cursor-above":
+            row = 1
         out += f"\x1b[{row};{3 + len(text)}H"
     sys.stdout.write(out)
     sys.stdout.flush()
