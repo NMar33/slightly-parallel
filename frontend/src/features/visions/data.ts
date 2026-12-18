@@ -15,7 +15,6 @@ import { keepPreviousData, useMutation, useQueries, useQuery, useQueryClient } f
 
 import { useCallback, useMemo } from 'react'
 import { getJson, postJson } from '../../lib/getJson'
-import { useKeyedMutation } from '../../lib/useKeyedMutation'
 import { useAllTasks } from '../tasks/data'
 import { useNear, type Near } from './near'
 
@@ -208,8 +207,7 @@ export function useInterpret(kind: KeptKind = 'vision') {
 export function useSetFields(kind: KeptKind) {
   const qc = useQueryClient()
   const { base, list } = KIND_BASE[kind]
-  return useKeyedMutation({
-    keyOf: ({ id }: { id: string }) => id,
+  return useMutation({
     mutationFn: ({ id, ...fields }: { id: string } & Partial<Pick<VisionRow, 'status' | 'auto' | 'severity' | 'resolved_date' | 'archived_at'>>) =>
       postJson(`${base}/${id}/update`, { ...fields, actor: 'operator' }),
     onSuccess: () => {
@@ -373,8 +371,7 @@ export function normaliseTags(text: string): string[] {
 export function useSetTags(kind: KeptKind = 'vision') {
   const qc = useQueryClient()
   const { base, list } = KIND_BASE[kind]
-  return useKeyedMutation({
-    keyOf: ({ id }: { id: string }) => id,
+  return useMutation({
     mutationFn: ({ id, tags }: { id: string; tags: string[] }) =>
       postJson(`${base}/${id}/update`, { tags: normaliseTags(tags.join(',')).join(','), actor: 'operator' }),
     onSuccess: () => qc.invalidateQueries({ queryKey: [list] }),
@@ -412,13 +409,12 @@ export function useSetWrites(kind = 'vision') {
   const key = ['sets', kind]
   const refresh = () => qc.invalidateQueries({ queryKey: key })
   return {
-    create: useKeyedMutation({
+    create: useMutation({
       mutationFn: ({ name, items }: { name: string; items?: string[] }) =>
         postJson('/api/sets', { name, kind, items: items ?? [] }) as Promise<KeptSet>,
       onSuccess: refresh,
     }),
-    update: useKeyedMutation({
-      keyOf: ({ id }: { id: string }) => id,
+    update: useMutation({
       mutationFn: ({ id, ...patch }: { id: string; name?: string; items?: string[] }) =>
         postJson(`/api/sets/${id}/update`, patch) as Promise<KeptSet>,
       onMutate: async ({ id, ...patch }) => {
@@ -432,8 +428,7 @@ export function useSetWrites(kind = 'vision') {
       onError: (_e, _v, ctx) => { if (ctx?.before) qc.setQueryData(key, ctx.before) },
       onSettled: refresh,
     }),
-    remove: useKeyedMutation({
-      keyOf: (id: string) => id,
+    remove: useMutation({
       mutationFn: (id: string) => postJson(`/api/sets/${id}/delete`, {}),
       onSuccess: refresh,
     }),

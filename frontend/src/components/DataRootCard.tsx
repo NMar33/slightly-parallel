@@ -3,9 +3,7 @@ import { useEffect, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
 
-import { ConfirmDialog } from './ConfirmDialog'
 import { Button, Input } from './primitives'
-import { notifyDataRootSwitch } from '../lib/settings'
 import { t } from '../i18n/scope/shell'
 
 type SyncedFolder = { provider: string; root: string }
@@ -36,18 +34,14 @@ function SyncNotice({ sync }: { sync: SyncedFolder }) {
 export function DataRootCard({
   current,
   bare = false,
-  confirmSwitch = false,
 }: {
   current: string
   /** Render without the card frame (embedded inside another card). */
   bare?: boolean
-  /** Ask for confirmation before switching the active data folder (Settings page). */
-  confirmSwitch?: boolean
 }) {
   const queryClient = useQueryClient()
   const [path, setPath] = useState(current)
   const [proposed, setProposed] = useState<ProposedFolder | null>(null)
-  const [confirming, setConfirming] = useState(false)
   useEffect(() => setPath(current), [current])
   const safety = useQuery({
     queryKey: ['setup', 'storage-safety', current],
@@ -56,19 +50,8 @@ export function DataRootCard({
   })
 
   const change = useMutation({
-    mutationFn: async ({ path, allowSync }: { path: string; allowSync?: boolean }) => {
-      // Pause queued settings writes while switching roots; commit drops them on
-      // success, while cancel preserves undo/queue state if the server refuses.
-      notifyDataRootSwitch(queryClient, 'begin')
-      try {
-        const res = await postJson<{ data_root: string }>('/api/setup/data-root', { path, allow_sync: allowSync })
-        notifyDataRootSwitch(queryClient, 'commit')
-        return res
-      } catch (err) {
-        notifyDataRootSwitch(queryClient, 'cancel')
-        throw err
-      }
-    },
+    mutationFn: ({ path, allowSync }: { path: string; allowSync?: boolean }) =>
+      postJson<{ data_root: string }>('/api/setup/data-root', { path, allow_sync: allowSync }),
     onSuccess: (data) => {
       setProposed(null)
       toast.success(t('Data folder changed to {path}', { path: data.data_root }))
@@ -119,34 +102,11 @@ export function DataRootCard({
         <Button
           variant="secondary"
           disabled={!changed || change.isPending}
-          onClick={() => {
-            if (confirmSwitch) {
-              setConfirming(true)
-            } else {
-              change.mutate({ path: path.trim() })
-            }
-          }}
+          onClick={() => change.mutate({ path: path.trim() })}
         >
           {change.isPending ? t('Switching…') : t('Change')}
         </Button>
       </div>
-      {confirming && (
-        <ConfirmDialog
-          danger
-          title={t('Switch data folder?')}
-          body={t('Switch data folder from {from} to {to}? Data in the old folder is not moved and connected projects may show as stale.', {
-            from: current || t('none'),
-            to: path.trim(),
-          })}
-          confirmLabel={t('Switch data folder')}
-          pending={change.isPending}
-          onClose={() => setConfirming(false)}
-          onConfirm={() => {
-            setConfirming(false)
-            change.mutate({ path: path.trim() })
-          }}
-        />
-      )}
       {pendingNotice && (
         <div className="flex flex-col gap-8">
           <SyncNotice sync={pendingNotice.sync} />

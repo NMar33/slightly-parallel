@@ -2156,3 +2156,156 @@ def test_symlinked_sp_log_file_reports_handler_archive_folder_not_file_target(tm
         logbook._FILE_HANDLER = prev_handler
         logbook.LOG_FILE = prev_file
         logbook.LOG_ROOT_SOURCE = prev_src
+
+
+def _write_sized_gzip(path: Path, target_bytes: int, seed: int) -> Path:
+    """Create a valid ``.gz`` file whose compressed size on disk is close to ``target_bytes``."""
+    import gzip
+    import hashlib
+
+    raw = bytearray()
+    block = 0
+    while len(raw) < target_bytes:
+        raw.extend(hashlib.sha256(f"{seed}-{block}".encode()).digest())
+        block += 1
+    path.write_bytes(gzip.compress(bytes(raw[:target_bytes]), compresslevel=1, mtime=0))
+    return path
+
+
+def test_same_timestamp_archives_keep_numeric_sequence_order_for_readers(tmp_path: Path, monkeypatch):
+    """Archives cut within the same UTC timestamp must be read in numeric
+    sequence order (``-9`` before ``-10``, ``-99`` before ``-100``), not
+    lexicographically — for plain, compressed, hyphenated stems, and live cuts."""
+    import gzip
+    from datetime import datetime, timezone
+
+    from backend.hookshared import server_log_archive_key, server_log_files, server_log_lines
+
+    stamp = "20261218T100000.123456Z"
+    seqs = [1, 2, 9, 10, 11, 99, 100]
+
+    # 0. Key helper handles hyphenated stems, suffixless logs, numeric pid/seq, and rejects non-archives.
+    assert server_log_archive_key(Path("sp.log"), f"sp-{stamp}-9-10.log") == (stamp, 9, 10)
+    assert server_log_archive_key(Path("sp.log"), f"sp-{stamp}-10-2.log.gz") == (stamp, 10, 2)
+    assert server_log_archive_key(Path("sp.log"), f"sp-{stamp}-9-10.log") < server_log_archive_key(
+        Path("sp.log"), f"sp-{stamp}-10-2.log.gz"
+    )
+    assert server_log_archive_key(Path("splog"), f"splog-{stamp}-42-100") == (stamp, 42, 100)
+    assert server_log_archive_key(Path("sp.log"), "sp-other.log") is None
+    assert server_log_archive_key(Path("sp.log"), "sp.log") is None
+
+    # 1. Mixed plain + compressed archives sharing one timestamp and pid.
+    path = tmp_path / "mixed" / "my-sp.log"
+    path.parent.mkdir()
+    for seq in seqs:
+        compressed = seq % 2 == 0
+        name = f"my-sp-{stamp}-42-{seq}.log" + (".gz" if compressed else "")
+        body = f"seq {seq}\n".encode()
+        (path.parent / name).write_bytes(gzip.compress(body, mtime=0) if compressed else body)
+    path.write_text("live\n", encoding="utf-8")
+
+    files = server_log_files(path)
+    assert logbook.log_files(path) == files
+    assert [f.name for f in files[:-1]] == [
+        f"my-sp-{stamp}-42-{seq}.log" + (".gz" if seq % 2 == 0 else "") for seq in seqs
+    ]
+    assert [line for f in files for line in server_log_lines(f)] == [f"seq {seq}" for seq in seqs] + ["live"]
+
+    # 2. Deterministic frozen-clock reproduction of rapid cuts crossing 9 -> 10 on any OS.
+    live = tmp_path / "frozen" / "sp.log"
+    live.parent.mkdir()
+    frozen_dt = datetime(2026, 12, 18, 10, 0, 0, 123456, tzinfo=timezone.utc)
+
+    class _FrozenDateTime:
+        @staticmethod
+        def now(tz=None):
+            return frozen_dt if tz is not None else frozen_dt.replace(tzinfo=None)
+
+        @staticmethod
+        def strptime(value: str, fmt: str):
+            return datetime.strptime(value, fmt)
+
+    monkeypatch.setattr(logbook, "datetime", _FrozenDateTime)
+    monkeypatch.setattr(logbook, "_archive_seq", 0)
+    mine, other = _two_on_one_file(live)
+    busy, said = [False], [1]
+
+    def neighbour_writes(name: str) -> None:
+        if name == "opened" and not busy[0]:
+            busy[0] = True
+            try:
+                _say(other, f"n {said[0]} ")
+                said[0] += 1
+            finally:
+                busy[0] = False
+
+    try:
+        _say(other, "n 0 ")
+        monkeypatch.setattr(logbook, "_stage", neighbour_writes)
+        for number in range(3):
+            _say(mine, f"m {number} ")
+        monkeypatch.setattr(logbook, "_stage", lambda name: None)
+        assert logbook.keep_archives(live)["waiting"] == 1
+        _say(mine, "m 3 ")
+        assert _lines_of(live, [0]) == {"m": [0, 1, 2, 3], "n": list(range(said[0]))}
+        logbook.keep_archives(live)
+        assert _lines_of(live, [0]) == {"m": [0, 1, 2, 3], "n": list(range(said[0]))}
+    finally:
+        mine.close()
+        other.close()
+
+
+def test_prune_with_same_timestamp_orders_by_sequence_not_size_and_keeps_newest(tmp_path: Path):
+    """When compressed archives share the same UTC timestamp, pruning removes
+    strictly oldest-first by ``(stamp, pid, seq)`` — never by file size and
+    never lexicographically — and the newest archive always stays."""
+    stamp = "20261218T100000.123456Z"
+
+    # Case A: different compressed sizes at the same timestamp; newer seq=10 is smaller
+    # than older seq=8 and seq=9 and sorts earlier lexicographically ("-10" < "-9").
+    dir_a = tmp_path / "size_order"
+    dir_a.mkdir()
+    live_a = dir_a / "sp.log"
+    live_a.write_text("live\n", encoding="utf-8")
+    a8 = _write_sized_gzip(dir_a / f"sp-{stamp}-7-8.log.gz", 500_000, seed=8)
+    a9 = _write_sized_gzip(dir_a / f"sp-{stamp}-7-9.log.gz", 600_000, seed=9)
+    a10 = _write_sized_gzip(dir_a / f"sp-{stamp}-7-10.log.gz", 300_000, seed=10)
+    assert a10.stat().st_size < a8.stat().st_size < a9.stat().st_size
+    assert a8.stat().st_size + a9.stat().st_size + a10.stat().st_size > 1024 * 1024
+    assert a9.stat().st_size + a10.stat().st_size <= 1024 * 1024
+
+    done_a = logbook.keep_archives(live_a, max_mb=1)
+    assert done_a["pruned"] == 1
+    assert not a8.exists(), "oldest archive (seq=8) must be pruned first"
+    assert a9.exists() and a10.exists(), "newer archives (seq=9, seq=10) must remain"
+
+    # Case B: newest archive always stays even when cap is smaller than one archive,
+    # newer seq=10 is smaller than older seq=9, and both share the exact same timestamp.
+    dir_b = tmp_path / "newest_stays_smaller"
+    dir_b.mkdir()
+    live_b = dir_b / "sp.log"
+    live_b.write_text("live\n", encoding="utf-8")
+    b9 = _write_sized_gzip(dir_b / f"sp-{stamp}-7-9.log.gz", 1_300_000, seed=19)
+    b10 = _write_sized_gzip(dir_b / f"sp-{stamp}-7-10.log.gz", 1_200_000, seed=20)
+    assert b10.stat().st_size < b9.stat().st_size
+    assert b10.stat().st_size > 1024 * 1024
+
+    done_b = logbook.keep_archives(live_b, max_mb=1)
+    assert done_b["pruned"] == 1
+    assert not b9.exists(), "older archive (seq=9) must be pruned"
+    assert b10.exists(), "newest archive (seq=10) must always stay"
+
+    # Case C: equal compressed sizes at the same timestamp across digit boundary 9 -> 10.
+    dir_c = tmp_path / "newest_stays_equal"
+    dir_c.mkdir()
+    live_c = dir_c / "sp.log"
+    live_c.write_text("live\n", encoding="utf-8")
+    c9 = _write_sized_gzip(dir_c / f"sp-{stamp}-7-9.log.gz", 1_200_000, seed=30)
+    c10 = dir_c / f"sp-{stamp}-7-10.log.gz"
+    c10.write_bytes(c9.read_bytes())
+    assert c9.stat().st_size == c10.stat().st_size > 1024 * 1024
+
+    done_c = logbook.keep_archives(live_c, max_mb=1)
+    assert done_c["pruned"] == 1
+    assert not c9.exists(), "older archive (seq=9) must be pruned before seq=10"
+    assert c10.exists(), "newest archive (seq=10) must always stay"

@@ -1,6 +1,5 @@
 import { useMemo, useState } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useKeyedMutation } from '../../../lib/useKeyedMutation'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ChevronRight, ListPlus } from 'lucide-react'
 
 import { Markdown } from '../../../components/Markdown'
@@ -85,8 +84,7 @@ function ProjectTasks({ project, agent, onAppend }: InspectorTasksProps) {
     queryFn: ({ signal }) => fetchTaskDetail(open, signal),
     enabled: !!selected,
   })
-  const move = useKeyedMutation({
-    keyOf: ({ id }: { id: string }) => id,
+  const move = useMutation({
     mutationFn: ({ id, patch }: { id: string; patch: TaskPatch }) =>
       postJson(`${endpoint(id)}/update`, { ...patch, actor: OPERATOR_ACTOR }),
     onSuccess: async (_, { id, patch }) => {
@@ -101,13 +99,8 @@ function ProjectTasks({ project, agent, onAppend }: InspectorTasksProps) {
     },
     onError: fail,
   })
-  const append = useKeyedMutation({
-    keyOf: ({ id }: { id: string }) => id,
-    mutationFn: async ({ text }: { id: string; text: string }) => {
-      const ok = await onAppend(text)
-      if (ok === false) throw new Error('append failed')
-      return true
-    },
+  const append = useMutation({
+    mutationFn: async ({ text }: { id: string; text: string }) => onAppend(text),
   })
   const laneNames = ['', ...orderLanes(
     [...new Set([...tasks.map(taskLaneName), ...readStrings(`sp-lanes:${project}`)].filter(Boolean))],
@@ -183,7 +176,7 @@ function ProjectTasks({ project, agent, onAppend }: InspectorTasksProps) {
                         <div className="grid grid-cols-2 gap-6">
                           <label className="min-w-0 text-12 aq-ink2">
                             {t('Column')}
-                            <select aria-label={t('Column')} className={selectClass} value={currentStatus} disabled={move.isPendingFor(task.id)}
+                            <select aria-label={t('Column')} className={selectClass} value={currentStatus} disabled={move.isPending}
                               onChange={(event) => {
                                 const next = event.target.value
                                 if (next !== currentStatus) move.mutate({ id: task.id, patch: { status: next } })
@@ -195,7 +188,7 @@ function ProjectTasks({ project, agent, onAppend }: InspectorTasksProps) {
                           </label>
                           <label className="min-w-0 text-12 aq-ink2">
                             {t('Lane')}
-                            <select aria-label={t('Lane')} className={selectClass} value={currentLane} disabled={move.isPendingFor(task.id)}
+                            <select aria-label={t('Lane')} className={selectClass} value={currentLane} disabled={move.isPending}
                               onChange={(event) => {
                                 const next = event.target.value
                                 if (next !== currentLane) move.mutate({ id: task.id, patch: laneUpdate({ project, name: next }) })
@@ -206,12 +199,12 @@ function ProjectTasks({ project, agent, onAppend }: InspectorTasksProps) {
                             </select>
                           </label>
                         </div>
-                        <button type="button" className="aq-btn line" disabled={append.isPendingFor(task.id)} onClick={() => {
+                        <button type="button" className="aq-btn line" disabled={append.isPending} onClick={() => {
                           append.mutate({ id: task.id, text: taskText({
                             ...current, description: detail.description, turn_last: detail.turns?.at(-1),
                           }, evidenceAsk) })
                         }}><ListPlus size={13} />{t('Add to draft')}</button>
-                        {Boolean(append.errorFor(task.id)) &&
+                        {append.variables?.id === task.id && (append.isError || append.data === false) &&
                           <p role="alert" className="m-0 text-12 aq-ink3">{t('Could not add to draft.')}</p>}
                       </>
                     )}

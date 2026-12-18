@@ -1,5 +1,4 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useKeyedMutation } from '../../../lib/useKeyedMutation'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { getJson, postJson } from '../../../lib/getJson'
 
@@ -191,23 +190,20 @@ export function useEntryWrites(id: string) {
   const done = () => { void qc.invalidateQueries({ queryKey: KEY }) }
   const opts = { onSuccess: done }
   return {
-    addStop: useKeyedMutation({ mutationFn: (text: string) => postJson(at(id, 'stops'), { text }), ...opts }),
-    removeStop: useKeyedMutation({ keyOf: (stopId: string) => stopId, mutationFn: (stopId: string) => postJson(at(id, `stops/${encodeURIComponent(stopId)}/remove`), {}), ...opts }),
-    setState: useKeyedMutation({ mutationFn: (state: TopicState) => postJson(at(id, 'state'), { state }), ...opts }),
-    setName: useKeyedMutation({ mutationFn: (name: string) => postJson(at(id, 'name'), { name }), ...opts }),
-    putWay: useKeyedMutation({
-      keyOf: (v: { id?: string }) => v.id ?? '__new__',
+    addStop: useMutation({ mutationFn: (text: string) => postJson(at(id, 'stops'), { text }), ...opts }),
+    removeStop: useMutation({ mutationFn: (stopId: string) => postJson(at(id, `stops/${encodeURIComponent(stopId)}/remove`), {}), ...opts }),
+    setState: useMutation({ mutationFn: (state: TopicState) => postJson(at(id, 'state'), { state }), ...opts }),
+    setName: useMutation({ mutationFn: (name: string) => postJson(at(id, 'name'), { name }), ...opts }),
+    putWay: useMutation({
       mutationFn: (v: { way: Partial<Way>; id?: string }) => postJson(at(id, 'ways'), v.id ? { id: v.id, way: v.way } : { way: v.way }),
       ...opts,
     }),
-    removeWay: useKeyedMutation({ keyOf: (wayId: string) => wayId, mutationFn: (wayId: string) => postJson(at(id, `ways/${encodeURIComponent(wayId)}/remove`), {}), ...opts }),
-    addShot: useKeyedMutation({
-      keyOf: (v: { way_id: string }) => v.way_id,
+    removeWay: useMutation({ mutationFn: (wayId: string) => postJson(at(id, `ways/${encodeURIComponent(wayId)}/remove`), {}), ...opts }),
+    addShot: useMutation({
       mutationFn: (v: { way_id: string; data_base64: string; caption: string; replaces?: string }) => postJson(at(id, 'shots'), v),
       ...opts,
     }),
-    setTaskTopic: useKeyedMutation({
-      keyOf: (v: { task: string }) => v.task,
+    setTaskTopic: useMutation({
       mutationFn: (v: { task: string; topic: string }) =>
         postJson(`/api/tasks/${encodeURIComponent(v.task)}/topic`, { entrypoint_id: v.topic }),
       onSuccess: () => { done(); void qc.invalidateQueries({ queryKey: ['tasks'] }) },

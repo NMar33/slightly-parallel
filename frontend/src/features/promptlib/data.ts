@@ -7,8 +7,7 @@
  * and the one thing this feature sells is that its counts are trustworthy.
  */
 
-import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useKeyedMutation } from '../../lib/useKeyedMutation'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { fail, getJson, postJson } from '../../lib/getJson'
 import { t, tn } from '../../i18n/scope/system'
 
@@ -202,14 +201,12 @@ export function useLibraryWrites(id?: string) {
     void qc.invalidateQueries({ queryKey: ['prompt-library'] })
   }
   return {
-    rewrite: useKeyedMutation({
-      keyOf: (v: { id?: string }) => v.id ?? id ?? '__current__',
+    rewrite: useMutation({
       mutationFn: (v: { id?: string; text: string; note: string }) =>
         postJson(`${BASE}/${v.id ?? id}/version`, { text: v.text, note: v.note }),
       onSuccess: after,
     }),
-    update: useKeyedMutation({
-      keyOf: (v: { id?: string }) => v.id ?? id ?? '__current__',
+    update: useMutation({
       mutationFn: (v: { id?: string } & Record<string, unknown>) => {
         const { id: target, ...fields } = v
         return postJson(`${BASE}/${target ?? id}/update`, fields)
@@ -217,22 +214,20 @@ export function useLibraryWrites(id?: string) {
       onSuccess: after,
       onError: fail,
     }),
-    write: useKeyedMutation({
+    write: useMutation({
       mutationFn: (v: { title: string; text: string; tags?: string }) =>
         postJson(BASE, v),
       onSuccess: after,
       onError: fail,
     }),
-    keep: useKeyedMutation({
-      keyOf: (cluster: string) => cluster,
+    keep: useMutation({
       // The prompt it filed, as the detail reads it.
       mutationFn: (cluster: string) =>
         postJson<Detail>(`${BASE}/candidates/${cluster}/keep`, {}),
       onSuccess: after,
       onError: fail,
     }),
-    rateVersion: useKeyedMutation({
-      keyOf: (v: { id?: string; n: number }) => `${v.id ?? id ?? '__current__'}:${v.n}`,
+    rateVersion: useMutation({
       mutationFn: (v: { id?: string; n: number } & Partial<Record<keyof Rating, unknown>>) => {
         const { id: target, n, ...fields } = v
         return postJson(`${BASE}/${target ?? id}/versions/${n}/rating`, fields)

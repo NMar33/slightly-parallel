@@ -59,7 +59,12 @@ def terminal_log_set_mode(request: Request, body: dict = Body(...)) -> dict[str,
         raise HTTPException(status_code=422, detail=f"mode is one of {', '.join(termlog.MODES)}")
     if hours is not None and (isinstance(hours, bool) or not isinstance(hours, (int, float)) or not 0 < hours <= 24):
         raise HTTPException(status_code=422, detail="hours is a number from 0 to 24")
-    return termlog.set_mode(_root(request), new, hours)
+    try:
+        return termlog.set_mode(_root(request), new, hours)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    except (OSError, TimeoutError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
 
 
 @router.get("/api/terminal/log/summary")

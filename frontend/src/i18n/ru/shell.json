@@ -1306,8 +1306,5 @@
   "Every task waiting for your decision across all projects, in the same view Aqua opens under Handovers. Tasks are grouped into To launch and To accept, with Critical items at the top, pre-checked May need attention batches below, and a folded Internal strip at the bottom. Click a row to open its original text, screenshots, report, questions and leftover checkboxes in place, with touched files tucked under a fold.": "Все задачи, ожидающие вашего решения по всем проектам, в том же виде, который Aqua открывает в «Сдачах». Задачи сгруппированы в To launch и To accept: наверху Critical, ниже предвыбранные пакеты May need attention, внизу свёрнутая строка Internal. Нажатие на строку раскрывает на месте исходный текст задачи, скриншоты, отчёт, поля ответов на вопросы и галочки по остаткам, а затронутые файлы и коммиты убраны под свёрнутый кат.",
   "Leave focus mode (Esc)": "Выйти из фокус-режима (Esc)",
   "Focus mode": "Фокус-режим",
-  "Focus mode: {field} over the whole window": "Фокус-режим: {field} на всё окно",
-  "Switch data folder?": "Переключить папку данных?",
-  "Switch data folder from {from} to {to}? Data in the old folder is not moved and connected projects may show as stale.": "Переключить папку данных с {from} на {to}? Данные из старой папки не переносятся, а подключённые проекты могут показаться устаревшими.",
-  "Switch data folder": "Переключить папку данных"
+  "Focus mode: {field} over the whole window": "Фокус-режим: {field} на всё окно"
 }

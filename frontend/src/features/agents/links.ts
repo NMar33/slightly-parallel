@@ -8,7 +8,6 @@
  */
 
 import { getJson, postJson, refused } from '../../lib/getJson'
-import { useKeyedMutation } from '../../lib/useKeyedMutation'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import type { AgentBrief } from './profile'
@@ -96,19 +95,17 @@ export function useLinkMutations(project: string | undefined) {
     void qc.invalidateQueries({ queryKey: ['agents', 'profiles', project ?? ''] })
     void qc.invalidateQueries({ queryKey: ['agents', 'profile'] })
   }
-  const create = useKeyedMutation({
+  const create = useMutation({
     mutationFn: (draft: LinkDraft) =>
       postJson('/api/agents/links', { ...draft, actor: 'operator' }) as Promise<{ link: AgentLink; created: boolean }>,
     onSuccess: done,
   })
-  const update = useKeyedMutation({
-    keyOf: ({ id }: { id: string }) => id,
+  const update = useMutation({
     mutationFn: ({ id, patch }: { id: string; patch: Partial<Pick<AgentLink, 'kind' | 'style' | 'note' | 'from_at' | 'to_at'>> }) =>
       postJson(`/api/agents/links/${encodeURIComponent(id)}/update`, patch) as Promise<{ link: AgentLink }>,
     onSuccess: done,
   })
-  const remove = useKeyedMutation({
-    keyOf: (id: string) => id,
+  const remove = useMutation({
     mutationFn: (id: string) =>
       postJson(`/api/agents/links/${encodeURIComponent(id)}/delete`, {}) as Promise<{ deleted: string }>,
     onSuccess: done,

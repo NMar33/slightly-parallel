@@ -39,7 +39,7 @@ test('git backup: off for all as shipped; a project gets its own answer and give
       }),
     }
   }
-  // The list follows the general switch as the server has it after saving.
+  // The list follows the general switch as the server has it after a Save.
   page.context().on('request', (request) => {
     if (request.method() !== 'POST' || new URL(request.url()).pathname !== '/api/settings') return
     const values = (request.postDataJSON() as { values: Record<string, unknown> }).values
@@ -137,15 +137,8 @@ test('git backup: off for all as shipped; a project gets its own answer and give
 
 async function general_switch_and_save(page: import('@playwright/test').Page, on: boolean): Promise<void> {
   const general = page.getByRole('checkbox', { name: 'Git backup', exact: true })
+  await general.setChecked(on)
   const saved = page.waitForResponse((r) => new URL(r.url()).pathname === '/api/settings' && r.request().method() === 'POST')
-  if (on) {
-    await general.setChecked(true)
-  } else {
-    // Turning Git backup off is a dangerous change and waits for confirmation before saving.
-    await general.click()
-    await page.getByRole('dialog', { name: 'Confirm setting change' }).getByRole('button', { name: 'Apply change', exact: true }).click()
-  }
+  await page.getByRole('button', { name: /^Save/ }).click()
   expect((await saved).ok()).toBe(true)
-  if (on) await expect(general).toBeChecked()
-  else await expect(general).not.toBeChecked()
 }

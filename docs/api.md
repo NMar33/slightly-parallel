@@ -253,20 +253,32 @@ together, every refusal in one answer.
   Both of these are presentation only; the ids never change.
 - `GET /api/chat/{agent_id}?range=a-b` — a raw `chat.md` line slice.
 - `GET /api/chats/{agent_id}/memory?project=&depth=&topic=&fragment=&expand=&include_markup=` —
-  the chat's memory views (`log`, `quotes`, `highlights`), turn coverage, and
-  selectively `expanded` full items (`38/u`, `38/a`, `38/m:msg_…`,
-  `fr_01/work`, `fr_01`), plus `markup_by_turn` when `include_markup=1`. Pure
-  read: writes nothing to disk.
+  the chat's memory views (`log`, `quotes`, `highlights`), 3-level `state`
+  (`enabled`, `source`, `chat_mode`, `project_mode`, `global_enabled`, `project`),
+  turn coverage, and selectively `expanded` full items (`38/u`, `38/a`,
+  `38/m:msg_…`, `fr_01/work`, `fr_01`), plus `markup_by_turn` when
+  `include_markup=1`. Pure read: writes nothing to disk.
 - `POST /api/chats/{agent_id}/memory/mark` — agent batch session write (MCP
   `chat_mark {mark?, skipped_turns?, link_fragments?, project?, request_id?}`):
   groups turns into topics (`tp_…`) and fragments (`fr_…`) with factual `log`,
   `importance` (`0..4`), `tasks` (`tk_…`), validated project `cores` (`cr_…`),
   and optional technical `work` (`{desc, where?, findings?}`), records
   `skipped_turns`, or attaches `tasks` and `cores` to existing fragments via
-  `link_fragments`.
+  `link_fragments`. Refused with `409` when chat memory is disabled for this chat.
+- `POST /api/chats/{agent_id}/memory/mode` — the operator's only. Body:
+  `enabled` (`true`, `false`, or `null` to follow the project again) and
+  optional `project`. Updates `settings.json["chats"][agent_id]["memory"]` and
+  answers the resolved `state`.
 - `PATCH /api/chats/{agent_id}/memory/fragments/{fragment_id}?project=` — the
   operator's only. Body: any of `turns`, `importance`, `tasks`, `cores`.
   Updates the fragment (and keeps its topic's `tasks`/`cores` union in sync).
+- `GET /api/projects/memory` — every known project's chat memory choice (`own`,
+  `mode`, `enabled`, `source`) alongside `global_enabled`. Pure read.
+- `GET /api/projects/{project}/memory` — one project's chat memory choice and
+  resolved `enabled` / `source`. Pure read.
+- `POST /api/projects/{project}/memory` — the operator's only. Body: `enabled`
+  (`true`, `false`, or `null` to follow the general setting again). Updates
+  `settings.json["projects"][project]["memory"]`.
 - `GET /api/sessions?project=` — the chats, newest first. Helper chats are
   left out unless `agent_id` names one or `helpers=1`. Each row carries `chat_end_line`, the chat's last line in chat.md, which grows with every captured line (a page's cue to fetch that chat's turns again). Read from the
   captured turns; agents never write these. The pages call them chats; the

@@ -1363,3 +1363,434 @@ def test_receipt_unlink_error_and_multichunk_partial_commit_never_duplicate_serv
         if r.get("src") == "server"
     ]
     assert len(full_same) == 2
+
+
+def test_receipt_unlink_error_then_second_process_accept_does_not_duplicate_server_slices(
+    tmp_path, monkeypatch
+) -> None:
+    """When process A writes a chunk, fails to unlink its receipt, and process B settles that
+    receipt before A retries, A must verify its chunk digest against disk under the shared lock
+    and never duplicate server rows or events."""
+    t = 1_765_000_000.0
+    batch_a = {
+        "page": "w-a",
+        "rows": [{"page": "w-a", "t": int(t // 60 * 60)}],
+        "events": [[1, "key", "t-a", 1, None]],
+    }
+    batch_b = {
+        "page": "w-b",
+        "rows": [{"page": "w-b", "t": int(t // 60 * 60)}],
+        "events": [[2, "wheel", "t-b", 4, None]],
+    }
+    cwd = Path(__file__).resolve().parents[1]
+    real_unlink = Path.unlink
+    proc_b_script = (
+        "import json, sys; from pathlib import Path; from backend import termlog; "
+        "root, raw_batch, now_s, sid = sys.argv[1:]; "
+        "termlog.REC.mode = 'full'; "
+        "termlog.REC.write(sid, 1.0, 20); "
+        "res = termlog.accept(Path(root), json.loads(raw_batch), float(now_s)); "
+        "assert 'error' not in res, res"
+    )
+
+    for target_prefix in (".light-", ".full-"):
+        root = tmp_path / f"two-proc-unlink-{target_prefix.strip('.-')}"
+        rec = termlog.Recorder()
+        monkeypatch.setattr(termlog, "REC", rec)
+        termlog.set_mode(root, "full", now=t)
+        rec.write("srv-a", 1.0, 10)
+
+        def fail_receipt_unlink(self: Path, *args, _prefix=target_prefix, **kwargs) -> None:
+            if self.name.startswith(_prefix) and self.name.endswith(".append.tmp"):
+                raise PermissionError(f"blocked unlink on {self.name}")
+            real_unlink(self, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", fail_receipt_unlink)
+            with pytest.raises(PermissionError, match="blocked unlink"):
+                termlog.accept(root, batch_a, t)
+
+        assert list(termlog.log_dir(root).glob(f"{target_prefix}*.append.tmp"))
+
+        # Process B settles the receipt and appends its own rows/events so file size > end.
+        run_b = subprocess.run(
+            [sys.executable, "-c", proc_b_script, str(root), json.dumps(batch_b), str(t + 0.5), "srv-b"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert run_b.returncode == 0, run_b.stderr
+        assert not list(termlog.log_dir(root).glob(file_safety.APPEND_RECEIPT_GLOB))
+
+        res_retry = termlog.accept(root, batch_a, t + 1.0)
+        assert "error" not in res_retry
+
+        d = termlog.log_dir(root)
+        light_rows = [r for p in sorted(d.glob("light-*.jsonl")) for r in termlog._read_rows(p)]
+        full_rows = [r for p in sorted(d.glob("full-*.jsonl")) for r in termlog._read_rows(p)]
+
+        assert len([r for r in light_rows if r.get("src") == "page" and r.get("page") == "w-a"]) == 1
+        assert len([r for r in light_rows if r.get("src") == "page" and r.get("page") == "w-b"]) == 1
+        light_server = [r for r in light_rows if r.get("src") == "server"]
+        assert len(light_server) == 2
+        assert sorted(list((r.get("terms") or {}).keys()) for r in light_server) == [["srv-a"], ["srv-b"]]
+
+        assert len([r for r in full_rows if r.get("page") == "w-a"]) == 1
+        assert len([r for r in full_rows if r.get("page") == "w-b"]) == 1
+        full_server_sids = [r["e"][2] for r in full_rows if r.get("src") == "server"]
+        assert sorted(full_server_sids) == ["srv-a", "srv-b"]
+
+    # Multi-chunk full batch: chunk 1 unlink fails, process B settles chunk 1 receipt and appends,
+    # then process A retries and writes only the remaining server events once.
+    root_m = tmp_path / "two-proc-multichunk-full"
+    rec_m = termlog.Recorder()
+    monkeypatch.setattr(termlog, "REC", rec_m)
+    termlog.set_mode(root_m, "full", now=t)
+    big_page_events = [[i, "paste", "sid-m", 42, "p" * 45] for i in range(18_000)]
+    big_batch = {
+        "page": "w-multi",
+        "rows": [{"page": "w-multi", "t": int(t // 60 * 60)}],
+        "events": big_page_events,
+    }
+    for idx in range(5_000):
+        rec_m.write(f"srv-{idx}", 1.0, 10)
+
+    unlinks = 0
+
+    def fail_first_full_unlink(self: Path, *args, **kwargs) -> None:
+        nonlocal unlinks
+        if self.name.startswith(".full-") and self.name.endswith(".append.tmp"):
+            unlinks += 1
+            if unlinks == 1:
+                raise PermissionError("chunk 1 unlink denied")
+        real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_first_full_unlink)
+        with pytest.raises(PermissionError, match="chunk 1 unlink denied"):
+            termlog.accept(root_m, big_batch, t)
+    assert unlinks == 1
+
+    run_b_multi = subprocess.run(
+        [sys.executable, "-c", proc_b_script, str(root_m), json.dumps(batch_b), str(t + 0.5), "srv-b"],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run_b_multi.returncode == 0, run_b_multi.stderr
+    assert not list(termlog.log_dir(root_m).glob(file_safety.APPEND_RECEIPT_GLOB))
+
+    res_m = termlog.accept(root_m, big_batch, t + 1.0)
+    assert "error" not in res_m
+    dm = termlog.log_dir(root_m)
+    full_m = [r for p in sorted(dm.glob("full-*.jsonl")) for r in termlog._read_rows(p)]
+    assert len([r for r in full_m if r.get("page") == "w-multi"]) == 18_000
+    assert len([r for r in full_m if r.get("page") == "w-b"]) == 1
+    srv_sids = [r["e"][2] for r in full_m if r.get("src") == "server"]
+    assert srv_sids.count("srv-b") == 1
+    assert [s for s in srv_sids if s != "srv-b"] == [f"srv-{idx}" for idx in range(5_000)]
+
+
+def test_same_length_chunk_written_by_second_process_after_rollback_never_drops_server_slice(
+    tmp_path, monkeypatch
+) -> None:
+    """If process A's write is cut short and process B rolls it back and writes its own chunk of
+    the exact same byte range [start, end) with a different SHA-256 (whether B's receipt is gone
+    or still present), process A must not drop its staged server slice."""
+    t = 1_765_000_000.0
+    real_append_bytes = termlog._append_bytes
+
+    for keep_b_receipt in (False, True):
+        root = tmp_path / f"same-len-collision-receipt-{keep_b_receipt}"
+        rec_a = termlog.Recorder()
+        monkeypatch.setattr(termlog, "REC", rec_a)
+        termlog.set_mode(root, "light", now=t)
+        rec_a.write("sid-aaaa", 1.0, 10)
+
+        def short_light_write(path: Path, text: str, *, lock_held: bool = True) -> None:
+            if path.name.startswith("light-"):
+                with open(path, "ab") as fh:
+                    fh.write(text.encode("utf-8")[:12])
+                    fh.flush()
+                return
+            real_append_bytes(path, text, lock_held=lock_held)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(termlog, "_append_bytes", short_light_write)
+            with pytest.raises(OSError, match="short terminal log append"):
+                termlog.accept(root, {"page": "w-a", "rows": [], "events": []}, t)
+
+        light_path = termlog._light_path(root, termlog._day(t))
+        receipt_a = file_safety.append_receipt_path(light_path)
+        info_a = json.loads(receipt_a.read_text(encoding="utf-8"))
+        start_a, end_a = info_a["start"], info_a["end"]
+
+        # Process B rolls back A's partial chunk and writes its own same-length server row.
+        settled_by_b = file_safety.settle_append_receipt(
+            light_path, max_rollback_bytes=termlog.MAX_BATCH_BYTES, strict=True, force_fsync=True
+        )
+        assert settled_by_b.status == "rolled_back"
+        assert light_path.stat().st_size == start_a
+
+        rec_b = termlog.Recorder()
+        rec_b.mode = "light"
+        rec_b.write("sid-bbbb", 1.0, 10)
+        b_row = rec_b.stage_rows(t)[0][1]
+        b_row["t"] = int(t // 60 * 60)
+        b_bytes = (json.dumps(b_row, separators=(",", ":")) + "\n").encode("utf-8")
+        assert len(b_bytes) == end_a - start_a
+        if keep_b_receipt:
+            file_safety.write_append_receipt(light_path, start_a, b_bytes)
+        with open(light_path, "ab") as fh:
+            fh.write(b_bytes)
+            fh.flush()
+        assert light_path.stat().st_size == end_a
+
+        # Process A retries: digest at [start_a, end_a) is B's, not A's -> A must keep & write sid-aaaa.
+        res = termlog.accept(root, {"page": "w-a", "rows": [], "events": []}, t + 1.0)
+        assert "error" not in res
+        rows = termlog._read_rows(light_path)
+        sids = [next(iter((r.get("terms") or {}).keys())) for r in rows if r.get("src") == "server"]
+        assert sids == ["sid-bbbb", "sid-aaaa"]
+
+
+def test_pending_chunk_reconciles_before_prune_across_persistent_refusal_drain_and_read_oserror(
+    tmp_path, monkeypatch
+) -> None:
+    """Cover the remaining pending-chunk invariants:
+    1) reconciliation runs before housekeep/_prune so an aged file's committed chunk is not duplicated;
+    2) a persistently refused receipt on day 1 does not duplicate day 1's committed row into day 2;
+    3) drain_events() in light mode does not wipe pending light chunks;
+    4) an OSError reading disk during reconciliation propagates without duplicating or dropping."""
+    import builtins
+
+    t = 1_765_000_000.0
+    real_unlink = Path.unlink
+    real_open = builtins.open
+
+    # 1. Reconcile before housekeep/_prune.
+    root_prune = tmp_path / "reconcile-before-prune"
+    rec_prune = termlog.Recorder()
+    monkeypatch.setattr(termlog, "REC", rec_prune)
+    termlog.set_mode(root_prune, "light", now=t)
+    rec_prune.write("srv-aged", 1.0, 10)
+
+    def fail_light_unlink(self: Path, *args, **kwargs) -> None:
+        if self.name.startswith(".light-") and self.name.endswith(".append.tmp"):
+            raise PermissionError("blocked light unlink")
+        real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_light_unlink)
+        with pytest.raises(PermissionError, match="blocked light unlink"):
+            termlog.accept(root_prune, {"page": "w1", "rows": [], "events": []}, t)
+
+    aged_light = termlog._light_path(root_prune, termlog._day(t))
+    settled = file_safety.settle_append_receipt(
+        aged_light, max_rollback_bytes=termlog.MAX_BATCH_BYTES, strict=True, force_fsync=True
+    )
+    assert settled.status == "committed"
+
+    future = t + (termlog.LIGHT_KEEP_DAYS + 5) * 86400
+    res_future = termlog.accept(root_prune, {"page": "w1", "rows": [{"t": int(future // 60 * 60)}]}, future)
+    assert "error" not in res_future
+    assert not aged_light.exists()
+    new_light = termlog._light_path(root_prune, termlog._day(future))
+    assert [r for r in termlog._read_rows(new_light) if r.get("src") == "server"] == []
+
+    # 2. Persistent unlink PermissionError across midnight: day 1 stays refused, day 2 has no duplicate.
+    root_mid = tmp_path / "persistent-unlink-midnight"
+    rec_mid = termlog.Recorder()
+    monkeypatch.setattr(termlog, "REC", rec_mid)
+    termlog.set_mode(root_mid, "light", now=t)
+    rec_mid.write("srv-day1", 1.0, 10)
+    day1_receipt = file_safety.append_receipt_path(termlog._light_path(root_mid, termlog._day(t)))
+
+    def fail_day1_unlink(self: Path, *args, **kwargs) -> None:
+        if self == day1_receipt:
+            raise PermissionError("persistent day1 unlink failure")
+        real_unlink(self, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_day1_unlink)
+        with pytest.raises(PermissionError, match="persistent day1 unlink failure"):
+            termlog.accept(root_mid, {"page": "w1", "rows": [], "events": []}, t)
+        day2 = t + 86400
+        res_day2 = termlog.accept(root_mid, {"page": "w1", "rows": [{"t": int(day2 // 60 * 60)}]}, day2)
+        assert "failed to clear marker" in res_day2.get("error", "")
+
+    day2_light = termlog._light_path(root_mid, termlog._day(day2))
+    assert [r for r in termlog._read_rows(day2_light) if r.get("src") == "server"] == []
+
+    # 3. drain_events() must not wipe pending light chunks.
+    root_drain = tmp_path / "drain-keeps-light-pending"
+    rec_drain = termlog.Recorder()
+    monkeypatch.setattr(termlog, "REC", rec_drain)
+    termlog.set_mode(root_drain, "light", now=t)
+    rec_drain.write("srv-light-keep", 1.0, 10)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_light_unlink)
+        with pytest.raises(PermissionError, match="blocked light unlink"):
+            termlog.accept(root_drain, {"page": "w1", "rows": [], "events": []}, t)
+    rec_drain.drain_events()
+    light_drain = termlog._light_path(root_drain, termlog._day(t))
+    assert file_safety.settle_append_receipt(light_drain, strict=True).status == "committed"
+    res_drain = termlog.accept(root_drain, {"page": "w1", "rows": [], "events": []}, t + 1.0)
+    assert "error" not in res_drain
+    assert len([r for r in termlog._read_rows(light_drain) if r.get("src") == "server"]) == 1
+
+    # 4. OSError reading disk during reconciliation propagates without appending duplicates.
+    root_err = tmp_path / "reconcile-read-oserror"
+    rec_err = termlog.Recorder()
+    monkeypatch.setattr(termlog, "REC", rec_err)
+    termlog.set_mode(root_err, "light", now=t)
+    rec_err.write("srv-read-err", 1.0, 10)
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", fail_light_unlink)
+        with pytest.raises(PermissionError, match="blocked light unlink"):
+            termlog.accept(root_err, {"page": "w1", "rows": [], "events": []}, t)
+    light_err = termlog._light_path(root_err, termlog._day(t))
+    assert file_safety.settle_append_receipt(light_err, strict=True).status == "committed"
+
+    def fail_light_read(file, mode="r", *args, **kwargs):
+        if Path(file) == light_err and mode == "rb":
+            raise PermissionError("simulated disk read failure")
+        return real_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", fail_light_read)
+        with pytest.raises(PermissionError, match="simulated disk read failure"):
+            termlog.accept(root_err, {"page": "w1", "rows": [], "events": []}, t + 1.0)
+
+    res_after = termlog.accept(root_err, {"page": "w1", "rows": [], "events": []}, t + 2.0)
+    assert "error" not in res_after
+    assert len([r for r in termlog._read_rows(light_err) if r.get("src") == "server"]) == 1
+
+
+def test_switching_data_root_a_to_b_to_a_isolates_pending_and_staged_server_slices(
+    tmp_path, monkeypatch
+) -> None:
+    """Hot-swapping data_root (A -> B -> A) on one shared Recorder must never leak A's staged
+    server rows/events into B and must never let B's off/light mode wipe A's pending or
+    uncommitted slices."""
+    t = 1_765_000_000.0
+    batch_a = {
+        "page": "A",
+        "rows": [{"page": "A", "t": int(t // 60 * 60)}],
+        "events": [[1, "key", "t-a", 1, None]],
+    }
+    empty_b = {"page": "B", "rows": [], "events": []}
+    cwd = Path(__file__).resolve().parents[1]
+    real_unlink = Path.unlink
+    real_append_bytes = termlog._append_bytes
+    p2_script = (
+        "import json, sys; from pathlib import Path; from backend import termlog; "
+        "root, raw_batch, now_s = sys.argv[1:]; "
+        "res = termlog.accept(Path(root), json.loads(raw_batch), float(now_s)); "
+        "assert 'error' not in res, res"
+    )
+
+    # 1. Receipt unlink failure on A (.full- and .light-), P2 settles A, P1 switches to B
+    #    (in full, light, and off modes) with an empty batch, then switches back to A.
+    for target_prefix in (".full-", ".light-"):
+        for b_mode in ("full", "light", "off"):
+            root_a = tmp_path / f"switch-a-{target_prefix.strip('.-')}-{b_mode}"
+            root_b = tmp_path / f"switch-b-{target_prefix.strip('.-')}-{b_mode}"
+            rec = termlog.Recorder()
+            monkeypatch.setattr(termlog, "REC", rec)
+            termlog.set_mode(root_b, b_mode, now=t)
+            termlog.set_mode(root_a, "full", now=t)
+            rec.write("old", 1.0, 10)
+
+            def fail_target_unlink(self: Path, *args, _prefix=target_prefix, **kwargs) -> None:
+                if self.name.startswith(_prefix) and self.name.endswith(".append.tmp"):
+                    raise PermissionError(f"blocked unlink on {self.name}")
+                real_unlink(self, *args, **kwargs)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(Path, "unlink", fail_target_unlink)
+                with pytest.raises(PermissionError, match="blocked unlink"):
+                    termlog.accept(root_a, batch_a, t)
+
+            # P2 settles A's receipt and exits.
+            run_p2 = subprocess.run(
+                [sys.executable, "-c", p2_script, str(root_a), json.dumps(batch_a), str(t + 1.0)],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            assert run_p2.returncode == 0, run_p2.stderr
+            assert not list(termlog.log_dir(root_a).glob(file_safety.APPEND_RECEIPT_GLOB))
+
+            # P1 switches to B with an empty batch: B must receive zero server rows/events.
+            res_b = termlog.accept(root_b, empty_b, t + 2.0)
+            assert "error" not in res_b
+            db = termlog.log_dir(root_b)
+            b_light = [r for p in sorted(db.glob("light-*.jsonl")) for r in termlog._read_rows(p)]
+            b_full = [r for p in sorted(db.glob("full-*.jsonl")) for r in termlog._read_rows(p)]
+            assert [r for r in b_light if r.get("src") == "server"] == []
+            assert [r for r in b_full if r.get("src") == "server"] == []
+
+            # P1 switches back to A: A reconciles its committed chunk and never duplicates 'old'.
+            res_a = termlog.accept(root_a, batch_a, t + 3.0)
+            assert "error" not in res_a
+            da = termlog.log_dir(root_a)
+            a_light = [r for p in sorted(da.glob("light-*.jsonl")) for r in termlog._read_rows(p)]
+            a_full = [r for p in sorted(da.glob("full-*.jsonl")) for r in termlog._read_rows(p)]
+            a_light_srv = [r for r in a_light if r.get("src") == "server"]
+            a_full_srv = [r["e"][2] for r in a_full if r.get("src") == "server"]
+            assert len(a_light_srv) == 1
+            assert list((a_light_srv[0].get("terms") or {}).keys()) == ["old"]
+            assert a_full_srv == ["old"]
+
+    # 2. Short write on A rolled back by P2: visiting B in off/light mode must neither steal
+    #    nor wipe A's uncommitted server slice before P1 returns to A.
+    for b_mode in ("off", "light"):
+        root_a = tmp_path / f"rollback-a-{b_mode}"
+        root_b = tmp_path / f"rollback-b-{b_mode}"
+        rec = termlog.Recorder()
+        monkeypatch.setattr(termlog, "REC", rec)
+        termlog.set_mode(root_b, b_mode, now=t)
+        termlog.set_mode(root_a, "full", now=t)
+        rec.write("keep-a", 1.0, 10)
+
+        def short_full(path: Path, text: str, *, lock_held: bool = True) -> None:
+            if path.name.startswith("full-"):
+                with open(path, "ab") as fh:
+                    fh.write(text.encode("utf-8")[:10])
+                    fh.flush()
+                return
+            real_append_bytes(path, text, lock_held=lock_held)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(termlog, "_append_bytes", short_full)
+            with pytest.raises(OSError, match="short terminal log append"):
+                termlog.accept(root_a, batch_a, t)
+
+        run_p2 = subprocess.run(
+            [sys.executable, "-c", p2_script, str(root_a), json.dumps({"page": "other", "rows": [], "events": []}), str(t + 1.0)],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert run_p2.returncode == 0, run_p2.stderr
+
+        res_b = termlog.accept(root_b, empty_b, t + 2.0)
+        assert "error" not in res_b
+        db = termlog.log_dir(root_b)
+        assert [r for p in sorted(db.glob("full-*.jsonl")) for r in termlog._read_rows(p) if r.get("src") == "server"] == []
+
+        res_a = termlog.accept(root_a, batch_a, t + 3.0)
+        assert "error" not in res_a
+        da = termlog.log_dir(root_a)
+        a_full_srv = [
+            r["e"][2]
+            for p in sorted(da.glob("full-*.jsonl"))
+            for r in termlog._read_rows(p)
+            if r.get("src") == "server"
+        ]
+        assert a_full_srv == ["keep-a"]

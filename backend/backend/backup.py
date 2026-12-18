@@ -167,7 +167,7 @@ DEFAULT_KEEP: dict[str, int] = {"horizon_days": 90, "manual": 10}
 
 
 def _read_backup_section(data_root: Path) -> dict[str, Any]:
-    """Strictly read the ``backup`` object from ``settings.json`` in one read without fallback.
+    """Strictly read the ``backup`` object from ``settings.json`` via ``app_settings.strict_section``.
 
     Distinguishes a genuinely absent ``settings.json`` or absent ``backup`` key
     (returns ``{}``) from any read error, symlink, broken JSON, or explicit
@@ -175,22 +175,15 @@ def _read_backup_section(data_root: Path) -> dict[str, Any]:
     """
     from . import app_settings
 
-    path = data_root / app_settings.SETTINGS_FILENAME
-    if is_link(path):
-        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is a symbolic link — refusing")
-    try:
-        stored = app_settings.safe_read_json(path)
-    except FileNotFoundError as exc:
-        if is_link(path):
-            raise BackupError(f"{app_settings.SETTINGS_FILENAME} is a symbolic link — refusing") from exc
-        return {}
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise BackupError(f"cannot read {app_settings.SETTINGS_FILENAME}: {exc}") from exc
-    if not isinstance(stored, dict):
-        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: expected a JSON object")
-    section = stored.get("backup", {})
-    if not isinstance(section, dict):
-        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: 'backup' must be an object")
+    known, _present, section, reason = app_settings.strict_section(
+        data_root,
+        "backup",
+        retry_absent=False,
+        lock_held=True,
+        forbid_symlink=True,
+    )
+    if not known:
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME}: {reason}")
     return section
 
 

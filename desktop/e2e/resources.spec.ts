@@ -51,9 +51,10 @@ test('saved resource thresholds, gray mode and visibility reach the open termina
   const yellowAt = settings.getByRole('spinbutton', { name: 'Yellow resource threshold' })
   const redAt = settings.getByRole('spinbutton', { name: 'Red resource threshold' })
   const warning = settings.getByRole('checkbox', { name: 'Yellow resource level' })
-  const waitSaved = async (action: () => Promise<void>) => {
+  const saveButton = settings.getByRole('button', { name: /^Save \(\d+\)$/ })
+  const save = async () => {
     const saved = settings.waitForResponse((response) => response.url().endsWith('/api/settings') && response.request().method() === 'POST')
-    await action()
+    await saveButton.click()
     expect((await saved).status()).toBe(200)
   }
 
@@ -62,21 +63,19 @@ test('saved resource thresholds, gray mode and visibility reach the open termina
     await expect(colorful).toBeChecked()
     await expect(yellowAt).toHaveValue('75')
     await expect(redAt).toHaveValue('90')
-    await waitSaved(async () => {
-      await yellowAt.fill('50')
-      await yellowAt.press('Enter')
-    })
-    await waitSaved(async () => {
-      await redAt.fill('95')
-      await redAt.press('Enter')
-    })
+    await yellowAt.fill('50')
+    await redAt.fill('95')
+    await save()
     await expect.poll(paint).toEqual([yellow, yellow, yellow, red])
-    await waitSaved(() => warning.uncheck())
+    await warning.uncheck()
+    await save()
     await expect.poll(paint).toEqual([green, green, green, red])
 
-    await waitSaved(() => colorful.uncheck())
+    await colorful.uncheck()
+    await save()
     await expect.poll(paint).toEqual([gray, gray, gray, gray])
-    await waitSaved(() => visibility.uncheck())
+    await visibility.uncheck()
+    await save()
     await expect(meter).toHaveCount(0)
 
     await settings.reload()
@@ -85,7 +84,8 @@ test('saved resource thresholds, gray mode and visibility reach the open termina
     await expect(yellowAt).toHaveValue('50')
     await expect(redAt).toHaveValue('95')
     await expect(warning).not.toBeChecked()
-    await waitSaved(() => visibility.check())
+    await visibility.check()
+    await save()
     await expect(meter).toBeVisible()
     await page.reload()
     await expect.poll(paint).toEqual([gray, gray, gray, gray])

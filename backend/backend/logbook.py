@@ -37,7 +37,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .hookshared import AGENT_PATH_ID_PATTERN, lock_file, lock_path, replace_file, server_log_files, server_log_patterns
+from .hookshared import (
+    AGENT_PATH_ID_PATTERN,
+    lock_file,
+    lock_path,
+    replace_file,
+    server_log_archive_key,
+    server_log_files,
+    server_log_patterns,
+)
 
 try:
     import fcntl
@@ -739,16 +747,22 @@ def keep_archives(
             return done
         archive, unfinished = server_log_patterns(live)
         try:
-            names = sorted(entry.name for entry in live.parent.iterdir())
+            names = [entry.name for entry in live.parent.iterdir()]
         except OSError:
             return done
-        for name in names:
-            if unfinished.match(name):   # ours to clear: only a holder of this lock writes one
-                (live.parent / name).unlink(missing_ok=True)
+        for name in sorted(n for n in names if unfinished.match(n)):
+            # ours to clear: only a holder of this lock writes one
+            (live.parent / name).unlink(missing_ok=True)
+        plain_archives: list[tuple[tuple[str, int, int], str]] = []
         for name in names:
             found = archive.match(name)
             if not found or found.group(2):
                 continue
+            order = server_log_archive_key(live, name, pattern=archive)
+            if order is not None:
+                plain_archives.append((order, name))
+        plain_archives.sort()
+        for _, name in plain_archives:
             plain, packed = live.parent / name, live.parent / (name + ".gz")
             gone = False
             with _held_alone(plain) as fd:
@@ -839,26 +853,33 @@ def _prune(
 
 
 def _packed(live: Path) -> list[tuple[float, int, Path]]:
-    """The compressed archives of ``live`` the limits are about, as (cut at, bytes, file), oldest first."""
+    """The compressed archives of ``live`` the limits are about, as (cut at, bytes, file), oldest first.
+
+    Order comes strictly from ``server_log_archive_key`` ``(stamp, pid, seq)``,
+    never from file size or lexicographic filename; ``when`` and ``st_size``
+    are used only to test whether an archive exceeds the age or size cap."""
     archive, _ = server_log_patterns(live)
-    packed: list[tuple[float, int, Path]] = []
+    keyed: list[tuple[tuple[str, int, int], str, float, int, Path]] = []
     try:
         entries = list(live.parent.iterdir())
     except OSError:
-        return packed
+        return []
     for entry in entries:
         found = archive.match(entry.name)
         if not found or not found.group(2):
             continue
         if entry.with_name(entry.name[:-len(found.group(2))]).exists():
             continue
+        order = server_log_archive_key(live, entry.name, pattern=archive)
+        if order is None:
+            continue
         try:
-            when = datetime.strptime(found.group(1), "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=timezone.utc).timestamp()
-            packed.append((when, entry.stat().st_size, entry))
+            when = datetime.strptime(order[0], "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=timezone.utc).timestamp()
+            keyed.append((order, entry.name, when, entry.stat().st_size, entry))
         except (OSError, ValueError):
             continue
-    packed.sort()
-    return packed
+    keyed.sort(key=lambda item: (item[0], item[1]))
+    return [(when, size, entry) for _, _, when, size, entry in keyed]
 
 
 #: Every file of the log, oldest first: the one list all readers use (hookshared has it,

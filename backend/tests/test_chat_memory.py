@@ -148,6 +148,8 @@ def synth_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     make_chat(data_root, PROJ_A, AGENT_1, turns_1, session_ref="sess-101")
     make_chat(data_root, PROJ_A, AGENT_2, turns_2, session_ref="sess-202")
     chatstore.chats_root(data_root, PROJ_B).mkdir(parents=True, exist_ok=True)
+    # Enable project PROJ_A memory for fragment marking tests while keeping global memory.enabled=False default.
+    (data_root / "settings.json").write_text('{"projects": {"SYNTH_A": {"memory": true}}}\n', encoding="utf-8")
 
     app = create_app(data_root=data_root, watch=False, run_monitor=False)
     with TestClient(app) as op_client:
@@ -1047,6 +1049,7 @@ def test_round2_dual_directions_question_tail_on_gt_and_quotes_strictly_high_wei
        leak weight-1 text or `<1` paired context into `quotes`)."""
     data_root = tmp_path / "dual-data"
     data_root.mkdir()
+    (data_root / "settings.json").write_text('{"memory": {"enabled": true}}\n', encoding="utf-8")
     monkeypatch.setenv("SP_EXAMPLES", "0")
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: True)
 
@@ -1516,6 +1519,7 @@ def test_round3_quotes_excludes_10pct_low_weight_tail_when_high_weight_is_90pct(
     `highlights` may show `full=True`, but `quotes` must emit strictly the weight-4 span."""
     data_root = tmp_path / "q90-data"
     data_root.mkdir()
+    (data_root / "settings.json").write_text('{"memory": {"enabled": true}}\n', encoding="utf-8")
     monkeypatch.setenv("SP_EXAMPLES", "0")
     monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self: True)
 
@@ -1586,3 +1590,514 @@ def test_round3_4400_digit_overflow_refused_422_and_old_chat_preserved(synth_env
     (data_root / "settings.json").write_text('{"memory": {"enabled": true, "grace_turns": 2}}', encoding="utf-8")
     rem = chatmarkup_core.check_pre_turn_reminder(chat_dir, data_root, 5)
     assert isinstance(rem, str)
+
+
+def test_three_level_memory_scope_http_mcp_and_project_delete_restore(synth_env) -> None:
+    """3-level cascade (`chats -> projects -> memory.enabled`), 409 refusal on `chat_mark` when disabled
+    (preserving existing fragments and operator `PATCH`), operator routes `POST /api/chats/{id}/memory/mode`
+    and `GET/POST /api/projects/{code}/memory`, and `delete_project_data` / `restore_project_archive` round-trip."""
+    import json as _json
+    from backend import project_admin
+
+    op_client, agent_client, data_root, _ = synth_env
+    tr1 = _translator_for(agent_client, data_root, agent_id=AGENT_1)
+
+    # Start with clean global=False, no project/chat overrides -> disabled by global.
+    (data_root / "settings.json").write_text("{}\n", encoding="utf-8")
+    r_get0 = op_client.get(f"/api/chats/{AGENT_1}/memory")
+    assert r_get0.status_code == 200
+    st0 = r_get0.json()["state"]
+    assert st0 == {
+        "enabled": False,
+        "source": "global",
+        "chat_mode": "inherit",
+        "project_mode": "inherit",
+        "global_enabled": False,
+        "project": PROJ_A,
+    }
+
+    # `chat_mark` is refused with 409 and 0 disk writes while disabled.
+    snap_off = _disk_snapshot(data_root)
+    with pytest.raises(mcp.ApiError, match="409"):
+        tr1.call("chat_mark", {"mark": [{"topic": "new", "turns": [1], "importance": 3, "log": "Отказ при выключенной памяти."}]})
+    assert _disk_snapshot(data_root) == snap_off
+
+    # Non-operator requests cannot toggle mode endpoints:
+    # - plain POST without operator cookie -> 403;
+    # - MCP POST (VIA_HEADER) -> 403 MCP_PATH_REFUSAL (route is not on the MCP allowlist);
+    # - raw HTTP body naming an agent_id -> 422; and even when MCP enforcement is off, operator_only refuses agent_id with 422.
+    assert agent_client.post(f"/api/chats/{AGENT_1}/memory/mode", json={"enabled": True}).status_code == 403
+    assert agent_client.post(f"/api/projects/{PROJ_A}/memory", json={"enabled": True}).status_code == 403
+    assert agent_client.post(
+        f"/api/chats/{AGENT_1}/memory/mode",
+        json={"agent_id": AGENT_1, "enabled": True},
+        headers={mcp.VIA_HEADER: mcp.VIA_VALUE},
+    ).status_code == 403
+    assert agent_client.post(
+        f"/api/projects/{PROJ_A}/memory",
+        json={"agent_id": AGENT_1, "enabled": True},
+        headers={mcp.VIA_HEADER: mcp.VIA_VALUE},
+    ).status_code == 403
+    assert agent_client.post(
+        f"/api/chats/{AGENT_1}/memory/mode",
+        json={"agent_id": AGENT_1, "enabled": True},
+    ).status_code == 422
+    orig_enforced = _server.AgentsViaMcp._enforced
+    _server.AgentsViaMcp._enforced = lambda self: False  # type: ignore[method-assign]
+    try:
+        r_agent_chat = op_client.post(
+            f"/api/chats/{AGENT_1}/memory/mode",
+            json={"agent_id": AGENT_1, "enabled": True},
+        )
+        assert r_agent_chat.status_code == 422 and "is the operator's" in r_agent_chat.json()["detail"]
+        r_agent_proj = op_client.post(
+            f"/api/projects/{PROJ_A}/memory",
+            json={"agent_id": AGENT_1, "enabled": True},
+        )
+        assert r_agent_proj.status_code == 422 and "is the operator's" in r_agent_proj.json()["detail"]
+    finally:
+        _server.AgentsViaMcp._enforced = orig_enforced  # type: ignore[method-assign]
+
+    # Turn ON at project level -> chat inherits project=True; `chat_mark` succeeds.
+    r_proj_on = op_client.post(f"/api/projects/{PROJ_A}/memory", json={"enabled": True})
+    assert r_proj_on.status_code == 200
+    assert r_proj_on.json()["enabled"] is True and r_proj_on.json()["source"] == "project"
+    r_overview = op_client.get("/api/projects/memory")
+    assert r_overview.status_code == 200
+    proj_rows = {p["project"]: p for p in r_overview.json()["projects"]}
+    assert proj_rows[PROJ_A]["own"] is True and proj_rows[PROJ_B]["own"] is None
+
+    created = tr1.call("chat_mark", {"mark": [{"topic": "new", "turns": [1, 2], "importance": 3, "log": "Создан при включённом проекте."}]})
+    assert created["created_fragments"] == ["fr_01"]
+
+    # Turn OFF on this single chat -> overrides project=True; `chat_mark` refused with 409,
+    # YET existing fragments remain readable via GET and editable by operator via PATCH!
+    r_chat_off = op_client.post(f"/api/chats/{AGENT_1}/memory/mode", json={"enabled": False})
+    assert r_chat_off.status_code == 200
+    assert r_chat_off.json()["state"]["enabled"] is False and r_chat_off.json()["state"]["source"] == "chat"
+
+    with pytest.raises(mcp.ApiError, match="409"):
+        tr1.call("chat_mark", {"mark": [{"topic": "tp_01", "turns": [3], "importance": 2, "log": "Попытка записи при выкл. чате."}]})
+
+    r_still_there = op_client.get(f"/api/chats/{AGENT_1}/memory")
+    assert r_still_there.status_code == 200
+    assert len(r_still_there.json()["fragments"]) == 1
+    assert op_client.patch(
+        f"/api/chats/{AGENT_1}/memory/fragments/fr_01",
+        json={"importance": 4},
+    ).status_code == 200
+
+    # Global ON -> Project OFF -> Chat ON cascade + reset (`enabled: null`) cleans empty dicts in settings.json.
+    assert op_client.post("/api/settings", json={"values": {"memory.enabled": True}}).status_code == 200
+    assert op_client.post(f"/api/projects/{PROJ_A}/memory", json={"enabled": False}).status_code == 200
+    assert op_client.post(f"/api/chats/{AGENT_1}/memory/mode", json={"enabled": True}).status_code == 200
+    st_chat_on = op_client.get(f"/api/chats/{AGENT_1}/memory").json()["state"]
+    assert st_chat_on["enabled"] is True and st_chat_on["source"] == "chat" and st_chat_on["project_mode"] == "off"
+
+    # Reset chat to inherit (`null`) -> now inherits project OFF, and `"chats"` section disappears from settings.json.
+    r_chat_reset = op_client.post(f"/api/chats/{AGENT_1}/memory/mode", json={"enabled": None})
+    assert r_chat_reset.status_code == 200
+    assert r_chat_reset.json()["state"]["enabled"] is False and r_chat_reset.json()["state"]["source"] == "project"
+    doc_after_reset = _json.loads((data_root / "settings.json").read_text(encoding="utf-8"))
+    assert "chats" not in doc_after_reset
+
+    # Set chat override on AGENT_1 again, then delete PROJ_A and restore it: settings slice moves to trash and comes back!
+    assert op_client.post(f"/api/chats/{AGENT_1}/memory/mode", json={"enabled": True}).status_code == 200
+    store = op_client.app.state.store
+    del_res = project_admin.delete_project_data(store, PROJ_A)
+    trash_dir = Path(del_res["trash"])
+    assert (trash_dir / "settings-slice.json").is_file()
+    live_after_del = _json.loads((data_root / "settings.json").read_text(encoding="utf-8"))
+    assert PROJ_A not in (live_after_del.get("projects") or {})
+    assert AGENT_1 not in (live_after_del.get("chats") or {})
+
+    project_admin.restore_project_archive(store, trash_dir)
+    live_after_restore = _json.loads((data_root / "settings.json").read_text(encoding="utf-8"))
+    assert live_after_restore["projects"][PROJ_A]["memory"] is False
+    assert live_after_restore["chats"][AGENT_1]["memory"] is True
+
+
+def test_legacy_git_backup_read_failure_corrupt_settings_and_archive_slice_retry_safety(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verifies failure/retry durability across legacy git_backup.json migration, partial settings edits,
+    and project_admin settings-slice archive/restore:
+    1) PermissionError reading legacy git_backup.json during gitmirror.set_project raises without touching
+       settings.json, without unlinking git_backup.json or .lock, and preserves alpha=False for retry;
+    2) Truncated/corrupt settings.json refuses auto-migration and partial memory writes without renaming
+       settings.json to .corrupt-* or letting backup.place fall back to defaults;
+    3) OSError writing trash/settings-slice.json leaves live settings.json untouched so retry archives
+       every entry cleanly, and unreadable/corrupt settings-slice.json raises on restore instead of silent empty."""
+    import json as _json
+    from backend import backup, gitmirror, hookshared, project_admin
+
+    # --- 1. PermissionError on legacy git_backup.json during gitmirror.set_project ---
+    root1 = tmp_path / "case1"
+    root1.mkdir()
+    legacy1 = root1 / gitmirror.CHOICES_FILE
+    legacy_lock1 = hookshared.lock_path(legacy1)
+    legacy1.write_text('{"projects": {"alpha": false}}\n', encoding="utf-8")
+    legacy_lock1.write_text("", encoding="utf-8")
+
+    real_stdlib_read = hookshared._stdlib_read_json
+    unlinked_paths: list[Path] = []
+    real_unlink = Path.unlink
+
+    def spy_unlink(self: Path, missing_ok: bool = False) -> None:
+        unlinked_paths.append(self)
+        real_unlink(self, missing_ok=missing_ok)
+
+    def fail_legacy_read(p: Path):
+        if Path(p) == legacy1:
+            raise PermissionError("simulated permission denied on git_backup.json")
+        return real_stdlib_read(p)
+
+    with monkeypatch.context() as m:
+        m.setattr(hookshared, "_stdlib_read_json", fail_legacy_read)
+        m.setattr(Path, "unlink", spy_unlink)
+        with pytest.raises(PermissionError):
+            gitmirror.set_project(root1, "beta", True)
+
+    assert not (root1 / "settings.json").exists()
+    assert legacy1.is_file()
+    assert _json.loads(legacy1.read_text(encoding="utf-8")) == {"projects": {"alpha": False}}
+    assert legacy1 not in unlinked_paths and legacy_lock1 not in unlinked_paths
+
+    # Retry once readable: both alpha=False and beta=True land in settings.json; lock file is never unlinked.
+    with monkeypatch.context() as m:
+        m.setattr(Path, "unlink", spy_unlink)
+        merged = gitmirror.set_project(root1, "beta", True)
+    assert merged == {"alpha": False, "beta": True}
+    assert not legacy1.exists()
+    assert legacy_lock1.exists() and legacy_lock1 not in unlinked_paths
+    assert _json.loads((root1 / "settings.json").read_text(encoding="utf-8"))["projects"] == {
+        "alpha": {"git_backup": False},
+        "beta": {"git_backup": True},
+    }
+
+    # --- 2. Truncated settings.json refuses auto-migration and partial writes without .corrupt-* fallback ---
+    root2 = tmp_path / "case2"
+    root2.mkdir()
+    monkeypatch.delenv("SP_BACKUP_ROOT", raising=False)
+    broken_settings = '{"backup": {"folder": "/mnt/external-safe"'
+    (root2 / "settings.json").write_text(broken_settings, encoding="utf-8")
+    (root2 / gitmirror.CHOICES_FILE).write_text('{"projects": {"alpha": true}}\n', encoding="utf-8")
+
+    place_before = backup.place(root2)
+    assert place_before[2] != ""
+
+    assert gitmirror.migrate_legacy_choices(root2) is False
+    assert (root2 / "settings.json").read_text(encoding="utf-8") == broken_settings
+    assert list(root2.glob("settings.json.corrupt-*")) == []
+    assert (root2 / gitmirror.CHOICES_FILE).is_file()
+    assert backup.place(root2)[2] == place_before[2]
+
+    with pytest.raises(ValueError):
+        hookshared.set_chat_feature_choice(root2, "cc-synth-01", "memory", True)
+    with pytest.raises(ValueError):
+        hookshared.set_project_feature_choice(root2, "alpha", "memory", True)
+    assert (root2 / "settings.json").read_text(encoding="utf-8") == broken_settings
+    assert list(root2.glob("settings.json.corrupt-*")) == []
+
+    # --- 3. _archive_project_settings_slice writes slice BEFORE stripping settings.json; restore refuses corrupt slice ---
+    root3 = tmp_path / "case3"
+    trash3 = tmp_path / "trash3"
+    root3.mkdir()
+    trash3.mkdir()
+    chatstore.folder(trash3, "alpha", "cc-archived-01").mkdir(parents=True)
+    initial_doc = {
+        "projects": {"alpha": {"memory": False, "git_backup": False}},
+        "chats": {"cc-archived-01": {"memory": True}},
+    }
+    (root3 / "settings.json").write_text(_json.dumps(initial_doc), encoding="utf-8")
+
+    def fail_slice_write(*_args, **_kwargs) -> None:
+        raise OSError("simulated slice write failure")
+
+    moved_fail: dict[str, int] = {}
+    with monkeypatch.context() as m:
+        m.setattr(project_admin, "atomic_write", fail_slice_write)
+        with pytest.raises(OSError, match="simulated slice write failure"):
+            project_admin._archive_project_settings_slice(root3, trash3, "alpha", moved_fail)
+
+    # Live settings.json MUST still hold all entries after failed slice write!
+    assert _json.loads((root3 / "settings.json").read_text(encoding="utf-8")) == initial_doc
+    assert not (trash3 / "settings-slice.json").exists()
+
+    # Normal retry archives both entries and strips live settings.json cleanly.
+    moved_ok: dict[str, int] = {}
+    project_admin._archive_project_settings_slice(root3, trash3, "alpha", moved_ok)
+    assert moved_ok["settings_entries"] == 2
+    assert _json.loads((root3 / "settings.json").read_text(encoding="utf-8")) == {}
+    slice_path = trash3 / "settings-slice.json"
+    saved_slice_bytes = slice_path.read_text(encoding="utf-8")
+    assert _json.loads(saved_slice_bytes) == initial_doc
+
+    # Corrupt slice on restore must raise instead of silently doing nothing.
+    slice_path.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError):
+        project_admin._restore_project_settings_slice(root3, slice_path)
+
+    slice_path.write_text(saved_slice_bytes, encoding="utf-8")
+    project_admin._restore_project_settings_slice(root3, slice_path)
+    assert _json.loads((root3 / "settings.json").read_text(encoding="utf-8")) == initial_doc
+
+
+def test_legacy_git_backup_refuses_non_boolean_destination_for_string_null_and_zero_then_retries(
+    tmp_path: Path,
+) -> None:
+    """When settings.json['projects']['alpha']['git_backup'] holds a non-boolean value ('false', null, 0)
+    while legacy git_backup.json holds alpha=False, both migrate_legacy_choices and set_project strictly
+    refuse without modifying or deleting either file (preserving alpha=False), and succeed on retry once fixed."""
+    import json as _json
+    from backend import gitmirror
+
+    for idx, bad_val in enumerate(("false", None, 0)):
+        root = tmp_path / f"nonbool_{idx}"
+        root.mkdir()
+        legacy_path = root / gitmirror.CHOICES_FILE
+        settings_path = root / "settings.json"
+        legacy_text = '{"projects": {"alpha": false}}\n'
+        bad_settings_text = _json.dumps({"projects": {"alpha": {"git_backup": bad_val}}}) + "\n"
+        legacy_path.write_text(legacy_text, encoding="utf-8")
+        settings_path.write_text(bad_settings_text, encoding="utf-8")
+
+        # Before migration, pure choices reader still preserves alpha=False from legacy file.
+        assert gitmirror.choices(root) == {"alpha": False}
+
+        # Auto-migration refuses and leaves both files untouched.
+        assert gitmirror.migrate_legacy_choices(root) is False
+        assert legacy_path.is_file() and legacy_path.read_text(encoding="utf-8") == legacy_text
+        assert settings_path.read_text(encoding="utf-8") == bad_settings_text
+        assert gitmirror.choices(root) == {"alpha": False}
+
+        # Partial write on another project also refuses and preserves both files untouched.
+        with pytest.raises(ValueError, match="boolean"):
+            gitmirror.set_project(root, "beta", True)
+        assert legacy_path.is_file() and legacy_path.read_text(encoding="utf-8") == legacy_text
+        assert settings_path.read_text(encoding="utf-8") == bad_settings_text
+        assert gitmirror.choices(root) == {"alpha": False}
+
+        # Fix destination entry (remove malformed git_backup while keeping valid memory key) -> retry succeeds!
+        settings_path.write_text('{"projects": {"alpha": {"memory": true}}}\n', encoding="utf-8")
+        if idx == 0:
+            assert gitmirror.migrate_legacy_choices(root) is True
+            assert not legacy_path.exists()
+            assert gitmirror.choices(root) == {"alpha": False}
+            assert _json.loads(settings_path.read_text(encoding="utf-8"))["projects"]["alpha"] == {
+                "memory": True,
+                "git_backup": False,
+            }
+        else:
+            res = gitmirror.set_project(root, "beta", True)
+            assert res == {"alpha": False, "beta": True}
+            assert not legacy_path.exists()
+            assert _json.loads(settings_path.read_text(encoding="utf-8"))["projects"] == {
+                "alpha": {"memory": True, "git_backup": False},
+                "beta": {"git_backup": True},
+            }
+
+
+def test_archive_project_settings_slice_rejects_invalid_values_before_writing_either_file(
+    tmp_path: Path,
+) -> None:
+    """Archiving a project's settings slice validates projects.<code> and chats.<aid> with the same
+    strict validator used by restore BEFORE writing either trash/settings-slice.json or settings.json:
+    invalid entries (e.g. non-boolean memory/git_backup or null) refuse with both files unchanged,
+    and full delete_project_data refuses before moving files; once fixed, delete + restore round-trip."""
+    import json as _json
+    from backend import chatstore, project_admin
+    from backend.db import ViewStore
+
+    bad_cases: list[tuple[str, dict[str, object], str]] = [
+        ("proj_memory_str", {"projects": {"alpha": {"memory": "false"}}}, "boolean"),
+        ("proj_git_backup_int", {"projects": {"alpha": {"git_backup": 0}}}, "boolean"),
+        ("proj_memory_null", {"projects": {"alpha": {"memory": None}}}, "boolean"),
+        ("proj_null_entry", {"projects": {"alpha": None}}, "JSON object"),
+        ("chat_memory_str", {"projects": {"alpha": {"memory": False}}, "chats": {"cc-arch-01": {"memory": "false"}}}, "boolean"),
+        ("chat_memory_null", {"chats": {"cc-arch-01": {"memory": None}}}, "boolean"),
+        ("chat_null_entry", {"chats": {"cc-arch-01": None}}, "JSON object"),
+    ]
+
+    for name, bad_doc, match_re in bad_cases:
+        root = tmp_path / f"direct_{name}"
+        trash = tmp_path / f"trash_{name}"
+        root.mkdir()
+        trash.mkdir()
+        chatstore.folder(trash, "alpha", "cc-arch-01").mkdir(parents=True)
+        settings_path = root / "settings.json"
+        raw_before = _json.dumps(bad_doc, indent=2) + "\n"
+        settings_path.write_text(raw_before, encoding="utf-8")
+
+        moved: dict[str, int] = {}
+        with pytest.raises(ValueError, match=match_re):
+            project_admin._archive_project_settings_slice(root, trash, "alpha", moved)
+
+        assert settings_path.read_text(encoding="utf-8") == raw_before
+        assert not (trash / "settings-slice.json").exists()
+        assert moved == {}
+
+    # Full delete_project_data refuses BEFORE moving project files or creating a trash archive.
+    root_full = tmp_path / "full_delete_bad_slice"
+    root_full.mkdir()
+    chat_dir = chatstore.folder(root_full, "alpha", "cc-arch-02")
+    chat_dir.mkdir(parents=True)
+    (chat_dir / "meta.json").write_text(_json.dumps({"agent_id": "cc-arch-02", "project": "alpha"}), encoding="utf-8")
+    (chat_dir / "chat.md").write_text("--- turn ---\nhello\n", encoding="utf-8")
+    settings_full = root_full / "settings.json"
+    bad_full = {
+        "projects": {"alpha": {"memory": "false"}, "beta": {"memory": "unrelated-bad"}},
+        "chats": {"cc-arch-02": {"memory": True}},
+    }
+    raw_bad_full = _json.dumps(bad_full, indent=2) + "\n"
+    settings_full.write_text(raw_bad_full, encoding="utf-8")
+
+    store = ViewStore(data_root=root_full)
+    with pytest.raises(project_admin.DeleteRefused) as exc_info:
+        project_admin.delete_project_data(store, "alpha")
+    assert exc_info.value.status == 409
+    assert "boolean" in exc_info.value.detail
+    assert settings_full.read_text(encoding="utf-8") == raw_bad_full
+    assert (chat_dir / "chat.md").is_file()
+    assert not (root_full / project_admin.TRASH_DIR).exists()
+
+    # Repair alpha's own entry (leaving unrelated beta untouched): delete + restore round-trips cleanly.
+    repaired = {
+        "projects": {"alpha": {"memory": False, "git_backup": True}, "beta": {"memory": "unrelated-bad"}},
+        "chats": {"cc-arch-02": {"memory": True}},
+    }
+    settings_full.write_text(_json.dumps(repaired, indent=2) + "\n", encoding="utf-8")
+    del_out = project_admin.delete_project_data(store, "alpha")
+    trash_dir = Path(del_out["trash"])
+    assert (trash_dir / "settings-slice.json").is_file()
+    assert _json.loads(settings_full.read_text(encoding="utf-8")) == {
+        "projects": {"beta": {"memory": "unrelated-bad"}},
+    }
+    project_admin.restore_project_archive(store, trash_dir)
+    assert _json.loads(settings_full.read_text(encoding="utf-8")) == repaired
+
+
+def test_settings_slice_preflight_and_archive_refuse_unreadable_chat_or_projects_dirs_then_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unknown chat ownership due to unreadable chats/ or projects/ directories must never be
+    treated as confirmed absence: both preflight and archive refuse without modifying settings.json
+    or trash/settings-slice.json, and succeed cleanly once access is restored."""
+    import json as _json
+    import os as _os
+    from backend import chatstore, project_admin
+
+    # 1. PermissionError on os.listdir(chats_root(root, 'alpha')) must not let preflight pass
+    #    over an invalid chats.<aid>.memory value, and same error on trash must refuse archive.
+    root1 = tmp_path / "unreadable_chats"
+    trash1 = tmp_path / "trash_unreadable_chats"
+    root1.mkdir()
+    trash1.mkdir()
+    agent1 = "cc-perm-01"
+    chatstore.folder(root1, "alpha", agent1).mkdir(parents=True)
+    chatstore.folder(trash1, "alpha", agent1).mkdir(parents=True)
+    settings1 = root1 / "settings.json"
+    bad_raw = _json.dumps({"chats": {agent1: {"memory": "false"}}}, indent=2) + "\n"
+    settings1.write_text(bad_raw, encoding="utf-8")
+
+    # Control: readable chats_root catches the invalid boolean in preflight.
+    with pytest.raises(project_admin.DeleteRefused) as ctrl_exc:
+        project_admin._preflight_project_settings_slice(root1, "alpha")
+    assert ctrl_exc.value.status == 409 and "boolean" in ctrl_exc.value.detail
+
+    real_listdir = _os.listdir
+    live_chats_dir = chatstore.chats_root(root1, "alpha")
+    trash_chats_dir = chatstore.chats_root(trash1, "alpha")
+
+    def deny_live_chats_listdir(p: object = ".") -> list[str]:
+        if Path(str(p)) == live_chats_dir:
+            raise PermissionError("simulated chats dir permission error")
+        return real_listdir(p)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as m:
+        m.setattr(_os, "listdir", deny_live_chats_listdir)
+        with pytest.raises(project_admin.DeleteRefused) as err_exc:
+            project_admin._preflight_project_settings_slice(root1, "alpha")
+        assert err_exc.value.status == 409
+    assert settings1.read_text(encoding="utf-8") == bad_raw
+
+    def deny_trash_chats_listdir(p: object = ".") -> list[str]:
+        if Path(str(p)) == trash_chats_dir:
+            raise PermissionError("simulated trash chats dir permission error")
+        return real_listdir(p)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as m:
+        m.setattr(_os, "listdir", deny_trash_chats_listdir)
+        with pytest.raises(PermissionError, match="trash chats dir"):
+            project_admin._archive_project_settings_slice(root1, trash1, "alpha", {})
+    assert settings1.read_text(encoding="utf-8") == bad_raw
+    assert not (trash1 / "settings-slice.json").exists()
+
+    # Repair boolean and retry with access restored -> both preflight and archive succeed.
+    good_raw = _json.dumps({"chats": {agent1: {"memory": False}}}, indent=2) + "\n"
+    settings1.write_text(good_raw, encoding="utf-8")
+    project_admin._preflight_project_settings_slice(root1, "alpha")
+    # Remove live alpha folder to simulate post-rename state, then archive cleanly.
+    import shutil as _shutil
+
+    _shutil.rmtree(root1 / "projects" / "alpha")
+    moved1: dict[str, int] = {}
+    project_admin._archive_project_settings_slice(root1, trash1, "alpha", moved1)
+    assert moved1 == {"settings_entries": 1}
+    assert _json.loads(settings1.read_text(encoding="utf-8")) == {}
+    assert _json.loads((trash1 / "settings-slice.json").read_text(encoding="utf-8")) == {
+        "projects": {},
+        "chats": {agent1: {"memory": False}},
+    }
+
+    # 2. PermissionError on os.scandir(root / 'projects') must not treat live beta chat as absent
+    #    and strip chats.<agent> from live settings.json.
+    root2 = tmp_path / "unreadable_projects"
+    trash2 = tmp_path / "trash_unreadable_projects"
+    root2.mkdir()
+    trash2.mkdir()
+    agent2 = "cc-shared-02"
+    chatstore.folder(trash2, "alpha", agent2).mkdir(parents=True)
+    chatstore.folder(root2, "beta", agent2).mkdir(parents=True)
+    settings2 = root2 / "settings.json"
+    shared_doc = {"chats": {agent2: {"memory": False}}}
+    shared_raw = _json.dumps(shared_doc, indent=2) + "\n"
+    settings2.write_text(shared_raw, encoding="utf-8")
+
+    # Control: readable projects/ sees beta still holds agent2 and keeps live settings untouched.
+    moved_ctrl: dict[str, int] = {}
+    project_admin._archive_project_settings_slice(root2, trash2, "alpha", moved_ctrl)
+    assert moved_ctrl == {}
+    assert settings2.read_text(encoding="utf-8") == shared_raw
+    assert not (trash2 / "settings-slice.json").exists()
+
+    real_scandir = _os.scandir
+    projects_dir2 = root2 / "projects"
+
+    def deny_projects_scandir(p: object = ".") -> object:
+        if Path(str(p)) == projects_dir2:
+            raise PermissionError("simulated projects dir permission error")
+        return real_scandir(p)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as m:
+        m.setattr(_os, "scandir", deny_projects_scandir)
+        with pytest.raises(PermissionError, match="projects dir"):
+            project_admin._archive_project_settings_slice(root2, trash2, "alpha", {})
+    assert settings2.read_text(encoding="utf-8") == shared_raw
+    assert not (trash2 / "settings-slice.json").exists()
+
+    # Preflight with live alpha + beta also refuses when projects/ cannot be scanned.
+    chatstore.folder(root2, "alpha", agent2).mkdir(parents=True)
+    with monkeypatch.context() as m:
+        m.setattr(_os, "scandir", deny_projects_scandir)
+        with pytest.raises(project_admin.DeleteRefused) as pf_exc:
+            project_admin._preflight_project_settings_slice(root2, "alpha")
+        assert pf_exc.value.status == 409
+
+    # Retry once projects/ is readable again -> live beta override remains intact, no slice written.
+    _shutil.rmtree(root2 / "projects" / "alpha")
+    moved_retry: dict[str, int] = {}
+    project_admin._archive_project_settings_slice(root2, trash2, "alpha", moved_retry)
+    assert moved_retry == {}
+    assert settings2.read_text(encoding="utf-8") == shared_raw
+    assert not (trash2 / "settings-slice.json").exists()

@@ -65,6 +65,7 @@ __all__ = [
     "APPEND_RECEIPT_GLOB",
     "APPEND_RECEIPT_SUFFIX",
     "AppendSettlement",
+    "append_range_matches",
     "append_receipt_path",
     "append_receipt_target_name",
     "confirmed_append_size",
@@ -598,6 +599,7 @@ class AppendSettlement:
     error: str = ""
     start: int = 0
     end: int = 0
+    sha256: str = ""
 
 
 def append_receipt_path(path: PathLike) -> Path:
@@ -651,10 +653,33 @@ def _stream_sha256(path: Path, start: int, end: int) -> str:
         while remaining > 0:
             chunk = fh.read(min(APPEND_RECEIPT_HASH_CHUNK_BYTES, remaining))
             if not chunk:
-                break
+                return ""
             digest.update(chunk)
             remaining -= len(chunk)
     return digest.hexdigest()
+
+
+def append_range_matches(path: PathLike, start: int, end: int, sha256: str) -> bool:
+    """Return True iff ``path`` is a regular file whose bytes ``[start, end)`` match ``sha256``.
+
+    Accepts ``st_size >= end`` — intentionally wider than receipt settlement's ``size == end`` —
+    so a pending chunk still verifies after another writer settles the receipt and appends past
+    ``end``. Missing, non-regular (including symlinks) or shorter files return False; other read
+    OSErrors propagate so callers never mistake an unreadable disk for an uncommitted chunk.
+    """
+    if not sha256 or not (0 <= start < end):
+        return False
+    target = Path(path)
+    try:
+        st = os.lstat(target)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_size < end:
+        return False
+    try:
+        return _stream_sha256(target, start, end) == sha256
+    except FileNotFoundError:
+        return False
 
 
 def _read_slice(path: Path, start: int, length: int) -> bytes:
@@ -867,7 +892,7 @@ def settle_append_receipt(
             if not strict:
                 raise
             return AppendSettlement("refused", error=f"failed to clear marker for {target.name}: {exc}")
-        return AppendSettlement(status, moved_bytes=moved, start=start, end=end)
+        return AppendSettlement(status, moved_bytes=moved, start=start, end=end, sha256=digest)
 
     if file_bytes == start:
         return _clear_receipt("clean")

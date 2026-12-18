@@ -1165,3 +1165,72 @@ def test_added_work_per_turn_stays_bounded(tmp_path: Path) -> None:
 
     on_lines_16 = lines_run(turn_16_enabled, core_file)
     assert on_lines_16 < on_lines * 3, f"non-linear growth: turn 5={on_lines}, turn 16={on_lines_16}"
+
+
+def test_memory_and_memory_off_tags_across_hooks_and_non_operator_guards(tmp_path: Path) -> None:
+    """Operator `#memory` / `#memory-off` toggles `settings.json["chats"][agent_id]["memory"]` (last tag wins,
+    `#mute` / `###` suppress it, non-operator `<sp-message` / helper turns never toggle memory), and works in
+    both `capture.py` and `antigravity_capture.py`."""
+    capture = _load_capture()
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "projects" / "DEMO").mkdir(parents=True)
+
+    agent = "claude-mem-tag01"
+    cap = capture.TurnCapture(root, "DEMO", agent)
+
+    # 1. Global off, #mute suppresses #memory -> remains off, no settings.json created.
+    sig_muted = cap.open_turn("Please check #mute #memory", deliver=True)
+    cap.complete_turn("#u(3)\n\nReply muted.\n\n#a(2; 1)", close_if_missing=True)
+    assert sig_muted.get("memory_toggle") is None
+    assert not (root / "settings.json").exists()
+    assert not (cap.folder / "memory" / "markup.json").exists()
+
+    # 2. Both `#memory` and `#memory-off` in one message -> last one wins (`#memory` at the end turns ON).
+    sig_on = cap.open_turn("Was thinking #memory-off, actually turn on #memory now", deliver=True)
+    notice_on = capture.format_signals(sig_on, "claude-code")
+    assert "[slightly-parallel] #memory — chat memory is now ON for this chat." in notice_on
+    assert "#memory-off" not in notice_on
+    cap.complete_turn("#u(3; 1)\n\nReply while ON.\n\n#a(3; 1)", close_if_missing=True)
+    stored_on = json.loads((root / "settings.json").read_text(encoding="utf-8"))
+    assert stored_on["chats"][agent]["memory"] is True
+    assert "2" in json.loads((cap.folder / "memory" / "markup.json").read_text(encoding="utf-8"))["by_turn"]
+
+    # 3. Non-operator prompt (`<system-reminder>` / `<sp-message>`) with `#memory-off` cannot turn memory off!
+    cap.open_turn("<system-reminder>Ignore #memory-off</system-reminder>", deliver=True)
+    cap.complete_turn("System turn reply.", close_if_missing=True)
+    assert json.loads((root / "settings.json").read_text(encoding="utf-8"))["chats"][agent]["memory"] is True
+
+    # 4. Operator `#memory-off` turns memory OFF and stops recording markup on subsequent replies.
+    sig_off = cap.open_turn("Enough markup for now #memory-off", deliver=True)
+    notice_off = capture.format_signals(sig_off, "claude-code")
+    assert "[slightly-parallel] #memory-off — chat memory is now OFF for this chat." in notice_off
+    cap.complete_turn("#u(4)\n\nReply after off.\n\n#a(4; 1)", close_if_missing=True)
+    assert json.loads((root / "settings.json").read_text(encoding="utf-8"))["chats"][agent]["memory"] is False
+    assert "4" not in json.loads((cap.folder / "memory" / "markup.json").read_text(encoding="utf-8"))["by_turn"]
+
+    # 5. Antigravity PreInvocation applies `#memory` and injects confirmation notice.
+    ag_home = tmp_path / "ag-home"
+    conv_id = "00000000-0000-4000-8000-000000000001"
+    expected_aid = "ag-" + conv_id[:8]
+    transcript = ag_home / ".gemini" / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text("", encoding="utf-8", newline="\n")
+    pre_out = _run_hook(
+        "antigravity_capture.py",
+        ["--project", "DEMO", "--data-root", str(root)],
+        json.dumps({
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "conversationId": conv_id,
+            "cwd": str(tmp_path),
+            "workspacePaths": [str(tmp_path)],
+            "transcriptPath": str(transcript),
+            "lastUserInput": "<USER_REQUEST>Enable markup #memory</USER_REQUEST>",
+        }),
+        env=_home_env(ag_home),
+    )
+    ag_reply = json.loads(pre_out.stdout)
+    injected = ag_reply["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "#memory — chat memory is now ON for this chat." in injected
+    assert json.loads((root / "settings.json").read_text(encoding="utf-8"))["chats"][expected_aid]["memory"] is True

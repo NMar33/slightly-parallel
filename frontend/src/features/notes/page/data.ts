@@ -1,7 +1,6 @@
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { getJson, postJson } from '../../../lib/getJson'
-import { useKeyedMutation } from '../../../lib/useKeyedMutation'
 import type { Entity, Marks, NewNoteComment, NoteComment, NoteDelivery } from '../render/env'
 import { parseNote, type Note, type NoteKind } from '../render/model'
 
@@ -89,19 +88,16 @@ export type MarkKind = 'tick' | 'answer' | 'copy'
 export function useNoteWrites() {
   const qc = useQueryClient()
   const again = () => qc.invalidateQueries({ queryKey: KEY })
-  const mark = useKeyedMutation({
-    keyOf: (m: { item: string }) => m.item,
+  const mark = useMutation({
     mutationFn: (m: { item: string; kind: MarkKind; value: boolean | number | ''; version?: number }) =>
       postJson(`/api/notes/${m.item.split(':')[0]}/marks`, { item: m.item, kind: m.kind, value: m.value, version: m.version }),
     onSettled: again,
   })
-  const archive = useKeyedMutation({
-    keyOf: (a: { id: string }) => a.id,
+  const archive = useMutation({
     mutationFn: (a: { id: string; archived: boolean }) => postJson(`/api/notes/${a.id}/archive`, { archived: a.archived }),
     onSettled: again,
   })
-  const comment = useKeyedMutation({
-    keyOf: (m: NewNoteComment) => `${m.noteId}|${m.item || '__note__'}`,
+  const comment = useMutation({
     mutationFn: (m: NewNoteComment) => postJson<{ comment: NoteComment }>(`/api/notes/${encodeURIComponent(m.noteId)}/comments`, {
       item: m.item, section: m.section, text: m.text, request_id: m.requestId,
     }),

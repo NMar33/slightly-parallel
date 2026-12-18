@@ -14,30 +14,25 @@ point of use). The page needs no change.
 from __future__ import annotations
 
 import logging
-import os
 import re
-import sys
 import threading
-import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from . import chatmarkup_core
+from . import chatmarkup_core, hookshared
 from . import logbook, msgledger, pingstate
 from .file_safety import (
     DATA_BACKUP_FOLDER,
     GIT_BACKUP_FOLDER,
-    READ_RETRY_DELAY_S,
     chosen_folder,
-    edit_json,
     lock_path,
     safe_read_json,
     store_folder,
 )
-from .hookshared import lock_file
+from .hookshared import StrictSettingsResult, lock_file
 
 try:
     import fcntl
@@ -1012,7 +1007,7 @@ def load(data_root: Path) -> dict[str, Any]:
 
 @contextmanager
 def _try_settings_guard(data_root: Path) -> Iterator[bool]:
-    """Non-blocking guard shared with ``save`` and cross-process ``edit_json``.
+    """Non-blocking guard shared with ``save`` and cross-process ``hookshared.edit_settings_doc``.
 
     Holds both ``_SETTINGS_WRITE_LOCK`` (in-process) and ``settings.json.lock``
     (cross-process, via ``hookshared.lock_file``) continuously from before the
@@ -1040,71 +1035,62 @@ def _try_settings_guard(data_root: Path) -> Iterator[bool]:
         _SETTINGS_WRITE_LOCK.release()
 
 
+def strict_sections(
+    data_root: Path,
+    sections: tuple[str, ...] | list[str],
+    *,
+    filename: str = SETTINGS_FILENAME,
+    retry_absent: bool = False,
+    lock_held: bool = True,
+    forbid_symlink: bool = True,
+    forbid_parent_symlinks: bool = False,
+    on_absent_retry: Any = None,
+) -> StrictSettingsResult:
+    """Thin wrapper over ``hookshared.strict_settings_sections`` using ``safe_read_json``."""
+    return hookshared.strict_settings_sections(
+        data_root,
+        sections,
+        filename=filename,
+        retry_absent=retry_absent,
+        lock_held=lock_held,
+        forbid_symlink=forbid_symlink,
+        forbid_parent_symlinks=forbid_parent_symlinks,
+        read_json=safe_read_json,
+        on_absent_retry=on_absent_retry,
+    )
+
+
+def strict_section(
+    data_root: Path,
+    section: str,
+    *,
+    filename: str = SETTINGS_FILENAME,
+    retry_absent: bool = False,
+    lock_held: bool = True,
+    forbid_symlink: bool = True,
+    forbid_parent_symlinks: bool = False,
+    on_absent_retry: Any = None,
+) -> tuple[bool, bool, dict[str, Any], str]:
+    """Thin wrapper over ``hookshared.strict_settings_sections`` for one section: ``(known, present, data, reason)``."""
+    res = strict_sections(
+        data_root,
+        (section,),
+        filename=filename,
+        retry_absent=retry_absent,
+        lock_held=lock_held,
+        forbid_symlink=forbid_symlink,
+        forbid_parent_symlinks=forbid_parent_symlinks,
+        on_absent_retry=on_absent_retry,
+    )
+    return res.known, res.present, res.sections.get(section, {}), res.reason
+
+
 def _unknown_log_limit(reason: str) -> logbook.RetentionState:
     return logbook.RetentionState(None, None, False, source="unknown", reason=reason)
 
 
 def _settings_entry_present(data_root: Path, lock_name: str) -> tuple[bool | None, bool, str]:
-    """Check whether ``SETTINGS_FILENAME`` appears in ``data_root`` via ``os.scandir``.
-
-    Reads directory entry names only (never follows symlinks):
-    - ``(True, lock_present, "")`` when the name exists in any form (file, live or dead link, directory);
-    - ``(False, lock_present, "")`` when the folder was listed whole and the name is absent;
-    - ``(None, False, reason)`` when ``os.scandir`` itself fails.
-    """
-    fold = sys.platform in ("win32", "darwin")
-    wanted = SETTINGS_FILENAME.casefold() if fold else SETTINGS_FILENAME
-    wanted_lock = lock_name.casefold() if fold else lock_name
-    present, lock_present = False, False
-    try:
-        with os.scandir(data_root) as entries:
-            for entry in entries:
-                name = entry.name.casefold() if fold else entry.name
-                if name == wanted:
-                    present = True
-                elif name == wanted_lock:
-                    lock_present = True
-        return present, lock_present, ""
-    except FileNotFoundError:
-        return None, False, "data folder does not exist"
-    except NotADirectoryError:
-        return None, False, "data folder path is not a directory"
-    except PermissionError:
-        return None, False, "data folder cannot be listed (permission denied)"
-    except OSError:
-        return None, False, "data folder cannot be listed"
-
-
-def _settings_lock_busy(data_root: Path, lock_name: str) -> bool:
-    """True when another writer currently holds ``settings.json.lock``; never creates files."""
-    if fcntl is None:
-        return False
-    try:
-        fd = os.open(data_root / lock_name, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
-    except OSError:
-        return False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except OSError:
-            return True
-        return False
-    finally:
-        os.close(fd)
-
-
-def _is_dir_safe(path: Path) -> bool:
-    try:
-        return path.is_dir()
-    except OSError:
-        return False
-
-
-def _is_symlink_safe(path: Path) -> bool:
-    try:
-        return path.is_symlink()
-    except OSError:
-        return False
+    return hookshared.settings_entry_present(data_root, lock_name, filename=SETTINGS_FILENAME)
 
 
 def server_log_limit_state(
@@ -1116,65 +1102,32 @@ def server_log_limit_state(
     """Single source of truth for the server log's archive limits: known? what? why not?
 
     Consulted by deletion (``logbook``), ``GET /api/logs``, and ``GET /api/settings``.
-    The 50 MB default applies ONLY when positively proven absent of a stored override:
-    either ``os.scandir(data_root)`` proves ``settings.json`` is not among the directory's
-    entries (checked twice when ``retry_absent`` is true), or ``settings.json`` exists,
-    parses cleanly as a JSON object, and omits the server log key. Only the top-level JSON
-    object, its ``storage`` section (when present), and the two ``server_log_*`` keys are
-    validated here; unrelated sections are ignored. When the name exists in any form
-    (regular file, live or broken symlink, directory), it is only read; any read, parse or
-    validation failure yields ``known=False`` so nothing is ever deleted.
+    Delegates file/directory/lock/JSON validation to ``strict_section`` (``hookshared.strict_settings_sections``)
+    and coerces ``storage.server_log_days`` and ``storage.server_log_max_mb`` without default fallback on error.
     """
-    root = Path(data_root)
-    path = root / SETTINGS_FILENAME
-    lock_name = lock_path(path).name
+    known, present, entries, reason = strict_section(
+        Path(data_root),
+        "storage",
+        retry_absent=retry_absent,
+        lock_held=lock_held,
+        forbid_symlink=False,
+        on_absent_retry=lambda: logbook._stage("settings_absent"),
+    )
+    if not known:
+        return _unknown_log_limit(reason)
+    if not present:
+        return logbook.RetentionState(
+            days=logbook.DEFAULT_ARCHIVE_DAYS,
+            max_mb=logbook.DEFAULT_ARCHIVE_MAX_MB,
+            known=True,
+            source="new_install",
+        )
+
     keys = (SERVER_LOG_KEEP_DAYS, SERVER_LOG_MAX_MB)
-
-    for last in ((True,) if not retry_absent else (False, True)):
-        present, lock_present, scan_reason = _settings_entry_present(root, lock_name)
-        if present is None:
-            return _unknown_log_limit(scan_reason)
-        if not lock_held and lock_present and _settings_lock_busy(root, lock_name):
-            return _unknown_log_limit("settings file is being saved")
-        if present:
-            break
-        if last:
-            return logbook.RetentionState(
-                days=logbook.DEFAULT_ARCHIVE_DAYS,
-                max_mb=logbook.DEFAULT_ARCHIVE_MAX_MB,
-                known=True,
-                source="new_install",
-            )
-        logbook._stage("settings_absent")
-        time.sleep(READ_RETRY_DELAY_S)
-
-    try:
-        stored = safe_read_json(path)
-    except IsADirectoryError:
-        return _unknown_log_limit("settings path is a directory")
-    except PermissionError:
-        return _unknown_log_limit(
-            "settings path is a directory" if _is_dir_safe(path) else "settings file cannot be read (permission denied)"
-        )
-    except FileNotFoundError:
-        return _unknown_log_limit(
-            "settings path is a broken link" if _is_symlink_safe(path) else "settings file vanished while reading"
-        )
-    except OSError:
-        return _unknown_log_limit("settings file cannot be read")
-    except (ValueError, RecursionError):
-        return _unknown_log_limit("settings file is not valid JSON")
-
-    if not isinstance(stored, dict):
-        return _unknown_log_limit("settings file is not a JSON object")
-
     limits: list[int] = []
     any_stored = False
     for key in keys:
-        section, _, name = key.partition(".")
-        entries = stored.get(section, {})
-        if not isinstance(entries, dict):
-            return _unknown_log_limit("storage section is not a JSON object")
+        _, _, name = key.partition(".")
         if name not in entries:
             limits.append(int(_SPEC_BY_KEY[key].default))
             continue
@@ -1212,9 +1165,10 @@ def server_log_limit_source(data_root: Path) -> logbook.RetentionSource:
 def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
     """Persist only the validated keys in the patch and return effective values.
 
-    Read and write under one lock (file_safety.edit_json): two Settings
-    saves at once each read the file and the second used to write back the
-    first one's key at its old value.
+    Read and write under one lock via ``hookshared.edit_settings_doc`` (strict:
+    refuses without touching or renaming ``settings.json`` when an existing file
+    is unreadable, a symlink, corrupt JSON, or has a non-object top level or
+    target section, so ``projects``/``chats`` and other sections are never lost).
     """
     patch = _nest({key: coerce(key, value) for key, value in updates.items()})
     # A folder for the copies must be a place for this data folder: the same answer the page and the work give.
@@ -1231,8 +1185,12 @@ def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
         if data_root.resolve().is_relative_to(chosen_dest):
             raise ValueError("backup.folder must not contain the data folder")
     saved: list[dict[str, Any]] = []
+    settings_path = Path(data_root) / SETTINGS_FILENAME
+    entered_change = False
 
     def change(stored_raw: dict) -> dict:
+        nonlocal entered_change
+        entered_change = True
         for section, fields in patch.items():
             current = stored_raw.get(section)
             stored_raw[section] = {**(current if isinstance(current, dict) else {}), **fields}
@@ -1240,7 +1198,30 @@ def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
         return stored_raw
 
     with _SETTINGS_WRITE_LOCK:
-        edit_json(data_root / SETTINGS_FILENAME, change)
+        try:
+            hookshared.edit_settings_doc(
+                data_root,
+                change,
+                required_sections=tuple(patch),
+            )
+        except ValueError as exc:
+            if not entered_change:
+                raise ValueError(
+                    f"Cannot save {settings_path}: {exc}. Fix or repair the file and try again."
+                ) from exc
+            raise
+        except PermissionError as exc:
+            raise PermissionError(
+                f"Cannot save {settings_path}: {exc}. Check file permissions and try again."
+            ) from exc
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Cannot save {settings_path}: {exc}. Try again in a moment."
+            ) from exc
+        except OSError as exc:
+            raise OSError(
+                f"Cannot save {settings_path}: {exc}. Fix the file path and try again."
+            ) from exc
     result = saved[0]
     state = server_log_limit_state(data_root, retry_absent=False)
     result[SERVER_LOG_KEEP_DAYS] = state.days

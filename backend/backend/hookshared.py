@@ -908,6 +908,9 @@ def replace_file(src: Any, dst: Any, *, before_replace: Callable[[], None] | Non
             time.sleep(WINDOWS_REPLACE_RETRY_DELAY_S)
 
 
+_ARCHIVE_TAIL_RE = re.compile(r"-(\d{8}T\d{6}\.\d{6}Z)-(\d+)-(\d+)$")
+
+
 def server_log_patterns(log_file: Any) -> tuple[re.Pattern[str], re.Pattern[str]]:
     """(an archive of the server's log ``log_file``, plain or compressed;
     a compression left unfinished). An archive is the live file renamed:
@@ -916,6 +919,34 @@ def server_log_patterns(log_file: Any) -> tuple[re.Pattern[str], re.Pattern[str]
     stem, suffix = re.escape(path.stem), re.escape(path.suffix)
     name = rf"{stem}-(\d{{8}}T\d{{6}}\.\d{{6}}Z)-\d+-\d+{suffix}"
     return re.compile(rf"^{name}(\.gz)?$"), re.compile(rf"^{name}\.gz\.tmp$")
+
+
+def server_log_archive_key(
+    log_file: Any,
+    name: str,
+    *,
+    pattern: re.Pattern[str] | None = None,
+) -> tuple[str, int, int] | None:
+    """Chronological sort key ``(utc_stamp, pid, seq)`` for one archive name
+    of ``log_file`` (plain or ``.gz``), or ``None`` if ``name`` is not one.
+
+    ``pid`` and ``seq`` are parsed as integers so archives cut within the same
+    clock tick keep their true cut order across digit boundaries (``-9`` before
+    ``-10``, ``-99`` before ``-100``). Every reader (``server_log_files``) and
+    maintenance/pruning pass (``logbook``) shares this one key."""
+    live = Path(log_file)
+    archive = pattern if pattern is not None else server_log_patterns(live)[0]
+    found = archive.match(name)
+    if not found:
+        return None
+    gz = found.group(2) or ""
+    plain = name[:-len(gz)] if gz else name
+    suffix = live.suffix
+    body = plain[:-len(suffix)] if suffix else plain
+    tail = _ARCHIVE_TAIL_RE.search(body)
+    if tail is None:
+        return None
+    return (tail.group(1), int(tail.group(2)), int(tail.group(3)))
 
 
 def server_log_files(log_file: Any) -> list[Path]:
@@ -933,17 +964,20 @@ def server_log_files(log_file: Any) -> list[Path]:
     archive, _ = server_log_patterns(live)
     legacy = re.compile(rf"^{re.escape(live.name)}\.(\d+)$")
     old: list[tuple[int, Path]] = []
-    cut: dict[str, Path] = {}
+    cut: dict[str, tuple[tuple[str, int, int], Path]] = {}
     for entry in live.parent.iterdir():
         number, found = legacy.match(entry.name), archive.match(entry.name)
         if number:
             old.append((int(number.group(1)), entry))
         elif found:
-            plain = entry.name.removesuffix(".gz")
-            if not found.group(2) or plain not in cut:
-                cut[plain] = entry
+            gz = found.group(2) or ""
+            plain = entry.name[:-len(gz)] if gz else entry.name
+            if not gz or plain not in cut:
+                order = server_log_archive_key(live, plain, pattern=archive)
+                if order is not None:
+                    cut[plain] = (order, entry)
     files = [path for _, path in sorted(old, key=lambda item: -item[0])]
-    files += [cut[name] for name in sorted(cut)]
+    files += [path for _, (_, path) in sorted(cut.items(), key=lambda item: (item[1][0], item[0]))]
     return files + ([live] if live.is_file() else [])
 
 
@@ -1023,11 +1057,664 @@ def lock_path(path: Any) -> Path:
 
 GIT_BACKUP_FOLDER = "git-backup"      # the copies of the projects' git repositories (gitmirror.py), at the top of the data folder
 DATA_BACKUP_FOLDER = "backups"        # the rotating data archives (backup.py), at the top of the data folder for new installs
+SETTINGS_FILENAME = "settings.json"
+LEGACY_GIT_BACKUP_FILE = "git_backup.json"
+STRICT_READ_RETRY_DELAY_S = 0.01
+DARWIN_ROOT_SYMLINKS = frozenset({"/tmp", "/var", "/etc"})
+
+
+def _has_reparse_point(path: Any) -> bool:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(getattr(st, "st_reparse_tag", 0))
 
 
 def is_link(path: Any) -> bool:
-    """A symbolic link or a Windows junction: a name that is another place."""
-    return os.path.islink(path) or bool(getattr(os.path, "isjunction", lambda _p: False)(path))
+    """A symbolic link or a Windows junction/reparse point: a name that is another place."""
+    return (
+        os.path.islink(path)
+        or bool(getattr(os.path, "isjunction", lambda _p: False)(path))
+        or _has_reparse_point(path)
+    )
+
+
+def path_has_user_symlink(path: Any) -> bool:
+    """True when ``path`` or any ancestor directory is a symlink/junction (excluding macOS /tmp, /var, /etc)."""
+    cur = os.path.abspath(os.fspath(path))
+    while True:
+        is_darwin_root = sys.platform == "darwin" and cur in DARWIN_ROOT_SYMLINKS
+        if not is_darwin_root and is_link(cur):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+class StrictSettingsResult(NamedTuple):
+    known: bool
+    present: bool
+    sections: dict[str, dict[str, Any]]
+    reason: str
+
+
+def settings_entry_present(data_root: Any, lock_name: str, *, filename: str = SETTINGS_FILENAME) -> tuple[bool | None, bool, str]:
+    """Check whether ``filename`` appears in ``data_root`` via ``os.scandir`` (never following symlinks)."""
+    fold = sys.platform in ("win32", "darwin")
+    wanted = filename.casefold() if fold else filename
+    wanted_lock = lock_name.casefold() if fold else lock_name
+    present, lock_present = False, False
+    try:
+        with os.scandir(data_root) as entries:
+            for entry in entries:
+                name = entry.name.casefold() if fold else entry.name
+                if name == wanted:
+                    present = True
+                elif name == wanted_lock:
+                    lock_present = True
+        return present, lock_present, ""
+    except FileNotFoundError:
+        return None, False, "data folder does not exist"
+    except NotADirectoryError:
+        return None, False, "data folder path is not a directory"
+    except PermissionError:
+        return None, False, "data folder cannot be listed (permission denied)"
+    except OSError:
+        return None, False, "data folder cannot be listed"
+
+
+def settings_lock_busy(data_root: Any, lock_name: str) -> bool:
+    """True when another writer currently holds ``<filename>.lock``; never creates files."""
+    if fcntl is None:
+        return False
+    try:
+        fd = os.open(Path(data_root) / lock_name, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError:
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def _stdlib_read_json(path: Path) -> Any:
+    """Stdlib JSON reader with 1 retry on transient rename/truncation and Windows sharing retries."""
+    attempts = 20 if os.name == "nt" else 2
+    for attempt in range(attempts):
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read()
+            if not data:
+                raise json.JSONDecodeError("empty file", "", 0)
+            return json.loads(data.decode("utf-8-sig"))
+        except PermissionError:
+            if os.name == "nt" and attempt < attempts - 1:
+                time.sleep(STRICT_READ_RETRY_DELAY_S)
+                continue
+            raise
+        except (FileNotFoundError, json.JSONDecodeError):
+            if attempt == 0:
+                time.sleep(STRICT_READ_RETRY_DELAY_S)
+                continue
+            raise
+    raise FileNotFoundError(str(path))  # pragma: no cover
+
+
+def _is_dir_safe(path: Path) -> bool:
+    try:
+        return path.is_dir()
+    except OSError:
+        return False
+
+
+def _strict_read_settings_doc(
+    data_root: Any,
+    sections: Iterable[str],
+    *,
+    filename: str = SETTINGS_FILENAME,
+    retry_absent: bool = False,
+    lock_held: bool = True,
+    forbid_symlink: bool = True,
+    forbid_parent_symlinks: bool = False,
+    read_json: Callable[[Path], Any] | None = None,
+    on_absent_retry: Callable[[], None] | None = None,
+) -> tuple[StrictSettingsResult, dict[str, Any] | None]:
+    root = Path(data_root)
+    path = root / filename
+    wanted_sections = tuple(sections)
+    lock_name = lock_path(path).name
+
+    if forbid_parent_symlinks and path_has_user_symlink(root):
+        return StrictSettingsResult(False, False, {}, f"{filename} path contains a symbolic link"), None
+
+    for last in ((True,) if not retry_absent else (False, True)):
+        found, lock_present, scan_reason = settings_entry_present(root, lock_name, filename=filename)
+        if found is None:
+            return StrictSettingsResult(False, False, {}, scan_reason), None
+        if not lock_held and lock_present and settings_lock_busy(root, lock_name):
+            return StrictSettingsResult(False, bool(found), {}, "settings file is being saved"), None
+        if found:
+            break
+        if last:
+            if forbid_symlink and is_link(path):
+                return StrictSettingsResult(False, True, {}, f"{filename} is a symbolic link"), None
+            return StrictSettingsResult(True, False, {sec: {} for sec in wanted_sections}, ""), None
+        if on_absent_retry is not None:
+            on_absent_retry()
+        time.sleep(STRICT_READ_RETRY_DELAY_S)
+
+    if forbid_symlink and is_link(path):
+        return StrictSettingsResult(False, True, {}, f"{filename} is a symbolic link"), None
+    if forbid_parent_symlinks and path_has_user_symlink(path):
+        return StrictSettingsResult(False, True, {}, f"{filename} is a symbolic link"), None
+
+    reader = _stdlib_read_json if read_json is None else read_json
+    try:
+        stored = reader(path)
+    except IsADirectoryError:
+        return StrictSettingsResult(False, True, {}, "settings path is a directory"), None
+    except PermissionError:
+        return (
+            StrictSettingsResult(
+                False,
+                True,
+                {},
+                "settings path is a directory" if _is_dir_safe(path) else "settings file cannot be read (permission denied)",
+            ),
+            None,
+        )
+    except FileNotFoundError:
+        return (
+            StrictSettingsResult(
+                False,
+                True,
+                {},
+                "settings path is a broken link" if is_link(path) else "settings file vanished while reading",
+            ),
+            None,
+        )
+    except OSError:
+        return StrictSettingsResult(False, True, {}, "settings file cannot be read"), None
+    except (ValueError, RecursionError, RuntimeError):
+        return StrictSettingsResult(False, True, {}, "settings file is not valid JSON"), None
+
+    if not isinstance(stored, dict):
+        return StrictSettingsResult(False, True, {}, "settings file is not a JSON object"), None
+
+    extracted: dict[str, dict[str, Any]] = {}
+    for sec in wanted_sections:
+        if sec not in stored:
+            extracted[sec] = {}
+            continue
+        raw_sec = stored[sec]
+        if not isinstance(raw_sec, dict):
+            return StrictSettingsResult(False, True, {}, f"{sec} section is not a JSON object"), None
+        extracted[sec] = raw_sec
+    return StrictSettingsResult(True, True, extracted, ""), stored
+
+
+def strict_settings_sections(
+    data_root: Any,
+    sections: Iterable[str],
+    *,
+    filename: str = SETTINGS_FILENAME,
+    retry_absent: bool = False,
+    lock_held: bool = True,
+    forbid_symlink: bool = True,
+    forbid_parent_symlinks: bool = False,
+    read_json: Callable[[Path], Any] | None = None,
+    on_absent_retry: Callable[[], None] | None = None,
+) -> StrictSettingsResult:
+    """Single strict section reader for ``settings.json`` (and legacy ``git_backup.json``).
+
+    Never falls back to defaults on broken JSON, explicit JSON ``null``, non-object sections,
+    permission errors, or disallowed symlinks/junctions:
+    - ``known=True, present=False, sections={name: {}}`` when ``os.scandir`` positively proves the file is absent;
+    - ``known=True, present=True, sections={name: dict}`` when the file is a valid JSON object and every requested section is either absent (``{}``) or a JSON object;
+    - ``known=False, present=..., sections={}, reason=...`` on any read, symlink, lock, parse, or section-type failure.
+    """
+    res, _stored = _strict_read_settings_doc(
+        data_root,
+        sections,
+        filename=filename,
+        retry_absent=retry_absent,
+        lock_held=lock_held,
+        forbid_symlink=forbid_symlink,
+        forbid_parent_symlinks=forbid_parent_symlinks,
+        read_json=read_json,
+        on_absent_retry=on_absent_retry,
+    )
+    return res
+
+
+MEMORY_TAG_RE = re.compile(r"(?<![\w#])#memory(?![\w-])", re.IGNORECASE)
+MEMORY_OFF_TAG_RE = re.compile(r"(?<![\w#])#memory-off(?![\w-])", re.IGNORECASE)
+
+
+def memory_tag_command(text: str) -> bool | None:
+    """Return ``True`` for ``#memory``, ``False`` for ``#memory-off``, or ``None`` when neither appears.
+
+    Reads only operator messages after ``command_text`` (so ``#mute`` and ``###`` suppression apply);
+    when both tags appear in one message, the last one wins.
+    """
+    if not operator_wrote(text):
+        return None
+    cmd = command_text(text)
+    if not cmd:
+        return None
+    last_pos = -1
+    choice: bool | None = None
+    for m in MEMORY_TAG_RE.finditer(cmd):
+        if m.start() >= last_pos:
+            last_pos = m.start()
+            choice = True
+    for m in MEMORY_OFF_TAG_RE.finditer(cmd):
+        if m.start() >= last_pos:
+            last_pos = m.start()
+            choice = False
+    return choice
+
+
+def _atomic_write_settings_doc(path: Path, doc: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+            json.dump(doc, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            if os.environ.get("SP_FSYNC", "1") != "0":
+                os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o644)
+        replace_file(tmp_path, str(path))
+        sync_directory(path.parent)
+    except BaseException:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+SETTINGS_LOCK_TIMEOUT_S = 5.0
+PROJECT_BOOL_KEYS = ("memory", "git_backup")
+CHAT_BOOL_KEYS = ("memory",)
+
+
+def validate_project_settings_entry(
+    code: Any,
+    cfg: Any,
+    *,
+    source: str = SETTINGS_FILENAME,
+    bool_keys: tuple[str, ...] = PROJECT_BOOL_KEYS,
+) -> dict[str, Any]:
+    """Validate one ``projects.<code>`` mapping entry; raises ``ValueError`` on bad shape or non-boolean flags."""
+    if not isinstance(code, str) or not isinstance(cfg, dict):
+        raise ValueError(f"{source} projects.{code} entry is not a JSON object")
+    for bkey in bool_keys:
+        if bkey in cfg and not isinstance(cfg[bkey], bool):
+            raise ValueError(f"{source} projects.{code}.{bkey} must be boolean")
+    return dict(cfg)
+
+
+def validate_chat_settings_entry(
+    agent_id: Any,
+    cfg: Any,
+    *,
+    source: str = SETTINGS_FILENAME,
+    bool_keys: tuple[str, ...] = CHAT_BOOL_KEYS,
+) -> dict[str, Any]:
+    """Validate one ``chats.<agent_id>`` mapping entry; raises ``ValueError`` on bad shape or non-boolean flags."""
+    if not isinstance(agent_id, str) or not isinstance(cfg, dict):
+        raise ValueError(f"{source} chats.{agent_id} entry is not a JSON object")
+    for bkey in bool_keys:
+        if bkey in cfg and not isinstance(cfg[bkey], bool):
+            raise ValueError(f"{source} chats.{agent_id}.{bkey} must be boolean")
+    return dict(cfg)
+
+
+def validate_settings_slice(
+    raw_projects: Any,
+    raw_chats: Any,
+    *,
+    source: str = SETTINGS_FILENAME,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Validate both ``projects`` and ``chats`` slice maps using the single strict entry rules."""
+    if not isinstance(raw_projects, dict) or not isinstance(raw_chats, dict):
+        raise ValueError(f"{source} sections must be JSON objects")
+    out_projects: dict[str, dict[str, Any]] = {}
+    for pcode, pcfg in raw_projects.items():
+        validated = validate_project_settings_entry(pcode, pcfg, source=source)
+        if validated:
+            out_projects[pcode] = validated
+    out_chats: dict[str, dict[str, Any]] = {}
+    for aid, ccfg in raw_chats.items():
+        validated = validate_chat_settings_entry(aid, ccfg, source=source)
+        if validated:
+            out_chats[aid] = validated
+    return out_projects, out_chats
+
+
+def _raise_strict_settings_error(reason: str) -> None:
+    if any(tok in reason for tok in ("JSON", "section is not")):
+        raise ValueError(reason)
+    if "permission denied" in reason:
+        raise PermissionError(reason)
+    raise OSError(reason)
+
+
+def edit_settings_doc(
+    data_root: Any,
+    change: Callable[[dict[str, Any]], dict[str, Any] | None],
+    *,
+    timeout_s: float | None = SETTINGS_LOCK_TIMEOUT_S,
+    required_sections: Iterable[str] = (),
+) -> dict[str, Any]:
+    """Strict partial read-modify-write of ``<data_root>/settings.json`` under ``settings.json.lock``.
+
+    Refuses without modifying or renaming ``settings.json`` whenever an existing file cannot be
+    read, is a symlink, contains invalid JSON, or has a non-object top level / target section,
+    so partial updates never replace an unreadable or damaged file with empty defaults.
+    """
+    root = Path(data_root)
+    path = root / SETTINGS_FILENAME
+    root.mkdir(parents=True, exist_ok=True)
+    with locked(path, timeout_s=timeout_s) as held:
+        if not held:
+            raise TimeoutError(f"could not lock {SETTINGS_FILENAME}")
+        res, stored = _strict_read_settings_doc(
+            root,
+            required_sections,
+            lock_held=True,
+            forbid_symlink=True,
+        )
+        if not res.known:
+            _raise_strict_settings_error(res.reason)
+        before = json.dumps(stored, ensure_ascii=False) if (res.present and stored is not None) else None
+        working: dict[str, Any] = json.loads(before) if before is not None else {}
+        out = change(working)
+        final = working if out is None else out
+        if before is None:
+            if final:
+                _atomic_write_settings_doc(path, final)
+        elif json.dumps(final, ensure_ascii=False) != before:
+            _atomic_write_settings_doc(path, final)
+        return final
+
+
+def _read_strict_legacy_git_backup(data_root: Path, *, lock_held: bool) -> tuple[bool, dict[str, bool]]:
+    """Strictly read legacy ``git_backup.json``: ``(present, choices)``, raising ``OSError``/``ValueError`` on any read or shape error."""
+    res, stored = _strict_read_settings_doc(
+        data_root,
+        ("projects",),
+        filename=LEGACY_GIT_BACKUP_FILE,
+        lock_held=lock_held,
+        forbid_symlink=True,
+    )
+    if not res.known:
+        _raise_strict_settings_error(res.reason)
+    if not res.present or stored is None:
+        return False, {}
+    extra_top = set(stored) - {"projects"}
+    if extra_top:
+        raise ValueError(f"{LEGACY_GIT_BACKUP_FILE} contains unexpected top-level keys")
+    raw_projects = res.sections.get("projects", {})
+    choices: dict[str, bool] = {}
+    for key, val in raw_projects.items():
+        if not isinstance(key, str) or not isinstance(val, bool):
+            raise ValueError(f"{LEGACY_GIT_BACKUP_FILE} project entries must be boolean")
+        choices[key] = val
+    return True, choices
+
+
+def _legacy_git_backup_choices_pure(data_root: Path) -> dict[str, bool]:
+    legacy_path = data_root / LEGACY_GIT_BACKUP_FILE
+    if is_link(legacy_path):
+        return {}
+    try:
+        got = _stdlib_read_json(legacy_path)
+    except (OSError, ValueError):
+        return {}
+    projects = got.get("projects") if isinstance(got, dict) else None
+    if not isinstance(projects, dict):
+        return {}
+    return {str(k): v for k, v in projects.items() if isinstance(k, str) and isinstance(v, bool)}
+
+
+def project_feature_choices(data_root: Any, feature: str) -> dict[str, bool]:
+    """Read per-project boolean overrides ``settings.json["projects"][code][feature]`` (P10-pure).
+
+    For ``feature == "git_backup"``, transparently merges unmigrated entries from legacy
+    ``git_backup.json`` (with ``settings.json`` taking precedence) without touching disk.
+    """
+    root = Path(data_root)
+    out: dict[str, bool] = {}
+    if feature == "git_backup":
+        out.update(_legacy_git_backup_choices_pure(root))
+    path = root / SETTINGS_FILENAME
+    if not is_link(path):
+        try:
+            doc = _stdlib_read_json(path)
+        except (OSError, ValueError):
+            doc = None
+        if isinstance(doc, dict):
+            projects = doc.get("projects")
+            if isinstance(projects, dict):
+                for code, cfg in projects.items():
+                    if isinstance(code, str) and isinstance(cfg, dict):
+                        val = cfg.get(feature)
+                        if isinstance(val, bool):
+                            out[code] = val
+    return out
+
+
+def set_project_feature_choice(data_root: Any, project: str, feature: str, enabled: bool | None) -> dict[str, bool]:
+    """Persist ``settings.json["projects"][project][feature]`` (``None`` removes the override and cleans empty dicts).
+
+    For ``git_backup``, serializes ``settings.json.lock`` -> ``git_backup.json.lock``, strictly validates
+    both files before writing anything, preserves ``git_backup.json`` on any read/type error, and never
+    unlinks lock files.
+    """
+    root = Path(data_root)
+    if feature != "git_backup":
+        def change_simple(doc: dict[str, Any]) -> dict[str, Any]:
+            raw_projects = doc.get("projects")
+            projects: dict[str, Any] = dict(raw_projects) if isinstance(raw_projects, dict) else {}
+            for p_code, p_cfg in projects.items():
+                validate_project_settings_entry(p_code, p_cfg, bool_keys=())
+            cur = projects.get(project)
+            entry = dict(cur) if isinstance(cur, dict) else {}
+            if enabled is None:
+                entry.pop(feature, None)
+            else:
+                entry[feature] = bool(enabled)
+            if entry:
+                projects[project] = entry
+            else:
+                projects.pop(project, None)
+            if projects:
+                doc["projects"] = projects
+            else:
+                doc.pop("projects", None)
+            return doc
+
+        edit_settings_doc(root, change_simple, required_sections=("projects",))
+        return project_feature_choices(root, feature)
+
+    root.mkdir(parents=True, exist_ok=True)
+    settings_path = root / SETTINGS_FILENAME
+    legacy_path = root / LEGACY_GIT_BACKUP_FILE
+    with locked(settings_path, timeout_s=SETTINGS_LOCK_TIMEOUT_S) as held_s:
+        if not held_s:
+            raise TimeoutError(f"could not lock {SETTINGS_FILENAME}")
+        with locked(legacy_path, timeout_s=SETTINGS_LOCK_TIMEOUT_S) as held_l:
+            if not held_l:
+                raise TimeoutError(f"could not lock {LEGACY_GIT_BACKUP_FILE}")
+            s_res, stored = _strict_read_settings_doc(
+                root,
+                ("projects",),
+                lock_held=True,
+                forbid_symlink=True,
+            )
+            if not s_res.known:
+                _raise_strict_settings_error(s_res.reason)
+            legacy_present, legacy_choices = _read_strict_legacy_git_backup(root, lock_held=True)
+
+            before = json.dumps(stored, ensure_ascii=False) if (s_res.present and stored is not None) else None
+            doc: dict[str, Any] = json.loads(before) if before is not None else {}
+            raw_projects = doc.get("projects")
+            projects: dict[str, Any] = dict(raw_projects) if isinstance(raw_projects, dict) else {}
+            check_keys = ("git_backup",) if legacy_present else ()
+            for p_code, p_cfg in projects.items():
+                validate_project_settings_entry(p_code, p_cfg, bool_keys=check_keys)
+            for leg_code, leg_val in legacy_choices.items():
+                cur_entry = projects.get(leg_code)
+                entry_dict = dict(cur_entry) if isinstance(cur_entry, dict) else {}
+                if "git_backup" not in entry_dict:
+                    entry_dict["git_backup"] = bool(leg_val)
+                if entry_dict:
+                    projects[leg_code] = entry_dict
+            cur = projects.get(project)
+            if cur is not None and not isinstance(cur, dict):
+                raise ValueError(f"projects.{project} entry is not a JSON object")
+            entry = dict(cur) if isinstance(cur, dict) else {}
+            if enabled is None:
+                entry.pop("git_backup", None)
+            else:
+                entry["git_backup"] = bool(enabled)
+            if entry:
+                projects[project] = entry
+            else:
+                projects.pop(project, None)
+            if projects:
+                doc["projects"] = projects
+            else:
+                doc.pop("projects", None)
+
+            if before is None:
+                if doc:
+                    _atomic_write_settings_doc(settings_path, doc)
+            elif json.dumps(doc, ensure_ascii=False) != before:
+                _atomic_write_settings_doc(settings_path, doc)
+            if legacy_present:
+                legacy_path.unlink()
+    return project_feature_choices(root, feature)
+
+
+def migrate_legacy_git_backup_settings(data_root: Any) -> bool:
+    """One-time startup migration of legacy ``git_backup.json`` into ``settings.json["projects"][code]["git_backup"]``.
+
+    Strictly refuses without touching either file when ``settings.json`` or ``git_backup.json``
+    is unreadable, a symlink, corrupt JSON, or malformed; never deletes ``.lock`` files.
+    """
+    root = Path(data_root)
+    legacy_path = root / LEGACY_GIT_BACKUP_FILE
+    found, _lock_present, _reason = settings_entry_present(root, lock_path(legacy_path).name, filename=LEGACY_GIT_BACKUP_FILE)
+    if not found or is_link(legacy_path):
+        return False
+
+    settings_path = root / SETTINGS_FILENAME
+    try:
+        with locked(settings_path, timeout_s=SETTINGS_LOCK_TIMEOUT_S) as held_s:
+            if not held_s:
+                return False
+            with locked(legacy_path, timeout_s=SETTINGS_LOCK_TIMEOUT_S) as held_l:
+                if not held_l:
+                    return False
+                legacy_present, valid_choices = _read_strict_legacy_git_backup(root, lock_held=True)
+                if not legacy_present:
+                    return False
+                s_res, stored = _strict_read_settings_doc(
+                    root,
+                    ("projects",),
+                    lock_held=True,
+                    forbid_symlink=True,
+                )
+                if not s_res.known:
+                    return False
+                before = json.dumps(stored, ensure_ascii=False) if (s_res.present and stored is not None) else None
+                doc: dict[str, Any] = json.loads(before) if before is not None else {}
+                cur_projects = doc.get("projects")
+                projects: dict[str, Any] = dict(cur_projects) if isinstance(cur_projects, dict) else {}
+                for p_code, p_cfg in projects.items():
+                    if not isinstance(p_code, str) or not isinstance(p_cfg, dict):
+                        return False
+                    if "git_backup" in p_cfg and not isinstance(p_cfg["git_backup"], bool):
+                        return False
+                for code, val in valid_choices.items():
+                    cur_entry = projects.get(code)
+                    entry = dict(cur_entry) if isinstance(cur_entry, dict) else {}
+                    if "git_backup" not in entry:
+                        entry["git_backup"] = bool(val)
+                    if entry:
+                        projects[code] = entry
+                if projects:
+                    doc["projects"] = projects
+                if before is None:
+                    if doc:
+                        _atomic_write_settings_doc(settings_path, doc)
+                elif json.dumps(doc, ensure_ascii=False) != before:
+                    _atomic_write_settings_doc(settings_path, doc)
+                legacy_path.unlink()
+                return True
+    except (OSError, ValueError, TimeoutError):
+        return False
+
+
+def chat_feature_choice(data_root: Any, agent_id: str, feature: str) -> bool | None:
+    """Read per-chat boolean override ``settings.json["chats"][agent_id][feature]`` (P10-pure)."""
+    path = Path(data_root) / SETTINGS_FILENAME
+    if is_link(path):
+        return None
+    try:
+        doc = _stdlib_read_json(path)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    chats = doc.get("chats")
+    if not isinstance(chats, dict):
+        return None
+    entry = chats.get(agent_id)
+    if not isinstance(entry, dict):
+        return None
+    val = entry.get(feature)
+    return val if isinstance(val, bool) else None
+
+
+def set_chat_feature_choice(data_root: Any, agent_id: str, feature: str, enabled: bool | None) -> bool | None:
+    """Persist ``settings.json["chats"][agent_id][feature]`` (``None`` removes the override and cleans empty dicts)."""
+    root = Path(data_root)
+
+    def change(doc: dict[str, Any]) -> dict[str, Any]:
+        raw_chats = doc.get("chats")
+        chats: dict[str, Any] = dict(raw_chats) if isinstance(raw_chats, dict) else {}
+        for aid_k, c_cfg in chats.items():
+            validate_chat_settings_entry(aid_k, c_cfg, bool_keys=())
+        cur = chats.get(agent_id)
+        entry = dict(cur) if isinstance(cur, dict) else {}
+        if enabled is None:
+            entry.pop(feature, None)
+        else:
+            entry[feature] = bool(enabled)
+        if entry:
+            chats[agent_id] = entry
+        else:
+            chats.pop(agent_id, None)
+        if chats:
+            doc["chats"] = chats
+        else:
+            doc.pop("chats", None)
+        return doc
+
+    edit_settings_doc(root, change, required_sections=("chats",))
+    return chat_feature_choice(root, agent_id, feature)
 
 
 def own_store(root: Path, path: Any, name: str) -> bool:
