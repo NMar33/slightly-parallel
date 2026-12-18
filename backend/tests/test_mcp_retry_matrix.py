@@ -38,7 +38,7 @@ LENSES = {
 KEYED = {
     "map_write", "message", "note_write", "task_report",
     "task_agent_move", "task_takeover", "task_assess",
-    "task_entry_write", "control_center_batch", "chat_mark",
+    "task_entry_write", "control_center_batch",
 }
 UNKEYED = {
     "architecture_page", "artifact_write", "carry_brief", "core_attach", "core_new", "core_note", "core_off",
@@ -96,7 +96,6 @@ def _case(kind, tr, client):
         "map_write": {"map": MAP, "note": "One map"},
         "message": {"to": PEER, "text": "One message"},
         "note_write": {"text": "# One note\n\nKeep this content.", "kind": "context"},
-        "chat_mark": {"mark": [{"topic": "new", "turns": [1], "importance": 2, "log": "Recorded turn one."}]},
     }[kind]
 
 
@@ -117,9 +116,6 @@ def _records(root, kind):
         return list(_rows(root, "task_entries.csv"))
     if kind == "control_center_batch":
         return list(_rows(root, "control_center_batches.csv"))
-    if kind == "chat_mark":
-        p = root / "projects" / PROJECT / "chats" / ACTOR / "memory" / "fragments.json"
-        return list((json.loads(p.read_text(encoding="utf-8")).get("items") or [])) if p.is_file() else []
     path = "note_versions.csv" if kind == "note_write" else "scans.csv" if kind == "scan" else ENTITIES[kind].csv
     return [row for row in _rows(root, path) if kind != "architecture" or row["op"] == "check"]
 
@@ -145,8 +141,6 @@ def _target(kind, reply):
         return reply["op_id"], reply["entry"]["entry_id"]
     if kind == "control_center_batch":
         return reply["op_id"], reply["batch_id"], reply["note_id"]
-    if kind == "chat_mark":
-        return tuple(reply["created_topics"]), tuple(reply["created_fragments"])
     return reply["metadata"]["id"]
 
 

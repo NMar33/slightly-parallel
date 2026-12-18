@@ -237,244 +237,21 @@ def _meta_but_project(folder: Path) -> object:
     return meta
 
 
-_EPHEMERAL_MEMORY_FILES = frozenset({"memory/reminder_state.json"})
-_PENDING_MEMORY_REL = "memory/.pending_write.json"
-
-
-def _hold_chat_locks(held: ExitStack, folder: Path, agent: str, *, where: str = "") -> None:
-    """Acquire all non-blocking chat locks (including ``memory/state.lock`` when ``memory/`` exists)."""
-    suffix = f" in {where}" if where else ""
-    tail = " there" if where else ""
-    for name in LOCKED_FILES:
-        try:
-            held.enter_context(acquire_flock(folder / f"{name}.lock", mode="a", timeout_s=0))
-        except FileSafetyError:
-            raise MoveRefused(409, f"a hook holds the {name} lock of {agent}{suffix}: "
-                                   f"the agent is running{tail}") from None
-    mem_dir = folder / "memory"
-    if mem_dir.is_dir() and not mem_dir.is_symlink():
-        try:
-            held.enter_context(acquire_flock(mem_dir / "state.lock", mode="a", timeout_s=0))
-        except FileSafetyError:
-            raise MoveRefused(409, f"a hook holds the memory/state lock of {agent}{suffix}: "
-                                   f"the agent is running{tail}") from None
-
-
-def _bytes_equal(a: Path, b: Path) -> bool:
-    try:
-        if a.stat().st_size != b.stat().st_size:
-            return False
-        return _sha(a) == _sha(b)
-    except OSError:
-        return False
-
-
-def _read_json_obj(path: Path) -> dict[str, Any] | None:
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError):
-        return None
-    return doc if isinstance(doc, dict) else None
-
-
-def _effective_memory_doc(folder: Path, rel: str) -> dict[str, Any] | None:
-    pending = _read_json_obj(folder / _PENDING_MEMORY_REL)
-    if pending is not None:
-        key = "topics" if rel == "memory/topics.json" else "fragments" if rel == "memory/fragments.json" else ""
-        if key and isinstance(pending.get(key), dict):
-            return pending[key]
-    return _read_json_obj(folder / rel)
-
-
-def _topics_or_frags_doc_holds(
-    m_doc: dict[str, Any] | None,
-    c_doc: dict[str, Any] | None,
-    *,
-    is_topics: bool,
-) -> bool:
-    """Strict snapshot-less superset check: no reliance on ``updated_at`` timestamps.
-
-    Existing fragments in ``c_doc`` must match ``m_doc`` identically (``mx == x``); existing topics
-    may only grow their ``tasks`` / ``cores`` union from newly added fragments while preserving ``created_at``.
-    """
-    if c_doc is None:
-        return False
-    if m_doc is None:
-        return not bool(c_doc)
-    c_seq = c_doc.get("seq")
-    m_seq = m_doc.get("seq")
-    if isinstance(c_seq, int) and not isinstance(c_seq, bool):
-        if not (isinstance(m_seq, int) and not isinstance(m_seq, bool)) or m_seq < c_seq:
-            return False
-    c_skip = {x for x in (c_doc.get("skipped_turns") or []) if isinstance(x, int) and not isinstance(x, bool)}
-    m_skip = {x for x in (m_doc.get("skipped_turns") or []) if isinstance(x, int) and not isinstance(x, bool)}
-    if not (c_skip <= m_skip):
-        return False
-    c_receipts = c_doc.get("receipts")
-    if c_receipts is not None:
-        if not isinstance(c_receipts, dict):
-            return False
-        m_receipts = m_doc.get("receipts") if isinstance(m_doc.get("receipts"), dict) else {}
-        for rk, rv in c_receipts.items():
-            if rk not in m_receipts or m_receipts[rk] != rv:
-                return False
-    m_raw = m_doc.get("items") if "items" in m_doc else []
-    c_raw = c_doc.get("items") if "items" in c_doc else []
-    if not isinstance(m_raw, list) or not isinstance(c_raw, list):
-        return False
-    m_items = {str(x.get("id")): x for x in m_raw if isinstance(x, dict) and x.get("id")}
-    topic_mutable = {"tasks", "cores", "updated_at"}
-    for x in c_raw:
-        if not isinstance(x, dict) or not x.get("id"):
-            return False
-        cid = str(x["id"])
-        if cid not in m_items:
-            return False
-        mx = m_items[cid]
-        if mx == x:
-            continue
-        if not is_topics:
-            # Without a verified `.sp-chat-move.json` copy snapshot, any difference on an existing
-            # fragment (`importance`, `tasks`, `cores`, `turns`, `*_explicit`, etc.) is a potential
-            # unmerged edit on `copy` — refuse conservatively!
-            return False
-        if {k: v for k, v in mx.items() if k not in topic_mutable} != {k: v for k, v in x.items() if k not in topic_mutable}:
-            return False
-        if not (set(x.get("tasks") or []) <= set(mx.get("tasks") or [])):
-            return False
-        if not (set(x.get("cores") or []) <= set(mx.get("cores") or [])):
-            return False
-    return True
-
-
-def _copy_memory_unmodified_since_receipt(target: Path, copy_files: dict[str, Path]) -> bool:
-    """True when ``target`` holds a valid ``.sp-chat-move.json`` proving every ``memory/*`` file in
-    ``target`` is byte-for-byte unchanged since it was copied from ``original``."""
-    receipt = _target_receipt(target)
-    if not isinstance(receipt, dict):
-        return False
-    rec_copy = receipt.get("copy")
-    rec_before = receipt.get("before")
-    if not isinstance(rec_copy, dict) or not isinstance(rec_before, dict):
-        return False
-    snap_mem_rels = {k for k in rec_copy if isinstance(k, str) and k.startswith("memory/")}
-    curr_mem_rels = {k for k in copy_files if k.startswith("memory/")}
-    if curr_mem_rels != snap_mem_rels:
-        return False
-    for rel in snap_mem_rels:
-        c_entry = rec_copy.get(rel)
-        b_entry = rec_before.get(rel)
-        if not (isinstance(c_entry, list) and len(c_entry) == 2 and isinstance(b_entry, list) and len(b_entry) == 3):
-            return False
-        # At snapshot time, copy and before had identical (size, sha256) for every memory file.
-        if (c_entry[0], c_entry[1]) != (b_entry[0], b_entry[2]):
-            return False
-        p = copy_files[rel]
-        try:
-            st = p.stat()
-            if (st.st_size, _sha(p)) != (c_entry[0], c_entry[1]):
-                return False
-        except OSError:
-            return False
-    return True
-
-
-def _memory_original_holds_copy(rel: str, original: Path, target: Path) -> bool:
-    """True when ``original`` holds everything ``target`` holds for a ``memory/*.json`` file."""
-    mine_path = original / rel
-    copy_path = target / rel
-    if rel in _EPHEMERAL_MEMORY_FILES:
-        return True
-    if mine_path.is_file() and _bytes_equal(mine_path, copy_path):
-        return True
-
-    if rel == _PENDING_MEMORY_REL:
-        c_pending = _read_json_obj(copy_path)
-        if c_pending is None:
-            return False
-        c_topics = c_pending.get("topics") if isinstance(c_pending.get("topics"), dict) else None
-        c_frags = c_pending.get("fragments") if isinstance(c_pending.get("fragments"), dict) else None
-        return (
-            _topics_or_frags_doc_holds(_effective_memory_doc(original, "memory/topics.json"), c_topics, is_topics=True)
-            and _topics_or_frags_doc_holds(_effective_memory_doc(original, "memory/fragments.json"), c_frags, is_topics=False)
-        )
-
-    if rel in ("memory/topics.json", "memory/fragments.json"):
-        return _topics_or_frags_doc_holds(
-            _effective_memory_doc(original, rel),
-            _effective_memory_doc(target, rel),
-            is_topics=(rel == "memory/topics.json"),
-        )
-
-    if rel == "memory/turn_incoming.json":
-        m_doc = _read_json_obj(mine_path)
-        c_doc = _read_json_obj(copy_path)
-        if m_doc is None or c_doc is None:
-            return False
-        m_bt = m_doc.get("by_turn") if isinstance(m_doc.get("by_turn"), dict) else {}
-        c_bt = c_doc.get("by_turn") if isinstance(c_doc.get("by_turn"), dict) else {}
-        for tk, c_ids in c_bt.items():
-            if not isinstance(c_ids, list):
-                return False
-            raw_m_ids = m_bt.get(tk)
-            m_ids: list[Any] = raw_m_ids if isinstance(raw_m_ids, list) else []
-            if not (set(c_ids) <= set(m_ids)):
-                return False
-        return True
-
-    if rel == "memory/markup.json":
-        m_doc = _read_json_obj(mine_path)
-        c_doc = _read_json_obj(copy_path)
-        if m_doc is None or c_doc is None:
-            return False
-        m_turns = m_doc.get("by_turn")
-        c_turns = c_doc.get("by_turn")
-        if not isinstance(m_turns, dict) or not isinstance(c_turns, dict):
-            return False
-        for tk, c_entry in c_turns.items():
-            if tk not in m_turns or m_turns[tk] != c_entry:
-                return False
-        return True
-
-    return False
-
-
 def newer(original: Path, target: Path) -> str:
     """Which of the two folders a stopped move left holds the later writes:
     ``same``, ``original`` (it holds all the copy holds, and more) or
     ``target`` (the copy holds a write the original lacks). A chat's files
     are appended to, so a file of the copy is held by the original when the
     original's begins with it; meta.json, which the copy rewrote, counts
-    only for ``same``, without its ``project``; rewritten ``memory/*.json``
-    files are compared structurally."""
+    only for ``same``, without its ``project``."""
     mine = {p.relative_to(original).as_posix(): p for p in _files(original)}
     copy = {p.relative_to(target).as_posix(): p for p in _files(target)}
-    copy_mem_unmodified = _copy_memory_unmodified_since_receipt(target, copy)
     for rel, p in copy.items():
-        if rel == "meta.json":
-            continue
-        if rel.startswith("memory/"):
-            if copy_mem_unmodified and (
-                rel in mine
-                or (rel == _PENDING_MEMORY_REL and "memory/topics.json" in mine and "memory/fragments.json" in mine)
-            ):
-                continue
-            if not _memory_original_holds_copy(rel, original, target):
-                return "target"
-            continue
-        if rel not in mine:
+        if rel != "meta.json" and (rel not in mine or not _starts_with(mine[rel], p)):
             return "target"
-        if not _starts_with(mine[rel], p):
-            return "target"
-    same = (
-        set(mine) == set(copy)
-        and _meta_but_project(original) == _meta_but_project(target)
-        and all(
-            rel == "meta.json"
-            or (_bytes_equal(mine[rel], p) if rel.startswith("memory/") else mine[rel].stat().st_size == p.stat().st_size)
-            for rel, p in copy.items()
-        )
-    )
+    same = (set(mine) == set(copy) and _meta_but_project(original) == _meta_but_project(target)
+            and all(rel == "meta.json" or mine[rel].stat().st_size == p.stat().st_size
+                    for rel, p in copy.items()))
     return "same" if same else "original"
 
 
@@ -524,7 +301,12 @@ def abandon(root: str | Path, agent: str, to: str) -> dict[str, Any]:
         original = others[0]
         if target.is_dir():
             with ExitStack() as held:
-                _hold_chat_locks(held, target, agent, where=to)
+                for name in LOCKED_FILES:
+                    try:
+                        held.enter_context(acquire_flock(target / f"{name}.lock", mode="a", timeout_s=0))
+                    except FileSafetyError:
+                        raise MoveRefused(409, f"a hook holds the {name} lock of {agent} in {to}: "
+                                               "the agent is running there") from None
                 if newer(original, target) == "target":
                     raise MoveRefused(409, f"the copy at {target} holds writes the original at {original} "
                                            "lacks: compare the two by hand; nothing was removed")
@@ -694,7 +476,11 @@ def _finish_published_move(root: Path, agent: str, receipt: dict) -> dict[str, A
         after = {key: tuple(value) for key, value in receipt["copy"].items()}
         # Release inner file handles before a directory rename on Windows.
         with ExitStack() as held:
-            _hold_chat_locks(held, folder, agent)
+            for name in LOCKED_FILES:
+                try:
+                    held.enter_context(acquire_flock(folder / f"{name}.lock", mode="a", timeout_s=0))
+                except FileSafetyError:
+                    raise MoveRefused(409, f"a hook holds the {name} lock of {agent}: the agent is running") from None
             if fingerprint(folder) != before or fingerprint_bytes(target) != after:
                 raise MoveRefused(409, _stopped(agent, to, folder, target))
         try:
@@ -763,7 +549,11 @@ def _copy_in(root: Path, agent: str, to: str, prepare: Callable[[dict], None]) -
     holds the ledger's lock. Publish a verified copy with its receipt."""
     with ExitStack() as held:
         origin, folder = _check(root, agent, to)
-        _hold_chat_locks(held, folder, agent)
+        for name in LOCKED_FILES:
+            try:
+                held.enter_context(acquire_flock(folder / f"{name}.lock", mode="a", timeout_s=0))
+            except FileSafetyError:
+                raise MoveRefused(409, f"a hook holds the {name} lock of {agent}: the agent is running") from None
         # A hook may have written and released its lock since preflight.
         try:
             meta = safe_read_json(folder / "meta.json")

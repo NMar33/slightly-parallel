@@ -55,10 +55,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from .file_safety import given_path
 from .keeplib import PartialWrite
 from .server_address import DEFAULT_PORT
-from . import __version__, app_settings, backup as backup_engine, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
+from . import __version__, app_settings, backup as backup_engine, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
 from .entitylib import project_codes
 from .csvio import CsvReadUnavailable, DamagedFile, read_rows
-from . import chatstore
 from .refusals import Reasons, Refused, refusal_response, refused_response
 from .config import Settings, lan_refusal
 from .db import FIXTURES, ViewStore
@@ -70,6 +69,7 @@ from .routers import (
     architecture,
     artifacts,
     backup as backup_router,
+    mirror as mirror_router,
     boards,
     prompts,
     promptlib,
@@ -117,7 +117,6 @@ from .routers import (
     time_tracking,
     evidence,
     calendar,
-    chat_memory,
     cores,
     publish,
     story_release,
@@ -662,6 +661,44 @@ async def _backup_loop(app: FastAPI) -> None:
             log.exception("scheduled backup failed — the schedule continues")
 
 
+async def _mirror_loop(app: FastAPI) -> None:
+    """Git backup (gitmirror.py): the branches of every project that is on, by the setting or by its own answer.
+
+    A turn is git reading each connected repository and writing its mirror:
+    in a thread, off the request path, as the backups are. The first turn
+    comes one tick after the start, so a restart catches up at once; a turn
+    that fails is on record for the check-up and the schedule goes on.
+    """
+    last = 0.0
+    while True:
+        await asyncio.sleep(gitmirror.TICK_SECONDS)
+        try:
+            root = app.state.store.data_root
+            values = app_settings.load(root)
+            general = bool(values.get("mirror.enabled", False))
+            every = max(1, int(values.get("mirror.every_minutes", 15))) * 60
+            if last and time.monotonic() - last < every - gitmirror.TICK_SECONDS / 2:
+                continue
+            from .checkup import _folders
+            folders = _folders(app.state.store)
+            # The setting is the answer for all; a project may have its own. Nothing on: nothing is looked at.
+            if not gitmirror.any_on(root, general, [code for code, _ in folders]):
+                continue
+            last = time.monotonic()
+            turns = await asyncio.to_thread(gitmirror.sync_all, root, folders, general=general,
+                                            chosen=str(values.get("mirror.folder") or ""))
+            for turn in turns:
+                if turn.error:
+                    log.warning("branch mirror of %s failed: %s", turn.source, turn.error)
+                elif turn.kept or turn.dropped:
+                    log.info("branch mirror of %s — %d branches, kept %d, dropped %d",
+                             turn.source, turn.branches, len(turn.kept), len(turn.dropped))
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("the branch mirror's turn failed — the schedule continues")
+
+
 # The largest JSON body the server reads: a story with its pictures is the
 # biggest write, well under it. Uploads are not JSON and do not pass here.
 MAX_JSON_BODY = 64 * 1024 * 1024
@@ -680,7 +717,7 @@ _WRITE_TOOLS = ("write_entry", "update_entry", "task_update", "task_report", "ta
                 "task_done", "next_tasks",
                 "core_new", "core_note", "core_attach", "core_off", "publish_write", "usage_prices_write",
                 "entrypoint_stop", "entrypoint_way", "entrypoint_shot", "entrypoint_ask", "entrypoint_answer",
-                "task_topic", "carry_brief", "note_write", "note_image", "message", "messages", "chat_mark")
+                "task_topic", "carry_brief", "note_write", "note_image", "message", "messages")
 assert set(_WRITE_TOOLS) <= set(_MCP_TOOLS), "a write tool named here is not served"
 MCP_REFUSAL = (
     f"agents write through the Slightly Parallel MCP tools ({', '.join(_WRITE_TOOLS)}), not by HTTP. "
@@ -731,7 +768,6 @@ _MCP_WRITE_PATHS = (
     r"/api/messages",
     r"/api/messages/inbox",
     r"/api/roles/current",
-    rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/mark",
 )
 from .routers.messages import PROGRAM_KEY_NEEDED  # noqa: E402 — one sentence for both gates
 MCP_PATH_REFUSAL = (
@@ -998,7 +1034,7 @@ _ROW_WRITES: tuple[tuple["re.Pattern[str]", str, Any], ...] = (
 #: The MCP write paths that name a row by its id and are checked in their
 #: libraries instead (the guard test reads both lists).
 ROW_CHECKED_IN_LIBRARIES: tuple[str, ...] = (
-    "/api/publishing/cards/", "/api/notes/", "/api/entrypoints/", chatstore.CHATS_API_PREFIX,
+    "/api/publishing/cards/", "/api/notes/", "/api/entrypoints/",
 )
 
 
@@ -1591,7 +1627,6 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(sprint_deck.router)
     app.include_router(evidence.router)
     app.include_router(agents_extra.router)
-    app.include_router(chat_memory.router)
     app.include_router(memberships_routes.router)
     app.include_router(boards.router)
     app.include_router(sets.router)
@@ -1616,6 +1651,7 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(timelapse.router)
     app.include_router(tour.router)
     app.include_router(backup_router.router)
+    app.include_router(mirror_router.router)
 
     # The terminal is always routed and answers only while it is switched on
     # (setting terminal.enabled, or SP_ENABLE_TERMINAL); the token is
@@ -1672,6 +1708,7 @@ async def _running_app(
         )
         _start_disk_catalogue(app.state.store)
         app.state.backup_task = asyncio.create_task(_backup_loop(app))
+        app.state.mirror_task = asyncio.create_task(_mirror_loop(app))
         app.state.memory_task = asyncio.create_task(_memory_loop(app))
         # Freed heap pages go back to the system once the rebuilds stop
         # (memtrim.py; Linux with glibc only).
@@ -1770,7 +1807,7 @@ async def _running_app(
                 log.exception("could not finish project message exports")
             held.close()
             app.state.root_lock = None
-        for name in ("backup_task", "memory_task", "trim_task", "message_task", "ping_task", "archive_task",
+        for name in ("backup_task", "mirror_task", "memory_task", "trim_task", "message_task", "ping_task", "archive_task",
                      "walk_task"):
             task = getattr(app.state, name, None)
             if task is not None:
@@ -2130,6 +2167,7 @@ def create_app(
     app.state.prompt_root = Path(prompt_root) if prompt_root else None
     app.state.watchers = []
     app.state.backup_task = None
+    app.state.mirror_task = None
 
     _register_exception_handlers(app)
 

@@ -7150,19 +7150,6 @@ def get_task_thread(store: "ViewStore", task_id: str) -> dict[str, Any]:
             if fe.get("status") != "open":
                 fe["batch_note_id"] = ""
 
-    from . import chatmemory
-
-    base_entries = [_public_entry_view(e) for e in folded_entries]
-    chat_entries = chatmemory.task_chat_fragment_entries(store, task_id, t_proj)
-    if chat_entries:
-        tagged = [(0, idx, e) for idx, e in enumerate(base_entries)] + [
-            (1, idx, e) for idx, e in enumerate(chat_entries)
-        ]
-        tagged.sort(key=lambda item: (str(item[2].get("at") or item[2].get("created_at") or "")[:19], item[0], item[1]))
-        merged_entries = [item[2] for item in tagged]
-    else:
-        merged_entries = base_entries
-
     return {
         "task_id": task_id,
         "project": t_proj,
@@ -7183,7 +7170,7 @@ def get_task_thread(store: "ViewStore", task_id: str) -> dict[str, Any]:
             "git_unavailable": False,
         },
         "active_card": active_card,
-        "entries": merged_entries,
+        "entries": [_public_entry_view(e) for e in folded_entries],
         "batch_slices": batch_slices,
         "item_comments": [_item_comment_view(c) for c in t_comment_rows],
     }

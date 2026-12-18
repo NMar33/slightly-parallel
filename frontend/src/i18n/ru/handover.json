@@ -92,8 +92,5 @@
   "The task's records could not be read.": "Не удалось прочитать записи задачи.",
   "A summary holds cards of one project in one phase": "В одной сводке — карточки одного проекта и одной фазы",
   "The edit of {id} is not saved. Another task opens without it.": "Правка {id} не сохранена. Другая задача откроется без неё.",
-  "Go without saving": "Перейти без сохранения",
-  "Fragment {id}": "Фрагмент {id}",
-  "Chat fragment": "Фрагмент чата",
-  "Open in chat": "Открыть в чате"
+  "Go without saving": "Перейти без сохранения"
 }

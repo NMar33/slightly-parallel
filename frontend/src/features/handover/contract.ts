@@ -9,7 +9,6 @@ import { createContext } from 'react'
 import { useQuery } from '@tanstack/react-query'
 
 import { getJson, postJson } from '../../lib/getJson'
-import type { FragmentHighlightsView, FragmentQuoteItem } from '../chats/chatMarkup'
 import type {
   AutoComplexityView, HandoverItemView, HumanAttention, QueuePriority, TaskAgentStateView, TaskAssessmentView, TaskOrigin,
 } from '../project/kanban/model'
@@ -138,28 +137,6 @@ export interface ControlCenterSnapshot {
 
 export interface BatchSliceView { note_id: string; note_title: string; intro_md: string; slice_md: string; updated_at: string }
 
-export interface ChatFragmentEntryView {
-  entry_id: string
-  kind: 'chat_fragment'
-  created_at: string
-  at?: string
-  agent_id: string
-  session_id: string
-  fragment_id: string
-  topic_id: string
-  turns: number[]
-  importance: number
-  importance_effective: number
-  operator_tags: string[]
-  cores: string[]
-  tokens_est: number
-  log: string
-  quotes?: FragmentQuoteItem[]
-  highlights?: FragmentHighlightsView
-}
-
-export type TaskThreadEntryView = TaskEntryView | ChatFragmentEntryView
-
 export interface TaskThreadResponse {
   task_id: string
   project: string
@@ -174,7 +151,7 @@ export interface TaskThreadResponse {
   assessment: TaskAssessmentView | null
   auto_complexity: AutoComplexityView
   active_card: ControlCenterCardView | null
-  entries: TaskThreadEntryView[]
+  entries: TaskEntryView[]
   batch_slices: BatchSliceView[]
   item_comments: TaskItemCommentView[]
 }

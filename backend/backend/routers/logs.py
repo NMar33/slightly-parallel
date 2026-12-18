@@ -26,8 +26,7 @@ LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 
 def summary(store: ViewStore, request: Request) -> dict[str, Any]:
     s = logbook.stats()
-    log_file = logbook.active_log_file()
-    log_root, log_root_source = logbook.active_log_place()
+    log_file = logbook.LOG_FILE
     try:
         size = log_file.stat().st_size if log_file else 0
     except OSError:
@@ -51,8 +50,6 @@ def summary(store: ViewStore, request: Request) -> dict[str, Any]:
         "uptime_s": int(time.time() - logbook.STARTED_AT),
         "data_root": str(store.data_root),
         "log_file": str(log_file) if log_file else "",
-        "log_root": str(log_root) if log_root else "",
-        "log_root_source": log_root_source,
         "log_file_bytes": size,
         "log_archives": len(kept),
         "log_archive_bytes": kept_bytes,

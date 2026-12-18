@@ -62,7 +62,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Literal
 
 from . import limits, messagedb
-from .file_safety import acquire_flock, atomic_write, atomic_write_json, lock_path, replace_file
+from .file_safety import GIT_BACKUP_FOLDER, acquire_flock, atomic_write, atomic_write_json, lock_path, replace_file
 from .terminal_diagnostic_name import is_snapshot_filename
 
 log = logging.getLogger("sp.backup")
@@ -89,12 +89,15 @@ _CHAT_MOVE_CONTROL_GLOBS = (".sp-chat-move.json", "..sp-chat-move.json.*.tmp")
 # unchanged tables are hard links an archive must not hold (the operator, 7
 # Dec: «не включать в бэкапы»). `program-keys` holds the keys of the
 # connected programs when the data folder is the default one
-# (programs.keys_dir): secrets of this machine, like operator.token. Nothing else
+# (programs.keys_dir): secrets of this machine, like operator.token.
+# `git-backup` holds the copies of the projects' git repositories
+# (gitmirror.FOLDER): hundreds of megabytes, remade from the repositories by
+# the next turn, and of no use on another machine. Nothing else
 # belongs here — a backup that quietly leaves things out is the class of bug
 # this feature exists against, so both lists are reported by the API and
 # shown on the page rather than living only in this file.
 DIAGNOSTICS_DIR = "diagnostics"
-EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR, ".catalogue", "program-keys", messagedb.REGISTRY_WORK_DIR)
+EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR, ".catalogue", "program-keys", GIT_BACKUP_FOLDER, messagedb.REGISTRY_WORK_DIR)
 _RESTORE_WORK_PREFIX = ".sp-restore-"
 _ACTIVE_RESTORE = ".active-restore"
 
@@ -315,9 +318,35 @@ def _is_restore_control(name: str) -> bool:
     return name.startswith(_RESTORE_WORK_PREFIX) or (name.startswith("." + _RESTORE_WORK_PREFIX) and name.endswith(".tmp"))
 
 
+def _left_out_whole(name: str) -> bool:
+    """A top-level name the archive leaves out as a whole folder: by its name, never by a file pattern.
+
+    ``docs.lock/`` or a folder called ``operator.token`` is not one: the
+    patterns of ``EXCLUDE_GLOBS`` drop files, and what such a folder holds
+    is archived.
+    """
+    return _is_diagnostics(name) or name in EXCLUDE_DIRS or _is_restore_control(name)
+
+
+def _entries(data_root: Path) -> Iterator[Path]:
+    """Everything under the data root in the order of ``sorted(data_root.rglob("*"))``, without
+    going down into a top-level folder the archive leaves out whole.
+
+    Such a folder may be large and busy (the git copies, the terminal
+    logs); nothing in it is archived, so nothing in it is listed. The
+    folder itself is still named, as before; ``_excluded`` drops it.
+    Nothing else is cut: every other entry comes exactly as it did.
+    """
+    for top in sorted(data_root.iterdir()):
+        yield top
+        if top.is_symlink() or not top.is_dir() or _left_out_whole(top.name):
+            continue
+        yield from sorted(top.rglob("*"))
+
+
 def walk_source(data_root: Path) -> Iterator[tuple[Path, str]]:
     """Every file to archive, as (absolute path, name inside the tar)."""
-    for path in sorted(data_root.rglob("*")):
+    for path in _entries(data_root):
         # Symlinks are followed by nothing here: a link is copied as neither
         # its target nor itself, because restoring one would either duplicate
         # data or point at a path that does not exist on the restoring
@@ -325,7 +354,9 @@ def walk_source(data_root: Path) -> Iterator[tuple[Path, str]]:
         if not path.is_file() or path.is_symlink():
             continue
         rel = path.relative_to(data_root)
-        if _excluded(rel) or rel.as_posix() in ("sp.sqlite-wal", "sp.sqlite-shm", "sp.sqlite-journal"):
+        # A plain file that only bears the name of the copies' folder is a file of the data like any other.
+        if rel.parts != (GIT_BACKUP_FOLDER,) and (
+                _excluded(rel) or rel.as_posix() in ("sp.sqlite-wal", "sp.sqlite-shm", "sp.sqlite-journal")):
             continue
         yield path, f"{ARCHIVE_ROOT}/{rel.as_posix()}"
 
@@ -333,7 +364,7 @@ def walk_source(data_root: Path) -> Iterator[tuple[Path, str]]:
 def walk_dirs(data_root: Path) -> Iterator[tuple[Path, str]]:
     """Every directory, so an empty one survives the round trip."""
     yield data_root, ARCHIVE_ROOT
-    for path in sorted(data_root.rglob("*")):
+    for path in _entries(data_root):
         if not path.is_dir() or path.is_symlink():
             continue
         rel = path.relative_to(data_root)
@@ -345,13 +376,16 @@ def walk_dirs(data_root: Path) -> Iterator[tuple[Path, str]]:
 def skipped_links(data_root: Path) -> list[str]:
     """The symbolic links ``walk_source`` leaves out, as paths inside the
     data root — counted and shown, so the operator knows they are not in
-    the archive. Links inside the excluded folders are not counted."""
+    the archive. Links inside the excluded folders are not counted. A link
+    at the top that only bears the name of an excluded folder is counted:
+    the exclusion is of the server's own folder of that name, and a link is
+    another place, which nothing here vouches for."""
     out: list[str] = []
-    for path in sorted(data_root.rglob("*")):
+    for path in _entries(data_root):
         if not path.is_symlink():
             continue
         rel = path.relative_to(data_root)
-        if not _excluded(rel):
+        if not _excluded(rel) or (len(rel.parts) == 1 and rel.parts[0] in EXCLUDE_DIRS):
             out.append(rel.as_posix())
     return out
 

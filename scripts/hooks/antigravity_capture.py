@@ -255,16 +255,12 @@ def _pre_turn_signals(
     task_cmd = any(c == "task" or c.startswith("now") for c in commands)
     where_sig = cap._task_where(said) if task_cmd else None
     waiting = msgs.claim_for_hook(root, agent, folder=cap.folder) if operator_prompt else []
-    if waiting:
-        cap.note_turn_incoming(turn_number, [str(m.get("id") or "") for m in waiting])
-    memory_rem = cap.memory_reminder(turn_number) if (operator_prompt and not same_active_signal) else ""
     return {
         "turn_number": turn_number,
         "identity": ident,
         "commands": commands,
         "task_where": where_sig,
         "messages": waiting,
-        "memory_reminder": memory_rem or None,
     }
 
 

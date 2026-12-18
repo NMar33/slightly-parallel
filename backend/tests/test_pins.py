@@ -89,12 +89,9 @@ def test_the_hook_names_a_mark_by_the_servers_id():
 
 
 def test_the_hook_reads_a_chat_as_the_server_does(tmp_path: Path):
-    d = _chat(tmp_path, [("    one\n\\## Turn 9 · 2026-11-16T10:00:00 quoted", "  two\nlines"), ("three", "")])
+    d = _chat(tmp_path, [("one\n\\## Turn 9 · 2026-11-16T10:00:00 quoted", "two\nlines"), ("three", "")])
     server = [(t.number, t.user_summary, t.agent_summary) for t in sessions.parse_turns(d / "chat.md")]
     assert [(n, u, a) for n, _at, u, a in hookshared.chat_turns(d / "chat.md")] == server
-    unstripped = hookshared.chat_turns(d / "chat.md", strip=False)
-    assert [(n, u.strip(), a.strip()) for n, _at, u, a in unstripped] == server
-    assert unstripped[0][2].startswith("    one") and unstripped[0][3].startswith("  two")
 
 
 # ---------------------------------------------------------------------------

@@ -435,18 +435,6 @@ WALK: dict[str, Walk] = {
     "standup_material": (lambda x, n: {"date": f"2610-{(n % 28) + 1:02d}", "claim": True}, ()),
     "messages": (_messages, ()),
     "my_role": (lambda x, n: {}, ()),
-    "chat_mark": (
-        lambda x, n: {
-            "mark": [{
-                "topic": "new",
-                "turns": [1],
-                "importance": 2,
-                "log": f"Logged work {n}.",
-                "work": {"desc": f"Work {n}"},
-            }]
-        },
-        (("mark", 0), ("mark", 0, "work")),
-    ),
 }
 
 

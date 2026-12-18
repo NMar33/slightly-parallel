@@ -37,7 +37,6 @@ import { statusLabel } from '../project/kanban/editor/StatusRow'
 import { hasPendingHandover } from '../project/kanban/model'
 import { TaskAddModal, TaskEditorEmbedded } from '../project/kanban/TaskEditor'
 import { AttentionSelect } from './cards'
-import { ChatFragmentEntry } from './ChatFragmentEntry'
 import {
   brief, nodeKey, shortAgent, useTaskThread,
   type BeforeAfterImageView, type ControlCenterBatchView, type ControlCenterCardView, type TaskEntryView, type TaskItemCommentView, type TaskThreadResponse,
@@ -109,7 +108,7 @@ function SentComments({ rows }: { rows: TaskItemCommentView[] }) {
 /** Review: the card that waits for a decision, read at ease; without one, the last delivery as it was handed over. */
 function Review({ card, thread }: { card: ControlCenterCardView | null; thread: TaskThreadResponse | undefined }) {
   if (card) return <OpenReview card={card} />
-  const last = [...(thread?.entries ?? [])].reverse().find((e): e is TaskEntryView => e.kind === 'delivery')
+  const last = [...(thread?.entries ?? [])].reverse().find((e) => e.kind === 'delivery')
   if (!last) return <p className="m-0 text-13 text-tertiary">{t('Nothing of this task waits for your decision now.')}</p>
   return (
     <div className="flex flex-col gap-10 min-w-0" data-last-delivery={last.entry_id}>
@@ -233,13 +232,7 @@ function History({ thread }: { thread: TaskThreadResponse }) {
       ))}
       {thread.entries.length === 0 && <p className="m-0 text-13 text-tertiary">{t('No record of this task yet.')}</p>}
       <ol className="m-0 p-0 list-none flex flex-col gap-12">
-        {thread.entries.map((entry) => {
-          const itemComments = thread.item_comments.filter((c) => c.entry_id === entry.entry_id)
-          if (entry.kind === 'chat_fragment') {
-            return <ChatFragmentEntry key={entry.entry_id} taskId={thread.task_id} project={thread.project} entry={entry} comments={itemComments} />
-          }
-          return <HistoryItem key={entry.entry_id} entry={entry} comments={itemComments} />
-        })}
+        {thread.entries.map((entry) => <HistoryItem key={entry.entry_id} entry={entry} comments={thread.item_comments.filter((c) => c.entry_id === entry.entry_id)} />)}
       </ol>
       {waiting > 0 && !thread.active_card && (
         <div><Button variant="secondary" size="sm" disabled={desk.busy} onClick={() => void desk.sendComments(thread.task_id, { submissionId })}>{t('Send comments ({n})', { n: waiting })}</Button></div>

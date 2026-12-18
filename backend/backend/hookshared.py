@@ -1003,6 +1003,41 @@ def lock_path(path: Any) -> Path:
     return p.with_name(p.name + ".lock")
 
 
+GIT_BACKUP_FOLDER = "git-backup"      # the copies of the projects' git repositories (gitmirror.py), at the top of the data folder
+
+
+def is_link(path: Any) -> bool:
+    """A symbolic link or a Windows junction: a name that is another place."""
+    return os.path.islink(path) or bool(getattr(os.path, "isjunction", lambda _p: False)(path))
+
+
+def own_store(root: Path, path: Any, name: str) -> bool:
+    """Whether ``path`` is the server's own folder ``name`` at the top of the data folder ``root``, or lies in it.
+
+    The one answer for everything that walks or watches the data folder
+    and leaves such a store out: the FIRST part of the path below the data
+    folder is that name, and the entry of that name there is a real folder.
+    A folder of the same name deeper down (a project so called), a file of
+    that name, a link of that name to another place — none of these is the
+    store, and they are seen like anything else.
+    """
+    target = Path(path)
+    parts: tuple[str, ...] = ()
+    for here, top in ((target, root), (target.parent.resolve() / target.name if target.name else target, root.resolve())):
+        try:
+            parts = here.relative_to(top).parts
+            break
+        except (ValueError, OSError, RuntimeError):
+            continue
+    if not parts or parts[0] != name:
+        return False
+    own = root / name
+    try:
+        return not is_link(own) and own.is_dir()
+    except OSError:
+        return False
+
+
 _hook_deadline: ContextVar[float | None] = ContextVar("capture_lock_deadline", default=None)
 
 
@@ -3187,19 +3222,17 @@ def ping_turn_numbers(chat_path: Any) -> set[int]:
                     continue
                 try:
                     datetime.fromisoformat(header.group(2))
-                    turn_n = int(header.group(1))
                 except ValueError:
                     continue
-                pings.add(turn_n)
+                pings.add(int(header.group(1)))
     except OSError:
         return set()
     return pings
 
 
-def chat_turns(chat_path: Any, *, strip: bool = True) -> list[tuple[int, str, str, str]]:
+def chat_turns(chat_path: Any) -> list[tuple[int, str, str, str]]:
     """(turn, at, user, agent) of every turn of a chat.md — the server's
-    sessions.parse_chat, read the same way (a test holds the two equal).
-    With ``strip=False``, leading horizontal indentation on line 1 is kept."""
+    sessions.parse_chat, read the same way (a test holds the two equal)."""
     try:
         text = Path(chat_path).read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -3212,9 +3245,7 @@ def chat_turns(chat_path: Any, *, strip: bool = True) -> list[tuple[int, str, st
 
     def flush() -> None:
         if head is not None:
-            u_txt = "\n".join(user).strip() if strip else "\n".join(user).rstrip()
-            a_txt = "\n".join(agent).strip() if strip else "\n".join(agent).rstrip()
-            out.append((head[0], head[1], u_txt, a_txt))
+            out.append((head[0], head[1], "\n".join(user).strip(), "\n".join(agent).strip()))
 
     lines = text.split("\n")
     if lines and lines[-1] == "":
@@ -3224,11 +3255,10 @@ def chat_turns(chat_path: Any, *, strip: bool = True) -> list[tuple[int, str, st
         if m:
             try:
                 datetime.fromisoformat(m.group(2))
-                turn_n = int(m.group(1))
             except ValueError:
                 continue
             flush()
-            head, user, agent, mode = (turn_n, m.group(2)), [], [], ""
+            head, user, agent, mode = (int(m.group(1)), m.group(2)), [], [], ""
             continue
         if head is None:
             continue
