@@ -48,6 +48,7 @@ CHATS = "chats"
 CHATS_API = "/api/chats"
 CHATS_API_PREFIX = "/api/chats/"
 MEMORY = "memory"
+PENDING_CAPTURE = "pending-capture"
 #: A chat folder on its way into a project (the one-chat move, chatmove.py):
 #: ``<chats>/.incoming-<agent>``. No listing counts it as a chat.
 INCOMING = ".incoming-"
@@ -101,6 +102,12 @@ def is_chat_memory_parts(parts: tuple[str, ...]) -> bool:
     """``parts`` relative to the data root lie inside a chat's memory folder:
     ``projects/<project>/chats/<agent>/memory/…``."""
     return len(parts) >= 5 and parts[0] == PROJECTS and parts[2] == CHATS and parts[4] == MEMORY
+
+
+def is_chat_spool_parts(parts: tuple[str, ...]) -> bool:
+    """``parts`` relative to the data root lie inside a chat's pending capture spool:
+    ``projects/<project>/chats/<agent>/pending-capture/…``."""
+    return len(parts) >= 5 and parts[0] == PROJECTS and parts[2] == CHATS and parts[4] == PENDING_CAPTURE
 
 
 def is_chat_memory_file(rel: str | os.PathLike[str]) -> bool:

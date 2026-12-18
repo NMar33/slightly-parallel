@@ -320,7 +320,7 @@ def apply(store: ViewStore, agent_id: str) -> dict[str, Any]:
         if req.get("state") != "proposed":
             raise UndoRefused("nothing is proposed yet: call undo_propose with the operator's choice first")
         after = int(req.get("proposed_turn") or 0)
-        nxt = next((t for t in turns if t.number > after), None)
+        nxt = next((t for t in turns if t.number > after and operator_text(t).strip()), None)
         if nxt is None:
             raise UndoRefused(f"not confirmed: the operator has not answered yet. Archiving waits for {CONFIRM}")
         if "yes" not in _tags(nxt):

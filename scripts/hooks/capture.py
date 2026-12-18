@@ -25,12 +25,14 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import tempfile
 import sys
 import time
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 # The tools send and read UTF-8 (JSON on stdin and stdout). Windows would
 # use its own code page here: a Cyrillic prompt was stored garbled and the
@@ -45,11 +47,7 @@ for _stream in (sys.stdin, sys.stdout, sys.stderr):
 def timed_hook(main, tool: str):
     """Run a hook; then tell the server which chats it wrote (signal_changed_chats)."""
     try:
-        deadline = time.monotonic() + META_LOCK_TIMEOUT_S
-        # Standalone hook modules each load hookshared by path.
-        with (shared.hook_lock_budget(deadline), msgs._shared.hook_lock_budget(deadline),
-              pings.shared.hook_lock_budget(deadline)):
-            return _timed_hook(main, tool)
+        return _timed_hook(main, tool)
     finally:
         signal_changed_chats()
 
@@ -197,10 +195,18 @@ def _fallback_folder(root: Path, project: str, agent: str) -> Path:
 
 
 META_LOCK = "meta.json.lock"
-# Keep 5 ms of the 75 ms lock budget for scheduler wakeup and cleanup.
-META_LOCK_TIMEOUT_S = 0.070
+META_LOCK_TIMEOUT_S = shared.HOOK_PROMPT_LOCK_TIMEOUT_S
+STOP_LOCK_TIMEOUT_S = shared.HOOK_STOP_LOCK_TIMEOUT_S
 CHAT_TAIL_BYTES = 8192
 DONE_LOOKUP_TIMEOUT_S = 2
+_SPOOL_KEY_LIMIT = 64
+
+# Single table of placeholder replies when an open turn is closed without Stop
+# (hook overtaken or server recovery after a missed Stop).
+OPEN_TURN_REASONS: dict[str, str] = {
+    "overtaken": "(no reply yet when the next message was typed)",
+    "stop_missed": "(no reply recorded before the chat became idle)",
+}
 
 
 def _with_meta_lock(fn):
@@ -890,9 +896,14 @@ def where_notice(where: dict) -> str:
 class TurnCapture:
     """Capture state for one agent in one project."""
 
-    def __init__(self, data_root: str | Path, project: str, agent_name: str):
+    def __init__(self, data_root: str | Path, project: str, agent_name: str, *,
+                 lock_timeout_s: float | None = None, ledger_timeout_s: float | None = None):
         self.data_root = Path(data_root).expanduser()
-        self._lock_deadline = time.monotonic() + META_LOCK_TIMEOUT_S
+        self._lock_timeout_s = float(STOP_LOCK_TIMEOUT_S if lock_timeout_s is None else lock_timeout_s)
+        self._ledger_timeout_s = float(
+            (msgs.HOOK_CLAIM_TIMEOUT_S if self._lock_timeout_s <= 0.5 else msgs.MESSAGE_LEDGER_LOCK_TIMEOUT_S)
+            if ledger_timeout_s is None else ledger_timeout_s
+        )
         self.project = project
         self.agent_name = agent_name
         if chatstore is not None:
@@ -908,6 +919,7 @@ class TurnCapture:
         # caller then keeps its read positions, so the next one reads again).
         self.usage_failed = False
         self._last_closed_markup: tuple[int, str, str, bool, bool, bool] | None = None
+        self._pending_origin: dict | None = None
 
     def role_context(self, session_id: str) -> str:
         """Read the current assignment for this event's project and chat."""
@@ -991,14 +1003,15 @@ class TurnCapture:
             shared.sync_directory(folder.parent)
 
     def _lock_timeout(self) -> float:
-        return max(0.0, self._lock_deadline - time.monotonic())
+        return max(0.0, self._lock_timeout_s)
 
     @contextmanager
-    def _meta_lock(self, timeout_s: float = META_LOCK_TIMEOUT_S):
+    def _meta_lock(self, timeout_s: float | None = None):
         if not self.folder.is_dir():
             yield
             return
-        with shared.locked(self.meta_path, min(timeout_s, self._lock_timeout())) as held:
+        wait_s = self._lock_timeout() if timeout_s is None else min(timeout_s, self._lock_timeout())
+        with shared.locked(self.meta_path, wait_s) as held:
             if not held:
                 raise TimeoutError("capture could not lock meta.json")
             yield
@@ -1225,21 +1238,420 @@ class TurnCapture:
                 results.append(f"keep-alive off for {label}. Type #ping to turn it on again")
         return results
 
-    def _open_ping(self, meta: dict, text: str, session_ref: str) -> dict:
+    def _open_ping(self, meta: dict, text: str, session_ref: str, *, spool_key: str | None = None) -> dict:
         turn = int(meta.get("message_count", 0)) + 1
         started = now_iso()
         started = self._append(meta, turn, f"\n## Turn {turn} · {started}{pings.HEADER_SUFFIX}\n**User**: {text}\n") or started
-        meta.update(message_count=turn, pending_turn=turn, pending_ping=True,
+        meta.update(message_count=turn, pending_turn=turn, pending_ping=True, pending_operator=False,
                     pending_started=started, pending_user_text=text, pending_session_ref=session_ref)
         self._note_turn(meta, turn, shared.now_epoch())
+        self._remember_spool_key(meta, spool_key)
         _atomic_write_json(self.meta_path, meta)
         return {"turn_number": turn, "ping": True}
+
+    # -- unified spool (pending-capture/) & mid-turn wake helpers -----------
+
+    def _spool_dir(self) -> Path:
+        return self.folder / shared.PENDING_CAPTURE_DIR
+
+    def _has_pending_spool(self) -> bool:
+        spool_dir = self._spool_dir()
+        return spool_dir.is_dir() and any(spool_dir.glob("*.json"))
+
+    def _spool_event(self, kind: str, payload: dict) -> Path:
+        """Persist a turn start or end durably when meta/stamp locks are busy.
+
+        Each spooled file gets a unique, file-stable event id and a strictly
+        monotonic filename prefix so retries of the same file are idempotent
+        while distinct turns with identical text in the same second never collide
+        and FIFO order is preserved even on coarse clocks.
+        """
+        self._ensure_folder()
+        spool_lock = self.folder / shared.PENDING_CAPTURE_DIR
+        with shared.locked(spool_lock, timeout_s=0.05, shared=True) as held:
+            if not held:
+                raise TimeoutError(
+                    f"could not lock {self.meta_path.name} ({shared.PENDING_CAPTURE_DIR} is locked)"
+                )
+            spool_dir = self._spool_dir()
+            spool_dir.mkdir(parents=True, exist_ok=True)
+            existing = sorted(spool_dir.glob("*.json"))
+            last_ns = 0
+            if existing:
+                head = existing[-1].name.split("-", 1)[0]
+                if head.isdigit():
+                    last_ns = int(head)
+            stamp_ns = max(time.time_ns(), last_ns + 1)
+            nonce = secrets.token_hex(6)
+            event_id = f"ev_{stamp_ns:020d}_{nonce}"
+            record = {"v": 1, "kind": kind, "key": event_id, "at": now_iso(), "payload": payload}
+            final = spool_dir / f"{stamp_ns:020d}-{nonce}.json"
+            fd, tmp = tempfile.mkstemp(dir=spool_dir, suffix=".tmp")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(record, fh, ensure_ascii=False)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                _replace(tmp, final)
+                shared.sync_directory(spool_dir)
+            finally:
+                Path(tmp).unlink(missing_ok=True)
+            return final
+
+    def _journal_has_event(self, name: str, spool_key: str | None) -> bool:
+        if not spool_key:
+            return False
+        path = self.folder / f"{name}.jsonl"
+        if not path.is_file():
+            return False
+        for line in reversed(shared.tail_lines(path)):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("spool_key") == spool_key:
+                return True
+        return False
+
+    @staticmethod
+    def _set_spooled_finishing(
+        meta: dict,
+        spool_key: str | None,
+        closed: tuple[int, str | None, str, str, bool, dict | None],
+        markup: tuple[int, str, str, bool, bool, bool] | None,
+    ) -> None:
+        if not spool_key:
+            return
+        raw = meta.get("spooled_finishing")
+        fmap = dict(raw) if isinstance(raw, dict) else {}
+        fmap[spool_key] = {
+            "closed": list(closed),
+            "markup": list(markup) if markup is not None else None,
+            "done": [],
+            "commits": [],
+        }
+        meta["spooled_finishing"] = fmap
+
+    @staticmethod
+    def _remember_spool_key(meta: dict, spool_key: str | None) -> None:
+        if not spool_key:
+            return
+        keys = [str(k) for k in (meta.get("spooled_keys") or []) if isinstance(k, str)]
+        if spool_key not in keys:
+            keys.append(spool_key)
+        meta["spooled_keys"] = keys[-_SPOOL_KEY_LIMIT:]
+
+    @staticmethod
+    def _is_open_operator_turn(meta: dict) -> bool:
+        """True when meta holds an active operator turn whose grants must stay intact."""
+        if (meta.get("pending_turn") is None or meta.get("helper")
+                or meta.get("pending_ping") or meta.get("pending_quiet")):
+            return False
+        if "pending_operator" in meta:
+            return bool(meta["pending_operator"])
+        pending_text = str(meta.get("pending_user_text") or "")
+        return (bool(pending_text.strip()) and shared.operator_wrote(pending_text)
+                and msgs.MARKER_RE.match(pending_text) is None)
+
+    def _classify_sp_marker(self, prompt: str) -> tuple[str, dict | None, str]:
+        """Read-only classification of an incoming SP terminal marker.
+
+        Returns ``(kind, row, transformed_prompt)`` where ``kind`` is:
+        - ``"in"``: verified pure inter-agent wake/message for this chat;
+        - ``"stray"``: verified pure stray terminal wake for another chat;
+        - ``"late_strip"``: verified late wake followed by operator text;
+        - ``""``: ordinary operator text (or forged/reused marker).
+        """
+        m = msgs.MARKER_RE.match(prompt or "")
+        if m is None or not msgs.ledger_path(self.data_root).exists():
+            return "", None, prompt
+        sender, msg_id = m.group(1), m.group(2)
+        try:
+            row = msgs._peek_row(self.data_root, msg_id, folder=self.folder)
+        except Exception:  # noqa: BLE001 — fall back to normal prompt handling
+            return "", None, prompt
+        if row is None or row["from_agent"] != sender or row["landed_at"]:
+            return "", None, prompt
+        submitted = (prompt or "").strip()
+        notice = msgs.wake_text(row)
+        if row["to_agent"] == self.agent_name:
+            eligible = (
+                row["terminal_state"] != "reserved"
+                and (
+                    bool(row["codex_checked"])
+                    or row["terminal_state"] == "uncertain"
+                    or row["delivered_via"] in ("", "terminal", "codex", "stop")
+                )
+            )
+            if eligible:
+                late = msgs._was_delivered_before_late_notice(row)
+                wake = (
+                    bool(row["codex_thread"] or row["codex_checked"])
+                    or row["delivered_via"] in ("codex", "stop")
+                    or row["terminal_state"] == "uncertain"
+                )
+                if submitted == notice:
+                    info = {**row, "already_notified": "1"} if late else dict(row)
+                    return "in", info, msgs.wrap(info, prompt)
+                if not wake and not submitted.startswith(notice):
+                    return "in", dict(row), msgs.wrap(row, prompt)
+            wm = msgs._WAKE_RE.match(prompt or "")
+            if wm is not None and msgs._was_delivered_before_late_notice(row):
+                rest = (prompt or "")[wm.end():]
+                if rest.strip():
+                    return "late_strip", dict(row), rest.lstrip()
+            return "", None, prompt
+        stray_eligible = row["delivered_via"] == "terminal" or row["terminal_state"] in ("sending", "uncertain")
+        if stray_eligible and (prompt or "").rstrip() == notice:
+            return "stray", dict(row), msgs.wrap_stray(row, prompt)
+        wm = msgs._WAKE_RE.match(prompt or "")
+        if wm is not None and msgs._was_delivered_before_late_notice(row):
+            rest = (prompt or "")[wm.end():]
+            if rest.strip():
+                return "late_strip", dict(row), rest.lstrip()
+        return "", None, prompt
+
+    def drain_spool(self) -> int:
+        """Replay spooled turn starts and ends in strict FIFO order, idempotently.
+
+        Uses the global lock order (``capture-stamps.lock`` outer,
+        ``meta.json.lock`` inner) so concurrent hooks and server reconciliation
+        never deadlock and never duplicate a turn. Any read error, lock timeout,
+        or finalization failure stops the loop immediately so newer events never
+        overtake older ones and unfinished finalization resumes on retry.
+        """
+        spool_dir = self._spool_dir()
+        if not spool_dir.is_dir():
+            return 0
+        files = sorted(spool_dir.glob("*.json"))
+        if not files:
+            return 0
+        drained = 0
+        with shared.locked(self.folder / "capture-stamps", self._lock_timeout()) as held:
+            if not held:
+                return 0
+            for path in sorted(spool_dir.glob("*.json")):
+                try:
+                    record = json.loads(path.read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    continue
+                except (OSError, ValueError) as exc:
+                    self._lost("spooled capture event unreadable", exc)
+                    break
+                if not isinstance(record, dict):
+                    self._lost("spooled capture event invalid", ValueError("not a JSON object"))
+                    break
+                kind = str(record.get("kind") or "")
+                key = str(record.get("key") or path.stem)
+                payload = record.get("payload") if isinstance(record.get("payload"), dict) else {}
+                finishing_state: dict[str, Any] | None = None
+                try:
+                    with self._meta_lock():
+                        meta = self._load_meta()
+                        already = bool(key and key in (meta.get("spooled_keys") or []))
+                        raw_finishing = meta.get("spooled_finishing")
+                        finishing_map: dict[str, Any] = raw_finishing if isinstance(raw_finishing, dict) else {}
+                        if already and key in finishing_map and isinstance(finishing_map[key], dict):
+                            finishing_state = dict(finishing_map[key])
+                        elif not already:
+                            if kind == "open":
+                                origin = payload.get("origin")
+                                if isinstance(origin, dict) and origin:
+                                    meta.update(origin)
+                                mk = str(payload.get("marker_kind") or "")
+                                if not bool(payload.get("quiet")) and mk in ("in", "stray") and self._is_open_operator_turn(meta):
+                                    turn = int(meta["pending_turn"])
+                                    tr = str(payload.get("transformed_text") or payload.get("user_text") or "")
+                                    self._append(meta, turn, f"\n{tr.rstrip()}\n")
+                                    self._remember_spool_key(meta, key)
+                                    _atomic_write_json(self.meta_path, meta)
+                                else:
+                                    self._apply_open_locked(
+                                        meta,
+                                        str(payload.get("user_text") or ""),
+                                        quiet=bool(payload.get("quiet")),
+                                        session_ref=str(payload.get("session_ref") or ""),
+                                        started_at=payload.get("started_at") or record.get("at"),
+                                        precomputed=None,
+                                        marker_kind=mk,
+                                        marker_row=payload.get("marker_row") if isinstance(payload.get("marker_row"), dict) else None,
+                                        transformed_text=payload.get("transformed_text"),
+                                        spool_key=key,
+                                    )
+                            elif kind == "close":
+                                self._last_closed_markup = None
+                                closed = self._close_turn_locked(
+                                    meta,
+                                    str(payload.get("agent_text") or ""),
+                                    close_if_missing=bool(payload.get("close_if_missing", True)),
+                                    continuation=bool(payload.get("continuation")),
+                                    codex_turn_id=payload.get("codex_turn_id"),
+                                    transcript=payload.get("transcript"),
+                                    recover_session=str(payload.get("recover_session") or ""),
+                                    touched_work=bool(payload.get("touched")),
+                                    stop_observation=payload.get("stop_observation"),
+                                    transcript_checkpoint=payload.get("transcript_checkpoint"),
+                                    ended_at=payload.get("ended_at") or record.get("at"),
+                                    spool_key=key,
+                                )
+                                if closed is not None:
+                                    self._pop_closed_markup()
+                                    fmap = meta.get("spooled_finishing")
+                                    if isinstance(fmap, dict) and isinstance(fmap.get(key), dict):
+                                        finishing_state = dict(fmap[key])
+                                elif key and key not in (meta.get("spooled_keys") or []):
+                                    self._remember_spool_key(meta, key)
+                                    _atomic_write_json(self.meta_path, meta)
+                            else:
+                                self._lost("spooled capture event unknown kind", ValueError(kind))
+                                break
+                except (OSError, TimeoutError) as exc:
+                    if isinstance(exc, OSError):
+                        self._lost("spooled capture event meta write failed", exc)
+                    break
+                if finishing_state is not None:
+                    closed_raw = finishing_state.get("closed") or []
+                    closed_tuple = (
+                        int(closed_raw[0]), closed_raw[1], str(closed_raw[2]),
+                        str(closed_raw[3]), bool(closed_raw[4]), closed_raw[5],
+                    )
+                    markup_raw = finishing_state.get("markup")
+                    markup_tuple = (
+                        (int(markup_raw[0]), str(markup_raw[1]), str(markup_raw[2]),
+                         bool(markup_raw[3]), bool(markup_raw[4]), bool(markup_raw[5]))
+                        if isinstance(markup_raw, list) and len(markup_raw) == 6 else None
+                    )
+                    done_stages = {str(s) for s in (finishing_state.get("done") or [])}
+                    saved_commits = [str(c) for c in (finishing_state.get("commits") or [])]
+
+                    def _mark_stage(
+                        stage_name: str,
+                        extra: dict[str, Any] | None = None,
+                        *,
+                        _key: str = key,
+                        _done: set[str] = done_stages,
+                    ) -> None:
+                        _done.add(stage_name)
+                        with self._meta_lock():
+                            m = self._load_meta()
+                            fmap = m.get("spooled_finishing")
+                            if isinstance(fmap, dict) and isinstance(fmap.get(_key), dict):
+                                entry = dict(fmap[_key])
+                                entry["done"] = sorted(_done)
+                                if extra and "commits" in extra:
+                                    entry["commits"] = [str(c) for c in (extra["commits"] or [])]
+                                fmap = dict(fmap)
+                                fmap[_key] = entry
+                                m["spooled_finishing"] = fmap
+                                _atomic_write_json(self.meta_path, m)
+
+                    try:
+                        self._finish_closed_turn(
+                            closed_tuple,
+                            transcript=payload.get("transcript"),
+                            times=payload.get("times"),
+                            points=payload.get("points"),
+                            touched=payload.get("touched"),
+                            committed=payload.get("committed"),
+                            commit_calls=payload.get("commit_calls"),
+                            turn_started=payload.get("turn_started"),
+                            closed_markup=markup_tuple,
+                            spool_key=key,
+                            stage_done=done_stages,
+                            saved_commits=saved_commits,
+                            on_stage_done=_mark_stage,
+                            raise_on_io_error=True,
+                        )
+                        with self._meta_lock():
+                            m = self._load_meta()
+                            fmap = m.get("spooled_finishing")
+                            if isinstance(fmap, dict) and key in fmap:
+                                fmap = dict(fmap)
+                                fmap.pop(key, None)
+                                if fmap:
+                                    m["spooled_finishing"] = fmap
+                                else:
+                                    m.pop("spooled_finishing", None)
+                                _atomic_write_json(self.meta_path, m)
+                    except (OSError, TimeoutError) as exc:
+                        self._lost("spooled turn finalization deferred", exc)
+                        break
+                path.unlink(missing_ok=True)
+                drained += 1
+        return drained
+
+    def close_open_turn(
+        self,
+        *,
+        reason: str = "overtaken",
+        transcript_path: str = "",
+        incoming_prompt: str = "",
+        expected_turn: int | None = None,
+        expected_started: str | None = None,
+        segment_reader=None,
+    ) -> bool:
+        """Close an open turn without a Stop event (one shared closer for hook and server).
+
+        Returns True when the open turn was closed (or spooled for closure), False
+        when nothing needed closing (no pending turn, CAS mismatch, duplicate
+        prompt replay, or a pure SP agent wake arriving mid-operator-turn).
+        """
+        if reason not in OPEN_TURN_REASONS:
+            raise ValueError(f"unknown open-turn close reason: {reason}")
+        self.drain_spool()
+        if self._has_pending_spool():
+            # Never overtake undrained older spool entries; let the prompt path spool behind them.
+            return False
+        meta = self._load_meta() if self.meta_path.exists() else {}
+        pending = meta.get("pending_turn")
+        if pending is None:
+            return False
+        if expected_turn is not None and int(pending) != int(expected_turn):
+            return False
+        if expected_started is not None and str(meta.get("pending_started") or "") != expected_started:
+            return False
+        if incoming_prompt:
+            if meta.get("pending_user_text") == incoming_prompt.rstrip():
+                return False
+            if self._is_open_operator_turn(meta):
+                kind, _row, _transformed = self._classify_sp_marker(incoming_prompt)
+                if kind in ("in", "stray"):
+                    return False
+        text = ""
+        points = None
+        touched = None
+        committed = None
+        if transcript_path and segment_reader is not None:
+            seg = segment_reader(transcript_path, self.transcript_pos(transcript_path))
+            if seg is not None:
+                text = seg.text or ""
+                began = next(
+                    (float(h[1]) for h in meta.get("turns") or []
+                     if isinstance(h, list) and len(h) >= 2 and h[0] == pending
+                     and isinstance(h[1], (int, float))),
+                    None,
+                )
+                if text and began is not None and seg.text_at is not None and seg.text_at < began:
+                    text = ""
+                points = seg.points
+                touched = seg.touched
+                committed = seg.committed
+        text = text or OPEN_TURN_REASONS[reason]
+        self.complete_turn(
+            text,
+            transcript=transcript_path or None,
+            points=points,
+            touched=touched,
+            committed=committed,
+        )
+        return True
 
     # -- public API ---------------------------------------------------------
 
     def outgoing_wait_notices(self) -> list[str]:
         try:
-            return [msgs.wait_notice(row) for row in msgs.claim_wait_notices(self.data_root, self.agent_name, folder=self.folder)]
+            return [msgs.wait_notice(row) for row in msgs.claim_wait_notices(
+                self.data_root, self.agent_name, folder=self.folder, timeout=self._ledger_timeout_s)]
         except Exception as exc:  # noqa: BLE001 — a notice must not interrupt capture
             self._lost("outgoing waiting messages not reported", exc)
             return []
@@ -1250,49 +1662,280 @@ class TurnCapture:
                   started_at: str | None = None) -> dict:
         """Record the user's message; the answer arrives via complete_turn.
 
-        Returns the signals dict so context-capable adapters can surface it.
-        ``quiet``: a turn the hook answers itself (#usage on Claude Code):
-        the model never sees it, so nothing that is told once (the standup,
-        a scan's reminders, the commits with no task) is spent on it.
-        ``deliver``: the adapter shows the notice to the model on this
-        prompt (Claude Code's and Codex's hooks), so the messages other
-        agents sent this chat that are still waiting are handed over in it.
-        session_ref is the originating session from this capture event.
-        End-of-turn adapters disable snapshot_work because they did not see
-        the start of the turn.
+        Slow non-meta I/O (git status, scans.csv, standup check, task scans,
+        message ledger calls) runs outside ``meta.json.lock`` so the lock is
+        held only for the brief ``chat.md`` append and atomic ``meta.json``
+        checkpoint. When ``meta.json.lock`` is contended past the hook's short
+        budget, the prompt is spooled durably to ``pending-capture/`` instead
+        of being dropped.
         """
-        signals, check_memory, turn_incoming_ids = self._open_turn_locked(
-            user_text, quiet=quiet, deliver=deliver, session_ref=session_ref,
-            snapshot_work=snapshot_work, codex_notify=codex_notify, started_at=started_at,
+        self._ensure_folder()
+        self.drain_spool()
+
+        # Phase 1 (outside meta.json.lock): normalize input, classify SP marker,
+        # and gather slow read-only inputs.
+        user_text = (user_text or "").encode("utf-8", "replace").decode("utf-8")
+        session_ref = session_ref.strip().encode("utf-8", "replace").decode("utf-8")
+        text_key = user_text.rstrip()
+        snap = self._load_meta() if self.meta_path.exists() else self._load_meta()
+        if self._pending_origin:
+            snap.update(self._pending_origin)
+
+        marker_kind, marker_row, transformed_text = ("", None, user_text)
+        if not quiet:
+            marker_kind, marker_row, transformed_text = self._classify_sp_marker(user_text)
+
+        # Fast-path checks: a pure SP wake/stray arriving mid-operator-turn or a
+        # repeat of the exact same unanswered prompt does not need git status,
+        # scans.csv, or standup checks.
+        pending_key_snap = user_text if snap.get("pending_ping") else text_key
+        repeat_candidate = (
+            snap.get("pending_turn") is not None
+            and snap.get("pending_user_text") == pending_key_snap
+            and (snap.get("pending_session_ref", "") == session_ref
+                 or (codex_notify is not None and not snap.get("pending_session_ref")))
         )
-        if turn_incoming_ids:
-            # Persist turn-scoped incoming message ids strictly inside memory/ outside the meta lock.
-            self.note_turn_incoming(int(signals["turn_number"]), turn_incoming_ids)
-        if check_memory:
-            # Read chat.md and memory state outside the meta lock.
-            signals["memory_reminder"] = self.memory_reminder(int(signals["turn_number"])) or None
+        mid_turn_candidate = not quiet and marker_kind in ("in", "stray") and self._is_open_operator_turn(snap)
+        precomputed: dict[str, Any] = {}
+        if not mid_turn_candidate and not repeat_candidate:
+            settings = _load_settings(self.data_root)
+            preview_helper = bool(snap.get("helper")) or not shared.operator_wrote(transformed_text)
+            if quiet or preview_helper:
+                settings = {**settings, "standup_enabled": False, "decision_hint_enabled": False,
+                            "contract_refresh_turns": 0, "files_due_enabled": False, "architecture_due_enabled": False}
+            today = now_iso()[:10]
+            standup_due = None
+            if settings["standup_enabled"] and snap.get("standup_asked") != today and chatstore is not None:
+                standup_due = _standup_owed(self.data_root, self.project)
+            scans = (
+                _read_csv(self.data_root / "scans.csv")
+                if settings["files_due_enabled"] or settings["architecture_due_enabled"]
+                else []
+            )
+            dirty_before = None
+            if snapshot_work and not (quiet or preview_helper):
+                dirty_before = _dirty_baseline(str(snap.get("cwd") or ""))
+            meta_tid = str(snap.get("terminal") or "").strip()
+            env_tid = os.environ.get("SP_TERMINAL", "").strip()
+            resolved_terminal = ""
+            if meta_tid:
+                if env_tid == meta_tid:
+                    resolved_terminal = meta_tid
+                elif _resolve_terminal(self.data_root, str(snap.get("tool") or ""), helper=bool(snap.get("helper"))) == meta_tid:
+                    resolved_terminal = meta_tid
+            snap_copy = dict(snap)
+            said_preview = "" if (quiet or preview_helper) else shared.command_text(transformed_text or "")
+            cmds_preview = list(dict.fromkeys(" ".join(m.group(1).lower().split()) for m in _COMMAND_RE.finditer(said_preview)))
+            if "sudo" in cmds_preview and not shared.standalone_operator_tag(transformed_text or "", "#sudo"):
+                cmds_preview.remove("sudo")
+            titles_owed = [] if quiet or preview_helper else _titles_owed(self.data_root, self.agent_name, snap_copy)
+            membership_summary = None if quiet or preview_helper else self._membership_turn(snap_copy, cmds_preview)
+            tasks_made = [] if quiet or preview_helper else _tasks_made(self.data_root, self.agent_name, snap_copy)
+            precomputed = {
+                "settings": settings,
+                "today": today,
+                "standup_due": standup_due,
+                "scans": scans,
+                "dirty_before": dirty_before,
+                "resolved_terminal": resolved_terminal,
+                "snap_tasks_seen": snap.get("tasks_seen"),
+                "snap_titles_told": snap.get("titles_told"),
+                "snap_membership_has_key": "membership_seen" in snap,
+                "snap_membership_seen": snap.get("membership_seen"),
+                "titles_owed": titles_owed,
+                "titles_told_next": snap_copy.get("titles_told"),
+                "membership_summary": membership_summary,
+                "membership_seen_has_key": "membership_seen" in snap_copy,
+                "membership_seen_next": snap_copy.get("membership_seen"),
+                "tasks_made": tasks_made,
+                "tasks_seen_next": snap_copy.get("tasks_seen"),
+                "where_told_next": snap_copy.get("where_told"),
+                "where_told_complete_next": snap_copy.get("where_told_complete"),
+            }
+
+        # Phase 2 (short meta.json.lock): preserve active operator turn on pure
+        # SP wake, or append chat.md and checkpoint meta.json; spool on timeout
+        # or whenever older spooled events are still pending (strict FIFO).
+        spooled = False
+        mid_turn_wake = False
+
+        def _spool_open() -> tuple[dict[str, Any], bool, bool, bool]:
+            started_stamp = _parse_stamp(started_at)[0] or now_iso()
+            origin = self._pending_origin
+            self._pending_origin = None
+            self._spool_event("open", {
+                "user_text": user_text,
+                "quiet": quiet,
+                "session_ref": session_ref,
+                "started_at": started_stamp,
+                "marker_kind": marker_kind,
+                "marker_row": marker_row,
+                "transformed_text": transformed_text,
+                **({"origin": origin} if origin else {}),
+            })
+            est_turn = int(snap.get("message_count") or 0) + 1
+            return {
+                "turn_number": est_turn,
+                "spooled": True,
+                "capture_warnings": [],
+                "standup_due": False,
+                "decision_hint": None,
+                "contract_refresh_due": False,
+                "files_due": None,
+                "architecture_due": None,
+                "kept": [],
+                "identity": None,
+            }, False, bool(snap.get("helper")), not quiet
+
+        if self._has_pending_spool():
+            spooled = True
+            signals, check_memory, is_helper, need_ledger_land = _spool_open()
+        else:
+            try:
+                with self._meta_lock():
+                    if self._has_pending_spool():
+                        raise TimeoutError("older spooled capture events are still pending")
+                    meta = self._load_meta()
+                    if self._pending_origin:
+                        meta.update(self._pending_origin)
+                        self._pending_origin = None
+                    if not quiet and marker_kind in ("in", "stray") and self._is_open_operator_turn(meta):
+                        mid_turn_wake = True
+                        turn = int(meta["pending_turn"])
+                        self._append(meta, turn, f"\n{transformed_text.rstrip()}\n")
+                        _atomic_write_json(self.meta_path, meta)
+                        signals = {
+                            "turn_number": turn,
+                            "mid_turn_wake": True,
+                            "capture_warnings": [],
+                            "standup_due": False,
+                            "decision_hint": None,
+                            "contract_refresh_due": False,
+                            "files_due": None,
+                            "architecture_due": None,
+                            "kept": [],
+                            "identity": None,
+                        }
+                        check_memory = False
+                        is_helper = bool(meta.get("helper"))
+                        need_ledger_land = True
+                    else:
+                        signals, check_memory, is_helper, need_ledger_land = self._apply_open_locked(
+                            meta,
+                            user_text,
+                            quiet=quiet,
+                            session_ref=session_ref,
+                            codex_notify=codex_notify,
+                            started_at=started_at,
+                            precomputed=precomputed,
+                            marker_kind=marker_kind,
+                            marker_row=marker_row,
+                            transformed_text=transformed_text,
+                        )
+            except TimeoutError:
+                spooled = True
+                signals, check_memory, is_helper, need_ledger_land = _spool_open()
+
+        # Phase 3 (outside meta.json.lock): land message markers, claim waiting
+        # messages, report outgoing waits, and run non-meta signal lookups.
+        if signals.get("codex_duplicate"):
+            return signals
+        turn = int(signals.get("turn_number") or 0)
+        if signals.get("ping"):
+            if deliver:
+                signals["outgoing_wait_notices"] = self.outgoing_wait_notices()
+            return signals
+
+        message_in = None
+        message_stray = None
+        late_notice = None
+        if not quiet and need_ledger_land and msgs.MARKER_RE.match(user_text):
+            try:
+                message_in = msgs.take_marker(
+                    self.data_root, self.agent_name, user_text, turn,
+                    folder=self.folder, timeout=self._ledger_timeout_s,
+                )
+            except Exception as exc:  # noqa: BLE001 — the turn is recorded either way
+                self._lost("message marker not read", exc)
+            if message_in is None:
+                try:
+                    message_stray = msgs.take_stray(
+                        self.data_root, self.agent_name, user_text, turn,
+                        folder=self.folder, timeout=self._ledger_timeout_s,
+                    )
+                except Exception as exc:  # noqa: BLE001 — the turn is recorded either way
+                    self._lost("message marker not read", exc)
+            if message_in and message_in.get("already_notified"):
+                late_notice = message_in["id"]
+            elif message_in is None and message_stray is None:
+                try:
+                    _, late_notice = msgs.strip_late_notice(
+                        self.data_root, self.agent_name, user_text, turn,
+                        folder=self.folder, timeout=self._ledger_timeout_s,
+                    )
+                except Exception as exc:  # noqa: BLE001 — keep the operator's prompt
+                    self._lost("late message marker not read", exc)
+
+        waiting: list[dict] = []
+        if deliver and not quiet and not signals.get("duplicate"):
+            try:
+                waiting = msgs.claim_for_hook(
+                    self.data_root, self.agent_name, folder=self.folder, timeout=self._ledger_timeout_s,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self._lost("waiting messages not handed over", exc)
+
+        if not signals.get("duplicate"):
+            signals["outgoing_wait_notices"] = self.outgoing_wait_notices() if deliver and not quiet else []
+            signals["message_in"] = (
+                {"id": message_in["id"], "from": message_in["from_agent"],
+                 "reply_to": message_in.get("reply_to") or ""}
+                if message_in and not message_in.get("already_notified") else None
+            )
+            signals["message_late"] = late_notice
+            signals["message_stray"] = (
+                {"id": message_stray["id"], "from": message_stray["from_agent"],
+                 "to": message_stray["to_agent"]}
+                if message_stray else None
+            )
+            signals["messages"] = [{"id": m["id"], "from_agent": m["from_agent"]} for m in waiting]
+
+        turn_incoming_ids: list[str] = []
+        if not quiet and not is_helper:
+            if message_in and message_in.get("id"):
+                turn_incoming_ids.append(str(message_in["id"]))
+            for m in waiting:
+                mid = str(m.get("id") or "")
+                if mid and mid not in turn_incoming_ids:
+                    turn_incoming_ids.append(mid)
+
+        if turn_incoming_ids and turn > 0:
+            self.note_turn_incoming(turn, turn_incoming_ids)
+        if deliver and check_memory and not mid_turn_wake and not spooled and message_stray is None:
+            signals["memory_reminder"] = self.memory_reminder(turn) or None
+        signals.pop("duplicate", None)
         return signals
 
-    @_with_meta_lock
-    def _open_turn_locked(self, user_text: str, *, quiet: bool = False, deliver: bool = False,
-                          session_ref: str = "", snapshot_work: bool = True,
-                          codex_notify: tuple[str, str, str | None] | None = None,
-                          started_at: str | None = None) -> tuple[dict, bool, list[str]]:
-        # A lone surrogate (half of an emoji pasted from a terminal) is no
-        # UTF-8: meta.json and chat.md both refused it, and the turn was lost.
+    def _apply_open_locked(
+        self,
+        meta: dict,
+        user_text: str,
+        *,
+        quiet: bool = False,
+        session_ref: str = "",
+        codex_notify: tuple[str, str, str | None] | None = None,
+        started_at: str | None = None,
+        precomputed: dict[str, Any] | None = None,
+        marker_kind: str = "",
+        marker_row: dict | None = None,
+        transformed_text: str | None = None,
+        spool_key: str | None = None,
+    ) -> tuple[dict, bool, bool, bool]:
+        """Short meta-locked core of open_turn (also called by drain_spool)."""
         user_text = (user_text or "").encode("utf-8", "replace").decode("utf-8")
-        meta = self._load_meta()
         if "chat_bytes" not in meta and not meta.get("message_count") and not self.chat_path.exists():
-            # An empty capture has a known boundary. Publish it before the
-            # first Markdown bytes so even that first prompt can be retried.
             meta["chat_bytes"] = 0
             _atomic_write_json(self.meta_path, meta)
-        # The same message delivered twice while the previous turn is still
-        # unanswered (interrupt + resend, or a retried hook event) is one
-        # turn, not two — answered before any ledger is read for it.
-        # Leading whitespace distinguishes an indented quotation from a
-        # terminal notice. Ordinary prompts ignore trailing whitespace, as the
-        # chat log does. A keep-alive hook retry must match the whole prompt.
         text_key = user_text.rstrip()
         session_ref = session_ref.strip().encode("utf-8", "replace").decode("utf-8")
         if "chat_bytes" in meta and (size := self._chat_size()) < meta["chat_bytes"]:
@@ -1302,7 +1945,7 @@ class TurnCapture:
                 meta["pending_chat_gap"] = True
             _atomic_write_json(self.meta_path, meta)
         if codex_notify is not None and self._codex_notify_seen(meta, text_key, *codex_notify):
-            return {"codex_duplicate": True}, False, []
+            return {"codex_duplicate": True}, False, bool(meta.get("helper")), False
         pending_key = user_text if meta.get("pending_ping") else text_key
         if (
             meta.get("pending_turn") is not None
@@ -1311,12 +1954,14 @@ class TurnCapture:
                  or (codex_notify is not None and not meta.get("pending_session_ref")))
         ):
             warnings = meta.pop("capture_warnings", []) if not quiet else []
-            if warnings:
+            if warnings or spool_key:
+                self._remember_spool_key(meta, spool_key)
                 _atomic_write_json(self.meta_path, meta)
             if meta.get("pending_ping"):
-                return {"turn_number": int(meta["pending_turn"]), "ping": True, "capture_warnings": warnings}, False, []
+                return {"turn_number": int(meta["pending_turn"]), "ping": True, "capture_warnings": warnings}, False, False, False
             return {
                 "turn_number": int(meta["pending_turn"]),
+                "duplicate": True,
                 "capture_warnings": warnings,
                 "standup_due": False,
                 "decision_hint": None,
@@ -1325,114 +1970,66 @@ class TurnCapture:
                 "architecture_due": None,
                 "kept": [],
                 "identity": None,
-            }, False, []
+            }, False, bool(meta.get("helper")), False
         self._recover_interrupted_prompt(meta, user_text)
         self._check_stamps(meta)
         warnings = meta.pop("capture_warnings", []) if not quiet else []
-        # A #usage answered while the turn before was still open is written
-        # now, after it (answer_usage).
         self._flush_deferred(meta, following=True)
-        meta_tid = str(meta.get("terminal") or "").strip()
-        env_tid = os.environ.get("SP_TERMINAL", "").strip()
-        terminal = (
-            meta_tid
-            if meta_tid and (
-                env_tid == meta_tid
-                or _resolve_terminal(
-                    self.data_root, str(meta.get("tool") or ""), helper=bool(meta.get("helper")),
-                ) == meta_tid
+        pre = precomputed or {}
+        if "resolved_terminal" in pre:
+            terminal = str(pre["resolved_terminal"] or "")
+        else:
+            meta_tid = str(meta.get("terminal") or "").strip()
+            env_tid = os.environ.get("SP_TERMINAL", "").strip()
+            terminal = (
+                meta_tid
+                if meta_tid and (
+                    env_tid == meta_tid
+                    or _resolve_terminal(
+                        self.data_root, str(meta.get("tool") or ""), helper=bool(meta.get("helper")),
+                    ) == meta_tid
+                )
+                else ""
             )
-            else ""
-        )
-        if (terminal and not quiet and not meta.get("helper") and meta.get("pending_turn") is None):
+        if terminal and not quiet and not meta.get("helper") and meta.get("pending_turn") is None:
             try:
                 ping = pings.take(self.data_root, self.agent_name, terminal, user_text)
             except (OSError, ValueError) as exc:
                 self._lost("keep-alive marker not read", exc)
             else:
                 if ping:
-                    signals = self._open_ping(meta, user_text, session_ref)
-                    if deliver:
-                        signals["outgoing_wait_notices"] = self.outgoing_wait_notices()
+                    signals = self._open_ping(meta, user_text, session_ref, spool_key=spool_key)
                     if warnings:
                         signals["capture_warnings"] = warnings
-                    return signals, False, []
+                    return signals, False, False, False
         meta.pop("pending_ping", None)
-        # A message another agent sent, typed into this chat's terminal by
-        # the server: a prompt that opens with a marker the ledger knows (for
-        # this chat, from that sender, not taken before). Its turn is the
-        # sender's: kept inside <sp-message from=…> (hookshared.NOT_OPERATOR),
-        # so no tag in it acts, here or on the server. A marker the ledger
-        # does not know is the operator's text like any other.
-        message_in = None
-        if not quiet:
-            try:
-                message_in = msgs.take_marker(self.data_root, self.agent_name, user_text,
-                                              int(meta.get("message_count", 0)) + 1, folder=self.folder)
-            except Exception as exc:  # noqa: BLE001 — the turn is recorded either way
-                self._lost("message marker not read", exc)
-            if message_in is not None:
-                user_text = msgs.wrap(message_in, user_text)
-        # A marker for another chat, typed here because this chat now holds
-        # the pane the server took for that one's: no operator's text (its
-        # tags are muted), and the message goes back to wait for its own
-        # chat (msgledger.take_stray). A forged marker stays ordinary text.
-        message_stray = None
-        if not quiet and message_in is None:
-            try:
-                message_stray = msgs.take_stray(self.data_root, self.agent_name, user_text,
-                                                int(meta.get("message_count", 0)) + 1, folder=self.folder)
-            except Exception as exc:  # noqa: BLE001 — the turn is recorded either way
-                self._lost("message marker not read", exc)
-            if message_stray is not None:
-                user_text = msgs.wrap_stray(message_stray, user_text)
-        late_notice = None
-        if message_in and message_in.get("already_notified"):
-            late_notice = message_in["id"]
-        elif not quiet and message_in is None and message_stray is None:
-            try:
-                user_text, late_notice = msgs.strip_late_notice(
-                    self.data_root, self.agent_name, user_text, int(meta.get("message_count", 0)) + 1, folder=self.folder,
-                )
-            except Exception as exc:  # noqa: BLE001 — keep the operator's prompt
-                self._lost("late message marker not read", exc)
-        settings = _load_settings(self.data_root)
-        # A helper chat (a codex exec, a claude -p another chat started): its
-        # messages are recorded, and nothing in them acts — no command, no
-        # kept entry, no notice that asks for work (the standup, a scan's
-        # reminders). Its prompt was written by an agent, not the operator.
-        # A text the tool hands in under a prefix of its own (a task
-        # notification, another session's message: hookshared.NOT_OPERATOR)
-        # the same, in every adapter: Claude Code's hook skips it before it
-        # gets here, the others (Codex notify, Cursor, OpenCode) did not.
-        helper = bool(meta.get("helper")) or not shared.operator_wrote(user_text)
+        if transformed_text is not None:
+            effective_text = transformed_text
+        else:
+            effective_text = user_text
+        raw_settings = pre.get("settings")
+        settings: dict[str, Any] = raw_settings if isinstance(raw_settings, dict) else _load_settings(self.data_root)
+        helper = bool(meta.get("helper")) or not shared.operator_wrote(effective_text)
         if quiet or helper:
             settings = {**settings, "standup_enabled": False, "decision_hint_enabled": False,
                         "contract_refresh_turns": 0, "files_due_enabled": False, "architecture_due_enabled": False}
 
-        # Once per agent per day, on its first message — a new chat included:
-        # the standup is the project's, so the first agent to show up is told.
-        today = now_iso()[:10]
+        today = pre.get("today") or now_iso()[:10]
         standup_due = None
-        # Without chatstore the project's chats cannot be listed: the nudge
-        # is skipped this turn and asked again on the next one.
         if settings["standup_enabled"] and meta.get("standup_asked") != today and chatstore is not None:
-            standup_due = _standup_owed(self.data_root, self.project)
+            standup_due = pre["standup_due"] if "standup_due" in pre else _standup_owed(self.data_root, self.project)
             meta["standup_asked"] = today
         hint = (
-            _DECISION_RE.search(user_text or "")
+            _DECISION_RE.search(effective_text or "")
             if settings["decision_hint_enabled"]
             else None
         )
         turn = int(meta.get("message_count", 0)) + 1
         step = settings["contract_refresh_turns"]
         refresh_due = step > 0 and turn % step == 0
-        # Both notices hang off the latest scan: scans.csv is read once.
         scans = (
-            _read_csv(self.data_root / "scans.csv")
-            if settings["files_due_enabled"] or settings["architecture_due_enabled"]
-            else []
-        )
+            pre["scans"] if "scans" in pre else _read_csv(self.data_root / "scans.csv")
+        ) if (settings["files_due_enabled"] or settings["architecture_due_enabled"]) else []
         files_due = (
             _scan_without_files(self.data_root, self.project, meta, scans)
             if settings["files_due_enabled"]
@@ -1449,16 +2046,14 @@ class TurnCapture:
 
         started_display, started_dt, started_epoch = _parse_stamp(started_at)
         started = started_display or now_iso()
-        said = "" if helper else shared.command_text(user_text or "")
+        said = "" if helper else shared.command_text(effective_text or "")
         easy = shared.easy_targets(said) if "#easy" in said.lower() else {}
         think = shared.think_targets(said) if "#think" in said.lower() else {}
         ordered = any(easy.values()) or any(think.values())
         meta.pop("pending_chat_gap", None)
-        started = self._append_prompt(meta, turn, started, user_text, ordered, session_ref if not helper else "")
+        started = self._append_prompt(meta, turn, started, effective_text, ordered, session_ref if not helper else "")
 
-        # A task id in a text nobody typed (a helper's brief, a notification)
-        # is not the task the operator's next #evidence means.
-        named = _TASK_ID_RE.findall(user_text or "")
+        named = _TASK_ID_RE.findall(effective_text or "")
         if named and not helper:
             meta["last_task"] = named[-1]
         evidence_for = None
@@ -1466,19 +2061,13 @@ class TurnCapture:
             tid = named[0] if named else str(meta.get("last_task") or "")
             evidence_for = {"id": tid, "title": _task_title(self.data_root, tid) if tid else ""}
 
-        # Commits of the last turn that said no task: told once, here.
         unsigned = None if quiet or helper else meta.pop("unsigned_commits", None)
         unsigned_sure = False if quiet or helper else bool(meta.pop("unsigned_sure", False))
-        # #usage-on / #usage-off: this chat shows each reply's tokens, or not.
         commands = list(dict.fromkeys(" ".join(m.group(1).lower().split()) for m in _COMMAND_RE.finditer(said)))
-        if "sudo" in commands and not shared.standalone_operator_tag(user_text or "", "#sudo"):
+        if "sudo" in commands and not shared.standalone_operator_tag(effective_text or "", "#sudo"):
             commands.remove("sudo")
         usage_cmds = [c for c in commands if c in _USAGE_COMMANDS]
         _apply_usage(meta, usage_cmds)
-        # The identity line goes to the model once, on the first turn it
-        # sees: a chat whose first message the hook answered itself (#usage)
-        # would otherwise never show it, and AGENTS.md reads that as
-        # "capture is not active".
         tell_identity = (not quiet and not meta.get("identity_told")) or refresh_due
         if tell_identity:
             meta["identity_told"] = True
@@ -1486,9 +2075,6 @@ class TurnCapture:
             meta["created_date"] = _yymm_dd(started_dt)
         meta["message_count"] = turn
         if meta.get("capture") == "import" and not meta.get("live_from"):
-            # A chat imported from the tool's log, resumed: its turns from
-            # here on are recorded live and act like any other; the imported
-            # ones before stay read only (db.py, by turn).
             meta["live_from"] = turn
         if quiet:
             meta.setdefault("last_answer_at", meta.get("last_active") or "")
@@ -1497,6 +2083,7 @@ class TurnCapture:
             meta.pop("pending_quiet", None)
         meta["last_active"] = started if started_display else now_iso()
         meta["pending_turn"] = turn
+        meta["pending_operator"] = not (quiet or helper)
         inflight = meta.get("inflight_prompt")
         if isinstance(inflight, dict) and isinstance(inflight.get("turn"), int) and inflight["turn"] <= turn:
             meta.pop("inflight_prompt", None)
@@ -1508,29 +2095,18 @@ class TurnCapture:
         meta["pending_session_ref"] = session_ref
         meta["pending_started"] = started
         meta.pop("pending_dirty", None)
-        if snapshot_work and not (quiet or helper):
-            before = _dirty_baseline(str(meta.get("cwd") or ""))
-            if before is not None:
-                meta["pending_dirty"] = before
-        # When each turn began (epoch, UTC): the tokens of an interrupted turn,
-        # read at a later Stop, go to the turn whose window holds them, and
-        # never to one the hook answered itself (quiet).
+        if not (quiet or helper) and pre.get("dirty_before") is not None:
+            meta["pending_dirty"] = pre["dirty_before"]
         turn_epoch = started_epoch if started_epoch is not None else shared.now_epoch()
         self._note_turn(meta, turn, turn_epoch, quiet)
         kept = [
-            # An artifact is a folder the agent writes itself; the notice
-            # names where, so the agent never guesses the data root.
             {**k, "folder": str(self.data_root / "projects" / self.project / "artifacts")}
             if k["kind"] == "artifact"
-            # A #publish names the card to write: a new one, or the one
-            # named after the tag; and the chat's card of the last hour.
             else _publish_card(k, said, meta, self.data_root, self.project) if k["kind"] == "publish"
             else k
             for k in _kept(said, self.project, self.agent_name, turn)
         ]
         if files_due:
-            # One notice per scan per agent — the response warning and the
-            # contract carry the rest; nagging every turn would be noise.
             notified = list(meta.get("files_notified") or [])
             notified.append(files_due)
             meta["files_notified"] = notified[-20:]
@@ -1538,38 +2114,47 @@ class TurnCapture:
             notified = list(meta.get("architecture_notified") or [])
             notified.append(architecture_due)
             meta["architecture_notified"] = notified[-20:]
-        # Tasks the operator made from this chat's messages whose title waits
-        # for this agent: told once each, on the chat's next turn.
-        titles_owed = [] if quiet or helper else _titles_owed(self.data_root, self.agent_name, meta)
-        membership_summary = None if quiet or helper else self._membership_turn(meta, commands)
-        tasks_made = [] if quiet or helper else _tasks_made(self.data_root, self.agent_name, meta)
+        if quiet or helper:
+            titles_owed = []
+            membership_summary = None
+            tasks_made = []
+        else:
+            if "titles_owed" in pre and meta.get("titles_told") == pre.get("snap_titles_told"):
+                titles_owed = pre["titles_owed"]
+                if pre.get("titles_told_next") is not None:
+                    meta["titles_told"] = pre["titles_told_next"]
+            else:
+                titles_owed = _titles_owed(self.data_root, self.agent_name, meta)
+            if (
+                "membership_summary" in pre
+                and ("membership_seen" in meta) == pre.get("snap_membership_has_key")
+                and meta.get("membership_seen") == pre.get("snap_membership_seen")
+            ):
+                membership_summary = pre["membership_summary"]
+                if pre.get("membership_seen_has_key"):
+                    meta["membership_seen"] = pre["membership_seen_next"]
+            else:
+                membership_summary = self._membership_turn(meta, commands)
+            if "tasks_made" in pre and meta.get("tasks_seen") == pre.get("snap_tasks_seen"):
+                tasks_made = pre["tasks_made"]
+                if pre.get("tasks_seen_next") is not None:
+                    meta["tasks_seen"] = pre["tasks_seen_next"]
+                if pre.get("where_told_next") is not None:
+                    meta["where_told"] = pre["where_told_next"]
+                if pre.get("where_told_complete_next") is not None:
+                    meta["where_told_complete"] = pre["where_told_complete_next"]
+            else:
+                tasks_made = _tasks_made(self.data_root, self.agent_name, meta)
+        self._remember_spool_key(meta, spool_key)
         _atomic_write_json(self.meta_path, meta)
-        # Messages to this chat no way has taken yet: handed over in this
-        # prompt's notice, each once (the ledger's lock; msgledger.py).
-        waiting: list[dict] = []
-        if deliver and not quiet:
-            try:
-                waiting = msgs.claim_for_hook(self.data_root, self.agent_name, folder=self.folder)
-            except Exception as exc:  # noqa: BLE001
-                self._lost("waiting messages not handed over", exc)
 
         is_helper = bool(meta.get("helper"))
-        turn_incoming_ids: list[str] = []
-        if not quiet and not is_helper:
-            if message_in and message_in.get("id"):
-                turn_incoming_ids.append(str(message_in["id"]))
-            for m in waiting:
-                mid = str(m.get("id") or "")
-                if mid and mid not in turn_incoming_ids:
-                    turn_incoming_ids.append(mid)
-
-        check_memory = deliver and not quiet and not is_helper and message_stray is None
-
+        check_memory = not quiet and not is_helper and marker_kind != "stray"
         task_cmd = any(c == "task" or c.startswith("now") for c in commands)
         where_sig = self._task_where(said) if task_cmd else None
-        return {
+        signals = {
             "turn_number": turn,
-            "outgoing_wait_notices": self.outgoing_wait_notices() if deliver and not quiet else [],
+            "outgoing_wait_notices": [],
             "capture_warnings": warnings,
             "standup_due": standup_due,
             "decision_hint": hint.group(0) if hint else None,
@@ -1584,57 +2169,34 @@ class TurnCapture:
             "sudo_lookup": (
                 str(self.data_root.resolve()), self.agent_name, self.project, session_ref,
             ) if "sudo" in commands else None,
-            # #think / #think-off: the tasks the server marks, by the server's rule.
             "think": think if {"think", "think-off"} & set(commands) else None,
             "easy": easy or None,
-            # The card a #think message makes, as the server picks it; none
-            # when its braces are refused.
             "think_card": _think_card(said, where_sig) if "think" in commands else None,
-            # The hook's own answer to #usage, #usage-on and #usage-off.
             "usage_answer": self.usage_answer(usage_cmds, str(meta.get("tool") or "")) if usage_cmds else None,
-            # #map costs a helper run: its notice asks the operator, naming
-            # the model Settings give, the way the standup's does.
             "map_model": _map_model(self.data_root) if "map" in commands else None,
-            # #standup by hand asks the same way. Each tool names models and
-            # starts helpers its own way: the notice picks this tool's.
             "helper_models": _helper_models(self.data_root) if (standup_due or {"map", "standup"} & set(commands)) else None,
-            # #task / #now {project} {lane}: where the card goes, or why it
-            # goes nowhere, by the server's rule (note nt_258a7ed7 §3).
             "task_where": where_sig,
             "kept": kept,
-            # Identity + clock on the first turn and every refresh: entries
-            # posted with this agent_id and time line up with the captured
-            # chat, which is what links a checkpoint to its conversation.
             "identity": (
                 {"agent_id": self.agent_name, "project": self.project,
                  "date": _yymm_dd(datetime.now()),
                  "time": datetime.now().strftime("%H:%M")}
                 if tell_identity else None
             ),
-            # #carry-brief messages of this chat with no brief yet: this one,
-            # and any the operator marked by hand on the chat page.
             "briefs_owed": [] if quiet or helper else _briefs_owed(
                 self.data_root, self.agent_name, turn, "carry-brief" in commands),
             "titles_owed": titles_owed,
             "membership_summary": membership_summary,
             "tasks_made": tasks_made,
-            # The cores the operator tracks right now: the agent may write a
-            # one-line note when work it finishes changes one (corelib.py).
             "cores_tracking": shared.tracked_cores(self.data_root, self.project)
             if tell_identity else None,
-            # This prompt is a message from another agent (its marker).
-            "message_in": {"id": message_in["id"], "from": message_in["from_agent"],
-                           "reply_to": message_in.get("reply_to") or ""}
-            if message_in and not message_in.get("already_notified") else None,
-            "message_late": late_notice,
-            # This prompt is a message for another chat, typed here by mistake.
-            "message_stray": {"id": message_stray["id"], "from": message_stray["from_agent"],
-                              "to": message_stray["to_agent"]} if message_stray else None,
-            # Messages to this chat that waited, handed over now.
-            "messages": [{"id": m["id"], "from_agent": m["from_agent"]} for m in waiting],
-            # Batched [SP Memory] reminder on natural turns when memory.enabled is on.
+            "message_in": None,
+            "message_late": None,
+            "message_stray": None,
+            "messages": [],
             "memory_reminder": None,
-        }, check_memory, turn_incoming_ids
+        }
+        return signals, check_memory, is_helper, True
 
     def _codex_notify_seen(self, meta: dict, user_text: str, turn_id: str, answer: str, started: str | None) -> bool:
         """Check under the prompt lock, before recording text or spending tags."""
@@ -1665,67 +2227,135 @@ class TurnCapture:
                       ended_at: str | None = None) -> bool:
         """Attach the final answer and return whether it belonged to a ping.
 
-        Without a pending turn (the prompt event was skipped or lost) the
-        answer is dropped — a phantom user-less turn is worse than a gap.
-        Except with ``continuation``: the tool woke the agent itself (a
-        helper's report, a background task's notice; no prompt event comes
-        for those) and the reply goes on the operator's last turn, after
-        the answer already there. A whole run of autonomous work — three
-        hours of helpers and commits — used to leave only the agent's first
-        reply in chat.md; the report at the end was dropped.
-        With ``close_if_missing`` an empty answer still closes the turn,
-        marked as a gap: the reply was not in the transcript, and the next
-        turn must not inherit whatever is. ``transcript`` — Claude Code's or
-        Codex's session file — times the answer and its helpers; a tool with
-        no such file hands ``times`` over itself: {"points": [epoch ms],
-        "helpers": [[epoch ms], …]} (see _stamp_time). ``points`` — the
-        transcript's own activity times, from an adapter that has read
-        them already: the file is then not read again. ``touched`` — the
-        files this turn's tools changed, by path, from the transcript: the
-        work stamp carries them, so a scan knows what moved even where git
-        does not. ``commit_calls`` — the turn's shell calls that may make a
-        commit, [start, end] in local time, from a tool that can tell (None
-        when it cannot): the server gives a commit several chats saw to the
-        one whose call was running when it was made. ``turn_started`` — when
-        the turn really began, from a tool that reports the turn only at its
-        end (Codex): its stamp then carries the true window.
+        Drains any spooled events first so a turn whose prompt was spooled is
+        closed cleanly. If ``capture-stamps.lock`` or ``meta.json.lock`` is
+        still contended after the lock budget, spools the close event durably
+        to ``pending-capture/`` instead of losing the turn end.
         """
         if not self.folder.is_dir():
             return False
+        self.drain_spool()
+
+        def _spool_close() -> bool:
+            ended_stamp = _parse_stamp(ended_at)[0] or now_iso()
+            self._spool_event("close", {
+                "agent_text": agent_text,
+                "close_if_missing": close_if_missing,
+                "transcript": transcript,
+                "times": times,
+                "points": points,
+                "touched": touched,
+                "committed": committed,
+                "commit_calls": commit_calls,
+                "turn_started": turn_started,
+                "continuation": continuation,
+                "codex_turn_id": codex_turn_id,
+                "recover_session": recover_session,
+                "stop_observation": stop_observation,
+                "transcript_checkpoint": transcript_checkpoint,
+                "ended_at": ended_stamp,
+            })
+            return False
+
+        if self._has_pending_spool():
+            return _spool_close()
+
         with shared.locked(self.folder / "capture-stamps", self._lock_timeout()) as held:
             if not held:
-                raise TimeoutError("capture measurements are in progress")
+                return _spool_close()
+            if self._has_pending_spool():
+                return _spool_close()
             self._last_closed_markup = None
-            closed = self._close_turn(agent_text, close_if_missing=close_if_missing,
-                                      continuation=continuation, codex_turn_id=codex_turn_id,
-                                      transcript=transcript, recover_session=recover_session,
-                                      touched_work=bool(touched), stop_observation=stop_observation,
-                                      transcript_checkpoint=transcript_checkpoint,
-                                      ended_at=ended_at)
+            try:
+                closed = self._close_turn(agent_text, close_if_missing=close_if_missing,
+                                          continuation=continuation, codex_turn_id=codex_turn_id,
+                                          transcript=transcript, recover_session=recover_session,
+                                          touched_work=bool(touched), stop_observation=stop_observation,
+                                          transcript_checkpoint=transcript_checkpoint,
+                                          ended_at=ended_at)
+            except TimeoutError:
+                return _spool_close()
             if closed is None:
                 return False
-            # The stamps read a transcript and ask git — seconds, on a long chat
-            # in a large repository. Outside the meta lock: the dashboard's
-            # rename waits on it, and gives up after five seconds.
-            turn, started, ended, cwd, ping, before = closed
-            if ping:
-                self._stamp_time(turn, started, ended, ping=True)
-                return True
-            closed_markup = self._pop_closed_markup()
+            return self._finish_closed_turn(
+                closed,
+                transcript=transcript,
+                times=times,
+                points=points,
+                touched=touched,
+                committed=committed,
+                commit_calls=commit_calls,
+                turn_started=turn_started,
+                closed_markup=self._pop_closed_markup(),
+            )
+
+    def _finish_closed_turn(
+        self,
+        closed: tuple[int, str | None, str, str, bool, dict | None],
+        *,
+        transcript: str | None = None,
+        times: dict | None = None,
+        points: list | None = None,
+        touched: list[str] | None = None,
+        committed: bool | None = None,
+        commit_calls: list | None = None,
+        turn_started: str | None = None,
+        closed_markup: tuple[int, str, str, bool, bool, bool] | None = None,
+        spool_key: str | None = None,
+        stage_done: set[str] | None = None,
+        saved_commits: list[str] | None = None,
+        on_stage_done=None,
+        raise_on_io_error: bool = False,
+    ) -> bool:
+        done = stage_done if stage_done is not None else set()
+        turn, started, ended, cwd, ping, before = closed
+        if ping:
+            if "turns" not in done:
+                if not self._journal_has_event("turns", spool_key):
+                    self._stamp_time(
+                        turn, started, ended, ping=True,
+                        spool_key=spool_key, raise_on_error=raise_on_io_error,
+                    )
+                if on_stage_done is not None:
+                    on_stage_done("turns", None)
+            return True
+        if "markup" not in done:
             if closed_markup is not None:
                 m_turn, m_user, m_agent, m_quiet, m_helper, m_cont = closed_markup
                 self._record_chat_markup(
                     m_turn, m_user, m_agent,
                     quiet=m_quiet, helper=m_helper, is_continuation=m_cont,
+                    raise_on_error=raise_on_io_error,
                 )
-            self._stamp_time(turn, started, ended, transcript, times, points)
-            commits = self._stamp_work(turn, cwd, touched, started, commit_calls, turn_started, before)
-            # A tool that tells (Claude Code) said whether this turn ran a git
-            # commit; without that word every new commit is checked, and the
-            # notice says "if you made it".
+            if on_stage_done is not None:
+                on_stage_done("markup", None)
+        if "turns" not in done:
+            if not self._journal_has_event("turns", spool_key):
+                self._stamp_time(
+                    turn, started, ended, transcript, times, points,
+                    spool_key=spool_key, raise_on_error=raise_on_io_error,
+                )
+            if on_stage_done is not None:
+                on_stage_done("turns", None)
+        commits: list[str]
+        if "work" not in done:
+            if not self._journal_has_event("work", spool_key):
+                commits = self._stamp_work(
+                    turn, cwd, touched, started, commit_calls, turn_started, before,
+                    spool_key=spool_key, raise_on_error=raise_on_io_error,
+                )
+            else:
+                commits = list(saved_commits or [])
+            if on_stage_done is not None:
+                on_stage_done("work", {"commits": commits})
+        else:
+            commits = list(saved_commits or [])
+        if "unsigned" not in done:
             if commits and committed is not False:
                 self._note_unsigned(cwd, commits, sure=committed is True)
-            return False
+            if on_stage_done is not None:
+                on_stage_done("unsigned", None)
+        return False
 
     def _note_unsigned(self, cwd: str, commits: list[str], *, sure: bool) -> None:
         """The turn's commits that say no task (no ``Task:`` line) and no
@@ -1769,6 +2399,21 @@ class TurnCapture:
         """The answer into chat.md and the turn out of meta.json, under the
         lock. Answers what the stamps need, or None when nothing closed."""
         meta = self._load_meta()
+        return self._close_turn_locked(
+            meta, agent_text,
+            close_if_missing=close_if_missing, continuation=continuation,
+            codex_turn_id=codex_turn_id, transcript=transcript,
+            recover_session=recover_session, touched_work=touched_work,
+            stop_observation=stop_observation, transcript_checkpoint=transcript_checkpoint,
+            ended_at=ended_at,
+        )
+
+    def _close_turn_locked(self, meta: dict, agent_text: str, *, close_if_missing: bool,
+                           continuation: bool = False, codex_turn_id: str | None = None,
+                           transcript: str | None = None, recover_session: str = "", touched_work: bool = False,
+                           stop_observation: dict | None = None, transcript_checkpoint: dict | None = None,
+                           ended_at: str | None = None, spool_key: str | None = None,
+                           ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         known = meta.get("codex_turn_ids") or []
         if recover_session:
             last_stop = meta.get("last_stop") or {}
@@ -1807,13 +2452,15 @@ class TurnCapture:
             meta.pop("inflight_prompt", None)
         if turn is None:
             continued = (
-                self._continue_turn(agent_text, meta, ended_at=ended_at)
+                self._continue_turn(agent_text, meta, ended_at=ended_at, spool_key=spool_key)
                 if continuation and agent_text != REPLY_MISSING else None
             )
             if continued is None and observed:
+                self._remember_spool_key(meta, spool_key)
                 self._write_stop_observation(meta)
             return continued
         user_text = str(meta.pop("pending_user_text", None) or "")
+        meta.pop("pending_operator", None)
         meta.pop("pending_session_ref", None)
         meta.pop("pending_codex_pos", None)
         started = meta.pop("pending_started", None)
@@ -1845,12 +2492,16 @@ class TurnCapture:
         if not ping and (meta.get("cwd") or touched_work):
             logs.append("work")
         meta.setdefault("capture_stamps", []).append({"turn": turn, "logs": logs})
+        closed_tuple = (int(turn), started, ended, str(meta.get("cwd") or ""), ping, before)
+        markup = (int(turn), user_text, agent_text, quiet, bool(meta.get("helper")), False)
+        self._remember_spool_key(meta, spool_key)
+        self._set_spooled_finishing(meta, spool_key, closed_tuple, markup)
         _atomic_write_json(self.meta_path, meta)
-        self._last_closed_markup = (int(turn), user_text, agent_text, quiet, bool(meta.get("helper")), False)
-        return int(turn), started, ended, str(meta.get("cwd") or ""), ping, before
+        self._last_closed_markup = markup
+        return closed_tuple
 
     def _continue_turn(
-        self, agent_text: str, meta: dict, *, ended_at: str | None = None,
+        self, agent_text: str, meta: dict, *, ended_at: str | None = None, spool_key: str | None = None,
     ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         """The reply after the tool woke the agent (no prompt, no pending
         turn): appended to the last turn's answer in chat.md, once per text
@@ -1870,9 +2521,13 @@ class TurnCapture:
         meta["last_answer_at"] = ended
         if not ping:
             meta["last_active"] = ended
+        closed_tuple = (turn, started, ended, str(meta.get("cwd") or ""), ping, None)
+        markup = (turn, "", agent_text, False, bool(meta.get("helper")), True)
+        self._remember_spool_key(meta, spool_key)
+        self._set_spooled_finishing(meta, spool_key, closed_tuple, markup)
         _atomic_write_json(self.meta_path, meta)
-        self._last_closed_markup = (turn, "", agent_text, False, bool(meta.get("helper")), True)
-        return turn, started, ended, str(meta.get("cwd") or ""), ping, None
+        self._last_closed_markup = markup
+        return closed_tuple
 
     # -- chat memory (#u / #m / #a micro-markup and [SP Memory] reminders) ---
 
@@ -1987,6 +2642,7 @@ class TurnCapture:
         quiet: bool,
         helper: bool,
         is_continuation: bool = False,
+        raise_on_error: bool = False,
     ) -> None:
         """Parse ``#u/#m/#a`` lines from the agent's reply into ``memory/markup.json`` when ``memory.enabled`` is on."""
         if chatmarkup is None or quiet or helper or not agent_text.strip() or agent_text == REPLY_MISSING:
@@ -2005,6 +2661,10 @@ class TurnCapture:
             incoming_ids = self._read_turn_incoming(turn) if "#m(" in agent_text else []
             incoming = self._incoming_for_markup(incoming_ids) if incoming_ids else []
             chatmarkup.record_turn_markup(self.folder, turn, user_text, agent_text, incoming)
+        except OSError as exc:
+            if raise_on_error:
+                raise
+            self._lost("chat markup not recorded", exc)
         except Exception as exc:  # noqa: BLE001 — capture must never break the tool
             self._lost("chat markup not recorded", exc)
 
@@ -2036,7 +2696,9 @@ class TurnCapture:
 
     def _stamp_time(self, turn: int, started: str | None, ended: str,
                     transcript: str | None = None, times: dict | None = None,
-                    points: list | None = None, *, ping: bool = False) -> None:
+                    points: list | None = None, *, ping: bool = False,
+                    spool_key: str | None = None,
+                    raise_on_error: bool = False) -> None:
         """Append the turn's start and end to ``turns.jsonl`` — and, given the
         transcript, what the backend's turntimes.measure reads from it: the
         busy stretches of the agent and its helpers since the previous
@@ -2045,6 +2707,8 @@ class TurnCapture:
         line: dict = {"turn": turn, "start": started or "", "end": ended, "source": "hook"}
         if ping:
             line["ping"] = True
+        if spool_key:
+            line["spool_key"] = spool_key
         if (transcript or times) and started:
             try:
                 tt = _turntimes()
@@ -2063,6 +2727,8 @@ class TurnCapture:
             # Under the lock the server's backfill rewrites the file with.
             shared.append_locked(self.folder / "turns.jsonl", json.dumps(line) + "\n", timeout_s=self._lock_timeout())
         except OSError as exc:
+            if raise_on_error:
+                raise
             self._lost("turn times not kept", exc)
 
     def _last_end(self) -> str:
@@ -2071,7 +2737,8 @@ class TurnCapture:
 
     def _stamp_work(self, turn: int, cwd: str, touched: list[str] | None = None,
                     started: str | None = None, commit_calls: list | None = None,
-                    turn_started: str | None = None, before: dict | None = None) -> list[str]:
+                    turn_started: str | None = None, before: dict | None = None,
+                    *, spool_key: str | None = None, raise_on_error: bool = False) -> list[str]:
         """Append one line to ``work.jsonl``: HEAD, the commits since the
         previous stamp, the uncommitted change in the working tree, and the
         files the turn's tools touched. Without git the line still goes in
@@ -2110,6 +2777,8 @@ class TurnCapture:
             if capped:
                 stamp["changed_capped"] = True
         stamp = {"turn": turn, "at": now_iso(), **stamp, "touched": files}
+        if spool_key:
+            stamp["spool_key"] = spool_key
         # The turn's window and its commit calls: which chat made a commit
         # several chats saw (backend gitwork.owns_commit).
         if turn_started or started:
@@ -2119,6 +2788,8 @@ class TurnCapture:
         try:
             shared.append_locked(self.folder / "work.jsonl", json.dumps(stamp, ensure_ascii=False) + "\n", timeout_s=self._lock_timeout())
         except OSError as exc:
+            if raise_on_error:
+                raise
             self._lost("work stamp not kept", exc)
         return [str(c) for c in stamp.get("commits") or []]
 
@@ -2130,25 +2801,13 @@ class TurnCapture:
         """The previous stamp's HEAD, from the end of work.jsonl ("" if none)."""
         return str(shared.last_json(self.folder / "work.jsonl", "head") or "")
 
-    @_with_meta_lock
-    def note_origin(self, tool: str = "", session_id: str = "", cwd: str = "",
-                    helper_kind: str = "", helper_of: str = "", helper_of_by: str = "",
-                    *, prompt_hook: bool = False, session_start: bool = False,
-                    keep_alive_prompt: str = "", terminal_override: str = "") -> None:
-        """Record where this agent runs: the tool, its full session id and
-        the working directory — enough to print a resume command later.
-        Written once (or when a value changes); never breaks the session.
-        The directory is the one the chat started in and is kept: the tool
-        reports the agent's current one, which moves when it works in a
-        subfolder, and a resume there meets a different set of instructions.
-
-        ``helper_kind``: this chat is a run another program started
-        (hookshared.HELPER_KINDS): ``helper``, ``helper_kind`` and
-        ``helper_of`` (the chat that started it, when known; ``helper_of_by``
-        says how it was found) are written. A chat once a helper stays one;
-        a parent found later fills an empty ``helper_of``."""
-        updates = {}
-        meta = self._load_meta()
+    def _origin_updates(
+        self, meta: dict, tool: str, session_id: str, cwd: str,
+        helper_kind: str, helper_of: str, helper_of_by: str,
+        *, prompt_hook: bool, session_start: bool, keep_alive_prompt: str,
+        terminal: str, base_head: str,
+    ) -> dict:
+        updates: dict = {}
         if prompt_hook and not meta.get("prompt_hook"):
             updates["prompt_hook"] = True
         if helper_kind:
@@ -2163,29 +2822,12 @@ class TurnCapture:
                     updates["helper_of_by"] = helper_of_by
         if meta.get("cwd"):
             cwd = ""
-        elif cwd and not meta.get("base_head"):
-            # HEAD before the chat's first turn: the first stamp counts its
-            # commits from here. Without it a commit made in the first turn
-            # (#now build it and commit) was in no turn, and #scan saw none.
-            head = (_git(cwd, "rev-parse", "HEAD") or "").strip() if os.path.isdir(cwd) else ""
-            if head:
-                updates["base_head"] = head
-        # Resolve the live SP tab whose shell/root process is an ancestor of
-        # this hook (Linux/macOS tmux panes and Windows/plain shell_pid rows),
-        # falling back to SP_TERMINAL only when no live pane refutes it.
-        # Under Codex's shared daemon, SP_TERMINAL belongs to the first tab
-        # and is ignored (tk_49aa81aa).
+        elif cwd and not meta.get("base_head") and base_head:
+            updates["base_head"] = base_head
         is_helper = bool(helper_kind or meta.get("helper"))
-        override_tid = str(terminal_override or "").strip()
-        terminal = (
-            ("" if is_helper else override_tid)
-            if override_tid
-            else _resolve_terminal(self.data_root, tool, helper=is_helper)
-        )
         now_ts = ""
         prev_terminal = str(meta.get("terminal") or "").strip()
         if terminal and tool == "codex" and session_id and (session_start or meta.get("codex_tab") != terminal):
-            # Legacy terminal fields may have come from the shared daemon.
             now_ts = shared.now_dt().isoformat(timespec="microseconds")
             updates["codex_tab"] = terminal
             updates["codex_tab_at"] = now_ts
@@ -2234,13 +2876,53 @@ class TurnCapture:
             if v and meta.get(key) != v:
                 updates[key] = v
         if prompt_hook and "chat_bytes" not in meta and not meta.get("message_count") and not self.chat_path.exists():
-            # This publication precedes the first Markdown bytes, so the
-            # first prompt already has its durable empty boundary.
             updates["chat_bytes"] = 0
-        if not updates:
+        return updates
+
+    def note_origin(self, tool: str = "", session_id: str = "", cwd: str = "",
+                    helper_kind: str = "", helper_of: str = "", helper_of_by: str = "",
+                    *, prompt_hook: bool = False, session_start: bool = False,
+                    keep_alive_prompt: str = "", terminal_override: str = "") -> None:
+        """Record where this agent runs: the tool, its full session id and
+        the working directory — enough to print a resume command later.
+        Resolves git HEAD and live terminal outside ``meta.json.lock`` and
+        skips locking altogether when no field changes."""
+        self._ensure_folder()
+        snap = self._load_meta() if self.meta_path.exists() else self._load_meta()
+        is_helper = bool(helper_kind or snap.get("helper"))
+        base_head = ""
+        if cwd and not snap.get("cwd") and not snap.get("base_head") and os.path.isdir(cwd):
+            base_head = (_git(cwd, "rev-parse", "HEAD") or "").strip()
+        override_tid = str(terminal_override or "").strip()
+        terminal = (
+            ("" if is_helper else override_tid)
+            if override_tid
+            else _resolve_terminal(self.data_root, tool, helper=is_helper)
+        )
+        preview = self._origin_updates(
+            snap, tool, session_id, cwd, helper_kind, helper_of, helper_of_by,
+            prompt_hook=prompt_hook, session_start=session_start,
+            keep_alive_prompt=keep_alive_prompt, terminal=terminal, base_head=base_head,
+        )
+        if self.meta_path.exists() and not preview:
             return
-        meta.update(updates)
-        _atomic_write_json(self.meta_path, meta)
+        try:
+            with self._meta_lock():
+                meta = self._load_meta()
+                updates = self._origin_updates(
+                    meta, tool, session_id, cwd, helper_kind, helper_of, helper_of_by,
+                    prompt_hook=prompt_hook, session_start=session_start,
+                    keep_alive_prompt=keep_alive_prompt, terminal=terminal, base_head=base_head,
+                )
+                if not updates:
+                    return
+                meta.update(updates)
+                _atomic_write_json(self.meta_path, meta)
+        except TimeoutError:
+            if prompt_hook:
+                self._pending_origin = dict(preview)
+                return
+            raise
 
     @_with_meta_lock
     def tab_mark(self, *, new_start: bool = False) -> str:
@@ -3883,3 +4565,19 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
     if signals.get("memory_reminder"):
         notes.append(str(signals["memory_reminder"]))
     return "\n".join(notes)
+
+
+def drain_all_spools(data_root: str | Path) -> int:
+    """Replay pending-capture spools across every chat in ``data_root``."""
+    root = Path(data_root).expanduser()
+    if not root.is_dir() or chatstore is None:
+        return 0
+    chats = list(chatstore.iter_chats(root, has=shared.PENDING_CAPTURE_DIR, sort=False))
+    total = 0
+    for project, agent, _folder in chats:
+        try:
+            cap = TurnCapture(root, project, agent, lock_timeout_s=STOP_LOCK_TIMEOUT_S)
+            total += cap.drain_spool()
+        except Exception as exc:  # noqa: BLE001 — one chat's spool never stops others
+            record_failure(root, project, agent, "capture", f"spool drain failed: {type(exc).__name__}: {exc}")
+    return total
