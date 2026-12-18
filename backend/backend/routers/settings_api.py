@@ -81,9 +81,6 @@ def update_settings(
         # panes and its answers to "what is the ground?" wear the scheme).
         if "terminal.scheme" in updates:
             termlib.apply_scheme(store.data_root, values)
-        if "agent.network_check" in updates and not values.get("agent.network_check", True):
-            from .. import netcheck
-            netcheck.reset()
     return {"saved": True, "values": values}
 
 

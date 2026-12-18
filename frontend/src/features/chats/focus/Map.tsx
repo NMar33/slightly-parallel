@@ -8,10 +8,9 @@
 import { centerReadingMapAt, dragReadingMap, navigateReadingMap, readingMapOffset, readingMapViewport } from '../../../components/readingMap'
 import { IconButton } from '../../../components/primitives'
 import { persistPref, readPref } from '../../../lib/uiPrefs'
-import { terminalOfAgent, useTerminalActions, useTerminalStatus, useTerminals } from '../../../lib/terminal'
+import { STATE_WORD, terminalOfAgent, useTerminalActions, useTerminalStatus, useTerminals } from '../../../lib/terminal'
 import { Screen, TERMINAL_GROUND } from '../../terminal/Screen'
 import { StateDot, TurnOn } from '../../terminal/parts'
-import { terminalStateLabel } from '../../terminal/stall'
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ChevronDown, ChevronUp, Menu, Minimize2, RotateCcw, Search, Settings2, SquareTerminal } from 'lucide-react'
 
@@ -401,9 +400,9 @@ function AgentTerminal({ agentId, label }: { agentId: string; label: string }) {
         tabIndex={0} onKeyDown={keys} onPointerDown={drag}
         className="absolute top-0 bottom-0 -left-4 w-8 z-10 cursor-col-resize hover:bg-border-strong/40 focus-visible:bg-brand/40" />
       <div className="shrink-0 h-[28px] px-10 flex items-center gap-6 border-b border-white/10 bg-[var(--term-bar)] text-12 text-[var(--term-text)]">
-        {live ? <StateDot state={live.state} starting={live.starting} stall={live.stall} size={7} /> : <SquareTerminal size={12} className="text-[var(--term-muted)]" aria-hidden />}
+        {live ? <StateDot state={live.state} size={7} /> : <SquareTerminal size={12} className="text-[var(--term-muted)]" aria-hidden />}
         <span className="truncate">{live ? live.label : 'Terminal'}</span>
-        {live && <span className="text-10 font-mono text-[var(--term-muted)]">{terminalStateLabel(live)}</span>}
+        {live && <span className="text-10 font-mono text-[var(--term-muted)]">{STATE_WORD[live.state]}</span>}
       </div>
       <div className="flex-1 min-h-0">
         {!st ? null : !st.enabled ? (

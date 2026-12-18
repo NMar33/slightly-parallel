@@ -105,29 +105,43 @@ class MirrorError(Exception):
 FOLDER = GIT_BACKUP_FOLDER      # the copies' own subfolder of the data folder; what walks that folder asks file_safety.own_store
 
 
+def _picked_source(chosen: str = "") -> tuple[str, str]:
+    """Read ``SP_MIRROR_ROOT`` once and return ``(picked_text, source)``."""
+    env = os.environ.get("SP_MIRROR_ROOT", "").strip()
+    if env:
+        return env, "SP_MIRROR_ROOT"
+    setting = chosen.strip()
+    if setting:
+        return setting, "setting"
+    return "", "data folder"
+
+
 def root_source(chosen: str = "") -> str:
     """Where the copies' folder comes from: ``SP_MIRROR_ROOT`` (the variable, which goes first, as with the
     data's backups), ``setting`` (the operator chose a path), or ``data folder``."""
-    if os.environ.get("SP_MIRROR_ROOT", "").strip():
-        return "SP_MIRROR_ROOT"
-    return "setting" if chosen.strip() else "data folder"
+    return _picked_source(chosen)[1]
 
 
-def mirror_root_for(data_root: Path, chosen: str = "") -> Path:
-    """The folder of the copies: inside the data folder, in its own subfolder, unless another place was chosen.
+def resolve_place(data_root: Path, chosen: str = "") -> tuple[Path, str]:
+    """The one place that decides where the copies live and which rule chose it: ``(path, source)``.
 
     What Slightly Parallel stores is inside the folder the operator chose
     for its data, by default. Another place by their word: the variable
     ``SP_MIRROR_ROOT`` (it goes first, and the page says so), or the
     setting ``mirror.folder`` (``chosen``; a full path).
     """
-    picked = os.environ.get("SP_MIRROR_ROOT", "").strip() or chosen.strip()
+    picked, source = _picked_source(chosen)
     try:
         # One answer for the folder of a store (file_safety.store_folder): whatever keeps it from being a
         # place is a refusal with its reason, never an exception that stops a loop or a page.
-        return store_folder(data_root, picked, FOLDER)
+        return store_folder(data_root, picked, FOLDER), source
     except ValueError as exc:
         raise MirrorError(f"the folder of the git backup cannot be used — {exc}") from exc
+
+
+def mirror_root_for(data_root: Path, chosen: str = "") -> Path:
+    """The folder of the copies: inside the data folder, in its own subfolder, unless another place was chosen."""
+    return resolve_place(data_root, chosen)[0]
 
 
 def _strip_line_end(raw: bytes) -> bytes:
@@ -933,6 +947,14 @@ def mirror_name(source_git: Path) -> str:
     return f"{readable[:60]}-{hashlib.sha256(os.fsencode(source_git)).hexdigest()[:8]}.git"
 
 
+def _place_with_source(data_root: Path, chosen: str = "") -> tuple[Path, str, str]:
+    picked, source = _picked_source(chosen)
+    try:
+        return store_folder(data_root, picked, FOLDER), source, ""
+    except ValueError as exc:
+        return (Path(picked) if picked else data_root / FOLDER), source, f"the folder of the git backup cannot be used — {exc}"
+
+
 def place(data_root: Path, chosen: str = "") -> tuple[Path, str]:
     """The folder of the copies and, when it cannot be used, why (then the folder is only a name to show).
 
@@ -941,20 +963,18 @@ def place(data_root: Path, chosen: str = "") -> tuple[Path, str]:
     repository connected. That a mirror may not stand in the repository it
     copies is asked for each repository on top of this (``check_place``).
     """
-    try:
-        return mirror_root_for(data_root, chosen), ""
-    except MirrorError as exc:
-        named = os.environ.get("SP_MIRROR_ROOT", "").strip() or chosen.strip()
-        return (Path(named) if named else data_root / FOLDER), str(exc)
+    root, _source, error = _place_with_source(data_root, chosen)
+    return root, error
 
 
-def targets(data_root: Path, folders: list[tuple[str, str]], *, chosen: str = "",
-            run: Run = subprocess.run) -> list[Target]:
-    """Each connected folder with its repository and that repository's mirror.
-
-    Folders that are work folders of one repository share its mirror.
-    """
-    root, unusable = place(data_root, chosen)
+def _targets_for_place(
+    data_root: Path,
+    folders: list[tuple[str, str]],
+    root: Path,
+    unusable: str,
+    *,
+    run: Run = subprocess.run,
+) -> list[Target]:
     out: list[Target] = []
     for project, folder in folders:
         path = Path(folder)
@@ -974,6 +994,16 @@ def targets(data_root: Path, folders: list[tuple[str, str]], *, chosen: str = ""
                 refused = str(exc)
         out.append(Target(project, folder, git_dir, mirror, refused=refused))
     return out
+
+
+def targets(data_root: Path, folders: list[tuple[str, str]], *, chosen: str = "",
+            run: Run = subprocess.run) -> list[Target]:
+    """Each connected folder with its repository and that repository's mirror.
+
+    Folders that are work folders of one repository share its mirror.
+    """
+    root, unusable = place(data_root, chosen)
+    return _targets_for_place(data_root, folders, root, unusable, run=run)
 
 
 def sync_all(data_root: Path, folders: list[tuple[str, str]], *, general: bool, chosen: str = "",
@@ -1249,7 +1279,9 @@ def overview(data_root: Path, folders: list[tuple[str, str]], *, general: bool, 
     rows: dict[Path, dict[str, Any]] = {}
     missing: list[dict[str, Any]] = []
     own = choices(data_root)
-    for target in targets(data_root, folders, chosen=chosen, run=run):
+    # One read of SP_MIRROR_ROOT / chosen for both connected mirrors and former mirrors.
+    root, source, unusable = _place_with_source(data_root, chosen)
+    for target in _targets_for_place(data_root, folders, root, unusable, run=run):
         # The project's own answer (true, false) or None when it follows the setting; and what that makes.
         member = {"project": target.project, "own": own.get(target.project), "on": on_for(own, target.project, general)}
         if target.missing:
@@ -1283,7 +1315,6 @@ def overview(data_root: Path, folders: list[tuple[str, str]], *, general: bool, 
     seen = set(rows)
     # Mirrors no connected folder points at any more: a project was connected to another repository, or
     # disconnected. They are not written to and not removed; what they keep runs out its days.
-    root, unusable = place(data_root, chosen)
     former: list[dict[str, Any]] = []
     try:
         on_disk = [] if unusable else sorted(
@@ -1295,23 +1326,23 @@ def overview(data_root: Path, folders: list[tuple[str, str]], *, general: bool, 
         if path in seen or not (path / "HEAD").is_file():
             continue
         state = read_state(path)
-        source = state.get("source")
+        src = state.get("source")
         ok_at = state.get("ok_at")
         # A record without its repository names no place: nothing is read for it (never the server's own folder).
-        if not isinstance(source, str) or not source:
+        if not isinstance(src, str) or not src:
             former.append({"source": "", "mirror": str(path), "bytes": size_bytes(path),
                            "ok_at": ok_at if isinstance(ok_at, (int, float)) else None, "kept": []})
             continue
         former.append({
-            "source": source, "mirror": str(path), "bytes": size_bytes(path),
+            "source": src, "mirror": str(path), "bytes": size_bytes(path),
             "ok_at": ok_at if isinstance(ok_at, (int, float)) else None,
-            "kept": kept(Path(source), path, now=now, run=run),
+            "kept": kept(Path(src), path, now=now, run=run),
         })
     try:
         default_root = str(data_root.resolve() / FOLDER)
     except (OSError, ValueError, RuntimeError):
         default_root = str(data_root / FOLDER)
-    return {"root": str(root), "root_source": root_source(chosen), "root_error": unusable,
+    return {"root": str(root), "root_source": source, "root_error": unusable,
             "default_root": default_root,
             "kept_days": KEPT_DAYS, "stale_seconds": STALE_SECONDS,
             "general": general, "total_bytes": sum(r["bytes"] for r in rows.values()) + sum(f["bytes"] for f in former),

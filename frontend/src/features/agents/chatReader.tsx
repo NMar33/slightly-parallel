@@ -5,10 +5,11 @@
  */
 
 import { useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { ExternalLink } from 'lucide-react'
+import { ChevronDown, ChevronRight, ExternalLink } from 'lucide-react'
 
 import { EmptyState, LoadingSkeleton } from '../../components/states'
 import { Button } from '../../components/primitives'
+import { formatTurnsRange, stripChatMarkup, type ChatFragmentView } from '../chats/chatMarkup'
 import { fmtDay } from './parts'
 import { approx, fmtMinutes, type ProfileSession } from './profile'
 import { useSessionTurns } from './sessionTurns'
@@ -21,7 +22,7 @@ import { TEXT_SIZES, useReadingPrefs, useStretches, type ReadingPrefs } from './
 import { isTypingTarget } from '../../lib/typing'
 
 import { t } from '../../i18n/scope/views'
-export function ChatReader({ sessions, onOpenLens, onOpenTask, fill = false, position, onPrev, onNext, find: findProp, onFind, extra, markTurn, promptMarks, reading, turnExtra, msgExtra }: {
+export function ChatReader({ sessions, onOpenLens, onOpenTask, fill = false, position, onPrev, onNext, find: findProp, onFind, extra, markTurn, promptMarks, reading, turnExtra, msgExtra, fragments, onOpenFragment }: {
   /** One session — the reader; several — the whole history, oldest first. */
   sessions: ProfileSession[]
   onOpenLens: (lens: string, id: string) => void
@@ -50,6 +51,10 @@ export function ChatReader({ sessions, onOpenLens, onOpenTask, fill = false, pos
   /** Drawn on each message's label line — the host's marks on that message
    *  (pin, carry, fork). Keep it stable: every message re-renders when it changes. */
   msgExtra?: (sessionId: string, turn: number, who: 'user' | 'agent', full: string) => ReactNode
+  /** Marked fragments for the open single chat: draws collapsible boundary dividers. */
+  fragments?: ChatFragmentView[]
+  /** Optional jump from a fragment divider into the Topics / Fragments view. */
+  onOpenFragment?: (fragmentId: string) => void
 }) {
   const single = sessions.length === 1 ? sessions[0] : undefined
   // One round trip for the whole history: the ids in one request, the turns
@@ -73,6 +78,14 @@ export function ChatReader({ sessions, onOpenLens, onOpenTask, fill = false, pos
   const setFind = controlled ? (onFind ?? (() => {})) : setOwnFind
   const { md, reverse, size, showWork, showUsage, flipMd, flipOrder, pickSize, pickUsage } = useReadingPrefs(reading)
   const [expandedTurns, setExpandedTurns] = useState<Set<string>>(new Set())
+  const [collapsedFragments, setCollapsedFragments] = useState<Set<string>>(new Set())
+  const toggleFragment = useCallback((fid: string) => {
+    setCollapsedFragments((prev) => {
+      const next = new Set(prev)
+      if (next.has(fid)) next.delete(fid); else next.add(fid)
+      return next
+    })
+  }, [])
   // U shows and hides the tokens line — here only while the reader owns its
   // switch; a host with its own settings binds the key itself.
   const ownsUsage = reading?.usage === undefined
@@ -99,7 +112,7 @@ export function ChatReader({ sessions, onOpenLens, onOpenTask, fill = false, pos
   }, [])
   const topRef = useRef<HTMLDivElement>(null)
   const key = sessions.map((s) => s.id).join('|')
-  useEffect(() => { if (!controlled) setOwnFind(''); setExpandedTurns(new Set()); topRef.current?.scrollTo?.({ top: 0 }) }, [key, controlled])
+  useEffect(() => { if (!controlled) setOwnFind(''); setExpandedTurns(new Set()); setCollapsedFragments(new Set()); topRef.current?.scrollTo?.({ top: 0 }) }, [key, controlled])
 
   // Scroll the marked turn into view once its session has loaded.
   const markedRef = useRef<HTMLElement | null>(null)
@@ -137,12 +150,23 @@ export function ChatReader({ sessions, onOpenLens, onOpenTask, fill = false, pos
   const ordered = useMemo(() => {
     const groups = sessions.map((s, i) => {
       const turns = (details[i]?.data?.turns ?? []).filter(
-        (it) => !needle || `${it.user}\n${it.agent}`.toLowerCase().includes(needle),
+        (it) => !needle || `${it.user}\n${stripChatMarkup(it.agent)}`.toLowerCase().includes(needle),
       )
       return { session: s, turns: reverse ? turns.slice().reverse() : turns }
     }).filter((g) => g.turns.length > 0)
     return reverse ? groups.slice().reverse() : groups
   }, [sessions, details, needle, reverse])
+
+  const fragmentByTurn = useMemo(() => {
+    const map = new Map<number, ChatFragmentView>()
+    if (!single || !fragments?.length) return map
+    for (const f of fragments) {
+      for (const n of f.turns) {
+        if (!map.has(n)) map.set(n, f)
+      }
+    }
+    return map
+  }, [single, fragments])
   const totalShown = ordered.reduce((n, g) => n + g.turns.length, 0)
 
   const { drawn, shownGroups, turnsLeft, moreTurnsRef, moreRef, drawTo } = useStretches({
@@ -226,9 +250,15 @@ export function ChatReader({ sessions, onOpenLens, onOpenTask, fill = false, pos
                 {fmtDay(g.session.created_date)} {g.session.start_time} · {g.session.id} · {g.session.turns_n} {t('turns ·')}{' '}{g.session.l1}
               </button>
             )}
-            {g.turns.map((it) => {
+            {g.turns.map((it, turnIdx) => {
               const tk = `${g.session.id}:${it.n}`
-              const sides = ([['user', it.user], ['agent', it.agent]] as const)
+              const frag = fragmentByTurn.get(it.n)
+              const prevTurn = turnIdx > 0 ? g.turns[turnIdx - 1] : undefined
+              const prevFrag = prevTurn ? fragmentByTurn.get(prevTurn.n) : undefined
+              const startsFrag = Boolean(frag && (!prevFrag || prevFrag.id !== frag.id))
+              const fragFolded = Boolean(frag && collapsedFragments.has(frag.id) && (markTurn == null || it.n !== markTurn))
+              const cleanAgent = stripChatMarkup(it.agent)
+              const sides = ([['user', it.user], ['agent', cleanAgent]] as const)
                 .filter(([, body]) => body.length > 0)
               // Each side folds on its own key; the turn line takes every
               // long side at once, which is what you want when a question
@@ -238,8 +268,38 @@ export function ChatReader({ sessions, onOpenLens, onOpenTask, fill = false, pos
                 .map(([who]) => `${tk}:${who}`)
               const allOpen = longKeys.length > 0 && longKeys.every((k) => expandedTurns.has(k))
               return (
+                <div key={tk} className="flex flex-col gap-6">
+                  {startsFrag && frag && (
+                    <div
+                      className="flex items-center gap-6 px-8 py-4 rounded-input border border-border-subtle bg-elevated/50 text-10 font-mono text-tertiary"
+                      data-fragment-divider={frag.id}
+                    >
+                      <button
+                        type="button"
+                        aria-expanded={!collapsedFragments.has(frag.id)}
+                        onClick={() => toggleFragment(frag.id)}
+                        className="inline-flex items-center gap-4 text-primary hover:text-brand shrink-0"
+                        data-fragment-toggle={frag.id}
+                      >
+                        {collapsedFragments.has(frag.id) ? <ChevronRight size={11} aria-hidden /> : <ChevronDown size={11} aria-hidden />}
+                        <span>{frag.id}</span>
+                      </button>
+                      <span className="shrink-0 text-status-amber">★{frag.importance_effective}</span>
+                      <span className="shrink-0">#{formatTurnsRange(frag.turns)}</span>
+                      <span className="truncate font-sans text-11 text-secondary">{frag.log}</span>
+                      {onOpenFragment && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenFragment(frag.id)}
+                          className="ml-auto shrink-0 text-brand hover:underline"
+                        >
+                          {t('Fragments')}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  {!fragFolded && (
                 <article
-                  key={tk}
                   ref={markTurn != null && it.n === markTurn ? markedRef : undefined}
                   className={`flex flex-col gap-6 ${markTurn != null && it.n === markTurn ? 'rounded-card ring-2 ring-brand/40 bg-brand-glow p-6 -m-6' : ''}`}
                   // The whole history is hundreds of turns; the browser lays out
@@ -297,6 +357,8 @@ export function ChatReader({ sessions, onOpenLens, onOpenTask, fill = false, pos
                   {sides.length === 0 && <div className="text-11 text-tertiary italic">{t('empty turn')}</div>}
                   {it.work && showWork && <WorkLine work={it.work} sessionId={g.session.id} />}
                 </article>
+                  )}
+                </div>
               )
             })}
           </div>

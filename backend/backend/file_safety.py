@@ -39,10 +39,11 @@ from typing import Any, Callable, Iterator, TypeVar, Union
 # ``own_store`` lives there too: ``diagnostics.py`` is loaded by path with no
 # package (``sp.py report``) and shares ``hookshared.py`` with the server.
 from . import hookshared, request_profile
-from .hookshared import GIT_BACKUP_FOLDER, is_link, lock_path, own_store, replace_file
+from .hookshared import DATA_BACKUP_FOLDER, GIT_BACKUP_FOLDER, is_link, lock_path, own_store, replace_file
 
 
 __all__ = [
+    "DATA_BACKUP_FOLDER",
     "GIT_BACKUP_FOLDER",
     "atomic_write",
     "atomic_write_json",

@@ -252,10 +252,14 @@ def data_sizes(data_root: Path) -> list[str]:
     root = Path(data_root)
     total, files, biggest = 0, 0, []
     for dirpath, dirnames, names in os.walk(root):
-        # The copies of the projects' git repositories (gitmirror.py) are not records, and Settings shows
-        # their size: the real folder of that name at the top of the data folder is passed by, and only that.
-        dirnames[:] = [d for d in dirnames if d not in ("backups", "tour_shots")
-                       and not hookshared.own_store(root, Path(dirpath) / d, hookshared.GIT_BACKUP_FOLDER)]
+        # The server's own store folders (gitmirror.py and backup.py) are not records: only the real
+        # folder of each name at the top of the data folder is passed by, never a project so called.
+        dirnames[:] = [
+            d for d in dirnames
+            if d not in ("tour_shots",)
+            and not hookshared.own_store(root, Path(dirpath) / d, hookshared.GIT_BACKUP_FOLDER)
+            and not hookshared.own_store(root, Path(dirpath) / d, hookshared.DATA_BACKUP_FOLDER)
+        ]
         for n in names:
             try:
                 size = os.stat(os.path.join(dirpath, n)).st_size

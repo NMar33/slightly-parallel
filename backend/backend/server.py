@@ -58,6 +58,7 @@ from .server_address import DEFAULT_PORT
 from . import __version__, app_settings, backup as backup_engine, gitmirror, gitwork, logbook, memberships, msgledger, programs, request_profile, sudolib, ultralog
 from .entitylib import project_codes
 from .csvio import CsvReadUnavailable, DamagedFile, read_rows
+from . import chatstore
 from .refusals import Reasons, Refused, refusal_response, refused_response
 from .config import Settings, lan_refusal
 from .db import FIXTURES, ViewStore
@@ -117,6 +118,7 @@ from .routers import (
     time_tracking,
     evidence,
     calendar,
+    chat_memory,
     cores,
     publish,
     story_release,
@@ -408,8 +410,6 @@ BACKUP_TICK_SECONDS = 300
 
 def _scheduled_backup(root: Path, dest: Path, every: int) -> tuple[Any, str]:
     """One scheduled turn: (the archive taken or None, why)."""
-    from .routers.backup import keep_budget
-
     # A backup, restore or trial the operator started is running: this
     # turn is skipped, the next tick asks again.
     if not backup_engine.BUSY.acquire(blocking=False):
@@ -422,7 +422,7 @@ def _scheduled_backup(root: Path, dest: Path, every: int) -> tuple[Any, str]:
         if not ready:
             return None, why
         made = backup_engine.create(root, dest, kind="auto", now=now)
-        backup_engine.prune(dest, now, keep_budget(root))
+        backup_engine.prune(dest, now, data_root=root)
         # Proved, not assumed: the new archive is restored into a
         # temporary folder and read as the dashboard would.
         checked = backup_engine.trial(dest, made.name)
@@ -634,8 +634,9 @@ async def _backup_loop(app: FastAPI) -> None:
     # What an interrupted run left (a .part, an unpacking folder) is
     # removed once at the start, and again at every prune.
     try:
+        root = app.state.store.data_root
         await asyncio.to_thread(
-            backup_engine.clean_leftovers, backup_engine.backup_root_for(app.state.store.data_root))
+            backup_engine.clean_leftovers, backup_engine.backup_root_for(root), data_root=root)
     except Exception:
         log.exception("could not clean the backup folder's leftovers")
 
@@ -643,10 +644,13 @@ async def _backup_loop(app: FastAPI) -> None:
         await asyncio.sleep(BACKUP_TICK_SECONDS)
         try:
             root = app.state.store.data_root
-            values = app_settings.load(root)
-            if not values.get("backup.enabled", True):
+            try:
+                enabled, every = backup_engine.strict_auto_settings(root)
+            except backup_engine.BackupError as exc:
+                log.warning("backup settings unreadable or invalid — skipping auto backup: %s", exc)
                 continue
-            every = int(values.get("backup.every_hours", 6))
+            if not enabled:
+                continue
             dest = backup_engine.backup_root_for(root)
 
             made, why = await asyncio.to_thread(_scheduled_backup, root, dest, every)
@@ -717,7 +721,7 @@ _WRITE_TOOLS = ("write_entry", "update_entry", "task_update", "task_report", "ta
                 "task_done", "next_tasks",
                 "core_new", "core_note", "core_attach", "core_off", "publish_write", "usage_prices_write",
                 "entrypoint_stop", "entrypoint_way", "entrypoint_shot", "entrypoint_ask", "entrypoint_answer",
-                "task_topic", "carry_brief", "note_write", "note_image", "message", "messages")
+                "task_topic", "carry_brief", "note_write", "note_image", "message", "messages", "chat_mark")
 assert set(_WRITE_TOOLS) <= set(_MCP_TOOLS), "a write tool named here is not served"
 MCP_REFUSAL = (
     f"agents write through the Slightly Parallel MCP tools ({', '.join(_WRITE_TOOLS)}), not by HTTP. "
@@ -768,6 +772,7 @@ _MCP_WRITE_PATHS = (
     r"/api/messages",
     r"/api/messages/inbox",
     r"/api/roles/current",
+    rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/mark",
 )
 from .routers.messages import PROGRAM_KEY_NEEDED  # noqa: E402 — one sentence for both gates
 MCP_PATH_REFUSAL = (
@@ -1034,7 +1039,7 @@ _ROW_WRITES: tuple[tuple["re.Pattern[str]", str, Any], ...] = (
 #: The MCP write paths that name a row by its id and are checked in their
 #: libraries instead (the guard test reads both lists).
 ROW_CHECKED_IN_LIBRARIES: tuple[str, ...] = (
-    "/api/publishing/cards/", "/api/notes/", "/api/entrypoints/",
+    "/api/publishing/cards/", "/api/notes/", "/api/entrypoints/", chatstore.CHATS_API_PREFIX,
 )
 
 
@@ -1627,6 +1632,7 @@ def _register_routers(app: FastAPI) -> None:
     app.include_router(sprint_deck.router)
     app.include_router(evidence.router)
     app.include_router(agents_extra.router)
+    app.include_router(chat_memory.router)
     app.include_router(memberships_routes.router)
     app.include_router(boards.router)
     app.include_router(sets.router)
@@ -1682,7 +1688,6 @@ async def _running_app(
     termlib.apply_scheme_at_start(data_root, start_settings)
     background_stop = asyncio.Event()
     git_warm_stop = threading.Event()
-    network_stop = threading.Event()
     git_warm_done = threading.Event()
     resurface_task = None
     usage_units_task = None
@@ -1748,18 +1753,6 @@ async def _running_app(
             # now, beside its hooks: Claude Code's plan limits need it.
             from .routers.setup import ensure_statuslines
             threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), daemon=True).start()
-            # The server's own network check (netcheck.py): a tab says «no
-            # network» by this measure. The served app only — never a test
-            # or a sandbox — and off by its setting. Reads the active root
-            # from the server on every check (never a fixed startup path).
-            from . import netcheck
-
-            def _netcheck_root() -> Path | None:
-                with app.state.data_root_swap_lock:
-                    return None if network_stop.is_set() else app.state.store.data_root
-
-            threading.Thread(target=netcheck.loop, args=(_netcheck_root, network_stop),
-                             name="sp-netcheck", daemon=True).start()
             # Codex's plan limits, read on a schedule through codex
             # app-server (no chat, no tokens): the Usage page's Codex row.
             from . import toolwaits
@@ -1788,9 +1781,6 @@ async def _running_app(
             logbook.configure_retention(None, reason="server stopped")
         background_stop.set()
         git_warm_stop.set()
-        network_stop.set()
-        from . import netcheck
-        netcheck.reset()
         if watch:
             await asyncio.to_thread(git_warm_done.wait)
         await asyncio.to_thread(app.state.tab_rhythm.stop)
@@ -1931,8 +1921,6 @@ def _configure_root_switch(
         ever read the store/settings through ``app.state``, so the swap is
         visible immediately.
         """
-        from . import netcheck
-        netcheck.reset()
         previous_root = app.state.store.data_root
         logbook.configure_retention(None, reason="switching data folder")
         held = None
@@ -1977,7 +1965,6 @@ def _configure_root_switch(
         app.state.settings = dataclasses.replace(
             app.state.settings, data_root=new_root
         )
-        netcheck.reset()
         if app.state.retention_active:
             logbook.configure_retention(app_settings.server_log_limit_source(new_root))
         app.state.watchers = (

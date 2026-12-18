@@ -18,8 +18,9 @@ import { t } from '../../i18n/scope/pages'
 import { fail, getJson, postJson } from '../../lib/getJson'
 import { SETTINGS_CHANNEL } from '../../lib/settings'
 import { bytes } from '../../utils/format'
+import { MIRROR_QUERY_KEY } from './StoredIn'
 
-export const MIRROR_QUERY_KEY = ['git-backup'] as const
+export { BACKUP_QUERY_KEY, DataBackupPlace, GitBackupPlace, MIRROR_QUERY_KEY, StoredIn } from './StoredIn'
 const AMBER = { color: 'var(--status-amber)' }
 /** The list is read again this often: a copy's age moves, a turn ends. */
 const REFRESH_MS = 30_000
@@ -69,28 +70,6 @@ function age(row: MirrorRow, stale: number): { text: string; late: boolean } {
   const minutes = Math.floor(row.behind_seconds / 60)
   const text = minutes < 90 ? t('copied {n} min ago', { n: minutes }) : t('copied {n} h ago', { n: Math.floor(minutes / 60) })
   return { text, late: row.copied && row.behind_seconds > stale }
-}
-
-/**
- * Where a store of the server's own is kept, and by whose word: inside the
- * data folder (nothing chosen), the folder chosen in its setting, or the
- * one an environment variable names — the variable goes first, and this
- * line says so. One line of one kind for every such store.
- */
-export function StoredIn({ text, source, variable, error }: {
-  text: string; source: 'default' | 'setting' | 'variable'; variable: string; error?: string
-}) {
-  return (
-    <p className="m-0 text-12 text-secondary break-words" data-place data-source={source}>
-      {text}{' '}
-      <span className="text-tertiary">
-        ({source === 'setting' ? t('the folder chosen above')
-          : source === 'variable' ? t('set by the variable {name}, which goes before the setting', { name: variable })
-            : t('inside the data folder')})
-      </span>
-      {error && <span style={AMBER} role="alert"> · {error}</span>}
-    </p>
-  )
 }
 
 /** A project's name, its switch, whose answer it shows, and the way back to the general one. */
@@ -151,16 +130,9 @@ export function GitBackupProjects() {
   // A project whose every folder is gone has no copy to stand in: it keeps a line of its own, with its switch.
   const withCopy = new Set(state.mirrors.flatMap((row) => row.members.map((m) => m.project)))
   const gone = state.missing_folders.filter((m, i, all) => !withCopy.has(m.project) && all.findIndex((o) => o.project === m.project) === i)
-  // Where the copies are kept and by whose word: shown whether anything is on or not.
-  const place = (
-    <StoredIn text={t('The copies are kept in {folder}', { folder: state.root })} error={state.root_error}
-      source={state.root_source === 'SP_MIRROR_ROOT' ? 'variable' : state.root_source === 'setting' ? 'setting' : 'default'}
-      variable="SP_MIRROR_ROOT" />
-  )
   if (state.mirrors.length === 0 && gone.length === 0 && state.former.length === 0) {
     return (
       <div className="flex flex-col gap-8 min-w-0" data-git-backup>
-        {place}
         <p className="m-0 text-12 text-tertiary">{t('No connected project has a git repository.')}</p>
       </div>
     )
@@ -173,7 +145,6 @@ export function GitBackupProjects() {
           {state.enabled ? t('The switch above is on for all; a project can be left out here.') : t('The switch above is off for all; a project can be turned on here.')}
         </span>
       </div>
-      {place}
       <ul className="m-0 p-0 list-none flex flex-col">
         {state.mirrors.map((row) => {
           const when = age(row, state.stale_seconds)

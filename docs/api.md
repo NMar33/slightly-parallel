@@ -252,6 +252,21 @@ together, every refusal in one answer.
   `agent_name` in the agent's `meta.json`. Answers: `agent_id`, `agent_name`.
   Both of these are presentation only; the ids never change.
 - `GET /api/chat/{agent_id}?range=a-b` — a raw `chat.md` line slice.
+- `GET /api/chats/{agent_id}/memory?project=&depth=&topic=&fragment=&expand=&include_markup=` —
+  the chat's memory views (`log`, `quotes`, `highlights`), turn coverage, and
+  selectively `expanded` full items (`38/u`, `38/a`, `38/m:msg_…`,
+  `fr_01/work`, `fr_01`), plus `markup_by_turn` when `include_markup=1`. Pure
+  read: writes nothing to disk.
+- `POST /api/chats/{agent_id}/memory/mark` — agent batch session write (MCP
+  `chat_mark {mark?, skipped_turns?, link_fragments?, project?, request_id?}`):
+  groups turns into topics (`tp_…`) and fragments (`fr_…`) with factual `log`,
+  `importance` (`0..4`), `tasks` (`tk_…`), validated project `cores` (`cr_…`),
+  and optional technical `work` (`{desc, where?, findings?}`), records
+  `skipped_turns`, or attaches `tasks` and `cores` to existing fragments via
+  `link_fragments`.
+- `PATCH /api/chats/{agent_id}/memory/fragments/{fragment_id}?project=` — the
+  operator's only. Body: any of `turns`, `importance`, `tasks`, `cores`.
+  Updates the fragment (and keeps its topic's `tasks`/`cores` union in sync).
 - `GET /api/sessions?project=` — the chats, newest first. Helper chats are
   left out unless `agent_id` names one or `helpers=1`. Each row carries `chat_end_line`, the chat's last line in chat.md, which grows with every captured line (a page's cue to fetch that chat's turns again). Read from the
   captured turns; agents never write these. The pages call them chats; the
@@ -1771,10 +1786,14 @@ another copy and the earlier one stays.
 
 Every backup endpoint requires the operator’s authenticated page.
 
-- `GET /api/backup` — the ladder, the archives and the clock. Each archive
-  has a `sidecar_state` (`ok`, `missing`, or `unreadable`). Archives with
-  an unknown pin state stay listed and are kept by rotation with the reason
-  `backup pin unknown`.
+- `GET /api/backup` — the ladder, the archives and the clock, plus
+  `root_source` (`SP_BACKUP_ROOT`, `setting`, `sibling`, or `data folder`),
+  `root_error` (non-empty when the backup folder is unusable or an existing
+  sibling folder cannot be read), and `former` (list of `{path, count, bytes}`
+  for default locations that are no longer active and still hold archives).
+  Each archive has a `sidecar_state` (`ok`, `missing`, or `unreadable`).
+  Archives with an unknown pin state stay listed and are kept by rotation with
+  the reason `backup pin unknown`.
 - `POST /api/backup/run` — take one now. Body: `kind` (`manual` | `auto`),
   `label`.
 - `POST /api/backup/reveal` — open the backup folder in the file manager.

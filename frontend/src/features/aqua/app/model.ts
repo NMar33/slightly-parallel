@@ -11,7 +11,6 @@
  */
 
 import type { TermSession, TermState } from '../../../lib/terminal'
-import { waitsForYou } from '../../terminal/stall'
 
 export type Role = 'chat' | 'server' | 'shell'
 
@@ -54,10 +53,6 @@ export interface Workspace {
 /** What a dot shows. */
 export type Shown = 'working' | 'waiting' | 'asleep' | 'ended' | 'idle' | 'unknown' | 'starting'
 
-/** Single state bucket for Stats, cards and summary counters: partitions every terminal
- *  into exactly one bucket so stalled terminals never disappear and never count as «your turn». */
-export type StateBucket = Shown | 'offline' | 'not_running'
-
 export const roleOf = (s: AquaSession): Role =>
   s.role ?? (s.kind === 'shell' && !s.agent_id && !s.command ? 'shell' : 'chat')
 
@@ -70,16 +65,6 @@ export function shownOf(s: AquaSession): Shown {
   if (s.state === 'waiting') return 'waiting'
   if (s.state === 'working' || s.state === 'running') return 'working'
   return 'idle'
-}
-
-export function stateBucketOf(s: AquaSession): StateBucket {
-  if (isAsleep(s)) return 'asleep'
-  const code = s.stall?.code
-  if (code === 'signin' || code === 'question') return 'waiting'
-  if (code === 'offline') return 'offline'
-  if (code === 'asleep') return 'asleep'
-  if (code === 'not_running') return 'not_running'
-  return shownOf(s)
 }
 
 /** Format a Unix timestamp (seconds) as local 24-hour HH:MM independent of ICU/locale quirks. */
@@ -142,7 +127,7 @@ export function allLevelOrder(workspaces: Workspace[], lastActivity: Record<stri
   return { live, idle }
 }
 
-export const waitingIn = (w: Workspace) => w.sessions.filter(waitsForYou).length
+export const waitingIn = (w: Workspace) => w.sessions.filter((s) => shownOf(s) === 'waiting').length
 
 /** The tabs of a workspace: chats and shells first, servers after, each in creation order. */
 export function tabsOf(w: Workspace | undefined, hidden: (sid: string) => boolean = () => false): AquaSession[] {
@@ -233,7 +218,7 @@ export const stepIn = (level: Level): Level => (level === 'all' ? 'ws' : 'chat')
 
 /** The next chat waiting on you after `from`, in strip order, across every workspace. */
 export function nextWaiting(workspaces: Workspace[], from: string, hidden: (sid: string) => boolean = () => false): string | undefined {
-  const all = workspaces.flatMap((w) => tabsOf(w, hidden)).filter(waitsForYou)
+  const all = workspaces.flatMap((w) => tabsOf(w, hidden)).filter((s) => shownOf(s) === 'waiting')
   if (!all.length) return undefined
   const i = all.findIndex((s) => s.id === from)
   return all[(i + 1) % all.length]!.id

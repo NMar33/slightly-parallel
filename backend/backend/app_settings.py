@@ -25,8 +25,10 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from . import chatmarkup_core
 from . import logbook, msgledger, pingstate
 from .file_safety import (
+    DATA_BACKUP_FOLDER,
     GIT_BACKUP_FOLDER,
     READ_RETRY_DELAY_S,
     chosen_folder,
@@ -183,21 +185,6 @@ SPECS: tuple[SettingSpec, ...] = (
         description="After this wait, notify the sender and show the message on the Messages page. Draft holds appear on the page immediately.",
         type="int", default=msgledger.WAIT_MINUTES_DEFAULT, group="Agent signals", unit="min",
         minimum=1, maximum=msgledger.WAIT_MINUTES_MAX,
-    ),
-    # The server's own network check (netcheck.py, tk_2a3fd762): it connects
-    # out to these addresses once a minute, so «no network» on a tab is its
-    # own measure, not a guess from a screen. Off: no connection is made and
-    # no tab says «no network».
-    SettingSpec(
-        key="agent.network_check", label="Network check",
-        description=("Once a minute, open a connection to the addresses below to tell an agent that stands still "
-                     "because there is no network. Off: Slightly Parallel connects nowhere for this."),
-        type="bool", default=True, group="Agent signals",
-    ),
-    SettingSpec(
-        key="agent.network_check_hosts", label="Network check addresses",
-        description="host:port pairs, separated by commas. No network when none of them answers twice in a row.",
-        type="text", default="api.anthropic.com:443, chatgpt.com:443", group="Agent signals",
     ),
     SettingSpec(
         key="agent.draft_idle_seconds", label="Draft idle time",
@@ -477,6 +464,17 @@ SPECS: tuple[SettingSpec, ...] = (
         type="bool", default=True, group="Backups",
     ),
     SettingSpec(
+        key="backup.folder",
+        label="Data backups folder",
+        description=(
+            "Where data backups are kept. Empty: inside the data folder, in its "
+            "subfolder backups (or the folder beside it where your backups already are). "
+            "Deleting the data folder removes backups kept inside it; a full path keeps "
+            "them elsewhere, on another disk for one. Backups already made stay where they are when this changes."
+        ),
+        type="text", default="", group="Backups",
+    ),
+    SettingSpec(
         key="backup.every_hours",
         label="Backup interval",
         description=(
@@ -529,8 +527,9 @@ SPECS: tuple[SettingSpec, ...] = (
         label="Git backup folder",
         description=(
             "Where the copies are kept. Empty: inside the data folder, in its "
-            "subfolder git-backup. A full path keeps them elsewhere, on another "
-            "disk for one. Copies already made stay where they are when this changes."
+            "subfolder git-backup. Deleting the data folder removes copies kept "
+            "inside it; a full path keeps them elsewhere, on another disk for one. "
+            "Copies already made stay where they are when this changes."
         ),
         type="text", default="", group="Backups",
     ),
@@ -852,6 +851,20 @@ SPECS: tuple[SettingSpec, ...] = (
         description="What the top bar shows of the monitor: numbers, small charts, or one dot that opens on hover.",
         type="choice", default="sparks", group="System monitor", options=("off", "numbers", "sparks", "dot"),
     ),
+    *(
+        SettingSpec(
+            key=key,
+            label=label,
+            description=desc,
+            type=typ,
+            default=default,
+            group="Chat memory",
+            unit=unit,
+            minimum=lo,
+            maximum=hi,
+        )
+        for key, label, desc, typ, default, unit, lo, hi in chatmarkup_core.MEMORY_SETTING_DEFINITIONS
+    ),
 )
 
 _SPEC_BY_KEY = {s.key: s for s in SPECS}
@@ -905,8 +918,8 @@ def coerce(key: str, value: Any) -> Any:
         raise ValueError(f"{key} must be one of: {', '.join(spec.options)}")
     if spec.type == "text":
         if isinstance(value, str) and len(value.strip()) <= 200 and "\n" not in value:
-            # A folder for the copies is a full path or nothing: a relative one would hang on where the server was started.
-            if key == "mirror.folder" and value.strip():
+            # A folder for copies or backups is a full path or nothing: a relative one would hang on where the server was started.
+            if key in ("mirror.folder", "backup.folder") and value.strip():
                 try:
                     chosen_folder(value)
                 except ValueError as exc:
@@ -954,6 +967,11 @@ def _merged(stored_raw: Any, *, updated: tuple[str, ...] = ()) -> dict[str, Any]
         if values[low] >= values[high]:
             if low in updated or high in updated:
                 raise ValueError(f"{low} must be below {high}")
+            values[low], values[high] = _SPEC_BY_KEY[low].default, _SPEC_BY_KEY[high].default
+    for low, high in chatmarkup_core.MEMORY_MIN_MAX_PAIRS:
+        if values[low] > values[high]:
+            if low in updated or high in updated:
+                raise ValueError(f"{low} must not exceed {high}")
             values[low], values[high] = _SPEC_BY_KEY[low].default, _SPEC_BY_KEY[high].default
     return values
 
@@ -1190,6 +1208,13 @@ def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
             store_folder(data_root, str(updates["mirror.folder"]), GIT_BACKUP_FOLDER)
         except ValueError as exc:
             raise ValueError(f"mirror.folder must be a full path to a folder that can hold the copies — {exc}") from exc
+    if str(updates.get("backup.folder") or "").strip():
+        try:
+            chosen_dest = store_folder(data_root, str(updates["backup.folder"]), DATA_BACKUP_FOLDER)
+        except ValueError as exc:
+            raise ValueError(f"backup.folder must be a full path to a folder that can hold the backups — {exc}") from exc
+        if data_root.resolve().is_relative_to(chosen_dest):
+            raise ValueError("backup.folder must not contain the data folder")
     saved: list[dict[str, Any]] = []
 
     def change(stored_raw: dict) -> dict:

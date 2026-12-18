@@ -104,7 +104,12 @@ def cmd_run(root: Path, dest: Path, args) -> int:
                 print(f"skipped — {why}")
             return 0
     archive = backup.create(root, dest, kind=kind, label=args.label or "")
-    pruned = backup.prune(dest, datetime.now(), backup.keep_budget(root))
+    pruned = backup.prune(
+        dest,
+        datetime.now(),
+        backup.strict_keep_budget(root) if args.dest else None,
+        data_root=None if args.dest else root,
+    )
     if not args.quiet:
         print(f"{archive.name}  {human(archive.bytes)}  {archive.files} files")
         print(f"  {dest / (archive.name + backup.ARCHIVE_SUFFIX)}")
@@ -145,7 +150,12 @@ def cmd_restore(root: Path, dest: Path, args) -> int:
 
 
 def cmd_prune(root: Path, dest: Path, args) -> int:
-    gone = backup.prune(dest, datetime.now(), backup.keep_budget(root))
+    gone = backup.prune(
+        dest,
+        datetime.now(),
+        backup.strict_keep_budget(root) if args.dest else None,
+        data_root=None if args.dest else root,
+    )
     print(f"pruned {len(gone)}" + (": " + ", ".join(gone) if gone else ""))
     return 0
 
@@ -180,12 +190,12 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     root = resolve_root(args.root)
-    dest = (Path(args.dest).expanduser().resolve() if args.dest
-            else backup.backup_root_for(root))
 
     handlers = {"list": cmd_list, "run": cmd_run, "verify": cmd_verify,
                 "restore": cmd_restore, "prune": cmd_prune}
     try:
+        dest = (Path(args.dest).expanduser().resolve() if args.dest
+                else backup.backup_root_for(root))
         backup.check_roots(root, dest)
         return handlers[args.cmd](root, dest, args)
     except backup.BackupError as exc:

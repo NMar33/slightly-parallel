@@ -25,22 +25,8 @@ import { openWithTerminalLimit, terminalLimitPending } from './terminalLimit'
 
 export type TermState = 'shell' | 'working' | 'waiting' | 'running' | 'ended' | 'unknown'
 
-/** Why an agent's tab stands still (backend stall.py): the reason and since when. */
-export interface TermStall {
-  code: 'not_running' | 'signin' | 'question' | 'offline' | 'asleep'
-  since: string
-  /** What its screen shows, when that is the evidence (a question's text, an error line). */
-  screen: string
-  agent_id: string
-  /** Structured prompt kind for «question» (update, trust, survey, permission, action). */
-  question?: string
-  /** «asleep»: a message waits for it, or the background work it waited for ended. */
-  why?: 'message_waits' | 'background_ended'
-}
-
 export interface TermSession {
   starting?: boolean
-  stall?: TermStall
   startup_question?: 'update' | 'trust' | 'login' | 'survey'
   agent_error?: { text: string; at: number }
   agent_permission?: { text: string; at: number; kind?: 'permission' | 'action' }
@@ -156,11 +142,7 @@ export function useTerminalStatus() {
 const TERMINALS_LIVE_MS = 2000
 const TERMINALS_WATCH_MS = 5000
 
-interface TerminalList {
-  notes_revision?: string; sessions: TermSession[]; counts: Record<TermState, number>
-  /** The server's own network check (backend netcheck.py): since when it fails, or null. */
-  network?: { down_since: string | null }
-}
+interface TerminalList { notes_revision?: string; sessions: TermSession[]; counts: Record<TermState, number> }
 
 /**
  * The terminal list. Without `live` it only reads what the watch keeps

@@ -248,13 +248,21 @@ def disk(store: ViewStore) -> dict[str, Any]:
 
 
 def backup(store: ViewStore, now: float) -> dict[str, Any]:
-    from . import app_settings, backup as engine
-    values = app_settings.load(store.data_root)
-    if not values.get("backup.enabled", True):
-        return finding("backup:off", "data", NOTE, "Backups are off", "", "Settings › Backups")
-    every = int(values.get("backup.every_hours", 6))
+    from . import backup as engine
     try:
-        archives = engine.list_archives(engine.backup_root_for(store.data_root))
+        enabled, every = engine.strict_auto_settings(store.data_root)
+    except engine.BackupError as exc:
+        return finding("backup:place", "data", CONCERN, "Data backups folder is unusable", str(exc),
+                       "Settings › Backups")
+    if not enabled:
+        return finding("backup:off", "data", NOTE, "Backups are off", "", "Settings › Backups")
+    try:
+        dest = engine.backup_root_for(store.data_root)
+        engine.check_roots(store.data_root, dest)
+        archives = engine.list_archives(dest)
+    except engine.BackupError as exc:
+        return finding("backup:place", "data", CONCERN, "Data backups folder is unusable", str(exc),
+                       "Settings › Backups")
     except Exception as exc:  # noqa: BLE001
         return finding("backup:list_failed", "data", UNKNOWN, "Backups could not be listed", str(exc))
     if not archives:
@@ -387,57 +395,6 @@ def codex_tabs(store: ViewStore) -> dict[str, Any]:
     return finding("tabs", "terminal", OK, "Every Codex tab names its chat")
 
 
-_STALL_REASONS = {
-    "not_running": "tabs:stall_not_running",
-    "signin": "tabs:stall_signin",
-    "question": "tabs:stall_question",
-    "offline": "tabs:stall_offline",
-    "asleep": "tabs:stall_asleep",
-}
-
-_STALL_TITLES = {
-    "not_running": "its program is not running in its tab",
-    "signin": "its program waits for sign-in",
-    "question": "its program waits for an answer to its own question",
-    "offline": "there is no network",
-    "asleep": "it sleeps while work waits for it",
-}
-
-
-def _ago(since: str, now: float) -> str:
-    try:
-        seconds = now - datetime.fromisoformat(since).timestamp()
-    except ValueError:
-        return ""
-    minutes = int(seconds // 60)
-    return f" for {minutes // 60} h {minutes % 60} min" if minutes >= 60 else f" for {max(minutes, 0)} min"
-
-
-def stalls(store: ViewStore, now: float) -> list[dict[str, Any]] | dict[str, Any]:
-    """Each agent tab that stands still, with its reason and how long
-    (stall.py, the same answer as the tab list's): a note each. Ordinary
-    waiting for the operator is not one."""
-    from . import termlib
-
-    found = []
-    for row in termlib.listing(store.data_root):
-        got = row.get("stall")
-        if not got:
-            continue
-        reason = _STALL_REASONS.get(got["code"])
-        if not reason:
-            continue
-        agent = str(got.get("agent_id") or "")
-        why = " (" + ("a message waits for it" if got.get("why") == "message_waits"
-                      else "the background work it waited for ended") + ")" if got["code"] == "asleep" else ""
-        found.append(finding(reason, "terminal", NOTE,
-                             f"{agent} stands still{_ago(str(got.get('since') or ''), now)}: "
-                             f"{_STALL_TITLES.get(got['code'], got['code'])}{why}",
-                             f"tab {row.get('id')}" + (f"; on its screen: {got['screen']}" if got.get("screen") else ""),
-                             "open its tab"))
-    return found or finding("stalls", "terminal", OK, "No agent stands still")
-
-
 #: How far back Checkup looks for marks that could not be looked for.
 MARKS_UNREAD_S = 3600
 
@@ -485,7 +442,6 @@ def run(store: ViewStore, *, cwd: str = "", agent_id: str = "", identity: str = 
     safe(lambda: mirror(store, now))
     safe(lambda: server(now))
     safe(lambda: codex_tabs(store))
-    safe(lambda: stalls(store, now))
     safe(lambda: tab_marks(store, now))
     found.sort(key=lambda f: ORDER.get(f["status"], 9))
     # Each finding that is not fine carries its recipe: how to confirm, who

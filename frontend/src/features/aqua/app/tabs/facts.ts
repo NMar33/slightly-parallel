@@ -20,8 +20,7 @@ import { useSyncExternalStore } from 'react'
 
 import { getJson } from '../../../../lib/getJson'
 import { persistPref } from '../../../../lib/uiPrefs'
-import { roleOf, type AquaSession } from '../model'
-import { waitsForYou } from '../../../terminal/stall'
+import { roleOf, shownOf, type AquaSession } from '../model'
 import type { Period, Rhythm } from './rhythm'
 
 const TAB_FACTS_REFETCH_MS = 5000
@@ -160,7 +159,7 @@ export interface Facts {
 /** Facts of one tab at `nowMs`. Waiting time: since the terminal last printed. */
 export function factsOf(s: AquaSession, info: TabInfo | undefined, nowMs: number): Facts {
   const c = info?.chat
-  const waiting = waitsForYou(s)
+  const waiting = shownOf(s) === 'waiting'
   const last = Number(s.last_output) || 0
   const waited = waiting && last > 0 ? Math.max(0, Math.floor((nowMs / 1000 - last) / 60)) : 0
   return {

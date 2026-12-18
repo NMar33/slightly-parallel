@@ -6,7 +6,8 @@ import { toast } from 'sonner'
 import { DataRootCard } from '../components/DataRootCard'
 import { WithContents } from '../components/WithContents'
 import { AppearanceCard } from '../features/settings/AppearanceCard'
-import { GitBackupProjects, MIRROR_QUERY_KEY } from '../features/settings/GitBackupProjects'
+import { GitBackupProjects } from '../features/settings/GitBackupProjects'
+import { BACKUP_QUERY_KEY, DataBackupPlace, GitBackupPlace, MIRROR_QUERY_KEY } from '../features/settings/StoredIn'
 import { ProjectTabsCard } from '../features/settings/ProjectTabsCard'
 import { SidebarCard } from '../features/settings/SidebarCard'
 import { PromptsCard } from '../features/settings/PromptsCard'
@@ -31,6 +32,9 @@ import { t } from '../i18n/scope/pages'
  * server's schema. Adding a setting on the backend makes it appear here
  * with its label, description, bounds, and default; no frontend change.
  */
+const SETTING_ROW_GRID = 'grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_220px] gap-x-24 gap-y-8 items-start'
+const SETTING_CONTROL_COL = 'min-w-0 w-full flex items-center justify-start md:justify-end gap-8'
+
 export default function SettingsPage() {
   useEffect(() => {
     document.title = `${t('Settings')} — Slightly Parallel`
@@ -59,7 +63,8 @@ export default function SettingsPage() {
     onSuccess: () => {
       setDraft({})
       void queryClient.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY })
-      // The block under "Git backup" shows what the saved switch makes of each project.
+      // The blocks under Backups show what the saved folder/switch make of the backups and git copies.
+      void queryClient.invalidateQueries({ queryKey: BACKUP_QUERY_KEY })
       void queryClient.invalidateQueries({ queryKey: MIRROR_QUERY_KEY })
     },
     onError: (e: Error) => toast.error(e.message),
@@ -105,12 +110,16 @@ export default function SettingsPage() {
             { id: 'environment', text: t('Environment') },
           ]}
         >
-          <section id="language" className="rounded-card border border-border-subtle bg-surface p-24 flex items-center justify-between gap-16 flex-wrap scroll-mt-16">
-            <div className="flex flex-col gap-2">
-              <h2 className="text-16 font-semibold text-primary">{t('Language')}</h2>
-              <p className="text-12 text-tertiary">{t('The page reloads in the language you pick.')}</p>
+          <section id="language" className="rounded-card border border-border-subtle bg-surface p-24 scroll-mt-16">
+            <div className={`${SETTING_ROW_GRID} md:items-center`} data-setting-row="language">
+              <div className="flex flex-col gap-2 min-w-0" data-setting-text>
+                <h2 className="text-16 font-semibold text-primary">{t('Language')}</h2>
+                <p className="text-12 text-tertiary break-words">{t('The page reloads in the language you pick.')}</p>
+              </div>
+              <div className={SETTING_CONTROL_COL} data-setting-control>
+                <LanguagePicker />
+              </div>
             </div>
-            <LanguagePicker />
           </section>
           <div id="computer" className="scroll-mt-16"><ComputerCard /></div>
           {query.data.groups.map((group) => (
@@ -132,6 +141,10 @@ export default function SettingsPage() {
                     value={valueOf(s)}
                     onChange={(v) => setDraft((d) => ({ ...d, [s.key]: v }))}
                   />
+                  {/* Under Data backups folder: active folder and which rule chose it. */}
+                  {s.key === 'backup.folder' && <DataBackupPlace />}
+                  {/* Under Git backup folder: active folder and which rule chose it. */}
+                  {s.key === 'mirror.folder' && <GitBackupPlace />}
                   {/* Under the general switch and its interval: each project's own answer, its copy's size and age. */}
                   {s.key === 'mirror.every_minutes' && <GitBackupProjects />}
                   {s.key === 'storage.typing_high_mb' && historyBytes > Number(s.value) * 1024 ** 2 && (
@@ -170,12 +183,12 @@ export default function SettingsPage() {
             {query.data.environment
               .filter((e) => e.key !== 'SCAN_DATA_ROOT')
               .map((e) => (
-                <div key={e.key} className="flex gap-12 text-12 min-w-0 items-baseline">
-                  <span className="text-tertiary w-[140px] shrink-0">{t(e.label)}</span>
-                  <span className="font-mono text-secondary truncate" title={e.value}>
+                <div key={e.key} data-env-row={e.key} className="grid grid-cols-1 md:grid-cols-[140px_minmax(0,1fr)_auto] gap-x-12 gap-y-2 text-12 min-w-0 items-baseline">
+                  <span className="text-tertiary min-w-0 break-words" data-env-label>{t(e.label)}</span>
+                  <span className="font-mono text-secondary truncate min-w-0" title={e.value} data-env-value>
                     {e.value}
                   </span>
-                  <code className="ml-auto text-10 text-tertiary shrink-0">{e.key}</code>
+                  <code className="text-10 text-tertiary shrink-0 md:justify-self-end break-all" data-env-key>{e.key}</code>
                 </div>
               ))}
           </section>
@@ -233,15 +246,15 @@ function SettingRow({
   const isUnknown = Boolean(spec.unknown) && value === null
   const isDefault = !isUnknown && value === spec.default
   return (
-    <div className="flex gap-16 items-start">
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-8">
-          <span className="text-13 font-medium text-primary">{t(spec.label)}</span>
-          <code className="text-10 text-tertiary">{spec.key}</code>
+    <div className={SETTING_ROW_GRID} data-setting-row={spec.key}>
+      <div className="min-w-0" data-setting-text>
+        <div className="flex flex-wrap items-center gap-x-8 gap-y-2 min-w-0">
+          <span className="text-13 font-medium text-primary break-words">{t(spec.label)}</span>
+          <code className="text-10 text-tertiary break-all">{spec.key}</code>
           {!isDefault && (
             <button
               type="button"
-              className="inline-flex items-center gap-4 text-11 text-brand hover:underline"
+              className="inline-flex items-center gap-4 text-11 text-brand hover:underline shrink-0"
               onClick={() => onChange(spec.default)}
               title={t('Reset to default ({value})', { value: String(spec.default) })}
             >
@@ -249,18 +262,18 @@ function SettingRow({
             </button>
           )}
         </div>
-        <p className="text-12 text-tertiary leading-relaxed mt-2 max-w-reading">
+        <p className="text-12 text-tertiary leading-relaxed mt-2 max-w-reading break-words">
           {t(spec.description)}
         </p>
         {isUnknown && (
-          <p role="status" className="text-12 text-status-amber mt-4">
+          <p role="status" className="text-12 text-status-amber mt-4 break-words">
             {spec.unknown_reason
               ? t('The limit is unknown ({reason}): no archive is removed.', { reason: t(spec.unknown_reason) })
               : t('The limit is unknown: no archive is removed.')}
           </p>
         )}
       </div>
-      <div className="shrink-0 w-[140px] flex items-center justify-end gap-8">
+      <div className={SETTING_CONTROL_COL} data-setting-control>
         {spec.type === 'choice' && spec.free ? (
           <>
             <Input
@@ -270,7 +283,7 @@ function SettingRow({
               onChange={(e) => onChange(e.currentTarget.value.trim())}
               aria-label={t(spec.label)}
               title={t('Pick one, or type a model name')}
-              className="font-mono"
+              className="font-mono w-full min-w-0"
             />
             <datalist id={`opts-${spec.key}`}>
               {spec.options.map((o) => <option key={o} value={o} />)}
@@ -281,7 +294,7 @@ function SettingRow({
             value={String(value)}
             onChange={(e) => onChange(e.currentTarget.value)}
             aria-label={t(spec.label)}
-            className="h-32 px-8 rounded-input border border-border-default bg-surface text-13 text-primary font-mono"
+            className="h-32 px-8 rounded-input border border-border-default bg-surface text-13 text-primary font-mono w-full min-w-0 max-w-full"
           >
             {spec.options.map((o) => (
               <option key={o} value={o}>
@@ -295,10 +308,10 @@ function SettingRow({
             value={String(value)}
             onChange={(e) => onChange(e.currentTarget.value)}
             aria-label={t(spec.label)}
-            className="font-mono"
+            className="font-mono w-full min-w-0"
           />
         ) : spec.type === 'bool' ? (
-          <label className="inline-flex items-center gap-8 cursor-pointer text-13 text-secondary">
+          <label className="inline-flex items-center gap-8 cursor-pointer text-13 text-secondary shrink-0">
             <input
               type="checkbox"
               checked={Boolean(value)}
@@ -322,10 +335,10 @@ function SettingRow({
                 if (Number.isFinite(n)) onChange(Math.trunc(n))
               }}
               aria-label={t(spec.label)}
-              className="text-right font-mono"
+              className="text-right font-mono flex-1 min-w-0"
             />
             {spec.unit && (
-              <span className="text-11 text-tertiary w-[36px]">{unitText(spec.unit)}</span>
+              <span className="text-11 text-tertiary shrink-0 min-w-[36px]">{unitText(spec.unit)}</span>
             )}
           </>
         )}

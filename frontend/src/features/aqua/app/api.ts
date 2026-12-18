@@ -31,9 +31,7 @@ export function useSessions() {
   const sessions = useMemo(() => (q.data?.sessions ?? []) as unknown as AquaSession[], [q.data])
   // The rows carry `asleep` once the server knows sleep: the switch shows then.
   const canSleep = sessions.some((s) => 'asleep' in s || 'role' in s)
-  // The server's own network check (stall.tsx draws one band from it).
-  const networkDownSince = q.data?.network?.down_since ?? null
-  return { sessions, loaded: !!q.data, canSleep, networkDownSince }
+  return { sessions, loaded: !!q.data, canSleep }
 }
 
 export const readActionSessions = () =>

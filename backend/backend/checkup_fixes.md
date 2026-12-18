@@ -209,6 +209,14 @@ Rules for every recipe:
 - **Who:** operator.
 - **Steps:** report it.
 
+## backup.place
+
+- **Applies:** the data backups folder cannot be used: the existing sibling folder cannot be read, a chosen path is not a full usable path, or the chosen folder lies inside the data folder outside the excluded `backups/` subfolder (or contains the data folder).
+- **Confirm:** `GET /api/backup`: `backup_root`, `root_source`, `root_error`.
+- **Who:** operator.
+- **Steps:** report it. Check permissions/mount on the existing folder or choose a valid full path in Settings › Backups › Data backups folder. Nothing was silently written into another folder.
+- **Verify:** "Backups run".
+
 ## backup.none
 
 - **Applies:** backups are on and there is none yet.
@@ -290,41 +298,6 @@ Rules for every recipe:
 - **Who:** nobody has to act. The chat is recorded and receives its messages by Codex's own path.
 - **Steps:** tell the operator which tabs (the evidence lists them): such a tab has no name and is not found by its agent. The next prompt made in it links it. Do not close it and do not type into it to find out.
 - **Stop if:** you would close or restart a tab to "fix" it: never.
-
-## tabs.stall_not_running
-
-- **Applies:** an agent's tab shows a shell: the agent's program is not running there (after a restart, or it was quit).
-- **Who:** operator.
-- **Steps:** tell the operator which tab; they resume the chat in it (the tab's own button) or close it. Messages wait for it meanwhile.
-- **Stop if:** you would start the program in the tab yourself: never.
-
-## tabs.stall_signin
-
-- **Applies:** the program in an agent's tab shows its sign-in screen.
-- **Who:** operator.
-- **Steps:** tell the operator which tab; they sign in there. Do not type into it.
-- **Stop if:** you would sign in or copy a sign-in link yourself: never.
-
-## tabs.stall_question
-
-- **Applies:** the program in an agent's tab waits for an answer to its own question (an update, trust, a permission, a survey). The evidence names it.
-- **Who:** operator.
-- **Steps:** tell the operator which tab and what it asks; they answer it there.
-- **Stop if:** you would answer it yourself: never.
-
-## tabs.stall_offline
-
-- **Applies:** the server's own network check has failed since the time shown; every running agent stands still on it.
-- **Who:** operator.
-- **Steps:** tell the operator; they check the machine's network. Nothing to do in the tabs: the agents go on when it is back. The check is the setting «Network check» (its addresses beside it).
-- **Stop if:** you would restart agents or the server: never.
-
-## tabs.stall_asleep
-
-- **Applies:** an agent finished its turn, nothing it started runs any more, and either a message has waited for it for half an hour with no movement in its tab, or the background work it ended its turn on ended ten minutes ago and no turn began.
-- **Who:** operator.
-- **Steps:** tell the operator which agent and what waits; they wake it with a line in its tab (or the message is taken at its next prompt).
-- **Stop if:** you would type into its tab yourself: never.
 
 ## marks.unread
 

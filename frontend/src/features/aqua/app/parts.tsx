@@ -11,8 +11,7 @@ import { Check, ExternalLink, Moon, RotateCcw, Server, SquareTerminal, Sun, X } 
 
 import { usePopover } from '../../../hooks/usePopover'
 import { useSnapshot, type RestoreProgress, type RestoreResult, type RestoreRow, type ServiceStatus } from './api'
-import { roleOf, shownOf, stateBucketOf, type AquaSession, type Group, type Shown, type Workspace } from './model'
-import { STALL_WORD, waitsForYou } from '../../terminal/stall'
+import { roleOf, shownOf, type AquaSession, type Group, type Shown, type Workspace } from './model'
 import { t, tn } from '../../../i18n/scope/aqua'
 import { cardHeight, cardShift, TitleRowRefocus, useOneTitleCard } from './titleCard'
 import { detailHoldsTitleRow } from './detail/detailStore'
@@ -25,12 +24,11 @@ export const SHOWN_WORD: Record<Shown, string> = {
 }
 
 export function Dot({ s, size }: { s: AquaSession; size?: number }) {
-  const bucket = stateBucketOf(s)
-  const cls = bucket === 'working' || bucket === 'waiting' || bucket === 'asleep' ? bucket : 'idle'
-  const label = s.stall && !waitsForYou(s) ? STALL_WORD[s.stall.code] : SHOWN_WORD[shownOf(s)]
+  const k = shownOf(s)
+  const cls = k === 'ended' || k === 'unknown' || k === 'starting' ? 'idle' : k
   return (
-    <span role="img" className={`aq-dot ${cls}`} title={label} aria-label={label}
-      style={{ ...(size ? { width: size, height: size } : {}), ...(bucket === 'ended' ? { opacity: 0.35 } : {}) }} />
+    <span role="img" className={`aq-dot ${cls}`} title={SHOWN_WORD[k]} aria-label={SHOWN_WORD[k]}
+      style={{ ...(size ? { width: size, height: size } : {}), ...(k === 'ended' ? { opacity: 0.35 } : {}) }} />
   )
 }
 
@@ -277,10 +275,9 @@ export function Tile({ s, on, current, onPick }: { s: AquaSession; on: boolean; 
   const ping = usePingDescription(s)
   const snap = useSnapshot(s, on)
   const lines = (snap.data ?? '').replace(/\s+$/, '').split('\n').slice(-9).join('\n')
-  const waiting = waitsForYou(s)
-  const stateLabel = s.stall && !waiting ? STALL_WORD[s.stall.code] : SHOWN_WORD[shownOf(s)]
+  const waiting = shownOf(s) === 'waiting'
   return (
-    <button type="button" data-nodrag onClick={onPick} aria-current={current} aria-label={[s.label, stateLabel, ping].filter(Boolean).join(' · ')}
+    <button type="button" data-nodrag onClick={onPick} aria-current={current} aria-label={[s.label, SHOWN_WORD[shownOf(s)], ping].filter(Boolean).join(' · ')}
       className="flex flex-col min-w-0 rounded-[8px] overflow-hidden text-left"
       style={{ border: `1px solid ${current ? 'var(--brand)' : 'var(--border-default)'}`, boxShadow: waiting ? 'inset 3px 0 0 var(--status-amber)' : undefined, background: 'var(--term-ground)' }}>
       <span className="h-[24px] shrink-0 flex items-center gap-6 px-8 text-12" style={{ background: 'var(--bg-surface)', color: 'var(--text-primary)' }}>

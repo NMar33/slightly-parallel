@@ -1,5 +1,4 @@
 import { PingMark, usePingDescription } from '../PingMark'
-import { StallWord, showsAlertIcon, stallLine } from '../../../terminal/stall'
 import { waitingCount, waitingTitle, type WaitingMessage } from '../../../../lib/waitingMessages'
 /**
  * One tab of the window's strip (tk_a9306fb1), the operator's picks from the
@@ -146,14 +145,11 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
       ? t('waiting for action in agy, since {time}', { time: permAt })
       : t('waiting for permission, since {time}', { time: permAt }))
     : undefined
-  const word = errorWord ?? (s.stall ? undefined : permWord ?? startup ?? SHOWN_WORD[shownOf(s)])
+  const word = errorWord ?? permWord ?? startup ?? SHOWN_WORD[shownOf(s)]
   const look = useTabStateKind()
   const facts = look === 'dots' ? shownSlots(settings).map((i) => factWords(settings.kinds[i]!, f))
     : look === 'rhythm' ? [signalLine(f)].filter(Boolean) : []
-  const permText = s.agent_permission?.text && s.agent_permission.text !== s.stall?.screen
-    ? s.agent_permission.text
-    : undefined
-  const tip = [title, word, s.stall ? stallLine(s.stall) : undefined, s.agent_error?.text, permText, s.restore_status === 'failed' ? s.restore_reason : undefined, ...facts].filter(Boolean).join(' · ') + `${index < 9 ? ` · alt+${index + 1}` : ''}\n${t('Double click: rename. Right-click: the tab menu. Hold Alt: the facts')}`
+  const tip = [title, word, s.agent_error?.text, s.agent_permission?.text, s.restore_status === 'failed' ? s.restore_reason : undefined, ...facts].filter(Boolean).join(' · ') + `${index < 9 ? ` · alt+${index + 1}` : ''}\n${t('Double click: rename. Right-click: the tab menu. Hold Alt: the facts')}`
   const style: CSSProperties = {
     paddingLeft: showClose ? 26 : 10,
     background: dim ? 'var(--aq-hover)' : on ? 'var(--aq-term-bg)' : marked ? 'var(--aq-accent-soft)' : undefined,
@@ -203,7 +199,7 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
           title={tip}
           className="h-[var(--aq-tab-height,26px)] pr-10 inline-flex items-center gap-6 text-12 rounded-t-[6px] max-w-[190px] cursor-grab active:cursor-grabbing"
           style={{ ...style, outline: marked ? '1px solid var(--brand)' : undefined, outlineOffset: marked ? -2 : undefined }}>
-          {!showClose && (showsAlertIcon(s) ? <CircleAlert size={12} aria-hidden style={{ color: 'var(--status-amber)' }} /> : <Dot s={s} />)}
+          {!showClose && ((startup || s.agent_permission) ? <CircleAlert size={12} aria-hidden style={{ color: 'var(--status-amber)' }} /> : <Dot s={s} />)}
           {alt ? (
             <span className="flex flex-col items-start min-w-0 pt-[3px]" data-alt="b">
               <span className="truncate max-w-full text-[9px] leading-[10px] opacity-75">{title}</span>
@@ -216,7 +212,6 @@ export function StripTab({ s, title, f, index, on, marked, dim, alt, under, gapB
           ) : (
             <span className="truncate" data-tab-title>{title}</span>
           )}
-          {!alt && <StallWord s={s} />}
           {waiting?.length ? <span className="shrink-0 text-10 tabular-nums" style={{ color: 'var(--aq-wait)' }}
             aria-label={reason} title={reason}>{waitingCount(waiting.length)}</span> : null}
           {pingWait && <span className="shrink-0" title={pingWait}><Timer size={12} style={{ color: 'var(--aq-wait)' }}

@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { GitBackupProjects, type MirrorRow, type MirrorState } from './GitBackupProjects'
+import { DataBackupPlace, GitBackupPlace } from './StoredIn'
 
 const MB = 1024 ** 2
 type Copy = Omit<MirrorRow, 'members' | 'copied'> & { projects: string[] }
@@ -51,7 +52,10 @@ beforeEach(() => {
 afterEach(() => { cleanup(); vi.unstubAllGlobals() })
 
 const draw = () => render(
-  <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}><GitBackupProjects /></QueryClientProvider>,
+  <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <GitBackupPlace />
+    <GitBackupProjects />
+  </QueryClientProvider>,
 )
 const line = (project: string) => within(document.querySelector<HTMLElement>(`[data-project="${project}"]`)!)
 /** The whole row of the copy a project is in: its size, age, folder and notes are said there once. */
@@ -76,7 +80,13 @@ describe('git backup by project', () => {
     expect(copyOf('demo-notes').textContent).toContain('One copy for these projects')
     expect(document.querySelector('[data-total]')!.textContent).toBe('All copies together: 500 MB')
     // Where the copies are kept, and by whose word: here nothing is on yet, and it is said all the same.
-    expect(document.querySelector('[data-place]')!.textContent).toBe('The copies are kept in /demo/records/git-backup (inside the data folder)')
+    expect(document.querySelector('[data-place] [data-place-text]')!.textContent).toBe(
+      'The copies are kept in /demo/records/git-backup (default, inside the data folder)')
+    expect(document.querySelector('[data-place] code')!.textContent).toBe('/demo/records/git-backup')
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    fireEvent.click(within(document.querySelector('[data-place]') as HTMLElement).getByRole('button', { name: 'Copy path' }))
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith('/demo/records/git-backup'))
     // A copy that exists for a project that is off is not "late": nothing is promised for it.
     expect(copyOf('demo-shop').querySelector('[data-late]')).toBeNull()
   })
@@ -189,15 +199,18 @@ describe('git backup by project', () => {
     extra = { mirrors: [], total_bytes: 0, root: '/demo/other-disk/copies', root_source: 'setting' }
     const first = draw()
     await waitFor(() => expect(document.querySelector('[data-place]')).toBeTruthy())
-    expect(document.querySelector('[data-place]')!.textContent).toBe('The copies are kept in /demo/other-disk/copies (the folder chosen above)')
+    expect(document.querySelector('[data-place] [data-place-text]')!.textContent).toBe('The copies are kept in /demo/other-disk/copies (the folder chosen above)')
+    expect(document.querySelector('[data-place] [data-place-text]')!.textContent).not.toContain('default')
+    expect(within(document.querySelector('[data-place]') as HTMLElement).getByRole('button', { name: 'Copy path' })).toBeTruthy()
     expect(screen.getByText('No connected project has a git repository.')).toBeTruthy()
     first.unmount()
     extra = { root: '/demo/sandbox/copies', root_source: 'SP_MIRROR_ROOT' }
     const second = draw()
     await waitFor(() => expect(document.querySelector('[data-place]')).toBeTruthy())
     expect(document.querySelector('[data-place]')!.getAttribute('data-source')).toBe('variable')
-    expect(document.querySelector('[data-place]')!.textContent).toBe(
+    expect(document.querySelector('[data-place] [data-place-text]')!.textContent).toBe(
       'The copies are kept in /demo/sandbox/copies (set by the variable SP_MIRROR_ROOT, which goes before the setting)')
+    expect(document.querySelector('[data-place] [data-place-text]')!.textContent).not.toContain('default')
     second.unmount()
     // A copy that has no allowed place says why, on its row; a folder that cannot be used at all says it once, by the folder.
     extra = { mirrors: rows().map((r, i) => (i === 0 ? { ...r, exists: false, refused: 'the mirror would be inside the repository it copies' } : r)) }
@@ -212,6 +225,7 @@ describe('git backup by project', () => {
     const alert = await screen.findByRole('alert')
     expect(alert.textContent).toContain('the folder chosen for the git backup is not a full path: copies')
     expect(document.querySelector('[data-refused]')).toBeNull()
+    expect(within(document.querySelector('[data-place]') as HTMLElement).queryByRole('button', { name: 'Copy path' })).toBeNull()
   })
 
   it('shows the copy of an earlier source, kept and no longer written to', async () => {
@@ -225,5 +239,116 @@ describe('git backup by project', () => {
     expect(former).toContain('50 MB')
     expect(former).toContain('Nothing is copied into it any more; what it keeps stays its 30 days.')
     expect(document.querySelector('[data-former] [role="switch"]')).toBeNull()
+  })
+
+  it('shows where data backups live for sibling, default, setting, variable, refused, and unknown-source states', async () => {
+    const drawBackupPlace = (payload: { backup_root: string; root_source?: string; root_error?: string }) => {
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(payload), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      })))
+      return render(
+        <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+          <DataBackupPlace />
+        </QueryClientProvider>,
+      )
+    }
+
+    const r1 = drawBackupPlace({ backup_root: '/demo/data-backups', root_source: 'sibling', root_error: '' })
+    await waitFor(() => expect(document.querySelector('[data-place]')).toBeTruthy())
+    expect(document.querySelector('[data-place]')!.getAttribute('data-source')).toBe('sibling')
+    expect(document.querySelector('[data-place] [data-place-text]')!.textContent).toBe(
+      'Data backups are kept in /demo/data-backups (the folder beside the data folder, where your backups already are)')
+    expect(document.querySelector('[data-place] [data-place-text]')!.textContent).not.toContain('default')
+    expect(within(document.querySelector('[data-place]') as HTMLElement).getByRole('button', { name: 'Copy path' })).toBeTruthy()
+    r1.unmount()
+
+    const r2 = drawBackupPlace({ backup_root: '/demo/data/backups', root_source: 'data folder', root_error: '' })
+    await waitFor(() => expect(document.querySelector('[data-place]')).toBeTruthy())
+    expect(document.querySelector('[data-place]')!.getAttribute('data-source')).toBe('default')
+    expect(document.querySelector('[data-place] [data-place-text]')!.textContent).toBe(
+      'Data backups are kept in /demo/data/backups (default, inside the data folder)')
+    const writeBackupPath = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: writeBackupPath } })
+    fireEvent.click(within(document.querySelector('[data-place]') as HTMLElement).getByRole('button', { name: 'Copy path' }))
+    await waitFor(() => expect(writeBackupPath).toHaveBeenCalledWith('/demo/data/backups'))
+    r2.unmount()
+
+    // Refused place (e.g. SP_BACKUP_ROOT equals data_root): must say "cannot use", NOT "kept in", and hide copy button.
+    const r3 = drawBackupPlace({
+      backup_root: '/demo/data', root_source: 'SP_BACKUP_ROOT',
+      root_error: 'the data root (/demo/data) is inside the backup root — refusing',
+    })
+    const alert = await screen.findByRole('alert')
+    expect(alert.textContent).toContain('is inside the backup root')
+    const placeEl = document.querySelector('[data-place="backup"]')!
+    expect(placeEl.getAttribute('data-refused-place')).toBe('1')
+    expect(placeEl.querySelector('[data-place-text]')!.textContent).toContain('Data backups cannot use /demo/data')
+    expect(placeEl.querySelector('[data-place-text]')!.textContent).not.toContain('are kept in')
+    expect(within(placeEl as HTMLElement).queryByRole('button', { name: 'Copy path' })).toBeNull()
+    r3.unmount()
+
+    // Refused sibling (e.g. broken symlink at data-backups): must NOT claim backups already exist there or offer copy.
+    const rSibErr = drawBackupPlace({
+      backup_root: '/demo/data-backups', root_source: 'sibling',
+      root_error: 'existing backup folder /demo/data-backups is a symbolic link — refusing',
+    })
+    const sibAlert = await screen.findByRole('alert')
+    expect(sibAlert.textContent).toContain('is a symbolic link')
+    const sibEl = document.querySelector('[data-place="backup"]')!
+    expect(sibEl.querySelector('[data-place-text]')!.textContent).toContain('Data backups cannot use /demo/data-backups (the folder beside the data folder)')
+    expect(sibEl.querySelector('[data-place-text]')!.textContent).not.toContain('where your backups already are')
+    expect(within(sibEl as HTMLElement).queryByRole('button', { name: 'Copy path' })).toBeNull()
+    rSibErr.unmount()
+
+    // Compatibility: absent or unknown root_source must not guess "default" or "inside the data folder".
+    for (const missingSource of [undefined, 'future_source']) {
+      const rCompat = drawBackupPlace({ backup_root: '/external/backups', root_source: missingSource, root_error: '' })
+      await waitFor(() => expect(document.querySelector('[data-place="backup"]')).toBeTruthy())
+      const el = document.querySelector('[data-place="backup"]')!
+      expect(el.getAttribute('data-source')).toBe('')
+      expect(el.querySelector('[data-place-text]')!.textContent).toBe('Data backups are kept in /external/backups')
+      expect(el.querySelector('[data-place-text]')!.textContent).not.toContain('default')
+      expect(el.querySelector('[data-place-text]')!.textContent).not.toContain('inside the data folder')
+      rCompat.unmount()
+    }
+  })
+
+  it('keeps Copy path uncopied when the active folder changes while an earlier copy is still pending', async () => {
+    for (const kind of ['mirror', 'backup'] as const) {
+      let current = kind === 'mirror'
+        ? { root: 'C:\\demo\\first-place', root_source: 'setting', root_error: '' }
+        : { backup_root: 'C:\\demo\\first-place', root_source: 'setting', root_error: '' }
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify(current), {
+        status: 200, headers: { 'content-type': 'application/json' },
+      })))
+      let finishA!: () => void
+      const writeText = vi.fn(() => new Promise<void>((resolve) => { finishA = resolve }))
+      Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const view = render(
+        <QueryClientProvider client={qc}>
+          {kind === 'mirror' ? <GitBackupPlace /> : <DataBackupPlace />}
+        </QueryClientProvider>,
+      )
+      await waitFor(() => expect(document.querySelector(`[data-place="${kind}"] code`)?.textContent).toBe('C:\\demo\\first-place'))
+      fireEvent.click(within(document.querySelector(`[data-place="${kind}"]`) as HTMLElement).getByRole('button', { name: 'Copy path' }))
+      expect(writeText).toHaveBeenCalledWith('C:\\demo\\first-place')
+
+      current = kind === 'mirror'
+        ? { root: 'C:\\demo\\second-place', root_source: 'setting', root_error: '' }
+        : { backup_root: 'C:\\demo\\second-place', root_source: 'setting', root_error: '' }
+      await qc.invalidateQueries()
+      await waitFor(() => expect(document.querySelector(`[data-place="${kind}"] code`)?.textContent).toBe('C:\\demo\\second-place'))
+
+      finishA()
+      await Promise.resolve()
+      await Promise.resolve()
+
+      const placeEl = document.querySelector(`[data-place="${kind}"]`) as HTMLElement
+      expect(within(placeEl).getByRole('button', { name: 'Copy path' }).textContent).toBe('Copy path')
+      expect(within(placeEl).queryByText('Copied')).toBeNull()
+      view.unmount()
+    }
   })
 })
