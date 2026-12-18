@@ -183,7 +183,6 @@ def _seed(ctx: Ctx) -> None:
     c, root = ctx.c, ctx.root
     make_chat(root, "ALPHA", B, [("2026-11-20T10:00:00", "hello", "ok")])
     (root / "done.json").write_text('{"since": "2000-01-01T00:00:00"}', encoding="utf-8")
-    (root / "settings.json").write_text('{"memory": {"enabled": true}}\n', encoding="utf-8")
     c.app.state.store.rebuild()
     # Level 3: the chat may move a task to another of its projects.
     assert c.post(f"/api/agents/{A}/membership", json={"op": "level", "value": 3}).status_code == 200
@@ -429,6 +428,7 @@ WALK: dict[str, Walk] = {
     "note_write": (lambda x, n: {"text": f"# Note {n}\n\nbody {n}", "kind": "context",
                                  "images": [{"path": _picture(x, n), "caption": f"c{n}"}]}, (("images", 0),)),
     "note_image": (lambda x, n: {"id": x.ids["note"], "path": _picture(x, n), "caption": f"c{n}"}, ()),
+    "note_subscribe": (lambda x, n: {"id": x.ids["note"], "off": bool(n % 2)}, ()),
     # A read, but it posts: the chat's read of the note (what a next version is checked against).
     "notes": (lambda x, n: {"id": x.ids["note"]}, ()),
     "message": (lambda x, n: {"to": B, "text": f"hello {n}"}, ()),

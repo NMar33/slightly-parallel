@@ -43,7 +43,7 @@ KEYED = {
 UNKEYED = {
     "architecture_page", "artifact_write", "carry_brief", "core_attach", "core_new", "core_note", "core_off",
     "doc_version", "easy_take", "entrypoint_answer", "entrypoint_ask", "entrypoint_shot", "entrypoint_stop",
-    "entrypoint_way", "interpret", "messages", "next_tasks", "note_image", "propose_changes", "publish_write",
+    "entrypoint_way", "interpret", "messages", "next_tasks", "note_image", "note_subscribe", "propose_changes", "publish_write",
     "skill_draft", "standup_postpone", "task_commits", "task_done", "task_due", "task_evidence", "task_move",
     "task_story", "task_topic", "undo_apply", "undo_propose", "undo_restore", "update_entry", "usage_prices_write",
 }
@@ -261,7 +261,6 @@ def test_intended_write_retry_matrix(tmp_path, monkeypatch, kind, scenario):
     root = tmp_path / "data"
     for agent in (ACTOR, PEER):
         make_chat(root, PROJECT, agent, [("2026-12-03T00:10:00", "start", "ok")])
-    (root / "settings.json").write_text('{"memory": {"enabled": true}}\n', encoding="utf-8")
     _configure(monkeypatch)
     with TestClient(_app(root)) as client:
         tr = mcp.Translator(_GatedApi(client), cwd=str(root))

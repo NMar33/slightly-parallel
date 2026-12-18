@@ -436,7 +436,6 @@
   "Log server latency, response bytes, row counts and recent agent activity for each request.": "Записывать для каждого запроса время ответа, его размер, число строк и количество недавно активных агентов.",
   "System monitor": "Системный монитор",
   "Chat memory": "Память чата",
-  "Chat memory by project": "Память чата по проектам",
   "unit:chars": "симв.",
   "unit:messages": "сообщ.",
   "Enable chat markup and reminders": "Включить разметку чата и напоминания",
@@ -1283,5 +1282,8 @@
   "Cannot read or write backups in the current folder until its path is fixed.": "В текущей папке нельзя читать или создавать копии, пока не исправлен её путь.",
   "No backups in the current folder yet. Earlier backups remain in the previous folder listed above. Back up now, or wait for the automatic backup.": "В текущей папке копий пока нет. Прежние архивы остаются в папке, указанной выше. Сделайте копию сейчас или дождитесь автоматической.",
   "No backups in the current folder yet. Earlier backups remain in the previous folders listed above. Back up now, or wait for the automatic backup.": "В текущей папке копий пока нет. Прежние архивы остаются в папках, указанных выше. Сделайте копию сейчас или дождитесь автоматической.",
-  "No copy can be made here: {why}": "Здесь копию сделать нельзя: {why}"
+  "No copy can be made here: {why}": "Здесь копию сделать нельзя: {why}",
+  "The server log and its archives are kept in {folder}": "Журнал сервера и его архивы хранятся в {folder}",
+  "program folder: written from the first second of start, before the data folder is known": "папка программы: журнал пишется с первой секунды запуска, раньше, чем известна папка данных",
+  "set by the variable {name}": "задано переменной {name}"
 }

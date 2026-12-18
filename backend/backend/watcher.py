@@ -161,7 +161,10 @@ class DebouncedHandler(FileSystemEventHandler):
     # ``programs`` holds the programs' registry and the log of their calls
     # (programs.py), which no view reads: a program polling its mailbox
     # appends a line a call.
-    IGNORED_DIRS = frozenset({"tour_shots", "monitor", ".capture", "terminal", "timer", "programs"})
+    # ``notes-delivery`` holds note subscriptions and dispatch logs
+    # (notesubs.py), which no DuckDB view reads: writing a dispatch must not
+    # trigger a catalogue rebuild.
+    IGNORED_DIRS = frozenset({"tour_shots", "monitor", ".capture", "terminal", "timer", "programs", "notes-delivery"})
 
     # Filter noise: swap files, lock files, anything under a dot folder
     # (the hook's own .sessions registry, which no view reads), obvious junk.

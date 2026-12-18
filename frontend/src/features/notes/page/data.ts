@@ -1,7 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { getJson, postJson } from '../../../lib/getJson'
-import type { Entity, Marks, NewNoteComment, NoteComment } from '../render/env'
+import type { Entity, Marks, NewNoteComment, NoteComment, NoteDelivery } from '../render/env'
 import { parseNote, type Note, type NoteKind } from '../render/model'
 
 /**
@@ -22,6 +22,8 @@ export interface WireNote {
   created: string
   updated: string
   versions: number
+  /** Included when one specific version is read via /full?v=. */
+  version?: number
   archived_at: string
   replaces: string[]
   replaced_by: string
@@ -31,6 +33,8 @@ export interface WireNote {
   comments?: NoteComment[]
   /** Included when this note is read on its own: an earlier version's are the acts made on its own items. */
   marks?: Marks
+  /** Live delivery status for this note's blocks (from msgledger). */
+  delivery?: NoteDelivery
   images: Array<{ id: string; caption: string; width: number; height: number; src: string }>
 }
 
@@ -40,6 +44,7 @@ export interface Feed {
   entities: Record<string, Omit<Entity, 'id'>>
   projects: string[]
   comments?: NoteComment[]
+  delivery?: Record<string, NoteDelivery>
 }
 
 export const KEY = ['notes'] as const

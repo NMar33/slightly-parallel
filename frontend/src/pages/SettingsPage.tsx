@@ -8,14 +8,6 @@ import { WithContents } from '../components/WithContents'
 import { AppearanceCard } from '../features/settings/AppearanceCard'
 import { GitBackupProjects } from '../features/settings/GitBackupProjects'
 import { BACKUP_QUERY_KEY, DataBackupPlace, GitBackupPlace, MIRROR_QUERY_KEY } from '../features/settings/StoredIn'
-import { PillGroup } from '../components/PillGroup'
-import { LABEL } from '../components/ui'
-import {
-  PROJECT_MEMORY_QUERY_KEY,
-  fetchProjectsMemoryOverview,
-  modeToEnabled,
-  setProjectMemoryMode,
-} from '../features/chats/chatMarkup'
 import { ProjectTabsCard } from '../features/settings/ProjectTabsCard'
 import { SidebarCard } from '../features/settings/SidebarCard'
 import { PromptsCard } from '../features/settings/PromptsCard'
@@ -26,7 +18,6 @@ import { SCHEME_KEY, SCOPE_KEY } from '../features/terminal/useScheme'
 import { Button, Input } from '../components/primitives'
 import { ErrorBanner, LoadingSkeleton } from '../components/states'
 import {
-  SETTINGS_CHANNEL,
   SETTINGS_QUERY_KEY,
   fetchSettings,
   saveSettings,
@@ -72,10 +63,9 @@ export default function SettingsPage() {
     onSuccess: () => {
       setDraft({})
       void queryClient.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY })
-      // The blocks under Backups and Chat memory show what the saved folder/switch make of the backups, git copies, and projects.
+      // The blocks under Backups show what the saved folder/switch make of the backups and git copies.
       void queryClient.invalidateQueries({ queryKey: BACKUP_QUERY_KEY })
       void queryClient.invalidateQueries({ queryKey: MIRROR_QUERY_KEY })
-      void queryClient.invalidateQueries({ queryKey: PROJECT_MEMORY_QUERY_KEY })
     },
     onError: (e: Error) => toast.error(e.message),
   })
@@ -157,8 +147,6 @@ export default function SettingsPage() {
                   {s.key === 'mirror.folder' && <GitBackupPlace />}
                   {/* Under the general switch and its interval: each project's own answer, its copy's size and age. */}
                   {s.key === 'mirror.every_minutes' && <GitBackupProjects />}
-                  {/* Under the global chat memory switch: per-project overrides (As for all / On / Off). */}
-                  {s.key === 'memory.enabled' && <ChatMemoryProjects />}
                   {s.key === 'storage.typing_high_mb' && historyBytes > Number(s.value) * 1024 ** 2 && (
                     <p className="text-13 text-secondary">
                       {t('Work history exceeds the limit ({size} MiB). Protected minutes are kept.', {
@@ -367,75 +355,4 @@ function dataRootValue(
   environment: Array<{ key: string; value: string }>,
 ): string {
   return environment.find((e) => e.key === 'SCAN_DATA_ROOT')?.value ?? ''
-}
-
-function ChatMemoryProjects() {
-  const client = useQueryClient()
-  const query = useQuery({
-    queryKey: PROJECT_MEMORY_QUERY_KEY,
-    queryFn: ({ signal }) => fetchProjectsMemoryOverview(signal),
-  })
-
-  useEffect(() => {
-    let channel: BroadcastChannel | undefined
-    const again = () => void client.invalidateQueries({ queryKey: PROJECT_MEMORY_QUERY_KEY })
-    try { channel = new BroadcastChannel(SETTINGS_CHANNEL) } catch { /* ignore */ }
-    channel?.addEventListener('message', again)
-    return () => { channel?.removeEventListener('message', again); channel?.close() }
-  }, [client])
-
-  const mutation = useMutation({
-    mutationFn: ({ project, mode }: { project: string; mode: string }) =>
-      setProjectMemoryMode(project, modeToEnabled(mode)),
-    onSuccess: () => {
-      void client.invalidateQueries({ queryKey: PROJECT_MEMORY_QUERY_KEY })
-      void client.invalidateQueries({ queryKey: ['chat-memory'] })
-      try {
-        const channel = new BroadcastChannel(SETTINGS_CHANNEL)
-        channel.postMessage(null)
-        channel.close()
-      } catch { /* ignore */ }
-    },
-    onError: (e: Error) => toast.error(e.message),
-  })
-
-  const state = query.data
-  if (!state || state.projects.length === 0) return null
-
-  return (
-    <div className="flex flex-col gap-8 min-w-0 pt-4 pb-6 border-b border-border-subtle" data-chat-memory-projects>
-      <div className="flex items-baseline gap-8 flex-wrap">
-        <span className={LABEL}>{t('Chat memory by project')}</span>
-        <span className="text-11 text-tertiary">
-          {state.global_enabled
-            ? t('The switch above is on for all; a project can be left out here.')
-            : t('The switch above is off for all; a project can be turned on here.')}
-        </span>
-      </div>
-      <ul className="m-0 p-0 list-none flex flex-col gap-6">
-        {state.projects.map((row) => (
-          <li
-            key={row.project}
-            data-memory-project={row.project}
-            className="flex items-center justify-between gap-12 flex-wrap min-w-0"
-          >
-            <span className="min-w-0 truncate text-13 font-mono text-primary" title={row.project}>
-              {row.project}
-            </span>
-            <PillGroup
-              label={row.enabled ? t('on') : t('off')}
-              value={row.mode}
-              clearable={false}
-              onChange={(next) => mutation.mutate({ project: row.project, mode: next })}
-              options={[
-                ['inherit', t('as for all')],
-                ['on', t('on')],
-                ['off', t('off')],
-              ]}
-            />
-          </li>
-        ))}
-      </ul>
-    </div>
-  )
 }

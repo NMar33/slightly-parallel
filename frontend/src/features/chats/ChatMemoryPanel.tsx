@@ -1,301 +1,30 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Check, ChevronDown, ChevronRight, Edit3, ExternalLink, FileCode2, Layers } from 'lucide-react'
-import { toast } from 'sonner'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { AlertTriangle, ChevronDown, ChevronRight, Edit3, ExternalLink, FileCode2, Layers } from 'lucide-react'
 
 import { PillGroup } from '../../components/PillGroup'
 import { Button } from '../../components/primitives/Button'
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/states'
-import { t, tc } from '../../i18n/scope/views'
-import { SETTINGS_CHANNEL } from '../../lib/settings'
+import { t } from '../../i18n/scope/views'
 import { threadKey } from '../handover/contract'
 import {
   AGENT_INTERPRETATION_DISCLAIMER,
-  PROJECT_MEMORY_QUERY_KEY,
   fetchChatMemory,
-  fetchProjectMemory,
   formatTurnsRange,
   isExpandedWork,
-  modeToEnabled,
   parsePrefixedIds,
   parseTurnsInput,
   pairedContextsOf,
   patchChatFragment,
-  setChatMemoryMode,
-  setProjectMemoryMode,
   type ChatFragmentView,
   type ChatMemoryResponse,
-  type ChatMemoryStateView,
   type ChatTopicView,
   type ExpandedItemView,
   type FragmentHighlightMessage,
   type FragmentQuoteItem,
-  type MemoryChoiceMode,
   type MemoryDepth,
   type PairedContextView,
 } from './chatMarkup'
-
-function broadcastSettingsChange(): void {
-  try {
-    const channel = new BroadcastChannel(SETTINGS_CHANNEL)
-    channel.postMessage(null)
-    channel.close()
-  } catch { /* BroadcastChannel unavailable */ }
-}
-
-function useChatMemoryBroadcastSync(queryClient: ReturnType<typeof useQueryClient>, includeProjects = false): void {
-  useEffect(() => {
-    let channel: BroadcastChannel | undefined
-    const refresh = () => {
-      if (includeProjects) {
-        void queryClient.invalidateQueries({ queryKey: PROJECT_MEMORY_QUERY_KEY })
-      }
-      void queryClient.invalidateQueries({ queryKey: ['chat-memory'] })
-    }
-    try { channel = new BroadcastChannel(SETTINGS_CHANNEL) } catch { /* ignore */ }
-    channel?.addEventListener('message', refresh)
-    return () => { channel?.removeEventListener('message', refresh); channel?.close() }
-  }, [queryClient, includeProjects])
-}
-
-export function chatMemoryTooltip(state?: ChatMemoryStateView, error?: unknown): string | undefined {
-  if (!state) {
-    if (!error) return undefined
-    return error instanceof Error && error.message ? error.message : t('Chat memory status unavailable')
-  }
-  if (state.source === 'chat') {
-    return state.enabled ? t('enabled in this chat') : t('disabled in this chat')
-  }
-  if (state.source === 'project') {
-    return t('as in project')
-  }
-  return t('as in all projects')
-}
-
-export function ChatMemoryPill({
-  agentId,
-  project,
-  state: propState,
-}: {
-  agentId: string
-  project: string
-  state?: ChatMemoryStateView
-}) {
-  const queryClient = useQueryClient()
-  const [open, setOpen] = useState(false)
-  const wrapRef = useRef<HTMLSpanElement>(null)
-
-  const memQuery = useQuery({
-    queryKey: ['chat-memory', project, agentId, 'log'],
-    queryFn: ({ signal }) => fetchChatMemory(agentId, project, { depth: 'log' }, signal),
-    enabled: Boolean(agentId && !propState),
-    retry: false,
-  })
-  const state = propState ?? memQuery.data?.state
-
-  useChatMemoryBroadcastSync(queryClient)
-
-  useEffect(() => {
-    if (!open) return
-    const onDown = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false)
-    }
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
-    window.addEventListener('mousedown', onDown)
-    window.addEventListener('keydown', onKey)
-    return () => {
-      window.removeEventListener('mousedown', onDown)
-      window.removeEventListener('keydown', onKey)
-    }
-  }, [open])
-
-  const mutation = useMutation({
-    mutationFn: (mode: MemoryChoiceMode) => setChatMemoryMode(agentId, modeToEnabled(mode), project),
-    onSuccess: (res) => {
-      queryClient.setQueryData<ChatMemoryResponse>(['chat-memory', project, agentId, 'log'], (old) =>
-        old ? { ...old, state: res.state } : old,
-      )
-      void queryClient.invalidateQueries({ queryKey: ['chat-memory'] })
-      broadcastSettingsChange()
-      setOpen(false)
-    },
-    onError: (e: Error) => toast.error(e.message),
-  })
-
-  const hasError = !state && !propState && memQuery.isError
-  const known = Boolean(state)
-  const enabled = state?.enabled ?? false
-  const currentMode: MemoryChoiceMode | null = state ? state.chat_mode : null
-  const tooltip = chatMemoryTooltip(state, hasError ? memQuery.error : undefined)
-  const label = state
-    ? (state.enabled ? t('Memory: on') : t('Memory: off'))
-    : (hasError ? t('Memory: unavailable') : t('Chat memory'))
-  const statusAttr = state ? (state.enabled ? '1' : '0') : (hasError ? 'error' : 'unknown')
-
-  return (
-    <span ref={wrapRef} className="relative inline-flex items-center shrink-0">
-      <button
-        type="button"
-        onClick={() => setOpen((v) => !v)}
-        disabled={mutation.isPending}
-        title={tooltip}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        data-chat-memory-pill={agentId}
-        data-memory-enabled={statusAttr}
-        className={`inline-flex items-center gap-4 px-8 h-20 rounded-pill border text-10 font-mono transition-colors ${
-          hasError
-            ? 'border-status-amber/60 bg-surface text-status-amber hover:border-status-amber'
-            : known && enabled
-              ? 'border-brand/50 bg-brand-glow text-primary hover:border-brand'
-              : 'border-border-subtle bg-surface text-tertiary hover:text-primary hover:border-brand'
-        }`}
-      >
-        <span
-          aria-hidden
-          className={`inline-block w-5 h-5 rounded-pill ${
-            hasError ? 'bg-status-amber' : known && enabled ? 'bg-brand' : 'bg-tertiary/50'
-          }`}
-        />
-        <span>{label}</span>
-      </button>
-      {open && (
-        <div
-          role="menu"
-          aria-label={t('Chat memory')}
-          data-chat-memory-menu={agentId}
-          className="absolute right-0 top-[24px] z-30 min-w-[164px] rounded-input border border-border-default bg-base p-4 shadow-lg flex flex-col gap-1 text-11 font-sans"
-        >
-          {hasError && tooltip && (
-            <div className="px-8 py-4 text-10 text-status-amber border-b border-border-subtle mb-2" role="alert">
-              {tooltip}
-            </div>
-          )}
-          {([
-            ['inherit', t('As in project')],
-            ['on', tc('memory', 'On')],
-            ['off', tc('memory', 'Off')],
-          ] as const).map(([mode, text]) => {
-            const active = currentMode === mode
-            return (
-              <button
-                key={mode}
-                type="button"
-                role="menuitemradio"
-                aria-checked={active}
-                data-memory-choice={mode}
-                disabled={mutation.isPending}
-                onClick={() => mutation.mutate(mode)}
-                className={`w-full flex items-center justify-between gap-8 px-8 py-4 rounded-input text-left ${
-                  active ? 'bg-brand-glow text-primary font-medium' : 'text-secondary hover:bg-hover hover:text-primary'
-                }`}
-              >
-                <span>{text}</span>
-                {active && <Check size={11} className="text-brand shrink-0" aria-hidden />}
-              </button>
-            )
-          })}
-        </div>
-      )}
-    </span>
-  )
-}
-
-export function ChatMemoryModeControl({
-  agentId,
-  project,
-}: {
-  agentId: string
-  project: string
-}) {
-  const queryClient = useQueryClient()
-  const memQuery = useQuery({
-    queryKey: ['chat-memory', project, agentId, 'log'],
-    queryFn: ({ signal }) => fetchChatMemory(agentId, project, { depth: 'log' }, signal),
-    enabled: Boolean(agentId),
-    retry: false,
-  })
-  const state = memQuery.data?.state
-
-  useChatMemoryBroadcastSync(queryClient)
-
-  const mutation = useMutation({
-    mutationFn: (mode: string) => setChatMemoryMode(agentId, modeToEnabled(mode), project),
-    onSuccess: (res) => {
-      queryClient.setQueryData<ChatMemoryResponse>(['chat-memory', project, agentId, 'log'], (old) =>
-        old ? { ...old, state: res.state } : old,
-      )
-      void queryClient.invalidateQueries({ queryKey: ['chat-memory'] })
-      broadcastSettingsChange()
-    },
-    onError: (e: Error) => toast.error(e.message),
-  })
-
-  return (
-    <PillGroup
-      label={t('Chat memory')}
-      value={state ? state.chat_mode : ''}
-      clearable={false}
-      hint={chatMemoryTooltip(state, memQuery.isError ? memQuery.error : undefined)}
-      onChange={(next) => mutation.mutate(next)}
-      options={[
-        ['inherit', t('As in project')],
-        ['on', tc('memory', 'On')],
-        ['off', tc('memory', 'Off')],
-      ]}
-    />
-  )
-}
-
-export function ProjectMemorySwitch({ project }: { project: string }) {
-  const queryClient = useQueryClient()
-  const query = useQuery({
-    queryKey: [...PROJECT_MEMORY_QUERY_KEY, project],
-    queryFn: ({ signal }) => fetchProjectMemory(project, signal),
-    enabled: Boolean(project),
-    retry: false,
-  })
-
-  useChatMemoryBroadcastSync(queryClient, true)
-
-  const mutation = useMutation({
-    mutationFn: (mode: string) => setProjectMemoryMode(project, modeToEnabled(mode)),
-    onSuccess: (updated) => {
-      queryClient.setQueryData([...PROJECT_MEMORY_QUERY_KEY, project], updated)
-      void queryClient.invalidateQueries({ queryKey: PROJECT_MEMORY_QUERY_KEY })
-      void queryClient.invalidateQueries({ queryKey: ['chat-memory'] })
-      broadcastSettingsChange()
-    },
-    onError: (e: Error) => toast.error(e.message),
-  })
-
-  const row = query.data
-  const mode = row ? row.mode : ''
-  const hint = row
-    ? (row.source === 'project'
-        ? (row.enabled ? t('Memory: on') : t('Memory: off'))
-        : `${row.enabled ? t('Memory: on') : t('Memory: off')} (${t('as in all projects')})`)
-    : (query.isError ? chatMemoryTooltip(undefined, query.error) : undefined)
-
-  return (
-    <div data-project-memory-switch={project}>
-      <PillGroup
-        label={t('Chat memory')}
-        value={mode}
-        clearable={false}
-        hint={hint}
-        onChange={(next) => mutation.mutate(next)}
-        options={[
-          ['inherit', t('As for all')],
-          ['on', tc('memory', 'On')],
-          ['off', tc('memory', 'Off')],
-        ]}
-      />
-    </div>
-  )
-}
 
 type MemoryFilter = 'all' | 'important' | 'unmarked'
 
@@ -517,12 +246,6 @@ export function FragmentDepthBody(props: FragmentDepthBodyProps) {
 
 const EMPTY_EXPANDED: Record<string, ExpandedItemView> = {}
 
-function pairsSignature(item: { paired_context?: PairedContextView | null; paired_contexts?: PairedContextView[] }): string {
-  return pairedContextsOf(item)
-    .map((p) => `${p.direction}:${p.addr}:${(p.quotes ?? []).join('\u0001')}:${p.question_tail ?? ''}:${p.total_tokens ?? ''}`)
-    .join('\u0003')
-}
-
 function FragmentDepthBodyInner({
   agentId,
   project,
@@ -532,47 +255,37 @@ function FragmentDepthBodyInner({
   onJumpToTurn,
 }: FragmentDepthBodyProps) {
   const quotesSig = fragment.quotes
-    ? fragment.quotes.map((q) => `${q.addr}:${q.weight}:${q.quotes.join('\u0001')}:${pairsSignature(q)}`).join('\u0002')
+    ? fragment.quotes.map((q) => `${q.addr}:${q.weight}:${q.quotes.join('\u0001')}`).join('\u0002')
     : ''
   const highlightsSig = fragment.highlights
-    ? `${fragment.highlights.messages.map((m) => `${m.addr}:${m.weight}:${m.full ? 1 : 0}:${(m.operator_tags ?? []).join(',')}:${m.full_text ?? ''}:${m.quotes.join('\u0001')}:${pairsSignature(m)}`).join('\u0002')}|${fragment.highlights.work?.addr ?? ''}:${fragment.highlights.work?.desc ?? ''}:${(fragment.highlights.work?.files ?? []).join(',')}:${fragment.highlights.work?.tokens_est ?? ''}`
+    ? `${fragment.highlights.messages.map((m) => `${m.addr}:${m.weight}:${m.full ? 1 : 0}:${m.quotes.join('\u0001')}`).join('\u0002')}|${fragment.highlights.work?.addr ?? ''}:${fragment.highlights.work?.desc ?? ''}`
     : ''
   const dataSig = `${revision}|${fragment.turns.join(',')}|${fragment.log}|${fragment.tokens_est}|${quotesSig}|${highlightsSig}`
 
-  // Monotonic transition counter: increments synchronously during render on every dataSig transition
-  // so A -> B -> A never aliases stale loading/expanded/loaded state from the earlier A visit.
-  const epochSigRef = useRef<{ sig: string; epoch: number }>({ sig: dataSig, epoch: 0 })
-  if (epochSigRef.current.sig !== dataSig) {
-    epochSigRef.current = { sig: dataSig, epoch: epochSigRef.current.epoch + 1 }
-  }
-  const epoch = epochSigRef.current.epoch
-  const epochRef = useRef<number>(epoch)
-  epochRef.current = epoch
-
   const [depth, setDepth] = useState<MemoryDepth>(initialDepth)
   const [loadedState, setLoadedState] = useState<{
-    epoch: number
+    sig: string
     quotes?: ChatFragmentView['quotes']
     highlights?: ChatFragmentView['highlights']
   }>({
-    epoch,
+    sig: dataSig,
     quotes: fragment.quotes,
     highlights: fragment.highlights,
   })
   const [expandedState, setExpandedState] = useState<{
-    epoch: number
+    sig: string
     items: Record<string, ExpandedItemView>
   }>({
-    epoch,
+    sig: dataSig,
     items: EMPTY_EXPANDED,
   })
   const [loadingState, setLoadingState] = useState<{
-    epoch: number
+    sig: string
     depth: boolean
     addr: string | null
     error: string | null
   }>({
-    epoch,
+    sig: dataSig,
     depth: false,
     addr: null,
     error: null,
@@ -582,7 +295,9 @@ function FragmentDepthBodyInner({
   const expandCtrlRef = useRef<AbortController | null>(null)
   const depthRef = useRef<MemoryDepth>(depth)
   depthRef.current = depth
-  const prevEpochRef = useRef<number>(epoch)
+  const dataSigRef = useRef<string>(dataSig)
+  dataSigRef.current = dataSig
+  const prevSigRef = useRef<string>(dataSig)
 
   useEffect(() => () => {
     depthCtrlRef.current?.abort()
@@ -590,65 +305,65 @@ function FragmentDepthBodyInner({
   }, [])
 
   useEffect(() => {
-    if (prevEpochRef.current === epoch) return
-    prevEpochRef.current = epoch
+    if (prevSigRef.current === dataSig) return
+    prevSigRef.current = dataSig
     depthCtrlRef.current?.abort()
     expandCtrlRef.current?.abort()
 
     const curDepth = depthRef.current
     if ((curDepth === 'quotes' && !fragment.quotes) || (curDepth === 'highlights' && !fragment.highlights)) {
-      const reqEpoch = epoch
+      const reqSig = dataSig
       const ctrl = new AbortController()
       depthCtrlRef.current = ctrl
-      setLoadingState({ epoch: reqEpoch, depth: true, addr: null, error: null })
+      setLoadingState({ sig: reqSig, depth: true, addr: null, error: null })
       void fetchChatMemory(agentId, project, { fragment: fragment.id, depth: curDepth }, ctrl.signal)
         .then((resp) => {
-          if (ctrl.signal.aborted || epochRef.current !== reqEpoch) return
+          if (ctrl.signal.aborted || dataSigRef.current !== reqSig) return
           const found = resp.fragments.find((f) => f.id === fragment.id)
           if (found) {
             setLoadedState((prev) => ({
-              epoch: reqEpoch,
-              quotes: found.quotes ?? (prev.epoch === reqEpoch ? prev.quotes : undefined),
-              highlights: found.highlights ?? (prev.epoch === reqEpoch ? prev.highlights : undefined),
+              sig: reqSig,
+              quotes: found.quotes ?? (prev.sig === reqSig ? prev.quotes : undefined),
+              highlights: found.highlights ?? (prev.sig === reqSig ? prev.highlights : undefined),
             }))
           }
         })
         .catch((e) => {
-          if (ctrl.signal.aborted || epochRef.current !== reqEpoch) return
+          if (ctrl.signal.aborted || dataSigRef.current !== reqSig) return
           setLoadingState((prev) => ({
-            epoch: reqEpoch,
+            sig: reqSig,
             depth: false,
-            addr: prev.epoch === reqEpoch ? prev.addr : null,
+            addr: prev.sig === reqSig ? prev.addr : null,
             error: e instanceof Error ? e.message : String(e),
           }))
         })
         .finally(() => {
-          if (!ctrl.signal.aborted && epochRef.current === reqEpoch) {
+          if (!ctrl.signal.aborted && dataSigRef.current === reqSig) {
             setLoadingState((prev) => ({
-              epoch: reqEpoch,
+              sig: reqSig,
               depth: false,
-              addr: prev.epoch === reqEpoch ? prev.addr : null,
-              error: prev.epoch === reqEpoch ? prev.error : null,
+              addr: prev.sig === reqSig ? prev.addr : null,
+              error: prev.sig === reqSig ? prev.error : null,
             }))
           }
         })
     }
-  }, [epoch, agentId, project, fragment.id, fragment.quotes, fragment.highlights])
+  }, [dataSig, agentId, project, fragment.id, fragment.quotes, fragment.highlights])
 
-  const quotes = fragment.quotes ?? (loadedState.epoch === epoch ? loadedState.quotes : undefined)
-  const highlights = fragment.highlights ?? (loadedState.epoch === epoch ? loadedState.highlights : undefined)
-  const expanded = expandedState.epoch === epoch ? expandedState.items : EMPTY_EXPANDED
-  const loadingDepth = loadingState.epoch === epoch ? loadingState.depth : false
-  const loadingAddr = loadingState.epoch === epoch ? loadingState.addr : null
-  const error = loadingState.epoch === epoch ? loadingState.error : null
+  const quotes = (loadedState.sig === dataSig ? loadedState.quotes : undefined) ?? fragment.quotes
+  const highlights = (loadedState.sig === dataSig ? loadedState.highlights : undefined) ?? fragment.highlights
+  const expanded = expandedState.sig === dataSig ? expandedState.items : EMPTY_EXPANDED
+  const loadingDepth = loadingState.sig === dataSig ? loadingState.depth : false
+  const loadingAddr = loadingState.sig === dataSig ? loadingState.addr : null
+  const error = loadingState.sig === dataSig ? loadingState.error : null
 
   const switchDepth = useCallback(async (next: MemoryDepth) => {
-    const reqEpoch = epochRef.current
+    const reqSig = dataSigRef.current
     setDepth(next)
     setLoadingState((prev) => ({
-      epoch: reqEpoch,
-      depth: next === 'log' ? false : (prev.epoch === reqEpoch ? prev.depth : false),
-      addr: prev.epoch === reqEpoch ? prev.addr : null,
+      sig: reqSig,
+      depth: next === 'log' ? false : (prev.sig === reqSig ? prev.depth : false),
+      addr: prev.sig === reqSig ? prev.addr : null,
       error: null,
     }))
     if (next === 'log') {
@@ -661,64 +376,64 @@ function FragmentDepthBodyInner({
     const ctrl = new AbortController()
     depthCtrlRef.current = ctrl
     setLoadingState((prev) => ({
-      epoch: reqEpoch,
+      sig: reqSig,
       depth: true,
-      addr: prev.epoch === reqEpoch ? prev.addr : null,
+      addr: prev.sig === reqSig ? prev.addr : null,
       error: null,
     }))
     try {
       const resp = await fetchChatMemory(agentId, project, { fragment: fragment.id, depth: next }, ctrl.signal)
-      if (ctrl.signal.aborted || epochRef.current !== reqEpoch) return
+      if (ctrl.signal.aborted || dataSigRef.current !== reqSig) return
       const found = resp.fragments.find((f) => f.id === fragment.id)
       if (found) {
         setLoadedState((prev) => (
-          epochRef.current !== reqEpoch
+          dataSigRef.current !== reqSig
             ? prev
             : {
-                epoch: reqEpoch,
-                quotes: found.quotes ?? (prev.epoch === reqEpoch ? prev.quotes : undefined),
-                highlights: found.highlights ?? (prev.epoch === reqEpoch ? prev.highlights : undefined),
+                sig: reqSig,
+                quotes: found.quotes ?? (prev.sig === reqSig ? prev.quotes : undefined),
+                highlights: found.highlights ?? (prev.sig === reqSig ? prev.highlights : undefined),
               }
         ))
       }
       if (resp.expanded && Object.keys(resp.expanded).length > 0) {
         setExpandedState((prev) => (
-          epochRef.current !== reqEpoch
+          dataSigRef.current !== reqSig
             ? prev
             : {
-                epoch: reqEpoch,
-                items: { ...(prev.epoch === reqEpoch ? prev.items : {}), ...resp.expanded },
+                sig: reqSig,
+                items: { ...(prev.sig === reqSig ? prev.items : {}), ...resp.expanded },
               }
         ))
       }
     } catch (e) {
-      if (ctrl.signal.aborted || epochRef.current !== reqEpoch) return
+      if (ctrl.signal.aborted || dataSigRef.current !== reqSig) return
       setLoadingState((prev) => ({
-        epoch: reqEpoch,
+        sig: reqSig,
         depth: false,
-        addr: prev.epoch === reqEpoch ? prev.addr : null,
+        addr: prev.sig === reqSig ? prev.addr : null,
         error: e instanceof Error ? e.message : String(e),
       }))
     } finally {
-      if (!ctrl.signal.aborted && epochRef.current === reqEpoch) {
+      if (!ctrl.signal.aborted && dataSigRef.current === reqSig) {
         setLoadingState((prev) => ({
-          epoch: reqEpoch,
+          sig: reqSig,
           depth: false,
-          addr: prev.epoch === reqEpoch ? prev.addr : null,
-          error: prev.epoch === reqEpoch ? prev.error : null,
+          addr: prev.sig === reqSig ? prev.addr : null,
+          error: prev.sig === reqSig ? prev.error : null,
         }))
       }
     }
   }, [agentId, project, fragment.id, quotes, highlights])
 
   const expandAddr = useCallback(async (addr: string) => {
-    const reqEpoch = epochRef.current
+    const reqSig = dataSigRef.current
     expandCtrlRef.current?.abort()
     const ctrl = new AbortController()
     expandCtrlRef.current = ctrl
     setLoadingState((prev) => ({
-      epoch: reqEpoch,
-      depth: prev.epoch === reqEpoch ? prev.depth : false,
+      sig: reqSig,
+      depth: prev.sig === reqSig ? prev.depth : false,
       addr,
       error: null,
     }))
@@ -728,32 +443,32 @@ function FragmentDepthBodyInner({
         depth: depth === 'log' ? 'highlights' : depth,
         expand: [addr],
       }, ctrl.signal)
-      if (ctrl.signal.aborted || epochRef.current !== reqEpoch) return
+      if (ctrl.signal.aborted || dataSigRef.current !== reqSig) return
       if (resp.expanded && Object.keys(resp.expanded).length > 0) {
         setExpandedState((prev) => (
-          epochRef.current !== reqEpoch
+          dataSigRef.current !== reqSig
             ? prev
             : {
-                epoch: reqEpoch,
-                items: { ...(prev.epoch === reqEpoch ? prev.items : {}), ...resp.expanded },
+                sig: reqSig,
+                items: { ...(prev.sig === reqSig ? prev.items : {}), ...resp.expanded },
               }
         ))
       }
     } catch (e) {
-      if (ctrl.signal.aborted || epochRef.current !== reqEpoch) return
+      if (ctrl.signal.aborted || dataSigRef.current !== reqSig) return
       setLoadingState((prev) => ({
-        epoch: reqEpoch,
-        depth: prev.epoch === reqEpoch ? prev.depth : false,
+        sig: reqSig,
+        depth: prev.sig === reqSig ? prev.depth : false,
         addr: null,
         error: e instanceof Error ? e.message : String(e),
       }))
     } finally {
-      if (!ctrl.signal.aborted && epochRef.current === reqEpoch) {
+      if (!ctrl.signal.aborted && dataSigRef.current === reqSig) {
         setLoadingState((prev) => ({
-          epoch: reqEpoch,
-          depth: prev.epoch === reqEpoch ? prev.depth : false,
+          sig: reqSig,
+          depth: prev.sig === reqSig ? prev.depth : false,
           addr: null,
-          error: prev.epoch === reqEpoch ? prev.error : null,
+          error: prev.sig === reqSig ? prev.error : null,
         }))
       }
     }
@@ -1066,8 +781,6 @@ export function ChatMemoryPanel({
     retry: false,
   })
 
-  useChatMemoryBroadcastSync(queryClient)
-
   const toggleTopic = (topicKey: string) => {
     setCollapsedTopics((prev) => {
       const next = new Set(prev)
@@ -1156,9 +869,6 @@ export function ChatMemoryPanel({
         {cov.skipped_turns.length > 0 && (
           <span className="text-tertiary">{t('{n} skipped', { n: cov.skipped_turns.length })}</span>
         )}
-        <span className="ml-auto">
-          <ChatMemoryPill agentId={agentId} project={project} state={data.state} />
-        </span>
       </div>
 
       {/* Filter pills: All / Important / Unmarked */}

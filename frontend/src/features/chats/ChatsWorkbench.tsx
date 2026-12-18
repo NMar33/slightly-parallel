@@ -29,7 +29,7 @@ import { messageTarget, useMarks, useMarkToggle } from '../../lib/marks'
 import { StarButton } from '../../components/StarButton'
 import { MsgMarkButtons } from '../../components/MsgMarkButtons'
 import { ChatPins } from './ChatPins'
-import { ChatMemoryPanel, ChatMemoryPill } from './ChatMemoryPanel'
+import { ChatMemoryPanel } from './ChatMemoryPanel'
 import { fetchChatMemory } from './chatMarkup'
 import { refused } from '../../lib/getJson'
 import { agentLines, gapLabel, ofAgent, producedWords, toSession, type Row } from './data'
@@ -358,27 +358,20 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
             </button>
           </span>
           {!all && (
-            <>
-              <span className="inline-flex items-center rounded-input border border-border-subtle overflow-hidden shrink-0" role="tablist" aria-label={t('Chat view')}>
-                <button type="button" role="tab" aria-selected={readerPane === 'chat'} onClick={() => setReaderPane('chat')}
-                  className={`px-8 h-20 ${readerPane === 'chat' ? 'bg-brand-glow text-primary' : 'text-tertiary hover:text-primary'}`}>
-                  {t('Chat')}
-                </button>
-                <button type="button" role="tab" aria-selected={readerPane === 'memory'} onClick={() => setReaderPane('memory')}
-                  className={`px-8 h-20 border-l border-border-subtle ${readerPane === 'memory' ? 'bg-brand-glow text-primary' : 'text-tertiary hover:text-primary'}`}
-                  data-chat-memory-tab>
-                  {t('Topics / Fragments')}
-                  {(chatMemory.data?.fragments.length ?? 0) > 0 && (
-                    <span className="ml-4 tabular opacity-80">{chatMemory.data!.fragments.length}</span>
-                  )}
-                </button>
-              </span>
-              <ChatMemoryPill
-                agentId={cur.agent_id}
-                project={cur.project || project}
-                state={chatMemory.data?.state}
-              />
-            </>
+            <span className="inline-flex items-center rounded-input border border-border-subtle overflow-hidden shrink-0" role="tablist" aria-label={t('Chat view')}>
+              <button type="button" role="tab" aria-selected={readerPane === 'chat'} onClick={() => setReaderPane('chat')}
+                className={`px-8 h-20 ${readerPane === 'chat' ? 'bg-brand-glow text-primary' : 'text-tertiary hover:text-primary'}`}>
+                {t('Chat')}
+              </button>
+              <button type="button" role="tab" aria-selected={readerPane === 'memory'} onClick={() => setReaderPane('memory')}
+                className={`px-8 h-20 border-l border-border-subtle ${readerPane === 'memory' ? 'bg-brand-glow text-primary' : 'text-tertiary hover:text-primary'}`}
+                data-chat-memory-tab>
+                {t('Topics / Fragments')}
+                {(chatMemory.data?.fragments.length ?? 0) > 0 && (
+                  <span className="ml-4 tabular opacity-80">{chatMemory.data!.fragments.length}</span>
+                )}
+              </button>
+            </span>
           )}
         </div>
       )}

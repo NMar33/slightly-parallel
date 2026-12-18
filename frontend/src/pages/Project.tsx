@@ -42,7 +42,6 @@ import {
   PROJECT_TABS, isProjectTabId, setTabShown, tabShown, useTabChoices, type ProjectTabId,
 } from '../features/project/tabs'
 import { TabsPicker } from '../features/project/TabsPicker'
-import { ProjectMemorySwitch } from '../features/chats/ChatMemoryPanel'
 import { api, qk } from '../lib/api'
 import { getJson } from '../lib/getJson'
 import { useStrSetting } from '../lib/settings'
@@ -171,7 +170,7 @@ function OverviewTab({ payload }: { payload: ProjectPayload }) {
 function ProjectHeader({ payload }: { payload: ProjectPayload }) {
   return (
     <header>
-      <Row gap="12" align="center" className="mb-8 flex-wrap">
+      <Row gap="12" align="center" className="mb-8">
         <span
           aria-hidden
           className="inline-block rounded-pill flex-shrink-0"
@@ -188,9 +187,6 @@ function ProjectHeader({ payload }: { payload: ProjectPayload }) {
           {payload.name}
         </h1>
         <Chip>{payload.code}</Chip>
-        <span className="ml-auto">
-          <ProjectMemorySwitch project={payload.code} />
-        </span>
       </Row>
       <p className="text-14 text-secondary italic max-w-[900px]">
         {payload.l1_headline}

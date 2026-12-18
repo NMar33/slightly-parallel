@@ -523,10 +523,11 @@ async def _message_loop(app: FastAPI) -> None:
     """Messages between agents that could not be typed into their chat's
     terminal (the operator was typing, the agent showed a menu): tried
     again, off the request path."""
-    from . import msgdeliver
+    from . import msgdeliver, notesubs
     while True:
         await asyncio.sleep(MESSAGE_TICK_SECONDS)
         try:
+            await asyncio.to_thread(_run_storage_job, app, notesubs.flush_due_root)
             await asyncio.to_thread(_run_storage_job, app, msgdeliver.retry_waiting)
         except asyncio.CancelledError:
             raise
@@ -721,7 +722,7 @@ _WRITE_TOOLS = ("write_entry", "update_entry", "task_update", "task_report", "ta
                 "task_done", "next_tasks",
                 "core_new", "core_note", "core_attach", "core_off", "publish_write", "usage_prices_write",
                 "entrypoint_stop", "entrypoint_way", "entrypoint_shot", "entrypoint_ask", "entrypoint_answer",
-                "task_topic", "carry_brief", "note_write", "note_image", "message", "messages", "chat_mark")
+                "task_topic", "carry_brief", "note_write", "note_image", "note_subscribe", "message", "messages", "chat_mark")
 assert set(_WRITE_TOOLS) <= set(_MCP_TOOLS), "a write tool named here is not served"
 MCP_REFUSAL = (
     f"agents write through the Slightly Parallel MCP tools ({', '.join(_WRITE_TOOLS)}), not by HTTP. "
@@ -769,6 +770,7 @@ _MCP_WRITE_PATHS = (
     r"/api/notes/write",
     r"/api/notes/[^/]+/images",
     r"/api/notes/[^/]+/read",
+    r"/api/notes/[^/]+/subscribe",
     r"/api/messages",
     r"/api/messages/inbox",
     r"/api/roles/current",
@@ -1972,10 +1974,6 @@ def _configure_root_switch(
                 migrate_legacy_board_lanes(new_store)
             except OSError as exc:
                 log.warning("board lane migration skipped on swap: %s", exc)
-            try:
-                gitmirror.migrate_legacy_choices(new_root)
-            except OSError as exc:
-                log.warning("git backup choices migration skipped on swap: %s", exc)
         cfg = app_settings.load(new_root)
         app.state.profile_requests = bool(cfg[request_profile.KEY])
         ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
@@ -2097,10 +2095,6 @@ def create_app(
             migrate_legacy_board_lanes(store)
         except OSError as exc:
             log.warning("board lane migration skipped: %s", exc)
-        try:
-            gitmirror.migrate_legacy_choices(root)
-        except OSError as exc:
-            log.warning("git backup choices migration skipped: %s", exc)
     # The moments #now, #done, #think and #easy became commands here, made now if
     # missing (nowlib.stamp_starts); never on the shipped fixtures.
     if root.resolve() != FIXTURES.resolve():

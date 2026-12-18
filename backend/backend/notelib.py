@@ -393,6 +393,12 @@ def mark(store: ViewStore, note_id: str, body: Any) -> dict[str, Any]:
         rec = {"id": _mint("nm_", 12, note_id, item, kind, value, at, str(len(_rows(store, MARKS_FILE, for_write=True)))),
                "note_id": note_id, "item": item, "kind": kind, "value": value, "at": at, "actor": "operator",
                "version": str(n)}
+        if kind in ("answer", "tick"):
+            from . import notesubs
+            notesubs.queue_act(
+                store, act_id=rec["id"], note_id=note_id, kind=kind,
+                item=item, version=n, at=at, value=value, status="intent",
+            )
         append_row(store.data_root / MARKS_FILE, NOTE_MARK_COLUMNS, rec)
     return {"mark": rec, "marks": marks_of(store, {note_id})}
 
@@ -425,6 +431,8 @@ def feed_stamp(store: ViewStore) -> str:
             return ""  # The notes revision is optional on the health and terminal polls.
         else:
             stamps.append(f"{stamp.st_mtime_ns}:{stamp.st_size}")
+    from . import notesubs
+    stamps.extend(notesubs.stamp_parts(store.data_root))
     return ":".join(stamps)
 
 
@@ -485,6 +493,11 @@ def comment(store: ViewStore, note_id: str, body: Any) -> dict[str, Any]:
                 label = found["text"] if found["type"] == "check" else found["question"]
         rec = {"id": cid, "note_id": note_id, "item": item, "text": text, "at": now_iso(),
                "version": len(versions_of(store, note_id, for_write=True)) or 1, "section": section, "label": label}
+        from . import notesubs
+        notesubs.queue_act(
+            store, act_id=cid, note_id=note_id, kind="comment",
+            item=item, version=int(rec["version"]), at=str(rec["at"]), status="intent",
+        )
         append_row(store.data_root / COMMENTS_FILE, NOTE_COMMENT_COLUMNS, rec)
     return {"comment": _comment_view(rec)}
 
@@ -651,9 +664,12 @@ def feed(store: ViewStore, *, project: str = "", task: str = "", archived: bool 
     for n in notes:
         named.update(n["refs"])
         named.update(x for x in (n["task"], n["entrypoint"]) if x)
+    from . import notesubs
+    delivery = notesubs.delivery_status(store, {n["id"] for n in notes})
     return {"notes": notes,
             "marks": marks,
             "comments": _settled_comments(store, notes, shelf),
+            "delivery": delivery,
             "entities": entities_of(store, named, review_candidates=review_candidates),
             "projects": sorted({n["project"] for n in notes})}
 
@@ -679,6 +695,10 @@ def one(store: ViewStore, note_id: str, n: int | None = None) -> dict[str, Any]:
                        "title": v.get("title") or "", "words": int(v.get("words") or 0)} for v in versions_of(store, note_id)]
     out["marks"] = marks
     out["comments"] = _settled_comments(store, [out], to=to)
+    from . import notesubs
+    out["delivery"] = notesubs.delivery_status(store, {note_id}, notes_by_id={note_id: row}).get(
+        note_id, {"subscribers": [], "items": {}},
+    )
     return out
 
 
@@ -1299,4 +1319,7 @@ def archive(store: ViewStore, note_id: str, on: bool) -> dict[str, str]:
         return False
 
     rewrite_rows(store.data_root / ent.csv, ent.columns, change)
+    if on:
+        from . import notesubs
+        notesubs.cancel_pending(store, note_id)
     return out

@@ -9,6 +9,7 @@
 
 import { createContext, useContext, type ComponentType, type ReactNode } from 'react'
 
+import { t } from '../../../i18n/scope/notes'
 import { allBlocks, type Note } from './model'
 
 export interface Entity {
@@ -56,6 +57,18 @@ export interface NewNoteComment {
   requestId: string
 }
 
+export interface NoteDeliveryEntry {
+  chat: string
+  state: 'pending' | 'sent' | 'received' | 'read'
+  at: string
+  msg_id: string
+}
+
+export interface NoteDelivery {
+  subscribers: string[]
+  items: Record<string, NoteDeliveryEntry[]>
+}
+
 export interface NoteEnv {
   entity: (id: string) => Entity | undefined
   marks: Marks
@@ -86,6 +99,8 @@ export interface NoteEnv {
   useVersionComments?: (note: Note, n: number | null) => NoteComment[] | undefined
   /** Beside the version switch in a note's head: the page's acts on a note. */
   HeadTools?: ComponentType<{ note: Note }>
+  /** Live delivery state for a note's block or whole-note comment (from msgledger). */
+  delivery?: (noteId: string, itemKey: string) => NoteDeliveryEntry[]
 }
 
 function Plain({ src, alt }: { src: string; alt: string }) {
@@ -124,3 +139,36 @@ export function openOf(note: Note, m: Marks): Open {
 
 /** Waits on the operator: something to tick, answer, or (a paste note) to copy. */
 export const needsYou = (o: Open) => o.toTick + o.toAnswer + o.toCopy > 0
+
+function deliveryTime(at: string): string {
+  return at && at.length >= 16 ? at.slice(11, 16) : ''
+}
+
+function deliveryPhrase(entry: NoteDeliveryEntry): string {
+  const time = deliveryTime(entry.at)
+  if (entry.state === 'pending') return t('Will be sent to {who} in a minute', { who: entry.chat })
+  if (entry.state === 'read') return time ? t('{who} read, {time}', { who: entry.chat, time }) : t('{who} read', { who: entry.chat })
+  if (entry.state === 'received') return time ? t('{who} received, {time}', { who: entry.chat, time }) : t('{who} received', { who: entry.chat })
+  return time ? t('Sent to {who}, {time}', { who: entry.chat, time }) : t('Sent to {who}', { who: entry.chat })
+}
+
+const DELIVERY_DOT: Record<NoteDeliveryEntry['state'], string> = {
+  pending: 'bg-status-amber',
+  sent: 'bg-tertiary',
+  received: 'bg-brand',
+  read: 'bg-status-green',
+}
+
+/** Honest delivery status line under a note block or whole-note comment, read from msgledger. */
+export function DeliveryLine({ noteId, itemKey }: { noteId: string; itemKey: string }) {
+  const env = useNoteEnv()
+  const rows = env.delivery?.(noteId, itemKey) ?? []
+  if (!rows.length) return null
+  const primary = rows[0]!
+  return (
+    <span data-delivery={primary.state} className="inline-flex items-center gap-6 flex-wrap text-11 font-mono text-tertiary">
+      <span className={`inline-block h-[6px] w-[6px] rounded-full shrink-0 ${DELIVERY_DOT[primary.state]}`} aria-hidden />
+      <span>{rows.map(deliveryPhrase).join(' · ')}</span>
+    </span>
+  )
+}

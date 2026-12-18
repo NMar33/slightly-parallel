@@ -253,32 +253,20 @@ together, every refusal in one answer.
   Both of these are presentation only; the ids never change.
 - `GET /api/chat/{agent_id}?range=a-b` — a raw `chat.md` line slice.
 - `GET /api/chats/{agent_id}/memory?project=&depth=&topic=&fragment=&expand=&include_markup=` —
-  the chat's memory views (`log`, `quotes`, `highlights`), 3-level `state`
-  (`enabled`, `source`, `chat_mode`, `project_mode`, `global_enabled`, `project`),
-  turn coverage, and selectively `expanded` full items (`38/u`, `38/a`,
-  `38/m:msg_…`, `fr_01/work`, `fr_01`), plus `markup_by_turn` when
-  `include_markup=1`. Pure read: writes nothing to disk.
+  the chat's memory views (`log`, `quotes`, `highlights`), turn coverage, and
+  selectively `expanded` full items (`38/u`, `38/a`, `38/m:msg_…`,
+  `fr_01/work`, `fr_01`), plus `markup_by_turn` when `include_markup=1`. Pure
+  read: writes nothing to disk.
 - `POST /api/chats/{agent_id}/memory/mark` — agent batch session write (MCP
   `chat_mark {mark?, skipped_turns?, link_fragments?, project?, request_id?}`):
   groups turns into topics (`tp_…`) and fragments (`fr_…`) with factual `log`,
   `importance` (`0..4`), `tasks` (`tk_…`), validated project `cores` (`cr_…`),
   and optional technical `work` (`{desc, where?, findings?}`), records
   `skipped_turns`, or attaches `tasks` and `cores` to existing fragments via
-  `link_fragments`. Refused with `409` when chat memory is disabled for this chat.
-- `POST /api/chats/{agent_id}/memory/mode` — the operator's only. Body:
-  `enabled` (`true`, `false`, or `null` to follow the project again) and
-  optional `project`. Updates `settings.json["chats"][agent_id]["memory"]` and
-  answers the resolved `state`.
+  `link_fragments`.
 - `PATCH /api/chats/{agent_id}/memory/fragments/{fragment_id}?project=` — the
   operator's only. Body: any of `turns`, `importance`, `tasks`, `cores`.
   Updates the fragment (and keeps its topic's `tasks`/`cores` union in sync).
-- `GET /api/projects/memory` — every known project's chat memory choice (`own`,
-  `mode`, `enabled`, `source`) alongside `global_enabled`. Pure read.
-- `GET /api/projects/{project}/memory` — one project's chat memory choice and
-  resolved `enabled` / `source`. Pure read.
-- `POST /api/projects/{project}/memory` — the operator's only. Body: `enabled`
-  (`true`, `false`, or `null` to follow the general setting again). Updates
-  `settings.json["projects"][project]["memory"]`.
 - `GET /api/sessions?project=` — the chats, newest first. Helper chats are
   left out unless `agent_id` names one or `helpers=1`. Each row carries `chat_end_line`, the chat's last line in chat.md, which grows with every captured line (a page's cue to fetch that chat's turns again). Read from the
   captured turns; agents never write these. The pages call them chats; the
@@ -1038,8 +1026,10 @@ the marks, comments and the archive are the operator's.
   `GET /api/notes/{note_id}/agent` answered). A next version is refused only
   over the operator's acts past what the chat has read.
 - `POST /api/notes/{note_id}/archive` — `{archived: bool}`, the operator's.
+- `POST /api/notes/{note_id}/subscribe` — `{agent_id, off?}` (MCP `note_subscribe`): subscribes or unsubscribes a chat to automatic summary messages for the operator's ticks, answers and comments on the note.
 - `GET /api/notes/feed` and `GET /api/notes/{note_id}/full` include a
-  `comments` array for the notes returned. `GET /api/notes/{note_id}/agent`
+  `comments` array and a `delivery` object (`subscribers` and live per-item
+  delivery status from `msgledger`) for the notes returned. `GET /api/notes/{note_id}/agent`
   includes the same comments for the MCP `notes` tool, `earlier` (answers and
   ticks on questions a later version no longer has) and `seen`; with
   `answers=true` only the operator's answers, ticks and comments, no text.
@@ -1248,7 +1238,9 @@ more, a normal one its alternatives, a major one also what would undo it.
   Answers: `changed`, `metadata`, `text`.
 - `GET /api/logs?level=&limit=` — the server's log summed up (uptime, data root,
   rebuilds, requests by path with p50 and max, errors) and the last lines;
-  `log_file_bytes` is the live file, `log_archives` and `log_archive_bytes`
+  `log_file` is the active file handler's `sp.log` path, `log_root` its folder
+  (where `sp.log` and its archives live), `log_root_source` how that folder was
+  chosen (`"program"` or `"SP_LOG_DIR"`), `log_file_bytes` is the live file, `log_archives` and `log_archive_bytes`
   the files kept beside it (every one, also those not yet compressed and
   the old rotation's), `log_archive_counted_bytes` the part the size limit
   counts (the compressed archives), `log_archive_limit_mb` that limit
@@ -2702,7 +2694,9 @@ was typed, pasted or printed. Kept under `<data root>/terminal/log/`.
   writes, sends), `files`, `days` kept.
 - `GET /api/terminal/log/report` — one JSON file for a bug report: versions,
   system, the terminal settings, today's and yesterday's rows, the last hour
-  of the full log.
+  of the full log. When crash recovery refuses to truncate an oversized or
+  unverified log tail (leaving committed rows intact), `POST /api/terminal/log`,
+  `summary` and `report` include an optional `error` string.
 
 ---
 

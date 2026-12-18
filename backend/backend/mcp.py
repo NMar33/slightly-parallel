@@ -173,6 +173,7 @@ TOOLS: dict[str, str] = {
     "usage_prices_write": "After #usage-price: one update of the API prices, read from the providers' own pages.",
     "note_write": "Write a note for the operator instead of a long reply or a file: context, a text to paste, a review, a plan, a report, manual steps.",
     "note_image": "Add a picture to a note; answers the markdown line that shows it.",
+    "note_subscribe": "Subscribe this chat to the operator's answers, ticks and comments on a note (`off: true` unsubscribes).",
     "notes": "The project's notes, or one note with the operator's ticks, answers and comments.",
     "message": "Send a message to another chat (an agent): advice between agents, delivered to Codex by thread, to Claude Code by terminal, or through the hooks or inbox.",
     "messages": "This chat's messages from other agents: unread first (reading marks them read), then the newest read ones.",
@@ -1726,6 +1727,15 @@ class Translator:
                  "id": {"type": "string", "description": "the note, nt_…"},
                  "path": {"type": "string"}, "caption": {"type": "string"}},
                  "required": ["id", "path"]}},
+            {"name": "note_subscribe",
+             "description": (
+                 "Subscribe this chat to operator ticks, answers and comments on one note (`off: true` unsubscribes). "
+                 "The note's author and its task's active chat are subscribed automatically; updates arrive as a summary "
+                 "message after a minute of quiet."),
+             "inputSchema": {"type": "object", "properties": {
+                 "id": {"type": "string", "description": "the note, nt_…"},
+                 "off": {"type": "boolean", "description": "true to unsubscribe this chat from the note"}},
+                 "required": ["id"]}},
             {"name": "notes",
              "description": (
                  "The project's notes, one line each with what waits on the operator; with `task_id` the "
@@ -2341,6 +2351,11 @@ class Translator:
             project = self._target(args)
             q = urllib.parse.urlencode({"project": project, "task": _text(args, "task_id")})
             return self.api.get(f"/api/notes/list?{q}")
+        if name == "note_subscribe":
+            return self.api.post(f"/api/notes/{_id(args)}/subscribe", {
+                "agent_id": self.identity()["agent_id"],
+                "off": bool(args.get("off")),
+            })
         if name == "note_image":
             return self.api.post(f"/api/notes/{_id(args)}/images", {
                 "agent_id": self.identity()["agent_id"], "caption": _text(args, "caption"),
@@ -2515,6 +2530,7 @@ class Translator:
         "task_topic": _entrypoint,
         "note_write": _note,
         "note_image": _note,
+        "note_subscribe": _note,
         "notes": _note,
         "task_story": _call_task_story,
         "pins": _call_pins,

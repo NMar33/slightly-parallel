@@ -6,7 +6,7 @@
  * opener serves every tk_ chip in it (../render/taskOpener).
  */
 
-import { useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useMemo, useState, type ReactNode } from 'react'
 import { Archive, ArchiveRestore } from 'lucide-react'
 
 import { Button } from '../../../components/primitives/Button'
@@ -61,6 +61,19 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
   const { mark, comment } = useNoteWrites()
   // A mark shows at once; the server's answer replaces it when the notes are read again.
   const [mine, setMine] = useState<Marks>({ ticks: {}, answers: {}, copied: {} })
+  // Hide stale server delivery receipts while an optimistic write (and its feed refetch) is in flight.
+  const [dirtyDelivery, setDirtyDelivery] = useState<Record<string, number>>({})
+  const beginDelivery = useCallback((noteId: string, itemKey: string) => {
+    const key = `${noteId}|${itemKey}`
+    setDirtyDelivery((d) => ({ ...d, [key]: (d[key] ?? 0) + 1 }))
+    return () => setDirtyDelivery((d) => {
+      const next = (d[key] ?? 1) - 1
+      if (next > 0) return { ...d, [key]: next }
+      const rest = { ...d }
+      delete rest[key]
+      return rest
+    })
+  }, [])
   // The feed's marks, and a note read on its own (the Control Center's note window) with its own.
   const fromFeed = feed?.marks
   const fromNote = extraNote?.marks
@@ -85,8 +98,19 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
     const writable = new Set(
       [...(feed?.comments ? feed.notes : []), ...(extraNote?.comments ? [extraNote] : [])].filter((n) => !n.archived_at).map((n) => n.id),
     )
-    return { forNote: (id) => byNote.get(id) ?? [], canPost: (id) => writable.has(id), post: postComment }
-  }, [extraNote, feed?.comments, feed?.notes, postComment])
+    return {
+      forNote: (id) => byNote.get(id) ?? [],
+      canPost: (id) => writable.has(id),
+      post: async (draft) => {
+        const done = beginDelivery(draft.noteId, draft.item || '__note__')
+        try {
+          return await postComment(draft)
+        } finally {
+          done()
+        }
+      },
+    }
+  }, [beginDelivery, extraNote, feed?.comments, feed?.notes, postComment])
   // The version the operator sees: a mark is kept as made on it, whatever an agent wrote since.
   const versionOf = useMemo(() => {
     const by = new Map<string, number>()
@@ -99,12 +123,28 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
     marks,
     comments,
     tick: (item, on) => {
+      const noteId = item.split(':')[0]!
+      const done = beginDelivery(noteId, item)
       setMine((m) => ({ ...m, ticks: { ...m.ticks, [item]: on } }))
-      mark.mutate({ item, kind: 'tick', value: on, version: versionOf(item) }, { onError: fail })
+      mark.mutate({ item, kind: 'tick', value: on, version: versionOf(item) }, {
+        onError: (err) => {
+          fail(err)
+          setMine((m) => { const ticks = { ...m.ticks }; delete ticks[item]; return { ...m, ticks } })
+        },
+        onSettled: done,
+      })
     },
     answer: (item, option) => {
+      const noteId = item.split(':')[0]!
+      const done = beginDelivery(noteId, item)
       setMine((m) => ({ ...m, answers: { ...m.answers, [item]: option ?? -1 } }))
-      mark.mutate({ item, kind: 'answer', value: option ?? '', version: versionOf(item) }, { onError: fail })
+      mark.mutate({ item, kind: 'answer', value: option ?? '', version: versionOf(item) }, {
+        onError: (err) => {
+          fail(err)
+          setMine((m) => { const answers = { ...m.answers }; delete answers[item]; return { ...m, answers } })
+        },
+        onSettled: done,
+      })
     },
     copied: (item) => {
       setMine((m) => ({ ...m, copied: { ...m.copied, [item]: new Date().toISOString().slice(0, 19) } }))
@@ -118,6 +158,15 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
     useVersionMarks,
     useVersionComments,
     HeadTools,
-  }), [feed?.entities, marks, mark, comments, versionOf])
+    delivery: (noteId, itemKey) => {
+      if (dirtyDelivery[`${noteId}|${itemKey}`]) return []
+      if (extraNote?.id === noteId) {
+        if (extraNote.version != null && extraNote.version < extraNote.versions) return []
+        return extraNote.delivery?.items?.[itemKey] ?? []
+      }
+      const d = feed?.delivery?.[noteId]
+      return d?.items?.[itemKey] ?? []
+    },
+  }), [beginDelivery, dirtyDelivery, extraNote?.delivery, extraNote?.id, extraNote?.version, extraNote?.versions, feed?.delivery, feed?.entities, marks, mark, comments, versionOf])
   return <NoteEnvProvider value={env}><TaskOpenerProvider>{children}</TaskOpenerProvider></NoteEnvProvider>
 }

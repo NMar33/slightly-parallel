@@ -64,11 +64,15 @@ from typing import Any, Iterator, Literal
 
 from . import limits, messagedb
 from .file_safety import (
+    APPEND_RECEIPT_GLOB,
     DATA_BACKUP_FOLDER,
     GIT_BACKUP_FOLDER,
     acquire_flock,
+    append_receipt_path,
+    append_receipt_target_name,
     atomic_write,
     atomic_write_json,
+    confirmed_append_size,
     is_link,
     lock_path,
     path_touches,
@@ -90,6 +94,7 @@ PART_SUFFIX = ".part"
 # (server.OperatorCookie): a restore elsewhere makes its own.
 EXCLUDE_GLOBS: tuple[str, ...] = ("*.lock", "operator.token")
 _CHAT_MOVE_CONTROL_GLOBS = (".sp-chat-move.json", "..sp-chat-move.json.*.tmp")
+_APPEND_CONTROL_GLOBS = (".*.append.tmp", "..*.append.tmp.*.tmp", "*.csv.tmp", ".*.csv.*.tmp")
 
 # Folders left out wholesale. ``tour_shots`` is the tour's page photographs:
 # two thirds of the archive by size, PNGs that gzip barely touches, and
@@ -162,7 +167,7 @@ DEFAULT_KEEP: dict[str, int] = {"horizon_days": 90, "manual": 10}
 
 
 def _read_backup_section(data_root: Path) -> dict[str, Any]:
-    """Strictly read the ``backup`` object from ``settings.json`` via ``app_settings.strict_section``.
+    """Strictly read the ``backup`` object from ``settings.json`` in one read without fallback.
 
     Distinguishes a genuinely absent ``settings.json`` or absent ``backup`` key
     (returns ``{}``) from any read error, symlink, broken JSON, or explicit
@@ -170,15 +175,22 @@ def _read_backup_section(data_root: Path) -> dict[str, Any]:
     """
     from . import app_settings
 
-    known, _present, section, reason = app_settings.strict_section(
-        data_root,
-        "backup",
-        retry_absent=False,
-        lock_held=True,
-        forbid_symlink=True,
-    )
-    if not known:
-        raise BackupError(f"{app_settings.SETTINGS_FILENAME}: {reason}")
+    path = data_root / app_settings.SETTINGS_FILENAME
+    if is_link(path):
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is a symbolic link — refusing")
+    try:
+        stored = app_settings.safe_read_json(path)
+    except FileNotFoundError as exc:
+        if is_link(path):
+            raise BackupError(f"{app_settings.SETTINGS_FILENAME} is a symbolic link — refusing") from exc
+        return {}
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise BackupError(f"cannot read {app_settings.SETTINGS_FILENAME}: {exc}") from exc
+    if not isinstance(stored, dict):
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: expected a JSON object")
+    section = stored.get("backup", {})
+    if not isinstance(section, dict):
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: 'backup' must be an object")
     return section
 
 
@@ -580,7 +592,7 @@ def _excluded(rel: Path) -> bool:
         folder = rel.parts[0]
         if _is_diagnostics(folder) or folder in EXCLUDE_DIRS or _is_restore_control(folder):
             return True
-    return any(rel.match(g) for g in (*EXCLUDE_GLOBS, *_CHAT_MOVE_CONTROL_GLOBS))
+    return any(rel.match(g) for g in (*EXCLUDE_GLOBS, *_CHAT_MOVE_CONTROL_GLOBS, *_APPEND_CONTROL_GLOBS))
 
 
 def _is_restore_control(name: str) -> bool:
@@ -984,7 +996,29 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _add_whole(tar: tarfile.TarFile, path: Path, arcname: str) -> tuple[int, float]:
+@contextmanager
+def _maybe_hold_sidecar_lock(path: Path, *, hold_lock: bool = True) -> Iterator[None]:
+    if not hold_lock:
+        yield
+        return
+    receipt = append_receipt_path(path)
+    if (path.suffix == ".csv" or receipt.exists() or receipt.is_symlink()) and os.access(
+        path.parent, os.W_OK | os.X_OK
+    ):
+        with acquire_flock(lock_path(path), mode="a"):
+            yield
+        return
+    yield
+
+
+def _add_whole(
+    tar: tarfile.TarFile,
+    path: Path,
+    arcname: str,
+    *,
+    check_receipt: bool = False,
+    hold_lock: bool = True,
+) -> tuple[int, float] | None:
     """Add one file of a live root, read whole before its header is written.
 
     ``tar.add`` stats the path, writes a header with that size, then opens
@@ -998,14 +1032,25 @@ def _add_whole(tar: tarfile.TarFile, path: Path, arcname: str) -> tuple[int, flo
     and the header is written from what was actually read. A replace after
     the open does not reach the handle; the member is always whole.
     """
-    with open(path, "rb") as fh:
-        info = tar.gettarinfo(arcname=arcname, fileobj=fh)
-        with tempfile.SpooledTemporaryFile(max_size=32 << 20) as spool:
-            shutil.copyfileobj(fh, spool, 1 << 20)
-            info.size = spool.tell()
-            spool.seek(0)
-            tar.addfile(info, spool)
-    return info.size, float(info.mtime)
+    ctx = _maybe_hold_sidecar_lock(path, hold_lock=hold_lock) if check_receipt else ExitStack()
+    with ctx:
+        with open(path, "rb") as fh:
+            info = tar.gettarinfo(arcname=arcname, fileobj=fh)
+            with tempfile.SpooledTemporaryFile(max_size=32 << 20) as spool:
+                shutil.copyfileobj(fh, spool, 1 << 20)
+                if check_receipt:
+                    confirmed, err = confirmed_append_size(path, spool, file_exists=True)
+                    if err is not None:
+                        raise BackupError(f"cannot archive {arcname}: {err}")
+                    if confirmed is None:
+                        return None
+                    spool.truncate(confirmed)
+                    info.size = confirmed
+                else:
+                    info.size = spool.tell()
+                spool.seek(0)
+                tar.addfile(info, spool)
+        return info.size, float(info.mtime)
 
 
 def create(
@@ -1062,6 +1107,16 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
                     tar.add(path, arcname=arcname, recursive=False)
                 except OSError as exc:
                     log.warning("skipping %s: %s", path, exc)
+                for receipt in sorted(path.glob(APPEND_RECEIPT_GLOB)):
+                    target_name = append_receipt_target_name(receipt)
+                    if not target_name:
+                        continue
+                    target = path / target_name
+                    with _maybe_hold_sidecar_lock(target, hold_lock=not whole):
+                        if not target.exists() and (receipt.exists() or receipt.is_symlink()):
+                            _, err = confirmed_append_size(target, None, file_exists=False)
+                            if err is not None:
+                                raise BackupError(f"cannot archive {arcname}/{target_name}: {err}")
             for path, arcname in walk_source(data_root):
                 try:
                     if path == data_root / "sp.sqlite":
@@ -1069,9 +1124,9 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
                             snapshot = Path(temp) / messagedb.NAME
                             mtime = _message_mtime(path, path.stat().st_mtime)
                             messagedb.backup(path, snapshot)
-                            size, _ = _add_whole(tar, snapshot, arcname)
+                            added = _add_whole(tar, snapshot, arcname)
                     else:
-                        size, mtime = _add_whole(tar, path, arcname)
+                        added = _add_whole(tar, path, arcname, check_receipt=True, hold_lock=not whole)
                 except OSError as exc:
                     if path == data_root / "sp.sqlite":
                         raise
@@ -1081,11 +1136,17 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
                     log.warning("skipping %s: %s", path, exc)
                     unreadable.append(f"{arcname} ({exc.strerror or exc})")
                     continue
+                if added is None:
+                    continue
+                size, mtime = added
                 files += 1
                 total += size
                 newest = max(newest, mtime)
         digest = _sha256(part)
         size = part.stat().st_size
+    except BackupError:
+        _try_unlink(part)
+        raise
     except (OSError, sqlite3.Error, messagedb.LedgerDamaged) as exc:
         _try_unlink(part)
         raise BackupError(f"could not write the archive: {exc}") from exc

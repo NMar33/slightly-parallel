@@ -1,13 +1,9 @@
-"""Chat memory routes — read depths, batch fragment session writes, operator fragment edits, and 3-level switches.
+"""Chat memory routes — read depths, batch fragment session writes, and operator fragment edits.
 
 Routes:
-  GET    /api/chats/{agent_id}/memory                      read topics, fragments, depths, state, and expanded items (P10-pure)
+  GET    /api/chats/{agent_id}/memory                      read topics, fragments, depths, and expanded items (P10-pure)
   POST   /api/chats/{agent_id}/memory/mark                 batch fragment & topic session write (MCP chat_mark)
-  POST   /api/chats/{agent_id}/memory/mode                 operator-only chat memory switch (true / false / null)
   PATCH  /api/chats/{agent_id}/memory/fragments/{frag_id}  operator-only edit of turns, importance, tasks, cores
-  GET    /api/projects/memory                              per-project chat memory overview (P10-pure)
-  GET    /api/projects/{project}/memory                    one project's chat memory state (P10-pure)
-  POST   /api/projects/{project}/memory                    operator-only project memory switch (true / false / null)
 """
 
 from __future__ import annotations
@@ -20,14 +16,14 @@ from .. import chatmemory as CM, chatstore
 from ..db import ViewStore
 from .deps import get_store, not_found, operator_only
 
-router = APIRouter()
+router = APIRouter(prefix=chatstore.CHATS_API)
 
 
 def _refused(exc: CM.ChatMemoryRefused) -> HTTPException:
     return HTTPException(status_code=exc.status_code, detail=str(exc))
 
 
-@router.get(f"{chatstore.CHATS_API}/{{agent_id}}/memory")
+@router.get("/{agent_id}/memory")
 def chat_memory_read(
     agent_id: str,
     project: str = Query(""),
@@ -56,7 +52,7 @@ def chat_memory_read(
         raise _refused(exc) from None
 
 
-@router.post(f"{chatstore.CHATS_API}/{{agent_id}}/memory/mark")
+@router.post("/{agent_id}/memory/mark")
 def chat_memory_mark(
     agent_id: str,
     body: Any = Body(...),
@@ -70,22 +66,7 @@ def chat_memory_mark(
         raise _refused(exc) from None
 
 
-@router.post(f"{chatstore.CHATS_API}/{{agent_id}}/memory/mode")
-def chat_memory_mode(
-    agent_id: str,
-    body: Any = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    operator_only(body, "changing a chat's memory switch")
-    try:
-        return CM.set_chat_memory_mode_operator(store, agent_id, body)
-    except LookupError:
-        raise not_found("chat", agent_id) from None
-    except CM.ChatMemoryRefused as exc:
-        raise _refused(exc) from None
-
-
-@router.patch(f"{chatstore.CHATS_API}/{{agent_id}}/memory/fragments/{{fragment_id}}")
+@router.patch("/{agent_id}/memory/fragments/{fragment_id}")
 def chat_memory_patch_fragment(
     agent_id: str,
     fragment_id: str,
@@ -104,35 +85,5 @@ def chat_memory_patch_fragment(
         what = "fragment" if "fragment" in str(exc) else "chat"
         target = fragment_id if what == "fragment" else agent_id
         raise not_found(what, target) from None
-    except CM.ChatMemoryRefused as exc:
-        raise _refused(exc) from None
-
-
-@router.get("/api/projects/memory")
-def projects_memory_list(store: ViewStore = Depends(get_store)) -> dict[str, Any]:
-    return CM.project_memory_overview(store)
-
-
-@router.get("/api/projects/{project}/memory")
-def project_memory_get(project: str, store: ViewStore = Depends(get_store)) -> dict[str, Any]:
-    try:
-        return CM.project_memory_state(store, project)
-    except LookupError:
-        raise not_found("project", project) from None
-    except CM.ChatMemoryRefused as exc:
-        raise _refused(exc) from None
-
-
-@router.post("/api/projects/{project}/memory")
-def project_memory_set(
-    project: str,
-    body: Any = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    operator_only(body, "changing a project's chat memory switch")
-    try:
-        return CM.set_project_memory_mode_operator(store, project, body)
-    except LookupError:
-        raise not_found("project", project) from None
     except CM.ChatMemoryRefused as exc:
         raise _refused(exc) from None

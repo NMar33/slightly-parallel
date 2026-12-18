@@ -19,7 +19,7 @@ import { useTaskOpener } from '../../agents/parts'
 import { t, tn } from '../../../i18n/scope/notes'
 import { CommentSection, CommentThread, NoteComments } from './comments'
 import { EarlierAnswers } from './earlier'
-import { isTicked, useMarks, useNoteEnv } from './env'
+import { DeliveryLine, isTicked, useMarks, useNoteEnv } from './env'
 import { blocksOf, ID_RE, type Block, type CheckItem, type Note, type Section } from './model'
 import { Contained, useSurfaceTaskOpener } from './taskOpener'
 
@@ -150,8 +150,9 @@ export function CopyBlock({ block, density = 'read', lines }: { block: Extract<B
 export function CheckRow({ item }: { item: CheckItem }) {
   const env = useNoteEnv()
   const on = isTicked(env.marks, item.id, item.done)
+  const noteId = item.id.split(':')[0]!
   return (
-    <CommentThread noteId={item.id.split(':')[0]!} item={item.id} label={item.text.slice(0, 80)}>
+    <CommentThread noteId={noteId} item={item.id} label={item.text.slice(0, 80)}>
       {(button, panel) => (
         <li className="flex flex-col gap-4 min-w-0">
           <div className="flex items-start gap-8 min-w-0">
@@ -162,6 +163,7 @@ export function CheckRow({ item }: { item: CheckItem }) {
             </div>
             {button}
           </div>
+          <div className="ml-[22px] empty:hidden"><DeliveryLine noteId={noteId} itemKey={item.id} /></div>
           {panel && <div className="ml-[22px] min-w-0">{panel}</div>}
         </li>
       )}
@@ -226,7 +228,15 @@ export function Choice({ block }: { block: Extract<Block, { type: 'choice' }> })
               )
             })}
           </div>
-          {picked != null && <span className="text-11 font-mono text-tertiary">{t('The agent reads the answer at its next turn. Click the answer again to take it back.')}</span>}
+          {(() => {
+            const noteId = block.id.split(':')[0]!
+            const rows = env.delivery?.(noteId, block.id) ?? []
+            if (rows.length > 0) return <DeliveryLine noteId={noteId} itemKey={block.id} />
+            if (picked != null && !env.readOnly) {
+              return <span className="text-11 font-mono text-tertiary">{t('The agent reads the answer at its next turn. Click the answer again to take it back.')}</span>
+            }
+            return null
+          })()}
           {panel}
         </div>
       )}

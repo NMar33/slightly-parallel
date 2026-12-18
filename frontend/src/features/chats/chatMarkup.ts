@@ -1,34 +1,9 @@
-import { ApiError, getJson, postJson } from '../../lib/getJson'
+import { ApiError, getJson } from '../../lib/getJson'
 
 /** Mandatory disclaimer shown whenever agent-authored technical findings are expanded. */
 export const AGENT_INTERPRETATION_DISCLAIMER = 'Интерпретация агента, возможны ошибки'
 
 export type MemoryDepth = 'log' | 'quotes' | 'highlights'
-export type MemoryScopeSource = 'chat' | 'project' | 'global'
-export type MemoryChoiceMode = 'inherit' | 'on' | 'off'
-
-export interface ChatMemoryStateView {
-  enabled: boolean
-  source: MemoryScopeSource
-  chat_mode: MemoryChoiceMode
-  project_mode: MemoryChoiceMode
-  global_enabled: boolean
-  project: string
-}
-
-export interface ProjectMemoryRow {
-  project: string
-  own: boolean | null
-  mode: MemoryChoiceMode
-  enabled: boolean
-  source: 'project' | 'global'
-  global_enabled?: boolean
-}
-
-export interface ProjectsMemoryOverview {
-  global_enabled: boolean
-  projects: ProjectMemoryRow[]
-}
 
 export interface ChatMemoryCoverage {
   total_turns: number
@@ -139,7 +114,6 @@ export interface ChatFragmentView {
 export interface ChatMemoryResponse {
   project: string
   agent_id: string
-  state?: ChatMemoryStateView
   coverage: ChatMemoryCoverage
   topics: ChatTopicView[]
   fragments: ChatFragmentView[]
@@ -341,14 +315,11 @@ export function buildChatMemoryUrl(
   return `/api/chats/${encodeURIComponent(agentId)}/memory${tail ? `?${tail}` : ''}`
 }
 
-export const PROJECT_MEMORY_QUERY_KEY = ['projects', 'memory'] as const
-
 export function normalizeChatMemory(raw: Partial<ChatMemoryResponse> | null | undefined, agentId: string, project: string): ChatMemoryResponse {
   const cov = raw?.coverage
   return {
     project: raw?.project ?? project,
     agent_id: raw?.agent_id ?? agentId,
-    state: raw?.state,
     coverage: {
       total_turns: Number(cov?.total_turns ?? 0),
       unmarked_turns: Array.isArray(cov?.unmarked_turns) ? cov.unmarked_turns : [],
@@ -360,35 +331,6 @@ export function normalizeChatMemory(raw: Partial<ChatMemoryResponse> | null | un
     expanded: raw?.expanded && typeof raw.expanded === 'object' ? raw.expanded : {},
     markup_by_turn: raw?.markup_by_turn,
   }
-}
-
-export function modeToEnabled(mode: string): boolean | null {
-  if (mode === 'on') return true
-  if (mode === 'off') return false
-  return null
-}
-
-export async function setChatMemoryMode(
-  agentId: string,
-  enabled: boolean | null,
-  project?: string,
-): Promise<{ project: string; agent_id: string; state: ChatMemoryStateView }> {
-  return postJson<{ project: string; agent_id: string; state: ChatMemoryStateView }>(
-    `/api/chats/${encodeURIComponent(agentId)}/memory/mode`,
-    { enabled, ...(project ? { project } : {}) },
-  )
-}
-
-export async function fetchProjectMemory(project: string, signal?: AbortSignal): Promise<ProjectMemoryRow> {
-  return getJson<ProjectMemoryRow>(`/api/projects/${encodeURIComponent(project)}/memory`, signal)
-}
-
-export async function fetchProjectsMemoryOverview(signal?: AbortSignal): Promise<ProjectsMemoryOverview> {
-  return getJson<ProjectsMemoryOverview>('/api/projects/memory', signal)
-}
-
-export async function setProjectMemoryMode(project: string, enabled: boolean | null): Promise<ProjectMemoryRow> {
-  return postJson<ProjectMemoryRow>(`/api/projects/${encodeURIComponent(project)}/memory`, { enabled })
 }
 
 export async function fetchChatMemory(

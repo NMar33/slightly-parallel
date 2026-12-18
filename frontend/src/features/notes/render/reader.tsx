@@ -69,6 +69,9 @@ export function NoteRead({ note, density = 'read', size = 'big', omit }: { note:
   const comments = env.comments && olderComments
     ? { ...env.comments, forNote: (id: string) => (id === note.id ? olderComments : env.comments!.forNote(id)) }
     : env.comments
+  const olderDelivery = env.delivery
+    ? (id: string, itemKey: string) => (id === note.id ? [] : env.delivery!(id, itemKey))
+    : undefined
   const body = n != null && older ? older : note
   return (
     <article data-note={note.id} className="flex flex-col gap-16 min-w-0">
@@ -76,7 +79,7 @@ export function NoteRead({ note, density = 'read', size = 'big', omit }: { note:
         onVer={(next) => setVersion(next === String(note.versions) ? null : Number(next))} older={n != null ? older : undefined} />
       {n == null
         ? <NoteBody note={note} density={density} />
-        : <NoteEnvProvider value={{ ...env, marks: olderMarks ?? env.marks, comments, readOnly: true, commentVersion: n }}><NoteBody note={body} density={density} /></NoteEnvProvider>}
+        : <NoteEnvProvider value={{ ...env, marks: olderMarks ?? env.marks, comments, delivery: olderDelivery, readOnly: true, commentVersion: n }}><NoteBody note={body} density={density} /></NoteEnvProvider>}
     </article>
   )
 }
