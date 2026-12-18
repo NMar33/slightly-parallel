@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Show that a change of code changed nothing a reader sees: the same data,
-the start's backfills, the same answers, the same files after (tk_d1d25a4d,
-the no-change proof of the chat-folder resolver; kept for its next steps).
+the start's backfills, the same answers, the same files after (initially
+the no-change proof of the chat-folder resolver; kept for later steps).
 
     python3 scripts/layout_proof.py run --source <data root> --commit <sha> --port 8191 --out <dir>
     python3 scripts/layout_proof.py run --source <data root> --repo <checkout> --port 8192 --out <dir>

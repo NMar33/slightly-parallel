@@ -16,7 +16,7 @@ silenced, and the notice names only that one.
 **Resolving `<id or text>`**: if it looks like an id (`sp_…`, `pb_…`), use it.
 Otherwise read the lens (`search`, or `GET /api/<lens>?project=…`), match
 the text against headlines, and confirm with the user when more than one
-candidate fits. A task id may carry a turn — `tk_28b1b490.2` is the second
+candidate fits. A task id may carry a turn — `tk_e0001001.2` is the second
 round of instruction on that task, and the text you were given is that
 round alone. Strip the suffix to address the task; keep it when you name
 the task in your entries, so the work can be tied back to the round that

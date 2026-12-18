@@ -2561,11 +2561,13 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
     ``walk`` keeps the folders' listings between reads. ``recent``: a poll's
     read by recency (see LINK_HOT_S); without it every chat is looked at.
     ``touched``: the meta.json paths the watcher reported since the last read."""
-    from . import msgdeliver, tablink
+    from . import tablink
 
     next_cache: _LinkMetadataCache = {}
     out = _AgentLinks()
-    newest: dict[str, str] = {}
+    newest: dict[str, tuple[int, str]] = {}
+    marked_tids: set[str] = set()
+    ambiguous_marks: set[str] = set()
     crumbs = None
     hot_after_ns = (_link_clock() - LINK_HOT_S) * 1e9
     # A read of every chat builds a path object for each meta.json, as it
@@ -2574,6 +2576,8 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
     # path between two of them keeps that wait from every call (measured: 300
     # stats in a row 1.3 s, with that work between them 0.8 s).
     chats = _link_chats(root, walk, not recent)
+    entries: list[tuple[str, dict[str, Any]]] = []
+    need_panes = False
     for folder_name, chat in chats:
         meta_path = os.path.join(chat, "meta.json") if recent else str(Path(chat) / "meta.json")
         cached = meta_cache.get(meta_path)
@@ -2599,48 +2603,61 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
             meta = cached[1]  # type: ignore[index]
         if meta is None or meta.get("helper"):
             continue
-        tid = str(meta["terminal"])
         agent = str(meta.get("agent_id") or folder_name)
+        if not need_panes and (meta.get("tool") == "codex" or agent.startswith("codex-") or meta.get("terminal_by") == "mark"):
+            need_panes = True
+        entries.append((agent, meta))
+    if need_panes and panes is None:
+        panes = tmux_panes(root)
+    mark_candidates = [(agent, meta) for agent, meta in entries if meta.get("terminal_by") == "mark"]
+    marks = tablink.mark_snapshot(root, candidates=mark_candidates, panes=panes or {})
+    helper_cache: dict[str, bool] = {}
+
+    def get_crumbs() -> list[dict[str, Any]]:
+        nonlocal crumbs
+        if crumbs is None:
+            crumbs = tablink.process_breadcrumbs(root)
+        return crumbs
+
+    for agent, meta in entries:
+        tid = str(meta["terminal"])
         activity = max(str(meta.get("last_active") or ""), str(meta.get("terminal_at") or ""))
         codex = meta.get("tool") == "codex" or agent.startswith("codex-")
-        if not codex and meta.get("terminal_by") == "mark" and not tablink.program_runs(meta):
-            continue   # a link by mark lasts as long as the program that drew the mark (tablink)
-        if codex:
-            if panes is None:
-                panes = tmux_panes(root)
-            pane = panes.get(tid)
-            recorded = meta.get("codex_tab") == tid
-            if recorded:
-                activity = max(activity, str(meta.get("codex_tab_at") or ""))
-                if tid not in out.remembered or out.remembered[tid][0] < activity:
-                    out.remembered[tid] = (activity, agent)
-            if recorded and meta.get("terminal_by") == "mark" and pane and not pane.get("dead"):
-                # Proved by a mark on the tab's screen (tablink): no process of the
-                # chat is under the tab. The link lasts as long as the program
-                # that drew the mark.
-                if not tablink.program_runs(meta):
-                    continue
-            elif not (recorded and (not pane or pane.get("dead"))):
-                try:
-                    pid = int((pane or {}).get("pid") or 0)
-                except ValueError:
-                    continue
-                if not pid:
-                    continue
-                if crumbs is None:
-                    crumbs = msgdeliver.process_breadcrumbs(root)
-                if msgdeliver.occupant_from_breadcrumbs(crumbs, agent, pid):
-                    continue
+        marked = meta.get("terminal_by") == "mark"
+        pane = panes.get(tid) if (codex or marked) and panes is not None else None
+        if codex and meta.get("codex_tab") == tid:
+            activity = max(activity, str(meta.get("codex_tab_at") or ""))
+            if tid not in out.remembered or out.remembered[tid][0] < activity:
+                out.remembered[tid] = (activity, agent)
+        held_by = tablink.recorded_tab_holds(
+            meta,
+            agent,
+            tid,
+            pane=pane,
+            get_crumbs=get_crumbs,
+            data_root=root,
+            marks=marks,
+            helper_cache=helper_cache,
+        )
+        if not held_by or tid in ambiguous_marks:
+            continue
+        if held_by == "mark":
+            if tid in marked_tids:
+                ambiguous_marks.add(tid)
+                out.pop(tid, None)
+                continue
+            marked_tids.add(tid)
         moved_from = str(meta.get("moved_from") or "").strip()
         if moved_from and moved_from != tid:
             moved_at = str(meta.get("moved_at") or activity)
             if moved_from not in out.moved or out.moved[moved_from][0] < moved_at:
                 out.moved[moved_from] = (moved_at, {"agent_id": agent, "to": tid})
-        if tid in newest and newest[tid] >= activity:
+        rank = (1 if held_by == "mark" else 0, activity)
+        if tid in newest and newest[tid] >= rank:
             continue
-        newest[tid] = activity
+        newest[tid] = rank
         stop = meta.get("last_stop")
-        out[tid] = {"agent_id": agent, "project": meta.get("project") or "",
+        out[tid] = {"agent_id": agent, "by": held_by, "project": meta.get("project") or "",
                     "last_active": meta.get("last_active") or "",
                     "last_stop": (stop.get("at") or "") if isinstance(stop, dict) else ""}
     return out, next_cache
@@ -2892,6 +2909,9 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
         for tid, info in links.items()
         if tid in live_ids and info.get("agent_id")
     }
+    from . import tablink
+
+    marks = tablink.mark_snapshot(data_root, panes=panes)
     prepared: list[tuple[dict[str, Any], str, dict[str, Any] | None, dict[str, Any] | None, str, str, float, str]] = []
     for r in rs:
         sid = r["id"]
@@ -2908,16 +2928,17 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
             fg, last = (p or {}).get("fg", ""), (p or {}).get("activity", 0.0)
         if st == "ended" and r.get("asleep"):
             st = "asleep"
-        tui_agent = _codex_tui_agent(p, display) if p else ""
-        if tui_agent:
-            owner_tab[tui_agent] = sid
-        elif link and link.get("agent_id") and st not in ("ended", "asleep"):
-            owner_tab[str(link["agent_id"])] = sid
-        prepared.append((r, sid, link, p, st, fg, last, tui_agent))
+        raw_tui = _codex_tui_agent(p, display) if p else ""
+        tui_agent = tablink.accept_writer_lock(data_root, sid, raw_tui, links=links, marks=marks) if raw_tui else ""
+        live_row = st not in ("ended", "asleep")
+        chosen = tablink.tab_current_agent(link, tui_agent, live=live_row)
+        if chosen and (tui_agent or live_row):
+            owner_tab[chosen] = sid
+        prepared.append((r, sid, link, p, st, fg, last, chosen))
     out = []
     probes: list[tuple[dict[str, Any], tuple[str, str, str, float]]] = []
     having: Any = ... if parents is None else (set(parents.values()) or None)  # pids with a child
-    for r, sid, link, p, st, fg, last, tui_agent in prepared:
+    for r, sid, _link, p, st, fg, last, current_agent in prepared:
         # A shell at its prompt that runs nothing at all: what «Close unneeded» may call empty.
         # One process-table scan per listing, only when a shell row needs it (tk_c904e54a: the hot path).
         pid = (p or {}).get("pid")
@@ -2929,7 +2950,6 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
                 idle = having is not None and int(pid) not in having
             except (TypeError, ValueError):
                 idle = False
-        current_agent = tui_agent or str((link or {}).get("agent_id") or "")
         saved_agent = str(r.get("agent_id") or (r.get("wake_agent_id") if st == "asleep" else "") or "")
         moved_agent = ""
         moved_to = ""

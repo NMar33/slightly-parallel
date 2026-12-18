@@ -42,7 +42,7 @@ PRIORITY_AGE_S = 15 * 60
 # it for at most this long; then it holds the turn and nothing else starts
 # until memory frees for it (or its own deadline ends its wait).
 RESERVE_AFTER_S = 10 * 60
-# The light lane (tk_f6cf2e16): small checks beside the one heavy job. Its
+# The light lane: small checks beside the one heavy job. Its
 # own lock (one light job at a time), its own scope: two CPUs the heavy
 # scope never gets, 2 GiB, ten minutes; admitted with 4 GiB free (the job's
 # two and two left for the screen). Only on the local Linux machine; elsewhere

@@ -36,7 +36,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 
-from .. import agentlist, hookshared, memberships, request_profile, rhythm, sessions, terminal_limit, termlib, usagelib
+from .. import agentlist, hookshared, memberships, request_profile, rhythm, sessions, tablink, terminal_limit, termlib, usagelib
 from ..db import ViewStore
 from ..entities import DONE_STATUSES
 from ..sessions import is_helper
@@ -51,7 +51,11 @@ _SAFE_REF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]*$")
 
 
 def pane_titles(
-    data_root: Path, tui_agents: dict[str, str] | None = None, display: terminal_limit.DisplayProcesses | None = None,
+    data_root: Path,
+    tui_agents: dict[str, str] | None = None,
+    display: terminal_limit.DisplayProcesses | None = None,
+    *,
+    links: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, str]:
     """terminal id → the title its program set (tmux's pane_title); none for
     a pane whose title is still the computer's name (nothing set one)."""
@@ -62,15 +66,18 @@ def pane_titles(
         layout = "#{session_name}\t#{window_active}\t#{pane_active}\t#{pane_current_command}\t#{pane_dead}\t#{pane_pid}\t#{pane_title}"
     got = termlib.tmux_read(data_root, "list-panes", "-a", "-F", layout)
     host = {socket.gethostname(), socket.gethostname().split(".")[0]}
+    marks = tablink.mark_snapshot(data_root) if tui_agents is not None else None
     out: dict[str, str] = {}
     for line in got.stdout.splitlines():
         fields = line.split("\t", 6)
         if tui_agents is not None and len(fields) == 7:
             name, window_active, pane_active, fg, dead, pid, title = fields
             if name.startswith(termlib.PREFIX) and window_active == pane_active == "1":
-                agent = termlib._codex_tui_agent({"fg": fg, "dead": dead == "1", "pid": pid}, display)
+                sid = name[len(termlib.PREFIX):]
+                raw = termlib._codex_tui_agent({"fg": fg, "dead": dead == "1", "pid": pid}, display)
+                agent = tablink.accept_writer_lock(data_root, sid, raw, links=links, marks=marks) if raw else ""
                 if agent:
-                    tui_agents[name[len(termlib.PREFIX):]] = agent
+                    tui_agents[sid] = agent
         else:
             name, _, title = line.partition("\t")
         title = title.strip()
@@ -193,27 +200,27 @@ def terminal_tabs(request: Request, store: ViewStore = Depends(get_store)) -> JS
     links = termlib.agent_links(root, recent=True) if rows else {}
     observed: dict[str, str] = {}
     display = terminal_limit.DisplayProcesses()
-    titles = pane_titles(root, observed, display) if any(r.get("backend") == "tmux" for r in rows) else {}
+    titles = pane_titles(root, observed, display, links=links) if any(r.get("backend") == "tmux" for r in rows) else {}
     if any(r.get("backend") != "tmux" and not r.get("asleep") for r in rows):
-        observed.update(request.app.state.terminal_hub.plain_tab_agents(display))
-    live_ids = {str(r.get("id")) for r in rows}
-    owner_of: dict[str, str] = {
-        str(info["agent_id"]): tid
-        for tid, info in links.items()
-        if tid in live_ids and info.get("agent_id")
-    }
-    for sid, obs_aid in observed.items():
-        if obs_aid:
-            owner_of[obs_aid] = sid
+        observed.update(request.app.state.terminal_hub.plain_tab_agents(display, root, links))
+    live_ids = {str(r.get("id")) for r in rows if not r.get("asleep")}
+    owner_of: dict[str, str] = {}
+    for r in rows:
+        sid = str(r.get("id"))
+        live = sid in live_ids
+        chosen = tablink.tab_current_agent(links.get(sid), observed.get(sid, ""), live=live)
+        if chosen and (observed.get(sid) or live):
+            owner_of[chosen] = sid
     targets = {}
     for r in rows:
         sid = str(r.get("id"))
         link = links.get(sid, {})
         linked = link.get("agent_id")
+        chosen = tablink.tab_current_agent(link, observed.get(sid, ""), live=sid in live_ids)
         fallback = r.get("agent_id") or (r.get("wake_agent_id") if r.get("asleep") else "")
         if fallback and owner_of.get(str(fallback)) not in (None, sid):
             fallback = ""
-        aid = observed.get(sid) or linked or fallback
+        aid = chosen or fallback
         project = (link.get("project") if aid == linked else "") or r.get("project")
         targets[sid] = (str(aid or ""), str(project or ""))
     facts = chat_facts(store, targets, request.app.state.tab_rhythm)

@@ -45,9 +45,7 @@ reported a problem" for it (tk_40450bfa).
 from __future__ import annotations
 
 import functools
-import json
 import logging
-import os
 import re
 import threading
 import time
@@ -59,7 +57,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, TypeGuard
 
 from . import ultralog
-from . import app_settings, chatstore, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, stall, termlib
+from . import app_settings, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, stall, tablink, termlib
 from .file_safety import FileSafetyError, acquire_flock
 from .hookshared import agent_tool_of, epoch_of, process_started
 
@@ -876,18 +874,7 @@ def input_empty(screen: str, tool: str, *, cursor_row: int | None = None,
 
 
 def chat_meta(data_root: Path, agent_id: str) -> dict[str, Any] | None:
-    if not msgledger.AGENT_RE.match(agent_id or ""):
-        return None
-    for _project, folder in chatstore.folders_of(data_root, agent_id, has="meta.json"):
-        try:
-            got = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(got, dict):
-            # Present, the meta's project stays as it is (even empty); absent, the folder's.
-            got.setdefault("project", chatstore.project_of(folder, got))
-            return got
-    return None
+    return tablink.chat_meta(data_root, agent_id)
 
 
 def terminal_of(data_root: Path, agent_id: str) -> str:
@@ -937,304 +924,62 @@ def _clients_owned(data_root: Path, sid: str, pane: dict[str, str]) -> bool:
     return clients.returncode == 0 and set(listed) == {str(pid) for pid in pids}
 
 
-#: A process that started more than this after the breadcrumb was written
-#: is not the one the breadcrumb names (process numbers come back).
-_SAME_PROCESS_S = 2.0
+_SAME_PROCESS_S = tablink._SAME_PROCESS_S
+_CRUMB_SETTLED_S = tablink._CRUMB_SETTLED_S
+_crumb_clock = tablink._crumb_clock
+_crumb_cache = tablink._crumb_cache
+_HELPER_CHECK: ContextVar[Callable[[str], bool] | None] = tablink._HELPER_CHECK
+_pane_is_agent_process = tablink._pane_is_agent_process
 
-
-_CrumbStamp = tuple[int, int, int, int]
-#: A parsed breadcrumb is used again only when its file was last written this
-#: long before it was read. A file system keeps times in steps (100 ns on
-#: NTFS, 2 s on FAT) and the creation time on Windows does not move: a
-#: rewrite of the same size right after a read can leave the stamp as it was.
-#: A file written more recently is read on every call.
-_CRUMB_SETTLED_S = 2.0
-_crumb_clock = time.time
-#: Each ``.sessions`` folder's parsed breadcrumbs by file path, with the file's
-#: stamp and when it was read.
-_crumb_cache: dict[str, dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]]] = {}
-_crumb_lock = threading.Lock()
-
-
-def _read_breadcrumb(path: str) -> dict[str, Any] | None:
-    with open(path, encoding="utf-8") as handle:
-        text = handle.read()
-    try:
-        c = json.loads(text)
-        pids = [int(x) for x in c.get("pids") or []]
-        at = float(c.get("at") or 0)
-    except (ValueError, TypeError, AttributeError):
-        return None
-    return {**c, "pids": pids, "at": at} if isinstance(c, dict) and pids and at else None
+linked_by_mark = tablink.linked_by_mark
+proved_by_mark = tablink.proved_by_mark
+WHY_MARKED_ELSEWHERE = tablink.WHY_MARKED_ELSEWHERE
 
 
 def process_breadcrumbs(data_root: Path) -> list[dict[str, Any]]:
-    """Every chat's own breadcrumb (``.sessions/<folder>/<session>.json``,
-    written by the capture hook on each prompt): its agent, when, and the
-    processes above the hook then, nearest first."""
-    base = os.path.join(data_root, ".sessions")
-    with _crumb_lock:
-        known = _crumb_cache.get(base, {})
-    seen: dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]] = {}
-    out: list[dict[str, Any]] = []
-    try:
-        with os.scandir(base) as listed:
-            folders = [entry.path for entry in listed]
-    except OSError:
-        folders = []
-    for folder in folders:
-        try:
-            with os.scandir(folder) as listed:
-                # pathlib's glob, which read these before, ignores case where the system does.
-                paths = [entry.path for entry in listed if os.path.normcase(entry.name).endswith(".json")]
-        except OSError:  # a file beside the folders, or a folder removed meanwhile
-            continue
-        for path in paths:
-            try:
-                # The stamp and the clock are read before the file: a write
-                # after them is newer than the kept entry and is read again.
-                st = os.stat(path)
-                stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-                cached = known.get(path)
-                if (cached is not None and cached[0] == stamp
-                        and st.st_mtime_ns / 1e9 + _CRUMB_SETTLED_S < cached[1]):
-                    read_at, crumb = cached[1], cached[2]
-                else:
-                    read_at = _crumb_clock()
-                    crumb = _read_breadcrumb(path)
-            except OSError:
-                continue
-            seen[path] = (stamp, read_at, crumb)
-            if crumb is not None:
-                # Each caller owns its list: the kept copy is never handed out.
-                out.append({**crumb, "pids": list(crumb["pids"])})
-    with _crumb_lock:
-        _crumb_cache[base] = seen
-    return out
+    """Every chat's own breadcrumb (``.sessions/<folder>/<session>.json``),
+    delegated to ``tablink`` while honouring module-level cache/clock overrides."""
+    return tablink.process_breadcrumbs(data_root, cache=_crumb_cache, clock=_crumb_clock)
 
 
-_HELPER_CHECK: ContextVar[Callable[[str], bool] | None] = ContextVar(
-    "msgdeliver_helper_check", default=None,
-)
-
-
-def _agent_is_helper(data_root: Path, cache: dict[str, bool], agent_id: str) -> bool:
-    if not agent_id:
-        return False
-    hit = cache.get(agent_id)
-    if hit is not None:
-        return hit
-    meta = chat_meta(data_root, agent_id)
-    ans = bool(meta and meta.get("helper") is True)
-    cache[agent_id] = ans
-    return ans
-
-
-def linked_by_mark(meta: dict[str, Any] | None) -> bool:
-    """Does a mark on a tab's screen (tablink) say now which tab the chat runs
-    in? Its meta says the tab was proved by a mark, and the very program that
-    drew the mark still runs. While that holds the mark alone says where the
-    chat is: under Codex's shared process the processes above every chat's
-    hook are those of the tab the shared process was started from, whichever
-    tab the chat is in."""
-    if not meta or meta.get("terminal_by") != "mark" or meta.get("helper"):
-        return False
-    from . import tablink
-
-    return tablink.program_runs(meta)
-
-
-def proved_by_mark(meta: dict[str, Any] | None, pane_pid: int) -> bool:
-    """Is the chat the one in the pane whose shell is ``pane_pid``, by a mark
-    on the tab's screen? The chat is linked by a mark (linked_by_mark) and the
-    program that drew it is this pane's — the pane's own process or one under
-    it."""
-    if not linked_by_mark(meta):
-        return False
-    import psutil
-
-    try:
-        program = psutil.Process(int(meta["tab_program"][0]))   # type: ignore[index]
-        return program.pid == pane_pid or any(parent.pid == pane_pid for parent in program.parents())
-    except (psutil.Error, OSError, KeyError, IndexError, TypeError, ValueError):
-        return False
-
-
-WHY_MARKED_ELSEWHERE = "the chat does not run in this terminal (a mark on another tab's screen says where it runs)"
+def occupant_from_breadcrumbs(crumbs: list[dict[str, Any]], agent_id: str, pane_pid: int, *,
+                              is_helper: Callable[[str], bool] | None = None) -> str:
+    return tablink.occupant_from_breadcrumbs(
+        crumbs,
+        agent_id,
+        pane_pid,
+        is_helper=is_helper,
+        started=process_started,
+        pane_is_agent=_pane_is_agent_process,
+    )
 
 
 def occupant_why(data_root: Path, agent_id: str, pane_pid: int,
                  crumbs: list[dict[str, Any]] | None = None) -> str:
     """'' when the chat is the one running in the pane whose shell is
-    ``pane_pid``; else why that cannot be said (nothing is typed then).
-    Two proofs, never mixed for one chat: while a mark says which tab the
-    chat runs in (linked_by_mark) the mark alone answers; otherwise the
-    processes above the chat's hook do (occupant_from_breadcrumbs).
-    ``crumbs``: the breadcrumbs already read by a caller asking for
-    several chats at once."""
-    meta = chat_meta(data_root, agent_id)
-    if linked_by_mark(meta):
-        return "" if proved_by_mark(meta, pane_pid) else WHY_MARKED_ELSEWHERE
-    if crumbs is None:
-        crumbs = process_breadcrumbs(data_root)
-    cache: dict[str, bool] = {}
-    token = _HELPER_CHECK.set(lambda aid: _agent_is_helper(data_root, cache, aid))
-    try:
-        return occupant_from_breadcrumbs(crumbs, agent_id, pane_pid)
-    finally:
-        _HELPER_CHECK.reset(token)
-
-
-def _pane_is_agent_process(pane_pid: int) -> bool:
-    """True when the tmux pane root process is a known agent entrypoint itself
-    (a shell-less restore or resume), never an arbitrary Node launcher."""
-    import psutil
-
-    def _stem(raw: str) -> str:
-        base = raw.replace("\\", "/").rsplit("/", 1)[-1].lstrip("-").lower()
-        return re.sub(r"\.(?:c?js|mjs|exe|cmd|bat)$", "", base)
-
-    def _node_script(args: list[str]) -> str:
-        skip_next = False
-        for arg in args:
-            if skip_next:
-                skip_next = False
-                continue
-            if arg in {"-e", "--eval", "-p", "--print", "-"}:
-                return ""
-            if arg in {"-r", "--require", "--import", "--loader", "-C", "--conditions"}:
-                skip_next = True
-                continue
-            if arg.startswith("-"):
-                continue
-            return arg
-        return ""
-
-    try:
-        proc = psutil.Process(pane_pid)
-        name = proc.name()
-        cmdline = proc.cmdline()
-    except (psutil.Error, OSError):
-        return False
-    agents = termlib.AGENT_PROGRAMS
-    if _stem(name) in agents:
-        return True
-    if cmdline:
-        first = _stem(cmdline[0])
-        if first in agents:
-            return True
-        if first == "node":
-            script = _node_script(cmdline[1:])
-            if not script:
-                return False
-            if _stem(script) in agents:
-                return True
-            parts = [p.lower() for p in script.replace("\\", "/").split("/") if p]
-            if len(parts) >= 2 and _stem(parts[-1]) == "cli" and parts[-2] in {
-                "claude-code", "codex", "opencode", "antigravity-cli",
-            }:
-                return True
-    return False
-
-
-def occupant_from_breadcrumbs(crumbs: list[dict[str, Any]], agent_id: str, pane_pid: int, *,
-                              is_helper: Callable[[str], bool] | None = None) -> str:
-    helper_check = is_helper if is_helper is not None else _HELPER_CHECK.get()
-    own = [c for c in crumbs if str(c.get("agent_id") or "") == agent_id]
-    if not own:
-        return "no breadcrumb says which processes the chat runs under"
-    mine = max(own, key=lambda c: c["at"])
-    pids, at = mine["pids"], mine["at"]
-    if pane_pid not in pids:
-        return "the chat does not run in this terminal (its hook's processes do not include the pane's shell)"
-    i = pids.index(pane_pid)
-    # Direct-exec pane (restored/resumed without a shell): when i == 0 (hook
-    # spawned directly) or i == 1 with pane_pid proven to be an agent entrypoint
-    # (so pids[0] is the hook's short-lived /bin/sh), pane_pid itself IS the
-    # agent. If i >= 2 or pane_pid is a shell / generic launcher, pids[i - 1] is
-    # the child agent process under pane_pid and must still be alive.
-    direct_exec = i == 0 or (i == 1 and _pane_is_agent_process(pane_pid))
-    program = pane_pid if direct_exec else pids[i - 1]
-    program_started: float | None = None
-    for pid in {pane_pid, program}:
-        started = process_started(pid)
-        if started is None or started > at + _SAME_PROCESS_S:
-            return "the program the chat ran in has quit; the terminal may hold another chat now"
-        if pid == program:
-            program_started = started
-    # One program, two chats: a /clear or a resume inside it. The newer one
-    # prompted from that same process, at the same depth (a helper the chat
-    # started sits deeper or is marked as a helper, and is no rival).
-    depth = i if direct_exec else i - 1
-    for c in crumbs:
-        if c is mine or str(c.get("agent_id") or "") == agent_id or c["at"] <= at:
-            continue
-        if c.get("helper") is True:
-            continue
-        other_id = str(c.get("agent_id") or "")
-        other_tool_pid = c.get("tool_pid")
-        if isinstance(other_tool_pid, int) and other_tool_pid > 0:
-            if other_tool_pid != program:
-                continue
-            other_started = c.get("tool_started")
-            started_ok = (
-                not isinstance(other_started, (int, float))
-                or program_started is None
-                or abs(float(other_started) - program_started) <= _SAME_PROCESS_S
-            )
-            if started_ok and program in c["pids"]:
-                if other_id and helper_check is not None and helper_check(other_id):
-                    continue
-                return f"a newer chat ({other_id or '?'}) has prompted in that program since"
-            continue
-        if direct_exec:
-            span = c["pids"][:2]
-            if program not in span:
-                continue
-            j = span.index(program)
-            if j == 1:
-                # A child helper spawned via `bash -c` execve produces
-                # [child_tool, pane_pid, ...]. Distinguish it by a different tool
-                # prefix or a live child agent process; otherwise fail closed so
-                # switching between direct and /bin/sh hook launch never delivers
-                # to the older chat.
-                if other_id and agent_id.partition("-")[0] != other_id.partition("-")[0]:
-                    continue
-                mid_pid = c["pids"][0]
-                if process_started(mid_pid) is not None and _pane_is_agent_process(mid_pid):
-                    continue
-            if other_id and helper_check is not None and helper_check(other_id):
-                continue
-            return f"a newer chat ({other_id or '?'}) has prompted in that program since"
-        elif len(c["pids"]) > depth and c["pids"][depth] == program:
-            if other_id and helper_check is not None and helper_check(other_id):
-                continue
-            return f"a newer chat ({other_id or '?'}) has prompted in that program since"
-    return ""
+    ``pane_pid``; else why that cannot be said (nothing is typed then)."""
+    return tablink.occupant_why(
+        data_root,
+        agent_id,
+        pane_pid,
+        crumbs,
+        meta_fn=chat_meta,
+        crumbs_fn=process_breadcrumbs,
+        verdict_fn=occupant_from_breadcrumbs,
+    )
 
 
 def _codex_terminal(data_root: Path, agent: str) -> str:
     """The one tab the chat is proved to run in — by a mark on its screen or
     by the processes above its hook. A conflicting or missing proof cannot
     select a tab."""
-    panes = termlib.tmux_panes(data_root)
-    crumbs = process_breadcrumbs(data_root) if panes else []
-    meta = chat_meta(data_root, agent) if panes else None
-    marked = linked_by_mark(meta)      # then the mark alone answers, as in occupant_why
-    cache: dict[str, bool] = {}
-    matches = []
-    token = _HELPER_CHECK.set(lambda aid: _agent_is_helper(data_root, cache, aid))
-    try:
-        for sid, pane in panes.items():
-            pid = pane["pid"]
-            if not pane["dead"] and pid.isdecimal() and (
-                    proved_by_mark(meta, int(pid)) if marked else not occupant_from_breadcrumbs(crumbs, agent, int(pid))):
-                row = termlib.get(data_root, sid)
-                if row is not None and row.get("backend") == "tmux":
-                    matches.append(sid)
-    finally:
-        _HELPER_CHECK.reset(token)
-    return matches[0] if len(matches) == 1 else ""
+    return tablink.proved_codex_tab(
+        data_root,
+        agent,
+        meta_fn=chat_meta,
+        crumbs_fn=process_breadcrumbs,
+        verdict_fn=occupant_from_breadcrumbs,
+    )
 
 
 #: Why nothing is typed now that passes: the server's next round types it.
@@ -1590,14 +1335,19 @@ def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None
 
 
 def _draft_connection(root: Path, sid: str, agent: str, pane: dict[str, str]) -> tuple[Path, str] | None:
-    crumbs = process_breadcrumbs(root)
-    pane_pid = int(pane["pid"])
-    if occupant_from_breadcrumbs(crumbs, agent, pane_pid):
+    pid = str(pane.get("pid") or "")
+    if not pid.isdecimal():
         return None
-    latest = max((c for c in crumbs if c.get("agent_id") == agent), key=lambda c: c["at"])
-    ancestry = latest["pids"]
-    for pid in ancestry[:ancestry.index(pane_pid) + 1]:
-        if connection := drafteditor.connection(root, sid, pid):
+    for candidate_pid in tablink.draft_ancestry(
+        root,
+        sid,
+        agent,
+        int(pid),
+        meta_fn=chat_meta,
+        crumbs_fn=process_breadcrumbs,
+        verdict_fn=occupant_from_breadcrumbs,
+    ):
+        if connection := drafteditor.connection(root, sid, candidate_pid):
             return connection
     return None
 

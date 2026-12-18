@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from . import app_settings, msgdeliver, pingstate, termlib
+from . import app_settings, msgdeliver, pingstate, tablink, termlib
 from .hookshared import epoch_of
 
 _MINUTE_SECONDS = 60
@@ -29,7 +29,7 @@ def _next_check(quiet_hours: str, earliest: float) -> float:
 def _status(root: Path, agent: str, state: dict[str, Any], now: float, seconds: int,
             quiet_hours: str, terminals: dict[str, dict[str, Any]],
             crumbs: Callable[[], list[dict[str, Any]]]) -> dict[str, str | None]:
-    meta = msgdeliver.chat_meta(root, agent) or {}
+    meta = tablink.chat_meta(root, agent) or {}
     tool = meta.get("tool")
     sid = str(meta.get("terminal") or "")
     pane = terminals.get(sid, {})
@@ -42,7 +42,13 @@ def _status(root: Path, agent: str, state: dict[str, Any], now: float, seconds: 
     if tool == "codex" and not meta.get("prompt_hook"):
         return {"state": "waiting_input", "next_at": None}
     pid = str(pane.get("pid") or "")
-    if not pid.isdecimal() or msgdeliver.occupant_why(root, agent, int(pid), crumbs()):
+    marked = tablink.linked_by_mark(meta)
+    unproved = (
+        not pid.isdecimal()
+        or bool(tablink.occupant_why(root, agent, int(pid), tid=sid)
+                if marked else msgdeliver.occupant_why(root, agent, int(pid), crumbs()))
+    )
+    if unproved:
         kind = "waiting_input" if tool == "codex" else "unavailable"
         return {"state": kind, "next_at": None}
     ended = epoch_of(meta.get("last_answer_at", meta.get("last_active")))
@@ -93,9 +99,10 @@ def statuses(root: Path, *, now: datetime | None = None) -> dict[str, dict[str, 
             read.append(msgdeliver.process_breadcrumbs(root))
         return read[0]
 
-    for agent, state in states.items():
-        try:
-            out[agent] = _status(root, agent, state, timestamp, seconds, settings["ping.quiet_hours"], terminals, crumbs)
-        except (OSError, ValueError, TypeError, OverflowError):
-            out[agent] = {"state": "unknown", "next_at": None}
+    with tablink.using_mark_snapshot(root, panes=terminals):
+        for agent, state in states.items():
+            try:
+                out[agent] = _status(root, agent, state, timestamp, seconds, settings["ping.quiet_hours"], terminals, crumbs)
+            except (OSError, ValueError, TypeError, OverflowError):
+                out[agent] = {"state": "unknown", "next_at": None}
     return out

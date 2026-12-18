@@ -12,7 +12,7 @@ theirs: you list, they choose, you confirm, they say `#undo-yes`.
    values it reports. The approval covers the whole batch. Otherwise use
    the archive flow below. If the server refuses the request, say why.
 2. Show the candidates as a numbered list, one line each:
-   `3 · rule rl_7de70501 — "Rules for all agents …" · 16:20 · this chat`.
+   `3 · rule rl_e0001001 — "Rules for all agents …" · 16:20 · this chat`.
    Mark the ones that fit what the operator said (`← from the pasted
    announcement`). Ask: «Answer with the numbers to archive.»
 3. Their numbers → the ids → `undo_propose {ids}`. Show its `confirm` text

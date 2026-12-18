@@ -19,7 +19,7 @@ from anyio import from_thread as anyio_from_thread
 from fastapi import HTTPException, Response, WebSocket
 from fastapi.responses import JSONResponse
 
-from . import app_settings, hookshared, terminal_diagnostics, terminal_limit, termlib
+from . import app_settings, hookshared, tablink, terminal_diagnostics, terminal_limit, termlib
 from .answers import not_found
 from .db import ViewStore
 from .tasklib import task_doc
@@ -348,10 +348,31 @@ class TerminalHub:
                 if self._poll_refresh is held:
                     self._poll_refresh = None
 
-    def plain_tab_agents(self, display: terminal_limit.DisplayProcesses) -> dict[str, str]:
+    def plain_tab_agents(
+        self,
+        display: terminal_limit.DisplayProcesses,
+        root: Path | None = None,
+        links: dict[str, dict[str, Any]] | None = None,
+    ) -> dict[str, str]:
         status, _ = self._poll_plain_snapshot(display)
-        return {sid: agent for sid, pane in status.items()
-                if (agent := termlib._codex_tui_agent(pane, display))}
+        with self.lock:
+            roots = dict(self._plain_roots)
+        snapshots: dict[Path, tablink.MarkSnapshot] = {}
+        out: dict[str, str] = {}
+        for sid, pane in status.items():
+            agent = termlib._codex_tui_agent(pane, display)
+            if not agent:
+                continue
+            pane_root = root or roots.get(sid)
+            if pane_root is not None:
+                snap = snapshots.get(pane_root)
+                if snap is None:
+                    snap = tablink.mark_snapshot(pane_root)
+                    snapshots[pane_root] = snap
+                agent = tablink.accept_writer_lock(pane_root, sid, agent, links=links, marks=snap)
+            if agent:
+                out[sid] = agent
+        return out
 
     def listing(
         self, root: Path, parents: dict[int, int] | None = None, *, polling: bool = False, fresh_links: bool = False,

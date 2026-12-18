@@ -1,5 +1,5 @@
 """The series' invariant: the live server's catalogue equals a catalogue built
-from scratch from the same files (tk_f6cf2e16).
+from scratch from the same files.
 
 A digest of a catalogue is, per table and view, the row count and the sha256
 of its rows: each row as canonical JSON (columns by name), the row hashes

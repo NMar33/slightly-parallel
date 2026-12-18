@@ -348,7 +348,7 @@ jobs:
       expect_failure: ${{ inputs.expect_failure == true }}
 
   coverage:
-    # Which backend files each test runs, for the test hub (tk_a9690d07):
+    # Which backend files each test runs, for the test hub:
     # the Linux Python 3.12 suite under coverage.py, one context per test,
     # exported by scripts/ci/coverage_map.py. With Weekly on Monday, on the
     # newest train (as the store series: a schedule runs on main), and by hand
