@@ -13,7 +13,7 @@ import { RadioOption } from './RadioOption'
  * is set; otherwise it does nothing.
  */
 export function Segmented<T extends string>({
-  label, value, onChange, options, shape = 'input', height, tone = 'brand', clearable = false, className = '',
+  label, value, onChange, options, shape = 'input', height, tone = 'brand', clearable = false, disabled = false, className = '',
 }: {
   /** The accessible name of the group. */
   label: string
@@ -25,6 +25,7 @@ export function Segmented<T extends string>({
   height?: 20 | 24
   tone?: 'brand' | 'hover'
   clearable?: boolean
+  disabled?: boolean
   className?: string
 }) {
   const h = height ?? (shape === 'pill' ? 20 : 24)
@@ -38,12 +39,12 @@ export function Segmented<T extends string>({
   const off = tone === 'hover' ? 'text-tertiary hover:text-secondary' : 'text-tertiary hover:text-primary'
   const tabStop = Math.max(0, options.findIndex(([key]) => key === value))
   return (
-    <div role="radiogroup" aria-label={label} className={`${frame} ${className}`}>
+    <div role="radiogroup" aria-label={label} aria-disabled={disabled || undefined} className={`${frame} ${className}`}>
       {options.map(([v, text, hint], index) => {
         const picked = value === v
         return (
           <RadioOption key={v || 'all'} value={v} label={text} hint={hint}
-            picked={picked} tabStop={index === tabStop} clearable={clearable} onChange={onChange}
+            picked={picked} tabStop={index === tabStop} clearable={clearable} disabled={disabled} onChange={onChange}
             className={`${size} whitespace-nowrap shrink-0 font-mono transition-colors ${picked ? on : `${off} ${shape === 'input' ? 'hover:bg-hover' : ''}`}`}
           />
         )

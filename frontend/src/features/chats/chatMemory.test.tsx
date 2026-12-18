@@ -1216,4 +1216,378 @@ describe('ChatFragmentEntry inside Task Thread', () => {
       dialogClient.clear()
     }
   })
+
+  it('keeps ChatMemoryPill disabled per chat while overlapping writes for chats A and B are in flight', async () => {
+    const serverEnabled: Record<string, boolean> = {
+      'demo-chat-a': true,
+      'demo-chat-b': false,
+    }
+    const pendingPosts: Record<string, Array<() => void>> = {
+      'demo-chat-a': [],
+      'demo-chat-b': [],
+    }
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = init?.method ?? 'GET'
+      const match = url.match(/\/api\/chats\/([^/]+)\/memory/)
+      const agent = match ? decodeURIComponent(match[1]) : 'demo-chat-a'
+      const enabled = serverEnabled[agent] ?? false
+      const makeState = (on: boolean): ChatMemoryStateView => ({
+        enabled: on,
+        source: 'chat',
+        global_enabled: false,
+        chat_mode: on ? 'on' : 'off',
+        project_mode: 'inherit',
+        project: 'DEMO',
+      })
+      if (method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { enabled: boolean | null }
+        const nextOn = Boolean(body.enabled)
+        return new Promise<Response>((resolve) => {
+          pendingPosts[agent] = pendingPosts[agent] ?? []
+          pendingPosts[agent].push(() => {
+            serverEnabled[agent] = nextOn
+            resolve(Response.json({ state: makeState(nextOn) }))
+          })
+        })
+      }
+      return Promise.resolve(Response.json({
+        state: makeState(enabled),
+        topics: [],
+        fragments: [],
+        depth: 'log',
+      }))
+    }))
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const view = render(
+      <QueryClientProvider client={client}>
+        <ChatMemoryPill agentId="demo-chat-a" project="DEMO" />
+      </QueryClientProvider>,
+    )
+    try {
+      // Wait for Chat A to load as Memory: on, then start writing Off (kept in flight).
+      const pillA = await waitFor(() => {
+        const el = view.container.querySelector('[data-chat-memory-pill="demo-chat-a"]') as HTMLButtonElement | null
+        expect(el?.textContent).toContain('Memory: on')
+        return el!
+      })
+      fireEvent.click(pillA)
+      const offChoiceA = view.container.querySelector('[data-chat-memory-menu="demo-chat-a"] [data-memory-choice="off"]') as HTMLButtonElement
+      fireEvent.click(offChoiceA)
+
+      await waitFor(() => {
+        expect(pendingPosts['demo-chat-a'].length).toBe(1)
+        expect(pillA.disabled).toBe(true)
+      })
+
+      // Switch the same pill instance to Chat B: B is NOT pending yet, then start writing On on B.
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ChatMemoryPill agentId="demo-chat-b" project="DEMO" />
+        </QueryClientProvider>,
+      )
+      const pillB = await waitFor(() => {
+        const el = view.container.querySelector('[data-chat-memory-pill="demo-chat-b"]') as HTMLButtonElement | null
+        expect(el?.textContent).toContain('Memory: off')
+        return el!
+      })
+      expect(pillB.disabled).toBe(false)
+
+      fireEvent.click(pillB)
+      const onChoiceB = view.container.querySelector('[data-chat-memory-menu="demo-chat-b"] [data-memory-choice="on"]') as HTMLButtonElement
+      fireEvent.click(onChoiceB)
+
+      await waitFor(() => {
+        expect(pendingPosts['demo-chat-b'].length).toBe(1)
+        expect(pillB.disabled).toBe(true)
+      })
+
+      // Switch back to Chat A before either write finishes: A MUST still be disabled!
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ChatMemoryPill agentId="demo-chat-a" project="DEMO" />
+        </QueryClientProvider>,
+      )
+      const pillAReturn = view.container.querySelector('[data-chat-memory-pill="demo-chat-a"]') as HTMLButtonElement
+      expect(pillAReturn.disabled).toBe(true)
+
+      // Finishing Chat B's write must NOT unlock Chat A while A's write is still in flight.
+      pendingPosts['demo-chat-b'].shift()!()
+      await waitFor(() => {
+        expect(pillAReturn.disabled).toBe(true)
+      })
+
+      // Finishing Chat A's write unlocks A and updates its status to Memory: off.
+      pendingPosts['demo-chat-a'].shift()!()
+      await waitFor(() => {
+        expect(pillAReturn.disabled).toBe(false)
+        expect(pillAReturn.textContent).toContain('Memory: off')
+      })
+    } finally {
+      view.unmount()
+      client.clear()
+    }
+  })
+
+  it('disables ChatMemoryModeControl per chat while a write is in flight so a second click cannot race', async () => {
+    const serverEnabled: Record<string, boolean> = {
+      'demo-chat-a': true,
+      'demo-chat-b': false,
+    }
+    const pendingPosts: Record<string, Array<() => void>> = {
+      'demo-chat-a': [],
+      'demo-chat-b': [],
+    }
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = init?.method ?? 'GET'
+      const match = url.match(/\/api\/chats\/([^/]+)\/memory/)
+      const agent = match ? decodeURIComponent(match[1]) : 'demo-chat-a'
+      const makeState = (on: boolean): ChatMemoryStateView => ({
+        enabled: on,
+        source: 'chat',
+        global_enabled: false,
+        chat_mode: on ? 'on' : 'off',
+        project_mode: 'inherit',
+        project: 'DEMO',
+      })
+      if (method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { enabled: boolean | null }
+        const nextOn = Boolean(body.enabled)
+        return new Promise<Response>((resolve) => {
+          pendingPosts[agent].push(() => {
+            serverEnabled[agent] = nextOn
+            resolve(Response.json({ state: makeState(nextOn) }))
+          })
+        })
+      }
+      return Promise.resolve(Response.json({
+        state: makeState(serverEnabled[agent] ?? false),
+        topics: [],
+        fragments: [],
+        depth: 'log',
+      }))
+    }))
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const view = render(
+      <QueryClientProvider client={client}>
+        <ChatMemoryModeControl agentId="demo-chat-a" project="DEMO" />
+      </QueryClientProvider>,
+    )
+    try {
+      const getRadio = (label: string) =>
+        Array.from(view.container.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+          .find((el) => el.textContent === label)!
+
+      await waitFor(() => {
+        expect(getRadio('On').getAttribute('aria-checked')).toBe('true')
+      })
+
+      fireEvent.click(getRadio('Off'))
+      await waitFor(() => {
+        expect(pendingPosts['demo-chat-a'].length).toBe(1)
+        expect(getRadio('On').disabled).toBe(true)
+        expect(getRadio('Off').disabled).toBe(true)
+      })
+      // Clicking On while Off is in flight must not start a parallel POST.
+      fireEvent.click(getRadio('On'))
+      expect(pendingPosts['demo-chat-a'].length).toBe(1)
+
+      // Switching to chat B keeps B interactive, and returning to A keeps A disabled.
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ChatMemoryModeControl agentId="demo-chat-b" project="DEMO" />
+        </QueryClientProvider>,
+      )
+      await waitFor(() => {
+        expect(getRadio('Off').getAttribute('aria-checked')).toBe('true')
+        expect(getRadio('On').disabled).toBe(false)
+      })
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ChatMemoryModeControl agentId="demo-chat-a" project="DEMO" />
+        </QueryClientProvider>,
+      )
+      expect(getRadio('On').disabled).toBe(true)
+
+      pendingPosts['demo-chat-a'].shift()!()
+      await waitFor(() => {
+        expect(getRadio('Off').getAttribute('aria-checked')).toBe('true')
+        expect(getRadio('On').disabled).toBe(false)
+      })
+    } finally {
+      view.unmount()
+      client.clear()
+    }
+  })
+
+  it('disables ProjectMemorySwitch per project while a write is in flight so a second click cannot race', async () => {
+    const serverMode: Record<string, { mode: 'on' | 'off' | 'inherit'; enabled: boolean }> = {
+      ALPHA: { mode: 'on', enabled: true },
+      BETA: { mode: 'off', enabled: false },
+    }
+    const pendingPosts: Record<string, Array<() => void>> = { ALPHA: [], BETA: [] }
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = init?.method ?? 'GET'
+      const match = url.match(/\/api\/projects\/([^/]+)\/memory/)
+      const project = match ? decodeURIComponent(match[1]) : 'ALPHA'
+      const makeRow = (mode: 'on' | 'off' | 'inherit', enabled: boolean) => ({
+        project,
+        own: mode === 'inherit' ? null : enabled,
+        mode,
+        enabled,
+        source: mode === 'inherit' ? 'global' : 'project',
+        global_enabled: false,
+      })
+      if (method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { enabled: boolean | null }
+        const nextMode = body.enabled === null ? 'inherit' : (body.enabled ? 'on' : 'off')
+        const nextEnabled = Boolean(body.enabled)
+        return new Promise<Response>((resolve) => {
+          pendingPosts[project].push(() => {
+            serverMode[project] = { mode: nextMode, enabled: nextEnabled }
+            resolve(Response.json(makeRow(nextMode, nextEnabled)))
+          })
+        })
+      }
+      const cur = serverMode[project]
+      return Promise.resolve(Response.json(makeRow(cur.mode, cur.enabled)))
+    }))
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const view = render(
+      <QueryClientProvider client={client}>
+        <ProjectMemorySwitch project="ALPHA" />
+      </QueryClientProvider>,
+    )
+    try {
+      const getRadio = (label: string) =>
+        Array.from(view.container.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+          .find((el) => el.textContent === label)!
+
+      await waitFor(() => {
+        expect(getRadio('On').getAttribute('aria-checked')).toBe('true')
+      })
+
+      fireEvent.click(getRadio('Off'))
+      await waitFor(() => {
+        expect(pendingPosts.ALPHA.length).toBe(1)
+        expect(getRadio('On').disabled).toBe(true)
+      })
+      fireEvent.click(getRadio('On'))
+      expect(pendingPosts.ALPHA.length).toBe(1)
+
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ProjectMemorySwitch project="BETA" />
+        </QueryClientProvider>,
+      )
+      await waitFor(() => {
+        expect(getRadio('Off').getAttribute('aria-checked')).toBe('true')
+        expect(getRadio('On').disabled).toBe(false)
+      })
+
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ProjectMemorySwitch project="ALPHA" />
+        </QueryClientProvider>,
+      )
+      expect(getRadio('On').disabled).toBe(true)
+
+      pendingPosts.ALPHA.shift()!()
+      await waitFor(() => {
+        expect(getRadio('Off').getAttribute('aria-checked')).toBe('true')
+        expect(getRadio('On').disabled).toBe(false)
+      })
+    } finally {
+      view.unmount()
+      client.clear()
+    }
+  })
+
+  it('shares in-flight lock between ChatMemoryModeControl and ChatMemoryPill for the same chat', async () => {
+    let serverOn = true
+    const pendingPosts: Array<() => void> = []
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      const makeState = (on: boolean): ChatMemoryStateView => ({
+        enabled: on,
+        source: 'chat',
+        global_enabled: false,
+        chat_mode: on ? 'on' : 'off',
+        project_mode: 'inherit',
+        project: 'DEMO',
+      })
+      if (method === 'POST') {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { enabled: boolean | null }
+        const nextOn = Boolean(body.enabled)
+        return new Promise<Response>((resolve) => {
+          pendingPosts.push(() => {
+            serverOn = nextOn
+            resolve(Response.json({ state: makeState(nextOn) }))
+          })
+        })
+      }
+      return Promise.resolve(Response.json({
+        state: makeState(serverOn),
+        topics: [],
+        fragments: [],
+        depth: 'log',
+      }))
+    }))
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const view = render(
+      <QueryClientProvider client={client}>
+        <div data-dialog-wrap>
+          <ChatMemoryModeControl agentId="demo-chat-shared" project="DEMO" />
+        </div>
+        <div data-pill-wrap>
+          <ChatMemoryPill agentId="demo-chat-shared" project="DEMO" />
+        </div>
+      </QueryClientProvider>,
+    )
+    try {
+      const dialogWrap = view.container.querySelector('[data-dialog-wrap]') as HTMLElement
+      const pill = await waitFor(() => {
+        const el = view.container.querySelector('[data-chat-memory-pill="demo-chat-shared"]') as HTMLButtonElement | null
+        expect(el?.textContent).toContain('Memory: on')
+        return el!
+      })
+      const dialogOff = Array.from(dialogWrap.querySelectorAll<HTMLButtonElement>('[role="radio"]'))
+        .find((el) => el.textContent === 'Off')!
+
+      // Open the pill menu before clicking Off in the dialog so we test both the trigger and menu items.
+      fireEvent.click(pill)
+      const pillOnItem = view.container.querySelector('[data-chat-memory-menu="demo-chat-shared"] [data-memory-choice="on"]') as HTMLButtonElement
+      expect(pillOnItem.disabled).toBe(false)
+
+      fireEvent.click(dialogOff)
+      await waitFor(() => {
+        expect(pendingPosts.length).toBe(1)
+        expect(pill.disabled).toBe(true)
+        expect(pillOnItem.disabled).toBe(true)
+      })
+      // Clicking On from the pill while the dialog's Off POST is in flight must not send a second POST.
+      fireEvent.click(pillOnItem)
+      expect(pendingPosts.length).toBe(1)
+
+      pendingPosts.shift()!()
+      await waitFor(() => {
+        expect(pill.disabled).toBe(false)
+        expect(pill.textContent).toContain('Memory: off')
+        expect(dialogOff.getAttribute('aria-checked')).toBe('true')
+      })
+    } finally {
+      view.unmount()
+      client.clear()
+    }
+  })
 })

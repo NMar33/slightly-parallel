@@ -22,24 +22,25 @@ import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Sequence
 
 
-def _load_hookshared() -> Any:
-    for mod_name in ("backend.hookshared", "sp_hookshared"):
+def _load_sibling(mod_key: str, filename: str) -> Any:
+    for mod_name in (f"backend.{mod_key}", f"sp_{mod_key}"):
         mod = sys.modules.get(mod_name)
         if mod is not None:
             return mod
-    path = Path(__file__).with_name("hookshared.py")
-    spec = importlib.util.spec_from_file_location("sp_hookshared", path)
+    path = Path(__file__).with_name(filename)
+    spec = importlib.util.spec_from_file_location(f"sp_{mod_key}", path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["sp_hookshared"] = mod
+    sys.modules[f"sp_{mod_key}"] = mod
     spec.loader.exec_module(mod)
     return mod
 
 
-shared = _load_hookshared()
+shared = _load_sibling("hookshared", "hookshared.py")
+spquotes = _load_sibling("spquotes", "spquotes.py")
 
 SETTINGS_FILENAME = "settings.json"
 MEMORY_DIRNAME = "memory"
@@ -990,17 +991,17 @@ def parse_chat_turns(chat_path: Path) -> list[dict[str, Any]]:
     ]
 
 
-def _operator_command_text(user_text: str) -> str:
+def _operator_command_text(user_text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> str:
     """Return ``shared.command_text`` for operator-authored non-pasted text, or ``""``."""
     if not user_text or not shared.operator_wrote(user_text):
         return ""
-    unpasted = _PASTE_TAG_RE.sub("", user_text)
-    return shared.command_text(unpasted)
+    masked = shared.command_text(user_text, quote_spans=quote_spans)
+    return _PASTE_TAG_RE.sub("", masked)
 
 
-def detect_operator_tags(user_text: str) -> list[str]:
+def detect_operator_tags(user_text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> list[str]:
     """Extract canonical operator tags (#important, #vision, #decision, #rule, #problem, #pin) from user text."""
-    said = _operator_command_text(user_text)
+    said = _operator_command_text(user_text, quote_spans=quote_spans)
     if not said:
         return []
     found: list[str] = []
@@ -1139,9 +1140,12 @@ def check_pre_turn_reminder(
 
     excluded_tag_turns: set[int] = set(operator_tagged_turns or set())
     dialogue_chars_by_turn: dict[int, int] = {}
+    quote_spans_map = spquotes.read_quote_spans(folder)
     for t in completed:
         tnum = int(t["turn"])
-        if _EXCLUDED_RATIO_TAG_RE.search(_operator_command_text(t["user"] or "")):
+        user_txt = t["user"] or ""
+        t_spans = spquotes.spans_for_text(None, tnum, user_txt, cache=quote_spans_map)
+        if _EXCLUDED_RATIO_TAG_RE.search(_operator_command_text(user_txt, quote_spans=t_spans)):
             excluded_tag_turns.add(tnum)
         dialogue_chars_by_turn[tnum] = clean_dialogue_char_count(t["user"], t["agent"])
 

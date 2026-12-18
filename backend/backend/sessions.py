@@ -34,8 +34,9 @@ from bisect import bisect_left
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Iterator
+from typing import Any, Iterable, Iterator, Sequence
 
+from . import spquotes
 from .hookshared import pasted_content_patterns
 from .file_safety import given_path
 from .hookshared import (
@@ -69,6 +70,7 @@ class Turn:
     ping: bool = False
     easy_order: int = 0
     session_ref: str = ""
+    quote_spans: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass
@@ -233,11 +235,11 @@ def task_command(text: str) -> tuple[str, str, str]:
     return command, " ".join((m.group(2) or "").split()), column
 
 
-def task_command_priority(text: str) -> str:
+def task_command_priority(text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> str:
     """Queue priority ('p1' | 'p2' | 'p3' | '') named by a #now-* suffix or bare #p1/#p2/#p3."""
     from .hookshared import priority_targets
 
-    said = command_text(text or "")
+    said = command_text(text or "", quote_spans=quote_spans)
     m = task_hit(said)
     if m is not None:
         command, _, suffix = m.group(1).lower().partition("-")
@@ -248,9 +250,9 @@ def task_command_priority(text: str) -> str:
     return bare[-1] if bare else ""
 
 
-def task_command_legacy_column(text: str) -> str:
+def task_command_legacy_column(text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> str:
     """Raw legacy suffix ('next' or 'backlog') if the operator typed #now-next or #now-backlog."""
-    m = task_hit(command_text(text or ""))
+    m = task_hit(command_text(text or "", quote_spans=quote_spans))
     if m is None:
         return ""
     command, _, suffix = m.group(1).lower().partition("-")
@@ -483,6 +485,14 @@ def operator_text(t: Turn) -> str:
     return text
 
 
+def turn_command_text(t: Turn) -> str:
+    """The operator's turn text as command parsers read it (SP quote spans, ###, #mute)."""
+    text = operator_text(t)
+    if not text:
+        return ""
+    return command_text(text, quote_spans=t.quote_spans)
+
+
 def _prompts_of(
     session_id: str, project: str, agent_id: str, block: list[Turn]
 ) -> tuple[list[dict], list[dict]]:
@@ -502,7 +512,7 @@ def _prompts_of(
             "body": text.strip(),
             "shingles": shingles(text),
         })
-        m = PROMPT_TAG_RE.search(command_text(text))
+        m = PROMPT_TAG_RE.search(turn_command_text(t))
         if m is None:
             continue
         body = prompt_body(plain_text(text))
@@ -529,7 +539,7 @@ def _keeps_of(
         if not text or "#" not in text:
             continue
         named: dict[str, str] = {}
-        for m in KEEP_TAG_RE.finditer(command_text(text)):
+        for m in KEEP_TAG_RE.finditer(turn_command_text(t)):
             kind = m.group(1).lower()
             if not named.get(kind):
                 named[kind] = m.group(2) or ""
@@ -560,7 +570,7 @@ def _importants_of(
         text = operator_text(t)
         if not text or "#important" not in text.lower():
             continue
-        kinds = {(m.group(1) or "all").lower() for m in IMPORTANT_TAG_RE.finditer(command_text(text))}
+        kinds = {(m.group(1) or "all").lower() for m in IMPORTANT_TAG_RE.finditer(turn_command_text(t))}
         if not kinds:
             continue
         named = task_ids(text)
@@ -586,7 +596,7 @@ def _message_marks_of(
         text = operator_text(t)
         if not text or "#" not in text:
             continue
-        kinds = message_mark_kinds(text)
+        kinds = message_mark_kinds(text, quote_spans=t.quote_spans)
         if not kinds:
             continue
         body = MESSAGE_MARK_RE.sub("", plain_text(text)).strip()
@@ -630,7 +640,7 @@ def _dones_of(
         text = operator_text(t)
         if not text or "#done" not in text.lower():
             continue
-        command = command_text(text)
+        command = turn_command_text(t)
         tags = list(DONE_TAG_RE.finditer(command))
         if not tags:
             continue
@@ -659,7 +669,7 @@ def _thinks_of(
         text = operator_text(t)
         if not text or "#think" not in text.lower():
             continue
-        command = command_text(text)
+        command = turn_command_text(t)
         creates = bool(task_command(command)[0])
         for kind, named in think_targets(command, creates).items():
             out.append({
@@ -679,7 +689,7 @@ def _easies_of(session_id: str, agent_id: str, block: list[Turn]) -> list[dict]:
         text = operator_text(turn)
         if "#easy" not in text.lower():
             continue
-        for kind, named in easy_targets(command_text(text)).items():
+        for kind, named in easy_targets(turn_command_text(turn)).items():
             if named:
                 out.append({
                     "agent_id": agent_id, "session_id": session_id, "turn": turn.number,
@@ -700,7 +710,7 @@ def _nows_of(
         text = operator_text(t)
         if not text or "#now" not in text.lower():
             continue
-        command, lane, column = task_command(command_text(text))
+        command, lane, column = task_command(turn_command_text(t))
         if command != "now":
             continue
         out.append({
@@ -809,7 +819,9 @@ def parse_chat(chat_path: Path, *, include_pings: bool = False) -> tuple[list[Tu
         text = chat_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return [], 0
-    return _parse_chat_text(text, include_pings=include_pings)
+    turns, total = _parse_chat_text(text, include_pings=include_pings)
+    _fill_quote_spans(chat_path, turns)
+    return turns, total
 
 
 def _parse_chat_text(text: str, *, include_pings: bool = False) -> tuple[list[Turn], int]:
@@ -1016,6 +1028,7 @@ def _close(
             "user": t.user_summary,
             "agent": t.agent_summary,
             **({"worked_sec": w} if t.end is not None else {}),
+            **({"quote_spans": [list(sp) for sp in t.quote_spans]} if t.quote_spans else {}),
         }
         for t, w in zip(block, worked)
     ]
@@ -1055,6 +1068,19 @@ def _session_id(project: str, agent_id: str, at: datetime) -> str:
     return "ses_" + hashlib.sha256(seed.encode()).hexdigest()[:8]
 
 
+def _fill_quote_spans(path: Path, turns: list[Turn]) -> None:
+    if not turns:
+        return
+    table = spquotes.read_quote_spans(path.parent)
+    if not table:
+        return
+    for turn in turns:
+        if turn.number in table:
+            text = operator_text(turn)
+            if text:
+                turn.quote_spans = spquotes.spans_for_text(None, turn.number, text, cache=table)
+
+
 def _fill_turn_times(path: Path, turns: list[Turn]) -> None:
     from . import turntimes
 
@@ -1086,6 +1112,7 @@ def chat_think_tags(path: Path, project: str, agent: str, gap: int) -> list[dict
     turns, total = _parse_chat_text(text)
     if not turns:
         return []
+    _fill_quote_spans(path, turns)
     _fill_turn_times(path, turns)
     out = []
     for block, _, _, _ in _session_blocks(turns, gap, total):
@@ -1106,6 +1133,7 @@ def chat_priority_tags(path: Path, project: str, agent: str, gap: int) -> list[d
     parsed_turns, line_total = _parse_chat_text(raw_text)
     if not parsed_turns:
         return []
+    _fill_quote_spans(path, parsed_turns)
     _fill_turn_times(path, parsed_turns)
     found_tags: list[dict[str, Any]] = []
     for block, _, _, _ in _session_blocks(parsed_turns, gap, line_total):
@@ -1114,7 +1142,7 @@ def chat_priority_tags(path: Path, project: str, agent: str, gap: int) -> list[d
             prompt = operator_text(turn_obj)
             if not prompt:
                 continue
-            for level, ids in priority_targets(command_text(prompt)).items():
+            for level, ids in priority_targets(turn_command_text(turn_obj)).items():
                 if ids:
                     found_tags.append({
                         "kind": level,

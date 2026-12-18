@@ -3,7 +3,8 @@ import { fireEvent, render, screen, waitFor, within } from '@testing-library/rea
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 
 import { BUSY_TURNS, activity, dayOf, lastStop } from './activity'
-import { arrange, rowsOf, type Live, type ProjectAgent } from './agentsList'
+import { arrange, liveFromSession, rowsOf, type Live, type ProjectAgent } from './agentsList'
+import type { AquaSession } from '../model'
 import { useState } from 'react'
 
 import { AgentsPage } from './AgentsPage'
@@ -124,6 +125,30 @@ describe('the agents list: sorting, grouping, filtering', () => {
     expect(ids({ ...o, show: 'all', query: 'oc-' })[0]![1]).toEqual(['oc-x'])
     expect(arrange(rows, { ...o, show: 'all', query: 'nothing' })).toEqual([])
   })
+
+  it('liveFromSession forwards state, starting, stall and asleep from AquaSession', () => {
+    const s = {
+      id: 't-stall',
+      state: 'working',
+      starting: false,
+      asleep: false,
+      stall: { code: 'offline', since: '2026-12-01T09:50:00', screen: '', agent_id: 'cc-run' },
+      agent_error: { text: 'oops', at: 100 },
+      agent_permission: { text: 'allow', at: 101, kind: 'permission' },
+      startup_question: 'survey',
+    } as AquaSession
+    expect(liveFromSession(s, 'runner tab')).toEqual({
+      sid: 't-stall',
+      title: 'runner tab',
+      asleep: false,
+      state: 'working',
+      starting: false,
+      stall: s.stall,
+      error: s.agent_error,
+      permission: s.agent_permission,
+      survey: true,
+    })
+  })
 })
 
 describe('the «New chat» page', () => {
@@ -193,6 +218,34 @@ describe('the «Agents» page', () => {
     fireEvent.click(codex.getByRole('button', { name: /open in tab restored Codex/ }))
     expect(on.go).toHaveBeenCalledWith('t-restored')
     expect(on.resume).not.toHaveBeenCalled()
+  })
+
+  it('shows the same state/stall dot as the tab strip on the «open in tab» button (never static working)', async () => {
+    const cases: Array<{ name: string; live: Live; cls: string; label: string }> = [
+      { name: 'working', live: { sid: 't-work', title: 'work tab', asleep: false, state: 'working' }, cls: 'working', label: 'working' },
+      { name: 'waiting', live: { sid: 't-wait', title: 'wait tab', asleep: false, state: 'waiting' }, cls: 'waiting', label: 'your turn' },
+      { name: 'starting', live: { sid: 't-start', title: 'start tab', asleep: false, state: 'unknown', starting: true }, cls: 'idle', label: 'starting…' },
+      { name: 'offline', live: { sid: 't-off', title: 'off tab', asleep: false, state: 'working', stall: { code: 'offline', since: '2026-12-01T09:50:00', screen: '', agent_id: 'cc-run' } }, cls: 'idle', label: 'no network' },
+      { name: 'signin', live: { sid: 't-sign', title: 'sign tab', asleep: false, state: 'working', stall: { code: 'signin', since: '2026-12-01T09:50:00', screen: '', agent_id: 'cc-run' } }, cls: 'waiting', label: 'working' },
+      { name: 'question', live: { sid: 't-q', title: 'q tab', asleep: false, state: 'waiting', stall: { code: 'question', since: '2026-12-01T09:50:00', screen: '', agent_id: 'cc-run' } }, cls: 'waiting', label: 'your turn' },
+      { name: 'not_running', live: { sid: 't-nr', title: 'nr tab', asleep: false, state: 'working', stall: { code: 'not_running', since: '2026-12-01T09:50:00', screen: '', agent_id: 'cc-run' } }, cls: 'idle', label: 'not running' },
+      { name: 'asleep stall', live: { sid: 't-as', title: 'as tab', asleep: false, state: 'working', stall: { code: 'asleep', since: '2026-12-01T09:50:00', screen: '', agent_id: 'cc-run' } }, cls: 'asleep', label: 'asleep' },
+      { name: 'ended', live: { sid: 't-end', title: 'end tab', asleep: false, state: 'ended' }, cls: 'idle', label: 'ended' },
+    ]
+    for (const c of cases) {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+      const view = render(
+        <QueryClientProvider client={qc}>
+          <AgentsPage project="harbor" now={NOW * 1000} liveOf={(id) => id === 'cc-run' ? c.live : null} onGo={vi.fn()} onWake={vi.fn()} onResume={vi.fn()} />
+        </QueryClientProvider>,
+      )
+      await waitFor(() => expect(document.querySelector('tr[data-agent="cc-run"]')).toBeTruthy())
+      const btn = within(document.querySelector('tr[data-agent="cc-run"]') as HTMLElement).getByRole('button', { name: new RegExp(`open in tab ${c.live.title}`) })
+      const dot = within(btn).getByRole('img', { name: c.label })
+      expect(dot.className).toContain(`aq-dot ${c.cls}`)
+      if (c.cls !== 'working') expect(dot.className).not.toContain('working')
+      view.unmount()
+    }
   })
 
   it('sorts, groups and filters from its controls; the preview loads only when a row opens', async () => {

@@ -11,7 +11,7 @@ import { Check, ExternalLink, Moon, RotateCcw, Server, SquareTerminal, Sun, X } 
 
 import { usePopover } from '../../../hooks/usePopover'
 import { useSnapshot, type RestoreProgress, type RestoreResult, type RestoreRow, type ServiceStatus } from './api'
-import { roleOf, shownOf, stateBucketOf, type AquaSession, type Group, type Shown, type Workspace } from './model'
+import { roleOf, shownOf, stateBucketOf, type AquaSession, type DotSession, type Group, type Shown, type Workspace } from './model'
 import { STALL_WORD, waitsForYou } from '../../terminal/stall'
 import { t, tn } from '../../../i18n/scope/aqua'
 import { cardHeight, cardShift, TitleRowRefocus, useOneTitleCard } from './titleCard'
@@ -24,7 +24,7 @@ export const SHOWN_WORD: Record<Shown, string> = {
   starting: t('starting…'),
 }
 
-export function Dot({ s, size }: { s: AquaSession; size?: number }) {
+export function Dot({ s, size }: { s: DotSession; size?: number }) {
   const bucket = stateBucketOf(s)
   const cls = bucket === 'working' || bucket === 'waiting' || bucket === 'asleep' ? bucket : 'idle'
   const label = s.stall && !waitsForYou(s) ? STALL_WORD[s.stall.code] : SHOWN_WORD[shownOf(s)]

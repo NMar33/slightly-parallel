@@ -4,6 +4,7 @@
  */
 
 import { agentToolLabelOf, agentToolSlugOf, toolLabelOf } from '../../../../utils/agentLabel'
+import { isAsleep, type AquaSession } from '../model'
 import { AGENT_NAME } from '../tabs/Plus'
 import { activity, lastStop, type Activity } from './activity'
 import type { ResumeCmd } from './batch'
@@ -26,9 +27,26 @@ export interface Live {
   sid: string
   title: string
   asleep: boolean
+  state?: AquaSession['state']
+  starting?: boolean
+  stall?: AquaSession['stall']
   error?: { text: string; at: number }
   permission?: { text: string; at: number; kind?: 'permission' | 'action' }
   survey?: boolean
+}
+
+export function liveFromSession(s: AquaSession, title: string): Live {
+  return {
+    sid: s.id,
+    title,
+    asleep: isAsleep(s),
+    state: s.state,
+    starting: s.starting,
+    stall: s.stall,
+    error: s.agent_error,
+    permission: s.agent_permission,
+    survey: s.startup_question === 'survey',
+  }
 }
 
 export interface AgentRow extends ProjectAgent {

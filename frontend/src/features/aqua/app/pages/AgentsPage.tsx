@@ -23,6 +23,7 @@ import { Modal } from '../../../../components/Modal'
 import { getJson } from '../../../../lib/getJson'
 import { locale, t, tn } from '../../../../i18n/scope/aqua'
 import { formatErrorClock } from '../model'
+import { Dot } from '../parts'
 import { arrange, rowsOf, type AgentRow, type GroupBy, type Live, type ProjectAgent, type Show, type SortBy } from './agentsList'
 import type { BatchResult, ResumePreview } from './batch'
 import type { ResumeMany } from './useResumeMany'
@@ -247,7 +248,7 @@ export function AgentsPage({ project, now, liveOf, onGo, onWake, onResume, many 
                           {r.live && !r.live.asleep ? (
                             <button type="button" className="aq-btn line" data-action="go" onClick={() => onGo(r.live!.sid)}
                               title={t('Go to the tab it runs in')}>
-                              <span className="aq-dot working" />{t('open in tab {name}', { name: r.live.title })}
+                              <Dot s={{ state: r.live.state ?? 'unknown', asleep: r.live.asleep, starting: r.live.starting, stall: r.live.stall }} />{t('open in tab {name}', { name: r.live.title })}
                             </button>
                           ) : r.live ? (
                             <button type="button" className="aq-btn line" data-action="wake" onClick={() => onWake(r.live!.sid)}

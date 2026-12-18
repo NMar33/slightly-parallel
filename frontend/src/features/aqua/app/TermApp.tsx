@@ -86,7 +86,7 @@ import { useResumeMany } from './pages/useResumeMany'
 import { ClosePage } from './pages/ClosePage'
 import { useCloseMany } from './pages/useCloseMany'
 import type { InputLine } from './pages/closeList'
-import type { Live } from './pages/agentsList'
+import { liveFromSession, type Live } from './pages/agentsList'
 import { getJson } from '../../../lib/getJson'
 import { SETTINGS_CHANNEL } from '../../../lib/settings'
 import {
@@ -735,7 +735,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const liveOf = useCallback((agentId: string): Live | null => {
     const held = agentTerminals(agentId, sessions, tabInfo ?? null).filter((s) => isAsleep(s) || s.state !== 'shell')
     const s = held.find((x) => !isAsleep(x)) ?? held[0]
-    return s ? { sid: s.id, title: titleOf(s), asleep: isAsleep(s), error: s.agent_error, permission: s.agent_permission, survey: s.startup_question === 'survey' } : null
+    return s ? liveFromSession(s, titleOf(s)) : null
   }, [sessions, tabInfo, titleOf])
   /**
    * Resume several chats from the Agents tab, held here so a batch outlives

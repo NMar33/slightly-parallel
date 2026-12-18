@@ -33,7 +33,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from functools import cache
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, NamedTuple
+from typing import Any, Callable, Iterable, Iterator, NamedTuple, Sequence
 from uuid import UUID
 
 def pasted_content_patterns(*, exact_name: bool, ignore_case: bool = False):
@@ -52,6 +52,8 @@ HOOK_PROMPT_LOCK_TIMEOUT_S = 0.075
 HOOK_STOP_LOCK_TIMEOUT_S = 3.0
 HOOK_LOCK_POLL_INTERVAL_S = 0.01
 PENDING_CAPTURE_DIR = "pending-capture"
+QUOTE_INDEX_FILE = "quote-index.jsonl"
+QUOTE_SPANS_FILE = "quote-spans.jsonl"
 PROCESS_ANCESTOR_LIMIT = 12
 
 try:  # pragma: no cover — non-Unix platforms
@@ -244,6 +246,10 @@ _LOUD_RE = re.compile(r"(?<![\w#])###(?=[A-Za-z])")
 #: A tag's ``#``: the regexes of every command read ``(?<![\w#])#word``, so a
 #: second ``#`` in front makes it read by none.
 _TAG_HASH_RE = re.compile(r"(?<![\w#])#(?=[A-Za-z])")
+#: Inside a confirmed SP quote span, both ``#word`` and ``###word`` are
+#: silenced to ``##word`` before ``#mute`` and ``###`` run, so a quoted
+#: ``#mute`` or ``###`` never suppresses real operator tags outside the quote.
+_QUOTE_TAG_HASH_RE = re.compile(r"(?<![\w#])(?:#|###)(?=[A-Za-z])")
 
 
 #: ``#mute`` anywhere in a message: no command in it runs, ``###`` ones too.
@@ -251,13 +257,48 @@ _MUTE_RE = re.compile(r"(?<![\w#])#mute(?![\w-])", re.IGNORECASE)
 _MUTED_RE = re.compile(r"(?<![\w#])##mute(?![\w-])", re.IGNORECASE)
 
 
-def command_text(text: str) -> str:
-    """The message as the commands read it. With ``#mute`` in it, every tag is
-    silenced (its ``#`` doubled) but ``#mute`` itself, so the notice can say
-    so. Else, with a ``###`` command in it, that command reads as an ordinary
-    one and every other tag is silenced; without one, the message as it is."""
+def _silence_quote_spans(text: str, quote_spans: Sequence[tuple[int, int]]) -> str:
+    """Mask ``#tag`` and ``###tag`` strictly inside ``quote_spans`` to ``##tag``."""
+    valid = sorted(
+        (max(0, int(s)), min(len(text), int(e)))
+        for s, e in quote_spans
+        if int(s) < int(e) and int(s) < len(text) and int(e) > 0
+    )
+    if not valid:
+        return text
+    merged: list[tuple[int, int]] = [valid[0]]
+    for s, e in valid[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            if e > pe:
+                merged[-1] = (ps, e)
+        else:
+            merged.append((s, e))
+
+    def _mask(match: re.Match[str]) -> str:
+        ms, me = match.start(), match.end()
+        for s, e in merged:
+            if ms < s:
+                return match.group(0)
+            if s <= ms and me <= e:
+                return "##"
+        return match.group(0)
+
+    return _QUOTE_TAG_HASH_RE.sub(_mask, text)
+
+
+def command_text(text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> str:
+    """The message as the commands read it. Tags inside confirmed SP
+    ``quote_spans`` are silenced first (``#`` / ``###`` → ``##``) so a quoted
+    ``#mute`` or ``###`` never suppresses the operator's own commands. Then
+    with ``#mute`` in it, every tag is silenced (its ``#`` doubled) but
+    ``#mute`` itself, so the notice can say so. Else, with a ``###`` command
+    in it, that command reads as an ordinary one and every other tag is
+    silenced; without one, the message as it is."""
     if not text:
         return text
+    if quote_spans:
+        text = _silence_quote_spans(text, quote_spans)
     if _MUTE_RE.search(text):
         return _MUTED_RE.sub("#mute", _TAG_HASH_RE.sub("##", _LOUD_RE.sub("#", text)))
     if not _LOUD_RE.search(text):
@@ -1297,15 +1338,15 @@ MEMORY_TAG_RE = re.compile(r"(?<![\w#])#memory(?![\w-])", re.IGNORECASE)
 MEMORY_OFF_TAG_RE = re.compile(r"(?<![\w#])#memory-off(?![\w-])", re.IGNORECASE)
 
 
-def memory_tag_command(text: str) -> bool | None:
+def memory_tag_command(text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> bool | None:
     """Return ``True`` for ``#memory``, ``False`` for ``#memory-off``, or ``None`` when neither appears.
 
-    Reads only operator messages after ``command_text`` (so ``#mute`` and ``###`` suppression apply);
-    when both tags appear in one message, the last one wins.
+    Reads only operator messages after ``command_text`` (so ``quote_spans``, ``#mute`` and ``###``
+    suppression apply); when both tags appear in one message, the last one wins.
     """
     if not operator_wrote(text):
         return None
-    cmd = command_text(text)
+    cmd = command_text(text, quote_spans=quote_spans)
     if not cmd:
         return None
     last_pos = -1
@@ -3877,14 +3918,14 @@ REPLY_SIDE = "reply"
 _TARGET_RE = re.compile(r"^(.+)#(\d+)(?:/(reply))?$")
 
 
-def message_mark_kinds(text: str) -> list[str]:
+def message_mark_kinds(text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> list[str]:
     """The kinds of the message marks an operator's message carries, in
     order, once each; none for a message the tool wrote (NOT_OPERATOR). The
-    message is read as the commands read it (``###``, ``#mute``)."""
+    message is read as the commands read it (quote spans, ``###``, ``#mute``)."""
     if not text or text.lstrip().startswith(NOT_OPERATOR):
         return []
     out: list[str] = []
-    for m in MESSAGE_MARK_RE.finditer(command_text(text)):
+    for m in MESSAGE_MARK_RE.finditer(command_text(text, quote_spans=quote_spans)):
         kind = MESSAGE_MARK_KINDS[m.group(1).lower()]
         if kind not in out:
             out.append(kind)
@@ -4016,8 +4057,29 @@ def briefs_of(data_root: Any, agent_id: str = "") -> dict[str, dict[str, str]]:
     return out
 
 
+def _load_spquotes() -> Any:
+    for mod_name in ("backend.spquotes", "sp_spquotes"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            return mod
+    import importlib.util
+
+    path = Path(__file__).with_name("spquotes.py")
+    spec = importlib.util.spec_from_file_location("sp_spquotes", path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["sp_spquotes"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:  # noqa: BLE001 — fail open
+        sys.modules.pop("sp_spquotes", None)
+        return None
+    return mod
+
+
 def carry_marks(data_root: Any, agent_id: str, turns: list[tuple[int, str, str, str]] | None = None,
-                helper: bool = False) -> list[dict[str, str]]:
+                helper: bool = False, *, chat_folder: Any = None) -> list[dict[str, str]]:
     """The carried messages of one chat in force: the marks in marks.csv
     (one per message, the newest; none unmarked), and, when ``turns`` are
     given, a #carry / #carry-brief tag in a turn the server has not adopted
@@ -4030,8 +4092,19 @@ def carry_marks(data_root: Any, agent_id: str, turns: list[tuple[int, str, str, 
     for r in sorted(rows, key=lambda r: r.get("marked_at") or ""):
         newest[(str(r["kind"]), str(r["target"]))] = r
     live = {k: r for k, r in newest.items() if not (r.get("removed_at") or "").strip()}
+    sq = None
+    spans_map: dict[int, Any] = {}
+    if chat_folder is not None and not helper and (Path(chat_folder) / QUOTE_SPANS_FILE).is_file():
+        sq = _load_spquotes()
+        if sq is not None:
+            spans_map = sq.read_quote_spans(Path(chat_folder))
     for n, at, said, _reply in ([] if helper else turns or []):
-        for kind in message_mark_kinds(said):
+        turn_spans: tuple[tuple[int, int], ...] = (
+            sq.spans_for_text(None, n, said, cache=spans_map)
+            if sq is not None and spans_map
+            else ()
+        )
+        for kind in message_mark_kinds(said, quote_spans=turn_spans):
             if kind not in CARRY_KINDS:
                 continue
             target = mark_target(agent_id, n)
@@ -4096,7 +4169,7 @@ def carried_items(data_root: Any, agent_id: str, chat_path: Any, *, reply_cap: i
     by_n = {n: (at, user, agent) for n, at, user, agent in turns}
     briefs = briefs_of(data_root, agent_id)
     out: list[dict[str, Any]] = []
-    for r in carry_marks(data_root, agent_id, turns, helper=helper):
+    for r in carry_marks(data_root, agent_id, turns, helper=helper, chat_folder=Path(chat_path).parent):
         parsed = parse_target(str(r["target"]))
         if parsed is None:
             continue

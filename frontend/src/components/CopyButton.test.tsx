@@ -87,4 +87,43 @@ describe('CopyButton', () => {
     await waitFor(() => expect(screen.getByText('copy for AI')).toBeInTheDocument())
     expect(screen.queryByText('Copied')).not.toBeInTheDocument()
   })
+
+  it('serializes overlapping clipboard writes so B always lands last when Copied shows for B', async () => {
+    let clipboard = ''
+    const pending: Array<{ text: string; resolve: () => void }> = []
+    writeText.mockImplementation((text: string) => new Promise<void>((resolve) => {
+      pending.push({
+        text,
+        resolve: () => {
+          clipboard = text
+          resolve()
+        },
+      })
+    }))
+
+    let report = 'report A'
+    const { rerender } = render(
+      <CopyButton text={() => report} title="Copy report" label="copy for AI" />,
+    )
+
+    // Start copy A, update content to B, and immediately click copy B while A is still pending.
+    fireEvent.click(screen.getByRole('button', { name: 'Copy report' }))
+    expect(pending.map((p) => p.text)).toEqual(['report A'])
+
+    report = 'report B'
+    rerender(<CopyButton text={() => report} title="Copy report" label="copy for AI" />)
+    fireEvent.click(screen.getByRole('button', { name: 'Copy report' }))
+
+    // B must wait behind A instead of racing ahead and being overwritten by A later.
+    expect(pending.map((p) => p.text)).toEqual(['report A'])
+
+    pending.shift()!.resolve()
+    await waitFor(() => expect(pending.map((p) => p.text)).toEqual(['report B']))
+    expect(clipboard).toBe('report A')
+    expect(screen.queryByText('Copied')).not.toBeInTheDocument()
+
+    pending.shift()!.resolve()
+    await waitFor(() => expect(screen.getByText('Copied')).toBeInTheDocument())
+    expect(clipboard).toBe('report B')
+  })
 })

@@ -423,10 +423,10 @@ def test_settings_save_refuses_damaged_or_unreadable_file_without_losing_project
         assert list(data_root.glob("settings.json.unreadable-*")) == []
 
     # 3. Symlink (POSIX) refuses with 409 and never follows or replaces the link.
+    path.unlink()
     if os.name != "nt":
         target = tmp_path / "external-settings.json"
         target.write_text(json.dumps({"projects": {"alpha": {"memory": False}}}), encoding="utf-8")
-        path.unlink()
         path.symlink_to(target)
         r_link = client.post("/api/settings", json={"values": {"ui.poll_seconds": 12}})
         assert r_link.status_code == 409

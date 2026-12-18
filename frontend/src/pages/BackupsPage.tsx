@@ -126,9 +126,17 @@ function emptyArchivesText(state: BackupState): string {
     return t('Cannot read or write backups in the current folder until its path is fixed.')
   }
   if (formerCount > 0) {
+    if (!state.enabled) {
+      return formerCount === 1
+        ? t('No backups in the current folder yet. Earlier backups remain in the previous folder listed above. Automatic backups are off; use Back up now to make one.')
+        : t('No backups in the current folder yet. Earlier backups remain in the previous folders listed above. Automatic backups are off; use Back up now to make one.')
+    }
     return formerCount === 1
       ? t('No backups in the current folder yet. Earlier backups remain in the previous folder listed above. Back up now, or wait for the automatic backup.')
       : t('No backups in the current folder yet. Earlier backups remain in the previous folders listed above. Back up now, or wait for the automatic backup.')
+  }
+  if (!state.enabled) {
+    return t('No backups yet. Automatic backups are off; use Back up now to make one.')
   }
   return t('No backups yet. Back up now, or wait for the automatic backup.')
 }

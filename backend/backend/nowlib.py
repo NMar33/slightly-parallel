@@ -388,26 +388,31 @@ def _write_card(store: ViewStore, tag: dict) -> str:
 
     project, agent = str(tag["project"] or ""), str(tag["agent_id"] or "")
     column = str(tag["column_"] or "doing")
+    turn = int(tag["turn"])
+    message = str(tag["body"] or "")
+    from . import spquotes, thinklib
+    from .hookshared import command_text
+    from .sessions import task_command_priority
+
+    captured = store.captured_agents(agent) if agent else []
+    chat_folder = Path(captured[-1]["_chat_path"]).parent if captured else None
+    quote_spans = spquotes.spans_for_text(chat_folder, turn, message)
     # The braces, once, at adoption (note nt_258a7ed7 §3): a project named
     # there is where the card goes; a refusal (a project's near miss, two
     # projects, a project the chat is not in) makes no card, and the hook's
     # notice of that turn already said why. A lane left unclear is no
     # refusal: the default lane, and the history says what to ask.
-    braces = task_braces(store, agent, str(tag["body"] or ""))
+    braces = task_braces(store, agent, message, quote_spans=quote_spans)
     if braces["refusal"]:
         return ""
     project = braces["project"] or project
     lane = lane_for(store, project, "now", braces["lane"])
     at = as_local(str(tag["at_ts"])) or datetime.now()
-    message = str(tag["body"] or "")
-    from . import thinklib
-    from .hookshared import command_text
-    from .sessions import task_command_priority
 
-    cmd_txt = command_text(message)
-    cmd_priority = task_command_priority(cmd_txt)
+    cmd_txt = command_text(message, quote_spans=quote_spans)
+    cmd_priority = task_command_priority(message, quote_spans=quote_spans)
     body = {
-        "project": project, "title": title_of(str(tag["body"] or "")), "status": column,
+        "project": project, "title": title_of(message), "status": column,
         "created_date": at.strftime("%y%m-%d"), "created_time": at.strftime("%H:%M"),
         "description": message, "origin": "human",
     }
@@ -421,7 +426,6 @@ def _write_card(store: ViewStore, tag: dict) -> str:
         body.update(thinklib.mark_fields())
     # The operator's message is kept whole: the limit is for text written onto
     # the board, and this text is already in the chat. The card says it is long.
-    turn = int(tag["turn"])
     out = create_task(store, body, text_max=None, operator_braces=braces, fallback_id=task_id_for(agent, turn))
     task_id = str((out.get("metadata") or {}).get("id") or "")
     if not task_id:

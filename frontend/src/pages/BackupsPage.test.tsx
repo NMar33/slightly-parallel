@@ -12,6 +12,7 @@ import { render, screen, fireEvent, waitFor, within } from '@testing-library/rea
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 
+import { setLangForTests } from '../i18n'
 import BackupsPage from './BackupsPage'
 
 const said = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }))
@@ -269,6 +270,105 @@ describe('BackupsPage', () => {
     await screen.findByText(/\/invented\/data-backups/)
     expect(screen.getByText(/saved beside it as \.tar\.gz files/)).toBeTruthy()
     r3.unmount()
+  })
+
+  it('never advises waiting for automatic backups when automatic backups are off (with or without former folders)', async () => {
+    const cases: Array<{ former: Array<{ path: string; count: number; bytes: number }>; expected: string }> = [
+      {
+        former: [],
+        expected: 'No backups yet. Automatic backups are off; use Back up now to make one.',
+      },
+      {
+        former: [{ path: '/invented/old-backups', count: 1, bytes: 1_048_576 }],
+        expected: 'No backups in the current folder yet. Earlier backups remain in the previous folder listed above. Automatic backups are off; use Back up now to make one.',
+      },
+      {
+        former: [
+          { path: '/invented/old-a', count: 1, bytes: 1_048_576 },
+          { path: '/invented/old-b', count: 2, bytes: 2_097_152 },
+        ],
+        expected: 'No backups in the current folder yet. Earlier backups remain in the previous folders listed above. Automatic backups are off; use Back up now to make one.',
+      },
+    ]
+    for (const c of cases) {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          Response.json({
+            ...STATE,
+            enabled: false,
+            backup_root: '/invented/empty-backups',
+            root_source: 'setting',
+            root_error: '',
+            archives: [],
+            count: 0,
+            total_bytes: 0,
+            former: c.former,
+          }),
+        ),
+      )
+      const view = renderPage()
+      await screen.findByText('automatic backups are off')
+      const empty = document.querySelector('[data-empty-archives]')!
+      expect(empty.textContent).toBe(c.expected)
+      expect(empty.textContent).not.toContain('wait for the automatic backup')
+      view.unmount()
+    }
+
+    // Russian locale also uses the disabled-auto copy without advising to wait for an automatic backup.
+    setLangForTests('ru')
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          Response.json({
+            ...STATE,
+            enabled: false,
+            backup_root: '/invented/empty-backups',
+            root_source: 'setting',
+            root_error: '',
+            archives: [],
+            count: 0,
+            total_bytes: 0,
+            former: [],
+          }),
+        ),
+      )
+      const ruView = renderPage()
+      await screen.findByText('автоматические копии выключены')
+      const emptyRu = document.querySelector('[data-empty-archives]')!
+      expect(emptyRu.textContent).toBe(
+        'Копий пока нет. Автоматические копии выключены — нажмите «Сделать копию сейчас», чтобы создать копию.',
+      )
+      expect(emptyRu.textContent).not.toContain('дождитесь автоматической')
+      ruView.unmount()
+    } finally {
+      setLangForTests('en')
+    }
+  })
+
+  it('keeps the refused-folder message ahead of disabled-auto copy when root_error is set', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        Response.json({
+          ...STATE,
+          enabled: false,
+          backup_root: '/invented/data-backups',
+          root_source: 'sibling',
+          root_error: 'existing backup folder /invented/data-backups is a symbolic link — refusing',
+          archives: [],
+          count: 0,
+          total_bytes: 0,
+          former: [],
+        }),
+      ),
+    )
+    renderPage()
+    await screen.findByRole('alert')
+    expect(document.querySelector('[data-empty-archives]')!.textContent).toBe(
+      'Cannot read or write backups in the current folder until its path is fixed.',
+    )
   })
 
   it('keeps the empty state free of former-folder claims when a folder is refused with no former backups', async () => {

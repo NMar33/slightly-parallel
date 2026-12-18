@@ -94,7 +94,7 @@ def apply(store: ViewStore, chat: sudolib.Chat, number: int, changes: Any) -> di
         with sudolib.captured_turns(store, chat) as (turns, meta):
             active = (turns and turns[-1].number == number and meta.get("pending_turn") == number
                       and meta.get("pending_session_ref") == chat.session_ref)
-            text = hookshared.command_text(operator_text(turns[-1])) if active else ""
+            text = hookshared.command_text(operator_text(turns[-1]), quote_spans=turns[-1].quote_spans) if active else ""
             if not hookshared.DUE_TAG_RE.search(text):
                 raise HTTPException(status_code=403, detail="No active #due grant from this operator message.")
             if outside := patches.keys() - _scope(store, chat, number, text):
