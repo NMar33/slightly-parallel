@@ -13,6 +13,7 @@
     "Deviation": "lib/entryText.ts: an entry field name made readable",
     "For date": "lib/entryText.ts: an entry field name made readable",
     "main path": "features/architecture/map/MapPanel.tsx: a map note key made readable",
-    "{n} bug fixed": "features/agents/parts.tsx: a counted label built from its noun"
+    "{n} bug fixed": "features/agents/parts.tsx: a counted label built from its noun",
+    "storage section is not a JSON object": "backend/hookshared.py strict_settings_sections: f\"{sec} section is not a JSON object\""
   }
 }

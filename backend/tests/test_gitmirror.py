@@ -6,6 +6,7 @@ branches and files, real git.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shlex
@@ -1842,12 +1843,22 @@ def test_changing_the_setting_leaves_each_projects_own_answer_and_a_reset_follow
     assert copied(gitmirror.sync_all(data_root, folders, general=False, now=T0 + 1800)) == ["notes"]
     assert gitmirror.choices(data_root) == {"demo-notes": True, "demo-shop": False}
     assert heads(mirror_of(data_root, kitchen))["main"] != newer
-    # A reset takes the answer away; the others stay.
+    # A reset takes the answer away; the others stay (persisted in unified settings.json["projects"]).
     assert gitmirror.set_project(data_root, "demo-notes", None) == {"demo-shop": False}
+    assert json.loads((data_root / "settings.json").read_text(encoding="utf-8"))["projects"] == {
+        "demo-shop": {"git_backup": False},
+    }
+    assert not (data_root / gitmirror.CHOICES_FILE).exists()
     assert gitmirror.sync_all(data_root, folders, general=False, now=T0 + 2700) == []
     assert copied(gitmirror.sync_all(data_root, folders, general=True, now=T0 + 3600)) == ["kitchen", "notes"]
+    # Legacy git_backup.json is migrated cleanly into settings.json["projects"][code]["git_backup"].
+    (data_root / gitmirror.CHOICES_FILE).write_text(json.dumps({"projects": {"demo-notes": True}}), encoding="utf-8")
+    assert gitmirror.choices(data_root) == {"demo-notes": True, "demo-shop": False}
+    assert gitmirror.migrate_legacy_choices(data_root) is True
+    assert not (data_root / gitmirror.CHOICES_FILE).exists()
+    assert gitmirror.choices(data_root) == {"demo-notes": True, "demo-shop": False}
     # A file that cannot be read holds no answer: every project follows the setting.
-    (data_root / gitmirror.CHOICES_FILE).write_text("{ not json", encoding="utf-8")
+    (data_root / "settings.json").write_text("{ not json", encoding="utf-8")
     assert gitmirror.choices(data_root) == {}
     assert copied(gitmirror.sync_all(data_root, folders, general=True, now=T0 + 4500)) == ["kitchen", "notes", "shop"]
 
