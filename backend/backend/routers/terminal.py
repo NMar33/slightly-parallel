@@ -42,6 +42,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -299,7 +300,11 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
         counts = {state: sum(1 for row in items if row["state"] == state)
                   for state in ("shell", "working", "waiting", "running", "ended", "asleep")}
         starting = any(row.get("starting") for row in items)
-        return JSONResponse({"sessions": items, "counts": counts,
+        # The server's own network check (netcheck.py): one band for every tab, not a word on each.
+        from .. import netcheck
+        down = netcheck.down_since()
+        network = {"down_since": datetime.fromtimestamp(down).isoformat(timespec="seconds") if down else None}
+        return JSONResponse({"sessions": items, "counts": counts, "network": network,
                              "notes_revision": notelib.feed_stamp(store) if notes is None else notes},
                             headers={"Cache-Control": "no-store"} if fresh or starting else None), len(items), starting
 

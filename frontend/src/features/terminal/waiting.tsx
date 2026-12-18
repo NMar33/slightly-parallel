@@ -21,11 +21,12 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { persistPref, readPref } from '../../lib/uiPrefs'
 import { showTerminal, useTerminalsWatch, type TermSession, type TermState } from '../../lib/terminal'
 import { t } from '../../i18n/scope/system'
+import { STALL_WORD, waitsForYou } from './stall'
 
-/** The terminals that have just turned to "waiting" since the last look. */
+/** The terminals that have just turned to "waiting for you" since the last look. */
 export function newlyWaiting(before: ReadonlyMap<string, TermState> | null, sessions: TermSession[]): TermSession[] {
   if (!before) return []
-  return sessions.filter((s) => s.state === 'waiting' && before.has(s.id) && before.get(s.id) !== 'waiting')
+  return sessions.filter((s) => waitsForYou(s) && before.has(s.id) && before.get(s.id) !== 'waiting')
 }
 
 const COUNT = /^\(\d+\) /
@@ -71,26 +72,39 @@ export function WaitingNotice() {
   // notification could come of it.
   const notify = useSyncExternalStore(subscribe, notifyOn)
   const sessions = useTerminalsWatch(notify).data?.sessions
-  const before = useRef<Map<string, TermState> | null>(null)
+  const before = useRef<Map<string, boolean> | null>(null)
+  const stalled = useRef<Map<string, string> | null>(null)
   const waitingRef = useRef(0)
   const [said, setSaid] = useState('')
 
   useEffect(() => {
     if (!sessions) return
-    const turned = newlyWaiting(before.current, sessions)
-    before.current = new Map(sessions.map((s) => [s.id, s.state]))
-    waitingRef.current = sessions.filter((s) => s.state === 'waiting').length
+    // Only terminals that now wait for the operator (waitsForYou) and did not before.
+    const turned = before.current
+      ? sessions.filter((s) => waitsForYou(s) && before.current!.has(s.id) && !before.current!.get(s.id))
+      : []
+    // A tab that has just come to need sign-in or an answer to its program's own question: news too.
+    const asked = stalled.current ? sessions.filter((s) => (s.stall?.code === 'signin' || s.stall?.code === 'question')
+      && stalled.current!.get(s.id) !== s.stall.code && !turned.includes(s)) : []
+    stalled.current = new Map(sessions.map((s) => [s.id, s.stall?.code ?? '']))
+    before.current = new Map(sessions.map((s) => [s.id, waitsForYou(s)]))
+    // One rule (waitsForYou): ordinary waiting, sign-in and question count; offline, asleep and not_running do not.
+    waitingRef.current = sessions.filter(waitsForYou).length
     document.title = titleWith(document.title, waitingRef.current)
-    if (!turned.length) return
-    setSaid(turned.map((s) => t('{name} is waiting for you', { name: s.label })).join('. '))
+    if (!turned.length && !asked.length) return
+    const line = (s: TermSession) => s.stall && (s.stall.code === 'signin' || s.stall.code === 'question')
+      ? t('{name}: {why}', { name: s.label, why: STALL_WORD[s.stall.code] })
+      : t('{name} is waiting for you', { name: s.label })
+    const news = [...turned, ...asked]
+    setSaid(news.map(line).join('. '))
     const away = document.visibilityState === 'hidden' || !document.hasFocus()
     if (!away || !notifyOn()) return
-    for (const s of turned) {
+    for (const s of news) {
       // Some browsers refuse a page's own Notification (only a service
       // worker may make one): the title and the live region still say it.
       let n: Notification
       try {
-        n = new Notification(t('{name} is waiting for you', { name: s.label }), {
+        n = new Notification(line(s), {
           body: [s.project, s.program].filter(Boolean).join(' · '),
           tag: `sp-waiting-${s.id}`,
         })

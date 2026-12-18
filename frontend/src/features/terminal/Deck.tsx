@@ -22,13 +22,14 @@ import { ChevronDown, Columns2, Focus, LayoutList, ListOrdered, Minimize2, Rows2
 import { smoothOn } from './smoothScroll'
 
 import {
-  STATE_WORD, terminalStateWord, setDock, useDock, useTerminalActions, useTerminalStatus, useTerminals,
+  STATE_WORD, setDock, useDock, useTerminalActions, useTerminalStatus, useTerminals,
   type TermSession, type TermState,
 } from '../../lib/terminal'
 import { Screen, TERMINAL_GROUND, type ScreenApi } from './Screen'
 import { persistPref, readPref } from '../../lib/uiPrefs'
 import { MAX_PANES, isLeaf, leaves, parse, prune, remove, replace, resize, splitAt, type Node, type Split as SplitNode } from './split'
 import { Launcher, NewButton, StateDot, Tab, TerminalSettings, TurnOn } from './parts'
+import { terminalDotAppearance, terminalStateLabel, waitsForYou } from './stall'
 import { t, tn } from '../../i18n/scope/system'
 
 const DARK_BAR = 'bg-[var(--term-bar)] border-white/10'
@@ -194,9 +195,9 @@ function Deck({ sessions, active, onActive, bar, project, empty, layoutKey = 'dr
         onPointerDown={() => setFocus(id)}>
         {many && (
           <div className="shrink-0 h-[22px] px-8 flex items-center gap-6 bg-[var(--term-bar)] border-b border-white/10 text-11 text-[var(--term-soft)]">
-            <StateDot state={s.state} starting={s.starting} size={6} />
+            <StateDot state={s.state} starting={s.starting} stall={s.stall} size={6} />
             <span className={`truncate ${on ? 'text-[var(--term-text)]' : ''}`}>{s.label}</span>
-            <span className="text-10 font-mono text-[var(--term-muted)]">{terminalStateWord(s.state, s.starting)}</span>
+            <span className="text-10 font-mono text-[var(--term-muted)]">{terminalStateLabel(s)}</span>
             <button type="button" onClick={(e) => { e.stopPropagation(); unsplit(id) }} title={t('Close this pane; the terminal stays open as a tab')}
               aria-label={t('Close this pane')} className="ml-auto w-16 h-16 inline-flex items-center justify-center rounded-input text-[var(--term-muted)] hover:text-[var(--term-text)] hover:bg-white/10">
               <X size={10} />
@@ -375,11 +376,11 @@ function SessionList({ sessions, active, onPick, grouped }: { sessions: TermSess
     <li key={s.id}>
       <button type="button" onClick={() => onPick(s.id)} aria-current={s.id === active}
         className={`w-full text-left px-10 py-6 flex items-start gap-8 border-l-2 ${s.id === active ? 'border-brand bg-brand-glow' : 'border-transparent hover:bg-hover'}`}>
-        <span className="pt-4"><StateDot state={s.state} starting={s.starting} /></span>
+        <span className="pt-4"><StateDot state={s.state} starting={s.starting} stall={s.stall} /></span>
         <span className="min-w-0 flex-1 flex flex-col gap-2">
           <span className="text-13 text-primary truncate">{s.label}</span>
           <span className="text-10 font-mono text-tertiary truncate">
-            {terminalStateWord(s.state, s.starting)}{s.program && s.state !== 'shell' ? ` · ${s.program}` : ''} · {s.cwd.replace(/^\/home\/[^/]+/, '~')}
+            {terminalStateLabel(s)}{s.program && s.state !== 'shell' ? ` · ${s.program}` : ''} · {s.cwd.replace(/^\/home\/[^/]+/, '~')}
           </span>
           {(s.agent_id || s.task_id) && (
             <span className="flex items-center gap-6 text-10 font-mono">
@@ -428,9 +429,12 @@ export function TerminalPage({ project, below }: { project?: string; below?: (ac
       <aside className="min-h-0 overflow-y-auto rounded-card border border-border-subtle bg-surface py-8">
         <div className="px-10 pb-6 flex items-center gap-8 text-11 font-mono text-tertiary">
           <span>{tn(sessions.length, '{n} terminal', '{n} terminals')}</span>
-          {(['waiting', 'working'] as const).map((k) => sessions.some((s) => s.state === k) && (
-            <span key={k} className="inline-flex items-center gap-4"><StateDot state={k} size={6} />{sessions.filter((s) => s.state === k).length} {STATE_WORD[k]}</span>
-          ))}
+          {(['waiting', 'working'] as const).map((k) => {
+            const n = sessions.filter((s) => (k === 'waiting' ? waitsForYou(s) : terminalDotAppearance(s).active)).length
+            return n > 0 && (
+              <span key={k} className="inline-flex items-center gap-4"><StateDot state={k} size={6} />{n} {STATE_WORD[k]}</span>
+            )
+          })}
         </div>
         {sessions.length === 0 && <p className="px-10 text-12 text-tertiary">{t('No terminals. Click + to open one.')}</p>}
         <SessionList sessions={sorted} active={active} onPick={setActive} grouped={!project} />

@@ -14,6 +14,7 @@ import { toast } from '../../components/primitives'
 import { postJson } from '../../lib/getJson'
 import { showTerminal, useTerminalActions, useTerminals, type TermSession } from '../../lib/terminal'
 import { StateDot } from '../terminal/parts'
+import { waitsForYou } from '../terminal/stall'
 import { OVERVIEW_GUIDE } from '../visions/guides'
 import { PageGuide } from '../visions/parts'
 import { OPERATOR_ACTOR, nowStamp } from '../project/types'
@@ -397,7 +398,7 @@ function YesterdayColumn({ data }: { data: OverviewData }) {
 
 /* ---------------------------------------------------------------- now */
 
-interface Live { key: string; title: string; project: string; since: string; state: string; termState?: TermSession['state']; to?: string; term?: string }
+interface Live { key: string; title: string; project: string; since: string; state: string; termState?: TermSession['state']; termStall?: TermSession['stall']; to?: string; term?: string }
 
 function chatTitle(raw: string): string {
   return raw.replace(/\s*\((Branch|Fork)\)\s*$/i, '').replace(/^tk_[0-9a-f]{6,}\s*·\s*/, '').trim()
@@ -424,15 +425,16 @@ function useLive(data: OverviewData, year: Year): { live: Live[]; last?: { title
   const out: Live[] = []
   const seen = new Set<string>()
   for (const term of terms) {
-    if (term.state !== 'working' && term.state !== 'waiting') continue
+    const waiting = waitsForYou(term)
+    if (term.state !== 'working' && !waiting) continue
     // A terminal left waiting for days is not work going on now.
     const quietMs = Date.now() - term.last_output * 1000
-    if (term.state === 'waiting' && quietMs > 2 * 3600_000) continue
+    if (waiting && term.state !== 'working' && quietMs > 2 * 3600_000) continue
     const first = term.agent_id ? firstToday.get(term.agent_id) : undefined
     out.push({
       key: term.id, title: term.label, project: term.project,
       since: first ? first.start_time : startedToday(term.created),
-      state: term.state === 'working' ? t('working') : t('waits for you since {ago}', { ago: ago(quietMs) }), termState: term.state, term: term.id,
+      state: term.state === 'working' ? t('working') : t('waits for you since {ago}', { ago: ago(quietMs) }), termState: term.state, termStall: term.stall, term: term.id,
     })
     if (term.agent_id) seen.add(term.agent_id)
   }
@@ -487,7 +489,7 @@ function NowSection({ live, last }: ReturnType<typeof useLive>) {
             const inner = (
               <>
                 <span className="w-10 flex justify-center">
-                  {l.termState ? <StateDot state={l.termState} size={8} /> : (
+                  {l.termState ? <StateDot state={l.termState} stall={l.termStall} size={8} /> : (
                     <span className="relative inline-flex w-8 h-8"><span className="absolute inset-0 rounded-pill bg-brand animate-ping opacity-40" /><span className="relative w-8 h-8 rounded-pill bg-brand" /></span>
                   )}
                 </span>

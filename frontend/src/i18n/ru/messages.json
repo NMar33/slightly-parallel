@@ -45,5 +45,19 @@
   "Seconds a verified terminal draft must stay unchanged before delivery can save and move it.": "Сколько секунд проверенный черновик в терминале должен оставаться неизменным, прежде чем его можно временно убрать для доставки сообщения.",
   "Waiting message notice": "Уведомление о задержке сообщения",
   "After this wait, notify the sender and show the message on the Messages page. Draft holds appear on the page immediately.": "Когда истечёт этот срок, уведомить отправителя и показать сообщение на странице «Сообщения». Задержки из-за черновика видны на странице сразу.",
-  "program": "программа"
+  "program": "программа",
+  "Waiting for delivery: the recipient’s program is not running.": "Ждёт доставки: программа получателя не запущена.",
+  "Resume the chat in its tab.": "Возобновите чат в его вкладке.",
+  "Waiting for delivery: the recipient waits for sign-in.": "Ждёт доставки: получатель требует вход.",
+  "Sign in in the recipient’s terminal.": "Войдите в терминале получателя.",
+  "Waiting for delivery: the recipient’s program asks a question.": "Ждёт доставки: программа получателя задала вопрос.",
+  "Answer it in the recipient’s terminal.": "Ответьте в терминале получателя.",
+  "Waiting for delivery: there is no network.": "Ждёт доставки: нет сети.",
+  "Check the network; the agents go on when it is back.": "Проверьте сеть; агенты продолжат, когда она вернётся.",
+  "Waiting for delivery: the recipient sleeps.": "Ждёт доставки: получатель уснул.",
+  "Wake it with a line in its terminal.": "Разбудите его строкой в терминале.",
+  "Network check": "Проверка сети",
+  "Network check addresses": "Адреса проверки сети",
+  "Once a minute, open a connection to the addresses below to tell an agent that stands still because there is no network. Off: Slightly Parallel connects nowhere for this.": "Раз в минуту открывать соединение с адресами ниже, чтобы показать агента, который стоит из-за отсутствия сети. Выключено: Slightly Parallel никуда для этого не подключается.",
+  "host:port pairs, separated by commas. No network when none of them answers twice in a row.": "Пары host:port через запятую. Сети нет, если ни один не ответил два раза подряд."
 }

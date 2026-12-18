@@ -592,3 +592,45 @@ test('native navigation checks each redirect in both views and a same-origin pop
     fs.rmSync(userData, { recursive: true, force: true })
   }
 })
+
+test('Dashboard opens below the offline band instead of staying on Loading Dashboard', async ({ win, shell }) => {
+  const { page, app } = win
+  await expect(dashboardButton(page)).toBeVisible()
+  await ready(page)
+  await fullSize(app, page)
+  const routePattern = '**/api/terminal/sessions'
+  await page.route(routePattern, async (route) => {
+    const resp = await route.fetch()
+    const body = await resp.json()
+    body.network = { down_since: new Date(Date.now() - 120_000).toISOString() }
+    if (Array.isArray(body.sessions)) {
+      body.sessions = body.sessions.map((s: Record<string, unknown>) =>
+        s.id === shell.id ? { ...s, stall: { code: 'offline', since: body.network.down_since, screen: '', agent_id: '' } } : s,
+      )
+    }
+    await route.fulfill({ response: resp, json: body })
+  })
+  try {
+    const band = page.locator('[data-stall-band]')
+    await expect(band).toBeVisible({ timeout: 15_000 })
+    const bandBox = await band.boundingBox()
+    expect(bandBox).not.toBeNull()
+    const bandBottom = bandBox!.y + bandBox!.height
+    expect(bandBottom).toBeGreaterThan(34)
+
+    await switchSide(app, page, 'Dashboard')
+    const dashBounds = await app.evaluate(({ BrowserWindow }) => {
+      const win0 = BrowserWindow.getAllWindows()[0]
+      const child = win0?.contentView.children.find((v) => 'webContents' in v && v.webContents !== win0.webContents)
+      return child ? { visible: child.getVisible(), y: child.getBounds().y, height: child.getBounds().height } : null
+    })
+    expect(dashBounds).not.toBeNull()
+    expect(dashBounds!.visible).toBe(true)
+    expect(dashBounds!.y).toBeGreaterThanOrEqual(Math.floor(bandBottom))
+    expect(dashBounds!.height).toBeGreaterThan(100)
+
+    await switchSide(app, page, 'Terminal')
+  } finally {
+    await page.unroute(routePattern)
+  }
+})

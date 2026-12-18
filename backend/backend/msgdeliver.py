@@ -59,7 +59,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, TypeGuard
 
 from . import ultralog
-from . import app_settings, chatstore, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, termlib
+from . import app_settings, chatstore, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, stall, termlib
 from .file_safety import FileSafetyError, acquire_flock
 from .hookshared import agent_tool_of, epoch_of, process_started
 
@@ -2145,6 +2145,34 @@ def _note_round(data_root: Path, agent: str, sent: bool, reason: str, now: float
     _backoff[key] = _Backoff(reason, fails, now + pause, held_since)
 
 
+def delivery_wait_reason(
+    data_root: Path,
+    agent: str,
+    why: str,
+    *,
+    stalls: dict[str, dict[str, Any]] | None = None,
+) -> str:
+    """Wait reason shown to senders and /messages for one failed delivery attempt.
+
+    Transport's own specific prompt codes (``startup``, ``permission``, ``action``)
+    are kept as-is (they distinguish permission vs agy action); otherwise, when
+    the recipient's tab stands still (``stall.refresh`` — the single source
+    shared with the tab list and SP checkup), report ``stall_<code>``.
+    Backoff always uses ``waiting_reason(agent, why)`` directly, never this."""
+    code = waiting_reason(agent, why)
+    if code in ("startup", "permission", "action"):
+        return code
+    if stalls is None:
+        try:
+            stalls = stall.refresh(data_root)
+        except Exception:  # noqa: BLE001 — never fail delivery reporting if listing fails
+            stalls = {}
+    got = stalls.get(agent)
+    if got and got.get("code"):
+        return "stall_" + str(got["code"])
+    return code
+
+
 @ultralog.measured("loop", "retry_messages")
 def retry_waiting(data_root: Path) -> int:
     """Import hook observations before attempting pending terminal deliveries."""
@@ -2160,6 +2188,7 @@ def retry_waiting(data_root: Path) -> int:
     reasons: dict[str, str] = {}
     now = time.monotonic()
     rounds: dict[str, tuple[bool, str]] = {}
+    stalls: dict[str, dict[str, Any]] | None = None
     for r in rows:
         agent = r["to_agent"]
         if _held_back(data_root, agent, now):
@@ -2171,10 +2200,19 @@ def retry_waiting(data_root: Path) -> int:
             ok, why = False, ""
         typed += ok
         code = "" if ok else waiting_reason(agent, why)
-        if not ok and r["wait_reason"] != code:
-            reasons[r["id"]] = code
+        if not ok:
+            if stalls is None and code not in ("startup", "permission", "action"):
+                try:
+                    stalls = stall.refresh(data_root)
+                except Exception:  # noqa: BLE001
+                    stalls = {}
+            told = delivery_wait_reason(data_root, agent, why, stalls=stalls)
+        else:
+            told = code
+        if not ok and r["wait_reason"] != told:
+            reasons[r["id"]] = told
         # One count per recipient and round: a success wins, else the
-        # first failure's reason.
+        # first failure's reason. Backoff always uses transport's own code.
         if ok or agent not in rounds:
             rounds[agent] = (bool(ok), code)
     for agent, (sent, code) in rounds.items():

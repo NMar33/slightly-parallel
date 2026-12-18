@@ -1688,6 +1688,7 @@ async def _running_app(
     termlib.apply_scheme_at_start(data_root, start_settings)
     background_stop = asyncio.Event()
     git_warm_stop = threading.Event()
+    network_stop = threading.Event()
     git_warm_done = threading.Event()
     resurface_task = None
     usage_units_task = None
@@ -1753,6 +1754,18 @@ async def _running_app(
             # now, beside its hooks: Claude Code's plan limits need it.
             from .routers.setup import ensure_statuslines
             threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), daemon=True).start()
+            # The server's own network check (netcheck.py): a tab says «no
+            # network» by this measure. The served app only — never a test
+            # or a sandbox — and off by its setting. Reads the active root
+            # from the server on every check (never a fixed startup path).
+            from . import netcheck
+
+            def _netcheck_root() -> Path | None:
+                with app.state.data_root_swap_lock:
+                    return None if network_stop.is_set() else app.state.store.data_root
+
+            threading.Thread(target=netcheck.loop, args=(_netcheck_root, network_stop),
+                             name="sp-netcheck", daemon=True).start()
             # Codex's plan limits, read on a schedule through codex
             # app-server (no chat, no tokens): the Usage page's Codex row.
             from . import toolwaits
@@ -1781,6 +1794,9 @@ async def _running_app(
             logbook.configure_retention(None, reason="server stopped")
         background_stop.set()
         git_warm_stop.set()
+        network_stop.set()
+        from . import netcheck
+        netcheck.reset()
         if watch:
             await asyncio.to_thread(git_warm_done.wait)
         await asyncio.to_thread(app.state.tab_rhythm.stop)
@@ -1921,6 +1937,8 @@ def _configure_root_switch(
         ever read the store/settings through ``app.state``, so the swap is
         visible immediately.
         """
+        from . import netcheck
+        netcheck.reset()
         previous_root = app.state.store.data_root
         logbook.configure_retention(None, reason="switching data folder")
         held = None
@@ -1965,6 +1983,7 @@ def _configure_root_switch(
         app.state.settings = dataclasses.replace(
             app.state.settings, data_root=new_root
         )
+        netcheck.reset()
         if app.state.retention_active:
             logbook.configure_retention(app_settings.server_log_limit_source(new_root))
         app.state.watchers = (

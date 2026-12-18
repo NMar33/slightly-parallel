@@ -1650,4 +1650,138 @@ describe('Antigravity error and survey banners (tk_653de388)', () => {
     expect(await screen.findByLabelText(/The agent is waiting for action in agy\./)).toBeTruthy()
     expect(posts.filter(([path]) => path.endsWith('/type'))).toEqual([])
   })
+
+  it('keeps CircleAlert and StallWord for sign-in/question stalls without repeating startup/permission phrases in the tooltip', async () => {
+    const at = Math.floor(new Date(2026, 11, 10, 14, 34, 0).getTime() / 1000)
+    const cmd = 'pytest -q'
+    const signinTab = row({
+      label: 'codex-login', agent_id: 'codex-11111111', state: 'working', program: 'codex',
+      startup_question: 'login',
+      stall: { code: 'signin', since: '2026-12-17T10:55:00', screen: 'Welcome to Codex', agent_id: 'codex-11111111' },
+    })
+    const questionTab = row({
+      label: 'ag-perm', agent_id: 'ag-22222222', state: 'waiting', program: 'agy',
+      agent_permission: { text: cmd, at },
+      stall: { code: 'question', since: '2026-12-17T10:55:00', screen: 'Allow command?', agent_id: 'ag-22222222' },
+    })
+    const asleepTab = row({
+      label: 'cc-sleep', agent_id: 'cc-33333333', state: 'waiting', program: 'claude',
+      stall: { code: 'asleep', since: '2026-12-17T10:55:00', screen: '', agent_id: 'cc-33333333', why: 'message_waits' },
+    })
+    world = { sessions: [signinTab, questionTab, asleepTab] }
+    page()
+    const loginBtn = await screen.findByRole('tab', { name: /codex-login/ })
+    expect(loginBtn.querySelector('svg.lucide-circle-alert')).toBeTruthy()
+    expect(loginBtn.querySelector('[data-stall="signin"]')).toHaveTextContent('sign-in')
+    expect(loginBtn.getAttribute('title')).toContain('Its program shows its sign-in screen.')
+    expect(loginBtn.getAttribute('title')).not.toContain('Waiting for sign-in')
+
+    const permBtn = screen.getByRole('tab', { name: /ag-perm/ })
+    expect(permBtn.querySelector('svg.lucide-circle-alert')).toBeTruthy()
+    expect(permBtn.querySelector('[data-stall="question"]')).toHaveTextContent('question')
+    expect(permBtn.getAttribute('title')).toContain('Its program asks a question of its own.')
+    expect(permBtn.getAttribute('title')).toContain(cmd)
+    expect(permBtn.getAttribute('title')).not.toContain('waiting for permission, since')
+
+    const sleepBtn = screen.getByRole('tab', { name: /cc-sleep/ })
+    expect(sleepBtn.querySelector('svg.lucide-circle-alert')).toBeNull()
+    expect(sleepBtn.querySelector('[data-stall="asleep"]')).toHaveTextContent('asleep')
+  })
+
+  it('keeps offline and asleep agents out of the window waiting badge and renders OfflineBand in-flow below the title row', async () => {
+    const offlineTab = row({
+      label: 'syn-offline', agent_id: 'cc-44444444', state: 'waiting', program: 'claude',
+      stall: { code: 'offline', since: '2026-12-17T10:55:00', screen: '', agent_id: 'cc-44444444' },
+    })
+    const asleepTab = row({
+      label: 'syn-asleep', agent_id: 'cc-55555555', state: 'waiting', program: 'claude',
+      stall: { code: 'asleep', since: '2026-12-17T10:55:00', screen: '', agent_id: 'cc-55555555', why: 'message_waits' },
+    })
+    world = {
+      sessions: [offlineTab, asleepTab],
+      readSessions: () => answer({
+        sessions: [offlineTab, asleepTab],
+        counts: { waiting: 2 },
+        network: { down_since: '2026-12-17T10:55:00' },
+      }),
+    }
+    page()
+    await screen.findByRole('tab', { name: /syn-offline/ })
+    const wsBtn = screen.getByRole('button', { name: 'Workspaces' })
+    expect(wsBtn.textContent).not.toContain('●')
+    const band = document.querySelector('[data-stall-band]') as HTMLElement
+    const titleRow = document.querySelector('[data-window-title]') as HTMLElement
+    expect(band).toBeTruthy()
+    expect(titleRow).toBeTruthy()
+    // Band is an in-flow sibling right after the title row inside the window frame (never an overlay over it).
+    expect(titleRow.nextElementSibling).toBe(band)
+    expect(band.className).not.toContain('absolute')
+    expect(document.querySelector('[data-stall="offline"]')).toBeNull()
+  })
+
+  it('never says "your turn" or "Waits for your answer" in offline/asleep tab tooltips and keeps command text matching key names', async () => {
+    const twentySixMinAgo = Math.floor(Date.now() / 1000) - 26 * 60
+    const offlineTab = row({
+      label: 'syn-offline-26m', agent_id: 'cc-44444444', state: 'waiting', program: 'claude',
+      last_output: twentySixMinAgo,
+      stall: { code: 'offline', since: '2026-12-17T10:55:00', screen: '', agent_id: 'cc-44444444' },
+    })
+    const asleepTab = row({
+      label: 'syn-asleep-26m', agent_id: 'cc-55555555', state: 'waiting', program: 'claude',
+      last_output: twentySixMinAgo,
+      stall: { code: 'asleep', since: '2026-12-17T10:55:00', screen: '', agent_id: 'cc-55555555', why: 'message_waits' },
+    })
+    const permUpdateTab = row({
+      label: 'syn-perm-cmd', agent_id: 'cc-66666666', state: 'waiting', program: 'agy',
+      agent_permission: { text: 'update', at: twentySixMinAgo, kind: 'permission' },
+      stall: { code: 'question', question: 'permission', since: '2026-12-17T10:55:00', screen: 'update', agent_id: 'cc-66666666' },
+    })
+    world = {
+      sessions: [offlineTab, asleepTab, permUpdateTab],
+      readSessions: () => answer({
+        sessions: [offlineTab, asleepTab, permUpdateTab],
+        counts: { waiting: 3 },
+        network: { down_since: '2026-12-17T10:55:00' },
+      }),
+    }
+    page()
+    await screen.findByRole('tab', { name: /syn-offline-26m/ })
+
+    for (const name of [/syn-offline-26m/, /syn-asleep-26m/]) {
+      const tab = screen.getByRole('tab', { name })
+      const tip = tab.getAttribute('title') ?? ''
+      expect(tip).not.toContain('your turn')
+      expect(tip).not.toContain('Waits for your answer')
+    }
+    const permTab = screen.getByRole('tab', { name: /syn-perm-cmd/ })
+    expect(permTab.getAttribute('title')).toContain('The agent is waiting for operator permission.')
+    expect(permTab.getAttribute('title')).toContain(' update ')
+  })
+
+  it('represents waiting/offline and waiting/asleep terminals in right-sidebar Stats without dropping them or saying your turn', async () => {
+    const offlineTab = row({
+      label: 'syn-stats-off', agent_id: 'cc-77777777', state: 'waiting', program: 'claude',
+      stall: { code: 'offline', since: '2026-12-17T10:55:00', screen: '', agent_id: 'cc-77777777' },
+    })
+    const asleepTab = row({
+      label: 'syn-stats-asleep', agent_id: 'cc-88888888', state: 'waiting', program: 'claude',
+      stall: { code: 'asleep', since: '2026-12-17T10:55:00', screen: '', agent_id: 'cc-88888888', why: 'message_waits' },
+    })
+    world = {
+      sessions: [offlineTab, asleepTab],
+      readSessions: () => answer({
+        sessions: [offlineTab, asleepTab],
+        counts: { waiting: 2 },
+        network: { down_since: '2026-12-17T10:55:00' },
+      }),
+    }
+    page()
+    await screen.findByRole('tab', { name: /syn-stats-off/ })
+    fireEvent.click(screen.getByRole('button', { name: /right sidebar|show right/i }))
+    fireEvent.click(screen.getByRole('tab', { name: 'Stats' }))
+    const list = await screen.findByRole('list', { name: 'Terminals by state' })
+    expect(list.textContent).toContain('1 no network')
+    expect(list.textContent).toContain('1 asleep')
+    expect(list.textContent).not.toContain('your turn')
+  })
 })
