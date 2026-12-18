@@ -36,7 +36,6 @@ interface LogsAnswer {
     rebuilds: { n: number; p50_ms: number; max_ms: number; last_ms: number }
     errors_n: number; warnings_n: number; slow_request_ms: number
     ultra_log?: { enabled: boolean; bytes: number; first_ts: number; last_ts: number; error: string }
-    log_root?: string; log_root_source?: string
   }
   records: LogRecord[]
 }
@@ -237,25 +236,6 @@ export function ServerSection() {
               />
               <span className="ml-auto text-11 font-mono text-tertiary">{t('{n} lines, newest first', { n: rows.length })}{s.log_file ? ` · ${t('file {path}', { path: s.log_file })}` : ''}</span>
             </div>
-            {s.log_root && (
-              <p
-                className="m-0 text-12 text-secondary break-words"
-                data-place="server-log"
-                data-source={s.log_root_source === 'SP_LOG_DIR' ? 'variable' : s.log_root_source === 'program' ? 'program' : 'unknown'}
-              >
-                {t('The server log and its archives are kept in {folder}', { folder: s.log_root })}
-                {(s.log_root_source === 'SP_LOG_DIR' || s.log_root_source === 'program') && (
-                  <>
-                    {' '}
-                    <span className="text-tertiary">
-                      ({s.log_root_source === 'SP_LOG_DIR'
-                        ? t('set by the variable {name}', { name: 'SP_LOG_DIR' })
-                        : t('program folder: written from the first second of start, before the data folder is known')})
-                    </span>
-                  </>
-                )}
-              </p>
-            )}
             <ol className="rounded-card border border-border-subtle bg-surface max-h-[60vh] overflow-y-auto font-mono text-11 leading-relaxed" aria-label={t('Log lines')}>
               {rows.map((r, i) => (
                 <li key={`${r.ts}-${i}`} className={`px-10 py-2 border-b border-border-subtle last:border-b-0 flex gap-8 ${

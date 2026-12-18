@@ -19,12 +19,10 @@ person who wrote the server would.
 
 from __future__ import annotations
 
-import errno
 import gzip
 import logging
 import os
 import re
-import stat
 import sys
 import threading
 import time
@@ -173,7 +171,6 @@ def protect_uvicorn_logs() -> None:
 
 RING = RingHandler()
 LOG_FILE: Path | None = None
-LOG_ROOT_SOURCE: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -868,42 +865,6 @@ log_files = server_log_files
 _FILE_HANDLER: ArchivingFileHandler | None = None
 
 
-def active_log_file() -> Path | None:
-    """The actual path the live file handler writes to (never reconstructed by hand)."""
-    if _FILE_HANDLER is not None:
-        return _FILE_HANDLER.path
-    return LOG_FILE
-
-
-def _safe_abs_dir(p: Path) -> Path:
-    """Return the absolute path of directory ``p``, resolving symlinks when
-    possible and falling back to ``os.path.abspath`` on symlink loops or OSError."""
-    try:
-        return p.resolve()
-    except (OSError, RuntimeError):
-        return Path(os.path.abspath(p))
-
-
-def active_log_place() -> tuple[Path | None, str]:
-    """(folder, source) where the live sp.log and its archives actually live.
-
-    Resolves ``live.parent`` (never dereferencing ``sp.log`` itself, because
-    rotation and archive listing happen in ``live.parent``) and falls back to
-    ``os.path.abspath`` on symlink loops or OSError so reading never raises 500.
-    ``source`` is ``"SP_LOG_DIR"`` when set by the environment variable at
-    install time, ``"program"`` for the default program folder (written from
-    the first second of start, before the data folder is known), or ``""``
-    when file logging is off.
-    """
-    live = active_log_file()
-    if live is None:
-        return None, ""
-    folder = _safe_abs_dir(live.parent)
-    if LOG_ROOT_SOURCE:
-        return folder, LOG_ROOT_SOURCE
-    return folder, "SP_LOG_DIR" if os.environ.get("SP_LOG_DIR") else "program"
-
-
 def lines_dropped() -> int:
     """Lines this process could not write to the log file (they went to stderr)."""
     return _FILE_HANDLER.dropped if _FILE_HANDLER is not None else 0
@@ -1099,37 +1060,10 @@ def log_dir() -> Path:
     return old if old.is_dir() and not (root / ".sp").exists() else root / ".sp"
 
 
-def _validate_traversal(path: Path) -> None:
-    """Ensure every component crossed by '..' resolves to an existing directory.
-
-    POSIX kernels enforce this in mkdir()/stat(); Win32 lexically collapses
-    'loop\\..\\other' before hitting NTFS, so checking each component preceding
-    '..' gives identical behaviour on Linux, macOS and Windows.
-    """
-    if ".." not in path.parts:
-        return
-    if path.anchor:
-        cur = Path(path.anchor)
-        parts = path.parts[1:]
-    else:
-        cur = Path(os.getcwd())
-        parts = path.parts
-    for part in parts:
-        if part == ".":
-            continue
-        if part == "..":
-            st = os.stat(cur)
-            if not stat.S_ISDIR(st.st_mode):
-                raise NotADirectoryError(errno.ENOTDIR, os.strerror(errno.ENOTDIR), str(cur))
-            cur = cur.resolve(strict=True).parent
-        else:
-            cur = cur / part
-
-
 def install(*, file: bool = True) -> None:
     """Wire the root logger once: the ring, the archiving file, warnings to
     stdout. On repeat, also protect any handlers Uvicorn has set up since."""
-    global LOG_FILE, LOG_ROOT_SOURCE, _FILE_HANDLER
+    global LOG_FILE, _FILE_HANDLER
     protect_uvicorn_logs()
     root = logging.getLogger()
     if any(getattr(h, "_sp_logbook", False) for h in root.handlers):
@@ -1146,14 +1080,8 @@ def install(*, file: bool = True) -> None:
 
     if file:
         try:
-            source = "SP_LOG_DIR" if os.environ.get("SP_LOG_DIR") else "program"
             d = log_dir()
-            _validate_traversal(d)
             d.mkdir(parents=True, exist_ok=True)
-            # Resolve strictly ONLY after traversal validation and mkdir accepted
-            # the raw path, so relative paths become absolute without lexically
-            # collapsing unresolvable components like loop/../other on any OS.
-            d = d.resolve(strict=True)
             LOG_FILE = d / "sp.log"
             fh = ArchivingFileHandler(LOG_FILE)
             fh.setFormatter(JsonFormatter())
@@ -1162,11 +1090,8 @@ def install(*, file: bool = True) -> None:
             root.addHandler(fh)
             fh.start_keeper()
             _FILE_HANDLER = fh
-            LOG_ROOT_SOURCE = source
-        except (OSError, RuntimeError) as exc:
-            _FILE_HANDLER = None
+        except OSError as exc:
             LOG_FILE = None
-            LOG_ROOT_SOURCE = ""
             root.warning("log file not writable (%s) — logging to memory and stdout", exc)
     root.setLevel(logging.INFO)
     # uvicorn writes its own access line per request; the server's "req"
@@ -1262,22 +1187,12 @@ def line(r: dict[str, Any]) -> str:
 def text(summary: dict[str, Any], tail: list[dict[str, Any]]) -> str:
     """The health page as plain text — what the operator copies for an AI."""
     s = summary
-    ultra_lines: list[str] = []
-    if ultra := s.get("ultra_log"):
-        from .ultralog import describe
-        ultra_lines.append(describe(ultra))
-    folder_lines: list[str] = []
-    if s.get("log_root"):
-        src = s.get("log_root_source")
-        folder_lines.append(f"log folder: {s['log_root']}" + (f" ({src})" if src else ""))
     out = [
         "# Slightly Parallel health",
         f"generated: {_when(time.time())}",
         f"server started: {_when(s['started_at'])}  (up {int(s['uptime_s'] // 60)} min)",
         f"data root: {s['data_root']}",
         f"log file: {s.get('log_file') or 'none'} ({s.get('log_file_bytes', 0)} bytes)",
-        *folder_lines,
-        *ultra_lines,
         f"views: age {s['view_age_ms']} ms, load errors {len(s['load_errors'])}",
         f"memory: rss {s.get('rss_mb', 0)} MB, peak {s.get('peak_mb', 0)} MB, threads {s.get('threads', 0)}, open files {s.get('open_files', 0)}",
         "",
@@ -1291,6 +1206,9 @@ def text(summary: dict[str, Any], tail: list[dict[str, Any]]) -> str:
         "",
         f"{'n':>6} {'p50 ms':>7} {'max ms':>7} {'errors':>6}  path",
     ]
+    if ultra := s.get("ultra_log"):
+        from .ultralog import describe
+        out.insert(5, describe(ultra))
     for p in s["requests"]["by_path"]:
         out.append(f"{p['n']:>6} {p['p50_ms']:>7} {p['max_ms']:>7} {p['errors']:>6}  {p['path']}")
     if s["load_errors"]:

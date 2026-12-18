@@ -940,7 +940,7 @@ def test_the_state_endpoint_describes_the_ladder_and_the_source(client):
     assert [r["days"] for r in body["rungs"]] == [1, 3, 7, 14, 30, 90]
     assert body["keep"]["manual"] == 10
     assert body["excluded"] == ["*.lock", "operator.token", "tour_shots/", "monitor/", "terminal/", "diagnostics/",
-                                ".catalogue/", "program-keys/", ".publish-registry/"]
+                                ".catalogue/", "program-keys/", "git-backup/", ".publish-registry/"]
     assert body["backup_root"].endswith("-backups")
 
 
@@ -1443,3 +1443,40 @@ def test_package_staging_stays_out_of_backup_after_a_project_moves_to_trash(tmp_
         names = set(archive.getnames())
         assert names.isdisjoint(private)
         assert names.issuperset(published)
+
+
+def test_append_receipts_and_csv_stages_stay_out_of_archives_watcher_and_sync_while_torn_is_archived(
+    tmp_path,
+):
+    from backend import file_safety, storage_sync, watcher
+
+    root = tmp_path / "data"
+    root.mkdir()
+    ledger = root / "tasks.csv"
+    ledger.write_text("id,title\nrow_1,First\n", encoding="utf-8")
+    torn = root / "tasks.csv.torn"
+    torn.write_text("row_0,cut\n", encoding="utf-8")
+
+    receipt = file_safety.write_append_receipt(ledger, ledger.stat().st_size, b"row_2,Second\n", store_payload=True)
+    receipt_stage = root / "..tasks.csv.append.tmp.stage1.tmp"
+    receipt_stage.write_text("{}", encoding="utf-8")
+    csv_tmp = root / "tasks.csv.tmp"
+    csv_tmp.write_text("id,title\n", encoding="utf-8")
+    atomic_tmp = root / ".tasks.csv.stage2.tmp"
+    atomic_tmp.write_text("id,title\n", encoding="utf-8")
+
+    # Public EXCLUDE_GLOBS stays unchanged; transient append/CSV stages are excluded internally,
+    # while .torn IS kept in the backup archive.
+    assert backup.EXCLUDE_GLOBS == ("*.lock", "operator.token")
+    result = backup.create(root, tmp_path / "backups")
+    with tarfile.open(result.path) as archive:
+        names = set(archive.getnames())
+    assert "sp-data/tasks.csv" in names
+    assert "sp-data/tasks.csv.torn" in names
+    for transient in (receipt, receipt_stage, csv_tmp, atomic_tmp):
+        assert f"sp-data/{transient.name}" not in names
+        assert not watcher.DebouncedHandler._relevant(str(transient), root)
+
+    # Storage sync scan does not treat .append.tmp or .torn as managed sync conflicts.
+    conflicts = storage_sync.StorageSync(root).report()["conflicts"]
+    assert conflicts == []

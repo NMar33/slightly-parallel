@@ -268,6 +268,58 @@ def backup(store: ViewStore, now: float) -> dict[str, Any]:
     return finding("backup", "data", OK, "Backups run", text)
 
 
+def mirror(store: ViewStore, now: float) -> list[dict[str, Any]]:
+    """Git backup (gitmirror.py): one line for each project that is on, by the setting or by its own answer."""
+    from . import app_settings, gitmirror
+    values = app_settings.load(store.data_root)
+    general = bool(values.get("mirror.enabled", False))
+    folders = _folders(store)
+    if not general and not gitmirror.any_on(store.data_root, general, [code for code, _ in folders]):
+        return []
+    every = int(values.get("mirror.every_minutes", 15))
+    state = gitmirror.overview(store.data_root, folders, general=general,
+                               chosen=str(values.get("mirror.folder") or ""), now=now)
+    found = [finding("mirror:folder_missing", "data", CONCERN, f"A project folder is missing: {m['project']}",
+                     m["folder"], "connect the project's folder again, or remove the row in Setup")
+             for m in state["missing_folders"] if m["on"]]
+    if state["root_error"]:     # the folder of the copies itself is no place: said once, of the folder
+        found.append(finding("mirror:place", "data", CONCERN, "The git backup has no place",
+                             f"{state['root']} ({state['root_source']}): {state['root_error']}",
+                             "Settings, Git backup folder: choose a folder that can hold the copies"))
+    for row in state["mirrors"]:
+        if state["root_error"] and row["refused"] == state["root_error"]:
+            continue
+        if not row["copied"]:      # off for every project of it: nothing is promised
+            continue
+        # One line for a mirror, named by the projects that ask for it.
+        names = ", ".join(m["project"] for m in row["members"] if m["on"])
+        where = f"{row['mirror']} · {row['bytes'] / 1024**2:.0f} MB"
+        if row["refused"]:      # no place for this copy: nothing was or will be made until the folder changes
+            found.append(finding("mirror:place", "data", CONCERN, f"The git backup has no place: {names}",
+                                 row["refused"], "Settings, Git backup folder: choose a folder outside the repository"))
+            continue
+        # One source for "is it current": what `fresh` goes by (gitmirror.standing), not a reading of our own.
+        if row["why"] in (gitmirror.NO_MIRROR, gitmirror.NO_GOOD_TURN):
+            found.append(finding("mirror:none", "data", NOTE, f"No git backup yet: {names}",
+                                 f"{where}; every {every} min" + (f"; last error: {row['error']}" if row["error"] else ""),
+                                 "the first copy comes a minute after the server starts"))
+            continue
+        ago = "no good copy yet" if row["behind_seconds"] is None else f"the last good copy {row['behind_seconds'] // 60} min ago"
+        text = (f"{names}: {row['branches']} branches, {ago}, "
+                f"{len(row['kept'])} kept version{'s' * (len(row['kept']) != 1)}; {where}")
+        if row["current"]:
+            found.append(finding("mirror", "data", OK, "Git backup runs", text))
+        elif row["why"] == gitmirror.RUNNING:
+            found.append(finding("mirror", "data", NOTE, f"A git backup turn is running: {names}", text,
+                                 "look again in a minute"))
+        else:
+            found.append(finding("mirror:behind", "data", CONCERN, f"The git backup is behind: {names}",
+                                 f"{text}; {row['why']}"
+                                 + (f"; last error: {row['error']}" if row["error"] and row["error"] not in row["why"] else ""),
+                                 "the server log names the failed turn; GET /api/mirror shows every mirror"))
+    return found
+
+
 def server(now: float) -> list[dict[str, Any]]:
     """The server's memory and its recent errors and slow requests."""
     from . import logbook, ultralog
@@ -379,6 +431,7 @@ def run(store: ViewStore, *, cwd: str = "", agent_id: str = "", identity: str = 
     safe(lambda: data(store))
     safe(lambda: disk(store))
     safe(lambda: backup(store, now))
+    safe(lambda: mirror(store, now))
     safe(lambda: server(now))
     safe(lambda: codex_tabs(store))
     safe(lambda: tab_marks(store, now))
