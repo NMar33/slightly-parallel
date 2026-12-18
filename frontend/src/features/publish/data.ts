@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 
 import { getJson, postJson } from '../../lib/getJson'
+import { useKeyedMutation } from '../../lib/useKeyedMutation'
 import { OPERATOR_ACTOR } from '../project/types'
 
 /**
@@ -145,7 +146,8 @@ export function usePublishWrites(project: string) {
       },
       onSuccess: refresh,
     }),
-    updateItem: useMutation({
+    updateItem: useKeyedMutation({
+      keyOf: (input: { id: string }) => input.id,
       mutationFn: (input: { id: string; text?: string; before?: string }) => {
         const { id, ...rest } = input
         return postJson<{ item: DocItem }>(`${API}/items/${enc(id)}/update`, { ...op, ...rest })

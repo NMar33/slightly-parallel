@@ -335,3 +335,64 @@ def test_keyed_form_replays_after_a_path_moves(root, repo):
     assert replay["existing"] is True
     assert replay["posted"] == 0 and replay["skipped"] == first["posted"]
     assert replay["check_id"] == first["check_id"] and replay["ids"] == first["ids"]
+
+
+def test_architecture_form_writes_multi_row_batch_in_one_atomic_sync(
+    client: TestClient, root: Path, monkeypatch
+) -> None:
+    import os
+
+    from backend import csvio, file_safety
+
+    scan_id = _scan(client)["metadata"]["id"]
+    changes = [
+        {
+            "op": "add",
+            "type": "feature",
+            "name": f"batched-feature-{idx:02d}",
+            "path": ["app/main.py"],
+            "surface": "api",
+            "note": f"entry {idx}",
+        }
+        for idx in range(20)
+    ]
+
+    fsync_sizes: list[int] = []
+    real_fsync = os.fsync
+
+    def count_arch_fsync(fd: int) -> None:
+        fsync_sizes.append(os.fstat(fd).st_size)
+        real_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(file_safety, "DURABLE", True)
+        patch.setattr(os, "fsync", count_arch_fsync)
+        out = _form(client, trigger_id=scan_id, changes=changes)
+        assert out["posted"] == 21 and out["skipped"] == 0
+        csv_path = root / "architecture.csv"
+        assert fsync_sizes == [csv_path.stat().st_size]
+
+        fsync_sizes.clear()
+        replay = _form(client, status=200, trigger_id=scan_id, changes=changes)
+        assert replay["existing"] is True and replay["posted"] == 0 and replay["skipped"] == 21
+        assert fsync_sizes == []
+
+    # A partial crash tail left with an append receipt on architecture.csv is settled before the next form.
+    confirmed = csv_path.read_bytes()
+    torn_payload = b"ar_partial,2608-28,10:09,alpha,author,partial-entry,add,feature\n"
+    file_safety.write_append_receipt(csv_path, len(confirmed), torn_payload, store_payload=True)
+    csv_path.write_bytes(confirmed + torn_payload[:18])
+
+    scan2 = _scan(client, created_time="10:10", l1="second scan")["metadata"]["id"]
+    out2 = _form(
+        client,
+        trigger_id=scan2,
+        created_time="10:11",
+        changes=[{
+            "op": "add", "type": "feature", "name": "after-crash-recovery",
+            "path": ["app/main.py"], "surface": "api",
+        }],
+    )
+    assert out2["posted"] == 2
+    assert csvio.torn_path(csv_path).read_bytes() == torn_payload[:18] + b"\n"
+    assert len(csvio.read_rows(csv_path, strict=True)) == 23

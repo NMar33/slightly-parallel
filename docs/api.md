@@ -2694,7 +2694,9 @@ was typed, pasted or printed. Kept under `<data root>/terminal/log/`.
   writes, sends), `files`, `days` kept.
 - `GET /api/terminal/log/report` — one JSON file for a bug report: versions,
   system, the terminal settings, today's and yesterday's rows, the last hour
-  of the full log.
+  of the full log. When crash recovery refuses to truncate an oversized or
+  unverified log tail (leaving committed rows intact), `POST /api/terminal/log`,
+  `summary` and `report` include an optional `error` string.
 
 ---
 

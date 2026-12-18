@@ -48,4 +48,28 @@ describe('useCopy', () => {
     expect(vi.getTimerCount()).toBe(0)
     expect(onCopied).not.toHaveBeenCalled()
   })
+
+  it('resolves a queued clipboard write only after the earlier write settles and returns false on rejection', async () => {
+    let finishFirst!: () => void
+    let rejectSecond!: (err: Error) => void
+    writeText
+      .mockImplementationOnce(() => new Promise<void>((resolve) => { finishFirst = resolve }))
+      .mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectSecond = reject }))
+
+    const results: Array<[string, boolean]> = []
+    const p1 = writeClipboard('A').then((ok) => { results.push(['A', ok]) })
+    const p2 = writeClipboard('B').then((ok) => { results.push(['B', ok]) })
+
+    expect(writeText).toHaveBeenCalledTimes(1)
+    expect(results).toEqual([])
+
+    finishFirst()
+    await p1
+    expect(writeText).toHaveBeenCalledTimes(2)
+    expect(results).toEqual([['A', true]])
+
+    rejectSecond(new Error('denied'))
+    await p2
+    expect(results).toEqual([['A', true], ['B', false]])
+  })
 })

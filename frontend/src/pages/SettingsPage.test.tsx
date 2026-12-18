@@ -1321,3 +1321,461 @@ it('validates Reset to default against cross-field bounds without sending POST',
   expect(within(redRow).getByRole('alert').textContent).toContain('Must be above 94.')
   expect(calls.filter((c) => c.url.endsWith('/api/settings') && c.method === 'POST')).toHaveLength(0)
 })
+
+it('re-checks live value on ConfirmDialog Apply when an in-flight write fails with 422 while dialog is open', async () => {
+  const resolvers: Array<(res: Response) => void> = []
+  const received: Array<Record<string, unknown>> = []
+
+  stubSettingsFetch(async (values) => {
+    received.push(values)
+    return await new Promise<Response>((resolve) => {
+      resolvers.push(resolve)
+    })
+  })
+
+  renderSettings({
+    environment: [],
+    file: '',
+    groups: [
+      {
+        name: 'Backups',
+        settings: [numberSetting('backup.horizon_days', 'Backup retention', 10, { unit: 'days' })],
+      },
+    ],
+  })
+
+  const retention = screen.getByLabelText('Backup retention') as HTMLInputElement
+  // 10 -> 30 (safe, in flight), then enter 20 -> opens ConfirmDialog for 30 -> 20.
+  fireEvent.change(retention, { target: { value: '30' } })
+  fireEvent.keyDown(retention, { key: 'Enter' })
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+
+  fireEvent.change(retention, { target: { value: '20' } })
+  fireEvent.keyDown(retention, { key: 'Enter' })
+  expect(screen.getByRole('dialog').textContent).toContain('30 → 20')
+
+  // While dialog is open, POST 30 fails with 422 -> live value reverts to 10.
+  resolvers.shift()!(
+    new Response(JSON.stringify({ detail: 'Rejected 30' }), {
+      status: 422,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+  await waitFor(() => expect(screen.getByRole('alert').textContent).toContain('Rejected 30'))
+
+  // Clicking Apply must re-check live value (10 -> 20 is safe), save 20 with from=10,
+  // and subsequent Undo must target 10 (never rejected 30).
+  fireEvent.click(screen.getByRole('button', { name: 'Apply change' }))
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+  expect(received[received.length - 1]).toEqual({ 'backup.horizon_days': 20 })
+  resolvers.shift()!(
+    new Response(JSON.stringify({ values: { 'backup.horizon_days': 20 } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+
+  await waitFor(() => {
+    expect((screen.getByRole('button', { name: 'Undo (1)' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Undo (1)' }))
+  expect(screen.getByRole('dialog').textContent).toContain('20 → 10')
+  fireEvent.click(screen.getByRole('button', { name: 'Apply change' }))
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+  expect(received[received.length - 1]).toEqual({ 'backup.horizon_days': 10 })
+  resolvers.shift()!(
+    new Response(JSON.stringify({ values: { 'backup.horizon_days': 10 } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+})
+
+it('asks new confirmation instead of sending queued edit when re-anchoring after 422 makes it dangerous', async () => {
+  const resolvers: Array<(res: Response) => void> = []
+  const received: Array<Record<string, unknown>> = []
+
+  stubSettingsFetch(async (values) => {
+    received.push(values)
+    return await new Promise<Response>((resolve) => {
+      resolvers.push(resolve)
+    })
+  })
+
+  renderSettings({
+    environment: [],
+    file: '',
+    groups: [
+      {
+        name: 'Backups',
+        settings: [numberSetting('backup.horizon_days', 'Backup retention', 30, { unit: 'days' })],
+      },
+    ],
+  })
+
+  const retention = screen.getByLabelText('Backup retention') as HTMLInputElement
+  // 1. Saved 30 -> confirm 10 (POST 10 stays pending).
+  fireEvent.change(retention, { target: { value: '10' } })
+  fireEvent.keyDown(retention, { key: 'Enter' })
+  expect(screen.getByRole('dialog').textContent).toContain('30 → 10')
+  fireEvent.click(screen.getByRole('button', { name: 'Apply change' }))
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+
+  // 2. While POST 10 hangs, enter 20 (looks safe relative to optimistic 10).
+  fireEvent.change(retention, { target: { value: '20' } })
+  fireEvent.keyDown(retention, { key: 'Enter' })
+  expect(screen.queryByRole('dialog')).toBeNull()
+
+  // 3. POST 10 returns 422 -> re-anchoring turns 20 into dangerous 30 -> 20:
+  //    must NOT send POST 20; must open ConfirmDialog for 30 -> 20 instead.
+  resolvers.shift()!(
+    new Response(JSON.stringify({ detail: 'Rejected 10' }), {
+      status: 422,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+  await waitFor(() => {
+    expect(screen.getByRole('dialog').textContent).toContain('30 → 20')
+  })
+  expect(received).toEqual([{ 'backup.horizon_days': 10 }])
+
+  // Cancel leaves value at 30 with no second POST.
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(retention.value).toBe('30')
+  expect(received).toEqual([{ 'backup.horizon_days': 10 }])
+})
+
+it('reads live spec value on ConfirmDialog Apply after an in-flight write succeeds or normalizes', async () => {
+  const resolvers: Array<(res: Response) => void> = []
+  const received: Array<Record<string, unknown>> = []
+
+  stubSettingsFetch(async (values) => {
+    received.push(values)
+    return await new Promise<Response>((resolve) => {
+      resolvers.push(resolve)
+    })
+  })
+
+  renderSettings({
+    environment: [],
+    file: '',
+    groups: [
+      {
+        name: 'Backups',
+        settings: [numberSetting('backup.horizon_days', 'Backup retention', 10, { unit: 'days' })],
+      },
+    ],
+  })
+
+  const retention = screen.getByLabelText('Backup retention') as HTMLInputElement
+  // 1. Saved 10 -> POST 20 stays pending; enter 15 -> dialog opens for 20 -> 15.
+  fireEvent.change(retention, { target: { value: '20' } })
+  fireEvent.keyDown(retention, { key: 'Enter' })
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+
+  fireEvent.change(retention, { target: { value: '15' } })
+  fireEvent.keyDown(retention, { key: 'Enter' })
+  expect(screen.getByRole('dialog').textContent).toContain('20 → 15')
+
+  // 2. Before Apply, POST 20 SUCCEEDS (patchSettingsPayload creates a fresh spec with value=20).
+  resolvers.shift()!(
+    new Response(JSON.stringify({ values: { 'backup.horizon_days': 20 } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+  await waitFor(() => expect(screen.getByRole('button', { name: 'Undo (1)' })).toBeTruthy())
+
+  // 3. Apply must read the live spec (20), commit (15, from=20), so Undo returns 20 (NOT stale 10).
+  fireEvent.click(screen.getByRole('button', { name: 'Apply change' }))
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+  expect(received[received.length - 1]).toEqual({ 'backup.horizon_days': 15 })
+  resolvers.shift()!(
+    new Response(JSON.stringify({ values: { 'backup.horizon_days': 15 } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+
+  await waitFor(() => {
+    expect((screen.getByRole('button', { name: 'Undo (2)' }) as HTMLButtonElement).disabled).toBe(false)
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Undo (2)' }))
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+  expect(received[received.length - 1]).toEqual({ 'backup.horizon_days': 20 })
+  resolvers.shift()!(
+    new Response(JSON.stringify({ values: { 'backup.horizon_days': 20 } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+
+  // 4. Normalization while dialog open: POST 25 normalized to 28 while 25 -> 18 dialog is open.
+  fireEvent.change(retention, { target: { value: '25' } })
+  fireEvent.keyDown(retention, { key: 'Enter' })
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+  fireEvent.change(retention, { target: { value: '18' } })
+  fireEvent.keyDown(retention, { key: 'Enter' })
+  expect(screen.getByRole('dialog').textContent).toContain('25 → 18')
+
+  resolvers.shift()!(
+    new Response(JSON.stringify({ values: { 'backup.horizon_days': 28 } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+  await waitFor(() => expect(resolvers).toHaveLength(0))
+
+  // Apply detects live 28 !== 25 and re-opens confirmation for 28 -> 18 without sending POST yet.
+  const countBefore = received.length
+  fireEvent.click(screen.getByRole('button', { name: 'Apply change' }))
+  expect(screen.getByRole('dialog').textContent).toContain('28 → 18')
+  expect(received).toHaveLength(countBefore)
+})
+
+it('drops superseded reconfirm when a newer queued edit for the same key runs after 422', async () => {
+  const resolvers: Array<(res: Response) => void> = []
+  const received: Array<Record<string, unknown>> = []
+
+  stubSettingsFetch(async (values) => {
+    received.push(values)
+    return await new Promise<Response>((resolve) => {
+      resolvers.push(resolve)
+    })
+  })
+
+  renderSettings({
+    environment: [],
+    file: '',
+    groups: [
+      {
+        name: 'Backups',
+        settings: [
+          numberSetting('backup.horizon_days', 'Backup retention', 30, { unit: 'days' }),
+          boolSetting('terminal.resource_meter', 'Show resource indicators', false),
+        ],
+      },
+    ],
+  })
+
+  const retention = screen.getByLabelText('Backup retention') as HTMLInputElement
+  // Confirmed 30 -> POST 10 pending; queue 20, toggle another key, queue 40.
+  fireEvent.change(retention, { target: { value: '10' } })
+  fireEvent.keyDown(retention, { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply change' }))
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+
+  fireEvent.change(retention, { target: { value: '20' } })
+  fireEvent.keyDown(retention, { key: 'Enter' })
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Show resource indicators' }))
+  fireEvent.change(retention, { target: { value: '40' } })
+  fireEvent.keyDown(retention, { key: 'Enter' })
+
+  // POST 10 fails 422; superseded 20 must not leave a stale 30 -> 20 dialog once 40 succeeds.
+  resolvers.shift()!(
+    new Response(JSON.stringify({ detail: 'Rejected 10' }), {
+      status: 422,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+  resolvers.shift()!(
+    new Response(JSON.stringify({ values: { 'terminal.resource_meter': true } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+  resolvers.shift()!(
+    new Response(JSON.stringify({ values: { 'backup.horizon_days': 40 } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+
+  await waitFor(() => expect(retention.value).toBe('40'))
+  expect(screen.queryByRole('dialog')).toBeNull()
+  expect(received).toEqual([
+    { 'backup.horizon_days': 10 },
+    { 'terminal.resource_meter': true },
+    { 'backup.horizon_days': 40 },
+  ])
+})
+
+it('queues multiple reconfirm dialogs across different settings without losing earlier ones', async () => {
+  const resolvers: Array<(res: Response) => void> = []
+  const received: Array<Record<string, unknown>> = []
+
+  stubSettingsFetch(async (values) => {
+    received.push(values)
+    return await new Promise<Response>((resolve) => {
+      resolvers.push(resolve)
+    })
+  })
+
+  renderSettings({
+    environment: [],
+    file: '',
+    groups: [
+      {
+        name: 'Backups',
+        settings: [
+          numberSetting('backup.horizon_days', 'Backup retention', 30, { unit: 'days' }),
+          numberSetting('backup.keep_manual', 'Manual backups kept', 50, { unit: 'backups' }),
+          boolSetting('terminal.resource_meter', 'Show resource indicators', false),
+        ],
+      },
+    ],
+  })
+
+  const horizon = screen.getByLabelText('Backup retention') as HTMLInputElement
+  const manual = screen.getByLabelText('Manual backups kept') as HTMLInputElement
+
+  // Confirm 30 -> 10 (pending), queue 20 for horizon, confirm 50 -> 15, toggle meter, queue 25 for manual.
+  fireEvent.change(horizon, { target: { value: '10' } })
+  fireEvent.keyDown(horizon, { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply change' }))
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+
+  fireEvent.change(horizon, { target: { value: '20' } })
+  fireEvent.keyDown(horizon, { key: 'Enter' })
+
+  fireEvent.change(manual, { target: { value: '15' } })
+  fireEvent.keyDown(manual, { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply change' }))
+
+  fireEvent.click(screen.getByRole('checkbox', { name: 'Show resource indicators' }))
+
+  fireEvent.change(manual, { target: { value: '25' } })
+  fireEvent.keyDown(manual, { key: 'Enter' })
+
+  // Return 422 for horizon=10, then 422 for manual=15, then 200 for meter.
+  resolvers.shift()!(
+    new Response(JSON.stringify({ detail: 'Rejected 10' }), {
+      status: 422,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+  resolvers.shift()!(
+    new Response(JSON.stringify({ detail: 'Rejected 15' }), {
+      status: 422,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+  resolvers.shift()!(
+    new Response(JSON.stringify({ values: { 'terminal.resource_meter': true } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+
+  // First reconfirm dialog must show 30 -> 20; dismissing it must reveal 50 -> 25.
+  await waitFor(() => expect(screen.getByRole('dialog').textContent).toContain('30 → 20'))
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+
+  await waitFor(() => expect(screen.getByRole('dialog').textContent).toContain('50 → 25'))
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+  expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('opens reconfirm dialog when server normalization on success makes a queued edit dangerous', async () => {
+  const resolvers: Array<(res: Response) => void> = []
+  const received: Array<Record<string, unknown>> = []
+
+  stubSettingsFetch(async (values) => {
+    received.push(values)
+    return await new Promise<Response>((resolve) => {
+      resolvers.push(resolve)
+    })
+  })
+
+  renderSettings({
+    environment: [],
+    file: '',
+    groups: [
+      {
+        name: 'Backups',
+        settings: [numberSetting('backup.horizon_days', 'Backup retention', 30, { unit: 'days' })],
+      },
+    ],
+  })
+
+  const horizon = screen.getByLabelText('Backup retention') as HTMLInputElement
+  // Saved 30 -> confirm 10 (pending), queue 20 (safe relative to 10).
+  fireEvent.change(horizon, { target: { value: '10' } })
+  fireEvent.keyDown(horizon, { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply change' }))
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+
+  fireEvent.change(horizon, { target: { value: '20' } })
+  fireEvent.keyDown(horizon, { key: 'Enter' })
+
+  // Server answers 200 with normalized 25 -> queued 20 is now dangerous 25 -> 20.
+  resolvers.shift()!(
+    new Response(JSON.stringify({ values: { 'backup.horizon_days': 25 } }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+
+  await waitFor(() => expect(screen.getByRole('dialog').textContent).toContain('25 → 20'))
+  expect(received).toEqual([{ 'backup.horizon_days': 10 }])
+  expect(horizon.value).toBe('25')
+})
+
+it('re-validates cross-field bounds on ConfirmDialog Apply when a paired in-flight write fails with 422', async () => {
+  const resolvers: Array<(res: Response) => void> = []
+  const received: Array<Record<string, unknown>> = []
+
+  stubSettingsFetch(async (values) => {
+    received.push(values)
+    return await new Promise<Response>((resolve) => {
+      resolvers.push(resolve)
+    })
+  })
+
+  renderSettings({
+    environment: [],
+    file: '',
+    groups: [
+      {
+        name: 'Storage',
+        settings: [
+          numberSetting('storage.typing_low_mb', 'Compact work history down to', 95),
+          numberSetting('storage.typing_high_mb', 'Compact work history above', 100),
+        ],
+      },
+    ],
+  })
+
+  const low = screen.getByLabelText('Compact work history down to') as HTMLInputElement
+  const high = screen.getByLabelText('Compact work history above') as HTMLInputElement
+
+  // Confirm low = 85 (pending), then open confirmation for high = 90.
+  fireEvent.change(low, { target: { value: '85' } })
+  fireEvent.keyDown(low, { key: 'Enter' })
+  fireEvent.click(screen.getByRole('button', { name: 'Apply change' }))
+  await waitFor(() => expect(resolvers).toHaveLength(1))
+
+  fireEvent.change(high, { target: { value: '90' } })
+  fireEvent.keyDown(high, { key: 'Enter' })
+  expect(screen.getByRole('dialog').textContent).toContain('100 → 90')
+
+  // low = 85 fails with 422 -> live low reverts to 95.
+  resolvers.shift()!(
+    new Response(JSON.stringify({ detail: 'Rejected 85' }), {
+      status: 422,
+      headers: { 'content-type': 'application/json' },
+    }),
+  )
+  await waitFor(() => expect(low.value).toBe('95'))
+
+  // Clicking Apply for high = 90 must fail local cross-field validation (90 <= 95) without POST.
+  fireEvent.click(screen.getByRole('button', { name: 'Apply change' }))
+  const highRow = document.querySelector('[data-setting-row="storage.typing_high_mb"]') as HTMLElement
+  expect(within(highRow).getByRole('alert').textContent).toContain('Must be above 95.')
+  expect(received).toEqual([{ 'storage.typing_low_mb': 85 }])
+})

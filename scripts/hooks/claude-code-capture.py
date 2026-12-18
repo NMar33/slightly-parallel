@@ -47,8 +47,8 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from capture import (TurnCapture, _turntimes, describe_stop, format_signals, msgs, record_failure, shared,  # noqa: E402
-                     terminal_types, usage_only)
+from capture import (OPEN_TURN_REASONS, TurnCapture, _turntimes, describe_stop, format_signals, msgs,  # noqa: E402
+                     record_failure, shared, terminal_types, usage_only)
 
 
 _PREFIX = {"claude-code": "cc", "codex": "codex"}
@@ -696,40 +696,24 @@ _USAGE_ONLY_EVENTS = ("SessionEnd", "StopFailure")
 
 
 #: The answer of a turn the operator's next message overtook with nothing
-#: written yet (capture.py's own marker is for a reply the Stop missed).
-OVERTAKEN = "(no reply yet when the next message was typed)"
+#: written yet (capture.py holds the single table of open-turn close reasons).
+OVERTAKEN = OPEN_TURN_REASONS["overtaken"]
+
+
+def _read_segment(transcript_path: str, pos: int) -> Segment:
+    seg = Segment(transcript_path, pos, _turntimes())
+    seg.read()
+    return seg
 
 
 def close_overtaken(cap: TurnCapture, prompt: str, transcript_path: str) -> None:
-    """A prompt while the turn before it is still open: the operator typed
-    while the agent worked (Claude Code queues the message; the prompt hook
-    fires as it is typed, hookshared.queued_prompt), or the turn was stopped
-    with Esc (no Stop comes for it). The open turn is closed here with what
-    the agent had written of its answer so far, else a marker: opening the
-    next one over it used to leave it without any answer, the text written
-    before the message lost. The answer that follows goes to the new turn,
-    which it answers too. The same words again are the same turn (open_turn)
-    and close nothing. The read position does not move: the Stop reads the
-    stretch again for its tokens."""
-    meta = cap._load_meta() if cap.meta_path.exists() else {}
-    if meta.get("pending_turn") is None or meta.get("pending_user_text") == prompt.rstrip():
-        return
-    seg = Segment(transcript_path, cap.transcript_pos(transcript_path), _turntimes()) if transcript_path else None
-    if seg is not None:
-        seg.read()
-    text = seg.text if seg is not None else ""
-    # Only what was written in this turn: an earlier queued message's turn
-    # has no prompt record in front of it yet to mark where it began.
-    began = next((float(h[1]) for h in meta.get("turns") or []
-                  if isinstance(h, list) and len(h) >= 2 and h[0] == meta.get("pending_turn")
-                  and isinstance(h[1], (int, float))), None)
-    if text and began is not None and seg is not None and seg.text_at is not None and seg.text_at < began:
-        text = ""
-    text = text or OVERTAKEN
-    cap.complete_turn(text, transcript=transcript_path or None,
-                      points=seg.points if seg is not None else None,
-                      touched=seg.touched if seg is not None else None,
-                      committed=seg.committed if seg is not None else None)
+    """Delegate overtaken open-turn closure to the single shared closer in TurnCapture."""
+    cap.close_open_turn(
+        reason="overtaken",
+        transcript_path=transcript_path,
+        incoming_prompt=prompt,
+        segment_reader=_read_segment,
+    )
 
 
 def main() -> int:
@@ -782,7 +766,12 @@ def main() -> int:
         return 0
 
     try:
-        cap = TurnCapture(args.data_root, args.project, agent)
+        lock_timeout_s = (
+            shared.HOOK_PROMPT_LOCK_TIMEOUT_S
+            if event == "UserPromptSubmit"
+            else shared.HOOK_STOP_LOCK_TIMEOUT_S
+        )
+        cap = TurnCapture(args.data_root, args.project, agent, lock_timeout_s=lock_timeout_s)
         if event == "SessionStart":
             source = payload.get("source")
             if args.tool in ("claude-code", "codex") and session_id and not other_thread:
@@ -965,9 +954,15 @@ def main() -> int:
                 # taken once either way (msgledger: under the ledger's lock).
                 cc = args.tool == "claude-code"
                 incoming = ""
-                if not ping and not (cc and msgs.stop_waiting(args.data_root, agent)
-                                     and terminal_types(args.data_root, agent, cap.meta_path)):
-                    incoming = msgs.stop_notice(args.data_root, agent, opening=cc, folder=cap.folder)
+                try:
+                    if not ping and not (cc and msgs.stop_waiting(args.data_root, agent)
+                                         and terminal_types(args.data_root, agent, cap.meta_path)):
+                        incoming = msgs.stop_notice(
+                            args.data_root, agent, opening=cc, folder=cap.folder,
+                            timeout=cap._ledger_timeout_s,
+                        )
+                except Exception as exc:  # noqa: BLE001 — Stop must never fail on ledger wake lookup
+                    cap._lost("stop wake messages not checked", exc)
                 reasons = [incoming] if incoming else []
                 # A Codex incoming wake must remain the exact prompt marker.
                 # Its next prompt can carry any outgoing reminders instead.

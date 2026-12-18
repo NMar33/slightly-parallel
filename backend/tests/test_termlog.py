@@ -16,7 +16,7 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from backend import app_settings, termlog
+from backend import app_settings, file_safety, termlog
 from backend.server import create_app
 
 SECRET = "hunter2-s3cr3t-paste"
@@ -121,6 +121,9 @@ termlog.accept(root, json.loads(batch), float(now))
     [path] = sorted(termlog.log_dir(root).glob(f"{mode}-*.jsonl"))
     lines = termlog._read_rows(path)
     assert len(lines) == 1 and lines[0]["page"] == "w1"
+    if mode == "full":
+        [light] = sorted(termlog.log_dir(root).glob("light-*.jsonl"))
+        assert len([r for r in termlog._read_rows(light) if r.get("src") == "page"]) == 1
 
 
 def test_light_is_the_default_and_a_batch_is_one_line_a_row(client, root) -> None:
@@ -133,6 +136,733 @@ def test_light_is_the_default_and_a_batch_is_one_line_a_row(client, root) -> Non
     assert json.loads(lines[0])["src"] == "page"
     # Light keeps no events.
     assert not list(termlog.log_dir(root).glob("full-*"))
+
+
+def test_retry_after_a_kill_between_light_and_full_keeps_the_page_batch_once(root, tmp_path, monkeypatch):
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    now = time.time()
+    termlog.set_mode(root, "full", now=now)
+    batch = {"page": "w1", "rows": [_row(now)], "events": [[1, "key", "t-1", 1, None]]}
+    ready = tmp_path / "before-full"
+    code = """
+import json
+import sys
+from pathlib import Path
+
+from backend import termlog
+
+root, ready, now, payload = sys.argv[1:]
+append = termlog._append
+
+
+def pause_before_full(path, lines):
+    if path.name.startswith("full-"):
+        Path(ready).touch()
+        sys.stdin.buffer.read()
+        raise AssertionError("interrupted full writer was released")
+    append(path, lines)
+
+
+termlog._append = pause_before_full
+termlog.accept(Path(root), json.loads(payload), float(now))
+"""
+    command = [sys.executable, "-c", code, str(root), str(ready), str(now), json.dumps(batch)]
+    with subprocess.Popen(command, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and child.poll() is None
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+
+    termlog.accept(root, batch, now)
+    (light,) = termlog.log_dir(root).glob("light-*.jsonl")
+    (full,) = termlog.log_dir(root).glob("full-*.jsonl")
+    page_rows = [
+        line for line in light.read_text(encoding="utf-8").splitlines()
+        if json.loads(line)["src"] == "page"
+    ]
+    assert (len(page_rows), len(full.read_text(encoding="utf-8").splitlines())) == (1, 1)
+
+
+def test_second_window_and_mid_full_interrupt_keep_distinct_pages_and_deduplicate_full_events(
+    root, tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    now = time.time()
+    termlog.set_mode(root, "full", now=now)
+
+    termlog.accept(root, {"page": "w1", "rows": [{"t": 120}]}, now)
+    termlog.accept(root, {"page": "w2", "rows": [{"t": 120}]}, now)
+    (light,) = termlog.log_dir(root).glob("light-*.jsonl")
+    pages = [
+        json.loads(line).get("page")
+        for line in light.read_text(encoding="utf-8").splitlines()
+        if json.loads(line).get("src") == "page"
+    ]
+    assert pages == ["w1", "w2"]
+
+    batch = {
+        "page": "w3",
+        "rows": [{"t": 180}],
+        "events": [[10, "key", "t-1", 1, None], [20, "frame", "t-1", 16.5, None]],
+    }
+    ready = tmp_path / "mid-full"
+    interrupted = """
+import builtins
+import json
+import sys
+from pathlib import Path
+
+from backend import hookshared, termlog
+
+root, ready, now, raw_batch = sys.argv[1:]
+
+
+class CutSecondLine:
+    def __init__(self, stream):
+        self.stream = stream
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.stream.close()
+
+    def __getattr__(self, key):
+        return getattr(self.stream, key)
+
+    def write(self, data):
+        nl = data.find(b"\\n")
+        if nl > 0 and len(data) > nl + 3:
+            self.stream.write(data[: nl + 4])
+            self.stream.flush()
+            Path(ready).touch()
+            sys.stdin.buffer.read()
+            raise AssertionError("interrupted full batch writer was released")
+        return self.stream.write(data)
+
+
+def open_log(path, mode="r", *args, **kwargs):
+    stream = builtins.open(path, mode, *args, **kwargs)
+    if mode == "ab" and Path(path).name.startswith("full-"):
+        return CutSecondLine(stream)
+    return stream
+
+
+termlog.open = hookshared.open = open_log
+termlog.accept(Path(root), json.loads(raw_batch), float(now))
+"""
+    argv = [sys.executable, "-c", interrupted, str(root), str(ready), str(now), json.dumps(batch)]
+    with subprocess.Popen(argv, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and child.poll() is None
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+
+    termlog.accept(root, batch, now)
+    (full,) = termlog.log_dir(root).glob("full-*.jsonl")
+    full_events = [json.loads(line)["e"][1] for line in full.read_text(encoding="utf-8").splitlines()]
+    assert full_events == ["key", "frame"]
+    w3_light = [
+        line for line in light.read_text(encoding="utf-8").splitlines()
+        if json.loads(line).get("page") == "w3"
+    ]
+    assert len(w3_light) == 1
+
+
+def test_full_retry_with_server_events_and_interleaved_window_deduplicates_per_page(
+    root, tmp_path, monkeypatch,
+):
+    tmp_only = tmp_path / "isolated-tmp"
+    tmp_only.mkdir()
+    monkeypatch.setenv("TMPDIR", str(tmp_only))
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    now = time.time()
+    termlog.set_mode(root, "full", now=now)
+
+    batch = {
+        "page": "w1",
+        "rows": [{"t": 120}, {"t": 180}],
+        "events": [[10, "key", "t-1", 1, None], [20, "frame", "t-1", 16.5, None]],
+    }
+    ready = tmp_path / "partial-w1"
+    interrupted = """
+import builtins
+import json
+import sys
+from pathlib import Path
+
+from backend import hookshared, termlog
+
+root, ready, now, raw_batch = sys.argv[1:]
+
+
+class CutAfterFirstLine:
+    def __init__(self, stream, tag):
+        self.stream = stream
+        self.tag = tag
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.stream.close()
+
+    def __getattr__(self, key):
+        return getattr(self.stream, key)
+
+    def write(self, data):
+        nl = data.find(b"\\n")
+        if self.tag == "full" and nl > 0 and len(data) > nl + 3:
+            self.stream.write(data[: nl + 4])
+            self.stream.flush()
+            Path(ready).touch()
+            sys.stdin.buffer.read()
+            raise AssertionError("interrupted w1 writer was released")
+        return self.stream.write(data)
+
+
+def open_log(path, mode="r", *args, **kwargs):
+    stream = builtins.open(path, mode, *args, **kwargs)
+    name = Path(path).name
+    if mode == "ab" and name.startswith("light-"):
+        return CutAfterFirstLine(stream, "light")
+    if mode == "ab" and name.startswith("full-"):
+        return CutAfterFirstLine(stream, "full")
+    return stream
+
+
+termlog.REC.send("t-1", 120.0, 64)
+termlog.open = hookshared.open = open_log
+termlog.accept(Path(root), json.loads(raw_batch), float(now))
+"""
+    env = {**os.environ, "TMPDIR": str(tmp_path / "child-tmp")}
+    Path(env["TMPDIR"]).mkdir()
+    argv = [sys.executable, "-c", interrupted, str(root), str(ready), str(now), json.dumps(batch)]
+    with subprocess.Popen(argv, cwd=Path(__file__).resolve().parents[1], stdin=subprocess.PIPE, env=env) as child:
+        try:
+            deadline = time.monotonic() + 15
+            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert ready.exists() and child.poll() is None
+        finally:
+            child.kill()
+            child.communicate(timeout=10)
+
+    termlog.REC.send("t-2", 140.0, 32)
+    termlog.accept(root, {"page": "w2", "rows": [{"t": 120}], "events": [[15, "wheel", "t-2", 4, None]]}, now)
+
+    termlog.REC.send("t-1", 150.0, 48)
+    termlog.accept(root, batch, now)
+    termlog.REC.send("t-1", 160.0, 48)
+    termlog.accept(root, batch, now)
+
+    (light,) = termlog.log_dir(root).glob("light-*.jsonl")
+    (full,) = termlog.log_dir(root).glob("full-*.jsonl")
+    light_rows = [json.loads(line) for line in light.read_text(encoding="utf-8").splitlines()]
+    w1_minutes = [r["t"] for r in light_rows if r.get("src") == "page" and r.get("page") == "w1"]
+    w2_minutes = [r["t"] for r in light_rows if r.get("src") == "page" and r.get("page") == "w2"]
+    assert w1_minutes == [120, 180]
+    assert w2_minutes == [120]
+
+    full_rows = [json.loads(line) for line in full.read_text(encoding="utf-8").splitlines()]
+    w1_events = [r["e"][1] for r in full_rows if r.get("page") == "w1"]
+    w2_events = [r["e"][1] for r in full_rows if r.get("page") == "w2"]
+    server_events = [r["e"][1] for r in full_rows if r.get("src") == "server"]
+    assert w1_events == ["key", "frame"]
+    assert w2_events == ["wheel"]
+    assert server_events == ["send", "send", "send"]
+
+    assert (termlog.log_dir(root) / ".accept.lock").exists()
+    assert list(tmp_only.iterdir()) == []
+    assert list(Path(env["TMPDIR"]).iterdir()) == []
+
+
+@pytest.mark.parametrize("tail_bytes", [1_000_000, 2_000_000, 5_000_000])
+def test_unmarked_torn_tails_1mb_2mb_5mb_keep_committed_records_and_report_error(
+    tmp_path, monkeypatch, tail_bytes: int,
+):
+    """Unmarked unterminated tails (1/2/5 MB) must never truncate committed records;
+    at/over MAX_BATCH_BYTES the file stays untouched byte-for-byte with a visible error."""
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    root = tmp_path / f"unmarked-{tail_bytes}"
+    now = time.time()
+    termlog.set_mode(root, "full", now=now)
+
+    confirmed_light = [
+        json.dumps({"t": 60 * (i + 1), "src": "page", "page": "w0"}, separators=(",", ":")).encode("utf-8") + b"\n"
+        for i in range(40)
+    ]
+    light_head = b"".join(confirmed_light)
+    light_path = termlog._light_path(root, termlog._day(now))
+    light_path.parent.mkdir(parents=True, exist_ok=True)
+    light_before = light_head + b"\x00" * tail_bytes
+    light_path.write_bytes(light_before)
+
+    confirmed_full = [
+        json.dumps({"page": "w0", "e": [i + 1, "key", "t-1", 1, None]}, separators=(",", ":")).encode("utf-8") + b"\n"
+        for i in range(40)
+    ]
+    full_head = b"".join(confirmed_full)
+    full_path = termlog.log_dir(root) / f"full-{datetime.fromtimestamp(now).strftime('%Y%m%d-%H%M%S')}.jsonl"
+    full_before = full_head + b"\x00" * tail_bytes
+    full_path.write_bytes(full_before)
+
+    res = termlog.accept(root, {"page": "w1", "rows": [{"t": 9000}], "events": [[99, "frame", "t-1", 16.0, None]]}, now)
+
+    assert light_path.read_bytes()[: len(light_head)] == light_head
+    assert full_path.read_bytes()[: len(full_head)] == full_head
+    assert [r["t"] for r in termlog._read_rows(light_path) if r.get("page") == "w0"] == [60 * (i + 1) for i in range(40)]
+    assert [r["e"][0] for r in termlog._read_rows(full_path) if r.get("page") == "w0"] == list(range(1, 41))
+
+    if tail_bytes >= termlog.MAX_BATCH_BYTES:
+        assert light_path.read_bytes() == light_before
+        assert full_path.read_bytes() == full_before
+        assert "refused to truncate" in res.get("error", "")
+        assert "refused to truncate" in termlog.REC.error
+        assert "refused to truncate" in termlog.summary(root, now=now).get("error", "")
+        assert "refused to truncate" in termlog.report(root, now=now).get("error", "")
+    else:
+        assert light_path.stat().st_size > len(light_before)
+        assert full_path.stat().st_size > len(full_before)
+        assert any(r.get("t") == 9000 for r in termlog._read_rows(light_path))
+        assert any(r.get("e", [None])[0] == 99 for r in termlog._read_rows(full_path))
+
+
+@pytest.mark.parametrize("tail_bytes", [1_000_000, 2_097_152, 5_000_000])
+def test_marked_incomplete_tails_1mb_2mb_5mb_bound_rollback_and_refuse_oversized(
+    tmp_path, monkeypatch, tail_bytes: int,
+):
+    """With an append receipt, rollback removes strictly (start, size) up to MAX_BATCH_BYTES
+    and never deletes bytes <= start; over the limit or past receipt.end it refuses truncation,
+    leaves the file untouched byte-for-byte, and reports a visible error."""
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    root = tmp_path / f"marked-{tail_bytes}"
+    now = time.time()
+    termlog.set_mode(root, "light", now=now)
+
+    confirmed = [
+        json.dumps({"t": 60 * (i + 1), "src": "page", "page": "w0"}, separators=(",", ":")).encode("utf-8") + b"\n"
+        for i in range(40)
+    ]
+    head = b"".join(confirmed)
+    light_path = termlog._light_path(root, termlog._day(now))
+    light_path.parent.mkdir(parents=True, exist_ok=True)
+    before = head + b"x" * tail_bytes
+    light_path.write_bytes(before)
+
+    marker = file_safety.append_receipt_path(light_path)
+    marker.write_text(json.dumps({
+        "v": 1,
+        "file": light_path.name,
+        "start": len(head),
+        "end": len(head) + tail_bytes + 64,
+        "sha256": "a" * 64,
+    }), encoding="utf-8")
+
+    res = termlog.accept(root, {"page": "w1", "rows": [{"t": 9000}]}, now)
+    assert light_path.read_bytes()[: len(head)] == head
+    assert [r["t"] for r in termlog._read_rows(light_path) if r.get("page") == "w0"] == [60 * (i + 1) for i in range(40)]
+
+    if tail_bytes <= termlog.MAX_BATCH_BYTES:
+        assert not marker.exists()
+        assert "error" not in res
+        rows = termlog._read_rows(light_path)
+        assert [r["t"] for r in rows if r.get("page") == "w1"] == [9000]
+        assert light_path.stat().st_size < len(head) + 1024
+    else:
+        assert light_path.read_bytes() == before
+        assert marker.exists()
+        assert "refused to truncate" in res.get("error", "")
+        assert "refused to truncate" in termlog.summary(root, now=now).get("error", "")
+
+    root_over = tmp_path / f"over-end-{tail_bytes}"
+    termlog.set_mode(root_over, "light", now=now)
+    path_over = termlog._light_path(root_over, termlog._day(now))
+    path_over.parent.mkdir(parents=True, exist_ok=True)
+    path_over.write_bytes(before)
+    marker_over = file_safety.append_receipt_path(path_over)
+    marker_over.write_text(json.dumps({
+        "v": 1,
+        "file": path_over.name,
+        "start": len(head),
+        "end": len(head) + 128,
+        "sha256": "b" * 64,
+    }), encoding="utf-8")
+    res_over = termlog.accept(root_over, {"page": "w1", "rows": [{"t": 9000}]}, now)
+    assert path_over.read_bytes() == before
+    assert marker_over.exists()
+    assert "refused to truncate" in res_over.get("error", "")
+    assert "refused to truncate" in termlog.summary(root_over, now=now).get("error", "")
+
+
+def test_marker_edge_cases_sha_match_mismatch_corrupt_and_truncate_oserror(tmp_path, monkeypatch):
+    import hashlib
+
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    now = time.time()
+
+    root1 = tmp_path / "sha-match"
+    termlog.set_mode(root1, "light", now=now)
+    p1 = termlog._light_path(root1, termlog._day(now))
+    p1.parent.mkdir(parents=True, exist_ok=True)
+    line1 = json.dumps({"t": 60, "page": "w1", "src": "page"}, separators=(",", ":")).encode("utf-8") + b"\n"
+    p1.write_bytes(line1)
+    m1 = file_safety.append_receipt_path(p1)
+    m1.write_text(json.dumps({
+        "v": 1, "file": p1.name, "start": 0, "end": len(line1),
+        "sha256": hashlib.sha256(line1).hexdigest(),
+    }), encoding="utf-8")
+    r1 = termlog.accept(root1, {"page": "w1", "rows": [{"t": 60}]}, now)
+    assert "error" not in r1
+    assert not m1.exists()
+    assert [r["t"] for r in termlog._read_rows(p1)] == [60]
+
+    root2 = tmp_path / "sha-mismatch"
+    termlog.set_mode(root2, "light", now=now)
+    p2 = termlog._light_path(root2, termlog._day(now))
+    p2.parent.mkdir(parents=True, exist_ok=True)
+    p2.write_bytes(line1)
+    m2 = file_safety.append_receipt_path(p2)
+    m2.write_text(json.dumps({
+        "v": 1, "file": p2.name, "start": 0, "end": len(line1), "sha256": "0" * 64,
+    }), encoding="utf-8")
+    r2 = termlog.accept(root2, {"page": "w1", "rows": [{"t": 120}]}, now)
+    assert p2.read_bytes() == line1
+    assert m2.exists()
+    assert "refused to truncate" in r2.get("error", "")
+
+    root3 = tmp_path / "corrupt-marker"
+    termlog.set_mode(root3, "light", now=now)
+    p3 = termlog._light_path(root3, termlog._day(now))
+    p3.parent.mkdir(parents=True, exist_ok=True)
+    p3.write_bytes(line1)
+    m3 = file_safety.append_receipt_path(p3)
+    m3.write_text("{broken", encoding="utf-8")
+    r3 = termlog.accept(root3, {"page": "w1", "rows": [{"t": 120}]}, now)
+    assert p3.read_bytes() == line1
+    assert m3.exists()
+    assert "refused to recover" in r3.get("error", "")
+
+    root4 = tmp_path / "truncate-oserror"
+    termlog.set_mode(root4, "light", now=now)
+    p4 = termlog._light_path(root4, termlog._day(now))
+    p4.parent.mkdir(parents=True, exist_ok=True)
+    partial = line1 + b'{"t":120'
+    p4.write_bytes(partial)
+    m4 = file_safety.append_receipt_path(p4)
+    m4.write_text(json.dumps({
+        "v": 1, "file": p4.name, "start": len(line1), "end": len(line1) + 40, "sha256": "c" * 64,
+    }), encoding="utf-8")
+
+    real_open = open
+
+    def fail_rplus(path, mode="r", *args, **kwargs):
+        if Path(path) == p4 and mode == "r+b":
+            raise PermissionError("simulated truncate failure")
+        return real_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr("builtins.open", fail_rplus)
+    r4 = termlog.accept(root4, {"page": "w1", "rows": [{"t": 120}]}, now)
+    assert p4.read_bytes() == partial
+    assert m4.exists()
+    assert "failed to recover" in r4.get("error", "")
+
+
+def test_valid_http_batch_expanding_over_2mb_in_full_mode_recovers_and_deduplicates(tmp_path, monkeypatch):
+    """A valid <2 MB HTTP batch whose full-mode JSONL serialization exceeds MAX_BATCH_BYTES
+    must chunk writes so crash recovery never self-blocks, and retry must not duplicate events."""
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    root = tmp_path / "big-full-batch"
+    now = time.time()
+    termlog.set_mode(root, "full", now=now)
+
+    events = [[i, "paste", "sid-alpha-01", 42, "x" * 45] for i in range(19_000)]
+    batch = {"page": "window-main-01", "rows": [], "events": events}
+    raw_http = json.dumps(batch, separators=(",", ":")).encode("utf-8")
+    assert len(raw_http) <= termlog.MAX_BATCH_BYTES
+
+    serialized_len = sum(
+        len(json.dumps({"page": "window-main-01", "e": e}, separators=(",", ":")).encode("utf-8")) + 1
+        for e in events
+    )
+    assert serialized_len > termlog.MAX_BATCH_BYTES
+
+    real_append_bytes = termlog._append_bytes
+
+    def cut_first_chunk(path: Path, text: str, *, lock_held: bool = True) -> None:
+        if path.name.startswith("full-"):
+            with open(path, "ab") as fh:
+                fh.write(text.encode("utf-8")[:100])
+                fh.flush()
+            return
+        real_append_bytes(path, text, lock_held=lock_held)
+
+    monkeypatch.setattr(termlog, "_append_bytes", cut_first_chunk)
+    with pytest.raises(OSError, match="short terminal log append"):
+        termlog.accept(root, batch, now)
+    (full_path,) = termlog.log_dir(root).glob("full-*.jsonl")
+    marker = file_safety.append_receipt_path(full_path)
+    assert marker.exists()
+    marker_info = json.loads(marker.read_text(encoding="utf-8"))
+    assert marker_info["end"] - marker_info["start"] <= termlog.MAX_BATCH_BYTES
+    assert full_path.stat().st_size == 100
+
+    monkeypatch.setattr(termlog, "_append_bytes", real_append_bytes)
+    res_recover = termlog.accept(root, batch, now)
+    assert "error" not in res_recover
+    assert not marker.exists()
+    assert len(full_path.read_text(encoding="utf-8").splitlines()) == 19_000
+
+    res_retry = termlog.accept(root, batch, now)
+    assert "error" not in res_retry
+    assert len(full_path.read_text(encoding="utf-8").splitlines()) == 19_000
+
+    root2 = tmp_path / "big-full-chunk2-cut"
+    termlog.set_mode(root2, "full", now=now)
+    full_writes = 0
+
+    def cut_second_chunk(path: Path, text: str, *, lock_held: bool = True) -> None:
+        nonlocal full_writes
+        if path.name.startswith("full-"):
+            full_writes += 1
+            if full_writes == 2:
+                with open(path, "ab") as fh:
+                    fh.write(text.encode("utf-8")[:100])
+                    fh.flush()
+                return
+        real_append_bytes(path, text, lock_held=lock_held)
+
+    monkeypatch.setattr(termlog, "_append_bytes", cut_second_chunk)
+    with pytest.raises(OSError, match="short terminal log append"):
+        termlog.accept(root2, batch, now)
+    assert full_writes == 2
+    (full_path2,) = termlog.log_dir(root2).glob("full-*.jsonl")
+    assert file_safety.append_receipt_path(full_path2).exists()
+
+    monkeypatch.setattr(termlog, "_append_bytes", real_append_bytes)
+    res_recover2 = termlog.accept(root2, batch, now)
+    assert "error" not in res_recover2
+    assert not file_safety.append_receipt_path(full_path2).exists()
+    lines2 = full_path2.read_text(encoding="utf-8").splitlines()
+    assert len(lines2) == 19_000
+    assert [json.loads(line)["e"][0] for line in (lines2[0], lines2[-1])] == [0.0, 18999.0]
+
+
+def test_multi_chunk_retry_across_5mb_full_rotation_and_interleaved_window_does_not_duplicate_chunk1(
+    tmp_path, monkeypatch,
+):
+    """When chunk 1 pushes full-01.jsonl >= FULL_FILE_BYTES, chunk 2 crashes, an interleaved
+    window w2 rolls back chunk 2 and rotates into full-02.jsonl, a retry of w1 must inspect
+    prev_fulls backwards across the rotation boundary and never duplicate chunk 1."""
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    root = tmp_path / "rotate-dedup"
+    now = 1_765_000_000.0
+    termlog.set_mode(root, "full", now=now)
+
+    # Pre-seed full-01.jsonl to ~3.5 MB so chunk 1 (~2 MB) crosses FULL_FILE_BYTES (5 MB).
+    d = termlog.log_dir(root)
+    d.mkdir(parents=True, exist_ok=True)
+    full_01 = d / f"full-{datetime.fromtimestamp(now).strftime('%Y%m%d-%H%M%S')}.jsonl"
+    seed_line = json.dumps({"page": "seed", "e": [0, "paste", "s0", 1, "z" * 60]}, separators=(",", ":")).encode("utf-8") + b"\n"
+    seed_count = (3_500_000 // len(seed_line)) + 1
+    full_01.write_bytes(seed_line * seed_count)
+
+    events = [[i, "paste", "sid-rot-01", 42, "x" * 45] for i in range(19_000)]
+    batch_w1 = {"page": "window-rot-01", "rows": [], "events": events}
+    real_append_bytes = termlog._append_bytes
+    full_writes = 0
+
+    def cut_second_chunk(path: Path, text: str, *, lock_held: bool = True) -> None:
+        nonlocal full_writes
+        if path.name.startswith("full-"):
+            full_writes += 1
+            if full_writes == 2:
+                with open(path, "ab") as fh:
+                    fh.write(text.encode("utf-8")[:120])
+                    fh.flush()
+                return
+        real_append_bytes(path, text, lock_held=lock_held)
+
+    monkeypatch.setattr(termlog, "_append_bytes", cut_second_chunk)
+    with pytest.raises(OSError, match="short terminal log append"):
+        termlog.accept(root, batch_w1, now)
+    assert full_writes == 2 and file_safety.append_receipt_path(full_01).exists()
+    monkeypatch.setattr(termlog, "_append_bytes", real_append_bytes)
+
+    # Interleaved w2 at now + 1 settles full_01 (>= 5 MB) and rotates into full_02.
+    termlog.accept(root, {"page": "window-rot-02", "rows": [], "events": [[1, "key", "s2", 1, None]]}, now + 1)
+    full_files = sorted(d.glob("full-*.jsonl"))
+    assert len(full_files) == 2 and not file_safety.append_receipt_path(full_01).exists()
+
+    # w1 retries at now + 2: chunk 1 in full_01 + chunk 2 in full_02 = exact 19_000 w1 events.
+    res_retry = termlog.accept(root, batch_w1, now + 2)
+    assert "error" not in res_retry
+    w1_total = 0
+    for fp in sorted(d.glob("full-*.jsonl")):
+        for ln in fp.read_text(encoding="utf-8").splitlines():
+            if json.loads(ln).get("page") == "window-rot-01":
+                w1_total += 1
+    assert w1_total == 19_000
+
+
+def test_recoverable_receipts_on_older_files_settle_before_housekeep_prune(tmp_path, monkeypatch):
+    """A valid recoverable .append.tmp left at 23:59:59 or before rotation must be settled at
+    the start of accept() before housekeep so _prune removes aged recovered files instead of
+    pinning them forever."""
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    root = tmp_path / "settle-before-prune"
+    t0 = 1_765_000_000.0
+    termlog.set_mode(root, "full", now=t0)
+
+    old_light = termlog._light_path(root, termlog._day(t0))
+    old_light.parent.mkdir(parents=True, exist_ok=True)
+    good_light = json.dumps({"t": 60, "page": "w0", "src": "page"}, separators=(",", ":")).encode("utf-8") + b"\n"
+    partial_light = b'{"t":120,"page":"w0"'
+    file_safety.write_append_receipt(old_light, len(good_light), partial_light + b"}\n")
+    old_light.write_bytes(good_light + partial_light)
+
+    old_full = termlog.log_dir(root) / f"full-{datetime.fromtimestamp(t0).strftime('%Y%m%d-%H%M%S')}.jsonl"
+    good_full = json.dumps({"page": "w0", "e": [1, "key", "s0", 1, None]}, separators=(",", ":")).encode("utf-8") + b"\n"
+    partial_full = b'{"page":"w0","e":[2'
+    file_safety.write_append_receipt(old_full, len(good_full), partial_full + b"]}\n")
+    old_full.write_bytes(good_full + partial_full)
+    old_mtime = t0 - (termlog.FULL_KEEP_DAYS + 5) * 86400
+    os.utime(old_full, (old_mtime, old_mtime))
+
+    future = t0 + (termlog.LIGHT_KEEP_DAYS + 5) * 86400
+    termlog.set_mode(root, "full", now=future)
+    res = termlog.accept(root, {"page": "w1", "rows": [{"t": 180}], "events": [[3, "key", "s1", 1, None]]}, future)
+    assert "error" not in res
+    assert not file_safety.append_receipt_path(old_light).exists()
+    assert not file_safety.append_receipt_path(old_full).exists()
+    assert not old_light.exists()
+    assert not old_full.exists()
+
+
+def test_error_persists_across_rotation_and_midnight_and_prune_keeps_damaged_file(tmp_path, monkeypatch):
+    """Rotation to a newer full file or crossing midnight must never wipe REC.error or
+    accept()['error'] while an older file remains unrecovered, and _prune must keep it."""
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    root = tmp_path / "rotate-persist"
+    now = 1_765_000_000.0
+    termlog.set_mode(root, "full", now=now)
+
+    confirmed = json.dumps({"page": "w0", "e": [1, "key", "t-1", 1, None]}, separators=(",", ":")).encode("utf-8") + b"\n"
+    damaged_full = termlog.log_dir(root) / f"full-{datetime.fromtimestamp(now).strftime('%Y%m%d-%H%M%S')}.jsonl"
+    damaged_full.parent.mkdir(parents=True, exist_ok=True)
+    damaged_bytes = confirmed + b"\x00" * 5_000_000
+    damaged_full.write_bytes(damaged_bytes)
+
+    r0 = termlog.accept(root, {"page": "w1", "rows": [], "events": [[2, "frame", "t-1", 16.0, None]]}, now)
+    assert "refused to truncate" in r0.get("error", "")
+    r1 = termlog.accept(root, {"page": "w1", "rows": [], "events": [[3, "frame", "t-1", 16.0, None]]}, now + 1)
+    r2 = termlog.accept(root, {"page": "w1", "rows": [], "events": [[4, "frame", "t-1", 16.0, None]]}, now + 2)
+    assert "refused to truncate" in r1.get("error", "")
+    assert "refused to truncate" in r2.get("error", "")
+    assert "refused to truncate" in termlog.REC.error
+    assert "refused to truncate" in termlog.summary(root, now=now + 2).get("error", "")
+    assert damaged_full.read_bytes() == damaged_bytes
+
+    old_mtime = now - (termlog.FULL_KEEP_DAYS + 5) * 86400
+    os.utime(damaged_full, (old_mtime, old_mtime))
+    monkeypatch.setattr(termlog, "FULL_TOTAL_BYTES", 100)
+    termlog.housekeep(root, now + 2)
+    assert damaged_full.exists()
+    assert damaged_full.read_bytes() == damaged_bytes
+
+    root_light = tmp_path / "midnight-persist"
+    termlog.set_mode(root_light, "light", now=now)
+    old_light = termlog._light_path(root_light, termlog._day(now))
+    old_light.parent.mkdir(parents=True, exist_ok=True)
+    old_light_bytes = (
+        json.dumps({"t": 60, "page": "w0", "src": "page"}, separators=(",", ":")).encode("utf-8") + b"\n"
+        + b"\x00" * 2_000_000
+    )
+    old_light.write_bytes(old_light_bytes)
+
+    next_month = now + (termlog.LIGHT_KEEP_DAYS + 5) * 86400
+    r_next = termlog.accept(root_light, {"page": "w1", "rows": [{"t": 120}]}, next_month)
+    assert "refused to truncate" in r_next.get("error", "")
+    assert "refused to truncate" in termlog.REC.error
+    assert old_light.exists()
+    assert old_light.read_bytes() == old_light_bytes
+
+
+def test_server_events_are_preserved_when_full_recovery_is_refused(tmp_path, monkeypatch):
+    """REC.events must not be drained when full-log recovery is refused."""
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    root = tmp_path / "keep-server-events"
+    now = time.time()
+    termlog.set_mode(root, "full", now=now)
+
+    full_path = termlog.log_dir(root) / f"full-{datetime.fromtimestamp(now).strftime('%Y%m%d-%H%M%S')}.jsonl"
+    full_path.parent.mkdir(parents=True, exist_ok=True)
+    committed = json.dumps({"page": "w0", "e": [1, "key", "t-1", 1, None]}, separators=(",", ":")).encode("utf-8") + b"\n"
+    full_path.write_bytes(committed)
+    marker = file_safety.append_receipt_path(full_path)
+    marker.write_text("{corrupt", encoding="utf-8")
+
+    termlog.REC.send("t-1", 120.0, 64)
+    termlog.REC.tmux_call("capture-pane", 15.0)
+    assert termlog.REC.peek()["events"] == 2
+
+    res_refused = termlog.accept(root, {"page": "w1", "rows": [], "events": []}, now)
+    assert "refused to recover" in res_refused.get("error", "")
+    assert termlog.REC.has_events()
+    assert termlog.REC.peek()["events"] == 2
+    assert full_path.read_bytes() == committed
+
+    marker.unlink()
+    res_ok = termlog.accept(root, {"page": "w1", "rows": [], "events": []}, now)
+    assert "error" not in res_ok
+    assert not termlog.REC.has_events()
+    server_kinds = [r["e"][1] for r in termlog._read_rows(full_path) if r.get("src") == "server"]
+    assert server_kinds == ["send", "tmux"]
+
+
+def test_two_processes_concurrent_termlog_accept_serialize_and_deduplicate_without_loss(tmp_path, monkeypatch):
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    root = tmp_path / "two-proc-termlog"
+    now = 1_765_000_000.0
+    termlog.set_mode(root, "full", now=now)
+    worker = """
+import sys
+from pathlib import Path
+from backend import termlog
+
+r = Path(sys.argv[1])
+page = sys.argv[2]
+now = float(sys.argv[3])
+for i in range(15):
+    batch = {
+        "page": page,
+        "rows": [{"t": 60 * (i + 1)}],
+        "events": [[i * 10 + 1, "key", "s1", 1, None], [i * 10 + 2, "frame", "s1", 12.0, None]],
+    }
+    termlog.accept(r, batch, now)
+    termlog.accept(r, batch, now)
+"""
+    cwd = Path(__file__).resolve().parents[1]
+    p1 = subprocess.Popen([sys.executable, "-c", worker, str(root), "winA", str(now)], cwd=cwd)
+    p2 = subprocess.Popen([sys.executable, "-c", worker, str(root), "winB", str(now)], cwd=cwd)
+    assert p1.wait(timeout=30) == 0 and p2.wait(timeout=30) == 0
+    (light,) = termlog.log_dir(root).glob("light-*.jsonl")
+    (full,) = termlog.log_dir(root).glob("full-*.jsonl")
+    light_rows = termlog._read_rows(light)
+    assert [r["t"] for r in light_rows if r.get("page") == "winA"] == [60 * (i + 1) for i in range(15)]
+    assert [r["t"] for r in light_rows if r.get("page") == "winB"] == [60 * (i + 1) for i in range(15)]
+    full_rows = termlog._read_rows(full)
+    assert len([r for r in full_rows if r.get("page") == "winA"]) == 30
+    assert len([r for r in full_rows if r.get("page") == "winB"]) == 30
+    assert not list(termlog.log_dir(root).glob(file_safety.APPEND_RECEIPT_GLOB))
 
 
 def test_off_keeps_nothing(client, root) -> None:
@@ -302,3 +1032,334 @@ def test_a_tmux_call_that_times_out_is_counted(root, monkeypatch) -> None:
     row = termlog.REC.take()
     assert row is not None and row["tmux"]["capture-pane"]["timeouts"] == 1
     assert row["findings"][0]["kind"] == "tmux-timeout"
+
+
+def test_retry_across_midnight_deduplicates_light_row_written_before_full_interrupt(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "midnight-retry"
+    t = datetime(2026, 12, 18, 23, 59, 59).timestamp()
+    termlog.set_mode(root, "full", now=t)
+    batch = {
+        "page": "w1",
+        "rows": [{"page": "w1", "t": int(t // 60 * 60)}],
+        "events": [[1, "key", "t-1", 1, None]],
+    }
+    real_append = termlog._append
+
+    def interrupt_before_full(path: Path, lines: list[str]) -> None:
+        if path.name.startswith("full-"):
+            raise OSError("interrupted before full append")
+        real_append(path, lines)
+
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    monkeypatch.setattr(termlog, "_append", interrupt_before_full)
+    with pytest.raises(OSError, match="interrupted before full append"):
+        termlog.accept(root, batch, t)
+
+    monkeypatch.setattr(termlog, "_append", real_append)
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    res = termlog.accept(root, batch, t + 2.0)
+    assert "error" not in res
+
+    d = termlog.log_dir(root)
+    light_page_rows = [
+        r for p in sorted(d.glob("light-*.jsonl"))
+        for r in termlog._read_rows(p)
+        if r.get("src") == "page" and r.get("page") == "w1"
+    ]
+    full_page_events = [
+        r for p in sorted(d.glob("full-*.jsonl"))
+        for r in termlog._read_rows(p)
+        if r.get("page") == "w1"
+    ]
+    assert len(light_page_rows) == 1
+    assert len(full_page_events) == 1
+
+
+def test_history_read_oserror_refuses_batch_without_appending_duplicates(tmp_path, monkeypatch) -> None:
+    import builtins
+
+    root = tmp_path / "history-read-fault"
+    t = 1_765_000_000.0
+    termlog.set_mode(root, "full", now=t)
+    batch = {
+        "page": "w1",
+        "rows": [{"page": "w1", "t": int(t // 60 * 60)}],
+        "events": [[1, "key", "t-1", 1, None]],
+    }
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    termlog.accept(root, batch, t)
+
+    real_open = builtins.open
+
+    def fail_recent_read(file, mode="r", *args, **kwargs):
+        p = Path(file)
+        if mode == "rb" and (p.name.startswith("light-") or p.name.startswith("full-")):
+            raise OSError("simulated history read failure")
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    monkeypatch.setattr(termlog, "open", fail_recent_read, raising=False)
+    with pytest.raises(OSError, match="simulated history read failure"):
+        termlog.accept(root, batch, t + 1.0)
+
+    monkeypatch.undo()
+    monkeypatch.setattr(termlog, "REC", termlog.Recorder())
+    termlog.accept(root, batch, t + 2.0)
+
+    d = termlog.log_dir(root)
+    light_page_rows = [
+        r for p in sorted(d.glob("light-*.jsonl"))
+        for r in termlog._read_rows(p)
+        if r.get("src") == "page" and r.get("page") == "w1"
+    ]
+    full_page_events = [
+        r for p in sorted(d.glob("full-*.jsonl"))
+        for r in termlog._read_rows(p)
+        if r.get("page") == "w1"
+    ]
+    assert len(light_page_rows) == 1
+    assert len(full_page_events) == 1
+
+
+def test_short_append_bytes_on_full_raises_and_preserves_retry_and_server_events(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "short-full-append"
+    t = 1_765_000_000.0
+    termlog.set_mode(root, "full", now=t)
+    batch = {
+        "page": "w1",
+        "rows": [{"page": "w1", "t": int(t // 60 * 60)}],
+        "events": [[1, "key", "t-1", 1, None]],
+    }
+    rec = termlog.Recorder()
+    rec.mode = "full"
+    rec.tmux_call("send-keys", 620.0)
+    monkeypatch.setattr(termlog, "REC", rec)
+
+    real_append_bytes = termlog._append_bytes
+
+    def short_full_write(path: Path, text: str, *, lock_held: bool = True) -> None:
+        if path.name.startswith("full-"):
+            with open(path, "ab") as fh:
+                fh.write(text.encode("utf-8")[:5])
+                fh.flush()
+            return
+        real_append_bytes(path, text, lock_held=lock_held)
+
+    monkeypatch.setattr(termlog, "_append_bytes", short_full_write)
+    with pytest.raises(OSError, match="short terminal log append"):
+        termlog.accept(root, batch, t)
+    assert rec.has_events()
+
+    monkeypatch.setattr(termlog, "_append_bytes", real_append_bytes)
+    res = termlog.accept(root, batch, t + 1.0)
+    assert "error" not in res
+
+    d = termlog.log_dir(root)
+    light_page_rows = [
+        r for p in sorted(d.glob("light-*.jsonl"))
+        for r in termlog._read_rows(p)
+        if r.get("src") == "page" and r.get("page") == "w1"
+    ]
+    full_rows = [
+        r for p in sorted(d.glob("full-*.jsonl"))
+        for r in termlog._read_rows(p)
+    ]
+    assert len(light_page_rows) == 1
+    assert len([r for r in full_rows if r.get("page") == "w1"]) == 1
+    assert len([r for r in full_rows if r.get("src") == "server"]) == 1
+
+
+def test_concurrent_recorder_writes_during_light_and_full_append_are_never_lost(tmp_path, monkeypatch) -> None:
+    from collections import deque
+
+    # 1. REC.write arriving while _append(light_path, ...) is running must not be wiped by light commit.
+    root1 = tmp_path / "during-light"
+    t = 1_765_000_000.0
+    rec1 = termlog.Recorder()
+    monkeypatch.setattr(termlog, "REC", rec1)
+    termlog.set_mode(root1, "full", now=t)
+    batch = {
+        "page": "w1",
+        "rows": [{"page": "w1", "t": int(t // 60 * 60)}],
+        "events": [[1, "key", "t-1", 1, None]],
+    }
+    rec1.write("old", 1.0, 10)
+    real_append = termlog._append
+    injected_light = False
+
+    def append_with_concurrent_light_write(path: Path, *args, **kwargs) -> None:
+        nonlocal injected_light
+        if not injected_light and path.name.startswith("light-"):
+            injected_light = True
+            rec1.write("during", 1.0, 20)
+        real_append(path, *args, **kwargs)
+
+    monkeypatch.setattr(termlog, "_append", append_with_concurrent_light_write)
+    termlog.accept(root1, batch, t)
+    monkeypatch.setattr(termlog, "_append", real_append)
+    termlog.accept(root1, {"page": "w1", "rows": [], "events": []}, t + 1.0)
+
+    d1 = termlog.log_dir(root1)
+    light_server_rows = [
+        r for p in sorted(d1.glob("light-*.jsonl"))
+        for r in termlog._read_rows(p)
+        if r.get("src") == "server"
+    ]
+    full_server_sids = [
+        r["e"][2] for p in sorted(d1.glob("full-*.jsonl"))
+        for r in termlog._read_rows(p)
+        if r.get("src") == "server"
+    ]
+    assert sum(r["writes"]["n"] for r in light_server_rows) == 2
+    assert full_server_sids == ["old", "during"]
+
+    # 2. Bounded REC.events (maxlen=2) full before accept: a concurrent REC.write during _append(full_path, ...)
+    #    must not be evicted or dropped when the staged slice commits.
+    root2 = tmp_path / "during-full-bounded"
+    rec2 = termlog.Recorder()
+    rec2.events = deque(maxlen=2)
+    monkeypatch.setattr(termlog, "REC", rec2)
+    termlog.set_mode(root2, "full", now=t)
+    rec2.write("old-1", 1.0, 10)
+    rec2.write("old-2", 1.0, 15)
+    injected_full = False
+
+    def append_with_concurrent_full_write(path: Path, *args, **kwargs) -> None:
+        nonlocal injected_full
+        if not injected_full and path.name.startswith("full-"):
+            injected_full = True
+            rec2.write("during", 1.0, 20)
+        real_append(path, *args, **kwargs)
+
+    monkeypatch.setattr(termlog, "_append", append_with_concurrent_full_write)
+    termlog.accept(root2, batch, t)
+    monkeypatch.setattr(termlog, "_append", real_append)
+    termlog.accept(root2, {"page": "w1", "rows": [], "events": []}, t + 1.0)
+
+    d2 = termlog.log_dir(root2)
+    full_sids_2 = [
+        r["e"][2] for p in sorted(d2.glob("full-*.jsonl"))
+        for r in termlog._read_rows(p)
+        if r.get("src") == "server"
+    ]
+    assert full_sids_2 == ["old-1", "old-2", "during"]
+
+
+def test_receipt_unlink_error_and_multichunk_partial_commit_never_duplicate_server_slices(
+    tmp_path, monkeypatch
+) -> None:
+    t = 1_765_000_000.0
+    batch = {
+        "page": "w1",
+        "rows": [{"page": "w1", "t": int(t // 60 * 60)}],
+        "events": [[1, "key", "t-1", 1, None]],
+    }
+    real_unlink = Path.unlink
+
+    # 1. PermissionError on unlinking .full-*.append.tmp AND .light-*.append.tmp after bytes landed.
+    for target_prefix in (".full-", ".light-"):
+        root = tmp_path / f"unlink-err-{target_prefix.strip('.-')}"
+        rec = termlog.Recorder()
+        monkeypatch.setattr(termlog, "REC", rec)
+        termlog.set_mode(root, "full", now=t)
+        rec.write("old", 1.0, 10)
+
+        def fail_receipt_unlink(self: Path, *args, _prefix=target_prefix, **kwargs) -> None:
+            if self.name.startswith(_prefix) and self.name.endswith(".append.tmp"):
+                raise PermissionError(f"blocked unlink on {self.name}")
+            real_unlink(self, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", fail_receipt_unlink)
+            with pytest.raises(PermissionError, match="blocked unlink"):
+                termlog.accept(root, batch, t)
+
+        res = termlog.accept(root, batch, t + 1.0)
+        assert "error" not in res
+        d = termlog.log_dir(root)
+        light_rows = [r for p in sorted(d.glob("light-*.jsonl")) for r in termlog._read_rows(p)]
+        full_rows = [r for p in sorted(d.glob("full-*.jsonl")) for r in termlog._read_rows(p)]
+        assert len([r for r in light_rows if r.get("src") == "page" and r.get("page") == "w1"]) == 1
+        assert len([r for r in light_rows if r.get("src") == "server"]) == 1
+        assert len([r for r in full_rows if r.get("page") == "w1"]) == 1
+        assert len([r for r in full_rows if r.get("src") == "server"]) == 1
+
+    # 2. Multi-chunk full batch where server events span across chunk 1 and chunk 2:
+    #    both chunk-1 receipt unlink failure AND chunk-2 short write keep every server event once.
+    big_page_events = [[i, "paste", "sid-m", 42, "p" * 45] for i in range(18_000)]
+    big_batch = {"page": "w-multi", "rows": [{"page": "w-multi", "t": int(t // 60 * 60)}], "events": big_page_events}
+    real_append_bytes = termlog._append_bytes
+
+    for mode_case in ("chunk1_unlink_err", "chunk2_short_write"):
+        root_m = tmp_path / f"multichunk-{mode_case}"
+        rec_m = termlog.Recorder()
+        monkeypatch.setattr(termlog, "REC", rec_m)
+        termlog.set_mode(root_m, "full", now=t)
+        for idx in range(5_000):
+            rec_m.write(f"srv-{idx}", 1.0, 10)
+
+        with monkeypatch.context() as patch:
+            if mode_case == "chunk1_unlink_err":
+                unlinks = 0
+
+                def fail_first_full_unlink(self: Path, *args, **kwargs) -> None:
+                    nonlocal unlinks
+                    if self.name.startswith(".full-") and self.name.endswith(".append.tmp"):
+                        unlinks += 1
+                        if unlinks == 1:
+                            raise PermissionError("chunk 1 unlink denied")
+                    real_unlink(self, *args, **kwargs)
+
+                patch.setattr(Path, "unlink", fail_first_full_unlink)
+                with pytest.raises(PermissionError, match="chunk 1 unlink denied"):
+                    termlog.accept(root_m, big_batch, t)
+                assert unlinks == 1
+                (partial_full,) = termlog.log_dir(root_m).glob("full-*.jsonl")
+                chunk1_count = len(partial_full.read_text(encoding="utf-8").splitlines())
+                assert 18_000 < chunk1_count < 23_000
+            else:
+                chunks = 0
+
+                def cut_chunk_two(path: Path, text: str, *, lock_held: bool = True) -> None:
+                    nonlocal chunks
+                    if path.name.startswith("full-"):
+                        chunks += 1
+                        if chunks == 2:
+                            with open(path, "ab") as fh:
+                                fh.write(text.encode("utf-8")[:32])
+                                fh.flush()
+                            return
+                    real_append_bytes(path, text, lock_held=lock_held)
+
+                patch.setattr(termlog, "_append_bytes", cut_chunk_two)
+                with pytest.raises(OSError, match="short terminal log append"):
+                    termlog.accept(root_m, big_batch, t)
+                assert chunks == 2
+
+        res_m = termlog.accept(root_m, big_batch, t + 1.0)
+        assert "error" not in res_m
+        dm = termlog.log_dir(root_m)
+        full_m = [r for p in sorted(dm.glob("full-*.jsonl")) for r in termlog._read_rows(p)]
+        assert len([r for r in full_m if r.get("page") == "w-multi"]) == 18_000
+        srv_sids = [r["e"][2] for r in full_m if r.get("src") == "server"]
+        assert srv_sids == [f"srv-{idx}" for idx in range(5_000)]
+
+    # 3. Two genuine identical server writes at the exact same timestamp across two separate accepts
+    #    are both preserved (confirmation is by chunk receipt, not string suppression).
+    root_same = tmp_path / "genuine-identical-timestamps"
+    rec_same = termlog.Recorder()
+    monkeypatch.setattr(termlog, "REC", rec_same)
+    termlog.set_mode(root_same, "full", now=t)
+    with monkeypatch.context() as patch:
+        patch.setattr(termlog.time, "time", lambda: t)
+        rec_same.write("dup-ok", 1.0, 10)
+        termlog.accept(root_same, {"page": "w1", "rows": [], "events": []}, t)
+        rec_same.write("dup-ok", 1.0, 10)
+        termlog.accept(root_same, {"page": "w1", "rows": [], "events": []}, t)
+    ds = termlog.log_dir(root_same)
+    full_same = [
+        r for p in sorted(ds.glob("full-*.jsonl"))
+        for r in termlog._read_rows(p)
+        if r.get("src") == "server"
+    ]
+    assert len(full_same) == 2

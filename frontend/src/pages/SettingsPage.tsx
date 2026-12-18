@@ -51,7 +51,7 @@ const SETTING_ROW_GRID = 'grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_220px] ga
 const SETTING_CONTROL_COL = 'min-w-0 w-full flex items-center justify-start md:justify-end gap-8'
 
 interface PendingDanger {
-  spec: SettingSpec
+  key: string
   from: SettingValue | null
   to: SettingValue
   warning: DangerWarning
@@ -77,11 +77,13 @@ export default function SettingsPage() {
     rowErrors,
     undoDepth,
     isBusy,
+    reconfirm,
     commit,
     peekUndo,
     undoLast,
     setRowError,
     clearRowError,
+    dismissReconfirm,
   } = useSettingsAutosave(dataRoot)
 
   const [pendingDanger, setPendingDanger] = useState<PendingDanger | null>(null)
@@ -126,7 +128,7 @@ export default function SettingsPage() {
     }
     const warning = dangerWarningFor(spec, current, normalized)
     if (warning) {
-      setPendingDanger({ spec, from: current, to: normalized, warning, onFinish })
+      setPendingDanger({ key: spec.key, from: current, to: normalized, warning, onFinish })
       return
     }
     onFinish?.()
@@ -149,7 +151,7 @@ export default function SettingsPage() {
       const warning = dangerWarningFor(spec, current, entry.from)
       if (warning) {
         setPendingDanger({
-          spec,
+          key: spec.key,
           from: current,
           to: entry.from,
           warning,
@@ -230,7 +232,7 @@ export default function SettingsPage() {
                     currentValues={currentValues}
                     status={rowStatus[s.key]}
                     error={rowErrors[s.key]}
-                    isConfirming={pendingDanger?.spec.key === s.key}
+                    isConfirming={pendingDanger?.key === s.key || reconfirm?.key === s.key}
                     onCommit={(v, onFinish) => requestChange(s, v, onFinish)}
                     onInvalid={(msg) => setRowError(s.key, msg)}
                     onClearError={() => clearRowError(s.key)}
@@ -314,16 +316,35 @@ export default function SettingsPage() {
           danger
           pending={false}
           onConfirm={() => {
-            const { spec, from, to, onFinish, undoExpected } = pendingDanger
+            const { key, from, to, onFinish, undoExpected } = pendingDanger
             setPendingDanger(null)
-            onFinish?.()
             if (undoExpected) {
+              onFinish?.()
               const applied = undoLast(undoExpected)
               if (!applied) {
                 handleUndo()
               }
             } else {
-              commit(spec.key, to, from)
+              const liveSpec = specs.find((s) => s.key === key)
+              if (!liveSpec) {
+                onFinish?.()
+                return
+              }
+              const liveCurrent = valueOf(liveSpec)
+              if (liveCurrent !== from) {
+                // Underlying value changed while ConfirmDialog was open: re-validate
+                // and re-check danger against the live spec/value instead of stale `from`.
+                requestChange(liveSpec, to, onFinish)
+              } else {
+                const validation = validateSettingValue(liveSpec, to, currentValues)
+                if (!validation.ok) {
+                  onFinish?.()
+                  setRowError(liveSpec.key, validation.error)
+                  return
+                }
+                onFinish?.()
+                commit(liveSpec.key, validation.value, from)
+              }
             }
           }}
           onClose={() => {
@@ -332,6 +353,36 @@ export default function SettingsPage() {
           }}
         />
       )}
+
+      {!pendingDanger && reconfirm && (() => {
+        const spec = specs.find((s) => s.key === reconfirm.key)
+        return (
+          <ConfirmDialog
+            title={reconfirm.warning.title}
+            body={reconfirm.warning.body}
+            confirmLabel={reconfirm.warning.confirmLabel}
+            danger
+            pending={false}
+            onConfirm={() => {
+              const { key, from, to } = reconfirm
+              dismissReconfirm(key)
+              if (!spec) return
+              const liveCurrent = valueOf(spec)
+              if (liveCurrent !== from) {
+                requestChange(spec, to)
+              } else {
+                const validation = validateSettingValue(spec, to, currentValues)
+                if (!validation.ok) {
+                  setRowError(spec.key, validation.error)
+                  return
+                }
+                commit(key, validation.value, from)
+              }
+            }}
+            onClose={() => dismissReconfirm(reconfirm.key)}
+          />
+        )
+      })()}
     </div>
   )
 }

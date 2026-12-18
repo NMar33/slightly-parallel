@@ -6,7 +6,7 @@
  * opener serves every tk_ chip in it (../render/taskOpener).
  */
 
-import { useCallback, useMemo, useState, type ReactNode } from 'react'
+import { useCallback, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Archive, ArchiveRestore } from 'lucide-react'
 
 import { Button } from '../../../components/primitives/Button'
@@ -50,7 +50,7 @@ function HeadTools({ note }: { note: Note }) {
   const archived = !!note.archivedAt
   return (
     <Button variant="ghost" size="sm" iconLeft={archived ? <ArchiveRestore size={12} aria-hidden /> : <Archive size={12} aria-hidden />}
-      disabled={archive.isPending} title={archived ? t('Back among the notes') : t('Out of the feed; kept under Archived')}
+      disabled={archive.isPendingFor(note.id)} title={archived ? t('Back among the notes') : t('Out of the feed; kept under Archived')}
       onClick={() => archive.mutate({ id: note.id, archived: !archived }, { onError: fail })}>
       {archived ? t('Restore') : t('Archive')}
     </Button>
@@ -61,6 +61,8 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
   const { mark, comment } = useNoteWrites()
   // A mark shows at once; the server's answer replaces it when the notes are read again.
   const [mine, setMine] = useState<Marks>({ ticks: {}, answers: {}, copied: {} })
+  // Per-item sequence so an earlier failure cannot revert a newer optimistic click on the same item.
+  const markSeq = useRef<Record<string, number>>({})
   // Hide stale server delivery receipts while an optimistic write (and its feed refetch) is in flight.
   const [dirtyDelivery, setDirtyDelivery] = useState<Record<string, number>>({})
   const beginDelivery = useCallback((noteId: string, itemKey: string) => {
@@ -125,11 +127,15 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
     tick: (item, on) => {
       const noteId = item.split(':')[0]!
       const done = beginDelivery(noteId, item)
+      const seq = (markSeq.current[item] ?? 0) + 1
+      markSeq.current[item] = seq
       setMine((m) => ({ ...m, ticks: { ...m.ticks, [item]: on } }))
       mark.mutate({ item, kind: 'tick', value: on, version: versionOf(item) }, {
         onError: (err) => {
           fail(err)
-          setMine((m) => { const ticks = { ...m.ticks }; delete ticks[item]; return { ...m, ticks } })
+          if (markSeq.current[item] === seq) {
+            setMine((m) => { const ticks = { ...m.ticks }; delete ticks[item]; return { ...m, ticks } })
+          }
         },
         onSettled: done,
       })
@@ -137,11 +143,15 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
     answer: (item, option) => {
       const noteId = item.split(':')[0]!
       const done = beginDelivery(noteId, item)
+      const seq = (markSeq.current[item] ?? 0) + 1
+      markSeq.current[item] = seq
       setMine((m) => ({ ...m, answers: { ...m.answers, [item]: option ?? -1 } }))
       mark.mutate({ item, kind: 'answer', value: option ?? '', version: versionOf(item) }, {
         onError: (err) => {
           fail(err)
-          setMine((m) => { const answers = { ...m.answers }; delete answers[item]; return { ...m, answers } })
+          if (markSeq.current[item] === seq) {
+            setMine((m) => { const answers = { ...m.answers }; delete answers[item]; return { ...m, answers } })
+          }
         },
         onSettled: done,
       })

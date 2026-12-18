@@ -9,7 +9,7 @@ import {
   type SettingsPayload,
 } from '../../lib/settings'
 import { BACKUP_QUERY_KEY, MIRROR_QUERY_KEY } from './StoredIn'
-import type { SettingValue } from './dangerousSettings'
+import { dangerWarningFor, type DangerWarning, type SettingValue } from './dangerousSettings'
 import { t } from '../../i18n/scope/pages'
 
 const SAVED_BADGE_MS = 2500
@@ -66,12 +66,21 @@ export interface ValidationFailure {
   error: string
 }
 
+export interface ReconfirmRequest {
+  key: string
+  from: SettingValue | null
+  to: SettingValue
+  warning: DangerWarning
+}
+
 export interface AutosaveSnapshot {
   optimistic: Record<string, SettingValue>
   rowStatus: Record<string, RowSaveStatus>
   rowErrors: Record<string, string>
   undoDepth: number
   isBusy: boolean
+  reconfirm: ReconfirmRequest | null
+  reconfirmQueue: readonly ReconfirmRequest[]
 }
 
 function isAbsoluteFolderPath(path: string): boolean {
@@ -234,6 +243,7 @@ export class SettingsWriteStore {
   private inFlightAbort: AbortController | null = null
   private switchingDataRoot = false
   private lastDataRoot = ''
+  private reconfirmQueue: ReconfirmRequest[] = []
 
   private snapshot: AutosaveSnapshot = {
     optimistic: this.optimistic,
@@ -241,6 +251,8 @@ export class SettingsWriteStore {
     rowErrors: this.rowErrors,
     undoDepth: 0,
     isBusy: false,
+    reconfirm: null,
+    reconfirmQueue: [],
   }
 
   constructor(queryClient: QueryClient) {
@@ -261,12 +273,15 @@ export class SettingsWriteStore {
   }
 
   private emit(): void {
+    const reconfirmQueue = [...this.reconfirmQueue]
     this.snapshot = {
       optimistic: { ...this.optimistic },
       rowStatus: { ...this.rowStatus },
       rowErrors: { ...this.rowErrors },
       undoDepth: this.undoStack.length,
       isBusy: this.isBusy(),
+      reconfirm: reconfirmQueue[0] ?? null,
+      reconfirmQueue,
     }
     for (const listener of this.listeners) listener()
   }
@@ -293,12 +308,56 @@ export class SettingsWriteStore {
     this.savedTimers.set(key, timer)
   }
 
-  /** Align the next queued write for `key` with the real confirmed server value. */
-  private reanchorNext(key: string, confirmed: SettingValue | null): void {
-    const nextJob = this.queue.find((q) => q.key === key)
-    if (nextJob) {
-      nextJob.from = confirmed
+  private specOf(key: string): SettingSpec | undefined {
+    const payload = this.queryClient.getQueryData<SettingsPayload>(SETTINGS_QUERY_KEY)
+    if (!payload) return undefined
+    for (const group of payload.groups) {
+      const found = group.settings.find((s) => s.key === key)
+      if (found) return found
     }
+    return undefined
+  }
+
+  /**
+   * Align the next queued write for `key` with the real confirmed server value.
+   * If re-anchoring turns a previously-safe queued forward edit into a dangerous
+   * transition, pull it out of the queue and require explicit confirmation.
+   */
+  private reanchorNext(key: string, confirmed: SettingValue | null): void {
+    const idx = this.queue.findIndex((q) => q.key === key)
+    if (idx < 0) return
+    const nextJob = this.queue[idx]
+    nextJob.from = confirmed
+    if (nextJob.recordUndo) {
+      const spec = this.specOf(key)
+      const warning = spec ? dangerWarningFor(spec, confirmed, nextJob.value) : null
+      if (warning) {
+        this.queue.splice(idx, 1)
+        const hasLaterForKey = this.queue.slice(idx).some((q) => q.key === key)
+        if (!hasLaterForKey) {
+          this.reconfirmQueue = [
+            ...this.reconfirmQueue.filter((r) => r.key !== key),
+            { key, from: confirmed, to: nextJob.value, warning },
+          ]
+        } else {
+          // A newer edit for the same key supersedes this removed job; re-anchor it instead.
+          this.reconfirmQueue = this.reconfirmQueue.filter((r) => r.key !== key)
+          this.reanchorNext(key, confirmed)
+        }
+      }
+    }
+  }
+
+  dismissReconfirm(key?: string): void {
+    if (this.reconfirmQueue.length === 0) return
+    if (key !== undefined) {
+      const next = this.reconfirmQueue.filter((r) => r.key !== key)
+      if (next.length === this.reconfirmQueue.length) return
+      this.reconfirmQueue = next
+    } else {
+      this.reconfirmQueue = this.reconfirmQueue.slice(1)
+    }
+    this.emit()
   }
 
   syncDataRoot(dataRoot: string): void {
@@ -334,6 +393,7 @@ export class SettingsWriteStore {
     this.optimistic = {}
     this.rowStatus = {}
     this.rowErrors = {}
+    this.reconfirmQueue = []
     for (const timer of this.savedTimers.values()) clearTimeout(timer)
     this.savedTimers.clear()
     this.emit()
@@ -350,6 +410,9 @@ export class SettingsWriteStore {
     options?: { recordUndo?: boolean; undoEntry?: UndoEntry },
   ): void {
     const recordUndo = options?.recordUndo ?? true
+    if (this.reconfirmQueue.some((r) => r.key === key)) {
+      this.reconfirmQueue = this.reconfirmQueue.filter((r) => r.key !== key)
+    }
     this.optimistic = { ...this.optimistic, [key]: value }
     if (key in this.rowErrors) {
       const nextErrors = { ...this.rowErrors }
@@ -440,6 +503,9 @@ export class SettingsWriteStore {
               ...this.undoStack,
               { id, key, from, to: authoritative },
             ].slice(-UNDO_STACK_MAX)
+          }
+          if (this.reconfirmQueue.some((r) => r.key === key)) {
+            this.reconfirmQueue = this.reconfirmQueue.filter((r) => r.key !== key)
           }
           if (authoritative !== value) {
             this.reanchorNext(key, authoritative)
@@ -569,16 +635,25 @@ export function useSettingsAutosave(dataRoot = '') {
     [store],
   )
 
+  const dismissReconfirm = useCallback(
+    (key?: string) => {
+      store.dismissReconfirm(key)
+    },
+    [store],
+  )
+
   return {
     optimistic: snap.optimistic,
     rowStatus: snap.rowStatus,
     rowErrors: snap.rowErrors,
     undoDepth: snap.undoDepth,
     isBusy: snap.isBusy,
+    reconfirm: snap.reconfirm,
     commit,
     peekUndo,
     undoLast,
     setRowError,
     clearRowError,
+    dismissReconfirm,
   }
 }
