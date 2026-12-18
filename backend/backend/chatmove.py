@@ -190,9 +190,6 @@ def _check(root: Path, agent: str, to: str) -> tuple[str, Path]:
 def _check_quiet(agent: str, folder: Path, meta: dict[str, Any]) -> None:
     if meta.get("pending_turn") is not None:
         raise MoveRefused(409, f"{agent} has a turn open: stop it and try again")
-    spool = folder / hookshared.PENDING_CAPTURE_DIR
-    if spool.is_dir() and any(spool.glob("*.json")):
-        raise MoveRefused(409, f"{agent} has pending captured turns: wait a moment and try again")
     newest = max((p.stat().st_mtime for p in _files(folder)), default=0.0)
     if time.time() - newest < QUIET_S:
         raise MoveRefused(409, f"{agent} wrote in the last {QUIET_S} s: stop it and try again")

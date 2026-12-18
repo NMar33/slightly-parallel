@@ -1,0 +1,356 @@
+"""Why an agent's tab stands still (tk_2a3fd762).
+
+Guarantee: when an agent's tab stands still for a known reason — its program
+is not running; it waits for sign-in; it waits for an answer to its own
+question; the server has no network; it finished its turn with no work of
+its own left while a message waits for it, or the background work it ended
+its turn on finished and no new turn came — the tab, the terminal list and
+the SP check say that reason and since when it holds. An agent that finished
+its turn and waits for the operator, with nothing waiting for it, is not
+standing still: ordinary waiting is never a stall.
+
+One function, ``reason``, answers it for the tab list, the SP check and
+message delivery alike. Its inputs are what the tab list already reads (the
+foreground program, the screen probes of startup questions and Antigravity's
+modals, the chat's Stop hook) plus three cheap facts: the messages waiting
+for the agent (the message ledger), the processes the agent started in its
+turn (psutil, the same on Linux, macOS and Windows) and the server's own
+network check (netcheck.py).
+
+Reasons, in the order one tab is told (the first that holds):
+
+- ``not_running``: the tab belongs to an agent and a shell is in front;
+- ``signin``: its screen asks for sign-in (termlib.startup_question «login»);
+- ``question``: its program asks a question of its own — an update or trust
+  question at start, or an Antigravity menu (permission, survey);
+- ``offline``: the server's network check fails, and the agent is running;
+- ``asleep``: its turn is over (the Stop hook) and no process it started in
+  that turn is alive, and either a message has waited for it for
+  ``QUIET_S`` with no movement in the tab, or background processes it left
+  running at the end of its turn have all ended ``WOKE_S`` ago and no turn
+  began since. Claude Code and Codex begin a turn themselves when their
+  background work ends; an agent that does not, sleeps.
+
+What is not promised: a reason read from the agent's own words («жду
+тесты»), and any reason that needs the screen on a terminal tmux does not
+keep (Windows' plain terminals): there only ``not_running``, ``offline`` and
+``asleep`` are told.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from datetime import datetime
+from typing import Any, Callable
+
+REASONS = ("not_running", "signin", "question", "offline", "asleep")
+#: A message waiting this long for an agent whose turn is over, with no
+#: movement in its tab: the operator's rule in the task.
+QUIET_S = 30 * 60
+#: Background work an agent ended its turn on, all ended this long ago, and
+#: no turn since.
+WOKE_S = 10 * 60
+#: Window after Stop in which a first inspection may still attribute a
+#: process created inside [turn_start, stop] to that Stop even when no
+#: inspection occurred during the turn itself.
+STOP_OBSERVE_WINDOW_S = 60.0
+
+_QUESTIONS = ("update", "trust", "survey")
+
+
+def _epoch(stamp: str) -> float | None:
+    """A hook's local ISO stamp as epoch seconds."""
+    if not stamp:
+        return None
+    try:
+        return datetime.fromisoformat(str(stamp)).timestamp()
+    except ValueError:
+        return None
+
+
+def _iso(epoch: float | None) -> str:
+    return datetime.fromtimestamp(epoch).isoformat(timespec="seconds") if epoch else ""
+
+
+# Processes observed alive during an active turn: (began_mark, {pid: create_time}).
+_TURN_SEEN: dict[tuple[str, str], tuple[str, dict[int, float]]] = {}
+# What each tab's last Stop left running: (stop stamp, {pid: create_time}),
+# and when the last of them was seen gone. In memory: after a restart the
+# second kind of «asleep» is not told until the agent's next Stop.
+_LEFT: dict[tuple[str, str], tuple[str, dict[int, float], float | None]] = {}
+_LEFT_LOCK = threading.Lock()
+
+
+def turn_processes(
+    pane_pid: int,
+    since: float,
+    *,
+    until: float | None = None,
+    agent_pid: int | None = None,
+) -> dict[int, float] | None:
+    """The live processes under a tab's pane started within ``[since, until]``
+    (or at/after ``since`` when ``until`` is None), excluding the agent's own
+    process: the work of the turn. MCP servers started with the session are
+    older; processes started after Stop are newer. Returns None when the
+    process table (or any child's creation time) cannot be read."""
+    try:
+        import psutil
+    except ImportError:
+        return None
+    try:
+        root = psutil.Process(int(pane_pid))
+        found: dict[int, float] = {}
+        for child in root.children(recursive=True):
+            try:
+                created = child.create_time()
+            except psutil.NoSuchProcess:
+                continue
+            except psutil.AccessDenied:
+                return None
+            if child.pid == agent_pid:
+                continue
+            if created >= since - 1 and (until is None or created <= until + 1):
+                found[child.pid] = created
+        return found
+    except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+        return None
+
+
+def _alive(left: dict[int, float]) -> bool:
+    try:
+        import psutil
+    except ImportError:
+        return True
+    for pid, created in left.items():
+        try:
+            if abs(psutil.Process(pid).create_time() - created) < 1:
+                return True
+        except psutil.NoSuchProcess:
+            continue
+        except psutil.AccessDenied:
+            # Cannot prove this process ended: treat conservatively as alive.
+            return True
+    return False
+
+
+def _probe_processes(
+    processes: Callable[..., dict[int, float] | None] | None,
+    since: float,
+    until: float | None = None,
+) -> dict[int, float] | None:
+    if processes is None:
+        return None
+    if until is not None:
+        try:
+            return processes(since, until)
+        except TypeError:
+            return processes(since)
+    return processes(since)
+
+
+def reason(item: dict[str, Any], *, link: dict[str, Any] | None, now: float,
+           offline_since: float | None, waiting_since: float | None,
+           processes: Callable[..., dict[int, float] | None] | None = None,
+           root: str = "") -> dict[str, Any] | None:
+    """The reason the agent's tab ``item`` (a row of termlib.listing) stands
+    still, or None. ``link``: the chat's link (last_active, last_stop);
+    ``waiting_since``: when the oldest message waiting for the agent was
+    sent (None: none waits); ``processes(since[, until])``: live processes
+    started in that window (turn_processes); ``offline_since``: when the
+    server's network check began to fail (None: it does not)."""
+    agent = str(item.get("agent_id") or item.get("remembered_agent") or "")
+    state = str(item.get("state") or "")
+    if not agent or state in ("ended", "asleep"):
+        return None
+    # Observe in-turn processes while the turn is active so Stop later has
+    # positive proof of which processes the turn actually started.
+    key = (root, str(item.get("id") or ""))
+    began_mark = str((link or {}).get("last_active") or "")
+    stop_mark = str((link or {}).get("last_stop") or "")
+    began = _epoch(began_mark)
+    stopped = _epoch(stop_mark)
+    if state != "shell" and began is not None and (stopped is None or stopped < began):
+        active_procs = _probe_processes(processes, began, None)
+        if active_procs is not None:
+            in_turn = {pid: ct for pid, ct in active_procs.items() if began - 1 <= ct <= now + 1}
+            with _LEFT_LOCK:
+                prev = _TURN_SEEN.get(key)
+                merged = dict(prev[1]) if prev is not None and prev[0] == began_mark else {}
+                merged.update(in_turn)
+                _TURN_SEEN[key] = (began_mark, merged)
+
+    moved = float(item.get("last_output") or 0) or None
+    if state == "shell":
+        return {"code": "not_running", "since": _iso(moved), "screen": "", "agent_id": agent}
+    question = str(item.get("startup_question") or "")
+    if question == "login":
+        return {"code": "signin", "since": _iso(moved), "screen": "", "agent_id": agent}
+    permission = item.get("agent_permission") or {}
+    if question in _QUESTIONS or permission:
+        said = str(permission.get("text") or "") if isinstance(permission, dict) else ""
+        kind = question if question in _QUESTIONS else (
+            str(permission.get("kind") or "permission") if isinstance(permission, dict) else ""
+        )
+        out: dict[str, Any] = {"code": "question", "since": _iso(moved), "screen": said, "agent_id": agent}
+        if kind:
+            out["question"] = kind
+        return out
+    if offline_since is not None:
+        return {"code": "offline", "since": _iso(offline_since), "screen": str((item.get("agent_error") or {}).get("text") or ""),
+                "agent_id": agent}
+    if state != "waiting" or not link:
+        return None
+    if began is None or stopped is None or stopped < began:
+        return None  # the turn is not over
+    # Positive proof rule: if we cannot read live processes, we do not know
+    # whether work of the turn is still running -> never say «asleep».
+    raw_live = _probe_processes(processes, began, stopped)
+    if raw_live is None:
+        return None
+    # Only processes created INSIDE [began, stopped] can belong to the finished turn.
+    turn_live = {pid: ct for pid, ct in raw_live.items() if began - 1 <= ct <= stopped + 1}
+    with _LEFT_LOCK:
+        known = _LEFT.get(key)
+        if known is None or known[0] != stop_mark:
+            # First look after this Stop: only claim processes were left by the turn
+            # when we observed them during the turn OR this look is right at Stop.
+            seen_turn = _TURN_SEEN.get(key)
+            observed_in_turn = seen_turn[1] if seen_turn is not None and seen_turn[0] == began_mark else None
+            if observed_in_turn is not None:
+                left_at_stop = {
+                    pid: ct for pid, ct in turn_live.items()
+                    if pid in observed_in_turn or (now - stopped <= STOP_OBSERVE_WINDOW_S)
+                }
+            elif now - stopped <= STOP_OBSERVE_WINDOW_S:
+                left_at_stop = dict(turn_live)
+            else:
+                left_at_stop = {}
+            known = (stop_mark, left_at_stop, None)
+        left, gone = known[1], known[2]
+        if left and gone is None and not _alive(left):
+            gone = now
+        _LEFT[key] = (stop_mark, left, gone)
+    if turn_live or (left and gone is None):
+        return None  # work of the finished turn still runs (or cannot be proved ended): not asleep
+    if left and gone is not None and now - gone >= WOKE_S:
+        return {"code": "asleep", "since": _iso(gone), "screen": "", "agent_id": agent, "why": "background_ended"}
+    if waiting_since is not None and now - waiting_since >= QUIET_S and (moved is None or now - moved >= QUIET_S):
+        return {"code": "asleep", "since": _iso(max(waiting_since, moved or 0)), "screen": "", "agent_id": agent,
+                "why": "message_waits"}
+    return None
+
+
+_WAITING: dict[str, tuple[float, dict[str, float]]] = {}
+_WAITING_TTL_S = 5.0
+
+
+def waiting_since(data_root: Any) -> dict[str, float]:
+    """agent → when its oldest message still waiting for delivery was sent.
+    Read from the message ledger at most every few seconds."""
+    from . import msgledger
+    key = str(data_root)
+    at = time.time()
+    cached = _WAITING.get(key)
+    if cached is not None and at - cached[0] < _WAITING_TTL_S:
+        return cached[1]
+    out: dict[str, float] = {}
+    try:
+        rows = msgledger.waiting(data_root)
+    except Exception:  # noqa: BLE001 — no ledger: nothing waits
+        rows = []
+    for row in rows:
+        sent = _epoch(str(row.get("sent_at") or ""))
+        agent = str(row.get("to_agent") or "")
+        if agent and sent is not None:
+            out[agent] = min(out.get(agent, sent), sent)
+    _WAITING[key] = (at, out)
+    return out
+
+
+def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
+             pids: dict[str, Any], now_s: float) -> None:
+    """Put ``stall`` (reason()) on each agent tab of the tab list that stands still."""
+    from . import netcheck
+    offline = netcheck.down_since()
+    waits: dict[str, float] | None = None
+    for item in items:
+        if not (item.get("agent_id") or item.get("remembered_agent")):
+            continue
+        if waits is None:
+            waits = waiting_since(data_root)
+        sid = str(item.get("id") or "")
+        agent = str(item.get("agent_id") or item.get("remembered_agent") or "")
+        pid = pids.get(sid)
+        got = reason(
+            item, link=links.get(sid), now=now_s, offline_since=offline, waiting_since=waits.get(agent),
+            processes=(lambda since, until=None, pid=pid: turn_processes(int(pid), since, until=until)) if pid else None,
+            root=str(data_root),
+        )
+        if got:
+            item["stall"] = got
+    seen = {
+        str(i.get("agent_id") or i.get("remembered_agent") or ""): i["stall"]
+        for i in items
+        if (i.get("agent_id") or i.get("remembered_agent")) and i.get("stall")
+    }
+    # Replace the whole snapshot for this data_root: any agent absent from the
+    # latest listing is removed immediately and never lingers for LAST_FRESH_S.
+    with _LAST_LOCK:
+        _LAST[str(data_root)] = (now_s, seen)
+
+
+# The latest tab-list snapshot per data_root: (inspected_at, {agent: stall}).
+_LAST: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
+_LAST_LOCK = threading.Lock()
+#: An answer older than this is not used without a fresh refresh.
+LAST_FRESH_S = 120.0
+
+
+def refresh(data_root: Any) -> dict[str, dict[str, Any]]:
+    """Run one fresh tab-list inspection (the single source shared by the tab
+    list, SP checkup, and message delivery) and return ``{agent_id: stall}``."""
+    from . import termlib
+    items = termlib.listing(data_root)
+    return {
+        str(item.get("agent_id") or item.get("remembered_agent") or ""): item["stall"]
+        for item in items
+        if (item.get("agent_id") or item.get("remembered_agent")) and item.get("stall")
+    }
+
+
+def wait_code(data_root: Any, agent: str, now_s: float | None = None, *, refresh_now: bool = False) -> str:
+    """The message wait reason of an agent whose tab stands still
+    («stall_signin»…), or ''. When ``refresh_now`` is True, refreshes through
+    ``refresh()`` first so delivery never depends on an open UI."""
+    if refresh_now:
+        got = refresh(data_root).get(agent)
+        return ("stall_" + str(got.get("code") or "")) if got else ""
+    now_s = time.time() if now_s is None else now_s
+    with _LAST_LOCK:
+        snap = _LAST.get(str(data_root))
+    if snap is None or now_s - snap[0] > LAST_FRESH_S:
+        return ""
+    got = snap[1].get(agent)
+    if got is None:
+        return ""
+    return "stall_" + str(got.get("code") or "")
+
+
+def for_agent(data_root: Any, agent: str) -> dict[str, Any] | None:
+    """The stall of an agent's tab, as the tab list says it (delivery's reason)."""
+    return refresh(data_root).get(agent)
+
+
+def forget() -> None:
+    """Tests: what the Stops left running, and the last answers."""
+    with _LEFT_LOCK:
+        _TURN_SEEN.clear()
+        _LEFT.clear()
+    with _LAST_LOCK:
+        _LAST.clear()
+    _WAITING.clear()
+
+
+def now() -> float:
+    return time.time()

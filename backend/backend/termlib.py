@@ -1100,7 +1100,192 @@ _STARTUP_REASONS = {
 }
 
 
+_MENU_OPTION_RE = re.compile(r"^\s*[›❯>]\s+\d+\.\s")
+_CODEX_DRAFT_RE = re.compile(r"^\s*›\s+\S")
+_CLAUDE_DRAFT_RE = re.compile(r"^\s*❯\s+\S")
+_RULE_LINE_RE = re.compile(r"^\s*─{10,}\s*$")
+_FORM_OPTION_RE = re.compile(r"^\s*(?:[›❯>]\s*)?\d+\.\s")
+_FORM_FOOTER_WORDS = ("press enter", "enter continue", "esc skip", "paste code here", "use arrow")
+_FORM_PRIORITY = {"login": 0, "trust": 1, "update": 2}
+_STARTUP_FORM_MAX_SPAN = 12
+
+
+def _is_prompt_line(raw_line: str) -> bool:
+    return bool(_CODEX_DRAFT_RE.match(raw_line) or _CLAUDE_DRAFT_RE.match(raw_line))
+
+
+def _is_form_header(lower_line: str, raw_line: str) -> bool:
+    if _is_prompt_line(raw_line):
+        return False
+    return (
+        "welcome to codex" in lower_line
+        or "update available" in lower_line
+        or "select login method" in lower_line
+        or "use the url below to sign in" in lower_line
+        or "sign in to claude" in lower_line
+        or bool(_RESTORE_INPUT[0][0].search(raw_line))
+    )
+
+
+def _is_active_composer_draft(rows: list[str], tool: str, row: int, column: int) -> bool:
+    """Is the cursor sitting on a real composer prompt holding a draft (not a menu item)?"""
+    cur = rows[row]
+    if not _is_prompt_line(cur):
+        return False
+    # A prompt line boxed between horizontal rules with no sibling numbered option
+    # or non-prompt form header inside the box is always a composer draft — even
+    # when the user typed a numbered sentence like «› 1. Select login method».
+    above_rule = next((i for i in range(row - 1, max(-1, row - 3), -1) if _RULE_LINE_RE.match(rows[i])), None)
+    below_rule = next((i for i in range(row + 1, min(len(rows), row + 3)) if _RULE_LINE_RE.match(rows[i])), None)
+    if above_rule is not None and below_rule is not None:
+        inner = range(above_rule + 1, below_rule)
+        has_sibling_option = any(k != row and bool(_FORM_OPTION_RE.match(rows[k])) for k in inner)
+        has_inner_header = any(_is_form_header(rows[k].lower(), rows[k]) for k in inner)
+        if not has_sibling_option and not has_inner_header:
+            return True
+    if _MENU_OPTION_RE.match(cur):
+        has_sibling_option = any(
+            k != row and bool(_FORM_OPTION_RE.match(rows[k]))
+            for k in range(max(0, row - 2), min(len(rows), row + 3))
+        )
+        has_header_above = any(
+            _is_form_header(rows[k].lower(), rows[k])
+            for k in range(max(0, row - 5), row)
+        )
+        if not has_sibling_option and not has_header_above and column >= len(cur.rstrip()):
+            return True
+        return False
+    if tool == "codex" and _CODEX_DRAFT_RE.match(cur):
+        return True
+    if tool == "claude-code" and _CLAUDE_DRAFT_RE.match(cur):
+        above = any(_RULE_LINE_RE.match(rows[i]) for i in range(max(0, row - 3), row))
+        below = any(_RULE_LINE_RE.match(rows[i]) for i in range(row + 1, min(len(rows), row + 4)))
+        if above or below:
+            return True
+    return False
+
+
+def _detect_startup_forms(rows: list[str], tool: str) -> list[tuple[str, int, int, tuple[int, ...]]]:
+    """Return every startup form present on screen as ``(kind, start_row, end_row, key_rows)``.
+
+    Each form's span is bounded to its own contiguous screen block so scrollback
+    history above the active area never triggers a false match, and when two
+    forms appear on the same screen the cursor position selects the active one.
+    Prompt/composer lines (``› …``, ``❯ …``) can never act as form headers.
+    """
+    low = [line.lower() for line in rows]
+    n = len(rows)
+    forms: list[tuple[str, int, int, tuple[int, ...]]] = []
+
+    def extend_menu_down(start_at: int, header_row: int, *, allow_blank: bool = True) -> int:
+        end = start_at
+        limit = min(n - 1, header_row + _STARTUP_FORM_MAX_SPAN)
+        i = start_at + 1
+        while i <= limit:
+            line = low[i]
+            raw = rows[i]
+            if not raw.strip():
+                if not allow_blank:
+                    break
+                # Keep a blank line only if a continuation line of this form follows it.
+                if i + 1 <= limit and (
+                    _FORM_OPTION_RE.match(rows[i + 1])
+                    or any(w in low[i + 1] for w in _FORM_FOOTER_WORDS)
+                ) and not _is_form_header(low[i + 1], rows[i + 1]):
+                    i += 1
+                    continue
+                break
+            if _is_form_header(line, raw):
+                break
+            if tool == "codex" and _CODEX_DRAFT_RE.match(raw) and not _MENU_OPTION_RE.match(raw):
+                break
+            if (
+                _FORM_OPTION_RE.match(raw)
+                or any(w in line for w in _FORM_FOOTER_WORDS)
+                or (raw.startswith("   ") and i > 0 and bool(_FORM_OPTION_RE.match(rows[i - 1])))
+            ):
+                end = i
+                i += 1
+                continue
+            break
+        return end
+
+    # 1. Codex update form: non-prompt «update available» + distinct «update now» and «skip until next version» rows.
+    if tool == "codex":
+        avail_rows = [i for i, line in enumerate(low) if "update available" in line and not _is_prompt_line(rows[i])]
+        for h in avail_rows:
+            hi = min(n, h + _STARTUP_FORM_MAX_SPAN + 1)
+            now_rows = [i for i in range(h + 1, hi) if "update now" in low[i]]
+            skip_rows = [i for i in range(h + 1, hi) if "skip until next version" in low[i]]
+            if now_rows and skip_rows and now_rows[0] != skip_rows[0]:
+                key_rows = (h, now_rows[0], skip_rows[0])
+                end = extend_menu_down(max(key_rows), h, allow_blank=False)
+                forms.append(("update", min(key_rows), end, key_rows))
+
+    # 2. Trust dialog: non-prompt _RESTORE_INPUT[0][0] match and its surrounding contiguous menu block.
+    for i, raw in enumerate(rows):
+        if not _is_prompt_line(raw) and _RESTORE_INPUT[0][0].search(raw):
+            start = i
+            while start > 0 and rows[start - 1].strip() and not _is_form_header(low[start - 1], rows[start - 1]):
+                if i - (start - 1) > 4:
+                    break
+                start -= 1
+            end = extend_menu_down(i, start, allow_blank=True)
+            forms.append(("trust", start, end, (i,)))
+
+    # 3. Login forms:
+    # (a) Codex sign-in: non-prompt «welcome to codex» header + sign-in option on a later row in its block.
+    for h, line in enumerate(low):
+        if "welcome to codex" not in line or _is_prompt_line(rows[h]):
+            continue
+        hi = min(n, h + _STARTUP_FORM_MAX_SPAN + 1)
+        choice_row: int | None = None
+        for j in range(h + 1, hi):
+            if _is_form_header(low[j], rows[j]) or (_CODEX_DRAFT_RE.match(rows[j]) and not _MENU_OPTION_RE.match(rows[j])):
+                break
+            if ("sign in with chatgpt" in low[j] or "use an api key" in low[j]
+                    or "finish signing in via your browser" in low[j]):
+                choice_row = j
+                break
+        if choice_row is not None:
+            end = extend_menu_down(choice_row, h, allow_blank=True)
+            forms.append(("login", h, end, (h, choice_row)))
+
+    # (b) Claude Code 2.1 sign-in: non-prompt «use the url below to sign in» + «paste code here» below it.
+    for h, line in enumerate(low):
+        if "use the url below to sign in" not in line or _is_prompt_line(rows[h]):
+            continue
+        hi = min(n, h + _STARTUP_FORM_MAX_SPAN + 1)
+        paste_rows = [j for j in range(h + 1, hi) if "paste code here" in low[j]]
+        if paste_rows:
+            p = paste_rows[0]
+            end = min(n - 1, p + 1) if p + 1 < n and rows[p + 1].strip() and not _is_form_header(low[p + 1], rows[p + 1]) else p
+            forms.append(("login", h, end, (h, p)))
+
+    # (c) «select login method» menu: non-prompt header with at least one option/footer line below.
+    for h, line in enumerate(low):
+        if "select login method" in line and not _is_prompt_line(rows[h]):
+            end = extend_menu_down(h, h, allow_blank=True)
+            if end > h:
+                forms.append(("login", h, end, (h,)))
+
+    # (d) «sign in to claude» + «login» within the same block (non-prompt header).
+    for h, line in enumerate(low):
+        if "sign in to claude" in line and not _is_prompt_line(rows[h]):
+            lo_i, hi_i = max(0, h - 3), min(n, h + 6)
+            login_rows = [j for j in range(lo_i, hi_i) if "login" in low[j] and not _is_prompt_line(rows[j])]
+            if login_rows:
+                start = min(h, login_rows[0])
+                end = extend_menu_down(max(h, login_rows[0]), start, allow_blank=True)
+                forms.append(("login", start, end, (h, login_rows[0])))
+
+    return forms
+
+
 def startup_question(screen: str, tool: str, row: int, column: int) -> str:
+    """Which startup form the cursor sits in right now (``login``, ``trust``,
+    ``update``), or ``""``. Decides by the active form at the cursor rather
+    than any phrase in scrollback history or a fixed check order."""
     from . import msgdeliver
 
     if msgdeliver.input_empty(screen, tool, cursor_row=row, cursor_column=column):
@@ -1112,18 +1297,22 @@ def startup_question(screen: str, tool: str, row: int, column: int) -> str:
     # the startup menu. Use the last drawn row when the rest is blank.
     while rows and not rows[-1].strip():
         rows.pop()
+    if not rows:
+        return ""
     row = min(row, len(rows) - 1)
-    context = "\n".join(rows[max(0, row - _RESTORE_DIALOG_CONTEXT_LINES):row + _RESTORE_DIALOG_CONTEXT_LINES + 1])
-    text = context.lower()
-    if tool == "codex" and all(word in text for word in ("update available", "update now", "skip until next version")):
-        return "update"
-    if _RESTORE_INPUT[0][0].search(context):
-        return "trust"
-    if (("welcome to codex" in text and ("sign in with chatgpt" in text or "use an api key" in text))
-            or "select login method" in text
-            or ("sign in to claude" in text and "login" in text)):
-        return "login"
-    return ""
+    if _is_active_composer_draft(rows, tool, row, column):
+        return ""
+    active = [
+        (kind, start, end, keys)
+        for kind, start, end, keys in _detect_startup_forms(rows, tool)
+        if start <= row <= end
+    ]
+    if not active:
+        return ""
+    # When two forms' spans touch at the cursor, pick the one whose matched
+    # lines sit closest to the cursor, breaking ties by login > trust > update.
+    active.sort(key=lambda f: (min(abs(row - k) for k in f[3]), _FORM_PRIORITY.get(f[0], 9)))
+    return active[0][0]
 
 
 _STARTUP_ANSWERS: dict[tuple[Path, str, str, str, float], str] = {}
@@ -2793,6 +2982,11 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
                 item.update(state="waiting", agent_permission={"text": perm[1], "at": pane[3], "kind": perm[0]})
             if err := _cached_pane_error(data_root, pane):
                 item.update(state="waiting", agent_error={"text": err, "at": pane[3]})
+    # Why an agent's tab stands still (stall.py): one answer for this list,
+    # the SP check and delivery.
+    from . import stall
+    stall.annotate(data_root, out, {sid: link for _r, sid, link, *_rest in prepared},
+                   {sid: (p or {}).get("pid") for _r, sid, _l, p, *_rest in prepared}, now)
     out.sort(key=lambda x: x.get("created") or "")
     return out
 

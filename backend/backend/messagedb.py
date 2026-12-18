@@ -11,7 +11,6 @@ from pathlib import Path
 
 NAME = "sp.sqlite"
 RESTORE_LOCK = ".message-restore.lock"
-RESTORE_GATE_LOCK = ".message-restore.gate.lock"
 LOCK_TIMEOUT_S = 3.0
 FIELDS = (
     "id", "project", "from_agent", "to_agent", "text", "sent_at", "reply_to",
@@ -98,28 +97,6 @@ _local = threading.local()
 _restoring = None
 # No transaction is kept open. SQLite keeps its WAL index available between
 # HTTP reads and each read-only connection sees the latest committed data.
-def _ensure_query_indexes(db: sqlite3.Connection, *, in_tx: bool = False) -> None:
-    """Create non-breaking partial indexes for inbox unread and waiting scans."""
-    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='messages'").fetchone():
-        return
-    sqls = (
-        "CREATE INDEX IF NOT EXISTS inflight_terminal_messages ON messages(terminal_state) "
-        "WHERE archived=0 AND terminal_state IN ('reserved','sending')",
-        "CREATE INDEX IF NOT EXISTS inbox_unread_messages ON messages(to_agent) "
-        "WHERE archived=0 AND read_at=''",
-    )
-    if in_tx:
-        for stmt in sqls:
-            db.execute(stmt)
-        return
-    try:
-        for stmt in sqls:
-            db.execute(stmt)
-        db.commit()
-    except sqlite3.OperationalError:
-        pass
-
-
 class ServerWAL:
     def __init__(self):
         self.root: Path | None = None
@@ -132,7 +109,6 @@ class ServerWAL:
         db = sqlite3.connect(uri, uri=True, check_same_thread=False)
         try:
             db.execute("SELECT count(*) FROM sqlite_master").fetchone()
-            _ensure_query_indexes(db)
         except BaseException:
             db.close()
             raise
@@ -297,7 +273,6 @@ def _initialize(root):
             db.execute(f"CREATE INDEX IF NOT EXISTS messages_{field} ON messages({field})")
         db.execute("CREATE INDEX IF NOT EXISTS pending_messages ON messages(to_agent, from_agent) "
                    "WHERE archived=0 AND delivered_via=''")
-        _ensure_query_indexes(db, in_tx=True)
         db.execute("CREATE TABLE IF NOT EXISTS imports (source TEXT PRIMARY KEY, digest TEXT, rows INTEGER)")
         db.execute("CREATE TABLE IF NOT EXISTS receipts (id TEXT, attempt INTEGER, kind TEXT, PRIMARY KEY(id,attempt,kind))")
         db.execute("CREATE TABLE IF NOT EXISTS csv_exports (project TEXT PRIMARY KEY, written INTEGER "

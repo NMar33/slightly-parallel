@@ -1667,17 +1667,14 @@ def test_meta_ahead_of_markdown_warns_on_the_retried_prompt(root: Path) -> None:
 
 
 def test_meta_timeout_preserves_both_files(root: Path) -> None:
-    cap = capture.TurnCapture(root, "alpha", "cc-busy", lock_timeout_s=0.05)
+    cap = capture.TurnCapture(root, "alpha", "cc-busy")
     cap.open_turn("question")
     before = cap.meta_path.read_bytes(), cap.chat_path.read_bytes()
     with capture.shared.locked(cap.meta_path) as held:
         assert held
-        cap.complete_turn("answer")
-    # While locked, meta.json and chat.md remain untouched and the close event is spooled.
+        with pytest.raises(TimeoutError):
+            cap.complete_turn("answer")
     assert before == (cap.meta_path.read_bytes(), cap.chat_path.read_bytes())
-    assert len(list((cap.folder / capture.shared.PENDING_CAPTURE_DIR).glob("*.json"))) == 1
-    assert cap.drain_spool() == 1
-    assert "**Agent**: answer\n" in cap.chat_path.read_text(encoding="utf-8")
 
 
 def test_auxiliary_meta_writer_cannot_overwrite_committed_turn_after_lock_timeout(

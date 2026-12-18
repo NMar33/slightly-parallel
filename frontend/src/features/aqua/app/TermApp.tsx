@@ -30,6 +30,7 @@
  * window of one workspace.
  */
 
+import { OFFLINE_BAND_HEIGHT, OfflineBand, waitsForYou } from '../../terminal/stall'
 import { persistPref, readPref, useWindowPref } from '../../../lib/uiPrefs'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode, type MutableRefObject } from 'react'
 import { useLocation } from 'react-router-dom'
@@ -51,7 +52,7 @@ import { DashboardRecord, useDashboard } from './dashboard'
 import Handover from '../../handover/Handover'
 import {
   LW, RW, chordOf, deriveWorkspaces, formatErrorClock, lastTabIn, rememberTab, detachUrl, fitSidebarWidths, foldTabs, groupWs, isAsleep, nextWaiting, parseView, placeSide, projectWs,
-  cycleLevel, moveTab, orderedTabs, resolveWs, roleOf, seatBoth, shownOf, stepIn, stepOut, tabSections, tilesOf, widths, wsIdOf,
+  cycleLevel, moveTab, orderedTabs, resolveWs, roleOf, seatBoth, stepIn, stepOut, tabSections, tilesOf, widths, wsIdOf,
   type AquaSession, type LastTabs, type Level, type Seats, type Side, type Workspace,
 } from './model'
 import { AllLevel, GAP, HEAD, PAD, TILE_H, WsLevel } from './overview'
@@ -87,9 +88,17 @@ import { useCloseMany } from './pages/useCloseMany'
 import type { InputLine } from './pages/closeList'
 import type { Live } from './pages/agentsList'
 import { getJson } from '../../../lib/getJson'
+import { SETTINGS_CHANNEL } from '../../../lib/settings'
+import {
+  fetchChatMemory,
+  modeToEnabled,
+  setChatMemoryMode,
+  type ChatMemoryResponse,
+  type MemoryChoiceMode,
+} from '../../chats/chatMarkup'
 import { pingDraftWait } from '../../agents/PingStatus'
 import { useWaitingMessages, type WaitingMessage } from '../../../lib/waitingMessages'
-import { t, tn } from '../../../i18n/scope/aqua'
+import { t, tc, tn } from '../../../i18n/scope/aqua'
 
 const CLOCK_REFRESH_INTERVAL_MS = 30_000
 const CHAT_LAYOUT_SETTLE_MS = 260
@@ -222,7 +231,7 @@ type Menu =
 function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: RestoreFocus }) {
   const location = useLocation()
   const view = useMemo(() => parseView(location.search), [location.search])
-  const { sessions, loaded, canSleep } = useSessions()
+  const { sessions, loaded, canSleep, networkDownSince } = useSessions()
   const { data: waiting } = useWaitingMessages()
   const waitingByAgent = useMemo(() => {
     const groups = new Map<string, WaitingMessage[]>()
@@ -296,7 +305,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   // At first: the workspace of a chat waiting on you, else of the newest terminal.
   const firstWs = useMemo(() => {
     const all = workspaces.flatMap((w) => w.sessions.map((s) => ({ w, s })))
-    const pick = all.find((x) => shownOf(x.s) === 'waiting') ?? all.sort((a, b) => (b.s.created || '').localeCompare(a.s.created || ''))[0]
+    const pick = all.find((x) => waitsForYou(x.s)) ?? all.sort((a, b) => (b.s.created || '').localeCompare(a.s.created || ''))[0]
     return pick?.w.id ?? workspaces[0]?.id ?? ''
   }, [workspaces])
   // A stored workspace can precede the session/group lists, or have been removed.
@@ -457,16 +466,36 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const termX = native ? lw : Math.round((vp.w - termW) / 2) + slide
   const frameH = native ? vp.h : vp.h - 2 * MARGIN
   const bar = folded ? BAR_FOLDED : Math.round(BAR / layout.prefs.titleScale)
+  const bandRef = useRef<HTMLDivElement>(null)
+  const [measuredBandH, setMeasuredBandH] = useState(0)
   useLayoutEffect(() => {
-    if (hasDashboard) setDashboardView(dashboardShown, bar)
-  }, [hasDashboard, dashboardShown, bar])
-  // The native dashboard view lies over the whole window under the title row: a panel opened from the row shows the terminal side first.
+    const el = bandRef.current
+    if (!networkDownSince || !el) {
+      setMeasuredBandH(0)
+      return
+    }
+    const read = () => {
+      const h = Math.ceil(el.getBoundingClientRect().height)
+      setMeasuredBandH(h > 0 ? h : OFFLINE_BAND_HEIGHT)
+    }
+    read()
+    if (typeof ResizeObserver !== 'function') return
+    const ro = new ResizeObserver(read)
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [networkDownSince])
+  const bandH = networkDownSince ? (measuredBandH || OFFLINE_BAND_HEIGHT) : 0
+  const contentTop = Math.round(bar + bandH)
+  useLayoutEffect(() => {
+    if (hasDashboard) setDashboardView(dashboardShown, contentTop)
+  }, [hasDashboard, dashboardShown, contentTop])
+  // The native dashboard view lies over the whole window under the title row (and offline band): a panel opened from the row shows the terminal side first.
   const showDashboard = dashboard.show
   useLayoutEffect(() => {
     if (detailShown && dashboardShown) showDashboard(false)
   }, [detailShown, dashboardShown, showDashboard])
   const strip = kind === 'chat' ? 0 : Math.round(STRIP / layout.prefs.tabsScale)
-  const bodyH = Math.max(120, frameH - bar - strip - (native ? 0 : 2))
+  const bodyH = Math.max(120, frameH - contentTop - strip - (native ? 0 : 2))
 
   function growWindow(left: number, right: number) {
     if (!left && !right) return
@@ -943,7 +972,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
       agents: () => openPage('agents'), task: (id) => void fromTask(id), tidy: () => openPage('close'),
     },
   }
-  const waitingHere = wsObj ? wsObj.sessions.filter((s) => shownOf(s) === 'waiting').length : 0
+  const waitingHere = wsObj ? wsObj.sessions.filter(waitsForYou).length : 0
   /** A terminal that can show its screen: not asleep, not ended (unless a shell was opened in it). */
   const screenable = (x: AquaSession) => !isAsleep(x) && (x.state !== 'ended' || reopened === x.id || x.restore_screen === true)
   const front = active && screenable(active) ? active : undefined
@@ -1013,7 +1042,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
           if (!group) return renderTab(tabs[0]!, wsObj?.kind === 'group' ? lane(wsObj.color) : undefined)
           const collapsed = collapsedGroups.includes(group.id)
           const color = lane(group.color)
-          const waiting = collapsed && tabs.find((tab) => shownOf(tab) === 'waiting')
+          const waiting = collapsed && tabs.find(waitsForYou)
           return (
             <div key={group.id} role="group" aria-label={group.name} className="flex shrink-0 items-end gap-1 mx-2">
               <div className="flex h-[22px] items-center mb-[2px] overflow-hidden rounded-[5px]" style={{ background: 'var(--aq-hover)', borderBottom: `2px solid ${color}` }}>
@@ -1404,17 +1433,20 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
           {folded && health && layout.prefs.showSessionTimer && <span className="absolute z-[2]" style={{ left: headerLeft + 40, top: 0 }}><TimerSlot folded /></span>}
           {kind !== 'chat' && !folded && toggleBtn('right')}
         </div>
+        {networkDownSince && (
+          <OfflineBand bandRef={bandRef} downSince={networkDownSince} standing={sessions.filter((s) => s.stall?.code === 'offline').length} />
+        )}
         {dashboardShown && (
-          <div className="absolute inset-x-0 bottom-0 flex items-center justify-center bg-[var(--aq-panel)]" style={{ top: bar }}>
+          <div className="absolute inset-x-0 bottom-0 flex items-center justify-center bg-[var(--aq-panel)]" style={{ top: contentTop }}>
             <p className="m-0 text-13 aq-ink3">{t('Loading Dashboard…')}</p>
           </div>
         )}
         {hasHandovers && (handoversShown || handoversOpened) &&
-          <div className="absolute inset-x-0 bottom-0 z-10" style={{ top: bar, visibility: handoversShown ? undefined : 'hidden' }}
+          <div className="absolute inset-x-0 bottom-0 z-10" style={{ top: contentTop, visibility: handoversShown ? undefined : 'hidden' }}
             aria-hidden={!handoversShown || undefined} {...(!handoversShown || detailShown ? { inert: '' } : {})}>
             <Handover active={handoversShown} />
           </div>}
-        <DetailHost top={bar} refocus={refocus} openChat={openChat} hasChat={hasChat} openTab={openTab} front={activeId} />
+        <DetailHost top={contentTop} refocus={refocus} openChat={openChat} hasChat={hasChat} openTab={openTab} front={activeId} />
         {/* Keep terminal geometry and xterm's live screen while the other side is up. */}
         <div className="relative flex min-h-0 flex-1" aria-hidden={!terminalShown || undefined}
           {...(!terminalShown || detailShown ? { inert: '' } : {})}
@@ -1442,7 +1474,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
       {menu && menu.kind !== 'keys' && <button type="button" aria-label={t('Close the menu')} tabIndex={-1} className="fixed inset-0 z-[35] cursor-default" onClick={() => { setMenu(null); refocus() }} />}
       {tabMenuS && menu?.kind === 'tab' && (
         <Float label={tabMenuS.label} className="w-[280px] overflow-y-auto [&>*]:shrink-0"
-          style={{ left: Math.max(0, Math.min(menu.x, lw + termW - 284)), top: bar + strip + 2, maxHeight: vp.h - bar - strip - 6 }}>
+          style={{ left: Math.max(0, Math.min(menu.x, lw + termW - 284)), top: contentTop + strip + 2, maxHeight: vp.h - contentTop - strip - 6 }}>
           <span className="aq-label px-6 py-4 truncate">{titleOf(tabMenuS)}</span>
           {menu.form === 'rename' ? (
             <form className="p-4" onSubmit={(e) => { e.preventDefault(); const v = String(new FormData(e.currentTarget).get('label') ?? '').trim(); if (v) void act.rename(tabMenuS.id, v); setMenu(null); refocus() }}>
@@ -1494,6 +1526,28 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
                 ? <Item onClick={() => void newTerminalOnRight(tabMenuS)}>{t('Open a new terminal on the right')}</Item>
                 : right?.id !== tabMenuS.id && screenable(tabMenuS) && <Item onClick={() => showRight(tabMenuS.id)}>{t('Open on the right')}</Item>)}
               {kind !== 'chat' && <Item onClick={() => detachChat(tabMenuS.id)}>{t('Detach into its own window')}</Item>}
+              {(tabInfo?.[tabMenuS.id]?.agent_id || tabMenuS.agent_id) && (() => {
+                const openedMenu = menu
+                return (
+                  <TabMemoryItems
+                    key={tabMenuS.id}
+                    agentId={tabInfo?.[tabMenuS.id]?.agent_id || tabMenuS.agent_id || ''}
+                    project={tabMenuS.project}
+                    onPicked={(msg) => {
+                      let shouldRefocus = false
+                      setMenu((cur) => {
+                        if (cur === openedMenu) {
+                          shouldRefocus = true
+                          return null
+                        }
+                        return cur
+                      })
+                      if (shouldRefocus) refocus()
+                      flash(msg)
+                    }}
+                  />
+                )
+              })()}
               <Item onClick={() => { setMenu(null); void act.close(tabMenuS.id).then(refocus) }}>{t('Close the terminal')}</Item>
             </>
           )}
@@ -1501,7 +1555,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
       )}
       {bulk && menu?.kind === 'tabSelection' && (
         <Float label={t('Selected tabs')} className="w-[280px]"
-          style={{ left: Math.max(0, Math.min(menu.x, lw + termW - 284)), top: bar + strip + 2 }}>
+          style={{ left: Math.max(0, Math.min(menu.x, lw + termW - 284)), top: contentTop + strip + 2 }}>
           <span className="aq-label px-6 py-4">{t('Selected tabs: {count}', { count: bulk.count })}</span>
           {bulk.tabs.length !== bulk.count ? <span className="px-6 py-4 text-12">{t('The selection changed. Select the tabs again.')}</span>
             : menu.naming ? <GroupForm submit={t('Make the group')} onSubmit={async (name, color) => {
@@ -1532,7 +1586,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
       )}
       {tabGroupMenu && menu?.kind === 'tabGroup' && (
         <Float key={tabGroupMenu.id} label={tabGroupMenu.name} className="w-[280px]"
-          style={{ left: Math.max(0, Math.min(menu.x, lw + termW - 284)), top: bar + strip + 2 }}>
+          style={{ left: Math.max(0, Math.min(menu.x, lw + termW - 284)), top: contentTop + strip + 2 }}>
           <GroupForm initial={tabGroupMenu} submit={t('Save')} onSubmit={(name, color) => {
             setMenu(null)
             refocus()
@@ -1546,7 +1600,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
         </Float>
       )}
       {groupMenuWs && (
-        <GroupMenu ws={groupMenuWs} style={{ left: lw + 40, top: bar + strip + 6 }} canSleep={canSleep}
+        <GroupMenu ws={groupMenuWs} style={{ left: lw + 40, top: contentTop + strip + 6 }} canSleep={canSleep}
           asleep={groupMenuWs.sessions.length > 0 && groupMenuWs.sessions.filter((s) => roleOf(s) !== 'server').every(isAsleep)}
           onEdit={(name, color) => void act.editGroup(groupMenuWs.key, { name, color })}
           onRemove={() => { void act.removeGroup(groupMenuWs.key); if (ws === groupMenuWs.id) select('', picked) }}
@@ -1607,6 +1661,113 @@ function KeyHints({ compact = false }: { compact?: boolean }) {
         </div>
       ))}
     </dl>
+  )
+}
+
+function TabMemoryItems({
+  agentId,
+  project,
+  onPicked,
+}: {
+  agentId: string
+  project: string
+  onPicked: (notice: string) => void
+}) {
+  const [mem, setMem] = useState<ChatMemoryResponse | null>(null)
+  const [loadErr, setLoadErr] = useState<string | null>(null)
+  const [saving, setSaving] = useState(false)
+  const mountedRef = useRef(true)
+
+  useEffect(() => {
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
+
+  useEffect(() => {
+    let activeCtrl = new AbortController()
+    const load = () => {
+      activeCtrl.abort()
+      const ctrl = new AbortController()
+      activeCtrl = ctrl
+      void fetchChatMemory(agentId, project, { depth: 'log' }, ctrl.signal)
+        .then((res) => {
+          if (!ctrl.signal.aborted) {
+            setMem(res)
+            setLoadErr(null)
+          }
+        })
+        .catch((err: unknown) => {
+          if (!ctrl.signal.aborted) {
+            setLoadErr(err instanceof Error && err.message ? err.message : t('Could not update chat memory'))
+          }
+        })
+    }
+    load()
+    let channel: BroadcastChannel | undefined
+    try { channel = new BroadcastChannel(SETTINGS_CHANNEL) } catch { /* ignore */ }
+    channel?.addEventListener('message', load)
+    return () => {
+      activeCtrl.abort()
+      channel?.removeEventListener('message', load)
+      channel?.close()
+    }
+  }, [agentId, project])
+
+  const state = mem?.state
+  const curMode: MemoryChoiceMode | null = state ? state.chat_mode : null
+  const statusText = state ? (state.enabled ? t('Memory: on') : t('Memory: off')) : t('Chat memory')
+  const tip = !state
+    ? (loadErr ?? undefined)
+    : state.source === 'chat'
+      ? (state.enabled ? t('enabled in this chat') : t('disabled in this chat'))
+      : state.source === 'project'
+        ? t('as in project')
+        : t('as in all projects')
+
+  const pick = async (mode: MemoryChoiceMode, label: string) => {
+    if (saving) return
+    setSaving(true)
+    try {
+      const res = await setChatMemoryMode(agentId, modeToEnabled(mode), project)
+      try {
+        const ch = new BroadcastChannel(SETTINGS_CHANNEL)
+        ch.postMessage(null)
+        ch.close()
+      } catch { /* ignore */ }
+      onPicked(`${res.state.enabled ? t('Memory: on') : t('Memory: off')} (${label})`)
+    } catch {
+      onPicked(t('Could not update chat memory'))
+    } finally {
+      if (mountedRef.current) setSaving(false)
+    }
+  }
+
+  return (
+    <div className="border-t border-[var(--aq-line)] mt-2 pt-2 flex flex-col" data-tab-memory={agentId}>
+      <span className="aq-label px-6 py-2 flex items-center justify-between gap-6" title={tip}>
+        <span>{statusText}</span>
+      </span>
+      <div className="flex items-center gap-4 px-6 pb-4">
+        {([
+          ['inherit', t('As in project')],
+          ['on', tc('memory', 'On')],
+          ['off', tc('memory', 'Off')],
+        ] as const).map(([mode, label]) => (
+          <button
+            key={mode}
+            type="button"
+            disabled={saving}
+            aria-pressed={curMode === mode}
+            data-tab-memory-choice={mode}
+            onClick={() => void pick(mode, label)}
+            className={`aq-btn line !h-[22px] text-11 flex-1 justify-center ${curMode === mode ? 'font-semibold' : 'opacity-80'}`}
+            style={curMode === mode ? { borderColor: 'var(--brand)', color: 'var(--text-primary)' } : undefined}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+    </div>
   )
 }
 

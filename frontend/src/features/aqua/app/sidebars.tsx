@@ -11,6 +11,7 @@ import { PingMark } from './PingMark'
  * tasks and a Markdown draft for its project, and workspace statistics.
  */
 
+import { STALL_WORD, StallWord, waitsForYou } from '../../terminal/stall'
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Activity, Bot, ChevronDown, ChevronRight, FilePenLine, GitFork, Link2, ListTodo, Menu, MessageSquare, Moon, Pin, Play, Server, Sun, X } from 'lucide-react'
@@ -20,7 +21,7 @@ import { useMsgMarkActions, useMsgMarks, usePinList, type MsgMark } from '../../
 import { MsgMarkButtons } from '../../../components/MsgMarkButtons'
 import { MarkGlyph } from '../../chats/ChatPins'
 import { useSessionTurns, type SessionTurn } from '../../agents/sessionTurns'
-import { isAsleep, isLive, roleOf, shownOf, type AquaSession, type Shown, type Workspace } from './model'
+import { isAsleep, isLive, roleOf, stateBucketOf, type AquaSession, type StateBucket, type Workspace } from './model'
 import { Dot, SHOWN_WORD, Swatch } from './parts'
 import { InspectorDraft, useInspectorDraft } from './InspectorDraft'
 import { InspectorTasks } from './InspectorTasks'
@@ -47,7 +48,7 @@ export function LeftSidebar({ workspaces, ws, active, canSleep, onChat, onWs, on
     <div key={s.id} className="group flex items-center">
       <button type="button" data-nodrag className="aq-row h-[24px] pl-20 pr-6 min-w-0 flex-1" aria-current={s.id === active} onClick={() => onChat(s.id)}
         style={{ opacity: isAsleep(s) ? 0.65 : 1 }}>
-        <Dot s={s} /><span className="truncate flex-1">{s.label}</span><PingMark sessions={[s]} />
+        <Dot s={s} /><span className="truncate flex-1">{s.label}</span><StallWord s={s} long /><PingMark sessions={[s]} />
       </button>
       {canSleep && s.state !== 'ended' && (
         <button type="button" data-nodrag className="aq-btn icon shrink-0 opacity-0 group-hover:opacity-100 focus:opacity-100"
@@ -65,7 +66,7 @@ export function LeftSidebar({ workspaces, ws, active, canSleep, onChat, onWs, on
           const here = w.id === ws
           const chats = w.sessions.filter((s) => roleOf(s) !== 'server')
           const asleep = chats.length > 0 && chats.every(isAsleep)
-          const waiting = w.sessions.filter((s) => shownOf(s) === 'waiting').length
+          const waiting = w.sessions.filter(waitsForYou).length
           return (
             <section key={w.id} className="mb-4">
               <div className="group flex items-center">
@@ -378,18 +379,23 @@ function Branches({ agentId, workspaces, onChat, onResume, onFork }: {
   )
 }
 
-const STATS: Shown[] = ['working', 'waiting', 'idle', 'asleep', 'ended', 'unknown']
+const STATS: StateBucket[] = ['working', 'waiting', 'offline', 'not_running', 'asleep', 'idle', 'ended', 'starting', 'unknown']
+const STAT_WORD: Record<StateBucket, string> = {
+  ...SHOWN_WORD,
+  offline: STALL_WORD.offline,
+  not_running: STALL_WORD.not_running,
+}
 
 function Stats({ workspaces }: { workspaces: Workspace[] }) {
   const live = workspaces.filter((w) => w.sessions.length > 0)
   const all = live.flatMap((w) => w.sessions)
-  const chips = (list: AquaSession[]) => STATS.map((k) => [k, list.filter((s) => shownOf(s) === k).length] as const).filter(([, n]) => n > 0)
+  const chips = (list: AquaSession[]) => STATS.map((k) => [k, list.filter((s) => stateBucketOf(s) === k).length] as const).filter(([, n]) => n > 0)
   const row = (key: string, name: ReactNode, list: AquaSession[], bold = false) => (
     <li key={key} className="flex items-start gap-8 py-6" style={{ borderTop: '1px solid var(--border-default)' }}>
       <span className={`w-[110px] shrink-0 inline-flex items-center gap-6 min-w-0 text-12 ${bold ? 'font-semibold' : ''}`} style={{ color: 'var(--text-primary)' }}>{name}</span>
       <span className="flex flex-wrap gap-4 min-w-0">
         {chips(list).map(([k, n]) => (
-          <span key={k} className="aq-chip" style={k === 'waiting' ? { color: 'var(--status-amber)' } : undefined}><b className="tabular-nums">{n}</b> {SHOWN_WORD[k]}</span>
+          <span key={k} className="aq-chip" style={k === 'waiting' ? { color: 'var(--status-amber)' } : undefined}><b className="tabular-nums">{n}</b> {STAT_WORD[k]}</span>
         ))}
       </span>
     </li>

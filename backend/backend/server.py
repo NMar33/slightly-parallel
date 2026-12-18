@@ -515,8 +515,6 @@ def _final_message_export(app):
         app.state.message_storage_stopped = True
         root = app.state.store.data_root
         if msgledger.ledger_path(root).exists():
-            from . import msgdeliver
-            msgdeliver.drain_capture_spools(root)
             msgledger.reconcile(root)
             msgarchive.export_completed(root)
 
@@ -1690,6 +1688,7 @@ async def _running_app(
     termlib.apply_scheme_at_start(data_root, start_settings)
     background_stop = asyncio.Event()
     git_warm_stop = threading.Event()
+    network_stop = threading.Event()
     git_warm_done = threading.Event()
     resurface_task = None
     usage_units_task = None
@@ -1703,8 +1702,6 @@ async def _running_app(
         app.state.root_lock = held
     try:
         if data_root.resolve() != FIXTURES.resolve():
-            from . import msgdeliver
-            msgdeliver.drain_capture_spools(data_root)
             msgledger.messagedb.initialize(data_root)
             msgledger.reconcile(data_root)
             app.state.message_wal.point_at(data_root)
@@ -1757,6 +1754,18 @@ async def _running_app(
             # now, beside its hooks: Claude Code's plan limits need it.
             from .routers.setup import ensure_statuslines
             threading.Thread(target=ensure_statuslines, args=(app.state.settings.data_root,), daemon=True).start()
+            # The server's own network check (netcheck.py): a tab says «no
+            # network» by this measure. The served app only — never a test
+            # or a sandbox — and off by its setting. Reads the active root
+            # from the server on every check (never a fixed startup path).
+            from . import netcheck
+
+            def _netcheck_root() -> Path | None:
+                with app.state.data_root_swap_lock:
+                    return None if network_stop.is_set() else app.state.store.data_root
+
+            threading.Thread(target=netcheck.loop, args=(_netcheck_root, network_stop),
+                             name="sp-netcheck", daemon=True).start()
             # Codex's plan limits, read on a schedule through codex
             # app-server (no chat, no tokens): the Usage page's Codex row.
             from . import toolwaits
@@ -1785,6 +1794,9 @@ async def _running_app(
             logbook.configure_retention(None, reason="server stopped")
         background_stop.set()
         git_warm_stop.set()
+        network_stop.set()
+        from . import netcheck
+        netcheck.reset()
         if watch:
             await asyncio.to_thread(git_warm_done.wait)
         await asyncio.to_thread(app.state.tab_rhythm.stop)
@@ -1925,6 +1937,8 @@ def _configure_root_switch(
         ever read the store/settings through ``app.state``, so the swap is
         visible immediately.
         """
+        from . import netcheck
+        netcheck.reset()
         previous_root = app.state.store.data_root
         logbook.configure_retention(None, reason="switching data folder")
         held = None
@@ -1937,8 +1951,6 @@ def _configure_root_switch(
         try:
             backup_engine.resume_pending_restore(new_root)
             if new_root.resolve() != FIXTURES.resolve():
-                from . import msgdeliver
-                msgdeliver.drain_capture_spools(new_root)
                 msgledger.messagedb.initialize(new_root)
                 msgledger.reconcile(new_root)
         except BaseException:
@@ -1960,6 +1972,10 @@ def _configure_root_switch(
                 migrate_legacy_board_lanes(new_store)
             except OSError as exc:
                 log.warning("board lane migration skipped on swap: %s", exc)
+            try:
+                gitmirror.migrate_legacy_choices(new_root)
+            except OSError as exc:
+                log.warning("git backup choices migration skipped on swap: %s", exc)
         cfg = app_settings.load(new_root)
         app.state.profile_requests = bool(cfg[request_profile.KEY])
         ultralog.configure(bool(cfg[ultralog.KEY]), data_root=new_root)
@@ -1971,6 +1987,7 @@ def _configure_root_switch(
         app.state.settings = dataclasses.replace(
             app.state.settings, data_root=new_root
         )
+        netcheck.reset()
         if app.state.retention_active:
             logbook.configure_retention(app_settings.server_log_limit_source(new_root))
         app.state.watchers = (
@@ -2080,6 +2097,10 @@ def create_app(
             migrate_legacy_board_lanes(store)
         except OSError as exc:
             log.warning("board lane migration skipped: %s", exc)
+        try:
+            gitmirror.migrate_legacy_choices(root)
+        except OSError as exc:
+            log.warning("git backup choices migration skipped: %s", exc)
     # The moments #now, #done, #think and #easy became commands here, made now if
     # missing (nowlib.stamp_starts); never on the shipped fixtures.
     if root.resolve() != FIXTURES.resolve():

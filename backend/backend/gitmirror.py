@@ -4,8 +4,8 @@ Agents work in many folders of one repository at once; a branch deleted,
 renamed or rebuilt by mistake is gone from it. The setting
 ``mirror.enabled`` (Settings › Backups › Git backup, off by default) is the
 answer for every project; a project may have an answer of its own, on or
-off, in ``git_backup.json`` at the data root, and then that one counts
-(``on_for``). For a project that is on, the server
+off, in ``settings.json`` under ``projects.<code/>.git_backup``, and then
+that one counts (``on_for``). For a project that is on, the server
 copies all branches of its repository into a bare repository inside the
 data folder (its subfolder ``git-backup``, or the folder chosen in
 ``mirror.folder``) every ``mirror.every_minutes`` — unfinished branches too, from
@@ -17,9 +17,10 @@ copies have a subfolder of their own there, which the data's backups, the
 file watcher and the other walkers of that folder leave out by name. The
 turns are taken by the server's own loop, off the request path.
 
-What is stored: ``git_backup.json`` at the data root (each project's own
-answer, true or false); in the copies' folder a bare repository for each
-repository, a lock file ``<mirror>.lock`` beside it, and inside it
+What is stored: ``settings.json`` at the data root (each project's own
+answer under ``projects.<code>.git_backup``, true or false; legacy
+``git_backup.json`` is migrated automatically); in the copies' folder a bare
+repository for each repository, a lock file ``<mirror>.lock`` beside it, and inside it
 ``sp-mirror.json`` — whose mirror it is, the last good turn, the last try,
 a turn that is running, the latest moment on record, the last packing.
 
@@ -63,8 +64,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from .file_safety import (GIT_BACKUP_FOLDER, FileSafetyError, acquire_flock, atomic_write_json, edit_json, is_link,
-                          path_touches, safe_read_json, store_folder, walk_path_hops)
+from . import hookshared
+from .file_safety import (GIT_BACKUP_FOLDER, FileSafetyError, acquire_flock, atomic_write_json, is_link,
+                          path_touches, safe_read_json as safe_read_json, store_folder, walk_path_hops)
 
 log = logging.getLogger(__name__)
 
@@ -80,9 +82,8 @@ GIT_TIMEOUT_SECONDS = 120
 #: The server's loop looks at the clock this often; the interval itself is
 #: the setting ``mirror.every_minutes``.
 TICK_SECONDS = 60
-#: The projects' own answers, at the data root: {"projects": {"<code>": true | false}}. Only
-#: answers the operator gave are written; a project not named follows the general setting.
-CHOICES_FILE = "git_backup.json"
+#: Legacy file name for per-project overrides, now unified into ``settings.json["projects"][code]["git_backup"]``.
+CHOICES_FILE = hookshared.LEGACY_GIT_BACKUP_FILE
 #: The mirror is packed this often (and after its first copy); the working repository never.
 GC_EVERY_SECONDS = 86400
 GC_TIMEOUT_SECONDS = 900
@@ -886,13 +887,8 @@ def read_state(mirror: Path) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def choices(data_root: Path) -> dict[str, bool]:
-    """Each project's own answer, where the operator gave one; a project not named follows the general setting."""
-    try:
-        got = safe_read_json(data_root / CHOICES_FILE)
-    except (OSError, ValueError):
-        return {}
-    projects = got.get("projects") if isinstance(got, dict) else None
-    return {str(k): v for k, v in projects.items() if isinstance(v, bool)} if isinstance(projects, dict) else {}
+    """Each project's own answer in ``settings.json["projects"][code]["git_backup"]`` (plus unmigrated legacy ``git_backup.json``)."""
+    return hookshared.project_feature_choices(data_root, "git_backup")
 
 
 def on_for(own: dict[str, bool], project: str, general: bool) -> bool:
@@ -906,16 +902,13 @@ def on_for(own: dict[str, bool], project: str, general: bool) -> bool:
 
 
 def set_project(data_root: Path, project: str, on: bool | None) -> dict[str, bool]:
-    """Give one project its own answer, or with None take it back to the general setting. The others stay."""
-    def change(doc: dict) -> dict:
-        projects = doc.get("projects")
-        kept_ = {k: v for k, v in (projects if isinstance(projects, dict) else {}).items() if k != project}
-        if on is not None:
-            kept_[project] = bool(on)
-        doc["projects"] = kept_
-        return doc
-    edit_json(data_root / CHOICES_FILE, change)
-    return choices(data_root)
+    """Give one project its own answer in ``settings.json["projects"][project]["git_backup"]``, or with None reset to general."""
+    return hookshared.set_project_feature_choice(data_root, project, "git_backup", on)
+
+
+def migrate_legacy_choices(data_root: Path) -> bool:
+    """Migrate legacy ``git_backup.json`` into ``settings.json["projects"][code]["git_backup"]`` once."""
+    return hookshared.migrate_legacy_git_backup_settings(data_root)
 
 
 def any_on(data_root: Path, general: bool, projects: list[str]) -> bool:

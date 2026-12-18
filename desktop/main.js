@@ -289,8 +289,11 @@ function fromDashboardHost(event) {
 }
 
 ipcMain.on('sp-dashboard-view', (event, visible, titleHeight) => {
+  const maxTop = mainWin && !mainWin.isDestroyed()
+    ? Math.max(34, Math.floor(mainWin.getContentBounds().height / 2))
+    : 200
   if (!fromDashboardHost(event) || typeof visible !== 'boolean' ||
-      !Number.isInteger(titleHeight) || titleHeight < 12 || titleHeight > 34) return
+      !Number.isInteger(titleHeight) || titleHeight < 12 || titleHeight > maxTop) return
   dashboard.show(visible, titleHeight)
 })
 

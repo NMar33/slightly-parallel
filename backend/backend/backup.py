@@ -162,7 +162,7 @@ DEFAULT_KEEP: dict[str, int] = {"horizon_days": 90, "manual": 10}
 
 
 def _read_backup_section(data_root: Path) -> dict[str, Any]:
-    """Strictly read the ``backup`` object from ``settings.json`` in one read without fallback.
+    """Strictly read the ``backup`` object from ``settings.json`` via ``app_settings.strict_section``.
 
     Distinguishes a genuinely absent ``settings.json`` or absent ``backup`` key
     (returns ``{}``) from any read error, symlink, broken JSON, or explicit
@@ -170,22 +170,15 @@ def _read_backup_section(data_root: Path) -> dict[str, Any]:
     """
     from . import app_settings
 
-    path = data_root / app_settings.SETTINGS_FILENAME
-    if is_link(path):
-        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is a symbolic link — refusing")
-    try:
-        stored = app_settings.safe_read_json(path)
-    except FileNotFoundError as exc:
-        if is_link(path):
-            raise BackupError(f"{app_settings.SETTINGS_FILENAME} is a symbolic link — refusing") from exc
-        return {}
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise BackupError(f"cannot read {app_settings.SETTINGS_FILENAME}: {exc}") from exc
-    if not isinstance(stored, dict):
-        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: expected a JSON object")
-    section = stored.get("backup", {})
-    if not isinstance(section, dict):
-        raise BackupError(f"{app_settings.SETTINGS_FILENAME} is invalid: 'backup' must be an object")
+    known, _present, section, reason = app_settings.strict_section(
+        data_root,
+        "backup",
+        retry_absent=False,
+        lock_held=True,
+        forbid_symlink=True,
+    )
+    if not known:
+        raise BackupError(f"{app_settings.SETTINGS_FILENAME}: {reason}")
     return section
 
 
@@ -1624,7 +1617,7 @@ def _stage_restore(backup_root: Path, name: str, data_root: Path, receipt: Path,
         raise
 
     source_names = [p.name for p in sorted(source.iterdir(), key=lambda p: p.name == messagedb.NAME)
-                    if p.name not in (messagedb.RESTORE_LOCK, messagedb.RESTORE_GATE_LOCK) and not _is_restore_control(p.name)]
+                    if p.name != messagedb.RESTORE_LOCK and not _is_restore_control(p.name)]
     aside = Path(tempfile.mkdtemp(prefix=f"{prefix}replaced-", dir=work))
     published = False
     try:
@@ -1668,7 +1661,7 @@ def _restore_handles(data_root: Path, incoming: list[str]):
     with ExitStack() as held:
         open_replacement = held.enter_context(messagedb.restoring(data_root))
         if (data_root / messagedb.NAME).exists() or (data_root / messagedb.RESTORE_LOCK).exists():
-            held.enter_context(msgledger.hook_restore_lock(data_root, timeout=None, exclusive=True))
+            held.enter_context(msgledger.hook_restore_lock(data_root, timeout=None))
         ledgers = _ledger_names([*data_root.iterdir(), *map(Path, incoming)])
         for ledger in sorted(ledgers):
             try:
@@ -1729,8 +1722,7 @@ def _finish_restore(data_root: Path, receipt: Path, plan: dict[str, Any], source
     work = aside.parent
     old = {_restore_name(piece): stamp for piece, stamp in plan["old"].items()}
     incoming = {_restore_name(piece): stamp for piece, stamp in plan["incoming"].items()}
-    if (any(_is_excluded_recorded_part(piece, stamp) for piece, stamp in old.items())
-            or messagedb.RESTORE_LOCK in incoming or messagedb.RESTORE_GATE_LOCK in incoming):
+    if any(_is_excluded_recorded_part(piece, stamp) for piece, stamp in old.items()) or messagedb.RESTORE_LOCK in incoming:
         raise BackupError(f"the restore receipt at {receipt} lists excluded entries")
     out: list[str] = []      # what left the data root, in order
     came: list[str] = []     # what arrived in it

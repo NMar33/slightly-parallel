@@ -3,8 +3,9 @@ import { NavLink } from 'react-router-dom'
 import { ChevronRight, SquareTerminal } from 'lucide-react'
 
 import { StarButton } from '../StarButton'
-import { STATE_COLOR, STATE_WORD, showTerminal, terminalOfAgent, useTerminals } from '../../lib/terminal'
+import { showTerminal, terminalOfAgent, useTerminals } from '../../lib/terminal'
 import { StateDot } from '../../features/terminal/parts'
+import { terminalDotAppearance, terminalStateLabel } from '../../features/terminal/stall'
 import { GROUP_COLOR } from '../../lib/groups'
 import { listedIn } from '../../lib/projectCodes'
 import { STAR_COLOR, useMarkToggle, useMarks } from '../../lib/marks'
@@ -225,12 +226,13 @@ export function AgentTree({
             {/* Its terminal: the state, and a click brings it forward. */}
             {(() => {
               const term = terminalOfAgent(terms, agent.agent_id)
+              const label = term ? terminalStateLabel(term) : ''
               return term ? (
                 <button type="button" onClick={(e) => { e.preventDefault(); e.stopPropagation(); showTerminal(term.id) }}
-                  title={t('Terminal: {state}. Click to show it', { state: STATE_WORD[term.state] })} aria-label={t('Show its terminal ({state})', { state: STATE_WORD[term.state] })}
+                  title={t('Terminal: {state}. Click to show it', { state: label })} aria-label={t('Show its terminal ({state})', { state: label })}
                   className="shrink-0 inline-flex items-center gap-2 px-2 rounded-input hover:bg-elevated">
-                  <SquareTerminal size={10} style={{ color: STATE_COLOR[term.state] }} aria-hidden />
-                  <StateDot state={term.state} size={6} />
+                  <SquareTerminal size={10} style={{ color: terminalDotAppearance(term).color }} aria-hidden />
+                  <StateDot state={term.state} starting={term.starting} stall={term.stall} size={6} />
                 </button>
               ) : null
             })()}

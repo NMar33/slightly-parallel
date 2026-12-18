@@ -21,7 +21,8 @@ import { todayYYMMDD } from '../../../utils/dateUtils'
 import { useAquaActions, useSessions } from '../../aqua/app/api'
 import { hasNativeAgentTerminal, openWindow } from '../../aqua/app/bridge'
 import { PingStatus } from '../../agents/PingStatus'
-import { detachUrl, shownOf } from '../../aqua/app/model'
+import { detachUrl, stateBucketOf } from '../../aqua/app/model'
+import { STALL_WORD } from '../stall'
 import { useTabInfo } from '../../aqua/app/tabs/facts'
 import { coreColor, useCoreWrites } from '../../architecture/cores/data'
 import { chooseCoresMode } from '../../architecture/page/mode'
@@ -405,7 +406,7 @@ export function AgentCard(p: CardProps & { goTo?: (sid: string) => void }) {
   const { sessions } = useSessions()
   const tabs = useTabInfo()
   const live = sessions.find((s) => s.state !== 'ended' && (tabs?.[s.id]?.agent_id || s.agent_id) === p.id)
-  const state = live ? shownOf(live) : ''
+  const state = live ? stateBucketOf(live) : ''
   const show = (sid: string) => { if (p.goTo) p.goTo(sid); else openWindow(detachUrl('chat', sid)) }
   const resume = () => run(p.say, async () => {
     p.close()
@@ -461,6 +462,8 @@ export function AgentCard(p: CardProps & { goTo?: (sid: string) => void }) {
 const STATE_WORD: Record<string, string> = {
   working: t('working'), waiting: t('your turn'), asleep: t('asleep'), idle: t('a prompt'), ended: t('ended'),
   starting: terminalStateWord('unknown', true),
+  offline: STALL_WORD.offline,
+  not_running: STALL_WORD.not_running,
 }
 
 /* ------------------------------------------------------------ a commit */
