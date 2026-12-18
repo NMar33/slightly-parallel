@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 from uuid import UUID
 
-from . import __version__, mcp_args
+from . import __version__, chatstore, mcp_args
 # This process's parents: the capture hook reads them the same way, and the
 # two find each other by the tool process they share (hookshared.py).
 from .hookshared import ancestors, parse_target
@@ -176,6 +176,8 @@ TOOLS: dict[str, str] = {
     "notes": "The project's notes, or one note with the operator's ticks, answers and comments.",
     "message": "Send a message to another chat (an agent): advice between agents, delivered to Codex by thread, to Claude Code by terminal, or through the hooks or inbox.",
     "messages": "This chat's messages from other agents: unread first (reading marks them read), then the newest read ones.",
+    "chat_mark": "Group recent turns of this chat into topics and fragments (log, importance, tasks, cores, work), mark skipped turns, or link tasks and cores to earlier fragments.",
+    "chat_memory": "Read a chat's topics and fragments at log, quotes or highlights depth, or expand specific turns and fragment work notes in full.",
 }
 #: A program's tools (ProgramTranslator): the server refuses it everything else.
 PROGRAM_TOOLS: dict[str, str] = {
@@ -350,7 +352,7 @@ PROJECT_READ = "a project code; leave it out for this chat's home"
 _PROJECT_ARG_OF = {
     "task_move": "required destination project code",
     **dict.fromkeys(("write_entry", "core_new", "note_write", "map_write", "architecture_page",
-                     "scan_material", "map_material", "architecture_material"), PROJECT_ARG),
+                     "scan_material", "map_material", "architecture_material", "chat_mark"), PROJECT_ARG),
     "usage": "a project code, or all",
 }
 
@@ -1756,6 +1758,57 @@ class Translator:
              "inputSchema": {"type": "object", "properties": {
                  "recent": {"type": "integer", "minimum": 0, "maximum": mcp_args.MESSAGES_RECENT_LIMIT,
                             "description": "how many read and sent messages to show per list (default 10)"}}}},
+            {"name": "chat_mark",
+             "description": (
+                 "Record a batch of chat fragments and topics for this chat, mark noise turns as `skipped_turns`, "
+                 "or retrospectively attach `tasks` and real project `cores` (`cr_…`) to existing fragments via "
+                 "`link_fragments`. Each item in `mark` has `topic` (`\"new\"`, `\"new:<alias>\"`, or `\"tp_…\"`), "
+                 "`turns` (`[38, 39]` or `\"38-39\"`), `importance` (`0..4`), factual `log`, optional `tasks` (`tk_…`), "
+                 "optional `cores` (`cr_…`), and optional `work` (`{desc, where?, findings?}`). Fragments have no "
+                 "titles or domains." + REPEAT_WHERE),
+             "inputSchema": {"type": "object", "properties": {
+                 "mark": {"type": "array", "items": {
+                     "type": "object",
+                     "properties": {
+                         "topic": {"type": "string", "description": "'new', 'new:<alias>', or existing 'tp_…'"},
+                         "turns": {"type": ["array", "string"], "items": {"type": "integer"}},
+                         "importance": {"type": "integer", "minimum": 0, "maximum": 4},
+                         "log": {"type": "string", "description": "short factual log of what happened in these turns"},
+                         "tasks": {"type": "array", "items": {"type": "string"}},
+                         "cores": {"type": "array", "items": {"type": "string"}, "description": "real project cr_… IDs"},
+                         "work": {"type": "object", "properties": {
+                             "desc": {"type": "string", "description": "short factual description (up to 200 chars)"},
+                             "where": {"type": "array", "items": {"type": "string"}},
+                             "findings": {"type": "array", "items": {"type": "string"}},
+                         }, "required": ["desc"]},
+                     },
+                     "required": ["topic", "turns", "importance", "log"],
+                 }},
+                 "skipped_turns": {"type": ["array", "string"], "items": {"type": "integer"}},
+                 "link_fragments": {"type": "array", "items": {
+                     "type": "object",
+                     "properties": {
+                         "id": {"type": "string", "description": "existing fragment ID (fr_…)"},
+                         "tasks": {"type": "array", "items": {"type": "string"}},
+                         "cores": {"type": "array", "items": {"type": "string"}},
+                     },
+                     "required": ["id"],
+                 }},
+             }}},
+            {"name": "chat_memory",
+             "description": (
+                 "Read chat topics, fragments, and turn coverage at `depth` (`log`, `quotes`, or `highlights`), "
+                 "and selectively expand individual messages (`38/u`, `38/a`, `38/m`, `38/m:msg_…`, `msg:msg_…`), "
+                 "a fragment's technical `work` block (`fr_01/work`), or a whole fragment (`fr_01`) into `expanded`. "
+                 "Omit `chat` to read this chat; pass `chat` (`cc-…`, `codex-…`, `ag-…`) to read another chat."),
+             "inputSchema": {"type": "object", "properties": {
+                 "chat": {"type": "string", "description": "agent_id of the chat to read; leave out for this chat"},
+                 "topic": {"type": "string", "description": "filter to one topic (tp_…)"},
+                 "fragment": {"type": "string", "description": "filter to one fragment (fr_…)"},
+                 "depth": {"type": "string", "enum": ["log", "quotes", "highlights"]},
+                 "expand": {"type": ["array", "string"], "items": {"type": "string"},
+                            "description": "item address(es) to expand in full: 38/u, 38/a, 38/m:msg_…, msg:msg_…, fr_01/work, fr_01"},
+             }}},
         ])
 
         if any(tool["name"] == "my_role" for tool in (self.schema or {}).get("tools", [])):
@@ -2013,6 +2066,43 @@ class Translator:
         recent = args.get("recent")
         q = f"?recent={recent}" if recent is not None else ""
         return self.api.post(f"/api/messages/inbox{q}", {"agent_id": self.identity()["agent_id"]})
+
+    def _call_chat_mark(self, _name: str, args: dict) -> Any:
+        who = self.identity()
+        target = self._target(args, who)
+        payload: dict[str, Any] = {
+            "agent_id": who["agent_id"],
+            "project": target,
+            **_write_key(args),
+        }
+        for key in ("mark", "skipped_turns", "link_fragments"):
+            if key in args and args[key] is not None:
+                payload[key] = args[key]
+        aid = urllib.parse.quote(str(who["agent_id"]), safe="")
+        return self._post_intent(f"{chatstore.CHATS_API_PREFIX}{aid}/memory/mark", payload, who)
+
+    def _call_chat_memory(self, _name: str, args: dict) -> Any:
+        chat_arg = _text(args, "chat").strip()
+        explicit_project = _project_arg(args)
+        if chat_arg:
+            target_chat = chat_arg
+            project = explicit_project
+        else:
+            who = self.identity()
+            target_chat = str(who["agent_id"])
+            project = explicit_project or self._target(args, who)
+        query: dict[str, str] = {}
+        if project:
+            query["project"] = project
+        for key in ("depth", "topic", "fragment"):
+            val = _text(args, key).strip()
+            if val:
+                query[key] = val
+        exp = _list(args, "expand")
+        if exp:
+            query["expand"] = ",".join(x.strip() for x in exp if x.strip())
+        qs = f"?{urllib.parse.urlencode(query)}" if query else ""
+        return self.api.get(f"{chatstore.CHATS_API_PREFIX}{urllib.parse.quote(target_chat, safe='')}/memory{qs}")
 
     def _call_carry_brief(self, _name: str, args: dict) -> Any:
         who = self.identity()
@@ -2459,6 +2549,8 @@ class Translator:
         "usage_prices_material": lambda self, _name, _args: self.api.get("/api/usage/prices/material"),
         "usage_prices_write": _call_usage_prices_write,
         "usage": _call_usage,
+        "chat_mark": _call_chat_mark,
+        "chat_memory": _call_chat_memory,
     }
 
     def resource_defs(self) -> list[dict]:

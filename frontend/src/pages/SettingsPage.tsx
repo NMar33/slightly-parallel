@@ -6,7 +6,6 @@ import { toast } from 'sonner'
 import { DataRootCard } from '../components/DataRootCard'
 import { WithContents } from '../components/WithContents'
 import { AppearanceCard } from '../features/settings/AppearanceCard'
-import { GitBackupProjects, MIRROR_QUERY_KEY } from '../features/settings/GitBackupProjects'
 import { ProjectTabsCard } from '../features/settings/ProjectTabsCard'
 import { SidebarCard } from '../features/settings/SidebarCard'
 import { PromptsCard } from '../features/settings/PromptsCard'
@@ -59,8 +58,6 @@ export default function SettingsPage() {
     onSuccess: () => {
       setDraft({})
       void queryClient.invalidateQueries({ queryKey: SETTINGS_QUERY_KEY })
-      // The block under "Git backup" shows what the saved switch makes of each project.
-      void queryClient.invalidateQueries({ queryKey: MIRROR_QUERY_KEY })
     },
     onError: (e: Error) => toast.error(e.message),
   })
@@ -132,8 +129,6 @@ export default function SettingsPage() {
                     value={valueOf(s)}
                     onChange={(v) => setDraft((d) => ({ ...d, [s.key]: v }))}
                   />
-                  {/* Under the general switch and its interval: each project's own answer, its copy's size and age. */}
-                  {s.key === 'mirror.every_minutes' && <GitBackupProjects />}
                   {s.key === 'storage.typing_high_mb' && historyBytes > Number(s.value) * 1024 ** 2 && (
                     <p className="text-13 text-secondary">
                       {t('Work history exceeds the limit ({size} MiB). Protected minutes are kept.', {

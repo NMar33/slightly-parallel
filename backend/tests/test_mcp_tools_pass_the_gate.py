@@ -54,6 +54,7 @@ ARGS: dict[str, dict[str, Any]] = {
     "note_write": {"text": "# A note", "kind": "context"},
     "note_image": {"id": "nt_none", "path": __file__},
     "message": {"to": "cc-none000", "text": "x"},
+    "chat_mark": {"mark": [{"topic": "new", "turns": [1], "importance": 2, "log": "Checked the gate."}]},
 }
 
 

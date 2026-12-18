@@ -1,0 +1,832 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { MemoryRouter } from 'react-router-dom'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { ChatReader } from '../agents/chatReader'
+import { ChatFragmentEntry } from '../handover/ChatFragmentEntry'
+import { DeskProvider, useDeskState, type Desk } from '../handover/desk'
+import { threadKey, type ChatFragmentEntryView } from '../handover/contract'
+import {
+  AGENT_INTERPRETATION_DISCLAIMER,
+  formatTurnsRange,
+  isMarkupLine,
+  parsePrefixedIds,
+  parseTurnsInput,
+  stripChatMarkup,
+  type ChatFragmentView,
+  type ChatMemoryResponse,
+} from './chatMarkup'
+import { ChatMemoryPanel } from './ChatMemoryPanel'
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+})
+
+describe('chatMarkup helpers', () => {
+  it('strips standalone #u/#m/#a lines outside fenced code blocks only', () => {
+    const raw = [
+      '#u(<4; 1,19)',
+      '#m(msg_ab12cd; 3; 1,40)',
+      '',
+      'Synthetic answer paragraph one.',
+      '',
+      '```text',
+      '#u(3; 1)',
+      '#a(2; 2)',
+      '```',
+      '',
+      '~~~markdown',
+      '#m(4)',
+      '~~~',
+      '',
+      '# Normal heading stays',
+      '#a(3; 1; 2,5,40)',
+    ].join('\n')
+
+    const clean = stripChatMarkup(raw)
+    expect(clean).not.toContain('#u(<4; 1,19)')
+    expect(clean).not.toContain('#m(msg_ab12cd; 3; 1,40)')
+    expect(clean).not.toContain('#a(3; 1; 2,5,40)')
+    expect(clean).toContain('Synthetic answer paragraph one.')
+    expect(clean).toContain('#u(3; 1)')
+    expect(clean).toContain('#a(2; 2)')
+    expect(clean).toContain('#m(4)')
+    expect(clean).toContain('# Normal heading stays')
+  })
+
+  it('leaves invalid markup lines (#u(0; 1), #a(3; 0)) untouched to match backend core', () => {
+    expect(isMarkupLine('#u(0)')).toBe(true)
+    expect(isMarkupLine('#a(3; 0,40)')).toBe(true)
+    expect(isMarkupLine('#u(0; 1)')).toBe(false)
+    expect(isMarkupLine('#a(3; 0)')).toBe(false)
+    expect(isMarkupLine('#a(3; 0,1,10)')).toBe(false)
+
+    const raw = ['#u(0; 1)', '#a(3; 0)', '#u(0)', 'Kept reply body.'].join('\n')
+    const clean = stripChatMarkup(raw)
+    expect(clean).toContain('#u(0; 1)')
+    expect(clean).toContain('#a(3; 0)')
+    expect(clean).not.toContain('#u(0)\n')
+    expect(clean).toContain('Kept reply body.')
+  })
+
+  it('parses and formats turn ranges and prefixed IDs and rejects unsafe integers', () => {
+    expect(parseTurnsInput('12-14, 16')).toEqual([12, 13, 14, 16])
+    expect(parseTurnsInput('12–13 15')).toEqual([12, 13, 15])
+    expect(parseTurnsInput('5-2')).toBeNull()
+    expect(parseTurnsInput('abc')).toBeNull()
+    expect(parseTurnsInput('9007199254740992')).toBeNull()
+    expect(parseTurnsInput('9007199254740992-9007199254740992')).toBeNull()
+    expect(parseTurnsInput('9007199254740991-9007199254740991')).toBeNull()
+    expect(formatTurnsRange([16, 12, 13, 14])).toBe('12–14, 16')
+    expect(parsePrefixedIds('cr_alpha1, bad_domain, cr_beta2', 'cr_')).toEqual({
+      ids: ['cr_alpha1', 'cr_beta2'],
+      invalid: ['bad_domain'],
+    })
+  })
+})
+
+describe('ChatReader markup stripping and fragment dividers', () => {
+  it('hides #u/#a lines in agent replies, keeps operator pasted #u lines, and folds fragments', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const session = {
+      id: 'ses_demo01',
+      created_date: '2612-17',
+      start_time: '10:00',
+      end_time: '10:15',
+      duration_min: 15,
+      turns_n: 2,
+      l1: 'Synthetic session',
+    }
+    const fragments: ChatFragmentView[] = [{
+      id: 'fr_01',
+      topic: 'tp_01',
+      turns: [1, 2],
+      importance: 3,
+      importance_effective: 4,
+      operator_tags: ['vision'],
+      tasks: ['tk_demo0001'],
+      cores: ['cr_demo0001'],
+      created_at: '2026-12-17T10:15:00',
+      tokens_est: 240,
+      log: 'Investigated synthetic parser boundaries and turn folding behavior.',
+    }]
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/sessions/turns')) {
+        return Response.json({
+          turns: {
+            ses_demo01: [
+              {
+                n: 1,
+                at: '10:01',
+                user: 'Operator pasted example:\n#u(3; 1)\nDoes copy-paste stay intact?',
+                agent: '#u(3; 1)\n\nVisible synthetic reply one.\n\n#a(2; 1)',
+              },
+              {
+                n: 2,
+                at: '10:05',
+                user: 'Second synthetic user turn.',
+                agent: 'Visible synthetic reply two.',
+              },
+            ],
+          },
+        })
+      }
+      return Response.json({})
+    }))
+
+    const { container, unmount } = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <ChatReader
+            sessions={[session]}
+            fragments={fragments}
+            onOpenLens={() => {}}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByText(/Visible synthetic reply one/)).toBeInTheDocument()
+      })
+      // User pasted #u(3; 1) stays untouched; agent's #a(2; 1) is stripped.
+      expect(screen.getByText(/Does copy-paste stay intact/)).toBeInTheDocument()
+      expect(container.textContent).toContain('#u(3; 1)')
+      expect(container.textContent).not.toContain('#a(2; 1)')
+
+      // Fragment divider renders once and collapses turns inside fr_01.
+      const divider = container.querySelector('[data-fragment-divider="fr_01"]')
+      expect(divider).not.toBeNull()
+      expect(divider?.textContent).toContain('Investigated synthetic parser boundaries')
+
+      const toggle = container.querySelector('[data-fragment-toggle="fr_01"]') as HTMLButtonElement
+      fireEvent.click(toggle)
+      expect(screen.queryByText(/Visible synthetic reply one/)).not.toBeInTheDocument()
+      expect(screen.queryByText(/Second synthetic user turn/)).not.toBeInTheDocument()
+
+      fireEvent.click(toggle)
+      expect(screen.getByText(/Visible synthetic reply one/)).toBeInTheDocument()
+    } finally {
+      unmount()
+      client.clear()
+    }
+  })
+})
+
+describe('ChatMemoryPanel', () => {
+  const baseMemory: ChatMemoryResponse = {
+    project: 'DEMO',
+    agent_id: 'ag-demo01',
+    coverage: {
+      total_turns: 6,
+      unmarked_turns: [6],
+      unfragmented_turns: [5, 6],
+      skipped_turns: [3],
+    },
+    topics: [{
+      id: 'tp_01',
+      created_at: '2026-12-17T10:00:00',
+      tasks: ['tk_demo0001'],
+      cores: ['cr_demo0001'],
+      fragment_ids: ['fr_01'],
+    }],
+    fragments: [{
+      id: 'fr_01',
+      topic: 'tp_01',
+      turns: [1, 2],
+      importance: 3,
+      importance_effective: 4,
+      operator_tags: ['vision'],
+      tasks: ['tk_demo0001'],
+      cores: ['cr_demo0001'],
+      created_at: '2026-12-17T10:10:00',
+      tokens_est: 520,
+      log: 'Compared synthetic slot locking approaches across two helper modules.',
+    }],
+  }
+
+  it('switches depth log -> quotes -> highlights, expands items and work disclaimer, and patches fragment', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const patchedBodies: unknown[] = []
+    const jumpedTurns: number[] = []
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        patchedBodies.push(JSON.parse(String(init.body)))
+        return Response.json({ ...baseMemory.fragments[0], importance: 4, cores: ['cr_demo0001', 'cr_demo0002'] })
+      }
+      if (url.includes('expand=fr_01%2Fwork')) {
+        return Response.json({
+          ...baseMemory,
+          expanded: {
+            'fr_01/work': {
+              addr: 'fr_01/work',
+              disclaimer: AGENT_INTERPRETATION_DISCLAIMER,
+              desc: 'Locking call sites in synthetic storage module.',
+              where: ['backend/backend/demo_store.py — lock_slot()'],
+              findings: ['Timeout branch left stale handle open before retry.'],
+              tokens_est: 180,
+            },
+          },
+        })
+      }
+      if (url.includes('expand=2%2Fa')) {
+        return Response.json({
+          ...baseMemory,
+          expanded: {
+            '2/a': {
+              addr: '2/a',
+              turn: 2,
+              side: 'a',
+              text: 'Complete unabridged synthetic agent answer for turn two.',
+              tokens_est: 410,
+            },
+          },
+        })
+      }
+      if (url.includes('depth=highlights')) {
+        return Response.json({
+          ...baseMemory,
+          fragments: [{
+            ...baseMemory.fragments[0]!,
+            highlights: {
+              messages: [
+                {
+                  addr: '1/u',
+                  turn: 1,
+                  side: 'u',
+                  weight: 4,
+                  operator_tags: ['vision'],
+                  full: true,
+                  shown_tokens: 24,
+                  total_tokens: 24,
+                  quotes: ['Keep locking atomic across helper and server.'],
+                  full_text: 'Keep locking atomic across helper and server.',
+                },
+                {
+                  addr: '2/a',
+                  turn: 2,
+                  side: 'a',
+                  weight: 3,
+                  full: false,
+                  shown_tokens: 45,
+                  total_tokens: 410,
+                  quotes: ['Proposed shared lock path for atomic writes.'],
+                },
+              ],
+              work: {
+                addr: 'fr_01/work',
+                desc: 'Locking call sites in synthetic storage module.',
+                files: ['backend/backend/demo_store.py'],
+                tokens_est: 180,
+              },
+            },
+          }],
+        })
+      }
+      if (url.includes('depth=quotes')) {
+        return Response.json({
+          ...baseMemory,
+          fragments: [{
+            ...baseMemory.fragments[0]!,
+            quotes: [{
+              addr: '1/u',
+              turn: 1,
+              side: 'u',
+              weight: 4,
+              quotes: ['Keep locking atomic across helper and server.'],
+              paired_context: {
+                direction: '<',
+                addr: '0/a',
+                quotes: ['Previous proposal excerpt'],
+                question_tail: 'Should both writers share one lock?',
+                total_tokens: 300,
+              },
+            }],
+          }],
+        })
+      }
+      return Response.json(baseMemory)
+    }))
+
+    const { container, unmount } = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <ChatMemoryPanel
+            agentId="ag-demo01"
+            project="DEMO"
+            onJumpToTurn={(turn) => jumpedTurns.push(turn)}
+          />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByText(/Compared synthetic slot locking/)).toBeInTheDocument()
+      })
+      // No legacy L1-L4 labels or domains terminology anywhere in the rendered UI.
+      expect(container.textContent).not.toMatch(/\bL[1-4]\b/)
+      expect(container.textContent).not.toMatch(/\bdomains?\b/i)
+      expect(container.querySelector('[data-memory-coverage]')?.textContent).toContain('2')
+
+      // Switch to Key quotes.
+      fireEvent.click(screen.getByRole('tab', { name: 'Key quotes' }))
+      await waitFor(() => {
+        expect(screen.getByText('Keep locking atomic across helper and server.')).toBeInTheDocument()
+        expect(screen.getByText('Should both writers share one lock?')).toBeInTheDocument()
+      })
+
+      // Switch to Highlights, expand message 2/a and work fr_01/work.
+      fireEvent.click(screen.getByRole('tab', { name: 'Highlights' }))
+      await waitFor(() => {
+        expect(container.querySelector('[data-full-badge]')).not.toBeNull()
+        expect(container.querySelector('[data-work-block="fr_01/work"]')).not.toBeNull()
+      })
+
+      fireEvent.click(container.querySelector('[data-expand-btn="2/a"]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(screen.getByText('Complete unabridged synthetic agent answer for turn two.')).toBeInTheDocument()
+      })
+
+      fireEvent.click(container.querySelector('[data-expand-work="fr_01/work"]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(screen.getByText(AGENT_INTERPRETATION_DISCLAIMER)).toBeInTheDocument()
+        expect(screen.getByText('Timeout branch left stale handle open before retry.')).toBeInTheDocument()
+      })
+
+      // Operator inline edit uses PillGroup radiogroup for importance, validates cr_ prefix inline, and sends PATCH.
+      fireEvent.click(container.querySelector('[data-edit-btn="fr_01"]') as HTMLButtonElement)
+      fireEvent.click(screen.getByRole('radio', { name: '4' }))
+      const coresInput = screen.getByPlaceholderText('cr_1234abcd') as HTMLInputElement
+      fireEvent.change(coresInput, { target: { value: 'invalid_domain' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      expect(screen.getByRole('alert').textContent).toContain('cr_')
+      expect(patchedBodies).toHaveLength(0)
+
+      fireEvent.change(coresInput, { target: { value: 'cr_demo0001, cr_demo0002' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => {
+        expect(patchedBodies).toHaveLength(1)
+      })
+      expect(patchedBodies[0]).toEqual({
+        importance: 4,
+        turns: [1, 2],
+        tasks: ['tk_demo0001'],
+        cores: ['cr_demo0001', 'cr_demo0002'],
+      })
+
+      // Unmarked filter lists unfragmented turns and jumps on click.
+      fireEvent.click(screen.getByRole('tab', { name: /Unmarked/ }))
+      fireEvent.click(screen.getByRole('button', { name: '#5' }))
+      expect(jumpedTurns).toContain(5)
+    } finally {
+      unmount()
+      client.clear()
+    }
+  })
+
+  it('isolates edit form and expanded state when switching between cached chats with identical tp_01/fr_01 IDs', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const alphaLog: ChatMemoryResponse = {
+      project: 'DEMO',
+      agent_id: 'ag-alpha',
+      coverage: { total_turns: 4, unmarked_turns: [], unfragmented_turns: [], skipped_turns: [] },
+      topics: [{ id: 'tp_01', created_at: '2026-12-17T09:00:00', tasks: ['tk_alpha01'], cores: ['cr_alpha01'] }],
+      fragments: [{
+        id: 'fr_01',
+        topic: 'tp_01',
+        turns: [1, 2],
+        importance: 3,
+        importance_effective: 3,
+        operator_tags: [],
+        tasks: ['tk_alpha01'],
+        cores: ['cr_alpha01'],
+        created_at: '2026-12-17T09:05:00',
+        tokens_est: 200,
+        log: 'Alpha chat synthetic fragment summary.',
+      }],
+    }
+    const betaLog: ChatMemoryResponse = {
+      project: 'DEMO',
+      agent_id: 'ag-beta',
+      coverage: { total_turns: 10, unmarked_turns: [], unfragmented_turns: [], skipped_turns: [] },
+      topics: [{ id: 'tp_01', created_at: '2026-12-17T10:00:00', tasks: ['tk_beta01'], cores: ['cr_beta01'] }],
+      fragments: [{
+        id: 'fr_01',
+        topic: 'tp_01',
+        turns: [7, 8],
+        importance: 2,
+        importance_effective: 2,
+        operator_tags: [],
+        tasks: ['tk_beta01'],
+        cores: ['cr_beta01'],
+        created_at: '2026-12-17T10:05:00',
+        tokens_est: 180,
+        log: 'Beta chat synthetic fragment summary.',
+      }],
+    }
+    // Pre-cache ag-beta so switching to it does not unmount via LoadingSkeleton.
+    client.setQueryData(['chat-memory', 'DEMO', 'ag-beta', 'log'], betaLog)
+
+    const patches: Array<{ url: string; body: unknown }> = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        patches.push({ url, body })
+        return Response.json({ ...betaLog.fragments[0], ...body })
+      }
+      if (url.includes('/api/chats/ag-alpha/memory')) {
+        if (url.includes('expand=2%2Fa')) {
+          return Response.json({
+            ...alphaLog,
+            expanded: { '2/a': { addr: '2/a', turn: 2, side: 'a', text: 'Alpha expanded answer text.', tokens_est: 30 } },
+          })
+        }
+        if (url.includes('depth=highlights')) {
+          return Response.json({
+            ...alphaLog,
+            fragments: [{
+              ...alphaLog.fragments[0],
+              highlights: {
+                messages: [{
+                  addr: '2/a', turn: 2, side: 'a', weight: 3, full: false,
+                  shown_tokens: 10, total_tokens: 30, quotes: ['Alpha highlight quote.'],
+                }],
+                work: null,
+              },
+            }],
+          })
+        }
+        return Response.json(alphaLog)
+      }
+      if (url.includes('/api/chats/ag-beta/memory')) {
+        return Response.json(betaLog)
+      }
+      return Response.json({})
+    }))
+
+    const { container, rerender, unmount } = render(
+      <QueryClientProvider client={client}>
+        <ChatMemoryPanel agentId="ag-alpha" project="DEMO" onJumpToTurn={() => {}} />
+      </QueryClientProvider>,
+    )
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByText('Alpha chat synthetic fragment summary.')).toBeInTheDocument()
+      })
+      fireEvent.click(screen.getByRole('tab', { name: 'Highlights' }))
+      await waitFor(() => {
+        expect(screen.getByText('Alpha highlight quote.')).toBeInTheDocument()
+      })
+      fireEvent.click(container.querySelector('[data-expand-btn="2/a"]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(screen.getByText('Alpha expanded answer text.')).toBeInTheDocument()
+      })
+      fireEvent.click(container.querySelector('[data-edit-btn="fr_01"]') as HTMLButtonElement)
+      const turnsInput = screen.getByPlaceholderText('38-40, 42') as HTMLInputElement
+      fireEvent.change(turnsInput, { target: { value: '1-4' } })
+
+      // Switch to already-cached ag-beta (same tp_01 / fr_01 IDs).
+      rerender(
+        <QueryClientProvider client={client}>
+          <ChatMemoryPanel agentId="ag-beta" project="DEMO" onJumpToTurn={() => {}} />
+        </QueryClientProvider>,
+      )
+
+      await waitFor(() => {
+        expect(screen.getByText('Beta chat synthetic fragment summary.')).toBeInTheDocument()
+      })
+      expect(container.querySelector('[data-edit-fragment="fr_01"]')).toBeNull()
+      expect(screen.queryByText('Alpha expanded answer text.')).toBeNull()
+      expect(screen.queryByText('Alpha highlight quote.')).toBeNull()
+
+      // Open edit on ag-beta and verify its own values are sent in PATCH.
+      fireEvent.click(container.querySelector('[data-edit-btn="fr_01"]') as HTMLButtonElement)
+      expect((screen.getByPlaceholderText('38-40, 42') as HTMLInputElement).value).toBe('7–8')
+      expect((screen.getByPlaceholderText('tk_1234abcd') as HTMLInputElement).value).toBe('tk_beta01')
+      expect((screen.getByPlaceholderText('cr_1234abcd') as HTMLInputElement).value).toBe('cr_beta01')
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => {
+        expect(patches).toHaveLength(1)
+      })
+      expect(patches[0]!.url).toContain('/api/chats/ag-beta/memory/fragments/fr_01')
+      expect(patches[0]!.body).toEqual({
+        importance: 2,
+        turns: [7, 8],
+        tasks: ['tk_beta01'],
+        cores: ['cr_beta01'],
+      })
+    } finally {
+      unmount()
+      client.clear()
+    }
+  })
+
+  it('refreshes loaded highlights/expanded and invalidates Task Thread queries after PATCH edits turns', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    client.setQueryData(threadKey('tk_demo0001'), { task_id: 'tk_demo0001', entries: [] })
+    client.setQueryData(threadKey('tk_demo0002'), { task_id: 'tk_demo0002', entries: [] })
+
+    let patched = false
+    const makeLog = (): ChatMemoryResponse => ({
+      project: 'DEMO',
+      agent_id: 'ag-demo01',
+      coverage: { total_turns: 4, unmarked_turns: [], unfragmented_turns: [], skipped_turns: [] },
+      topics: [{ id: 'tp_01', created_at: '2026-12-17T09:00:00', tasks: ['tk_demo0001'], cores: ['cr_demo0001'] }],
+      fragments: [{
+        id: 'fr_01',
+        topic: 'tp_01',
+        turns: patched ? [1, 2, 3] : [1, 2],
+        importance: 3,
+        importance_effective: 3,
+        operator_tags: [],
+        tasks: patched ? ['tk_demo0001', 'tk_demo0002'] : ['tk_demo0001'],
+        cores: ['cr_demo0001'],
+        created_at: '2026-12-17T09:05:00',
+        tokens_est: patched ? 340 : 220,
+        log: 'Fragment summary for turns refresh test.',
+      }],
+    })
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        patched = true
+        return Response.json(makeLog().fragments[0])
+      }
+      if (url.includes('expand=2%2Fa')) {
+        return Response.json({
+          ...makeLog(),
+          expanded: { '2/a': { addr: '2/a', turn: 2, side: 'a', text: 'Old expanded text before PATCH.', tokens_est: 25 } },
+        })
+      }
+      if (url.includes('depth=highlights')) {
+        return Response.json({
+          ...makeLog(),
+          fragments: [{
+            ...makeLog().fragments[0],
+            highlights: {
+              messages: patched
+                ? [{
+                    addr: '3/u', turn: 3, side: 'u', weight: 4, full: true,
+                    shown_tokens: 12, total_tokens: 12,
+                    quotes: ['Fresh turn-3 highlight after PATCH.'],
+                    full_text: 'Fresh turn-3 highlight after PATCH.',
+                  }]
+                : [{
+                    addr: '2/a', turn: 2, side: 'a', weight: 3, full: false,
+                    shown_tokens: 10, total_tokens: 25,
+                    quotes: ['Initial turn-2 highlight before PATCH.'],
+                  }],
+              work: null,
+            },
+          }],
+        })
+      }
+      return Response.json(makeLog())
+    }))
+
+    const { container, unmount } = render(
+      <QueryClientProvider client={client}>
+        <ChatMemoryPanel agentId="ag-demo01" project="DEMO" onJumpToTurn={() => {}} />
+      </QueryClientProvider>,
+    )
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByText('Fragment summary for turns refresh test.')).toBeInTheDocument()
+      })
+      fireEvent.click(screen.getByRole('tab', { name: 'Highlights' }))
+      await waitFor(() => {
+        expect(screen.getByText('Initial turn-2 highlight before PATCH.')).toBeInTheDocument()
+      })
+      fireEvent.click(container.querySelector('[data-expand-btn="2/a"]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(screen.getByText('Old expanded text before PATCH.')).toBeInTheDocument()
+      })
+
+      fireEvent.click(container.querySelector('[data-edit-btn="fr_01"]') as HTMLButtonElement)
+      fireEvent.change(screen.getByPlaceholderText('38-40, 42'), { target: { value: '1-3' } })
+      fireEvent.change(screen.getByPlaceholderText('tk_1234abcd'), { target: { value: 'tk_demo0001, tk_demo0002' } })
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+      await waitFor(() => {
+        expect(screen.getByText('Fresh turn-3 highlight after PATCH.')).toBeInTheDocument()
+      })
+      expect(screen.queryByText('Old expanded text before PATCH.')).toBeNull()
+      expect(client.getQueryState(threadKey('tk_demo0001'))?.isInvalidated).toBe(true)
+      expect(client.getQueryState(threadKey('tk_demo0002'))?.isInvalidated).toBe(true)
+    } finally {
+      unmount()
+      client.clear()
+    }
+  })
+})
+
+describe('ChatFragmentEntry inside Task Thread', () => {
+  function Harness({ entry }: { entry: ChatFragmentEntryView }) {
+    const deskState = useDeskState()
+    const desk: Desk = {
+      ...deskState,
+      view: 'my',
+      detailed: false,
+      openTask: () => {},
+      openNote: () => {},
+      ticked: new Set(),
+      toggleTick: () => {},
+      canTick: () => false,
+    }
+    return (
+      <DeskProvider value={desk}>
+        <ol>
+          <ChatFragmentEntry taskId="tk_demo0001" project="DEMO" entry={entry} comments={[]} />
+        </ol>
+      </DeskProvider>
+    )
+  }
+
+  it('renders chat_fragment inline with jump link, cores, and separated work expand', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const entry: ChatFragmentEntryView = {
+      entry_id: 'cf_ag-demo01_fr_01',
+      kind: 'chat_fragment',
+      created_at: '2026-12-17T10:15:00',
+      agent_id: 'ag-demo01',
+      session_id: 'ses_demo01',
+      fragment_id: 'fr_01',
+      topic_id: 'tp_01',
+      turns: [12, 13],
+      importance: 4,
+      importance_effective: 4,
+      operator_tags: ['vision'],
+      cores: ['cr_demo0001'],
+      tokens_est: 320,
+      log: 'Evaluated synthetic retry boundaries and documented findings.',
+      highlights: {
+        messages: [{
+          addr: '12/u',
+          turn: 12,
+          side: 'u',
+          weight: 4,
+          full: true,
+          shown_tokens: 18,
+          total_tokens: 18,
+          quotes: ['Retry only timeouts, show test failures immediately.'],
+          full_text: 'Retry only timeouts, show test failures immediately.',
+        }],
+        work: {
+          addr: 'fr_01/work',
+          desc: 'Retry classification points in synthetic verifier.',
+          files: ['scripts/demo_verify.py'],
+          tokens_est: 140,
+        },
+      },
+    }
+
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.includes('/api/chats/ag-demo01/memory') && url.includes('expand=fr_01%2Fwork')) {
+        return Response.json({
+          project: 'DEMO',
+          agent_id: 'ag-demo01',
+          coverage: { total_turns: 14, unmarked_turns: [], unfragmented_turns: [], skipped_turns: [] },
+          topics: [],
+          fragments: [],
+          expanded: {
+            'fr_01/work': {
+              addr: 'fr_01/work',
+              disclaimer: AGENT_INTERPRETATION_DISCLAIMER,
+              desc: 'Retry classification points in synthetic verifier.',
+              where: ['scripts/demo_verify.py — classify_exit()'],
+              findings: ['Exit 124 maps to slot timeout; exit 1 maps to assertion failure.'],
+              tokens_est: 140,
+            },
+          },
+        })
+      }
+      return Response.json({})
+    }))
+
+    const { container, rerender, unmount } = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <Harness entry={entry} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    try {
+      expect(screen.getByText('Evaluated synthetic retry boundaries and documented findings.')).toBeInTheDocument()
+      expect(screen.getByText('cr_demo0001')).toBeInTheDocument()
+      const link = container.querySelector('[data-fragment-chat-link="fr_01"]') as HTMLAnchorElement
+      expect(link.getAttribute('href')).toBe('/chats#project=DEMO&agent=ag-demo01&sel=ses_demo01&turn=12')
+
+      fireEvent.click(screen.getByRole('tab', { name: 'Highlights' }))
+      fireEvent.click(container.querySelector('[data-expand-work="fr_01/work"]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(screen.getByText(AGENT_INTERPRETATION_DISCLAIMER)).toBeInTheDocument()
+        expect(screen.getByText('Exit 124 maps to slot timeout; exit 1 maps to assertion failure.')).toBeInTheDocument()
+      })
+
+      // Simulating Task Thread refetch after PATCH updates turns: stale expanded findings clear cleanly.
+      rerender(
+        <QueryClientProvider client={client}>
+          <MemoryRouter>
+            <Harness entry={{ ...entry, turns: [12, 13, 14], log: 'Updated synthetic retry boundaries after PATCH.' }} />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      )
+      await waitFor(() => {
+        expect(screen.getByText('Updated synthetic retry boundaries after PATCH.')).toBeInTheDocument()
+      })
+      expect(screen.queryByText('Exit 124 maps to slot timeout; exit 1 maps to assertion failure.')).toBeNull()
+    } finally {
+      unmount()
+      client.clear()
+    }
+  })
+
+  it('renders both < and > paired_contexts on a single message and ignores >9-digit markup tokens', async () => {
+    expect(isMarkupLine(`#a(3; ${'9'.repeat(4400)})`)).toBe(false)
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const pairBoth = [
+      {
+        direction: '<' as const,
+        addr: '3/a',
+        quotes: ['Should paired links remain strictly 1-hop?'],
+      },
+      {
+        direction: '>' as const,
+        addr: '4/a',
+        quotes: ['Explicit empty arrays detach inherited topic links.'],
+      },
+    ]
+    const entry: ChatFragmentEntryView = {
+      entry_id: 'cf_ag-demo02_fr_01',
+      kind: 'chat_fragment',
+      created_at: '2026-12-17T15:00:00',
+      agent_id: 'ag-demo02',
+      session_id: 'ses_demo02',
+      fragment_id: 'fr_01',
+      topic_id: 'tp_01',
+      turns: [4, 5],
+      importance: 4,
+      importance_effective: 4,
+      operator_tags: [],
+      cores: [],
+      tokens_est: 210,
+      log: 'Confirmed bidirectional paired contexts on one turn.',
+      quotes: [{
+        addr: '4/u',
+        turn: 4,
+        side: 'u',
+        weight: 4,
+        quotes: ['Yes, keep single-hop safeguards; now how should empty detach behave?'],
+        paired_context: pairBoth[0],
+        paired_contexts: pairBoth,
+      }],
+      highlights: {
+        messages: [{
+          addr: '4/u',
+          turn: 4,
+          side: 'u',
+          weight: 4,
+          full: false,
+          shown_tokens: 16,
+          total_tokens: 40,
+          quotes: ['Yes, keep single-hop safeguards; now how should empty detach behave?'],
+          paired_context: pairBoth[0],
+          paired_contexts: pairBoth,
+        }],
+        work: null,
+      },
+    }
+
+    const { unmount } = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <Harness entry={entry} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    try {
+      fireEvent.click(screen.getByRole('tab', { name: 'Key quotes' }))
+      await waitFor(() => {
+        expect(screen.getByText('Should paired links remain strictly 1-hop?')).toBeInTheDocument()
+        expect(screen.getByText('Explicit empty arrays detach inherited topic links.')).toBeInTheDocument()
+      })
+      fireEvent.click(screen.getByRole('tab', { name: 'Highlights' }))
+      await waitFor(() => {
+        expect(screen.getByText('Should paired links remain strictly 1-hop?')).toBeInTheDocument()
+        expect(screen.getByText('Explicit empty arrays detach inherited topic links.')).toBeInTheDocument()
+      })
+    } finally {
+      unmount()
+      client.clear()
+    }
+  })
+})

@@ -36,26 +36,19 @@ from typing import Any, Callable, Iterator, TypeVar, Union
 
 # ``os.replace``, patient on Windows, and the one-try lock: the capture hook
 # replaces and locks files the same way, so the one copy is in hookshared.py.
-# ``own_store`` lives there too: ``diagnostics.py`` is loaded by path with no
-# package (``sp.py report``) and shares ``hookshared.py`` with the server.
 from . import hookshared, request_profile
-from .hookshared import GIT_BACKUP_FOLDER, is_link, lock_path, own_store, replace_file
+from .hookshared import lock_path, replace_file
 
 
 __all__ = [
-    "GIT_BACKUP_FOLDER",
     "atomic_write",
     "atomic_write_json",
     "safe_read_json",
     "acquire_flock",
     "edit_json",
     "given_path",
-    "is_link",
     "lock_path",
-    "own_store",
-    "path_touches",
     "replace_file",
-    "walk_path_hops",
     "FileSafetyError",
 ]
 
@@ -172,161 +165,6 @@ def write_in_place(path: PathLike, text: str | bytes, *, before_replace: Callabl
     atomic_write(target, text, mode=mode, before_replace=before_replace)
 
 
-def chosen_folder(text: str) -> Path:
-    """A folder someone named — in a setting or an environment variable — as a place: full and resolved.
-
-    Whatever stops the text from being a place is one kind of answer, a
-    ``ValueError`` with the reason: nothing in it, a NUL, a ``~user`` that
-    is nobody, a path that is not a full one (it would hang on where the
-    server was started), a path the system cannot even look at (too long),
-    a path where something that is not a folder already is.
-    Never another exception: the caller shows the reason and goes on.
-    """
-    picked = text.strip()
-    if not picked:
-        raise ValueError("no folder is named")
-    if "\0" in picked:
-        raise ValueError("the folder's name holds a NUL character")
-    try:
-        path = Path(picked).expanduser()
-    except (RuntimeError, KeyError, OSError, ValueError) as exc:
-        raise ValueError(f"the folder cannot be found from {picked}: {exc}") from exc
-    if not path.is_absolute():
-        raise ValueError(f"not a full path: {picked}")
-    try:
-        path = path.resolve()
-        there = os.stat(path)
-    except FileNotFoundError:
-        return path                             # not there yet: it will be made
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise ValueError(f"the folder cannot be used: {picked} ({type(exc).__name__}: {exc})") from exc
-    if not stat.S_ISDIR(there.st_mode):
-        raise ValueError(f"not a folder, something else is there: {picked}")
-    return path
-
-
-MAX_SYMLINK_HOPS = 40
-
-
-def walk_path_hops(raw: Path) -> Iterator[tuple[Path, bool]]:
-    """Walk ``raw`` component by component, expanding symlinks one ``os.readlink`` hop at a time.
-
-    Yields ``(candidate, is_final)`` before following any link at ``candidate``
-    (with ``candidate.parent`` already resolved), so an intermediate link
-    passing through a guarded boundary (``alias -> <data>/git-backup -> outside``)
-    is observed at every hop. Raises ``ValueError`` on NUL bytes or link loops.
-    """
-    if "\0" in str(raw):
-        raise ValueError("the folder's name holds a NUL character")
-    abs_raw = raw if raw.is_absolute() else Path(os.path.abspath(raw))
-    parts = list(abs_raw.parts)
-    if not parts:
-        return
-    cur = Path(parts[0])
-    queue: list[str] = parts[1:]
-    hops = 0
-    while queue:
-        part = queue.pop(0)
-        if part in ("", "."):
-            continue
-        if part == "..":
-            cur = cur.parent
-            if not queue:
-                yield cur, True
-            continue
-        candidate = cur / part
-        yield candidate, not queue
-        if is_link(candidate):
-            hops += 1
-            if hops > MAX_SYMLINK_HOPS:
-                raise ValueError(f"too many levels of symbolic links: {raw}")
-            target_str = os.readlink(candidate)
-            if "\0" in target_str:
-                raise ValueError("a symbolic link target holds a NUL character")
-            target = Path(target_str)
-            t_parts = list(target.parts)
-            if target.is_absolute():
-                cur = Path(t_parts[0])
-                queue = t_parts[1:] + queue
-            else:
-                queue = t_parts + queue
-        else:
-            cur = candidate
-
-
-def path_touches(path: Path, target: Path) -> bool:
-    """Whether walking ``path`` (expanding symlinks one hop at a time) passes through ``target``."""
-    return any(candidate == target for candidate, _is_final in walk_path_hops(path))
-
-
-def store_folder(data_root: Path, text: str, name: str) -> Path:
-    """The folder of one of the server's own stores, or a ``ValueError`` saying why there is none.
-
-    ``text`` is the folder someone named (a setting, a variable); empty
-    means the default, the subfolder ``name`` of the data folder. Whether
-    the place is fit is a matter of the place alone — the same answer for
-    saving the setting, for the page, for the check-up and for the work
-    itself, with or without anything to store yet:
-
-    * the text reads as a place (``chosen_folder``);
-    * every hop of the unresolved path is walked (expanding symlinks one
-      ``os.readlink`` hop at a time), so a link at ``<data_root>/<name>`` or
-      among the records is refused even when reached via an outer alias link
-      pointing to ``<data_root>/<name> -> outside``;
-    * ancestors above ``data_root`` (such as macOS ``/var -> /private/var``)
-      resolve normally;
-    * inside the data folder a store stands only in its own subfolder
-      ``name`` — anywhere else there it would be among the records, archived
-      and watched as one of them;
-    * that subfolder is a real folder or not there yet — not a link, not a
-      file;
-    * the folder is there, or the nearest folder above it is one that can
-      be written to, so it can be made.
-    """
-    try:
-        root = data_root.resolve()
-    except (OSError, ValueError, RuntimeError) as exc:
-        raise ValueError(f"the data folder cannot be used: {data_root} ({type(exc).__name__}: {exc})") from exc
-    own = root / name
-
-    def below(child: Path, parent: Path) -> bool:
-        try:
-            child.relative_to(parent)
-            return True
-        except ValueError:
-            return False
-
-    def check_unresolved(raw: Path) -> None:
-        for candidate, is_final in walk_path_hops(raw):
-            if candidate == own:
-                if is_link(own) or (os.path.lexists(own) and not own.is_dir()):
-                    raise ValueError(f"{own} is a link or not a folder; a real folder of that name is needed in the data folder")
-            elif below(candidate, root) and not below(candidate, own):
-                if candidate != root or is_final:
-                    raise ValueError(f"{candidate} is among the records of the data folder; inside it only its subfolder {name} is for this")
-
-    picked = text.strip()
-    path = chosen_folder(picked) if picked else own
-
-    try:
-        if picked:
-            check_unresolved(Path(picked).expanduser())
-        if below(path, own) and (is_link(own) or (os.path.lexists(own) and not own.is_dir())):
-            raise ValueError(f"{own} is a link or not a folder; a real folder of that name is needed in the data folder")
-        if below(path, root) and not below(path, own):
-            raise ValueError(f"{path} is among the records of the data folder; inside it only its subfolder {name} is for this")
-        above = path
-        while not os.path.lexists(above) and above != above.parent:
-            above = above.parent
-        if not above.is_dir():
-            raise ValueError(f"not a folder, something else is there: {above}")
-        if not os.access(above, os.W_OK | os.X_OK):
-            raise ValueError(f"the folder cannot be written to: {above}")
-    except (OSError, RuntimeError) as exc:
-        raise ValueError(f"the folder cannot be used: {path} ({type(exc).__name__}: {exc})") from exc
-    return path
-
-
 def atomic_write_json(
     path: PathLike,
     obj: Any,
@@ -338,14 +176,9 @@ def atomic_write_json(
 
     ``ensure_ascii=False`` so Cyrillic keys/values write as UTF-8 (not \\uXXXX).
     """
-    payload = json.dumps(obj, indent=indent, ensure_ascii=False, sort_keys=False) + "\n"
-    try:
-        data = payload.encode("utf-8")
-    except UnicodeEncodeError:
-        # POSIX paths decoded with surrogateescape carry lone surrogates; escape them so the JSON stays valid UTF-8.
-        data = (json.dumps(obj, indent=indent, ensure_ascii=True, sort_keys=False) + "\n").encode("utf-8")
+    payload = json.dumps(obj, indent=indent, ensure_ascii=False, sort_keys=False)
     # Trailing newline is a filesystem convention; grep, diff, cat behave better.
-    atomic_write(path, data, fsync=fsync)
+    atomic_write(path, payload + "\n", fsync=fsync)
 
 
 # ---------------------------------------------------------------------------

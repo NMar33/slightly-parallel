@@ -184,6 +184,10 @@ try:
 except Exception as _exc:  # noqa: BLE001 — capture never stops for it
     chatstore = None
     _CHATSTORE_ERROR = f"{type(_exc).__name__}: {_exc}"
+try:
+    chatmarkup = _backend_module("chatmarkup_core")
+except Exception:  # noqa: BLE001 — capture never stops for it
+    chatmarkup = None
 
 
 def _fallback_folder(root: Path, project: str, agent: str) -> Path:
@@ -903,6 +907,7 @@ class TurnCapture:
         # Set by record_usage: the usage of the last call was not kept (the
         # caller then keeps its read positions, so the next one reads again).
         self.usage_failed = False
+        self._last_closed_markup: tuple[int, str, str, bool, bool, bool] | None = None
 
     def role_context(self, session_id: str) -> str:
         """Read the current assignment for this event's project and chat."""
@@ -1239,7 +1244,6 @@ class TurnCapture:
             self._lost("outgoing waiting messages not reported", exc)
             return []
 
-    @_with_meta_lock
     def open_turn(self, user_text: str, *, quiet: bool = False, deliver: bool = False,
                   session_ref: str = "", snapshot_work: bool = True,
                   codex_notify: tuple[str, str, str | None] | None = None,
@@ -1257,6 +1261,23 @@ class TurnCapture:
         End-of-turn adapters disable snapshot_work because they did not see
         the start of the turn.
         """
+        signals, check_memory, turn_incoming_ids = self._open_turn_locked(
+            user_text, quiet=quiet, deliver=deliver, session_ref=session_ref,
+            snapshot_work=snapshot_work, codex_notify=codex_notify, started_at=started_at,
+        )
+        if turn_incoming_ids:
+            # Persist turn-scoped incoming message ids strictly inside memory/ outside the meta lock.
+            self.note_turn_incoming(int(signals["turn_number"]), turn_incoming_ids)
+        if check_memory:
+            # Read chat.md and memory state outside the meta lock.
+            signals["memory_reminder"] = self.memory_reminder(int(signals["turn_number"])) or None
+        return signals
+
+    @_with_meta_lock
+    def _open_turn_locked(self, user_text: str, *, quiet: bool = False, deliver: bool = False,
+                          session_ref: str = "", snapshot_work: bool = True,
+                          codex_notify: tuple[str, str, str | None] | None = None,
+                          started_at: str | None = None) -> tuple[dict, bool, list[str]]:
         # A lone surrogate (half of an emoji pasted from a terminal) is no
         # UTF-8: meta.json and chat.md both refused it, and the turn was lost.
         user_text = (user_text or "").encode("utf-8", "replace").decode("utf-8")
@@ -1281,7 +1302,7 @@ class TurnCapture:
                 meta["pending_chat_gap"] = True
             _atomic_write_json(self.meta_path, meta)
         if codex_notify is not None and self._codex_notify_seen(meta, text_key, *codex_notify):
-            return {"codex_duplicate": True}
+            return {"codex_duplicate": True}, False, []
         pending_key = user_text if meta.get("pending_ping") else text_key
         if (
             meta.get("pending_turn") is not None
@@ -1293,7 +1314,7 @@ class TurnCapture:
             if warnings:
                 _atomic_write_json(self.meta_path, meta)
             if meta.get("pending_ping"):
-                return {"turn_number": int(meta["pending_turn"]), "ping": True, "capture_warnings": warnings}
+                return {"turn_number": int(meta["pending_turn"]), "ping": True, "capture_warnings": warnings}, False, []
             return {
                 "turn_number": int(meta["pending_turn"]),
                 "capture_warnings": warnings,
@@ -1304,7 +1325,7 @@ class TurnCapture:
                 "architecture_due": None,
                 "kept": [],
                 "identity": None,
-            }
+            }, False, []
         self._recover_interrupted_prompt(meta, user_text)
         self._check_stamps(meta)
         warnings = meta.pop("capture_warnings", []) if not quiet else []
@@ -1335,7 +1356,7 @@ class TurnCapture:
                         signals["outgoing_wait_notices"] = self.outgoing_wait_notices()
                     if warnings:
                         signals["capture_warnings"] = warnings
-                    return signals
+                    return signals, False, []
         meta.pop("pending_ping", None)
         # A message another agent sent, typed into this chat's terminal by
         # the server: a prompt that opens with a marker the ledger knows (for
@@ -1532,6 +1553,18 @@ class TurnCapture:
             except Exception as exc:  # noqa: BLE001
                 self._lost("waiting messages not handed over", exc)
 
+        is_helper = bool(meta.get("helper"))
+        turn_incoming_ids: list[str] = []
+        if not quiet and not is_helper:
+            if message_in and message_in.get("id"):
+                turn_incoming_ids.append(str(message_in["id"]))
+            for m in waiting:
+                mid = str(m.get("id") or "")
+                if mid and mid not in turn_incoming_ids:
+                    turn_incoming_ids.append(mid)
+
+        check_memory = deliver and not quiet and not is_helper and message_stray is None
+
         task_cmd = any(c == "task" or c.startswith("now") for c in commands)
         where_sig = self._task_where(said) if task_cmd else None
         return {
@@ -1599,7 +1632,9 @@ class TurnCapture:
                               "to": message_stray["to_agent"]} if message_stray else None,
             # Messages to this chat that waited, handed over now.
             "messages": [{"id": m["id"], "from_agent": m["from_agent"]} for m in waiting],
-        }
+            # Batched [SP Memory] reminder on natural turns when memory.enabled is on.
+            "memory_reminder": None,
+        }, check_memory, turn_incoming_ids
 
     def _codex_notify_seen(self, meta: dict, user_text: str, turn_id: str, answer: str, started: str | None) -> bool:
         """Check under the prompt lock, before recording text or spending tags."""
@@ -1660,6 +1695,7 @@ class TurnCapture:
         with shared.locked(self.folder / "capture-stamps", self._lock_timeout()) as held:
             if not held:
                 raise TimeoutError("capture measurements are in progress")
+            self._last_closed_markup = None
             closed = self._close_turn(agent_text, close_if_missing=close_if_missing,
                                       continuation=continuation, codex_turn_id=codex_turn_id,
                                       transcript=transcript, recover_session=recover_session,
@@ -1675,6 +1711,13 @@ class TurnCapture:
             if ping:
                 self._stamp_time(turn, started, ended, ping=True)
                 return True
+            closed_markup = self._pop_closed_markup()
+            if closed_markup is not None:
+                m_turn, m_user, m_agent, m_quiet, m_helper, m_cont = closed_markup
+                self._record_chat_markup(
+                    m_turn, m_user, m_agent,
+                    quiet=m_quiet, helper=m_helper, is_continuation=m_cont,
+                )
             self._stamp_time(turn, started, ended, transcript, times, points)
             commits = self._stamp_work(turn, cwd, touched, started, commit_calls, turn_started, before)
             # A tool that tells (Claude Code) said whether this turn ran a git
@@ -1803,6 +1846,7 @@ class TurnCapture:
             logs.append("work")
         meta.setdefault("capture_stamps", []).append({"turn": turn, "logs": logs})
         _atomic_write_json(self.meta_path, meta)
+        self._last_closed_markup = (int(turn), user_text, agent_text, quiet, bool(meta.get("helper")), False)
         return int(turn), started, ended, str(meta.get("cwd") or ""), ping, before
 
     def _continue_turn(
@@ -1827,7 +1871,142 @@ class TurnCapture:
         if not ping:
             meta["last_active"] = ended
         _atomic_write_json(self.meta_path, meta)
+        self._last_closed_markup = (turn, "", agent_text, False, bool(meta.get("helper")), True)
         return turn, started, ended, str(meta.get("cwd") or ""), ping, None
+
+    # -- chat memory (#u / #m / #a micro-markup and [SP Memory] reminders) ---
+
+    def _pop_closed_markup(self) -> tuple[int, str, str, bool, bool, bool] | None:
+        item = self._last_closed_markup
+        self._last_closed_markup = None
+        return item
+
+    def _memory_enabled(self) -> bool:
+        if chatmarkup is None:
+            return False
+        try:
+            return bool(chatmarkup.load_memory_settings(self.data_root).get("memory.enabled"))
+        except Exception as exc:  # noqa: BLE001 — capture must never break the tool
+            self._lost("chat memory settings not read", exc)
+            return False
+
+    def _turn_incoming_path(self) -> Path:
+        dirname = getattr(chatmarkup, "MEMORY_DIRNAME", "memory") if chatmarkup is not None else "memory"
+        return self.folder / dirname / "turn_incoming.json"
+
+    def note_turn_incoming(self, turn_number: int, msg_ids: list[str]) -> None:
+        """Persist turn-scoped incoming message ids strictly under ``memory/``
+        when ``memory.enabled`` is on, never touching ``meta.json``."""
+        clean = [s for s in dict.fromkeys(str(m or "") for m in msg_ids) if s]
+        if not clean or turn_number <= 0 or chatmarkup is None or not self._memory_enabled():
+            return
+        try:
+            path = self._turn_incoming_path()
+            with chatmarkup.memory_lock(self.folder) as held:
+                if not held:
+                    return
+                by_turn: dict[str, list[str]] = {}
+                if path.is_file():
+                    try:
+                        raw = json.loads(path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError):
+                        raw = {}
+                    raw_map = raw.get("by_turn") if isinstance(raw, dict) else None
+                    if isinstance(raw_map, dict):
+                        for k, v in raw_map.items():
+                            try:
+                                k_num = int(k)
+                            except (TypeError, ValueError):
+                                continue
+                            if k_num >= turn_number and isinstance(v, list):
+                                by_turn[str(k_num)] = [str(x) for x in v if x]
+                cur = list(by_turn.get(str(turn_number)) or [])
+                for mid in clean:
+                    if mid not in cur:
+                        cur.append(mid)
+                by_turn[str(turn_number)] = cur
+                chatmarkup.atomic_write_json(path, {"by_turn": by_turn})
+        except Exception as exc:  # noqa: BLE001 — never swallow already-claimed messages
+            self._lost("chat markup incoming ids not saved", exc)
+
+    def _read_turn_incoming(self, turn_number: int) -> list[str]:
+        """Read incoming message ids recorded for ``turn_number`` without creating ``memory/``."""
+        if chatmarkup is None or turn_number <= 0:
+            return []
+        path = self._turn_incoming_path()
+        if not path.is_file():
+            return []
+        try:
+            with chatmarkup.memory_lock(self.folder) as held:
+                if not held:
+                    return []
+                if not path.is_file():
+                    return []
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                raw_map = raw.get("by_turn") if isinstance(raw, dict) else None
+                vals = raw_map.get(str(turn_number)) if isinstance(raw_map, dict) else None
+                return [str(x) for x in vals if x] if isinstance(vals, list) else []
+        except Exception as exc:  # noqa: BLE001 — never fail turn capture on lookup
+            self._lost("chat markup incoming ids not read", exc)
+            return []
+
+    def memory_reminder(self, turn_number: int) -> str:
+        """Return a batched ``[SP Memory]`` reminder for a natural turn, or ``""``."""
+        if chatmarkup is None or turn_number <= 1:
+            return ""
+        try:
+            return str(chatmarkup.check_pre_turn_reminder(self.folder, self.data_root, turn_number) or "")
+        except Exception as exc:  # noqa: BLE001 — capture must never break the tool
+            self._lost("chat memory reminder failed", exc)
+            return ""
+
+    def _incoming_for_markup(self, msg_ids: list[str] | None = None) -> list[dict]:
+        """Resolve only inter-agent messages delivered to this chat on the current turn."""
+        if not msg_ids:
+            return []
+        resolved: list[dict] = []
+        seen: set[str] = set()
+        try:
+            for mid in msg_ids:
+                if not mid or mid in seen:
+                    continue
+                seen.add(mid)
+                row = msgs.find(self.data_root, mid)
+                if isinstance(row, dict) and row.get("to_agent") == self.agent_name:
+                    resolved.append({"id": str(row.get("id") or mid), "text": str(row.get("text") or "")})
+        except Exception as exc:  # noqa: BLE001 — never fail turn capture on message lookup
+            self._lost("chat markup message lookup failed", exc)
+        return resolved
+
+    def _record_chat_markup(
+        self,
+        turn: int,
+        user_text: str,
+        agent_text: str,
+        *,
+        quiet: bool,
+        helper: bool,
+        is_continuation: bool = False,
+    ) -> None:
+        """Parse ``#u/#m/#a`` lines from the agent's reply into ``memory/markup.json`` when ``memory.enabled`` is on."""
+        if chatmarkup is None or quiet or helper or not agent_text.strip() or agent_text == REPLY_MISSING:
+            return
+        try:
+            if not self._memory_enabled():
+                return
+            if is_continuation:
+                if "#u(" not in agent_text and "#a(" not in agent_text and "#m(" not in agent_text:
+                    return
+                for row in reversed(chatmarkup.parse_chat_turns(self.chat_path)):
+                    if int(row.get("turn") or 0) == turn:
+                        user_text = str(row.get("user") or user_text)
+                        agent_text = str(row.get("agent") or agent_text)
+                        break
+            incoming_ids = self._read_turn_incoming(turn) if "#m(" in agent_text else []
+            incoming = self._incoming_for_markup(incoming_ids) if incoming_ids else []
+            chatmarkup.record_turn_markup(self.folder, turn, user_text, agent_text, incoming)
+        except Exception as exc:  # noqa: BLE001 — capture must never break the tool
+            self._lost("chat markup not recorded", exc)
 
     def record_skills(self, uses: list[dict]) -> None:
         """Append the skills that ran in the pending turn to ``skills.jsonl``."""
@@ -3701,4 +3880,6 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
             f"\"select:mcp__slightly-parallel__{m.group(1) if m else 'write_entry'}\". A write that did not "
             "answer with an id did not happen: never say it did."
         )
+    if signals.get("memory_reminder"):
+        notes.append(str(signals["memory_reminder"]))
     return "\n".join(notes)

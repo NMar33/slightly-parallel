@@ -29,6 +29,9 @@ import { messageTarget, useMarks, useMarkToggle } from '../../lib/marks'
 import { StarButton } from '../../components/StarButton'
 import { MsgMarkButtons } from '../../components/MsgMarkButtons'
 import { ChatPins } from './ChatPins'
+import { ChatMemoryPanel } from './ChatMemoryPanel'
+import { fetchChatMemory } from './chatMarkup'
+import { refused } from '../../lib/getJson'
 import { agentLines, gapLabel, ofAgent, producedWords, toSession, type Row } from './data'
 import { listedIn } from '../../lib/projectCodes'
 import { USAGE_PREF_KEY, paneColumns, readChatsPrefs, storeChatsPrefs, type ChatsPrefs } from './prefs'
@@ -85,6 +88,7 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
     return () => window.removeEventListener('sp:pref', on)
   }, [])
   const [settings, setSettings] = useState(false)
+  const [readerPane, setReaderPane] = useState<'chat' | 'memory'>('chat')
 
   const [scope, setScope] = useState<Scope>(() => {
     return readPref(SCOPE_KEY) === 'all' ? 'all' : 'one'
@@ -247,6 +251,14 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
   const { open: openDrawer, drawer } = useDrawer()
   const { open: openTask, modal } = useTaskOpener(cur?.project ?? project)
 
+  const chatMemory = useQuery({
+    queryKey: ['chat-memory', cur?.project || project, cur?.agent_id ?? '', 'log'],
+    queryFn: ({ signal }) => fetchChatMemory(cur!.agent_id, cur!.project || project, { depth: 'log' }, signal).catch(refused(null)),
+    enabled: Boolean(cur && !all),
+    retry: false,
+  })
+  const showMemoryPane = !all && readerPane === 'memory'
+
   return (
     <div className="flex flex-col gap-16 min-w-0">
       <DayBookTitle icon={Clock} name={t('Chats')} count={sessions.length}
@@ -345,6 +357,22 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
               {t('all')}
             </button>
           </span>
+          {!all && (
+            <span className="inline-flex items-center rounded-input border border-border-subtle overflow-hidden shrink-0" role="tablist" aria-label={t('Chat view')}>
+              <button type="button" role="tab" aria-selected={readerPane === 'chat'} onClick={() => setReaderPane('chat')}
+                className={`px-8 h-20 ${readerPane === 'chat' ? 'bg-brand-glow text-primary' : 'text-tertiary hover:text-primary'}`}>
+                {t('Chat')}
+              </button>
+              <button type="button" role="tab" aria-selected={readerPane === 'memory'} onClick={() => setReaderPane('memory')}
+                className={`px-8 h-20 border-l border-border-subtle ${readerPane === 'memory' ? 'bg-brand-glow text-primary' : 'text-tertiary hover:text-primary'}`}
+                data-chat-memory-tab>
+                {t('Topics / Fragments')}
+                {(chatMemory.data?.fragments.length ?? 0) > 0 && (
+                  <span className="ml-4 tabular opacity-80">{chatMemory.data!.fragments.length}</span>
+                )}
+              </button>
+            </span>
+          )}
         </div>
       )}
 
@@ -410,8 +438,22 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
 
           {/* ------------------------------------------------------- reader --- */}
           <div className="min-h-0 rounded-card border border-border-subtle bg-surface overflow-hidden flex flex-col">
+            {showMemoryPane ? (
+              <ChatMemoryPanel
+                key={`${cur.project || project}:${cur.agent_id}`}
+                agentId={cur.agent_id}
+                project={cur.project || project}
+                onOpenTask={openTask}
+                onJumpToTurn={(turn) => {
+                  setReaderPane('chat')
+                  setHash({ sel: cur.id, turn: String(turn) })
+                }}
+              />
+            ) : (
             <ChatReader
               sessions={all ? sessions.slice().reverse() : [cur]}
+              fragments={all ? undefined : chatMemory.data?.fragments}
+              onOpenFragment={all ? undefined : () => setReaderPane('memory')}
               onOpenLens={openDrawer}
               onOpenTask={openTask}
               // A prompt-scoped view opens on the send's turn without being told.
@@ -457,6 +499,7 @@ export function ChatsWorkbench({ sift, aside, showDays = true, fixedProject, fix
               onPrev={!all && idx < sessions.length - 1 ? () => pick(sessions[idx + 1]!.id) : undefined}
               onNext={!all && idx > 0 ? () => pick(sessions[idx - 1]!.id) : undefined}
             />
+            )}
           </div>
         </div>
       )}
