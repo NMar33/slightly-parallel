@@ -44,6 +44,7 @@ export default function WaitingMessagesPage() {
 
 function ChatLink({ id }: { id: string }) {
   if (id === 'operator') return <span>{t('Operator')}</span>
+  if (id === 'notes') return <span>{t('Notes')}</span>
   // A program has no chat and no agent page: its id, labelled.
   if (isProgram(id)) return <span>{id} <span className="text-11 text-tertiary">· {t('program')}</span></span>
   return <Link to={`/agent/${encodeURIComponent(id)}`} className="hover:underline">{id}</Link>

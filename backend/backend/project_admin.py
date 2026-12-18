@@ -265,6 +265,7 @@ def _copy_missing_rows(path: Path, columns: tuple[str, ...], records: list[dict[
                        *, reject_conflicts: bool) -> int:
     if not records:
         return 0
+    path.parent.mkdir(parents=True, exist_ok=True)
 
     pk_col = _primary_key_column(path.name, columns)
 
@@ -480,6 +481,8 @@ def _side_ledger_plan(data_root: Path, trash: Path, code: str, owned: dict[str, 
         ("note_images.csv", by("note_id", notes)),
         ("note_marks.csv", by("note_id", notes)),
         ("note_comments.csv", by("note_id", notes)),
+        ("notes-delivery/subscriptions.csv", by("note_id", notes)),
+        ("notes-delivery/dispatches.csv", by("note_id", notes)),
         ("entrypoint_ways.csv", by("entrypoint_id", eps)),
         ("entrypoint_stops.csv", by("entrypoint_id", eps)),
         ("entrypoint_shots.csv", by("entrypoint_id", eps)),
@@ -1012,7 +1015,14 @@ def _finish_published_delete(store: ViewStore, code: str, trash: Path, progress:
         for name in progress["ledgers"]:
             if name == _MESSAGE_STEP:
                 continue
-            if Path(name).name != name or not name.endswith(".csv"):
+            p = Path(name)
+            valid_name = (
+                p.suffix == ".csv"
+                and not p.is_absolute()
+                and ".." not in p.parts
+                and (len(p.parts) == 1 or (len(p.parts) == 2 and p.parts[0] == "notes-delivery"))
+            )
+            if not valid_name:
                 raise DeleteRefused(409, f"invalid ledger in the unfinished archive at {trash}")
             _expect_delete_state(name, read_rows(data_root / name))
         result = _delete_project_data(store, code, trash, progress["counts"])
@@ -1328,7 +1338,7 @@ def _restore_project_archive(store: ViewStore, archive: Path) -> dict[str, Any]:
                         count += 1
                 rows_in["messages"] = rows_in.get("messages", 0) + count
             continue
-        if len(rel.parts) == 1 and path.suffix == ".csv":
+        if (len(rel.parts) == 1 or (len(rel.parts) == 2 and rel.parts[0] == "notes-delivery")) and path.suffix == ".csv":
             with open(path, encoding="utf-8-sig", newline="") as fh:
                 reader = _csv.reader(fh)
                 header = [c.strip() for c in next(reader, [])]

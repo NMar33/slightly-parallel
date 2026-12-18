@@ -428,6 +428,7 @@ WALK: dict[str, Walk] = {
     "note_write": (lambda x, n: {"text": f"# Note {n}\n\nbody {n}", "kind": "context",
                                  "images": [{"path": _picture(x, n), "caption": f"c{n}"}]}, (("images", 0),)),
     "note_image": (lambda x, n: {"id": x.ids["note"], "path": _picture(x, n), "caption": f"c{n}"}, ()),
+    "note_subscribe": (lambda x, n: {"id": x.ids["note"], "off": bool(n % 2)}, ()),
     # A read, but it posts: the chat's read of the note (what a next version is checked against).
     "notes": (lambda x, n: {"id": x.ids["note"]}, ()),
     "message": (lambda x, n: {"to": B, "text": f"hello {n}"}, ()),

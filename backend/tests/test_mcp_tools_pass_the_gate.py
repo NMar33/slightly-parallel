@@ -53,6 +53,7 @@ ARGS: dict[str, dict[str, Any]] = {
     "carry_brief": {"message": f"{AGENT}#1", "text": "x"},
     "note_write": {"text": "# A note", "kind": "context"},
     "note_image": {"id": "nt_none", "path": __file__},
+    "note_subscribe": {"id": "nt_none"},
     "message": {"to": "cc-none000", "text": "x"},
     "chat_mark": {"mark": [{"topic": "new", "turns": [1], "importance": 2, "log": "Checked the gate."}]},
 }

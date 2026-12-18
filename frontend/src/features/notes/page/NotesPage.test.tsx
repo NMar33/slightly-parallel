@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -268,6 +268,189 @@ describe('the Notes page on the server\'s notes', () => {
     // The same vectors as the backend's test_notes.py.
     expect(hashOf('hello')).toBe('4f9f2cab')
     expect(hashOf('Привет 👋')).toBe('eb9ef6cd')
+  })
+
+  it('shows honest delivery states under answered blocks in plain words', async () => {
+    const choiceId = `nt_0a1b2c3d:q:${hashOf('Which icon?The wave|The moon')}`
+    const states: Array<['pending' | 'sent' | 'received' | 'read', RegExp]> = [
+      ['pending', /Will be sent to cc-11111111 in a minute/],
+      ['sent', /Sent to cc-11111111, 14:01/],
+      ['received', /cc-11111111 received, 14:01/],
+      ['read', /cc-11111111 read, 14:02/],
+    ]
+    for (const [state, pattern] of states) {
+      cleanup()
+      serve({
+        ...FEED,
+        marks: { ...FEED.marks, answers: { [choiceId]: 0 } },
+        delivery: {
+          nt_0a1b2c3d: {
+            subscribers: ['cc-11111111'],
+            items: {
+              [choiceId]: [{
+                chat: 'cc-11111111',
+                state,
+                at: state === 'read' ? '2026-12-18T14:02:00' : '2026-12-18T14:01:00',
+                msg_id: state === 'pending' ? '' : 'msg_aabbccdd',
+              }],
+            },
+          },
+        },
+      })
+      render(wrap(<NotesPage />, '/notes?note=nt_0a1b2c3d'))
+      expect(await screen.findByText(pattern)).toBeTruthy()
+      expect(screen.queryByText(/The agent reads the answer at its next turn/)).toBeNull()
+    }
+  })
+
+  it('keeps showing delivery status after cancelling a previously answered choice', async () => {
+    const choiceId = `nt_0a1b2c3d:q:${hashOf('Which icon?The wave|The moon')}`
+    serve({
+      ...FEED,
+      marks: { ticks: {}, answers: {}, copied: {} },
+      delivery: {
+        nt_0a1b2c3d: {
+          subscribers: ['cc-11111111'],
+          items: {
+            [choiceId]: [{
+              chat: 'cc-11111111',
+              state: 'pending',
+              at: '2026-12-18T14:03:00',
+              msg_id: '',
+            }],
+          },
+        },
+      },
+    })
+    render(wrap(<NotesPage />, '/notes?note=nt_0a1b2c3d'))
+    expect(await screen.findByText(/Will be sent to cc-11111111 in a minute/)).toBeTruthy()
+    expect(screen.getByText('your answer is needed')).toBeTruthy()
+  })
+
+  it('does not paint current-version delivery status onto an earlier version', async () => {
+    const choiceId = `nt_0a1b2c3d:q:${hashOf('Which icon?The wave|The moon')}`
+    const tickId = `nt_0a1b2c3d:k:${hashOf('Rotate the signing key')}`
+    serve(
+      {
+        ...FEED,
+        marks: { ticks: { [tickId]: true }, answers: { [choiceId]: 1 }, copied: {} },
+        delivery: {
+          nt_0a1b2c3d: {
+            subscribers: ['cc-11111111'],
+            items: {
+              [choiceId]: [{ chat: 'cc-11111111', state: 'read', at: '2026-12-18T14:02:00', msg_id: 'msg_aabbccdd' }],
+              [tickId]: [{ chat: 'cc-11111111', state: 'read', at: '2026-12-18T14:02:00', msg_id: 'msg_aabbccdd' }],
+              __note__: [{ chat: 'cc-11111111', state: 'sent', at: '2026-12-18T14:01:00', msg_id: 'msg_aabbccdd' }],
+            },
+          },
+        },
+      },
+      {
+        versions: {
+          'nt_0a1b2c3d#1': {
+            body: PLAN.body,
+            marks: { ticks: {}, answers: { [choiceId]: 0 }, copied: {} },
+            comments: [],
+            delivery: { subscribers: ['cc-11111111'], items: {} },
+          },
+        },
+      },
+    )
+    render(wrap(<NotesPage />, '/notes?note=nt_0a1b2c3d'))
+    const article = await waitFor(() => {
+      const found = document.querySelector(`article[data-note="${PLAN.id}"]`) as HTMLElement | null
+      expect(found).not.toBeNull()
+      return found!
+    })
+    expect((await within(article).findAllByText(/cc-11111111 read, 14:02/)).length).toBeGreaterThan(0)
+    expect(within(article).getByRole('button', { name: /The moon/ }).getAttribute('aria-pressed')).toBe('true')
+
+    fireEvent.click(within(within(article).getByRole('radiogroup', { name: 'Version' })).getByText('v1'))
+    await waitFor(() => {
+      expect(within(article).getByRole('button', { name: /The wave/ }).getAttribute('aria-pressed')).toBe('true')
+    })
+    expect(within(article).queryByText(/cc-11111111 read, 14:02/)).toBeNull()
+    expect(within(article).queryByText(/Sent to cc-11111111, 14:01/)).toBeNull()
+    expect(article.querySelector('[data-delivery]')).toBeNull()
+  })
+
+  it('hides stale delivery receipts immediately while a delayed cancel or tick POST /marks is in flight', async () => {
+    const choiceId = `nt_0a1b2c3d:q:${hashOf('Which icon?The wave|The moon')}`
+    const tickId = `nt_0a1b2c3d:k:${hashOf('Rotate the signing key')}`
+    let currentFeed: Feed = {
+      ...FEED,
+      marks: { ticks: { [tickId]: true }, answers: { [choiceId]: 1 }, copied: {} },
+      delivery: {
+        nt_0a1b2c3d: {
+          subscribers: ['cc-11111111'],
+          items: {
+            [choiceId]: [{ chat: 'cc-11111111', state: 'read', at: '2026-12-18T14:02:00', msg_id: 'msg_aabbccdd' }],
+            [tickId]: [{ chat: 'cc-11111111', state: 'read', at: '2026-12-18T14:02:00', msg_id: 'msg_aabbccdd' }],
+          },
+        },
+      },
+    }
+    let releasePost: (() => void) | null = null
+    let releaseRefetch: (() => void) | null = null
+    let feedCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } })
+      if (init?.method === 'POST' && url.endsWith('/marks')) {
+        await new Promise<void>((resolve) => { releasePost = resolve })
+        currentFeed = {
+          ...FEED,
+          marks: { ticks: { [tickId]: true }, answers: {}, copied: {} },
+          delivery: {
+            nt_0a1b2c3d: {
+              subscribers: ['cc-11111111'],
+              items: {
+                [choiceId]: [{ chat: 'cc-11111111', state: 'pending', at: '2026-12-18T14:03:00', msg_id: '' }],
+                [tickId]: [{ chat: 'cc-11111111', state: 'read', at: '2026-12-18T14:02:00', msg_id: 'msg_aabbccdd' }],
+              },
+            },
+          },
+        }
+        return json({ ok: true })
+      }
+      if (url.startsWith('/api/notes/feed')) {
+        feedCalls += 1
+        if (feedCalls === 2) {
+          await new Promise<void>((resolve) => { releaseRefetch = resolve })
+        }
+        return json(currentFeed)
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    render(wrap(<NotesPage />, '/notes?note=nt_0a1b2c3d'))
+    const choiceBlock = await waitFor(() => {
+      const el = document.querySelector('[data-block="choice"]') as HTMLElement | null
+      expect(el).not.toBeNull()
+      return el!
+    })
+    expect(within(choiceBlock).getByText(/cc-11111111 read, 14:02/)).toBeTruthy()
+    const moonBtn = within(choiceBlock).getByRole('button', { name: /The moon/ })
+    expect(moonBtn.getAttribute('aria-pressed')).toBe('true')
+
+    // Click The moon again to cancel while POST /marks is delayed:
+    // selection clears and stale "read, 14:02" must vanish immediately.
+    fireEvent.click(moonBtn)
+    await waitFor(() => {
+      expect(within(choiceBlock).getByRole('button', { name: /The moon/ }).getAttribute('aria-pressed')).toBe('false')
+    })
+    expect(within(choiceBlock).queryByText(/cc-11111111 read, 14:02/)).toBeNull()
+    expect(choiceBlock.querySelector('[data-delivery]')).toBeNull()
+
+    // Release POST /marks, keep the invalidated feed refetch pending:
+    // stale "read, 14:02" must stay hidden until the fresh feed arrives.
+    await act(async () => { releasePost?.() })
+    await waitFor(() => expect(releaseRefetch).not.toBeNull())
+    expect(within(choiceBlock).queryByText(/cc-11111111 read, 14:02/)).toBeNull()
+
+    // Release the fresh feed: confirmed cancellation now shows pending.
+    await act(async () => { releaseRefetch?.() })
+    expect(await within(choiceBlock).findByText(/Will be sent to cc-11111111 in a minute/)).toBeTruthy()
   })
 })
 

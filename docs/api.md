@@ -1026,8 +1026,10 @@ the marks, comments and the archive are the operator's.
   `GET /api/notes/{note_id}/agent` answered). A next version is refused only
   over the operator's acts past what the chat has read.
 - `POST /api/notes/{note_id}/archive` — `{archived: bool}`, the operator's.
+- `POST /api/notes/{note_id}/subscribe` — `{agent_id, off?}` (MCP `note_subscribe`): subscribes or unsubscribes a chat to automatic summary messages for the operator's ticks, answers and comments on the note.
 - `GET /api/notes/feed` and `GET /api/notes/{note_id}/full` include a
-  `comments` array for the notes returned. `GET /api/notes/{note_id}/agent`
+  `comments` array and a `delivery` object (`subscribers` and live per-item
+  delivery status from `msgledger`) for the notes returned. `GET /api/notes/{note_id}/agent`
   includes the same comments for the MCP `notes` tool, `earlier` (answers and
   ticks on questions a later version no longer has) and `seen`; with
   `answers=true` only the operator's answers, ticks and comments, no text.
@@ -1236,7 +1238,9 @@ more, a normal one its alternatives, a major one also what would undo it.
   Answers: `changed`, `metadata`, `text`.
 - `GET /api/logs?level=&limit=` — the server's log summed up (uptime, data root,
   rebuilds, requests by path with p50 and max, errors) and the last lines;
-  `log_file_bytes` is the live file, `log_archives` and `log_archive_bytes`
+  `log_file` is the active file handler's `sp.log` path, `log_root` its folder
+  (where `sp.log` and its archives live), `log_root_source` how that folder was
+  chosen (`"program"` or `"SP_LOG_DIR"`), `log_file_bytes` is the live file, `log_archives` and `log_archive_bytes`
   the files kept beside it (every one, also those not yet compressed and
   the old rotation's), `log_archive_counted_bytes` the part the size limit
   counts (the compressed archives), `log_archive_limit_mb` that limit

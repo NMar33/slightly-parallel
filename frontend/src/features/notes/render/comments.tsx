@@ -3,7 +3,7 @@ import { MessageSquare } from 'lucide-react'
 
 import { Button } from '../../../components/primitives/Button'
 import { locale, t, tn } from '../../../i18n/scope/notes'
-import { useNoteEnv, type NoteComment } from './env'
+import { DeliveryLine, useNoteEnv, type NoteComment } from './env'
 import { allBlocks, type Note } from './model'
 
 const LIMIT = 2000
@@ -142,7 +142,7 @@ export function NoteComments({ note }: { note: Note }) {
     <CommentThread noteId={note.id} missing={(c) => c.item !== null && (c.earlier_version != null || !active.has(JSON.stringify([c.item, c.section])))}>
       {(button, panel) => (button || panel) && (
         <div className="flex min-w-0 flex-col items-stretch gap-6">
-          <div className="flex">{button}</div>
+          <div className="flex items-center gap-8 flex-wrap">{button}<DeliveryLine noteId={note.id} itemKey="__note__" /></div>
           {panel}
         </div>
       )}

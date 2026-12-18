@@ -18,6 +18,7 @@ Writes:
   POST /api/notes/{id}/marks           {item, kind: tick|answer|copy, value}  the operator
   POST /api/notes/{id}/comments        {item?, section?, text, request_id?}  the operator
   POST /api/notes/{id}/archive         {archived: bool}  the operator
+  POST /api/notes/{id}/subscribe       {agent_id, off?}  MCP note_subscribe
 """
 
 from __future__ import annotations
@@ -140,5 +141,21 @@ def note_archive(note_id: str, body: Any = Body(...), store: ViewStore = Depends
     on = not isinstance(body, dict) or body.get("archived", True) not in (False, "false", 0)
     try:
         return {"note": N.archive(store, note_id, on)}
+    except LookupError:
+        raise not_found("note", note_id) from None
+
+
+@router.post("/api/notes/{note_id}/subscribe")
+def note_subscribe(note_id: str, body: Any = Body(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+    """Subscribe or unsubscribe an agent chat to operator acts on a note."""
+    from .. import notesubs
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=422, detail="send the body as a JSON object")
+    agent_id = str(body.get("agent_id") or "").strip()
+    off = body.get("off", False) in (True, 1, "1", "true")
+    try:
+        return notesubs.subscribe(store, note_id, agent_id, off=off)
+    except notesubs.SubscribeRefused as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
     except LookupError:
         raise not_found("note", note_id) from None

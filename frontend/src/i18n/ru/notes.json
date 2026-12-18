@@ -232,5 +232,12 @@
   "Your answers to earlier versions": "Ваши ответы на прежние версии",
   "answer to v{v}": "ответ на v{v}",
   "ticked: {text}": "отмечено: {text}",
-  "unticked: {text}": "снята отметка: {text}"
+  "unticked: {text}": "снята отметка: {text}",
+  "Will be sent to {who} in a minute": "Отправится агенту {who} через минуту",
+  "Sent to {who}, {time}": "Отправлено агенту {who}, {time}",
+  "Sent to {who}": "Отправлено агенту {who}",
+  "{who} received, {time}": "Агент {who} получил, {time}",
+  "{who} received": "Агент {who} получил",
+  "{who} read, {time}": "Агент {who} прочитал, {time}",
+  "{who} read": "Агент {who} прочитал"
 }
