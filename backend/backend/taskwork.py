@@ -325,9 +325,7 @@ def _filing_turns(row: dict[str, Any]) -> set[int]:
 def _filing_numbers(turns):
     out: set[int] = set()
     for t in turns:
-        raw_spans = t.get("quote_spans") or ()
-        spans = tuple((int(sp[0]), int(sp[1])) for sp in raw_spans if isinstance(sp, (list, tuple)) and len(sp) == 2)
-        said = command_text(str(t.get("user") or ""), quote_spans=spans)
+        said = command_text(str(t.get("user") or ""))
         command, _lane, column = sessions.task_command(said)
         if command == "task" or (command == "now" and column != "doing") or _UNDO_RE.search(said):
             out.add(int(t.get("n") or 0))

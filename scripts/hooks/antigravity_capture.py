@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 from uuid import UUID
 
-from capture import TurnCapture, _COMMAND_RE, _atomic_write_json, format_signals, msgs, record_failure, shared, spquotes, terminal_types
+from capture import TurnCapture, _COMMAND_RE, _atomic_write_json, format_signals, msgs, record_failure, shared, terminal_types
 
 
 def _unwrap_prompt(text: str) -> str:
@@ -204,24 +204,11 @@ def _pre_turn_signals(
             and prev_inflight.get("signal_hash") == sig_hash
             and isinstance(prev_inflight.get("text"), str)
         )
-        raw_quote_spans: tuple[tuple[int, int], ...] = ()
         if same_active_signal:
             # Repeat signal (e.g. retried PreInvocation(0) or BeforeAgent beside
             # PreInvocation(0)) for the same active turn key: reuse the preview
             # already computed for this turn without appending the prompt again.
             operator_prompt = str(prev_inflight["text"])
-            saved_spans = prev_inflight.get("quote_spans") if isinstance(prev_inflight, dict) else None
-            if (
-                isinstance(saved_spans, list)
-                and spquotes is not None
-                and isinstance(prev_inflight, dict)
-                and prev_inflight.get("quote_sha") == spquotes.text_sha(operator_prompt)
-            ):
-                raw_quote_spans = tuple(
-                    (int(sp[0]), int(sp[1]))
-                    for sp in saved_spans
-                    if isinstance(sp, (list, tuple)) and len(sp) == 2
-                )
         else:
             if unanswered:
                 last_end, last_text = unanswered[-1]
@@ -241,25 +228,18 @@ def _pre_turn_signals(
                     changed = True
             operator_prompt = _preview_operator_prompt(root, agent, merged, cap.folder)
             if operator_prompt:
-                found_quotes = cap._find_quote_spans(operator_prompt, turn=turn_number, meta=meta)
-                raw_quote_spans = tuple((sp.start, sp.end) for sp in found_quotes)
-                want_inflight = {
-                    "turn": turn_number,
-                    "text": operator_prompt,
-                    "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-                    "signal_hash": sig_hash,
-                }
-                if raw_quote_spans and spquotes is not None:
-                    want_inflight["quote_spans"] = [list(sp) for sp in raw_quote_spans]
-                    want_inflight["quote_sha"] = spquotes.text_sha(operator_prompt)
                 if not (
                     isinstance(prev_inflight, dict)
                     and prev_inflight.get("turn") == turn_number
                     and prev_inflight.get("text") == operator_prompt
                     and prev_inflight.get("signal_hash") == sig_hash
-                    and prev_inflight.get("quote_spans") == want_inflight.get("quote_spans")
                 ):
-                    meta["inflight_prompt"] = want_inflight
+                    meta["inflight_prompt"] = {
+                        "turn": turn_number,
+                        "text": operator_prompt,
+                        "at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+                        "signal_hash": sig_hash,
+                    }
                     changed = True
                 if meta.get("capture") == "import" and not meta.get("live_from"):
                     meta["live_from"] = turn_number
@@ -268,11 +248,11 @@ def _pre_turn_signals(
                 changed = True
         if changed:
             _atomic_write_json(cap.meta_path, meta)
-    said = shared.command_text(operator_prompt, quote_spans=raw_quote_spans) if operator_prompt else ""
+    said = shared.command_text(operator_prompt) if operator_prompt else ""
     commands = list(dict.fromkeys(" ".join(m.group(1).lower().split()) for m in _COMMAND_RE.finditer(said)))
     if "sudo" in commands and not shared.standalone_operator_tag(operator_prompt, "#sudo"):
         commands.remove("sudo")
-    memory_toggle = shared.memory_tag_command(operator_prompt, quote_spans=raw_quote_spans) if operator_prompt else None
+    memory_toggle = shared.memory_tag_command(operator_prompt) if operator_prompt else None
     if memory_toggle is not None and not same_active_signal:
         cap.apply_memory_tag(memory_toggle)
     task_cmd = any(c == "task" or c.startswith("now") for c in commands)

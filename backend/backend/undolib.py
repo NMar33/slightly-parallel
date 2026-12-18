@@ -97,7 +97,7 @@ def _tags(t: Turn) -> set[str]:
     text = operator_text(t)
     if "#undo" not in text.lower():
         return set()
-    return {"yes" if m.group(1) else "ask" for m in UNDO_TAG_RE.finditer(command_text(text, quote_spans=t.quote_spans))}
+    return {"yes" if m.group(1) else "ask" for m in UNDO_TAG_RE.finditer(command_text(text))}
 
 
 def _hint(t: Turn) -> str:

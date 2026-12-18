@@ -160,12 +160,7 @@ def _backend_module(name: str):
     spec = importlib.util.spec_from_file_location(f"sp_{name}", path)
     assert spec is not None and spec.loader is not None, path
     mod = importlib.util.module_from_spec(spec)
-    sys.modules[spec.name] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except Exception:
-        sys.modules.pop(spec.name, None)
-        raise
+    spec.loader.exec_module(mod)
     return mod
 
 
@@ -191,10 +186,6 @@ try:
     chatmarkup = _backend_module("chatmarkup_core")
 except Exception:  # noqa: BLE001 — capture never stops for it
     chatmarkup = None
-try:
-    spquotes = _backend_module("spquotes")
-except Exception:  # noqa: BLE001 — capture never stops for it
-    spquotes = None
 
 
 def _fallback_folder(root: Path, project: str, agent: str) -> Path:
@@ -392,11 +383,11 @@ def _apply_usage(meta: dict, commands: list[str]) -> None:
             meta["usage_warn"] = c == "usage-warnings-on"
 
 
-def usage_only(text: str, *, quote_spans: tuple[tuple[int, int], ...] = ()) -> list[str]:
+def usage_only(text: str) -> list[str]:
     """The usage commands of a message that holds nothing else (no other
     command, no other text): Claude Code's hook answers it without the
     model. Empty when the message says anything more."""
-    said = shared.command_text(text or "", quote_spans=quote_spans)
+    said = shared.command_text(text or "")
     found = [" ".join(m.group(1).lower().split()) for m in _COMMAND_RE.finditer(said)]
     if not found or any(c not in _USAGE_COMMANDS for c in found):
         return []
@@ -607,13 +598,12 @@ def _board_lanes(data_root: Path, project: str) -> dict[str, str]:
 
 def task_where(data_root: Path, project: str, agent: str, user_text: str,
                projects: tuple[list[str], str, dict[str, str], set[str]] | None = None,
-               kind: str = "",
-               quote_spans: tuple[tuple[int, int], ...] = ()) -> dict | None:
+               kind: str = "") -> dict | None:
     """Where the operator's #task / #now goes, read from its braces by the
     server's rule (hookshared.resolve_braces): ``{"project", "lane",
     "refusal", "ask"}``, the project the home when none is named; None without a
     command. ``projects``: agent_projects' answer, when the caller has it."""
-    text = shared.command_text(user_text or "", quote_spans=quote_spans)
+    text = shared.command_text(user_text or "")
     hit = shared.pick_task_hit(list(_TASK_CMD_RE.finditer(text)), kind)
     if hit is None:
         return None
@@ -1192,67 +1182,6 @@ class TurnCapture:
             meta["chat_bytes"] = fh.tell()
         return stamp
 
-    def _find_quote_spans(self, text: str, *, turn: int, meta: dict) -> list:
-        """Detect confirmed SP quote spans in ``text`` (fail-open, ≤ 30 ms)."""
-        if spquotes is None or not text or "#" not in text:
-            return []
-        try:
-            last_task = str(meta.get("last_task") or "").strip()
-            tids = (last_task,) if last_task else ()
-            return spquotes.find_sp_quotes(
-                text,
-                data_root=self.data_root,
-                project=self.project,
-                agent=self.agent_name,
-                current_turn=turn,
-                task_ids=tids,
-                require_hash=True,
-            )
-        except Exception as exc:  # noqa: BLE001 — fail open, never break capture
-            self._lost("SP quote detection failed", exc)
-            return []
-
-    def _record_quote_spans(self, *, turn: int, text: str, spans: list) -> None:
-        if spquotes is None or not spans:
-            return
-        try:
-            spquotes.append_quote_spans(
-                self.folder,
-                turn=turn,
-                text=text,
-                spans=spans,
-                append_fn=lambda p, line: shared.append_locked(p, line, timeout_s=self._lock_timeout()),
-            )
-        except Exception as exc:  # noqa: BLE001 — capture never stops for it
-            self._lost("quote spans not recorded", exc)
-
-    def _record_quote_index(self, *, turn: int, role: str, offset: int, length: int, text: str) -> None:
-        if spquotes is None or length <= 0 or not text:
-            return
-        try:
-            def _append_cache(target: Path, line: str) -> None:
-                # Derived acceleration index (rebuildable from chat.md): hold the
-                # sidecar lock (honored by chatmove.LOCKED_FILES) without adding
-                # a redundant fsync to the UserPromptSubmit hot path.
-                with shared.locked(target, timeout_s=self._lock_timeout()) as held:
-                    if not held:
-                        return
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    with open(target, "ab") as fh:
-                        fh.write(line.encode("utf-8"))
-
-            spquotes.append_index_entry(
-                self.folder,
-                turn=turn,
-                role=role,
-                offset=offset,
-                length=length,
-                text=text,
-                append_fn=_append_cache,
-            )
-        except Exception as exc:  # noqa: BLE001 — capture never stops for it
-            self._lost("quote index not updated", exc)
-
     def _append_prompt(self, meta: dict, turn: int, started: str, user: str, ordered: bool, session_ref: str) -> str:
         header = f"\n## Turn {turn} · {started}\n"
         text = shared.turn_session_marker(session_ref) + f"**User**: {escape_content(user.rstrip())}\n"
@@ -1797,16 +1726,7 @@ class TurnCapture:
                 elif _resolve_terminal(self.data_root, str(snap.get("tool") or ""), helper=bool(snap.get("helper"))) == meta_tid:
                     resolved_terminal = meta_tid
             snap_copy = dict(snap)
-            preview_turn = int(snap.get("message_count", 0)) + 1
-            quote_spans_preview = (
-                [] if (quiet or preview_helper)
-                else self._find_quote_spans(transformed_text or "", turn=preview_turn, meta=snap)
-            )
-            raw_spans_preview = tuple((sp.start, sp.end) for sp in quote_spans_preview)
-            said_preview = (
-                "" if (quiet or preview_helper)
-                else shared.command_text(transformed_text or "", quote_spans=raw_spans_preview)
-            )
+            said_preview = "" if (quiet or preview_helper) else shared.command_text(transformed_text or "")
             cmds_preview = list(dict.fromkeys(" ".join(m.group(1).lower().split()) for m in _COMMAND_RE.finditer(said_preview)))
             if "sudo" in cmds_preview and not shared.standalone_operator_tag(transformed_text or "", "#sudo"):
                 cmds_preview.remove("sudo")
@@ -1820,9 +1740,6 @@ class TurnCapture:
                 "scans": scans,
                 "dirty_before": dirty_before,
                 "resolved_terminal": resolved_terminal,
-                "quote_spans": quote_spans_preview,
-                "quote_turn": preview_turn,
-                "quote_text": transformed_text or "",
                 "snap_tasks_seen": snap.get("tasks_seen"),
                 "snap_titles_told": snap.get("titles_told"),
                 "snap_membership_has_key": "membership_seen" in snap,
@@ -1870,11 +1787,6 @@ class TurnCapture:
                 "architecture_due": None,
                 "kept": [],
                 "identity": None,
-                "_quote_spans": (
-                    tuple((sp.start, sp.end) for sp in precomputed["quote_spans"])
-                    if "quote_spans" in precomputed
-                    else None
-                ),
             }, False, bool(snap.get("helper")), not quiet
 
         if self._has_pending_spool():
@@ -2136,28 +2048,12 @@ class TurnCapture:
 
         started_display, started_dt, started_epoch = _parse_stamp(started_at)
         started = started_display or now_iso()
-        if quiet or helper:
-            quote_spans = []
-        elif pre.get("quote_turn") == turn and pre.get("quote_text") == (effective_text or "") and "quote_spans" in pre:
-            quote_spans = list(pre["quote_spans"])
-        else:
-            quote_spans = self._find_quote_spans(effective_text or "", turn=turn, meta=meta)
-        raw_quote_spans = tuple((sp.start, sp.end) for sp in quote_spans)
-        said = "" if helper else shared.command_text(effective_text or "", quote_spans=raw_quote_spans)
+        said = "" if helper else shared.command_text(effective_text or "")
         easy = shared.easy_targets(said) if "#easy" in said.lower() else {}
         think = shared.think_targets(said) if "#think" in said.lower() else {}
         ordered = any(easy.values()) or any(think.values())
         meta.pop("pending_chat_gap", None)
-        if quote_spans:
-            self._record_quote_spans(turn=turn, text=effective_text or "", spans=quote_spans)
-        before_bytes = int(meta["chat_bytes"]) if meta.get("chat_bytes") is not None else self._chat_size()
         started = self._append_prompt(meta, turn, started, effective_text, ordered, session_ref if not helper else "")
-        after_bytes = int(meta.get("chat_bytes") or self._chat_size())
-        if not quiet and not helper and after_bytes > before_bytes:
-            self._record_quote_index(
-                turn=turn, role="user", offset=before_bytes, length=after_bytes - before_bytes,
-                text=effective_text or "",
-            )
 
         named = _TASK_ID_RE.findall(effective_text or "")
         if named and not helper:
@@ -2301,7 +2197,6 @@ class TurnCapture:
             "message_stray": None,
             "messages": [],
             "memory_reminder": None,
-            "_quote_spans": raw_quote_spans,
         }
         return signals, check_memory, is_helper, True
 
@@ -2575,15 +2470,8 @@ class TurnCapture:
         ping = bool(meta.pop("pending_ping", False))
         quiet = bool(meta.pop("pending_quiet", False))
         if not meta.pop("pending_chat_gap", False):
-            before_bytes = int(meta["chat_bytes"]) if meta.get("chat_bytes") is not None else self._chat_size()
             wrote = self._append(meta, turn, f"**Agent**: {escape_content(agent_text.rstrip())}\n",
                                  following=bool(meta.get("usage_deferred")))
-            after_bytes = int(meta.get("chat_bytes") or self._chat_size())
-            if wrote is not None and not ping and agent_text != REPLY_MISSING and after_bytes > before_bytes:
-                self._record_quote_index(
-                    turn=int(turn), role="agent", offset=before_bytes, length=after_bytes - before_bytes,
-                    text=agent_text,
-                )
             if wrote is None and meta.pop("usage_deferred", None):
                 self._gap(meta, turn, "deferred exchanges", "answer boundary is ambiguous")
         if codex_turn_id:
@@ -2628,14 +2516,7 @@ class TurnCapture:
             return None
         ping = turn == meta.get("last_ping_turn")
         started = str(meta.get("last_answer_at") or meta.get("last_active") or "") or None
-        before_bytes = int(meta["chat_bytes"]) if meta.get("chat_bytes") is not None else self._chat_size()
-        wrote_cont = self._append(meta, turn, f"\n{escape_content(agent_text.rstrip())}\n")
-        after_bytes = int(meta.get("chat_bytes") or self._chat_size())
-        if wrote_cont is not None and not ping and agent_text != REPLY_MISSING and after_bytes > before_bytes:
-            self._record_quote_index(
-                turn=int(turn), role="agent", offset=before_bytes, length=after_bytes - before_bytes,
-                text=agent_text,
-            )
+        self._append(meta, turn, f"\n{escape_content(agent_text.rstrip())}\n")
         ended_display, _, _ = _parse_stamp(ended_at)
         ended = ended_display or now_iso()
         meta["continued_fp"] = fp
@@ -4430,7 +4311,6 @@ def _open_turn_with_memory_tag(
     **kwargs,
 ) -> dict:
     signals = _raw_open_turn(self, user_text, quiet=quiet, deliver=deliver, **kwargs)
-    quote_spans = signals.pop("_quote_spans", None)
     if (
         not quiet
         and not signals.get("codex_duplicate")
@@ -4442,16 +4322,7 @@ def _open_turn_with_memory_tag(
         cmds = signals.get("commands") or ()
         spooled_prompt = bool(signals.get("spooled")) and not msgs.MARKER_RE.match(user_text or "")
         if "memory" in cmds or "memory-off" in cmds or spooled_prompt:
-            if quote_spans is None and spooled_prompt:
-                quote_spans = tuple(
-                    (sp.start, sp.end)
-                    for sp in self._find_quote_spans(
-                        user_text or "",
-                        turn=int(signals.get("turn_number") or 0),
-                        meta=self._load_meta(),
-                    )
-                )
-            toggle = shared.memory_tag_command(user_text or "", quote_spans=quote_spans or ())
+            toggle = shared.memory_tag_command(user_text or "")
             if toggle is not None:
                 signals["memory_toggle"] = toggle
                 self.apply_memory_tag(toggle)

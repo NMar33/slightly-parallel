@@ -70,8 +70,7 @@ log = logging.getLogger(__name__)
 QUIET_S = 60
 #: The files whose locks a hook takes (capture.py, hookshared.append_locked).
 LOCKED_FILES: tuple[str, ...] = (
-    "meta.json", "turns.jsonl", "usage.jsonl", "carried.jsonl",
-    hookshared.PENDING_CAPTURE_DIR, hookshared.QUOTE_INDEX_FILE, hookshared.QUOTE_SPANS_FILE,
+    "meta.json", "turns.jsonl", "usage.jsonl", "carried.jsonl", hookshared.PENDING_CAPTURE_DIR,
 )
 TRASH_DIR = ".trash"
 MOVE_RECEIPT = ".sp-chat-move.json"
