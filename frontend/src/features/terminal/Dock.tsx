@@ -12,6 +12,7 @@ import { SquareTerminal } from 'lucide-react'
 
 import { showTerminal, toggleDock, useDock, useTerminalStatus, useTerminals } from '../../lib/terminal'
 import { StateDot } from './parts'
+import { terminalDotAppearance, waitsForYou } from './stall'
 import { t, tn } from '../../i18n/scope/system'
 
 const DrawerBody = lazy(() => import('./Deck').then((m) => ({ default: m.Drawer })))
@@ -28,15 +29,15 @@ export function TerminalButton() {
   const dock = useDock()
   const st = useTerminalStatus().data
   const list = useTerminals().data
-  const counts = list?.counts
-  const waiting = counts?.waiting ?? 0
-  const working = counts?.working ?? 0
-  const live = (list?.sessions ?? []).filter((s) => s.state !== 'ended').length
+  const sessions = list?.sessions ?? []
+  const waiting = list?.sessions ? sessions.filter(waitsForYou).length : (list?.counts?.waiting ?? 0)
+  const working = list?.sessions ? sessions.filter((s) => terminalDotAppearance(s).active).length : (list?.counts?.working ?? 0)
+  const live = sessions.filter((s) => s.state !== 'ended').length
   const word = !st?.enabled ? t('Terminal (off)') : waiting ? t('{n} waiting for you', { n: waiting }) : working ? t('{n} working', { n: working }) : tn(live, '{n} terminal', '{n} terminals')
   return (
     <button type="button" onClick={() => {
       if (waiting && !dock.open) {
-        const w = list?.sessions.find((s) => s.state === 'waiting')
+        const w = sessions.find(waitsForYou)
         if (w) { showTerminal(w.id); return }
       }
       toggleDock()

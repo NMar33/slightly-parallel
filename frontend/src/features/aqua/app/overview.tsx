@@ -14,7 +14,8 @@ import { useQuery } from '@tanstack/react-query'
 import { ExternalLink, Menu, Moon, Plus, Sun } from 'lucide-react'
 
 import { api, qk } from '../../../lib/api'
-import { allLevelOrder, isAsleep, roleOf, shownOf, tilesOf, waitingIn, type AquaSession, type Workspace } from './model'
+import { allLevelOrder, isAsleep, roleOf, stateBucketOf, tilesOf, waitingIn, type AquaSession, type StateBucket, type Workspace } from './model'
+import { waitsForYou } from '../../terminal/stall'
 import { Dot, GroupForm, SHOWN_WORD, Swatch, Tile, lane } from './parts'
 import { t, tn } from '../../../i18n/scope/aqua'
 
@@ -107,7 +108,7 @@ export function AllLevel({ workspaces, current, cols, onWs, onChat, onIdle, onNe
           const chats = w.sessions.filter((s) => roleOf(s) !== 'server')
           const asleep = chats.length > 0 && chats.every(isAsleep)
           const waiting = waitingIn(w)
-          const count = (k: string) => w.sessions.filter((s) => shownOf(s) === k).length
+          const count = (k: StateBucket) => w.sessions.filter((s) => stateBucketOf(s) === k).length
           return (
             <section key={w.id} className="rounded-[12px] p-8 flex flex-col gap-6" aria-label={w.name}
               style={{ background: asleep ? 'var(--bg-surface)' : 'var(--bg-base)', border: '1px solid var(--border-default)', boxShadow: `inset 3px 0 0 ${lane(w.color)}`, opacity: asleep ? 0.7 : 1 }}>
@@ -132,7 +133,7 @@ export function AllLevel({ workspaces, current, cols, onWs, onChat, onIdle, onNe
                   <li key={s.id}>
                     <button type="button" data-nodrag onClick={() => onChat(s.id)}
                       className="w-full flex items-center gap-6 rounded-[6px] px-6 h-[24px] text-12 text-left"
-                      style={{ background: s.id === current ? 'var(--brand-glow)' : 'var(--bg-surface)', boxShadow: shownOf(s) === 'waiting' ? 'inset 3px 0 0 var(--status-amber)' : undefined, opacity: isAsleep(s) ? 0.6 : 1 }}>
+                      style={{ background: s.id === current ? 'var(--brand-glow)' : 'var(--bg-surface)', boxShadow: waitsForYou(s) ? 'inset 3px 0 0 var(--status-amber)' : undefined, opacity: isAsleep(s) ? 0.6 : 1 }}>
                       <Dot s={s} /><span className="truncate flex-1" style={{ color: 'var(--text-primary)' }}>{s.label}</span><PingMark sessions={[s]} />
                       {w.kind === 'group' && <span className="text-10 aq-ink3 shrink-0">{s.project}</span>}
                     </button>

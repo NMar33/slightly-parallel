@@ -5,6 +5,7 @@ import { LoadingSkeleton } from '../../components/states'
 import { TerminalSquare } from 'lucide-react'
 import { showTerminal, terminalOfAgent, useTerminalActions, useTerminals } from '../../lib/terminal'
 import { StateDot } from '../terminal/parts'
+import { STALL_WORD, waitsForYou } from '../terminal/stall'
 import { IconButton } from '../../components/primitives'
 import { useQuery } from '@tanstack/react-query'
 import { Check, X } from 'lucide-react'
@@ -133,12 +134,13 @@ export function ResumeButton({ agent, className = '' }: { agent?: MentionAgent |
   const list = useTerminals().data
   if (!cmd || !agent) return null
   const live = terminalOfAgent(list?.sessions, agent.agent_id)
+  const liveState = live ? (waitsForYou(live) ? t('waiting for you') : (live.stall ? STALL_WORD[live.stall.code] : live.state)) : ''
   return (
     <span className={`shrink-0 inline-flex items-center h-20 rounded-input border border-border-subtle overflow-hidden text-10 font-mono ${className}`}>
       <button type="button" onClick={() => live ? showTerminal(live.id) : act.open({ kind: 'resume', agent_id: agent.agent_id })}
-        title={live ? t('Show its terminal ({state})', { state: live.state === 'waiting' ? t('waiting for you') : live.state }) : t('Resume in a terminal: {cmd}', { cmd })}
+        title={live ? t('Show its terminal ({state})', { state: liveState }) : t('Resume in a terminal: {cmd}', { cmd })}
         className="inline-flex items-center gap-3 h-full px-6 text-tertiary hover:text-primary hover:bg-hover">
-        {live ? <><StateDot state={live.state} size={6} /> {t('terminal')}</> : <><TerminalSquare size={10} aria-hidden /> {t('Resume')}</>}
+        {live ? <><StateDot state={live.state} stall={live.stall} size={6} /> {t('terminal')}</> : <><TerminalSquare size={10} aria-hidden /> {t('Resume')}</>}
       </button>
       <CopyButton text={cmd} title={cmd} ariaLabel={t('Copy the resume command')} size={10}
         className="inline-flex items-center h-full px-4 border-l border-border-subtle text-tertiary hover:text-primary hover:bg-hover" />

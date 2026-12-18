@@ -183,7 +183,7 @@ def send_message(request: Request, body: SendBody | dict, *, return_key: str = "
     if typed:
         msgdeliver.clear_backoff(root, to)
     else:
-        msgdeliver.track_waiting(root, {row["id"]: msgdeliver.waiting_reason(to, why)})
+        msgdeliver.track_waiting(root, {row["id"]: msgdeliver.delivery_wait_reason(root, to, why)})
     row = msgledger.find(root, row["id"]) or row
     return _send_result(row, typed, why)
 

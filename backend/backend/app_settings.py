@@ -184,6 +184,21 @@ SPECS: tuple[SettingSpec, ...] = (
         type="int", default=msgledger.WAIT_MINUTES_DEFAULT, group="Agent signals", unit="min",
         minimum=1, maximum=msgledger.WAIT_MINUTES_MAX,
     ),
+    # The server's own network check (netcheck.py, tk_2a3fd762): it connects
+    # out to these addresses once a minute, so «no network» on a tab is its
+    # own measure, not a guess from a screen. Off: no connection is made and
+    # no tab says «no network».
+    SettingSpec(
+        key="agent.network_check", label="Network check",
+        description=("Once a minute, open a connection to the addresses below to tell an agent that stands still "
+                     "because there is no network. Off: Slightly Parallel connects nowhere for this."),
+        type="bool", default=True, group="Agent signals",
+    ),
+    SettingSpec(
+        key="agent.network_check_hosts", label="Network check addresses",
+        description="host:port pairs, separated by commas. No network when none of them answers twice in a row.",
+        type="text", default="api.anthropic.com:443, chatgpt.com:443", group="Agent signals",
+    ),
     SettingSpec(
         key="agent.draft_idle_seconds", label="Draft idle time",
         description="Seconds a verified terminal draft must stay unchanged before delivery can save and move it.",

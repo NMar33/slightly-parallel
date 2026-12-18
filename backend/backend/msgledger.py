@@ -1037,6 +1037,12 @@ WAIT_REASONS = {
     "confirm": ("the earlier send has not been confirmed", "check the recipient’s chat or inbox"),
     "inbox": ("this message needs the recipient’s prompt or inbox", "open the recipient’s chat or inbox"),
     "pending": ("delivery is still pending", "use the recipient’s next prompt or inbox"),
+    # The recipient's tab stands still (stall.py, tk_2a3fd762).
+    "stall_not_running": ("the recipient’s program is not running in its tab", "resume the chat in its tab"),
+    "stall_signin": ("the recipient waits for sign-in", "sign in in the recipient’s terminal"),
+    "stall_question": ("the recipient’s program waits for an answer to its own question", "answer it in the recipient’s terminal"),
+    "stall_offline": ("there is no network", "check the machine’s network; the agents go on when it is back"),
+    "stall_asleep": ("the recipient sleeps", "wake it with a line in its terminal"),
 }
 
 
