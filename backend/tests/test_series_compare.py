@@ -1,4 +1,4 @@
-"""The series' comparer (scripts/perf/series_compare.py, tk_f6cf2e16): a
+"""The series' comparer (scripts/perf/series_compare.py): a
 catalogue that missed a change differs from a cold build of the same files,
 two builds of the same files do not, and a cluster's label is not compared."""
 

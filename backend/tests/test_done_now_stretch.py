@@ -1,4 +1,4 @@
-"""#done: a task started by #now owns its stretch from the #now turn (tk_a5dc8b0c).
+"""#done: a task started by #now owns its stretch from the #now turn.
 
 The card is written either by the agent (POST /api/tasks while the chat's
 latest operator message is the #now) or by the server (the agent left it out;

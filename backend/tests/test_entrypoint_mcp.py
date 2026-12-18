@@ -135,7 +135,7 @@ def test_an_agent_adds_a_way_and_a_shot_and_lists_the_topics(env, tmp_path: Path
     # The agent changes its own way; it cannot remove it (no tool), nor change the state.
     tr.call("entrypoint_way", {"id": eid, "way_id": way["id"], "way": {**{k: way[k] for k in ("name", "kind", "url")}, "port": 8131}})
     assert E.ways_of(root, eid)[0]["port"] == "8131"
-    # The way's id has one place, way_id next to way (tk_0b8a32d2): inside
+    # The way's id has one place, way_id next to way: inside
     # `way` it was dropped and a second way was added in silence.
     before = len(E.ways_of(root, eid))
     with pytest.raises(mcp.ApiError, match=r"put the way's id next to way: \{\"id\":\"ep_"):

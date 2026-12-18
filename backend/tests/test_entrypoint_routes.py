@@ -473,7 +473,7 @@ def test_a_removed_way_is_not_changed_back(world) -> None:
 
 @pytest.mark.strict_membership
 def test_no_access_to_the_topic_comes_before_its_project_and_answers_403(world) -> None:
-    # tk_90c1ba5f: a chat of BETA sets ALPHA's topic on a BETA task. It used
+    # A chat of BETA sets ALPHA's topic on a BETA task. It used
     # to hear the topic is ALPHA's (422); no access is said first and alone.
     c, root, eid, _tid = world
     r = c.post("/api/tasks", json={"created_date": "2609-01", "created_time": "11:00", "project": "BETA",

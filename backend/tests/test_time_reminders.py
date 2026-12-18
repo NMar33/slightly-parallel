@@ -1,5 +1,5 @@
-"""The title row's timer and alarm (timereminders.py, /api/time/reminders,
-tk_79327ab4): one timer and one alarm with labels, kept in
+"""The title row's timer and alarm (timereminders.py, /api/time/reminders):
+one timer and one alarm with labels, kept in
 timer/reminders.json so they survive a server restart — beside, never in,
 the smart timer's per-project modes (timer/modes.json)."""
 

@@ -1234,3 +1234,438 @@ def test_memory_and_memory_off_tags_across_hooks_and_non_operator_guards(tmp_pat
     injected = ag_reply["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "#memory — chat memory is now ON for this chat." in injected
     assert json.loads((root / "settings.json").read_text(encoding="utf-8"))["chats"][expected_aid]["memory"] is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Wave 2a: 3-state resolver, local [SP Memory] hints, unified #carry-brief gate
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_chat_memory_state_three_state_precedence_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`resolve_chat_memory_state` returns strict `'on' | 'off' | 'unknown'` with
+    `chat > project > global > default` precedence, and NEVER coerces config/read
+    errors to `'off'`."""
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "projects" / "DEMO").mkdir(parents=True)
+    chat_id = "synth-resolver-01"
+
+    # 1. Missing settings.json -> valid default off.
+    st_default = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert st_default["state"] == "off"
+    assert st_default["enabled"] is False
+    assert st_default["source"] == "default"
+    assert st_default["chat_mode"] == "inherit"
+    assert st_default["project_mode"] == "inherit"
+    assert st_default["project"] == "DEMO"
+
+    # 2. Global -> Project -> Chat precedence.
+    settings = root / "settings.json"
+    settings.write_text(json.dumps({"memory": {"enabled": True}}), encoding="utf-8")
+    st_global = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert (st_global["state"], st_global["source"], st_global["enabled"]) == ("on", "global", True)
+
+    settings.write_text(json.dumps({"memory.enabled": False}), encoding="utf-8")
+    st_flat = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert (st_flat["state"], st_flat["source"], st_flat["enabled"]) == ("off", "global", False)
+
+    settings.write_text(
+        json.dumps({"memory": {"enabled": False}, "projects": {"DEMO": {"memory": True}}}),
+        encoding="utf-8",
+    )
+    st_proj = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert (st_proj["state"], st_proj["source"], st_proj["project_mode"]) == ("on", "project", "on")
+    st_proj_only = chatmarkup_core.resolve_project_memory_state(root, "DEMO")
+    assert (st_proj_only["state"], st_proj_only["source"], st_proj_only["enabled"]) == ("on", "project", True)
+
+    settings.write_text(
+        json.dumps({
+            "memory": {"enabled": True},
+            "projects": {"DEMO": {"memory": True}},
+            "chats": {chat_id: {"memory": False}},
+        }),
+        encoding="utf-8",
+    )
+    st_chat_off = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert (st_chat_off["state"], st_chat_off["source"], st_chat_off["chat_mode"]) == ("off", "chat", "off")
+
+    settings.write_text(
+        json.dumps({
+            "memory": {"enabled": False},
+            "projects": {"DEMO": {"memory": False}},
+            "chats": {chat_id: {"memory": True}},
+        }),
+        encoding="utf-8",
+    )
+    st_chat_on = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert (st_chat_on["state"], st_chat_on["source"], st_chat_on["chat_mode"]) == ("on", "chat", "on")
+
+    # 3. Any malformed JSON, wrong root type, bad encoding, directory, broken symlink,
+    #    or non-dict/non-bool schema fields MUST return state="unknown", source="error".
+    bad_payloads: list[bytes | str] = [
+        "{not valid json",
+        "[]",
+        '"just a string"',
+        b"\xff\xfe\x00invalid-utf8",
+        json.dumps({"memory": "yes"}),
+        json.dumps({"projects": []}),
+        json.dumps({"chats": 42}),
+        json.dumps({"memory": {"enabled": "true"}}),
+        json.dumps({"memory": {"enabled": 1}}),
+        json.dumps({"memory.enabled": "yes"}),
+        json.dumps({"chats": {chat_id: "on"}}),
+        json.dumps({"chats": {chat_id: {"memory": 1}}}),
+        json.dumps({"projects": {"DEMO": "on"}}),
+        json.dumps({"projects": {"DEMO": {"memory": "yes"}}}),
+    ]
+    for raw in bad_payloads:
+        if isinstance(raw, bytes):
+            settings.write_bytes(raw)
+        else:
+            settings.write_text(raw, encoding="utf-8")
+        st_bad = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+        assert st_bad["state"] == "unknown", f"expected unknown for {raw!r}, got {st_bad}"
+        assert st_bad["source"] == "error"
+        assert st_bad["enabled"] is False
+
+    # Directory at settings.json path -> unknown/error.
+    settings.unlink()
+    settings.mkdir()
+    st_dir = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert (st_dir["state"], st_dir["source"], st_dir["enabled"]) == ("unknown", "error", False)
+    settings.rmdir()
+
+    # Broken symlink at settings.json path -> unknown/error.
+    try:
+        settings.symlink_to(tmp_path / "does-not-exist.json")
+    except OSError:
+        pass
+    else:
+        st_sym = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+        assert (st_sym["state"], st_sym["source"], st_sym["enabled"]) == ("unknown", "error", False)
+        settings.unlink()
+
+    # 4. Corrupt agent_memberships.csv when project overrides exist and no chat override -> unknown/error;
+    #    explicit valid chat override still works when settings.json itself is valid.
+    settings.write_text(json.dumps({"projects": {"DEMO": {"memory": True}}}), encoding="utf-8")
+    ledger = root / "agent_memberships.csv"
+    ledger.write_bytes(b"\xff\xfe\x00corrupt")
+    st_ledger_err = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert (st_ledger_err["state"], st_ledger_err["source"], st_ledger_err["enabled"]) == ("unknown", "error", False)
+
+    settings.write_text(
+        json.dumps({
+            "projects": {"DEMO": {"memory": False}},
+            "chats": {chat_id: {"memory": True}},
+        }),
+        encoding="utf-8",
+    )
+    st_chat_wins = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert (st_chat_wins["state"], st_chat_wins["source"], st_chat_wins["enabled"]) == ("on", "chat", True)
+
+    # Empty `{}` settings.json AND missing settings.json with corrupt ledger -> unknown/error.
+    settings.write_text("{}", encoding="utf-8")
+    st_empty_settings_err = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert (
+        st_empty_settings_err["state"],
+        st_empty_settings_err["source"],
+        st_empty_settings_err["enabled"],
+    ) == ("unknown", "error", False)
+    settings.unlink()
+    st_no_proj = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert (st_no_proj["state"], st_no_proj["source"], st_no_proj["enabled"]) == ("unknown", "error", False)
+    ledger.unlink()
+
+    # 5. chatstore.folders_of raising OSError when project overrides exist and no chat override -> unknown/error.
+    settings.write_text(json.dumps({"projects": {"DEMO": {"memory": True}}}), encoding="utf-8")
+    cs = chatmarkup_core._load_chatstore()
+
+    def _boom_folders(*_a: Any, **_kw: Any):
+        raise OSError("simulated disk read failure")
+
+    monkeypatch.setattr(cs, "folders_of", _boom_folders)
+    st_fs_err = chatmarkup_core.resolve_chat_memory_state(root, project="DEMO", agent_id=chat_id)
+    assert (st_fs_err["state"], st_fs_err["source"], st_fs_err["enabled"]) == ("unknown", "error", False)
+
+
+def test_pre_turn_reminder_includes_local_topics_and_last_k_active_fragments(tmp_path: Path) -> None:
+    """`check_pre_turn_reminder` outputs local topic IDs, the last K=8 locally active
+    fragments in natural ID order (`fr_99 < fr_100`), omits `weight_override == 0` and
+    unrevoked local invalidations, keeps revoked/foreign-chat ones, clips long logs to
+    80 chars, and adds the `ещё M фрагментов` footer."""
+    capture = _load_capture()
+    root = tmp_path / "data"
+    root.mkdir()
+    _write_settings(
+        root,
+        {
+            "enabled": True,
+            "grace_turns": 2,
+            "unmarked_turns_limit": 2,
+            "unfragmented_turns_limit": 2,
+            "reminder_cooldown_turns": 10,
+        },
+    )
+    chat_id = "synth-hint-01"
+    cap = capture.TurnCapture(root, "DEMO", chat_id)
+    for n in range(1, 6):
+        cap.open_turn(f"Synthetic turn {n} text.", deliver=False)
+        cap.complete_turn(f"Plain reply {n} without markup.", close_if_missing=True)
+
+    mem_dir = cap.folder / "memory"
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    (mem_dir / "topics.json").write_text(
+        json.dumps({
+            "seq": 10,
+            "items": [
+                {"id": "tp_10", "created_at": "2026-12-18T10:00:00", "tasks": [], "cores": []},
+                {"id": "tp_01", "created_at": "2026-12-18T09:00:00", "tasks": [], "cores": []},
+                {"id": "tp_02", "created_at": "2026-12-18T09:30:00", "tasks": [], "cores": []},
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    long_log = "Synthetic multiline\nlog entry " + ("alpha " * 20)
+    # 13 total fragments:
+    # - fr_91: invalidated by flat invalidates on fr_101 -> excluded
+    # - fr_92: weight_override == 0 -> excluded
+    # - fr_93: invalidated by Stage 2 invalidation_edges(same_chat=True) on fr_102 -> excluded
+    # - fr_94: invalidated on fr_102, but revoked in fr_102.revoked_invalidations -> ACTIVE
+    # - fr_95: mentioned by foreign-chat edge other-chat/fr_95 (same_chat=False) -> ACTIVE
+    # - fr_96..fr_103: ACTIVE (8 + 2 = 10 total active -> last 8 shown: fr_96..fr_103, omitted=2)
+    items: list[dict[str, Any]] = [
+        {"id": "fr_91", "topic": "tp_01", "turns": [1], "importance": 2, "log": "Flat invalidated fragment."},
+        {"id": "fr_92", "topic": "tp_01", "turns": [1], "importance": 3, "weight_override": 0, "log": "Zero override fragment."},
+        {"id": "fr_93", "topic": "tp_01", "turns": [1], "importance": 3, "log": "Edge invalidated fragment."},
+        {"id": "fr_94", "topic": "tp_01", "turns": [1], "importance": 3, "log": "Revoked invalidation stays active."},
+        {"id": "fr_95", "topic": "tp_01", "turns": [1], "importance": 3, "log": "Foreign edge target stays active."},
+        {"id": "fr_96", "topic": "tp_02", "turns": [1], "importance": 2, "log": "Active fragment ninety six."},
+        {"id": "fr_97", "topic": "tp_02", "turns": [1], "importance": 2, "log": "Active fragment ninety seven."},
+        {"id": "fr_98", "topic": "tp_02", "turns": [1], "importance": 2, "log": "Active fragment ninety eight."},
+        {"id": "fr_99", "topic": "tp_02", "turns": [1], "importance": 2, "log": "Active fragment ninety nine."},
+        {"id": "fr_100", "topic": "tp_10", "turns": [1], "importance": 2, "log": "Active fragment one hundred."},
+        {
+            "id": "fr_101",
+            "topic": "tp_10",
+            "turns": [1],
+            "importance": 3,
+            "log": "Invalidates ninety one via flat list.",
+            "invalidates": ["fr_91"],
+        },
+        {
+            "id": "fr_102",
+            "topic": "tp_10",
+            "turns": [1],
+            "importance": 3,
+            "log": "Invalidates ninety three via edge, revokes ninety four, ignores foreign.",
+            "invalidation_edges": [
+                {"target": f"{chat_id}/fr_93", "same_chat": True},
+                {"target": f"{chat_id}/fr_94", "same_chat": True},
+                {"target": "other-synth-chat/fr_95", "same_chat": False},
+            ],
+            "revoked_invalidations": [
+                {"target": f"{chat_id}/fr_94", "revoked_at": "2026-12-18T10:05:00", "revoked_by": "operator"},
+            ],
+        },
+        {"id": "fr_103", "topic": "tp_10", "turns": [1], "importance": 4, "log": long_log},
+    ]
+    (mem_dir / "fragments.json").write_text(
+        json.dumps({"seq": 103, "skipped_turns": [], "receipts": {}, "items": items}),
+        encoding="utf-8",
+    )
+
+    rem = chatmarkup_core.check_pre_turn_reminder(cap.folder, root, 6, project="DEMO", agent_id=chat_id)
+    assert rem.startswith("[SP Memory]")
+    assert "Топики чата: tp_01, tp_02, tp_10" in rem
+    for excluded in ("fr_91:", "fr_92:", "fr_93:"):
+        assert excluded not in rem
+    # Oldest 2 of the 10 active fragments (fr_94, fr_95) are omitted; last 8 (fr_96..fr_103) are shown.
+    assert "fr_94:" not in rem and "fr_95:" not in rem
+    for shown_id in ("fr_96:", "fr_97:", "fr_98:", "fr_99:", "fr_100:", "fr_101:", "fr_102:", "fr_103:"):
+        assert shown_id in rem
+    assert rem.index("fr_99:") < rem.index("fr_100:") < rem.index("fr_103:")
+    assert '  … ещё 2 фрагментов — chat_memory(depth="log")' in rem
+
+    fr103_line = next(line for line in rem.splitlines() if line.strip().startswith("fr_103:"))
+    preview_part = fr103_line.split("fr_103: ", 1)[1]
+    assert len(preview_part) <= chatmarkup_core.MAX_REMINDER_LOG_PREVIEW_CHARS
+    assert preview_part.endswith("…")
+
+
+def test_carry_brief_unified_gate_on_off_and_old_debt(tmp_path: Path) -> None:
+    """When chat memory state is `'on'`, the unified gate suppresses BOTH `_briefs_owed`
+    (including old debts from before `off -> on`) AND `_COMMANDS['carry-brief']` without
+    losing the `#carry-brief` mark itself. Returning to valid `'off'` (including
+    `#memory-off #carry-brief` in one message) restores both notices and old debts."""
+    capture = _load_capture()
+    root = tmp_path / "data"
+    root.mkdir()
+    (root / "projects" / "DEMO").mkdir(parents=True)
+
+    chat_id = "synth-carry-01"
+    cap = capture.TurnCapture(root, "DEMO", chat_id)
+
+    # Seed an existing unbriefed #carry-brief mark in marks.csv (as the server/UI records it).
+    (root / "marks.csv").write_text(
+        "id,at,kind,target,project,agent_id,turn,side,excerpt,actor\n"
+        f"mk_01,2026-12-18T10:00:00,carry-brief,{chat_id}#1,DEMO,{chat_id},1,,Old decision,operator\n",
+        encoding="utf-8",
+    )
+
+    # 1. Memory OFF (default): #carry-brief and old debt both fire normally.
+    sig_off1 = cap.open_turn("First decision while off #carry-brief", deliver=True)
+    notice_off1 = capture.format_signals(sig_off1, "claude-code")
+    assert f"{chat_id}#1" in sig_off1["briefs_owed"]
+    assert "#carry-brief —" in notice_off1
+    assert "carry_brief" in notice_off1
+    cap.complete_turn("Noted while off.", close_if_missing=True)
+
+    # 2. Transition OFF -> ON with #memory #carry-brief in one message: suppresses BOTH notices.
+    sig_on_same = cap.open_turn("Enable memory and mark #memory #carry-brief", deliver=True)
+    notice_on_same = capture.format_signals(sig_on_same, "claude-code")
+    assert sig_on_same["briefs_owed"] == []
+    assert sig_on_same.get("suppress_carry_brief") is True
+    assert "#memory — chat memory is now ON" in notice_on_same
+    assert "carry_brief" not in notice_on_same
+    assert "#carry-brief" not in notice_on_same
+    cap.complete_turn("#u(3)\n\nReply while turning on.\n\n#a(2; 1)", close_if_missing=True)
+
+    # 3. Subsequent turn with #carry-brief while ON: zero carry_brief prompt, mark stays in chat.md & marks.csv.
+    sig_on2 = cap.open_turn("Keep this constraint while memory is on #carry-brief", deliver=True)
+    notice_on2 = capture.format_signals(sig_on2, "claude-code")
+    assert "carry-brief" in sig_on2["commands"]
+    assert sig_on2["briefs_owed"] == []
+    assert "carry_brief" not in notice_on2
+    assert "#carry-brief" not in notice_on2
+    assert "#carry-brief" in cap.chat_path.read_text(encoding="utf-8")
+    assert f"{chat_id}#1" in (root / "marks.csv").read_text(encoding="utf-8")
+    cap.complete_turn("#u(3)\n\nReply while on.\n\n#a(2; 1)", close_if_missing=True)
+
+    # 3b. Compaction give_back_carried while memory state == "on":
+    #     - unbriefed #carry-brief (1,200+ chars) is returned WHOLE with its tail and agent reply
+    #       via the #carry branch (no 600-char clip, no "write the brief now" prompt);
+    #     - an already-authored brief (written earlier) is returned as its saved brief.
+    long_tail_marker = "TAIL_MARKER_BEYOND_600_CHARS_END"
+    long_prompt = ("Important specification paragraph " * 32) + f" #carry-brief {long_tail_marker}"
+    assert len(long_prompt) > 1100
+    cap.open_turn(long_prompt, deliver=False)
+    cap.complete_turn("#u(3)\n\nDetailed agent reply for long carry-brief.\n\n#a(3; 1)", close_if_missing=True)
+
+    # Write a pre-existing brief on turn 3 (`chat_id#3`), leaving turn 1 (`chat_id#1`) and turn 4 (`chat_id#4`) unbriefed.
+    (root / "carry_briefs.csv").write_text(
+        f"target,agent_id,turn,text,written_at\n{chat_id}#3,{chat_id},3,Saved earlier brief for turn three.,2026-12-18T10:00:00\n",
+        encoding="utf-8",
+    )
+    given_while_on = cap.give_back_carried("test-compact-on", compact_at=100.0)
+    assert long_tail_marker in given_while_on
+    assert "Detailed agent reply for long carry-brief." in given_while_on
+    assert "Saved earlier brief for turn three." in given_while_on
+    assert "write the brief now" not in given_while_on
+
+    # 4. Transition ON -> OFF in the same message as #carry-brief: BOTH old unbriefed debt (#1) and current tag (#5) return!
+    sig_back_off = cap.open_turn("Turn memory off and brief this #memory-off #carry-brief", deliver=True)
+    notice_back_off = capture.format_signals(sig_back_off, "claude-code")
+    assert f"{chat_id}#1" in sig_back_off["briefs_owed"]
+    assert f"{chat_id}#5" in sig_back_off["briefs_owed"]
+    assert not sig_back_off.get("suppress_carry_brief")
+    assert "#memory-off — chat memory is now OFF" in notice_back_off
+    assert "#carry-brief —" in notice_back_off
+    assert "carry_brief" in notice_back_off
+    cap.complete_turn("Reply after returning off.", close_if_missing=True)
+
+    # When memory is OFF again, give_back_carried reverts to legacy behavior for unbriefed #carry-brief (600-char clip + prompt).
+    given_while_off = cap.give_back_carried("test-compact-off", compact_at=200.0)
+    assert long_tail_marker not in given_while_off
+    assert "write the brief now" in given_while_off
+
+    # 5. Antigravity PreInvocation: #carry-brief suppressed when memory is ON, restored on #memory-off.
+    ag_home = tmp_path / "client-home-carry"
+    conv_id = "00000000-0000-4000-8000-000000000002"
+    transcript = ag_home / ".gemini" / "antigravity-cli" / "brain" / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text("", encoding="utf-8", newline="\n")
+
+    pre_on = _run_hook(
+        "antigravity_capture.py",
+        ["--project", "DEMO", "--data-root", str(root)],
+        json.dumps({
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "conversationId": conv_id,
+            "cwd": str(tmp_path),
+            "workspacePaths": [str(tmp_path)],
+            "transcriptPath": str(transcript),
+            "lastUserInput": "<USER_REQUEST>Turn on and carry #memory #carry-brief</USER_REQUEST>",
+        }),
+        env=_home_env(ag_home),
+    )
+    ag_on_msg = json.loads(pre_on.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "#memory — chat memory is now ON" in ag_on_msg
+    assert "carry_brief" not in ag_on_msg
+
+    pre_off = _run_hook(
+        "antigravity_capture.py",
+        ["--project", "DEMO", "--data-root", str(root)],
+        json.dumps({
+            "hookEventName": "PreInvocation",
+            "invocationNum": 0,
+            "conversationId": conv_id,
+            "cwd": str(tmp_path),
+            "workspacePaths": [str(tmp_path)],
+            "transcriptPath": str(transcript),
+            "lastUserInput": "<USER_REQUEST>Turn off and carry #memory-off #carry-brief</USER_REQUEST>",
+        }),
+        env=_home_env(ag_home),
+    )
+    ag_off_msg = json.loads(pre_off.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "#memory-off — chat memory is now OFF" in ag_off_msg
+    assert "carry_brief" in ag_off_msg
+
+
+def test_detect_operator_tags_preserves_pasted_and_code_masks_only_quote_spans() -> None:
+    """Single canonical tag reader preserves tags inside `<pasted_content>` and fenced/inline
+    code, masks only confirmed SP `quote_spans`, applies `#mute` / `###`, ignores
+    `#problem solved`, `#important-task`, `#important-agent`, and `#fork-later`, and exposes
+    `pin` / `carry` / `carry-brief` via `hookshared.message_mark_kinds`."""
+    # 1. Tags inside <pasted_content> and fenced/inline code stay live (never stripped).
+    pasted = "<pasted_content>Draft from notepad #vision and `#rule`</pasted_content>\n```md\n#decision\n```\n#pin #fork-later"
+    tags = chatmarkup_core.detect_operator_tags(pasted)
+    assert tags == ["vision", "rule", "decision", "pin"]
+
+    # 2. Only #important and #important-message count; #important-task / #important-agent and #problem solved do NOT.
+    mixed = "Mark #important-task and #important-agent and #problem solved, plus #problem here and #important-message."
+    assert chatmarkup_core.detect_operator_tags(mixed) == ["problem", "important"]
+    assert chatmarkup_core.detect_operator_tags("Resolved #problem   SOLVED yesterday.") == []
+    assert chatmarkup_core.detect_operator_tags("Core check #important right now.") == ["important"]
+
+    # 3. quote_spans masks SP quotes across all supported shapes: (s, e), {'span': [s, e]}, {'s','e'}, and .start/.end.
+    text = "Quoted #vision and #pin from earlier chat; live #decision #carry-brief."
+    q_start = text.index("Quoted")
+    q_end = text.index("; live")
+
+    class _SpanObj:
+        def __init__(self, start: int, end: int) -> None:
+            self.start = start
+            self.end = end
+
+    for spans in (
+        ((q_start, q_end),),
+        [{"span": [q_start, q_end]}],
+        [{"s": q_start, "e": q_end}],
+        [_SpanObj(q_start, q_end)],
+    ):
+        assert chatmarkup_core.detect_operator_tags(text, spans) == ["decision"]
+        assert chatmarkup_core.detect_operator_tags(text, spans, include_carry=True) == ["decision", "carry"]
+        assert chatmarkup_core.detect_operator_tags(text, spans, include_carry=True, raw_carry=True) == [
+            "decision", "carry-brief",
+        ]
+
+    # 4. #mute silences all tags; ### keeps only loud ### tags; quoted #mute does NOT silence live tags.
+    assert chatmarkup_core.detect_operator_tags("Important #vision #pin #mute") == []
+    assert chatmarkup_core.detect_operator_tags("Keep ###pin and ignore #vision #carry", include_carry=True) == ["pin"]
+    quoted_mute = "Old #mute text; live #vision #carry"
+    qm_end = quoted_mute.index("; live")
+    assert chatmarkup_core.detect_operator_tags(quoted_mute, ((0, qm_end),), include_carry=True) == ["vision", "carry"]

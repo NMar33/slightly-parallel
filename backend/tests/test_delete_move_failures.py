@@ -1,4 +1,4 @@
-"""A failure at any step of a project delete or a chat move (tk_12279f82).
+"""A failure at any step of a project delete or a chat move.
 
 - Project delete: rule 2's leave rows are written first (a leave needs the
   project to exist). A failure at any later step that leaves the project in

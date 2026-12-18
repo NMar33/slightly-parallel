@@ -1,5 +1,5 @@
 """Two Codex chats under one app-server daemon each write and read as
-themselves (tk_49aa81aa).
+themselves.
 
 Codex 0.170 runs every chat's hooks and MCP servers inside one shared
 daemon. The processes above the hook and the MCP server are the daemon's,

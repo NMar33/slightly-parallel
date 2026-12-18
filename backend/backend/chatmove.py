@@ -59,7 +59,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from . import chatstore, hookshared
+from . import chatmarkup_core, chatstore, hookshared
 from . import membership_fold as mf
 from . import memberships
 from .file_safety import FileSafetyError, acquire_flock, atomic_write, atomic_write_json, safe_read_json
@@ -284,11 +284,18 @@ def _read_json_obj(path: Path) -> dict[str, Any] | None:
 
 
 def _effective_memory_doc(folder: Path, rel: str) -> dict[str, Any] | None:
-    pending = _read_json_obj(folder / _PENDING_MEMORY_REL)
-    if pending is not None:
-        key = "topics" if rel == "memory/topics.json" else "fragments" if rel == "memory/fragments.json" else ""
-        if key and isinstance(pending.get(key), dict):
-            return pending[key]
+    pending_path = folder / _PENDING_MEMORY_REL
+    if pending_path.exists():
+        pending = _read_json_obj(pending_path)
+        if pending is None:
+            return None
+        pair = chatmarkup_core.pending_memory_pair_consistent(pending)
+        if pair is None:
+            return None
+        if rel == "memory/topics.json":
+            return pair[0]
+        if rel == "memory/fragments.json":
+            return pair[1]
     return _read_json_obj(folder / rel)
 
 
@@ -441,6 +448,27 @@ def _memory_original_holds_copy(rel: str, original: Path, target: Path) -> bool:
             if tk not in m_turns or m_turns[tk] != c_entry:
                 return False
         return True
+
+    if rel == "memory/lineage.json":
+        m_doc = _read_json_obj(mine_path)
+        c_doc = _read_json_obj(copy_path)
+        if m_doc is None or c_doc is None:
+            return False
+        m_snap = m_doc.get("snapshot_id")
+        c_snap = c_doc.get("snapshot_id")
+        if not (isinstance(m_snap, int) and not isinstance(m_snap, bool) and isinstance(c_snap, int) and not isinstance(c_snap, bool)):
+            return False
+        if m_snap < c_snap:
+            return False
+        m_inh = m_doc.get("inherited_from")
+        c_inh = c_doc.get("inherited_from")
+        m_sup = m_doc.get("suppressed_auto_forks")
+        c_sup = c_doc.get("suppressed_auto_forks")
+        if not (isinstance(m_inh, list) and isinstance(c_inh, list) and isinstance(m_sup, list) and isinstance(c_sup, list)):
+            return False
+        if not (set(c_sup) <= set(m_sup)):
+            return False
+        return all(item in m_inh for item in c_inh)
 
     return False
 

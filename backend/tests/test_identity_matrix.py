@@ -1,4 +1,4 @@
-"""The identity-protection matrix (tk_0b8a32d2): every agent write path ×
+"""The identity-protection matrix: every agent write path ×
 every identity field × where the agent puts it.
 
 The MCP rows cover server._WRITE_TOOLS and standup_material (which posts
@@ -21,7 +21,7 @@ Over plain HTTP a create's created_date and created_time are the one
 exception: there the body is the stamp (the translator sends them the same
 way), so the agent's own dates are stored, on every lens create.
 
-Known hole, pinned (tk_fd75ce20): the mark that says «this came through the
+Known hole, pinned: the mark that says «this came through the
 MCP» is a header anyone on this computer can send. A request that carries it
 is trusted for the identity in its body: a lens create's created_date and
 created_time, and the agent_id of another chat Slightly Parallel has
@@ -647,7 +647,7 @@ def _lens_rows(ctx: Ctx, monkeypatch) -> dict[str, dict[str, str]]:
 
 def _known_hole(ctx: Ctx, monkeypatch) -> dict[str, dict[str, str]]:
     """The header that marks a request as the MCP's, sent by hand, with
-    agents.mcp_only on and off (tk_fd75ce20)."""
+    agents.mcp_only on and off."""
     out: dict[str, dict[str, str]] = {}
     for on in (True, False):
         monkeypatch.setattr(_server.AgentsViaMcp, "_enforced", lambda self, on=on: on)

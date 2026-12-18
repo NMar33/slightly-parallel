@@ -1,4 +1,4 @@
-"""Product-path tests for data backup folder selection (tk_27e9b750).
+"""Product-path tests for data backup folder selection.
 
 All tests use invented data under tmp_path, real archives, and never touch live data.
 """

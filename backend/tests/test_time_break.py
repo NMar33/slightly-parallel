@@ -1,6 +1,6 @@
 """A break the operator takes (timebreak.py, POST /api/time/auto/break):
 the smart timer's spans close and stay closed, manual timers pause, and
-«Готово» resumes only what the break paused (tk_810245f2, tk_caf2b06a)."""
+«Готово» resumes only what the break paused."""
 
 from __future__ import annotations
 
@@ -171,7 +171,7 @@ def test_a_wrong_body_is_refused_and_writes_nothing(env, body) -> None:
 
 
 # ---------------------------------------------------------------------------
-# An unreadable break.json is never written over (tk_05ac7a53)
+# An unreadable break.json is never written over
 # ---------------------------------------------------------------------------
 
 _KEPT = {"on": None, "log": [{"from": "2026-11-30T09:00:00", "to": "2026-11-30T09:10:00", "sec": 600,

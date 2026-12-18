@@ -1,5 +1,5 @@
 """A project delete moves every folder and file to the trash by one rename,
-never a copy and a delete (tk_dc394600).
+never a copy and a delete.
 
 ``shutil.move`` falls back to copy + rmtree when ``os.rename`` fails, and
 on Windows any handle open inside the folder (a running hook's lock) makes

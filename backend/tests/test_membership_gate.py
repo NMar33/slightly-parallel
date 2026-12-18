@@ -1,5 +1,4 @@
-"""An agent writes in its member projects only (tk_d1d25a4d step 3, note
-nt_258a7ed7 §2; the operator's answer 1, dc_f59e2918).
+"""An agent writes in its member projects only.
 
 Fixture: chat A from ALPHA joins BETA; GAMMA is no project of A's. A create
 naming GAMMA (``project`` or a code in ``projects``) is refused at the gate
@@ -432,7 +431,7 @@ def test_no_copy_of_the_old_same_project_check_is_left() -> None:
 
 
 
-# -- every reason at once (tk_90c1ba5f) ---------------------------------------
+# -- every reason at once ---------------------------------------
 
 def test_two_foreign_codes_are_both_named(op: TestClient, root: Path) -> None:
     (root / "projects" / "DELTA").mkdir()

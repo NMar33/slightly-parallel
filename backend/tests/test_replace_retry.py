@@ -1,4 +1,4 @@
-"""Every replace of a data file waits out Windows (tk_2955423b): there a file
+"""Every replace of a data file waits out Windows: there a file
 another process holds open — a reader, an antivirus scan — refuses to be
 replaced for a moment with PermissionError, where POSIX just swaps it. The
 patient replace is hookshared.replace_file; a raw os.replace or

@@ -1,5 +1,5 @@
 """The capture hook tells the server which chats it wrote (capture.py
-signal_changed_chats → GET /api/hooks/chat-changed, tk_ffd17e5f): bounded
+signal_changed_chats → GET /api/hooks/chat-changed): bounded
 at CHAT_SIGNAL_TIMEOUT_S on every system, silent on every failure, and the
 server only marks the chat, for its own hook only."""
 

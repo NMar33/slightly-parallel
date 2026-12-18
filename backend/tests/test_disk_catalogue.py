@@ -1,4 +1,4 @@
-"""The catalogue on disk, step 1 (disk_catalogue.py, tk_f6cf2e16): what the
+"""The catalogue on disk, step 1 (disk_catalogue.py): what the
 server writes after a publication equals what it serves, unchanged tables
 are links into the previous version, only two versions stay, and what a
 killed writer leaves is cleaned by the next lock holder."""

@@ -1,4 +1,4 @@
-"""The big cleanup (tk_8487b5c3): agents write through MCP only, a card moves on an
+"""The big cleanup: agents write through MCP only, a card moves on an
 agent's word only through a report with auto on, and the leftovers named by the
 audit are closed — each one the failing case, now passing."""
 

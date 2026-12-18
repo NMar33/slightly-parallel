@@ -345,7 +345,7 @@ def test_terminal_restore_windows_defaults_to_restore_and_takes_the_three_choice
 
 
 def test_new_terminal_defaults_reach_only_those_who_never_chose(env) -> None:
-    """The four terminal defaults of 6 Dec 2026 (tk_93a0c343): someone who
+    """The four terminal defaults of 6 Dec 2026: someone who
     never set them gets them; a stored value stays, also one equal to the old
     default; reading rewrites nothing."""
     from backend import app_settings

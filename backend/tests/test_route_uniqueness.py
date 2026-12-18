@@ -1,4 +1,4 @@
-"""Every (method, path) is registered once (tk_c239649a, tk_4fd7cea4).
+"""Every (method, path) is registered once.
 
 POST /api/tasks was registered twice: by tasks_extra.detail_router (the
 one FastAPI matched, included first) and by the generic lens create in

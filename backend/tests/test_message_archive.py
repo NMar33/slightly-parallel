@@ -1,4 +1,4 @@
-"""The keep rule for the working message ledger (tk_bb6b0378).
+"""The keep rule for the working message ledger.
 
 What stays whatever its age, the operator's table, and two properties of
 the plan: it never names a message the delivery still needs, and a plan

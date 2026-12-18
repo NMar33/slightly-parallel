@@ -1,5 +1,5 @@
 """The operator's answers, ticks and comments in a note survive its next
-versions (tk_0e955550, notecarry.py).
+versions (notecarry.py).
 
 The promise: an answer, a tick or a comment never vanishes. When the new
 version has the same question (renumbered, recased, moved, its options

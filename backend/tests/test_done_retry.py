@@ -1,4 +1,4 @@
-"""#done that fails midway is finished on the retry (tk_4541b6c1).
+"""#done that fails midway is finished on the retry.
 
 A #done writes the board (tasks.csv), the tasks' history (task_events.csv)
 and its ledger (done.csv), in that order. A write that fails leaves the

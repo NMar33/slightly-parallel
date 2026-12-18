@@ -52,7 +52,7 @@ def test_an_agent_task_lands_in_the_agent_column(client: TestClient) -> None:
     assert explicit["metadata"]["status"] == "agent"
     wrong = _post(client, expect=422, created_time="21:12", status="todo")
     # This agent has no captured chat: no #now can be read, so the refusal
-    # says retry, never "write it in `agent`" (tk_1cb0324a).
+    # says retry, never "write it in `agent`".
     assert "not captured yet" in wrong["detail"] and "todo" in wrong["detail"]
     assert "`agent` column" not in wrong["detail"]
 
@@ -130,7 +130,7 @@ def test_task_takes_the_lane_the_operator_named_in_braces(tmp_path: Path) -> Non
 
 def test_a_lane_the_board_does_not_have_is_a_new_lane(tmp_path: Path) -> None:
     # Braces that name no project and no live lane name a new lane
-    # (tk_d1d25a4d step 3, note nt_258a7ed7 §3; before it, refused).
+    # (previously refused).
     root = tmp_path / "data"
     c = _board(root, "#task {ux} the form accepts an empty trigger_id")
     r = c.post("/api/tasks", json={"created_date": "2609-01", "created_time": "21:10", "project": "alpha",
@@ -327,7 +327,7 @@ HELPER = {"helper": True, "helper_kind": "codex-subagent", "helper_of": ""}
 
 @pytest.mark.parametrize("status", [None, "todo", "agent"])
 def test_a_command_in_a_chat_marked_a_helper_is_refused_by_name(tmp_path: Path, status: str | None) -> None:
-    """tk_2484f160: the operator's chat was marked a helper by mistake; its
+    """The operator's chat was marked a helper by mistake; its
     #now-todo made no task, and the agent's card went quietly to `agent`
     without the message. Now the write is refused and says why."""
     c = _board(tmp_path / "data", "#now-todo the note ids come back wrong", **HELPER)

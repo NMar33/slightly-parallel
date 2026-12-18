@@ -248,11 +248,16 @@ _CMD_LINE_RE = re.compile(r"^[ \t]*#([uam])\(([^()\r\n]*)\)[ \t]*$")
 _WEIGHT_TOKEN_RE = re.compile(r"^(?:([<>])?([0-4])|([0-4])([<>])?)$")
 _MSG_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,79}$")
 _INT_RE = re.compile(r"^[0-9]{1,9}$")
+_NATURAL_ID_RE = re.compile(r"(\d+)")
 _PARA_GAP_RE = re.compile(r"\n[ \t]*\n+")
+
+MAX_REMINDER_ACTIVE_FRAGMENTS = 8
+MAX_REMINDER_LOG_PREVIEW_CHARS = 80
+MAX_REMINDER_HINT_CHARS = 1200
 
 _EXCLUDED_RATIO_TAG_RE = re.compile(r"(?<![\w#])#(?:important(?:-(?:agent|task|message))?|vision)(?![\w-])", re.IGNORECASE)
 _OPERATOR_TAG_DETECT_RE = re.compile(
-    r"(?<![\w#])#(important(?:-(?:agent|task|message))?|vision|decision|rule|problem|pin)(?![\w-])",
+    r"(?<![\w#])#(important(?:-message)?|vision|decision|rule|problem(?!\s+solved\b))(?![\w-])",
     re.IGNORECASE,
 )
 _, _PASTE_TAG_RE = shared.pasted_content_patterns(exact_name=False)
@@ -321,12 +326,18 @@ def _load_chatstore() -> Any:
     return mod
 
 
-def _resolve_home_project(data_root: Path, fallback_project: str, agent_id: str) -> str:
-    """Resolve ``agent_id``'s home project from ``agent_memberships.csv`` (P10-pure, stdlib-only)."""
+def _resolve_home_project_strict(data_root: Path, fallback_project: str, agent_id: str) -> tuple[str, bool]:
+    """Resolve ``agent_id``'s home project from ``agent_memberships.csv`` (P10-pure, stdlib-only).
+
+    Returns ``(home_project, had_error)`` where ``had_error`` is ``True`` when
+    reading ``agent_memberships.csv`` or scanning chat folders failed with an
+    I/O, encoding, or parse error.
+    """
     clean_fallback = (fallback_project or "").strip()
     aid = (agent_id or "").strip()
     if not aid:
-        return clean_fallback
+        return clean_fallback, False
+    had_error = False
     cs = _load_chatstore()
     codes: set[str] = {name for name in cs.folder_names(str(data_root / cs.PROJECTS)) if not name.startswith(".")}
     origins: list[str] = []
@@ -336,23 +347,45 @@ def _resolve_home_project(data_root: Path, fallback_project: str, agent_id: str)
             if m_proj and m_proj not in origins:
                 origins.append(m_proj)
     except OSError:
-        pass
+        had_error = True
     if clean_fallback:
         codes.add(clean_fallback)
         if not origins:
             origins.append(clean_fallback)
     try:
         mf = _load_membership_fold()
-        rows, cut = mf.read(mf.path(data_root))
-        agent_rows = [r for r in rows if str(r.get("agent_id") or "").strip() == aid]
-        if agent_rows or origins:
-            folded = mf.fold(agent_rows, codes or None, {aid: tuple(origins) or (clean_fallback,)}, cut)
-            home = folded.home(aid)
-            if home:
-                return home
-    except (OSError, ValueError):
-        pass
-    return origins[0] if origins else clean_fallback
+        ledger_path = Path(mf.path(data_root))
+        if ledger_path.is_symlink() and not ledger_path.exists():
+            had_error = True
+        else:
+            rows, cut = mf.read(ledger_path)
+            agent_rows = [r for r in rows if str(r.get("agent_id") or "").strip() == aid]
+            if agent_rows or origins:
+                folded = mf.fold(agent_rows, codes or None, {aid: tuple(origins) or (clean_fallback,)}, cut)
+                home = folded.home(aid)
+                if home:
+                    return home, had_error
+    except (OSError, UnicodeError, ValueError):
+        had_error = True
+    return (origins[0] if origins else clean_fallback), had_error
+
+
+def _resolve_home_project(data_root: Path, fallback_project: str, agent_id: str) -> str:
+    """Resolve ``agent_id``'s home project from ``agent_memberships.csv`` (P10-pure, stdlib-only)."""
+    home, _had_error = _resolve_home_project_strict(data_root, fallback_project, agent_id)
+    return home
+
+
+def _unknown_memory_state(home: str = "", global_enabled: bool | None = None) -> dict[str, Any]:
+    return {
+        "state": "unknown",
+        "enabled": False,
+        "source": "error",
+        "chat_mode": "inherit",
+        "project_mode": "inherit",
+        "global_enabled": bool(DEFAULT_MEMORY_SETTINGS["memory.enabled"]) if global_enabled is None else global_enabled,
+        "project": home,
+    }
 
 
 def resolve_chat_memory_state(
@@ -363,41 +396,100 @@ def resolve_chat_memory_state(
 ) -> dict[str, Any]:
     """Single source of truth for 3-level chat memory activation (``chats -> projects -> memory.enabled``).
 
-    Reads ``<data_root>/settings.json`` once (P10-pure, zero writes) and resolves:
-    - ``enabled``: effective boolean
-    - ``source``: ``"chat"`` | ``"project"`` | ``"global"``
+    Reads ``<data_root>/settings.json`` strictly via ``hookshared.strict_settings_sections``
+    (P10-pure, zero writes) and resolves:
+    - ``state``: ``"on"`` | ``"off"`` | ``"unknown"`` (any config read/parse/schema error returns ``"unknown"``)
+    - ``enabled``: effective boolean (``state == "on"``)
+    - ``source``: ``"chat"`` | ``"project"`` | ``"global"`` | ``"default"`` | ``"error"``
     - ``chat_mode``: ``"inherit"`` | ``"on"`` | ``"off"``
     - ``project_mode``: ``"inherit"`` | ``"on"`` | ``"off"``
     - ``global_enabled``: boolean ``memory.enabled``
     - ``project``: resolved home project code for this chat (or ``project`` when ``agent_id`` is omitted)
     """
     root = Path(data_root)
-    home = _resolve_home_project(root, project, agent_id) if agent_id else (project or "").strip()
-    stored = read_json_dict(root / SETTINGS_FILENAME)
+    clean_project = (project or "").strip()
+    aid = (agent_id or "").strip()
+
+    top_doc_holder: list[dict[str, Any]] = []
+
+    def _read_doc(path: Path) -> Any:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(doc, dict):
+            top_doc_holder.append(doc)
+        return doc
+
+    res = shared.strict_settings_sections(
+        root,
+        ("memory", "projects", "chats"),
+        lock_held=False,
+        read_json=_read_doc,
+    )
+    if not res.known:
+        return _unknown_memory_state(clean_project)
 
     global_enabled = bool(DEFAULT_MEMORY_SETTINGS["memory.enabled"])
-    mem_sec = stored.get("memory")
-    if isinstance(mem_sec, dict) and isinstance(mem_sec.get("enabled"), bool):
-        global_enabled = mem_sec["enabled"]
-    elif isinstance(stored.get("memory.enabled"), bool):
-        global_enabled = stored["memory.enabled"]
+    if not res.present:
+        if aid:
+            home, home_err = _resolve_home_project_strict(root, clean_project, aid)
+            if home_err:
+                return _unknown_memory_state(home, global_enabled)
+        else:
+            home = clean_project
+        return {
+            "state": "off",
+            "enabled": False,
+            "source": "default",
+            "chat_mode": "inherit",
+            "project_mode": "inherit",
+            "global_enabled": global_enabled,
+            "project": home,
+        }
 
-    proj_choice: bool | None = None
-    if home:
-        projects_sec = stored.get("projects")
-        if isinstance(projects_sec, dict):
-            proj_entry = projects_sec.get(home)
-            if isinstance(proj_entry, dict) and isinstance(proj_entry.get("memory"), bool):
-                proj_choice = proj_entry["memory"]
+    stored = top_doc_holder[0] if top_doc_holder else {}
+    mem_sec = res.sections.get("memory") or {}
+    projects_sec = res.sections.get("projects") or {}
+    chats_sec = res.sections.get("chats") or {}
+
+    global_set = False
+    if "enabled" in mem_sec and mem_sec["enabled"] is not None:
+        if not isinstance(mem_sec["enabled"], bool):
+            return _unknown_memory_state(clean_project)
+        global_enabled = mem_sec["enabled"]
+        global_set = True
+    if "memory.enabled" in stored and stored["memory.enabled"] is not None:
+        if not isinstance(stored["memory.enabled"], bool):
+            return _unknown_memory_state(clean_project)
+        if not global_set:
+            global_enabled = stored["memory.enabled"]
+            global_set = True
 
     chat_choice: bool | None = None
-    aid = (agent_id or "").strip()
+    if aid and aid in chats_sec:
+        chat_entry = chats_sec[aid]
+        if not isinstance(chat_entry, dict):
+            return _unknown_memory_state(clean_project, global_enabled)
+        if "memory" in chat_entry and chat_entry["memory"] is not None:
+            if not isinstance(chat_entry["memory"], bool):
+                return _unknown_memory_state(clean_project, global_enabled)
+            chat_choice = chat_entry["memory"]
+
     if aid:
-        chats_sec = stored.get("chats")
-        if isinstance(chats_sec, dict):
-            chat_entry = chats_sec.get(aid)
-            if isinstance(chat_entry, dict) and isinstance(chat_entry.get("memory"), bool):
-                chat_choice = chat_entry["memory"]
+        home, home_err = _resolve_home_project_strict(root, clean_project, aid)
+    else:
+        home, home_err = clean_project, False
+
+    if home_err and chat_choice is None:
+        return _unknown_memory_state(home, global_enabled)
+
+    proj_choice: bool | None = None
+    if home and home in projects_sec:
+        proj_entry = projects_sec[home]
+        if not isinstance(proj_entry, dict):
+            return _unknown_memory_state(home, global_enabled)
+        if "memory" in proj_entry and proj_entry["memory"] is not None:
+            if not isinstance(proj_entry["memory"], bool):
+                return _unknown_memory_state(home, global_enabled)
+            proj_choice = proj_entry["memory"]
 
     if chat_choice is not None:
         enabled = chat_choice
@@ -405,11 +497,15 @@ def resolve_chat_memory_state(
     elif proj_choice is not None:
         enabled = proj_choice
         source = "project"
-    else:
+    elif global_set:
         enabled = global_enabled
         source = "global"
+    else:
+        enabled = global_enabled
+        source = "default"
 
     return {
+        "state": "on" if enabled else "off",
         "enabled": enabled,
         "source": source,
         "chat_mode": "inherit" if chat_choice is None else ("on" if chat_choice else "off"),
@@ -431,6 +527,7 @@ def resolve_project_memory_state(data_root: Path, project: str) -> dict[str, Any
         "project": (project or "").strip(),
         "own": own,
         "mode": st["project_mode"],
+        "state": st["state"],
         "enabled": st["enabled"],
         "source": st["source"],
         "global_enabled": st["global_enabled"],
@@ -505,7 +602,7 @@ def read_json_strict(path: Path) -> dict[str, Any]:
             raw = p.read_text(encoding="utf-8-sig")
         except FileNotFoundError:
             return {}
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
             last_err = exc
             if attempt == 0:
                 time.sleep(_READ_RETRY_DELAY_S)
@@ -537,6 +634,135 @@ def read_json_dict(path: Path) -> dict[str, Any]:
         return read_json_strict(path)
     except MemoryStorageError:
         return {}
+
+
+def validate_memory_store_doc_strict(doc: Any, *, label: str, is_fragments: bool) -> dict[str, Any]:
+    """Strictly validate ``topics.json`` / ``fragments.json`` structure (P17: explicit null is never absence)."""
+    if not isinstance(doc, dict):
+        raise MemoryStorageError(f"{label} must be a JSON object")
+    if not doc:
+        return doc
+    if "seq" in doc:
+        raw_seq = doc["seq"]
+        if isinstance(raw_seq, bool) or not isinstance(raw_seq, int) or raw_seq < 0:
+            raise MemoryStorageError(f"{label} has invalid 'seq' field")
+    if "tx_id" in doc:
+        raw_tx = doc["tx_id"]
+        if not isinstance(raw_tx, str) or not raw_tx.strip():
+            raise MemoryStorageError(f"{label} has invalid 'tx_id' field")
+    if "items" not in doc or not isinstance(doc["items"], list):
+        raise MemoryStorageError(f"{label} must contain an 'items' list")
+    for idx, item in enumerate(doc["items"]):
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not str(item["id"]).strip():
+            raise MemoryStorageError(f"{label} items[{idx}] must be an object with string 'id'")
+        if is_fragments:
+            tp_val = item.get("topic")
+            if not isinstance(tp_val, str) or not tp_val.strip():
+                raise MemoryStorageError(f"{label} items[{idx}] must specify a non-empty string 'topic'")
+            if "turns" in item:
+                t_list = item["turns"]
+                if not isinstance(t_list, list) or any(isinstance(x, bool) or not isinstance(x, int) for x in t_list):
+                    raise MemoryStorageError(f"{label} items[{idx}].turns must be a list of integers")
+    if is_fragments:
+        if "skipped_turns" in doc:
+            st = doc["skipped_turns"]
+            if not isinstance(st, list) or any(isinstance(x, bool) or not isinstance(x, int) for x in st):
+                raise MemoryStorageError(f"{label} 'skipped_turns' must be a list of integers")
+        if "receipts" in doc and not isinstance(doc["receipts"], dict):
+            raise MemoryStorageError(f"{label} 'receipts' must be an object")
+    return doc
+
+
+def validate_memory_pair_strict(
+    t_doc: Any,
+    f_doc: Any,
+    *,
+    label: str,
+    outer_tx_id: Any = None,
+    has_outer_tx_id: bool = False,
+    require_both_present: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Validate individual schemas AND cross-document consistency of ``(topics_doc, frags_doc)``."""
+    v_t = validate_memory_store_doc_strict(t_doc, label=f"{label}:topics", is_fragments=False)
+    v_f = validate_memory_store_doc_strict(f_doc, label=f"{label}:fragments", is_fragments=True)
+    if require_both_present and (not v_t or not v_f):
+        raise MemoryStorageError(f"{label} must contain non-empty 'topics' and 'fragments' objects")
+
+    t_has_tx = "tx_id" in v_t
+    f_has_tx = "tx_id" in v_f
+    if has_outer_tx_id:
+        if not isinstance(outer_tx_id, str) or not outer_tx_id.strip():
+            raise MemoryStorageError(f"{label} has invalid outer 'tx_id'")
+        p_tx = outer_tx_id.strip()
+        if not t_has_tx or not f_has_tx or v_t["tx_id"].strip() != p_tx or v_f["tx_id"].strip() != p_tx:
+            raise MemoryStorageError(
+                f"{label} requires both nested documents to carry 'tx_id' equal to outer 'tx_id'"
+            )
+    else:
+        if t_has_tx != f_has_tx:
+            raise MemoryStorageError(f"{label} has mismatched 'tx_id' presence across topics and fragments")
+        if t_has_tx and v_t["tx_id"].strip() != v_f["tx_id"].strip():
+            raise MemoryStorageError(f"{label} has mismatched 'tx_id' across topics and fragments")
+
+    if bool(v_t) != bool(v_f) and (v_t.get("items") or v_f.get("items")):
+        raise MemoryStorageError(f"{label} has missing partner document for non-empty items")
+
+    t_ids = {str(x["id"]).strip() for x in (v_t.get("items") or [])}
+    for fr in v_f.get("items") or []:
+        if str(fr["topic"]).strip() not in t_ids:
+            raise MemoryStorageError(
+                f"{label} fragment {fr['id']} references missing topic {fr['topic']}"
+            )
+    return dict(v_t), dict(v_f)
+
+
+def read_pending_memory_pair_strict(pending_path: Path) -> tuple[dict[str, Any], dict[str, Any], str] | None:
+    """Strictly read and validate ``.pending_write.json`` if present on disk."""
+    if not pending_path.exists():
+        return None
+    pending = read_json_strict(pending_path)
+    if not pending:
+        if not pending_path.exists():
+            return None
+        raise MemoryStorageError(f"{pending_path} must contain 'topics' and 'fragments' objects")
+    has_outer = "tx_id" in pending
+    outer_tx = pending.get("tx_id")
+    v_t, v_f = validate_memory_pair_strict(
+        pending.get("topics"),
+        pending.get("fragments"),
+        label=str(pending_path),
+        outer_tx_id=outer_tx,
+        has_outer_tx_id=has_outer,
+        require_both_present=True,
+    )
+    resolved_tx = str(outer_tx or v_t.get("tx_id") or v_f.get("tx_id") or "").strip()
+    return v_t, v_f, resolved_tx
+
+
+def memory_pair_consistent(t_doc: Any, f_doc: Any) -> bool:
+    """Pure boolean check sharing the exact schema and ``tx_id`` rules of ``validate_memory_pair_strict``."""
+    try:
+        validate_memory_pair_strict(t_doc, f_doc, label="memory")
+        return True
+    except MemoryStorageError:
+        return False
+
+
+def pending_memory_pair_consistent(pending: Any) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """Pure validation of a ``.pending_write.json`` dict; returns ``(topics, fragments)`` or ``None``."""
+    if not isinstance(pending, dict) or not pending:
+        return None
+    try:
+        return validate_memory_pair_strict(
+            pending.get("topics"),
+            pending.get("fragments"),
+            label="pending",
+            outer_tx_id=pending.get("tx_id"),
+            has_outer_tx_id=("tx_id" in pending),
+            require_both_present=True,
+        )
+    except MemoryStorageError:
+        return None
 
 
 def atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -991,17 +1217,73 @@ def parse_chat_turns(chat_path: Path) -> list[dict[str, Any]]:
     ]
 
 
-def _operator_command_text(user_text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> str:
-    """Return ``shared.command_text`` for operator-authored non-pasted text, or ``""``."""
+def _normalize_quote_spans(text_len: int, quote_spans: Sequence[Any] = ()) -> tuple[tuple[int, int], ...]:
+    """Normalize SP quote spans from `(start, end)`, `.start/.end`, or `{'s','e'}` / `{'span':[s,e]}`."""
+    if not quote_spans or text_len <= 0:
+        return ()
+    out: list[tuple[int, int]] = []
+    for item in quote_spans:
+        raw_s: Any = None
+        raw_e: Any = None
+        if isinstance(item, dict):
+            span = item.get("span")
+            if isinstance(span, (list, tuple)) and len(span) >= 2:
+                raw_s, raw_e = span[0], span[1]
+            elif "s" in item and "e" in item:
+                raw_s, raw_e = item["s"], item["e"]
+            elif "start" in item and "end" in item:
+                raw_s, raw_e = item["start"], item["end"]
+        elif isinstance(item, (list, tuple)):
+            if len(item) >= 2:
+                raw_s, raw_e = item[0], item[1]
+        else:
+            raw_s = getattr(item, "start", None)
+            raw_e = getattr(item, "end", None)
+        if (
+            isinstance(raw_s, int)
+            and not isinstance(raw_s, bool)
+            and isinstance(raw_e, int)
+            and not isinstance(raw_e, bool)
+        ):
+            lo = max(0, min(raw_s, text_len))
+            hi = max(lo, min(raw_e, text_len))
+            if hi > lo:
+                out.append((lo, hi))
+    return tuple(out)
+
+
+def _operator_command_text(user_text: str, quote_spans: Sequence[Any] = ()) -> str:
+    """Return ``shared.command_text`` for operator-authored text with only SP ``quote_spans`` masked.
+
+    Never strips ``<pasted_content>``, fenced code blocks, or inline code.
+    """
     if not user_text or not shared.operator_wrote(user_text):
         return ""
-    masked = shared.command_text(user_text, quote_spans=quote_spans)
-    return _PASTE_TAG_RE.sub("", masked)
+    spans = _normalize_quote_spans(len(user_text), quote_spans)
+    return str(shared.command_text(user_text, quote_spans=spans))
 
 
-def detect_operator_tags(user_text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> list[str]:
-    """Extract canonical operator tags (#important, #vision, #decision, #rule, #problem, #pin) from user text."""
-    said = _operator_command_text(user_text, quote_spans=quote_spans)
+def detect_operator_tags(
+    user_text: str,
+    quote_spans: Sequence[Any] = (),
+    *,
+    include_carry: bool = False,
+    raw_carry: bool = False,
+) -> list[str]:
+    """Single canonical operator-tag reader for Task Thread and Stage 2 memory weights.
+
+    Preserves live tags inside ``<pasted_content>`` and code blocks; masks only
+    confirmed SP ``quote_spans`` via ``shared.command_text`` (``#mute`` / ``###``).
+    - ``#important`` / ``#important-message`` -> ``"important"`` (excludes ``#important-agent`` / ``#important-task``)
+    - ``#vision``, ``#decision``, ``#rule``, ``#problem`` (excludes ``#problem solved``)
+    - ``pin``, ``carry``, ``carry-brief`` via ``shared.message_mark_kinds`` (``fork`` ignored):
+      ``pin`` is always included; ``carry`` / ``carry-brief`` are added only when ``include_carry=True``
+      (raw when ``raw_carry=True``, canonical ``"carry"`` otherwise).
+    """
+    if not user_text or not shared.operator_wrote(user_text):
+        return []
+    spans = _normalize_quote_spans(len(user_text), quote_spans)
+    said = _operator_command_text(user_text, quote_spans=spans)
     if not said:
         return []
     found: list[str] = []
@@ -1010,6 +1292,15 @@ def detect_operator_tags(user_text: str, *, quote_spans: Sequence[tuple[int, int
         base = "important" if raw.startswith("important") else raw
         if base not in found:
             found.append(base)
+    mark_kinds = shared.message_mark_kinds(user_text, quote_spans=spans)
+    for kind in mark_kinds:
+        if kind == "pin":
+            if "pin" not in found:
+                found.append("pin")
+        elif kind in ("carry", "carry-brief") and include_carry:
+            tag = kind if raw_carry else "carry"
+            if tag not in found:
+                found.append(tag)
     return found
 
 
@@ -1155,9 +1446,15 @@ def check_pre_turn_reminder(
             return ""
         try:
             markup_doc = read_json_strict(mem_dir / MARKUP_FILENAME)
-            pending_doc = read_json_strict(mem_dir / PENDING_WRITE_FILENAME)
-            staged_frags = pending_doc.get("fragments")
-            frag_doc = staged_frags if isinstance(staged_frags, dict) else read_json_strict(mem_dir / FRAGMENTS_FILENAME)
+            pending_pair = read_pending_memory_pair_strict(mem_dir / PENDING_WRITE_FILENAME)
+            if pending_pair is not None:
+                topics_doc, frag_doc, _ = pending_pair
+            else:
+                topics_doc, frag_doc = validate_memory_pair_strict(
+                    read_json_strict(mem_dir / TOPICS_FILENAME),
+                    read_json_strict(mem_dir / FRAGMENTS_FILENAME),
+                    label=str(mem_dir),
+                )
             rem_state = read_json_strict(mem_dir / REMINDER_STATE_FILENAME)
         except MemoryStorageError:
             return ""
@@ -1279,6 +1576,7 @@ def check_pre_turn_reminder(
                 )
         for _side, msg in ratio_warnings:
             lines_out.append(msg)
+        lines_out.extend(_build_local_reminder_hints(topics_doc, frag_items, aid))
 
         new_last_rem = max(last_rem, current_turn) if debt_can_fire else last_rem
         new_ratio = dict(ratio_state)
@@ -1289,6 +1587,162 @@ def check_pre_turn_reminder(
             {"last_reminded_turn": new_last_rem, "last_ratio_warn_turn": new_ratio},
         )
         return "\n".join(lines_out)
+
+
+def _natural_id_key(item_id: str) -> tuple[tuple[int, int | str], ...]:
+    parts: list[tuple[int, int | str]] = []
+    for piece in _NATURAL_ID_RE.split(item_id):
+        if not piece:
+            continue
+        if piece.isdigit():
+            parts.append((0, int(piece)))
+        else:
+            parts.append((1, piece))
+    return tuple(parts)
+
+
+def _local_target_frag_id(target: str, agent_id: str) -> str | None:
+    clean = target.strip()
+    if not clean:
+        return None
+    if "/" not in clean:
+        return clean
+    chat_part, _, frag_part = clean.partition("/")
+    if frag_part and (not agent_id or chat_part == agent_id):
+        return frag_part.strip() or None
+    return None
+
+
+def _locally_invalidated_ids(frag_dicts: list[dict[str, Any]], agent_id: str) -> set[str]:
+    """Return local fragment IDs invalidated by an unrevoked same-chat edge."""
+    invalidated: set[str] = set()
+    for src in frag_dicts:
+        revoked_raw: set[str] = set()
+        revoked_local: set[str] = set()
+        raw_rev = src.get("revoked_invalidations")
+        if isinstance(raw_rev, list):
+            for entry in raw_rev:
+                rt = str(entry.get("target") if isinstance(entry, dict) else entry or "").strip()
+                if not rt:
+                    continue
+                revoked_raw.add(rt)
+                loc = _local_target_frag_id(rt, agent_id)
+                if loc:
+                    revoked_local.add(loc)
+
+        raw_edges = src.get("invalidation_edges")
+        if isinstance(raw_edges, list):
+            for edge in raw_edges:
+                if not isinstance(edge, dict):
+                    continue
+                raw_target = str(edge.get("target") or "").strip()
+                if not raw_target:
+                    continue
+                if bool(edge.get("same_chat")):
+                    local_fid = raw_target.rsplit("/", 1)[-1].strip()
+                else:
+                    local_fid = _local_target_frag_id(raw_target, agent_id) or ""
+                if not local_fid:
+                    continue
+                if raw_target in revoked_raw or local_fid in revoked_local or local_fid in revoked_raw:
+                    continue
+                invalidated.add(local_fid)
+
+        raw_flat = src.get("invalidates")
+        if isinstance(raw_flat, list):
+            for item in raw_flat:
+                if not isinstance(item, str):
+                    continue
+                rt = item.strip()
+                local_fid = _local_target_frag_id(rt, agent_id)
+                if not local_fid:
+                    continue
+                if rt in revoked_raw or local_fid in revoked_local or local_fid in revoked_raw:
+                    continue
+                invalidated.add(local_fid)
+    return invalidated
+
+
+def _clip_reminder_log(raw_log: Any) -> str:
+    one_line = " ".join(str(raw_log or "").split())
+    if len(one_line) <= MAX_REMINDER_LOG_PREVIEW_CHARS:
+        return one_line
+    return one_line[: MAX_REMINDER_LOG_PREVIEW_CHARS - 1].rstrip() + "…"
+
+
+def _build_local_reminder_hints(
+    topics_doc: dict[str, Any],
+    frag_items: list[Any],
+    agent_id: str,
+) -> list[str]:
+    """Build compact local topic IDs and last ``MAX_REMINDER_ACTIVE_FRAGMENTS`` active fragments."""
+    frag_dicts = [fr for fr in frag_items if isinstance(fr, dict) and str(fr.get("id") or "").strip()]
+    invalidated = _locally_invalidated_ids(frag_dicts, agent_id)
+
+    active: list[dict[str, Any]] = []
+    for fr in frag_dicts:
+        fid = str(fr.get("id") or "").strip()
+        if fid in invalidated:
+            continue
+        w_ov = fr.get("weight_override")
+        if isinstance(w_ov, int) and not isinstance(w_ov, bool) and w_ov == 0:
+            continue
+        active.append(fr)
+
+    topic_ids: set[str] = set()
+    raw_topics = topics_doc.get("items")
+    if isinstance(raw_topics, list):
+        for tp in raw_topics:
+            if isinstance(tp, dict):
+                tid = str(tp.get("id") or "").strip()
+                if tid:
+                    topic_ids.add(tid)
+    for fr in active:
+        tid = str(fr.get("topic") or "").strip()
+        if tid:
+            topic_ids.add(tid)
+
+    active.sort(key=lambda fr: _natural_id_key(str(fr.get("id") or "").strip()))
+    shown = active[-MAX_REMINDER_ACTIVE_FRAGMENTS:]
+    omitted = max(0, len(active) - len(shown))
+
+    hint_lines: list[str] = []
+    used_chars = 0
+    if topic_ids:
+        sorted_topics = sorted(topic_ids, key=_natural_id_key)
+        topic_line = "Топики чата: " + ", ".join(sorted_topics)
+        if len(topic_line) > MAX_REMINDER_HINT_CHARS:
+            topic_line = topic_line[: MAX_REMINDER_HINT_CHARS - 1].rstrip() + "…"
+        hint_lines.append(topic_line)
+        used_chars += len(topic_line) + 1
+
+    if not active:
+        return hint_lines
+
+    rendered_frags: list[str] = []
+    for fr in shown:
+        fid = str(fr.get("id") or "").strip()
+        preview = _clip_reminder_log(fr.get("log"))
+        rendered_frags.append(f"  {fid}: {preview}" if preview else f"  {fid}")
+
+    # Enforce MAX_REMINDER_HINT_CHARS while keeping the newest active fragments.
+    footer_sample = f'  … ещё {len(active)} фрагментов — chat_memory(depth="log")'
+    kept_rev: list[str] = []
+    budget = MAX_REMINDER_HINT_CHARS - used_chars - (len(footer_sample) + 1 if omitted > 0 else 0)
+    for idx, line in enumerate(reversed(rendered_frags)):
+        needed = len(line) + 1
+        reserve_footer = 0 if omitted > 0 else len(footer_sample) + 1
+        has_older = idx < len(rendered_frags) - 1
+        if kept_rev and needed + (reserve_footer if has_older else 0) > budget:
+            omitted += len(rendered_frags) - idx
+            break
+        kept_rev.append(line)
+        budget -= needed
+
+    hint_lines.extend(reversed(kept_rev))
+    if omitted > 0:
+        hint_lines.append(f'  … ещё {omitted} фрагментов — chat_memory(depth="log")')
+    return hint_lines
 
 
 def _format_turn_span(turns: list[int]) -> str:

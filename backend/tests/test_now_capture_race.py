@@ -1,5 +1,5 @@
 """The operator's latest message, read before the watcher has rebuilt the
-store (tk_1cb0324a): the hook writes the turn to chat.md and announces the
+store: the hook writes the turn to chat.md and announces the
 card at once, and the agent's write arrives before the derived tables have
 the new turn. The gate reads that message as it is on disk, never the
 previous one."""

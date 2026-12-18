@@ -377,7 +377,7 @@ def test_restored_cli_gets_scoped_editor_without_running_a_shell(tmp_path, monke
 
 
 def test_antigravity_busy_task_bar_survey_and_error_classification(tmp_path, monkeypatch):
-    """Antigravity busy spinner / task bar / survey / error screens (tk_91e72c49 + tk_653de388)."""
+    """Antigravity busy spinner / task bar / survey / error screens."""
     rule = "─" * 50
     busy_screen = f"⢿  2/5 steps · Thinking... 11s\n{rule}\n> \n{rule}\nesc to cancel · Gemini 4 Neon · high"
     assert msgdeliver._antigravity_busy(busy_screen) is True
@@ -443,7 +443,7 @@ def test_antigravity_busy_task_bar_survey_and_error_classification(tmp_path, mon
 
 def test_opencode_input_state_and_busy_detection():
     """OpenCode ┃ / ╹▀▀▀ composer: empty, placeholder (… and ...), centered start screen,
-    cursor column checks, aligned ┃/╹, draft, busy, and unreadable (tk_91e72c49)."""
+    cursor column checks, aligned ┃/╹, draft, busy, and unreadable."""
     empty_oc = "\n".join([
         "  ┃                                              ",
         "  ┃                                              ",
@@ -892,7 +892,7 @@ def test_antigravity_permission_prompt_detection_delivery_waiting_and_listing(tm
 
 
 def test_antigravity_survey_bracket_choice_action_wait_and_negatives(tmp_path, monkeypatch):
-    """Structural bracketed-choice detector (tk_653de388): recognizes the live agy 1.5.27/1.5.28
+    """Structural bracketed-choice detector: recognizes the live agy 1.5.27/1.5.28
     feedback survey and any bracketed [1]..[N]/[0] choice prompt in the input area without
     Navigate/esc as ('action', title), exposes tab/Agents/message wait reason 'action',
     never auto-types any key, and rejects scrollback/draft/busy/reference false positives."""

@@ -1,4 +1,4 @@
-"""The tab's six dots (tk_d2e11125): each chat's rhythm in /api/terminal/tabs —
+"""The tab's six dots: each chat's rhythm in /api/terminal/tabs —
 messages, commits, tasks closed and tokens in each of the last six clock hours."""
 
 from __future__ import annotations

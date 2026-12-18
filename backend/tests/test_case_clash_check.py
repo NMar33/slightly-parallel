@@ -14,7 +14,7 @@ _spec.loader.exec_module(check)
 
 
 def test_a_component_beside_its_model_of_the_same_name_clashes() -> None:
-    # tk_a9306fb1: `./Health` and `./health` were one file on macOS and Windows.
+    # `./Health` and `./health` were one file on macOS and Windows.
     assert check.clashes(["a/health/Health.tsx", "a/health/health.ts", "a/health/index.ts"]) == [
         ["a/health/Health.tsx", "a/health/health.ts"]
     ]

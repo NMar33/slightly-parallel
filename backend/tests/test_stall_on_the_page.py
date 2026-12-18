@@ -1,4 +1,4 @@
-"""The stall reason on the product's path (tk_2a3fd762): a real server, real
+"""The stall reason on the product's path: a real server, real
 tmux tabs with stand-in programs, and the reason read back from the tab list
 (GET /api/terminal/sessions) and the SP check (GET /api/checkup) — never by
 calling stall.reason. Screens are invented or taken from the programs on a

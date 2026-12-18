@@ -1,5 +1,4 @@
-"""The capture hook and the membership ledger (tk_d1d25a4d step 3, note
-nt_258a7ed7 §5 and §6).
+"""The capture hook and the membership ledger.
 
 One stat of the ledgers per turn against ``membership_seen``; the fold only
 on a task command or a change, the stat taken after that read; a missing

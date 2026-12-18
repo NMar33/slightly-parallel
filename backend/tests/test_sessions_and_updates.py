@@ -257,5 +257,5 @@ def test_a_chat_says_everything_it_made_and_what_marked_it(client: TestClient) -
 
 def test_a_headline_keeps_pasted_text_and_drops_its_tags() -> None:
     from backend import sessions
-    got = sessions._clip('<pasted_content id="fb4b">tk_64f656ee · Полировка</pasted_content id="fb4b"> и вопрос')
-    assert got == "tk_64f656ee · Полировка и вопрос"
+    got = sessions._clip('<pasted_content id="fb4b">tk_e0001014 · Правка</pasted_content id="fb4b"> и вопрос')
+    assert got == "tk_e0001014 · Правка и вопрос"

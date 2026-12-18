@@ -1,5 +1,4 @@
-"""A Codex chat is tied to a terminal only when it is proven to run there
-(tk_49aa81aa).
+"""A Codex chat is tied to a terminal only when it is proven to run there.
 
 Codex 0.170 runs the hooks of every chat in one app-server daemon, started
 from one Slightly Parallel terminal: the daemon kept that terminal's
@@ -207,7 +206,7 @@ def test_node_launcher_only_links_a_codex_child_in_the_foreground_group(monkeypa
 
 
 # ---------------------------------------------------------------------------
-# Chat–terminal rebinding after manual resume and shell-less panes (tk_4d2c832b)
+# Chat–terminal rebinding after manual resume and shell-less panes
 # ---------------------------------------------------------------------------
 
 
@@ -327,7 +326,7 @@ def test_resolve_terminal_uses_plain_shell_pid_and_rejects_stale_env_and_codex_d
     assert ping_meta.get("pending_ping") is True
     assert " · ping\n" in (root / "projects/alpha/chats" / agent_ping / "chat.md").read_text(encoding="utf-8")
 
-    # Separated keep-alive confirmation vs permanent owner binding (tk_54680c8c):
+    # Separated keep-alive confirmation vs permanent owner binding:
     # (a) External manual resume with inherited stale SP_TERMINAL of a LIVE tab clears meta["terminal"].
     monkeypatch.setattr(capture.shared, "ancestors", lambda: [9999, 1])
     monkeypatch.setenv("SP_TERMINAL", "t00000001")

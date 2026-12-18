@@ -370,7 +370,7 @@ def test_memory_gate_admits_above_ten_gib_by_default(monkeypatch):
     assert runner.wait_for_memory(time.monotonic() + 1) is False
 
 
-# The queue's order (tk_f6cf2e16): waiters leave tickets, the memory wait is
+# The queue's order: waiters leave tickets, the memory wait is
 # outside the lock, a publish step goes first, one job at a time as before.
 
 def _ticket(pid, priority="normal", arrived=0.0, floor=10240):
@@ -614,7 +614,7 @@ with (directory / 'queue.lock').open('a+b') as lock:
                 child.kill(); child.wait(timeout=5)
 
 
-# The light lane (tk_f6cf2e16): small checks beside the one heavy job.
+# The light lane: small checks beside the one heavy job.
 
 def _hold(path):
     fcntl = pytest.importorskip("fcntl", reason="fcntl.flock is POSIX only; runs on Linux and macOS")

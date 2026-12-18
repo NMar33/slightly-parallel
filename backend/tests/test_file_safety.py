@@ -452,7 +452,7 @@ def test_safe_read_json_tries_again_when_windows_refuses_the_open(tmp_path, monk
 
 
 def test_edit_json_leaves_the_file_alone_when_nothing_changed(tmp_path, monkeypatch) -> None:
-    """tk_b78bc843: a terminal attach or a settings save rewrote its JSON
+    """A terminal attach or a settings save rewrote its JSON
     file with an fsync even when the change set what was already there."""
     from backend import file_safety
     path = tmp_path / "sessions.json"

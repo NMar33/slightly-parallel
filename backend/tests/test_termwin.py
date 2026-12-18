@@ -1,4 +1,4 @@
-"""The terminal window's tab strip reads (routers/termwin.py, tk_a9306fb1)."""
+"""The terminal window's tab strip reads (routers/termwin.py)."""
 
 from __future__ import annotations
 

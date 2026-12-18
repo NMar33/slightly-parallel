@@ -1,7 +1,7 @@
 """A commit's Task: and Agent: lines are read from the whole trailing block
 of trailer-shaped paragraphs, not only from the last paragraph git calls
-trailers — so a Co-Authored-By paragraph after them does not hide them
-(tk_035f5b19). Prose that mentions ``Task: tk_…`` mid-body never links."""
+trailers — so a Co-Authored-By paragraph after them does not hide them.
+Prose that mentions ``Task: tk_…`` mid-body never links."""
 
 from __future__ import annotations
 

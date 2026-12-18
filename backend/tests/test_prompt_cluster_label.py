@@ -1,4 +1,4 @@
-"""The label a cluster of near-duplicate sends is known by (tk_2a07f911).
+"""The label a cluster of near-duplicate sends is known by.
 
 The prompt library's page keeps a dismissed candidate out of view by its
 cluster label. The label was the cluster's smallest member key

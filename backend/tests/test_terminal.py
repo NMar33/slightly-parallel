@@ -2380,7 +2380,7 @@ def test_only_keys_and_pastes_on_the_socket_beat_the_timer(env, monkeypatch) -> 
 # The terminal's colours, told to programs before any page is attached
 # ---------------------------------------------------------------------------
 
-# What Codex does at its start (tk_11bd239e): the device attributes, then the
+# What Codex does at its start: the device attributes, then the
 # text and ground colours (OSC 10/11), answers read raw within a moment. It
 # draws its input box in a shade of the ground; told nothing, no box. The
 # script prints the answers it got as plain text.
@@ -2438,7 +2438,7 @@ def test_a_program_started_before_any_page_attaches_is_told_the_schemes_colours(
 @needs_tmux
 def test_terminals_from_before_a_server_start_are_told_the_scheme_in_force(env) -> None:
     """A terminal that outlives the server keeps tmux's last colours; the next
-    start tells tmux the scheme in force (a default that changed, tk_93a0c343)."""
+    start tells tmux the scheme in force (a default that changed)."""
     c, root, work = env
     _on(c)
     (work / "ask.py").write_text(ASK_GROUND, encoding="utf-8")
@@ -2582,7 +2582,7 @@ def test_resume_shows_the_fallback_folder_and_refuses_a_changed_destination(env,
     preview = client.get(f"/api/terminal/resume/{owner}")
     assert preview.status_code == 200, preview.text
     assert preview.json()["cwd"] == str(work.resolve())
-    # The command the terminal will run, for the confirm to show (tk_9eaeace2).
+    # The command the terminal will run, for the confirm to show.
     assert preview.json()["command"] == "echo resumed-fixture"
     # A program that only knows the port gets the folder, not the command.
     from fastapi.testclient import TestClient
@@ -3685,7 +3685,7 @@ def test_confirmed_tmux_agent_wrapper_ignores_bash_env_and_env(env, monkeypatch)
 
 
 def test_a_shell_with_a_child_process_is_not_idle(tmp_path) -> None:
-    """«Close unneeded» (tk_62ac0568): a running script shows as bash in front; only «no child at all» is idle."""
+    """«Close unneeded»: a running script shows as bash in front; only «no child at all» is idle."""
     import subprocess
 
     if termlib.WINDOWS:
@@ -3743,7 +3743,7 @@ def test_the_input_line_and_idle_shell_of_a_tmux_terminal(env) -> None:
 
 
 def test_the_terminal_list_scans_the_process_table_once_per_call(env, monkeypatch) -> None:
-    """tk_c904e54a: idle_shell must not cost one /proc scan per shell row on every poll."""
+    """idle_shell must not cost one /proc scan per shell row on every poll."""
     c, root, _ = env
     rows = {f"sh{i}": {"pid": str(100 + i), "fg": "bash", "activity": time.time() - 600, "dead": False} for i in range(12)}
     for sid in rows:

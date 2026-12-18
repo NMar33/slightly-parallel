@@ -1,4 +1,4 @@
-"""The terminal log (termlog.py, routers/termlog.py, tk_f89e84c4): a page's
+"""The terminal log (termlog.py, routers/termlog.py): a page's
 batch is kept per mode, refused whole when it is wrong, bounded; Full turns
 itself back to Light; old files go; the day reads back for the Monitor; the
 report holds no text anyone typed."""

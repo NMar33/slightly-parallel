@@ -33,8 +33,8 @@ def _hook():
 
 def test_task_ids_are_found_the_same_way() -> None:
     capture = _hook()
-    text = "take tk_0e571cfa, then tk_alpha_1.2 and dc_98ae726a; not xtk_nope or tk_a"
-    assert capture._TASK_ID_RE.findall(text) == task_ids(text) == ["tk_0e571cfa", "tk_alpha_1"]
+    text = "take tk_e0001002, then tk_alpha_1.2 and dc_e0001001; not xtk_nope or tk_a"
+    assert capture._TASK_ID_RE.findall(text) == task_ids(text) == ["tk_e0001002", "tk_alpha_1"]
 
 
 def test_the_standup_claim_lasts_the_same_time() -> None:
@@ -225,7 +225,7 @@ def test_the_copied_patterns_are_equal() -> None:
 
 
 def test_the_braces_and_the_membership_fold_are_one_copy() -> None:
-    """#task / #now braces (tk_d1d25a4d step 3): the hook reads them with the
+    """#task / #now braces: the hook reads them with the
     server's functions, loaded from the same files, and the same pattern
     picks the tag (tests/test_membership_braces.py runs one table through both)."""
     from backend import hookshared, membership_fold
@@ -249,7 +249,7 @@ def test_the_shared_module_needs_nothing_but_python() -> None:
     import subprocess
 
     # Discover path loads in every hook and the standalone bootstrap scripts
-    # that also run without backend dependencies (tk_0b8a32d2). Other scripts
+    # that also run without backend dependencies. Other scripts
     # use backend paths as ordinary data, including checkout validation.
     repo = Path(__file__).resolve().parents[2]
     bootstrap = [
@@ -402,7 +402,7 @@ def test_done_notice_can_fall_back_to_the_mcp_tool(monkeypatch) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Canonical agent ID prefix matrix & guards (tk_85d7eba7)
+# Canonical agent ID prefix matrix & guards
 # ---------------------------------------------------------------------------
 
 _AGENT_ID_SAMPLES: list[tuple[str, str, str, str, str]] = [

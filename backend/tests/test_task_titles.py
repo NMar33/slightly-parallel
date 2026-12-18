@@ -201,7 +201,7 @@ def test_the_operator_renames_first(env):
 
 def test_other_operator_tasks_are_not_the_agents_to_retitle(env):
     """Was: any agent may retitle a task not made from a message. Since the
-    operator's "only your own" (tk_1f8e63dc), an agent retitles only a card
+    operator's "only your own", an agent retitles only a card
     it created (test_task_own_cards.py)."""
     c, _root = env
     r = c.post("/api/tasks", json={"project": "alpha", "actor": "operator", "title": "the operator's",

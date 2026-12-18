@@ -1,5 +1,5 @@
 """An agent's own HTTP body (agents.mcp_only off) names who it is by agent_id
-or actor, and nothing else of identity (tk_0b8a32d2): identity the routers
+or actor, and nothing else of identity: identity the routers
 used to drop without a word is refused by name, and a writer Slightly
 Parallel has no chat of is refused wherever it writes."""
 
@@ -79,7 +79,7 @@ def test_identity_inside_a_way_in_is_refused_over_http_too(agent) -> None:
 @pytest.mark.parametrize("base", ["visions", "problems", "decisions", "ideas", "goals", "tasks", "scans"])
 def test_a_lens_create_refuses_a_stamped_name_even_where_the_lens_has_its_column(agent, base) -> None:
     """A vision or a problem has a session_id column (the server fills it from
-    the chat), so the forged one was stored (tk_0b8a32d2). Only the create's
+    the chat), so the forged one was stored. Only the create's
     own dates are the body's to send."""
     raw, _c, root, _task, _tr = agent
     before = tree(root)

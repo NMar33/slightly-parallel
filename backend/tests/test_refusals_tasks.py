@@ -1,4 +1,4 @@
-"""Task writes name every reason at once (tk_90c1ba5f): the update route,
+"""Task writes name every reason at once: the update route,
 the report, evidence, story posts. Two violations give both reasons, the
 most general first; one reason reads as before, to the byte; a missing task
 is the only reason. A refusal writes nothing (the test suite #9)."""

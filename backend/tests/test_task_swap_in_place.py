@@ -1,5 +1,5 @@
 """A task write publishes its tables by replacing their rows in one
-transaction, not by dropping and renaming staged tables (tk_1b04ddc5): a
+transaction, not by dropping and renaming staged tables: a
 catalog change waits for a build's own, and a task create took 0.5–1.6 s
 while the chat tables were written. Readers see the old rows or the new."""
 

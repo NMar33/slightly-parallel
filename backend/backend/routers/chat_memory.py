@@ -4,7 +4,9 @@ Routes:
   GET    /api/chats/{agent_id}/memory                      read topics, fragments, depths, state, and expanded items (P10-pure)
   POST   /api/chats/{agent_id}/memory/mark                 batch fragment & topic session write (MCP chat_mark)
   POST   /api/chats/{agent_id}/memory/mode                 operator-only chat memory switch (true / false / null)
-  PATCH  /api/chats/{agent_id}/memory/fragments/{frag_id}  operator-only edit of turns, importance, tasks, cores
+  PATCH  /api/chats/{agent_id}/memory/fragments/{frag_id}  operator-only edit of turns, importance/weight_override, tasks, cores, revoked_invalidations
+  GET    /api/chats/{agent_id}/memory/lineage              read chat inheritance lineage and effective cutoffs (P10-pure)
+  PATCH  /api/chats/{agent_id}/memory/lineage              operator-only edit of chat inheritance lineage (inherited_from)
   GET    /api/projects/memory                              per-project chat memory overview (P10-pure)
   GET    /api/projects/{project}/memory                    one project's chat memory state (P10-pure)
   POST   /api/projects/{project}/memory                    operator-only project memory switch (true / false / null)
@@ -104,6 +106,36 @@ def chat_memory_patch_fragment(
         what = "fragment" if "fragment" in str(exc) else "chat"
         target = fragment_id if what == "fragment" else agent_id
         raise not_found(what, target) from None
+    except CM.ChatMemoryRefused as exc:
+        raise _refused(exc) from None
+
+
+@router.get(f"{chatstore.CHATS_API}/{{agent_id}}/memory/lineage")
+def chat_memory_lineage_read(
+    agent_id: str,
+    project: str = Query(""),
+    store: ViewStore = Depends(get_store),
+) -> dict[str, Any]:
+    try:
+        return CM.get_chat_lineage(store, agent_id, project=project)
+    except LookupError:
+        raise not_found("chat", agent_id) from None
+    except CM.ChatMemoryRefused as exc:
+        raise _refused(exc) from None
+
+
+@router.patch(f"{chatstore.CHATS_API}/{{agent_id}}/memory/lineage")
+def chat_memory_lineage_patch(
+    agent_id: str,
+    project: str = Query(""),
+    body: Any = Body(...),
+    store: ViewStore = Depends(get_store),
+) -> dict[str, Any]:
+    operator_only(body, "editing a chat's inherited memory lineage")
+    try:
+        return CM.patch_chat_lineage_operator(store, agent_id, project, body)
+    except LookupError:
+        raise not_found("chat", agent_id) from None
     except CM.ChatMemoryRefused as exc:
         raise _refused(exc) from None
 

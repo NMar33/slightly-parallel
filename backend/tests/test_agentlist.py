@@ -1,4 +1,4 @@
-"""The terminal window's «Agents» page reads (agentlist.py, tk_9eaeace2)."""
+"""The terminal window's «Agents» page reads (agentlist.py)."""
 
 from __future__ import annotations
 
@@ -50,7 +50,7 @@ def client(root: Path):
     _agent(root, "cc-one", [(NOW - 20 * day, "old", "x"), (NOW - 2 * day, "two days ago", "ok"), (NOW - timedelta(hours=1), "now", "ok")],
            agent_name="hbr-2611-18", terminal="t1")
     _agent(root, "cc-help", [(NOW - timedelta(hours=1), "helper", "x")], helper=True)
-    # Codex: the hook left `terminal` empty (tk_73f06544); its session_ref still resumes it.
+    # Codex: the hook left `terminal` empty; its session_ref still resumes it.
     _agent(root, "cx-old", [(NOW - 3 * day, "codex turn", "y")], tool="codex", terminal="", chat_title="Old codex chat")
     _agent(root, "cc-noref", session_ref="")
     app = create_app(data_root=root, watch=False)

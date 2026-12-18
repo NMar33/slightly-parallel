@@ -413,7 +413,7 @@ def test_comments_are_visible_on_the_page_and_to_agents_across_revisions(env) ->
 def test_comments_validate_the_writer_and_distinguish_identical_points_by_section(env) -> None:
     tr, c, root, task, _who = env
     alike = "# Review\n\n- [ ] Check\n\n## Again\n\n- [ ] Check"
-    # note_write refuses two points that read the same (tk_0e955550); a note
+    # note_write refuses two points that read the same; a note
     # written before that may hold them: its version is written here directly.
     with pytest.raises(mcp.ApiError, match="two checklist lines read the same"):
         tr.call("note_write", {"text": alike, "kind": "review"})
@@ -604,7 +604,7 @@ def _many_notes(tr: mcp.Translator, c: TestClient, task: str, tmp_path: Path) ->
 
 
 def test_a_feed_reads_each_ledger_once_and_answers_what_reading_per_note_answers(env, tmp_path: Path, monkeypatch) -> None:
-    """A feed read the versions and the pictures again for every note (tk_e18112df).
+    """A feed read the versions and the pictures again for every note.
     One read of each now, whatever the number of notes, and the same notes come out."""
     tr, c, _root, task, _who = env
     ids = _many_notes(tr, c, task, tmp_path)

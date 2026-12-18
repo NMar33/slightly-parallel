@@ -89,3 +89,17 @@ def test_an_agent_archiving_a_kept_rule_is_refused_and_changes_no_file(client: T
     r = client.post(f"/api/rules/{rid}/update", json={"status": "archived", "actor": "operator"})
     assert r.status_code == 200, r.text
     assert client.get(f"/api/rules/{rid}").json()["metadata"]["status"] == "archived"
+
+
+@pytest.mark.parametrize(
+    "route,body,words",
+    [
+        ("/api/chats/alpha-lead-2608-01/memory/fragments/fr_01", {"weight_override": 5}, "editing an existing chat fragment is the operator's"),
+        ("/api/chats/alpha-lead-2608-01/memory/lineage", {"inherited_from": []}, "editing a chat's inherited memory lineage is the operator's"),
+    ],
+)
+@pytest.mark.parametrize("who", ["agent_id", "actor"])
+def test_chat_memory_patch_gates_refuse_an_agent(client: TestClient, route: str, body: dict, words: str, who: str) -> None:
+    r = client.patch(route, json={**body, who: AGENT})
+    assert r.status_code == AGENT_REFUSED, (route, who, r.status_code, r.text)
+    assert words in r.json()["detail"], (route, who, r.text)

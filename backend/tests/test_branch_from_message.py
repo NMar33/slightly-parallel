@@ -1,4 +1,4 @@
-"""A branch started from a message (tk_a69a8c7a).
+"""A branch started from a message.
 
 The message menu's «Branch into a new window» runs the command GET /api/forks
 gives: the chat resumed into a new one with a first message. From an agent's

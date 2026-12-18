@@ -1,4 +1,4 @@
-"""The operator's answers across note versions, generated (tk_0e955550, R4).
+"""The operator's answers across note versions, generated.
 
 Random notes whose questions and checklist lines repeat, random chains of
 versions — numbers put on and taken off, sections and items swapped,

@@ -1,4 +1,4 @@
-"""Why an agent's tab stands still (stall.py, tk_2a3fd762): every state of a
+"""Why an agent's tab stands still (stall.py): every state of a
 tab against every fact that makes a reason, from one table. The control the
 table holds: an agent that finished its turn and waits for the operator, with
 nothing waiting for it, is never a stall. Every record is invented."""

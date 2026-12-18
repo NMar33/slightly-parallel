@@ -1,6 +1,6 @@
 """Next tasks offered after #done (nextlib.py, routers/done.py): the offer
 through task_done, its similar tasks, the operator's answer, the tasks made,
-and the record kept for the two-week check (tk_13318a92)."""
+and the record kept for the two-week check."""
 
 from __future__ import annotations
 

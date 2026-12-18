@@ -1,4 +1,4 @@
-"""Entry writes name every reason at once (tk_90c1ba5f): the MCP
+"""Entry writes name every reason at once: the MCP
 translator's own checks, a lens create and a lens update. One reason reads
 as before; a missing row is the only reason."""
 

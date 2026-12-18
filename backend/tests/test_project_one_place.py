@@ -1,4 +1,4 @@
-"""`project` has one place: top-level, next to lens (tk_0b8a32d2, audit P23).
+"""`project` has one place: top-level, next to lens (audit P23).
 
 Fixture (tests/test_membership_tools.py): chat A from ALPHA joins BETA;
 GAMMA is no project of A's. Through the real translator into the real gated
@@ -169,7 +169,7 @@ def test_mcp_names_translate_to_the_existing_http_shapes(monkeypatch) -> None:
      "models.m"),
 ])
 def test_identity_inside_an_object_a_tool_carries_is_refused_by_name(monkeypatch, tool, args, where) -> None:
-    """It was dropped there without a word (tk_0b8a32d2): the evidence item,
+    """It was dropped there without a word: the evidence item,
     the map, the way in kept everything else and lost the identity."""
     tr = _bare(monkeypatch)
     with pytest.raises(mcp.ApiError, match=rf"is stamped by Slightly Parallel; leave it out \(inside {re.escape(where)}\)$"):

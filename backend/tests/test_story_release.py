@@ -207,7 +207,7 @@ def test_story_retry_after_a_killed_writer_creates_one_complete_note(client, roo
     tid = _task(client)
     rid = _request(client, tid)["request"]["id"]
     body = {
-        "agent_id": "cc-fe8d67eb", "request_id": rid, "body": "# The rail\n![rail](image:1)",
+        "agent_id": "cc-e0001008", "request_id": rid, "body": "# The rail\n![rail](image:1)",
         "images": [{"title": "rail", "data_base64": _png(), "ext": "png"}],
     }
     ready = tmp_path / boundary
@@ -337,13 +337,13 @@ def test_story_lands_as_a_note_with_images_and_closes_the_request(client: TestCl
     rid = _request(client, tid)["request"]["id"]
     body = "# The rail\n\nOne click.\n\n![the rail](image:1)\n\nand ![missing](image:9) stays"
     r = client.post(f"/api/tasks/{tid}/story", json={
-        "agent_id": "cc-fe8d67eb", "request_id": rid, "body": body,
+        "agent_id": "cc-e0001008", "request_id": rid, "body": body,
         "images": [{"title": "the rail", "data_base64": _png(), "ext": "png"}],
     })
     assert r.status_code == 201, r.text
     d = r.json()
     note, images = d["note"], d["images"]
-    assert note["type"] == "release" and note["actor"] == "cc-fe8d67eb" and note["template"] == rid
+    assert note["type"] == "release" and note["actor"] == "cc-e0001008" and note["template"] == rid
     # The operator's focus heads the piece, as written.
     assert note["body"].startswith("**From the operator**\n\nthe rail\n\n---\n\n# The rail")
     assert len(images) == 1 and images[0]["id"].startswith("si_") and images[0]["width"] == "40"
@@ -352,12 +352,12 @@ def test_story_lands_as_a_note_with_images_and_closes_the_request(client: TestCl
     # The note is on the task and the wall; the image is served; the request is closed.
     notes = client.get(f"/api/tasks/{tid}/notes").json()["notes"]
     assert [n["id"] for n in notes] == [note["id"]]
-    assert client.get("/api/tasks/notes?project=alpha").json()["notes"][0]["actor"] == "cc-fe8d67eb"
+    assert client.get("/api/tasks/notes?project=alpha").json()["notes"][0]["actor"] == "cc-e0001008"
     img = client.get(images[0]["url"])
     assert img.status_code == 200 and img.content[:4] == b"\x89PNG"
     assert client.get(f"/api/story/images?note_id={note['id']}").json()["total"] == 1
     req = client.get(f"/api/tasks/{tid}/story-requests").json()["requests"][0]
-    assert req["status"] == "fulfilled" and req["note_id"] == note["id"] and req["agent_id"] == "cc-fe8d67eb"
+    assert req["status"] == "fulfilled" and req["note_id"] == note["id"] and req["agent_id"] == "cc-e0001008"
     r = client.post(f"/api/tasks/{tid}/story", json={"agent_id": "cc-1", "body": "again", "request_id": rid})
     assert r.status_code == 409
     # Deleting the note takes its images away.

@@ -1,5 +1,5 @@
-"""Braces after #task / #now name the project and the lane (tk_d1d25a4d
-step 3, note nt_258a7ed7 §3 «Braces»), read by one rule in the hook and the
+"""Braces after #task / #now name the project and the lane, read by one
+rule in the hook and the
 server (hookshared.task_braces / resolve_braces).
 
 World: chat A from merkhet (home) joined writing-tracker; shopfront is no
@@ -127,7 +127,7 @@ TABLE: list[tuple[str, tuple[str, str, str]]] = [
     ("#now-todo {writing-tracker} later", (MEMBER, "", "")),
     ("#mute #task {writing-tracker} x", None),                                       # muted: no command
     ("#task {ui} x ###now {writing-tracker} y", (MEMBER, "", "")),                    # ### reads that one
-    # Every refusal at once (tk_90c1ba5f), joined by "; " for the notice.
+    # Every refusal at once, joined by "; " for the notice.
     ("#task {merkht} {writing-tracer} x",
      ("", "", near("merkht", "merkhet") + "; " + near("writing-tracer", "writing-tracker"))),
     ("#task {project:nowhere} {lane:} x",
@@ -160,7 +160,7 @@ def test_the_hook_and_the_server_read_braces_alike(world, text: str, want) -> No
     assert server["ask"] == hook["ask"] == ASKS.get(text, ""), (server, hook)
 
 
-# A lane the braces leave unclear (tk_970d6b2d): no refusal, the card is made
+# A lane the braces leave unclear: no refusal, the card is made
 # in the default lane, and the agent asks the operator this line after.
 ASKS: dict[str, str] = {
     "#task {release} x": "{release} is both a project and a lane — did you mean project writing-tracker "
@@ -180,7 +180,7 @@ ASKS: dict[str, str] = {
 
 def test_the_hook_says_write_now_and_ask_after_for_an_unclear_lane(world) -> None:
     """The notice never asks before writing: the card is written at once,
-    and the question comes after it (tk_970d6b2d)."""
+    and the question comes after it."""
     _c, root = world
     for text, ask in ASKS.items():
         notice = capture.where_notice(capture.task_where(root, HOME, A, text))
@@ -423,7 +423,7 @@ def test_memberships_alias_map_reads_the_file(world) -> None:
 
 
 def test_the_hook_notice_and_the_servers_refusal_name_the_project_alike(world) -> None:
-    """Both say where the project goes, in the same words (tk_0b8a32d2): the
+    """Both say where the project goes, in the same words: the
     notice said only «send that project», and agents put it in `fields`."""
     from backend import mcp_args
 
@@ -441,7 +441,7 @@ def test_the_hook_notice_and_the_servers_refusal_name_the_project_alike(world) -
     assert r.status_code == 403 and r.json()["detail"].endswith(want), r.text
 
 
-# -- every reason at once (tk_90c1ba5f) ---------------------------------------
+# -- every reason at once ---------------------------------------
 
 def test_the_braces_give_each_refusal_as_a_reason(world) -> None:
     c, root = world

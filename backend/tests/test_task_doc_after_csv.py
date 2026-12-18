@@ -1,5 +1,5 @@
 """A task update writes the task's document only after tasks.csv is
-replaced, under the same lock (tk_be0e1df9). A failed replace writes
+replaced, under the same lock. A failed replace writes
 nothing to the document, so a comment retried after it lands once.
 
 Also exercise a comment retried after the document was already saved."""

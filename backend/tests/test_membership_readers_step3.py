@@ -1,5 +1,5 @@
-"""The readers left from step 2 read memberships (tk_d1d25a4d step 3, note
-nt_258a7ed7 §7). Fixture: chat A from ALPHA joined BETA; chat B is BETA's.
+"""The remaining chat readers read memberships. Fixture: chat A from ALPHA
+joined BETA; chat B is BETA's.
 """
 
 from __future__ import annotations

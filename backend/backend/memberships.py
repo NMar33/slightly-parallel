@@ -572,4 +572,7 @@ def write(root: str | Path, agent: str, op: str, project: str = "", value: str =
         refusal = append_checked(ledger(root), COLUMNS, row, check, held=True)
     if refusal:
         raise why[0] if why else Refused(409, refusal)
+    from . import memory_index
+
+    memory_index.bump_access_epoch(root)
     return row

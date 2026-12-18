@@ -126,7 +126,7 @@ def test_rejection_reports_the_differing_fixture_field_without_echoing_arguments
 
 def test_a_top_level_project_the_fixture_names_passes_and_no_other_shape(policy):
     """Codex sent write_entry's project top-level, the product's one shape
-    (run 45783161798, tk_0b8a32d2). The fixture names it; any other shape is
+    (run 45783161798). The fixture names it; any other shape is
     refused before the product."""
     plan, guard, forwarded = policy
     fixture = {"lens": "task", "project": "calc", "fields": {"title": "Fixture"}}

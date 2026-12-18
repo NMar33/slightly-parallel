@@ -1,4 +1,4 @@
-"""Fixes from the memory and latency audit (tk_8d57ac45): one rebuild at a
+"""Fixes from the memory and latency audit: one rebuild at a
 time from the watcher, a ceiling on JSON bodies, the first commit read
 without the whole log."""
 

@@ -1,4 +1,4 @@
-"""Messages between agents (tk_c1caab80): the capture hook reads the
+"""Messages between agents: the capture hook reads the
 marker a message is typed into a terminal with, and hands over the messages
 that waited. Each message reaches its chat once, by whichever way comes
 first; a marker the ledger does not know is the operator's text."""
@@ -378,8 +378,8 @@ def test_keep_alive_carries_a_due_outgoing_notice_once(root, monkeypatch, tool, 
 
 
 def test_a_marker_typed_into_another_chats_terminal_is_a_stray_and_goes_back(root: Path) -> None:
-    """19 Nov: two messages for codex-ca00f219 were typed into the pane
-    codex-12e64f61 held; its hook kept them as the operator's text, tags
+    """Two messages for one Codex chat were typed into the pane
+    another Codex chat held; its hook kept them as the operator's text, tags
     live, and the real addressee then read them in its inbox too. Now the
     wrong chat records a stray (tags muted), the ledger notes it, and the
     message reaches its own chat once."""
@@ -621,7 +621,7 @@ def test_stop_wakes_once_without_running_tags(root, tool, session, agent, monkey
     assert result["decision"] == "block" and row["id"] in result["reason"]
     assert "#done" not in result["reason"]
     # Claude Code shows the reason as a Stop hook problem: it opens with the
-    # line saying it is a message (tk_40450bfa). Codex's comes back as the
+    # line saying it is a message. Codex's comes back as the
     # prompt itself, so it is the notice exactly.
     notice = result["reason"]
     if tool == "claude-code":

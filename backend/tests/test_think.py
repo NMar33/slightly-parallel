@@ -303,7 +303,7 @@ def test_an_agent_status_change_is_refused(env, status) -> None:
     r = c.post(f"/api/tasks/{t1}/update", json={"status": status, "agent_id": AGENT})
     assert r.status_code == 422 and "«think»" in r.json()["detail"], r.text
     lines = r.json()["detail"].split("\n")
-    # Past review the card is the operator's even with auto on (tk_98ca4c69):
+    # Past review the card is the operator's even with auto on:
     # that reason is said too, after the mark's.
     if status in ("review-later", "done", "done-archived"):
         assert len(lines) == 2 and lines[1].startswith("done is the operator's"), lines

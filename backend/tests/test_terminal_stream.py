@@ -1,6 +1,6 @@
-"""The bytes a tmux client prints reach the page unchanged and in order (tk_d48702cb).
+"""The bytes a tmux client prints reach the page unchanged and in order.
 
-The duplicated rows of tk_d48702cb were first suspected in the PTY read ->
+Duplicated rows were first suspected in the PTY read ->
 WebSocket path: reordered reads, a UTF-8 character or an escape sequence
 split at a chunk edge. This test taps the real pump's reads and compares them
 with the frames the socket delivers, for an Ink-style TUI with an exact-width
