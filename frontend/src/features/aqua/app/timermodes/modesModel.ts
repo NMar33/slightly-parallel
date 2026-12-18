@@ -1,5 +1,5 @@
 /**
- * The title row's timer modes (tk_79327ab4): the session-timer place shows
+ * The title row's timer modes: the session-timer place shows
  * one of five modes (a window preference, `sessionTimerMode`) —
  *
  * - «Авто»: the health counter, work without a break (it always counts);

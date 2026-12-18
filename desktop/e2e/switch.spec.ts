@@ -3,7 +3,7 @@ import { test, expect, echoCalc, KEEP_PLAIN, openShell, ready, typeLine, WINDOWS
 import { tmuxSockets } from './sockets'
 
 /**
- * Switching tabs (tk_74f2d3ba). The operator: a switch was not instant — the
+ * Switching tabs. The operator: a switch was not instant — the
  * cursor's line blinked alone for a while before the tab's text came — and
  * the text sometimes filled only two thirds of the width.
  *

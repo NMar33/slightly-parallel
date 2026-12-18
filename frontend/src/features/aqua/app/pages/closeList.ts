@@ -1,5 +1,5 @@
 /**
- * «Close unneeded…» (tk_62ac0568): the window's terminals, the most
+ * «Close unneeded…»: the window's terminals, the most
  * unneeded first, to close or put to sleep several at once. Pure, with its
  * world passed in (`CloseDeps`); tested in closeList.test.ts.
  *

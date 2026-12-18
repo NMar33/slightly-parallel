@@ -2,8 +2,7 @@
 // tasks of every commit the agent made, chat-found ones included. buildGraph
 // draws a solid task→agent line from agent.tasks before it reads the commits,
 // so (a) with the chat commits hidden the line and the agent stay, and (b)
-// with them shown the line is never dashed. Live: Code audit rounds,
-// cc-56a11b0e (turns 0, 4 commits, all "chat").
+// with them shown the line is never dashed.
 import { describe, expect, it } from 'vitest'
 
 import type { CoreDetail } from '../data'

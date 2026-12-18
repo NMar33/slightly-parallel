@@ -1,5 +1,5 @@
 /**
- * SP Aqua (tk_bbb84183): Slightly Parallel's terminal window, at /term,
+ * SP Aqua: Slightly Parallel's terminal window, at /term,
  * built from the design round's J (`../design/round3/J.tsx`) on real data.
  *
  * At rest it is an ordinary terminal: a title row (folds with alt+T or a
@@ -7,7 +7,7 @@
  * folded behind "+N", and the live terminal of the tab in front. The last
  * few tabs in front (KEEP_SCREENS) stay mounted, hidden, socket and all: a
  * switch back shows them in the same frame instead of a new xterm waiting on
- * a new tmux client to draw (tk_74f2d3ba). Around it, on demand:
+ * a new tmux client to draw. Around it, on demand:
  *
  * - the sidebars (alt+[ and alt+]): workspaces, chats and servers on the
  *   left; the chat's messages, pins, branches and stats on the right. In
@@ -106,7 +106,7 @@ const NOTICE_DURATION_MS = 2600
 const WINDOW_RESIZE_ACK_TIMEOUT_MS = 500
 
 type Status = NonNullable<ReturnType<typeof useTerminalStatus>['data']>
-/** A page that opens as a tab of the window (tk_9eaeace2). */
+/** A page that opens as a tab of the window. */
 type PageKind = 'new' | 'agents' | 'close'
 
 const BAR = 34
@@ -127,11 +127,11 @@ const ACTIVE_KEY = 'sp-aqua-active'
 const WORKSPACE_KEY = 'sp-aqua-workspace'
 /**
  * Terminals kept mounted: the tab in front and the ones last in front before
- * it (tk_74f2d3ba). A switch to one of them is a CSS change, no reconnect. Each
+ * it. A switch to one of them is a CSS change, no reconnect. Each
  * costs one xterm and one socket (the window's bench: desktop/e2e/bench).
  */
 export const KEEP_SCREENS = 4
-/** The tab last in front in each workspace (tk_f7a924a6): a workspace opens on it again. */
+/** The tab last in front in each workspace: a workspace opens on it again. */
 const WS_TABS_KEY = 'sp-aqua-ws-tabs'
 const COLLAPSED_GROUPS_KEY = 'sp-aqua-collapsed-tab-groups'
 const TAB_ORDER_KEY = 'sp-aqua-tab-order'
@@ -259,7 +259,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   useEffect(() => observeFullscreen(setFullscreen), [])
   const fullscreenLabel = fullscreen ? t('Exit fullscreen') : t('Enter fullscreen')
   const layout = useWindowPreferences()
-  // The tab strip (tk_a9306fb1): titles the programs set, the chats' facts, Alt held.
+  // The tab strip: titles the programs set, the chats' facts, Alt held.
   const tabInfo = useTabInfo()
   const { data: pingStatuses } = usePingStatuses()
   const pingAgents = useMemo(() => enrolledTabs(sessions, tabInfo, pingStatuses), [sessions, tabInfo, pingStatuses])
@@ -269,7 +269,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const nowMs = useMinuteClock()
   const titleOf = useCallback((s: AquaSession) => tabTitle(s, tabInfo?.[s.id], oscTitles, named), [tabInfo, oscTitles, named])
   const [plusOpen, setPlusOpen] = useState(false)
-  // Page tabs (tk_9eaeace2): «New chat» and «Agents» open as tabs of this
+  // Page tabs: «New chat» and «Agents» open as tabs of this
   // window, after the terminals. One of each; a page in front covers the
   // terminal, and nothing gives the hidden terminal the keyboard meanwhile.
   const [pages, setPages] = useState<PageKind[]>([])
@@ -575,7 +575,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     !terminalShown ? '' : `${workProject}\n${workTask}`)
 
   /* ------------------------------------------------- health and time */
-  // Variant a «quiet» (tk_810245f2): the main window only, so two windows never count the same work twice.
+  // Variant a «quiet»: the main window only, so two windows never count the same work twice.
   const health = kind === 'main'
   useHealthRuntime(health ? workProject : '')
   const healthEdge = useHealthEdge()
@@ -757,7 +757,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
       now: () => Date.now(),
     },
   })
-  /** «Close unneeded» (tk_62ac0568), held here so a run outlives its tab: the window's close and sleep paths, quiet (the page shows each error on its row). */
+  /** «Close unneeded», held here so a run outlives its tab: the window's close and sleep paths, quiet (the page shows each error on its row). */
   const closeMany = useCloseMany({
     close: (id, expected) => act.close(id, true, expected),
     sleep: (id) => act.sleep(id, true),

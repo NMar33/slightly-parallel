@@ -1,5 +1,5 @@
 /**
- * The four-dimensional kanban contract (nt_34ba2cd5 v6, tx_0057):
+ * The four-dimensional kanban contract:
  *   1D · Stage & fractal substage (To do · Doing · Review · Done)
  *   2D · Layer (My board ↔ Agent board, linked by the second-layer dot)
  *   3D · Queue priority (P1 · P2 · P3, pure execution order)

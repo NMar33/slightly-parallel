@@ -1,5 +1,5 @@
 /**
- * The status strip over each tab (variant c «dots», tk_a9306fb1): its
+ * The status strip over each tab (variant c «dots»): its
  * settings and what each part shows. From the lab's `live.ts` and `Tabs.tsx`.
  *
  * Parts: closed tasks (green), context used (grey, amber past 70%, red past
@@ -84,7 +84,7 @@ export const dotsOf = (v: number) => [0, 1, 2, 3, 4].filter((k) => v * 5 > k + 0
 export async function refreshStripFromServer(get: (url: string) => Promise<{ prefs?: Record<string, string> }>) {
   try {
     const d = await get('/api/prefs')
-    // The strip's settings and the tab state (tk_d2e11125), each told to its readers when it changed.
+    // The strip's settings and the tab state, each told to its readers when it changed.
     for (const [key, changed] of [[STRIP_KEY, stripChanged], [TAB_STATE_KEY, tabStateChanged]] as const) {
       const v = d?.prefs?.[key]
       if (typeof v !== 'string') continue

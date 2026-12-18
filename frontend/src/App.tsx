@@ -72,7 +72,7 @@ const PublishPage = lazy(() => import('./pages/PublishPage'))
 const NotesPage = lazy(() => import('./pages/NotesPage'))
 // Optional development routes are absent from public builds.
 const optionalRoutes = import.meta.glob<{ routes: import('react').ReactNode }>('./*PreviewRoutes.tsx', { eager: true })
-// SP Aqua, the terminal window (tk_bbb84183): a page of its own, without the app's sidebar and top bar.
+// SP Aqua, the terminal window: a page of its own, without the app's sidebar and top bar.
 const TermWindow = lazy(() => import('./features/aqua/app/TermApp').then((m) => ({ default: m.TermApp })))
 const NotFoundPage = lazy(() =>
   import('./pages/NotFoundPage').then((m) => ({ default: m.NotFoundPage })),
@@ -207,7 +207,7 @@ export function App() {
                 <Route path="/important" element={<ImportantPage />} />
                 <Route path="/messages" element={<WaitingMessagesPage />} />
                 <Route path="/pins" element={<PinsPage />} />
-                {/* Notes: the long texts agents write for you (tk_3e544086), the design round's K on the server's notes. */}
+                {/* Notes: the long texts agents write for you, the design round's K on the server's notes. */}
                 <Route path="/notes" element={<NotesPage />} />
                 <Route path="/monitor" element={<MonitorPage />} />
                 <Route path="/usage" element={<UsagePage />} />

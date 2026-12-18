@@ -1,5 +1,5 @@
 /**
- * The colour scheme picker (tk_83077846): every scheme as a small preview of
+ * The colour scheme picker: every scheme as a small preview of
  * the same terminal output in its own colours, its name and its contrast,
  * the current one marked; and where the scheme applies (the terminal only,
  * or the whole terminal window). Settings › Terminal holds it, and the

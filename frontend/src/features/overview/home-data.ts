@@ -1,5 +1,5 @@
 /*
- * The numbers of the new home page (tk_f5eb92ff): a year of sessions, read
+ * The numbers of the new home page: a year of sessions, read
  * once, turned into the day's curve against a usual working day, the
  * day's counts, the year grid, the streak and the month against the month
  * before. Pure functions over the session rows, so the tests feed them rows.
@@ -274,7 +274,7 @@ export function useYear() {
     // At midnight `from` moves a day: keep showing the old year until the new one arrives.
     placeholderData: keepPreviousData,
   })
-  // The operator's time is the timer's, never the chats' spans (tk_42ccddc1).
+  // The operator's time is the timer's, never the chats' spans.
   const timer = useQuery({
     queryKey: ['overview', 'year-you', from],
     queryFn: ({ signal }) => operatorEntries(from, signal),

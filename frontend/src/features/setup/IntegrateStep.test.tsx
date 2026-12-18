@@ -20,7 +20,7 @@ const INFO: SetupInfo = {
   adapters: { claude_verified: true, opencode_verified: true, codex_verified: true, cursor_verified: true },
 }
 
-describe('IntegrateStep defaults (tk_2fa5ecc6)', () => {
+describe('IntegrateStep defaults', () => {
   it('ticks Antigravity hooks by default while leaving global survey toggle unchecked', () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } })
     render(
@@ -51,7 +51,7 @@ function row(it: Integration) {
   )
 }
 
-describe('hooks Setup leaves as they are (tk_5de64022)', () => {
+describe('hooks Setup leaves as they are', () => {
   it('a hook changed by hand is named with its file, and Connect is not offered over it', () => {
     row({ ...ROW, hooks_not_setups: { codex: { file: '/work/demo/.codex/hooks.json', edited: true, elsewhere: false } } })
     expect(screen.getByText(/was changed by hand, and Setup does not touch it/).textContent).toContain('/work/demo/.codex/hooks.json')

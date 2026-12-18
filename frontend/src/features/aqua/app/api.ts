@@ -2,7 +2,7 @@
  * SP Aqua's reads and writes against the terminal API.
  *
  * The list of terminals is the one every page shares (`useTerminals`), read
- * every two seconds while this window is in front. The routes tk_bbb84183
+ * every two seconds while this window is in front. The routes this window
  * adds — groups, sleep and wake, restore, typing — are detected, not
  * assumed: a server without one answers 404 and the control it drives is
  * not drawn.

@@ -36,13 +36,13 @@ const SUMMARY: UsageSummary = {
   ],
   chats: [
     { agent_id: 'cc-1', title: 'Upload 7: end screen', tool: 'claude-code', model: 'claude-haiku-4-5', models: ['claude-haiku-4-5', 'claude-opus-4-5'], tools: ['claude-code'],
-      new_output: 1_200_000, cache: 61_000_000, turns: 88, helpers_n: 2, helpers: { n: 2, new_output: 300_000, cache: 0 }, task_id: 'tk_272c9586' },
+      new_output: 1_200_000, cache: 61_000_000, turns: 88, helpers_n: 2, helpers: { n: 2, new_output: 300_000, cache: 0 }, task_id: 'tk_e0001012' },
     { agent_id: 'cx-2', title: 'Fix the kanban drag', tool: 'codex', model: 'gpt-5-codex', models: ['gpt-5-codex'], tools: ['codex'],
-      new_output: 310_000, cache: 9_000_000, turns: 40, helpers_n: 0, task_id: 'tk_272c9586' },
+      new_output: 310_000, cache: 9_000_000, turns: 40, helpers_n: 0, task_id: 'tk_e0001012' },
   ],
   chats_total: 41,
   tasks: [
-    { id: 'tk_272c9586', title: 'Video: upload 7', new_output: 1_900_000, chats: 3, status: 'doing', done_at: '', project: 'merkhet', tools: ['claude-code'], models: ['claude-opus-4-5'] },
+    { id: 'tk_e0001012', title: 'Video: upload 7', new_output: 1_900_000, chats: 3, status: 'doing', done_at: '', project: 'merkhet', tools: ['claude-code'], models: ['claude-opus-4-5'] },
     { id: 'tk_19ab03e2', title: 'Kanban drag fix', new_output: 420_000, chats: 2, status: 'done', done_at: '2026-10-31', project: 'alpha', tools: ['codex'], models: ['gpt-5-codex'] },
   ],
   tasks_total: 2,

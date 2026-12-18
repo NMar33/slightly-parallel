@@ -5,7 +5,7 @@ import type { ElectronApplication, Page } from '@playwright/test'
 import { test, expect, ROOT, PROJECT, URL_, WINDOWS, expectLine, fullSize, lines, ready, sessions, typeLine } from './fixtures'
 
 /**
- * Commands in an agent's reply, copied from the terminal (tk_29b870f1).
+ * Commands in an agent's reply, copied from the terminal.
  *
  * A chat is recorded through the capture hook's CLI, tied to the test's
  * terminal (as in msgmenu.spec.ts); its reply is markdown with a fenced

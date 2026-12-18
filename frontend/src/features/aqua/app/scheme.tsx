@@ -1,5 +1,5 @@
 /**
- * The terminal window in the operator's colour scheme (tk_83077846).
+ * The terminal window in the operator's colour scheme.
  *
  * `useWindowScheme` gives the window's root its CSS tokens: with the scheme
  * applying to the terminal only, the terminal's own (its ground, its tab in

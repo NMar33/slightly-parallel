@@ -5,7 +5,7 @@ import type { APIRequestContext } from '@playwright/test'
 import { expect, expectLine, KEEP_PLAIN, lines, PROJECT, ready, ROOT, test, typeLine, WINDOWS } from './fixtures'
 
 /**
- * Messages between agents (tk_c1caab80): the server types a message into the
+ * Messages between agents: the server types a message into the
  * chat's live terminal, once, with its marker, when the agent's input line is
  * empty — and not over a line the operator is half-way through typing.
  *

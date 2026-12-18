@@ -1,5 +1,5 @@
 /**
- * The terminal log, the page's half (tk_f89e84c4; the server's half is
+ * The terminal log, the page's half (the server's half is
  * backend/termlog.py). How the terminal works, to find its bugs and slowdowns.
  *
  * Light (the default): counters for the minute — frame times as a histogram

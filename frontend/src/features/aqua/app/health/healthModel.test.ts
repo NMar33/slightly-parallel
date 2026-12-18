@@ -277,7 +277,7 @@ describe('today survives a reload', () => {
   })
 })
 
-describe('the title row\'s pomodoro and countdowns (tk_79327ab4)', () => {
+describe('the title row\'s pomodoro and countdowns', () => {
   beforeEach(() => { localStorage.clear(); clockNow = T0; resetHealthStore(() => clockNow) })
 
   it('starting the pomodoro switches it on and starts its work interval now', () => {

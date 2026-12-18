@@ -5,7 +5,7 @@ import { attachSmoothLayer, disposeTerminal } from './scrollLayer'
 /**
  * xterm 5.3's Viewport asks for an animation frame after a scroll and does
  * not cancel it on dispose: the frame then read the disposed renderer's
- * dimensions and threw (tk_988aeb37). A stand-in with xterm's own shape: a
+ * dimensions and threw. A stand-in with xterm's own shape: a
  * frame queued by `_refresh`, a renderer gone after dispose.
  */
 function fakeTerm() {

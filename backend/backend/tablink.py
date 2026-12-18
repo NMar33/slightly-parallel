@@ -48,14 +48,16 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from . import chatstore, hookshared
+from . import chatstore, hookshared, msgledger
 from .file_safety import atomic_write_json
 
 log = logging.getLogger("backend.tablink")
@@ -453,3 +455,778 @@ def _deal_with(data_root: Path, meta_path: Path) -> None:
     age = time.time() - at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
     if age is not None and age <= NOT_LOOKED_FOR_S:
         _not_looked_for(data_root, meta_path, f"the server first saw it {age:.0f} s after it was made")
+
+
+# ---------------------------------------------------------------------------
+# Unified tab ownership: mark > direct process (breadcrumbs / writer-lock)
+# ---------------------------------------------------------------------------
+
+#: A process that started more than this after the breadcrumb was written
+#: is not the one the breadcrumb names (process numbers come back).
+_SAME_PROCESS_S = 2.0
+
+_CrumbStamp = tuple[int, int, int, int]
+#: A parsed breadcrumb is used again only when its file was last written this
+#: long before it was read. A file system keeps times in steps (100 ns on
+#: NTFS, 2 s on FAT) and the creation time on Windows does not move: a
+#: rewrite of the same size right after a read can leave the stamp as it was.
+#: A file written more recently is read on every call.
+_CRUMB_SETTLED_S = 2.0
+_crumb_clock = time.time
+#: Each ``.sessions`` folder's parsed breadcrumbs by file path, with the file's
+#: stamp and when it was read.
+_crumb_cache: dict[str, dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]]] = {}
+_crumb_lock = threading.Lock()
+
+WHY_MARKED_ELSEWHERE = "the chat does not run in this terminal (a mark on another tab's screen says where it runs)"
+WHY_AMBIGUOUS_MARK = "more than one chat holds a live mark on this terminal"
+WHY_SHARED_DAEMON = "the chat's hook ran under Codex's shared daemon, which does not identify a terminal"
+
+_MarkStamp = tuple[int, int, int, int, int]
+_mark_meta_cache: dict[str, dict[str, tuple[_MarkStamp, float, dict[str, Any] | None]]] = {}
+_mark_meta_lock = threading.Lock()
+_ORIG_PROCESS_ARGS = hookshared.process_args
+_HAS_PROC = os.path.isdir("/proc")
+
+_HELPER_CHECK: ContextVar[Callable[[str], bool] | None] = ContextVar(
+    "tablink_helper_check", default=None,
+)
+_ACTIVE_MARKS: ContextVar["MarkSnapshot | None"] = ContextVar(
+    "tablink_active_marks", default=None,
+)
+
+
+def chat_meta(data_root: Path, agent_id: str) -> dict[str, Any] | None:
+    """Read a chat's on-disk ``meta.json`` with its folder project filled in."""
+    if not msgledger.AGENT_RE.match(agent_id or ""):
+        return None
+    for _project, folder in chatstore.folders_of(data_root, agent_id, has="meta.json"):
+        try:
+            got = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(got, dict):
+            got.setdefault("project", chatstore.project_of(folder, got))
+            return got
+    return None
+
+
+def _agent_is_helper(data_root: Path, cache: dict[str, bool], agent_id: str) -> bool:
+    if not agent_id:
+        return False
+    hit = cache.get(agent_id)
+    if hit is not None:
+        return hit
+    meta = chat_meta(data_root, agent_id)
+    ans = bool(meta and meta.get("helper") is True)
+    cache[agent_id] = ans
+    return ans
+
+
+def _read_breadcrumb(path: str) -> dict[str, Any] | None:
+    with open(path, encoding="utf-8") as handle:
+        text = handle.read()
+    try:
+        c = json.loads(text)
+        pids = [int(x) for x in c.get("pids") or []]
+        at = float(c.get("at") or 0)
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return {**c, "pids": pids, "at": at} if isinstance(c, dict) and pids and at else None
+
+
+def process_breadcrumbs(
+    data_root: Path,
+    *,
+    cache: dict[str, dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]]] | None = None,
+    clock: Callable[[], float] | None = None,
+) -> list[dict[str, Any]]:
+    """Every chat's own breadcrumb (``.sessions/<folder>/<session>.json``,
+    written by the capture hook on each prompt): its agent, when, and the
+    processes above the hook then, nearest first."""
+    store = _crumb_cache if cache is None else cache
+    now_fn = _crumb_clock if clock is None else clock
+    base = os.path.join(data_root, ".sessions")
+    with _crumb_lock:
+        known = store.get(base, {})
+    seen: dict[str, tuple[_CrumbStamp, float, dict[str, Any] | None]] = {}
+    out: list[dict[str, Any]] = []
+    try:
+        with os.scandir(base) as listed:
+            folders = [entry.path for entry in listed]
+    except OSError:
+        folders = []
+    for folder in folders:
+        try:
+            with os.scandir(folder) as listed:
+                paths = [entry.path for entry in listed if os.path.normcase(entry.name).endswith(".json")]
+        except OSError:
+            continue
+        for path in paths:
+            try:
+                st = os.stat(path)
+                stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                cached = known.get(path)
+                if (cached is not None and cached[0] == stamp
+                        and st.st_mtime_ns / 1e9 + _CRUMB_SETTLED_S < cached[1]):
+                    read_at, crumb = cached[1], cached[2]
+                else:
+                    read_at = now_fn()
+                    crumb = _read_breadcrumb(path)
+            except OSError:
+                continue
+            seen[path] = (stamp, read_at, crumb)
+            if crumb is not None:
+                out.append({**crumb, "pids": list(crumb["pids"])})
+    with _crumb_lock:
+        store[base] = seen
+    return out
+
+
+def _pane_is_agent_process(pane_pid: int) -> bool:
+    """True when the tmux pane root process is a known agent entrypoint itself
+    (a shell-less restore or resume), never an arbitrary Node launcher."""
+    import psutil
+
+    from . import termlib
+
+    def _stem(raw: str) -> str:
+        base = raw.replace("\\", "/").rsplit("/", 1)[-1].lstrip("-").lower()
+        return re.sub(r"\.(?:c?js|mjs|exe|cmd|bat)$", "", base)
+
+    def _node_script(args: list[str]) -> str:
+        skip_next = False
+        for arg in args:
+            if skip_next:
+                skip_next = False
+                continue
+            if arg in {"-e", "--eval", "-p", "--print", "-"}:
+                return ""
+            if arg in {"-r", "--require", "--import", "--loader", "-C", "--conditions"}:
+                skip_next = True
+                continue
+            if arg.startswith("-"):
+                continue
+            return arg
+        return ""
+
+    try:
+        proc = psutil.Process(pane_pid)
+        name = proc.name()
+        cmdline = proc.cmdline()
+    except (psutil.Error, OSError):
+        return False
+    agents = termlib.AGENT_PROGRAMS
+    if _stem(name) in agents:
+        return True
+    if cmdline:
+        first = _stem(cmdline[0])
+        if first in agents:
+            return True
+        if first == "node":
+            script = _node_script(cmdline[1:])
+            if not script:
+                return False
+            if _stem(script) in agents:
+                return True
+            parts = [p.lower() for p in script.replace("\\", "/").split("/") if p]
+            if len(parts) >= 2 and _stem(parts[-1]) == "cli" and parts[-2] in {
+                "claude-code", "codex", "opencode", "antigravity-cli",
+            }:
+                return True
+    return False
+
+
+def _cached_process_args(pid: int, cache: dict[int, list[str]]) -> list[str]:
+    hit = cache.get(pid)
+    if hit is not None:
+        return hit
+    if hookshared.process_args is _ORIG_PROCESS_ARGS and _HAS_PROC and not os.path.isdir(f"/proc/{pid}"):
+        ans: list[str] = []
+    else:
+        ans = hookshared.process_args(pid)
+    cache[pid] = ans
+    return ans
+
+
+def _shared_daemon_breadcrumb(
+    crumb: Mapping[str, Any],
+    agent_id: str,
+    pids_to_pane: list[int],
+    args_cache: dict[int, list[str]],
+) -> bool:
+    """True when a breadcrumb came from Codex's shared app-server daemon and
+    therefore carries the daemon launcher's ancestry rather than the chat's tab."""
+    if crumb.get("shared_daemon") is True:
+        return True
+    if "shared_daemon" not in crumb and agent_id.startswith("codex-"):
+        return hookshared.codex_daemon_above(
+            pids_to_pane,
+            args_of=lambda pid: _cached_process_args(pid, args_cache),
+        )
+    return False
+
+
+def occupant_from_breadcrumbs(
+    crumbs: list[dict[str, Any]],
+    agent_id: str,
+    pane_pid: int,
+    *,
+    is_helper: Callable[[str], bool] | None = None,
+    started: Callable[[int], float | None] | None = None,
+    pane_is_agent: Callable[[int], bool] | None = None,
+    args_cache: dict[int, list[str]] | None = None,
+) -> str:
+    """'' when ``crumbs`` prove ``agent_id`` runs directly under ``pane_pid``;
+    otherwise why process ancestry cannot prove it."""
+    helper_check = is_helper if is_helper is not None else _HELPER_CHECK.get()
+    started_fn = hookshared.process_started if started is None else started
+    is_agent_fn = _pane_is_agent_process if pane_is_agent is None else pane_is_agent
+    active = _ACTIVE_MARKS.get()
+    pid_args_cache = (
+        args_cache
+        if args_cache is not None
+        else (active.args_cache if active is not None else {})
+    )
+    own = [c for c in crumbs if str(c.get("agent_id") or "") == agent_id]
+    if not own:
+        return "no breadcrumb says which processes the chat runs under"
+    mine = max(own, key=lambda c: c["at"])
+    pids, at = mine["pids"], mine["at"]
+    if mine.get("shared_daemon") is True:
+        return WHY_SHARED_DAEMON
+    if pane_pid not in pids:
+        return "the chat does not run in this terminal (its hook's processes do not include the pane's shell)"
+    i = pids.index(pane_pid)
+    if _shared_daemon_breadcrumb(mine, agent_id, pids[:i + 1], pid_args_cache):
+        return WHY_SHARED_DAEMON
+    direct_exec = i == 0 or (i == 1 and is_agent_fn(pane_pid))
+    program = pane_pid if direct_exec else pids[i - 1]
+    program_started: float | None = None
+    for pid in {pane_pid, program}:
+        proc_started = started_fn(pid)
+        if proc_started is None or proc_started > at + _SAME_PROCESS_S:
+            return "the program the chat ran in has quit; the terminal may hold another chat now"
+        if pid == program:
+            program_started = proc_started
+    depth = i if direct_exec else i - 1
+    for c in crumbs:
+        if c is mine or str(c.get("agent_id") or "") == agent_id or c["at"] <= at:
+            continue
+        if c.get("helper") is True:
+            continue
+        other_id = str(c.get("agent_id") or "")
+        other_tool_pid = c.get("tool_pid")
+        if isinstance(other_tool_pid, int) and other_tool_pid > 0:
+            if other_tool_pid != program:
+                continue
+            other_started = c.get("tool_started")
+            started_ok = (
+                not isinstance(other_started, (int, float))
+                or program_started is None
+                or abs(float(other_started) - program_started) <= _SAME_PROCESS_S
+            )
+            if started_ok and program in c["pids"]:
+                if other_id and helper_check is not None and helper_check(other_id):
+                    continue
+                if _shared_daemon_breadcrumb(c, other_id, c["pids"], pid_args_cache):
+                    continue
+                return f"a newer chat ({other_id or '?'}) has prompted in that program since"
+            continue
+        if direct_exec:
+            span = c["pids"][:2]
+            if program not in span:
+                continue
+            j = span.index(program)
+            if j == 1:
+                if other_id and agent_id.partition("-")[0] != other_id.partition("-")[0]:
+                    continue
+                mid_pid = c["pids"][0]
+                if started_fn(mid_pid) is not None and is_agent_fn(mid_pid):
+                    continue
+            if other_id and helper_check is not None and helper_check(other_id):
+                continue
+            if _shared_daemon_breadcrumb(c, other_id, c["pids"], pid_args_cache):
+                continue
+            return f"a newer chat ({other_id or '?'}) has prompted in that program since"
+        elif len(c["pids"]) > depth and c["pids"][depth] == program:
+            if other_id and helper_check is not None and helper_check(other_id):
+                continue
+            if _shared_daemon_breadcrumb(c, other_id, c["pids"], pid_args_cache):
+                continue
+            return f"a newer chat ({other_id or '?'}) has prompted in that program since"
+    return ""
+
+
+def linked_by_mark(meta: Mapping[str, Any] | None) -> bool:
+    """Does a mark on a tab's screen say now which tab the chat runs in?
+    Its meta says the tab was proved by a mark, and the very program that drew
+    the mark still runs. While that holds, the mark alone answers."""
+    if not meta or meta.get("terminal_by") != "mark" or meta.get("helper"):
+        return False
+    return program_runs(dict(meta))
+
+
+def proved_by_mark(
+    meta: Mapping[str, Any] | None,
+    pane_pid: int,
+    *,
+    data_root: Path | None = None,
+    tid: str = "",
+    panes: Mapping[str, Mapping[str, Any]] | None = None,
+) -> bool:
+    """Is the chat the one in the pane whose shell is ``pane_pid``, by a mark
+    on the tab's screen? The chat is linked by a mark (linked_by_mark), its
+    recorded tab matches when known, and the program that drew the mark is
+    this pane's own process or a descendant of it."""
+    if not linked_by_mark(meta):
+        return False
+    assert meta is not None
+    marked_tid = str(meta.get("terminal") or "")
+    if not marked_tid or (tid and marked_tid != tid):
+        return False
+    if not tid and (panes is not None or data_root is not None):
+        if panes is None:
+            from . import termlib
+
+            assert data_root is not None
+            panes = termlib.tmux_panes(data_root)
+        marked_pane = panes.get(marked_tid)
+        if marked_pane and not marked_pane.get("dead"):
+            marked_pid = str(marked_pane.get("pid") or "")
+            if marked_pid.isdecimal() and int(marked_pid) != pane_pid:
+                return False
+    import psutil
+
+    try:
+        program = psutil.Process(int(meta["tab_program"][0]))
+        return program.pid == pane_pid or any(parent.pid == pane_pid for parent in program.parents())
+    except (psutil.Error, OSError, KeyError, IndexError, TypeError, ValueError):
+        return False
+
+
+def _iter_mark_metas(data_root: Path) -> list[tuple[str, dict[str, Any]]]:
+    """Every non-helper chat in ``data_root`` whose ``meta.json`` currently
+    records ``terminal_by == 'mark'``, stat-cached once settled."""
+    root_key = os.path.normcase(str(data_root))
+    now = _crumb_clock()
+    with _mark_meta_lock:
+        known = _mark_meta_cache.get(root_key, {})
+    seen: dict[str, tuple[_MarkStamp, float, dict[str, Any] | None]] = {}
+    out: list[tuple[str, dict[str, Any]]] = []
+    for _project, folder_agent, folder in chatstore.iter_chats(data_root, has="meta.json", sort=False):
+        meta_path = str(folder / "meta.json")
+        try:
+            st = os.stat(meta_path)
+            stamp = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+            cached = known.get(meta_path)
+            if (
+                cached is not None
+                and cached[0] == stamp
+                and st.st_mtime_ns / 1e9 + _CRUMB_SETTLED_S < cached[1]
+            ):
+                read_at, kept = cached[1], cached[2]
+            else:
+                read_at = now
+                raw = _read(Path(meta_path))
+                kept = (
+                    raw
+                    if isinstance(raw, dict) and raw.get("terminal_by") == "mark" and not raw.get("helper")
+                    else None
+                )
+        except OSError:
+            continue
+        seen[meta_path] = (stamp, read_at, kept)
+        if kept is not None:
+            agent_id = str(kept.get("agent_id") or folder_agent)
+            out.append((agent_id, dict(kept)))
+    with _mark_meta_lock:
+        _mark_meta_cache[root_key] = seen
+    return out
+
+
+class MarkSnapshot:
+    """Per-call snapshot of ``terminal_by == 'mark'`` chats and tmux panes so
+    batch queries never walk chat folders quadratically."""
+
+    def __init__(
+        self,
+        data_root: Path,
+        *,
+        candidates: list[tuple[str, dict[str, Any]]] | None = None,
+        panes: Mapping[str, Mapping[str, Any]] | None = None,
+    ) -> None:
+        self.data_root = data_root
+        self._root_key = os.path.normcase(str(data_root))
+        self._candidates = candidates
+        self._panes = panes
+        self._owners_cache: dict[tuple[int, str], list[str]] = {}
+        self._by_agent: dict[str, dict[str, Any]] | None = None
+        self.args_cache: dict[int, list[str]] = {}
+
+    def matches_root(self, data_root: Path) -> bool:
+        return os.path.normcase(str(data_root)) == self._root_key
+
+    def candidates(self) -> list[tuple[str, dict[str, Any]]]:
+        if self._candidates is None:
+            self._candidates = _iter_mark_metas(self.data_root)
+        return self._candidates
+
+    def panes(self) -> Mapping[str, Mapping[str, Any]]:
+        if self._panes is None:
+            from . import termlib
+
+            self._panes = termlib.tmux_panes(self.data_root)
+        return self._panes
+
+    def meta_of(self, agent_id: str) -> dict[str, Any] | None:
+        if self._by_agent is None:
+            self._by_agent = {aid: meta for aid, meta in self.candidates()}
+        return self._by_agent.get(agent_id)
+
+    def owners_of(self, pane_pid: int, *, tid: str = "") -> list[str]:
+        if pane_pid <= 0:
+            return []
+        key = (pane_pid, tid)
+        hit = self._owners_cache.get(key)
+        if hit is not None:
+            return hit
+        cands = self.candidates()
+        if not cands:
+            self._owners_cache[key] = []
+            return []
+        panes_map = self._panes if tid else self.panes()
+        owners = sorted({
+            agent_id
+            for agent_id, meta in cands
+            if proved_by_mark(meta, pane_pid, data_root=self.data_root, tid=tid, panes=panes_map)
+        })
+        self._owners_cache[key] = owners
+        return owners
+
+
+def mark_snapshot(
+    data_root: Path,
+    *,
+    candidates: list[tuple[str, dict[str, Any]]] | None = None,
+    panes: Mapping[str, Mapping[str, Any]] | None = None,
+) -> MarkSnapshot:
+    return MarkSnapshot(data_root, candidates=candidates, panes=panes)
+
+
+@contextmanager
+def using_mark_snapshot(
+    data_root: Path,
+    *,
+    candidates: list[tuple[str, dict[str, Any]]] | None = None,
+    panes: Mapping[str, Mapping[str, Any]] | None = None,
+):
+    snap = MarkSnapshot(data_root, candidates=candidates, panes=panes)
+    token = _ACTIVE_MARKS.set(snap)
+    try:
+        yield snap
+    finally:
+        _ACTIVE_MARKS.reset(token)
+
+
+def _resolve_marks(
+    data_root: Path,
+    marks: MarkSnapshot | None = None,
+    panes: Mapping[str, Mapping[str, Any]] | None = None,
+) -> MarkSnapshot:
+    if marks is not None and marks.matches_root(data_root):
+        return marks
+    active = _ACTIVE_MARKS.get()
+    if active is not None and active.matches_root(data_root):
+        return active
+    return MarkSnapshot(data_root, panes=panes)
+
+
+def mark_owners_of_pane(
+    data_root: Path,
+    pane_pid: int,
+    *,
+    tid: str = "",
+    panes: Mapping[str, Mapping[str, Any]] | None = None,
+    marks: MarkSnapshot | None = None,
+) -> list[str]:
+    """Sorted agent IDs of every chat currently proved in ``pane_pid`` by a live mark."""
+    return _resolve_marks(data_root, marks, panes).owners_of(pane_pid, tid=tid)
+
+
+def occupant_why(
+    data_root: Path,
+    agent_id: str,
+    pane_pid: int,
+    crumbs: list[dict[str, Any]] | Callable[[], list[dict[str, Any]]] | None = None,
+    *,
+    tid: str = "",
+    meta_fn: Callable[[Path, str], dict[str, Any] | None] | None = None,
+    crumbs_fn: Callable[[Path], list[dict[str, Any]]] | None = None,
+    verdict_fn: Callable[..., str] | None = None,
+) -> str:
+    """'' when ``agent_id`` is proved to run in ``pane_pid``; else why not.
+    While a live mark links the chat (linked_by_mark), the mark alone answers
+    and process breadcrumbs are never consulted; likewise, a pane owned by
+    another chat's live mark never accepts a breadcrumb claim."""
+    read_meta = chat_meta if meta_fn is None else meta_fn
+    meta = read_meta(data_root, agent_id)
+    other_marks = [aid for aid in mark_owners_of_pane(data_root, pane_pid, tid=tid) if aid != agent_id]
+    if linked_by_mark(meta):
+        if not proved_by_mark(meta, pane_pid, data_root=data_root, tid=tid):
+            return WHY_MARKED_ELSEWHERE
+        return WHY_AMBIGUOUS_MARK if other_marks else ""
+    if other_marks:
+        return f"another chat ({other_marks[0]}) is proved in this terminal by a mark on its screen"
+    if callable(crumbs):
+        loaded = crumbs()
+    elif crumbs is not None:
+        loaded = crumbs
+    else:
+        loaded = (process_breadcrumbs if crumbs_fn is None else crumbs_fn)(data_root)
+    check = occupant_from_breadcrumbs if verdict_fn is None else verdict_fn
+    cache: dict[str, bool] = {}
+    token = _HELPER_CHECK.set(lambda aid: _agent_is_helper(data_root, cache, aid))
+    try:
+        return check(loaded, agent_id, pane_pid)
+    finally:
+        _HELPER_CHECK.reset(token)
+
+
+def proved_codex_tab(
+    data_root: Path,
+    agent: str,
+    *,
+    meta_fn: Callable[[Path, str], dict[str, Any] | None] | None = None,
+    crumbs_fn: Callable[[Path], list[dict[str, Any]]] | None = None,
+    verdict_fn: Callable[..., str] | None = None,
+) -> str:
+    """The one live tmux tab ``agent`` is proved to run in — by a mark on its
+    screen when linked_by_mark holds, else by direct process breadcrumbs on a
+    pane that no other chat's live mark owns."""
+    from . import termlib
+
+    panes = termlib.tmux_panes(data_root)
+    if not panes:
+        return ""
+    with using_mark_snapshot(data_root, panes=panes) as marks:
+        read_meta = chat_meta if meta_fn is None else meta_fn
+        meta = read_meta(data_root, agent)
+        if linked_by_mark(meta):
+            marked_tid = str((meta or {}).get("terminal") or "")
+            pane = panes.get(marked_tid)
+            pid = str((pane or {}).get("pid") or "")
+            if pane and not pane.get("dead") and pid.isdecimal() and proved_by_mark(meta, int(pid), tid=marked_tid, panes=panes):
+                other_marks = [
+                    aid
+                    for aid in marks.owners_of(int(pid), tid=marked_tid)
+                    if aid != agent
+                ]
+                if other_marks:
+                    return ""
+                row = termlib.get(data_root, marked_tid)
+                if row is not None and row.get("backend") == "tmux":
+                    return marked_tid
+            return ""
+        read_crumbs = process_breadcrumbs if crumbs_fn is None else crumbs_fn
+        check = occupant_from_breadcrumbs if verdict_fn is None else verdict_fn
+        crumbs = read_crumbs(data_root)
+        cache: dict[str, bool] = {}
+        matches: list[str] = []
+        token = _HELPER_CHECK.set(lambda aid: _agent_is_helper(data_root, cache, aid))
+        try:
+            for sid, pane in panes.items():
+                pid = str(pane.get("pid") or "")
+                if pane.get("dead") or not pid.isdecimal():
+                    continue
+                if marks.owners_of(int(pid), tid=sid):
+                    continue
+                if not check(crumbs, agent, int(pid)):
+                    row = termlib.get(data_root, sid)
+                    if row is not None and row.get("backend") == "tmux":
+                        matches.append(sid)
+        finally:
+            _HELPER_CHECK.reset(token)
+        return matches[0] if len(matches) == 1 else ""
+
+
+def draft_ancestry(
+    data_root: Path,
+    sid: str,
+    agent: str,
+    pane_pid: int,
+    *,
+    meta_fn: Callable[[Path, str], dict[str, Any] | None] | None = None,
+    crumbs_fn: Callable[[Path], list[dict[str, Any]]] | None = None,
+    verdict_fn: Callable[..., str] | None = None,
+) -> list[int]:
+    """Process IDs from the chat's verified program up to ``pane_pid`` for
+    ``SP_DRAFT_EDITOR`` lookup, or ``[]`` when ``agent`` is not proved in ``sid``."""
+    read_meta = chat_meta if meta_fn is None else meta_fn
+    meta = read_meta(data_root, agent)
+    other_marks = [aid for aid in mark_owners_of_pane(data_root, pane_pid, tid=sid) if aid != agent]
+    if linked_by_mark(meta):
+        if other_marks or not proved_by_mark(meta, pane_pid, data_root=data_root, tid=sid):
+            return []
+        import psutil
+
+        try:
+            assert meta is not None
+            program = psutil.Process(int(meta["tab_program"][0]))
+            chain = [program.pid]
+            if program.pid != pane_pid:
+                for parent in program.parents():
+                    chain.append(parent.pid)
+                    if parent.pid == pane_pid:
+                        break
+                else:
+                    return []
+            return chain
+        except (psutil.Error, OSError, KeyError, IndexError, TypeError, ValueError):
+            return []
+    if other_marks:
+        return []
+    read_crumbs = process_breadcrumbs if crumbs_fn is None else crumbs_fn
+    check = occupant_from_breadcrumbs if verdict_fn is None else verdict_fn
+    crumbs = read_crumbs(data_root)
+    cache: dict[str, bool] = {}
+    token = _HELPER_CHECK.set(lambda aid: _agent_is_helper(data_root, cache, aid))
+    try:
+        if check(crumbs, agent, pane_pid):
+            return []
+    finally:
+        _HELPER_CHECK.reset(token)
+    own = [c for c in crumbs if str(c.get("agent_id") or "") == agent]
+    if not own:
+        return []
+    latest = max(own, key=lambda c: c["at"])
+    ancestry = latest["pids"]
+    return list(ancestry[:ancestry.index(pane_pid) + 1]) if pane_pid in ancestry else []
+
+
+def recorded_tab_holds(
+    meta: Mapping[str, Any],
+    agent_id: str,
+    tid: str,
+    *,
+    pane: Mapping[str, Any] | None,
+    get_crumbs: Callable[[], list[dict[str, Any]]],
+    data_root: Path | None = None,
+    marks: MarkSnapshot | None = None,
+    helper_cache: dict[str, bool] | None = None,
+) -> str:
+    """How ``meta``'s recorded ``terminal == tid`` holds now for ``agent_links``:
+    ``'mark'``, ``'process'``, ``'terminal'``, ``'remembered'``, or ``''``.
+
+    While a mark is live (``linked_by_mark``), the mark alone answers and never
+    falls back to process breadcrumbs when outside the pane. Once the mark's
+    program has exited (``not linked_by_mark``), a live pane falls through to
+    direct process breadcrumbs just like ``occupant_why`` / ``proved_codex_tab`` /
+    ``draft_ancestry``."""
+    codex = meta.get("tool") == "codex" or agent_id.startswith("codex-")
+    was_marked = meta.get("terminal_by") == "mark"
+    live_mark = linked_by_mark(meta)
+    live_pane = pane is not None and not pane.get("dead")
+
+    if live_mark:
+        if not live_pane:
+            if codex:
+                return "remembered" if meta.get("codex_tab") == tid else ""
+            return "mark"
+        assert pane is not None
+        pid = str(pane.get("pid") or "")
+        if pid.isdecimal() and int(pid) > 0:
+            if not proved_by_mark(meta, int(pid), data_root=data_root, tid=tid):
+                return ""
+            if data_root is not None:
+                others = [
+                    aid
+                    for aid in mark_owners_of_pane(data_root, int(pid), tid=tid, marks=marks)
+                    if aid != agent_id
+                ]
+                if others:
+                    return ""
+            return "mark"
+        return "mark" if not codex else ""
+
+    if not live_pane:
+        if codex:
+            return "remembered" if meta.get("codex_tab") == tid else ""
+        return "" if was_marked else "terminal"
+
+    assert pane is not None
+    pid = str(pane.get("pid") or "")
+    if data_root is not None and pid.isdecimal() and int(pid) > 0:
+        if mark_owners_of_pane(data_root, int(pid), tid=tid, marks=marks):
+            return ""
+    if codex or was_marked:
+        if not pid.isdecimal() or not int(pid):
+            return ""
+        cache = {} if helper_cache is None else helper_cache
+        helper_fn = (lambda aid: _agent_is_helper(data_root, cache, aid)) if data_root is not None else None
+        p_cache = marks.args_cache if marks is not None else None
+        if occupant_from_breadcrumbs(get_crumbs(), agent_id, int(pid), is_helper=helper_fn, args_cache=p_cache):
+            return ""
+        return "process"
+    return "terminal"
+
+
+def accept_writer_lock(
+    data_root: Path,
+    sid: str,
+    agent: str,
+    *,
+    links: Mapping[str, Mapping[str, Any]] | None = None,
+    marks: MarkSnapshot | None = None,
+) -> str:
+    """Keep a process-level TUI writer-lock claim only when no live mark contradicts it:
+    a live mark on ``sid`` owns ``sid``, and a chat with a live mark not proving ``sid``
+    cannot be claimed on ``sid`` by a process lock."""
+    if not agent:
+        return ""
+    snap = _resolve_marks(data_root, marks)
+    meta = snap.meta_of(agent)
+    if linked_by_mark(meta):
+        panes = snap.panes()
+        pane = panes.get(sid)
+        pid_raw = str((pane or {}).get("pid") or "")
+        if pane and not pane.get("dead") and pid_raw.isdecimal() and int(pid_raw) > 0:
+            if not proved_by_mark(meta, int(pid_raw), data_root=data_root, tid=sid, panes=panes):
+                return ""
+        elif str((meta or {}).get("terminal") or "") != sid:
+            return ""
+    candidates = snap.candidates()
+    if candidates:
+        panes = snap.panes()
+        pane = panes.get(sid)
+        pid_raw = str((pane or {}).get("pid") or "")
+        pid = int(pid_raw) if pane and not pane.get("dead") and pid_raw.isdecimal() and int(pid_raw) > 0 else 0
+        sid_marks: list[str] = []
+        for other_id, other_meta in candidates:
+            if not linked_by_mark(other_meta):
+                continue
+            other_tid = str(other_meta.get("terminal") or "")
+            if other_id == agent and other_tid != sid:
+                return ""
+            if other_tid == sid and (proved_by_mark(other_meta, pid, tid=sid, panes=panes) if pid else True):
+                sid_marks.append(other_id)
+        if sid_marks and sid_marks != [agent]:
+            return ""
+    if links is not None:
+        here = links.get(sid) or {}
+        if here.get("by") == "mark":
+            return agent if str(here.get("agent_id") or "") == agent else ""
+        if any(
+            tid != sid and info.get("by") == "mark" and str(info.get("agent_id") or "") == agent
+            for tid, info in links.items()
+        ):
+            return ""
+    return agent
+
+
+def tab_current_agent(link: Mapping[str, Any] | None, tui_agent: str, *, live: bool = True) -> str:
+    """The chat currently shown on a tab, ordering live mark > writer-lock > other link."""
+    linked = str((link or {}).get("agent_id") or "")
+    if live and (link or {}).get("by") == "mark" and linked:
+        return linked
+    return tui_agent or linked

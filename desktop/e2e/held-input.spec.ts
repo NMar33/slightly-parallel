@@ -2,7 +2,7 @@ import { test, expect, expectLine, lines } from './fixtures'
 
 /**
  * Keys typed before the terminal's view is attached are held and reach the
- * shell in order once it attaches (tk_6eb39d88). Before, they were dropped:
+ * shell in order once it attaches. Before, they were dropped:
  * the first characters typed into a tab that had just opened were lost.
  *
  * The window attaches in a few hundred milliseconds, sooner than a test can

@@ -55,7 +55,7 @@ describe('the commands of a reply, from its markdown', () => {
 
   it('inline code: a command counts; a path, a file, a single word, an id, an address do not', () => {
     const md = 'Run `git status`, then `./run.sh`, `sudo sysctl --system` and `FOO=1 npm test`. '
-      + 'Not `README.md`, `true`, `git`, `tk_29b870f1`, `https://example.com/x`, `frontend/src/app.ts`, `--force`, `ls`, `make sure`.'
+      + 'Not `README.md`, `true`, `git`, `tk_e0001009`, `https://example.com/x`, `frontend/src/app.ts`, `--force`, `ls`, `make sure`.'
     expect(texts(md)).toEqual(['git status', './run.sh', 'sudo sysctl --system', 'FOO=1 npm test'])
     expect(commandsOf(md).every((c) => c.kind === 'inline')).toBe(true)
   })

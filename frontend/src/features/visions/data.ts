@@ -449,7 +449,7 @@ export interface TaskRef {
   project: string
 }
 
-/** Task ids with an optional round, as the chat log writes them: tk_28b1b490.2 */
+/** Task ids with an optional round, as the chat log writes them: tk_e0001001.2 */
 const TASK_RE = /\b(tk_[a-z0-9][a-z0-9_-]{2,40})(?:\.(\d{1,3}))?\b/g
 
 export function taskIds(text: string): string[] {

@@ -1,5 +1,5 @@
 /**
- * The tab's state «f1 · ритм» (tk_d2e11125, the operator's pick in mockup L,
+ * The tab's state «f1 · ритм» (the operator's pick in mockup L,
  * `design/round5/mood.ts`), on real data: six small dots centred on the top
  * edge of each tab — the chat's mood and a signal.
  *
@@ -23,7 +23,7 @@
  *   read cheaply, so it is left out.
  *
  * The setting «Состояние вкладки» (`sp-term-tabstate`): rhythm (default),
- * the dotted strip c of tk_a9306fb1 («точки», its own settings in strip.ts),
+ * the dotted strip c («точки», its own settings in strip.ts),
  * or nothing. Shared with Settings › Terminal through the server's ui_prefs.
  */
 

@@ -9,7 +9,7 @@ import type { SnapshotAgent } from '../../lib/api'
 /**
  * One chat with folders in two projects (a session resumed elsewhere) is two
  * snapshot rows of one agent id. Each row carries its own folder's project
- * and the projects the agent joined (tk_d1d25a4d): every project's tree
+ * and the projects the agent joined: every project's tree
  * shows the chat once, and React never sees two items with one key.
  */
 const row = (project: string, projects: string): SnapshotAgent => ({

@@ -1,5 +1,5 @@
 /*
- * The terminal's colour schemes (tk_83077846), chosen in Settings › Terminal
+ * The terminal's colour schemes, chosen in Settings › Terminal
  * › Colour scheme (`terminal.scheme`, the ids in backend app_settings.py).
  *
  * Copied from the design round's lab 2 (aqua/design/round3/lab2/schemes.ts),

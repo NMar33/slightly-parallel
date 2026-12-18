@@ -37,7 +37,7 @@ describe('the task table\'s column headings', () => {
     expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Status' }))
   })
 
-  it('shows no data for null Git fields and incomplete repository totals (tk_075170f1)', async () => {
+  it('shows no data for null Git fields and incomplete repository totals', async () => {
     await loadDictionaries()
     setLangForTests('ru')
     const rows: Row[] = [

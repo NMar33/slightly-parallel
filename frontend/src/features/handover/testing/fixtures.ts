@@ -1,7 +1,7 @@
 /**
  * Invented records for the tests of the Control Center and the task window:
  * a snapshot as GET /api/control-center answers it and a task's thread as
- * GET /api/tasks/{id}/thread does (note nt_34ba2cd5 v7).
+ * GET /api/tasks/{id}/thread does.
  */
 
 import type {

@@ -213,7 +213,7 @@ describe('SP Aqua at /term', () => {
     fireEvent.click(within(tabs).getByRole('tab', { name: /api-limits/ }))
     expect(screen.getByTestId('screen').getAttribute('data-sid')).toBe(b.id)
     expect(screen.getAllByTestId('screen')).toHaveLength(1)
-    // The tab left stays mounted, hidden, outside .aqua-screen: back to it is no reconnect (tk_74f2d3ba).
+    // The tab left stays mounted, hidden, outside .aqua-screen: back to it is no reconnect.
     const kept = screen.getByTestId('kept')
     expect(kept.getAttribute('data-sid')).toBe(a.id)
     expect(kept.closest('.aqua-screen')).toBeNull()
@@ -1137,7 +1137,7 @@ describe('SP Aqua at /term', () => {
   })
 })
 
-describe('the tab strip of tk_a9306fb1', () => {
+describe('the tab strip', () => {
   const chat = (p: Record<string, unknown> = {}) => ({ name: '', tool: 'claude-code', tasks_done: 0, tasks_all: 0, branches: 0, ctx_pct: null, ctx_size: null, ctx_at: '', ...p })
   const tabTexts = () => within(screen.getByRole('tablist', { name: 'Chats' })).getAllByRole('tab').map((x) => x.querySelector('[data-tab-title]')?.textContent ?? x.textContent)
 
@@ -1241,7 +1241,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     expect(container.querySelector('[data-part="waiting"]')?.getAttribute('data-dots')).toBe('0')
   })
 
-  it('by default each tab draws six dots, the chat\'s last six hours (tk_d2e11125); a waiting chat warms them', async () => {
+  it('by default each tab draws six dots, the chat\'s last six hours; a waiting chat warms them', async () => {
     const hour = (h: number, msgs: number) => ({ start: `2026-11-18T${h}:00:00`, end: `2026-11-18T${h + 1}:00:00`, msgs, commits: 0, tasks: 0, tokens: 0 })
     const rhythm = { period_min: 60, periods: [11, 12, 13, 14, 15, 16].map((h, i) => hour(h, i * 6)) }
     const a = row({ label: 'claude' })
@@ -1259,7 +1259,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     expect(container.querySelector(`[data-tab="${a.id}"] [data-tabstate="rhythm"]`)?.getAttribute('title')).toContain('16:00–17:00 · 30 messages')
   })
 
-  it('"+": a plain click opens a plain shell in the project (tk_e7649e7c); Ctrl+click opens the list, 1–9 pick, Esc closes', async () => {
+  it('"+": a plain click opens a plain shell in the project; Ctrl+click opens the list, 1–9 pick, Esc closes', async () => {
     const a = row({ label: 'claude', program: 'codex' })
     world = { sessions: [a], tabs: { [a.id]: { title: 'hbr', agent_id: 'cc-a', chat: chat({ tool: 'codex' }) } } }
     page()
@@ -1302,7 +1302,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     await waitFor(() => expect(posts.find(([p, b]) => p === '/api/terminal/sessions' && (b as { role: string }).role === 'shell')).toBeTruthy())
   })
 
-  it('the left sidebar: «New terminal» opens a shell, its "⌄" the same list (tk_e7649e7c)', async () => {
+  it('the left sidebar: «New terminal» opens a shell, its "⌄" the same list', async () => {
     const a = row({ label: 'claude' })
     world = { sessions: [a] }
     page()
@@ -1319,7 +1319,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     expect(within(menu).getByRole('menuitem', { name: /^Dev server/ })).toBeTruthy()
   })
 
-  it('every workspace: projects without terminals as quiet tiles, «New terminal» there, and a new workspace (tk_2ac8748d)', async () => {
+  it('every workspace: projects without terminals as quiet tiles, «New terminal» there, and a new workspace', async () => {
     world = { sessions: [row({ label: 'calendar-overlap' })], groups: [] }
     const { container } = page()
     await screen.findByRole('tablist', { name: 'Chats' })
@@ -1363,7 +1363,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     await waitFor(() => expect(posts.find(([p, b]) => p === '/api/terminal/sessions' && (b as { kind: string; task_id: string }).kind === 'start' && (b as { task_id: string }).task_id === 'tk_1')).toBeTruthy())
   })
 
-  it('«New chat…» opens a tab with a choice of agent; picking one starts it as before and the tab goes (tk_9eaeace2)', async () => {
+  it('«New chat…» opens a tab with a choice of agent; picking one starts it as before and the tab goes', async () => {
     const a = row({ label: 'claude' })
     world = { sessions: [a], tabs: { [a.id]: { title: 'hbr', agent_id: 'cc-a', chat: chat() } } }
     page()
@@ -1383,7 +1383,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     expect(within(strip).queryByRole('tab', { name: /New chat/ })).toBeNull()
   })
 
-  it('«Resume…» opens the Agents tab: a running chat goes to its tab, another resumes through the confirm (tk_9eaeace2)', async () => {
+  it('«Resume…» opens the Agents tab: a running chat goes to its tab, another resumes through the confirm', async () => {
     const a = row({ label: 'claude', agent_id: 'cc-a' })
     const b = row({ label: 'shell' })
     world = { sessions: [a, b], tabs: { [a.id]: { title: 'hbr', agent_id: 'cc-a', chat: chat() }, [b.id]: { title: 'sh', agent_id: '', chat: null } } }
@@ -1410,7 +1410,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     expect(screen.getByTestId('screen').getAttribute('data-sid')).toBe(a.id)
   })
 
-  it('a tab whose agent exited (or whose restore fell back to the shell) does not hold the chat: the Agents tab offers Resume and confirms it, never jumping to that shell (tk_9eaeace2)', async () => {
+  it('a tab whose agent exited (or whose restore fell back to the shell) does not hold the chat: the Agents tab offers Resume and confirms it, never jumping to that shell', async () => {
     const a = row({ label: 'claude', agent_id: 'cc-old', state: 'shell', program: 'bash' })
     const b = row({ label: 'other' })
     world = { sessions: [a, b], tabs: { [a.id]: { title: 'bash tab', agent_id: 'cc-old', chat: chat() }, [b.id]: { title: 'other', agent_id: '', chat: null } } }
@@ -1441,7 +1441,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     expect((await readAgentTerminals('cc-old')).map((session) => session.id)).toEqual([current.id])
   })
 
-  it('with a chat in two tabs, the running one is the one to go to, not a newer sleeping one (tk_9eaeace2)', async () => {
+  it('with a chat in two tabs, the running one is the one to go to, not a newer sleeping one', async () => {
     const run = row({ label: 'claude', agent_id: 'cc-old', created: '2026-11-16T09:00' })
     const nap = row({ label: 'claude', agent_id: 'cc-old', asleep: true, state: 'asleep', created: '2026-11-16T11:00', woken_at: '2026-11-16T11:00' })
     world = { sessions: [run, nap], tabs: { [run.id]: { title: 'awake', agent_id: 'cc-old', chat: chat() }, [nap.id]: { title: 'napping', agent_id: 'cc-old', chat: chat() } } }
@@ -1454,7 +1454,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     expect(within(agentsPage.querySelector('tr[data-agent="cc-old"]') as HTMLElement).getByRole('button', { name: /open in tab awake/ })).toBeTruthy()
   })
 
-  it('«Close unneeded…» opens a page tab listing the window\'s terminals, ranked, with a close ×; Esc closes it (tk_62ac0568)', async () => {
+  it('«Close unneeded…» opens a page tab listing the window\'s terminals, ranked, with a close ×; Esc closes it', async () => {
     const a = row({ label: 'claude', agent_id: 'cc-a', state: 'waiting', program: 'claude' })
     const b = row({ label: 'bare', state: 'ended', program: '' })
     world = { sessions: [a, b], tabs: { [a.id]: { title: 'hbr', agent_id: 'cc-a', chat: chat() }, [b.id]: { title: 'old', agent_id: '', chat: null } } }
@@ -1471,7 +1471,7 @@ describe('the tab strip of tk_a9306fb1', () => {
     expect(posts.filter(([p]) => p.endsWith('/close'))).toHaveLength(0)
   })
 
-  it('Esc closes the page tab in front and returns to the last terminal tab; while a page is in front the terminal never gets the keyboard (tk_9eaeace2)', async () => {
+  it('Esc closes the page tab in front and returns to the last terminal tab; while a page is in front the terminal never gets the keyboard', async () => {
     const a = row({ label: 'claude' })
     world = { sessions: [a], tabs: { [a.id]: { title: 'hbr', agent_id: 'cc-a', chat: chat() } } }
     page()
@@ -1497,7 +1497,7 @@ describe('the tab strip of tk_a9306fb1', () => {
   })
 })
 
-describe('switching workspaces (tk_f7a924a6)', () => {
+describe('switching workspaces', () => {
   it('follows the last-tab map written in another window while showing the fallback tab', async () => {
     const a = row({ project: 'kelp', label: 'first' })
     const b = row({ project: 'kelp', label: 'second' })
@@ -1560,7 +1560,7 @@ describe('switching workspaces (tk_f7a924a6)', () => {
   })
 })
 
-describe('health and time in the window (tk_810245f2)', () => {
+describe('health and time in the window', () => {
   it('the work counter in the title row: the modes square, a small label when folded; only in the main window', async () => {
     world = { sessions: [row({ label: 'calendar-overlap' })], time: { running: [], project: { harbor: 10 }, total: 20 } }
     const { container, unmount } = page()
@@ -1579,7 +1579,7 @@ describe('health and time in the window (tk_810245f2)', () => {
   })
 })
 
-describe('Antigravity error and survey banners (tk_653de388)', () => {
+describe('Antigravity error and survey banners', () => {
   it('shows stopped-on-error banner and survey banner with Close button that types 0 only on click', async () => {
     const at = Math.floor(new Date(2026, 11, 10, 14, 5, 0).getTime() / 1000)
     const tab = row({

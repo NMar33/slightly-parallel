@@ -10,8 +10,8 @@ import { LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/views'
 
 /**
- * The agent's projects on its card (tk_d1d25a4d step 3; the part of step 7
- * step 3 needs): its projects as chips, the home marked and never left; a
+ * The agent's projects on its card (membership controls on the agent
+ * card): its projects as chips, the home marked and never left; a
  * picker that joins one more; «leave» and «make home» on the others (the
  * new home asked first — the chat folder stays where it is); the task level as a
  * radio group. Each action is the operator's POST

@@ -45,7 +45,7 @@ const EXCLUDE_PREFIXES = [
   // The terminal window's health day (features/aqua/app/health): a running
   // count the page saves every few seconds by itself. Synced, the server's
   // first copy came back over the live one on every reload, and a new window
-  // started from another window's day (tk_a9306fb1).
+  // started from another window's day.
   'sp-term-health-day',
   'sp-term-health-pending:', // unacknowledged reports from this window
   // Collapsed messages per terminal (features/terminal/foldStore.ts): a view
@@ -85,8 +85,8 @@ let timer: ReturnType<typeof setTimeout> | null = null
 /**
  * Send what is queued now. A page that reloads right after a change (the
  * language switch) calls this first: the 400 ms wait would outlive the page,
- * the server would keep the old value, and the next load would bring it back
- * (tk_363ccee7). Leaving the page flushes too.
+ * the server would keep the old value, and the next load would bring it back.
+ * Leaving the page flushes too.
  */
 export function flushPrefs(): void { if (timer) clearTimeout(timer); flush() }
 

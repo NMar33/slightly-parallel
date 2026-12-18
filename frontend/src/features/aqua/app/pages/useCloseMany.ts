@@ -1,5 +1,5 @@
 /**
- * The state of closing or sleeping several terminals (tk_62ac0568), held by
+ * The state of closing or sleeping several terminals, held by
  * the window, not by the «Close unneeded» tab — as useResumeMany is for the
  * Agents tab: a run goes on while the tab is hidden or closed, the tab shows
  * its results when opened again, and a second run cannot start while one

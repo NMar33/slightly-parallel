@@ -20,7 +20,7 @@ const KIND = {
 type Prefix = keyof typeof KIND
 export type IdKind = (typeof KIND)[Prefix] | 'agent' | 'commit'
 
-// Eight hex digits, not part of a longer word: tk_a9306fb1, (tk_a9306fb1), tk_a9306fb1.
+// Eight hex digits, not part of a longer word (e.g. tk_e0001008).
 const ID = new RegExp(String.raw`(?<![\p{L}\p{N}_])(${Object.keys(KIND).join('|')})_[0-9a-f]{8}(?![\p{L}\p{N}_])`, 'gu')
 
 // A chat's agent id (utils/agentLabel.ts, matching backend/hookshared.py).

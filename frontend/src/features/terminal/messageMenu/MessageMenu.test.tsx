@@ -54,7 +54,7 @@ beforeEach(() => {
       return answer({ items: marked ? [{ kind: 'fork', target: 'cc-1#7/reply', agent_id: 'cc-1', turn: 7, side: 'reply', state: '', command: "cd /w && claude -r abc --fork-session 'Take up'" }] : [] })
     }
     if (path.startsWith('/api/pins') || path.startsWith('/api/carries')) return answer({ items: [] })
-    if (path.startsWith('/api/tasks/tk_a9306fb1')) return answer({ metadata: { id: 'tk_a9306fb1', title: 'Меню сообщений в терминале', status: 'doing', project: 'harbor' }, description: 'Правый щелчок по сообщению.' })
+    if (path.startsWith('/api/tasks/tk_e0001008')) return answer({ metadata: { id: 'tk_e0001008', title: 'Меню сообщений в терминале', status: 'doing', project: 'harbor' }, description: 'Правый щелчок по сообщению.' })
     if (path.startsWith('/api/notes/feed')) {
       return answer({ notes: [{ id: 'nt_0123abcd', project: 'harbor', kind: 'report', title: 'Как сопоставляется щелчок', task: '', entrypoint: '', chat: '', agent_id: 'cc-1', created: '2026-11-18T10:00:00', updated: '2026-11-18T10:00:00', versions: 1, archived_at: '', replaces: [], replaced_by: '', words: 4, body: '# Как сопоставляется щелчок\n\nПо тексту и по ходу.', images: [] }], marks: { ticks: {}, answers: {}, copied: {} }, entities: {}, projects: ['harbor'] })
     }
@@ -246,23 +246,23 @@ function fakeTerm(text: string): { term: Terminal; links: () => Promise<Array<{ 
 describe('ids in the terminal', () => {
   it('a task id opens its card and moves column through the board route', async () => {
     const r = rig()
-    const f = fakeTerm('Готово: tk_a9306fb1, заметка nt_0123abcd')
+    const f = fakeTerm('Готово: tk_e0001008, заметка nt_0123abcd')
     document.body.appendChild(f.term.element!)
     act(() => r.slot.hooks.terminal?.(f.term, 'live'))
     const links = await f.links()
-    expect(links.map((l) => [l.text, l.range.start.x, l.range.end.x])).toEqual([['tk_a9306fb1', 9, 19], ['nt_0123abcd', 30, 40]])
+    expect(links.map((l) => [l.text, l.range.start.x, l.range.end.x])).toEqual([['tk_e0001008', 9, 19], ['nt_0123abcd', 30, 40]])
     act(() => links[0]!.activate(new MouseEvent('mouseup', { clientX: 50, clientY: 5 })))
-    const card = await screen.findByRole('dialog', { name: 'Task tk_a9306fb1' })
+    const card = await screen.findByRole('dialog', { name: 'Task tk_e0001008' })
     await within(card).findByText('Меню сообщений в терминале')
     expect(within(card).getByText('Правый щелчок по сообщению.')).toBeTruthy()
     expect(within(card).getByRole('menuitemradio', { name: 'doing' })).toHaveAttribute('aria-checked', 'true')
     fireEvent.click(within(card).getByRole('menuitemradio', { name: 'done' }))
-    await waitFor(() => expect(posts).toContainEqual(['/api/tasks/tk_a9306fb1/update', { status: 'done', actor: 'operator' }]))
-    await waitFor(() => expect(r.said).toContain('tk_a9306fb1 → done'))
+    await waitFor(() => expect(posts).toContainEqual(['/api/tasks/tk_e0001008/update', { status: 'done', actor: 'operator' }]))
+    await waitFor(() => expect(r.said).toContain('tk_e0001008 → done'))
     const columns = within(card).getByRole('combobox', { name: 'Move to column' })
     await waitFor(() => expect(columns).toBeEnabled())
     fireEvent.change(columns, { target: { value: 'review' } })
-    await waitFor(() => expect(posts).toContainEqual(['/api/tasks/tk_a9306fb1/update', { status: 'review', actor: 'operator' }]))
+    await waitFor(() => expect(posts).toContainEqual(['/api/tasks/tk_e0001008/update', { status: 'review', actor: 'operator' }]))
   })
 
   it('a note id opens the note in place; Escape closes it', async () => {
@@ -279,7 +279,7 @@ describe('ids in the terminal', () => {
   })
 })
 
-/* ------------------------------------------------------------ commands (tk_29b870f1) */
+/* ------------------------------------------------------------ commands */
 
 /** A reply that tells the operator what to run, and the screen as Claude Code draws it. */
 const CMD_MD = [
@@ -455,7 +455,7 @@ describe('the copy icon', () => {
   })
 })
 
-describe('collapsing a message (tk_a2bb64a1)', () => {
+describe('collapsing a message', () => {
   it('Collapse on a reply hands the screen its id and says where it shows; Expand and Expand all on a collapsed one', async () => {
     const calls: Array<[string[], boolean]> = []
     const kept = new Set<string>()

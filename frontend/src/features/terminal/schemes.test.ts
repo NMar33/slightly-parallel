@@ -23,7 +23,7 @@ describe('the colour schemes', () => {
     expect(/key="terminal\.scheme_scope",[\s\S]*?default="(\w+)"/.exec(settingsPy)?.[1]).toBe(DEFAULT_SCOPE)
   })
 
-  it('give the server each scheme\'s text and ground, the colours tmux tells programs (tk_11bd239e)', () => {
+  it('give the server each scheme\'s text and ground, the colours tmux tells programs', () => {
     const block = /SCHEME_COLOURS[^=]*=\s*\{([\s\S]*?)\n\}/.exec(termlibPy)
     expect(block, 'SCHEME_COLOURS in termlib.py').not.toBeNull()
     const server = Object.fromEntries([...block![1]!.matchAll(/"([\w-]+)":\s*\("(#[0-9A-F]{6})",\s*"(#[0-9A-F]{6})"\)/gi)].map((m) => [m[1], [m[2]!.toUpperCase(), m[3]!.toUpperCase()]]))

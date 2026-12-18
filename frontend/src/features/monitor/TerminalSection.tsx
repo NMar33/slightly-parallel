@@ -11,7 +11,7 @@ import { t } from '../../i18n/scope/pages'
 const TERMINAL_LOG_REFETCH_MS = 30_000
 
 /**
- * The terminal's part of the Monitor page (tk_f89e84c4): the terminal log
+ * The terminal's part of the Monitor page: the terminal log
  * of today (backend/termlog.py). The day in one line, the hours, what the
  * rules found, the server's tmux calls, and two buttons: a report for a bug,
  * and the full log for an hour.

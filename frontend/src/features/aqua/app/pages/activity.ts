@@ -1,5 +1,5 @@
 /**
- * The activity index of the «Agents» page (tk_9eaeace2), v1: «which chat
+ * The activity index of the «Agents» page, v1: «which chat
  * will I most likely need today». Pure; tested in pages.test.tsx..
  *
  * Its input is the moments of the operator's turns in each chat over the

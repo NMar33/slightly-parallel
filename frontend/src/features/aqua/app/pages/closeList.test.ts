@@ -26,7 +26,7 @@ function src(over: Partial<AquaSession> = {}, input: Input = 'empty', seen?: Par
   }
 }
 
-describe('ranking the window\'s terminals, the most unneeded first (tk_62ac0568)', () => {
+describe('ranking the window\'s terminals, the most unneeded first', () => {
   it('reads the input line at the cursor: empty only when nothing follows the first prompt sign and its space', () => {
     const at = (line: string, x = line.length) => inputOf({ readable: true, line, x })
     expect(at('nick@box:~/h$ ')).toBe('empty')
@@ -122,7 +122,7 @@ describe('ranking the window\'s terminals, the most unneeded first (tk_62ac0568)
   })
 })
 
-describe('closing the chosen terminals: re-checked one by one, the result read back (tk_62ac0568)', () => {
+describe('closing the chosen terminals: re-checked one by one, the result read back', () => {
   /** A fake window: rows by id, what a close or sleep does to them, a clock moved by wait. */
   function world(now: Record<string, CloseSource | null>, opts: { refuse?: string[]; ignore?: string[] } = {}) {
     let clock = 0

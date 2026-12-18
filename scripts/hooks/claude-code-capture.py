@@ -606,7 +606,11 @@ def write_breadcrumb(data_root: str, project: str, session_id: str, cwd: str,
             safe = re.sub(r"[^A-Za-z0-9_.-]", "_", session_id)[:80] or "session"
             own = mine / f"{safe}.json"
             own_tmp = own.with_suffix(f".json.{os.getpid()}.tmp")
-            own_tmp.write_text(json.dumps({**crumb, "pids": ancestors()}), encoding="utf-8")
+            ancs = ancestors()
+            payload = {**crumb, "pids": ancs}
+            if tool == "codex" and shared.codex_daemon_above(ancs):
+                payload["shared_daemon"] = True
+            own_tmp.write_text(json.dumps(payload), encoding="utf-8")
             shared.replace_file(own_tmp, own)
             for old in mine.glob("*.json"):
                 if _time.time() - old.stat().st_mtime > 7 * 86400:

@@ -1,5 +1,5 @@
 /**
- * The terminal log's rules (tk_f89e84c4): signals in, findings out. Each
+ * The terminal log's rules: signals in, findings out. Each
  * rule is a bug found by hand on 18 Nov, so the log shows it next time
  * without anyone noticing it first:
  *
@@ -15,7 +15,7 @@
  *   as typing time). A paste by a middle click is typing, not this;
  * - `slow-frames`  — a minute whose frame p95 was over budget;
  * - `keys-lost`    — a key pressed in the window while it had focus, and no
- *   input reached the socket within 300 ms (tk_184f61e4: after switching
+ * input reached the socket within 300 ms (after switching
  *   windows and back, the first keys typed did not appear). Recorded with the
  *   time since the window got the focus back, what had the focus, the views
  *   open, the key's kind (never the character) and the terminal's mode.

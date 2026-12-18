@@ -1,5 +1,5 @@
 /**
- * The «Agents» tab (tk_9eaeace2): every chat Slightly Parallel recorded for
+ * The «Agents» tab: every chat Slightly Parallel recorded for
  * the project, as a page in the terminal window. The "+" menu's «Resume…»
  * opens it.
  *

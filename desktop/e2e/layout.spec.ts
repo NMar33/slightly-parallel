@@ -200,7 +200,7 @@ test.describe('title row widths', () => {
     if (width < 640) expect(at.small, 'the squares\' small lines are gone').toBe(false)
   }
 
-  // Measured in this window (tk_d5e1af54): at 440 the right group ran 18 px past the controls, at 640 and 800 the name was cut.
+  // Measured in this window: at 440 the right group ran 18 px past the controls, at 640 and 800 the name was cut.
   for (const width of [420, 440, 480, 520, 560, 600, 640, 700, 800, 1000, 1200]) {
     test(`at ${width} px the two ends of the title row leave the window name alone`, async ({ win }) => {
       await checkTitleRowAt(win.app, win.page, width)

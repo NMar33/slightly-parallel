@@ -1,6 +1,6 @@
 /**
- * The message menu of the terminal window (tk_a9306fb1, tk_91fe214d,
- * tk_a69a8c7a, tk_5df68bcf): variant b «list» of the mockup
+ * The message menu of the terminal window:
+ * variant b «list» of the mockup
  * (`/aqua?v=k&msgmenu=b`), on the real terminal.
  *
  * - A right click on a message — the operator's or the agent's reply —
@@ -13,7 +13,7 @@
  *   the id); nt_… opens the note right here, read and acted on in place
  *   (Esc closes); a decision, a Publish card, a core, a skill, an entry
  *   point, a chat's agent id and a commit hash open their card
- *   (IdCards.tsx, tk_b3edbd84). A hash is underlined only once the server
+ * (IdCards.tsx). A hash is underlined only once the server
  *   says it is a commit of the terminal's project (records.CommitCheck).
  * - What an action did stays on the message as a small mark at the right
  *   end of its first row; a line at the bottom of the window says what
@@ -587,7 +587,7 @@ interface Shown { line: number; target: string; m: MessageMarks }
  * (the smooth scrolling moves that element). Which messages are on the
  * screen is read again twice a second; where each mark stands follows
  * xterm's rows at once (rowAnchor.ts: by its line in the buffer, not by the
- * row it had at the last read, tk_49c10a34).
+ * row it had at the last read).
  */
 function BlockMarks({ terms, agentId, record }: { terms: React.RefObject<Set<Terminal>>; agentId: string; record: ReturnType<typeof useChatRecord>['record'] }) {
   const actions = useMessageActions(agentId, '')

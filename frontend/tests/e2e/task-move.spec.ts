@@ -10,7 +10,7 @@ const test = base.extend({
 
 /**
  * A task moved between projects keeps its id, and the card's history says
- * «moved from A to B» (tk_d1d25a4d step 3, note nt_258a7ed7 §8). The task is
+ * «moved from A to B». The task is
  * the test's own and goes back where it came from, so no other flow sees it
  * on the second board.
  */

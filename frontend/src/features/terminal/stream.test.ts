@@ -1,4 +1,4 @@
-// tk_d48702cb: duplicated rows in a tmux terminal. The bytes reach
+// duplicated rows in a tmux terminal. The bytes reach
 // xterm.write unchanged (backend/tests/test_terminal_stream.py); xterm.js
 // 5.3 itself turns a correct stream into a wrong screen in two ways.
 import { afterEach, expect, it, vi } from 'vitest'

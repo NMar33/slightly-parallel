@@ -42,11 +42,11 @@ describe('dates', () => {
 
 describe('titles and tasks', () => {
   it('drops the list number and the task id a message opens with', () => {
-    expect(cleanTitle('3. tk_28b1b490.2 · Make the sidebar narrower')).toBe('Make the sidebar narrower')
+    expect(cleanTitle('3. tk_e0001001.2 · Make the sidebar narrower')).toBe('Make the sidebar narrower')
     expect(cleanTitle('')).toBe('')
   })
   it('finds task ids with or without a round', () => {
-    expect(taskIds('see tk_28b1b490.2 and tk_abc123, tk_abc123 again')).toEqual(['tk_28b1b490', 'tk_abc123'])
+    expect(taskIds('see tk_e0001001.2 and tk_abc123, tk_abc123 again')).toEqual(['tk_e0001001', 'tk_abc123'])
   })
   it('copies the interpretation, then the words it came from', () => {
     const v: Vision = {

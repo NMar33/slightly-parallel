@@ -1,5 +1,5 @@
 /**
- * The «New chat» tab (tk_9eaeace2): a page in the terminal window with a
+ * The «New chat» tab: a page in the terminal window with a
  * choice of what to start. The "+" menu's «New chat…» opens it.
  *
  * The choices are a list (`startOptions`), so more ways to start join it as

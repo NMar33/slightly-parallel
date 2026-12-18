@@ -1,5 +1,5 @@
 /**
- * The terminal's colour scheme as the page reads it (tk_83077846): the
+ * The terminal's colour scheme as the page reads it: the
  * settings `terminal.scheme` and `terminal.scheme_scope`, read from
  * /api/settings like any setting.
  *

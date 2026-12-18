@@ -136,7 +136,7 @@ const SESSION_ROW = 'flex items-center gap-8 h-32 px-6 rounded-input hover:bg-ho
 /**
  * The day's chats: the project's own — the ones the day's «N chats» counts —
  * then, under a line of their own, the chats of agents that joined it from
- * another project (tk_d1d25a4d), each marked «from <home>» and counted in
+ * another project, each marked «from <home>» and counted in
  * none of the day's numbers.
  */
 export function SessionsOfDay({ sessions, date, onSession, opens }: {

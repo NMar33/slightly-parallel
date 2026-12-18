@@ -1894,40 +1894,6 @@ def sync_directory(path: Path) -> None:
         os.close(fd)
 
 
-def pending_spool_files(folder: Path) -> list[Path]:
-    """List pending capture spool ``*.json`` files in FIFO order via ``os.scandir``.
-
-    A missing ``pending-capture/`` folder returns ``[]``. Any other ``OSError``
-    (such as ``PermissionError``) propagates so callers never mistake an
-    unreadable spool directory for an empty one (unlike ``Path.glob``).
-    """
-    spool = folder / PENDING_CAPTURE_DIR
-    names: list[str] = []
-    try:
-        with os.scandir(spool) as entries:
-            for entry in entries:
-                if not entry.name.endswith(".json"):
-                    continue
-                try:
-                    if entry.is_file():
-                        names.append(entry.name)
-                except FileNotFoundError:
-                    continue
-    except FileNotFoundError:
-        return []
-    names.sort()
-    return [spool / name for name in names]
-
-
-def has_pending_spool(folder: Path) -> bool | None:
-    """True when ``pending-capture/`` holds spooled files, False when absent or
-    empty, and None when the spool directory cannot be read (fail closed)."""
-    try:
-        return bool(pending_spool_files(folder))
-    except OSError:
-        return None
-
-
 def _append_bytes(p: Path, text: str, *, lock_held: bool = True) -> None:
     """The append itself. Record index lineage only while holding the lock."""
     data = text.encode("utf-8")

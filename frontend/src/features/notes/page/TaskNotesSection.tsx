@@ -1,5 +1,5 @@
 /**
- * A task's notes in its window (tk_3e544086): the notes written for the task
+ * A task's notes in its window: the notes written for the task
  * and the ones that name it, in the compact form the design round drew
  * (render/TaskNotes) — what waits on an answer first, the open steps and
  * choices working in place, each note readable here or on the Notes page.

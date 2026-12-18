@@ -149,7 +149,7 @@ describe('a long history', () => {
   })
 })
 
-describe('a member’s sessions (tk_d1d25a4d)', () => {
+describe('a member’s sessions', () => {
   // cc-m started in another project and joined this one: the server lists
   // its sessions marked `from`, and counts none of them in stats.turns.
   const member = { id: 's2', agent_id: 'cc-m', start: at(5), end: at(5, 3), turns_n: 50, l1: '', from: 'beta' }

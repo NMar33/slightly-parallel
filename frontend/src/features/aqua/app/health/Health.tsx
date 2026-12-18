@@ -1,6 +1,6 @@
 /**
- * Health and time in the terminal window, variant a «quiet» (tk_810245f2,
- * tk_caf2b06a), as chosen in the mockup (design/round3/lab3/Health.tsx):
+ * Health and time in the terminal window, variant a «quiet»,
+ * as chosen in the mockup (design/round3/lab3/Health.tsx):
  *
  * - the title row and the window edge tint slightly yellow, then red, by
  *   continuous work time; the counter is the modes square's value in Auto
@@ -174,7 +174,7 @@ export function HealthLayer({ top }: { top: number }) {
 /**
  * The small window a notice over the terminal takes: a bar with its icon
  * and title, then the body. Not modal and never takes the focus: the
- * break is a `dialog` (as it always was); a timer's call (tk_79327ab4) is
+ * break is a `dialog` (as it always was); a timer's call is
  * an `alert`, read out when it appears. The caller places it.
  */
 export function Notice({ role = 'dialog', label, icon, title, aside, className = '', children, ...data }: {

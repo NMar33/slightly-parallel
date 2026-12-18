@@ -20,7 +20,7 @@ describe('cut', () => {
 })
 
 describe('summary', () => {
-  it('tracks missing Git counts separately from zero (tk_075170f1)', () => {
+  it('tracks missing Git counts separately from zero', () => {
     const base = {
       id: 'tk_1', title: 't', project: 'p', status: 'done', done: true, sprint_id: '',
       created: '', first: '', done_at: '2026-09-05T10:00:00', lead_hours: 2, work_hours: 1,

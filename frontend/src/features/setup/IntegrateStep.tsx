@@ -189,7 +189,7 @@ function useRemovals() {
     },
     onError: (e: Error) => toast.error(e.message),
   })
-  // The one-chat move (tk_d1d25a4d): the way out of a delete that a member's
+  // The one-chat move: the way out of a delete that a member's
   // chat holds back. The server refuses a running agent in one line.
   const moveMut = useMutation({
     mutationFn: (m: { agent: string; to: string }) =>

@@ -27,7 +27,7 @@ describe('monitor words', () => {
     expect(health({ ...base, open })).toEqual({ word: 'No connection', tone: 'critical' })
   })
 
-  it('translates server monitor signals in Russian (tk_dd2efe9f)', async () => {
+  it('translates server monitor signals in Russian', async () => {
     await loadDictionaries()
     setLangForTests('ru')
     const base = { enabled: true, open: [] } as unknown as MonitorNow

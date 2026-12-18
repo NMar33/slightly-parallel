@@ -1,5 +1,5 @@
 /**
- * Round 3 lab 2 (tk_83077846): terminal colour schemes for the J mockup.
+ * Round 3 lab 2: terminal colour schemes for the J mockup.
  *
  * The published schemes carry their own colours, copied from each scheme's
  * own repository (the file is named on each one): background, foreground,

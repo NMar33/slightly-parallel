@@ -1,5 +1,5 @@
 /**
- * The copy icon of a command in the terminal (tk_29b870f1): while the
+ * The copy icon of a command in the terminal: while the
  * pointer is over a command's rows, a small icon at the right end of its
  * first row; a click copies the command and says «Скопировано». Which rows
  * are a command comes from commands.ts (the reply's markdown, found on the

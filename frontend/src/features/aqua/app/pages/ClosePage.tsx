@@ -1,5 +1,5 @@
 /**
- * The «Close unneeded» tab (tk_62ac0568): the window's terminals, the most
+ * The «Close unneeded» tab: the window's terminals, the most
  * unneeded first (closeList.ts has the order), to close or put to sleep
  * several at once. The "+" menu's «Close unneeded…» opens it.
  *

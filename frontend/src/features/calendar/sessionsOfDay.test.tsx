@@ -6,7 +6,7 @@ import { SessionsOfDay } from './parts'
 import type { CalSession } from './model'
 
 /**
- * A member's sessions (an agent that joined this project, tk_d1d25a4d) come
+ * A member's sessions (an agent that joined this project) come
  * from the server marked `from: <home>` and count in none of the day's sums.
  * The day lists the project's own chats — the ones its «N chats» counts —
  * and the members' under a line of their own, each marked «from <home>».

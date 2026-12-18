@@ -148,7 +148,7 @@ export const TurnMsg = memo(function TurnMsg({ who, text, full, long, open, msgK
   )
 })
 
-/** A task reference in prose — tk_28b1b490 or tk_28b1b490.2 — with the turn. */
+/** A task reference in prose: tk_e0001001 or tk_e0001001.2 — with the turn. */
 const TASK_REF = /\b(tk_[a-z0-9][a-z0-9_-]{2,40})(\.\d{1,3})?\b/g
 
 /**

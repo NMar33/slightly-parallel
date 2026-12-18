@@ -8,8 +8,8 @@ const turns = [
 
 describe('turnRef', () => {
   it('keeps the bare id for turn 1 so old copies are unchanged', () => {
-    expect(turnRef('tk_28b1b490', 1)).toBe('tk_28b1b490')
-    expect(turnRef('tk_28b1b490', 2)).toBe('tk_28b1b490.2')
+    expect(turnRef('tk_e0001001', 1)).toBe('tk_e0001001')
+    expect(turnRef('tk_e0001001', 2)).toBe('tk_e0001001.2')
   })
 })
 

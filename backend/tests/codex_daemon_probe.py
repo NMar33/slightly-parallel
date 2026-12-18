@@ -441,3 +441,66 @@ def test_the_server_links_a_codex_tab_by_itself_and_types_a_message_into_it(tabs
     # It came as a turn to the chat of THIS tab and to no other chat.
     after = {path.parent.name: _meta(path).get("pending_user_text") for path in chats.glob("*/meta.json")}
     assert {name for name in after if after[name] != before.get(name)} == {agent}, (before, after)
+
+
+@pytest.mark.parametrize("tabs", [("answering", TABS[0], TABS[1])], indirect=True)
+def test_an_unmarked_chat_under_the_shared_process_never_claims_or_types_into_the_first_tab(tabs, monkeypatch):
+    """Negative guarantee under a real shared Codex app-server: when a prompt
+    runs in the second tab without its mark being accepted, the hook's
+    breadcrumb carries ``shared_daemon: true`` and the first tab's ancestry,
+    yet no consumer — terminal list, tab strip, occupancy check, or fallback
+    terminal typing (even with a stale ``terminal`` / ``codex_tab`` pointing at
+    the first tab) — ever attaches the chat to or types into the first tab."""
+    client, root, work, home = tabs
+    if _shared_process(home) is None:
+        need("a Codex with the shared process (0.170 or later)")
+    from backend import codexdelivery, msgdeliver, msgledger, pingstate, pingstatus, tablink
+
+    chats = root / "projects/alpha/chats"
+    _turn(root, TABS[1], "unmarked shared probe")
+    meta_path = _wait(
+        lambda: next(
+            (p for p in (chats.glob("*/meta.json") if chats.is_dir() else []) if _meta(p).get("prompt_hook")),
+            None,
+        ),
+        60,
+    )
+    assert meta_path, _screen(root, TABS[1])
+    assert _wait(lambda: "pending_turn" not in _meta(meta_path), 60), _screen(root, TABS[1])[-600:]
+    meta = _meta(meta_path)
+    agent = str(meta["agent_id"])
+    assert meta.get("terminal_by") != "mark"
+
+    crumbs = tablink.process_breadcrumbs(root)
+    own = [c for c in crumbs if c.get("agent_id") == agent]
+    assert own and all(c.get("shared_daemon") is True for c in own), own
+
+    panes = termlib.tmux_panes(root)
+    first_pid = int(panes[TABS[0]]["pid"])
+    assert tablink.occupant_why(root, agent, first_pid) == tablink.WHY_SHARED_DAEMON
+
+    # Even if stale metadata points at the first tab, every consumer rejects it.
+    stale = meta | {"terminal": TABS[0], "codex_tab": TABS[0]}
+    meta_path.write_text(json.dumps(stale), encoding="utf-8")
+    pingstate.enroll(root, agent, enabled=True)
+
+    sessions = {
+        row["id"]: row["agent_id"]
+        for row in client.get("/api/terminal/sessions", params={"fresh": "1"}).json()["sessions"]
+    }
+    assert sessions[TABS[0]] == "" and sessions[TABS[1]] == "", sessions
+    strip = client.get("/api/terminal/tabs").json()["tabs"]
+    assert strip[TABS[0]]["agent_id"] == "" and strip[TABS[1]]["agent_id"] == "", strip
+    assert msgdeliver._codex_terminal(root, agent) == ""
+    assert msgdeliver._draft_connection(root, TABS[0], agent, panes[TABS[0]]) is None
+    assert pingstatus.statuses(root)[agent]["state"] == "waiting_input"
+
+    monkeypatch.setattr(codexdelivery, "_control_socket", lambda: home / "no-such-socket.sock")
+    before_first = _screen(root, TABS[0])
+    row = msgledger.add(
+        root, project="alpha", from_agent="cc-0a0a0a0a", to_agent=agent, text="never type into tab one",
+    )
+    assert msgdeliver.try_terminal(root, row["id"]) == (False, msgdeliver.WHY_NO_TERMINAL), _proofs(root, agent)
+    assert msgdeliver.try_delivery(root, row["id"]) == (False, codexdelivery.SOCKET_UNAVAILABLE), _proofs(root, agent)
+    assert msgledger.find(root, row["id"])["delivered_via"] == ""
+    assert row["id"] not in _screen(root, TABS[0]) and _screen(root, TABS[0]) == before_first

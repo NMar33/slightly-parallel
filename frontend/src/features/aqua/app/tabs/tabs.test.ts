@@ -88,7 +88,7 @@ describe('the "+" list', () => {
     expect(agentOf(undefined, 'bash', '', 'claude')).toBe('claude')
   })
 
-  it('a plain terminal first, then one «New chat…» row and one «Resume…» row that open tabs; open tasks only, the worktree as «soon», branching only when it can (tk_e7649e7c, tk_9eaeace2)', () => {
+  it('a plain terminal first, then one «New chat…» row and one «Resume…» row that open tabs; open tasks only, the worktree as «soon», branching only when it can', () => {
     const items = plusItems({ ...base, tasks: [{ id: 'tk_1', title: 'a', status: 'todo' }, { id: 'tk_2', title: 'b', status: 'done' }] })
     expect(items.map((x) => x.id)).toEqual(['shell', 'agent', 'server', 'branch', 'resume', 'task', 'worktree', 'tidy'])
     expect(items[0]!.hint).toContain('/h')
@@ -110,7 +110,7 @@ describe('the "+" list', () => {
     expect(act.agents).toHaveBeenCalled()
     items[5]!.sub![0]!.run()
     expect(act.task).toHaveBeenCalledWith('tk_1')
-    // «Close unneeded…» last: a tab, not a sub-list (tk_62ac0568).
+    // «Close unneeded…» last: a tab, not a sub-list.
     expect(items[7]!.label).toBe('Close unneeded…')
     expect(items[7]!.sub).toBeUndefined()
     items[7]!.run!()

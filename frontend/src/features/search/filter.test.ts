@@ -168,7 +168,7 @@ describe('marking the word', () => {
 })
 
 describe('a chat in several projects', () => {
-  // cc-a started in slightly-parallel and joined atlas (tk_d1d25a4d).
+  // cc-a started in slightly-parallel and joined atlas.
   const member = [
     turn('cc-a#1.user', { role: 'user', projects: 'slightly-parallel,atlas' }),
     turn('cc-b#2.agent', { agent_id: 'cc-b' }),
