@@ -14,14 +14,28 @@ import { t } from '../i18n/scope/shell'
 
 export const COPIED_MS = 1200
 
-export async function writeClipboard(text: string): Promise<boolean> {
-  try {
-    if (!navigator.clipboard) return false
-    await navigator.clipboard.writeText(text)
-    return true
-  } catch {
-    return false
+// Serialize every clipboard write in FIFO order so a slower earlier write can
+// never overwrite a newer write after the UI already confirmed the newer one.
+let clipboardInFlight: Promise<void> | null = null
+
+export function writeClipboard(text: string): Promise<boolean> {
+  const perform = async (): Promise<boolean> => {
+    try {
+      if (!navigator.clipboard) return false
+      await navigator.clipboard.writeText(text)
+      return true
+    } catch {
+      return false
+    }
   }
+  const prev = clipboardInFlight
+  const next = prev ? prev.then(perform, perform) : perform()
+  const tail = next.then(
+    () => { if (clipboardInFlight === tail) clipboardInFlight = null },
+    () => { if (clipboardInFlight === tail) clipboardInFlight = null },
+  )
+  clipboardInFlight = tail
+  return next
 }
 
 /**

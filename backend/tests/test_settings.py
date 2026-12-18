@@ -373,3 +373,147 @@ def test_new_terminal_defaults_reach_only_those_who_never_chose(env) -> None:
     assert client.post("/api/settings", json={"values": {"terminal.agent": "codex"}}).status_code == 200
     stored = json.loads(file.read_text(encoding="utf-8"))["terminal"]
     assert stored == {"font_size": 13, "max_sessions": 36, "scheme": "sp-now", "scheme_scope": "terminal", "agent": "codex"}
+
+
+def test_settings_save_refuses_damaged_or_unreadable_file_without_losing_projects_and_chats(env, tmp_path: Path) -> None:
+    """app_settings.save and POST /api/settings share hookshared.edit_settings_doc's strict rule:
+    broken JSON, non-object docs/sections, symlinks, directories, or permission errors refuse
+    with a clear reason and file path, never creating .unreadable-* or dropping projects/chats;
+    once repaired, saving succeeds and preserves projects/chats."""
+    import os
+    from backend import app_settings, example
+
+    client, data_root = env
+    path = data_root / "settings.json"
+
+    # 1. Corrupt JSON carrying projects and chats: refuse with path + reason, preserve bytes, no .unreadable-*.
+    broken = '{"projects": {"alpha": {"memory": false}}, "chats": {"cc-synth-01": {"memory": true}}'
+    path.write_text(broken, encoding="utf-8")
+    r_bad = client.post("/api/settings", json={"values": {"ui.poll_seconds": 10}})
+    assert r_bad.status_code == 422
+    detail_bad = r_bad.json()["detail"]
+    assert str(path) in detail_bad
+    assert "not valid JSON" in detail_bad
+    assert path.read_text(encoding="utf-8") == broken
+    assert list(data_root.glob("settings.json.unreadable-*")) == []
+    assert list(data_root.glob("settings.json.corrupt-*")) == []
+
+    # After manual repair, saving works and preserves projects + chats.
+    path.write_text(broken + "}\n", encoding="utf-8")
+    r_ok = client.post("/api/settings", json={"values": {"ui.poll_seconds": 10}})
+    assert r_ok.status_code == 200
+    repaired_doc = json.loads(path.read_text(encoding="utf-8"))
+    assert repaired_doc["ui"]["poll_seconds"] == 10
+    assert repaired_doc["projects"] == {"alpha": {"memory": False}}
+    assert repaired_doc["chats"] == {"cc-synth-01": {"memory": True}}
+
+    # 2. Empty file, non-object JSON, and non-object target section refuse without touching disk.
+    for raw_body, expected_phrase in (
+        ("", "not valid JSON"),
+        ("[]\n", "not a JSON object"),
+        ("null\n", "not a JSON object"),
+        (json.dumps({"ui": "broken", "projects": {"alpha": {"memory": False}}}), "ui section is not a JSON object"),
+    ):
+        path.write_text(raw_body, encoding="utf-8")
+        r = client.post("/api/settings", json={"values": {"ui.poll_seconds": 12}})
+        assert r.status_code == 422, (raw_body, r.text)
+        assert str(path) in r.json()["detail"]
+        assert expected_phrase in r.json()["detail"]
+        assert path.read_text(encoding="utf-8") == raw_body
+        assert list(data_root.glob("settings.json.unreadable-*")) == []
+
+    # 3. Symlink (POSIX) refuses with 409 and never follows or replaces the link.
+    path.unlink()
+    if os.name != "nt":
+        target = tmp_path / "external-settings.json"
+        target.write_text(json.dumps({"projects": {"alpha": {"memory": False}}}), encoding="utf-8")
+        path.symlink_to(target)
+        r_link = client.post("/api/settings", json={"values": {"ui.poll_seconds": 12}})
+        assert r_link.status_code == 409
+        assert str(path) in r_link.json()["detail"]
+        assert "symbolic link" in r_link.json()["detail"]
+        assert path.is_symlink()
+        assert json.loads(target.read_text(encoding="utf-8")) == {"projects": {"alpha": {"memory": False}}}
+        path.unlink()
+
+    # 4. Directory at settings.json refuses with 409 and leaves directory intact.
+    path.mkdir()
+    r_dir = client.post("/api/settings", json={"values": {"ui.poll_seconds": 12}})
+    assert r_dir.status_code == 409
+    assert str(path) in r_dir.json()["detail"]
+    assert "directory" in r_dir.json()["detail"]
+    assert path.is_dir()
+    path.rmdir()
+
+    # 5. Unreadable settings.json (chmod 000 on POSIX non-root) refuses with 409 + path + permission denied.
+    if os.name != "nt" and os.geteuid() != 0:
+        guarded = json.dumps({"projects": {"alpha": {"memory": False}}, "chats": {"cc-synth-01": {"memory": True}}}) + "\n"
+        path.write_text(guarded, encoding="utf-8")
+        path.chmod(0o000)
+        try:
+            r_perm = client.post("/api/settings", json={"values": {"ui.poll_seconds": 15}})
+            assert r_perm.status_code == 409
+            assert str(path) in r_perm.json()["detail"]
+            assert "permission denied" in r_perm.json()["detail"]
+        finally:
+            path.chmod(0o644)
+        assert path.read_text(encoding="utf-8") == guarded
+        assert client.post("/api/settings", json={"values": {"ui.poll_seconds": 15}}).status_code == 200
+        assert json.loads(path.read_text(encoding="utf-8"))["projects"] == {"alpha": {"memory": False}}
+
+    # 6. example.on_start on an empty data root with broken settings.json skips safely without touching the file.
+    path.write_text(broken, encoding="utf-8")
+    old_env = os.environ.get("SP_EXAMPLE")
+    os.environ["SP_EXAMPLE"] = "1"
+    try:
+        example.on_start(client.app)
+    finally:
+        if old_env is None:
+            os.environ.pop("SP_EXAMPLE", None)
+        else:
+            os.environ["SP_EXAMPLE"] = old_env
+    assert path.read_text(encoding="utf-8") == broken
+    assert not example.present(data_root)
+    with pytest.raises(ValueError, match=r"not valid JSON"):
+        app_settings.save(data_root, {"ui.poll_seconds": 20})
+
+    # 7. example.replay on broken settings.json returns an error string and leaves settings.json untouched.
+    replay_err = example.replay(client.app)
+    assert str(path) in replay_err
+    assert "not valid JSON" in replay_err
+    assert path.read_text(encoding="utf-8") == broken
+
+    # 8. POST /api/terminal/log/mode maps strict settings refusals to 422 (bad JSON) / 409 (symlink)
+    #    with path + reason, and termlog.accept() survives expired Full when settings.json is a symlink.
+    r_tl_bad = client.post("/api/terminal/log/mode", json={"mode": "full", "hours": 1})
+    assert r_tl_bad.status_code == 422
+    assert str(path) in r_tl_bad.json()["detail"]
+    assert "not valid JSON" in r_tl_bad.json()["detail"]
+    assert path.read_text(encoding="utf-8") == broken
+
+    if os.name != "nt":
+        import time as _time
+        from backend import termlog
+
+        ext = tmp_path / "symlink-full-settings.json"
+        ext.write_text(json.dumps({"terminal": {"log": "full"}}), encoding="utf-8")
+        path.unlink()
+        path.symlink_to(ext)
+        r_tl_link = client.post("/api/terminal/log/mode", json={"mode": "light"})
+        assert r_tl_link.status_code == 409
+        assert str(path) in r_tl_link.json()["detail"]
+        assert "symbolic link" in r_tl_link.json()["detail"]
+        assert path.is_symlink()
+
+        now = _time.time()
+        termlog.log_dir(data_root).mkdir(parents=True, exist_ok=True)
+        (termlog.log_dir(data_root) / "state.json").write_text(
+            json.dumps({"full_until": now - 60.0}), encoding="utf-8"
+        )
+        res_acc = termlog.accept(data_root, {"page": "w1", "rows": [{"t": int(now // 60 * 60)}], "events": [[1, "key", "t-1", 1, None]]}, now)
+        assert res_acc["mode"] == "light"
+        assert res_acc["kept"] == 1
+        assert path.is_symlink()
+        # full_until stays expired (was not cleared to trigger a fresh 2-hour Full window).
+        assert termlog.mode(data_root, now + 5.0)["mode"] == "light"
+        path.unlink()

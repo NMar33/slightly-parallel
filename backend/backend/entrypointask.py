@@ -56,7 +56,7 @@ from __future__ import annotations
 import json
 import re
 import threading
-from typing import Any
+from typing import Any, Sequence
 
 from . import entrypointlib as E
 from . import keeplib
@@ -492,7 +492,9 @@ def _agrees(body: str, words: list[str]) -> bool:
         {"think", "so"} <= set(words))
 
 
-def read_choice(text: str, offered: int) -> dict[str, Any]:
+def read_choice(
+    text: str, offered: int, *, quote_spans: Sequence[tuple[int, int]] = ()
+) -> dict[str, Any]:
     """What the operator's message says about a list of ``offered`` lines:
     ``{kind, number, rest}``. kind: ``command`` (a command in it),
     ``question``, ``number`` (one number of the list; ``rest`` the name
@@ -500,7 +502,7 @@ def read_choice(text: str, offered: int) -> dict[str, Any]:
     with more words), ``yes`` (agreement, in either language; ``rest`` a
     name written with it), ``no`` (a no alone), ``text`` (no number and no
     agreement: ``rest`` may be a name)."""
-    if _COMMAND_RE.search(command_text(text or "")):
+    if _COMMAND_RE.search(command_text(text or "", quote_spans=quote_spans)):
         return {"kind": "command", "number": 0, "rest": ""}
     body = plain_text(text or "").strip()
     if "?" in body:
@@ -585,7 +587,7 @@ def answer(store: ViewStore, agent: str, number: int, name: Any = None, cmd_id: 
         if nxt is None:
             raise AskRefused("the operator has not answered yet: wait for their reply, then call "
                              "entrypoint_answer; do not ask again")
-        said = read_choice(_said(nxt), len(lines))
+        said = read_choice(_said(nxt), len(lines), quote_spans=nxt.quote_spans)
         kind = said["kind"]
         if kind == "command":
             _close(store, row, nxt.number, kind, "dropped")

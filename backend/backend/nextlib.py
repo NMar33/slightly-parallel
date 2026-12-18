@@ -43,7 +43,7 @@ import hashlib
 import json
 import re
 import threading
-from typing import Any
+from typing import Any, Sequence
 
 from .csvio import append_row, read_rows, rewrite_rows
 from .date_utils import now_iso
@@ -206,12 +206,14 @@ these them those the tasks task задачи задачу эти номер но
 _ALL = frozenset("yes all both да все всё оба обе ok okay ок давай sure go".split())
 
 
-def read_answer(text: str, offered: int) -> dict[str, Any]:
+def read_answer(
+    text: str, offered: int, *, quote_spans: Sequence[tuple[int, int]] = ()
+) -> dict[str, Any]:
     """What the operator's message says about an offer of ``offered`` tasks:
     ``{kind, numbers}``. kind: ``numbers`` (only numbers: exactly those),
     ``all``, ``command`` (a command in it: no choice), ``question``,
     ``text`` (anything else: ``numbers`` are the ones written in it)."""
-    loud = command_text(text or "")
+    loud = command_text(text or "", quote_spans=quote_spans)
     if _COMMAND_RE.search(loud):
         return {"kind": "command", "numbers": []}
     body = plain_text(text or "").strip()
@@ -297,7 +299,7 @@ def make(store: ViewStore, agent_id: str, numbers: list[int]) -> dict[str, Any]:
         if nxt is None:
             raise NextRefused("the operator has not answered the offer yet: wait for their reply, then call "
                               "next_tasks; do not ask again")
-        said = read_answer(_said(nxt), len(proposals))
+        said = read_answer(_said(nxt), len(proposals), quote_spans=nxt.quote_spans)
         bad = [n for n in numbers if not 1 <= n <= len(proposals)]
         if bad:
             raise NextRefused(f"{', '.join(map(str, bad))}: the offer has {len(proposals)} tasks, numbered from 1")
@@ -390,7 +392,7 @@ def offers(store: ViewStore, project: str = "", agent_id: str = "") -> list[dict
                 chats[agent] = _turns(store, agent)
             nxt = _answer_turn(chats[agent], int(r.get("offered_turn") or 0))
             item["answer_in_chat"] = (
-                {"turn": nxt.number, **read_answer(_said(nxt), len(proposals))} if nxt else None)
+                {"turn": nxt.number, **read_answer(_said(nxt), len(proposals), quote_spans=nxt.quote_spans)} if nxt else None)
         out.append(item)
     out.sort(key=lambda x: str(x.get("offered_at") or ""), reverse=True)
     return out

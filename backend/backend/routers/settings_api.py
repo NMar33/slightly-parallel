@@ -65,6 +65,8 @@ def update_settings(
         values = app_settings.save(store.data_root, updates)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
+    except (OSError, TimeoutError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
     # Signal that settings changed without passing any path/store: only the active data-root
     # owner (server.py) assigns retention sources, so a delayed request can never install an old root.
     refresh = getattr(request.app.state, "refresh_log_retention", None)

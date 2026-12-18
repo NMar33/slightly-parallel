@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Check, ChevronDown, ChevronRight, Edit3, ExternalLink, FileCode2, Layers } from 'lucide-react'
 import { toast } from 'sonner'
 
@@ -8,6 +8,7 @@ import { Button } from '../../components/primitives/Button'
 import { EmptyState, ErrorBanner, LoadingSkeleton } from '../../components/states'
 import { t, tc } from '../../i18n/scope/views'
 import { SETTINGS_CHANNEL } from '../../lib/settings'
+import { useKeyedMutation } from '../../lib/useKeyedMutation'
 import { threadKey } from '../handover/contract'
 import {
   AGENT_INTERPRETATION_DISCLAIMER,
@@ -126,7 +127,10 @@ export function ChatMemoryPill({
     }
   }, [open])
 
-  const mutation = useMutation({
+  const mutation = useKeyedMutation({
+    sharedScope: 'chat-memory',
+    keyOf: (vars: { mode: MemoryChoiceMode; targetAgentId: string; targetProject: string; epoch: number }) =>
+      `${vars.targetProject}:${vars.targetAgentId}`,
     mutationFn: (vars: { mode: MemoryChoiceMode; targetAgentId: string; targetProject: string; epoch: number }) =>
       setChatMemoryMode(vars.targetAgentId, modeToEnabled(vars.mode), vars.targetProject),
     onSuccess: (res, vars) => {
@@ -145,9 +149,7 @@ export function ChatMemoryPill({
     onError: (e: Error) => toast.error(e.message),
   })
 
-  const pendingHere = mutation.isPending
-    && mutation.variables?.targetAgentId === agentId
-    && mutation.variables?.targetProject === project
+  const pendingHere = mutation.isPendingFor(targetKey)
 
   const hasError = !state && !propState && memQuery.isError
   const known = Boolean(state)
@@ -215,12 +217,15 @@ export function ChatMemoryPill({
                 aria-checked={active}
                 data-memory-choice={mode}
                 disabled={pendingHere}
-                onClick={() => mutation.mutate({
-                  mode,
-                  targetAgentId: agentId,
-                  targetProject: project,
-                  epoch: menuEpochRef.current,
-                })}
+                onClick={() => {
+                  if (mutation.isPendingFor(targetKey)) return
+                  mutation.mutate({
+                    mode,
+                    targetAgentId: agentId,
+                    targetProject: project,
+                    epoch: menuEpochRef.current,
+                  })
+                }}
                 className={`w-full flex items-center justify-between gap-8 px-8 py-4 rounded-input text-left ${
                   active ? 'bg-brand-glow text-primary font-medium' : 'text-secondary hover:bg-hover hover:text-primary'
                 }`}
@@ -254,7 +259,10 @@ export function ChatMemoryModeControl({
 
   useChatMemoryBroadcastSync(queryClient)
 
-  const mutation = useMutation({
+  const mutation = useKeyedMutation({
+    sharedScope: 'chat-memory',
+    keyOf: (vars: { mode: string; targetAgentId: string; targetProject: string }) =>
+      `${vars.targetProject}:${vars.targetAgentId}`,
     mutationFn: (vars: { mode: string; targetAgentId: string; targetProject: string }) =>
       setChatMemoryMode(vars.targetAgentId, modeToEnabled(vars.mode), vars.targetProject),
     onSuccess: (res, vars) => {
@@ -267,13 +275,20 @@ export function ChatMemoryModeControl({
     onError: (e: Error) => toast.error(e.message),
   })
 
+  const targetKey = `${project}:${agentId}`
+  const pendingHere = mutation.isPendingFor(targetKey)
+
   return (
     <PillGroup
       label={t('Chat memory')}
       value={state ? state.chat_mode : ''}
       clearable={false}
+      disabled={pendingHere}
       hint={chatMemoryTooltip(state, memQuery.isError ? memQuery.error : undefined)}
-      onChange={(next) => mutation.mutate({ mode: next, targetAgentId: agentId, targetProject: project })}
+      onChange={(next) => {
+        if (mutation.isPendingFor(targetKey)) return
+        mutation.mutate({ mode: next, targetAgentId: agentId, targetProject: project })
+      }}
       options={[
         ['inherit', t('As in project')],
         ['on', tc('memory', 'On')],
@@ -294,7 +309,9 @@ export function ProjectMemorySwitch({ project }: { project: string }) {
 
   useChatMemoryBroadcastSync(queryClient, true)
 
-  const mutation = useMutation({
+  const mutation = useKeyedMutation({
+    sharedScope: 'project-memory',
+    keyOf: (vars: { mode: string; targetProject: string }) => vars.targetProject,
     mutationFn: (vars: { mode: string; targetProject: string }) =>
       setProjectMemoryMode(vars.targetProject, modeToEnabled(vars.mode)),
     onSuccess: (updated, vars) => {
@@ -314,14 +331,20 @@ export function ProjectMemorySwitch({ project }: { project: string }) {
         : `${row.enabled ? t('Memory: on') : t('Memory: off')} (${t('as in all projects')})`)
     : (query.isError ? chatMemoryTooltip(undefined, query.error) : undefined)
 
+  const pendingHere = mutation.isPendingFor(project)
+
   return (
     <div data-project-memory-switch={project}>
       <PillGroup
         label={t('Chat memory')}
         value={mode}
         clearable={false}
+        disabled={pendingHere}
         hint={hint}
-        onChange={(next) => mutation.mutate({ mode: next, targetProject: project })}
+        onChange={(next) => {
+          if (mutation.isPendingFor(project)) return
+          mutation.mutate({ mode: next, targetProject: project })
+        }}
         options={[
           ['inherit', t('As for all')],
           ['on', tc('memory', 'On')],

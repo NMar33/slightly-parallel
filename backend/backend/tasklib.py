@@ -327,7 +327,7 @@ _NO_COMMAND = ("", "", "", "", 0)
 
 def _inflight_turn(
     store: ViewStore, meta: dict[str, Any], agent: str, last_turn: int, folder: Path | None = None,
-) -> tuple[int, str] | None:
+) -> tuple[int, str, tuple[tuple[int, int], ...]] | None:
     """In-flight Antigravity operator prompt recorded at PreInvocation/BeforeAgent
     before Stop writes chat.md (tk_9de24ead). Ignored once chat.md reaches that
     turn or if its text fails the same operator-message check as chat.md."""
@@ -340,11 +340,51 @@ def _inflight_turn(
         return None
     if not isinstance(text, str):
         return None
-    from . import msgledger
+    from . import msgledger, spquotes
     cleaned = msgledger.preview_operator_prompt(store.data_root, agent, text, folder=folder)
     if not cleaned:
         return None
-    return turn, cleaned
+    raw_spans = raw.get("quote_spans")
+    spans: tuple[tuple[int, int], ...] = ()
+    if isinstance(raw_spans, list) and raw.get("quote_sha") == spquotes.text_sha(cleaned):
+        limit = len(cleaned)
+        spans = tuple(
+            (int(sp[0]), int(sp[1]))
+            for sp in raw_spans
+            if isinstance(sp, (list, tuple)) and len(sp) == 2 and 0 <= int(sp[0]) < int(sp[1]) <= limit
+        )
+    return turn, cleaned, spans
+
+
+def _turn_quote_spans(
+    store: ViewStore, agent: str, turn: int, message: str
+) -> tuple[tuple[int, int], ...]:
+    if not agent or not message or "#" not in message or turn <= 0:
+        return ()
+    from . import spquotes
+
+    captured = store.captured_agents(agent)
+    if not captured:
+        return ()
+    meta = captured[-1]
+    folder = Path(meta["_chat_path"]).parent
+    spans = spquotes.spans_for_text(folder, turn, message)
+    if spans:
+        return spans
+    raw = meta.get("inflight_prompt")
+    if (
+        isinstance(raw, dict)
+        and raw.get("turn") == turn
+        and isinstance(raw.get("quote_spans"), list)
+        and raw.get("quote_sha") == spquotes.text_sha(message)
+    ):
+        limit = len(message)
+        return tuple(
+            (int(sp[0]), int(sp[1]))
+            for sp in raw["quote_spans"]
+            if isinstance(sp, (list, tuple)) and len(sp) == 2 and 0 <= int(sp[0]) < int(sp[1]) <= limit
+        )
+    return ()
 
 
 def _operator_turns(store: ViewStore, agent: str, *, look_back: bool = False,
@@ -364,16 +404,18 @@ def _operator_turns(store: ViewStore, agent: str, *, look_back: bool = False,
             first = live
     turns = parse_turns(path)
     last_turn = turns[-1].number if turns else 0
-    entries: list[tuple[int, str]] = [(t.number, operator_text(t)) for t in turns]
+    entries: list[tuple[int, str, tuple[tuple[int, int], ...]]] = [
+        (t.number, operator_text(t), t.quote_spans) for t in turns
+    ]
     if inflight := _inflight_turn(store, captured[-1], agent, last_turn, folder=path.parent):
         entries.append(inflight)
     latest = None
-    for number, text in reversed(entries):
+    for number, text, spans in reversed(entries):
         if helper is None and number < first:
             continue
         if not text:
             continue
-        command, lane, column = task_command(command_text(text))
+        command, lane, column = task_command(command_text(text, quote_spans=spans))
         said = (command, lane, column, text if command else "", number)
         if latest is None:
             latest = said
@@ -622,7 +664,14 @@ def unclear_lane_note(ask: str) -> str:
     return f"the braces left the lane unclear, so the card went to the default lane: {ask}"
 
 
-def task_braces(store: ViewStore, agent: str, message: str, kind: str = "") -> dict[str, Any]:
+def task_braces(
+    store: ViewStore,
+    agent: str,
+    message: str,
+    kind: str = "",
+    *,
+    quote_spans: Sequence[tuple[int, int]] = (),
+) -> dict[str, Any]:
     """The project and the lane the braces of the operator's #task / #now
     name (hookshared.resolve_braces, the hook's own rule), for ``agent``:
     ``{"project", "lane", "refusal", "ask"}``; NO_BRACES without a command. Each
@@ -630,7 +679,7 @@ def task_braces(store: ViewStore, agent: str, message: str, kind: str = "") -> d
     (``#now {ui} x and #task {writing-tracker} y``)."""
     from . import memberships
     from .sessions import TASK_CMD_RE
-    text = hookshared.command_text(message or "")
+    text = hookshared.command_text(message or "", quote_spans=quote_spans)
     m = hookshared.pick_task_hit(list(TASK_CMD_RE.finditer(text)), kind)
     if m is None:
         return dict(NO_BRACES)
@@ -681,15 +730,16 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
     if agent in _HOUSE_ACTORS:
         return [], dict(NO_BRACES)
     command, named, column, message, said_turn = said
+    quote_spans = _turn_quote_spans(store, agent, said_turn, message) if message else ()
     if now_written and not enrich_now:
         # The #now card is on the board (the agent's or the server's): what
         # the agent writes after it, while that message is still the latest,
         # are ordinary #task cards (the findings of the work), in `agent`.
         # The #task beside it keeps its own braces (#now {ui} x and #task {wt} y).
-        braces = task_braces(store, agent, message, "task")
+        braces = task_braces(store, agent, message, "task", quote_spans=quote_spans)
         command, named, column, message = "", "", "agent", ""
     else:
-        braces = task_braces(store, agent, message) if command else dict(NO_BRACES)
+        braces = task_braces(store, agent, message, quote_spans=quote_spans) if command else dict(NO_BRACES)
     # Each refusal of the braces, one reason each (hookshared.resolve_braces):
     # the server answers with ``reasons``; the joined ``refusal`` is the hook's.
     why = Reasons()
@@ -708,9 +758,8 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
     _check_level(store, agent, body, braces["project"])
     from .sessions import task_command_legacy_column, task_command_priority
 
-    cmd_text = hookshared.command_text(message) if command else ""
-    cmd_priority = task_command_priority(cmd_text) if command else ""
-    legacy_col = task_command_legacy_column(cmd_text) if command == "now" else ""
+    cmd_priority = task_command_priority(message, quote_spans=quote_spans) if command else ""
+    legacy_col = task_command_legacy_column(message, quote_spans=quote_spans) if command == "now" else ""
     # The rest are named together (tk_90c1ba5f): the status, the text, the
     # lane, the title, the tags.
     why = Reasons()
@@ -870,7 +919,9 @@ def _create_history(store: ViewStore, body: dict, said: tuple[str, str, str, str
             events.append((actor, "created_in", "", f"{made_in} (home {view.home})"))
     if ask := braces.get("ask"):
         events.append((_DEFAULT_ACTOR, "note", "", unclear_lane_note(ask)))
-    if said[0] == "task" and hookshared.DUE_TAG_RE.search(hookshared.command_text(said[3])):
+    if said[0] == "task" and hookshared.DUE_TAG_RE.search(
+        hookshared.command_text(said[3], quote_spans=_turn_quote_spans(store, actor, said[4], said[3]))
+    ):
         events.append((actor, "created_with_due", "", f"{actor}#{said[4]}"))
     if said[0] == "now":
         # Complete the other events before publishing the #now turn receipt.
@@ -987,7 +1038,8 @@ def create_task(store: ViewStore, body: dict, *, text_max: int | None = DESCRIPT
         attempt = None
         pre_row = False
         candidate = previous or said
-        cand_legacy = task_command_legacy_column(hookshared.command_text(candidate[3])) if candidate[0] == "now" else ""
+        cand_spans = _turn_quote_spans(store, agent, candidate[4], candidate[3]) if candidate[0] == "now" else ()
+        cand_legacy = task_command_legacy_column(candidate[3], quote_spans=cand_spans) if candidate[0] == "now" else ""
         if candidate[0] == "now" and (not requested or _names_now_column(requested, candidate[2], cand_legacy)):
             target = nowlib.task_id_for(agent, candidate[4])
             attempt = nowlib.create_attempt(store, agent, target, body)
@@ -1082,13 +1134,18 @@ def _write_task(store: ViewStore, body: dict, text_max: int | None, chosen: bool
     agent = identity_of(body)
     agent_create = agent not in _HOUSE_ACTORS and not chosen
     bound = nowlib.existing_card(store, agent, said[4]) if said[0] == "now" else ""
-    said_legacy = task_command_legacy_column(hookshared.command_text(said[3])) if said[0] == "now" else ""
+    said_spans = _turn_quote_spans(store, agent, said[4], said[3]) if said[0] else ()
+    said_legacy = task_command_legacy_column(said[3], quote_spans=said_spans) if said[0] == "now" else ""
     enrich_now = bool(bound and (_names_now_column(requested, said[2], said_legacy) or pre_row))
     started_now = said[0] == "now"
     # #think beside #now / #task: the card this message makes is the
     # operator's to think through (thinklib). Not a card written after the
     # #now one already has its card: that one is the agent's finding.
-    think = bool(said[0]) and thinklib.wants_mark(hookshared.command_text(said[3])) and not bound
+    think = (
+        bool(said[0])
+        and thinklib.wants_mark(hookshared.command_text(said[3], quote_spans=said_spans))
+        and not bound
+    )
     # Keep another agent from choosing a near-duplicate between the lane
     # check and the ledger append.
     with _LANE_CREATE:

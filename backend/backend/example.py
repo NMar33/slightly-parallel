@@ -98,7 +98,11 @@ def on_start(app: Any) -> None:
         root = app.state.store.data_root
         if chosen(root) is not None or holds_projects(root):
             return
-        app_settings.save(root, {SETTING: True})
+        try:
+            app_settings.save(root, {SETTING: True})
+        except (OSError, ValueError, TimeoutError) as exc:
+            log.warning("example project skipped: %s", exc)
+            return
         build(app)
 
 
@@ -185,7 +189,12 @@ def replay(app: Any) -> str:
     st = _state(app)
     try:
         remove(app)
-        app_settings.save(app.state.store.data_root, {SETTING: True})
+        try:
+            app_settings.save(app.state.store.data_root, {SETTING: True})
+        except (OSError, ValueError, TimeoutError) as exc:
+            st["error"] = str(exc)[:300]
+            log.warning("example project replay skipped: %s", exc)
+            return st["error"]
         st["error"] = _play(app.state.store.data_root)
         app.state.store.rebuild()
         return st["error"]

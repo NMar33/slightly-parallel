@@ -32,6 +32,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 from collections import Counter
 from contextvars import ContextVar
 from datetime import datetime
@@ -691,6 +692,7 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
         held = held_elsewhere(data_root, code)
         if held:
             raise ProjectHeld(code, held)
+        _preflight_project_settings_slice(data_root, code)
         left: list[str] = []
         candidates = members_from_elsewhere(data_root, code)
         unfinished: Path | None = None
@@ -1393,8 +1395,12 @@ def _read_strict_settings_slice(slice_path: Path) -> tuple[bool, dict[str, dict[
     """
     from . import hookshared
 
-    if not slice_path.parent.exists():
+    try:
+        parent_st = os.lstat(slice_path.parent)
+    except FileNotFoundError:
         return False, {}, {}
+    if not stat.S_ISDIR(parent_st.st_mode):
+        raise OSError(f"{slice_path.parent} is not a directory")
     found, _lock_present, scan_reason = hookshared.settings_entry_present(
         slice_path.parent,
         hookshared.lock_path(slice_path).name,
@@ -1411,45 +1417,127 @@ def _read_strict_settings_slice(slice_path: Path) -> tuple[bool, dict[str, dict[
         raise ValueError(f"{slice_path.name} is not a JSON object")
     raw_projects = loaded.get("projects", {})
     raw_chats = loaded.get("chats", {})
-    if not isinstance(raw_projects, dict) or not isinstance(raw_chats, dict):
-        raise ValueError(f"{slice_path.name} sections must be JSON objects")
-    out_projects: dict[str, dict[str, Any]] = {}
-    for pcode, pcfg in raw_projects.items():
-        if not isinstance(pcode, str) or not isinstance(pcfg, dict):
-            raise ValueError(f"{slice_path.name} project entries must be JSON objects")
-        for bkey in ("memory", "git_backup"):
-            if bkey in pcfg and not isinstance(pcfg[bkey], bool):
-                raise ValueError(f"{slice_path.name} projects.{pcode}.{bkey} must be boolean")
-        if pcfg:
-            out_projects[pcode] = dict(pcfg)
-    out_chats: dict[str, dict[str, Any]] = {}
-    for aid, ccfg in raw_chats.items():
-        if not isinstance(aid, str) or not isinstance(ccfg, dict):
-            raise ValueError(f"{slice_path.name} chat entries must be JSON objects")
-        if "memory" in ccfg and not isinstance(ccfg["memory"], bool):
-            raise ValueError(f"{slice_path.name} chats.{aid}.memory must be boolean")
-        if ccfg:
-            out_chats[aid] = dict(ccfg)
+    out_projects, out_chats = hookshared.validate_settings_slice(
+        raw_projects, raw_chats, source=slice_path.name
+    )
     return True, out_projects, out_chats
+
+
+def _strict_chat_names_in(chats_dir: Path) -> set[str]:
+    """Return chat folder names under ``chats_dir``, distinguishing confirmed absence from OS errors."""
+    try:
+        st = os.lstat(chats_dir)
+    except FileNotFoundError:
+        return set()
+    if not stat.S_ISDIR(st.st_mode):
+        raise OSError(f"{chats_dir} is not a directory")
+    names: set[str] = set()
+    for name in sorted(os.listdir(chats_dir)):
+        if name.startswith("."):
+            continue
+        cst = os.stat(chats_dir / name)
+        if stat.S_ISDIR(cst.st_mode):
+            names.add(name)
+    return names
+
+
+def _strict_exclusive_archived_agents(
+    data_root: Path,
+    source_root: Path,
+    code: str,
+    *,
+    exclude_project: str | None,
+) -> set[str]:
+    """Chat agent IDs under ``source_root/projects/<code>/chats`` that have no live folder in any
+    other project under ``data_root/projects``. Raises OSError on any unreadable directory rather
+    than treating unknown ownership as absent."""
+    candidates = _strict_chat_names_in(chatstore.chats_root(source_root, code))
+    if not candidates:
+        return set()
+    projects_dir = data_root / chatstore.PROJECTS
+    try:
+        pst = os.lstat(projects_dir)
+    except FileNotFoundError:
+        return candidates
+    if not stat.S_ISDIR(pst.st_mode):
+        raise OSError(f"{projects_dir} is not a directory")
+    with os.scandir(projects_dir) as it:
+        proj_entries = list(it)
+    for entry in proj_entries:
+        if exclude_project is not None and entry.name == exclude_project:
+            continue
+        if not entry.is_dir(follow_symlinks=True):
+            continue
+        for aid in list(candidates):
+            other_chat = chatstore.folder(data_root, entry.name, aid)
+            try:
+                cst = os.stat(other_chat)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            if stat.S_ISDIR(cst.st_mode):
+                candidates.discard(aid)
+        if not candidates:
+            break
+    return candidates
+
+
+def _preflight_project_settings_slice(data_root: Path, code: str) -> None:
+    """Validate ``settings.json`` entries that deleting ``code`` would archive, before moving any files."""
+    from . import app_settings, hookshared
+
+    settings_path = data_root / hookshared.SETTINGS_FILENAME
+    found, _lock_present, scan_reason = hookshared.settings_entry_present(
+        data_root,
+        hookshared.lock_path(settings_path).name,
+        filename=hookshared.SETTINGS_FILENAME,
+    )
+    if found is None:
+        raise DeleteRefused(409, f"cannot archive {hookshared.SETTINGS_FILENAME} for {code}: {scan_reason}")
+    if not found and not hookshared.is_link(settings_path):
+        return
+
+    try:
+        archived_agents = _strict_exclusive_archived_agents(
+            data_root, data_root, code, exclude_project=code
+        )
+        with app_settings._SETTINGS_WRITE_LOCK:
+            with hookshared.locked(settings_path, timeout_s=hookshared.SETTINGS_LOCK_TIMEOUT_S) as held:
+                if not held:
+                    raise TimeoutError(f"could not lock {hookshared.SETTINGS_FILENAME}")
+                s_res, live_doc = hookshared._strict_read_settings_doc(
+                    data_root,
+                    ("projects", "chats"),
+                    lock_held=True,
+                    forbid_symlink=True,
+                )
+                if not s_res.known:
+                    hookshared._raise_strict_settings_error(s_res.reason)
+                if s_res.present and live_doc is not None:
+                    raw_proj = live_doc.get("projects")
+                    if isinstance(raw_proj, dict) and code in raw_proj:
+                        hookshared.validate_project_settings_entry(code, raw_proj[code])
+                    if archived_agents:
+                        raw_chats = live_doc.get("chats")
+                        if isinstance(raw_chats, dict):
+                            for aid in sorted(archived_agents):
+                                if aid in raw_chats:
+                                    hookshared.validate_chat_settings_entry(aid, raw_chats[aid])
+    except (OSError, ValueError, TimeoutError) as exc:
+        raise DeleteRefused(409, f"cannot archive {hookshared.SETTINGS_FILENAME} for {code}: {exc}") from exc
 
 
 def _archive_project_settings_slice(data_root: Path, trash: Path, code: str, moved: dict[str, int]) -> None:
     """Move ``settings.json["projects"][code]`` and archived chats' ``settings.json["chats"][agent_id]`` to ``trash/settings-slice.json``.
 
-    Persists ``settings-slice.json`` atomically BEFORE stripping live ``settings.json`` under one lock,
-    so a failed slice write leaves ``settings.json`` untouched and a retry never loses settings.
+    Validates all extracted entries with ``hookshared.validate_settings_slice`` BEFORE writing either
+    ``settings-slice.json`` or live ``settings.json`` under one lock, so invalid entries refuse with
+    both files untouched and a failed slice write never strips ``settings.json``.
     """
     from . import app_settings, hookshared
 
-    archived_agents: set[str] = set()
-    try:
-        for child in chatstore.folders_in(chatstore.chats_root(trash, code)):
-            if not child.name.startswith("."):
-                # Only take chat entries when no live folder remains for that agent in another project.
-                if not list(chatstore.folders_of(data_root, child.name)):
-                    archived_agents.add(child.name)
-    except OSError:
-        pass
+    archived_agents = _strict_exclusive_archived_agents(
+        data_root, trash, code, exclude_project=None
+    )
 
     settings_path = data_root / hookshared.SETTINGS_FILENAME
     slice_path = trash / _SETTINGS_SLICE_FILE
@@ -1473,10 +1561,8 @@ def _archive_project_settings_slice(data_root: Path, trash: Path, code: str, mov
                 raw_proj = new_doc.get("projects")
                 if isinstance(raw_proj, dict) and code in raw_proj:
                     proj_copy = dict(raw_proj)
-                    val = proj_copy.pop(code)
-                    if val is not None and not isinstance(val, dict):
-                        raise ValueError(f"projects.{code} entry is not a JSON object")
-                    if isinstance(val, dict) and val:
+                    val = hookshared.validate_project_settings_entry(code, proj_copy.pop(code))
+                    if val:
                         merged_p = dict(taken_projects.get(code) or {})
                         merged_p.update(val)
                         taken_projects[code] = merged_p
@@ -1490,10 +1576,8 @@ def _archive_project_settings_slice(data_root: Path, trash: Path, code: str, mov
                         chats_copy = dict(raw_chats)
                         for aid in sorted(archived_agents):
                             if aid in chats_copy:
-                                cval = chats_copy.pop(aid)
-                                if cval is not None and not isinstance(cval, dict):
-                                    raise ValueError(f"chats.{aid} entry is not a JSON object")
-                                if isinstance(cval, dict) and cval:
+                                cval = hookshared.validate_chat_settings_entry(aid, chats_copy.pop(aid))
+                                if cval:
                                     merged_c = dict(taken_chats.get(aid) or {})
                                     merged_c.update(cval)
                                     taken_chats[aid] = merged_c
@@ -1502,6 +1586,9 @@ def _archive_project_settings_slice(data_root: Path, trash: Path, code: str, mov
                         else:
                             new_doc.pop("chats", None)
 
+                taken_projects, taken_chats = hookshared.validate_settings_slice(
+                    taken_projects, taken_chats, source=_SETTINGS_SLICE_FILE
+                )
                 if taken_projects or taken_chats:
                     payload = {"projects": taken_projects, "chats": taken_chats}
                     atomic_write(slice_path, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", mode=0o600)
@@ -1526,15 +1613,9 @@ def _restore_project_settings_slice(data_root: Path, slice_path: Path) -> None:
             cur_proj: dict[str, Any] = dict(raw_proj) if isinstance(raw_proj, dict) else {}
             for pcode, pcfg in rest_projects.items():
                 existing = cur_proj.get(pcode)
-                if existing is not None and not isinstance(existing, dict):
-                    raise ValueError(f"projects.{pcode} entry is not a JSON object")
-                if isinstance(existing, dict):
-                    for bkey in ("memory", "git_backup"):
-                        if bkey in existing and not isinstance(existing[bkey], bool):
-                            raise ValueError(f"projects.{pcode}.{bkey} must be boolean")
                 merged = dict(pcfg)
-                if isinstance(existing, dict):
-                    merged.update(existing)
+                if existing is not None:
+                    merged.update(hookshared.validate_project_settings_entry(pcode, existing))
                 cur_proj[pcode] = merged
             if cur_proj:
                 doc["projects"] = cur_proj
@@ -1543,13 +1624,9 @@ def _restore_project_settings_slice(data_root: Path, slice_path: Path) -> None:
             cur_chats: dict[str, Any] = dict(raw_chats) if isinstance(raw_chats, dict) else {}
             for aid, ccfg in rest_chats.items():
                 existing = cur_chats.get(aid)
-                if existing is not None and not isinstance(existing, dict):
-                    raise ValueError(f"chats.{aid} entry is not a JSON object")
-                if isinstance(existing, dict) and "memory" in existing and not isinstance(existing["memory"], bool):
-                    raise ValueError(f"chats.{aid}.memory must be boolean")
                 merged = dict(ccfg)
-                if isinstance(existing, dict):
-                    merged.update(existing)
+                if existing is not None:
+                    merged.update(hookshared.validate_chat_settings_entry(aid, existing))
                 cur_chats[aid] = merged
             if cur_chats:
                 doc["chats"] = cur_chats

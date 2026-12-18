@@ -54,6 +54,9 @@ export interface Workspace {
 /** What a dot shows. */
 export type Shown = 'working' | 'waiting' | 'asleep' | 'ended' | 'idle' | 'unknown' | 'starting'
 
+/** Minimum terminal fields needed to draw a state/stall dot. */
+export type DotSession = Pick<AquaSession, 'state' | 'asleep' | 'starting' | 'stall'>
+
 /** Single state bucket for Stats, cards and summary counters: partitions every terminal
  *  into exactly one bucket so stalled terminals never disappear and never count as «your turn». */
 export type StateBucket = Shown | 'offline' | 'not_running'
@@ -61,9 +64,9 @@ export type StateBucket = Shown | 'offline' | 'not_running'
 export const roleOf = (s: AquaSession): Role =>
   s.role ?? (s.kind === 'shell' && !s.agent_id && !s.command ? 'shell' : 'chat')
 
-export const isAsleep = (s: AquaSession) => !!s.asleep || s.state === 'asleep'
+export const isAsleep = (s: DotSession) => !!s.asleep || s.state === 'asleep'
 
-export function shownOf(s: AquaSession): Shown {
+export function shownOf(s: DotSession): Shown {
   if (isAsleep(s)) return 'asleep'
   if (s.state === 'ended') return 'ended'
   if (s.state === 'unknown') return s.starting ? 'starting' : 'unknown'
@@ -72,7 +75,7 @@ export function shownOf(s: AquaSession): Shown {
   return 'idle'
 }
 
-export function stateBucketOf(s: AquaSession): StateBucket {
+export function stateBucketOf(s: DotSession): StateBucket {
   if (isAsleep(s)) return 'asleep'
   const code = s.stall?.code
   if (code === 'signin' || code === 'question') return 'waiting'

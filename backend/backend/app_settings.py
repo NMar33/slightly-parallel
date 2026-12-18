@@ -28,7 +28,6 @@ from .file_safety import (
     DATA_BACKUP_FOLDER,
     GIT_BACKUP_FOLDER,
     chosen_folder,
-    edit_json,
     lock_path,
     safe_read_json,
     store_folder,
@@ -1008,7 +1007,7 @@ def load(data_root: Path) -> dict[str, Any]:
 
 @contextmanager
 def _try_settings_guard(data_root: Path) -> Iterator[bool]:
-    """Non-blocking guard shared with ``save`` and cross-process ``edit_json``.
+    """Non-blocking guard shared with ``save`` and cross-process ``hookshared.edit_settings_doc``.
 
     Holds both ``_SETTINGS_WRITE_LOCK`` (in-process) and ``settings.json.lock``
     (cross-process, via ``hookshared.lock_file``) continuously from before the
@@ -1166,9 +1165,10 @@ def server_log_limit_source(data_root: Path) -> logbook.RetentionSource:
 def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
     """Persist only the validated keys in the patch and return effective values.
 
-    Read and write under one lock (file_safety.edit_json): two Settings
-    saves at once each read the file and the second used to write back the
-    first one's key at its old value.
+    Read and write under one lock via ``hookshared.edit_settings_doc`` (strict:
+    refuses without touching or renaming ``settings.json`` when an existing file
+    is unreadable, a symlink, corrupt JSON, or has a non-object top level or
+    target section, so ``projects``/``chats`` and other sections are never lost).
     """
     patch = _nest({key: coerce(key, value) for key, value in updates.items()})
     # A folder for the copies must be a place for this data folder: the same answer the page and the work give.
@@ -1185,8 +1185,12 @@ def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
         if data_root.resolve().is_relative_to(chosen_dest):
             raise ValueError("backup.folder must not contain the data folder")
     saved: list[dict[str, Any]] = []
+    settings_path = Path(data_root) / SETTINGS_FILENAME
+    entered_change = False
 
     def change(stored_raw: dict) -> dict:
+        nonlocal entered_change
+        entered_change = True
         for section, fields in patch.items():
             current = stored_raw.get(section)
             stored_raw[section] = {**(current if isinstance(current, dict) else {}), **fields}
@@ -1194,7 +1198,30 @@ def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
         return stored_raw
 
     with _SETTINGS_WRITE_LOCK:
-        edit_json(data_root / SETTINGS_FILENAME, change)
+        try:
+            hookshared.edit_settings_doc(
+                data_root,
+                change,
+                required_sections=tuple(patch),
+            )
+        except ValueError as exc:
+            if not entered_change:
+                raise ValueError(
+                    f"Cannot save {settings_path}: {exc}. Fix or repair the file and try again."
+                ) from exc
+            raise
+        except PermissionError as exc:
+            raise PermissionError(
+                f"Cannot save {settings_path}: {exc}. Check file permissions and try again."
+            ) from exc
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Cannot save {settings_path}: {exc}. Try again in a moment."
+            ) from exc
+        except OSError as exc:
+            raise OSError(
+                f"Cannot save {settings_path}: {exc}. Fix the file path and try again."
+            ) from exc
     result = saved[0]
     state = server_log_limit_state(data_root, retry_absent=False)
     result[SERVER_LOG_KEEP_DAYS] = state.days

@@ -521,11 +521,48 @@ def test_append_receipt_settles_partial_complete_mismatched_and_corrupt_writes(
     non_strict = file_safety.settle_append_receipt(target, strict=False)
     assert non_strict.status == "stale" and not receipt.exists() and target.read_bytes() == replaced
 
-    # Complete payload (size == end, sha256 matches): preserved as committed.
+    # Complete payload (size == end, sha256 matches): preserved as committed with sha256 populated;
+    # callers that construct AppendSettlement without sha256 remain compatible.
+    import hashlib
+
+    expected_sha = hashlib.sha256(payload).hexdigest()
+    assert settled.sha256 == expected_sha
+    assert non_strict.sha256 == expected_sha
+    assert strict_res.sha256 == ""
+    assert file_safety.AppendSettlement("none").sha256 == ""
+
     target.write_bytes(initial + payload)
     file_safety.write_append_receipt(target, len(initial), payload, store_payload=True)
     done = file_safety.settle_append_receipt(target, strict=True)
-    assert done.status == "committed" and not receipt.exists() and target.read_bytes() == initial + payload
+    assert done.status == "committed" and done.sha256 == expected_sha
+    assert not receipt.exists() and target.read_bytes() == initial + payload
+
+    # append_range_matches verifies exact and extended (size > end) regular files,
+    # rejects missing/shorter/mismatched/symlink paths, and propagates read OSErrors.
+    start, end = len(initial), len(initial) + len(payload)
+    assert file_safety.append_range_matches(target, start, end, expected_sha) is True
+    target.write_bytes(initial + payload + b"row_3,Next\n")
+    assert file_safety.append_range_matches(target, start, end, expected_sha) is True
+    assert file_safety.append_range_matches(target, start, end, "0" * 64) is False
+    assert file_safety.append_range_matches(target, start, len(target.read_bytes()) + 1, expected_sha) is False
+    assert file_safety.append_range_matches(tmp_path / "missing.csv", start, end, expected_sha) is False
+    if os.name != "nt":
+        link = tmp_path / "link.csv"
+        link.symlink_to(target)
+        assert file_safety.append_range_matches(link, start, end, expected_sha) is False
+    import builtins
+
+    real_open = builtins.open
+
+    def fail_open(file, mode="r", *args, **kwargs):
+        if Path(file) == target and mode == "rb":
+            raise PermissionError("simulated range read error")
+        return real_open(file, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(builtins, "open", fail_open)
+        with pytest.raises(PermissionError, match="simulated range read error"):
+            file_safety.append_range_matches(target, start, end, expected_sha)
 
 
 def test_atomic_write_refuses_short_stage_write_and_removes_temp_file(tmp_path, monkeypatch) -> None:

@@ -25,6 +25,7 @@ left out of backups with the rest of ``terminal/`` (backup.EXCLUDE_DIRS).
 from __future__ import annotations
 
 import errno
+import hashlib
 import json
 import logging
 import os
@@ -41,6 +42,7 @@ from . import app_settings
 from .file_safety import (
     APPEND_RECEIPT_GLOB,
     acquire_flock,
+    append_range_matches,
     append_receipt_path,
     append_receipt_target_name,
     atomic_write_json,
@@ -82,6 +84,13 @@ _log = logging.getLogger(__name__)
 
 def log_dir(data_root: Path) -> Path:
     return Path(data_root) / "terminal" / "log"
+
+
+_DEFAULT_STAGED_FOLDER = Path(".")
+
+
+def _staged_folder(data_root: Path | None) -> Path | None:
+    return log_dir(data_root).resolve() if data_root is not None else None
 
 
 def _state_path(data_root: Path) -> Path:
@@ -165,10 +174,14 @@ def housekeep(data_root: Path, now: float | None = None) -> None:
         log_dir(data_root).mkdir(parents=True, exist_ok=True)
         atomic_write_json(_state_path(data_root), st)
     elif setting == "full" and isinstance(until, (int, float)) and until <= now:
-        app_settings.save(data_root, {"terminal.log": "light"})
-        st.pop("full_until", None)
-        st["full_ended"] = now
-        atomic_write_json(_state_path(data_root), st)
+        try:
+            app_settings.save(data_root, {"terminal.log": "light"})
+        except (OSError, ValueError, TimeoutError) as exc:
+            _log.warning("terminal log could not switch expired full mode back to light: %s", exc)
+        else:
+            st.pop("full_until", None)
+            st["full_ended"] = now
+            atomic_write_json(_state_path(data_root), st)
     _prune(data_root, now)
 
 
@@ -336,9 +349,9 @@ def _recover_inflight(path: Path) -> str | None:
         path, max_rollback_bytes=MAX_BATCH_BYTES, strict=True, force_fsync=True
     )
     if settled.status == "committed":
-        REC.commit_chunk(path, settled.start, settled.end)
+        REC.commit_chunk(path, settled.start, settled.end, settled.sha256)
     elif settled.status in ("clean", "rolled_back", "stale"):
-        REC.abandon_chunk(path, settled.start, settled.end)
+        REC.abandon_chunk(path, settled.start, settled.end, settled.sha256)
     if settled.status == "refused":
         return settled.error
     if settled.status == "none" and path.is_file():
@@ -349,6 +362,15 @@ def _recover_inflight(path: Path) -> str | None:
         if exceeded:
             return f"refused to truncate {path.name}: unterminated tail reaches {MAX_BATCH_BYTES} byte limit without marker"
     return None
+
+
+def _reconcile_pending_chunks(data_root: Path) -> None:
+    """Verify any unconfirmed in-memory chunks for ``data_root`` against disk under the lock."""
+    for chunk_path, start, end, digest in REC.pending_chunks_for(log_dir(data_root)):
+        if append_range_matches(chunk_path, start, end, digest):
+            REC.commit_chunk(chunk_path, start, end, digest)
+        else:
+            REC.abandon_chunk(chunk_path, start, end, digest)
 
 
 def _recover_all_receipts(data_root: Path) -> dict[Path, str]:
@@ -506,20 +528,21 @@ def _append(path: Path, entries: Sequence[str | tuple[str, str, int]]) -> None:
             text = "".join(chunk_parts)
             expected = prefix + text.encode("utf-8")
             end = start + len(expected)
+            digest = hashlib.sha256(expected).hexdigest()
             if chunk_server:
-                REC.note_pending_chunk(path, start, end, chunk_server)
+                REC.note_pending_chunk(path, start, end, digest, chunk_server)
             try:
                 receipt = write_append_receipt(path, start, expected)
             except BaseException:
                 if chunk_server:
-                    REC.abandon_chunk(path, start, end)
+                    REC.abandon_chunk(path, start, end, digest)
                 raise
             _append_bytes(path, text)
             actual = path.stat().st_size if path.is_file() else 0
             if actual == end:
                 receipt.unlink(missing_ok=True)
                 if chunk_server:
-                    REC.commit_chunk(path, start, end)
+                    REC.commit_chunk(path, start, end, digest)
             else:
                 raise OSError(
                     errno.EIO,
@@ -578,10 +601,11 @@ def accept(data_root: Path, batch: Any, now: float | None = None) -> dict[str, A
     rows, events, page = validate(batch)
     with _interprocess_lock(data_root), _lock:
         refusals = _recover_all_receipts(data_root)
+        _reconcile_pending_chunks(data_root)
         housekeep(data_root, now)
         m = mode(data_root, now)
         if m["mode"] == "off":
-            REC.clear_all(now)
+            REC.clear_all(now, data_root=data_root)
             return {**m, "kept": 0}
         errors: list[str] = []
         for err in refusals.values():
@@ -613,7 +637,7 @@ def accept(data_root: Path, batch: Any, now: float | None = None) -> dict[str, A
         want_full = False
         if m["mode"] == "full":
             page_evs = [[e[0], e[1], e[2] if len(e) > 2 else None, *(e[3:5])] for e in events]
-            if page_evs or REC.has_events():
+            if page_evs or REC.has_events(data_root):
                 want_full = True
                 page_full_lines = [
                     json.dumps({"page": page, "e": e} if page else {"e": e}, separators=(",", ":"))
@@ -636,24 +660,29 @@ def accept(data_root: Path, batch: Any, now: float | None = None) -> dict[str, A
                     recent_full = _recent_full_for_page(raw_recent_full, page)
                     page_full_lines = _uncommitted_batch_lines(recent_full, page_full_lines)
 
+        if m["mode"] == "full" and (want_full or REC.has_events(data_root)):
+            REC.stage_events(data_root)
+
         kept = 0
         if light_err is None:
             light_entries: list[str | tuple[str, str, int]] = list(light_page_lines)
-            for seq, server_row in REC.stage_rows(now):
+            for seq, server_row in REC.stage_rows(now, data_root):
                 light_entries.append((json.dumps(server_row, separators=(",", ":")), "light", seq))
             _append(light_path, light_entries)
             kept += len(rows)
+        else:
+            REC.stage_rows(now, data_root)
 
         if m["mode"] == "full":
             if want_full and not full_refused and full_path is not None:
-                staged_evs = REC.stage_events()
+                staged_evs = REC.stage_events(data_root)
                 full_entries: list[str | tuple[str, str, int]] = list(page_full_lines)
                 for seq, ev in staged_evs:
                     full_entries.append((json.dumps({"src": "server", "e": ev}, separators=(",", ":")), "full", seq))
                 _append(full_path, full_entries)
                 kept += len(page_evs) + len(staged_evs)
         else:
-            REC.drain_events()
+            REC.drain_events(data_root)
         for err in _scan_disk_recovery_errors(data_root):
             if err not in errors:
                 errors.append(err)
@@ -680,9 +709,9 @@ class Recorder:
         self.error = ""
         self._errors_by_root: dict[Path, str] = {}
         self.events: deque[list[Any]] = deque(maxlen=20_000)
-        self._staged_rows: deque[tuple[int, dict[str, Any]]] = deque(maxlen=1_440)
-        self._staged_events: deque[tuple[int, list[Any]]] = deque()
-        self._pending_chunks: dict[tuple[Path, int, int], list[tuple[str, int]]] = {}
+        self._staged_rows_by_folder: dict[Path, deque[tuple[int, dict[str, Any]]]] = {}
+        self._staged_events_by_folder: dict[Path, deque[tuple[int, list[Any]]]] = {}
+        self._pending_chunks: dict[tuple[Path, int, int, str], list[tuple[str, int]]] = {}
         self._next_seq = 1
         self._reset(time.time())
 
@@ -772,102 +801,165 @@ class Recorder:
         self._reset(now)
         return row
 
-    def take(self, now: float | None = None) -> dict[str, Any] | None:
+    def take(self, now: float | None = None, data_root: Path | None = None) -> dict[str, Any] | None:
         """The minute so far as a row, or None when nothing happened; reset."""
         now = time.time() if now is None else now
+        folder = _staged_folder(data_root)
         with self.lock:
             row = self._build_active_row_locked(now)
-            if row is None and self._staged_rows:
-                _, row = self._staged_rows[-1]
-            self._staged_rows.clear()
+            if folder is None:
+                if row is None:
+                    for q in self._staged_rows_by_folder.values():
+                        if q:
+                            _, row = q[-1]
+                self._staged_rows_by_folder.clear()
+            else:
+                staged = self._staged_rows_by_folder.pop(folder, None)
+                if row is None and staged:
+                    _, row = staged[-1]
+            self._drop_pending_kind_locked("light", folder=folder)
             return row
 
-    def stage_rows(self, now: float | None = None) -> list[tuple[int, dict[str, Any]]]:
-        """Atomically detach active minute counters into an immutable staged row."""
+    def stage_rows(self, now: float | None = None, data_root: Path | None = None) -> list[tuple[int, dict[str, Any]]]:
+        """Atomically detach active minute counters into an immutable staged row for ``data_root``."""
         now = time.time() if now is None else now
+        folder = _staged_folder(data_root) or _DEFAULT_STAGED_FOLDER
         with self.lock:
             row = self._build_active_row_locked(now)
             if row is not None:
                 seq = self._next_seq
                 self._next_seq += 1
-                self._staged_rows.append((seq, row))
-            return list(self._staged_rows)
+                q = self._staged_rows_by_folder.setdefault(folder, deque(maxlen=1_440))
+                q.append((seq, row))
+            return list(self._staged_rows_by_folder.get(folder, ()))
 
-    def stage_events(self) -> list[tuple[int, list[Any]]]:
-        """Atomically detach active full-mode events into immutable staged items."""
+    def stage_events(self, data_root: Path | None = None) -> list[tuple[int, list[Any]]]:
+        """Atomically detach active full-mode events into immutable staged items for ``data_root``."""
+        folder = _staged_folder(data_root) or _DEFAULT_STAGED_FOLDER
         with self.lock:
-            while self.events:
-                seq = self._next_seq
-                self._next_seq += 1
-                self._staged_events.append((seq, self.events.popleft()))
-            while len(self._staged_events) > 20_000:
-                self._staged_events.popleft()
-            return list(self._staged_events)
+            if self.events:
+                q = self._staged_events_by_folder.setdefault(folder, deque())
+                while self.events:
+                    seq = self._next_seq
+                    self._next_seq += 1
+                    q.append((seq, self.events.popleft()))
+                while len(q) > 20_000:
+                    q.popleft()
+            return list(self._staged_events_by_folder.get(folder, ()))
 
     def note_pending_chunk(
-        self, path: Path, start: int, end: int, items: list[tuple[str, int]]
+        self, path: Path, start: int, end: int, sha256: str, items: list[tuple[str, int]]
     ) -> None:
-        key = (Path(path).resolve(), start, end)
+        key = (Path(path).resolve(), start, end, sha256)
         with self.lock:
             self._pending_chunks[key] = list(items)
             while len(self._pending_chunks) > 256:
                 self._pending_chunks.pop(next(iter(self._pending_chunks)))
 
-    def _drop_committed_items_locked(self, items: list[tuple[str, int]]) -> None:
+    def pending_chunks_for(self, folder: Path) -> list[tuple[Path, int, int, str]]:
+        with self.lock:
+            if not self._pending_chunks:
+                return []
+            keys = list(self._pending_chunks.keys())
+        resolved_folder = Path(folder).resolve()
+        return [key for key in keys if key[0].parent == resolved_folder]
+
+    def _drop_pending_kind_locked(self, kind: str, folder: Path | None = None) -> None:
+        if not self._pending_chunks:
+            return
+        for key in list(self._pending_chunks.keys()):
+            if folder is not None and key[0].parent != folder:
+                continue
+            kept = [item for item in self._pending_chunks[key] if item[0] != kind]
+            if kept:
+                self._pending_chunks[key] = kept
+            else:
+                self._pending_chunks.pop(key, None)
+
+    def _drop_committed_items_locked(self, folder: Path, items: list[tuple[str, int]]) -> None:
         light_seqs = {seq for kind, seq in items if kind == "light"}
         full_seqs = {seq for kind, seq in items if kind == "full"}
-        if light_seqs and self._staged_rows:
-            self._staged_rows = deque(
-                ((s, r) for s, r in self._staged_rows if s not in light_seqs),
+        if light_seqs and folder in self._staged_rows_by_folder:
+            kept_rows = deque(
+                ((s, r) for s, r in self._staged_rows_by_folder[folder] if s not in light_seqs),
                 maxlen=1_440,
             )
-        if full_seqs and self._staged_events:
-            self._staged_events = deque(
-                (s, e) for s, e in self._staged_events if s not in full_seqs
+            if kept_rows:
+                self._staged_rows_by_folder[folder] = kept_rows
+            else:
+                self._staged_rows_by_folder.pop(folder, None)
+        if full_seqs and folder in self._staged_events_by_folder:
+            kept_events = deque(
+                (s, e) for s, e in self._staged_events_by_folder[folder] if s not in full_seqs
             )
+            if kept_events:
+                self._staged_events_by_folder[folder] = kept_events
+            else:
+                self._staged_events_by_folder.pop(folder, None)
 
-    def commit_chunk(self, path: Path, start: int, end: int) -> None:
-        key = (Path(path).resolve(), start, end)
+    def commit_chunk(self, path: Path, start: int, end: int, sha256: str) -> None:
+        resolved = Path(path).resolve()
+        key = (resolved, start, end, sha256)
         with self.lock:
             items = self._pending_chunks.pop(key, None)
             if items:
-                self._drop_committed_items_locked(items)
+                self._drop_committed_items_locked(resolved.parent, items)
 
-    def abandon_chunk(self, path: Path, start: int, end: int) -> None:
-        key = (Path(path).resolve(), start, end)
+    def abandon_chunk(self, path: Path, start: int, end: int, sha256: str) -> None:
+        key = (Path(path).resolve(), start, end, sha256)
         with self.lock:
             self._pending_chunks.pop(key, None)
 
-    def clear_all(self, now: float | None = None) -> None:
+    def clear_all(self, now: float | None = None, data_root: Path | None = None) -> None:
         now = time.time() if now is None else now
+        folder = _staged_folder(data_root)
         with self.lock:
             self._reset(now)
-            self._staged_rows.clear()
             self.events.clear()
-            self._staged_events.clear()
-            self._pending_chunks.clear()
+            if folder is None:
+                self._staged_rows_by_folder.clear()
+                self._staged_events_by_folder.clear()
+                self._pending_chunks.clear()
+            else:
+                self._staged_rows_by_folder.pop(folder, None)
+                self._staged_events_by_folder.pop(folder, None)
+                for key in [k for k in self._pending_chunks if k[0].parent == folder]:
+                    self._pending_chunks.pop(key, None)
 
-    def peek(self) -> dict[str, Any]:
+    def peek(self, data_root: Path | None = None) -> dict[str, Any]:
         """The minute so far, without taking it."""
+        folder = _staged_folder(data_root)
         with self.lock:
+            if folder is None:
+                staged_events = sum(len(q) for q in self._staged_events_by_folder.values())
+            else:
+                staged_events = len(self._staged_events_by_folder.get(folder, ()))
             return {
                 "since": self.since,
                 "tmux": {k: list(v) for k, v in self.tmux.items()},
                 "writes": list(self.writes),
                 "sends": list(self.sends),
-                "events": len(self.events) + len(self._staged_events),
+                "events": len(self.events) + staged_events,
             }
 
-    def has_events(self) -> bool:
+    def has_events(self, data_root: Path | None = None) -> bool:
+        folder = _staged_folder(data_root)
         with self.lock:
-            return bool(self.events or self._staged_events)
+            if folder is None:
+                return bool(self.events or any(self._staged_events_by_folder.values()))
+            return bool(self.events or self._staged_events_by_folder.get(folder))
 
-    def drain_events(self) -> list[list[Any]]:
+    def drain_events(self, data_root: Path | None = None) -> list[list[Any]]:
+        folder = _staged_folder(data_root)
         with self.lock:
-            out = [ev for _, ev in self._staged_events] + list(self.events)
-            self._staged_events.clear()
+            if folder is None:
+                out = [ev for q in self._staged_events_by_folder.values() for _, ev in q] + list(self.events)
+                self._staged_events_by_folder.clear()
+            else:
+                staged = self._staged_events_by_folder.pop(folder, ())
+                out = [ev for _, ev in staged] + list(self.events)
             self.events.clear()
-            self._pending_chunks.clear()
+            self._drop_pending_kind_locked("full", folder=folder)
             return out
 
 
@@ -1127,7 +1219,7 @@ def report(data_root: Path, now: float | None = None, tmux_version: str = "") ->
         "summary": summary(data_root, today, now),
         "light": {yesterday: _read_rows(_light_path(data_root, yesterday)), today: _read_rows(_light_path(data_root, today))},
         "full_last_hour": full,
-        "server_now": REC.peek(),
+        "server_now": REC.peek(data_root),
     }
     if recovery_err:
         out["error"] = recovery_err

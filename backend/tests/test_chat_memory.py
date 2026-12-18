@@ -1896,3 +1896,208 @@ def test_legacy_git_backup_refuses_non_boolean_destination_for_string_null_and_z
                 "alpha": {"memory": True, "git_backup": False},
                 "beta": {"git_backup": True},
             }
+
+
+def test_archive_project_settings_slice_rejects_invalid_values_before_writing_either_file(
+    tmp_path: Path,
+) -> None:
+    """Archiving a project's settings slice validates projects.<code> and chats.<aid> with the same
+    strict validator used by restore BEFORE writing either trash/settings-slice.json or settings.json:
+    invalid entries (e.g. non-boolean memory/git_backup or null) refuse with both files unchanged,
+    and full delete_project_data refuses before moving files; once fixed, delete + restore round-trip."""
+    import json as _json
+    from backend import chatstore, project_admin
+    from backend.db import ViewStore
+
+    bad_cases: list[tuple[str, dict[str, object], str]] = [
+        ("proj_memory_str", {"projects": {"alpha": {"memory": "false"}}}, "boolean"),
+        ("proj_git_backup_int", {"projects": {"alpha": {"git_backup": 0}}}, "boolean"),
+        ("proj_memory_null", {"projects": {"alpha": {"memory": None}}}, "boolean"),
+        ("proj_null_entry", {"projects": {"alpha": None}}, "JSON object"),
+        ("chat_memory_str", {"projects": {"alpha": {"memory": False}}, "chats": {"cc-arch-01": {"memory": "false"}}}, "boolean"),
+        ("chat_memory_null", {"chats": {"cc-arch-01": {"memory": None}}}, "boolean"),
+        ("chat_null_entry", {"chats": {"cc-arch-01": None}}, "JSON object"),
+    ]
+
+    for name, bad_doc, match_re in bad_cases:
+        root = tmp_path / f"direct_{name}"
+        trash = tmp_path / f"trash_{name}"
+        root.mkdir()
+        trash.mkdir()
+        chatstore.folder(trash, "alpha", "cc-arch-01").mkdir(parents=True)
+        settings_path = root / "settings.json"
+        raw_before = _json.dumps(bad_doc, indent=2) + "\n"
+        settings_path.write_text(raw_before, encoding="utf-8")
+
+        moved: dict[str, int] = {}
+        with pytest.raises(ValueError, match=match_re):
+            project_admin._archive_project_settings_slice(root, trash, "alpha", moved)
+
+        assert settings_path.read_text(encoding="utf-8") == raw_before
+        assert not (trash / "settings-slice.json").exists()
+        assert moved == {}
+
+    # Full delete_project_data refuses BEFORE moving project files or creating a trash archive.
+    root_full = tmp_path / "full_delete_bad_slice"
+    root_full.mkdir()
+    chat_dir = chatstore.folder(root_full, "alpha", "cc-arch-02")
+    chat_dir.mkdir(parents=True)
+    (chat_dir / "meta.json").write_text(_json.dumps({"agent_id": "cc-arch-02", "project": "alpha"}), encoding="utf-8")
+    (chat_dir / "chat.md").write_text("--- turn ---\nhello\n", encoding="utf-8")
+    settings_full = root_full / "settings.json"
+    bad_full = {
+        "projects": {"alpha": {"memory": "false"}, "beta": {"memory": "unrelated-bad"}},
+        "chats": {"cc-arch-02": {"memory": True}},
+    }
+    raw_bad_full = _json.dumps(bad_full, indent=2) + "\n"
+    settings_full.write_text(raw_bad_full, encoding="utf-8")
+
+    store = ViewStore(data_root=root_full)
+    with pytest.raises(project_admin.DeleteRefused) as exc_info:
+        project_admin.delete_project_data(store, "alpha")
+    assert exc_info.value.status == 409
+    assert "boolean" in exc_info.value.detail
+    assert settings_full.read_text(encoding="utf-8") == raw_bad_full
+    assert (chat_dir / "chat.md").is_file()
+    assert not (root_full / project_admin.TRASH_DIR).exists()
+
+    # Repair alpha's own entry (leaving unrelated beta untouched): delete + restore round-trips cleanly.
+    repaired = {
+        "projects": {"alpha": {"memory": False, "git_backup": True}, "beta": {"memory": "unrelated-bad"}},
+        "chats": {"cc-arch-02": {"memory": True}},
+    }
+    settings_full.write_text(_json.dumps(repaired, indent=2) + "\n", encoding="utf-8")
+    del_out = project_admin.delete_project_data(store, "alpha")
+    trash_dir = Path(del_out["trash"])
+    assert (trash_dir / "settings-slice.json").is_file()
+    assert _json.loads(settings_full.read_text(encoding="utf-8")) == {
+        "projects": {"beta": {"memory": "unrelated-bad"}},
+    }
+    project_admin.restore_project_archive(store, trash_dir)
+    assert _json.loads(settings_full.read_text(encoding="utf-8")) == repaired
+
+
+def test_settings_slice_preflight_and_archive_refuse_unreadable_chat_or_projects_dirs_then_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Unknown chat ownership due to unreadable chats/ or projects/ directories must never be
+    treated as confirmed absence: both preflight and archive refuse without modifying settings.json
+    or trash/settings-slice.json, and succeed cleanly once access is restored."""
+    import json as _json
+    import os as _os
+    from backend import chatstore, project_admin
+
+    # 1. PermissionError on os.listdir(chats_root(root, 'alpha')) must not let preflight pass
+    #    over an invalid chats.<aid>.memory value, and same error on trash must refuse archive.
+    root1 = tmp_path / "unreadable_chats"
+    trash1 = tmp_path / "trash_unreadable_chats"
+    root1.mkdir()
+    trash1.mkdir()
+    agent1 = "cc-perm-01"
+    chatstore.folder(root1, "alpha", agent1).mkdir(parents=True)
+    chatstore.folder(trash1, "alpha", agent1).mkdir(parents=True)
+    settings1 = root1 / "settings.json"
+    bad_raw = _json.dumps({"chats": {agent1: {"memory": "false"}}}, indent=2) + "\n"
+    settings1.write_text(bad_raw, encoding="utf-8")
+
+    # Control: readable chats_root catches the invalid boolean in preflight.
+    with pytest.raises(project_admin.DeleteRefused) as ctrl_exc:
+        project_admin._preflight_project_settings_slice(root1, "alpha")
+    assert ctrl_exc.value.status == 409 and "boolean" in ctrl_exc.value.detail
+
+    real_listdir = _os.listdir
+    live_chats_dir = chatstore.chats_root(root1, "alpha")
+    trash_chats_dir = chatstore.chats_root(trash1, "alpha")
+
+    def deny_live_chats_listdir(p: object = ".") -> list[str]:
+        if Path(str(p)) == live_chats_dir:
+            raise PermissionError("simulated chats dir permission error")
+        return real_listdir(p)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as m:
+        m.setattr(_os, "listdir", deny_live_chats_listdir)
+        with pytest.raises(project_admin.DeleteRefused) as err_exc:
+            project_admin._preflight_project_settings_slice(root1, "alpha")
+        assert err_exc.value.status == 409
+    assert settings1.read_text(encoding="utf-8") == bad_raw
+
+    def deny_trash_chats_listdir(p: object = ".") -> list[str]:
+        if Path(str(p)) == trash_chats_dir:
+            raise PermissionError("simulated trash chats dir permission error")
+        return real_listdir(p)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as m:
+        m.setattr(_os, "listdir", deny_trash_chats_listdir)
+        with pytest.raises(PermissionError, match="trash chats dir"):
+            project_admin._archive_project_settings_slice(root1, trash1, "alpha", {})
+    assert settings1.read_text(encoding="utf-8") == bad_raw
+    assert not (trash1 / "settings-slice.json").exists()
+
+    # Repair boolean and retry with access restored -> both preflight and archive succeed.
+    good_raw = _json.dumps({"chats": {agent1: {"memory": False}}}, indent=2) + "\n"
+    settings1.write_text(good_raw, encoding="utf-8")
+    project_admin._preflight_project_settings_slice(root1, "alpha")
+    # Remove live alpha folder to simulate post-rename state, then archive cleanly.
+    import shutil as _shutil
+
+    _shutil.rmtree(root1 / "projects" / "alpha")
+    moved1: dict[str, int] = {}
+    project_admin._archive_project_settings_slice(root1, trash1, "alpha", moved1)
+    assert moved1 == {"settings_entries": 1}
+    assert _json.loads(settings1.read_text(encoding="utf-8")) == {}
+    assert _json.loads((trash1 / "settings-slice.json").read_text(encoding="utf-8")) == {
+        "projects": {},
+        "chats": {agent1: {"memory": False}},
+    }
+
+    # 2. PermissionError on os.scandir(root / 'projects') must not treat live beta chat as absent
+    #    and strip chats.<agent> from live settings.json.
+    root2 = tmp_path / "unreadable_projects"
+    trash2 = tmp_path / "trash_unreadable_projects"
+    root2.mkdir()
+    trash2.mkdir()
+    agent2 = "cc-shared-02"
+    chatstore.folder(trash2, "alpha", agent2).mkdir(parents=True)
+    chatstore.folder(root2, "beta", agent2).mkdir(parents=True)
+    settings2 = root2 / "settings.json"
+    shared_doc = {"chats": {agent2: {"memory": False}}}
+    shared_raw = _json.dumps(shared_doc, indent=2) + "\n"
+    settings2.write_text(shared_raw, encoding="utf-8")
+
+    # Control: readable projects/ sees beta still holds agent2 and keeps live settings untouched.
+    moved_ctrl: dict[str, int] = {}
+    project_admin._archive_project_settings_slice(root2, trash2, "alpha", moved_ctrl)
+    assert moved_ctrl == {}
+    assert settings2.read_text(encoding="utf-8") == shared_raw
+    assert not (trash2 / "settings-slice.json").exists()
+
+    real_scandir = _os.scandir
+    projects_dir2 = root2 / "projects"
+
+    def deny_projects_scandir(p: object = ".") -> object:
+        if Path(str(p)) == projects_dir2:
+            raise PermissionError("simulated projects dir permission error")
+        return real_scandir(p)  # type: ignore[arg-type]
+
+    with monkeypatch.context() as m:
+        m.setattr(_os, "scandir", deny_projects_scandir)
+        with pytest.raises(PermissionError, match="projects dir"):
+            project_admin._archive_project_settings_slice(root2, trash2, "alpha", {})
+    assert settings2.read_text(encoding="utf-8") == shared_raw
+    assert not (trash2 / "settings-slice.json").exists()
+
+    # Preflight with live alpha + beta also refuses when projects/ cannot be scanned.
+    chatstore.folder(root2, "alpha", agent2).mkdir(parents=True)
+    with monkeypatch.context() as m:
+        m.setattr(_os, "scandir", deny_projects_scandir)
+        with pytest.raises(project_admin.DeleteRefused) as pf_exc:
+            project_admin._preflight_project_settings_slice(root2, "alpha")
+        assert pf_exc.value.status == 409
+
+    # Retry once projects/ is readable again -> live beta override remains intact, no slice written.
+    _shutil.rmtree(root2 / "projects" / "alpha")
+    moved_retry: dict[str, int] = {}
+    project_admin._archive_project_settings_slice(root2, trash2, "alpha", moved_retry)
+    assert moved_retry == {}
+    assert settings2.read_text(encoding="utf-8") == shared_raw
+    assert not (trash2 / "settings-slice.json").exists()

@@ -33,7 +33,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from functools import cache
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, NamedTuple
+from typing import Any, Callable, Iterable, Iterator, NamedTuple, Sequence
 from uuid import UUID
 
 def pasted_content_patterns(*, exact_name: bool, ignore_case: bool = False):
@@ -52,6 +52,8 @@ HOOK_PROMPT_LOCK_TIMEOUT_S = 0.075
 HOOK_STOP_LOCK_TIMEOUT_S = 3.0
 HOOK_LOCK_POLL_INTERVAL_S = 0.01
 PENDING_CAPTURE_DIR = "pending-capture"
+QUOTE_INDEX_FILE = "quote-index.jsonl"
+QUOTE_SPANS_FILE = "quote-spans.jsonl"
 PROCESS_ANCESTOR_LIMIT = 12
 
 try:  # pragma: no cover — non-Unix platforms
@@ -244,6 +246,10 @@ _LOUD_RE = re.compile(r"(?<![\w#])###(?=[A-Za-z])")
 #: A tag's ``#``: the regexes of every command read ``(?<![\w#])#word``, so a
 #: second ``#`` in front makes it read by none.
 _TAG_HASH_RE = re.compile(r"(?<![\w#])#(?=[A-Za-z])")
+#: Inside a confirmed SP quote span, both ``#word`` and ``###word`` are
+#: silenced to ``##word`` before ``#mute`` and ``###`` run, so a quoted
+#: ``#mute`` or ``###`` never suppresses real operator tags outside the quote.
+_QUOTE_TAG_HASH_RE = re.compile(r"(?<![\w#])(?:#|###)(?=[A-Za-z])")
 
 
 #: ``#mute`` anywhere in a message: no command in it runs, ``###`` ones too.
@@ -251,13 +257,48 @@ _MUTE_RE = re.compile(r"(?<![\w#])#mute(?![\w-])", re.IGNORECASE)
 _MUTED_RE = re.compile(r"(?<![\w#])##mute(?![\w-])", re.IGNORECASE)
 
 
-def command_text(text: str) -> str:
-    """The message as the commands read it. With ``#mute`` in it, every tag is
-    silenced (its ``#`` doubled) but ``#mute`` itself, so the notice can say
-    so. Else, with a ``###`` command in it, that command reads as an ordinary
-    one and every other tag is silenced; without one, the message as it is."""
+def _silence_quote_spans(text: str, quote_spans: Sequence[tuple[int, int]]) -> str:
+    """Mask ``#tag`` and ``###tag`` strictly inside ``quote_spans`` to ``##tag``."""
+    valid = sorted(
+        (max(0, int(s)), min(len(text), int(e)))
+        for s, e in quote_spans
+        if int(s) < int(e) and int(s) < len(text) and int(e) > 0
+    )
+    if not valid:
+        return text
+    merged: list[tuple[int, int]] = [valid[0]]
+    for s, e in valid[1:]:
+        ps, pe = merged[-1]
+        if s <= pe:
+            if e > pe:
+                merged[-1] = (ps, e)
+        else:
+            merged.append((s, e))
+
+    def _mask(match: re.Match[str]) -> str:
+        ms, me = match.start(), match.end()
+        for s, e in merged:
+            if ms < s:
+                return match.group(0)
+            if s <= ms and me <= e:
+                return "##"
+        return match.group(0)
+
+    return _QUOTE_TAG_HASH_RE.sub(_mask, text)
+
+
+def command_text(text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> str:
+    """The message as the commands read it. Tags inside confirmed SP
+    ``quote_spans`` are silenced first (``#`` / ``###`` → ``##``) so a quoted
+    ``#mute`` or ``###`` never suppresses the operator's own commands. Then
+    with ``#mute`` in it, every tag is silenced (its ``#`` doubled) but
+    ``#mute`` itself, so the notice can say so. Else, with a ``###`` command
+    in it, that command reads as an ordinary one and every other tag is
+    silenced; without one, the message as it is."""
     if not text:
         return text
+    if quote_spans:
+        text = _silence_quote_spans(text, quote_spans)
     if _MUTE_RE.search(text):
         return _MUTED_RE.sub("#mute", _TAG_HASH_RE.sub("##", _LOUD_RE.sub("#", text)))
     if not _LOUD_RE.search(text):
@@ -908,6 +949,9 @@ def replace_file(src: Any, dst: Any, *, before_replace: Callable[[], None] | Non
             time.sleep(WINDOWS_REPLACE_RETRY_DELAY_S)
 
 
+_ARCHIVE_TAIL_RE = re.compile(r"-(\d{8}T\d{6}\.\d{6}Z)-(\d+)-(\d+)$")
+
+
 def server_log_patterns(log_file: Any) -> tuple[re.Pattern[str], re.Pattern[str]]:
     """(an archive of the server's log ``log_file``, plain or compressed;
     a compression left unfinished). An archive is the live file renamed:
@@ -916,6 +960,34 @@ def server_log_patterns(log_file: Any) -> tuple[re.Pattern[str], re.Pattern[str]
     stem, suffix = re.escape(path.stem), re.escape(path.suffix)
     name = rf"{stem}-(\d{{8}}T\d{{6}}\.\d{{6}}Z)-\d+-\d+{suffix}"
     return re.compile(rf"^{name}(\.gz)?$"), re.compile(rf"^{name}\.gz\.tmp$")
+
+
+def server_log_archive_key(
+    log_file: Any,
+    name: str,
+    *,
+    pattern: re.Pattern[str] | None = None,
+) -> tuple[str, int, int] | None:
+    """Chronological sort key ``(utc_stamp, pid, seq)`` for one archive name
+    of ``log_file`` (plain or ``.gz``), or ``None`` if ``name`` is not one.
+
+    ``pid`` and ``seq`` are parsed as integers so archives cut within the same
+    clock tick keep their true cut order across digit boundaries (``-9`` before
+    ``-10``, ``-99`` before ``-100``). Every reader (``server_log_files``) and
+    maintenance/pruning pass (``logbook``) shares this one key."""
+    live = Path(log_file)
+    archive = pattern if pattern is not None else server_log_patterns(live)[0]
+    found = archive.match(name)
+    if not found:
+        return None
+    gz = found.group(2) or ""
+    plain = name[:-len(gz)] if gz else name
+    suffix = live.suffix
+    body = plain[:-len(suffix)] if suffix else plain
+    tail = _ARCHIVE_TAIL_RE.search(body)
+    if tail is None:
+        return None
+    return (tail.group(1), int(tail.group(2)), int(tail.group(3)))
 
 
 def server_log_files(log_file: Any) -> list[Path]:
@@ -933,17 +1005,20 @@ def server_log_files(log_file: Any) -> list[Path]:
     archive, _ = server_log_patterns(live)
     legacy = re.compile(rf"^{re.escape(live.name)}\.(\d+)$")
     old: list[tuple[int, Path]] = []
-    cut: dict[str, Path] = {}
+    cut: dict[str, tuple[tuple[str, int, int], Path]] = {}
     for entry in live.parent.iterdir():
         number, found = legacy.match(entry.name), archive.match(entry.name)
         if number:
             old.append((int(number.group(1)), entry))
         elif found:
-            plain = entry.name.removesuffix(".gz")
-            if not found.group(2) or plain not in cut:
-                cut[plain] = entry
+            gz = found.group(2) or ""
+            plain = entry.name[:-len(gz)] if gz else entry.name
+            if not gz or plain not in cut:
+                order = server_log_archive_key(live, plain, pattern=archive)
+                if order is not None:
+                    cut[plain] = (order, entry)
     files = [path for _, path in sorted(old, key=lambda item: -item[0])]
-    files += [cut[name] for name in sorted(cut)]
+    files += [path for _, (_, path) in sorted(cut.items(), key=lambda item: (item[1][0], item[0]))]
     return files + ([live] if live.is_file() else [])
 
 
@@ -1263,15 +1338,15 @@ MEMORY_TAG_RE = re.compile(r"(?<![\w#])#memory(?![\w-])", re.IGNORECASE)
 MEMORY_OFF_TAG_RE = re.compile(r"(?<![\w#])#memory-off(?![\w-])", re.IGNORECASE)
 
 
-def memory_tag_command(text: str) -> bool | None:
+def memory_tag_command(text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> bool | None:
     """Return ``True`` for ``#memory``, ``False`` for ``#memory-off``, or ``None`` when neither appears.
 
-    Reads only operator messages after ``command_text`` (so ``#mute`` and ``###`` suppression apply);
-    when both tags appear in one message, the last one wins.
+    Reads only operator messages after ``command_text`` (so ``quote_spans``, ``#mute`` and ``###``
+    suppression apply); when both tags appear in one message, the last one wins.
     """
     if not operator_wrote(text):
         return None
-    cmd = command_text(text)
+    cmd = command_text(text, quote_spans=quote_spans)
     if not cmd:
         return None
     last_pos = -1
@@ -1309,6 +1384,62 @@ def _atomic_write_settings_doc(path: Path, doc: dict[str, Any]) -> None:
 
 
 SETTINGS_LOCK_TIMEOUT_S = 5.0
+PROJECT_BOOL_KEYS = ("memory", "git_backup")
+CHAT_BOOL_KEYS = ("memory",)
+
+
+def validate_project_settings_entry(
+    code: Any,
+    cfg: Any,
+    *,
+    source: str = SETTINGS_FILENAME,
+    bool_keys: tuple[str, ...] = PROJECT_BOOL_KEYS,
+) -> dict[str, Any]:
+    """Validate one ``projects.<code>`` mapping entry; raises ``ValueError`` on bad shape or non-boolean flags."""
+    if not isinstance(code, str) or not isinstance(cfg, dict):
+        raise ValueError(f"{source} projects.{code} entry is not a JSON object")
+    for bkey in bool_keys:
+        if bkey in cfg and not isinstance(cfg[bkey], bool):
+            raise ValueError(f"{source} projects.{code}.{bkey} must be boolean")
+    return dict(cfg)
+
+
+def validate_chat_settings_entry(
+    agent_id: Any,
+    cfg: Any,
+    *,
+    source: str = SETTINGS_FILENAME,
+    bool_keys: tuple[str, ...] = CHAT_BOOL_KEYS,
+) -> dict[str, Any]:
+    """Validate one ``chats.<agent_id>`` mapping entry; raises ``ValueError`` on bad shape or non-boolean flags."""
+    if not isinstance(agent_id, str) or not isinstance(cfg, dict):
+        raise ValueError(f"{source} chats.{agent_id} entry is not a JSON object")
+    for bkey in bool_keys:
+        if bkey in cfg and not isinstance(cfg[bkey], bool):
+            raise ValueError(f"{source} chats.{agent_id}.{bkey} must be boolean")
+    return dict(cfg)
+
+
+def validate_settings_slice(
+    raw_projects: Any,
+    raw_chats: Any,
+    *,
+    source: str = SETTINGS_FILENAME,
+) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Validate both ``projects`` and ``chats`` slice maps using the single strict entry rules."""
+    if not isinstance(raw_projects, dict) or not isinstance(raw_chats, dict):
+        raise ValueError(f"{source} sections must be JSON objects")
+    out_projects: dict[str, dict[str, Any]] = {}
+    for pcode, pcfg in raw_projects.items():
+        validated = validate_project_settings_entry(pcode, pcfg, source=source)
+        if validated:
+            out_projects[pcode] = validated
+    out_chats: dict[str, dict[str, Any]] = {}
+    for aid, ccfg in raw_chats.items():
+        validated = validate_chat_settings_entry(aid, ccfg, source=source)
+        if validated:
+            out_chats[aid] = validated
+    return out_projects, out_chats
 
 
 def _raise_strict_settings_error(reason: str) -> None:
@@ -1437,8 +1568,7 @@ def set_project_feature_choice(data_root: Any, project: str, feature: str, enabl
             raw_projects = doc.get("projects")
             projects: dict[str, Any] = dict(raw_projects) if isinstance(raw_projects, dict) else {}
             for p_code, p_cfg in projects.items():
-                if not isinstance(p_code, str) or not isinstance(p_cfg, dict):
-                    raise ValueError(f"projects.{p_code} entry is not a JSON object")
+                validate_project_settings_entry(p_code, p_cfg, bool_keys=())
             cur = projects.get(project)
             entry = dict(cur) if isinstance(cur, dict) else {}
             if enabled is None:
@@ -1481,11 +1611,9 @@ def set_project_feature_choice(data_root: Any, project: str, feature: str, enabl
             doc: dict[str, Any] = json.loads(before) if before is not None else {}
             raw_projects = doc.get("projects")
             projects: dict[str, Any] = dict(raw_projects) if isinstance(raw_projects, dict) else {}
+            check_keys = ("git_backup",) if legacy_present else ()
             for p_code, p_cfg in projects.items():
-                if not isinstance(p_code, str) or not isinstance(p_cfg, dict):
-                    raise ValueError(f"projects.{p_code} entry is not a JSON object")
-                if legacy_present and "git_backup" in p_cfg and not isinstance(p_cfg["git_backup"], bool):
-                    raise ValueError(f"projects.{p_code}.git_backup must be boolean")
+                validate_project_settings_entry(p_code, p_cfg, bool_keys=check_keys)
             for leg_code, leg_val in legacy_choices.items():
                 cur_entry = projects.get(leg_code)
                 entry_dict = dict(cur_entry) if isinstance(cur_entry, dict) else {}
@@ -1609,8 +1737,7 @@ def set_chat_feature_choice(data_root: Any, agent_id: str, feature: str, enabled
         raw_chats = doc.get("chats")
         chats: dict[str, Any] = dict(raw_chats) if isinstance(raw_chats, dict) else {}
         for aid_k, c_cfg in chats.items():
-            if not isinstance(aid_k, str) or not isinstance(c_cfg, dict):
-                raise ValueError(f"chats.{aid_k} entry is not a JSON object")
+            validate_chat_settings_entry(aid_k, c_cfg, bool_keys=())
         cur = chats.get(agent_id)
         entry = dict(cur) if isinstance(cur, dict) else {}
         if enabled is None:
@@ -3791,14 +3918,14 @@ REPLY_SIDE = "reply"
 _TARGET_RE = re.compile(r"^(.+)#(\d+)(?:/(reply))?$")
 
 
-def message_mark_kinds(text: str) -> list[str]:
+def message_mark_kinds(text: str, *, quote_spans: Sequence[tuple[int, int]] = ()) -> list[str]:
     """The kinds of the message marks an operator's message carries, in
     order, once each; none for a message the tool wrote (NOT_OPERATOR). The
-    message is read as the commands read it (``###``, ``#mute``)."""
+    message is read as the commands read it (quote spans, ``###``, ``#mute``)."""
     if not text or text.lstrip().startswith(NOT_OPERATOR):
         return []
     out: list[str] = []
-    for m in MESSAGE_MARK_RE.finditer(command_text(text)):
+    for m in MESSAGE_MARK_RE.finditer(command_text(text, quote_spans=quote_spans)):
         kind = MESSAGE_MARK_KINDS[m.group(1).lower()]
         if kind not in out:
             out.append(kind)
@@ -3930,8 +4057,29 @@ def briefs_of(data_root: Any, agent_id: str = "") -> dict[str, dict[str, str]]:
     return out
 
 
+def _load_spquotes() -> Any:
+    for mod_name in ("backend.spquotes", "sp_spquotes"):
+        mod = sys.modules.get(mod_name)
+        if mod is not None:
+            return mod
+    import importlib.util
+
+    path = Path(__file__).with_name("spquotes.py")
+    spec = importlib.util.spec_from_file_location("sp_spquotes", path)
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["sp_spquotes"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:  # noqa: BLE001 — fail open
+        sys.modules.pop("sp_spquotes", None)
+        return None
+    return mod
+
+
 def carry_marks(data_root: Any, agent_id: str, turns: list[tuple[int, str, str, str]] | None = None,
-                helper: bool = False) -> list[dict[str, str]]:
+                helper: bool = False, *, chat_folder: Any = None) -> list[dict[str, str]]:
     """The carried messages of one chat in force: the marks in marks.csv
     (one per message, the newest; none unmarked), and, when ``turns`` are
     given, a #carry / #carry-brief tag in a turn the server has not adopted
@@ -3944,8 +4092,19 @@ def carry_marks(data_root: Any, agent_id: str, turns: list[tuple[int, str, str, 
     for r in sorted(rows, key=lambda r: r.get("marked_at") or ""):
         newest[(str(r["kind"]), str(r["target"]))] = r
     live = {k: r for k, r in newest.items() if not (r.get("removed_at") or "").strip()}
+    sq = None
+    spans_map: dict[int, Any] = {}
+    if chat_folder is not None and not helper and (Path(chat_folder) / QUOTE_SPANS_FILE).is_file():
+        sq = _load_spquotes()
+        if sq is not None:
+            spans_map = sq.read_quote_spans(Path(chat_folder))
     for n, at, said, _reply in ([] if helper else turns or []):
-        for kind in message_mark_kinds(said):
+        turn_spans: tuple[tuple[int, int], ...] = (
+            sq.spans_for_text(None, n, said, cache=spans_map)
+            if sq is not None and spans_map
+            else ()
+        )
+        for kind in message_mark_kinds(said, quote_spans=turn_spans):
             if kind not in CARRY_KINDS:
                 continue
             target = mark_target(agent_id, n)
@@ -4010,7 +4169,7 @@ def carried_items(data_root: Any, agent_id: str, chat_path: Any, *, reply_cap: i
     by_n = {n: (at, user, agent) for n, at, user, agent in turns}
     briefs = briefs_of(data_root, agent_id)
     out: list[dict[str, Any]] = []
-    for r in carry_marks(data_root, agent_id, turns, helper=helper):
+    for r in carry_marks(data_root, agent_id, turns, helper=helper, chat_folder=Path(chat_path).parent):
         parsed = parse_target(str(r["target"]))
         if parsed is None:
             continue
