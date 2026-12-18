@@ -64,11 +64,15 @@ from typing import Any, Iterator, Literal
 
 from . import limits, messagedb
 from .file_safety import (
+    APPEND_RECEIPT_GLOB,
     DATA_BACKUP_FOLDER,
     GIT_BACKUP_FOLDER,
     acquire_flock,
+    append_receipt_path,
+    append_receipt_target_name,
     atomic_write,
     atomic_write_json,
+    confirmed_append_size,
     is_link,
     lock_path,
     path_touches,
@@ -90,6 +94,7 @@ PART_SUFFIX = ".part"
 # (server.OperatorCookie): a restore elsewhere makes its own.
 EXCLUDE_GLOBS: tuple[str, ...] = ("*.lock", "operator.token")
 _CHAT_MOVE_CONTROL_GLOBS = (".sp-chat-move.json", "..sp-chat-move.json.*.tmp")
+_APPEND_CONTROL_GLOBS = (".*.append.tmp", "..*.append.tmp.*.tmp", "*.csv.tmp", ".*.csv.*.tmp")
 
 # Folders left out wholesale. ``tour_shots`` is the tour's page photographs:
 # two thirds of the archive by size, PNGs that gzip barely touches, and
@@ -587,7 +592,7 @@ def _excluded(rel: Path) -> bool:
         folder = rel.parts[0]
         if _is_diagnostics(folder) or folder in EXCLUDE_DIRS or _is_restore_control(folder):
             return True
-    return any(rel.match(g) for g in (*EXCLUDE_GLOBS, *_CHAT_MOVE_CONTROL_GLOBS))
+    return any(rel.match(g) for g in (*EXCLUDE_GLOBS, *_CHAT_MOVE_CONTROL_GLOBS, *_APPEND_CONTROL_GLOBS))
 
 
 def _is_restore_control(name: str) -> bool:
@@ -991,7 +996,29 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _add_whole(tar: tarfile.TarFile, path: Path, arcname: str) -> tuple[int, float]:
+@contextmanager
+def _maybe_hold_sidecar_lock(path: Path, *, hold_lock: bool = True) -> Iterator[None]:
+    if not hold_lock:
+        yield
+        return
+    receipt = append_receipt_path(path)
+    if (path.suffix == ".csv" or receipt.exists() or receipt.is_symlink()) and os.access(
+        path.parent, os.W_OK | os.X_OK
+    ):
+        with acquire_flock(lock_path(path), mode="a"):
+            yield
+        return
+    yield
+
+
+def _add_whole(
+    tar: tarfile.TarFile,
+    path: Path,
+    arcname: str,
+    *,
+    check_receipt: bool = False,
+    hold_lock: bool = True,
+) -> tuple[int, float] | None:
     """Add one file of a live root, read whole before its header is written.
 
     ``tar.add`` stats the path, writes a header with that size, then opens
@@ -1005,14 +1032,25 @@ def _add_whole(tar: tarfile.TarFile, path: Path, arcname: str) -> tuple[int, flo
     and the header is written from what was actually read. A replace after
     the open does not reach the handle; the member is always whole.
     """
-    with open(path, "rb") as fh:
-        info = tar.gettarinfo(arcname=arcname, fileobj=fh)
-        with tempfile.SpooledTemporaryFile(max_size=32 << 20) as spool:
-            shutil.copyfileobj(fh, spool, 1 << 20)
-            info.size = spool.tell()
-            spool.seek(0)
-            tar.addfile(info, spool)
-    return info.size, float(info.mtime)
+    ctx = _maybe_hold_sidecar_lock(path, hold_lock=hold_lock) if check_receipt else ExitStack()
+    with ctx:
+        with open(path, "rb") as fh:
+            info = tar.gettarinfo(arcname=arcname, fileobj=fh)
+            with tempfile.SpooledTemporaryFile(max_size=32 << 20) as spool:
+                shutil.copyfileobj(fh, spool, 1 << 20)
+                if check_receipt:
+                    confirmed, err = confirmed_append_size(path, spool, file_exists=True)
+                    if err is not None:
+                        raise BackupError(f"cannot archive {arcname}: {err}")
+                    if confirmed is None:
+                        return None
+                    spool.truncate(confirmed)
+                    info.size = confirmed
+                else:
+                    info.size = spool.tell()
+                spool.seek(0)
+                tar.addfile(info, spool)
+        return info.size, float(info.mtime)
 
 
 def create(
@@ -1069,6 +1107,16 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
                     tar.add(path, arcname=arcname, recursive=False)
                 except OSError as exc:
                     log.warning("skipping %s: %s", path, exc)
+                for receipt in sorted(path.glob(APPEND_RECEIPT_GLOB)):
+                    target_name = append_receipt_target_name(receipt)
+                    if not target_name:
+                        continue
+                    target = path / target_name
+                    with _maybe_hold_sidecar_lock(target, hold_lock=not whole):
+                        if not target.exists() and (receipt.exists() or receipt.is_symlink()):
+                            _, err = confirmed_append_size(target, None, file_exists=False)
+                            if err is not None:
+                                raise BackupError(f"cannot archive {arcname}/{target_name}: {err}")
             for path, arcname in walk_source(data_root):
                 try:
                     if path == data_root / "sp.sqlite":
@@ -1076,9 +1124,9 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
                             snapshot = Path(temp) / messagedb.NAME
                             mtime = _message_mtime(path, path.stat().st_mtime)
                             messagedb.backup(path, snapshot)
-                            size, _ = _add_whole(tar, snapshot, arcname)
+                            added = _add_whole(tar, snapshot, arcname)
                     else:
-                        size, mtime = _add_whole(tar, path, arcname)
+                        added = _add_whole(tar, path, arcname, check_receipt=True, hold_lock=not whole)
                 except OSError as exc:
                     if path == data_root / "sp.sqlite":
                         raise
@@ -1088,11 +1136,17 @@ def _create(data_root: Path, backup_root: Path, *, kind: str, label: str, now: d
                     log.warning("skipping %s: %s", path, exc)
                     unreadable.append(f"{arcname} ({exc.strerror or exc})")
                     continue
+                if added is None:
+                    continue
+                size, mtime = added
                 files += 1
                 total += size
                 newest = max(newest, mtime)
         digest = _sha256(part)
         size = part.stat().st_size
+    except BackupError:
+        _try_unlink(part)
+        raise
     except (OSError, sqlite3.Error, messagedb.LedgerDamaged) as exc:
         _try_unlink(part)
         raise BackupError(f"could not write the archive: {exc}") from exc
@@ -1624,7 +1678,7 @@ def _stage_restore(backup_root: Path, name: str, data_root: Path, receipt: Path,
         raise
 
     source_names = [p.name for p in sorted(source.iterdir(), key=lambda p: p.name == messagedb.NAME)
-                    if p.name != messagedb.RESTORE_LOCK and not _is_restore_control(p.name)]
+                    if p.name not in (messagedb.RESTORE_LOCK, messagedb.RESTORE_GATE_LOCK) and not _is_restore_control(p.name)]
     aside = Path(tempfile.mkdtemp(prefix=f"{prefix}replaced-", dir=work))
     published = False
     try:
@@ -1668,7 +1722,7 @@ def _restore_handles(data_root: Path, incoming: list[str]):
     with ExitStack() as held:
         open_replacement = held.enter_context(messagedb.restoring(data_root))
         if (data_root / messagedb.NAME).exists() or (data_root / messagedb.RESTORE_LOCK).exists():
-            held.enter_context(msgledger.hook_restore_lock(data_root, timeout=None))
+            held.enter_context(msgledger.hook_restore_lock(data_root, timeout=None, exclusive=True))
         ledgers = _ledger_names([*data_root.iterdir(), *map(Path, incoming)])
         for ledger in sorted(ledgers):
             try:
@@ -1729,7 +1783,8 @@ def _finish_restore(data_root: Path, receipt: Path, plan: dict[str, Any], source
     work = aside.parent
     old = {_restore_name(piece): stamp for piece, stamp in plan["old"].items()}
     incoming = {_restore_name(piece): stamp for piece, stamp in plan["incoming"].items()}
-    if any(_is_excluded_recorded_part(piece, stamp) for piece, stamp in old.items()) or messagedb.RESTORE_LOCK in incoming:
+    if (any(_is_excluded_recorded_part(piece, stamp) for piece, stamp in old.items())
+            or messagedb.RESTORE_LOCK in incoming or messagedb.RESTORE_GATE_LOCK in incoming):
         raise BackupError(f"the restore receipt at {receipt} lists excluded entries")
     out: list[str] = []      # what left the data root, in order
     came: list[str] = []     # what arrived in it

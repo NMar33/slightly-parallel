@@ -462,10 +462,25 @@ class TurnClusters:
 _NOT_OPERATOR = NOT_OPERATOR
 
 
+_MID_TURN_SP_MESSAGE_RE = re.compile(
+    r'\n?<sp-message from="[A-Za-z0-9][A-Za-z0-9_.-]{0,79}" id="msg_[0-9a-f]{8}"[^>]*>\n'
+    r'\[SP · from [^\n]+\n</sp-message>\n?'
+)
+
+
 def operator_text(t: Turn) -> str:
-    """What the operator said in a turn ("" when the turn is the tool's)."""
+    """What the operator said in a turn ("" when the turn is the tool's).
+
+    Strips capture-appended mid-turn ``<sp-message>`` blocks so one-turn
+    operator grants (#due, #sudo, #undo-yes) stay intact when an inter-agent
+    wake lands during an active operator turn.
+    """
     text = t.user_summary or ""
-    return "" if text.lstrip().startswith(_NOT_OPERATOR) else text
+    if text.lstrip().startswith(_NOT_OPERATOR):
+        return ""
+    if "<sp-message " in text:
+        text = _MID_TURN_SP_MESSAGE_RE.sub("", text).rstrip()
+    return text
 
 
 def _prompts_of(
