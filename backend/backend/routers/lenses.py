@@ -324,7 +324,7 @@ def update_entity(
         raise HTTPException(status_code=422, detail="send the body as a JSON object")
     refuse_agent_write(ent, body)
     # A row that is not there is the only reason; no access comes next, and
-    # alone; the rest are named together (tk_90c1ba5f). Asked again in
+    # alone; the rest are named together. Asked again in
     # mutate, under the lock.
     csv_path = store.data_root / ent.csv
     if not csv_path.exists():
@@ -359,7 +359,7 @@ def update_entity(
     if ent.name == "entrypoint" and written_by_agent(body):
         from .. import entrypointlib
         if entrypointlib.archived_at(current):
-            # An archived topic takes no agent write (tk_4bad3754).
+            # An archived topic takes no agent write.
             why.add(entrypointlib.archived_line(current), code="archived")
         held = sorted(k for k in ("status", "state", "no_project", "home") if k in body)
         if held:
@@ -378,13 +378,13 @@ def update_entity(
         if target is None:
             raise _not_in_table(ent, item_id)
         if written_by_agent(body):
-            # update_entry: the row's project is checked (note nt_258a7ed7 §2).
+            # update_entry: the row's project is checked.
             ok, line = memberships.may_write_row(store, identity_of(body), str(target.get("project") or ""), ent.name)
             if not ok:
                 raise HTTPException(status_code=403, detail=line)
             if ent.name == "entrypoint":
                 # Asked again under the lock: archived since the look above,
-                # nothing is written (tk_4bad3754).
+                # nothing is written.
                 from .. import entrypointlib
                 try:
                     entrypointlib.refuse_if_archived(target)
@@ -408,7 +408,7 @@ def update_entity(
                 changed = True
         if ent.name == "time_entry" and changed:
             # A time typed by hand comes naive: kept with its UTC offset,
-            # as the timer's own are (clocktime.py, tk_3a363c87).
+            # as the timer's own are (clocktime.py).
             from ..timelib import stamp_offsets
             target.update({k: v for k, v in stamp_offsets(target).items() if k in body})
 
@@ -532,9 +532,9 @@ def _attach_text(store: ViewStore, ent: Entity, rows: list[dict[str, Any]]) -> N
 # Generic operations a lens leaves out because a route of its own, included
 # before this router, answers the same method and path: the generic one would
 # never answer and would take over the path's entry in /openapi.json.
-#   task create         -> tasks_extra.tasks_create (tk_c239649a)
-#   prompt list/detail  -> prompts.list_prompts/get_prompt (tk_4fd7cea4)
-#   architecture create -> architecture.architecture_form (tk_4fd7cea4)
+#   task create         -> tasks_extra.tasks_create
+#   prompt list/detail  -> prompts.list_prompts/get_prompt
+#   architecture create -> architecture.architecture_form
 _OWN_ROUTES: dict[str, set[str]] = {
     "task": {"create"},
     "prompt": {"list", "detail"},

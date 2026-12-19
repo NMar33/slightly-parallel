@@ -139,18 +139,12 @@ def units(series: list[dict[str, Any]], slots: dict[tuple[str, str], int], ref: 
     return {"models": models, "windows": counted, "mixed": mixed, "days": UNIT_DAYS, "fallback": fallback}
 
 
-def compute_units(store: Any) -> dict[str, Any]:
-    """Compute the account-wide calibration without writing to disk."""
-    root = Path(store.data_root)
-    ref = usagelib.now()
-    book = usagelib.use_prices(root)
-    return units(_series(root), _slots(store, book), ref)
-
-
 def refresh_units(store: Any) -> bool:
     """Persist the account-wide calibration used by the hook."""
     root = Path(store.data_root)
-    return usagewarn.write_units(root, compute_units(store))
+    ref = usagelib.now()
+    book = usagelib.use_prices(root)
+    return usagewarn.write_units(root, units(_series(root), _slots(store, book), ref))
 
 
 HISTORY_DAYS = 14

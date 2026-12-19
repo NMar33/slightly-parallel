@@ -131,14 +131,12 @@ class Span:
 class AutoTimer:
     def __init__(self, store: ViewStore, *, read_idle: Callable[[], tuple[float | None, str]] = idle.reading,
                  clock: Callable[[], float] = time.time,
-                 read_suspended: Callable[[], float | None] = suspended_seconds,
-                 write_gate: Callable[..., str] | None = None):
+                 read_suspended: Callable[[], float | None] = suspended_seconds):
         self.store = store
         self.root = Path(store.data_root)
         self.read_idle = read_idle
         self.clock = clock   # tests move time by hand
         self.read_suspended = read_suspended
-        self._write_gate = write_gate
         self._lock = threading.RLock()
         self._beats: dict[str, dict[str, Any]] = {}      # project → {at, seq, task_id, source}
         self._seq = 0                                    # shared monotonic order for beats & file changes
@@ -679,10 +677,7 @@ class AutoTimer:
         def run() -> None:
             while not self._stop.wait(TICK_SEC):
                 try:
-                    if self._write_gate is None:
-                        self.tick()
-                    else:
-                        self._write_gate(lambda _root: self.tick(), blocking=False, expected_root=self.root)
+                    self.tick()
                 except Exception:  # noqa: BLE001 — the clock keeps going
                     log.exception("time tick failed")
 
@@ -711,9 +706,6 @@ def of(app: Any) -> AutoTimer:
         with _of_lock:
             timer = getattr(app.state, "timer", None)
             if timer is None:
-                timer = AutoTimer(
-                    app.state.store,
-                    write_gate=getattr(app.state, "run_background_write", None),
-                )
+                timer = AutoTimer(app.state.store)
                 app.state.timer = timer
     return timer

@@ -102,8 +102,8 @@ def _same_place(p: Path) -> str:
 
 def folder_warning(store: ViewStore, project: str, cwd: str) -> str:
     """A scan, a map or an architecture page of ``project`` written from a
-    chat that works in another folder (tk_d1d25a4d step 3, note nt_258a7ed7
-    §2): the warning its material carries, or "". A warning, never a
+    chat that works in another folder: the warning its material carries,
+    or "". A warning, never a
     refusal. The same folder spelled another way (a link, a trailing
     separator, a drive letter's case) is the same folder; a subfolder of
     the project's folder is inside it."""

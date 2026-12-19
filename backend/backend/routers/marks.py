@@ -88,8 +88,8 @@ def marks_list(project: str = Query(""), store: ViewStore = Depends(get_store)) 
 def marks_add(body: dict = Body(...), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
     """``{kind, target, project?, agent_id?, session_id?, turn?, excerpt?, actor?}``."""
     # The writer is judged as the gate judges it (identity_of): an agent_id is
-    # an agent writing, and judging `actor` alone let one pass as the operator
-    # (tk_0b8a32d2). The page names the chat's agent `chat_agent`.
+    # an agent writing, and judging `actor` alone let one pass as the
+    # operator. The page names the chat's agent `chat_agent`.
     operator_only(body,"Marking something important",
                   "the operator types #important in the chat")
     kind, target = str(body.get("kind") or ""), str(body.get("target") or "")

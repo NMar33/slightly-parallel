@@ -234,11 +234,11 @@ def interpret(
     the same lock (an entry point keeps who wrote it, a card logs the
     write); returning a callable, it hands back how to take that row back.
     ``guard`` sees the row under its table's lock before anything is
-    written; raising there writes nothing (an archived entry point,
-    tk_4bad3754). With a guard the whole commit runs under that lock.
+    written; raising there writes nothing (for example, an archived entry
+    point). With a guard the whole commit runs under that lock.
 
     The same text sent again after a write the system refused partway
-    completes it (tk_109ea48c): the shortcut answers only for a record that
+    completes it: the shortcut answers only for a record that
     is whole — the count, the detail's L2, and what ``whole`` says of
     ``on_version``'s row (a torn author row is not whole).
     """
@@ -352,7 +352,7 @@ def _commit(store: ViewStore, kind: str, row: dict[str, Any], kid: str, body: st
     version file, the detail document, ``on_version``'s row, then the count
     last. The table's lock covers the guard and writes up to the count.
 
-    A step the system refuses undoes the steps before it (tk_109ea48c): the
+    A step the system refuses undoes the steps before it: the
     files this record owns go back as they were (_Restore); a row in a
     ledger other records write to is taken back alone, under that ledger's
     lock (csvio.RowUndo), so another record's write in between stays. Then

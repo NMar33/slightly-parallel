@@ -57,7 +57,7 @@ HORIZON_DAYS = 120
 # ``Agent: <agent_id>``. Each comes out on one line, comma-separated.
 # Then the subject and the raw message: git reads trailers from the last
 # paragraph only, so a ``Co-Authored-By:`` paragraph after the Task lines
-# hid them (tk_035f5b19); see _block_trailers.
+# hid them; see _block_trailers.
 #
 # Every field is cut by NUL, which no commit, author name or trailer can
 # hold — so no byte a message carries can move a boundary. A commit is

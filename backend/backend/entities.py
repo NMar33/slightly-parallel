@@ -354,7 +354,7 @@ ENTITIES: dict[str, Entity] = {
         ),
         # Notes: the long texts agents write for the operator (notelib.py).
         # The first eight columns are the old library lens's; the rest came
-        # with the Notes page (tk_3e544086) and are added to an old header
+        # with the Notes page and are added to an old header
         # on the first write. Versions, pictures and the operator's marks
         # are ledgers of their own (NOTE_*_COLUMNS below).
         _e(
@@ -515,7 +515,7 @@ AGENT_LINK_COLUMNS: tuple[str, ...] = (
     "from_at", "to_at", "created_at", "actor",
 )
 # Which projects an agent is in beyond the one its chat started in, its home
-# and its task level (tk_d1d25a4d): one row per act, folded by
+# and its task level: one row per act, folded by
 # membership_fold.py — that module owns the columns, the hooks load it.
 AGENT_MEMBERSHIP_COLUMNS: tuple[str, ...] = _membership_fold.COLUMNS
 AGENT_LINK_KINDS: tuple[str, ...] = ("branch", "subagent", "handoff", "same-work", "relates")

@@ -48,8 +48,6 @@ from .hookshared import HISTORY_SLACK_S, _append_bytes, codex_home, codex_rollou
 from .sessions import parse_chat
 
 log = logging.getLogger("sp.usagebackfill")
-BUSY_RETRY_BUDGET_S = 60.0
-BUSY_RETRY_POLL_S = 0.1
 
 MARKER = "usage_backfill"
 #: A chat touched this recently may still be going on.
@@ -358,7 +356,7 @@ def backfill_chat(folder: Path, claude_root: Path, codex_dir: Path, now: float,
 
 
 def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path | None = None,
-             now: float | None = None, *, write_gate: Any = None) -> dict[str, int]:
+             now: float | None = None) -> dict[str, int]:
     """Backfill every chat of every project in integrations.csv. Answers
     {result: chats} of this run (``lines``: lines written)."""
     data_root = Path(data_root)
@@ -371,32 +369,6 @@ def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path |
         code = str(row.get("project") or "").strip()
         if code and code not in paths:
             paths[code] = str(row.get("path") or "").strip()
-    deferred: list[tuple[str, str, Path]] = []
-
-    def _process_chat(code: str, project_path: str, folder: Path) -> str:
-        if not (folder / "meta.json").is_file():
-            return "ran"
-        marker: dict[str, Any] | None = None
-
-        def do_write(_active_root: Path) -> None:
-            nonlocal marker
-            marker = backfill_chat(folder, claude_root, codex_dir, now, project_path)
-
-        try:
-            if write_gate is None:
-                do_write(data_root)
-                status = "ran"
-            else:
-                status = write_gate(do_write, blocking=False, expected_root=data_root)
-        except Exception:  # noqa: BLE001 — one chat never stops the rest, nor the server
-            log.exception("usage backfill: %s/%s not filled", code, folder.name)
-            return "ran"
-        if status == "ran" and marker is not None:
-            counts[marker["result"]] = counts.get(marker["result"], 0) + 1
-            if marker["result"] == "done":
-                counts["lines"] = counts.get("lines", 0) + int(marker.get("lines") or 0)
-        return status
-
     for code, project_path in paths.items():
         if "/" in code or "\\" in code or code in ("", ".", ".."):
             continue
@@ -405,29 +377,25 @@ def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path |
         except OSError:
             continue
         for folder in folders:
-            status = _process_chat(code, project_path, folder)
-            if status == "stopped":
-                return counts
-            if status == "busy":
-                deferred.append((code, project_path, folder))
-    deadline = time.monotonic() + BUSY_RETRY_BUDGET_S
-    while deferred and time.monotonic() < deadline:
-        time.sleep(BUSY_RETRY_POLL_S)
-        still_busy: list[tuple[str, str, Path]] = []
-        for item in deferred:
-            status = _process_chat(*item)
-            if status == "stopped":
-                return counts
-            if status == "busy":
-                still_busy.append(item)
-        deferred = still_busy
+            if not (folder / "meta.json").is_file():
+                continue
+            try:
+                marker = backfill_chat(folder, claude_root, codex_dir, now, project_path)
+            except Exception:  # noqa: BLE001 — one chat never stops the rest, nor the server
+                log.exception("usage backfill: %s/%s not filled", code, folder.name)
+                continue
+            if marker is None:
+                continue
+            counts[marker["result"]] = counts.get(marker["result"], 0) + 1
+            if marker["result"] == "done":
+                counts["lines"] = counts.get("lines", 0) + int(marker.get("lines") or 0)
     return counts
 
 
-def run_once(data_root: Path, *, write_gate: Any = None) -> None:
+def run_once(data_root: Path) -> None:
     """The server's start (a daemon thread): never raises."""
     try:
-        got = backfill(Path(data_root), write_gate=write_gate)
+        got = backfill(Path(data_root))
         if got:
             log.info("usage backfill: %s", ", ".join(f"{k} {v}" for k, v in sorted(got.items())))
     except Exception:  # noqa: BLE001 — usage missing is said on the Usage page

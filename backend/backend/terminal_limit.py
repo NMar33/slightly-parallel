@@ -61,7 +61,7 @@ def _ps_parents() -> dict[int, int] | None:
     = cext.ppid_map). macOS has no such call: psutil asks each process for
     its parent, one C call per process (__init__._ppid_map's fallback);
     whether that waits for the GIL like Linux is not measured, so macOS and
-    Windows keep psutil (tk_5db912fd).
+    Windows keep psutil.
     """
     try:
         child = subprocess.Popen(["ps", "-A", "-o", "pid=", "-o", "ppid="], stdin=subprocess.DEVNULL,

@@ -17,7 +17,7 @@ def test_the_windows_only_skips_are_reported_by_platform(tmp_path: Path, system:
     suite = ET.Element("testsuite")
     ET.SubElement(suite, "testcase", classname="sample", name="passed")
     for reason in ("no tmux on Windows", "requires Unix sockets", "a bash script, run on Linux and macOS",
-                   "Unix PTY process groups"):
+                   "Unix PTY process groups", "POSIX zombie process state (Linux and macOS)"):
         case = ET.SubElement(suite, "testcase", classname="sample", name=reason)
         ET.SubElement(case, "skipped", message=reason)
     report = tmp_path / "pytest.xml"

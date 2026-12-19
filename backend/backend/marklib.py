@@ -131,7 +131,7 @@ def active(store: ViewStore, project: str = "") -> list[dict[str, str]]:
     if project:
         # A mark of a chat (a pin, a carry, a fork, a starred message or
         # chat) shows in every project that lists the chat; a task's star
-        # stays with the row's project (tk_d1d25a4d).
+        # stays with the row's project.
         from . import memberships
         listed = memberships.listing(store, project)
         rows = [r for r in rows if listed.has(r.get("project"), _chat_of(r))

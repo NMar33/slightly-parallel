@@ -43,8 +43,6 @@ from .usagebackfill import _tool_of, find_transcript
 log = logging.getLogger("sp.helperbackfill")
 
 MARKER = "helper_backfill"
-BUSY_RETRY_BUDGET_S = 60.0
-BUSY_RETRY_POLL_S = 0.1
 VERSION = 2
 #: An answer with no recorded end is taken to run until the next prompt, or
 #: this long after its own (the last turn of a chat).
@@ -142,7 +140,7 @@ def _mark(folder: Path, value: dict[str, Any], helper: dict[str, Any], used: dic
 
 
 def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path | None = None,
-             antigravity_roots: tuple[Path, ...] | None = None, *, write_gate: Any = None) -> dict[str, int]:
+             antigravity_roots: tuple[Path, ...] | None = None) -> dict[str, int]:
     """Mark every old helper chat of every project. Answers {result: chats}
     of this run, and ``parent`` (how many got a parent)."""
     from .csvio import read_rows
@@ -157,31 +155,6 @@ def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path |
         codes = sorted(p.name for p in projects.iterdir() if p.is_dir() and not p.is_symlink()) if projects.is_dir() else []
     except OSError:
         codes = []
-    deferred: list[tuple[str, Path, dict[str, Any], dict[str, Any], dict[str, Any], str]] = []
-
-    def _apply_one(code: str, folder: Path, marker: dict[str, Any], helper: dict[str, Any],
-                   meta: dict[str, Any], result: str) -> str:
-        marked = False
-
-        def do_write(_active_root: Path) -> None:
-            nonlocal marked
-            marked = _mark(folder, marker, helper, meta)
-
-        try:
-            if write_gate is None:
-                do_write(data_root)
-                status = "ran"
-            else:
-                status = write_gate(do_write, blocking=False, expected_root=data_root)
-        except Exception:  # noqa: BLE001
-            log.exception("helper backfill: %s/%s not marked", code, folder.name)
-            return "ran"
-        if status == "ran" and marked:
-            counts[result] = counts.get(result, 0) + 1
-            if helper.get("helper_of"):
-                counts["parent"] = counts.get("parent", 0) + 1
-        return status
-
     for code in codes:
         try:
             folders = chatstore.folders_in(chatstore.chats_root(data_root, code), skip_symlinks=True)
@@ -239,30 +212,23 @@ def backfill(data_root: Path, claude_root: Path | None = None, codex_dir: Path |
                 if meta.get("terminal"):
                     helper["terminal"] = ""
             marker = {"at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"), "result": result, "version": VERSION}
-            status = _apply_one(code, folder, marker, helper, meta, result)
-            if status == "stopped":
-                return counts
-            if status == "busy":
-                deferred.append((code, folder, marker, helper, meta, result))
-    deadline = time.monotonic() + BUSY_RETRY_BUDGET_S
-    while deferred and time.monotonic() < deadline:
-        time.sleep(BUSY_RETRY_POLL_S)
-        still_busy: list[tuple[str, Path, dict[str, Any], dict[str, Any], dict[str, Any], str]] = []
-        for item in deferred:
-            status = _apply_one(*item)
-            if status == "stopped":
-                return counts
-            if status == "busy":
-                still_busy.append(item)
-        deferred = still_busy
+            try:
+                if not _mark(folder, marker, helper, meta):
+                    continue
+            except Exception:  # noqa: BLE001
+                log.exception("helper backfill: %s/%s not marked", code, folder.name)
+                continue
+            counts[result] = counts.get(result, 0) + 1
+            if helper.get("helper_of"):
+                counts["parent"] = counts.get("parent", 0) + 1
     return counts
 
 
-def run_once(data_root: Path, *, write_gate: Any = None) -> None:
+def run_once(data_root: Path) -> None:
     """The server's start (the thread of the other backfills): never raises."""
     try:
         t = time.monotonic()
-        got = backfill(Path(data_root), write_gate=write_gate)
+        got = backfill(Path(data_root))
         if got:
             log.info("helper backfill (%.1f s): %s", time.monotonic() - t,
                      ", ".join(f"{k} {v}" for k, v in sorted(got.items())))

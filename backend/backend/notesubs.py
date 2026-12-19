@@ -1,4 +1,4 @@
-"""Note subscriptions and automatic summary delivery (tk_254d4cbc, Branch I).
+"""Note subscriptions and automatic summary delivery.
 
 When the operator ticks a checklist item, picks a choice, or leaves a comment
 on a note, subscribed chats receive one summary message via the existing SP
@@ -48,7 +48,7 @@ DISPATCHES_FILE = f"{FOLDER}/dispatches.csv"
 LOCK_FILE = f"{FOLDER}/delivery.lock"
 
 #: Quiet window (seconds) after the operator's latest act on a note before
-#: sending the summary. Constant by operator decision (15 Dec, tk_254d4cbc).
+#: sending the summary. Constant by operator decision.
 QUIET_S = 60.0
 
 #: Special key used in UI delivery status for whole-note comments (item == "").
@@ -954,7 +954,7 @@ def flush_due_root(data_root: Path) -> None:
 
 
 def _ledger_state(msg_row: dict[str, str] | None, fallback_sent_at: str) -> tuple[str, str]:
-    """Derive honest delivery state from a live ``msgledger`` row (tk_a2eb3e26):
+    """Derive honest delivery state from a live ``msgledger`` row:
     never reports ``received`` while ``delivered_via == 'terminal'`` has an
     empty ``landed_at`` or while a Codex thread send is unconfirmed."""
     if not msg_row:

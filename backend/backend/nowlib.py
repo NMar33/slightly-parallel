@@ -397,7 +397,7 @@ def _write_card(store: ViewStore, tag: dict) -> str:
     captured = store.captured_agents(agent) if agent else []
     chat_folder = Path(captured[-1]["_chat_path"]).parent if captured else None
     quote_spans = spquotes.spans_for_text(chat_folder, turn, message)
-    # The braces, once, at adoption (note nt_258a7ed7 §3): a project named
+    # The braces, once, at adoption: a project named
     # there is where the card goes; a refusal (a project's near miss, two
     # projects, a project the chat is not in) makes no card, and the hook's
     # notice of that turn already said why. A lane left unclear is no

@@ -1,4 +1,4 @@
-"""A break the operator takes on purpose (tk_810245f2, tk_caf2b06a).
+"""A break the operator takes on purpose.
 
 «Перерыв» in the terminal window's health label starts one; «Готово» ends
 it. While it lasts the operator's time stands still:
@@ -47,7 +47,7 @@ def _state(timer: Any) -> dict[str, Any]:
     A break.json that is there and cannot be read (held open by another
     program on Windows, half written, damaged) reads as no break, so the
     tick and the status still answer; the timer is marked ``_break_unread``
-    so nothing writes that default over the file (tk_05ac7a53)."""
+    so nothing writes that default over the file."""
     got = getattr(timer, "_break_state", None)
     if got is None:
         try:

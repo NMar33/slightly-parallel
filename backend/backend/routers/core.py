@@ -526,7 +526,7 @@ def search(
     result.counts = searchlib.counts(hits)          # over every match, not the page
     result.hits = [h.as_dict() for h in hits[:limit]]
     # A chat's hit (one of its turns, the chat itself) belongs to every
-    # project that lists the chat: ``projects``, per request (tk_d1d25a4d).
+    # project that lists the chat: ``projects``, per request.
     fold = memberships.current(store)
     for h in result.hits:
         chat = str(h.get("agent_id") or "") if h.get("kind") == "turn" else (

@@ -174,7 +174,7 @@ def listing(store: ViewStore, which: str, *, project: str = "", agent_id: str = 
             item["command"] = termlib.fork_command(
                 str(a.get("tool") or ""), str(a.get("session_ref") or ""), str(a.get("cwd") or ""),
                 fork_prompt(text, turn, side, lang))
-        # The projects that list the message's chat (tk_d1d25a4d): the page
+        # The projects that list the message's chat: the page
         # shows the mark in each of them.
         item["projects"] = memberships.row_projects(fold, agent, str(r.get("project") or ""))
         if needle:

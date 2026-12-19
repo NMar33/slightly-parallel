@@ -135,7 +135,7 @@ def _delete(store: ViewStore, entry_id: str) -> None:
 
 
 # ---------------------------------------------------------------------------
-# The UTC offset on stored times (tk_3a363c87)
+# The UTC offset on stored times
 # ---------------------------------------------------------------------------
 
 #: The columns of a time entry that hold a moment.

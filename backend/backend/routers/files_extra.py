@@ -271,7 +271,7 @@ def _sessions_by_lane(store: ViewStore) -> dict[tuple[str, str, str], list[dict]
         key = (str(r.get("project") or ""), str(r.get("agent_id") or ""), str(r.get("created_date") or ""))
         out.setdefault(key, []).append(r)
         # Under (agent, day) too: a member chat filed in another project
-        # writes a checkpoint here (tk_d1d25a4d step 3, note nt_258a7ed7 §7).
+        # writes a checkpoint here.
         out.setdefault((ANY_PROJECT, key[1], key[2]), []).append(r)
     return out
 

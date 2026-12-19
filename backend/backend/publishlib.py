@@ -458,7 +458,7 @@ def _whole_write_log(store: ViewStore, card_id: str, part: str, n: int) -> bool:
 
 def _log_text(store: ViewStore, card_id: str, v: Version, actor: str) -> RowUndo | None:
     """The text version's line in the write log, as _log_write writes it,
-    and how to take that line back alone (interpret's commit, tk_109ea48c);
+    and how to take that line back alone (interpret's commit);
     None when the line is there already (a retry completing a write)."""
     return write_version_row(store.data_root / WRITES_FILE, PUBLISH_WRITE_COLUMNS, {
         "id": f"{card_id}#text#{v.n}", "card_id": card_id, "part": "text", "n": str(v.n),
@@ -469,7 +469,7 @@ def _write_text(store: ViewStore, row: dict[str, Any], text: str, note: str, act
     """A new version of the card's text; False when it is the text already.
     The text of the last version sent again goes through interpret too: a
     write the system refused partway is completed, a whole one writes
-    nothing (tk_109ea48c)."""
+    nothing."""
     _message, current, versions = _card_text(store, row)
     if text == current and not versions:
         return False

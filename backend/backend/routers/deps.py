@@ -135,7 +135,7 @@ def windows_reserved(code: str) -> bool:
 
 def material_for(store: ViewStore, code: str, agent_id: str, cwd: str) -> dict[str, str]:
     """What a scan's, a map's or an architecture page's material adds for
-    the agent that asks (tk_d1d25a4d step 3): refused (403) when ``code`` is
+    the agent that asks: refused (403) when ``code`` is
     not one of its projects; ``folder_warning`` when the project's folder is
     not where it works. Nothing when no agent or no folder is named."""
     from .. import memberships

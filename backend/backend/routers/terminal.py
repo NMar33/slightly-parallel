@@ -417,7 +417,7 @@ def _register_terminal_state(router: APIRouter, hub: TerminalHub) -> None:
     @router.get("/api/terminal/sessions/{sid}/input-line")
     def terminal_input_line(sid: str, request: Request, response: Response) -> dict[str, Any]:
         """The cursor's line and column, and whether the shell runs nothing:
-        «Close unneeded» (tk_62ac0568) calls a terminal empty only from these,
+        «Close unneeded» calls a terminal empty only from these,
         read again right before each close. Reads only; the operator's pages only."""
         _private_read(request, response, "a terminal's input line")
         root = request.app.state.settings.data_root

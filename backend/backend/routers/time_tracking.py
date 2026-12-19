@@ -365,7 +365,7 @@ def time_auto_away(
 
 
 # ---------------------------------------------------------------------------
-# A break the operator takes (timebreak.py, tk_810245f2 · tk_caf2b06a)
+# A break the operator takes (timebreak.py)
 # ---------------------------------------------------------------------------
 
 
@@ -397,7 +397,7 @@ def time_auto_break(request: Request, body: dict = Body(...)) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# The title row's timer and alarm (timereminders.py, tk_79327ab4)
+# The title row's timer and alarm (timereminders.py)
 # ---------------------------------------------------------------------------
 
 

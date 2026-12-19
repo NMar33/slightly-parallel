@@ -101,7 +101,7 @@ LOCAL_HOSTS: dict[str, str] = {
 
 class EntryRefused(ValueError):
     """A write the server will not make; answered as 422 with the sentence.
-    ``lines``: every reason, when there are several (tk_90c1ba5f); the
+    ``lines``: every reason, when there are several; the
     sentence is then they, one per line."""
 
     def __init__(self, *args: object, lines: list[str] | None = None) -> None:
@@ -324,13 +324,13 @@ def _body(body: Any) -> dict:
 
 def checked_way(raw: Any, lines: list[str] | None = None) -> dict[str, str]:
     """A way in from a request, every field checked; nothing written yet.
-    Every fault is named at once (tk_90c1ba5f); with ``lines`` they are
+    Every fault is named at once; with ``lines`` they are
     added there for the caller to refuse with its own."""
     if not isinstance(raw, dict):
         raise EntryRefused("way is an object: {name, kind, url?, path?, command?, folder?, port?, note?}")
     from . import mcp_args
     out: list[str] = [] if lines is None else lines
-    # Identity inside the way was dropped without a word (tk_0b8a32d2).
+    # Identity inside the way was dropped without a word.
     stamped = sorted(k for k in raw if k in mcp_args.STAMPED and raw[k] not in (None, ""))
     if stamped:
         out.append(mcp_args.stamped_refusal(stamped) + " (inside way)")
@@ -405,7 +405,7 @@ def topic_lock(store: ViewStore, who: str = "") -> AbstractContextManager[Any]:
     """The topics file's lock, held while an agent's write onto one topic
     commits elsewhere (a stop, a way, a shot, a task's topic, a note): the
     archive is written under it, so a topic read live under it stays live
-    until that write lands (tk_4bad3754). The operator's writes take none.
+    until that write lands. The operator's writes take none.
     Never held around a write to the topics file itself: not reentrant."""
     if not is_agent(who):
         return nullcontext()
@@ -427,7 +427,7 @@ def _under_topic_lock(fn: _Write) -> _Write:
 
 def _need(store: ViewStore, ep_id: str, who: str = "", *, forbidden: bool = False) -> dict[str, str]:
     """The live topic. An archived one is not found for the operator (as
-    before); an agent is told it is archived (tk_4bad3754), after the
+    before); an agent is told it is archived, after the
     membership check, so a non-member learns nothing more of it."""
     row = entry_of(store, ep_id)
     if row is None:
@@ -608,7 +608,7 @@ def author_whole(store: Any, ep_id: str, n: int) -> bool:
 
 def note_version_undoable(store: ViewStore, ep_id: str, n: int, at: str, who: str,
                           command_id: str) -> Callable[[], None] | None:
-    """note_version for interpret's commit (tk_109ea48c): the same bytes on
+    """note_version for interpret's commit: the same bytes on
     success, and how to take this row back alone when a later step is
     refused (csvio.RowUndo, under the ledger's lock: another topic's row
     written meanwhile stays). A torn row of this version is replaced in
@@ -661,7 +661,7 @@ def command_view(store: ViewStore, item_id: str) -> dict[str, Any]:
     n = as_int(row.get("versions_n"))
     ep_id = row["id"]
     if archived_at(row):
-        # Archived (tk_4bad3754): read as it is, nothing to write.
+        # Archived: read as it is, nothing to write.
         return {
             "id": ep_id, "command": str(cmd.get("id") or ""), "name": name, "project": row.get("project") or "",
             "opened": "archived", "archived_at": archived_at(row), "writer": "", "versions": n, "record": record,
@@ -746,7 +746,7 @@ def put_way(store: ViewStore, ep_id: str, body: Any) -> dict[str, Any]:
     who = identity_of(body) or "operator"
     row = _need(store, ep_id, who)
     # No access first, and alone; then every fault of the way and of its id
-    # at once (tk_90c1ba5f).
+    # at once.
     _member_of_row(store, row, who)
     lines: list[str] = []
     way = checked_way(body.get("way"), lines)
@@ -755,7 +755,7 @@ def put_way(store: ViewStore, ep_id: str, body: Any) -> dict[str, Any]:
         way_id = _text(body, "id", 40)
     except EntryRefused as exc:
         lines.append(str(exc))
-    # The way's id has one place, next to way (tk_0b8a32d2): inside `way` it
+    # The way's id has one place, next to way: inside `way` it
     # was dropped, and a second way was added in silence.
     inner = body["way"].get("id")
     if inner not in (None, ""):
@@ -1078,7 +1078,7 @@ def set_task_topic(store: ViewStore, task_id: str, body: Any) -> dict[str, Any]:
     if ep_id:
         row = _need(store, ep_id, who, forbidden=True)
         # No access first, and alone, as the gate answers it (403): a
-        # non-member learns nothing of where the topic is (tk_90c1ba5f).
+        # non-member learns nothing of where the topic is.
         _member_of_row(store, row, who, forbidden=True)
         if not in_project(task, str(row.get("project") or "")):
             raise EntryRefused(f"{ep_id} is a topic of {row.get('project')}; {task_id} is in {task.get('project')}")

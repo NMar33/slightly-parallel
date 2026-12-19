@@ -1303,11 +1303,11 @@ def delete_data(
     except LedgerUnreadable as bad:
         raise HTTPException(status_code=503, detail=bad.detail) from None
     except ProjectHeld as held:
-        # Rule 1 (tk_d1d25a4d): the line, and each agent with the projects
+        # Rule 1: the line, and each agent with the projects
         # its chat can move to (POST /api/agents/{id}/move-chat).
         return JSONResponse(status_code=409, content={"detail": held.detail, "held": held.held})
     except DeleteRefused as refused:
-        # A rename into the trash failed (tk_dc394600): what had moved went
+        # A rename into the trash failed: what had moved went
         # back, and the line names the path and the state.
         raise HTTPException(status_code=refused.status, detail=refused.detail) from None
     except FileSafetyError:

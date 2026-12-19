@@ -1,4 +1,4 @@
-"""The title row's timer and alarm in the terminal window (tk_79327ab4).
+"""The title row's timer and alarm in the terminal window.
 
 The session-timer place in the title row switches between four modes:
 «Авто» (the health counter, as before), «Таймер» (a countdown),

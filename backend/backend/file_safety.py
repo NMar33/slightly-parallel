@@ -478,7 +478,7 @@ def edit_json(path: PathLike, change: Any, *, default: Any = None) -> Any:
             _set_aside(p)
             data = None
         # What was on disk, to leave the file alone when the change changed
-        # nothing (tk_b78bc843): terminal attaches, settings saves and prefs
+        # nothing: terminal attaches, settings saves and prefs
         # rewrote their file, with an fsync, on every call.
         read = copy.deepcopy(data) if data is not None else None
         if data is None:

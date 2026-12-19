@@ -49,7 +49,7 @@ from .taskevents import append_prepared_history
 
 DONE_CSV = "done.csv"
 STATE = "done.json"
-#: The moves a #done made whose ledger rows are not written yet (tk_4541b6c1).
+#: The moves a #done made whose ledger rows are not written yet.
 PENDING = "done_pending.json"
 DONE_COLUMNS: tuple[str, ...] = (
     "id", "task_id", "project", "agent_id", "session_id", "turn", "start_turn",
@@ -205,8 +205,8 @@ def _plan_adopt_locked(
     tasks = {str(t["id"]): t for t in store.query(
         "SELECT id, project, projects, title, status, archived_at FROM tasks_mutual")}
     # A task is local to the chat when it is in one of the chat's projects,
-    # by its project or its projects (tk_d1d25a4d step 3, note nt_258a7ed7
-    # §3 «#done»). An id next to the tag closes in any project (answer 2).
+    # by its project or its projects. An id next to the tag closes in any
+    # project.
     from . import memberships
     from .entitylib import project_codes
     member_of: dict[str, set[str]] = {}
@@ -322,7 +322,7 @@ def _plan_adopt_locked(
                       else "already" if is_done(status) else "moved")
             start_turn = max(prev, other) + 1
             # A task started by #now in this window: its work begins at that
-            # turn, when the card's history holds it exactly (tk_a5dc8b0c).
+            # turn, when the card's history holds it exactly.
             now_turn = origin.get((agent, tid), 0)
             if prev < now_turn <= turn:
                 start_turn = now_turn
@@ -338,7 +338,7 @@ def _plan_adopt_locked(
         bounds.setdefault(agent, []).append(turn)
     # The tasks move first, their history follows and the ledger is written
     # last: a write that fails leaves no row, and the tag is tried again at
-    # the next read. Each step checks its own mark (tk_4541b6c1): every
+    # the next read. Each step checks its own mark: every
     # decision of this read, and the plan of each move, is kept before the
     # board is written (done_pending.json), so a retry applies the same
     # decisions; the move writes its exact mark into the board row.

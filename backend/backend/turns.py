@@ -9,7 +9,7 @@ with its own status, that is a stack: ``stack_id``.)
 The document is frontmatter plus one section per round::
 
     ---
-    id: tk_28b1b490
+    id: tk_e0001001
     …
     ---
     ## Description
@@ -22,7 +22,7 @@ The document is frontmatter plus one section per round::
 
 Turn 1 *is* the description and carries no stamp — the task's own
 ``created_date`` is its date. Chronological on disk; the dashboard renders
-newest first. The reference a turn is copied under is ``tk_28b1b490.2`` —
+newest first. The reference a turn is copied under is ``tk_e0001001.2`` —
 turn 1 keeps the bare id, so every copy of a single-turn task reads
 exactly as before. The chat mention harvester understands the suffix,
 which is what ties a turn of the task to the turns of the conversation
@@ -219,7 +219,7 @@ def turn_ref(task_id: str, n: int) -> str:
 
 
 def parse_ref(ref: str) -> tuple[str, int]:
-    """``tk_28b1b490.2`` → ``("tk_28b1b490", 2)``; a bare id → turn 1."""
+    """``tk_e0001001.2`` → ``("tk_e0001001", 2)``; a bare id → turn 1."""
     m = TASK_REF_RE.fullmatch((ref or "").strip())
     if not m:
         return (ref or "").strip(), 1

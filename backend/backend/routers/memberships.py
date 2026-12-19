@@ -1,5 +1,5 @@
 """An agent's projects: read them, and the operator's join, leave and task
-level (tk_d1d25a4d step 2; note nt_9de63b9e §3, spec nt_27a4fff5).
+level.
 
 Only the operator writes here. Changing home keeps the chat folder in place.
 The rows the project delete and
@@ -160,7 +160,7 @@ def abandon_move(
 
 
 # ---------------------------------------------------------------------------
-# Project aliases (tk_d1d25a4d step 3, note nt_258a7ed7 §3): API only until
+# Project aliases: API only until
 # the settings page has them (step 7).
 # ---------------------------------------------------------------------------
 

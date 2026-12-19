@@ -1,4 +1,4 @@
-"""The terminal window's tab strip (tk_a9306fb1): light reads for each tab.
+"""The terminal window's tab strip: light reads for each tab.
 
 The window at /term draws a tab per terminal. Three things it needs that the
 terminal list does not carry, read here in one call for the whole strip:
@@ -14,10 +14,10 @@ terminal list does not carry, read here in one call for the whole strip:
   out), and the context it uses — Claude Code's own figure from its status
   line (``.usage/sessions``); a tool without a status line has none — and
   its rhythm: messages, commits, tasks closed and tokens in each of the last
-  six clock hours (rhythm.py; the tab's six dots, tk_d2e11125).
+  six clock hours (rhythm.py; the tab's six dots).
 * the agents this computer has (the "+" menu offers only those), the chats
   of a project that can be resumed, and the command that branches a chat.
-* the «Agents» page (tk_9eaeace2): every chat of a project with its turn
+* the «Agents» page: every chat of a project with its turn
   times, and the first and last messages of one (agentlist.py). Operator
   pages only, like the terminal's other private reads.
 

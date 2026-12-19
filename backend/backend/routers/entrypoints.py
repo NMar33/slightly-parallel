@@ -52,7 +52,7 @@ _MEDIA = {"png": "image/png", "jpg": "image/jpeg", "gif": "image/gif", "webp": "
 def _refused(exc: E.EntryRefused) -> HTTPException:
     status = 403 if isinstance(exc, E.EntryForbidden) else 422
     if len(exc.lines) > 1:
-        # Every reason at once (tk_90c1ba5f): detail and reasons.
+        # Every reason at once: detail and reasons.
         return Refused([Reason(line, status=status) for line in exc.lines])
     return HTTPException(status_code=status, detail=str(exc))
 

@@ -279,8 +279,8 @@ def task_report(
     with ``auto_manage`` the card moves to *review*; without it only the
     badge appears. The response says whether evidence is wanted and, when
     it is, carries the operator's instructions."""
-    # A missing task is the only reason; the others come together
-    # (tk_90c1ba5f): who reports, the think mark, then the summary. An
+    # A missing task is the only reason; the others come together: who
+    # reports, the think mark, then the summary. An
     # archived task is refused in mutate, on the file under the lock: the
     # view read here can be a moment behind an un-archive.
     _task(store, task_id)
@@ -623,7 +623,7 @@ def task_commits(task_id: str, body: dict = Body(...), store: ViewStore = Depend
     if bad:
         # Refused before git is asked about anything.
         raise HTTPException(status_code=422, detail=f"not a commit hash: {', '.join(bad[:5])}")
-    # Every hash the repositories refuse, at once (tk_90c1ba5f).
+    # Every hash the repositories refuse, at once.
     why = Reasons()
     who = identity_of(body) or "operator"
     # The hashes name commits of the project's repository (the last 120 days,
@@ -672,7 +672,7 @@ def task_commits(task_id: str, body: dict = Body(...), store: ViewStore = Depend
     out: dict[str, Any] = {"task_id": task_id, "linked": added, "work": taskwork.task_work(store, task_id)}
     if elsewhere:
         # A commit outside the task's project's own repository: the answer
-        # names where it is (note nt_258a7ed7 §3).
+        # names where it is.
         out["repositories"] = elsewhere
     return out
 

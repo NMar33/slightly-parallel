@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Callable
 
 from . import chatstore
 
@@ -116,14 +116,12 @@ OBSERVER_JOIN_TIMEOUT_S = 2.0
 class DebouncedHandler(FileSystemEventHandler):
     """Fires ``on_change`` once, ``delay_ms`` after the last event."""
 
-    def __init__(self, on_change: Callable[[], Any], delay_ms: int = CHANGE_DEBOUNCE_MS,
-                 root: Path | str | None = None, on_event: Callable[..., None] | None = None,
-                 write_gate: Callable[..., str] | None = None):
+    def __init__(self, on_change: Callable[[], None], delay_ms: int = CHANGE_DEBOUNCE_MS,
+                 root: Path | str | None = None, on_event: Callable[..., None] | None = None):
         super().__init__()
         # Told each change it schedules a callback for: the file's path, or a
         # folder's path with folder=<event type> (ViewStore.note_watch_event).
         self._on_event = on_event
-        self._write_gate = write_gate
         # The watched folder: the filters below read the path inside it. The
         # data root itself may sit under a dot folder (~/.slightly-parallel
         # is the default) or one named like an ignored folder.
@@ -241,23 +239,13 @@ class DebouncedHandler(FileSystemEventHandler):
             self._worker = threading.current_thread()
         try:
             while True:
-                retry = False
                 try:
-                    retry = self._on_change() == "retry"
+                    self._on_change()
                 except Exception:  # never let a callback crash the observer thread
                     log.exception("watcher on_change failed")
                 with self._lock:
-                    if self._stopped:
+                    if not self._dirty or self._stopped:
                         self._running = False
-                        return
-                    if not self._dirty:
-                        self._running = False
-                        if retry:
-                            if self._timer is not None:
-                                self._timer.cancel()
-                            self._timer = threading.Timer(self._delay, self._fire)
-                            self._timer.daemon = True
-                            self._timer.start()
                         return
                     self._dirty = False
         except BaseException:
@@ -284,7 +272,7 @@ class DebouncedHandler(FileSystemEventHandler):
                 link_file_changed(name)
                 if self._root is not None:
                     from . import tablink
-                    tablink.meta_changed(self._root, name, write_gate=self._write_gate)   # a mark waiting in it is looked for on the tabs' screens
+                    tablink.meta_changed(self._root, name)   # a mark waiting in it is looked for on the tabs' screens
 
     def on_any_event(self, event: FileSystemEvent) -> None:  # type: ignore[override]
         if event.event_type not in self.CHANGES:
@@ -369,17 +357,14 @@ class Watcher:
     def __init__(
         self,
         path: Path,
-        on_change: Callable[[], Any],
+        on_change: Callable[[], None],
         delay_ms: int = CHANGE_DEBOUNCE_MS,
         recursive: bool = True,
         on_event: Callable[..., None] | None = None,
-        write_gate: Callable[..., str] | None = None,
     ):
         self.path = Path(path)
         self.recursive = recursive
-        self._handler = DebouncedHandler(
-            on_change, delay_ms=delay_ms, root=self.path, on_event=on_event, write_gate=write_gate,
-        )
+        self._handler = DebouncedHandler(on_change, delay_ms=delay_ms, root=self.path, on_event=on_event)
         self._observer: BaseObserver | None = None
 
     def start(self) -> None:

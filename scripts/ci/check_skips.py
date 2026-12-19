@@ -46,6 +46,9 @@ ALLOWED: list[tuple[str, set[str]]] = [
     (r"the local Linux queue uses user scopes\b", {MAC, WIN}),
     (r"fcntl\.flock is POSIX only", {WIN}),
     (r"POSIX process-group kill", {WIN}),  # release publisher cancellation uses SIGKILL on a Bash process group
+    # Windows has no POSIX zombie state; exited processes with open handles are
+    # covered on Windows by WaitForSingleObject tests in tests/test_tablink.py.
+    (r"POSIX zombie process state", {WIN}),
     (r"Windows: a process('s)? (cannot set its( own)? time zone|time zone cannot be set)", {WIN}),
     (r"a file held open without sharing exists on Windows only", {LINUX, MAC}),
     (r"drive letters are a Windows spelling", {LINUX, MAC}),

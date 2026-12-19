@@ -1,4 +1,4 @@
-"""Messages between agents (tk_c1caab80; msgledger.py, msgdeliver.py).
+"""Messages between agents (msgledger.py, msgdeliver.py).
 
 ``POST /api/messages`` sends one (``{to, text, reply_to?}``): an agent's
 write comes through the MCP tool ``message`` (``agent_id`` stamped), the
@@ -157,14 +157,14 @@ def send_message(request: Request, body: SendBody | dict, *, return_key: str = "
         if not msgledger.ID_RE.match(reply_to) or (
                 msgledger.find(root, reply_to, for_write=True) is None):
             raise HTTPException(status_code=404, detail=f"reply_to {reply_to!r} is no message (msg_…)")
-    # A message is filed in the sender's home, never where the body says
-    # (tk_d1d25a4d step 3, note nt_258a7ed7 §7); the operator's in the target's.
+    # A message is filed in the sender's home, never where the body says;
+    # the operator's in the target's.
     from .. import memberships
     store = request.app.state.store
     who = None if program else memberships.agent_view(store, to if sender == msgledger.OPERATOR else sender)
     if sender != msgledger.OPERATOR and not program and who is None:
-        # A sender Slightly Parallel has no chat of was filed as written
-        # (tk_0b8a32d2); every other agent write refuses it the same way.
+        # A sender Slightly Parallel has no chat of was filed as written;
+        # every other agent write refuses it the same way.
         raise HTTPException(status_code=403, detail=memberships.UNINDEXED.format(agent=sender))
     project = who.home if who is not None and who.home else str(target.get("project") or "")
     if sender != msgledger.OPERATOR and not program and (who is None or not who.home):
@@ -268,7 +268,7 @@ _FOLDER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 
 @router.get("/api/hooks/chat-changed", status_code=204)
 def chat_changed(request: Request, project: str = Query(""), agent: str = Query("")) -> Response:
-    """A capture hook wrote this chat's files (tk_ffd17e5f). The next build
+    """A capture hook wrote this chat's files. The next build
     the watcher starts reads this chat without walking every file. It only
     marks: nothing is built here, and a lost call costs nothing but the
     full walk the store does anyway (ViewStore.FULL_WALK_EVERY_S).

@@ -87,11 +87,7 @@ def adopt(store: ViewStore, since: str) -> bool:
         return path.is_file() and rewrite_rows(path, ent.columns, apply)
 
 
-def after_watch(
-    store: ViewStore,
-    *,
-    write_gate: Callable[..., str] | None = None,
-) -> Callable[..., str | None] | None:
+def after_watch(store: ViewStore) -> Callable[..., None] | None:
     """Build the views and apply new operator commands outside HTTP reads."""
     if store.data_root.resolve() == FIXTURES.resolve():
         return None
@@ -99,7 +95,7 @@ def after_watch(
     start = since_stamp(path, "#easy")
     seen: float | None = None
 
-    def sync(*, build: bool = True) -> str | None:
+    def sync(*, build: bool = True) -> None:
         """``build=False``: the published catalogue is current already (a
         start that loaded it from disk with nothing moved): apply the
         commands it holds without asking for a build first."""
@@ -111,24 +107,9 @@ def after_watch(
             start = since_stamp(path, "#easy")
         stamp = store.stamps.get("chats", 0.0)
         if start is None or seen == stamp:
-            return None
-        since = start
-        adopted = False
-
-        def apply_adopt(_root: object) -> None:
-            nonlocal adopted
-            adopted = adopt(store, since)
-
+            return
         try:
-            if write_gate is None:
-                apply_adopt(store.data_root)
-            else:
-                status = write_gate(apply_adopt, blocking=False, expected_root=store.data_root)
-                if status == "busy":
-                    return "retry"
-                if status == "stopped":
-                    return None
-            if adopted:
+            if adopt(store, start):
                 # adopt rewrites only the task file: its tables publish on
                 # their own, without waiting for a chat build (a start's
                 # warm build would hold it otherwise).
@@ -137,6 +118,5 @@ def after_watch(
             log.warning("Could not apply captured #easy commands", exc_info=True)
         else:
             seen = stamp
-        return None
 
     return sync

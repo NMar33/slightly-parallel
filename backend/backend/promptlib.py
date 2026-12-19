@@ -599,7 +599,7 @@ def candidates(store: ViewStore, limit: int = DEFAULT_EXPLORE_CANDIDATES) -> lis
             # Every member's print. A cluster's label is its earliest
             # member's print, so when two clusters merge the losing label
             # is still among these: a page keeps the candidate dismissed if
-            # any of them was dismissed (tk_2a07f911).
+            # any of them was dismissed.
             "prints": sorted({str(m["print"]) for m in members}),
         })
         if len(out) >= limit:
