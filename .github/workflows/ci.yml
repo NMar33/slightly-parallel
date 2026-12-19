@@ -617,6 +617,23 @@ jobs:
         run: |
           python -m pytest -q -s -rs -o addopts='' --junitxml=interactive.xml "tests/test_interactive_agents.py::test_interactive_cli_captures_turns_and_board_commands[$CLI]"
           python ../scripts/ci/check_skips.py interactive.xml --one-passed
+      - name: Install tmux for interactive draft delivery check
+        if: ${{ !inputs.expect_failure && !matrix.drive_trust && runner.os != 'Windows' }}
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then sudo apt-get install -y -qq tmux; else brew install tmux; fi
+      - name: Deliver a message over an untracked Cyrillic draft without SP_DRAFT_EDITOR
+        if: ${{ !inputs.expect_failure && !matrix.drive_trust && runner.os != 'Windows' }}
+        shell: bash
+        working-directory: backend
+        timeout-minutes: 5
+        env:
+          CLI: ${{ matrix.cli }}
+          SP_REAL_INTERACTIVE: "1"
+          SP_INTERACTIVE_ARTIFACTS: ${{ runner.temp }}/sp-interactive-stub
+        run: |
+          python -m pytest -q -s -rs -o addopts='' --junitxml=draft.xml "tests/test_interactive_agents.py::test_interactive_cli_delivers_over_untracked_cyrillic_draft[$CLI]"
+          python ../scripts/ci/check_skips.py draft.xml --one-passed
       - name: Check core Python, pytest and Git identity
         if: ${{ !inputs.expect_failure && !matrix.drive_trust }}
         timeout-minutes: 2

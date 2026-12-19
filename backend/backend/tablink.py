@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import threading
@@ -68,12 +69,23 @@ LOOKS_AT_S = (0.15, 0.4, 0.8, 1.5, 3.0, 5.0, 8.0)
 #: Lines of a tab's history read with its screen: a reply that streams fast
 #: pushes the hook's line off the screen within the seconds a mark lives.
 HISTORY_LINES = 200
-#: A process's start is known to the second on some systems (Linux counts it from a boot time
-#: kept in whole seconds): a mark is this run's only when it was made at least this long after.
-PROGRAM_START_SLACK_S = 1.0
+#: A process's start is known to the second plus a jiffy on Linux (/proc/stat keeps btime in whole
+#: seconds, truncating up to 1.0 s of boottime.tv_nsec, and /proc/<pid>/stat keeps starttime in
+#: USER_HZ=100 ticks, truncating another 0.01 s plus clock-read jitter): a mark or prompt is this
+#: run's only when it was made at least this long after.
+PROGRAM_START_SLACK_S = 1.1
 #: A mark the server first meets when it is already too old is said as not looked for — while
 #: it is this young; an older one is history from before the server ran.
 NOT_LOOKED_FOR_S = 3600.0
+#: Window (seconds) in which a submitted Codex operator prompt without a waiting mark may link
+#: its tab from the screen (TAB_MARK_S + 2 s: covers hook latency and all LOOKS_AT_S retries).
+TURN_LINK_S = 12.0
+#: tmux keeps window_activity in whole seconds: a pane quiet longer than this before the turn
+#: started did not draw this prompt.
+TURN_ACTIVITY_SLACK_S = 2.0
+#: Pending operator decision on typing into a tab matched by prompt text: while False, a
+#: ``terminal_by == "turn"`` link is for display only and typing / draft / ping checks refuse it.
+TURN_ALLOWS_TYPING = False
 BUSY_WRITE_RETRY_BUDGET_S = 15.0
 BUSY_WRITE_RETRY_POLL_S = 0.1
 
@@ -92,18 +104,84 @@ _unread: deque[dict[str, Any]] = deque(maxlen=50)
 _WRITE_GATE: ContextVar[Any] = ContextVar("tablink_write_gate", default=None)
 
 
+def _positive_epoch(value: Any) -> float | None:
+    """A finite Unix timestamp > 0; None when missing, boolean, non-numeric, NaN/inf, or <= 0."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    return num if math.isfinite(num) and num > 0 else None
+
+
 def waiting_mark(meta: Any, now: float) -> tuple[str, str] | None:
     """(tool, print) of the mark a chat's meta waits on, or None: none, too old, or a helper's."""
     if not isinstance(meta, dict) or meta.get("helper"):
         return None
     tool, mark = str(meta.get("tool") or ""), meta.get("tab_mark")
-    at = meta.get("tab_mark_at")
-    if isinstance(at, bool) or not isinstance(at, (int, float)):
+    at = _positive_epoch(meta.get("tab_mark_at"))
+    if at is None:
         return None
     age = now - at
     if tool not in hookshared.TAB_MARK_TOOLS or not isinstance(mark, str) or len(mark) != 64:
         return None
     return (tool, mark) if -1.0 <= age <= hookshared.TAB_MARK_S else None
+
+
+def _waiting_turn_meta(meta: Any, now: float) -> tuple[int, float] | None:
+    """``(turn_number, turn_started_epoch)`` when a Codex chat without a live or waiting mark has
+    a recent operator turn to look for on screen, else None."""
+    if not isinstance(meta, dict) or meta.get("helper") or meta.get("tool") != "codex":
+        return None
+    if linked_by_mark(meta) or waiting_mark(meta, now) is not None:
+        return None
+    if meta.get("pending_ping") or meta.get("pending_operator") is False:
+        return None
+    turns = meta.get("turns")
+    if not isinstance(turns, list) or not turns:
+        return None
+    last = turns[-1]
+    if not isinstance(last, list) or len(last) < 2:
+        return None
+    turn_n, turn_at = last[0], last[1]
+    quiet = bool(last[2]) if len(last) >= 3 else False
+    if quiet or isinstance(turn_n, bool) or not isinstance(turn_n, int) or turn_n < 1:
+        return None
+    made = _positive_epoch(turn_at)
+    if made is None:
+        return None
+    age = now - made
+    if not (-1.0 <= age <= TURN_LINK_S):
+        return None
+    if linked_by_turn(meta) and meta.get("terminal_turn_at") == made:
+        return None
+    return turn_n, made
+
+
+def _turn_user_text(meta_path: Path, turn_n: int) -> str:
+    """Read turn ``turn_n``'s user text in memory via ``hookshared.chat_turns``; '' when absent
+    or not written by the operator (system tags, keep-alive pings, or SP delivery notices)."""
+    chat_md = meta_path.with_name("chat.md")
+    if turn_n in hookshared.ping_turn_numbers(chat_md):
+        return ""
+    for num, _at, user_text, _agent in reversed(hookshared.chat_turns(chat_md, strip=False)):
+        if num != turn_n:
+            continue
+        stripped = user_text.lstrip()
+        if not stripped or not hookshared.operator_wrote(user_text):
+            return ""
+        if msgledger.MARKER_RE.match(stripped) or stripped.startswith("[SP · "):
+            return ""
+        return user_text
+    return ""
+
+
+def waiting_turn(meta_path: Path, meta: Any, now: float) -> tuple[int, float, str] | None:
+    """``(turn_number, turn_started_epoch, user_text)`` in memory when ``meta_path`` awaits a
+    screen check by submitted operator prompt, else None."""
+    key = _waiting_turn_meta(meta, now)
+    if key is None:
+        return None
+    text = _turn_user_text(meta_path, key[0])
+    return (key[0], key[1], text) if text else None
 
 
 def _read(meta_path: Path) -> Any:
@@ -113,17 +191,20 @@ def _read(meta_path: Path) -> Any:
         return None
 
 
-def tmux_screens(data_root: Path, tool: str) -> dict[str, str | None]:
+def tmux_screens(data_root: Path, tool: str, *, escapes: bool = False) -> dict[str, str | None]:
     """The screen, with some history, of every live tmux tab that has ``tool`` in the foreground."""
     from . import termlib
 
     programs = hookshared.TAB_MARK_TOOLS[tool][1]
+    flag = ("-e",) if escapes else ()
     out: dict[str, str | None] = {}
     for tid, pane in termlib.tmux_panes(data_root).items():
         program = str(pane.get("fg") or "").replace("\\", "/").split("/")[-1].lstrip("-").lower()
         if pane.get("dead") or program not in programs:
             continue
-        got = termlib.tmux_read(data_root, "capture-pane", "-p", "-J", "-S", f"-{HISTORY_LINES}", "-t", termlib.PREFIX + tid)
+        got = termlib.tmux_read(
+            data_root, "capture-pane", "-p", *flag, "-J", "-S", f"-{HISTORY_LINES}", "-t", termlib.PREFIX + tid,
+        )
         out[tid] = got.stdout if got.returncode == 0 else None     # not read is not "nothing on it"
     return out
 
@@ -165,47 +246,160 @@ def program_runs(meta: dict[str, Any]) -> bool:
     """Does the program that drew the chat's mark still run (the very process, not a later one with its number)?"""
     try:
         pid, started = meta["tab_program"]
-        return hookshared.process_runs(int(pid), float(started))
+        started_at = _positive_epoch(started)
+        return started_at is not None and hookshared.process_runs(int(pid), started_at)
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
 
 
-def look(data_root: Path, meta_path: Path, *, screens: Screens = tmux_screens, program: Program = tmux_program,
+def look(data_root: Path, meta_path: Path, *, screens: Screens | None = None, program: Program | None = None,
          now: Callable[[], float] = time.time, faults: list[str] | None = None,
          write_gate: Callable[..., str] | None = None, busy_flag: list[bool] | None = None) -> str | None:
-    """One look for the mark ``meta_path`` waits on. The tab it was accepted
-    for; "" when there is nothing more to wait for (no mark, too old, or
-    refused — the mark is then spent); None when nothing can be said yet
-    (not on a screen, a screen could not be read, or the tab's program is
-    changing): look again. ``faults`` gets a line for each tab whose screen
-    could not be read."""
-    waiting = waiting_mark(_read(meta_path), now())
-    if waiting is None:
-        return ""
-    tool, mark = waiting
-    if not _tabs_showing(_read_screens(screens, data_root, tool, faults), mark, tool):
-        return None
-    # Who a tab names is decided by one at a time, for all tabs: the lock of the
-    # tabs' owners first, a chat's meta lock inside it, never the other way.
+    """One look for the mark (or, for Codex without a mark, the submitted operator prompt)
+    ``meta_path`` waits on. The tab it was accepted for; "" when there is nothing more to wait
+    for (none, too old, or refused); None when nothing can be said yet (not on a screen, a
+    screen could not be read, or the tab's program is changing): look again. ``faults`` gets a
+    line for each tab whose screen could not be read."""
     from . import termlib
 
+    read_fn = tmux_screens if screens is None else screens
+    prog_fn = tmux_program if program is None else program
+    meta = _read(meta_path)
+    at_now = now()
+    waiting = waiting_mark(meta, at_now)
+    if waiting is not None:
+        tool, mark = waiting
+        if not _tabs_showing(_read_screens(read_fn, data_root, tool, faults), mark, tool):
+            return None
+        # Who a tab names is decided by one at a time, for all tabs: the lock of the
+        # tabs' owners first, a chat's meta lock inside it, never the other way.
+        owners = termlib.registry_path(data_root).with_name("tablink")
+        if not owners.parent.is_dir():
+            return ""           # no tab was ever opened here
+        with hookshared.locked(owners) as held:
+            return (
+                _decide(data_root, meta_path, mark, read_fn, prog_fn, now, faults,
+                        write_gate=write_gate, busy_flag=busy_flag)
+                if held else None
+            )
+
+    w_turn = waiting_turn(meta_path, meta, at_now)
+    if w_turn is None:
+        return ""
+    turn_n, made, prompt = w_turn
+    shown = _read_screens(read_fn, data_root, "codex", faults, escapes=True)
+    matched, _ = _tabs_showing_turn(shown, prompt)
+    if not matched:
+        return None
     owners = termlib.registry_path(data_root).with_name("tablink")
     if not owners.parent.is_dir():
-        return ""           # no tab was ever opened here
+        return ""
     with hookshared.locked(owners) as held:
         return (
-            _decide(data_root, meta_path, mark, screens, program, now, faults,
-                    write_gate=write_gate, busy_flag=busy_flag)
+            _decide_turn(data_root, meta_path, (turn_n, made), read_fn, prog_fn, now, faults,
+                         write_gate=write_gate, busy_flag=busy_flag)
             if held else None
         )
 
 
-def _read_screens(screens: Screens, data_root: Path, tool: str, faults: list[str] | None) -> Mapping[str, str | None]:
+def _read_screens(
+    screens: Screens,
+    data_root: Path,
+    tool: str,
+    faults: list[str] | None,
+    *,
+    escapes: bool = False,
+) -> Mapping[str, str | None]:
     """One snapshot of the screens; a tab that could not be read is said in ``faults``."""
-    shown = screens(data_root, tool)
+    if escapes:
+        try:
+            shown = screens(data_root, tool, escapes=True)  # type: ignore[call-arg]
+        except TypeError:
+            shown = screens(data_root, tool)
+    else:
+        shown = screens(data_root, tool)
     if faults is not None:
         faults.extend(f"the screen of tab {tid} could not be read" for tid, screen in sorted(shown.items()) if screen is None)
     return shown
+
+
+def _tabs_showing_turn(
+    shown: Mapping[str, str | None],
+    prompt: str,
+) -> tuple[list[str], dict[str, tuple[tuple[str, ...], int]]]:
+    """Every tab in ``shown`` whose allowlisted last Codex user bubble matches ``prompt``."""
+    from . import termlib
+
+    matched: list[str] = []
+    bubbles: dict[str, tuple[tuple[str, ...], int]] = {}
+    for tid, screen in sorted(shown.items()):
+        if screen is None:
+            continue
+        bubble = termlib.codex_last_user_turn(screen)
+        if bubble is not None and termlib.codex_turn_matches(prompt, bubble):
+            matched.append(tid)
+            bubbles[tid] = bubble
+    return matched, bubbles
+
+
+def _holds_direct_process(data_root: Path, agent_id: str, pane_pid: int) -> bool:
+    """True when ``agent_id`` has a live non-daemon direct process breadcrumb on ``pane_pid``."""
+    if not agent_id or pane_pid <= 0:
+        return False
+    crumbs = process_breadcrumbs(data_root)
+    cache: dict[str, bool] = {}
+    return occupant_from_breadcrumbs(
+        crumbs,
+        agent_id,
+        pane_pid,
+        is_helper=lambda aid: _agent_is_helper(data_root, cache, aid),
+    ) == ""
+
+
+def _other_chat_conflicts_on_turn(
+    data_root: Path,
+    meta_path: Path,
+    tab: str,
+    runs: tuple[int, float],
+    made: float,
+    bubble: tuple[tuple[str, ...], int],
+    pane_pid: int,
+) -> bool:
+    """True when another chat blocks linking ``tab`` by ``turn``: either by holding a live
+    mark or direct process proof on ``tab``, by currently naming ``tab`` with the same latest
+    prompt, or by having submitted a matching prompt within ``TURN_LINK_S``."""
+    from . import termlib
+
+    for _project, folder_agent, folder in chatstore.iter_chats(data_root, has="meta.json"):
+        other_path = folder / "meta.json"
+        if other_path == meta_path:
+            continue
+        other = _read(other_path)
+        if not isinstance(other, dict) or other.get("helper"):
+            continue
+        other_agent = str(other.get("agent_id") or folder_agent)
+        names_tab = _names(other, tab)
+        if names_tab:
+            if other.get("terminal_by") == "mark" and (other.get("tab_program") == list(runs) or linked_by_mark(other)):
+                return True
+            if pane_pid > 0 and _holds_direct_process(data_root, other_agent, pane_pid):
+                return True
+        turns = other.get("turns")
+        if not isinstance(turns, list) or not turns:
+            continue
+        last = turns[-1]
+        if not isinstance(last, list) or len(last) < 2:
+            continue
+        o_num, o_raw_at = last[0], last[1]
+        if isinstance(o_num, bool) or not isinstance(o_num, int) or o_num < 1:
+            continue
+        o_at = _positive_epoch(o_raw_at)
+        if not names_tab and o_at is not None and abs(o_at - made) > TURN_LINK_S:
+            continue
+        o_text = _turn_user_text(other_path, o_num)
+        if o_text and termlib.codex_turn_matches(o_text, bubble):
+            return True
+    return False
 
 
 def _run_write(
@@ -231,6 +425,78 @@ def _run_write(
     if status == "stopped":
         return ""
     return outcome[0]
+
+
+def _decide_turn(
+    data_root: Path,
+    meta_path: Path,
+    turn_key: tuple[int, float],
+    screens: Screens,
+    program: Program,
+    now: Callable[[], float],
+    faults: list[str] | None = None,
+    write_gate: Callable[..., str] | None = None,
+    busy_flag: list[bool] | None = None,
+) -> str | None:
+    """Under ``tablink.lock``: verify a Codex turn link by allowlisted user bubble, two-way
+    uniqueness across tabs and chats, fresh pane activity, and stable ``tab_program``."""
+    from . import termlib
+
+    meta = _read(meta_path)
+    w_turn = waiting_turn(meta_path, meta, now())
+    if w_turn is None or (w_turn[0], w_turn[1]) != turn_key:
+        return ""
+    turn_n, made, prompt = w_turn
+    first_shown = _read_screens(screens, data_root, "codex", faults, escapes=True)
+    if any(screen is None for screen in first_shown.values()):
+        return None
+    first_tabs, _ = _tabs_showing_turn(first_shown, prompt)
+    if not first_tabs:
+        return None
+    if len(first_tabs) > 1:
+        log.info(
+            "tab link by turn: turn %d of %s (len=%d) matched %d screens, not accepted",
+            turn_n, meta_path.parent.name, len(prompt), len(first_tabs),
+        )
+        return ""
+    tab = first_tabs[0]
+    panes = termlib.tmux_panes(data_root)
+    pane = panes.get(tab)
+    if pane is None or pane.get("dead"):
+        return None
+    act = _positive_epoch(pane.get("activity"))
+    if act is None or act + TURN_ACTIVITY_SLACK_S < made:
+        return None
+    raw_pid = str(pane.get("pid") or "")
+    if not raw_pid.isdecimal() or (pane_pid := int(raw_pid)) <= 0:
+        return None
+
+    runs = program(data_root, tab, "codex")
+    snapshot = _read_screens(screens, data_root, "codex", faults, escapes=True)
+    last_tabs, bubbles = _tabs_showing_turn(snapshot, prompt)
+    again = program(data_root, tab, "codex")
+    if any(screen is None for screen in snapshot.values()):
+        return None
+    if last_tabs and last_tabs != [tab]:
+        log.info(
+            "tab link by turn: turn %d of %s (len=%d) matched other screens, not accepted",
+            turn_n, meta_path.parent.name, len(prompt),
+        )
+        return ""
+    if not last_tabs or runs is None or again != runs:
+        return None
+    if runs[1] + PROGRAM_START_SLACK_S > made:
+        return ""
+    if _other_chat_conflicts_on_turn(data_root, meta_path, tab, runs, made, bubbles[tab], pane_pid):
+        log.info(
+            "tab link by turn: turn %d of %s (len=%d) conflicts with another chat on tab %s, not accepted",
+            turn_n, meta_path.parent.name, len(prompt), tab,
+        )
+        return ""
+    return _change_owner(
+        data_root, meta_path, turn_key, tab, runs, made, now,
+        by="turn", pane_pid=pane_pid, write_gate=write_gate, busy_flag=busy_flag,
+    )
 
 
 def _decide(data_root: Path, meta_path: Path, mark: str, screens: Screens, program: Program,
@@ -297,9 +563,20 @@ def _spent(data_root: Path, meta_path: Path, mark: str, why: str, *,
     return _run_write(data_root, write_gate, do_write, busy_flag)
 
 
-def _change_owner(data_root: Path, meta_path: Path, mark: str, tab: str, runs: tuple[int, float], made: float,
-                  now: Callable[[], float], *, write_gate: Callable[..., str] | None = None,
-                  busy_flag: list[bool] | None = None) -> str | None:
+def _change_owner(
+    data_root: Path,
+    meta_path: Path,
+    token: str | tuple[int, float],
+    tab: str,
+    runs: tuple[int, float],
+    made: float,
+    now: Callable[[], float],
+    *,
+    by: str = "mark",
+    pane_pid: int = 0,
+    write_gate: Callable[..., str] | None = None,
+    busy_flag: list[bool] | None = None,
+) -> str | None:
     """The tab names this chat from now on: all of it or nothing.
 
     The locks of every meta the change touches — this chat's and each chat's
@@ -318,21 +595,40 @@ def _change_owner(data_root: Path, meta_path: Path, mark: str, tab: str, runs: t
                 if not locks.enter_context(hookshared.locked(path)):
                     return None
             meta = _read(meta_path)
-            waiting = waiting_mark(meta, now())
-            if waiting is None or waiting[1] != mark:
-                return ""
-            before = {path: read for path in named if _names(read := _read(path), tab)}
-            for other in before.values():
-                # A chat proved in this tab, for this run of the program, by a later prompt keeps it:
-                # the look for an older mark may come second, the older prompt never wins.
-                at = other.get("terminal_mark_at")
-                later = isinstance(at, (int, float)) and not isinstance(at, bool) and at >= made
-                if later and other.get("terminal_by") == "mark" and other.get("tab_program") == list(runs):
-                    meta["tab_mark"] = ""
-                    atomic_write_json(meta_path, meta)
-                    log.info("tab link by mark: tab %s names a chat with a later prompt, the mark of %s is not accepted",
-                             tab, meta_path.parent.name)
+            if by == "mark":
+                waiting = waiting_mark(meta, now())
+                if waiting is None or waiting[1] != token:
                     return ""
+            else:
+                if not isinstance(meta, dict) or linked_by_mark(meta) or waiting_mark(meta, now()) is not None:
+                    return ""
+                if _waiting_turn_meta(meta, now()) != token:
+                    return ""
+            before = {path: read for path in named if _names(read := _read(path), tab)}
+            for path, other in before.items():
+                if by == "mark":
+                    # A chat proved in this tab, for this run of the program, by a later prompt keeps it:
+                    # the look for an older mark may come second, the older prompt never wins;
+                    # an unknown/corrupt timestamp on the current live mark owner also keeps it.
+                    if other.get("terminal_by") == "mark" and other.get("tab_program") == list(runs):
+                        other_at = _positive_epoch(other.get("terminal_mark_at"))
+                        if other_at is None or other_at >= made:
+                            meta["tab_mark"] = ""
+                            atomic_write_json(meta_path, meta)
+                            log.info("tab link by mark: tab %s names a chat with a later prompt, the mark of %s is not accepted",
+                                     tab, meta_path.parent.name)
+                            return ""
+                else:
+                    if other.get("terminal_by") == "mark" and (other.get("tab_program") == list(runs) or linked_by_mark(other)):
+                        return ""
+                    if pane_pid > 0 and _holds_direct_process(data_root, str(other.get("agent_id") or path.parent.name), pane_pid):
+                        return ""
+                    if other.get("terminal_by") == "turn" and other.get("tab_program") == list(runs):
+                        if other.get("pending_turn") is not None:
+                            return ""
+                        t_at = _positive_epoch(other.get("terminal_turn_at"))
+                        if t_at is None or t_at >= made:
+                            return ""
             at = hookshared.now_dt().isoformat(timespec="microseconds")
             for path, other in before.items():
                 for key in ("terminal", "codex_tab"):
@@ -341,8 +637,17 @@ def _change_owner(data_root: Path, meta_path: Path, mark: str, tab: str, runs: t
                 other["terminal_by"] = ""
                 atomic_write_json(path, other)
             was = str(meta.get("terminal") or "").strip()
-            meta.update({"tab_mark": "", "terminal": tab, "terminal_at": at, "terminal_by": "mark", "terminal_mark_at": made,
-                         "tab_mark_tries": 0, "tab_program": list(runs)})
+            updates: dict[str, Any] = {
+                "terminal": tab,
+                "terminal_at": at,
+                "terminal_by": by,
+                "tab_program": list(runs),
+            }
+            if by == "mark":
+                updates.update({"tab_mark": "", "terminal_mark_at": made, "tab_mark_tries": 0})
+            else:
+                updates["terminal_turn_at"] = made
+            meta.update(updates)
             if meta.get("tool") == "codex":
                 meta.update({"codex_tab": tab, "codex_tab_at": at})
             if was and was != tab:
@@ -350,7 +655,7 @@ def _change_owner(data_root: Path, meta_path: Path, mark: str, tab: str, runs: t
             elif meta.get("moved_from") == tab:
                 meta.update({"moved_from": "", "moved_at": ""})
             atomic_write_json(meta_path, meta)
-        log.info("tab link by mark: %s is in tab %s", meta_path.parent.name, tab)
+        log.info("tab link by %s: %s is in tab %s", by, meta_path.parent.name, tab)
         return tab
 
     return _run_write(data_root, write_gate, do_write, busy_flag)
@@ -361,17 +666,24 @@ def _names(meta: Any, tab: str) -> bool:
     return isinstance(meta, dict) and tab in (meta.get("terminal"), meta.get("codex_tab"))
 
 
-def settle(data_root: Path, meta_path: Path, *, screens: Screens = tmux_screens, program: Program = tmux_program,
+def _still_waiting(meta_path: Path, now_t: float) -> bool:
+    cur = _read(meta_path)
+    return waiting_mark(cur, now_t) is not None or waiting_turn(meta_path, cur, now_t) is not None
+
+
+def settle(data_root: Path, meta_path: Path, *, screens: Screens | None = None, program: Program | None = None,
            now: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
            write_gate: Callable[..., str] | None = None) -> str:
-    """Look for the mark until it is settled or too old. The tab, or "".
+    """Look for the mark (or Codex operator prompt) until it is settled or too old. The tab, or "".
 
     However it ends without a tab, a mark that is still the chat's waiting
     one — not accepted, not refused, not replaced — was not found: when a
     look that did read the screens met a fault (a screen that could not be
     read, a look that broke) that is said, whatever ended the looking — the
     list of looks run out, or the mark grown too old on a slow machine."""
-    began = _mark_in(_read(meta_path))
+    initial = _read(meta_path)
+    began = _mark_in(initial)
+    began_turn = None if began else _waiting_turn_meta(initial, now())
     waited, faults = 0.0, []          # the faults of the last look that read the screens
     busy_write = [False]
     for at in LOOKS_AT_S:
@@ -392,11 +704,12 @@ def settle(data_root: Path, meta_path: Path, *, screens: Screens = tmux_screens,
             return got
         if got == "":
             break
-    # If the final look found the mark but the shared write lock was temporarily
-    # held by another turn or restore, retry briefly while the mark stays live.
+    # If the final look found the mark (or operator prompt) on screen while the
+    # shared write lock was temporarily held by another turn or restore, retry
+    # briefly while the waiting mark or turn stays live.
     if busy_write[0] and (write_gate is not None or _WRITE_GATE.get() is not None):
         retry_deadline = time.monotonic() + BUSY_WRITE_RETRY_BUDGET_S
-        while time.monotonic() < retry_deadline and waiting_mark(_read(meta_path), now()) is not None:
+        while time.monotonic() < retry_deadline and _still_waiting(meta_path, now()):
             sleep(BUSY_WRITE_RETRY_POLL_S)
             busy_write[0] = False
             met = []
@@ -413,15 +726,23 @@ def settle(data_root: Path, meta_path: Path, *, screens: Screens = tmux_screens,
                 break
             if not busy_write[0]:
                 break
-    if not began or _mark_in(_read(meta_path)) != began:
-        return ""             # spent by a refusal, or another mark is the chat's now: nothing was left unlooked for
-    # The mark grew old unseen. That is the ordinary end for a chat that runs outside the
-    # tabs; when the tabs' screens could not be read it is a fault, and is said.
-    why = "; ".join(dict.fromkeys(faults)) or screens_unreadable(data_root)
-    if why:
-        _not_looked_for(data_root, meta_path, why)
-    else:
-        log.info("tab link by mark: the mark of %s was on no tab's screen", meta_path.parent.name)
+    if began:
+        if _mark_in(_read(meta_path)) != began:
+            return ""         # spent by a refusal, or another mark is the chat's now: nothing was left unlooked for
+        # The mark grew old unseen. That is the ordinary end for a chat that runs outside the
+        # tabs; when the tabs' screens could not be read it is a fault, and is said.
+        why = "; ".join(dict.fromkeys(faults)) or screens_unreadable(data_root)
+        if why:
+            _not_looked_for(data_root, meta_path, why)
+        else:
+            log.info("tab link by mark: the mark of %s was on no tab's screen", meta_path.parent.name)
+        return ""
+    if began_turn is not None and not has_recorded_screen_link(_read(meta_path)):
+        why = "; ".join(dict.fromkeys(faults)) or screens_unreadable(data_root)
+        if why:
+            _not_looked_for(data_root, meta_path, why)
+        else:
+            log.info("tab link by turn: turn %d of %s was on no tab's screen", began_turn[0], meta_path.parent.name)
     return ""
 
 
@@ -483,7 +804,8 @@ def meta_changed(
     the meta again before it goes — so a new mark written meanwhile is looked
     for. Each mark is dealt with once."""
     data_root, meta_path = Path(data_root), Path(path)
-    if not _mark_in(_read(meta_path)):
+    meta = _read(meta_path)
+    if not _mark_in(meta) and _waiting_turn_meta(meta, time.time()) is None:
         return
     key = os.path.normcase(str(meta_path))
     with _settling_lock:
@@ -527,31 +849,59 @@ def _deal_with(
     *,
     write_gate: Callable[..., str] | None = None,
 ) -> None:
-    """Look for the mark the meta carries now, unless this server met it already."""
+    """Look for the mark (or Codex operator prompt) the meta carries now, once per item."""
     meta = _read(meta_path)
     mark = _mark_in(meta)
-    with _settling_lock:
-        if not mark or mark in _met:
-            return
-        _met.append(mark)
-    try:
-        if waiting_mark(meta, time.time()) is not None:
-            token = _WRITE_GATE.set(write_gate)
-            try:
-                settle(data_root, meta_path)
-            finally:
-                _WRITE_GATE.reset(token)
-            return
-    except BaseException:
-        with _settling_lock:           # not dealt with: a later change of the meta may try this mark again
+    if mark:
+        seen_mark = False
+        with _settling_lock:
             if mark in _met:
-                _met.remove(mark)
+                seen_mark = True
+            else:
+                _met.append(mark)
+        if not seen_mark:
+            try:
+                if waiting_mark(meta, time.time()) is not None:
+                    token = _WRITE_GATE.set(write_gate)
+                    try:
+                        settle(data_root, meta_path)
+                    finally:
+                        _WRITE_GATE.reset(token)
+                    meta = _read(meta_path)
+                    if linked_by_mark(meta):
+                        return
+                else:
+                    # Too old before it was ever looked for: the server was down or late when the hook made it.
+                    at = _positive_epoch(meta.get("tab_mark_at"))
+                    age = time.time() - at if at is not None else None
+                    if age is not None and 0 <= age <= NOT_LOOKED_FOR_S:
+                        _not_looked_for(data_root, meta_path, f"the server first saw it {age:.0f} s after it was made")
+            except BaseException:
+                with _settling_lock:           # not dealt with: a later change of the meta may try this mark again
+                    if mark in _met:
+                        _met.remove(mark)
+                raise
+            meta = _read(meta_path)
+
+    tkey = _waiting_turn_meta(meta, time.time())
+    if tkey is None:
+        return
+    dedup = f"turn:{os.path.normcase(str(meta_path))}:{tkey[0]}:{tkey[1]}"
+    with _settling_lock:
+        if dedup in _met:
+            return
+        _met.append(dedup)
+    try:
+        token = _WRITE_GATE.set(write_gate)
+        try:
+            settle(data_root, meta_path)
+        finally:
+            _WRITE_GATE.reset(token)
+    except BaseException:
+        with _settling_lock:
+            if dedup in _met:
+                _met.remove(dedup)
         raise
-    # Too old before it was ever looked for: the server was down or late when the hook made it.
-    at = meta.get("tab_mark_at")
-    age = time.time() - at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
-    if age is not None and age <= NOT_LOOKED_FOR_S:
-        _not_looked_for(data_root, meta_path, f"the server first saw it {age:.0f} s after it was made")
 
 
 # ---------------------------------------------------------------------------
@@ -577,13 +927,14 @@ _crumb_lock = threading.Lock()
 
 WHY_MARKED_ELSEWHERE = "the chat does not run in this terminal (a mark on another tab's screen says where it runs)"
 WHY_AMBIGUOUS_MARK = "more than one chat holds a live mark on this terminal"
+WHY_TURN_UNTYPED = "the chat's tab was matched from a prompt on its screen, which is used for display only"
+WHY_TURN_ELSEWHERE = "the chat does not run in this terminal (its last prompt was seen on another tab's screen)"
+WHY_AMBIGUOUS_TURN = "more than one chat matched a prompt on this terminal's screen"
 WHY_SHARED_DAEMON = "the chat's hook ran under Codex's shared daemon, which does not identify a terminal"
 
 _MarkStamp = tuple[int, int, int, int, int]
 _mark_meta_cache: dict[str, dict[str, tuple[_MarkStamp, float, dict[str, Any] | None]]] = {}
 _mark_meta_lock = threading.Lock()
-_ORIG_PROCESS_ARGS = hookshared.process_args
-_HAS_PROC = os.path.isdir("/proc")
 
 _HELPER_CHECK: ContextVar[Callable[[str], bool] | None] = ContextVar(
     "tablink_helper_check", default=None,
@@ -625,11 +976,13 @@ def _read_breadcrumb(path: str) -> dict[str, Any] | None:
         text = handle.read()
     try:
         c = json.loads(text)
+        if not isinstance(c, dict):
+            return None
         pids = [int(x) for x in c.get("pids") or []]
-        at = float(c.get("at") or 0)
+        at = _positive_epoch(c.get("at"))
     except (ValueError, TypeError, AttributeError):
         return None
-    return {**c, "pids": pids, "at": at} if isinstance(c, dict) and pids and at else None
+    return {**c, "pids": pids, "at": at} if pids and at is not None else None
 
 
 def process_breadcrumbs(
@@ -738,10 +1091,7 @@ def _cached_process_args(pid: int, cache: dict[int, list[str]]) -> list[str]:
     hit = cache.get(pid)
     if hit is not None:
         return hit
-    if hookshared.process_args is _ORIG_PROCESS_ARGS and _HAS_PROC and not os.path.isdir(f"/proc/{pid}"):
-        ans: list[str] = []
-    else:
-        ans = hookshared.process_args(pid)
+    ans = hookshared.process_args(pid)
     cache[pid] = ans
     return ans
 
@@ -817,11 +1167,11 @@ def occupant_from_breadcrumbs(
         if isinstance(other_tool_pid, int) and other_tool_pid > 0:
             if other_tool_pid != program:
                 continue
-            other_started = c.get("tool_started")
+            other_started = _positive_epoch(c.get("tool_started"))
             started_ok = (
-                not isinstance(other_started, (int, float))
+                other_started is None
                 or program_started is None
-                or abs(float(other_started) - program_started) <= _SAME_PROCESS_S
+                or abs(other_started - program_started) <= _SAME_PROCESS_S
             )
             if started_ok and program in c["pids"]:
                 if other_id and helper_check is not None and helper_check(other_id):
@@ -855,6 +1205,11 @@ def occupant_from_breadcrumbs(
     return ""
 
 
+def has_recorded_screen_link(meta: Mapping[str, Any] | None) -> bool:
+    """True when ``meta`` records a non-helper screen tab link (``'mark'`` or ``'turn'``)."""
+    return bool(meta and meta.get("terminal_by") in hookshared.TAB_LINK_PROOFS and not meta.get("helper"))
+
+
 def linked_by_mark(meta: Mapping[str, Any] | None) -> bool:
     """Does a mark on a tab's screen say now which tab the chat runs in?
     Its meta says the tab was proved by a mark, and the very program that drew
@@ -862,6 +1217,55 @@ def linked_by_mark(meta: Mapping[str, Any] | None) -> bool:
     if not meta or meta.get("terminal_by") != "mark" or meta.get("helper"):
         return False
     return program_runs(dict(meta))
+
+
+def linked_by_turn(meta: Mapping[str, Any] | None) -> bool:
+    """Does a prompt matched on a tab's screen say now which tab the chat runs in?
+    Its meta says ``terminal_by == 'turn'`` and the program that drew the prompt still runs."""
+    if not meta or meta.get("terminal_by") != "turn" or meta.get("helper"):
+        return False
+    return program_runs(dict(meta))
+
+
+def _proved_by_program(
+    meta: Mapping[str, Any] | None,
+    pane_pid: int,
+    *,
+    by: str,
+    data_root: Path | None = None,
+    tid: str = "",
+    panes: Mapping[str, Mapping[str, Any]] | None = None,
+) -> bool:
+    if by == "mark":
+        if not linked_by_mark(meta):
+            return False
+    elif by == "turn":
+        if not linked_by_turn(meta):
+            return False
+    else:
+        return False
+    assert meta is not None
+    linked_tid = str(meta.get("terminal") or "")
+    if not linked_tid or (tid and linked_tid != tid):
+        return False
+    if not tid and (panes is not None or data_root is not None):
+        if panes is None:
+            from . import termlib
+
+            assert data_root is not None
+            panes = termlib.tmux_panes(data_root)
+        linked_pane = panes.get(linked_tid)
+        if linked_pane and not linked_pane.get("dead"):
+            linked_pid = str(linked_pane.get("pid") or "")
+            if linked_pid.isdecimal() and int(linked_pid) != pane_pid:
+                return False
+    import psutil
+
+    try:
+        program = psutil.Process(int(meta["tab_program"][0]))
+        return program.pid == pane_pid or any(parent.pid == pane_pid for parent in program.parents())
+    except (psutil.Error, OSError, KeyError, IndexError, TypeError, ValueError):
+        return False
 
 
 def proved_by_mark(
@@ -873,38 +1277,25 @@ def proved_by_mark(
     panes: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> bool:
     """Is the chat the one in the pane whose shell is ``pane_pid``, by a mark
-    on the tab's screen? The chat is linked by a mark (linked_by_mark), its
-    recorded tab matches when known, and the program that drew the mark is
-    this pane's own process or a descendant of it."""
-    if not linked_by_mark(meta):
-        return False
-    assert meta is not None
-    marked_tid = str(meta.get("terminal") or "")
-    if not marked_tid or (tid and marked_tid != tid):
-        return False
-    if not tid and (panes is not None or data_root is not None):
-        if panes is None:
-            from . import termlib
+    on the tab's screen?"""
+    return _proved_by_program(meta, pane_pid, by="mark", data_root=data_root, tid=tid, panes=panes)
 
-            assert data_root is not None
-            panes = termlib.tmux_panes(data_root)
-        marked_pane = panes.get(marked_tid)
-        if marked_pane and not marked_pane.get("dead"):
-            marked_pid = str(marked_pane.get("pid") or "")
-            if marked_pid.isdecimal() and int(marked_pid) != pane_pid:
-                return False
-    import psutil
 
-    try:
-        program = psutil.Process(int(meta["tab_program"][0]))
-        return program.pid == pane_pid or any(parent.pid == pane_pid for parent in program.parents())
-    except (psutil.Error, OSError, KeyError, IndexError, TypeError, ValueError):
-        return False
+def proved_by_turn(
+    meta: Mapping[str, Any] | None,
+    pane_pid: int,
+    *,
+    data_root: Path | None = None,
+    tid: str = "",
+    panes: Mapping[str, Mapping[str, Any]] | None = None,
+) -> bool:
+    """Is the chat the one in ``pane_pid`` by a live ``terminal_by == 'turn'`` link?"""
+    return _proved_by_program(meta, pane_pid, by="turn", data_root=data_root, tid=tid, panes=panes)
 
 
 def _iter_mark_metas(data_root: Path) -> list[tuple[str, dict[str, Any]]]:
     """Every non-helper chat in ``data_root`` whose ``meta.json`` currently
-    records ``terminal_by == 'mark'``, stat-cached once settled."""
+    records a screen tab link (``'mark'`` or ``'turn'``), stat-cached once settled."""
     root_key = os.path.normcase(str(data_root))
     now = _crumb_clock()
     with _mark_meta_lock:
@@ -928,7 +1319,7 @@ def _iter_mark_metas(data_root: Path) -> list[tuple[str, dict[str, Any]]]:
                 raw = _read(Path(meta_path))
                 kept = (
                     raw
-                    if isinstance(raw, dict) and raw.get("terminal_by") == "mark" and not raw.get("helper")
+                    if isinstance(raw, dict) and has_recorded_screen_link(raw)
                     else None
                 )
         except OSError:
@@ -943,8 +1334,8 @@ def _iter_mark_metas(data_root: Path) -> list[tuple[str, dict[str, Any]]]:
 
 
 class MarkSnapshot:
-    """Per-call snapshot of ``terminal_by == 'mark'`` chats and tmux panes so
-    batch queries never walk chat folders quadratically."""
+    """Per-call snapshot of screen-linked (``'mark'`` and ``'turn'``) chats and tmux panes
+    so batch queries never walk chat folders quadratically."""
 
     def __init__(
         self,
@@ -958,6 +1349,7 @@ class MarkSnapshot:
         self._candidates = candidates
         self._panes = panes
         self._owners_cache: dict[tuple[int, str], list[str]] = {}
+        self._turn_owners_cache: dict[tuple[int, str], list[str]] = {}
         self._by_agent: dict[str, dict[str, Any]] | None = None
         self.args_cache: dict[int, list[str]] = {}
 
@@ -999,6 +1391,26 @@ class MarkSnapshot:
             if proved_by_mark(meta, pane_pid, data_root=self.data_root, tid=tid, panes=panes_map)
         })
         self._owners_cache[key] = owners
+        return owners
+
+    def turn_owners_of(self, pane_pid: int, *, tid: str = "") -> list[str]:
+        if pane_pid <= 0:
+            return []
+        key = (pane_pid, tid)
+        hit = self._turn_owners_cache.get(key)
+        if hit is not None:
+            return hit
+        cands = self.candidates()
+        if not cands:
+            self._turn_owners_cache[key] = []
+            return []
+        panes_map = self._panes if tid else self.panes()
+        owners = sorted({
+            agent_id
+            for agent_id, meta in cands
+            if proved_by_turn(meta, pane_pid, data_root=self.data_root, tid=tid, panes=panes_map)
+        })
+        self._turn_owners_cache[key] = owners
         return owners
 
 
@@ -1051,6 +1463,36 @@ def mark_owners_of_pane(
     return _resolve_marks(data_root, marks, panes).owners_of(pane_pid, tid=tid)
 
 
+def turn_owners_of_pane(
+    data_root: Path,
+    pane_pid: int,
+    *,
+    tid: str = "",
+    panes: Mapping[str, Mapping[str, Any]] | None = None,
+    marks: MarkSnapshot | None = None,
+) -> list[str]:
+    """Sorted agent IDs of every chat currently linked to ``pane_pid`` by a live ``turn`` link."""
+    return _resolve_marks(data_root, marks, panes).turn_owners_of(pane_pid, tid=tid)
+
+
+def _program_chain_to_pane(meta: Mapping[str, Any], pane_pid: int) -> list[int]:
+    import psutil
+
+    try:
+        program = psutil.Process(int(meta["tab_program"][0]))
+        chain = [program.pid]
+        if program.pid != pane_pid:
+            for parent in program.parents():
+                chain.append(parent.pid)
+                if parent.pid == pane_pid:
+                    break
+            else:
+                return []
+        return chain
+    except (psutil.Error, OSError, KeyError, IndexError, TypeError, ValueError):
+        return []
+
+
 def occupant_why(
     data_root: Path,
     agent_id: str,
@@ -1063,9 +1505,8 @@ def occupant_why(
     verdict_fn: Callable[..., str] | None = None,
 ) -> str:
     """'' when ``agent_id`` is proved to run in ``pane_pid``; else why not.
-    While a live mark links the chat (linked_by_mark), the mark alone answers
-    and process breadcrumbs are never consulted; likewise, a pane owned by
-    another chat's live mark never accepts a breadcrumb claim."""
+    Order of proof: ``mark > direct process > turn`` (with ``turn`` accepted for
+    typing only when ``TURN_ALLOWS_TYPING`` is True)."""
     read_meta = chat_meta if meta_fn is None else meta_fn
     meta = read_meta(data_root, agent_id)
     other_marks = [aid for aid in mark_owners_of_pane(data_root, pane_pid, tid=tid) if aid != agent_id]
@@ -1085,9 +1526,23 @@ def occupant_why(
     cache: dict[str, bool] = {}
     token = _HELPER_CHECK.set(lambda aid: _agent_is_helper(data_root, cache, aid))
     try:
-        return check(loaded, agent_id, pane_pid)
+        why = check(loaded, agent_id, pane_pid)
     finally:
         _HELPER_CHECK.reset(token)
+    if not why:
+        return ""
+    if linked_by_turn(meta):
+        if not TURN_ALLOWS_TYPING:
+            return WHY_TURN_UNTYPED
+        if not proved_by_turn(meta, pane_pid, data_root=data_root, tid=tid):
+            return WHY_TURN_ELSEWHERE
+        other_turns = [aid for aid in turn_owners_of_pane(data_root, pane_pid, tid=tid) if aid != agent_id]
+        return WHY_AMBIGUOUS_TURN if other_turns else ""
+    if TURN_ALLOWS_TYPING:
+        other_turns = [aid for aid in turn_owners_of_pane(data_root, pane_pid, tid=tid) if aid != agent_id]
+        if other_turns:
+            return f"another chat ({other_turns[0]}) matched a prompt on this terminal's screen"
+    return why
 
 
 def proved_codex_tab(
@@ -1100,7 +1555,8 @@ def proved_codex_tab(
 ) -> str:
     """The one live tmux tab ``agent`` is proved to run in — by a mark on its
     screen when linked_by_mark holds, else by direct process breadcrumbs on a
-    pane that no other chat's live mark owns."""
+    pane that no other chat's live mark owns (and by ``turn`` only when
+    ``TURN_ALLOWS_TYPING`` is True)."""
     from . import termlib
 
     panes = termlib.tmux_panes(data_root)
@@ -1144,7 +1600,24 @@ def proved_codex_tab(
                         matches.append(sid)
         finally:
             _HELPER_CHECK.reset(token)
-        return matches[0] if len(matches) == 1 else ""
+        if len(matches) == 1:
+            return matches[0]
+        if matches or not TURN_ALLOWS_TYPING or not linked_by_turn(meta):
+            return ""
+        turn_tid = str((meta or {}).get("terminal") or "")
+        pane = panes.get(turn_tid)
+        pid = str((pane or {}).get("pid") or "")
+        if not (pane and not pane.get("dead") and pid.isdecimal()):
+            return ""
+        pid_int = int(pid)
+        if marks.owners_of(pid_int, tid=turn_tid):
+            return ""
+        if not proved_by_turn(meta, pid_int, tid=turn_tid, panes=panes):
+            return ""
+        if [aid for aid in marks.turn_owners_of(pid_int, tid=turn_tid) if aid != agent]:
+            return ""
+        row = termlib.get(data_root, turn_tid)
+        return turn_tid if row is not None and row.get("backend") == "tmux" else ""
 
 
 def draft_ancestry(
@@ -1165,22 +1638,8 @@ def draft_ancestry(
     if linked_by_mark(meta):
         if other_marks or not proved_by_mark(meta, pane_pid, data_root=data_root, tid=sid):
             return []
-        import psutil
-
-        try:
-            assert meta is not None
-            program = psutil.Process(int(meta["tab_program"][0]))
-            chain = [program.pid]
-            if program.pid != pane_pid:
-                for parent in program.parents():
-                    chain.append(parent.pid)
-                    if parent.pid == pane_pid:
-                        break
-                else:
-                    return []
-            return chain
-        except (psutil.Error, OSError, KeyError, IndexError, TypeError, ValueError):
-            return []
+        assert meta is not None
+        return _program_chain_to_pane(meta, pane_pid)
     if other_marks:
         return []
     read_crumbs = process_breadcrumbs if crumbs_fn is None else crumbs_fn
@@ -1189,16 +1648,23 @@ def draft_ancestry(
     cache: dict[str, bool] = {}
     token = _HELPER_CHECK.set(lambda aid: _agent_is_helper(data_root, cache, aid))
     try:
-        if check(crumbs, agent, pane_pid):
-            return []
+        unproved = bool(check(crumbs, agent, pane_pid))
     finally:
         _HELPER_CHECK.reset(token)
-    own = [c for c in crumbs if str(c.get("agent_id") or "") == agent]
-    if not own:
-        return []
-    latest = max(own, key=lambda c: c["at"])
-    ancestry = latest["pids"]
-    return list(ancestry[:ancestry.index(pane_pid) + 1]) if pane_pid in ancestry else []
+    if not unproved:
+        own = [c for c in crumbs if str(c.get("agent_id") or "") == agent]
+        if not own:
+            return []
+        latest = max(own, key=lambda c: c["at"])
+        ancestry = latest["pids"]
+        return list(ancestry[:ancestry.index(pane_pid) + 1]) if pane_pid in ancestry else []
+    if TURN_ALLOWS_TYPING and linked_by_turn(meta):
+        other_turns = [aid for aid in turn_owners_of_pane(data_root, pane_pid, tid=sid) if aid != agent]
+        if other_turns or not proved_by_turn(meta, pane_pid, data_root=data_root, tid=sid):
+            return []
+        assert meta is not None
+        return _program_chain_to_pane(meta, pane_pid)
+    return []
 
 
 def recorded_tab_holds(
@@ -1213,15 +1679,11 @@ def recorded_tab_holds(
     helper_cache: dict[str, bool] | None = None,
 ) -> str:
     """How ``meta``'s recorded ``terminal == tid`` holds now for ``agent_links``:
-    ``'mark'``, ``'process'``, ``'terminal'``, ``'remembered'``, or ``''``.
+    ``'mark'``, ``'process'``, ``'terminal'``, ``'turn'``, ``'remembered'``, or ``''``.
 
-    While a mark is live (``linked_by_mark``), the mark alone answers and never
-    falls back to process breadcrumbs when outside the pane. Once the mark's
-    program has exited (``not linked_by_mark``), a live pane falls through to
-    direct process breadcrumbs just like ``occupant_why`` / ``proved_codex_tab`` /
-    ``draft_ancestry``."""
+    Strength order on a live pane: ``mark > process/terminal > turn``."""
     codex = meta.get("tool") == "codex" or agent_id.startswith("codex-")
-    was_marked = meta.get("terminal_by") == "mark"
+    was_screen_linked = has_recorded_screen_link(meta)
     live_mark = linked_by_mark(meta)
     live_pane = pane is not None and not pane.get("dead")
 
@@ -1249,22 +1711,32 @@ def recorded_tab_holds(
     if not live_pane:
         if codex:
             return "remembered" if meta.get("codex_tab") == tid else ""
-        return "" if was_marked else "terminal"
+        return "" if was_screen_linked else "terminal"
 
     assert pane is not None
     pid = str(pane.get("pid") or "")
-    if data_root is not None and pid.isdecimal() and int(pid) > 0:
-        if mark_owners_of_pane(data_root, int(pid), tid=tid, marks=marks):
+    pid_int = int(pid) if pid.isdecimal() and int(pid) > 0 else 0
+    if data_root is not None and pid_int > 0:
+        if mark_owners_of_pane(data_root, pid_int, tid=tid, marks=marks):
             return ""
-    if codex or was_marked:
-        if not pid.isdecimal() or not int(pid):
-            return ""
-        cache = {} if helper_cache is None else helper_cache
-        helper_fn = (lambda aid: _agent_is_helper(data_root, cache, aid)) if data_root is not None else None
-        p_cache = marks.args_cache if marks is not None else None
-        if occupant_from_breadcrumbs(get_crumbs(), agent_id, int(pid), is_helper=helper_fn, args_cache=p_cache):
-            return ""
-        return "process"
+    if codex or was_screen_linked:
+        if pid_int > 0:
+            cache = {} if helper_cache is None else helper_cache
+            helper_fn = (lambda aid: _agent_is_helper(data_root, cache, aid)) if data_root is not None else None
+            p_cache = marks.args_cache if marks is not None else None
+            if not occupant_from_breadcrumbs(get_crumbs(), agent_id, pid_int, is_helper=helper_fn, args_cache=p_cache):
+                return "process"
+        if linked_by_turn(meta) and pid_int > 0 and proved_by_turn(meta, pid_int, data_root=data_root, tid=tid):
+            if data_root is not None:
+                other_turns = [
+                    aid
+                    for aid in turn_owners_of_pane(data_root, pid_int, tid=tid, marks=marks)
+                    if aid != agent_id
+                ]
+                if other_turns:
+                    return ""
+            return "turn"
+        return ""
     return "terminal"
 
 

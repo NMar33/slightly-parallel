@@ -1962,3 +1962,136 @@ def test_claude_partial_stash_backup_marked_lossy_and_archived_if_native_restore
         assert draftdelivery.saved(case_root, SID) is None
         recs = draftdelivery.recoveries(case_root)
         assert len(recs) == 1 and recs[0]["lossy"] is True and recs[0]["restored"] is False
+
+
+def test_codex_screen_draft_accepts_warnings_and_right_footer_tail_without_truncating_multiline():
+    """When a draft is typed in Codex 0.177+, Codex hides '← for agents · ? for shortcuts'
+    on the left of the bottom bar, leaving either right-aligned warnings / footer hints
+    (e.g. '⚠ 2 warnings · f2 to view') or only the '  model · /path' status row(s).
+    _screen_draft must extract a single-line draft as complete=True across shaded and
+    unruled Codex footers (with warnings, arbitrary right-aligned tails, or 0 warnings),
+    while keeping multi-line drafts complete=False."""
+    width = 160
+    draft = "abвг"
+    col = 2 + len(draft)
+
+    # 1. Exact reproduction of real Codex 0.177.4 shaded composer with Cyrillic draft + 2 warnings
+    # (both with real 48;5;237 shaded composer SGR and as plain/foreground-only rows).
+    shaded_warnings = "\n".join([
+        "  >_ OpenAI Codex (v0.177.4)",
+        "     /workspace/sample",
+        "",
+        "› Say hello for sp-stub-hello.",
+        "",
+        "• Interactive stub turn completed.",
+        "",
+        "\x1b[48;5;237m ",
+        f"\x1b[1m\x1b[48;5;237m›\x1b[0m\x1b[48;5;237m {draft}                        ",
+        "\x1b[0m\x1b[48;5;237m                          ",
+        "\x1b[49m  \x1b[38;5;223mstub-model default\x1b[38;5;245m · \x1b[38;5;151m/workspace/sample · Say hello for sp-stub-hello.",
+        "\x1b[39m" + " " * 133 + "\x1b[38;5;245m⚠ \x1b[38;5;179m2 warnings\x1b[38;5;245m · \x1b[1m\x1b[38;5;188mf2\x1b[0m\x1b[38;5;245m to view\x1b[0m",
+        "",
+    ])
+    assert msgdeliver._screen_draft(shaded_warnings, "codex", 8, col, width) == (draft, True)
+
+    plain_warnings = "\n".join([
+        "› Say hello for sp-stub-hello.",
+        "",
+        "• Interactive stub turn completed.",
+        "",
+        f"› {draft}                        ",
+        "                          ",
+        "  stub-model default · /workspace/sample · Say hello for sp-stub-hello.",
+        " " * 133 + "⚠ 2 warnings · f2 to view",
+        "",
+    ])
+    assert msgdeliver._screen_draft(plain_warnings, "codex", 4, col, width) == (draft, True)
+
+    # 2. Arbitrary right-aligned footer tail (with shortcuts or with shortcuts hidden by draft),
+    # wrapped 2-line status bar, and 0-warnings status-only footer when shortcuts are hidden.
+    shortcuts_arbitrary_tail = "\n".join([
+        f"› {draft}",
+        " ",
+        "  stub-model default · /workspace/sample",
+        "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts" + " " * 40 + "98% context left · mcp ready",
+    ])
+    assert msgdeliver._screen_draft(shortcuts_arbitrary_tail, "codex", 0, col, width) == (draft, True)
+
+    hidden_shortcuts_arbitrary_tail = "\n".join([
+        f"› {draft}",
+        " ",
+        "  stub-model default · /workspace/sample",
+        "  continued-status-segment",
+        " " * 90 + "98% context left · \x1b[1mf2\x1b[0m details",
+    ])
+    assert msgdeliver._screen_draft(hidden_shortcuts_arbitrary_tail, "codex", 0, col, width) == (draft, True)
+
+    zero_warnings_hidden_shortcuts = "\n".join([
+        f"\x1b[1m\x1b[48;5;237m›\x1b[0m\x1b[48;5;237m {draft}",
+        "\x1b[0m\x1b[48;5;237m ",
+        "\x1b[49m  \x1b[38;5;223mstub-model default\x1b[38;5;245m · \x1b[38;5;151m/workspace/sample\x1b[0m",
+        "",
+    ])
+    assert msgdeliver._screen_draft(zero_warnings_hidden_shortcuts, "codex", 0, col, width) == (draft, True)
+
+    zero_warnings_unshaded = "\n".join([
+        f"› {draft}",
+        " ",
+        "  \x1b[38;5;223mstub-model default\x1b[39m · \x1b[38;5;151m/workspace/sample\x1b[39m",
+        "",
+    ])
+    assert msgdeliver._screen_draft(zero_warnings_unshaded, "codex", 0, col, width) == (draft, True)
+
+    # 3. Safety: multi-line drafts (with or without blank line / ' · ' inside shaded composer)
+    # must NEVER be truncated or marked complete=True.
+    shaded_multiline = "\n".join([
+        f"\x1b[1m\x1b[48;5;237m›\x1b[0m\x1b[48;5;237m {draft}",
+        "\x1b[48;5;237m ",
+        "\x1b[48;5;237m  second · line inside draft",
+        "\x1b[0m\x1b[48;5;237m ",
+        "\x1b[49m  \x1b[38;5;223mstub-model default\x1b[38;5;245m · \x1b[38;5;151m/workspace/sample",
+        " " * 120 + "⚠ 1 warning · f2 to view",
+    ])
+    assert msgdeliver._screen_draft(shaded_multiline, "codex", 0, col, width) == (
+        f"{draft}\n\nsecond · line inside draft", False,
+    )
+
+    unshaded_indented_second_line = "\n".join([
+        f"› {draft}",
+        "    indented second line without status block",
+    ])
+    assert msgdeliver._screen_draft(unshaded_indented_second_line, "codex", 0, col, width) == (
+        f"{draft}\n  indented second line without status block", False,
+    )
+
+    # 4. Extended 256-color and 24-bit foreground codes (38;5;45, 38;5;0, 38;2;40;45;100)
+    # whose numeric arguments overlap simple background SGR codes (0, 40..47, 100..107)
+    # must NEVER be misread as background SGR changes.
+    fg_overlap_single = "\n".join([
+        f"\x1b[1m\x1b[48;5;237m\x1b[38;5;45m›\x1b[0m\x1b[48;5;237m \x1b[38;5;0m{draft}",
+        "\x1b[0m\x1b[48;5;237m ",
+        "\x1b[49m  \x1b[38;2;40;45;100mstub-model default\x1b[39m · \x1b[38;5;45m/workspace/sample\x1b[0m",
+        " " * 120 + "⚠ 2 warnings · f2 to view",
+    ])
+    assert msgdeliver._screen_draft(fg_overlap_single, "codex", 0, col, width) == (draft, True)
+
+    fg_overlap_multiline = "\n".join([
+        f"\x1b[1m\x1b[48;5;237m\x1b[38;5;45m›\x1b[0m\x1b[48;5;237m \x1b[38;5;0m{draft}",
+        "\x1b[48;5;237m\x1b[38;5;0m  second line colored with palette 0",
+        "\x1b[0m\x1b[48;5;237m ",
+        "\x1b[49m  \x1b[38;5;223mstub-model default\x1b[38;5;245m · \x1b[38;5;151m/workspace/sample\x1b[0m",
+    ])
+    assert msgdeliver._screen_draft(fg_overlap_multiline, "codex", 0, col, width) == (
+        f"{draft}\nsecond line colored with palette 0", False,
+    )
+
+    for prefix in ("\x1b[38;5;40m", "\x1b[38;2;40;45;100m", "\x1b[58;5;40m", "\x1b[58;2;40;45;100m", "\x1b[44m"):
+        unshaded_colored_glyph_multiline = "\n".join([
+            f"{prefix}›\x1b[0m {draft}",
+            "  second line",
+            " ",
+            "  stub-model default · /workspace/sample",
+        ])
+        assert msgdeliver._screen_draft(unshaded_colored_glyph_multiline, "codex", 0, col, width) == (
+            f"{draft}\nsecond line", False,
+        ), repr(prefix)

@@ -1717,6 +1717,988 @@ def test_matched_rival_legacy_codex_breadcrumb_checks_full_ancestry_as_in_r3(mon
     assert got == ""
 
 
+# ---------------------------------------------------------------------------
+# Linking a Codex tab by a submitted operator prompt on screen (terminal_by="turn")
+# ---------------------------------------------------------------------------
+
+_TURN_FIXTURE = json.loads(
+    (Path(__file__).parent / "fixtures" / "codex_turn_screens.json").read_text(encoding="utf-8"),
+)
+_SGR_SEQ_RE = pytest.importorskip("re").compile(r"\x1b\[[0-9;:]*m")
+
+
+def _row_visible_positions(raw: str) -> list[int]:
+    """Raw string indices of every visible character in an ANSI-captured row."""
+    out: list[int] = []
+    idx = 0
+    while idx < len(raw):
+        m = _SGR_SEQ_RE.match(raw, idx)
+        if m:
+            idx = m.end()
+        else:
+            out.append(idx)
+            idx += 1
+    return out
+
+
+def _row_cut_ansi(raw: str, column: int) -> str:
+    pos = _row_visible_positions(raw)
+    if column >= len(pos):
+        return raw
+    return raw[:pos[0]] if column == 0 else raw[:pos[column - 1] + 1]
+
+
+def _row_put_ansi(raw: str, column: int, text: str, *, over: bool = False) -> str:
+    pos = _row_visible_positions(raw)
+    at = pos[column] if column < len(pos) else len(raw)
+    skip = 1 if over and column < len(pos) else 0
+    return raw[:at] + text + raw[at + skip:]
+
+
+def _codex_turn_frame(prompt_row: str, *middle_rows: str) -> str:
+    """Build a Codex 0.177.4 turn screen with ``prompt_row`` and ``middle_rows`` above the real composer."""
+    tail = _TURN_FIXTURE["frames"]["single"]["screen"].split("\n")[-6:]  # top rule..shortcuts + trailing ""
+    return "\n".join([prompt_row, *middle_rows, *tail])
+
+
+def _codex_bubble_lines(prompt: str, *, wrap_width: int = 0) -> str:
+    """Render ``prompt`` with Codex 0.177.4's exact submitted user-bubble SGR styling."""
+    raw_lines = prompt.split("\n")
+    visual: list[str] = []
+    for logical in raw_lines:
+        if not wrap_width or len(logical) <= wrap_width:
+            visual.append(logical)
+            continue
+        rem = logical
+        while len(rem) > wrap_width:
+            cut = rem.rfind(" ", 0, wrap_width + 1)
+            if cut > 0:
+                visual.append(rem[:cut])
+                rem = rem[cut + 1:]
+            else:
+                visual.append(rem[:wrap_width])
+                rem = rem[wrap_width:]
+        visual.append(rem)
+    first = f"\x1b[1m\x1b[38;5;255m\x1b[48;5;238m› \x1b[0m\x1b[38;5;255m\x1b[48;5;238m{visual[0]}"
+    rest = [f"  {ln}" if ln else "" for ln in visual[1:]]
+    return "\n".join([first, *rest])
+
+
+def _single_edits_of_codex_turn_frame():
+    """Generate > 1000 single edits of a real Codex 0.177.4 turn + composer frame, paired with
+    whether the frame still proves the exact prompt ``alpha single line turn probe``."""
+    prompt = "alpha single line turn probe"
+    bubble = f"\x1b[1;2m\x1b[38;5;255m\x1b[48;5;238m› \x1b[0m\x1b[38;5;255m\x1b[48;5;238m{prompt}"
+    reply = "\x1b[2m\x1b[39m\x1b[49m• \x1b[0mStub reply."
+    tail = _TURN_FIXTURE["frames"]["single"]["screen"].rstrip("\n").split("\n")[-5:]
+    top_rule, composer, bottom_rule, raw_status, shortcuts = tail
+    status = _row_cut_ansi(raw_status, termlib._text(termlib._cells(raw_status)).rindex(" · "))
+    frame = [bubble, "", reply, "", top_rule, composer, bottom_rule, status, shortcuts]
+    names = ["bubble", "gap1", "reply", "gap2", "top rule", "composer", "bottom rule", "status", "shortcuts"]
+    texts = [termlib._text(termlib._cells(r)) for r in frame]
+    dot = texts[7].index(" · ")
+    gap = range(texts[8].index("shortcuts") + len("shortcuts"), texts[8].index("⚠") + 1)
+
+    def with_row(i: int, row: str) -> tuple[str, ...]:
+        return tuple(frame[:i] + [row] + frame[i + 1:])
+
+    # 1) User bubble (row 0), top rule (4), composer (5), bottom rule (6), status (7), shortcuts (8)
+    for i in (0, 4, 5, 6, 7, 8):
+        name = names[i]
+        # Deleting shortcuts leaves status alone (valid when a draft hides shortcuts); every other deletion breaks it.
+        yield f"{name} deleted", tuple(frame[:i] + frame[i + 1:]), i == 8
+        for shift in (1, 2):
+            yield f"{name} shifted right by {shift}", with_row(i, " " * shift + frame[i]), False
+        for col in range(len(texts[i]) + 1):
+            at_end = col == len(texts[i])
+            if i == 0:
+                still_cut_ansi = at_end
+                still_cut_plain = False
+                still_space = at_end
+                still_x = False
+            elif i in (4, 6):
+                still_cut_ansi = at_end
+                still_cut_plain = at_end
+                still_space = at_end
+                still_x = False
+            elif i == 5:
+                # Composer row only needs '›' at col 0 (and ' ' at col 1 if len > 1) inside twin rules.
+                still_cut_ansi = col >= 1
+                still_cut_plain = col >= 1
+                still_space = col >= 1
+                still_x = col >= 2
+            elif i == 7:
+                still_cut_ansi = col >= dot + 3
+                still_cut_plain = col >= dot + 3
+                still_space = at_end or col > 2
+                still_x = col >= 2 and col not in (dot + 1, dot + 2)
+            else:
+                # Row 8 (shortcuts): valid only if full _CODEX_SHORTCUTS or empty / trailing warnings row.
+                still_cut_ansi = at_end or col == 0 or col in gap
+                still_cut_plain = col == 0
+                still_space = at_end or col in gap
+                still_x = False
+            yield f"{name} cut at {col} with ANSI", with_row(i, _row_cut_ansi(frame[i], col)), still_cut_ansi
+            yield f"{name} cut at {col} without ANSI", with_row(i, texts[i][:col]), still_cut_plain
+            yield f"space into {name} at {col}", with_row(i, _row_put_ansi(frame[i], col, " ")), still_space
+            yield f"x into {name} at {col}", with_row(i, _row_put_ansi(frame[i], col, "x")), still_x
+        for col in range(len(texts[i])):
+            if i == 0:
+                over_x = False
+                over_sp = False
+            elif i in (4, 6):
+                over_x = False
+                over_sp = False
+            elif i == 5:
+                over_x = col >= 2
+                over_sp = col >= 1
+            elif i == 7:
+                over_x = col >= 2 and col not in (dot, dot + 1, dot + 2)
+                over_sp = col > 2 and texts[i][col] != "·"
+            else:
+                over_x = False
+                over_sp = False
+            yield f"x over {name} at {col}", with_row(i, _row_put_ansi(frame[i], col, "x", over=True)), over_x
+            if not texts[i][col].isspace():
+                yield f"space over {name} at {col}", with_row(i, _row_put_ansi(frame[i], col, " ", over=True)), over_sp
+
+    # 2) Styling and framing edits on the user bubble and surrounding history
+    yield "bubble without background SGR", with_row(0, bubble.replace("\x1b[48;5;238m", "")), False
+    yield "bubble with background only on glyph", with_row(
+        0, f"\x1b[1m\x1b[38;5;255m\x1b[48;5;238m› \x1b[0m\x1b[38;5;255m{prompt}",
+    ), False
+    yield "bubble glyph not bold", with_row(
+        0, f"\x1b[38;5;255m\x1b[48;5;238m› \x1b[0m\x1b[38;5;255m\x1b[48;5;238m{prompt}",
+    ), False
+    yield "bubble text dimmed", with_row(
+        0, f"\x1b[1m\x1b[38;5;255m\x1b[48;5;238m› \x1b[0;2m\x1b[38;5;255m\x1b[48;5;238m{prompt}",
+    ), False
+    yield "plain col-0 prompt echoed below bubble", tuple(
+        frame[:3] + [f"› {prompt} other"] + frame[3:]
+    ), False
+    yield "second shortcuts row echoed above composer", tuple(
+        frame[:3] + [shortcuts] + frame[3:]
+    ), False
+    yield "orphan background continuation below bubble", tuple(
+        frame[:3] + ["\x1b[48;5;238m  orphan line\x1b[0m"] + frame[3:]
+    ), False
+    yield "unindented continuation line attached to bubble", tuple(
+        [bubble, "unindented", *frame[2:]]
+    ), False
+
+
+def test_only_a_real_codex_user_turn_above_the_composer_and_its_free_edits_match_the_prompt():
+    """Generative allowlist check (> 1000 single edits of the real Codex 0.177.4 turn + composer
+    frame): any single edit to the prompt characters, prompt glyph, user-bubble background, bold
+    header, or bottom composer framing fails closed."""
+    prompt = "alpha single line turn probe"
+    edits = list(_single_edits_of_codex_turn_frame())
+    assert len(edits) > 1000 and len({rows for _, rows, _ in edits}) > 900
+
+    def matches(rows: tuple[str, ...]) -> bool:
+        screen = "\n".join(rows) + "\n"
+        bubble = termlib.codex_last_user_turn(screen)
+        return bubble is not None and termlib.codex_turn_matches(prompt, bubble)
+
+    wrong = [name for name, rows, expected in edits if matches(rows) != expected]
+    assert not wrong, (len(wrong), wrong[:15])
+
+
+def test_real_codex_clean_home_turn_frames_match_only_their_latest_prompt():
+    """Every anonymized clean-HOME Codex 0.177.4 capture in codex_turn_screens.json matches its
+    own latest submitted prompt (including word-wrap, hard-wrap, blank line + inner '› ', 30-line
+    scrollback, active draft in composer, and background-shaded composer), never an earlier turn
+    or draft, and fails closed when the '› ' header scrolled off -S -200."""
+    frames = _TURN_FIXTURE["frames"]
+    for label, entry in frames.items():
+        bubble = termlib.codex_last_user_turn(entry["screen"])
+        expected_prompt = entry["prompt"]
+        if expected_prompt is None:
+            assert bubble is None, (label, bubble)
+            continue
+        assert bubble is not None, label
+        assert termlib.codex_turn_matches(expected_prompt, bubble), (label, bubble)
+        assert not termlib.codex_turn_matches(expected_prompt + "!", bubble), label
+        assert not termlib.codex_turn_matches(expected_prompt[:-1], bubble), label
+        if label in ("wrapped", "without_mark", "scrolled_200"):
+            assert not termlib.codex_turn_matches("alpha single line turn probe", bubble), label
+            assert not termlib.codex_turn_matches("delta fifth turn without hook mark", bubble), label
+        if label == "multiline_with_draft":
+            assert not termlib.codex_turn_matches("draft line one\ndraft line two", bubble)
+            assert not termlib.codex_turn_matches("draft line one", bubble)
+
+
+def _record_codex_turn(
+    world: World,
+    agent: str,
+    prompt_text: str,
+    *,
+    tries: int = 3,
+    quiet: bool = False,
+    ping: bool = False,
+    turn_at: float | None = None,
+) -> None:
+    """Record a real captured turn via TurnCapture.open_turn without printing a hook mark."""
+    world.now += 1.0
+    at = world.now if turn_at is None else turn_at
+    meta = world.meta(agent)
+    meta["tab_mark_tries"] = tries
+    meta["tab_mark"] = ""
+    world.meta_path(agent).write_text(json.dumps(meta), encoding="utf-8")
+    cap = world.capture.TurnCapture(world.root, "alpha", agent)
+    cap.open_turn(prompt_text, quiet=quiet)
+    meta = world.meta(agent)
+    if meta.get("turns"):
+        meta["turns"][-1][1] = round(float(at), 3)
+    world.meta_path(agent).write_text(json.dumps(meta), encoding="utf-8")
+    if ping:
+        chat_md = world.meta_path(agent).with_name("chat.md")
+        lines = chat_md.read_text(encoding="utf-8").splitlines()
+        for idx in range(len(lines) - 1, -1, -1):
+            if lines[idx].startswith("## Turn "):
+                lines[idx] += hookshared.CHAT_PING_SUFFIX
+                break
+        chat_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "positive_single_line",
+        "positive_after_turn_completed",
+        "positive_word_wrapped",
+        "positive_hard_wrapped",
+        "positive_multiline_with_blank_and_glyph",
+        "positive_scrolled_30_lines",
+        "negative_in_model_reply_only",
+        "negative_in_command_output_only",
+        "negative_sp_notice_prompt",
+        "negative_non_operator_system_tag",
+        "negative_ping_turn",
+        "negative_quiet_turn",
+        "negative_helper_chat",
+        "negative_capture_pane_plain_p",
+        "negative_capture_pane_ansi_pe",
+        "negative_header_scrolled_past_200_lines",
+        "negative_identical_prompt_in_two_tabs",
+        "negative_identical_prompt_in_two_chats_within_window",
+        "negative_stale_window_activity",
+        "negative_owned_by_other_chat_with_same_latest_prompt",
+        "negative_older_than_turn_link_window",
+        "negative_unreadable_other_tab",
+    ],
+)
+def test_a_codex_chat_without_a_mark_links_only_on_an_unambiguous_live_turn(
+    tmp_path: Path, capture, monkeypatch, caplog, case: str
+):
+    """Positive and negative matrix for linking a Codex tab by its last submitted user prompt when
+    no one-time hook mark is available (e.g. after TAB_MARK_TRIES=3): links only on an allowlisted,
+    two-way-unique, fresh user bubble, and writes zero prompt text to meta.json or logs."""
+    import logging
+
+    root = tmp_path / "data"
+    (root / "projects/alpha/chats").mkdir(parents=True)
+    termlib.registry_path(root).parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SP_TERMINAL", "ttab00001")
+    world = World(root, capture, "codex")
+    try:
+        first, second = world.tab("ttab00001"), world.tab("ttab00002")
+        world.screens[first] = _TURN_FIXTURE["frames"]["single"]["screen"]
+        world.screens[second] = _TURN_FIXTURE["frames"]["single"]["screen"]
+        activities = {first: world.now + 5.0, second: world.now + 5.0}
+        monkeypatch.setattr(
+            termlib,
+            "tmux_panes",
+            lambda _r: {
+                tid: {
+                    "fg": "codex",
+                    "activity": activities[tid],
+                    "dead": False,
+                    "pid": str(world.programs[tid].pid),
+                }
+                for tid in (first, second)
+                if tid in world.programs
+            },
+        )
+
+        chat = world.chat()
+        secret_word = "zephyr_unique_operator_phrase_42"
+
+        if case == "positive_single_line":
+            prompt = f"check {secret_word} now"
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mDone.", "")
+            want = second
+        elif case == "positive_after_turn_completed":
+            prompt = f"completed {secret_word} turn"
+            _record_codex_turn(world, chat, prompt)
+            capture.TurnCapture(root, "alpha", chat).complete_turn("Done.")
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mDone.", "")
+            want = second
+        elif case == "positive_word_wrapped":
+            prompt = _TURN_FIXTURE["frames"]["wrapped"]["prompt"]
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _TURN_FIXTURE["frames"]["wrapped"]["screen"]
+            want = second
+        elif case == "positive_hard_wrapped":
+            prompt = _TURN_FIXTURE["frames"]["hard_wrap"]["prompt"]
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _TURN_FIXTURE["frames"]["hard_wrap"]["screen"]
+            want = second
+        elif case == "positive_multiline_with_blank_and_glyph":
+            prompt = _TURN_FIXTURE["frames"]["multiline_with_draft"]["prompt"]
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _TURN_FIXTURE["frames"]["multiline_with_draft"]["screen"]
+            want = second
+        elif case == "positive_scrolled_30_lines":
+            prompt = _TURN_FIXTURE["frames"]["scrolled_200"]["prompt"]
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _TURN_FIXTURE["frames"]["scrolled_200"]["screen"]
+            want = second
+        elif case == "negative_in_model_reply_only":
+            prompt = f"reply echoes {secret_word}"
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _codex_turn_frame(
+                _codex_bubble_lines("some earlier operator question"),
+                "",
+                f"\x1b[2m\x1b[49m• \x1b[0m{prompt}",
+                "",
+            )
+            want = None
+        elif case == "negative_in_command_output_only":
+            prompt = f"tool output {secret_word}"
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _codex_turn_frame(
+                _codex_bubble_lines("run diagnostics"),
+                "",
+                "\x1b[2m\x1b[49m• \x1b[0mRan bash",
+                f"  │ › {prompt}",
+                "",
+            )
+            want = None
+        elif case == "negative_sp_notice_prompt":
+            prompt = "[SP · from cc-0a0a0a0a · msg_11112222] Read messages {} for this advice from Slightly Parallel."
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "")
+            want = ""
+        elif case == "negative_non_operator_system_tag":
+            prompt = "<system-reminder>internal hook context</system-reminder>"
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "")
+            want = ""
+        elif case == "negative_ping_turn":
+            prompt = f"keep alive {secret_word}"
+            _record_codex_turn(world, chat, prompt, ping=True)
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "")
+            want = ""
+        elif case == "negative_quiet_turn":
+            prompt = f"quiet turn {secret_word}"
+            _record_codex_turn(world, chat, prompt, quiet=True)
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "")
+            want = ""
+        elif case == "negative_helper_chat":
+            prompt = f"helper turn {secret_word}"
+            _record_codex_turn(world, chat, prompt)
+            world.meta_path(chat).write_text(json.dumps(world.meta(chat) | {"helper": True}), encoding="utf-8")
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "")
+            want = ""
+        elif case == "negative_capture_pane_plain_p":
+            prompt = f"captured plain {secret_word}"
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _codex_turn_frame(
+                _codex_bubble_lines("inspect other pane"),
+                "",
+                "\x1b[2m\x1b[49m• \x1b[0mCaptured output:",
+                f"› {prompt}",
+                "",
+            )
+            want = None
+        elif case == "negative_capture_pane_ansi_pe":
+            prompt = f"captured ansi {secret_word}"
+            _record_codex_turn(world, chat, prompt)
+            foreign_dump = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mForeign.", "").rstrip("\n")
+            world.screens[second] = _codex_turn_frame(
+                _codex_bubble_lines("dump foreign tab with -pe"),
+                "",
+                "\x1b[2m\x1b[49m• \x1b[0mOutput:",
+                *foreign_dump.split("\n"),
+                "",
+            )
+            want = None
+        elif case == "negative_header_scrolled_past_200_lines":
+            prompt = " ".join(f"lineitem{i:02d}_" + "x" * 60 for i in range(30))
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _TURN_FIXTURE["frames"]["scrolled_cut_header"]["screen"]
+            want = None
+        elif case == "negative_identical_prompt_in_two_tabs":
+            prompt = "yes continue"
+            _record_codex_turn(world, chat, prompt)
+            both = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "")
+            world.screens[first] = both
+            world.screens[second] = both
+            want = ""
+        elif case == "negative_identical_prompt_in_two_chats_within_window":
+            prompt = "run checks"
+            twin = world.chat()
+            _record_codex_turn(world, twin, prompt)
+            _record_codex_turn(world, chat, prompt)
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "")
+            want = ""
+        elif case == "negative_stale_window_activity":
+            prompt = "ok"
+            _record_codex_turn(world, chat, prompt)
+            activities[second] = world.now - 30.0
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "")
+            want = None
+        elif case == "negative_owned_by_other_chat_with_same_latest_prompt":
+            prompt = "ok"
+            resident = world.chat()
+            _record_codex_turn(world, resident, prompt, turn_at=world.now - 60.0)
+            p2 = world.programs[second].pid
+            world.meta_path(resident).write_text(
+                json.dumps(
+                    world.meta(resident)
+                    | {
+                        "terminal": second,
+                        "codex_tab": second,
+                        "terminal_by": "turn",
+                        "terminal_turn_at": world.now - 60.0,
+                        "tab_program": [p2, psutil.Process(p2).create_time()],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            _record_codex_turn(world, chat, prompt)
+            activities[second] = world.now
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "")
+            want = ""
+        elif case == "negative_older_than_turn_link_window":
+            prompt = f"expired {secret_word}"
+            _record_codex_turn(world, chat, prompt, turn_at=world.now - 15.0)
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "")
+            want = ""
+        else:
+            assert case == "negative_unreadable_other_tab"
+            prompt = f"unreadable sibling {secret_word}"
+            _record_codex_turn(world, chat, prompt)
+            world.screens[first] = None  # type: ignore[assignment]
+            world.screens[second] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "")
+            want = None
+
+        activities[first] = max(activities[first], world.now)
+        if case != "negative_stale_window_activity":
+            activities[second] = max(activities[second], world.now)
+
+        with caplog.at_level(logging.DEBUG, logger="backend.tablink"):
+            faults: list[str] = []
+            got = tablink.look(
+                root,
+                world.meta_path(chat),
+                now=lambda: world.now,
+                screens=world.read_screens,
+                program=world.program,
+                faults=faults,
+            )
+
+        assert got == want, (case, got, want, faults, world.meta(chat))
+        meta = world.meta(chat)
+        non_pending = json.dumps({k: v for k, v in meta.items() if k != "pending_user_text"})
+        assert secret_word not in non_pending
+        if case == "positive_after_turn_completed":
+            assert secret_word not in world.meta_path(chat).read_text(encoding="utf-8")
+        assert all(secret_word not in rec.getMessage() for rec in caplog.records)
+        if want == second:
+            assert meta["terminal"] == second and meta["codex_tab"] == second
+            assert meta["terminal_by"] == "turn"
+            assert isinstance(meta["terminal_turn_at"], (int, float))
+            assert meta["tab_mark_tries"] == 3
+            assert tablink.linked_by_turn(meta)
+        else:
+            assert not meta.get("terminal") and not meta.get("terminal_by")
+            if case == "negative_unreadable_other_tab":
+                assert any(first in line for line in faults)
+    finally:
+        world.close()
+
+
+def test_a_turn_link_never_overwrites_mark_or_direct_process_and_upgrades_or_drops_cleanly(
+    tmp_path: Path, capture, monkeypatch
+):
+    """Strength and lifecycle invariants:
+    - A live mark on a tab is never unseated by another chat's turn link.
+    - A live direct process owner on a tab is never unseated by another chat's turn link.
+    - A chat linked by turn with tries < TAB_MARK_TRIES still prints a mark on the next prompt
+      and upgrades terminal_by from 'turn' to 'mark'.
+    - SessionStart (tab_mark(new_start=True)) clears terminal/codex_tab/terminal_by for 'turn',
+      and program exit immediately drops linked_by_turn."""
+    root = tmp_path / "data"
+    (root / "projects/alpha/chats").mkdir(parents=True)
+    termlib.registry_path(root).parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SP_TERMINAL", "ttab00001")
+    world = World(root, capture, "codex")
+    try:
+        t1, t2 = world.tab("ttab00001"), world.tab("ttab00002")
+        monkeypatch.setattr(
+            termlib,
+            "tmux_panes",
+            lambda _r: {
+                tid: {
+                    "fg": "codex",
+                    "activity": world.now + 10.0,
+                    "dead": False,
+                    "pid": str(world.programs[tid].pid),
+                }
+                for tid in (t1, t2)
+                if tid in world.programs
+            },
+        )
+
+        # 1) Live mark on t1 refuses a later turn claim on t1.
+        marked_chat, turn_chat = world.chat(), world.chat()
+        world.prompt(marked_chat, t1)
+        assert world.look(marked_chat) == t1 and world.meta(marked_chat)["terminal_by"] == "mark"
+
+        _record_codex_turn(world, turn_chat, "turn rival against mark")
+        world.screens[t1] = _codex_turn_frame(
+            _codex_bubble_lines("turn rival against mark"), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "",
+        )
+        world.screens[t2] = _TURN_FIXTURE["frames"]["single"]["screen"]
+        assert world.look(turn_chat) == ""
+        assert world.meta(marked_chat)["terminal"] == t1 and world.meta(marked_chat)["terminal_by"] == "mark"
+        assert not world.meta(turn_chat).get("terminal")
+
+        # 2) Live direct process owner (--no-daemon breadcrumb) on t2 refuses a turn claim on t2.
+        direct_chat = world.chat()
+        p2 = world.programs[t2].pid
+        crumb = root / ".sessions" / "demo00000000" / f"{direct_chat}.json"
+        crumb.parent.mkdir(parents=True, exist_ok=True)
+        crumb.write_text(
+            json.dumps({"agent_id": direct_chat, "session_id": direct_chat, "at": time.time(), "pids": [p2], "shared_daemon": False}),
+            encoding="utf-8",
+        )
+        world.meta_path(direct_chat).write_text(
+            json.dumps(world.meta(direct_chat) | {"terminal": t2, "codex_tab": t2}),
+            encoding="utf-8",
+        )
+        _record_codex_turn(world, turn_chat, "turn rival against direct process")
+        world.screens[t2] = _codex_turn_frame(
+            _codex_bubble_lines("turn rival against direct process"), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "",
+        )
+        assert world.look(turn_chat) == ""
+        assert world.meta(direct_chat)["terminal"] == t2
+        assert not world.meta(turn_chat).get("terminal")
+
+        # 3) On a clean tab t3, turn links with tries=1, then next prompt prints a mark and upgrades turn -> mark.
+        t3 = world.tab("ttab00003")
+        monkeypatch.setattr(
+            termlib,
+            "tmux_panes",
+            lambda _r: {
+                tid: {
+                    "fg": "codex",
+                    "activity": world.now + 10.0,
+                    "dead": False,
+                    "pid": str(world.programs[tid].pid),
+                }
+                for tid in (t1, t2, t3)
+                if tid in world.programs
+            },
+        )
+        _record_codex_turn(world, turn_chat, "first turn without mark on t3", tries=1)
+        world.screens[t3] = _codex_turn_frame(
+            _codex_bubble_lines("first turn without mark on t3"), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "",
+        )
+        assert world.look(turn_chat) == t3
+        assert world.meta(turn_chat)["terminal_by"] == "turn" and world.meta(turn_chat)["tab_mark_tries"] == 1
+
+        # Program exit immediately drops linked_by_turn; restarting and SessionStart clears terminal_by='turn'.
+        capture.TurnCapture(root, "alpha", turn_chat).tab_mark(new_start=True)
+        cleared = world.meta(turn_chat)
+        assert not cleared.get("terminal") and not cleared.get("codex_tab") and not cleared.get("terminal_by")
+        assert cleared.get("tab_mark_tries") == 0
+
+        # Re-link by turn with tries=1, then upgrade turn -> mark via prompt(), then verify quit() drops liveness.
+        _record_codex_turn(world, turn_chat, "second start turn on t3", tries=1)
+        world.screens[t3] = _codex_turn_frame(
+            _codex_bubble_lines("second start turn on t3"), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "",
+        )
+        assert world.look(turn_chat) == t3 and world.meta(turn_chat)["terminal_by"] == "turn"
+
+        mark_line = world.prompt(turn_chat, t3)
+        assert mark_line.startswith("SP · sp:")
+        assert world.look(turn_chat) == t3
+        assert world.meta(turn_chat)["terminal_by"] == "mark"
+
+        # And a fresh turn-linked chat drops liveness immediately when its tab_program quits.
+        ephemeral = world.chat()
+        t4 = world.tab("ttab00004")
+        monkeypatch.setattr(
+            termlib,
+            "tmux_panes",
+            lambda _r: {
+                tid: {
+                    "fg": "codex",
+                    "activity": world.now + 10.0,
+                    "dead": False,
+                    "pid": str(world.programs[tid].pid),
+                }
+                for tid in (t1, t2, t3, t4)
+                if tid in world.programs
+            },
+        )
+        _record_codex_turn(world, ephemeral, "ephemeral turn on t4", tries=3)
+        world.screens[t4] = _codex_turn_frame(
+            _codex_bubble_lines("ephemeral turn on t4"), "", "\x1b[2m\x1b[49m• \x1b[0mOk.", "",
+        )
+        assert world.look(ephemeral) == t4 and tablink.linked_by_turn(world.meta(ephemeral))
+        world.quit(t4)
+        assert not tablink.linked_by_turn(world.meta(ephemeral))
+    finally:
+        world.close()
+
+
+def test_turn_link_is_display_only_across_all_consumers_and_controlled_by_one_condition(
+    tmp_path: Path, capture, monkeypatch
+):
+    """While tablink.TURN_ALLOWS_TYPING is False (default, pending operator decision):
+    - Display consumers (agent_links, listing, pane_titles + plain_tab_agents, terminal_tabs) show
+      a live 'turn' link in strict order mark > process (breadcrumb & writer-lock) > turn, and fail
+      closed on tampered double live 'turn' while still allowing 'mark'/'process' to win.
+    - Typing / draft / keep-alive consumers (occupant_why, _codex_terminal, _draft_connection,
+      pingstatus) reject 'turn' (occupant_why == WHY_TURN_UNTYPED, pingstatus == 'waiting_input').
+    - Flipping the single boolean tablink.TURN_ALLOWS_TYPING = True enables all 4 typing consumers
+      for 'turn' while preserving mark > process > turn."""
+    from fastapi.testclient import TestClient
+
+    from backend import chatstore, drafteditor, msgdeliver, pingstate, pingstatus, terminal_limit
+    from backend.routers import termwin
+    from backend.server import create_app
+
+    assert tablink.TURN_ALLOWS_TYPING is False
+
+    root = tmp_path / "data"
+    (root / "projects/alpha/chats").mkdir(parents=True)
+    termlib.registry_path(root).parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(termlib, "_startup_questions", lambda _r, ps: {p[0]: "" for p in ps})
+    monkeypatch.setattr(termlib, "tmux_path", lambda: "/synthetic/tmux")
+
+    token = "b" * 32
+    writer_locks: dict[str, str] = {}
+    world = World(root, capture, "codex")
+    try:
+        t1, t2 = "t00000001", "t00000002"
+        for tid in (t1, t2):
+            world.programs[tid] = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(600)"],
+                env={**os.environ, drafteditor.ENV_KEY: token},
+            )
+            termlib.put(root, {"id": tid, "backend": "tmux", "kind": "shell", "project": "alpha"})
+
+        panes = {
+            tid: {
+                "fg": "codex",
+                "activity": world.now + 5.0,
+                "dead": False,
+                "pid": str(world.programs[tid].pid),
+            }
+            for tid in (t1, t2)
+        }
+        monkeypatch.setattr(termlib, "tmux_panes", lambda _r: panes)
+        monkeypatch.setattr(
+            termlib,
+            "_codex_tui_agent",
+            lambda pane, _display=None: next(
+                (writer_locks.get(tid, "") for tid, p in panes.items() if p["pid"] == pane.get("pid")),
+                "",
+            ),
+        )
+
+        def fake_tmux_read(_root, *args, **_kwargs):
+            if args and args[0] == "list-panes":
+                lines = [
+                    f"{termlib.PREFIX}{tid}\t1\t1\tcodex\t0\t{panes[tid]['pid']}\twork"
+                    for tid in (t1, t2)
+                ]
+                return subprocess.CompletedProcess(args, 0, "\n".join(lines) + "\n", "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        monkeypatch.setattr(termlib, "tmux_read", fake_tmux_read)
+
+        turn_chat = world.chat()
+        p1, p2 = world.programs[t1].pid, world.programs[t2].pid
+        crumb_dir = root / ".sessions" / "demo00000000"
+        crumb_dir.mkdir(parents=True, exist_ok=True)
+        (crumb_dir / f"{turn_chat}.json").write_text(
+            json.dumps({"agent_id": turn_chat, "session_id": turn_chat, "at": time.time(), "pids": [os.getpid(), p1], "shared_daemon": True}),
+            encoding="utf-8",
+        )
+        world.meta_path(turn_chat).write_text(
+            json.dumps(
+                world.meta(turn_chat)
+                | {
+                    "terminal": t2,
+                    "codex_tab": t2,
+                    "terminal_by": "turn",
+                    "terminal_turn_at": world.now,
+                    "tab_program": [p2, psutil.Process(p2).create_time()],
+                    "message_count": 1,
+                    "prompt_hook": True,
+                    "last_answer_at": "2026-01-01T00:00:01",
+                    "last_active": "2026-01-01T00:00:01",
+                }
+            ),
+            encoding="utf-8",
+        )
+        pingstate.enroll(root, turn_chat, enabled=True)
+
+        def reset_caches() -> None:
+            for attr, val in (
+                ("_link_cache", (None, 0.0, {})),
+                ("_link_recent_cache", (None, 0.0, {})),
+                ("_link_meta_cache", (None, {})),
+                ("_link_walks", {}),
+                ("_link_refreshing", {}),
+            ):
+                monkeypatch.setattr(termlib, attr, val)
+            with tablink._mark_meta_lock:
+                tablink._mark_meta_cache.clear()
+
+        def query_consumers(agent: str) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+            reset_caches()
+            walks = [0]
+            real_iter = chatstore.iter_chats
+
+            def counted(*a, **kw):
+                walks[0] += 1
+                return real_iter(*a, **kw)
+
+            monkeypatch.setattr(chatstore, "iter_chats", counted)
+            links_map = termlib.agent_links(root, fresh=True, panes=panes)
+            assert walks[0] == 0, f"agent_links walked iter_chats {walks[0]} times"
+            monkeypatch.setattr(chatstore, "iter_chats", real_iter)
+
+            by_links = [tid for tid, info in links_map.items() if info.get("agent_id") == agent]
+            rows = termlib.listing(root, fresh_links=True, parents={})
+            by_listing = [str(r["id"]) for r in rows if r.get("agent_id") == agent]
+            app = create_app(data_root=root, watch=False)
+            hub = app.state.terminal_hub
+            hub._plain_roots.update({t1: root, t2: root})
+            monkeypatch.setattr(hub, "_poll_plain_snapshot", lambda _d=None: (dict(panes), set()))
+            plain_obs = hub.plain_tab_agents(terminal_limit.DisplayProcesses())
+            tmux_obs: dict[str, str] = {}
+            termwin.pane_titles(root, tmux_obs, terminal_limit.DisplayProcesses(), links=links_map)
+            with TestClient(app) as client:
+                tabs_payload = client.get("/api/terminal/tabs").json()["tabs"]
+            by_tabs = [tid for tid in (t1, t2) if tabs_payload.get(tid, {}).get("agent_id") == agent]
+            # Check pane_titles + plain_tab_agents combined with tab_current_agent:
+            by_titles = [
+                tid
+                for tid in (t1, t2)
+                if tablink.tab_current_agent(links_map.get(tid), tmux_obs.get(tid, ""), live=True) == agent
+            ]
+            by_plain = [
+                tid
+                for tid in (t1, t2)
+                if tablink.tab_current_agent(links_map.get(tid), plain_obs.get(tid, ""), live=True) == agent
+            ]
+
+            by_occ = [tid for tid in (t1, t2) if msgdeliver.occupant_why(root, agent, int(panes[tid]["pid"])) == ""]
+            chosen = msgdeliver._codex_terminal(root, agent)
+            by_choice = [chosen] if chosen else []
+            by_draft = [tid for tid in (t1, t2) if msgdeliver._draft_connection(root, tid, agent, panes[tid]) is not None]
+            p_info = pingstatus.statuses(root)[agent]
+            by_ping = [str(world.meta(agent).get("terminal"))] if p_info["state"] in ("eligible", "scheduled", "quiet_hours") else []
+            return (
+                {
+                    "agent_links": by_links,
+                    "listing": by_listing,
+                    "pane_titles": by_titles,
+                    "plain_tab_agents": by_plain,
+                    "terminal_tabs": by_tabs,
+                },
+                {
+                    "occupant_why": by_occ,
+                    "terminal_choice": by_choice,
+                    "draft_connection": by_draft,
+                    "pingstatus": by_ping,
+                },
+            )
+
+        # Default TURN_ALLOWS_TYPING = False: display shows [t2], typing refuses everywhere.
+        display_ans, typing_ans = query_consumers(turn_chat)
+        assert display_ans == {k: [t2] for k in display_ans}, display_ans
+        assert typing_ans == {k: [] for k in typing_ans}, typing_ans
+        assert msgdeliver.occupant_why(root, turn_chat, p2) == tablink.WHY_TURN_UNTYPED
+        assert pingstatus.statuses(root)[turn_chat]["state"] == "waiting_input"
+
+        # Single-condition check: flipping TURN_ALLOWS_TYPING = True enables all 4 typing consumers on [t2].
+        monkeypatch.setattr(tablink, "TURN_ALLOWS_TYPING", True)
+        display_on, typing_on = query_consumers(turn_chat)
+        assert display_on == {k: [t2] for k in display_on}, display_on
+        assert typing_on == {k: [t2] for k in typing_on}, typing_on
+        monkeypatch.setattr(tablink, "TURN_ALLOWS_TYPING", False)
+
+        # Strength order: direct writer-lock (process) on t2 overrides turn_chat on t2 (and clears owner_tab in listing).
+        lock_chat = world.chat()
+        world.meta_path(lock_chat).write_text(
+            json.dumps(
+                world.meta(lock_chat)
+                | {
+                    "message_count": 1,
+                    "prompt_hook": True,
+                    "last_answer_at": "2026-01-01T00:00:02",
+                    "last_active": "2026-01-01T00:00:02",
+                }
+            ),
+            encoding="utf-8",
+        )
+        pingstate.enroll(root, lock_chat, enabled=True)
+        # Put saved agent_id=turn_chat on t1 so listing checks owner_tab[turn_chat]: once overridden on t2, t1 must NOT say turn_chat moved to t2.
+        termlib.put(root, {"id": t1, "backend": "tmux", "kind": "shell", "project": "alpha", "agent_id": turn_chat})
+        writer_locks[t2] = lock_chat
+        reset_caches()
+        listed = {r["id"]: r for r in termlib.listing(root, fresh_links=True, parents={})}
+        assert listed[t2]["agent_id"] == lock_chat
+        assert listed[t1].get("moved_to") != t2
+        writer_locks.clear()
+        termlib.put(root, {"id": t1, "backend": "tmux", "kind": "shell", "project": "alpha", "agent_id": ""})
+
+        # Tampered double live 'turn' on t2 fails closed for both turn chats, while a direct process chat still wins t2.
+        second_turn = world.chat()
+        world.meta_path(second_turn).write_text(
+            json.dumps(
+                world.meta(second_turn)
+                | {
+                    "terminal": t2,
+                    "codex_tab": t2,
+                    "terminal_by": "turn",
+                    "terminal_turn_at": world.now + 1.0,
+                    "tab_program": [p2, psutil.Process(p2).create_time()],
+                    "message_count": 1,
+                    "prompt_hook": True,
+                    "last_answer_at": "2026-01-01T00:00:03",
+                    "last_active": "2026-01-01T00:00:03",
+                }
+            ),
+            encoding="utf-8",
+        )
+        pingstate.enroll(root, second_turn, enabled=True)
+        disp1, typ1 = query_consumers(turn_chat)
+        disp2, typ2 = query_consumers(second_turn)
+        assert disp1 == {k: [] for k in disp1} and typ1 == {k: [] for k in typ1}
+        assert disp2 == {k: [] for k in disp2} and typ2 == {k: [] for k in typ2}
+
+        # Now give lock_chat a direct breadcrumb on t2: process > ambiguous turn!
+        (crumb_dir / f"{lock_chat}.json").write_text(
+            json.dumps({"agent_id": lock_chat, "session_id": lock_chat, "at": time.time(), "pids": [p2], "shared_daemon": False}),
+            encoding="utf-8",
+        )
+        world.meta_path(lock_chat).write_text(
+            json.dumps(world.meta(lock_chat) | {"terminal": t2, "codex_tab": t2}),
+            encoding="utf-8",
+        )
+        disp_proc, typ_proc = query_consumers(lock_chat)
+        assert disp_proc == {k: [t2] for k in disp_proc}
+        assert typ_proc == {k: [t2] for k in typ_proc}
+    finally:
+        world.close()
+
+
+def test_watcher_settles_codex_turn_link_when_marks_are_exhausted_without_logging_prompt_text(
+    tmp_path: Path, capture, monkeypatch, caplog
+):
+    """End-to-end through create_app(watch=True): when a Codex chat under the shared daemon has
+    exhausted TAB_MARK_TRIES=3 and submits its 4th prompt, the file watcher triggers tablink,
+    reads capture-pane -p -e -J -S -200, and links the tab with terminal_by='turn' while keeping
+    zero prompt text in meta.json and sp.log."""
+    import logging
+
+    from fastapi.testclient import TestClient
+
+    from backend.server import create_app
+
+    root = tmp_path / "data"
+    (root / "projects/alpha/chats").mkdir(parents=True)
+    termlib.registry_path(root).parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(termlib, "tmux_path", lambda: "/synthetic/tmux")
+    world = World(root, capture, "codex")
+    try:
+        t1, t2 = world.tab("t00000001"), world.tab("t00000002")
+        for tid in (t1, t2):
+            termlib.put(root, {"id": tid, "backend": "tmux", "kind": "shell", "project": "alpha"})
+
+        secret = "orchid_private_operator_sentence_99"
+        prompt = f"fourth turn {secret}"
+        world.screens[t1] = _TURN_FIXTURE["frames"]["single"]["screen"]
+        world.screens[t2] = _codex_turn_frame(_codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mWorking.", "")
+
+        monkeypatch.setattr(
+            termlib,
+            "tmux_panes",
+            lambda _r: {
+                tid: {
+                    "fg": "codex",
+                    "activity": time.time(),
+                    "dead": False,
+                    "pid": str(world.programs[tid].pid),
+                }
+                for tid in (t1, t2)
+            },
+        )
+        seen_escape_flags: list[bool] = []
+
+        def fake_tmux_read(_root, *args, **_kwargs):
+            if args and args[0] == "capture-pane":
+                seen_escape_flags.append("-e" in args)
+                target = args[args.index("-t") + 1][len(termlib.PREFIX):]
+                return subprocess.CompletedProcess(args, 0, world.screens[target], "")
+            return subprocess.CompletedProcess(args, 0, "", "")
+
+        monkeypatch.setattr(termlib, "tmux_read", fake_tmux_read)
+        monkeypatch.setattr(
+            tablink,
+            "tmux_program",
+            lambda r, tid, tl: (
+                (got[0], got[1] - 5.0) if (got := world.program(r, tid, tl)) is not None else None
+            ),
+        )
+
+        chat = world.chat()
+        world.meta_path(chat).write_text(
+            json.dumps(world.meta(chat) | {"tab_mark_tries": hookshared.TAB_MARK_TRIES, "tab_mark": ""}),
+            encoding="utf-8",
+        )
+
+        with caplog.at_level(logging.DEBUG, logger="backend.tablink"):
+            with TestClient(create_app(data_root=root, watch=True)):
+                capture.TurnCapture(root, "alpha", chat).open_turn(prompt)
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline and world.meta(chat).get("terminal") != t2:
+                    time.sleep(0.05)
+
+        meta = world.meta(chat)
+        assert (meta.get("terminal"), meta.get("codex_tab"), meta.get("terminal_by")) == (t2, t2, "turn")
+        assert True in seen_escape_flags
+        assert secret not in json.dumps({k: v for k, v in meta.items() if k != "pending_user_text"})
+        capture.TurnCapture(root, "alpha", chat).complete_turn("Done.")
+        assert secret not in world.meta_path(chat).read_text(encoding="utf-8")
+        assert all(secret not in rec.getMessage() for rec in caplog.records)
+    finally:
+        world.close()
+
+
+def test_process_args_skips_ps_subprocess_for_missing_pid_on_procfs(monkeypatch):
+    """On Linux (_has_procfs() is True), hookshared.process_args returns [] immediately when
+    /proc/<pid> is absent without forking ps."""
+    monkeypatch.setattr(hookshared.os, "name", "posix")
+    monkeypatch.setattr(hookshared, "_has_procfs", lambda: True)
+    monkeypatch.setattr(hookshared.os.path, "isdir", lambda _p: False)
+    calls: list[object] = []
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: calls.append((a, kw)))
+    assert hookshared.process_args(999_999_991) == []
+    assert calls == []
+
+
 @pytest.mark.skipif(os.name == "nt", reason="POSIX zombie process state (Linux and macOS)")
 def test_an_unreaped_zombie_process_is_dead_for_hookshared_and_tablink():
     """A process killed before its parent reaps it (STATUS_ZOMBIE) still has a
@@ -1953,3 +2935,348 @@ def test_repeated_quit_with_open_popen_handle_immediately_drops_mark_liveness(wo
         world.quit(tid)
         assert tablink.program_runs(world.meta(chat)) is False, f"iteration {i}"
         assert tablink.linked_by_mark(world.meta(chat)) is False, f"iteration {i}"
+
+
+def test_turn_link_retries_and_preserves_write_when_restore_write_gate_is_busy(
+    tmp_path: Path, capture, monkeypatch
+):
+    """A turn-based screen link must route its meta.json write through write_gate
+    without holding the gate across screen reads, retry both across LOOKS_AT_S and
+    in settle's post-LOOKS_AT_S busy-retry loop when the gate is temporarily busy,
+    propagate write_gate via _deal_with's ContextVar, and skip writing when stopped."""
+    root = tmp_path / "data"
+    (root / "projects/alpha/chats").mkdir(parents=True)
+    termlib.registry_path(root).parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SP_TERMINAL", "ttab00001")
+    world = World(root, capture, "codex")
+    try:
+        t1, t2 = world.tab("ttab00001"), world.tab("ttab00002")
+        world.screens[t1] = _TURN_FIXTURE["frames"]["single"]["screen"]
+        world.screens[t2] = _TURN_FIXTURE["frames"]["single"]["screen"]
+        monkeypatch.setattr(
+            termlib,
+            "tmux_panes",
+            lambda _r: {
+                tid: {
+                    "fg": "codex",
+                    "activity": max(world.now, time.time()) + 5.0,
+                    "dead": False,
+                    "pid": str(world.programs[tid].pid),
+                }
+                for tid in (t1, t2)
+                if tid in world.programs
+            },
+        )
+
+        swap_lock = threading.Lock()
+        screen_saw_lock_free: list[bool] = []
+
+        def fake_screens(r: Path, tl: str, **_kw) -> dict[str, str]:
+            screen_saw_lock_free.append(not swap_lock.locked())
+            return world.read_screens(r, tl)
+
+        def backdated_program(r: Path, tid: str, tl: str) -> tuple[int, float] | None:
+            got = world.program(r, tid, tl)
+            return (got[0], got[1] - 5.0) if got is not None else None
+
+        # 1. Busy across every initial LOOKS_AT_S look -> post-LOOKS_AT_S busy retry
+        # via _still_waiting (waiting_turn) must still recover and write the turn link.
+        chat1 = world.chat()
+        prompt1 = "turn link under busy restore write gate one"
+        _record_codex_turn(world, chat1, prompt1)
+        world.screens[t2] = _codex_turn_frame(_codex_bubble_lines(prompt1), "", "\x1b[2m\x1b[49m• \x1b[0mDone.", "")
+
+        busy_attempts = len(tablink.LOOKS_AT_S)
+        gate_calls = 0
+
+        def busy_then_open_gate(fn, *, blocking: bool = True, expected_root: Path | None = None) -> str:
+            nonlocal gate_calls
+            assert blocking is False
+            assert expected_root == root
+            gate_calls += 1
+            if gate_calls <= busy_attempts:
+                assert world.meta(chat1).get("terminal") in (None, "")
+                return "busy"
+            with swap_lock:
+                fn(root)
+            return "ran"
+
+        chosen = tablink.settle(
+            root,
+            world.meta_path(chat1),
+            screens=fake_screens,
+            program=backdated_program,
+            now=lambda: world.now + 0.5,
+            sleep=lambda _s: None,
+            write_gate=busy_then_open_gate,
+        )
+        assert chosen == t2
+        assert gate_calls == busy_attempts + 1
+        assert all(screen_saw_lock_free)
+        meta1 = world.meta(chat1)
+        assert (meta1.get("terminal"), meta1.get("codex_tab"), meta1.get("terminal_by")) == (t2, t2, "turn")
+
+        # 2. _deal_with propagates write_gate through _WRITE_GATE ContextVar for turn links,
+        # retries when busy once, and skips writing cleanly when stopped.
+        monkeypatch.setattr(tablink, "tmux_screens", fake_screens)
+        monkeypatch.setattr(tablink, "tmux_program", backdated_program)
+        monkeypatch.setattr(tablink.time, "sleep", lambda _s: None)
+
+        chat2 = world.chat()
+        prompt2 = "turn link via watcher contextvar write gate two"
+        _record_codex_turn(world, chat2, prompt2, turn_at=time.time())
+        world.screens[t1] = _codex_turn_frame(_codex_bubble_lines(prompt2), "", "\x1b[2m\x1b[49m• \x1b[0mDone.", "")
+
+        ctx_calls = 0
+
+        def ctx_gate(fn, *, blocking: bool = True, expected_root: Path | None = None) -> str:
+            nonlocal ctx_calls
+            ctx_calls += 1
+            if ctx_calls == 1:
+                return "busy"
+            with swap_lock:
+                fn(root)
+            return "ran"
+
+        tablink._deal_with(root, world.meta_path(chat2), write_gate=ctx_gate)
+        assert ctx_calls == 2
+        meta2 = world.meta(chat2)
+        assert (meta2.get("terminal"), meta2.get("codex_tab"), meta2.get("terminal_by")) == (t1, t1, "turn")
+
+        chat3 = world.chat()
+        prompt3 = "turn link stopped write gate three"
+        _record_codex_turn(world, chat3, prompt3, turn_at=time.time())
+        world.screens[t1] = _codex_turn_frame(_codex_bubble_lines(prompt3), "", "\x1b[2m\x1b[49m• \x1b[0mDone.", "")
+
+        stopped_calls = 0
+
+        def stopped_gate(_fn, *, blocking: bool = True, expected_root: Path | None = None) -> str:
+            nonlocal stopped_calls
+            stopped_calls += 1
+            return "stopped"
+
+        tablink._deal_with(root, world.meta_path(chat3), write_gate=stopped_gate)
+        assert stopped_calls == 1
+        assert world.meta(chat3).get("terminal") in (None, "")
+    finally:
+        world.close()
+
+
+@pytest.mark.parametrize("kind", ["mark", "turn"])
+def test_program_start_slack_covers_linux_btime_and_clock_tick_truncation(
+    tmp_path: Path, capture, monkeypatch, kind: str
+):
+    """On Linux, psutil.Process.create_time() adds /proc/stat btime (whole seconds,
+    truncating up to 0.999999 s of boottime.tv_nsec) and /proc/<pid>/stat starttime
+    (USER_HZ=100 ticks, truncating up to 0.010 s). A new process spawned 2 ms after
+    an earlier run's mark or prompt can therefore report create_time == made - 1.007 s
+    (as hit in CI Train 132 on ubuntu-latest) and must still be rejected as newer."""
+    root = tmp_path / "data"
+    (root / "projects/alpha/chats").mkdir(parents=True)
+    termlib.registry_path(root).parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SP_TERMINAL", "ttab00001")
+    world = World(root, capture, "codex")
+    try:
+        tab = world.tab("ttab00001")
+        chat = world.chat()
+        made = world.now + 10.0
+        world.now = made
+        # Real spawn time is made + 0.002 s, truncated down by 0.999 s (btime tv_nsec)
+        # + 0.010 s (100 Hz starttime tick) = made - 1.007 s.
+        new_pid = world.programs[tab].pid
+        truncated_create_time = made - 1.007
+
+        if kind == "mark":
+            world.prompt(chat, tab, at=made)
+        else:
+            prompt = "earlier run prompt before fast restart on linux"
+            _record_codex_turn(world, chat, prompt, turn_at=made)
+            world.screens[tab] = _codex_turn_frame(
+                _codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mDone.", "",
+            )
+            monkeypatch.setattr(
+                termlib,
+                "tmux_panes",
+                lambda _r: {
+                    tab: {
+                        "fg": "codex",
+                        "activity": made + 1.0,
+                        "dead": False,
+                        "pid": str(new_pid),
+                    },
+                },
+            )
+
+        got = tablink.look(
+            root,
+            world.meta_path(chat),
+            screens=world.read_screens,
+            program=lambda _r, _tid, _tl: (new_pid, truncated_create_time),
+            now=lambda: made + 0.2,
+        )
+        assert got == ""
+        assert not world.meta(chat).get("terminal")
+        assert "tab_program" not in world.meta(chat)
+    finally:
+        world.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "missing_pane",
+        "dead_pane",
+        "activity_zero_unreadable",
+        "activity_negative",
+        "activity_nan",
+        "activity_bool",
+        "activity_none",
+        "missing_pid",
+        "zero_pid",
+        "corrupt_owner_turn_timestamp",
+        "corrupt_owner_turn_timestamp_zero",
+        "corrupt_owner_turn_timestamp_negative",
+        "corrupt_owner_mark_timestamp_zero",
+        "corrupt_other_turn_at_zero_still_conflicts",
+    ],
+)
+def test_turn_link_fails_closed_when_tmux_pane_metadata_or_owner_turn_timestamp_is_unreadable(
+    tmp_path: Path, capture, monkeypatch, case: str
+):
+    """Unreadable or sentinel tmux pane observations (missing pane, dead pane,
+    window_activity == 0.0 from termlib.tmux_panes ValueError fallback, negative/NaN/bool/None
+    activity, or missing/zero pane pid) must fail closed (return None for retry, writing nothing),
+    and an existing live turn owner with a missing/non-finite terminal_turn_at must not be
+    overwritten."""
+    root = tmp_path / "data"
+    (root / "projects/alpha/chats").mkdir(parents=True)
+    termlib.registry_path(root).parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("SP_TERMINAL", "ttab00001")
+    world = World(root, capture, "codex")
+    try:
+        tab = world.tab("ttab00001")
+        pid = world.programs[tab].pid
+        chat = world.chat()
+        prompt = f"fail closed pane metadata probe {case}"
+        _record_codex_turn(world, chat, prompt)
+        world.screens[tab] = _codex_turn_frame(
+            _codex_bubble_lines(prompt), "", "\x1b[2m\x1b[49m• \x1b[0mDone.", "",
+        )
+
+        pane_entry: dict[str, object] = {
+            "fg": "codex",
+            "activity": world.now + 1.0,
+            "dead": False,
+            "pid": str(pid),
+        }
+        want: str | None = None
+        resident = ""
+
+        if case == "missing_pane":
+            monkeypatch.setattr(termlib, "tmux_panes", lambda _r: {})
+        else:
+            if case == "dead_pane":
+                pane_entry["dead"] = True
+            elif case == "activity_zero_unreadable":
+                pane_entry["activity"] = 0.0
+            elif case == "activity_negative":
+                pane_entry["activity"] = -5.0
+            elif case == "activity_nan":
+                pane_entry["activity"] = float("nan")
+            elif case == "activity_bool":
+                pane_entry["activity"] = True
+            elif case == "activity_none":
+                pane_entry["activity"] = None
+            elif case == "missing_pid":
+                pane_entry["pid"] = ""
+            elif case == "zero_pid":
+                pane_entry["pid"] = "0"
+            elif case in (
+                "corrupt_owner_turn_timestamp",
+                "corrupt_owner_turn_timestamp_zero",
+                "corrupt_owner_turn_timestamp_negative",
+            ):
+                bad_ts = (
+                    None if case == "corrupt_owner_turn_timestamp"
+                    else (0 if case == "corrupt_owner_turn_timestamp_zero" else -1)
+                )
+                resident = world.chat()
+                created = psutil.Process(pid).create_time()
+                world.meta_path(resident).write_text(
+                    json.dumps(
+                        world.meta(resident)
+                        | {
+                            "terminal": tab,
+                            "codex_tab": tab,
+                            "terminal_by": "turn",
+                            "terminal_turn_at": bad_ts,
+                            "tab_program": [pid, created],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                want = ""
+            elif case == "corrupt_owner_mark_timestamp_zero":
+                resident = world.chat()
+                created = psutil.Process(pid).create_time()
+                world.meta_path(resident).write_text(
+                    json.dumps(
+                        world.meta(resident)
+                        | {
+                            "terminal": tab,
+                            "codex_tab": tab,
+                            "terminal_by": "mark",
+                            "terminal_mark_at": 0,
+                            "tab_program": [pid, created],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                # Reset tab_mark_tries so world.prompt actually issues a live mark on the same runs:
+                # unknown terminal_mark_at=0 is not proven older and must preserve resident.
+                world.meta_path(chat).write_text(
+                    json.dumps(world.meta(chat) | {"tab_mark_tries": 0}),
+                    encoding="utf-8",
+                )
+                assert world.prompt(chat, tab)
+                want = ""
+            elif case == "corrupt_other_turn_at_zero_still_conflicts":
+                twin = world.chat()
+                _record_codex_turn(world, twin, prompt)
+                twin_meta = world.meta(twin)
+                twin_meta["turns"][-1][1] = 0
+                world.meta_path(twin).write_text(json.dumps(twin_meta), encoding="utf-8")
+                want = ""
+            monkeypatch.setattr(termlib, "tmux_panes", lambda _r: {tab: pane_entry})
+
+        got = tablink.look(
+            root,
+            world.meta_path(chat),
+            screens=world.read_screens,
+            program=world.program,
+            now=lambda: world.now + 0.2,
+        )
+        assert got == want
+        assert not world.meta(chat).get("terminal")
+        assert "tab_program" not in world.meta(chat)
+        if resident:
+            assert world.meta(resident).get("terminal") == tab
+    finally:
+        world.close()
+
+
+def test_zero_or_negative_tool_started_in_newer_breadcrumb_still_conflicts():
+    """In occupant_from_breadcrumbs, tool_started <= 0 (unknown start-time sentinel)
+    on a newer rival breadcrumb must not be treated as a different process."""
+    crumbs = [
+        {"agent_id": "codex-0000000a", "at": 1_797_000_100.0, "pids": [20, 30]},
+        {"agent_id": "codex-0000000b", "at": 1_797_000_101.0, "pids": [20, 30], "tool_pid": 20, "tool_started": 0},
+    ]
+    why = tablink.occupant_from_breadcrumbs(
+        crumbs,
+        "codex-0000000a",
+        30,
+        started=lambda _pid: 1_797_000_000.0,
+        pane_is_agent=lambda _pid: False,
+    )
+    assert "codex-0000000b" in why

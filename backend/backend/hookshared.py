@@ -1841,7 +1841,19 @@ TAB_MARK_S = 10.0
 #: Marks a chat prints for one start of its program before it stays silent: a
 #: chat that runs outside Slightly Parallel's tabs has no screen to be found on.
 TAB_MARK_TRIES = 3
+#: Values of ``meta["terminal_by"]`` written when the server links a chat from a tab's screen.
+TAB_LINK_PROOFS = frozenset({"mark", "turn"})
 _TAB_MARK = re.compile(r"SP · sp:([a-z2-7]{16})(?![a-z0-9])")
+
+
+def has_screen_tab_link(meta: Any) -> bool:
+    """True when ``meta`` records a non-helper tab link established from a screen proof."""
+    return bool(
+        isinstance(meta, dict)
+        and meta.get("terminal")
+        and meta.get("terminal_by") in TAB_LINK_PROOFS
+        and not meta.get("helper")
+    )
 
 
 def tab_mark_new() -> str:
@@ -2769,6 +2781,8 @@ def process_args(pid: int) -> list[str]:
         if os.path.isdir(f"/proc/{pid}"):
             with open(f"/proc/{pid}/cmdline", "rb") as f:
                 return [a.decode("utf-8", "replace") for a in f.read().split(b"\0") if a]
+        if _has_procfs():
+            return []
         import subprocess
         got = subprocess.run(["ps", "-o", "args=", "-p", str(pid)], capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=PROCESS_LOOKUP_TIMEOUT_S)
