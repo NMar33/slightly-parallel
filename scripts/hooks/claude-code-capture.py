@@ -848,9 +848,6 @@ def main() -> int:
                 close_overtaken(cap, prompt, transcript)
             elif args.tool == "codex" and transcript and session_ref:
                 cap.complete_turn("", transcript=transcript, recover_session=session_ref)
-            fork_hint = ""
-            if args.tool == "claude-code" and transcript and not cap.is_helper():
-                fork_hint = cap.maybe_auto_fork(transcript, session_id=session_id)
             signals = cap.open_turn(
                 prompt,
                 deliver=True,
@@ -858,6 +855,12 @@ def main() -> int:
                 transcript_path=transcript,
                 defer_restore=args.tool == "claude-code",
             )
+            fork_hint = ""
+            if args.tool == "claude-code" and transcript and not signals.get("ping"):
+                fork_hint = cap.maybe_auto_fork(
+                    transcript, session_id=session_id,
+                    deliver=not (signals.get("spooled") or signals.get("message_stray") or signals.get("mid_turn_wake")),
+                )
             if args.tool == "codex" and not other_thread and not kind and shared.codex_daemon_above():
                 # After the turn is recorded: the mark's line is this answer's.
                 line = cap.tab_mark()

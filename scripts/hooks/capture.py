@@ -221,6 +221,11 @@ MEMORY_RESTORE_HTTP_TIMEOUT_S = 5.0
 MEMORY_ACK_HTTP_TIMEOUT_S = 3.0
 MEMORY_RESTORE_LEASE_TTL_S = 45
 MAX_DELIVERED_BOUNDARY_ITEMS = 64
+# Claude may copy tens of MiB, including individual records larger than 1 MiB.
+AUTO_FORK_PREFIX_BYTES = 16 * 1024 * 1024
+AUTO_FORK_COPY_BYTES = 128 * 1024 * 1024
+AUTO_FORK_COPY_ROWS = 50_000
+AUTO_FORK_MAX_PHYSICAL_LINES = 100_000  # Also bound blank lines, metadata and sidechains.
 MEMORY_RESTORE_FAILED_NOTICE = (
     "[slightly-parallel] memory-restore-failed — контекст был сжат, но сервер SP недоступен "
     "(или вернул ошибку), память чата НЕ загружена. Сообщи оператору, дождись подъёма сервера "
@@ -3422,57 +3427,111 @@ class TurnCapture:
             notices.append(_RESTORE_CORRUPT)
         return notices
 
-    def maybe_auto_fork(self, transcript_path: str, *, session_id: str = "") -> str:
-        """Conservatively link ``inherited_from`` from Claude Code ``forkedFrom`` ONLY when both
-        ``sessionId -> parent_id`` and ``messageUuid -> parent completed turn`` are unambiguous.
-
-        Never guesses ``max_turn``; emits one concise operator hint on ambiguity.
-        """
-        if lineage_mod is None or not transcript_path or self.is_helper():
+    def maybe_auto_fork(self, transcript_path: str, *, session_id: str = "", deliver: bool = True) -> str:
+        """Check a Claude session once. An empty saved result also means checked."""
+        if not transcript_path or lineage_mod is None or chatmarkup is None or not self._memory_enabled() or self.is_helper():
             return ""
-        tpath = Path(transcript_path)
-        if not tpath.is_file():
-            return ""
-        fork_by_sid: dict[str, str] = {}
+        key = session_id or self.agent_name
+        path = self._memory_dir() / "auto_fork.json"
+        lock_stem = path.with_suffix("")
         try:
-            with open(tpath, "rb") as fh:
-                for raw in fh:
-                    if b'"forkedFrom"' not in raw:
-                        continue
-                    try:
-                        rec = json.loads(raw.decode("utf-8", errors="replace"))
-                    except ValueError:
-                        continue
-                    if not isinstance(rec, dict):
-                        continue
-                    fork = rec.get("forkedFrom")
-                    if not isinstance(fork, dict):
-                        continue
-                    fsid = str(fork.get("sessionId") or "").strip()
-                    if not fsid or fsid == session_id:
-                        fork_by_sid[""] = ""
-                        continue
-                    mu = str(fork.get("messageUuid") or "").strip()
-                    if mu and fork_by_sid.get(fsid) and fork_by_sid[fsid] != mu:
-                        fork_by_sid[""] = ""
-                    if fsid not in fork_by_sid or mu:
-                        fork_by_sid[fsid] = mu
-        except OSError:
-            return ""
-        if not fork_by_sid:
+            self._ensure_folder()
+            if path.parent.is_symlink() or shared.lock_path(lock_stem).is_symlink():
+                return ""
+            path.parent.mkdir(exist_ok=True)
+            # A dedicated lock serializes concurrent prompts without holding the meta lock over I/O.
+            with shared.locked(lock_stem, timeout_s=self._lock_timeout()) as held:
+                if not held or path.is_symlink():
+                    return ""
+                results = chatmarkup.read_json_strict(path)
+                if key in results:
+                    notice = results[key]
+                    if not deliver or not isinstance(notice, str) or not notice:
+                        return ""
+                    # A deferred confirmation can outlive its link (e.g. #inherit-off).
+                    prefix = "[slightly-parallel] auto-fork — linked "
+                    if notice.startswith(prefix):
+                        links = lineage_mod.read_lineage_strict(self.folder)["inherited_from"]
+                        if not any(e["source"] == "auto_fork" and notice.startswith(
+                            f"{prefix}{e['chat']}:{e['up_to_turn']}."
+                        ) for e in links):
+                            notice = ""
+                else:
+                    transcript = Path(transcript_path)
+                    if not transcript.is_file():
+                        return ""
+                    notice = self._check_auto_fork(transcript, session_id)
+                    if notice is None:  # Claude may not have flushed any messages yet.
+                        return ""
+                results[key] = "" if deliver else notice
+                _atomic_write_json(path, results)
+                return notice if deliver else ""
+        except (OSError, ValueError, RecursionError, TypeError, AttributeError,
+                chatmarkup.MemoryStorageError, lineage_mod.chatmarkup_core.MemoryStorageError) as exc:
+            self._lost("auto-fork check unavailable", exc)
             return ""
 
-        def hint(message: str) -> str:
-            if self._mark_auto_fork_hinted(session_id or self.agent_name):
-                return f"[slightly-parallel] auto-fork {message}"
-            return ""
-
+    def _check_auto_fork(self, tpath: Path, session_id: str) -> str | None:
+        """Copied records share a parent session, with a distinct UUID per message."""
         def skipped(reason: str) -> str:
-            return hint(f"skipped {reason}. Memory not transferred.")
+            return f"[slightly-parallel] auto-fork skipped {reason}. Memory not transferred."
 
-        if len(fork_by_sid) != 1 or "" in fork_by_sid:
-            return skipped("because the parent session is missing or ambiguous")
-        parent_sid, msg_uuid = next(iter(fork_by_sid.items()))
+        parent_sid = msg_uuid = problem = ""
+        with tpath.open("rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            copied = 0
+            reached_native = False
+            for _ in range(AUTO_FORK_MAX_PHYSICAL_LINES):
+                limit = AUTO_FORK_COPY_BYTES if parent_sid else AUTO_FORK_PREFIX_BYTES
+                remaining = limit - fh.tell()
+                if remaining <= 0:
+                    break
+                raw = fh.readline(min(remaining, AUTO_FORK_PREFIX_BYTES))
+                if not raw and not parent_sid:
+                    return None  # Only an early EOF can gain evidence within the probe limits.
+                if not raw or (not raw.endswith(b"\n") and fh.tell() < size):
+                    break
+                if not raw.strip():
+                    continue
+                # A native user/assistant row ends the copy even without fork metadata.
+                if not parent_sid and not any(token in raw for token in (b'"forkedFrom"', b'"user"', b'"assistant"')):
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except (ValueError, RecursionError):
+                    if parent_sid:
+                        problem = "the copied history is incomplete"
+                        break
+                    continue
+                if not isinstance(rec, dict) or rec.get("isSidechain"):
+                    continue
+                if rec.get("type") not in ("user", "assistant", "attachment", "system"):
+                    continue
+                fork = rec.get("forkedFrom")
+                if not isinstance(fork, dict):
+                    if rec.get("type") in ("user", "assistant"):
+                        reached_native = True  # The first native message ends the copied block.
+                        break
+                    continue
+                copied += 1
+                if copied > AUTO_FORK_COPY_ROWS:
+                    problem = "the copied history exceeds the probe limit"
+                    break
+                sid = fork.get("sessionId")
+                if (not isinstance(sid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", sid)
+                        or sid == session_id or (parent_sid and sid != parent_sid)):
+                    problem = "the parent session is missing or ambiguous"
+                    break
+                parent_sid = sid
+                uuid = fork.get("messageUuid")
+                msg_uuid = uuid.strip() if isinstance(uuid, str) else ""
+            if not parent_sid:
+                if problem:
+                    return skipped(f"because {problem}")
+                return ""
+            if not problem and not reached_native and fh.tell() < size:
+                problem = "the copied history exceeds the probe limit"
+
         try:
             cur_lineage = lineage_mod.read_lineage_strict(self.folder)
             suppressed = set(cur_lineage.get("suppressed_auto_forks") or [])
@@ -3486,10 +3545,12 @@ class TurnCapture:
                 return skipped(f"for {parent_id} because #inherit-off suppressed this parent")
             if any(e["chat"] == parent_id for e in cur_lineage["inherited_from"]):
                 return skipped(f"for {parent_id} because the parent is already linked")
+            if problem:
+                return skipped(f"for {parent_id} because {problem} — run #inherit {parent_id}:<turn>")
             if not msg_uuid:
                 return skipped(f"for {parent_id} (forkedFrom has no messageUuid) — run #inherit {parent_id}:<turn>")
             mapped_turn = _map_parent_message_uuid_to_turn(
-                self.data_root, parent_id, parent_sid, msg_uuid, sibling_dir=tpath.parent,
+                self.data_root, parent_id, parent_sid, msg_uuid, sibling_dir=tpath.parent, retry_io=True,
             )
             if mapped_turn is None:
                 return skipped(f"for {parent_id} (could not map messageUuid to a completed turn) — run #inherit {parent_id}:<turn>")
@@ -3500,29 +3561,16 @@ class TurnCapture:
             )
             if not result.get("applied"):
                 return skipped(f"for {parent_id} because it was already linked or suppressed")
-        except Exception as exc:  # noqa: BLE001
+        except lineage_mod.LineageRefused as exc:
+            if exc.status_code == 503 or isinstance(exc.__cause__, (OSError, lineage_mod.chatmarkup_core.MemoryStorageError)):
+                raise  # No completed result: retry on the next enabled prompt.
             return skipped(f"because {exc}")
 
         states = [(self.agent_name, self._memory_state()), (parent_id, self._memory_state(parent_id))]
         reason = ", ".join(f"{aid} memory is {state}" for aid, state in states if state != "on")
         if not reason:
             reason = f"turns 1..{mapped_turn} in the fork window; memory_context applies after compaction"
-        return hint(f"— linked {parent_id}:{mapped_turn}. Memory not transferred now: {reason}.")
-
-    def _mark_auto_fork_hinted(self, parent_sid: str) -> bool:
-        """Record that an ambiguity hint for ``parent_sid`` was shown once; returns True if newly recorded."""
-        if not parent_sid or not self.meta_path.exists():
-            return True
-        with self._meta_lock():
-            meta = self._load_meta()
-            raw_seen = meta.get("auto_fork_hinted")
-            seen = [str(x) for x in (raw_seen if isinstance(raw_seen, list) else []) if x]
-            if parent_sid in seen:
-                return False
-            seen.append(parent_sid)
-            meta["auto_fork_hinted"] = seen[-MAX_DELIVERED_BOUNDARY_ITEMS:]
-            _atomic_write_json(self.meta_path, meta)
-            return True
+        return f"[slightly-parallel] auto-fork — linked {parent_id}:{mapped_turn}. Memory not transferred now: {reason}."
 
     def enqueue_memory_restore(
         self,
@@ -5953,7 +6001,7 @@ def _resolve_agents_by_session_id(data_root: Path, session_id: str) -> list[str]
     for _proj, agent_id, folder in chatstore.iter_chats(data_root, has="meta.json", sort=False):
         try:
             meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             continue
         if not isinstance(meta, dict):
             continue
@@ -5974,6 +6022,7 @@ def _map_parent_message_uuid_to_turn(
     message_uuid: str,
     *,
     sibling_dir: Path | None = None,
+    retry_io: bool = False,
 ) -> int | None:
     """Unambiguously map a parent transcript ``messageUuid`` to a completed SP turn in ``parent_id``.
 
@@ -5987,7 +6036,9 @@ def _map_parent_message_uuid_to_turn(
         parent_folder = folder
         try:
             meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError) as exc:
+            if retry_io and isinstance(exc, OSError):
+                raise
             meta = {}
         tp = meta.get("transcript_pos") if isinstance(meta, dict) else None
         if isinstance(tp, dict) and isinstance(tp.get("path"), str) and tp["path"].strip():
@@ -6036,6 +6087,8 @@ def _map_parent_message_uuid_to_turn(
                     else:
                         matches.append(current_turn)
     except OSError:
+        if retry_io:
+            raise
         return None
 
     uniq = sorted(set(matches))

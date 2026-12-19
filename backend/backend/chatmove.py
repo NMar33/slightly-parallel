@@ -242,7 +242,7 @@ def _meta_but_project(folder: Path) -> object:
     return meta
 
 
-_EPHEMERAL_MEMORY_FILES = frozenset({"memory/reminder_state.json"})
+_EPHEMERAL_MEMORY_FILES = frozenset({"memory/reminder_state.json", "memory/auto_fork.json"})
 _PENDING_MEMORY_REL = "memory/.pending_write.json"
 
 
@@ -258,7 +258,7 @@ def _hold_chat_locks(held: ExitStack, folder: Path, agent: str, *, where: str = 
                                    f"the agent is running{tail}") from None
     mem_dir = folder / "memory"
     if mem_dir.is_dir() and not mem_dir.is_symlink():
-        for mem_lock_name in ("state.lock", "restore.lock"):
+        for mem_lock_name in ("state.lock", "restore.lock", "auto_fork.lock"):
             try:
                 held.enter_context(acquire_flock(mem_dir / mem_lock_name, mode="a", timeout_s=0))
             except FileSafetyError:

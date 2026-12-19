@@ -2322,6 +2322,182 @@ def test_inherit_warm_fork_vs_cold_handover_retry_and_same_turn_compact_collapse
         assert len(col_pr["delivered_boundaries"]) == 2
 
 
+@pytest.mark.parametrize("kind", ["ordinary", "fork", "ambiguous", "oversize", "deferred", "removed", "torn", "sidechain", "long", "busy", "storage", "io", "exact", "over", "byte_cap", "line_cap"])
+def test_auto_fork_bounded_once_after_memory_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    import builtins
+
+    capture = _load_capture()
+    root = tmp_path / "data"
+    root.mkdir()
+    parent = tmp_path / "parent.jsonl"
+    rows = [{"type": role, "uuid": str(n), "message": {"content": "Copied"}}
+            for n, role in enumerate(("user", "assistant", "user", "assistant"), 1)]
+    parent.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    _seed_completed_chat(root, "synth-parent", [("Q", "A"), ("Q2", "A2")], session_id="parent", transcript_path=parent)
+    tr = tmp_path / "child.jsonl"
+    copied = [dict(r, forkedFrom={"sessionId": "parent", "messageUuid": r["uuid"]}) for r in rows]
+    if kind in ("ambiguous", "deferred"):
+        copied[-1]["forkedFrom"]["sessionId"] = "different"
+    text = "".join(json.dumps(r) + "\r\n" for r in copied) if kind != "ordinary" else ""
+    if kind in ("exact", "over"):
+        monkeypatch.setattr(capture, "AUTO_FORK_COPY_ROWS", len(copied) - int(kind == "over"))
+        text = '\n{"type":"system"}\n' + text + json.dumps(dict(copied[0], isSidechain=True)) + "\n"
+    if kind == "torn":
+        text += '{"type":"user","forkedFrom":'
+    if kind == "sidechain":
+        text = json.dumps(dict(copied[0], isSidechain=True)) + "\n"
+    if kind == "long":
+        copied[0]["message"]["content"] = "x" * (2 * 1024 * 1024)
+        text = json.dumps(copied[0]) + "\n" + (json.dumps(copied[1]) + "\n") * 1500 + text
+    if kind == "oversize":
+        text += "x" * (capture.AUTO_FORK_PREFIX_BYTES + 10)
+    mention = {"type": "assistant", "message": {"content": ["forkedFrom", {"forkedFrom": {"sessionId": "noise"}}]}}
+    tail = "" if kind == "torn" else (json.dumps(mention) + "\n") * 12000
+    if kind == "byte_cap":
+        monkeypatch.setattr(capture, "AUTO_FORK_PREFIX_BYTES", 64)
+        text = json.dumps({"type": "user", "message": {"content": "x" * 128}}) + "\n"
+    if kind == "line_cap":
+        monkeypatch.setattr(capture, "AUTO_FORK_MAX_PHYSICAL_LINES", 3)
+        text, tail = '{"type":"system"}\n' * 3, ""
+    tr.write_text(text + tail, encoding="utf-8")
+    positions: list[int] = []
+    original, original_builtin = Path.open, builtins.open
+
+    class Probe:
+        def __enter__(self):
+            self.fh = original(tr, "rb")
+            return self.fh
+
+        def __exit__(self, *args):
+            positions.append(self.fh.tell())
+            self.fh.close()
+
+    monkeypatch.setattr(Path, "open", lambda path, *a, **kw: Probe() if path == tr else original(path, *a, **kw))
+    monkeypatch.setattr(builtins, "open", lambda path, *a, **kw: Probe() if str(path) == str(tr) else original_builtin(path, *a, **kw))
+
+    def check(sid: str = "child", deliver: bool = True) -> str:
+        cap = capture.TurnCapture(root, "DEMO", "synth-child")
+        return cap.maybe_auto_fork(str(tr), session_id=sid, deliver=deliver)
+
+    for raw in ('{"memory":{"enabled":false}}', "{"):
+        (root / "settings.json").write_text(raw, encoding="utf-8")
+        assert not check() and not positions
+        assert not chatstore.folder(root, "DEMO", "synth-child").exists()
+    _write_settings(root, {"enabled": True})
+    if kind in ("storage", "io"):
+        def unavailable(*args: Any, **kwargs: Any) -> None:
+            if kind == "storage":
+                raise capture.lineage_mod.chatmarkup_core.MemoryStorageError("transient")
+            raise OSError("temporary read failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(capture.lineage_mod, "read_lineage_strict", unavailable)
+            assert not check()
+        assert len(positions) == 1
+        positions.clear()
+    if kind == "busy":
+        monkeypatch.setattr(capture.lineage_mod, "LINEAGE_LOCK_TIMEOUT_S", 0.01)
+        with capture.shared.locked(root / ".lineage", timeout_s=1.0) as held:
+            assert held
+            assert not check()
+        assert len(positions) == 1
+        positions.clear()
+    if kind in ("deferred", "removed"):
+        assert not check(deliver=False)
+    if kind == "removed":
+        cap = capture.TurnCapture(root, "DEMO", "synth-child")
+        assert "cleared" in " ".join(cap.apply_inherit_commands("#inherit-off", turn_number=2))
+    result = check()
+    if kind in ("ordinary", "removed", "sidechain", "byte_cap", "line_cap"):
+        assert result == ""
+    elif kind in ("fork", "long", "busy", "storage", "io", "exact"):
+        assert "linked synth-parent:2" in result
+    else:
+        assert "auto-fork skipped" in result
+        assert "#inherit synth-parent:<turn>" in result
+    assert not check()
+    assert len(positions) == 1 and 0 < positions[0] <= capture.AUTO_FORK_COPY_BYTES
+    if kind == "ordinary":
+        assert positions[0] < 1024 < tr.stat().st_size
+    if kind == "long":
+        assert positions[0] > 2 * 1024 * 1024
+    check("another")
+    assert not check()
+    assert len(positions) == 2
+
+
+@pytest.mark.parametrize("preamble", ["", '{"type":"system","subtype":"init"}\n{"type":"file-history-snapshot"}\n'])
+def test_auto_fork_waits_for_first_flushed_message(tmp_path: Path, preamble: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True})
+    parent = tmp_path / "parent.jsonl"
+    parent.write_text('{"type":"user","uuid":"q"}\n{"type":"assistant","uuid":"a"}\n', encoding="utf-8")
+    _seed_completed_chat(tmp_path, "synth-parent", [("Q", "A")], session_id="parent", transcript_path=parent)
+    tr = tmp_path / "child.jsonl"
+    tr.write_text(preamble, encoding="utf-8")
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-child")
+    assert not cap.maybe_auto_fork(str(tr), session_id="child")
+    assert not (cap.folder / "memory" / "auto_fork.json").exists()
+    with tr.open("a", encoding="utf-8") as fh:
+        fh.write('{"type":"assistant","forkedFrom":{"sessionId":"parent","messageUuid":"a"}}\n')
+    assert "linked synth-parent:1" in cap.maybe_auto_fork(str(tr), session_id="child")
+    original = Path.open
+
+    def no_reopen(path: Path, *args: Any, **kwargs: Any) -> Any:
+        assert path != tr
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_reopen)
+    assert not cap.maybe_auto_fork(str(tr), session_id="child")
+
+
+def test_auto_fork_checkpoint_survives_interrupted_chat_move(tmp_path: Path) -> None:
+    from contextlib import ExitStack
+    from shutil import copytree
+
+    from backend import chatmove
+
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True})
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-moving")
+    tr = tmp_path / "native.jsonl"
+    tr.write_text('{"type":"user","message":{"content":"Hello"}}\n', encoding="utf-8")
+    assert not cap.maybe_auto_fork(str(tr), session_id="first")
+    memory = cap.folder / "memory"
+    assert (memory / "auto_fork.lock").is_file()
+    assert (memory / "auto_fork.json").is_file()
+    target = copytree(cap.folder, tmp_path / "target")
+    assert not cap.maybe_auto_fork(str(tr), session_id="second")
+    assert chatmove.newer(cap.folder, target) == "original"
+    with capture.shared.locked(memory / "auto_fork", timeout_s=0) as held, ExitStack() as stack:
+        assert held
+        with pytest.raises(chatmove.MoveRefused, match="memory/auto_fork lock"):
+            chatmove._hold_chat_locks(stack, cap.folder, cap.agent_name)
+
+
+def test_auto_fork_follows_first_prompt_commands(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    root.mkdir()
+    parent = tmp_path / "parent.jsonl"
+    parent.write_text('{"type":"user","uuid":"q"}\n{"type":"assistant","uuid":"a"}\n', encoding="utf-8")
+    _seed_completed_chat(root, "synth-parent", [("Q", "A")], session_id="parent", transcript_path=parent)
+    tr = tmp_path / "child.jsonl"
+    tr.write_text('{"type":"assistant","forkedFrom":{"sessionId":"parent","messageUuid":"a"}}\n', encoding="utf-8")
+
+    def prompt(session: str, text: str) -> str:
+        return _run_hook("claude-code-capture.py", ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+                         json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": session, "prompt": text,
+                                     "transcript_path": str(tr), "cwd": str(tmp_path)})).stdout
+
+    assert "auto-fork — linked synth-parent:1" in prompt("enabled-chat", "#memory")
+    assert "auto-fork" not in prompt("enabled-chat", "Next")
+    _write_settings(root, {"enabled": True})
+    assert "auto-fork" not in prompt("disabled-chat", "#memory-off")
+    suppressed = prompt("suppress-chat", "#inherit-off")
+    assert "auto-fork — linked" not in suppressed
+    assert "suppressed all parents" in suppressed
+
+
 def test_auto_fork_conservative_resolution_suppression_and_ambiguity_hint(tmp_path: Path) -> None:
     """`maybe_auto_fork` writes `source='auto_fork'` ONLY when both `sessionId -> parent_id`
     and `messageUuid -> parent completed turn` are unambiguous; never overwrites manual
@@ -2330,6 +2506,7 @@ def test_auto_fork_conservative_resolution_suppression_and_ambiguity_hint(tmp_pa
     capture = _load_capture()
     root = tmp_path / "data"
     root.mkdir()
+    _write_settings(root, {"enabled": True})
     parent_sid = "ses-autofork-parent-01"
     parent_tr = tmp_path / f"{parent_sid}.jsonl"
     parent_tr.write_text(
