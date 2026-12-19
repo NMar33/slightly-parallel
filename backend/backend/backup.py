@@ -62,7 +62,7 @@ from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator, Literal
 
-from . import limits, messagedb
+from . import chatstore, limits, messagedb
 from .file_safety import (
     APPEND_RECEIPT_GLOB,
     DATA_BACKUP_FOLDER,
@@ -115,6 +115,7 @@ _APPEND_CONTROL_GLOBS = (".*.append.tmp", "..*.append.tmp.*.tmp", "*.csv.tmp", "
 # shown on the page rather than living only in this file.
 DIAGNOSTICS_DIR = "diagnostics"
 EXCLUDE_DIRS: tuple[str, ...] = ("tour_shots", "monitor", "terminal", DIAGNOSTICS_DIR, ".catalogue", "program-keys", GIT_BACKUP_FOLDER, DATA_BACKUP_FOLDER, messagedb.REGISTRY_WORK_DIR)
+EXCLUDE_SUBPATHS: tuple[str, ...] = ("projects/*/memory/memory_replay/",)
 _RESTORE_WORK_PREFIX = ".sp-restore-"
 _ACTIVE_RESTORE = ".active-restore"
 
@@ -578,6 +579,8 @@ def _excluded(rel: Path) -> bool:
     if rel.parts[:2] == ("write_requests", "chat_move"):
         return True
     parts = rel.parts[2:] if rel.parts[:1] == (".trash",) else rel.parts
+    if chatstore.is_project_memory_replay_parts(parts):
+        return True
     if parts and parts[0] in {"task_evidence", "task_story"}:
         if any(part.startswith(".sp-write-stage-") for part in parts[1:]):
             return True

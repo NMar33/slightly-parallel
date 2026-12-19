@@ -2111,6 +2111,24 @@ class Translator:
         aid = urllib.parse.quote(str(who["agent_id"]), safe="")
         return self._post_intent(f"{chatstore.CHATS_API_PREFIX}{aid}/memory/mark", payload, who)
 
+    def _observe_memory(self, payload: dict[str, Any]) -> None:
+        try:
+            who = self.identity()
+        except ApiError:
+            return
+        aid_raw = str(who.get("agent_id") or "").strip()
+        proj_raw = str(who.get("project") or "").strip()
+        if not aid_raw or not proj_raw:
+            return
+        aid = urllib.parse.quote(aid_raw, safe="")
+        try:
+            self.api.post(
+                f"{chatstore.CHATS_API_PREFIX}{aid}/memory/observe",
+                {"agent_id": aid_raw, "project": proj_raw, **payload},
+            )
+        except (ApiError, OSError):
+            pass
+
     def _call_chat_memory(self, _name: str, args: dict) -> Any:
         chat_arg = _text(args, "chat").strip()
         read_id_arg = _text(args, "read_id").strip()
@@ -2118,6 +2136,11 @@ class Translator:
         who: dict[str, Any] | None = None
         if read_id_arg or not chat_arg:
             who = self.identity()
+        else:
+            try:
+                who = self.identity()
+            except ApiError:
+                who = None
         if chat_arg:
             target_chat = chat_arg
             project = explicit_project
@@ -2132,15 +2155,41 @@ class Translator:
             val = _text(args, key).strip()
             if val:
                 query[key] = val
-        exp = _list(args, "expand")
+        exp = [x.strip() for x in _list(args, "expand") if x.strip()]
         if exp:
-            query["expand"] = ",".join(x.strip() for x in exp if x.strip())
+            query["expand"] = ",".join(exp)
         if read_id_arg:
             assert who is not None
             query["read_id"] = read_id_arg
             query["caller_chat"] = str(who["agent_id"])
         qs = f"?{urllib.parse.urlencode(query)}" if query else ""
-        return self.api.get(f"{chatstore.CHATS_API_PREFIX}{urllib.parse.quote(target_chat, safe='')}/memory{qs}")
+        got = self.api.get(f"{chatstore.CHATS_API_PREFIX}{urllib.parse.quote(target_chat, safe='')}/memory{qs}")
+        caller_aid = str(who.get("agent_id") or "").strip() if isinstance(who, dict) else ""
+        if caller_aid:
+            if exp:
+                exp_map = got.get("expanded") if isinstance(got, dict) and isinstance(got.get("expanded"), dict) else {}
+                exp_addrs = [str(k) for k in exp_map]
+                tok_added = sum(
+                    max(0, int(v.get("tokens_est") or 0))
+                    for v in exp_map.values()
+                    if isinstance(v, dict)
+                )
+                self._observe_memory({
+                    "kind": "expand",
+                    "read_id": read_id_arg,
+                    "target_chat": target_chat,
+                    "requested_addrs": exp,
+                    "expanded_unique_addrs": exp_addrs,
+                    "tokens_added": tok_added,
+                })
+            elif target_chat != caller_aid:
+                self._observe_memory({
+                    "kind": "bypass",
+                    "event_kind": "raw_chat_memory",
+                    "target_ref": target_chat,
+                    "read_id": read_id_arg,
+                })
+        return got
 
     def _call_memory_context(self, _name: str, args: dict) -> Any:
         who = self.identity()
@@ -2308,6 +2357,17 @@ class Translator:
         if body.get("comment"):
             return self._post_intent(path, body, who, legacy_key=True, preserve_legacy=True)
         return self.api.post(path, body)
+
+    def _call_task_thread(self, _name: str, args: dict) -> Any:
+        tid = _id(args)
+        got = self.api.get(f"/api/tasks/{tid}/thread")
+        self._observe_memory({"kind": "bypass", "event_kind": "task_thread_detail", "target_ref": tid})
+        return got
+
+    def _call_search(self, _name: str, args: dict) -> Any:
+        got = self.api.get(f"/api/search?q={urllib.parse.quote(_text(args, 'q'))}")
+        self._observe_memory({"kind": "bypass", "event_kind": "mcp_search", "target_ref": ""})
+        return got
 
     def _call_deck(self, _name: str, args: dict) -> Any:
         days = int(args.get("days") or 0)
@@ -2594,12 +2654,12 @@ class Translator:
         "task_agent_move": _call_task_agent_move,
         "task_takeover": _call_task_takeover,
         "task_assess": _call_task_assess,
-        "task_thread": lambda self, _name, args: self.api.get(f"/api/tasks/{_id(args)}/thread"),
+        "task_thread": _call_task_thread,
         "task_entry_write": _call_task_entry_write,
         "control_center_batch": _call_control_center_batch,
         "task_update": _call_task_update,
         "deck": _call_deck,
-        "search": lambda self, _name, args: self.api.get(f"/api/search?q={urllib.parse.quote(_text(args, 'q'))}"),
+        "search": _call_search,
         "project": _call_project,
         "doctor": lambda self, _name, _args: self.api.get("/api/doctor"),
         "checkup": _call_checkup,

@@ -890,6 +890,7 @@ _MCP_WRITE_PATHS = (
     r"/api/roles/current",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/mark",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/context",
+    rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/observe",
 )
 from .routers.messages import PROGRAM_KEY_NEEDED  # noqa: E402 — one sentence for both gates
 MCP_PATH_REFUSAL = (
@@ -941,11 +942,8 @@ def stamped_in_body(path: str, data: Any, *, via_mcp: bool = False) -> list[str]
     # there. The task, scan and architecture creates have routes of their
     # own and dropped the rest without a word.
     own = ("agent_id", "actor", *(("created_date", "created_time") if lens_create(path) else ()))
-    if via_mcp and (
-        path in ("/api/roles/current", "/api/tasks/due", "/api/sudo/proposals", "/api/undo/propose", "/api/undo/apply")
-        or re.fullmatch(rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/context", path)
-    ):
-        own += ("session_id",)  # The translator (or trusted local compact hook) stamps session_id.
+    if via_mcp and path in ("/api/roles/current", "/api/tasks/due", "/api/sudo/proposals", "/api/undo/propose", "/api/undo/apply"):
+        own += ("session_id",)  # The translator stamps session_id on these five writes.
     return sorted(k for k in data if k in mcp_args.STAMPED and k not in own and data[k] not in (None, ""))
 
 
@@ -1254,6 +1252,7 @@ def membership_refusal(store: ViewStore, path: str, data: Any, actor: str) -> Re
     fresh_capture = (
         path in ("/api/tasks", "/api/control-center/batches")
         or bool(re.fullmatch(r"/api/tasks/[^/]+/(?:move|update|agent-move|takeover|assess|entries)", path))
+        or bool(_FRESH_CAPTURE_MEMORY.fullmatch(path))
     )
     for code in codes:
         if deny(*memberships.may_write(store, actor, code, for_write=fresh_capture)):
@@ -1282,6 +1281,10 @@ def membership_refusal(store: ViewStore, path: str, data: Any, actor: str) -> Re
 
 
 _LINK_CREATE = re.compile(r"/api/tasks/[^/]+/link")
+_FRESH_CAPTURE_MEMORY = re.compile(rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/(?:mark|observe)")
+_HOOK_MEMORY_PATH = re.compile(rf"{chatstore.CHATS_API_PREFIX}([^/]+)/memory/(context|ack)")
+_STOP_PROOF_HEADER_BYTES = msgledger.STOP_PROOF_HEADER.lower().encode("latin-1")
+HOOK_MEMORY_REFUSAL = "a chat memory hook call is for its own capture hook"
 
 
 def mcp_marked(headers: Iterable[tuple[bytes, bytes]]) -> bool:
@@ -1508,6 +1511,36 @@ class AgentsViaMcp:
                 detail = f"actor and agent_id name different agents ({', '.join(agents)}): send one of them"
                 await refusal_response(detail, 422)(scope, replay, send)
                 return
+        if (
+            not via_mcp
+            and scope.get("method") == "POST"
+            and (m_hook := _HOOK_MEMORY_PATH.fullmatch(path)) is not None
+            and (_STOP_PROOF_HEADER_BYTES in headers or (operator and m_hook.group(2) == "ack"))
+        ):
+            url_agent = urllib.parse.unquote(m_hook.group(1))
+            proof = headers.get(_STOP_PROOF_HEADER_BYTES, b"").decode("latin-1").strip()
+            root = self.app_ref.state.settings.data_root
+            owned_projs = (
+                await asyncio.to_thread(msgledger.stop_proof_projects, root, url_agent, proof)
+                if (proof and not program and deps.is_agent(actor) and actor == url_agent)
+                else ()
+            )
+            if not owned_projs:
+                await refusal_response(HOOK_MEMORY_REFUSAL, 403)(scope, replay, send)
+                return
+            if isinstance(data, dict):
+                proj_check = dict(data)
+                for field in ("project", "project_code"):
+                    raw_p = proj_check.get(field)
+                    if isinstance(raw_p, str) and raw_p.strip() in owned_projs:
+                        proj_check.pop(field, None)
+                refused_hook = membership_refusal(self.app_ref.state.store, path, proj_check, actor)
+                if refused_hook:
+                    await refused_hook.as_response()(scope, replay, send)
+                    return
+            scope.setdefault("state", {})["sp_hook_memory_projects"] = owned_projs
+            await self.app(scope, replay, send)
+            return
         if via_mcp:
             # The MCP translator stamps the agent on every write. The mark
             # with no agent is a hand-made request: anyone can send the
@@ -1533,7 +1566,11 @@ class AgentsViaMcp:
             if refused:
                 await refused.as_response()(scope, replay, send)
                 return
-            if not program and memberships.agent_view(self.app_ref.state.store, actor) is None:
+            if not program and memberships.agent_view(
+                self.app_ref.state.store,
+                actor,
+                for_write=bool(_FRESH_CAPTURE_MEMORY.fullmatch(path)),
+            ) is None:
                 # A writer Slightly Parallel has no chat of: the project gate
                 # refused it, a write that names no project took it as it came
                 # (usage prices, messages; tk_0b8a32d2).

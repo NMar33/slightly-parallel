@@ -82,9 +82,13 @@ Each of these marks also has a button on every message of the chat page.
 | `#important` | Stars the message, this chat's agent and the task the message names. | Important |
 | `#important-agent` · `-task` · `-message` | Stars only one of them. `-task` with no id takes the last task named in the chat. | Important |
 | `#pin` | Pins the message, to come back to it. Tell the agent "go back to the pin" and it reads it again. | Pins · the chat's pins |
-| `#carry` | The message survives a context compaction: right after one, the agent is given it back whole, with its reply. | Pins › Carried |
-| `#carry-brief` | The message survives a compaction as a brief the agent writes now; the brief is given back instead of the message. | Pins › Carried |
+| `#carry` | Keeps the message across context compactions: given back whole with its reply when chat memory is off, or given high priority in the restored memory packet when chat memory is on. | Pins › Carried · Chat memory |
+| `#carry-brief` | When chat memory is off, the agent writes a short brief now and the brief is given back after compaction; when chat memory is on, works automatically like `#carry`. | Pins › Carried · Chat memory |
 | `#fork-later` | Keeps the message as work another agent could take later, with the command that starts it from this chat. | Pins › Fork later |
+| `#memory` | Turns on memory for this chat. | The chat viewer › Memory |
+| `#memory-off` | Turns off memory for this chat. | The chat viewer › Memory |
+| `#inherit <agent id[:turn]>` | Inherits memory from one or more parent chats up to the named turn (or their latest completed turn); in a new chat with memory on, loads a handover context packet. | The chat viewer › Memory |
+| `#inherit-off <optional agent id>` | Removes that parent (or clears all inherited parents) from this chat and turns off automatic fork inheritance. | The chat viewer › Memory |
 
 **Undo a mistake**
 

@@ -59,7 +59,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from . import chatmarkup_core, chatstore, hookshared
+from . import chatmarkup_core, chatstore, hookshared, memory_lineage
 from . import membership_fold as mf
 from . import memberships
 from .file_safety import FileSafetyError, acquire_flock, atomic_write, atomic_write_json, safe_read_json
@@ -258,11 +258,22 @@ def _hold_chat_locks(held: ExitStack, folder: Path, agent: str, *, where: str = 
                                    f"the agent is running{tail}") from None
     mem_dir = folder / "memory"
     if mem_dir.is_dir() and not mem_dir.is_symlink():
-        try:
-            held.enter_context(acquire_flock(mem_dir / "state.lock", mode="a", timeout_s=0))
-        except FileSafetyError:
-            raise MoveRefused(409, f"a hook holds the memory/state lock of {agent}{suffix}: "
-                                   f"the agent is running{tail}") from None
+        for mem_lock_name in ("state.lock", "restore.lock"):
+            try:
+                held.enter_context(acquire_flock(mem_dir / mem_lock_name, mode="a", timeout_s=0))
+            except FileSafetyError:
+                raise MoveRefused(409, f"a hook holds the memory/{mem_lock_name.removesuffix('.lock')} lock of {agent}{suffix}: "
+                                       f"the agent is running{tail}") from None
+
+
+def _hold_lineage(held: ExitStack, root: Path, agent: str) -> None:
+    """Never hold the root graph lock together with memory/state.lock."""
+    if hookshared.lock_path(root / memory_lineage.LINEAGE_LOCK_STEM).is_symlink():
+        raise MoveRefused(409, "invalid lineage lock")
+    try:
+        held.enter_context(memory_lineage.lineage_lock(root, timeout_s=0))
+    except memory_lineage.LineageRefused:
+        raise MoveRefused(409, f"a hook holds the .lineage lock of {agent}: the agent is running") from None
 
 
 def _bytes_equal(a: Path, b: Path) -> bool:
@@ -465,9 +476,42 @@ def _memory_original_holds_copy(rel: str, original: Path, target: Path) -> bool:
         c_sup = c_doc.get("suppressed_auto_forks")
         if not (isinstance(m_inh, list) and isinstance(c_inh, list) and isinstance(m_sup, list) and isinstance(c_sup, list)):
             return False
+        if not all(isinstance(x, str) for x in (*m_sup, *c_sup)):
+            return False
         if not (set(c_sup) <= set(m_sup)):
             return False
         return all(item in m_inh for item in c_inh)
+
+    if rel == "memory/pending_restore.json":
+        m_doc = _read_json_obj(mine_path)
+        c_doc = _read_json_obj(copy_path)
+        if m_doc is None or c_doc is None:
+            return False
+        m_deliv = m_doc.get("delivered_boundaries")
+        c_deliv = c_doc.get("delivered_boundaries")
+        m_pend = m_doc.get("pending")
+        c_pend = c_doc.get("pending")
+        if not (isinstance(m_deliv, list) and isinstance(c_deliv, list) and isinstance(m_pend, list) and isinstance(c_pend, list)):
+            return False
+
+        def _extract_dks(items: list[Any]) -> set[tuple[str, str]] | None:
+            out: set[tuple[str, str]] = set()
+            for item in items:
+                if not isinstance(item, dict):
+                    return None
+                dk = item.get("delivery_key")
+                if not (isinstance(dk, list) and len(dk) == 2 and all(isinstance(x, str) and x for x in dk)):
+                    return None
+                out.add((dk[0], dk[1]))
+            return out
+
+        m_deliv_keys = _extract_dks(m_deliv)
+        c_deliv_keys = _extract_dks(c_deliv)
+        m_pend_keys = _extract_dks(m_pend)
+        c_pend_keys = _extract_dks(c_pend)
+        if m_deliv_keys is None or c_deliv_keys is None or m_pend_keys is None or c_pend_keys is None:
+            return False
+        return (c_deliv_keys <= m_deliv_keys) and (c_pend_keys <= (m_pend_keys | m_deliv_keys))
 
     return False
 
@@ -561,24 +605,28 @@ def abandon(root: str | Path, agent: str, to: str) -> dict[str, Any]:
                 if newer(original, target) == "target":
                     raise MoveRefused(409, f"the copy at {target} holds writes the original at {original} "
                                            "lacks: compare the two by hand; nothing was removed")
-        dest = root / TRASH_DIR / f"abandon-{agent}-{datetime.now():%Y%m%d-%H%M%S}"
-        dest.mkdir(parents=True, exist_ok=True)
-        gone: list[str] = []
-        for copy in (target, incoming):
-            if not copy.is_dir():
-                continue
-            try:
-                os.rename(copy, dest / copy.name)   # one rename, never a copy and a delete
-            except OSError as e:
-                if not gone:
-                    try:
-                        dest.rmdir()
-                    except OSError:
-                        pass
-                moved = f"{gone[0]} is in {dest}; " if gone else "nothing was removed; "
-                raise MoveRefused(500, f"the copy at {copy} could not go to the trash ({e.strerror or e}): "
-                                       f"{moved}the original at {original} is untouched") from None
-            gone.append(str(copy))
+        with ExitStack() as graph:
+            _hold_lineage(graph, root, agent)
+            if target.is_dir() and newer(original, target) == "target":
+                raise MoveRefused(409, "the copy changed during abandon")
+            dest = root / TRASH_DIR / f"abandon-{agent}-{datetime.now():%Y%m%d-%H%M%S}"
+            dest.mkdir(parents=True, exist_ok=True)
+            gone: list[str] = []
+            for copy in (target, incoming):
+                if not copy.is_dir():
+                    continue
+                try:
+                    os.rename(copy, dest / copy.name)   # one rename, never a copy and a delete
+                except OSError as e:
+                    if not gone:
+                        try:
+                            dest.rmdir()
+                        except OSError:
+                            pass
+                    moved = f"{gone[0]} is in {dest}; " if gone else "nothing was removed; "
+                    raise MoveRefused(500, f"the copy at {copy} could not go to the trash ({e.strerror or e}): "
+                                           f"{moved}the original at {original} is untouched") from None
+                gone.append(str(copy))
         pending = _move_request(root, agent)
         if pending.exists():
             receipt = safe_read_json(pending)
@@ -731,7 +779,12 @@ def _finish_published_move(root: Path, agent: str, receipt: dict) -> dict[str, A
             if fingerprint(folder) != before or fingerprint_bytes(target) != after:
                 raise MoveRefused(409, _stopped(agent, to, folder, target))
         try:
-            _trash(folder, trashed)
+            # Keep graph writers out from the final verification through rename.
+            with ExitStack() as graph:
+                _hold_lineage(graph, root, agent)
+                if fingerprint(folder) != before or fingerprint_bytes(target) != after:
+                    raise MoveRefused(409, _stopped(agent, to, folder, target))
+                _trash(folder, trashed)
         except OSError as e:
             if not (folder.exists() or folder.is_symlink()):
                 raise MoveRefused(500, _failed(root, agent, to, e)) from e
@@ -779,6 +832,10 @@ def _finish_move(root: Path, agent: str, receipt: dict, trashed: Path) -> dict[s
         trashed.with_name(trashed.name + ".unfinished").unlink(missing_ok=True)
     except OSError:
         log.warning("could not remove a committed move's trash marker")
+    from . import memory_index
+
+    memory_index.invalidate_chat(root, agent_id=agent)
+    memory_index.bump_access_epoch(root)
     out: dict[str, Any] = {
         "agent_id": agent, "from": origin, "to": to, "folder": str(target), "trash": str(trashed),
         "turns": turns, "files": len(before), "row": row,
@@ -796,6 +853,12 @@ def _copy_in(root: Path, agent: str, to: str, prepare: Callable[[dict], None]) -
     holds the ledger's lock. Publish a verified copy with its receipt."""
     with ExitStack() as held:
         origin, folder = _check(root, agent, to)
+        # A preflight refusal must not create a sidecar. Finalization
+        # always takes the graph lock, even if it did not exist here.
+        probe = hookshared.lock_path(root / memory_lineage.LINEAGE_LOCK_STEM)
+        if probe.exists() or probe.is_symlink():
+            with ExitStack() as graph:
+                _hold_lineage(graph, root, agent)
         _hold_chat_locks(held, folder, agent)
         # A hook may have written and released its lock since preflight.
         try:

@@ -899,19 +899,67 @@ def defaults() -> dict[str, Any]:
 def _nest(flat: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in flat.items():
-        section, _, name = key.partition(".")
-        out.setdefault(section, {})[name] = value
+        parts = key.split(".")
+        cur = out
+        for part in parts[:-1]:
+            nxt = cur.get(part)
+            if not isinstance(nxt, dict):
+                nxt = {}
+                cur[part] = nxt
+            cur = nxt
+        cur[parts[-1]] = value
     return out
 
 
 def _flatten(nested: dict[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
+
+    def _walk(prefix: str, obj: dict[str, Any]) -> None:
+        for name, value in obj.items():
+            full = f"{prefix}.{name}" if prefix else name
+            if isinstance(value, dict) and full not in _SPEC_BY_KEY:
+                _walk(full, value)
+            else:
+                out[full] = value
+
     for section, entries in nested.items():
-        if not isinstance(entries, dict):
-            continue
-        for name, value in entries.items():
-            out[f"{section}.{name}"] = value
+        if isinstance(entries, dict):
+            _walk(section, entries)
     return out
+
+
+def memory_options(stored: dict[str, Any]) -> dict[str, Any]:
+    """One interpretation of memory switches for Settings and telemetry."""
+    values = dict(chatmarkup_core.DEFAULT_MEMORY_SETTINGS)
+    flat = _flatten(stored)
+    if "memory.telemetry" in flat:
+        flat["memory.telemetry.enabled"] = False
+    if "memory.telemetry_enabled" in flat:
+        flat.setdefault("memory.telemetry.enabled", flat["memory.telemetry_enabled"])
+    for key in values:
+        if key in flat or key in stored:
+            try:
+                value = flat.get(key, stored.get(key))
+                if key == "memory.experiment.max_chats" and isinstance(value, str) and re.fullmatch(r"[0-9]{1,4}", value):
+                    value = int(value)
+                values[key] = coerce(key, value)
+            except (ValueError, OverflowError):
+                if key == "memory.experiment.max_chats":
+                    values[key] = 0
+                elif isinstance(values[key], bool):
+                    values[key] = key == "memory.experiment.freeze"
+    return values
+
+
+def _deep_merge_dict(base: dict[str, Any], patch: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for k, v in patch.items():
+        cur = merged.get(k)
+        if isinstance(v, dict) and isinstance(cur, dict):
+            merged[k] = _deep_merge_dict(cur, v)
+        else:
+            merged[k] = v
+    return merged
 
 
 _FREE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,79}$")
@@ -987,6 +1035,7 @@ def _merged(stored_raw: Any, *, updated: tuple[str, ...] = ()) -> dict[str, Any]
             values[key] = coerce(key, value)
         except ValueError as exc:
             log.warning("settings.json: %s — using default", exc)
+    values.update(memory_options(stored_raw))
     if values[RESOURCE_YELLOW] >= values[RESOURCE_RED]:
         if RESOURCE_YELLOW in updated or RESOURCE_RED in updated:
             raise ValueError("The yellow resource threshold must be below the red threshold.")
@@ -1212,9 +1261,23 @@ def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
     def change(stored_raw: dict) -> dict:
         nonlocal entered_change
         entered_change = True
+        for key in updates:
+            if not key.startswith("memory."):
+                continue
+            stored_raw.pop(key, None)
+            memory = stored_raw.get("memory")
+            if isinstance(memory, dict) and key.count(".") > 1:
+                memory.pop(key.removeprefix("memory."), None)
+                if key == "memory.telemetry.enabled":
+                    memory.pop("telemetry_enabled", None)
         for section, fields in patch.items():
             current = stored_raw.get(section)
-            stored_raw[section] = {**(current if isinstance(current, dict) else {}), **fields}
+            stored_raw[section] = _deep_merge_dict(current if isinstance(current, dict) else {}, fields)
+        if any(key.startswith("memory.experiment.") for key in updates):
+            from . import memory_telemetry
+
+            if memory_options(stored_raw)["memory.experiment.enabled"]:
+                memory_telemetry.validate_experiment_settings(stored_raw)
         saved.append(_merged(stored_raw, updated=tuple(updates)))
         return stored_raw
 

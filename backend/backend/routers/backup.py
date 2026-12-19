@@ -89,7 +89,7 @@ def _state(data_root: Path) -> dict[str, Any]:
             "enabled": enabled,
             "every_hours": every,
             "keep": budget,
-            "excluded": list(backup.EXCLUDE_GLOBS) + [d + "/" for d in backup.EXCLUDE_DIRS],
+            "excluded": list(backup.EXCLUDE_GLOBS) + [d + "/" for d in backup.EXCLUDE_DIRS] + list(backup.EXCLUDE_SUBPATHS),
             "rungs": [{"name": r.name, "days": r.age.days} for r in backup.RUNGS],
             "source": {"files": src_files, "bytes": src_bytes, "mtime": src_mtime,
                        "skipped_links": len(backup.skipped_links(data_root))},
@@ -113,7 +113,7 @@ def _state(data_root: Path) -> dict[str, Any]:
         "enabled": enabled,
         "every_hours": every,
         "keep": budget,
-        "excluded": list(backup.EXCLUDE_GLOBS) + [d + "/" for d in backup.EXCLUDE_DIRS],
+        "excluded": list(backup.EXCLUDE_GLOBS) + [d + "/" for d in backup.EXCLUDE_DIRS] + list(backup.EXCLUDE_SUBPATHS),
         "rungs": [{"name": r.name, "days": r.age.days} for r in backup.RUNGS],
         "source": {"files": src_files, "bytes": src_bytes, "mtime": src_mtime,
                    # Symbolic links in the data root: not followed, not archived.

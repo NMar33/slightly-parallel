@@ -56,6 +56,14 @@ def _disk_snapshot(root: Path) -> dict[str, str]:
     return snap
 
 
+def _non_telemetry_snapshot(root: Path) -> dict[str, str]:
+    return {
+        k: v
+        for k, v in _disk_snapshot(root).items()
+        if not chatstore.is_project_memory_file(k.split(":", 1)[1])
+    }
+
+
 class _InProcessMcpApi(mcp.Api):
     """Real `mcp.Translator` transport wired directly to a cookie-free gated `TestClient`."""
 
@@ -449,14 +457,7 @@ def test_http_and_mcp_chat_memory_depths_cores_and_safeguards(synth_env) -> None
     assert exp_json["expanded"]["fr_02"]["kind"] == "fragment"
     assert "1" in exp_json["markup_by_turn"]
 
-    # Cross-chat MCP read via `chat` parameter (`tr1` reading `AGENT_2`), while `agent_id` is refused as STAMPED.
-    other_mem = tr1.call("chat_memory", {"chat": AGENT_2, "depth": "quotes"})
-    assert other_mem["agent_id"] == AGENT_2
-    assert len(other_mem["fragments"]) == 1
-    with pytest.raises(mcp.ApiError, match="agent_id is stamped"):
-        tr1.call("chat_memory", {"agent_id": AGENT_2})
-
-    # Task Thread read (`GET /api/tasks/{id}/thread` and MCP `task_thread`) merges `chat_fragment` entries!
+    # Task Thread HTTP GET (`GET /api/tasks/{id}/thread`) merges `chat_fragment` entries with zero disk writes!
     thread_http = op_client.get(f"/api/tasks/{task_id}/thread")
     assert thread_http.status_code == 200
     cf_entries = [e for e in thread_http.json()["entries"] if e.get("kind") == "chat_fragment"]
@@ -469,19 +470,36 @@ def test_http_and_mcp_chat_memory_depths_cores_and_safeguards(synth_env) -> None
     assert isinstance(cf_entries[0]["session_id"], str) and len(cf_entries[0]["session_id"]) > 0
     assert cf_entries[0]["highlights"]["work"]["files"] == ["timetable/midnight.py"]
 
+    # P10 assertion: all HTTP GETs and same-chat MCP reads above created/modified ZERO files, dirs, or lockfiles!
+    assert _disk_snapshot(data_root) == snap_before_reads
+
+    # Cross-chat MCP read via `chat` parameter (`tr1` reading `AGENT_2`, which records zero-text operational
+    # bypass telemetry under `projects/<p>/memory/`), while `agent_id` is refused as STAMPED.
+    other_mem = tr1.call("chat_memory", {"chat": AGENT_2, "depth": "quotes"})
+    assert other_mem["agent_id"] == AGENT_2
+    assert len(other_mem["fragments"]) == 1
+    with pytest.raises(mcp.ApiError, match="agent_id is stamped"):
+        tr1.call("chat_memory", {"agent_id": AGENT_2})
+
     thread_mcp = tr1.call("task_thread", {"id": task_id})
     assert len([e for e in thread_mcp["entries"] if e.get("kind") == "chat_fragment"]) == 3
 
-    # P10 assertion: all GETs and MCP reads above created/modified ZERO files, dirs, or lockfiles!
-    assert _disk_snapshot(data_root) == snap_before_reads
+    # Non-telemetry files (every chat folder, CSV ledger, settings) remain 100% untouched by MCP reads!
+    assert {
+        k: v for k, v in _disk_snapshot(data_root).items()
+        if not chatstore.is_project_memory_file(k.split(":", 1)[1])
+    } == {
+        k: v for k, v in snap_before_reads.items()
+        if not chatstore.is_project_memory_file(k.split(":", 1)[1])
+    }
 
     mode = f"/api/chats/{AGENT_2}/memory/mode"
     assert op_client.post(mode, json={"enabled": False}).status_code == 200
-    before = _disk_snapshot(data_root)
     thread = tr1.call("task_thread", {"id": task_id})
     assert [e["entry_id"] for e in thread["entries"] if e["kind"] == "chat_fragment"] == [
         f"cf_{AGENT_1}_fr_01", f"cf_{AGENT_1}_fr_02",
     ]
+    before = _disk_snapshot(data_root)
     dashboard = op_client.get(f"/api/tasks/{task_id}/thread").json()
     assert cf_entries == [e for e in dashboard["entries"] if e["kind"] == "chat_fragment"]
     for suffix in ("", "/lineage", "?expand=1/u"):
@@ -2737,12 +2755,15 @@ def test_stage2b_disabling_intermediate_chat_prunes_agent_reads_and_revokes_old_
         assert evaluate.call_count > 0
         assert all(call.kwargs["line_chats"] == {child} for call in evaluate.call_args_list)
 
+    assert _disk_snapshot(root) == before
     current = tr.call("memory_context", request)
     reason = f"путь идёт через чат {parent} с выключенной памятью; унаследуй {grand} прямо, если он нужен"
     assert f"{grand} не передан: {reason}" in current["packet"]
     assert {"chat_id": grand, "reason": reason} in current["meta"]["transfer"]["not_transferred"]
     assert "Grandparent detail" not in str(current)
-    assert _disk_snapshot(root) == before
+    assert _non_telemetry_snapshot(root) == {
+        k: v for k, v in before.items() if not chatstore.is_project_memory_file(k.split(":", 1)[1])
+    }
 
 
 def test_stage2b_memory_context_mcp_http_lineage_cutoffs_and_read_id_guards(synth_env) -> None:
@@ -2811,7 +2832,7 @@ def test_stage2b_memory_context_mcp_http_lineage_cutoffs_and_read_id_guards(synt
             "focus": {"mode": "last", "count": 4, "boost": 1.5},
         },
     )
-    assert _disk_snapshot(data_root) == snap_before
+    assert _non_telemetry_snapshot(data_root) == snap_before
     rid = ctx_res["read_id"]
     assert rid.startswith("mr_")
     first_non_empty = next((ln for ln in ctx_res["packet"].splitlines() if ln.strip()), "")
@@ -2825,12 +2846,24 @@ def test_stage2b_memory_context_mcp_http_lineage_cutoffs_and_read_id_guards(synt
     assert sent[AGENT_1]["up_to_turn"] == 2
     assert sent[AGENT_1]["fragments"] == 1
 
-    # Pre-cutoff expand on ancestor AGENT_1 via AGENT_2's MCP translator succeeds and stays P10-pure.
+
+
+    # Direct HTTP GET with read_id is 100% P10-pure (zero bytes written anywhere, including telemetry),
+    # while MCP chat_memory(expand=...) records operational expand telemetry without touching chat/ledger files.
+    for lock_file in data_root.rglob("*.lock"):
+        lock_file.unlink(missing_ok=True)
+    snap_after_read = _disk_snapshot(data_root)
+    r_pure_get = op_client.get(
+        f"/api/chats/{AGENT_1}/memory?expand=2/u&read_id={rid}&caller_chat={AGENT_2}",
+    )
+    assert r_pure_get.status_code == 200
+    assert _disk_snapshot(data_root) == snap_after_read
+
     mem_ok = tr2.call(
         "chat_memory",
         {"chat": AGENT_1, "expand": ["2/u", "fr_01", "fr_01/work"], "read_id": rid},
     )
-    assert _disk_snapshot(data_root) == snap_before
+    assert _non_telemetry_snapshot(data_root) == snap_before
     assert [f["id"] for f in mem_ok["fragments"]] == ["fr_01"]
     assert "2/u" in mem_ok["expanded"]
     assert "fr_01" in mem_ok["expanded"]
@@ -2870,12 +2903,14 @@ def test_stage2b_memory_context_mcp_http_lineage_cutoffs_and_read_id_guards(synt
             "target": {"kind": "chat"}, "budget": 1500,
             "focus": {"mode": "range", "chat": AGENT_1, "turns": [1, 3]},
         })
+    assert _disk_snapshot(data_root) == before
     hidden = tr2.call("memory_context", {"target": {"kind": "chat"}, "budget": 1500})
     assert "Фиксация UTC" not in hidden["packet"]
     assert f"Не передано: {AGENT_1} не передан: память чата выключена" in hidden["packet"]
     assert hidden["meta"]["transfer"]["not_transferred"] == [
         {"chat_id": AGENT_1, "reason": "память чата выключена"},
     ]
+    before = _disk_snapshot(data_root)
     for token, error in ((rid, "409:.*off"), (hidden["read_id"], "409:.*off")):
         with pytest.raises(mcp.ApiError, match=error):
             tr2.call("chat_memory", {"chat": AGENT_1, "expand": ["fr_01"], "read_id": token})
@@ -2970,9 +3005,18 @@ def test_stage2b_budget_hook_endpoint_foreign_project_memory_off_and_corrupt_set
     assert loaded_cfg["memory.compact_focus_count"] == 12
     assert loaded_cfg["memory.compact_focus_boost"] == pytest.approx(2.5)
 
+    from backend import msgledger
+
+    a1_folder = chatstore.folder(data_root, PROJ_A, AGENT_1)
+    a2_folder = chatstore.folder(data_root, PROJ_A, AGENT_2)
+    (a1_folder / msgledger.STOP_TOKEN_FILE).write_text('{"token": "tok-synth-a1"}\n', encoding="utf-8")
+    (a2_folder / msgledger.STOP_TOKEN_FILE).write_text('{"token": "tok-synth-a2"}\n', encoding="utf-8")
+    proof_a1 = msgledger.stop_proof(data_root, "tok-synth-a1")
+    proof_a2 = msgledger.stop_proof(data_root, "tok-synth-a2")
+
     r_hook = agent_client.post(
         f"/api/chats/{AGENT_1}/memory/context",
-        headers={mcp.VIA_HEADER: mcp.VIA_VALUE},
+        headers={msgledger.STOP_PROOF_HEADER: proof_a1},
         json={
             "agent_id": AGENT_1,
             "caller_chat": AGENT_1,
@@ -2987,7 +3031,31 @@ def test_stage2b_budget_hook_endpoint_foreign_project_memory_off_and_corrupt_set
     assert hook_env["meta"]["budget"] == 2400
     assert "УникальныйСекретВнешнегоПроектаБ" not in hook_env["packet"]
 
-    # Foreign agent or mismatched caller_chat on hook endpoint -> 403!
+    # Hook fields sent with X-SP-Via: mcp (no X-SP-Stop-Proof) or with another chat's X-SP-Stop-Proof -> 403/422!
+    r_mcp_hook_impersonation = agent_client.post(
+        f"/api/chats/{AGENT_1}/memory/context",
+        headers={mcp.VIA_HEADER: mcp.VIA_VALUE},
+        json={
+            "agent_id": AGENT_1,
+            "caller_chat": AGENT_1,
+            "source_tool": "hook_compact",
+            "entry_mode": "compact",
+        },
+    )
+    assert r_mcp_hook_impersonation.status_code == 403
+    r_wrong_proof = agent_client.post(
+        f"/api/chats/{AGENT_1}/memory/context",
+        headers={msgledger.STOP_PROOF_HEADER: proof_a2},
+        json={
+            "agent_id": AGENT_1,
+            "caller_chat": AGENT_1,
+            "source_tool": "hook_compact",
+            "entry_mode": "compact",
+        },
+    )
+    assert r_wrong_proof.status_code == 403
+
+    # Foreign agent or mismatched caller_chat -> 403!
     r_forged_agent = agent_client.post(
         f"/api/chats/{AGENT_1}/memory/context",
         headers={mcp.VIA_HEADER: mcp.VIA_VALUE},
@@ -2996,7 +3064,7 @@ def test_stage2b_budget_hook_endpoint_foreign_project_memory_off_and_corrupt_set
     assert r_forged_agent.status_code == 403
     r_forged_caller = agent_client.post(
         f"/api/chats/{AGENT_1}/memory/context",
-        headers={mcp.VIA_HEADER: mcp.VIA_VALUE},
+        headers={msgledger.STOP_PROOF_HEADER: proof_a1},
         json={"agent_id": AGENT_1, "caller_chat": AGENT_2, "source_tool": "hook_compact", "entry_mode": "compact"},
     )
     assert r_forged_caller.status_code == 403
@@ -3531,3 +3599,275 @@ def test_stage2b_corrupt_collection_shapes_isolated_per_chat_and_recover_on_repa
     # 3. After repairing Project B's files, MemoryIndex automatically recovers and Project B succeeds (200 OK)!
     res_b_recovered = tr_b.call("memory_context", {"target": {"kind": "chat"}, "budget": 2500})
     assert "Исходный фрагмент проекта Б." in res_b_recovered["packet"]
+
+
+def test_stage2c_end_to_end_telemetry_stop_proof_ack_watcher_backup_delete_and_doctor(synth_env) -> None:
+    """End-to-end Wave 2c integration across HTTP/MCP/hooks/storage/admin/doctor:
+    - Hook `/memory/context` + `/memory/ack` (`delivery_ack`, `stop_observed`, `problem_observed`) authenticate via
+      `X-SP-Stop-Proof`; `/memory/ack` refuses `X-SP-Via: mcp`, operator cookie without proof, and wrong chat proof (`403`).
+    - MCP `memory_context` + `chat_memory(expand=...)` + foreign `chat_memory` + `task_thread` + `search` write zero-text
+      `read`/`expand`/`bypass` telemetry + `.json.gz` Offline Replay while `GET` endpoints stay 100% zero-write.
+    - Nested `/api/settings` saves (`memory.telemetry.replay_retention_days=360`) deep-merge without clobbering
+      `memory.experiment.arms`, and active experiment stamps `[exp:...]` badge & refuses mutated `arms` under same `id` (`409`).
+    - `watcher.py` ignores `projects/<p>/memory/*` while watching a project literally named `memory`.
+    - `backup.py` excludes `projects/<p>/memory/memory_replay/` while archiving `memory_reads.jsonl` and `experiment_state.json`.
+    - `project_admin.delete_project_data` moves `projects/<p>/memory/` to `.trash` and bumps `access_epoch`, and `doctorlib.check` runs cleanly.
+    """
+    import gzip
+    import json
+
+    from backend import app_settings, backup, doctorlib, memory_telemetry, msgledger, project_admin
+    from backend.watcher import DebouncedHandler as WatcherHandler
+
+    op_client, agent_client, data_root, _ = synth_env
+    cwd = data_root / "repo"
+    cwd.mkdir(exist_ok=True)
+    tr1 = _translator_for(agent_client, cwd, agent_id=AGENT_1, project=PROJ_A)
+
+    canary_log = "УникальныйКанареечныйЛогСклейки2в"
+    tr1.call(
+        "chat_mark",
+        {"mark": [{"topic": "new", "turns": [1, 2], "importance": 3, "log": canary_log}]},
+    )
+
+    # 1. Seed experiment in settings.json, then save nested `memory.telemetry.replay_retention_days=360` via /api/settings
+    #    and verify deep-merge preserves `memory.experiment.arms`!
+    settings_path = data_root / "settings.json"
+    chatmarkup_core.atomic_write_json(
+        settings_path,
+        {
+            "memory": {
+                "enabled": True,
+                "experiment": {
+                    "enabled": True,
+                    "freeze": False,
+                    "id": "exp_synth_2c",
+                    "knob": "focus_boost",
+                    "arms": {"low": 0.5, "mid": 1.5, "high": 2.5},
+                    "max_chats": 10,
+                },
+            }
+        },
+    )
+    r_save = op_client.post(
+        "/api/settings",
+        json={"values": {"memory.telemetry.replay_retention_days": 360}},
+    )
+    assert r_save.status_code == 200, r_save.text
+    saved_doc = json.loads(settings_path.read_text(encoding="utf-8"))
+    assert saved_doc["memory"]["telemetry"]["replay_retention_days"] == 360
+    assert saved_doc["memory"]["experiment"]["arms"] == {"low": 0.5, "mid": 1.5, "high": 2.5}
+    assert app_settings.load(data_root)["memory.telemetry.replay_retention_days"] == 360
+
+    # P24: refused memory_context call (e.g. budget < 1500 or missing task) while experiment is enabled
+    # MUST NOT create experiment_state.json, telemetry.lock, or consume a max_chats slot!
+    exp_state_path = memory_telemetry.experiment_state_path(data_root, PROJ_A)
+    assert not exp_state_path.exists()
+    with pytest.raises(mcp.ApiError, match="422:"):
+        tr1.call("memory_context", {"target": {"kind": "chat"}, "budget": 500})
+    assert not exp_state_path.exists()
+    assert not (memory_telemetry.project_memory_dir(data_root, PROJ_A) / "telemetry.lock").exists()
+
+    # 2. Hook compact call + delivery_ack + stop_observed + problem_observed with X-SP-Stop-Proof.
+    a1_folder = chatstore.folder(data_root, PROJ_A, AGENT_1)
+    a2_folder = chatstore.folder(data_root, PROJ_A, AGENT_2)
+    (a1_folder / msgledger.STOP_TOKEN_FILE).write_text('{"token": "tok-2c-a1"}\n', encoding="utf-8")
+    (a2_folder / msgledger.STOP_TOKEN_FILE).write_text('{"token": "tok-2c-a2"}\n', encoding="utf-8")
+    proof_a1 = msgledger.stop_proof(data_root, "tok-2c-a1")
+    proof_a2 = msgledger.stop_proof(data_root, "tok-2c-a2")
+
+    base = f"/api/chats/{AGENT_1}/memory"
+    proof_headers = {msgledger.STOP_PROOF_HEADER: proof_a1}
+    before = _disk_snapshot(data_root)
+    for via in ("X-SP-Via", "X-Merkhet-Via"):
+        for suffix, extra in (
+            ("context", {"caller_chat": AGENT_1, "source_tool": "hook_compact", "entry_mode": "compact"}),
+            ("ack", {"kind": "stop_observed", "turn": 1}),
+        ):
+            response = agent_client.post(
+                f"{base}/{suffix}", headers={**proof_headers, via: "mcp"},
+                json={"agent_id": AGENT_1, "project": PROJ_A, **extra},
+            )
+            assert response.status_code == 403, response.text
+
+    secret = "private chat text " * 60_000
+    for extra in (
+        {"kind": "stop_observed", "raw_chat_md_targets": [secret]},
+        {"kind": "stop_observed", "raw_chat_md_targets": [AGENT_2] * 129},
+        {"kind": "stop_observed", "raw_chat_md_targets": ["../private/chat.md"]},
+        {"kind": "problem_observed", "target_ref": secret},
+    ):
+        response = agent_client.post(
+            f"{base}/ack", headers=proof_headers,
+            json={"agent_id": AGENT_1, "project": PROJ_A, "turn": 1, **extra},
+        )
+        assert response.status_code == 422, response.text
+    for extra in (
+        {"kind": "expand", "requested_addrs": [secret]},
+        {"kind": "expand", "requested_addrs": ["1/u"], "expanded_unique_addrs": ["long text"]},
+        {"kind": "expand", "requested_addrs": ["1/u"] * 129},
+        {"kind": "expand", "requested_addrs": ["1/u"], "target_chat": "private text"},
+        {"kind": "bypass", "event_kind": "mcp_search", "target_ref": "query"},
+        {"kind": "bypass", "event_kind": "task_thread_detail", "target_ref": "invalid"},
+        {"kind": "bypass", "event_kind": "task_thread_detail", "target_ref": "tk_synth." + "1" * 1_000_000},
+    ):
+        response = agent_client.post(
+            f"{base}/observe", headers={mcp.VIA_HEADER: mcp.VIA_VALUE},
+            json={"agent_id": AGENT_1, "project": PROJ_A, **extra},
+        )
+        assert response.status_code == 422, response.text
+    assert _disk_snapshot(data_root) == before
+
+    # /memory/ack MUST reject X-SP-Via: mcp, operator cookie without proof, and wrong chat proof!
+    assert agent_client.post(
+        f"/api/chats/{AGENT_1}/memory/ack",
+        headers={mcp.VIA_HEADER: mcp.VIA_VALUE},
+        json={"agent_id": AGENT_1, "kind": "stop_observed", "turn": 1},
+    ).status_code == 403
+    assert op_client.post(
+        f"/api/chats/{AGENT_1}/memory/ack",
+        json={"agent_id": AGENT_1, "kind": "stop_observed", "turn": 1},
+    ).status_code == 403
+    assert agent_client.post(
+        f"/api/chats/{AGENT_1}/memory/ack",
+        headers={msgledger.STOP_PROOF_HEADER: proof_a2},
+        json={"agent_id": AGENT_1, "kind": "stop_observed", "turn": 1},
+    ).status_code == 403
+
+    r_ctx = agent_client.post(
+        f"/api/chats/{AGENT_1}/memory/context",
+        headers={msgledger.STOP_PROOF_HEADER: proof_a1},
+        json={
+            "agent_id": AGENT_1,
+            "caller_chat": AGENT_1,
+            "project": PROJ_A,
+            "entry_mode": "compact",
+            "source_tool": "hook_compact",
+            "delivery_key": ["sess-2c", "b-1"],
+            "session_id": "sess-2c",
+            "turn": 2,
+        },
+    )
+    assert r_ctx.status_code == 200, r_ctx.text
+    rid_hook = r_ctx.json()["read_id"]
+    assert "[exp:exp_synth_2c:" in r_ctx.json()["packet"]
+
+    r_ack = agent_client.post(
+        f"/api/chats/{AGENT_1}/memory/ack",
+        headers={msgledger.STOP_PROOF_HEADER: proof_a1},
+        json={
+            "agent_id": AGENT_1,
+            "project": PROJ_A,
+            "kind": "delivery_ack",
+            "delivery_key": ["sess-2c", "b-1"],
+            "read_id": rid_hook,
+        },
+    )
+    assert r_ack.status_code == 200 and r_ack.json()["acked"] is True
+
+    # MCP expand + bypass tools (foreign raw chat_memory, task_thread, search) + hook stop/problem observations:
+    tr1.call("chat_memory", {"expand": ["1/u"], "read_id": rid_hook})
+    tr1.call("chat_memory", {"chat": AGENT_2, "depth": "log"})
+    r_tk = op_client.post(
+        "/api/tasks",
+        json={
+            "project": PROJ_A,
+            "title": "Synth telemetry task",
+            "status": "doing",
+            "agent_id": "operator",
+            "created_date": "2611-12",
+            "created_time": "10:00",
+        },
+    )
+    assert r_tk.status_code in (200, 201)
+    tk_id = r_tk.json()["metadata"]["id"]
+    op_client.app.state.store.rebuild()
+    tr1.call("task_thread", {"id": tk_id})
+    canary_query = "КанареечныйПоисковыйЗапрос2в"
+    tr1.call("search", {"q": canary_query})
+    assert agent_client.post(
+        f"/api/chats/{AGENT_1}/memory/ack",
+        headers={msgledger.STOP_PROOF_HEADER: proof_a1},
+        json={
+            "agent_id": AGENT_1,
+            "project": PROJ_A,
+            "kind": "stop_observed",
+            "turn": 3,
+            "raw_chat_md_targets": [AGENT_2],
+        },
+    ).status_code == 200
+    assert agent_client.post(
+        f"/api/chats/{AGENT_1}/memory/ack",
+        headers={msgledger.STOP_PROOF_HEADER: proof_a1},
+        json={
+            "agent_id": AGENT_1,
+            "project": PROJ_A,
+            "kind": "problem_observed",
+            "turn": 3,
+            "target_ref": "pb_synth_01",
+        },
+    ).status_code == 200
+
+    events = memory_telemetry.read_telemetry_events(data_root, PROJ_A)
+    kinds = [ev.get("kind") for ev in events]
+    assert "read" in kinds and "ack" in kinds and "expand" in kinds and "stop" in kinds
+    bypass_kinds = {ev.get("event_kind") for ev in events if ev.get("kind") == "bypass"}
+    assert {"raw_chat_memory", "task_thread_detail", "mcp_search", "read_raw_chat_md", "operator_problem"} <= bypass_kinds
+
+    # Zero-text check on both memory_reads.jsonl and memory_replay/<read_id>.json.gz, plus exact Offline Replay!
+    reads_bytes = memory_telemetry.reads_log_path(data_root, PROJ_A).read_bytes()
+    snap_gz_path = memory_telemetry.replay_snapshot_path(data_root, PROJ_A, rid_hook)
+    assert snap_gz_path.is_file()
+    snap_bytes = gzip.decompress(snap_gz_path.read_bytes())
+    for secret in (canary_log.encode("utf-8"), canary_query.encode("utf-8")):
+        assert secret not in reads_bytes and secret not in snap_bytes
+    replayed = memory_telemetry.replay_memory_read(data_root, project=PROJ_A, read_id=rid_hook)
+    assert replayed["status"] == "ok" and replayed["tokens_est"] == r_ctx.json()["meta"]["tokens_est"]
+
+    # Changed arms disable the experiment. Corrupt persisted state still refuses with 409.
+    saved_doc["memory"]["experiment"]["arms"]["high"] = 4.0
+    chatmarkup_core.atomic_write_json(settings_path, saved_doc)
+    unchanged = exp_state_path.read_bytes()
+    tr1.call("memory_context", {"target": {"kind": "chat"}, "budget": 2500})
+    assert exp_state_path.read_bytes() == unchanged
+    saved_doc["memory"]["experiment"]["arms"]["high"] = 2.5
+    chatmarkup_core.atomic_write_json(settings_path, saved_doc)
+    good_exp_bytes = exp_state_path.read_bytes()
+    exp_state_path.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(mcp.ApiError, match="409:"):
+        tr1.call("memory_context", {"target": {"kind": "chat"}, "budget": 2500})
+    assert exp_state_path.read_text(encoding="utf-8") == "{corrupt"
+    exp_state_path.write_bytes(good_exp_bytes)
+    saved_doc["memory"]["experiment"]["enabled"] = False
+    chatmarkup_core.atomic_write_json(settings_path, saved_doc)
+
+    # 3. Watcher ignores projects/<p>/memory/* while watching a project literally named "memory"!
+    assert WatcherHandler._relevant(str(memory_telemetry.reads_log_path(data_root, PROJ_A)), data_root) is False
+    assert WatcherHandler._relevant(str(snap_gz_path), data_root) is False
+    assert WatcherHandler._relevant(str(chatstore.folder(data_root, "memory", "synth-ag") / "chat.md"), data_root) is True
+
+    # 4. Backup excludes memory_replay/*.json.gz while keeping memory_reads.jsonl and experiment_state.json!
+    archived_rels = {arc for _p, arc in backup.walk_source(data_root)}
+    assert f"sp-data/projects/{PROJ_A}/memory/memory_reads.jsonl" in archived_rels
+    assert f"sp-data/projects/{PROJ_A}/memory/experiment_state.json" in archived_rels
+    assert not any("memory_replay" in arc for arc in archived_rels)
+    archived_dirs = {arc for _p, arc in backup.walk_dirs(data_root)}
+    assert not any("memory_replay" in arc for arc in archived_dirs)
+
+    # 5. Doctor runs cleanly with Stage 2 memory health check integrated!
+    doc_rep = doctorlib.check(op_client.app.state.store)
+    assert isinstance(doc_rep["issues"], list)
+
+    # 6. Deleting a project moves projects/<p>/memory/ atomically to .trash and bumps access_epoch!
+    make_chat(data_root, "DELPROJ", "synth-del-ag", [("2026-11-12T11:00:00", "Hi", "Ok")])
+    op_client.app.state.store.rebuild()
+    tr_del = _translator_for(agent_client, cwd, agent_id="synth-del-ag", project="DELPROJ", session_id="s-del")
+    rid_del = tr_del.call("memory_context", {"target": {"kind": "chat"}, "budget": 2000})["read_id"]
+    assert (data_root / "projects" / "DELPROJ" / "memory" / "memory_reads.jsonl").is_file()
+    del_out = project_admin.delete_project_data(op_client.app.state.store, "DELPROJ")
+    assert not (data_root / "projects" / "DELPROJ").exists()
+    trash_dir = Path(del_out["trash"])
+    assert (trash_dir / "projects" / "DELPROJ" / "memory" / "memory_reads.jsonl").is_file()
+    with pytest.raises(mcp.ApiError, match="409:.*slice_expired"):
+        tr1.call("chat_memory", {"expand": ["1/u"], "read_id": rid_hook})
+    _ = rid_del

@@ -12,10 +12,8 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
 import os
 from pathlib import Path
-import re
 import threading
 import time
 from typing import Any
@@ -24,7 +22,8 @@ from . import chatmarkup_core, chatstore, corelib, memberships, memory_lineage
 from .db import ViewStore
 
 INDEX_SNAPSHOT_MAX_ATTEMPTS = 5
-_FRAG_NUM_RE = re.compile(r"^fr_([0-9]+)$")
+natural_fragment_key = memory_lineage.natural_frag_id_key
+_iso_to_ns = memory_lineage.iso_to_epoch_ns
 
 
 def normalize_task_id(raw_task_id: str) -> str:
@@ -33,18 +32,6 @@ def normalize_task_id(raw_task_id: str) -> str:
     if not clean:
         return ""
     return clean.split(".", 1)[0]
-
-
-def natural_fragment_key(fragment_id: str) -> tuple[int, int, str]:
-    """Natural sort key so ``fr_99`` sorts before ``fr_100``."""
-    s = (fragment_id or "").strip()
-    m = _FRAG_NUM_RE.fullmatch(s)
-    if m is not None:
-        try:
-            return (0, int(m.group(1)), s)
-        except ValueError:
-            pass
-    return (1, 0, s)
 
 
 def canonical_fragment_ref(default_chat_id: str, raw_target: str) -> tuple[str, str, str]:
@@ -58,16 +45,6 @@ def canonical_fragment_ref(default_chat_id: str, raw_target: str) -> tuple[str, 
     if not c_clean or not f_clean:
         return ("", "", "")
     return (f"{c_clean}/{f_clean}", c_clean, f_clean)
-
-
-def _iso_to_ns(raw_ts: Any) -> int:
-    if not isinstance(raw_ts, str) or not raw_ts.strip():
-        return 0
-    try:
-        dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return 0
-    return int(dt.timestamp() * 1_000_000_000)
 
 
 def _file_sig(path: Path) -> tuple[int, int, int] | None:

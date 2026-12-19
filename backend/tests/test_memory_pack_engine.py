@@ -727,3 +727,19 @@ def test_operational_read_slice_registry_epoch_access_cutoff_and_lru(
     with pytest.raises(SliceExpiredError, match="slice_expired"):
         validate_expand_read_slice(root, read_id=r_b, caller_chat=CHAT_SELF, target_chat=CHAT_SELF)
     clear_read_slices(root)
+
+
+def test_gamma_is_local_to_each_pack_and_changes_cost_ranking() -> None:
+    bundle = _make_bundle(
+        budget=500, bare_log_cap=420, fragments=[
+            _make_frag(CHAT_SELF, "fr_01", p_base=4.0, log_tokens=400, log_text="long"),
+            _make_frag(CHAT_SELF, "fr_02", p_base=2.5, log_tokens=100, log_text="short"),
+        ],
+    )
+    default = pack_and_render_bundle(bundle)
+    assert f"{CHAT_SELF}/fr_01" in default["selected_fragments"]
+    alternate = pack_and_render_bundle(bundle, gamma=1.0)
+    assert f"{CHAT_SELF}/fr_02" in alternate["selected_fragments"]
+    assert alternate["tokens_est"] <= bundle["budget"]
+    assert pack_and_render_bundle(bundle, gamma=memory_pack_engine.RANK_COST_EXPONENT) == default
+    assert pack_and_render_bundle(bundle) == default

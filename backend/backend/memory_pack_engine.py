@@ -334,7 +334,8 @@ class _PackState:
 class _BundleContext:
     """Indexed read-only view of a candidate ``bundle`` with exact cost & reverse dependency graph."""
 
-    def __init__(self, bundle: Mapping[str, Any]) -> None:
+    def __init__(self, bundle: Mapping[str, Any], *, gamma: float = RANK_COST_EXPONENT) -> None:
+        self.gamma = gamma
         self.bundle = bundle
         self.transfer: dict[str, list[dict[str, Any]]] = {}
         self.caller_chat = str(bundle.get("caller_chat") or "").strip()
@@ -828,7 +829,7 @@ class _BundleContext:
         return self.state_tokens(trial) - base_tokens, trial
 
     def step_rank(self, step: _StepSpec, delta_tokens: int) -> float:
-        denom = float(max(MIN_RANK_DELTA_TOKENS, delta_tokens)) ** RANK_COST_EXPONENT
+        denom = float(max(MIN_RANK_DELTA_TOKENS, delta_tokens)) ** self.gamma
         return (step.s_score * step.s_score) / denom
 
 
@@ -1298,6 +1299,7 @@ def pack_and_render_bundle(
     bundle: Mapping[str, Any],
     *,
     estimate_tokens_fn: Callable[[str], int] | None = None,
+    gamma: float = RANK_COST_EXPONENT,
 ) -> dict[str, Any]:
     """Pack a candidate ``bundle`` under ``budget``, render chronologically, and enforce ``<= budget``.
 
@@ -1305,7 +1307,7 @@ def pack_and_render_bundle(
     footer_offers, bare_log_tokens}``.
     """
     est_fn = estimate_tokens_fn if estimate_tokens_fn is not None else chatmemory.estimate_tokens
-    ctx = _BundleContext(bundle)
+    ctx = _BundleContext(bundle, gamma=gamma)
     state = _pack_steps(ctx)
     footer_offers = _compute_footer_offers(ctx, state)
 

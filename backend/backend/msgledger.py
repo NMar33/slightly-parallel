@@ -156,6 +156,29 @@ def stop_proof(data_root: Any, token: str) -> str:
     return hashlib.sha256(os.fsencode(Path(data_root).resolve()) + b"\0" + token.encode("ascii")).hexdigest()
 
 
+def stop_proof_projects(data_root: Any, agent_id: str, proof: str) -> tuple[str, ...]:
+    """Project codes where ``agent_id`` owns a non-symlink ``.stop-terminal-token.json`` matching ``proof``."""
+    if not AGENT_RE.fullmatch(agent_id or "") or not re.fullmatch(r"[0-9a-f]{64}", proof or ""):
+        return ()
+    from hmac import compare_digest
+    from . import chatstore
+
+    matched: list[str] = []
+    for proj, folder in chatstore.folders_of(data_root, agent_id, has=STOP_TOKEN_FILE):
+        if folder.is_symlink():
+            continue
+        try:
+            token = json.loads((folder / STOP_TOKEN_FILE).read_text(encoding="utf-8")).get("token")
+            if isinstance(token, str) and compare_digest(stop_proof(data_root, token), proof):
+                eff = chatstore.project_of(folder) or proj
+                for code in (eff, proj):
+                    if code and code not in matched:
+                        matched.append(code)
+        except (OSError, ValueError, AttributeError):
+            continue
+    return tuple(matched)
+
+
 LedgerDamaged = messagedb.LedgerDamaged
 LedgerReadUnavailable = messagedb.LedgerReadUnavailable
 LedgerBusy = messagedb.LedgerBusy

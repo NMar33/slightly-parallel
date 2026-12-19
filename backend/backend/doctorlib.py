@@ -191,6 +191,18 @@ def check(store: ViewStore) -> dict:
             row_id=str(op_issue.get("id") or ""),
         )
 
+    # 8. Stage 2 chat & agent memory health (invalidates pulse, Core budget, weight profiles, tail & syntax).
+    from . import memory_telemetry
+    for mem_issue in memory_telemetry.doctor_memory_health(store).get("issues", ()):
+        _issue(
+            issues,
+            str(mem_issue["severity"]),
+            str(mem_issue["kind"]),
+            str(mem_issue["file"]),
+            str(mem_issue["detail"]),
+            row_id=str(mem_issue.get("id") or ""),
+        )
+
     errors = sum(1 for i in issues if i["severity"] == "error")
     warnings = sum(1 for i in issues if i["severity"] == "warning")
     return {

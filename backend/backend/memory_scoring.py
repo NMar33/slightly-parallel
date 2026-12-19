@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -107,11 +106,9 @@ def normalize_task_id(task_id: str) -> str:
 
 def natural_frag_id_key(frag_id: str) -> tuple[int, int, str]:
     """Natural sort key for fragment IDs so ``fr_99 < fr_100``."""
-    s = (frag_id or "").strip()
-    m = _NATURAL_FRAG_RE.match(s)
-    if m:
-        return (0, int(m.group(1)), s)
-    return (1, 0, s)
+    from . import memory_lineage
+
+    return memory_lineage.natural_frag_id_key(frag_id)
 
 
 def canonical_fragment_key(chat_id: str, frag_id: str) -> str:
@@ -501,14 +498,9 @@ def work_weight(w_frag: int) -> int:
 
 
 def _iso_to_ns(raw: Any) -> int:
-    s = str(raw or "").strip()
-    if not s:
-        return 0
-    try:
-        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
-    except ValueError:
-        return 0
-    return int(dt.timestamp() * NS_PER_SECOND_NS)
+    from . import memory_lineage
+
+    return memory_lineage.iso_to_epoch_ns(raw)
 
 
 def fragment_timestamp_ns(frag: Mapping[str, Any]) -> int:

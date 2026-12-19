@@ -1206,5 +1206,19 @@
   "As in project": "Как в проекте",
   "As for all": "Как у всех",
   "memory|On": "Вкл",
-  "memory|Off": "Выкл"
+  "memory|Off": "Выкл",
+  "Auto": "Авто",
+  "Clear": "Очистить",
+  "Weight override": "Переопределение веса",
+  "Manual weight override": "Вес задан вручную",
+  "Computed weight": "Расчётный вес",
+  "Inherited from": "Наследует от",
+  "No inherited chats": "Нет родительских чатов",
+  "Remove {chat}": "Убрать {chat}",
+  "Parent chat ID or chat:turn": "ID родительского чата или чат:ход",
+  "Enter a parent chat ID, e.g. chat-id or chat-id:12.": "Укажите ID родительского чата, например chat-id или chat-id:12.",
+  "Invalid parent chat ID: {token}": "Некорректный ID родительского чата: {token}",
+  "Invalid turn cutoff in {token} (use positive integer after :)": "Некорректный номер хода в {token} (укажите целое положительное число после :)",
+  "Conflicting turn cutoffs for {token}": "Конфликтующие границы ходов для {token}",
+  "Could not load chat lineage": "Не удалось загрузить наследование чата"
 }
