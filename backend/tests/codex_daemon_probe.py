@@ -369,10 +369,7 @@ def _naming(chats, tab: str) -> list[str]:
 
 def _links(chats: Path) -> dict[str, dict]:
     """For a failure's text: what each chat's meta says of its mark and its tab."""
-    keys = (
-        "tab_mark", "tab_mark_at", "tab_mark_tries", "terminal", "terminal_by",
-        "terminal_mark_at", "terminal_turn_at", "tab_program", "tool",
-    )
+    keys = ("tab_mark", "tab_mark_at", "tab_mark_tries", "terminal", "terminal_by", "terminal_mark_at", "tab_program", "tool")
     return {path.parent.name: {key: _meta(path).get(key) for key in keys if key in _meta(path)}
             for path in sorted(chats.glob("*/meta.json"))}
 
@@ -507,75 +504,3 @@ def test_an_unmarked_chat_under_the_shared_process_never_claims_or_types_into_th
     assert msgdeliver.try_delivery(root, row["id"]) == (False, codexdelivery.SOCKET_UNAVAILABLE), _proofs(root, agent)
     assert msgledger.find(root, row["id"])["delivered_via"] == ""
     assert row["id"] not in _screen(root, TABS[0]) and _screen(root, TABS[0]) == before_first
-
-
-@pytest.mark.parametrize("tabs", [("watching", "answering", TABS[0], TABS[1])], indirect=True)
-def test_the_server_links_a_codex_tab_by_its_turn_when_no_mark_is_printed_and_refuses_typing(tabs, monkeypatch):
-    """Real Codex under its shared daemon with TAB_MARK_TRIES exhausted: the next operator prompt
-    prints zero hook mark line on the screen, yet the server's file watcher reads the real ANSI
-    screen (capture-pane -p -e -J -S -200), matches the allowlisted user prompt bubble on the
-    second tab, shows the chat on the second tab in both sessions and tab strip (never the first
-    tab), stores zero prompt text in meta.json after the turn ends, and refuses terminal typing
-    while TURN_ALLOWS_TYPING is False."""
-    client, root, work, home = tabs
-    if _shared_process(home) is None:
-        need("a Codex with the shared process (0.170 or later)")
-    from backend import codexdelivery, hookshared, msgdeliver, msgledger, tablink
-
-    tab, chats = TABS[1], root / "projects/alpha/chats"
-
-    def shown(which: str) -> str:
-        rows = client.get("/api/terminal/sessions", params={"fresh": "1"}).json()["sessions"]
-        return next(row["agent_id"] for row in rows if row["id"] == which)
-
-    _turn(root, tab, "initial warmup prompt")
-    assert _wait(lambda: shown(tab), 60), _history(root, tab)
-    agent = shown(tab)
-    meta_path = chats / agent / "meta.json"
-    assert _wait(
-        lambda: "pending_turn" not in _meta(meta_path) and _meta(meta_path).get("terminal_by") == "mark",
-        60,
-    ), (_links(chats), _screen(root, tab)[-600:])
-
-    # Simulate an unlinked chat that has exhausted its TAB_MARK_TRIES budget (e.g. server was down).
-    marks_before = _history(root, tab).count("SP · sp:")
-    assert marks_before >= 1
-    with hookshared.locked(meta_path):
-        exhausted = _meta(meta_path) | {
-            "terminal": "",
-            "codex_tab": "",
-            "terminal_by": "",
-            "tab_mark": "",
-            "tab_mark_tries": hookshared.TAB_MARK_TRIES,
-        }
-        meta_path.write_text(json.dumps(exhausted), encoding="utf-8")
-    assert _wait(lambda: shown(tab) == "", 20), shown(tab)
-
-    prompt_text = "fourth operator turn without hook mark"
-    _turn(root, tab, prompt_text)
-    assert _wait(lambda: shown(tab) == agent, 40), (_links(chats), _history(root, tab))
-    assert _wait(lambda: "pending_turn" not in _meta(meta_path), 60), _screen(root, tab)[-600:]
-
-    assert _history(root, tab).count("SP · sp:") == marks_before
-    meta = _meta(meta_path)
-    assert (meta["terminal"], meta["codex_tab"], meta["terminal_by"]) == (tab, tab, "turn")
-    assert isinstance(meta.get("terminal_turn_at"), (int, float))
-    assert prompt_text not in meta_path.read_text(encoding="utf-8")
-    assert shown(TABS[0]) == "" and _naming(chats, TABS[0]) == []
-    strip = client.get("/api/terminal/tabs").json()["tabs"]
-    assert strip[tab]["agent_id"] == agent and strip[TABS[0]]["agent_id"] == "", strip
-
-    panes = termlib.tmux_panes(root)
-    assert tablink.TURN_ALLOWS_TYPING is False
-    assert tablink.occupant_why(root, agent, int(panes[tab]["pid"]), tid=tab) == tablink.WHY_TURN_UNTYPED
-
-    monkeypatch.setattr(codexdelivery, "_control_socket", lambda: home / "no-such-socket.sock")
-    before_tab = _screen(root, tab)
-    before_first = _screen(root, TABS[0])
-    row = msgledger.add(
-        root, project="alpha", from_agent="cc-0a0a0a0a", to_agent=agent, text="do not type on turn link",
-    )
-    assert msgdeliver.try_terminal(root, row["id"]) == (False, msgdeliver.WHY_NO_TERMINAL)
-    assert msgdeliver.try_delivery(root, row["id"]) == (False, codexdelivery.SOCKET_UNAVAILABLE)
-    assert msgledger.find(root, row["id"])["delivered_via"] == ""
-    assert _screen(root, tab) == before_tab and _screen(root, TABS[0]) == before_first

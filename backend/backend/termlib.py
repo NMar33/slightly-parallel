@@ -1328,9 +1328,6 @@ _CODEX_SHORTCUTS = re.compile(
     r" {2}(?:\x1b\[1m←\x1b\[0m for agents · )?\x1b\[1m\?\x1b\[0m for shortcuts"
     r"(?: +⚠ [0-9]+ warnings? · \x1b\[1mf2\x1b\[0m to view)? *"
 )
-_CODEX_WARNINGS_ONLY = re.compile(
-    r" {2,}⚠ [0-9]+ warnings? · \x1b\[1mf2\x1b\[0m to view *"
-)
 _CODEX_RULE_MIN = 20     # a rule of Codex's composer spans the pane; a shorter run of ─ is somebody's text
 _SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
 _OTHER_ESC_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|.)")
@@ -2052,226 +2049,6 @@ def _codex_between_rules(rows: list[list[tuple[str, bool]]], raw_rows: list[str]
     status = [_text(r) for r in rows[at + 2:end - 1]]
     return (bool(status) and " · " in status[0] and all(_CODEX_STATUS_ROW.fullmatch(r) for r in status)
             and shortcuts(end - 1) and not any(shortcuts(i) for i in range(at + 2, end - 1)))
-
-
-def _codex_composer_boundary(
-    styled: list[list[_StyledFullCell]],
-    plain: list[str],
-    raw_rows: list[str],
-    end: int,
-) -> tuple[int, int] | None:
-    """Locate ``(composer_top, wrap_min)`` of Codex's bottom composer + status/shortcuts
-    footer by strict shape allowlist, or None when the screen bottom is not a Codex frame."""
-    def is_shortcuts(idx: int) -> bool:
-        return _CODEX_SHORTCUTS.fullmatch(_CODEX_COLOR.sub("", raw_rows[idx])) is not None
-
-    def is_warnings_only(idx: int) -> bool:
-        return _CODEX_WARNINGS_ONLY.fullmatch(_CODEX_COLOR.sub("", raw_rows[idx])) is not None
-
-    def no_bg(idx: int) -> bool:
-        return all(not c[4] for c in styled[idx])
-
-    def is_status(idx: int) -> bool:
-        return (
-            all(not c[1] and not c[4] for c in styled[idx])
-            and not plain[idx].startswith(("  ←", "  ?"))
-            and _CODEX_STATUS_ROW.fullmatch(plain[idx]) is not None
-        )
-
-    if end < 4 or not no_bg(end - 1):
-        return None
-    has_hint_row = is_shortcuts(end - 1) or is_warnings_only(end - 1)
-    status_end = end - 1 if has_hint_row else end
-    status_start = status_end
-    while status_start > 0 and is_status(status_start - 1):
-        status_start -= 1
-    if status_start >= status_end or " · " not in plain[status_start] or status_start < 2:
-        return None
-
-    # Shape A: composer between twin horizontal rules (detached / unknown terminal bg).
-    above_status = status_start - 1
-    rule = plain[above_status].rstrip(" ")
-    if _codex_rule(rule):
-        if not no_bg(above_status):
-            return None
-        top_rule: int | None = None
-        for k in range(above_status - 1, -1, -1):
-            cand = plain[k].rstrip(" ")
-            if _codex_rule(cand):
-                if k == above_status - 1 or cand != rule or not no_bg(k):
-                    return None
-                top_rule = k
-                break
-        if top_rule is None:
-            return None
-        at = top_rule + 1
-        if (
-            not styled[at]
-            or styled[at][0][0] != _CODEX_PROMPT
-            or (len(styled[at]) > 1 and styled[at][1][0] != " ")
-            or not no_bg(at)
-        ):
-            return None
-        for m in range(at + 1, above_status):
-            if not no_bg(m) or (styled[m] and styled[m][0][0] == _CODEX_PROMPT):
-                return None
-        return top_rule, len(rule) - 3
-
-    # Shape B: background-shaded composer directly above status (attached OSC 11 terminal bg).
-    if not has_hint_row or plain[above_status].strip():
-        return None
-    if status_start < 3:
-        return None
-    last_comp = styled[status_start - 2]
-    if not last_comp or not last_comp[0][4]:
-        return None
-    comp_bg = last_comp[0][4]
-    at_bg: int | None = None
-    for k in range(status_start - 2, -1, -1):
-        crow = styled[k]
-        if not crow or any(c[4] != comp_bg for c in crow):
-            return None
-        if crow[0][0] == _CODEX_PROMPT and crow[0][1] and (len(crow) == 1 or crow[1][0] == " "):
-            at_bg = k
-            break
-        if len(crow) < 2 or crow[0][0] != " " or crow[1][0] != " ":
-            return None
-    if at_bg is None:
-        return None
-    if at_bg > 0 and styled[at_bg - 1] and all(c[4] == comp_bg for c in styled[at_bg - 1]):
-        return None
-    return at_bg, _CODEX_RULE_MIN - 3
-
-
-def codex_last_user_turn(screen: str) -> tuple[tuple[str, ...], int] | None:
-    """Extract ``(lines, wrap_min)`` of the last submitted Codex user-prompt bubble strictly
-    above Codex's allowlisted bottom composer, or None when unproved / cut off / ambiguous."""
-    if not isinstance(screen, str) or not screen:
-        return None
-    try:
-        raw_rows = screen.split("\n")
-        styled = _styled_rows(screen)
-        plain = ["".join(c[0] for c in row) for row in styled]
-        end = len(styled)
-        while end > 0 and not plain[end - 1]:
-            end -= 1
-        boundary = _codex_composer_boundary(styled, plain, raw_rows, end)
-        if boundary is None:
-            return None
-        composer_top, wrap_min = boundary
-
-        history_start = 0
-        for idx in range(composer_top):
-            if plain[idx].startswith("  >_ OpenAI Codex") and all(not c[4] for c in styled[idx]):
-                history_start = idx + 1
-
-        last_bubble: list[str] | None = None
-        last_bubble_end = history_start - 1
-        r = history_start
-        while r < composer_top:
-            row = styled[r]
-            if not row:
-                r += 1
-                continue
-            first_ch, first_bold, _first_dim, _first_fg, first_bg = row[0]
-            if first_bg:
-                if (
-                    not first_bold
-                    or first_ch != _CODEX_PROMPT
-                    or len(row) < 2
-                    or row[1][0] != " "
-                    or row[1][4] != first_bg
-                    or any(c[4] != first_bg or c[2] for c in row[2:])
-                ):
-                    return None
-                bubble_bg = first_bg
-                b_lines = ["".join(c[0] for c in row[2:]).rstrip(" ")]
-                k = r + 1
-                pending_blanks = 0
-                while k < composer_top:
-                    crow = styled[k]
-                    if not crow:
-                        pending_blanks += 1
-                        k += 1
-                        continue
-                    if crow[0][0] == _CODEX_PROMPT and crow[0][1] and crow[0][4]:
-                        break
-                    if all(not c[4] for c in crow):
-                        break
-                    if (
-                        any(c[4] != bubble_bg or c[2] for c in crow)
-                        or len(crow) < 2
-                        or crow[0][0] != " "
-                        or crow[1][0] != " "
-                    ):
-                        return None
-                    if pending_blanks:
-                        b_lines.extend([""] * pending_blanks)
-                        pending_blanks = 0
-                    b_lines.append("".join(c[0] for c in crow[2:]).rstrip(" "))
-                    k += 1
-                if not any(b_lines):
-                    return None
-                last_bubble = b_lines
-                last_bubble_end = k - pending_blanks - 1
-                r = k
-                continue
-            r += 1
-
-        if last_bubble is None:
-            return None
-        for idx in range(last_bubble_end + 1, composer_top):
-            stripped_color = _CODEX_COLOR.sub("", raw_rows[idx])
-            if _CODEX_SHORTCUTS.fullmatch(stripped_color) or _CODEX_WARNINGS_ONLY.fullmatch(stripped_color):
-                return None
-            if styled[idx] and styled[idx][0][0] == _CODEX_PROMPT and (len(styled[idx]) == 1 or styled[idx][1][0] == " "):
-                return None
-        return tuple(last_bubble), wrap_min
-    except _SCREEN_PARSE_ERRORS:
-        return None
-
-
-def codex_turn_matches(prompt: str, bubble: tuple[tuple[str, ...], int]) -> bool:
-    """True when ``prompt`` (from ``hookshared.chat_turns(..., strip=False)``) renders
-    as ``bubble`` after trailing-space normalization and Codex width wrapping."""
-    if not isinstance(prompt, str) or not bubble:
-        return False
-    b_lines, wrap_min = bubble
-    if not b_lines:
-        return False
-    norm = "\n".join(
-        ln.rstrip(" ")
-        for ln in prompt.replace("\r\n", "\n").replace("\r", "\n").rstrip().split("\n")
-    )
-    if not norm:
-        return False
-    pos = 0
-    total = len(norm)
-    for idx, piece in enumerate(b_lines):
-        if idx == 0:
-            if not norm.startswith(piece):
-                return False
-            pos = len(piece)
-            continue
-        prev = b_lines[idx - 1]
-        if pos < total and norm[pos] == "\n" and norm.startswith(piece, pos + 1):
-            pos += 1 + len(piece)
-            continue
-        if piece and prev:
-            first_word = piece.split(" ", 1)[0]
-            if (
-                pos < total
-                and norm[pos] == " "
-                and len(prev) + 1 + len(first_word) >= wrap_min
-                and norm.startswith(piece, pos + 1)
-            ):
-                pos += 1 + len(piece)
-                continue
-            if len(prev) >= wrap_min and norm.startswith(piece, pos):
-                pos += len(piece)
-                continue
-        return False
-    return pos == total
 
 
 def draft_matches(screen: str, tool: str, row: int, column: int, text: str, *, reject_stash: bool = False) -> bool:
@@ -3676,8 +3453,6 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
     newest: dict[str, tuple[int, str]] = {}
     marked_tids: set[str] = set()
     ambiguous_marks: set[str] = set()
-    turn_tids: set[str] = set()
-    ambiguous_turns: set[str] = set()
     crumbs = None
     hot_after_ns = (_link_clock() - LINK_HOT_S) * 1e9
     # A read of every chat builds a path object for each meta.json, as it
@@ -3714,12 +3489,12 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
         if meta is None or meta.get("helper"):
             continue
         agent = str(meta.get("agent_id") or folder_name)
-        if not need_panes and (meta.get("tool") == "codex" or agent.startswith("codex-") or tablink.has_recorded_screen_link(meta)):
+        if not need_panes and (meta.get("tool") == "codex" or agent.startswith("codex-") or meta.get("terminal_by") == "mark"):
             need_panes = True
         entries.append((agent, meta))
     if need_panes and panes is None:
         panes = tmux_panes(root)
-    mark_candidates = [(agent, meta) for agent, meta in entries if tablink.has_recorded_screen_link(meta)]
+    mark_candidates = [(agent, meta) for agent, meta in entries if meta.get("terminal_by") == "mark"]
     marks = tablink.mark_snapshot(root, candidates=mark_candidates, panes=panes or {})
     helper_cache: dict[str, bool] = {}
 
@@ -3733,8 +3508,8 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
         tid = str(meta["terminal"])
         activity = max(str(meta.get("last_active") or ""), str(meta.get("terminal_at") or ""))
         codex = meta.get("tool") == "codex" or agent.startswith("codex-")
-        screen_linked = tablink.has_recorded_screen_link(meta)
-        pane = panes.get(tid) if (codex or screen_linked) and panes is not None else None
+        marked = meta.get("terminal_by") == "mark"
+        pane = panes.get(tid) if (codex or marked) and panes is not None else None
         if codex and meta.get("codex_tab") == tid:
             activity = max(activity, str(meta.get("codex_tab_at") or ""))
             if tid not in out.remembered or out.remembered[tid][0] < activity:
@@ -3757,23 +3532,12 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
                 out.pop(tid, None)
                 continue
             marked_tids.add(tid)
-        elif held_by == "turn":
-            if tid in ambiguous_turns:
-                continue
-            if tid in turn_tids:
-                ambiguous_turns.add(tid)
-                if out.get(tid, {}).get("by") == "turn":
-                    out.pop(tid, None)
-                    newest.pop(tid, None)
-                continue
-            turn_tids.add(tid)
         moved_from = str(meta.get("moved_from") or "").strip()
         if moved_from and moved_from != tid:
             moved_at = str(meta.get("moved_at") or activity)
             if moved_from not in out.moved or out.moved[moved_from][0] < moved_at:
                 out.moved[moved_from] = (moved_at, {"agent_id": agent, "to": tid})
-        tier = 3 if held_by == "mark" else 1 if held_by == "turn" else 2
-        rank = (tier, activity)
+        rank = (1 if held_by == "mark" else 0, activity)
         if tid in newest and newest[tid] >= rank:
             continue
         newest[tid] = rank
@@ -4028,7 +3792,11 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
     moved_map = links.moved if isinstance(links, _AgentLinks) else {}
     label_of = {r["id"]: str(r.get("label") or r.get("project") or r["id"]) for r in rs}
     live_ids = set(label_of)
-    owner_tab: dict[str, str] = {}
+    owner_tab: dict[str, str] = {
+        str(info["agent_id"]): tid
+        for tid, info in links.items()
+        if tid in live_ids and info.get("agent_id")
+    }
     from . import tablink
 
     marks = tablink.mark_snapshot(data_root, panes=panes)
@@ -4052,7 +3820,7 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
         tui_agent = tablink.accept_writer_lock(data_root, sid, raw_tui, links=links, marks=marks) if raw_tui else ""
         live_row = st not in ("ended", "asleep")
         chosen = tablink.tab_current_agent(link, tui_agent, live=live_row)
-        if chosen and (tui_agent or live_row or link):
+        if chosen and (tui_agent or live_row):
             owner_tab[chosen] = sid
         prepared.append((r, sid, link, p, st, fg, last, chosen))
     out = []

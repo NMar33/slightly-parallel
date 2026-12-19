@@ -42,11 +42,11 @@ def _status(root: Path, agent: str, state: dict[str, Any], now: float, seconds: 
     if tool == "codex" and not meta.get("prompt_hook"):
         return {"state": "waiting_input", "next_at": None}
     pid = str(pane.get("pid") or "")
-    screen_linked = tablink.linked_by_mark(meta) or tablink.linked_by_turn(meta)
+    marked = tablink.linked_by_mark(meta)
     unproved = (
         not pid.isdecimal()
-        or bool(tablink.occupant_why(root, agent, int(pid), crumbs, tid=sid)
-                if screen_linked else msgdeliver.occupant_why(root, agent, int(pid), crumbs()))
+        or bool(tablink.occupant_why(root, agent, int(pid), tid=sid)
+                if marked else msgdeliver.occupant_why(root, agent, int(pid), crumbs()))
     )
     if unproved:
         kind = "waiting_input" if tool == "codex" else "unavailable"
