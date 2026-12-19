@@ -42,6 +42,7 @@ import shutil
 import signal
 import subprocess
 import threading
+from contextvars import ContextVar
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -69,6 +70,7 @@ CLIENT = {"name": "slightly-parallel", "title": "Slightly Parallel", "version": 
 
 _inflight = threading.Lock()
 _logged_causes: set[str] = set()
+_WRITE_GATE: ContextVar[Any] = ContextVar("codexlimits_write_gate", default=None)
 
 
 # ---------------------------------------------------------------------------
@@ -344,38 +346,74 @@ def enabled(values: dict[str, Any]) -> bool:
 
 
 def poll(data_root: Path, values: dict[str, Any] | None = None, now: float | None = None,
-         reader: Any = read) -> dict[str, Any]:
+         reader: Any = read, *, write_gate: Any = None) -> dict[str, Any]:
     """One attempt, under the in-flight lock (a second caller meanwhile gets
     ``{skipped: "running"}``). Writes the reading, the account file and the
     state; returns the state with ``written`` (a limits line went in)."""
     if not _inflight.acquire(blocking=False):
         return {"skipped": "running"}
     try:
-        values = values if values is not None else app_settings.load(Path(data_root))
+        root = Path(data_root)
         at = now if now is not None else hookshared.now_epoch()
         stamp = hookshared.epoch_local(at)
-        state = _read_state(data_root)
+        loaded_values: dict[str, Any] | None = values
+        state: dict[str, Any] = {}
+        gate = write_gate if write_gate is not None else _WRITE_GATE.get()
+        epoch_fn: Any = getattr(gate, "current_epoch", None)
+        before_epoch: Any = None
+
+        def _load_before(_active_root: Path) -> None:
+            nonlocal loaded_values, state, before_epoch
+            if callable(epoch_fn):
+                before_epoch = epoch_fn()
+            loaded_values = loaded_values if loaded_values is not None else app_settings.load(root)
+            state = _read_state(root)
+
+        if gate is None:
+            _load_before(root)
+        else:
+            status = gate(_load_before, blocking=False, expected_root=root)
+            if status != "ran":
+                return {"skipped": status}
+
+        assert loaded_values is not None
         got = reader(at=stamp) if reader is read else reader()
         state["last_attempt"] = stamp
         written = False
-        if got.get("ok"):
-            written = hookshared.limits_append(data_root, got["limits_line"], now=at)
-            if got.get("usage"):
-                _write_json(Path(data_root) / USAGE_DIR / ACCOUNT_FILE, got["usage"])
-            nxt = at + interval_s(values)
-            state.update({"last_success": stamp, "cause": "", "failures": 0,
-                          "next_attempt": hookshared.epoch_local(nxt), "next_epoch": round(nxt, 3)})
+        stale_epoch = False
+
+        def _persist_after(_active_root: Path) -> None:
+            nonlocal written, stale_epoch
+            if callable(epoch_fn) and before_epoch is not None and epoch_fn() != before_epoch:
+                stale_epoch = True
+                return
+            if got.get("ok"):
+                written = hookshared.limits_append(root, got["limits_line"], now=at)
+                if got.get("usage"):
+                    _write_json(root / USAGE_DIR / ACCOUNT_FILE, got["usage"])
+                nxt = at + interval_s(loaded_values)
+                state.update({"last_success": stamp, "cause": "", "failures": 0,
+                              "next_attempt": hookshared.epoch_local(nxt), "next_epoch": round(nxt, 3)})
+            else:
+                cause = str(got.get("cause") or "unreadable answer")
+                # Another cause is another trouble: its backoff starts over.
+                n = int(state.get("failures") or 0) + 1 if cause == state.get("cause") else 1
+                wait = min(BACKOFF_S[min(n, len(BACKOFF_S)) - 1], interval_s(loaded_values))
+                state.update({"cause": cause, "failures": n, "next_attempt": hookshared.epoch_local(at + wait),
+                              "next_epoch": round(at + wait, 3)})
+                if cause not in _logged_causes:
+                    _logged_causes.add(cause)
+                    log.warning("codex limits not read: %s (next try in %d min)", cause, wait // 60)
+            _write_json(_state_path(root), state)
+
+        if gate is None:
+            _persist_after(root)
         else:
-            cause = str(got.get("cause") or "unreadable answer")
-            # Another cause is another trouble: its backoff starts over.
-            n = int(state.get("failures") or 0) + 1 if cause == state.get("cause") else 1
-            wait = min(BACKOFF_S[min(n, len(BACKOFF_S)) - 1], interval_s(values))
-            state.update({"cause": cause, "failures": n, "next_attempt": hookshared.epoch_local(at + wait),
-                          "next_epoch": round(at + wait, 3)})
-            if cause not in _logged_causes:
-                _logged_causes.add(cause)
-                log.warning("codex limits not read: %s (next try in %d min)", cause, wait // 60)
-        _write_json(_state_path(data_root), state)
+            status = gate(_persist_after, blocking=False, expected_root=root)
+            if status != "ran":
+                return {"skipped": status}
+            if stale_epoch:
+                return {"skipped": "restore"}
         return {**state, "written": written}
     finally:
         _inflight.release()
@@ -464,8 +502,9 @@ class Poller:
     """The served app's scheduled poll: a daemon thread that wakes every
     minute, reads the settings and polls when due."""
 
-    def __init__(self, data_root: Path) -> None:
+    def __init__(self, data_root: Path, *, write_gate: Any = None) -> None:
         self.data_root = Path(data_root)
+        self._write_gate = write_gate
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_wall: float | None = None
@@ -505,7 +544,11 @@ class Poller:
             values = app_settings.load(self.data_root)
             wall = hookshared.now_epoch()
             if self._settled(wall) and wall >= self._not_before and due(self.data_root, values, now=wall):
-                poll(self.data_root, values)
+                token = _WRITE_GATE.set(self._write_gate)
+                try:
+                    poll(self.data_root, values)
+                finally:
+                    _WRITE_GATE.reset(token)
                 return True
         except Exception as exc:  # noqa: BLE001 — the poll must never end the thread
             # Its state may not have been written (a file held open): no new try each minute.

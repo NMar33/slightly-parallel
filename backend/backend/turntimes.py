@@ -40,6 +40,8 @@ from typing import Any, Iterable, Iterator
 log = logging.getLogger("sp.turntimes")
 
 BACKFILL_TURN_LOCK_TIMEOUT_S = 2.0
+BUSY_RETRY_BUDGET_S = 60.0
+BUSY_RETRY_POLL_S = 0.1
 BACKFILL_CHECKPOINT = ".turntimes-backfill.json"
 _BACKFILL_VERSION = "turntimes/1"
 
@@ -485,45 +487,76 @@ def _backfill_chat(
     return len(fresh), output
 
 
-def backfill(data_root: Path, claude_dir: Path | None = None) -> int:
+def backfill(data_root: Path, claude_dir: Path | None = None, *, write_gate: Any = None) -> int:
     """Time Claude turns from their logs; remember checked inputs across starts."""
     from . import chatstore
     from .file_safety import atomic_write_json
 
+    data_root = Path(data_root)
     claude_dir = claude_dir or Path.home() / ".claude" / "projects"
     written = 0
-    for _p, _a, folder in chatstore.iter_chats(data_root, has="chat.md", sort=False):
+    deferred: list[Path] = []
+
+    def _process_folder(folder: Path) -> str:
+        nonlocal written
         meta_path = folder / "meta.json"
         try:
             meta_version = _file_version(meta_path)
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            continue
+            return "ran"
         if not isinstance(meta, dict) or meta.get("tool", "claude-code") != "claude-code":
-            continue
+            return "ran"
         transcript = _transcript_of(meta, claude_dir)
         if transcript is None:
-            continue
+            return "ran"
         checkpoint = folder / BACKFILL_CHECKPOINT
         path = folder / FILE
         try:
             inputs = _backfill_inputs(folder, transcript)
             if inputs[0][1] != meta_version:
-                continue  # the session identity or pending turn may have changed
+                return "ran"  # the session identity or pending turn may have changed
             output = _output_version(path)
             pending = meta.get("pending_turn")
             key = _backfill_key(inputs, pending)
             saved = _backfill_checkpoint(checkpoint)
             if saved.get("inputs") == key and saved.get("output") == (list(output) if output else None):
-                continue
-            count, output = _backfill_chat(folder, transcript, pending, output, inputs=inputs)
-            written += count
-            # Cache only a completed check of exactly these inputs and output.
-            # A concurrent writer after this comparison invalidates the key
-            # on the next start. A failed lock or failed read never writes it.
-            if _backfill_inputs(folder, transcript) == inputs and _output_version(path) == output:
-                atomic_write_json(checkpoint, {"version": _BACKFILL_VERSION, "inputs": key, "output": output,
-                                               "checked_at": datetime.now().astimezone().isoformat()}, fsync=False)
+                return "ran"
+
+            def do_write(_active_root: Path) -> None:
+                nonlocal written
+                count, updated_output = _backfill_chat(folder, transcript, pending, output, inputs=inputs)
+                written += count
+                # Cache only a completed check of exactly these inputs and output.
+                # A concurrent writer after this comparison invalidates the key
+                # on the next start. A failed lock or failed read never writes it.
+                if _backfill_inputs(folder, transcript) == inputs and _output_version(path) == updated_output:
+                    atomic_write_json(checkpoint, {"version": _BACKFILL_VERSION, "inputs": key, "output": updated_output,
+                                                   "checked_at": datetime.now().astimezone().isoformat()}, fsync=False)
+
+            if write_gate is None:
+                do_write(data_root)
+                return "ran"
+            return write_gate(do_write, blocking=False, expected_root=data_root)
         except OSError as exc:
             log.info("turn times for %s: %s", folder, exc)
+            return "ran"
+
+    for _p, _a, folder in chatstore.iter_chats(data_root, has="chat.md", sort=False):
+        status = _process_folder(folder)
+        if status == "stopped":
+            return written
+        if status == "busy":
+            deferred.append(folder)
+    deadline = time.monotonic() + BUSY_RETRY_BUDGET_S
+    while deferred and time.monotonic() < deadline:
+        time.sleep(BUSY_RETRY_POLL_S)
+        still_busy: list[Path] = []
+        for folder in deferred:
+            status = _process_folder(folder)
+            if status == "stopped":
+                return written
+            if status == "busy":
+                still_busy.append(folder)
+        deferred = still_busy
     return written

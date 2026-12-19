@@ -233,7 +233,7 @@ export default function BackupsPage() {
         t('Restored {n} files. The state you replaced is saved as {name}.', { n: d.restored.files, name: d.safety.name }),
       )
     },
-    onError: (e: Error) => toast.error(e.message),
+    onError: (e: Error) => toast.error(t(e.message)),
   })
 
   const busy = run.isPending || restore.isPending

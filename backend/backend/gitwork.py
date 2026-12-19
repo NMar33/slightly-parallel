@@ -39,6 +39,7 @@ from typing import Any, NamedTuple
 from . import chatstore
 from .csvio import as_int
 from .file_safety import atomic_write, given_path
+from .gitmirror import MirrorError, parse_head_bytes, read_ref_bytes, resolve_git_entry
 from .hookshared import git_read as git
 from .hookshared import GIT_CANCEL_POLL_INTERVAL_S, git_worktree, numstat_path
 from .setup_work import is_setup_artifact
@@ -1567,51 +1568,66 @@ def find_git_root_fast(path: Path) -> Path | None:
     return None
 
 
+# Git's SYMREF_MAXDEPTH is 5 including HEAD: 4 loop steps after parsing HEAD
+# accept HEAD -> s3 -> s2 -> s1 -> branch and reject HEAD -> s4 -> ... like git.
+_MAX_SYMREF_DEPTH = 4
+
+
 def _fast_head(repo: Path) -> str:
     """Resolve HEAD to a commit SHA purely from .git files (including worktrees and packed-refs)."""
-    dot = repo / ".git"
     try:
-        if dot.is_dir():
-            git_dir = dot
-            common_dir = dot
-        elif dot.is_file():
-            first_line = dot.read_text(encoding="utf-8").splitlines()
-            if not first_line or not first_line[0].startswith("gitdir:"):
+        found = resolve_git_entry(repo)
+        if found is None:
+            return ""
+        git_dir, common_dir = found
+        head_raw = read_ref_bytes(git_dir / "HEAD")
+        if head_raw is None:
+            return ""
+        parsed = parse_head_bytes(head_raw)
+        if parsed is None:
+            return ""
+        kind, cur_ref = parsed
+        if kind == "oid":
+            return cur_ref
+        bases = (git_dir,) if git_dir == common_dir else (git_dir, common_dir)
+        seen: set[str] = set()
+        for _ in range(_MAX_SYMREF_DEPTH):
+            if cur_ref in seen:
                 return ""
-            raw_gitdir = first_line[0][7:].strip()
-            git_dir = (repo / raw_gitdir).resolve()
-            commondir_file = git_dir / "commondir"
-            if commondir_file.is_file():
-                rel_common = commondir_file.read_text(encoding="utf-8").strip()
-                common_dir = (git_dir / rel_common).resolve() if rel_common else git_dir
-            else:
-                common_dir = git_dir
-        else:
+            seen.add(cur_ref)
+            loose_found = False
+            for base in bases:
+                target = base / cur_ref
+                if target.is_file() or target.is_symlink():
+                    # An existing loose ref shadows packed-refs for the same name: never fall back to packed-refs.
+                    loose_found = True
+                    if not target.is_file():
+                        return ""
+                    ref_raw = read_ref_bytes(target)
+                    if ref_raw is None:
+                        return ""
+                    step = parse_head_bytes(ref_raw)
+                    if step is None:
+                        return ""
+                    step_kind, step_val = step
+                    if step_kind == "oid":
+                        return step_val
+                    cur_ref = step_val
+                    break
+            if loose_found:
+                continue
+            packed = common_dir / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not line or line[0] in ("#", "^"):
+                        continue
+                    parts = line.strip().split(" ", 1)
+                    if len(parts) == 2 and parts[1] == cur_ref:
+                        oid = parts[0].lower()
+                        if _FULL_SHA_RE.fullmatch(oid):
+                            return oid
             return ""
-
-        ref = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
-        if _FULL_SHA_RE.fullmatch(ref):
-            return ref
-        if not ref.startswith("ref: "):
-            return ""
-        ref_rel = ref[5:].strip()
-        if not ref_rel:
-            return ""
-        for base in (git_dir, common_dir):
-            target = base / ref_rel
-            if target.is_file():
-                sha = target.read_text(encoding="utf-8").strip()
-                if _FULL_SHA_RE.fullmatch(sha):
-                    return sha
-        packed = common_dir / "packed-refs"
-        if packed.is_file():
-            for line in packed.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line or line[0] in ("#", "^"):
-                    continue
-                parts = line.strip().split(" ", 1)
-                if len(parts) == 2 and parts[1] == ref_rel and _FULL_SHA_RE.fullmatch(parts[0]):
-                    return parts[0]
-    except (OSError, UnicodeDecodeError):
+    except (MirrorError, OSError, UnicodeDecodeError, ValueError):
         return ""
     return ""
 

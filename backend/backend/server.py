@@ -269,10 +269,16 @@ def hold_data_root(root: Path) -> Any | None:
     return None
 
 
+from contextvars import ContextVar
+
+_BACKFILL_WRITE_GATE: ContextVar[Any] = ContextVar("sp_backfill_write_gate", default=None)
+_WATCH_WRITE_GATE: ContextVar[Any] = ContextVar("sp_watch_write_gate", default=None)
+
+
 def _backfill_turn_times(root: Path) -> None:
     try:
         from .turntimes import backfill
-        n = backfill(root)
+        n = backfill(root, write_gate=_BACKFILL_WRITE_GATE.get())
         if n:
             log.info("turn times: %d answers timed from the transcripts", n)
     except Exception:  # noqa: BLE001 — a missing time is shown as an estimate
@@ -281,10 +287,10 @@ def _backfill_turn_times(root: Path) -> None:
 
 def _backfill_usage(root: Path) -> None:
     from .usagebackfill import run_once
-    run_once(root)
+    run_once(root, write_gate=_BACKFILL_WRITE_GATE.get())
 
 
-def _backfill_from_logs(root: Path) -> None:
+def _backfill_from_logs(root: Path, *, write_gate: Any = None) -> None:
     """The start's backfills from the tools' own logs, one after the other
     in one thread: the helper chats recorded before the hooks marked them
     (helperbackfill.py) first, so their commands stop acting soonest; the
@@ -292,23 +298,42 @@ def _backfill_from_logs(root: Path) -> None:
     kept them (usagebackfill.py)."""
     from .helperbackfill import run_once as mark_helpers
     t0 = time.perf_counter()
-    mark_helpers(root)
-    _backfill_turn_times(root)
-    _backfill_usage(root)
+    token = _BACKFILL_WRITE_GATE.set(write_gate)
+    try:
+        mark_helpers(root, write_gate=write_gate)
+        _backfill_turn_times(root)
+        _backfill_usage(root)
+    finally:
+        _BACKFILL_WRITE_GATE.reset(token)
     log.info("start backfills finished", extra={"ms": int((time.perf_counter() - t0) * 1000)})
 
 
-def _watch_commands(store: ViewStore) -> Callable[..., None] | None:
-    easy_sync = after_watch(store)
+def _watch_commands(
+    store: ViewStore,
+    *,
+    write_gate: Callable[..., str] | None = None,
+) -> Callable[..., str | None] | None:
+    gate = write_gate if write_gate is not None else _WATCH_WRITE_GATE.get()
+    easy_sync = after_watch(store, write_gate=gate)
     if easy_sync is None:
         return None
 
-    def sync(*, build: bool = True) -> None:
-        easy_sync(build=build)
+    def sync(*, build: bool = True) -> str | None:
+        retry = easy_sync(build=build) == "retry"
         try:
-            sudolib.reconcile(store)
+            if gate is None:
+                sudolib.reconcile(store)
+            else:
+                status = gate(
+                    lambda _root: sudolib.reconcile(store),
+                    blocking=False,
+                    expected_root=store.data_root,
+                )
+                if status == "busy":
+                    retry = True
         except Exception:  # noqa: BLE001 — retry on the next watcher event
             log.warning("Could not apply captured #sudo approval", exc_info=True)
+        return "retry" if retry else None
 
     return sync
 
@@ -374,7 +399,8 @@ def _stop_disk_catalogue(store: ViewStore, *, catch_up: bool = False) -> None:
 
 
 def _start_watchers(
-    root: Path, store: ViewStore, on_change: Callable[..., None] | None = None,
+    root: Path, store: ViewStore, on_change: Callable[..., Any] | None = None,
+    *, write_gate: Callable[..., str] | None = None,
 ) -> list[Watcher]:
     """Watch a data root: one recursive watcher on the root itself.
 
@@ -383,9 +409,10 @@ def _start_watchers(
     projects/ and snapshots/ watched twice over — every hook write started
     two or three rebuilds — and the debounce coalesces the rest.
     """
+    gate = write_gate if write_gate is not None else _WATCH_WRITE_GATE.get()
     (root / "snapshots").mkdir(parents=True, exist_ok=True)
     watchers = [Watcher(root, on_change=on_change or (lambda: store.rebuild(partial_ok=True)), recursive=True,
-                        on_event=getattr(store, "note_watch_event", None))]
+                        on_event=getattr(store, "note_watch_event", None), write_gate=gate)]
     for w in watchers:
         w.start()
     if on_change is not None:
@@ -395,10 +422,25 @@ def _start_watchers(
         # build would wait for the warm build (~10 s on his data) and hold
         # the start. Otherwise it builds first, as always.
         if store.loaded_version is not None:
-            on_change(build=False)
+            result = on_change(build=False)
         else:
-            on_change()
+            result = on_change()
+        if result == "retry":
+            watchers[0]._handler._schedule()
     return watchers
+
+
+def _start_app_watchers(
+    root: Path, store: ViewStore, write_gate: Callable[..., str] | None,
+) -> list[Watcher]:
+    """Start watchers with ``write_gate`` propagated via ContextVar so callers
+    and test monkeypatches keep the original positional signatures of
+    ``_start_watchers`` and ``_watch_commands``."""
+    token = _WATCH_WRITE_GATE.set(write_gate)
+    try:
+        return _start_watchers(root, store, _watch_commands(store))
+    finally:
+        _WATCH_WRITE_GATE.reset(token)
 
 
 # How often the scheduler wakes to ask whether a backup is due. The interval
@@ -487,13 +529,19 @@ async def _full_walk_loop(app: FastAPI) -> None:
         try:
             if store.full_walk_due():
                 from .project_admin import resume_published_deletes
-                await asyncio.to_thread(resume_published_deletes, store)
+                await asyncio.to_thread(
+                    _run_background_write, app, lambda _r: resume_published_deletes(app.state.store), blocking=False,
+                )
                 if store.storage_sync is not None:
                     await asyncio.to_thread(store.storage_sync.refresh)
                 from .routers.evidence import resume_evidence_writes
                 from .routers.story_release import resume_story_writes
-                await asyncio.to_thread(resume_evidence_writes, store)
-                await asyncio.to_thread(resume_story_writes, store)
+                await asyncio.to_thread(
+                    _run_background_write, app, lambda _r: resume_evidence_writes(app.state.store), blocking=False,
+                )
+                await asyncio.to_thread(
+                    _run_background_write, app, lambda _r: resume_story_writes(app.state.store), blocking=False,
+                )
                 await asyncio.to_thread(store.rebuild)
         except Exception:
             log.exception("full walk of the data root failed")
@@ -503,10 +551,44 @@ async def _full_walk_loop(app: FastAPI) -> None:
 MESSAGE_TICK_SECONDS = 3.0
 
 
-def _run_storage_job(app, job):
-    with app.state.data_root_swap_lock:
-        if not app.state.message_storage_stopped:
-            job(app.state.store.data_root)
+def _run_background_write(
+    app: FastAPI,
+    job: Callable[[Path], Any],
+    *,
+    blocking: bool = True,
+    expected_root: Path | None = None,
+    expected_epoch: int | None = None,
+) -> str:
+    """Run one background write turn under ``app.state.data_root_swap_lock``.
+
+    Returns ``"ran"``, ``"busy"`` (when ``blocking=False`` and the lock is
+    currently held by another turn, swap, or restore), or ``"stopped"``
+    (server shutting down, active data root switched away from ``expected_root``,
+    or ``restore_epoch`` advanced past ``expected_epoch``).
+    """
+    lock = app.state.data_root_swap_lock
+    if not lock.acquire(blocking=blocking):
+        return "busy"
+    try:
+        if getattr(app.state, "message_storage_stopped", False):
+            return "stopped"
+        if expected_epoch is not None and getattr(app.state, "restore_epoch", 0) != expected_epoch:
+            return "stopped"
+        root = app.state.store.data_root
+        if expected_root is not None:
+            try:
+                if Path(expected_root).resolve() != Path(root).resolve():
+                    return "stopped"
+            except OSError:
+                return "stopped"
+        job(root)
+        return "ran"
+    finally:
+        lock.release()
+
+
+def _run_storage_job(app: FastAPI, job: Callable[[Path], Any], *, blocking: bool = True) -> str:
+    return _run_background_write(app, job, blocking=blocking)
 
 
 def _final_message_export(app):
@@ -551,7 +633,7 @@ async def _archive_loop(app: FastAPI) -> None:
         jobs = [msgarchive.export_completed, msgarchive.prune_database]
         if msgarchive.AUTOMATIC:
             jobs.append(msgarchive.move)
-        jobs.extend([typing_retention.maintain, trash_retention.maintain, writekeys.maintain, usage_retention.maintain])
+        jobs.extend([typing_retention.maintain, trash_retention.maintain, writekeys.maintain])
         for job in jobs:
             try:
                 await asyncio.to_thread(_run_storage_job, app, job)
@@ -559,6 +641,15 @@ async def _archive_loop(app: FastAPI) -> None:
                 raise
             except Exception:  # noqa: BLE001 — each job is independently retryable
                 log.exception("storage job %s.%s failed", job.__module__, job.__name__)
+        try:
+            root = app.state.store.data_root
+            await asyncio.to_thread(
+                usage_retention.maintain, root, write_gate=app.state.run_background_write,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — each job is independently retryable
+            log.exception("storage job backend.usage_retention.maintain failed")
         await asyncio.sleep(ARCHIVE_EVERY_SECONDS)
 
 
@@ -572,7 +663,7 @@ async def _ping_loop(app: FastAPI) -> None:
     while True:
         await asyncio.sleep(PING_TICK_SECONDS)
         try:
-            await asyncio.to_thread(msgdeliver.ping_due, app.state.store.data_root)
+            await asyncio.to_thread(_run_storage_job, app, msgdeliver.ping_due)
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — one failed round must not end the loop
@@ -588,8 +679,7 @@ async def _resurface_loop(app: FastAPI, stop: asyncio.Event) -> None:
 
     @ultralog.measured("loop", "resurface")
     def run_current_store() -> None:
-        with app.state.data_root_swap_lock:
-            resurface_sweep(app.state.store)
+        _run_background_write(app, lambda _root: resurface_sweep(app.state.store))
 
     while not stop.is_set():
         try:
@@ -607,13 +697,27 @@ USAGE_UNITS_INTERVAL_SECONDS = 5 * 60
 
 async def _usage_units_loop(app: FastAPI, stop: asyncio.Event) -> None:
     """Refresh the hook's calibration at startup and on the Usage poll cadence."""
-    from .usageanalysis import refresh_units
+    from . import usagewarn
+    from .usageanalysis import compute_units
 
     def run_current_store() -> None:
-        with app.state.data_root_swap_lock:
-            store = app.state.store
-            if store.data_root.resolve() != FIXTURES.resolve():
-                refresh_units(store)
+        if app.state.data_root_swap_lock.locked():
+            return
+        store = app.state.store
+        root = store.data_root
+        if root.resolve() == FIXTURES.resolve():
+            return
+        before_epoch = getattr(app.state, "restore_epoch", 0)
+        # Compute read-only outside data_root_swap_lock so a restore never waits
+        # seconds on chat-slot scanning; hold the lock only for the atomic write.
+        computed = compute_units(store)
+
+        def write_if_current(active_root: Path) -> None:
+            if getattr(app.state, "restore_epoch", 0) != before_epoch:
+                return
+            usagewarn.write_units(active_root, computed)
+
+        _run_background_write(app, write_if_current, expected_root=root)
 
     while not stop.is_set():
         try:
@@ -624,6 +728,15 @@ async def _usage_units_loop(app: FastAPI, stop: asyncio.Event) -> None:
             await asyncio.wait_for(stop.wait(), timeout=USAGE_UNITS_INTERVAL_SECONDS)
         except TimeoutError:
             continue
+
+
+def _clean_backup_leftovers(root: Path) -> None:
+    if not backup_engine.BUSY.acquire(blocking=False):
+        return
+    try:
+        backup_engine.clean_leftovers(backup_engine.backup_root_for(root), data_root=root)
+    finally:
+        backup_engine.BUSY.release()
 
 
 async def _backup_loop(app: FastAPI) -> None:
@@ -638,8 +751,7 @@ async def _backup_loop(app: FastAPI) -> None:
     # removed once at the start, and again at every prune.
     try:
         root = app.state.store.data_root
-        await asyncio.to_thread(
-            backup_engine.clean_leftovers, backup_engine.backup_root_for(root), data_root=root)
+        await asyncio.to_thread(_clean_backup_leftovers, root)
     except Exception:
         log.exception("could not clean the backup folder's leftovers")
 
@@ -1716,8 +1828,10 @@ async def _running_app(
             app.state.root_lock.close()
         raise
     if watch:
-        app.state.watchers = _start_watchers(
-            app.state.settings.data_root, app.state.store, _watch_commands(app.state.store)
+        app.state.watchers = _start_app_watchers(
+            app.state.settings.data_root,
+            app.state.store,
+            app.state.run_background_write,
         )
         _start_disk_catalogue(app.state.store)
         app.state.backup_task = asyncio.create_task(_backup_loop(app))
@@ -1755,7 +1869,12 @@ async def _running_app(
             # Old Claude Code chats get their answers' ends from the
             # transcripts, once, off the request path (turntimes.py);
             # then old chats their tokens, once each (usagebackfill.py).
-            threading.Thread(target=_backfill_from_logs, args=(app.state.settings.data_root,), daemon=True).start()
+            threading.Thread(
+                target=_backfill_from_logs,
+                args=(app.state.settings.data_root,),
+                kwargs={"write_gate": app.state.run_background_write},
+                daemon=True,
+            ).start()
             # A folder connected before the status line existed gets it
             # now, beside its hooks: Claude Code's plan limits need it.
             from .routers.setup import ensure_statuslines
@@ -1783,7 +1902,10 @@ async def _running_app(
                 except (OSError, RuntimeError) as exc:
                     log.warning("tool wait collection unavailable: %s", exc)
             from .codexlimits import Poller
-            app.state.codex_poller = Poller(app.state.settings.data_root)
+            app.state.codex_poller = Poller(
+                app.state.settings.data_root,
+                write_gate=app.state.run_background_write,
+            )
             app.state.codex_poller.start()
     app.state.tab_rhythm.start()
     if watch:
@@ -1921,7 +2043,22 @@ def _configure_root_switch(
     from .tasklib import migrate_legacy_board_lanes
 
     app.state.data_root_swap_lock = threading.Lock()
+    app.state.restore_epoch = 0
     app.state.retention_active = False
+
+    def run_background_write(
+        job: Callable[[Path], Any],
+        *,
+        blocking: bool = True,
+        expected_root: Path | None = None,
+        expected_epoch: int | None = None,
+    ) -> str:
+        return _run_background_write(
+            app, job, blocking=blocking, expected_root=expected_root, expected_epoch=expected_epoch,
+        )
+
+    run_background_write.current_epoch = lambda: getattr(app.state, "restore_epoch", 0)  # type: ignore[attr-defined]
+    app.state.run_background_write = run_background_write
 
     def refresh_log_retention() -> None:
         """Re-read the active data root's retention source (no path argument)."""
@@ -1992,6 +2129,7 @@ def _configure_root_switch(
         if getattr(app.state, "message_wal", None) is not None:
             app.state.message_wal.point_at(None if new_root.resolve() == FIXTURES.resolve() else new_root)
         app.state.store = new_store
+        app.state.restore_epoch = getattr(app.state, "restore_epoch", 0) + 1
         app.state.settings = dataclasses.replace(
             app.state.settings, data_root=new_root
         )
@@ -1999,7 +2137,11 @@ def _configure_root_switch(
         if app.state.retention_active:
             logbook.configure_retention(app_settings.server_log_limit_source(new_root))
         app.state.watchers = (
-            _start_watchers(new_root, new_store, _watch_commands(new_store)) if watch else []
+            _start_app_watchers(
+                new_root,
+                new_store,
+                app.state.run_background_write,
+            ) if watch else []
         )
         if watch:
             _start_disk_catalogue(new_store)
@@ -2033,7 +2175,10 @@ def _configure_root_switch(
             was_running = getattr(old_timer, "_thread", None) is not None
             old_timer.stop()
             from . import timeauto
-            new_timer = timeauto.AutoTimer(app.state.store)
+            new_timer = timeauto.AutoTimer(
+                app.state.store,
+                write_gate=app.state.run_background_write,
+            )
             app.state.timer = new_timer
             if was_running:
                 new_timer.start()

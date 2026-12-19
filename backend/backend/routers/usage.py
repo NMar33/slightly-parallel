@@ -132,7 +132,9 @@ def usage_limits(request: Request, store: ViewStore = Depends(get_store)) -> Res
 
 
 @router.post("/api/usage/limits/refresh")
-def usage_limits_refresh(body: dict = Body(default={}), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
+def usage_limits_refresh(
+    request: Request, body: dict = Body(default={}), store: ViewStore = Depends(get_store),
+) -> dict[str, Any]:
     """The operator's page asks for Codex's limits now. A reading younger
     than 15 minutes is kept (``{refreshed: false, why: "fresh"}``); Codex
     not on this machine answers ``why: "absent"``; else the poll runs in
@@ -144,7 +146,14 @@ def usage_limits_refresh(body: dict = Body(default={}), store: ViewStore = Depen
         return {"refreshed": False, "why": "absent"}
     if not codexlimits.refresh_wanted(store.data_root):
         return {"refreshed": False, "why": "fresh"}
-    threading.Thread(target=codexlimits.poll, args=(store.data_root,), name="codex-limits-refresh", daemon=True).start()
+    write_gate = getattr(request.app.state, "run_background_write", None)
+    threading.Thread(
+        target=codexlimits.poll,
+        args=(store.data_root,),
+        kwargs={"write_gate": write_gate},
+        name="codex-limits-refresh",
+        daemon=True,
+    ).start()
     return {"refreshed": True}
 
 
