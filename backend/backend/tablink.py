@@ -92,13 +92,19 @@ _unread: deque[dict[str, Any]] = deque(maxlen=50)
 _WRITE_GATE: ContextVar[Any] = ContextVar("tablink_write_gate", default=None)
 
 
+def _positive_epoch(value: Any) -> float | None:
+    """A finite numeric Unix timestamp > 0 (built on hookshared._finite_or_none); None otherwise."""
+    num = hookshared._finite_or_none(value)
+    return num if num is not None and num > 0 else None
+
+
 def waiting_mark(meta: Any, now: float) -> tuple[str, str] | None:
     """(tool, print) of the mark a chat's meta waits on, or None: none, too old, or a helper's."""
     if not isinstance(meta, dict) or meta.get("helper"):
         return None
     tool, mark = str(meta.get("tool") or ""), meta.get("tab_mark")
-    at = meta.get("tab_mark_at")
-    if isinstance(at, bool) or not isinstance(at, (int, float)):
+    at = _positive_epoch(meta.get("tab_mark_at"))
+    if at is None:
         return None
     age = now - at
     if tool not in hookshared.TAB_MARK_TOOLS or not isinstance(mark, str) or len(mark) != 64:
@@ -165,7 +171,8 @@ def program_runs(meta: dict[str, Any]) -> bool:
     """Does the program that drew the chat's mark still run (the very process, not a later one with its number)?"""
     try:
         pid, started = meta["tab_program"]
-        return hookshared.process_runs(int(pid), float(started))
+        started_at = _positive_epoch(started)
+        return started_at is not None and hookshared.process_runs(int(pid), started_at)
     except (KeyError, TypeError, ValueError, OverflowError):
         return False
 
@@ -324,15 +331,16 @@ def _change_owner(data_root: Path, meta_path: Path, mark: str, tab: str, runs: t
             before = {path: read for path in named if _names(read := _read(path), tab)}
             for other in before.values():
                 # A chat proved in this tab, for this run of the program, by a later prompt keeps it:
-                # the look for an older mark may come second, the older prompt never wins.
-                at = other.get("terminal_mark_at")
-                later = isinstance(at, (int, float)) and not isinstance(at, bool) and at >= made
-                if later and other.get("terminal_by") == "mark" and other.get("tab_program") == list(runs):
-                    meta["tab_mark"] = ""
-                    atomic_write_json(meta_path, meta)
-                    log.info("tab link by mark: tab %s names a chat with a later prompt, the mark of %s is not accepted",
-                             tab, meta_path.parent.name)
-                    return ""
+                # the look for an older mark may come second, the older prompt never wins;
+                # an unknown/corrupt timestamp on the current live mark owner also keeps it.
+                if other.get("terminal_by") == "mark" and other.get("tab_program") == list(runs):
+                    other_at = _positive_epoch(other.get("terminal_mark_at"))
+                    if other_at is None or other_at >= made:
+                        meta["tab_mark"] = ""
+                        atomic_write_json(meta_path, meta)
+                        log.info("tab link by mark: tab %s names a chat with a later prompt, the mark of %s is not accepted",
+                                 tab, meta_path.parent.name)
+                        return ""
             at = hookshared.now_dt().isoformat(timespec="microseconds")
             for path, other in before.items():
                 for key in ("terminal", "codex_tab"):
@@ -548,9 +556,9 @@ def _deal_with(
                 _met.remove(mark)
         raise
     # Too old before it was ever looked for: the server was down or late when the hook made it.
-    at = meta.get("tab_mark_at")
-    age = time.time() - at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
-    if age is not None and age <= NOT_LOOKED_FOR_S:
+    at = _positive_epoch(meta.get("tab_mark_at"))
+    age = time.time() - at if at is not None else None
+    if age is not None and 0 <= age <= NOT_LOOKED_FOR_S:
         _not_looked_for(data_root, meta_path, f"the server first saw it {age:.0f} s after it was made")
 
 
@@ -625,11 +633,14 @@ def _read_breadcrumb(path: str) -> dict[str, Any] | None:
         text = handle.read()
     try:
         c = json.loads(text)
+        if not isinstance(c, dict):
+            return None
         pids = [int(x) for x in c.get("pids") or []]
-        at = float(c.get("at") or 0)
+        raw_at = c.get("at")
+        at = _positive_epoch(float(raw_at) if isinstance(raw_at, str) else raw_at)
     except (ValueError, TypeError, AttributeError):
         return None
-    return {**c, "pids": pids, "at": at} if isinstance(c, dict) and pids and at else None
+    return {**c, "pids": pids, "at": at} if pids and at is not None else None
 
 
 def process_breadcrumbs(
@@ -817,11 +828,11 @@ def occupant_from_breadcrumbs(
         if isinstance(other_tool_pid, int) and other_tool_pid > 0:
             if other_tool_pid != program:
                 continue
-            other_started = c.get("tool_started")
+            other_started = _positive_epoch(c.get("tool_started"))
             started_ok = (
-                not isinstance(other_started, (int, float))
+                other_started is None
                 or program_started is None
-                or abs(float(other_started) - program_started) <= _SAME_PROCESS_S
+                or abs(other_started - program_started) <= _SAME_PROCESS_S
             )
             if started_ok and program in c["pids"]:
                 if other_id and helper_check is not None and helper_check(other_id):

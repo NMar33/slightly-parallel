@@ -1286,7 +1286,7 @@ _RULE = "─"
 _CLAUDE_PROMPT = "❯"
 _ANTIGRAVITY_PROMPT = ">"
 _OPENCODE_BAR = "┃"
-_OPENCODE_BOTTOM_RE = re.compile(r"^╹▀{10,}$")
+_OPENCODE_MIN_TOP_BLOCKS = 10
 _OPENCODE_PLACEHOLDER_RE = re.compile(r'^Ask anything(?:\.{3}|…)(?:\s+(?:".*"|“.*”))?$')
 _OPENCODE_INPUT_OFFSET = 3  # ┃ plus two inner padding spaces
 _INPUT_START_COLUMN = 2  # one cell for the glyph and one for its separator
@@ -1328,6 +1328,13 @@ _CODEX_SHORTCUTS = re.compile(
     r" {2}(?:\x1b\[1m←\x1b\[0m for agents · )?\x1b\[1m\?\x1b\[0m for shortcuts"
     r"(?: +⚠ [0-9]+ warnings? · \x1b\[1mf2\x1b\[0m to view)? *"
 )
+_CODEX_SHORTCUTS_PREFIX = re.compile(
+    r" {2}(?:\x1b\[1m←\x1b\[0m for agents · )?\x1b\[1m\?\x1b\[0m for shortcuts(?:\x1b\[0m)?(?: {2,}\S.*)? *"
+)
+_CODEX_WARNINGS_ONLY = re.compile(
+    r" {2,}⚠ [0-9]+ warnings? · \x1b\[1mf2\x1b\[0m to view(?:\x1b\[0m)? *"
+)
+_CODEX_RIGHT_TAIL_ROW = re.compile(r" {4,}\S.*")
 _CODEX_RULE_MIN = 20     # a rule of Codex's composer spans the pane; a shorter run of ─ is somebody's text
 _SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
 _OTHER_ESC_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|.)")
@@ -1824,23 +1831,43 @@ def _opencode_bar_col(row: list[tuple[str, bool, str]], glyph: str) -> int | Non
     return k if k < len(row) and row[k][0] == glyph else None
 
 
-def _opencode_composer_bounds(rows: list[list[tuple[str, bool, str]]]) -> tuple[int, int, int] | None:
-    """Return ``(top, bottom, bar_col)`` indices of OpenCode's ``┃ … / ╹▀▀▀`` input box."""
-    bottom = next(
-        (i for i in range(len(rows) - 1, -1, -1) if _OPENCODE_BOTTOM_RE.fullmatch(_styled_text(rows[i]).strip())),
-        None,
-    )
+def _opencode_bottom_span(row: list[tuple[str, bool, str]]) -> tuple[int, int] | None:
+    """Return ``(bar_col, box_end)`` for an OpenCode ``╹▀▀▀…`` bottom border row,
+    allowing right-sidebar text separated by spaces to the right of ``box_end``."""
+    bar_col = _opencode_bar_col(row, "╹")
+    if bar_col is None:
+        return None
+    box_end = bar_col + 1
+    while box_end < len(row) and row[box_end][0] == "▀":
+        box_end += 1
+    if box_end - (bar_col + 1) < _OPENCODE_MIN_TOP_BLOCKS:
+        return None
+    if box_end < len(row) and not _blank(row[box_end][0]):
+        return None
+    return bar_col, box_end
+
+
+def _opencode_composer_bounds(rows: list[list[tuple[str, bool, str]]]) -> tuple[int, int, int, int] | None:
+    """Return ``(top, bottom, bar_col, box_end)`` of OpenCode's ``┃ … / ╹▀▀▀`` input box."""
+    bottom: int | None = None
+    bar_col = 0
+    box_end = 0
+    for idx in range(len(rows) - 1, -1, -1):
+        span = _opencode_bottom_span(rows[idx])
+        if span is not None:
+            bottom = idx
+            bar_col, box_end = span
+            break
     if bottom is None or bottom < 2:
         return None
-    bar_col = _opencode_bar_col(rows[bottom], "╹")
-    if bar_col is None or _opencode_bar_col(rows[bottom - 1], _OPENCODE_BAR) != bar_col:
+    if _opencode_bar_col(rows[bottom - 1], _OPENCODE_BAR) != bar_col:
         return None
     top = bottom - 1
     while top > 0 and _opencode_bar_col(rows[top - 1], _OPENCODE_BAR) == bar_col:
         top -= 1
     if bottom - top < 2:
         return None
-    return top, bottom, bar_col
+    return top, bottom, bar_col, box_end
 
 
 def _opencode_placeholder_state(
@@ -1871,25 +1898,28 @@ def _opencode_input_state(rows: list[list[tuple[str, bool, str]]], *, cursor_row
     bounds = _opencode_composer_bounds(rows)
     if bounds is None:
         return None
-    top, bottom, bar_col = bounds
+    top, bottom, bar_col, box_end = bounds
     input_end = bottom - 1  # rows[bottom - 1] is the mode/model footer inside the box
     if cursor_row is not None and not (top <= cursor_row < input_end):
         return None
     start_col = bar_col + _OPENCODE_INPUT_OFFSET
-    if cursor_column is not None and cursor_column < start_col:
+    if cursor_column is not None and (cursor_column < start_col or cursor_column >= box_end):
         return None
     if cursor_column is not None and cursor_column > start_col:
         return False
     texts: list[tuple[int, str]] = []
     for r in range(top, input_end):
-        text = _styled_text(rows[r][bar_col + 1:]).strip()
+        text = _styled_text(rows[r][bar_col + 1:box_end]).strip()
         if text:
             texts.append((r, text))
     if not texts:
         return True
     if (len(texts) == 1 and _OPENCODE_PLACEHOLDER_RE.fullmatch(texts[0][1])
             and (cursor_row is None or texts[0][0] == cursor_row)):
-        return _opencode_placeholder_state(rows[texts[0][0]][bar_col + 1:], rows[input_end][bar_col + 1:])
+        return _opencode_placeholder_state(
+            rows[texts[0][0]][bar_col + 1:box_end],
+            rows[input_end][bar_col + 1:box_end],
+        )
     return False
 
 
@@ -1982,11 +2012,10 @@ def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
         # footer. tmux can keep plain padding after the dim hint when a
         # draft was erased. Multiline input omits the empty placeholder.
         if end > at + 2 and not _text(rows[at + 1]).strip():
-            shortcuts = _CODEX_COLOR.sub("", raw_rows[end - 1])
-            status = [_text(row) for row in rows[at + 2:end - 1]]
-            if (_CODEX_SHORTCUTS.fullmatch(shortcuts)
-                    and (not status or " · " in status[0]
-                         and all(row.startswith("  ") and row.strip() for row in status))):
+            styled_full = _styled_rows("\n".join(raw_rows[:end]))
+            plain_rows = ["".join(c[0] for c in sr) for sr in styled_full]
+            footer = _codex_footer_bounds(styled_full, plain_rows, raw_rows, end, floor=at + 2)
+            if footer is not None and footer[0] == at + 2 and footer[2] == "shortcuts":
                 return True
     if _typed(rest):
         return False
@@ -2011,6 +2040,83 @@ def _codex_rule_like(rows: list[list[tuple[str, bool]]], i: int) -> bool:
 
 
 _CODEX_STATUS_ROW = re.compile(r" {2}\S.*")
+
+
+def _codex_footer_bounds(
+    styled: list[list[_StyledFullCell]],
+    plain: list[str],
+    raw_rows: list[str],
+    end: int,
+    *,
+    floor: int = 0,
+    allow_dim_status: bool = False,
+    require_styled_status: bool = False,
+) -> tuple[int, int, str, bool] | None:
+    """Parse Codex's bottom status and hint rows in ``[floor, end)``.
+
+    Returns ``(status_start, status_end, footer_kind, status_styled)`` where
+    ``footer_kind`` is ``'shortcuts'``, ``'warnings'``, ``'shortcuts_tail'``,
+    ``'right_tail'``, or ``'status_only'``. Strict consumers (``empty`` and
+    ``turn``) require ``'shortcuts'`` or ``'warnings'`` (or ``'status_only'``
+    under twin rules), while draft extraction also accepts ``'shortcuts_tail'``,
+    ``'right_tail'``, and SGR-styled ``'status_only'`` before C-a/C-e proof.
+    """
+    if end <= floor or end > len(styled) or end > len(plain) or end > len(raw_rows):
+        return None
+    if any(c[4] for c in styled[end - 1]):
+        return None
+    cleaned_last = _CODEX_COLOR.sub("", raw_rows[end - 1])
+    if _CODEX_SHORTCUTS.fullmatch(cleaned_last) is not None:
+        footer_kind = "shortcuts"
+    elif _CODEX_WARNINGS_ONLY.fullmatch(cleaned_last) is not None:
+        footer_kind = "warnings"
+    elif _CODEX_SHORTCUTS_PREFIX.fullmatch(cleaned_last) is not None:
+        footer_kind = "shortcuts_tail"
+    elif _CODEX_RIGHT_TAIL_ROW.fullmatch(plain[end - 1]) is not None:
+        footer_kind = "right_tail"
+    else:
+        footer_kind = "status_only"
+
+    status_end = end if footer_kind == "status_only" else end - 1
+
+    def is_status(idx: int) -> bool:
+        row_cells = styled[idx]
+        if any(c[4] for c in row_cells):
+            return False
+        non_blank = [c for c in row_cells if not _blank(c[0])]
+        if require_styled_status and not any(c[2] or c[3] for c in non_blank):
+            return False
+        txt = plain[idx]
+        if allow_dim_status and non_blank and all(c[2] and not c[1] for c in non_blank):
+            return True
+        if any(c[1] for c in row_cells):
+            return False
+        if _CODEX_SHORTCUTS.fullmatch(_CODEX_COLOR.sub("", raw_rows[idx])) is not None:
+            return False
+        if txt.startswith(("  ←", "  ?")):
+            return False
+        return _CODEX_STATUS_ROW.fullmatch(txt) is not None
+
+    status_start = status_end
+    while status_start > floor and is_status(status_start - 1):
+        status_start -= 1
+
+    if status_start < status_end:
+        first_txt = plain[status_start]
+        first_cells = styled[status_start]
+        non_blank_first = [c for c in first_cells if not _blank(c[0])]
+        first_all_dim = allow_dim_status and bool(non_blank_first) and all(c[2] for c in non_blank_first)
+        if " · " not in first_txt and not (first_all_dim and footer_kind in ("shortcuts", "shortcuts_tail")):
+            return None
+        status_styled = all(
+            any((c[2] or c[3]) and not _blank(c[0]) for c in styled[idx])
+            for idx in range(status_start, status_end)
+        )
+        return status_start, status_end, footer_kind, status_styled
+
+    if footer_kind in ("shortcuts", "shortcuts_tail"):
+        return status_start, status_end, footer_kind, False
+    return None
 
 
 def _codex_between_rules(rows: list[list[tuple[str, bool]]], raw_rows: list[str], at: int, end: int,
@@ -2043,12 +2149,207 @@ def _codex_between_rules(rows: list[list[tuple[str, bool]]], raw_rows: list[str]
             or not all(dim for _, dim in row[_INPUT_START_COLUMN:_INPUT_START_COLUMN + len(hint)])):
         return False
 
-    def shortcuts(i: int) -> bool:
-        return 0 <= i < len(raw_rows) and _CODEX_SHORTCUTS.fullmatch(_CODEX_COLOR.sub("", raw_rows[i])) is not None
+    styled_full = _styled_rows("\n".join(raw_rows[:end]))
+    plain_rows = ["".join(c[0] for c in sr) for sr in styled_full]
+    footer = _codex_footer_bounds(styled_full, plain_rows, raw_rows, end, floor=at + 2)
+    return (
+        footer is not None
+        and footer[0] == at + 2
+        and footer[0] < footer[1]
+        and footer[2] == "shortcuts"
+    )
 
-    status = [_text(r) for r in rows[at + 2:end - 1]]
-    return (bool(status) and " · " in status[0] and all(_CODEX_STATUS_ROW.fullmatch(r) for r in status)
-            and shortcuts(end - 1) and not any(shortcuts(i) for i in range(at + 2, end - 1)))
+
+def _codex_composer_boundary(
+    screen_or_styled: str | list[list[_StyledFullCell]],
+    plain: list[str] | None = None,
+    raw_rows: list[str] | None = None,
+    end: int | None = None,
+) -> tuple[int, int] | None:
+    """Locate ``(composer_top, wrap_min)`` of Codex's bottom composer + status/hint
+    footer by strict shape allowlist (between rules, SGR-shaded, or Codex 0.170
+    unshaded/unruled), or None when the screen bottom is not a Codex frame."""
+    if isinstance(screen_or_styled, str):
+        raw_rows = screen_or_styled.split("\n")
+        styled = _styled_rows(screen_or_styled)
+        plain = ["".join(c[0] for c in sr) for sr in styled]
+        end = len(styled)
+        while end > 0 and not plain[end - 1]:
+            end -= 1
+    else:
+        styled = screen_or_styled
+        if plain is None or raw_rows is None or end is None:
+            return None
+
+    def no_bg(idx: int) -> bool:
+        return all(not c[4] for c in styled[idx])
+
+    if end < 4:
+        return None
+    footer = _codex_footer_bounds(styled, plain, raw_rows, end)
+    if footer is None:
+        return None
+    status_start, status_end, footer_kind, _status_styled = footer
+    if status_start >= status_end or status_start < 2:
+        return None
+    if footer_kind not in ("shortcuts", "warnings", "status_only"):
+        return None
+    has_hint_row = footer_kind in ("shortcuts", "warnings")
+
+    # Shape A: composer between twin horizontal rules (detached / unknown terminal bg on 0.177+).
+    above_status = status_start - 1
+    rule = plain[above_status].rstrip(" ")
+    if _codex_rule(rule):
+        if not no_bg(above_status):
+            return None
+        top_rule: int | None = None
+        for k in range(above_status - 1, -1, -1):
+            cand = plain[k].rstrip(" ")
+            if _codex_rule(cand):
+                if k == above_status - 1 or cand != rule or not no_bg(k):
+                    return None
+                top_rule = k
+                break
+        if top_rule is None:
+            return None
+        at = top_rule + 1
+        if (
+            not styled[at]
+            or styled[at][0][0] != _CODEX_PROMPT
+            or (len(styled[at]) > 1 and styled[at][1][0] != " ")
+            or not no_bg(at)
+        ):
+            return None
+        for m in range(at + 1, above_status):
+            if not no_bg(m) or (styled[m] and styled[m][0][0] == _CODEX_PROMPT):
+                return None
+        return top_rule, len(rule) - 3
+
+    # Shapes B & C require a strict shortcuts or warnings hint row and a blank spacer row above status.
+    if not has_hint_row or plain[above_status].strip() or status_start < 3:
+        return None
+    last_comp = styled[status_start - 2]
+
+    # Shape B: background-shaded composer (attached OSC 11 terminal bg, optional blank shaded top/bottom padding).
+    if last_comp and last_comp[0][4]:
+        comp_bg = last_comp[0][4]
+        at_bg: int | None = None
+        for k in range(status_start - 2, -1, -1):
+            crow = styled[k]
+            if not crow or any(c[4] != comp_bg for c in crow):
+                return None
+            if crow[0][0] == _CODEX_PROMPT and crow[0][1] and (len(crow) == 1 or crow[1][0] == " "):
+                at_bg = k
+                break
+            if plain[k].strip() and (len(crow) < 2 or crow[0][0] != " " or crow[1][0] != " "):
+                return None
+        if at_bg is None:
+            return None
+        comp_top = at_bg
+        if at_bg > 0 and styled[at_bg - 1] and all(c[4] == comp_bg for c in styled[at_bg - 1]):
+            if plain[at_bg - 1].strip():
+                return None
+            if at_bg > 1 and styled[at_bg - 2] and all(c[4] == comp_bg for c in styled[at_bg - 2]):
+                return None
+            comp_top = at_bg - 1
+        return comp_top, _CODEX_RULE_MIN - 3
+
+    # Shape C: unshaded, unruled composer (Codex 0.170 in detached tmux without OSC 11, or erased-draft frame).
+    if not no_bg(above_status):
+        return None
+    at_plain: int | None = None
+    for k in range(status_start - 2, -1, -1):
+        crow = styled[k]
+        if not no_bg(k):
+            return None
+        if crow and crow[0][0] == _CODEX_PROMPT:
+            if not crow[0][1] or (len(crow) > 1 and crow[1][0] != " "):
+                return None
+            at_plain = k
+            break
+        if any(c[2] for c in crow):
+            return None
+        if plain[k].strip() and not plain[k].startswith("  "):
+            return None
+    if at_plain is None:
+        return None
+    if at_plain > 0 and (plain[at_plain - 1].strip() or not no_bg(at_plain - 1)):
+        return None
+    return at_plain, _CODEX_RULE_MIN - 3
+
+
+def _codex_composer_end(
+    rows: list[list[tuple[str, bool]]],
+    raw_rows: list[str],
+    top: int,
+    cursor_row: int | None = None,
+) -> int:
+    """Upper-exclusive row index of Codex's input area starting at ``top`` for draft extraction."""
+    if _codex_rule_like(rows, top - 1):
+        bottom = next((i for i in range(top + 1, len(rows)) if _codex_rule_like(rows, i)), None)
+        if bottom is not None:
+            return bottom
+    floor_end = max(top + 1, (top if cursor_row is None else cursor_row) + 1)
+    styled_full = _styled_rows("\n".join(raw_rows))
+    top_cells = styled_full[top] if 0 <= top < len(styled_full) else []
+    bg_top = (
+        top_cells[0][4]
+        if top_cells and top_cells[0][4] and all(c[4] == top_cells[0][4] for c in top_cells)
+        else ""
+    )
+    if bg_top:
+        last_bg = max(
+            (i for i in range(top, len(styled_full)) if styled_full[i] and all(c[4] == bg_top for c in styled_full[i])),
+            default=top,
+        )
+        end = max(floor_end, last_bg + 1)
+        while end > floor_end and not _text(rows[end - 1]).strip():
+            end -= 1
+        return end
+
+    end = len(rows)
+    while end > floor_end and not _text(rows[end - 1]).strip():
+        end -= 1
+    if end <= floor_end:
+        return end
+    plain = [_text(r) for r in rows]
+    footer = _codex_footer_bounds(
+        styled_full, plain, raw_rows, end,
+        floor=floor_end, allow_dim_status=True, require_styled_status=True,
+    )
+    if footer is not None:
+        status_start, status_end, footer_kind, status_styled = footer
+        tail_styled = any((c[1] or c[2] or c[3]) and not _blank(c[0]) for c in styled_full[end - 1])
+        if footer_kind in ("shortcuts", "shortcuts_tail"):
+            end = status_start - 1 if (status_start > floor_end and not plain[status_start - 1].strip()) else status_start
+        elif (
+            footer_kind == "warnings"
+            and status_styled
+            and status_start < status_end
+            and status_start > floor_end
+            and not plain[status_start - 1].strip()
+        ):
+            end = status_start - 1
+        elif (
+            footer_kind == "right_tail"
+            and status_styled
+            and tail_styled
+            and status_start < status_end
+            and status_start > floor_end
+            and not plain[status_start - 1].strip()
+        ):
+            end = status_start - 1
+        elif (
+            footer_kind == "status_only"
+            and status_styled
+            and status_start < status_end
+            and status_start > floor_end
+            and not plain[status_start - 1].strip()
+        ):
+            end = status_start - 1
+    while end > floor_end and not _text(rows[end - 1]).strip():
+        end -= 1
+    return end
 
 
 def draft_matches(screen: str, tool: str, row: int, column: int, text: str, *, reject_stash: bool = False) -> bool:
@@ -2112,12 +2413,12 @@ def _opencode_draft_frame(screen: str, column: int, row: int) -> str:
     bounds = _opencode_composer_bounds(rows)
     if bounds is None:
         return ""
-    top, bottom, _bar_col = bounds
-    if not top <= row < bottom - 1:
+    top, bottom, bar_col, box_end = bounds
+    if not (top <= row < bottom - 1 and bar_col + _OPENCODE_INPUT_OFFSET <= column < box_end):
         return ""
     if _opencode_input_state(rows, cursor_row=row, cursor_column=column) is not False:
         return ""
-    return "\n".join([f"{row - top}:{column}", *(_styled_text(cells) for cells in rows[top:bottom - 1])])
+    return "\n".join([f"{row - top}:{column}", *(_styled_text(cells[:box_end]).rstrip(" ") for cells in rows[top:bottom - 1])])
 
 
 def input_empty(screen: str, tool: str, *, cursor_row: int | None = None,

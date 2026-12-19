@@ -1964,134 +1964,338 @@ def test_claude_partial_stash_backup_marked_lossy_and_archived_if_native_restore
         assert len(recs) == 1 and recs[0]["lossy"] is True and recs[0]["restored"] is False
 
 
-def test_codex_screen_draft_accepts_warnings_and_right_footer_tail_without_truncating_multiline():
-    """When a draft is typed in Codex 0.177+, Codex hides '← for agents · ? for shortcuts'
-    on the left of the bottom bar, leaving either right-aligned warnings / footer hints
-    (e.g. '⚠ 2 warnings · f2 to view') or only the '  model · /path' status row(s).
-    _screen_draft must extract a single-line draft as complete=True across shaded and
-    unruled Codex footers (with warnings, arbitrary right-aligned tails, or 0 warnings),
-    while keeping multi-line drafts complete=False."""
-    width = 160
+def test_opencode_wide_window_right_sidebar_does_not_block_empty_or_pollute_draft():
+    """Real OpenCode 1.19.3 wide-window (160 cols) capture with right sidebar (Context / MCP /
+    LSP / project path / branch) aligned on the same rows as the ┃ / ╹▀▀▀ composer box:
+    empty box must report _input_state True, and a Cyrillic draft inside the box must extract
+    only the draft inside bar_col..box_end without sidebar text."""
+    import json
+
+    fixtures = json.loads(
+        (Path(__file__).parent / "fixtures" / "opencode_composers.json").read_text(encoding="utf-8")
+    )
+    by_name = {entry["name"]: entry for entry in fixtures}
+
+    empty_entry = by_name["wide-sidebar-empty-160"]
+    assert msgdeliver._input_state(
+        empty_entry["screen"], "opencode",
+        cursor_row=empty_entry["cursor_row"], cursor_column=empty_entry["cursor_column"],
+    ) is True
+    assert msgdeliver._input_state(
+        empty_entry["screen"], "opencode", cursor_column=empty_entry["cursor_column"],
+    ) is True
+    assert msgdeliver._screen_draft(
+        empty_entry["screen"], "opencode",
+        empty_entry["cursor_row"], empty_entry["cursor_column"], empty_entry["width"],
+    ) is None
+
+    bottom_text_entry = by_name["wide-sidebar-bottom-row-text-160"]
+    assert msgdeliver._input_state(
+        bottom_text_entry["screen"], "opencode",
+        cursor_row=bottom_text_entry["cursor_row"], cursor_column=bottom_text_entry["cursor_column"],
+    ) is True
+
+    draft_entry = by_name["wide-sidebar-cyrillic-draft-160"]
+    assert msgdeliver._input_state(
+        draft_entry["screen"], "opencode",
+        cursor_row=draft_entry["cursor_row"], cursor_column=draft_entry["cursor_column"],
+    ) is False
+    assert msgdeliver._screen_draft(
+        draft_entry["screen"], "opencode",
+        draft_entry["cursor_row"], draft_entry["cursor_column"], draft_entry["width"],
+    ) == ("abвг", True)
+    frame_snapshot = msgdeliver._opencode_draft_frame(
+        draft_entry["screen"], draft_entry["cursor_column"], draft_entry["cursor_row"],
+    )
+    assert frame_snapshot and "abвг" in frame_snapshot
+    assert "demo-project-alpha" not in frame_snapshot and "sample:master" not in frame_snapshot
+
+
+@pytest.mark.parametrize("width", [80, 120, 160, 200, 260])
+def test_width_generator_opencode_and_codex_composers(width: int):
+    """Generative width matrix (80 / 120 / 160 / 200 / 260 columns) for OpenCode (with right
+    sidebar at >= 120 cols) and Codex (between rules, SGR-shaded, and 0.170 unshaded/unruled,
+    with 1-line and 2-line wrapped status + warnings footer)."""
+    draft = "abвг"
+
+    # --- OpenCode across widths ---
+    bar_col = 2
+    has_sidebar = width >= 120
+    sidebar_w = 38 if has_sidebar else 0
+    gap_w = 5 if has_sidebar else 0
+    box_w = width - bar_col - 1 - gap_w - sidebar_w
+    assert box_w >= 40
+    box_end = bar_col + 1 + box_w
+    start_col = bar_col + 3
+
+    def oc_row(inner: str, side: str = "", glyph: str = "┃") -> str:
+        body = ("  " + inner).ljust(box_w) if glyph == "┃" else inner
+        base = " " * bar_col + glyph + body
+        if not has_sidebar:
+            return base.ljust(width)
+        return (base + " " * gap_w + side).ljust(width)
+
+    oc_empty = "\n".join([
+        oc_row("", "Context"),
+        oc_row("", "/workspace/demo-project-alpha/"),
+        oc_row("Build · Demo-Model-4.5 ExampleOrg", "sample:master"),
+        oc_row("▀" * box_w, "LSPs disabled", glyph="╹"),
+    ])
+    assert msgdeliver._input_state(oc_empty, "opencode", cursor_row=1, cursor_column=start_col) is True
+    assert msgdeliver._screen_draft(oc_empty, "opencode", 1, start_col, width) is None
+    if has_sidebar:
+        assert msgdeliver._input_state(oc_empty, "opencode", cursor_row=1, cursor_column=box_end + 2) is None
+
+    oc_draft = "\n".join([
+        oc_row("", "Context"),
+        oc_row(draft, "/workspace/demo-project-alpha/"),
+        oc_row("Build · Demo-Model-4.5 ExampleOrg", "sample:master"),
+        oc_row("▀" * box_w, "LSPs disabled", glyph="╹"),
+    ])
+    assert msgdeliver._input_state(oc_draft, "opencode", cursor_row=1, cursor_column=start_col + len(draft)) is False
+    assert msgdeliver._screen_draft(oc_draft, "opencode", 1, start_col + len(draft), width) == (draft, True)
+
+    # Draft reaching within 1 cell of box_end (cursor at box_end - 1, even when box_end << width)
+    # must be complete=False, while cursor at box_end (outside the box) returns None.
+    near_edge = "x" * (box_w - 3)
+    oc_near_edge = "\n".join([
+        oc_row(near_edge, "/workspace/demo-project-alpha/"),
+        oc_row("Build · Demo-Model-4.5 ExampleOrg", "sample:master"),
+        oc_row("▀" * box_w, "", glyph="╹"),
+    ])
+    assert msgdeliver._screen_draft(
+        oc_near_edge, "opencode", 0, start_col + len(near_edge), width,
+    ) == (near_edge, False)
+    assert msgdeliver._screen_draft(
+        oc_near_edge, "opencode", 0, box_end, width,
+    ) is None
+
+    # --- Codex across widths, 3 shapes, 1-or-2 status lines, and warnings ---
+    warn_plain = "⚠ 1 warning · f2 to view"
+    warn_ansi = "⚠ \x1b[38;5;179m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view"
+    right_warn_row = " " * max(4, width - len(warn_plain) - 1) + warn_ansi
+    shortcuts_plain = "  ← for agents · ? for shortcuts"
+    shortcuts_ansi = "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts"
+    pad_between = max(2, width - len(shortcuts_plain) - len(warn_plain) - 1)
+    shortcuts_plus_warn = shortcuts_ansi + " " * pad_between + warn_ansi
+    status_lines_2 = [
+        "  \x1b[38;5;223mstub-model default\x1b[39m · \x1b[38;5;151m/workspace/demo-project-alpha/submodules/sample\x1b[39m ·",
+        "  \x1b[38;5;224mSay hello for demo-alpha-turn.\x1b[39m",
+    ]
+    rule = "─" * width
+
+    for shape in ("between_rules", "shaded_bg", "unshaded_0170"):
+        for status_block in (status_lines_2[:1], status_lines_2):
+            if shape == "between_rules":
+                empty_lines = [rule, "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m", rule, *status_block, shortcuts_plus_warn]
+                draft_lines = [rule, f"\x1b[1m›\x1b[0m {draft}", rule, *status_block, right_warn_row]
+                prompt_row = 1
+                expected_top = 0
+            elif shape == "shaded_bg":
+                empty_lines = [
+                    "\x1b[48;5;237m ",
+                    "\x1b[1m\x1b[48;5;237m›\x1b[0m\x1b[48;5;237m \x1b[2mAsk Codex to do anything\x1b[0m\x1b[48;5;237m ",
+                    "\x1b[0m\x1b[48;5;237m ",
+                    "\x1b[49m" + status_block[0],
+                    *status_block[1:],
+                    shortcuts_plus_warn,
+                ]
+                draft_lines = [
+                    "\x1b[48;5;237m ",
+                    f"\x1b[1m\x1b[48;5;237m\x1b[38;5;45m›\x1b[0m\x1b[48;5;237m \x1b[38;5;0m{draft}   ",
+                    "\x1b[0m\x1b[48;5;237m ",
+                    "\x1b[49m" + status_block[0],
+                    *status_block[1:],
+                    right_warn_row,
+                ]
+                prompt_row = 1
+                expected_top = 0
+            else:
+                empty_lines = [
+                    " ",
+                    "\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\x1b[0m",
+                    " ",
+                    *status_block,
+                    shortcuts_plus_warn,
+                ]
+                draft_lines = [
+                    " ",
+                    f"\x1b[1m›\x1b[0m {draft}",
+                    " ",
+                    *status_block,
+                    right_warn_row,
+                ]
+                prompt_row = 1
+                expected_top = 1
+
+            empty_screen = "\n".join(empty_lines)
+            assert msgdeliver._input_state(empty_screen, "codex", cursor_column=2) is True, (width, shape, len(status_block))
+            boundary_empty = termlib._codex_composer_boundary(empty_screen)
+            assert boundary_empty is not None and boundary_empty[0] == expected_top, (width, shape, boundary_empty)
+
+            draft_screen = "\n".join(draft_lines)
+            assert msgdeliver._screen_draft(
+                draft_screen, "codex", prompt_row, 2 + len(draft), width,
+            ) == (draft, True), (width, shape, len(status_block))
+            boundary_draft = termlib._codex_composer_boundary(draft_screen)
+            assert boundary_draft is not None and boundary_draft[0] == expected_top, (width, shape, boundary_draft)
+
+
+def test_codex_screen_draft_sgr_foreground_overlap_and_unstyled_second_paragraph(tmp_path):
+    """Unified SGR + Codex footer rules:
+    1) 38;5;N, 38;2;R;G;B, 58;5;N, 58;2;R;G;B and single-cell glyph bg never truncate multiline drafts;
+    2) An unstyled second paragraph '  second · paragraph' below a blank line with cursor on row 0
+       is NOT stripped as a status row (remains complete=False), while an SGR-colored status row is;
+    3) tablink._positive_epoch uses hookshared._finite_or_none (rejecting strings/<=0/bool), while
+       tablink._read_breadcrumb still converts string 'at': '20' to 20.0."""
+    import json
+
+    from backend import tablink
+
     draft = "abвг"
     col = 2 + len(draft)
-
-    # 1. Exact reproduction of real Codex 0.177.4 shaded composer with Cyrillic draft + 2 warnings
-    # (both with real 48;5;237 shaded composer SGR and as plain/foreground-only rows).
-    shaded_warnings = "\n".join([
-        "  >_ OpenAI Codex (v0.177.4)",
-        "     /workspace/sample",
-        "",
-        "› Say hello for sp-stub-hello.",
-        "",
-        "• Interactive stub turn completed.",
-        "",
-        "\x1b[48;5;237m ",
-        f"\x1b[1m\x1b[48;5;237m›\x1b[0m\x1b[48;5;237m {draft}                        ",
-        "\x1b[0m\x1b[48;5;237m                          ",
-        "\x1b[49m  \x1b[38;5;223mstub-model default\x1b[38;5;245m · \x1b[38;5;151m/workspace/sample · Say hello for sp-stub-hello.",
-        "\x1b[39m" + " " * 133 + "\x1b[38;5;245m⚠ \x1b[38;5;179m2 warnings\x1b[38;5;245m · \x1b[1m\x1b[38;5;188mf2\x1b[0m\x1b[38;5;245m to view\x1b[0m",
-        "",
-    ])
-    assert msgdeliver._screen_draft(shaded_warnings, "codex", 8, col, width) == (draft, True)
-
-    plain_warnings = "\n".join([
-        "› Say hello for sp-stub-hello.",
-        "",
-        "• Interactive stub turn completed.",
-        "",
-        f"› {draft}                        ",
-        "                          ",
-        "  stub-model default · /workspace/sample · Say hello for sp-stub-hello.",
-        " " * 133 + "⚠ 2 warnings · f2 to view",
-        "",
-    ])
-    assert msgdeliver._screen_draft(plain_warnings, "codex", 4, col, width) == (draft, True)
-
-    # 2. Arbitrary right-aligned footer tail (with shortcuts or with shortcuts hidden by draft),
-    # wrapped 2-line status bar, and 0-warnings status-only footer when shortcuts are hidden.
-    shortcuts_arbitrary_tail = "\n".join([
-        f"› {draft}",
-        " ",
-        "  stub-model default · /workspace/sample",
-        "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts" + " " * 40 + "98% context left · mcp ready",
-    ])
-    assert msgdeliver._screen_draft(shortcuts_arbitrary_tail, "codex", 0, col, width) == (draft, True)
-
-    hidden_shortcuts_arbitrary_tail = "\n".join([
-        f"› {draft}",
-        " ",
-        "  stub-model default · /workspace/sample",
-        "  continued-status-segment",
-        " " * 90 + "98% context left · \x1b[1mf2\x1b[0m details",
-    ])
-    assert msgdeliver._screen_draft(hidden_shortcuts_arbitrary_tail, "codex", 0, col, width) == (draft, True)
-
-    zero_warnings_hidden_shortcuts = "\n".join([
-        f"\x1b[1m\x1b[48;5;237m›\x1b[0m\x1b[48;5;237m {draft}",
-        "\x1b[0m\x1b[48;5;237m ",
-        "\x1b[49m  \x1b[38;5;223mstub-model default\x1b[38;5;245m · \x1b[38;5;151m/workspace/sample\x1b[0m",
-        "",
-    ])
-    assert msgdeliver._screen_draft(zero_warnings_hidden_shortcuts, "codex", 0, col, width) == (draft, True)
-
-    zero_warnings_unshaded = "\n".join([
-        f"› {draft}",
-        " ",
-        "  \x1b[38;5;223mstub-model default\x1b[39m · \x1b[38;5;151m/workspace/sample\x1b[39m",
-        "",
-    ])
-    assert msgdeliver._screen_draft(zero_warnings_unshaded, "codex", 0, col, width) == (draft, True)
-
-    # 3. Safety: multi-line drafts (with or without blank line / ' · ' inside shaded composer)
-    # must NEVER be truncated or marked complete=True.
-    shaded_multiline = "\n".join([
-        f"\x1b[1m\x1b[48;5;237m›\x1b[0m\x1b[48;5;237m {draft}",
-        "\x1b[48;5;237m ",
-        "\x1b[48;5;237m  second · line inside draft",
-        "\x1b[0m\x1b[48;5;237m ",
-        "\x1b[49m  \x1b[38;5;223mstub-model default\x1b[38;5;245m · \x1b[38;5;151m/workspace/sample",
-        " " * 120 + "⚠ 1 warning · f2 to view",
-    ])
-    assert msgdeliver._screen_draft(shaded_multiline, "codex", 0, col, width) == (
-        f"{draft}\n\nsecond · line inside draft", False,
-    )
-
-    unshaded_indented_second_line = "\n".join([
-        f"› {draft}",
-        "    indented second line without status block",
-    ])
-    assert msgdeliver._screen_draft(unshaded_indented_second_line, "codex", 0, col, width) == (
-        f"{draft}\n  indented second line without status block", False,
-    )
-
-    # 4. Extended 256-color and 24-bit foreground codes (38;5;45, 38;5;0, 38;2;40;45;100)
-    # whose numeric arguments overlap simple background SGR codes (0, 40..47, 100..107)
-    # must NEVER be misread as background SGR changes.
-    fg_overlap_single = "\n".join([
-        f"\x1b[1m\x1b[48;5;237m\x1b[38;5;45m›\x1b[0m\x1b[48;5;237m \x1b[38;5;0m{draft}",
-        "\x1b[0m\x1b[48;5;237m ",
-        "\x1b[49m  \x1b[38;2;40;45;100mstub-model default\x1b[39m · \x1b[38;5;45m/workspace/sample\x1b[0m",
-        " " * 120 + "⚠ 2 warnings · f2 to view",
-    ])
-    assert msgdeliver._screen_draft(fg_overlap_single, "codex", 0, col, width) == (draft, True)
-
-    fg_overlap_multiline = "\n".join([
-        f"\x1b[1m\x1b[48;5;237m\x1b[38;5;45m›\x1b[0m\x1b[48;5;237m \x1b[38;5;0m{draft}",
-        "\x1b[48;5;237m\x1b[38;5;0m  second line colored with palette 0",
-        "\x1b[0m\x1b[48;5;237m ",
-        "\x1b[49m  \x1b[38;5;223mstub-model default\x1b[38;5;245m · \x1b[38;5;151m/workspace/sample\x1b[0m",
-    ])
-    assert msgdeliver._screen_draft(fg_overlap_multiline, "codex", 0, col, width) == (
-        f"{draft}\nsecond line colored with palette 0", False,
-    )
+    width = 160
 
     for prefix in ("\x1b[38;5;40m", "\x1b[38;2;40;45;100m", "\x1b[58;5;40m", "\x1b[58;2;40;45;100m", "\x1b[44m"):
-        unshaded_colored_glyph_multiline = "\n".join([
+        unshaded_multi = "\n".join([
             f"{prefix}›\x1b[0m {draft}",
             "  second line",
             " ",
-            "  stub-model default · /workspace/sample",
+            "  \x1b[38;5;223mstub-model default\x1b[39m · \x1b[38;5;151m/workspace/sample\x1b[39m",
         ])
-        assert msgdeliver._screen_draft(unshaded_colored_glyph_multiline, "codex", 0, col, width) == (
+        assert msgdeliver._screen_draft(unshaded_multi, "codex", 0, col, width) == (
             f"{draft}\nsecond line", False,
         ), repr(prefix)
+
+    unstyled_second_paragraph = "\n".join([
+        "› one",
+        " ",
+        "  second · paragraph",
+    ])
+    assert msgdeliver._screen_draft(unstyled_second_paragraph, "codex", 0, 5, width) == (
+        "one\n\nsecond · paragraph", False,
+    )
+
+    unstyled_two_indented_paragraphs = "\n".join([
+        "\x1b[1m›\x1b[0m one",
+        " ",
+        "  second · paragraph",
+        "    indented paragraph",
+    ])
+    assert msgdeliver._screen_draft(unstyled_two_indented_paragraphs, "codex", 0, 5, width) == (
+        "one\n\nsecond · paragraph\n  indented paragraph", False,
+    )
+
+    unstyled_paragraphs_above_real_footer = "\n".join([
+        "\x1b[1m›\x1b[0m one",
+        " ",
+        "  second · paragraph",
+        "    indented paragraph",
+        " ",
+        "  \x1b[38;5;223mstub-model · /workspace\x1b[0m",
+    ])
+    assert msgdeliver._screen_draft(unstyled_paragraphs_above_real_footer, "codex", 0, 5, width) == (
+        "one\n\nsecond · paragraph\n  indented paragraph", False,
+    )
+
+    styled_status_and_styled_right_tail = "\n".join([
+        "\x1b[1m›\x1b[0m one",
+        " ",
+        "  \x1b[38;5;223mstub-model default\x1b[39m · \x1b[38;5;151m/workspace/sample\x1b[39m",
+        " " * 90 + "\x1b[2m98% context left\x1b[0m · \x1b[1mf2\x1b[0m details",
+    ])
+    assert msgdeliver._screen_draft(styled_status_and_styled_right_tail, "codex", 0, 5, width) == ("one", True)
+
+    for partial_unstyled in (
+        "\x1b[1m›\x1b[0m one\n \n  second · paragraph\n    \x1b[1mindented\x1b[0m paragraph",
+        "\x1b[1m›\x1b[0m one\n \n  \x1b[38;5;223msecond · paragraph\x1b[0m\n    indented paragraph",
+    ):
+        assert msgdeliver._screen_draft(partial_unstyled, "codex", 0, 5, width) == (
+            "one\n\nsecond · paragraph\n  indented paragraph", False,
+        )
+
+    styled_status_no_warnings = "\n".join([
+        "› one",
+        " ",
+        "  \x1b[38;5;223mstub-model default\x1b[39m · \x1b[38;5;151m/workspace/sample\x1b[39m",
+    ])
+    assert msgdeliver._screen_draft(styled_status_no_warnings, "codex", 0, 5, width) == ("one", True)
+
+    assert tablink._positive_epoch(12.5) == 12.5
+    for bad in ("20", 0, 0.0, -1, True, False, None, float("nan"), float("inf")):
+        assert tablink._positive_epoch(bad) is None, repr(bad)
+    sess = tmp_path / ".sessions" / "alpha"
+    sess.mkdir(parents=True)
+    (sess / "str_ok.json").write_text(json.dumps({"agent_id": "cc-00000002", "at": "20", "pids": [21]}), encoding="utf-8")
+    (sess / "str_zero.json").write_text(json.dumps({"agent_id": "cc-00000003", "at": "0", "pids": [31]}), encoding="utf-8")
+    assert [(c["agent_id"], c["at"]) for c in tablink.process_breadcrumbs(tmp_path)] == [("cc-00000002", 20.0)]
+
+
+def test_generative_codex_draft_paragraphs_indents_dots_blanks_cross_footers():
+    """Generative lossless matrix: drafts with multiple paragraphs, 0/2/4-space indents,
+    middle dots ' · ', blank lines, and plain unstyled footer-like words crossed with
+    presence/absence of every Codex footer variant (none, 1-line styled status, 2-line
+    wrapped styled status, status + warnings, status + shortcuts, status + styled right
+    tail, with or without blank spacer before status) must NEVER return complete=True on
+    a multi-line draft or lose any non-empty draft line."""
+    width = 160
+    draft_bodies: list[tuple[str, list[str]]] = [
+        ("single", ["one"]),
+        ("two_lines_plain", ["one", "two"]),
+        ("blank_then_dotted", ["one", "", "second · paragraph"]),
+        ("blank_dotted_and_indented", ["one", "", "second · paragraph", "  indented paragraph"]),
+        ("deep_indents_and_dots", ["one · head", "  two · mid", "", "    three · tail"]),
+        ("plain_pasted_warning_words", ["one", "", "    ⚠ 2 warnings · f2 to view"]),
+        ("plain_pasted_shortcut_words", ["one", "", "? for shortcuts"]),
+        ("double_blank_paragraphs", ["alpha", "", "", "beta · gamma", "  delta · epsilon"]),
+    ]
+    styled_status_1 = ["  \x1b[38;5;223mstub-model default\x1b[39m · \x1b[38;5;151m/workspace/sample\x1b[39m"]
+    styled_status_2 = [
+        "  \x1b[38;5;223mstub-model default\x1b[39m · \x1b[38;5;151m/workspace/demo-project-alpha\x1b[39m ·",
+        "  \x1b[38;5;224mcontinued-segment\x1b[39m",
+    ]
+    warn_row = " " * 110 + "⚠ \x1b[38;5;179m1 warning\x1b[39m · \x1b[1mf2\x1b[0m to view"
+    shortcuts_row = "  \x1b[1m←\x1b[0m for agents · \x1b[1m?\x1b[0m for shortcuts"
+    right_tail_row = " " * 95 + "\x1b[2m98% context left\x1b[0m · \x1b[1mf2\x1b[0m details"
+
+    footers: list[tuple[str, list[str]]] = [
+        ("no_footer", []),
+        ("spacer_status1", [" ", *styled_status_1]),
+        ("spacer_status2", [" ", *styled_status_2]),
+        ("spacer_status1_warn", [" ", *styled_status_1, warn_row]),
+        ("spacer_status2_warn", [" ", *styled_status_2, warn_row]),
+        ("spacer_status1_shortcuts", [" ", *styled_status_1, shortcuts_row]),
+        ("spacer_status1_right_tail", [" ", *styled_status_1, right_tail_row]),
+        ("no_spacer_status1_warn", [*styled_status_1, warn_row]),
+        ("no_spacer_status1_shortcuts", [*styled_status_1, shortcuts_row]),
+    ]
+
+    cases_checked = 0
+    for body_name, logical_lines in draft_bodies:
+        rendered_draft = [
+            f"\x1b[1m›\x1b[0m {logical_lines[0]}",
+            *[f"  {ln}" if ln else " " for ln in logical_lines[1:]],
+        ]
+        expected_text = "\n".join(logical_lines)
+        is_single = len(logical_lines) == 1
+        cursor_col = 2 + len(logical_lines[0])
+        for footer_name, footer_rows in footers:
+            screen = "\n".join([*rendered_draft, *footer_rows])
+            got = msgdeliver._screen_draft(screen, "codex", 0, cursor_col, width)
+            assert got is not None, (body_name, footer_name)
+            text_out, complete_out = got
+            cases_checked += 1
+            if is_single:
+                if footer_name.startswith("no_spacer_"):
+                    assert (text_out == expected_text) or (
+                        complete_out is False and text_out.startswith(expected_text)
+                    ), (body_name, footer_name, got)
+                else:
+                    assert (text_out, complete_out) == (expected_text, True), (body_name, footer_name, got)
+            else:
+                assert complete_out is False, (body_name, footer_name, got)
+                if footer_name.startswith("no_spacer_"):
+                    assert text_out.startswith(expected_text), (body_name, footer_name, got, expected_text)
+                else:
+                    assert text_out == expected_text, (body_name, footer_name, got, expected_text)
+    assert cases_checked == len(draft_bodies) * len(footers)
