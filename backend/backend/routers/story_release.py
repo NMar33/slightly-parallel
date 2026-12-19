@@ -528,7 +528,7 @@ def story_post(task_id: str, response: Response, body: dict = Body(...),
     — the piece, under an open request. Images are stored at the operator's
     quality and ``(image:N)`` in the text becomes their URL."""
     # A missing task or request, and a request of another task, are each the
-    # only reason; the rest come together (tk_90c1ba5f): the request's state,
+    # only reason; the rest come together: the request's state,
     # who posts, the text, each image.
     task = _task(store, task_id)
     if task is None:

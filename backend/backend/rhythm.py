@@ -1,4 +1,4 @@
-"""A chat's rhythm for the terminal window's tabs (tk_d2e11125, «f1 · ритм»).
+"""A chat's rhythm for the terminal window's tabs.
 
 Six dots on each tab are the chat's last six clock hours, oldest first; the
 current hour, still running, is the last. For each hour this counts what

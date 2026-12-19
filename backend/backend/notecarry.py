@@ -1,4 +1,4 @@
-"""The operator's answers, ticks and comments across a note's versions (tk_0e955550).
+"""The operator's answers, ticks and comments across a note's versions.
 
 A mark names its item by the item's text (``nt_…:q:<hash of question and
 options>``, ``nt_…:k:<hash of the line>``), so a new version that only

@@ -345,8 +345,8 @@ def commit_links(store: ViewStore) -> dict[str, set[str]]:
 
 
 def task_repos(store: ViewStore, task_id: str) -> list[Path]:
-    """Every repository a task's commits may be in (tk_d1d25a4d step 3,
-    note nt_258a7ed7 §3): its project's first, then those of the codes in its
+    """Every repository a task's commits may be in: its project's first,
+    then those of the codes in its
     ``projects``, of the projects it was moved from (its history's
     ``project`` rows), and of the chats that named it (the git repository of
     each chat's folder). Each once, by its resolved path."""

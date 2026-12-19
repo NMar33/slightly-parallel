@@ -1,6 +1,6 @@
-"""The catalogue on disk (tk_f6cf2e16): the server's catalogue kept as
-versioned folders of Parquet files beside the data, so a start can load it
-instead of building it from every file (the files stay the truth).
+"""On-disk Parquet cache for the server's catalogue: stores versioned
+Parquet directories alongside the data root so startup can reload it
+without rebuilding from every source file (the source files stay truth).
 
 After a publication (once the store is quiet; see QUIET_S) the server writes
 the tables it built as a new version under ``<data root>/.catalogue/`` and

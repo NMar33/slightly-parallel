@@ -94,7 +94,7 @@ def _register(kind: str) -> None:
 
             def keep_author(v: Version) -> Callable[[], None] | None:
                 # How to take the row back alone when a later step of the
-                # write is refused (tk_109ea48c).
+                # write is refused.
                 return E.note_version_undoable(store, ep_id, v.n, v.at, who, cmd_id)
             keep_author.what = "the author row"  # type: ignore[attr-defined]
             on_version = keep_author

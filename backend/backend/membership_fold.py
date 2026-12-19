@@ -1,4 +1,4 @@
-"""An agent's projects, read from the membership ledger (tk_d1d25a4d, step 2).
+"""An agent's projects, read from the membership ledger.
 
 ``<data root>/agent_memberships.csv`` is append-only, one row per act:
 ``id, at, agent_id, op, project, value, actor``. This module folds it into
@@ -7,7 +7,7 @@ what each agent is now: its member projects, its home, its task level.
 - ``join P``: becomes a member of P.
 - ``leave P``: no longer listed in P (never the home).
 - ``home P``: P becomes its home (it must be a member).
-- ``level`` with value 1–3: task rights (spec nt_27a4fff5 §2).
+- ``level`` with value 1–3: task rights.
 - ``moved P``: its chat folder was moved to P; value ``moved from <Q>``.
 
 The origin of a chat — the project of the folder it started in, meta.json's
@@ -65,7 +65,7 @@ LEVEL_WORDS = {1: "home only", 2: "picks by context", 3: "moves tasks"}
 
 
 def summary_text(agent: str, home: str, members: list[str], origin: str, level: int) -> str:
-    """The operator summary (spec nt_27a4fff5 §5), its first three lines: the
+    """The operator summary, its first three lines: the
     agent card and the hook's notice after a change both show this one."""
     return (f"agent {agent}\n"
             f"home: {home} · member of: {', '.join(members)} · runs from folder: {origin}\n"
@@ -344,7 +344,7 @@ def _moved_from(r: Mapping[str, Any]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Project aliases (tk_d1d25a4d step 3, note nt_258a7ed7 §3): short names the
+# Project aliases: short names the
 # operator's braces may use for a project, ``{SP}`` for slightly-parallel.
 # ``<data root>/project_aliases.csv``: ``id, at, project, alias, op, actor``,
 # op ``add`` or ``remove``, append-only like the membership ledger.

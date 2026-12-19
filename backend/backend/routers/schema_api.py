@@ -507,7 +507,7 @@ def whoami(
 
 
 def _with_membership(store: ViewStore, who: dict) -> dict:
-    """whoami's answer with the chat's projects (tk_d1d25a4d step 3): its
+    """whoami's answer with the chat's projects: its
     ``home`` (where a write that names no project goes), its ``members``
     and its task ``level``. A chat not recorded yet is its folder's project."""
     view = memberships.agent_view(store, who["agent_id"])

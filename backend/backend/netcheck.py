@@ -1,4 +1,4 @@
-"""The server's own network check (tk_2a3fd762).
+"""The server's own network check.
 
 Once a minute the server opens a TCP connection to each address of the
 setting ``agent.network_check_hosts`` (2 seconds each). The network is down

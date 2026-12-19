@@ -107,7 +107,7 @@ STATUS_REFUSAL = ("task status belongs to the operator: this task does not "
                   "MCP tool task_report {{id: \"{task_id}\", summary}}.")
 
 # Even with auto on, an agent moves a card at most to review: the verdict
-# past it is the operator's (dc_48fa64c2, dc_98ae726a; tk_98ca4c69). The
+# past it is the operator's. The
 # vocabulary has no order, so the statuses past review are named: the
 # finished ones and "review later" (the board's column after Review).
 PAST_REVIEW = frozenset((*DONE_STATUSES, "review-later"))
@@ -230,7 +230,7 @@ def _update_task(
     """
     ent = ENTITIES["task"]
     csv_path = store.data_root / ent.csv
-    # Every reason at once (tk_90c1ba5f), all before anything moves. A task
+    # Every reason at once, all before anything moves. A task
     # that is not there is the only reason; then who may change what (the
     # mark, the operator's switches, the card's owner), then the values.
     # The row read here decides the owner and the status; the same checks

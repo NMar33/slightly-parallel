@@ -231,7 +231,7 @@ def candidates(store: ViewStore, agent_id: str) -> dict[str, Any]:
     keeplib.adopt(store)
     promptlib.adopt(store)
     project = req.get("project") or ""
-    # Every project of the chat (tk_d1d25a4d step 3, note nt_258a7ed7 §7):
+    # Every project of the chat:
     # what it wrote in a member project is a candidate too.
     from . import memberships
     view = memberships.agent_view(store, agent_id)

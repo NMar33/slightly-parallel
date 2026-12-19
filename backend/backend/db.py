@@ -410,8 +410,8 @@ RUN_DIGEST_BYTES = 16
 def _session_runs(rows: list[tuple], at: int) -> tuple[tuple[str, int, bytes], ...] | None:
     """A chat's rows of one table as (session id, rows, digest) runs, or None
     when one session's rows are not together. The digest is of the rows
-    themselves, so two runs with one digest are the same rows (tk_4c1b0caa:
-    a turn changes the chat's last session, and only it is staged again)."""
+    themselves, so two runs with one digest are the same rows (a turn changes
+    the chat's last session, and only it is staged again)."""
     import hashlib
 
     runs: list[tuple[str, int, bytes]] = []
@@ -564,7 +564,7 @@ class ViewStore:
         # hooks report it (note_watch_event, note_chat_changed): chat folders,
         # or «unknown» for anything else. A build that knows every change
         # reads only those chats' files (a partial walk); any doubt, and at
-        # least every FULL_WALK_EVERY_S, walks every file (tk_ffd17e5f).
+        # least every FULL_WALK_EVERY_S, walks every file.
         self._changes_lock = threading.Lock()
         self._changed_chats: set[Path] = set()
         # Source files outside the chats that moved (their area's stamp
@@ -729,7 +729,7 @@ class ViewStore:
                 return "scans"
             return "rest"
         n = parts[0].lower() if parts else ""
-        # Which projects list a chat (tk_d1d25a4d): a join changes the chat
+        # Which projects list a chat: a join changes the chat
         # pages, as a chat's own file does.
         if n == membership_fold.LEDGER:
             return "chats"
@@ -1137,7 +1137,7 @@ class ViewStore:
         """Refill a task table's staging table kept from the last write, by
         rows (DELETE + INSERT), not by a new table: a catalog change waits
         for a build's own (its 11 chat tables) and made a task create take
-        0.5–1.6 s during builds (tk_1b04ddc5). False when there is none yet,
+        0.5–1.6 s during builds. False when there is none yet,
         its columns differ, or the file cannot be read: the caller stages a
         new table as before, with its errors."""
         try:

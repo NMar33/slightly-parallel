@@ -7,8 +7,8 @@ can cost it tens of thousands of tokens, so the server compares instead and answ
 The comparison is word overlap weighted by rarity (BM25), over one
 project's open tasks:
 
-- **words** — lower case, ``ё`` as ``е``; ids (``tk_8a88c687``,
-  ``cc-ca77654e``) and commit hashes are taken out first; then runs of
+- **words** — lower case, ``ё`` as ``е``; ids (``tk_e0001015``,
+  ``cc-e0001007``) and commit hashes are taken out first; then runs of
   letters, so a number never counts; stop words in English and Russian
   dropped; a Russian word loses its ending, then each word is cut to its
   first ``PREFIX`` letters, so the forms of a word meet

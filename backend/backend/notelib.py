@@ -1,6 +1,6 @@
 """Notes: the long texts agents write for the operator — context to come
 back to, a text to paste somewhere, a review with pictures, a plan for
-helpers, a report, the manual steps only the operator can do (tk_3e544086).
+helpers, a report, the manual steps only the operator can do.
 
 A note is a row of the ``note`` lens (``notes.csv``, its header extended)
 plus ledgers at the data root:
@@ -961,7 +961,7 @@ def write(store: ViewStore, body: Any, *, report_for: str = "") -> dict[str, Any
     """A new note, or (with ``id``) the next version of one. The agent's
     chat and project are stamped by the MCP tool. Tied to a topic, the
     write runs under the topics' lock: the archive check below and the
-    note's commit are one step (tk_4bad3754)."""
+    note's commit are one step."""
     if not isinstance(body, dict):
         raise NoteRefused("send the body as a JSON object")
     if not body.get("entrypoint_id"):
@@ -1083,7 +1083,7 @@ def _write(store: ViewStore, body: dict[str, Any], *, report_for: str = "",
             raise NoteRefused(f"{ep_id} is not an entry point; leave entrypoint_id out or give an ep_… of the project")
         if ep.get("project") and ep.get("project") != project:
             raise NoteRefused(f"{ep_id} is an entry point of {ep.get('project')}, not of {project}")
-        # A note newly tied to an archived topic is refused (tk_4bad3754); a
+        # A note newly tied to an archived topic is refused; a
         # next version of a note already tied to it keeps the tie.
         if E.archived_at(ep) and (row is None or ep_id != str(row.get("entrypoint_id") or "")):
             raise NoteRefused(E.archived_line(ep))

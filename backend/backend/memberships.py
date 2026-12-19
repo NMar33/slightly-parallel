@@ -1,4 +1,4 @@
-"""An agent's projects as a reference (tk_d1d25a4d step 2, note nt_9de63b9e §3).
+"""An agent's projects as a reference.
 
 The ledger ``<data root>/agent_memberships.csv`` is folded by
 ``membership_fold`` (the one copy the hooks will load too). This module is
@@ -258,7 +258,7 @@ def skip_counts(store: Any) -> dict[str, int]:
 
 
 # ---------------------------------------------------------------------------
-# Project aliases (note nt_258a7ed7 §3): read per request, written checked
+# Project aliases: read per request, written checked
 # ---------------------------------------------------------------------------
 
 ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,39}$")
@@ -328,7 +328,7 @@ def write_alias(root: str | Path, op: str, project: str, alias: str, actor: str 
 
 
 # ---------------------------------------------------------------------------
-# Who may write where (tk_d1d25a4d step 3, note nt_258a7ed7 §2)
+# Who may write where
 # ---------------------------------------------------------------------------
 
 NOT_MEMBER = ("agent {agent} is not a member of {project}; its projects: {projects}. "
@@ -461,7 +461,7 @@ def may_write_row(store: Any, agent: str, project: str, what: str,
 
 
 # ---------------------------------------------------------------------------
-# The operator summary (spec nt_27a4fff5 §5)
+# The operator summary
 # ---------------------------------------------------------------------------
 
 def summary(store: Any, agent: dict[str, Any]) -> dict[str, Any]:

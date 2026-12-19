@@ -1,4 +1,4 @@
-"""The terminal window's «Agents» page (tk_9eaeace2): every chat of a project.
+"""The terminal window's «Agents» page: every chat of a project.
 
 The «Resume…» row of the window's "+" menu opens a page that lists every
 chat Slightly Parallel recorded for a project — not only the sleeping tabs

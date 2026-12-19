@@ -132,7 +132,7 @@ def task_membership(home: str, raw: Any) -> str:
 def project_codes(value: Any) -> list[str]:
     """The codes a comma-separated project list names, in order, once each.
 
-    The one reading of a task's ``projects`` (and of an agent's, tk_d1d25a4d):
+    The one reading of a task's ``projects`` (and of an agent's):
     spaces anywhere are dropped, blanks skipped, case kept. A list is read
     as its items joined. The SQL twin is ``project_codes_sql``; the
     TypeScript one frontend/src/lib/projectCodes.ts. One table holds all
@@ -183,7 +183,7 @@ def _pre_create_snippet(_store: ViewStore, body: dict) -> None:
 
 def _pre_create_time_entry(_store: ViewStore, body: dict) -> None:
     # Times typed by hand come naive: stored with their UTC offset, as the
-    # timer's own are (clocktime.py, tk_3a363c87).
+    # timer's own are (clocktime.py).
     from .timelib import stamp_offsets
     body.update(stamp_offsets(body))
 
@@ -338,14 +338,14 @@ def doc_path(store: ViewStore, ent: Entity, row: dict, eid: str) -> tuple[str, P
 
 _SLOTS = frozenset({"l1", "l2", "l3", "l4"})
 
-#: What the server owns in a row: compared by no repost (tk_103fef81).
+#: What the server owns in a row: compared by no repost.
 SERVER_OWNED: frozenset[str] = frozenset({"id", "md_ref", "project"}) | mcp_args.STAMPED
 
 
 #: Lenses whose text (l2/l3/l4) a same-id repost does not compare: the
 #: answer is 200 existing whatever text it sends. A prompt's rating keeps no
 #: md_ref in its row; its document is named by an id suffix and no read
-#: shows it, so a repost is judged by its columns alone (tk_103fef81, round 3).
+#: shows it, so a repost is judged by its columns alone.
 TEXT_NOT_COMPARED: frozenset[str] = frozenset({"prompt_run"})
 
 
@@ -362,7 +362,7 @@ def project_canonical(store: ViewStore, code: str) -> str | None:
     did (``projects/<code>`` is a folder), so a filesystem that folds case
     (macOS, Windows) finds ALPHA's folder for «alpha», and Linux does not.
     What is stored is then the folder's own name: «alpha» there is written
-    as «ALPHA», never as a code no page lists (tk_103fef81)."""
+    as «ALPHA», never as a code no page lists."""
     if not PROJECT_CODE_RE.match(code):
         return None
     root = store.data_root / "projects"
@@ -477,7 +477,7 @@ def create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str = "
     existing row instead of appending a duplicate; the answer then carries
     ``existing: true`` so a caller can say so.
 
-    ``strict`` (the generic lens route, tk_103fef81): a project named must
+    ``strict`` (the generic lens route): a project named must
     exist (422), and a repost of the same id must say the same (409,
     ``repost_differs``) — it was answered ``existing`` and the writer took
     its new text for written.
@@ -500,10 +500,10 @@ def _create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str, s
     refuse_agent_write(ent, body)
     if (reason := AGENT_CREATE_REFUSED.get(ent.name)) and written_by_agent(body):
         refuse_agent(reason)
-    # Named with the first line's absence, in one answer (tk_90c1ba5f).
+    # Named with the first line's absence, in one answer.
     why = Reasons()
     if written_by_agent(body):
-        # Identity an agent sends is refused (tk_0b8a32d2), a lens's own
+        # Identity an agent sends is refused, a lens's own
         # column included: a vision's session_id is the server's to fill, and
         # a forged one was stored. The writer is agent_id/actor, and the
         # translator stamps created_date/created_time on every create.
@@ -544,8 +544,7 @@ def _create_entity(store: ViewStore, ent: Entity, body: dict, seed_extra: str, s
     # Python text ("['a value']") in every lens (round 5, agent-shaped
     # writes); the task update refuses it the same way. After
     # PRE_CREATE, which reads a list where one is meant (a task's projects).
-    # Every such column and every value outside its vocabulary, at once
-    # (tk_90c1ba5f).
+    # Every such column and every value outside its vocabulary, at once.
     for col in ent.columns:
         if col not in _SLOTS and isinstance(body.get(col), (list, dict)):
             why.add(f"{col} is text, not a list or an object", code="shape", field=col)

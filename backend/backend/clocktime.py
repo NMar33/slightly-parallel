@@ -5,7 +5,7 @@ state (an auto span's last signal, an away notice's from and to) are
 written as ISO moments *with* their UTC offset: ``2026-11-01T01:30:00-07:00``.
 In the hour the clocks go back a local time comes twice; without the offset
 a later moment read earlier, an away notice came out negative and an auto
-span closed with a negative length and was dropped (tk_3a363c87). Lengths
+span closed with a negative length and was dropped. Lengths
 are worked out from moments that carry their offset, so they are lengths of
 real time whatever the clock on the wall did.
 
@@ -51,7 +51,7 @@ def iso(dt: datetime) -> str:
 
 
 def is_naive(value: Any) -> bool:
-    """A stored moment written without an offset (before tk_3a363c87)."""
+    """A stored moment written without an offset (legacy format)."""
     try:
         return datetime.fromisoformat(str(value or "")).tzinfo is None
     except (TypeError, ValueError):

@@ -1,4 +1,4 @@
-"""A refusal names every reason, not just the first that fired (tk_90c1ba5f).
+"""A refusal names every reason, not just the first that fired.
 
 A check used to return on its first failure: an agent fixed one thing, sent
 again, met the next and guessed its way through. Checks that do not depend

@@ -2166,14 +2166,8 @@ def _has_procfs() -> bool:
     return os.path.isdir("/proc/self")
 
 
-_WIN_PROCESS_ACCESS = 0x00100000 | 0x1000  # SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION
-_WIN_UNSIGNALED = 0x00000102  # Win32 WAIT_TIMEOUT: the process handle is not signaled yet
-
-
 def process_started(pid: int) -> float | None:
-    """When ``pid`` started, as a Unix time; None when it cannot be read or
-    has already exited (a POSIX zombie, or a terminated Windows process whose
-    kernel object is still held open by a handle).
+    """When ``pid`` started, as a Unix time; None when it cannot be read.
 
     Process numbers come back: Windows hands out a dead process's number
     again within minutes. A breadcrumb that names a number names the
@@ -2184,10 +2178,7 @@ def process_started(pid: int) -> float | None:
             return _win_started(pid)
         if os.path.isdir(f"/proc/{pid}"):
             with open(f"/proc/{pid}/stat", encoding="utf-8") as f:
-                fields = f.read().rsplit(")", 1)[1].split()
-            if fields[0] in ("Z", "X"):
-                return None
-            ticks = int(fields[19])
+                ticks = int(f.read().rsplit(")", 1)[1].split()[19])
             with open("/proc/stat", encoding="utf-8") as f:
                 boot = next(int(line.split()[1]) for line in f if line.startswith("btime "))
             return boot + ticks / os.sysconf("SC_CLK_TCK")
@@ -2199,9 +2190,9 @@ def process_started(pid: int) -> float | None:
         # No /proc (macOS): one system call says whether the number is in
         # use; a gone process is answered without ps (tk_5db912fd). A live
         # one, another user's (PermissionError: it exists) and a zombie go
-        # to ps as before, where state Z/X is dropped and a live start time
-        # still tells a reused number apart. 0 and below name process groups
-        # for kill, not a process: they keep the ps path unchanged.
+        # to ps as before, so its start time still tells a reused number
+        # apart. 0 and below name process groups for kill, not a process:
+        # they keep the ps path unchanged.
         if pid > 0:
             try:
                 os.kill(pid, 0)
@@ -2210,22 +2201,15 @@ def process_started(pid: int) -> float | None:
             except PermissionError:
                 pass
         import subprocess
-        got = subprocess.run(["ps", "-o", "state=,lstart=", "-p", str(pid)], capture_output=True, text=True,
+        got = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True,
                              encoding="utf-8", errors="replace", timeout=PROCESS_LOOKUP_TIMEOUT_S, env={**os.environ, "LC_ALL": "C"})
-        parts = got.stdout.split()
-        if len(parts) >= 6:
-            if parts[0].upper().startswith(("Z", "X")):
-                return None
-            parts = parts[1:6]
-        text = " ".join(parts)
+        text = " ".join(got.stdout.split())
         return datetime.strptime(text, "%a %b %d %H:%M:%S %Y").timestamp() if text else None
     except (OSError, ValueError, IndexError, StopIteration, Exception):  # noqa: BLE001 — unknown is an answer
         return None
 
 
 def _win_started(pid: int) -> float | None:
-    if pid <= 0:
-        return None
     import ctypes
     from ctypes import wintypes
     k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
@@ -2235,50 +2219,20 @@ def _win_started(pid: int) -> float | None:
     # handle past 2**31 is cut, GetProcessTimes fails and the handle leaks.
     k32.GetProcessTimes.restype = wintypes.BOOL
     k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
-    k32.WaitForSingleObject.restype = wintypes.DWORD
-    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
     k32.CloseHandle.restype = wintypes.BOOL
     k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    handle = k32.OpenProcess(_WIN_PROCESS_ACCESS, False, pid)
+    handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
     if not handle:
         return None
     try:
         times = [wintypes.FILETIME() for _ in range(4)]
         if not k32.GetProcessTimes(handle, *[ctypes.byref(x) for x in times]):
             return None
-        # Windows keeps the kernel process object addressable by PID while any
-        # handle to it remains open; lpExitTime is undefined while running and
-        # exit code 259 collides with STILL_ACTIVE, so poll the synchronization
-        # state directly on the same handle (accepting only WAIT_TIMEOUT).
-        if k32.WaitForSingleObject(handle, 0) != _WIN_UNSIGNALED:
-            return None
         ft = times[0]
         # 100-ns steps since 1601-01-01.
         return ((ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 1e7 - 11644473600
     finally:
         k32.CloseHandle(handle)
-
-
-def process_runs(pid: int, started: float) -> bool:
-    """True when ``pid`` is still running (not a zombie or a terminated Windows
-    process held by an open handle) and is the very run started at ``started``."""
-    if pid <= 0 or not math.isfinite(started):
-        return False
-    if os.name == "nt" or _has_procfs():
-        actual = process_started(pid)
-        return actual is not None and abs(actual - started) < 0.01
-    try:
-        import psutil
-    except ImportError:
-        actual = process_started(pid)
-        return actual is not None and -0.01 <= started - actual < 1.01
-    try:
-        proc = psutil.Process(pid)
-        if proc.status() in (psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD):
-            return False
-        return abs(proc.create_time() - started) < 0.01
-    except (psutil.Error, OSError, ValueError):
-        return False
 
 
 def load_beside(name: str) -> Any:

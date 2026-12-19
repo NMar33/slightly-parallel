@@ -329,7 +329,7 @@ def _inflight_turn(
     store: ViewStore, meta: dict[str, Any], agent: str, last_turn: int, folder: Path | None = None,
 ) -> tuple[int, str, tuple[tuple[int, int], ...]] | None:
     """In-flight Antigravity operator prompt recorded at PreInvocation/BeforeAgent
-    before Stop writes chat.md (tk_9de24ead). Ignored once chat.md reaches that
+    before Stop writes chat.md. Ignored once chat.md reaches that
     turn or if its text fails the same operator-message check as chat.md."""
     raw = meta.get("inflight_prompt")
     if not isinstance(raw, dict):
@@ -628,8 +628,8 @@ def choose_lane(store: ViewStore, task_id: str, lane: str) -> dict:
 
 def lane_for(store: ViewStore, project: str, command: str, named: str) -> str:
     """The lane an agent's card lands in. Named in the message's braces: the
-    board's, matched without case, else a new lane as typed (note
-    nt_258a7ed7 §3: anything that is not a project is a lane); not named:
+    board's, matched without case, else a new lane as typed (anything that
+    is not a project is a lane); not named:
     #now's own lane from Settings, and #task's none ("unassigned")."""
     if named:
         for lane in board_lanes(store, project, for_write=True):
@@ -695,7 +695,7 @@ def task_braces(
 
 
 def _check_level(store: ViewStore, agent: str, body: dict, named: str = "") -> None:
-    """The agent's task level (note nt_258a7ed7 §3): at level 1 its tasks go
+    """The agent's task level: at level 1 its tasks go
     to its home only — or to the project the operator named in braces
     (``named``); levels 2 and 3 take any member project (the gate checked
     membership before the request got here). Refused with one line, 403."""
@@ -760,7 +760,7 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
 
     cmd_priority = task_command_priority(message, quote_spans=quote_spans) if command else ""
     legacy_col = task_command_legacy_column(message, quote_spans=quote_spans) if command == "now" else ""
-    # The rest are named together (tk_90c1ba5f): the status, the text, the
+    # The rest are named together: the status, the text, the
     # lane, the title, the tags.
     why = Reasons()
     status = str(body.get("status") or "").strip() or (column if command == "now" else "agent")
@@ -879,7 +879,7 @@ def gate_agent_create(body: dict, store: ViewStore, said: tuple[str, str, str, s
     if choice := braces.get("lane_choice"):
         body["lane_choice"] = json.dumps(choice, ensure_ascii=False)
     # The gate's own verdict: this write is the card of the #now at that
-    # turn. A write after the #now card (now_written) is not (tk_a5dc8b0c).
+    # turn. A write after the #now card (now_written) is not.
     return sorted(set(ignored) | dropped), {**braces, NOW_TURN: said_turn if command == "now" else 0}
 
 
@@ -1286,7 +1286,7 @@ def _enrich_now(store: ViewStore, task_id: str, agent: str, body: dict, message:
 
 
 # ---------------------------------------------------------------------------
-# The move (tk_d1d25a4d step 3, note nt_258a7ed7 §3 «The move», level 3)
+# The move (level 3)
 # ---------------------------------------------------------------------------
 
 MOVE_LEVEL = 3
@@ -1326,7 +1326,7 @@ def move_task(
     to = str(to or "").strip()
     if not to:
         raise HTTPException(status_code=422, detail="to names the project the task moves to")
-    # Every reason at once, all before any write (tk_90c1ba5f). A missing
+    # Every reason at once, all before any write. A missing
     # task or project is the only reason; no access (the source by the gate,
     # then the level and ``to``) ends the answer, naming nothing about the
     # task; then a closed task, the same project and, for an agent, the

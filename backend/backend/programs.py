@@ -1,4 +1,4 @@
-"""Programs as participants (tk_b7ef3827): a program — the test hub first —
+"""Programs as participants: a program — the test hub first —
 talks to Slightly Parallel the way an agent does, through the MCP translator
 (``python -m backend.mcp``), with an identity of its own and narrow rights.
 

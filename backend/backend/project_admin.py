@@ -15,7 +15,7 @@ Every folder and file goes to the trash by one ``os.rename`` (the trash is
 inside the data root, so on its volume), never ``shutil.move``: its
 fallback copies, then deletes, and a delete that stops partway (Windows, a
 handle open inside the folder) leaves the live project half deleted behind
-a full copy in the trash (tk_dc394600). The renames come first, before any
+a full copy in the trash. The renames come first, before any
 ledger row moves; the first that fails puts back what was moved, newest
 first, and the delete is refused in one line naming the path and the state
 (``DeleteRefused``), as the backup restore's swap does.
@@ -579,7 +579,7 @@ def _sweep_side_ledgers(data_root: Path, trash: Path, code: str, owned: dict[str
 
 
 class ProjectHeld(Exception):
-    """Rule 1 of a project delete (tk_d1d25a4d, note nt_9de63b9e §5): the
+    """Rule 1 of a project delete: the
     project holds the chat folder of an agent that is a member elsewhere."""
 
     def __init__(self, code: str, held: list[dict[str, Any]]) -> None:
@@ -662,7 +662,7 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
     """Archive everything the project owns; returns what moved and where.
 
     The membership ledger's lock is held from the check through the move to
-    the trash (tk_d1d25a4d): a join of this project waits, then finds it
+    the trash: a join of this project waits, then finds it
     gone; a join elsewhere by one of its chats either lands first, and the
     delete is refused, or finds the chat gone. Rule 1 refuses the delete
     while the project holds the chat of an agent that is a member elsewhere
@@ -672,7 +672,7 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
     so the leaves come before the renames; a delete then refused
     (``DeleteRefused``) writes each of those agents a ``join`` back, value
     «project delete refused»; so does any other failure before the ledger
-    phase, a 500 naming what is left in the trash (tk_12279f82). A failure
+    phase, a 500 naming what is left in the trash. A failure
     after the renames, in the ledger
     phase, is a 500 naming the trash folder and what is where; the folder is
     marked unfinished, and the next delete of the project finishes into it
@@ -735,7 +735,7 @@ def delete_project_data(store: ViewStore, code: str) -> dict[str, Any]:
             refused.args = (refused.detail,)
             raise
         except BaseException as e:
-            # Any other failure (tk_12279f82): what moved goes back, every
+            # Any other failure: what moved goes back, every
             # agent the ledger shows as left joins again (an append can
             # write its row and still raise), and the line says what is left
             # in the trash. Nothing written at all: the error goes on as it was.
@@ -1663,8 +1663,8 @@ def known_projects(store: ViewStore) -> list[dict[str, Any]]:
         for r in read_rows(store.data_root / csv_name):
             for code in str(r.get("project") or "").split(","):
                 bump(code.strip(), "rows")
-    # The agents whose chat holds a project back from a delete (rule 1,
-    # tk_d1d25a4d), each with the projects its chat can move to.
+    # The agents whose chat holds a project back from a delete (rule 1),
+    # each with the projects its chat can move to.
     try:
         held = held_by_project(store.data_root)
     except memberships_unreadable():

@@ -463,7 +463,7 @@ def agent_link_create(
     to the one that continued). Idempotent on (from, to, kind) — posting
     again returns the stored row; use update to change its note or style.
     """
-    # The operator draws the lanes; no MCP tool writes here (tk_0b8a32d2).
+    # The operator draws the lanes; no MCP tool writes here.
     operator_only(body, "Linking lanes on the Agents page", "tell the operator which chats belong together")
     frm = str(body.get("from") or "").strip()
     to = str(body.get("to") or "").strip()
@@ -482,8 +482,8 @@ def agent_link_create(
             status_code=422, detail=f"style must be one of {', '.join(AGENT_LINK_STYLES)}"
         )
     a, b = _raw_agent(store, frm), _raw_agent(store, to)
-    # Two chats link when they share a project (tk_d1d25a4d step 3, note
-    # nt_258a7ed7 §7): the link is filed in the from-chat's home when they
+    # Two chats link when they share a project: the link is filed in the
+    # from-chat's home when they
     # share it, else in the first project they share.
     from .. import memberships
     va, vb = memberships.agent_view(store, frm), memberships.agent_view(store, to)

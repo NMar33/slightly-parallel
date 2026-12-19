@@ -1,6 +1,6 @@
 """Which messages between agents stay in the working ledger.
 
-The operator's rule (tk_bb6b0378, decision dc_568ff8bf). Time is counted in
+The operator's rule. Time is counted in
 working days of the system: a day counts when at least ``ACTIVE_DAY_MIN``
 messages were sent on it (read from the ledger and its archive); a day
 without work does not exist for the rule. A message stays when any holds:

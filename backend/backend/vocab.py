@@ -74,7 +74,7 @@ ENUM_FIELDS.update({
 
 def enum_problems(ent_name: str, body: dict) -> list[tuple[str, str]]:
     """Every field of ``body`` outside its vocabulary: ``(field, line)``
-    each, in the vocabulary's order (tk_90c1ba5f names them all)."""
+    each, in the vocabulary's order (every violation is named)."""
     out: list[tuple[str, str]] = []
     for field, allowed in ENUM_FIELDS.get(ent_name, {}).items():
         v = body.get(field)

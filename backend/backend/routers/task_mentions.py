@@ -35,8 +35,7 @@ def tasks_mentions_summary(
     clauses, params = ["1=1"], []
     if project:
         # The tasks the project's board shows (their project or projects),
-        # named in any chat: a member chat filed elsewhere counts too
-        # (tk_d1d25a4d step 3, note nt_258a7ed7 §7).
+        # named in any chat: a member chat filed elsewhere counts too.
         clauses.append("task_id IN (SELECT id FROM tasks_mutual WHERE project = ? "
                        "OR list_contains(string_split(COALESCE(projects, ''), ','), ?))")
         params.extend([project, project])
