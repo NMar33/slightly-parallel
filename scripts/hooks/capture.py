@@ -1192,14 +1192,14 @@ class TurnCapture:
             meta["chat_bytes"] = fh.tell()
         return stamp
 
-    def _detect_quote_spans(self, text: str, *, turn: int, meta: dict) -> tuple[list, bool]:
-        """Detect policy-independent SP quote spans in ``text`` (fail-open, <= 30 ms)."""
+    def _find_quote_spans(self, text: str, *, turn: int, meta: dict) -> list:
+        """Detect confirmed SP quote spans in ``text`` (fail-open, ≤ 30 ms)."""
         if spquotes is None or not text or "#" not in text:
-            return [], False
+            return []
         try:
             last_task = str(meta.get("last_task") or "").strip()
             tids = (last_task,) if last_task else ()
-            det = spquotes.detect_sp_quotes_result(
+            return spquotes.find_sp_quotes(
                 text,
                 data_root=self.data_root,
                 project=self.project,
@@ -1208,26 +1208,11 @@ class TurnCapture:
                 task_ids=tids,
                 require_hash=True,
             )
-            return list(det.spans), bool(det.whole_agent)
         except Exception as exc:  # noqa: BLE001 — fail open, never break capture
             self._lost("SP quote detection failed", exc)
-            return [], False
-
-    def _find_quote_spans(self, text: str, *, turn: int, meta: dict) -> list:
-        """Detect command-silencing SP quote spans in ``text`` (fail-open, <= 30 ms)."""
-        detected, whole_agent = self._detect_quote_spans(text, turn=turn, meta=meta)
-        if spquotes is None or not detected:
             return []
-        return spquotes.silenced_quote_spans(text, detected, whole_agent=whole_agent)
 
-    def _record_quote_spans(
-        self,
-        *,
-        turn: int,
-        text: str,
-        spans: list,
-        whole_agent: bool = False,
-    ) -> None:
+    def _record_quote_spans(self, *, turn: int, text: str, spans: list) -> None:
         if spquotes is None or not spans:
             return
         try:
@@ -1236,7 +1221,6 @@ class TurnCapture:
                 turn=turn,
                 text=text,
                 spans=spans,
-                whole_agent=whole_agent,
                 append_fn=lambda p, line: shared.append_locked(p, line, timeout_s=self._lock_timeout()),
             )
         except Exception as exc:  # noqa: BLE001 — capture never stops for it
@@ -1268,6 +1252,49 @@ class TurnCapture:
             )
         except Exception as exc:  # noqa: BLE001 — capture never stops for it
             self._lost("quote index not updated", exc)
+
+    def _shift_quote_index(self, *, end_byte: int, delta: int) -> None:
+        """Keep derived quote-index.jsonl byte offsets aligned after an in-place
+        synthetic-close replacement shifts later bytes in chat.md by ``delta``."""
+        if spquotes is None or delta == 0:
+            return
+        idx_path = self.folder / spquotes.QUOTE_INDEX_FILE
+        if not idx_path.is_file():
+            return
+        try:
+            with shared.locked(idx_path, timeout_s=self._lock_timeout()) as held:
+                if not held or not idx_path.is_file():
+                    return
+                lines = idx_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                out: list[str] = []
+                changed = False
+                for raw_line in lines:
+                    stripped = raw_line.strip()
+                    if not stripped:
+                        continue
+                    try:
+                        rec = json.loads(stripped)
+                    except ValueError:
+                        out.append(raw_line)
+                        continue
+                    if isinstance(rec, dict) and isinstance(rec.get("o"), int) and rec["o"] >= end_byte:
+                        rec["o"] = rec["o"] + delta
+                        changed = True
+                        out.append(json.dumps(rec, separators=(",", ":"), ensure_ascii=False))
+                    else:
+                        out.append(stripped)
+                if not changed:
+                    return
+                fd, tmp = tempfile.mkstemp(dir=self.folder, suffix=".qidx.tmp")
+                try:
+                    with os.fdopen(fd, "wb") as fh:
+                        fh.write(("\n".join(out) + "\n").encode("utf-8"))
+                        fh.flush()
+                    _replace(tmp, idx_path)
+                finally:
+                    Path(tmp).unlink(missing_ok=True)
+        except Exception as exc:  # noqa: BLE001 — derived index never blocks capture
+            self._lost("quote index not shifted", exc)
 
     def _append_prompt(self, meta: dict, turn: int, started: str, user: str, ordered: bool, session_ref: str) -> str:
         header = f"\n## Turn {turn} · {started}\n"
@@ -1344,8 +1371,8 @@ class TurnCapture:
         return self.folder / shared.PENDING_CAPTURE_DIR
 
     def _has_pending_spool(self) -> bool:
-        spool_dir = self._spool_dir()
-        return spool_dir.is_dir() and any(spool_dir.glob("*.json"))
+        """True when spooled files exist or the spool directory cannot be read."""
+        return shared.has_pending_spool(self.folder) is not False
 
     def _spool_event(self, kind: str, payload: dict) -> Path:
         """Persist a turn start or end durably when meta/stamp locks are busy.
@@ -1364,7 +1391,7 @@ class TurnCapture:
                 )
             spool_dir = self._spool_dir()
             spool_dir.mkdir(parents=True, exist_ok=True)
-            existing = sorted(spool_dir.glob("*.json"))
+            existing = shared.pending_spool_files(self.folder)
             last_ns = 0
             if existing:
                 head = existing[-1].name.split("-", 1)[0]
@@ -1399,6 +1426,19 @@ class TurnCapture:
             except ValueError:
                 continue
             if isinstance(row, dict) and row.get("spool_key") == spool_key:
+                return True
+        return False
+
+    def _journal_has_turn(self, name: str, turn: int) -> bool:
+        path = self.folder / f"{name}.jsonl"
+        if not path.is_file():
+            return False
+        for line in reversed(shared.tail_lines(path)):
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("turn") == turn:
                 return True
         return False
 
@@ -1509,17 +1549,23 @@ class TurnCapture:
         or finalization failure stops the loop immediately so newer events never
         overtake older ones and unfinished finalization resumes on retry.
         """
-        spool_dir = self._spool_dir()
-        if not spool_dir.is_dir():
+        try:
+            files = shared.pending_spool_files(self.folder)
+        except OSError as exc:
+            self._lost("spooled capture directory unreadable", exc)
             return 0
-        files = sorted(spool_dir.glob("*.json"))
         if not files:
             return 0
         drained = 0
         with shared.locked(self.folder / "capture-stamps", self._lock_timeout()) as held:
             if not held:
                 return 0
-            for path in sorted(spool_dir.glob("*.json")):
+            try:
+                files = shared.pending_spool_files(self.folder)
+            except OSError as exc:
+                self._lost("spooled capture directory unreadable", exc)
+                return 0
+            for path in files:
                 try:
                     record = json.loads(path.read_text(encoding="utf-8"))
                 except FileNotFoundError:
@@ -1581,7 +1627,10 @@ class TurnCapture:
                                     stop_observation=payload.get("stop_observation"),
                                     transcript_checkpoint=payload.get("transcript_checkpoint"),
                                     ended_at=payload.get("ended_at") or record.get("at"),
+                                    turn_started=payload.get("turn_started"),
                                     spool_key=key,
+                                    expected_turn=payload.get("expected_turn"),
+                                    expected_started=payload.get("expected_started"),
                                 )
                                 if closed is not None:
                                     self._pop_closed_markup()
@@ -1725,6 +1774,7 @@ class TurnCapture:
                 points = seg.points
                 touched = seg.touched
                 committed = seg.committed
+        used_placeholder = not bool(text)
         text = text or OPEN_TURN_REASONS[reason]
         self.complete_turn(
             text,
@@ -1732,8 +1782,12 @@ class TurnCapture:
             points=points,
             touched=touched,
             committed=committed,
+            expected_turn=expected_turn,
+            expected_started=expected_started,
+            allow_spool=(reason != "stop_missed"),
+            synthetic_reason=(reason if reason == "stop_missed" and used_placeholder else ""),
         )
-        return True
+        return bool(getattr(self, "_last_turn_closed", False))
 
     # -- public API ---------------------------------------------------------
 
@@ -1814,17 +1868,9 @@ class TurnCapture:
                     resolved_terminal = meta_tid
             snap_copy = dict(snap)
             preview_turn = int(snap.get("message_count", 0)) + 1
-            detected_preview, whole_agent_preview = (
-                ([], False) if (quiet or preview_helper)
-                else self._detect_quote_spans(transformed_text or "", turn=preview_turn, meta=snap)
-            )
             quote_spans_preview = (
-                [] if (spquotes is None or not detected_preview)
-                else spquotes.silenced_quote_spans(
-                    transformed_text or "",
-                    detected_preview,
-                    whole_agent=whole_agent_preview,
-                )
+                [] if (quiet or preview_helper)
+                else self._find_quote_spans(transformed_text or "", turn=preview_turn, meta=snap)
             )
             raw_spans_preview = tuple((sp.start, sp.end) for sp in quote_spans_preview)
             said_preview = (
@@ -1845,8 +1891,6 @@ class TurnCapture:
                 "dirty_before": dirty_before,
                 "resolved_terminal": resolved_terminal,
                 "quote_spans": quote_spans_preview,
-                "detected_quote_spans": detected_preview,
-                "detected_whole_agent": whole_agent_preview,
                 "quote_turn": preview_turn,
                 "quote_text": transformed_text or "",
                 "snap_tasks_seen": snap.get("tasks_seen"),
@@ -2163,36 +2207,19 @@ class TurnCapture:
         started_display, started_dt, started_epoch = _parse_stamp(started_at)
         started = started_display or now_iso()
         if quiet or helper:
-            detected_spans: list = []
-            whole_agent_match = False
             quote_spans = []
         elif pre.get("quote_turn") == turn and pre.get("quote_text") == (effective_text or "") and "quote_spans" in pre:
-            detected_spans = list(pre.get("detected_quote_spans") or pre["quote_spans"])
-            whole_agent_match = bool(pre.get("detected_whole_agent"))
             quote_spans = list(pre["quote_spans"])
         else:
-            detected_spans, whole_agent_match = self._detect_quote_spans(effective_text or "", turn=turn, meta=meta)
-            quote_spans = (
-                [] if (spquotes is None or not detected_spans)
-                else spquotes.silenced_quote_spans(
-                    effective_text or "",
-                    detected_spans,
-                    whole_agent=whole_agent_match,
-                )
-            )
+            quote_spans = self._find_quote_spans(effective_text or "", turn=turn, meta=meta)
         raw_quote_spans = tuple((sp.start, sp.end) for sp in quote_spans)
         said = "" if helper else shared.command_text(effective_text or "", quote_spans=raw_quote_spans)
         easy = shared.easy_targets(said) if "#easy" in said.lower() else {}
         think = shared.think_targets(said) if "#think" in said.lower() else {}
         ordered = any(easy.values()) or any(think.values())
         meta.pop("pending_chat_gap", None)
-        if detected_spans:
-            self._record_quote_spans(
-                turn=turn,
-                text=effective_text or "",
-                spans=detected_spans,
-                whole_agent=whole_agent_match,
-            )
+        if quote_spans:
+            self._record_quote_spans(turn=turn, text=effective_text or "", spans=quote_spans)
         before_bytes = int(meta["chat_bytes"]) if meta.get("chat_bytes") is not None else self._chat_size()
         started = self._append_prompt(meta, turn, started, effective_text, ordered, session_ref if not helper else "")
         after_bytes = int(meta.get("chat_bytes") or self._chat_size())
@@ -2374,7 +2401,9 @@ class TurnCapture:
                       turn_started: str | None = None, continuation: bool = False,
                       codex_turn_id: str | None = None, recover_session: str = "",
                       stop_observation: dict | None = None, transcript_checkpoint: dict | None = None,
-                      ended_at: str | None = None) -> bool:
+                      ended_at: str | None = None,
+                      expected_turn: int | None = None, expected_started: str | None = None,
+                      allow_spool: bool = True, synthetic_reason: str = "") -> bool:
         """Attach the final answer and return whether it belonged to a ping.
 
         Drains any spooled events first so a turn whose prompt was spooled is
@@ -2382,11 +2411,22 @@ class TurnCapture:
         still contended after the lock budget, spools the close event durably
         to ``pending-capture/`` instead of losing the turn end.
         """
+        self._last_turn_closed = False
         if not self.folder.is_dir():
             return False
         self.drain_spool()
 
+        target_turn = expected_turn
+        target_started = expected_started
+        if target_turn is None and not synthetic_reason and shared.has_pending_spool(self.folder) is False:
+            snap = self._load_meta()
+            if snap.get("pending_turn") is not None:
+                target_turn = int(snap["pending_turn"])
+                target_started = str(snap.get("pending_started") or "")
+
         def _spool_close() -> bool:
+            if not allow_spool:
+                return False
             ended_stamp = _parse_stamp(ended_at)[0] or now_iso()
             self._spool_event("close", {
                 "agent_text": agent_text,
@@ -2404,7 +2444,10 @@ class TurnCapture:
                 "stop_observation": stop_observation,
                 "transcript_checkpoint": transcript_checkpoint,
                 "ended_at": ended_stamp,
+                "expected_turn": target_turn,
+                "expected_started": target_started,
             })
+            self._last_turn_closed = True
             return False
 
         if self._has_pending_spool():
@@ -2422,11 +2465,16 @@ class TurnCapture:
                                           transcript=transcript, recover_session=recover_session,
                                           touched_work=bool(touched), stop_observation=stop_observation,
                                           transcript_checkpoint=transcript_checkpoint,
-                                          ended_at=ended_at)
+                                          ended_at=ended_at,
+                                          turn_started=turn_started,
+                                          expected_turn=target_turn,
+                                          expected_started=target_started,
+                                          synthetic_reason=synthetic_reason)
             except TimeoutError:
                 return _spool_close()
             if closed is None:
                 return False
+            self._last_turn_closed = True
             return self._finish_closed_turn(
                 closed,
                 transcript=transcript,
@@ -2459,9 +2507,10 @@ class TurnCapture:
     ) -> bool:
         done = stage_done if stage_done is not None else set()
         turn, started, ended, cwd, ping, before = closed
+        is_continuation = bool(closed_markup and closed_markup[5])
         if ping:
             if "turns" not in done:
-                if not self._journal_has_event("turns", spool_key):
+                if not self._journal_has_event("turns", spool_key) and (is_continuation or not self._journal_has_turn("turns", turn)):
                     self._stamp_time(
                         turn, started, ended, ping=True,
                         spool_key=spool_key, raise_on_error=raise_on_io_error,
@@ -2480,7 +2529,7 @@ class TurnCapture:
             if on_stage_done is not None:
                 on_stage_done("markup", None)
         if "turns" not in done:
-            if not self._journal_has_event("turns", spool_key):
+            if not self._journal_has_event("turns", spool_key) and (is_continuation or not self._journal_has_turn("turns", turn)):
                 self._stamp_time(
                     turn, started, ended, transcript, times, points,
                     spool_key=spool_key, raise_on_error=raise_on_io_error,
@@ -2489,7 +2538,7 @@ class TurnCapture:
                 on_stage_done("turns", None)
         commits: list[str]
         if "work" not in done:
-            if not self._journal_has_event("work", spool_key):
+            if not self._journal_has_event("work", spool_key) and (is_continuation or not self._journal_has_turn("work", turn)):
                 commits = self._stamp_work(
                     turn, cwd, touched, started, commit_calls, turn_started, before,
                     spool_key=spool_key, raise_on_error=raise_on_io_error,
@@ -2539,15 +2588,167 @@ class TurnCapture:
         meta["unsigned_sure"] = bool(meta.get("unsigned_sure")) or sure
         _atomic_write_json(self.meta_path, meta)
 
+    @staticmethod
+    def _synthetic_closes(meta: dict) -> list[dict[str, Any]]:
+        raw = meta.get("synthetic_closes")
+        return [dict(item) for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
+
+    def _replace_synthetic_close_locked(
+        self,
+        meta: dict,
+        agent_text: str,
+        *,
+        expected_turn: int | None,
+        expected_started: str | None,
+        codex_turn_id: str | None = None,
+        recover_session: str = "",
+        stop_observation: dict | None = None,
+        transcript_checkpoint: dict | None = None,
+        ended_at: str | None = None,
+        turn_started: str | None = None,
+        spool_key: str | None = None,
+    ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
+        """Replace an earlier synthetic stop_missed placeholder for the matching
+        turn without touching any newer open turn or accepting duplicate stops."""
+        if not agent_text.strip() or agent_text == REPLY_MISSING or recover_session or not self.chat_path.exists():
+            return None
+        known = meta.get("codex_turn_ids") or []
+        if codex_turn_id and codex_turn_id in known:
+            return None
+        entries = self._synthetic_closes(meta)
+        if not entries:
+            return None
+        idx = None
+        for i in range(len(entries) - 1, -1, -1):
+            entry = entries[i]
+            entry_turn = int(entry.get("turn") or 0)
+            entry_started = str(entry.get("started") or "")
+            if expected_turn is not None:
+                if entry_turn != int(expected_turn):
+                    continue
+                if expected_started is not None and entry_started != expected_started:
+                    continue
+                idx = i
+                break
+            if meta.get("pending_turn") is None and entry_turn == int(meta.get("message_count") or 0):
+                idx = i
+                break
+        if idx is None:
+            return None
+        entry = entries[idx]
+        entry_started = str(entry.get("started") or "")
+        entry_started_s = _epoch(entry_started) if entry_started else 0.0
+        if expected_turn is None and entry_started_s > 0.0:
+            for raw_ts in (
+                turn_started,
+                ended_at,
+                stop_observation.get("at") if isinstance(stop_observation, dict) else None,
+            ):
+                if not raw_ts:
+                    continue
+                ts_s = _epoch(str(raw_ts))
+                if ts_s > 0.0 and ts_s < entry_started_s:
+                    return None
+        if codex_turn_id == "":
+            entry_user = str(entry.get("user_text") or "")
+            pair = _codex_turn_pair(entry_user, agent_text)
+            if any(s.get("pair") == pair for s in _recent_codex_stops(meta, shared.now_epoch())):
+                return None
+        placeholder = str(entry.get("placeholder") or "")
+        start_byte = int(entry.get("start_byte") or 0)
+        end_byte = int(entry.get("end_byte") or 0)
+        placeholder_bytes = placeholder.replace("\n", os.linesep).encode("utf-8")
+        raw = self.chat_path.read_bytes()
+        if not placeholder_bytes or start_byte < 0 or end_byte > len(raw) or raw[start_byte:end_byte] != placeholder_bytes:
+            return None
+        replacement = f"**Agent**: {escape_content(agent_text.rstrip())}\n"
+        replacement_bytes = replacement.replace("\n", os.linesep).encode("utf-8")
+        new_raw = raw[:start_byte] + replacement_bytes + raw[end_byte:]
+        delta = len(replacement_bytes) - (end_byte - start_byte)
+
+        fd, tmp = tempfile.mkstemp(dir=self.folder, suffix=".chat.tmp")
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(new_raw)
+                fh.flush()
+                os.fsync(fh.fileno())
+            _replace(tmp, self.chat_path)
+            shared.sync_directory(self.folder)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+        meta["chat_bytes"] = len(new_raw)
+        self._shift_quote_index(end_byte=end_byte, delta=delta)
+
+        remaining: list[dict[str, Any]] = []
+        for i, item in enumerate(entries):
+            if i == idx:
+                continue
+            if int(item.get("start_byte") or 0) >= end_byte:
+                item = {
+                    **item,
+                    "start_byte": int(item["start_byte"]) + delta,
+                    "end_byte": int(item["end_byte"]) + delta,
+                }
+            remaining.append(item)
+        if remaining:
+            meta["synthetic_closes"] = remaining[-shared.TURN_HISTORY:]
+        else:
+            meta.pop("synthetic_closes", None)
+
+        turn = int(entry["turn"])
+        started = str(entry.get("started") or "") or None
+        user_text = str(entry.get("user_text") or "")
+        quiet = bool(entry.get("quiet", False))
+        ping = bool(entry.get("ping", False))
+        before = entry.get("before")
+        if not ping and len(replacement_bytes) > 0:
+            self._record_quote_index(
+                turn=turn, role="agent", offset=start_byte, length=len(replacement_bytes),
+                text=agent_text,
+            )
+        if stop_observation is not None and self.meta_path.exists():
+            previous = meta.get("last_stop")
+            previous_at = str(previous.get("at") or "") if isinstance(previous, dict) else ""
+            if stop_observation["at"] >= previous_at:
+                meta["last_stop"] = stop_observation
+        if transcript_checkpoint is not None and meta.get("pending_turn") is None:
+            meta["transcript_pos"] = transcript_checkpoint
+            meta.pop("unanswered_pos", None)
+        if codex_turn_id:
+            _remember_codex_turn(meta, codex_turn_id)
+        elif codex_turn_id == "":
+            now = shared.now_epoch()
+            stops = _recent_codex_stops(meta, now)
+            stops.append({"pair": _codex_turn_pair(user_text, agent_text), "at": now})
+            meta["codex_stop_pairs"] = stops[-shared.TURN_HISTORY:]
+        ended_display, _, _ = _parse_stamp(ended_at)
+        ended = ended_display or now_iso()
+        if int(meta.get("message_count") or 0) == turn:
+            if not quiet:
+                meta["last_answer_at"] = ended
+            if not ping:
+                meta["last_active"] = ended
+        closed_tuple = (turn, started, ended, str(meta.get("cwd") or ""), ping, before)
+        markup = (turn, user_text, agent_text, quiet, bool(meta.get("helper")), False)
+        self._remember_spool_key(meta, spool_key)
+        self._set_spooled_finishing(meta, spool_key, closed_tuple, markup)
+        _atomic_write_json(self.meta_path, meta)
+        self._last_closed_markup = markup
+        return closed_tuple
+
     @_with_meta_lock
     def _close_turn(self, agent_text: str, *, close_if_missing: bool,
                     continuation: bool = False, codex_turn_id: str | None = None,
                     transcript: str | None = None, recover_session: str = "", touched_work: bool = False,
                     stop_observation: dict | None = None, transcript_checkpoint: dict | None = None,
-                    ended_at: str | None = None,
+                    ended_at: str | None = None, turn_started: str | None = None,
+                    expected_turn: int | None = None, expected_started: str | None = None,
+                    synthetic_reason: str = "",
                     ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
         """The answer into chat.md and the turn out of meta.json, under the
         lock. Answers what the stamps need, or None when nothing closed."""
+        if self._has_pending_spool():
+            raise TimeoutError("older spooled capture events are still pending")
         meta = self._load_meta()
         return self._close_turn_locked(
             meta, agent_text,
@@ -2555,15 +2756,43 @@ class TurnCapture:
             codex_turn_id=codex_turn_id, transcript=transcript,
             recover_session=recover_session, touched_work=touched_work,
             stop_observation=stop_observation, transcript_checkpoint=transcript_checkpoint,
-            ended_at=ended_at,
+            ended_at=ended_at, turn_started=turn_started,
+            expected_turn=expected_turn,
+            expected_started=expected_started,
+            synthetic_reason=synthetic_reason,
         )
 
     def _close_turn_locked(self, meta: dict, agent_text: str, *, close_if_missing: bool,
                            continuation: bool = False, codex_turn_id: str | None = None,
                            transcript: str | None = None, recover_session: str = "", touched_work: bool = False,
                            stop_observation: dict | None = None, transcript_checkpoint: dict | None = None,
-                           ended_at: str | None = None, spool_key: str | None = None,
+                           ended_at: str | None = None, turn_started: str | None = None,
+                           spool_key: str | None = None,
+                           expected_turn: int | None = None, expected_started: str | None = None,
+                           synthetic_reason: str = "",
                            ) -> tuple[int, str | None, str, str, bool, dict | None] | None:
+        if not synthetic_reason:
+            replaced = self._replace_synthetic_close_locked(
+                meta, agent_text,
+                expected_turn=expected_turn,
+                expected_started=expected_started,
+                codex_turn_id=codex_turn_id,
+                recover_session=recover_session,
+                stop_observation=stop_observation,
+                transcript_checkpoint=transcript_checkpoint,
+                ended_at=ended_at,
+                turn_started=turn_started,
+                spool_key=spool_key,
+            )
+            if replaced is not None:
+                return replaced
+        if expected_turn is not None:
+            cur_turn = meta.get("pending_turn")
+            if cur_turn is None or int(cur_turn) != int(expected_turn):
+                return None
+        if expected_started is not None:
+            if str(meta.get("pending_started") or "") != expected_started:
+                return None
         known = meta.get("codex_turn_ids") or []
         if recover_session:
             last_stop = meta.get("last_stop") or {}
@@ -2619,16 +2848,33 @@ class TurnCapture:
         quiet = bool(meta.pop("pending_quiet", False))
         if not meta.pop("pending_chat_gap", False):
             before_bytes = int(meta["chat_bytes"]) if meta.get("chat_bytes") is not None else self._chat_size()
-            wrote = self._append(meta, turn, f"**Agent**: {escape_content(agent_text.rstrip())}\n",
-                                 following=bool(meta.get("usage_deferred")))
+            agent_line = f"**Agent**: {escape_content(agent_text.rstrip())}\n"
+            wrote = self._append(meta, turn, agent_line, following=bool(meta.get("usage_deferred")))
             after_bytes = int(meta.get("chat_bytes") or self._chat_size())
-            if wrote is not None and not ping and agent_text != REPLY_MISSING and after_bytes > before_bytes:
+            if wrote is not None and not ping and not synthetic_reason and agent_text != REPLY_MISSING and after_bytes > before_bytes:
                 self._record_quote_index(
                     turn=int(turn), role="agent", offset=before_bytes, length=after_bytes - before_bytes,
                     text=agent_text,
                 )
             if wrote is None and meta.pop("usage_deferred", None):
                 self._gap(meta, turn, "deferred exchanges", "answer boundary is ambiguous")
+            elif wrote is not None and synthetic_reason:
+                end_byte = int(meta.get("chat_bytes", self._chat_size()))
+                start_byte = end_byte - len(agent_line.replace("\n", os.linesep).encode("utf-8"))
+                entries = self._synthetic_closes(meta)
+                entries.append({
+                    "turn": int(turn),
+                    "started": str(started or ""),
+                    "user_text": user_text,
+                    "quiet": quiet,
+                    "ping": ping,
+                    "before": before,
+                    "start_byte": start_byte,
+                    "end_byte": end_byte,
+                    "placeholder": agent_line,
+                    "reason": synthetic_reason,
+                })
+                meta["synthetic_closes"] = entries[-shared.TURN_HISTORY:]
         if codex_turn_id:
             _remember_codex_turn(meta, codex_turn_id)
         elif codex_turn_id == "" and agent_text != REPLY_MISSING:

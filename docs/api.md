@@ -252,21 +252,12 @@ together, every refusal in one answer.
   `agent_name` in the agent's `meta.json`. Answers: `agent_id`, `agent_name`.
   Both of these are presentation only; the ids never change.
 - `GET /api/chat/{agent_id}?range=a-b` — a raw `chat.md` line slice.
-- `GET /api/chats/{agent_id}/memory?project=&depth=&topic=&fragment=&expand=&read_id=&caller_chat=&include_markup=` —
+- `GET /api/chats/{agent_id}/memory?project=&depth=&topic=&fragment=&expand=&include_markup=` —
   the chat's memory views (`log`, `quotes`, `highlights`), 3-level `state`
   (`state`, `enabled`, `source`, `chat_mode`, `project_mode`, `global_enabled`, `project`),
   turn coverage, and selectively `expanded` full items (`38/u`, `38/a`,
   `38/m:msg_…`, `fr_01/work`, `fr_01`), plus `markup_by_turn` when
-  `include_markup=1`. When `read_id` (`mr_…`) is given, `caller_chat` must match
-  the `read_id` owner (`403` otherwise) and turns/fragments are bound to that
-  read's historical cutoff slice (`409` `slice_expired` or `422`
-  `slice_out_of_bounds`). Pure read: writes nothing to disk.
-- `POST /api/chats/{agent_id}/memory/context` — assemble a budget-bounded memory
-  context packet (`>= 1500` tokens; MCP `memory_context {target, budget?, focus?, explore?, entry_mode?, project?}`
-  and trusted local compaction/handover hooks) for a chat (with inherited
-  lineage), a task (`tk_…`), or a core (`cr_…`). Answers `{read_id, packet, meta}`,
-  keeping the dynamic `read_id` outside the start of `packet` for KV-cache
-  stability. Pure read: writes nothing to disk.
+  `include_markup=1`. Pure read: writes nothing to disk.
 - `POST /api/chats/{agent_id}/memory/mark` — agent batch session write (MCP
   `chat_mark {mark?, skipped_turns?, link_fragments?, project?, request_id?}`):
   groups turns into topics (`tp_…`) and fragments (`fr_…`) with factual `log`,

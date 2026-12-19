@@ -10,7 +10,6 @@ and ``agent_memberships.csv`` stat signatures). ``chat.md``, ``markup.json``, ``
 
 from __future__ import annotations
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime
 import os
@@ -86,55 +85,41 @@ def _pending_pair(staged: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any
     return chatmarkup_core.pending_memory_pair_consistent(staged)
 
 
-def _read_chat_memory_pair_strict_pure(mem_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """P10-pure strict lock-free read of ``(topics_doc, frags_doc)`` raising ``MemoryStorageError`` on damage."""
+def _read_chat_memory_pair_pure(mem_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """P10-pure lock-free read of ``(topics_doc, frags_doc)`` honoring ``.pending_write.json`` and ``tx_id``."""
     pending_file = mem_dir / chatmarkup_core.PENDING_WRITE_FILENAME
     topics_file = mem_dir / chatmarkup_core.TOPICS_FILENAME
     frags_file = mem_dir / chatmarkup_core.FRAGMENTS_FILENAME
+    fallback: tuple[dict[str, Any], dict[str, Any]] = ({}, {})
 
     for attempt in range(INDEX_SNAPSHOT_MAX_ATTEMPTS):
-        p_before = chatmarkup_core.read_pending_memory_pair_strict(pending_file)
+        p_before = _pending_pair(chatmarkup_core.read_json_dict(pending_file))
         if p_before is not None:
-            return p_before[0], p_before[1]
+            return p_before
 
-        t_doc = chatmarkup_core.read_json_strict(topics_file)
-        f_doc = chatmarkup_core.read_json_strict(frags_file)
+        t_doc = chatmarkup_core.read_json_dict(topics_file)
+        f_doc = chatmarkup_core.read_json_dict(frags_file)
 
-        p_after = chatmarkup_core.read_pending_memory_pair_strict(pending_file)
+        p_after = _pending_pair(chatmarkup_core.read_json_dict(pending_file))
         if p_after is not None:
-            return p_after[0], p_after[1]
+            return p_after
 
-        try:
-            return chatmarkup_core.validate_memory_pair_strict(t_doc, f_doc, label=str(mem_dir))
-        except chatmarkup_core.MemoryStorageError:
-            if attempt + 1 < INDEX_SNAPSHOT_MAX_ATTEMPTS:
-                time.sleep(chatmarkup_core.READ_RETRY_DELAY_S)
-                continue
-            raise
-    raise AssertionError("unreachable")
+        fallback = (t_doc, f_doc)
+        if _consistent_pair(t_doc, f_doc):
+            return t_doc, f_doc
+        if attempt + 1 < INDEX_SNAPSHOT_MAX_ATTEMPTS:
+            time.sleep(chatmarkup_core.READ_RETRY_DELAY_S)
 
-
-def _read_chat_memory_pair_pure(mem_dir: Path) -> tuple[dict[str, Any], dict[str, Any]]:
-    """P10-pure lock-free read of ``(topics_doc, frags_doc)`` honoring ``.pending_write.json`` and ``tx_id``."""
-    try:
-        return _read_chat_memory_pair_strict_pure(mem_dir)
-    except chatmarkup_core.MemoryStorageError:
-        return {}, {}
+    return fallback if _consistent_pair(fallback[0], fallback[1]) else ({}, {})
 
 
 def _resolve_inherited_field(frag_obj: dict[str, Any], topic_obj: dict[str, Any] | None, field: str) -> list[str]:
-    raw_direct = frag_obj.get(field)
-    if raw_direct is not None and not isinstance(raw_direct, list):
-        raise chatmarkup_core.MemoryStorageError(f"fragment.{field} must be a list")
-    direct_vals = [str(v).strip() for v in (raw_direct or []) if isinstance(v, str) and v.strip()]
+    direct_vals = [str(v).strip() for v in (frag_obj.get(field) or []) if isinstance(v, str) and v.strip()]
     if direct_vals or frag_obj.get(f"{field}_explicit") is True:
         return direct_vals
-    raw_topic = (topic_obj or {}).get(field)
-    if raw_topic is not None and not isinstance(raw_topic, list):
-        raise chatmarkup_core.MemoryStorageError(f"topic.{field} must be a list")
     topic_vals = [
         str(v).strip()
-        for v in (raw_topic or [])
+        for v in ((topic_obj or {}).get(field) or [])
         if isinstance(v, str) and v.strip()
     ]
     return list(topic_vals) if len(topic_vals) == 1 else []
@@ -237,7 +222,6 @@ class _CachedChatState:
     skipped_turns: tuple[int, ...]
     lineage_doc: dict[str, Any] | None
     outgoing_invalidations: list[dict[str, Any]]
-    storage_error: str | None = None
 
 
 def _fragment_chrono_key(frag: IndexedFragment) -> tuple[int, str, tuple[int, int, str]]:
@@ -325,23 +309,6 @@ class MemoryIndex:
             self.refresh()
             return {k: [dict(e) for e in v] for k, v in self._invalidated_by.items()}
 
-    def raise_if_corrupt(
-        self,
-        *,
-        chat_ids: Sequence[str] = (),
-        projects: Sequence[str] = (),
-    ) -> None:
-        """Raise ``MemoryStorageError`` if any participating chat or accessible project chat has damaged JSON."""
-        wanted_chats = {str(c).strip() for c in chat_ids if str(c).strip()}
-        wanted_projs = {str(p).strip() for p in projects if str(p).strip()}
-        if not wanted_chats and not wanted_projs:
-            return
-        with self._lock:
-            self.refresh()
-            for (_proj, aid), st in sorted(self._per_chat.items()):
-                if st.storage_error and (aid in wanted_chats or st.project in wanted_projs or _proj in wanted_projs):
-                    raise chatmarkup_core.MemoryStorageError(st.storage_error)
-
     def _parse_one_chat(
         self,
         proj_dir_name: str,
@@ -355,20 +322,8 @@ class MemoryIndex:
             tuple[int, int, int] | None,
         ],
     ) -> _CachedChatState:
-        eff_project = proj_dir_name
+        eff_project = chatstore.project_of(folder) if meta_sig is not None else proj_dir_name
         mem_dir = folder / chatmarkup_core.MEMORY_DIRNAME
-        storage_errors: list[str] = []
-
-        if meta_sig is not None:
-            try:
-                meta_doc = chatmarkup_core.read_json_strict(folder / "meta.json")
-                raw_proj = meta_doc.get("project")
-                if raw_proj is not None:
-                    if not isinstance(raw_proj, str) or not raw_proj.strip():
-                        raise chatmarkup_core.MemoryStorageError(f"{folder / 'meta.json'}: project must be a non-empty string")
-                    eff_project = raw_proj.strip()
-            except chatmarkup_core.MemoryStorageError as exc:
-                storage_errors.append(str(exc))
 
         has_frag_files = mem_sigs[0] is not None or mem_sigs[1] is not None or mem_sigs[2] is not None
         fragments: list[IndexedFragment] = []
@@ -376,186 +331,174 @@ class MemoryIndex:
         outgoing_inv: list[dict[str, Any]] = []
 
         if has_frag_files:
-            try:
-                topics_doc, frags_doc = _read_chat_memory_pair_strict_pure(mem_dir)
-                topics_by_id: dict[str, dict[str, Any]] = {
-                    str(t["id"]): t
-                    for t in (topics_doc.get("items") or [])
-                    if isinstance(t, dict) and t.get("id")
-                }
-                skipped_turns = tuple(
+            topics_doc, frags_doc = _read_chat_memory_pair_pure(mem_dir)
+            topics_by_id: dict[str, dict[str, Any]] = {
+                str(t["id"]): t
+                for t in (topics_doc.get("items") or [])
+                if isinstance(t, dict) and t.get("id")
+            }
+            skipped_turns = tuple(
+                sorted({
+                    int(x)
+                    for x in (frags_doc.get("skipped_turns") or [])
+                    if isinstance(x, int) and not isinstance(x, bool)
+                })
+            )
+
+            for raw_fr in frags_doc.get("items") or []:
+                if not isinstance(raw_fr, dict) or not raw_fr.get("id"):
+                    continue
+                fid = str(raw_fr["id"]).strip()
+                if not fid:
+                    continue
+                tid = str(raw_fr.get("topic") or "").strip()
+                tp_obj = topics_by_id.get(tid)
+
+                turns_sorted = tuple(
                     sorted({
-                        int(x)
-                        for x in (frags_doc.get("skipped_turns") or [])
-                        if isinstance(x, int) and not isinstance(x, bool)
+                        int(t)
+                        for t in (raw_fr.get("turns") or [])
+                        if isinstance(t, int) and not isinstance(t, bool) and t >= 1
                     })
                 )
+                max_turn = turns_sorted[-1] if turns_sorted else 0
 
-                for raw_fr in frags_doc.get("items") or []:
-                    if not isinstance(raw_fr, dict) or not raw_fr.get("id"):
+                raw_imp = raw_fr.get("importance")
+                imp_val = int(raw_imp) if isinstance(raw_imp, int) and not isinstance(raw_imp, bool) else 0
+
+                raw_wo = raw_fr.get("weight_override")
+                wo_val: int | None = (
+                    int(raw_wo)
+                    if isinstance(raw_wo, int) and not isinstance(raw_wo, bool)
+                    else None
+                )
+
+                eff_raw_tasks = tuple(_resolve_inherited_field(raw_fr, tp_obj, "tasks"))
+                norm_tasks_list: list[str] = []
+                for rtk in eff_raw_tasks:
+                    btk = normalize_task_id(rtk)
+                    if btk and btk not in norm_tasks_list:
+                        norm_tasks_list.append(btk)
+                eff_norm_tasks = tuple(norm_tasks_list)
+
+                eff_cores = tuple(_resolve_inherited_field(raw_fr, tp_obj, "cores"))
+                work_obj = dict(raw_fr["work"]) if isinstance(raw_fr.get("work"), dict) else None
+
+                created_at = str(raw_fr.get("created_at") or "")
+                updated_at = str(raw_fr.get("updated_at") or "")
+                raw_acc_ns = raw_fr.get("accepted_at_ns")
+                accepted_at_ns = (
+                    int(raw_acc_ns)
+                    if isinstance(raw_acc_ns, int) and not isinstance(raw_acc_ns, bool)
+                    else _iso_to_ns(created_at)
+                )
+
+                # Collect revoked invalidation targets for this source fragment.
+                revoked_set: set[str] = set()
+                for rev in raw_fr.get("revoked_invalidations") or []:
+                    rev_target_raw = ""
+                    if isinstance(rev, dict):
+                        rev_target_raw = str(rev.get("target") or "")
+                    elif isinstance(rev, str):
+                        rev_target_raw = rev
+                    q_rev, _, _ = canonical_fragment_ref(agent_id, rev_target_raw)
+                    if q_rev:
+                        revoked_set.add(q_rev)
+
+                raw_edges = raw_fr.get("invalidation_edges")
+                candidate_edges: list[dict[str, Any]] = []
+                if isinstance(raw_edges, list):
+                    for ed in raw_edges:
+                        if isinstance(ed, dict) and ed.get("target"):
+                            candidate_edges.append(ed)
+                elif isinstance(raw_fr.get("invalidates"), list):
+                    for inv_ref in raw_fr["invalidates"]:
+                        if isinstance(inv_ref, str) and inv_ref.strip():
+                            candidate_edges.append({"target": inv_ref.strip()})
+
+                active_edges: list[dict[str, Any]] = []
+                for ed in candidate_edges:
+                    q_target, t_chat, t_fid = canonical_fragment_ref(agent_id, str(ed.get("target") or ""))
+                    if not q_target or q_target in revoked_set:
                         continue
-                    fid = str(raw_fr["id"]).strip()
-                    if not fid:
-                        continue
-                    tid = str(raw_fr.get("topic") or "").strip()
-                    tp_obj = topics_by_id.get(tid)
-
-                    turns_sorted = tuple(
-                        sorted({
-                            int(t)
-                            for t in (raw_fr.get("turns") or [])
-                            if isinstance(t, int) and not isinstance(t, bool) and t >= 1
-                        })
+                    raw_edge_tasks = [
+                        str(t).strip()
+                        for t in (ed.get("tasks_at_accept") or [])
+                        if isinstance(t, str) and t.strip()
+                    ]
+                    norm_edge_tasks: list[str] = []
+                    for etk in raw_edge_tasks:
+                        ebtk = normalize_task_id(etk)
+                        if ebtk and ebtk not in norm_edge_tasks:
+                            norm_edge_tasks.append(ebtk)
+                    raw_edge_cores = [
+                        str(c).strip()
+                        for c in (ed.get("direct_cores_at_accept") or [])
+                        if isinstance(c, str) and c.strip()
+                    ]
+                    raw_e_ns = ed.get("accepted_at_ns")
+                    edge_ns = (
+                        int(raw_e_ns)
+                        if isinstance(raw_e_ns, int) and not isinstance(raw_e_ns, bool)
+                        else accepted_at_ns
                     )
-                    max_turn = turns_sorted[-1] if turns_sorted else 0
-
-                    raw_imp = raw_fr.get("importance")
-                    imp_val = int(raw_imp) if isinstance(raw_imp, int) and not isinstance(raw_imp, bool) else 0
-
-                    raw_wo = raw_fr.get("weight_override")
-                    wo_val: int | None = (
-                        int(raw_wo)
-                        if isinstance(raw_wo, int) and not isinstance(raw_wo, bool)
-                        else None
+                    snap_by_scope = (
+                        dict(ed["target_snapshot_by_scope"])
+                        if isinstance(ed.get("target_snapshot_by_scope"), dict)
+                        else {}
                     )
+                    norm_edge = {
+                        "from_chat": agent_id,
+                        "from_project": eff_project,
+                        "from_frag": fid,
+                        "from_fragment": fid,
+                        "from_ref": f"{agent_id}/{fid}",
+                        "target": q_target,
+                        "target_chat": t_chat,
+                        "target_fragment": t_fid,
+                        "tasks_at_accept": norm_edge_tasks,
+                        "raw_tasks_at_accept": raw_edge_tasks,
+                        "direct_cores_at_accept": raw_edge_cores,
+                        "same_chat": bool(ed.get("same_chat", t_chat == agent_id)),
+                        "via_inheritance": bool(ed.get("via_inheritance", False)),
+                        "accepted_at_ns": edge_ns,
+                        "target_snapshot_by_scope": snap_by_scope,
+                    }
+                    active_edges.append(norm_edge)
+                    outgoing_inv.append(norm_edge)
 
-                    eff_raw_tasks = tuple(_resolve_inherited_field(raw_fr, tp_obj, "tasks"))
-                    norm_tasks_list: list[str] = []
-                    for rtk in eff_raw_tasks:
-                        btk = normalize_task_id(rtk)
-                        if btk and btk not in norm_tasks_list:
-                            norm_tasks_list.append(btk)
-                    eff_norm_tasks = tuple(norm_tasks_list)
-
-                    eff_cores = tuple(_resolve_inherited_field(raw_fr, tp_obj, "cores"))
-                    work_obj = dict(raw_fr["work"]) if isinstance(raw_fr.get("work"), dict) else None
-
-                    created_at = str(raw_fr.get("created_at") or "")
-                    updated_at = str(raw_fr.get("updated_at") or "")
-                    raw_acc_ns = raw_fr.get("accepted_at_ns")
-                    accepted_at_ns = (
-                        int(raw_acc_ns)
-                        if isinstance(raw_acc_ns, int) and not isinstance(raw_acc_ns, bool)
-                        else _iso_to_ns(created_at)
+                fragments.append(
+                    IndexedFragment(
+                        chat_id=agent_id,
+                        project=eff_project,
+                        fragment_id=fid,
+                        qualified_id=f"{agent_id}/{fid}",
+                        topic_id=tid,
+                        turns=turns_sorted,
+                        max_turn=max_turn,
+                        importance=imp_val,
+                        weight_override=wo_val,
+                        log=str(raw_fr.get("log") or ""),
+                        tasks=eff_norm_tasks,
+                        raw_tasks=eff_raw_tasks,
+                        cores=eff_cores,
+                        work=work_obj,
+                        created_at=created_at,
+                        updated_at=updated_at,
+                        accepted_at_ns=accepted_at_ns,
+                        git_sha=str(raw_fr.get("git_sha") or ""),
+                        invalidation_edges=tuple(active_edges),
+                        revoked_targets=frozenset(revoked_set),
                     )
+                )
 
-                    # Collect revoked invalidation targets for this source fragment.
-                    revoked_set: set[str] = set()
-                    for rev in raw_fr.get("revoked_invalidations") or []:
-                        rev_target_raw = ""
-                        if isinstance(rev, dict):
-                            rev_target_raw = str(rev.get("target") or "")
-                        elif isinstance(rev, str):
-                            rev_target_raw = rev
-                        q_rev, _, _ = canonical_fragment_ref(agent_id, rev_target_raw)
-                        if q_rev:
-                            revoked_set.add(q_rev)
-
-                    raw_edges = raw_fr.get("invalidation_edges")
-                    candidate_edges: list[dict[str, Any]] = []
-                    if isinstance(raw_edges, list):
-                        for ed in raw_edges:
-                            if isinstance(ed, dict) and ed.get("target"):
-                                candidate_edges.append(ed)
-                    elif isinstance(raw_fr.get("invalidates"), list):
-                        for inv_ref in raw_fr["invalidates"]:
-                            if isinstance(inv_ref, str) and inv_ref.strip():
-                                candidate_edges.append({"target": inv_ref.strip()})
-
-                    active_edges: list[dict[str, Any]] = []
-                    for ed in candidate_edges:
-                        q_target, t_chat, t_fid = canonical_fragment_ref(agent_id, str(ed.get("target") or ""))
-                        if not q_target or q_target in revoked_set:
-                            continue
-                        raw_edge_tasks = [
-                            str(t).strip()
-                            for t in (ed.get("tasks_at_accept") or [])
-                            if isinstance(t, str) and t.strip()
-                        ]
-                        norm_edge_tasks: list[str] = []
-                        for etk in raw_edge_tasks:
-                            ebtk = normalize_task_id(etk)
-                            if ebtk and ebtk not in norm_edge_tasks:
-                                norm_edge_tasks.append(ebtk)
-                        raw_edge_cores = [
-                            str(c).strip()
-                            for c in (ed.get("direct_cores_at_accept") or [])
-                            if isinstance(c, str) and c.strip()
-                        ]
-                        raw_e_ns = ed.get("accepted_at_ns")
-                        edge_ns = (
-                            int(raw_e_ns)
-                            if isinstance(raw_e_ns, int) and not isinstance(raw_e_ns, bool)
-                            else accepted_at_ns
-                        )
-                        snap_by_scope = (
-                            dict(ed["target_snapshot_by_scope"])
-                            if isinstance(ed.get("target_snapshot_by_scope"), dict)
-                            else {}
-                        )
-                        norm_edge = {
-                            "from_chat": agent_id,
-                            "from_project": eff_project,
-                            "from_frag": fid,
-                            "from_fragment": fid,
-                            "from_ref": f"{agent_id}/{fid}",
-                            "target": q_target,
-                            "target_chat": t_chat,
-                            "target_fragment": t_fid,
-                            "tasks_at_accept": norm_edge_tasks,
-                            "raw_tasks_at_accept": raw_edge_tasks,
-                            "direct_cores_at_accept": raw_edge_cores,
-                            "same_chat": bool(ed.get("same_chat", t_chat == agent_id)),
-                            "via_inheritance": bool(ed.get("via_inheritance", False)),
-                            "accepted_at_ns": edge_ns,
-                            "target_snapshot_by_scope": snap_by_scope,
-                        }
-                        active_edges.append(norm_edge)
-                        outgoing_inv.append(norm_edge)
-
-                    fragments.append(
-                        IndexedFragment(
-                            chat_id=agent_id,
-                            project=eff_project,
-                            fragment_id=fid,
-                            qualified_id=f"{agent_id}/{fid}",
-                            topic_id=tid,
-                            turns=turns_sorted,
-                            max_turn=max_turn,
-                            importance=imp_val,
-                            weight_override=wo_val,
-                            log=str(raw_fr.get("log") or ""),
-                            tasks=eff_norm_tasks,
-                            raw_tasks=eff_raw_tasks,
-                            cores=eff_cores,
-                            work=work_obj,
-                            created_at=created_at,
-                            updated_at=updated_at,
-                            accepted_at_ns=accepted_at_ns,
-                            git_sha=str(raw_fr.get("git_sha") or ""),
-                            invalidation_edges=tuple(active_edges),
-                            revoked_targets=frozenset(revoked_set),
-                        )
-                    )
-
-                fragments.sort(key=lambda f: natural_fragment_key(f.fragment_id))
-            except chatmarkup_core.MemoryStorageError as exc:
-                storage_errors.append(str(exc))
-                fragments = []
-                skipped_turns = ()
-                outgoing_inv = []
-            except (TypeError, ValueError, KeyError, AttributeError) as exc:
-                storage_errors.append(f"{mem_dir}: malformed memory record ({exc})")
-                fragments = []
-                skipped_turns = ()
-                outgoing_inv = []
+            fragments.sort(key=lambda f: natural_fragment_key(f.fragment_id))
 
         lineage_doc: dict[str, Any] | None = None
         if mem_sigs[3] is not None:
             try:
                 lineage_doc = memory_lineage.read_lineage_strict(folder)
-            except chatmarkup_core.MemoryStorageError as exc:
-                storage_errors.append(str(exc))
+            except chatmarkup_core.MemoryStorageError:
                 lineage_doc = None
 
         self.chats_parsed_count += 1
@@ -569,7 +512,6 @@ class MemoryIndex:
             skipped_turns=skipped_turns,
             lineage_doc=lineage_doc,
             outgoing_invalidations=outgoing_inv,
-            storage_error="; ".join(storage_errors) if storage_errors else None,
         )
 
     def refresh(self) -> MemoryIndex:

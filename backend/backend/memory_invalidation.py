@@ -871,11 +871,11 @@ def evaluate_invalidation_status(
         e = dict(raw_e)
         if _is_edge_revoked(e, rev):
             continue
-        # For chat scope, filter out edges emitted by fragments beyond slice cutoff.
+        # For chat scope, filter out edges emitted by fragments beyond ancestor cutoff.
         if scope_kind == "chat" and allowed_cutoffs is not None:
             fc = str(e.get("from_chat") or "").strip()
             ff = _edge_from_frag(e)
-            if fc in allowed_cutoffs:
+            if fc in allowed_cutoffs and fc != scope_id:
                 src_frag = frags_map.get(canonical_fragment_key(fc, ff))
                 if src_frag is not None:
                     src_turns = _frag_turns(src_frag)

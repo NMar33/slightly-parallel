@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 from uuid import UUID
 
-from . import __version__, chatstore, mcp_args, mcp_memory_context
+from . import __version__, chatstore, mcp_args
 # This process's parents: the capture hook reads them the same way, and the
 # two find each other by the tool process they share (hookshared.py).
 from .hookshared import ancestors, parse_target
@@ -179,7 +179,6 @@ TOOLS: dict[str, str] = {
     "messages": "This chat's messages from other agents: unread first (reading marks them read), then the newest read ones.",
     "chat_mark": "Group recent turns of this chat into topics and fragments (log, importance, tasks, cores, work), mark skipped turns, or link tasks and cores to earlier fragments.",
     "chat_memory": "Read a chat's topics and fragments at log, quotes or highlights depth, or expand specific turns and fragment work notes in full.",
-    "memory_context": "Assemble a budget-bounded memory context packet for a chat (including inherited lineage), a task, or a core, with an operational read_id for expand.",
 }
 #: A program's tools (ProgramTranslator): the server refuses it everything else.
 PROGRAM_TOOLS: dict[str, str] = {
@@ -1830,15 +1829,7 @@ class Translator:
                  "depth": {"type": "string", "enum": ["log", "quotes", "highlights"]},
                  "expand": {"type": ["array", "string"], "items": {"type": "string"},
                             "description": "item address(es) to expand in full: 38/u, 38/a, 38/m:msg_…, msg:msg_…, fr_01/work, fr_01"},
-                 "read_id": dict(mcp_memory_context.READ_ID_PARAM_SCHEMA),
              }}},
-            {
-                **mcp_memory_context.MEMORY_CONTEXT_TOOL_SCHEMA,
-                "inputSchema": {
-                    **mcp_memory_context.MEMORY_CONTEXT_TOOL_SCHEMA["inputSchema"],
-                    "properties": dict(mcp_memory_context.MEMORY_CONTEXT_TOOL_SCHEMA["inputSchema"]["properties"]),
-                },
-            },
         ])
 
         if any(tool["name"] == "my_role" for tool in (self.schema or {}).get("tools", [])):
@@ -2113,16 +2104,12 @@ class Translator:
 
     def _call_chat_memory(self, _name: str, args: dict) -> Any:
         chat_arg = _text(args, "chat").strip()
-        read_id_arg = _text(args, "read_id").strip()
         explicit_project = _project_arg(args)
-        who: dict[str, Any] | None = None
-        if read_id_arg or not chat_arg:
-            who = self.identity()
         if chat_arg:
             target_chat = chat_arg
             project = explicit_project
         else:
-            assert who is not None
+            who = self.identity()
             target_chat = str(who["agent_id"])
             project = explicit_project or self._target(args, who)
         query: dict[str, str] = {}
@@ -2135,25 +2122,8 @@ class Translator:
         exp = _list(args, "expand")
         if exp:
             query["expand"] = ",".join(x.strip() for x in exp if x.strip())
-        if read_id_arg:
-            assert who is not None
-            query["read_id"] = read_id_arg
-            query["caller_chat"] = str(who["agent_id"])
         qs = f"?{urllib.parse.urlencode(query)}" if query else ""
         return self.api.get(f"{chatstore.CHATS_API_PREFIX}{urllib.parse.quote(target_chat, safe='')}/memory{qs}")
-
-    def _call_memory_context(self, _name: str, args: dict) -> Any:
-        who = self.identity()
-        target_proj = self._target(args, who)
-        payload: dict[str, Any] = {
-            "agent_id": who["agent_id"],
-            "project": target_proj,
-        }
-        for key in ("target", "budget", "focus", "explore", "entry_mode"):
-            if key in args and args[key] is not None:
-                payload[key] = args[key]
-        aid = urllib.parse.quote(str(who["agent_id"]), safe="")
-        return self.api.post(f"{chatstore.CHATS_API_PREFIX}{aid}/memory/context", payload)
 
     def _call_carry_brief(self, _name: str, args: dict) -> Any:
         who = self.identity()
@@ -2608,7 +2578,6 @@ class Translator:
         "usage": _call_usage,
         "chat_mark": _call_chat_mark,
         "chat_memory": _call_chat_memory,
-        "memory_context": _call_memory_context,
     }
 
     def resource_defs(self) -> list[dict]:

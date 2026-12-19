@@ -455,7 +455,7 @@ function SettingRow({
   const submitText = (input?: HTMLInputElement | null) => {
     if (isConfirming) return
     if (input?.validity?.badInput) {
-      onInvalid(spec.type === 'float' ? t('Enter a number.') : t('Enter a whole number.'))
+      onInvalid(t('Enter a whole number.'))
       return
     }
     const raw = editingRef.current
@@ -608,7 +608,6 @@ function SettingRow({
           <>
             <Input
               type="number"
-              step={spec.type === 'float' ? 'any' : undefined}
               value={displayedText}
               invalid={Boolean(error)}
               placeholder={isUnknown ? t('unknown') : undefined}

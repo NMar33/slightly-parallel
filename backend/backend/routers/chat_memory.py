@@ -2,7 +2,6 @@
 
 Routes:
   GET    /api/chats/{agent_id}/memory                      read topics, fragments, depths, state, and expanded items (P10-pure)
-  POST   /api/chats/{agent_id}/memory/context              assemble budget-bounded memory context packet and operational read_id (P10-pure)
   POST   /api/chats/{agent_id}/memory/mark                 batch fragment & topic session write (MCP chat_mark)
   POST   /api/chats/{agent_id}/memory/mode                 operator-only chat memory switch (true / false / null)
   PATCH  /api/chats/{agent_id}/memory/fragments/{frag_id}  operator-only edit of turns, importance/weight_override, tasks, cores, revoked_invalidations
@@ -38,8 +37,6 @@ def chat_memory_read(
     topic: str = Query(""),
     fragment: str = Query(""),
     expand: str = Query(""),
-    read_id: str = Query(""),
-    caller_chat: str = Query(""),
     include_markup: int = Query(0, ge=0, le=1),
     store: ViewStore = Depends(get_store),
 ) -> dict[str, Any]:
@@ -53,28 +50,9 @@ def chat_memory_read(
             topic=topic,
             fragment=fragment,
             expand=expand_list,
-            read_id=read_id,
-            caller_chat=caller_chat,
             include_markup=bool(include_markup),
         )
     except LookupError:
-        raise not_found("chat", agent_id) from None
-    except CM.ChatMemoryRefused as exc:
-        raise _refused(exc) from None
-
-
-@router.post(f"{chatstore.CHATS_API}/{{agent_id}}/memory/context")
-def chat_memory_context(
-    agent_id: str,
-    body: Any = Body(...),
-    store: ViewStore = Depends(get_store),
-) -> dict[str, Any]:
-    try:
-        return CM.assemble_memory_context(store, agent_id, body)
-    except LookupError as exc:
-        what, _, target = str(exc).partition(":")
-        if what in ("chat", "task", "core", "project") and target.strip():
-            raise not_found(what, target.strip()) from None
         raise not_found("chat", agent_id) from None
     except CM.ChatMemoryRefused as exc:
         raise _refused(exc) from None

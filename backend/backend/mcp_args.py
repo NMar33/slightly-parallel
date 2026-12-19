@@ -19,7 +19,7 @@ SPRINT_DECK_DAYS_LIMIT = 120
 PROJECT_TOOLS: frozenset[str] = frozenset({
     "write_entry", "scan_material",
     "architecture_status", "architecture_material", "architecture_page", "map_material", "map_write",
-    "core_new", "note_write", "control_center_batch", "chat_mark", "chat_memory", "memory_context",
+    "core_new", "note_write", "control_center_batch", "chat_mark", "chat_memory",
     "tasks", "easy_tasks", "task_move", "cores", "pins", "entrypoints", "entrypoint_offer", "notes", "usage", "project",
 })
 
@@ -117,8 +117,7 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "my_role": (),
     "messages": ("recent",),
     "chat_mark": ("mark", "skipped_turns", "link_fragments"),
-    "chat_memory": ("chat", "topic", "fragment", "depth", "expand", "read_id"),
-    "memory_context": ("target", "budget", "focus", "explore", "entry_mode"),
+    "chat_memory": ("chat", "topic", "fragment", "depth", "expand"),
 }
 
 # These tools forward a caller's stable retry ID.

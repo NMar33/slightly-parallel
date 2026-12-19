@@ -180,7 +180,6 @@ def resolve_message_tags(
     quote_spans: Iterable[Any] = (),
     marks_index: Mapping[tuple[str, str], list[dict[str, str]]] | None = None,
     marks_rows: Iterable[Mapping[str, Any]] | None = None,
-    precomputed_raw_text_tags: Iterable[str] | None = None,
 ) -> tuple[set[str], bool]:
     """Resolve canonical memory tags and ``has_carry`` for ``(chat_id, turn, side)`` (§4.1 step 2).
 
@@ -200,12 +199,7 @@ def resolve_message_tags(
     else:
         target = ""
 
-    if side_norm != "u":
-        raw_text_tags: set[str] = set()
-    elif precomputed_raw_text_tags is not None:
-        raw_text_tags = set(precomputed_raw_text_tags)
-    else:
-        raw_text_tags = extract_raw_text_tags(user_text, quote_spans=quote_spans)
+    raw_text_tags = extract_raw_text_tags(user_text, quote_spans=quote_spans) if side_norm == "u" else set()
     resolved_raw: set[str] = set()
 
     # Text-only tags (decision, vision, rule, problem) apply only to operator messages (side == "u").
@@ -707,7 +701,7 @@ def score_chat_fragments_on_disk(
     markup_doc = chatmarkup_core.read_json_dict(chat_folder / chatmarkup_core.MEMORY_DIRNAME / chatmarkup_core.MARKUP_FILENAME)
     raw_by_turn = markup_doc.get("by_turn")
     stored_by_turn: dict[str, Any] = raw_by_turn if isinstance(raw_by_turn, dict) else {}
-    quote_spans_map = chatmarkup_core.spquotes.read_quote_detections(chat_folder)
+    quote_spans_map = chatmarkup_core.spquotes.read_quote_spans(chat_folder)
 
     # Map turn -> containing fragments and active fragments within this scope.
     containing_by_turn: dict[int, list[dict[str, Any]]] = {}
@@ -756,7 +750,7 @@ def score_chat_fragments_on_disk(
         act_topics = {str(f.get("topic") or "") for f in act_f if f.get("topic")}
         topic_id = next(iter(act_topics)) if len(act_topics) == 1 else ""
 
-        t_spans = chatmarkup_core.spquotes.memory_spans_for_text(None, tnum, u_raw, cache=quote_spans_map)
+        t_spans = chatmarkup_core.spquotes.spans_for_text(None, tnum, u_raw, cache=quote_spans_map)
 
         if u_raw or isinstance(t_mark.get("u"), dict):
             u_tags, u_carry = resolve_message_tags(

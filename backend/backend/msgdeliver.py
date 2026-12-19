@@ -55,7 +55,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Iterator, TypeGuard
+from typing import Any, Callable, Iterator
 
 from . import ultralog
 from . import app_settings, codexdelivery, draftdelivery, drafteditor, msgledger, pingstate, stall, tablink, termlib
@@ -68,799 +68,49 @@ log = logging.getLogger("sp.messages")
 TOOLS = ("claude-code", "codex", "antigravity", "opencode")
 _PING_SUBMIT_MARGIN_S = 10
 _PING_SUBMIT_TIMEOUT_S = 1.5
-_RULE = "─"
-_CLAUDE_PROMPT = "❯"
-_ANTIGRAVITY_PROMPT = ">"
-_OPENCODE_BAR = "┃"
-_OPENCODE_BOTTOM_RE = re.compile(r"^╹▀{10,}$")
-_OPENCODE_PLACEHOLDER_RE = re.compile(r'^Ask anything(?:\.{3}|…)(?:\s+(?:".*"|“.*”))?$')
-_OPENCODE_INPUT_OFFSET = 3  # ┃ plus two inner padding spaces
-_INPUT_START_COLUMN = 2  # one cell for the glyph and one for its separator
-_CLAUDE_SUGGESTION = re.compile(r'Try (?:".+"|“.+”)')
-_BRAILLE_SPINNER_RE = re.compile(r"^[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]\s+\S")
-_AGY_TASK_LINE_RE = re.compile(r"^\s*●\s+\[\d\d:\d\d:\d\d\]")
-_AGY_ERROR_RE = re.compile(r"⚠\s+.*?\(code\s+[45]\d{2}\)", re.IGNORECASE)
-_AGY_ERROR_TAIL_LINES = 5
-_AGY_ERROR_MAX_CHARS = 240
-_AGY_MODAL_OPT_RE = re.compile(r"^(>)?\s*([1-9])\.\s+(\S.*)$")
-_AGY_BRACKET_OPT_START_RE = re.compile(r"^\[\d\]\s+\S")
-_AGY_BRACKET_OPT_RE = re.compile(r"(?:^|\s)\[(\d)\]\s+")
-_AGY_BRACKET_MAX_LINES = 4
-_AGY_BRACKET_MAX_HEADING_LINES = 8
-_AGY_BRACKET_MIN_RULE_WIDTH = 10
-_AGY_BRACKET_MAX_WORDS = 6
-_AGY_BRACKET_MAX_LABEL_CHARS = 60
-_AGY_PERM_COLON_HEADER_RE = re.compile(
-    r"^(?:requesting permission for|requested permission(?:\s*\([^)]*\))?):(.*)$",
-    re.IGNORECASE,
+from .termlib import (
+    _ANTIGRAVITY_PROMPT as _ANTIGRAVITY_PROMPT,
+    _CLAUDE_PROMPT as _CLAUDE_PROMPT,
+    _CODEX_COLOR as _CODEX_COLOR,
+    _CODEX_PROMPT as _CODEX_PROMPT,
+    _CODEX_SHORTCUTS as _CODEX_SHORTCUTS,
+    _CODEX_STATUS_ROW as _CODEX_STATUS_ROW,
+    _INPUT_START_COLUMN as _INPUT_START_COLUMN,
+    _OPENCODE_BAR as _OPENCODE_BAR,
+    _OPENCODE_INPUT_OFFSET as _OPENCODE_INPUT_OFFSET,
+    _RULE as _RULE,
+    _SCREEN_PARSE_ERRORS as _SCREEN_PARSE_ERRORS,
+    _after_prompt as _after_prompt,
+    _antigravity_bottom_rule as _antigravity_bottom_rule,
+    _antigravity_busy as _antigravity_busy,
+    _antigravity_error as _antigravity_error,
+    _antigravity_modal as _antigravity_modal,
+    _antigravity_permission as _antigravity_permission,
+    _blank as _blank,
+    _cells as _cells,
+    _claude_draft_frame as _claude_draft_frame,
+    _codex_between_rules as _codex_between_rules,
+    _codex_rule as _codex_rule,
+    _codex_rule_like as _codex_rule_like,
+    _framed_draft_frame as _framed_draft_frame,
+    _input_state as _input_state,
+    _is_int as _is_int,
+    _is_rule as _is_rule,
+    _opencode_bar_col as _opencode_bar_col,
+    _opencode_busy as _opencode_busy,
+    _opencode_composer_bounds as _opencode_composer_bounds,
+    _opencode_draft_frame as _opencode_draft_frame,
+    _opencode_input_state as _opencode_input_state,
+    _prompt_glyph as _prompt_glyph,
+    _styled_cells as _styled_cells,
+    _styled_text as _styled_text,
+    _text as _text,
+    _typed as _typed,
+    _valid_cursor as _valid_cursor,
+    draft_matches as draft_matches,
+    input_empty as input_empty,
+    screen_busy as screen_busy,
 )
-_AGY_MODEL_STATUS_RE = re.compile(
-    r"^(?:(?:claude|gemini|gpt)\b.*·|"
-    r"(?:claude|gemini|gpt)(?:\s+[A-Za-z0-9.()/-]+){1,4}|"
-    r".*·\s*(?:low|medium|high|minimal|max|auto|default|plan|accept-edits))\s*$",
-    re.IGNORECASE,
-)
-_AGY_VIM_MODE_RE = re.compile(
-    r"^--\s*(?:insert|normal|visual|v-line|v-block|replace)\s*--$",
-    re.IGNORECASE,
-)
-_AGY_AI_CREDITS_RE = re.compile(r"^ai(?:\s+credits)?:\s*\d+", re.IGNORECASE)
-_AGY_TURN_PREFIXES = ("● ", "○ ", "▸ ", "❯ ", "⚠ ")
-_CODEX_PROMPT = "›"
-_CODEX_COLOR = re.compile(
-    r"\x1b\[(?:[34][0-9]|9[0-7]|10[0-7]|(?:38|48);(?:5;[0-9]+|2;[0-9]+;[0-9]+;[0-9]+))m"
-)
-_CODEX_SHORTCUTS = re.compile(
-    r" {2}(?:\x1b\[1m←\x1b\[0m for agents · )?\x1b\[1m\?\x1b\[0m for shortcuts"
-    r"(?: +⚠ [0-9]+ warnings? · \x1b\[1mf2\x1b\[0m to view)? *"
-)
-_CODEX_RULE_MIN = 20     # a rule of Codex's composer spans the pane; a shorter run of ─ is somebody's text
-_SGR_RE = re.compile(r"\x1b\[([0-9;:]*)m")
-_OTHER_ESC_RE = re.compile(r"\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[()][A-Za-z0-9]|.)")
-#: Named parse faults caught at _check's screen-reading boundary (never TmuxError or OSError).
-_SCREEN_PARSE_ERRORS = (IndexError, KeyError, TypeError, ValueError, AttributeError)
-
-
-def _is_int(value: object) -> TypeGuard[int]:
-    return isinstance(value, int) and not isinstance(value, bool)
-
-
-def _valid_cursor(value: object) -> TypeGuard[int | None]:
-    return value is None or _is_int(value)
-
-
-def _styled_cells(line: str) -> list[tuple[str, bool, str]]:
-    """A captured row (``capture-pane -e``) as ``(char, dim, fg_sgr)`` triples."""
-    out: list[tuple[str, bool, str]] = []
-    dim = False
-    fg = ""
-    i = 0
-    while i < len(line):
-        if line[i] == "\x1b":
-            m = _SGR_RE.match(line, i)
-            if m:
-                params = [p for p in re.split(r"[;:]", m.group(1))] or ["0"]
-                j = 0
-                while j < len(params):
-                    p = params[j]
-                    if p in ("", "0"):
-                        dim = False
-                        fg = ""
-                    elif p == "2":
-                        dim = True
-                    elif p == "22":
-                        dim = False
-                    elif p == "39":
-                        fg = ""
-                    elif p in ("30", "31", "32", "33", "34", "35", "36", "37",
-                               "90", "91", "92", "93", "94", "95", "96", "97"):
-                        fg = p
-                    elif p == "38":
-                        kind = params[j + 1] if j + 1 < len(params) else ""
-                        if kind == "5" and j + 2 < len(params):
-                            fg = f"38;5;{params[j + 2]}"
-                            j += 2
-                        elif kind == "2" and j + 4 < len(params):
-                            fg = f"38;2;{params[j + 2]};{params[j + 3]};{params[j + 4]}"
-                            j += 4
-                        else:
-                            j += 1
-                    elif p in ("48", "58"):
-                        kind = params[j + 1] if j + 1 < len(params) else ""
-                        j += 2 if kind == "5" else 4 if kind == "2" else 1
-                    j += 1
-                i = m.end()
-                continue
-            m = _OTHER_ESC_RE.match(line, i)
-            i = m.end() if m else i + 1
-            continue
-        out.append((line[i], dim, fg))
-        i += 1
-    return out
-
-
-def _cells(line: str) -> list[tuple[str, bool]]:
-    """A captured row (with tmux's escapes, ``capture-pane -e``) as its
-    visible characters, each with whether it was drawn dim (SGR 2)."""
-    return [(ch, dim) for ch, dim, _ in _styled_cells(line)]
-
-
-def _styled_text(cells: list[tuple[str, bool, str]]) -> str:
-    return "".join(ch for ch, _, _ in cells)
-
-
-def _text(cells: list[tuple[str, bool]]) -> str:
-    return "".join(c for c, _ in cells)
-
-
-def _blank(ch: str) -> bool:
-    return ch.isspace() or ch == " "
-
-
-def _typed(cells: list[tuple[str, bool]]) -> bool:
-    """Written Codex cells count as a draft unless they contain dim placeholder text."""
-    if not cells:
-        return False
-    return any(not dim for _, dim in cells) or all(_blank(ch) for ch, _ in cells)
-
-
-def _is_rule(cells: list[tuple[str, bool]]) -> bool:
-    """A rule of the input box. Claude Code writes the chat's name into its
-    top rule (``──── name ─``): a row that opens with the rule is one."""
-    return _text(cells).strip().startswith(_RULE * 3)
-
-
-def _after_prompt(cells: list[tuple[str, bool]], glyph: str) -> list[tuple[str, bool]] | None:
-    """The cells after the prompt glyph when the row opens with it (spaces
-    before it allowed), else None."""
-    k = 0
-    while k < len(cells) and _blank(cells[k][0]):
-        k += 1
-    # Codex indents continuation rows. A draft that starts one with › is
-    # text inside the composer, not a new composer.
-    if k >= len(cells) or cells[k][0] != glyph or (k and glyph == _CODEX_PROMPT):
-        return None
-    rest = cells[k + 1:]
-    # The prompt draws its own separator before the editable cells.
-    return rest[1:] if rest and _blank(rest[0][0]) else rest
-
-
-def _prompt_glyph(tool: str) -> str:
-    if tool == "claude-code":
-        return _CLAUDE_PROMPT
-    if tool == "codex":
-        return _CODEX_PROMPT
-    if tool == "antigravity":
-        return _ANTIGRAVITY_PROMPT
-    return ""
-
-
-def _antigravity_busy(display: str) -> bool:
-    """True when Antigravity CLI shows active turn work (esc to cancel or Braille spinner)."""
-    if not isinstance(display, str):
-        return False
-    for line in display.split("\n"):
-        plain = _text(_cells(line))
-        if "esc to cancel" in plain.lower():
-            return True
-        if _BRAILLE_SPINNER_RE.match(plain.strip()):
-            return True
-    return False
-
-
-def _agy_is_rule(line: str) -> bool:
-    return len(line) >= 3 and all(ch == _RULE for ch in line)
-
-
-def _agy_bracket_options(line: str) -> list[tuple[int, str]] | None:
-    """Parse one stripped row of bracketed single-digit choices like
-    ``[1] Good  [2] Fine  [3] Bad  [0] Skip``; None if not a pure choice row."""
-    if not line or line.startswith(_AGY_TURN_PREFIXES) or _agy_is_rule(line):
-        return None
-    if not _AGY_BRACKET_OPT_START_RE.match(line):
-        return None
-    matches = list(_AGY_BRACKET_OPT_RE.finditer(line))
-    if not matches:
-        return None
-    items: list[tuple[int, str]] = []
-    for idx, m in enumerate(matches):
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(line)
-        label = line[m.end():end].strip()
-        low_label = label.lower()
-        if (not label or len(label) > _AGY_BRACKET_MAX_LABEL_CHARS
-                or len(label.split()) > _AGY_BRACKET_MAX_WORDS
-                or "http://" in low_label or "https://" in low_label):
-            return None
-        items.append((int(m.group(1)), label))
-    return items
-
-
-def _agy_status_line_ok(ln: str) -> bool:
-    """True for known Antigravity CLI bottom status/hint lines (including wrapped
-    unjoined StatusLineModel rows captured without tmux -J)."""
-    low = ln.lower()
-    return (
-        "? for shortcuts" in low
-        or bool(_AGY_MODEL_STATUS_RE.match(ln))
-        or bool(_AGY_VIM_MODE_RE.match(ln))
-        or bool(_AGY_AI_CREDITS_RE.match(ln))
-        or low.startswith("mcp:")
-        or "(initializing" in low
-        or any(tok in low for tok in ("/tasks", "task(s)", "press up", "subagent(s)", "/agents", "/credits"))
-    )
-
-
-def _agy_bracket_tail_ok(tail: list[str]) -> int | None:
-    """Validate lines below a bracketed-choice block: must start with a horizontal
-    bottom border rule (>= _AGY_BRACKET_MIN_RULE_WIDTH) followed only by rules,
-    background task bar rows, and idle agy status lines (no Navigate/esc, composer,
-    spinner, error, or chat). Returns the bottom rule width, else None."""
-    width: int | None = None
-    for ln in tail:
-        if not ln:
-            continue
-        if width is None:
-            if len(ln) >= _AGY_BRACKET_MIN_RULE_WIDTH and all(ch == _RULE for ch in ln):
-                width = len(ln)
-                continue
-            return None
-        if _agy_is_rule(ln) or _AGY_TASK_LINE_RE.match(ln):
-            continue
-        if _BRAILLE_SPINNER_RE.match(ln) or _AGY_ERROR_RE.search(ln):
-            return None
-        if ln.startswith(_ANTIGRAVITY_PROMPT) or ln.startswith(_AGY_TURN_PREFIXES):
-            return None
-        low = ln.lower()
-        if "esc to cancel" in low or ("↑/↓" in low and "navigate" in low):
-            return None
-        if _agy_status_line_ok(ln):
-            continue
-        return None
-    return width
-
-
-def _agy_is_chrome_boundary(line: str) -> bool:
-    """True for lines that cannot be part of a bracketed-choice prompt heading."""
-    if not line or line.startswith(_AGY_TURN_PREFIXES) or _BRAILLE_SPINNER_RE.match(line):
-        return True
-    low = line.lower()
-    return ("esc to cancel" in low or "? for shortcuts" in low
-            or ("↑/↓" in low and "navigate" in low)
-            or bool(_AGY_MODEL_STATUS_RE.match(line)))
-
-
-def _agy_bracket_choice_block(plain: list[str]) -> tuple[int, int, int] | None:
-    """Find the bottom-most active bracketed-choice card (``top_rule`` / prompt /
-    ``[1] ... [2] ... [0] ...`` / matching-width ``bottom_rule``) in the input area,
-    without Navigate/esc and without an active composer. Returns
-    ``(top_rule_idx, start_idx, end_idx)``."""
-    opt_rows = [(i, opts) for i, ln in enumerate(plain) if (opts := _agy_bracket_options(ln)) is not None]
-    if not opt_rows:
-        return None
-    end_idx, _ = opt_rows[-1]
-    width = _agy_bracket_tail_ok(plain[end_idx + 1:])
-    if width is None:
-        return None
-    start_idx = end_idx
-    collected: list[list[tuple[int, str]]] = [opt_rows[-1][1]]
-    pos = len(opt_rows) - 2
-    while pos >= 0 and len(collected) < _AGY_BRACKET_MAX_LINES and opt_rows[pos][0] == start_idx - 1:
-        start_idx = opt_rows[pos][0]
-        collected.append(opt_rows[pos][1])
-        pos -= 1
-    collected.reverse()
-    digits = [d for row in collected for d, _ in row]
-    if len(digits) < 2 or len(digits) != len(set(digits)):
-        return None
-    nonzero = sorted(d for d in digits if d != 0)
-    if nonzero != list(range(1, len(nonzero) + 1)):
-        return None
-    # ProactiveFeedbackModel.View renders inside matching-width top/bottom rules,
-    # with only the prompt heading (no turn output, chrome, or '>' composer) inside.
-    top_rule_idx: int | None = None
-    limit = max(0, start_idx - _AGY_BRACKET_MAX_HEADING_LINES - 1)
-    for idx in range(start_idx - 1, limit - 1, -1):
-        prev = plain[idx]
-        if len(prev) == width and all(ch == _RULE for ch in prev):
-            top_rule_idx = idx
-            break
-        if prev.startswith(_ANTIGRAVITY_PROMPT):
-            return None
-        if prev and _agy_is_chrome_boundary(prev):
-            return None
-    if top_rule_idx is None:
-        return None
-    return top_rule_idx, start_idx, end_idx
-
-
-def _agy_bracket_choice_modal(plain: list[str]) -> tuple[str, str] | None:
-    """Detect an active bracketed-choice agy card (such as the feedback survey)
-    as ``('action', title)``."""
-    block = _agy_bracket_choice_block(plain)
-    if block is None:
-        return None
-    top_rule_idx, start_idx, end_idx = block
-    prompt_lines = [ln for ln in plain[top_rule_idx + 1:start_idx] if ln and not _agy_is_rule(ln)]
-    title = " ".join(prompt_lines) if prompt_lines else " ".join(plain[start_idx:end_idx + 1])
-    return "action", title[:_AGY_ERROR_MAX_CHARS]
-
-
-def _agy_modal_tail_ok(tail: list[str]) -> bool:
-    """Validate the structural footer below the last numbered option of an agy modal:
-    must contain '↑/↓' + 'navigate' and 'esc to cancel' (allowing wrapping at any width),
-    and must not contain subsequent turn output, errors, spinners, surveys, or a composer."""
-    esc_idx: int | None = None
-    for i, ln in enumerate(tail):
-        if not ln:
-            continue
-        if _BRAILLE_SPINNER_RE.match(ln) or _AGY_ERROR_RE.search(ln):
-            return False
-        if ln.startswith(_AGY_TURN_PREFIXES) and not _AGY_TASK_LINE_RE.match(ln):
-            return False
-        if i > 0 and ln.startswith(_ANTIGRAVITY_PROMPT) and _agy_is_rule(tail[i - 1]):
-            return False
-        if _agy_bracket_options(ln) is not None:
-            return False
-        low = ln.lower()
-        if "esc to cancel" in low:
-            esc_idx = i
-    if esc_idx is None:
-        return False
-    joined = " ".join(ln for ln in tail if ln).lower()
-    if "↑/↓" not in joined or "navigate" not in joined:
-        return False
-    for ln in tail[esc_idx + 1:]:
-        if not ln:
-            continue
-        if _AGY_TASK_LINE_RE.match(ln) or _agy_is_rule(ln) or _agy_status_line_ok(ln):
-            continue
-        return False
-    return True
-
-
-def _agy_modal_option_block(plain: list[str]) -> list[tuple[int, int, bool, str]] | None:
-    """Find the bottom-most sequential numbered choice list (1..N, N>=2) with exactly
-    one '>' cursor and no horizontal rule or turn prefix inside the list."""
-    opt_indices = [i for i, ln in enumerate(plain) if _AGY_MODAL_OPT_RE.match(ln)]
-    if len(opt_indices) < 2:
-        return None
-    for end_pos in range(len(opt_indices) - 1, 0, -1):
-        end_idx = opt_indices[end_pos]
-        m_end = _AGY_MODAL_OPT_RE.match(plain[end_idx])
-        assert m_end is not None
-        want = int(m_end.group(2))
-        if want < 2:
-            continue
-        items: list[tuple[int, int, bool, str]] = [(end_idx, want, bool(m_end.group(1)), m_end.group(3).strip())]
-        cur_idx = end_idx
-        pos = end_pos - 1
-        while want > 1 and pos >= 0:
-            prev_idx = opt_indices[pos]
-            m_prev = _AGY_MODAL_OPT_RE.match(plain[prev_idx])
-            assert m_prev is not None
-            between = plain[prev_idx + 1:cur_idx]
-            if (int(m_prev.group(2)) != want - 1
-                    or len(between) > 4
-                    or any(not ln or ln.startswith(_AGY_TURN_PREFIXES)
-                           or (len(ln) >= 3 and all(ch == _RULE for ch in ln)) for ln in between)):
-                break
-            items.append((prev_idx, want - 1, bool(m_prev.group(1)), m_prev.group(3).strip()))
-            cur_idx = prev_idx
-            want -= 1
-            pos -= 1
-        if want != 1:
-            continue
-        items.reverse()
-        first_idx = items[0][0]
-        if first_idx > 0 and len(plain[first_idx - 1]) >= 3 and all(ch == _RULE for ch in plain[first_idx - 1]):
-            continue
-        if sum(1 for _, _, cur, _ in items if cur) != 1:
-            continue
-        if _agy_modal_tail_ok(plain[end_idx + 1:]):
-            return items
-    return None
-
-
-def _antigravity_modal(display: str) -> tuple[str, str] | None:
-    """Detect an active Antigravity CLI modal by structure: either a numbered 1..N
-    choice list with '>' cursor + '↑/↓ Navigate' + 'esc to cancel' below, or a
-    bracketed numbered choice row (``[1] … [2] … [0] …``) in the input area without
-    Navigate/esc. Returns ``(kind, title)`` where ``kind`` is ``'permission'`` for
-    Yes/No confirmation prompts and ``'action'`` for any other/unknown agy modal."""
-    if not isinstance(display, str):
-        return None
-    plain = [_text(_cells(line)).strip() for line in display.split("\n")]
-    items = _agy_modal_option_block(plain)
-    if items is None:
-        if _input_state(display, "antigravity") is not None:
-            return None
-        return _agy_bracket_choice_modal(plain)
-    first_idx = items[0][0]
-    is_yes_no = bool(
-        re.match(r"^yes\b", items[0][3], re.IGNORECASE)
-        and any(re.match(r"^no\b", txt, re.IGNORECASE) for _, _, _, txt in items[1:])
-    )
-    kind = "permission" if is_yes_no else "action"
-    top = first_idx
-    rule_idx: int | None = None
-    while top > 0:
-        prev = plain[top - 1]
-        if len(prev) >= 3 and all(ch == _RULE for ch in prev):
-            rule_idx = top - 1
-            break
-        if prev.startswith(_AGY_TURN_PREFIXES):
-            break
-        top -= 1
-    context = [ln for ln in plain[top:first_idx] if ln]
-    # Extract the most helpful display line above the list (never used for detection).
-    for idx, ln in enumerate(context):
-        colon = _AGY_PERM_COLON_HEADER_RE.match(ln)
-        if colon:
-            inline = colon.group(1).strip()
-            if inline:
-                return kind, inline[:_AGY_ERROR_MAX_CHARS]
-            if idx + 1 < len(context):
-                return kind, context[idx + 1][:_AGY_ERROR_MAX_CHARS]
-            return kind, ln[:_AGY_ERROR_MAX_CHARS]
-    for ln in context:
-        if ln.lower().startswith("new file:"):
-            return kind, ln[:_AGY_ERROR_MAX_CHARS]
-    if rule_idx is not None and rule_idx > 0:
-        heading = plain[rule_idx - 1]
-        if (heading and heading.lower() not in ("command", "edit", "file", "create")
-                and not heading.startswith(_AGY_TURN_PREFIXES)):
-            return kind, heading[:_AGY_ERROR_MAX_CHARS]
-    if context:
-        return kind, context[-1][:_AGY_ERROR_MAX_CHARS]
-    return kind, items[0][3][:_AGY_ERROR_MAX_CHARS]
-
-
-def _antigravity_permission(display: str) -> str:
-    """Return the display title/first command line when Antigravity CLI shows an
-    active modal waiting for operator input, else ``''``."""
-    modal = _antigravity_modal(display)
-    return modal[1] if modal is not None else ""
-
-
-def _antigravity_error(display: str) -> str:
-    """Return the trailing ``⚠ … (code 4xx/5xx)`` error line when Antigravity stopped on it."""
-    if not isinstance(display, str) or _antigravity_busy(display):
-        return ""
-    plain = [_text(_cells(line)).strip() for line in display.split("\n")]
-    cutoff = len(plain)
-    bracket = _agy_bracket_choice_block(plain) if _input_state(display, "antigravity") is None else None
-    if bracket is not None:
-        cutoff = bracket[0]
-    else:
-        for idx in range(len(plain) - 1, -1, -1):
-            line = plain[idx]
-            if line.startswith(_ANTIGRAVITY_PROMPT) and idx > 0 and _agy_is_rule(plain[idx - 1]):
-                cutoff = idx - 1
-                break
-    above = [line for line in plain[:cutoff] if line]
-    if not above:
-        return ""
-    tail = above[-_AGY_ERROR_TAIL_LINES:]
-    for pos in range(len(tail) - 1, -1, -1):
-        line = tail[pos]
-        if _AGY_ERROR_RE.search(line):
-            return " ".join(tail[pos:])[:_AGY_ERROR_MAX_CHARS]
-        if line.startswith(("● ", "▸ ", "❯ ", "> ", "? for shortcuts")):
-            return ""
-    return ""
-
-
-def _opencode_busy(display: str) -> bool:
-    if not isinstance(display, str):
-        return False
-    for line in display.split("\n"):
-        low = _text(_cells(line)).lower()
-        if "esc" in low and "interrupt" in low:
-            return True
-    return False
-
-
-def _opencode_bar_col(row: list[tuple[str, bool, str]], glyph: str) -> int | None:
-    k = 0
-    while k < len(row) and _blank(row[k][0]):
-        k += 1
-    return k if k < len(row) and row[k][0] == glyph else None
-
-
-def _opencode_composer_bounds(rows: list[list[tuple[str, bool, str]]]) -> tuple[int, int, int] | None:
-    """Return ``(top, bottom, bar_col)`` indices of OpenCode's ``┃ … / ╹▀▀▀`` input box."""
-    bottom = next(
-        (i for i in range(len(rows) - 1, -1, -1) if _OPENCODE_BOTTOM_RE.fullmatch(_styled_text(rows[i]).strip())),
-        None,
-    )
-    if bottom is None or bottom < 2:
-        return None
-    bar_col = _opencode_bar_col(rows[bottom], "╹")
-    if bar_col is None or _opencode_bar_col(rows[bottom - 1], _OPENCODE_BAR) != bar_col:
-        return None
-    top = bottom - 1
-    while top > 0 and _opencode_bar_col(rows[top - 1], _OPENCODE_BAR) == bar_col:
-        top -= 1
-    if bottom - top < 2:
-        return None
-    return top, bottom, bar_col
-
-
-def _opencode_placeholder_state(
-    input_cells: list[tuple[str, bool, str]],
-    footer_cells: list[tuple[str, bool, str]],
-) -> bool | None:
-    """True when ``input_cells`` is styled as OpenCode's muted/dim placeholder,
-    False when distinct theme styling proves it is normal typed text, None when ambiguous."""
-    non_blank = [(dim, fg) for ch, dim, fg in input_cells if not _blank(ch)]
-    if not non_blank:
-        return True
-    if all(dim for dim, _ in non_blank):
-        return True
-    dot = next((i for i, (ch, _, _) in enumerate(footer_cells) if ch == "·"), None)
-    if dot is None:
-        return None
-    muted = (footer_cells[dot][1], footer_cells[dot][2])
-    model = next(((dim, fg) for ch, dim, fg in footer_cells[dot + 1:] if not _blank(ch)), None)
-    if muted == (False, "") or model is None or muted == model:
-        return None
-    return True if all(style == muted for style in non_blank) else False
-
-
-def _opencode_input_state(rows: list[list[tuple[str, bool, str]]], *, cursor_row: int | None = None,
-                          cursor_column: int | None = None) -> bool | None:
-    if not (_valid_cursor(cursor_row) and _valid_cursor(cursor_column)):
-        return None
-    bounds = _opencode_composer_bounds(rows)
-    if bounds is None:
-        return None
-    top, bottom, bar_col = bounds
-    input_end = bottom - 1  # rows[bottom - 1] is the mode/model footer inside the box
-    if cursor_row is not None and not (top <= cursor_row < input_end):
-        return None
-    start_col = bar_col + _OPENCODE_INPUT_OFFSET
-    if cursor_column is not None and cursor_column < start_col:
-        return None
-    if cursor_column is not None and cursor_column > start_col:
-        return False
-    texts: list[tuple[int, str]] = []
-    for r in range(top, input_end):
-        text = _styled_text(rows[r][bar_col + 1:]).strip()
-        if text:
-            texts.append((r, text))
-    if not texts:
-        return True
-    if (len(texts) == 1 and _OPENCODE_PLACEHOLDER_RE.fullmatch(texts[0][1])
-            and (cursor_row is None or texts[0][0] == cursor_row)):
-        return _opencode_placeholder_state(rows[texts[0][0]][bar_col + 1:], rows[input_end][bar_col + 1:])
-    return False
-
-
-def _antigravity_bottom_rule(rows: list[list[tuple[str, bool]]], at: int, width: int) -> int | None:
-    full_rules = [
-        i for i in range(at + 1, len(rows))
-        if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)
-    ]
-    if not full_rules:
-        return None
-    bottom = full_rules[-1]
-    if len(full_rules) >= 2:
-        between = [_text(r).strip() for r in rows[full_rules[-2] + 1:full_rules[-1]] if _text(r).strip()]
-        footer = "\n".join(_text(r).lower() for r in rows[full_rules[-1] + 1:])
-        if (between and all(_AGY_TASK_LINE_RE.match(line) for line in between)
-                and ("/tasks" in footer or "task(s)" in footer)):
-            bottom = full_rules[-2]
-    return bottom
-
-
-def _input_state(screen: str, tool: str, *, cursor_row: int | None = None,
-                 cursor_column: int | None = None) -> bool | None:
-    """True for an empty composer, False for a draft, None when unreadable."""
-    if not (isinstance(screen, str) and isinstance(tool, str)
-            and _valid_cursor(cursor_row) and _valid_cursor(cursor_column)):
-        return None
-    raw_rows = screen.split("\n")
-    if tool == "opencode":
-        return _opencode_input_state([_styled_cells(r) for r in raw_rows], cursor_row=cursor_row, cursor_column=cursor_column)
-    rows = [_cells(r) for r in raw_rows]
-    glyph = _prompt_glyph(tool)
-    if not glyph:
-        return None
-    at = next((i for i in range(len(rows) - 1, -1, -1) if _after_prompt(rows[i], glyph) is not None), None)
-    if at is None or (cursor_row is not None and at != cursor_row):
-        return None
-    rest = _after_prompt(rows[at], glyph) or []
-    if tool in ("claude-code", "antigravity"):
-        if at == 0 or not rows[at] or rows[at][0][0] != glyph or not _is_rule(rows[at - 1]):
-            return None
-        top_rule = _text(rows[at - 1]).strip()
-        width = len(top_rule)
-        if tool == "claude-code":
-            if any(_is_rule(rows[i - 1]) and _after_prompt(rows[i], glyph) is not None for i in range(1, at)):
-                return None
-            # The bottom is a full rule. A draft continuation may itself start
-            # with box-drawing characters, or even include a whole line of them.
-            bottom = next((i for i in range(len(rows) - 1, at, -1)
-                           if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)), None)
-        else:
-            if not all(ch == _RULE for ch in top_rule):
-                return None
-            if any(len(rule := _text(rows[i - 1]).strip()) >= width and all(ch == _RULE for ch in rule)
-                   and _after_prompt(rows[i], glyph) is not None for i in range(1, at)):
-                return None
-            bottom = _antigravity_bottom_rule(rows, at, width)
-        if bottom is None:
-            return None
-        if tool == "antigravity" and cursor_column is not None and cursor_column != _INPUT_START_COLUMN:
-            return False
-        # Claude can fill the first row with a contextual suggestion, in
-        # one or more dim runs, while the cursor is at the empty input start.
-        text = _text(rest).strip()
-        if text:
-            if any(not dim and not _blank(ch) for ch, dim in rest):
-                return False
-            if cursor_column is None:
-                if tool != "claude-code" or not _CLAUDE_SUGGESTION.fullmatch(text):
-                    return False
-            elif cursor_column != _INPUT_START_COLUMN:
-                return False
-        return all(_blank(ch) for row in rows[at + 1:bottom] for ch, _ in row)
-    end = len(rows)
-    while end > at + 1 and not rows[end - 1]:
-        end -= 1
-    if _codex_rule_like(rows, at - 1) or at + 1 < end and _codex_rule_like(rows, at + 1):
-        # A rule next to the composer: the look Codex draws where it cannot
-        # learn the terminal's background. It is taken whole or not at all,
-        # and never reaches the looser reading below.
-        return _codex_between_rules(rows, raw_rows, at, end, cursor_column)
-    # Codex may put a blank row before a later line of the draft. A footer
-    # that the TUI did not draw dim is ambiguous, so we leave it alone.
-    if _text(rest).strip():
-        if (any(not dim and not _blank(ch) for ch, dim in rest)
-                or cursor_column is not None and cursor_column != _INPUT_START_COLUMN):
-            return False
-        # A dim placeholder at the input start can precede a spacer and the
-        # status area. Codex wraps the status across indented rows and can
-        # color the shortcut keys. Keep their bold styling as proof of the
-        # footer. tmux can keep plain padding after the dim hint when a
-        # draft was erased. Multiline input omits the empty placeholder.
-        if end > at + 2 and not _text(rows[at + 1]).strip():
-            shortcuts = _CODEX_COLOR.sub("", raw_rows[end - 1])
-            status = [_text(row) for row in rows[at + 2:end - 1]]
-            if (_CODEX_SHORTCUTS.fullmatch(shortcuts)
-                    and (not status or " · " in status[0]
-                         and all(row.startswith("  ") and row.strip() for row in status))):
-                return True
-    if _typed(rest):
-        return False
-    for row in rows[at + 1:]:
-        # The dim Codex footer can have an unstyled margin. A row made
-        # only of spaces lacks the footer and may be a draft continuation.
-        visible = next((i for i, (ch, _) in enumerate(row) if not _blank(ch)), None)
-        if _typed(row if visible is None else row[visible:]):
-            return False
-    return True
-
-
-def _codex_rule(text: str) -> bool:
-    """A rule of Codex's composer: a long run of ─ and nothing else."""
-    return len(text) >= _CODEX_RULE_MIN and set(text) == {_RULE}
-
-
-def _codex_rule_like(rows: list[list[tuple[str, bool]]], i: int) -> bool:
-    """Is row ``i`` a rule of Codex's composer, wherever in the row it stands?
-    Loose on purpose: it only sends the screen to the strict reading."""
-    return 0 <= i < len(rows) and _codex_rule(_text(rows[i]).strip())
-
-
-_CODEX_STATUS_ROW = re.compile(r" {2}\S.*")
-
-
-def _codex_between_rules(rows: list[list[tuple[str, bool]]], raw_rows: list[str], at: int, end: int,
-                         cursor_column: int | None) -> bool | None:
-    """Is this exactly Codex's empty composer between two rules? A list of
-    what must be there, each thing in its place; nothing is allowed for.
-    To call a draft empty is to type over it.
-
-        ────────────────   a rule from the first column, nothing but ─
-        › hint             the glyph, one space, a dim hint from the input start; the cursor there
-        ────────────────   the same rule, in the same columns
-          model · folder   Codex's status: one row or more, each two spaces in
-          ? for shortcuts  Codex's shortcuts, the last thing on the screen
-
-    Only spaces to the right of a row are free. Frames too short or missing
-    the composer prompt prefix return None (unreadable)."""
-    if (cursor_column is None or not _is_int(cursor_column) or cursor_column < _INPUT_START_COLUMN
-            or at < 1 or end < at + 4 or end > len(rows) or end > len(raw_rows)):
-        return None
-    if cursor_column != _INPUT_START_COLUMN:
-        return False
-    row = rows[at]
-    if len(row) < _INPUT_START_COLUMN or row[0][0] != _CODEX_PROMPT or row[1][0] != " ":
-        return None
-    rule = _text(rows[at - 1]).rstrip(" ")
-    if not _codex_rule(rule) or _text(rows[at + 1]).rstrip(" ") != rule:
-        return False
-    hint = _text(row[_INPUT_START_COLUMN:]).rstrip(" ")
-    if (not hint or _blank(hint[0])
-            or not all(dim for _, dim in row[_INPUT_START_COLUMN:_INPUT_START_COLUMN + len(hint)])):
-        return False
-
-    def shortcuts(i: int) -> bool:
-        return 0 <= i < len(raw_rows) and _CODEX_SHORTCUTS.fullmatch(_CODEX_COLOR.sub("", raw_rows[i])) is not None
-
-    status = [_text(r) for r in rows[at + 2:end - 1]]
-    return (bool(status) and " · " in status[0] and all(_CODEX_STATUS_ROW.fullmatch(r) for r in status)
-            and shortcuts(end - 1) and not any(shortcuts(i) for i in range(at + 2, end - 1)))
-
-
-def draft_matches(screen: str, tool: str, row: int, column: int, text: str, *, reject_stash: bool = False) -> bool:
-    """A plain, unwrapped line must equal the operator bytes and have no hidden continuation."""
-    if not (isinstance(screen, str) and isinstance(tool, str) and isinstance(text, str)
-            and _is_int(row) and _is_int(column)):
-        return False
-    lines = screen.split("\n")
-    if not 0 <= row < len(lines) or column != _INPUT_START_COLUMN + len(text):
-        return False
-    glyph = _prompt_glyph(tool)
-    if not glyph:
-        return False
-    body = _after_prompt(_cells(lines[row]), glyph)
-    if body is None or _text(body).rstrip(" ") != text.rstrip(" ") or any(dim for _, dim in body):
-        return False
-    if reject_stash and "draft stashed" in screen.lower():
-        return False
-    if tool in ("claude-code", "antigravity"):
-        if row == 0 or row + 1 >= len(lines) or not _is_rule(_cells(lines[row + 1])):
-            return False
-        lines[row] = glyph + " "
-    else:
-        lines[row] = f"{glyph} \x1b[2mAsk Codex to do anything\x1b[0m"
-    return _input_state("\n".join(lines), tool, cursor_row=row, cursor_column=_INPUT_START_COLUMN) is True
-
-
-def _framed_draft_frame(screen: str, column: int, row: int, *, tool: str = "claude-code") -> str:
-    """Capture only the composer, relative to its cursor, independent of chat output."""
-    if not (isinstance(screen, str) and isinstance(tool, str) and _is_int(row) and _is_int(column)):
-        return ""
-    raw = screen.splitlines()
-    rows = [_cells(line) for line in raw]
-    glyph = _prompt_glyph(tool)
-    if not glyph or not 0 < row < len(rows):
-        return ""
-    top = next((i for i in range(row, 0, -1)
-                if _after_prompt(rows[i], glyph) is not None and _is_rule(rows[i - 1])), None)
-    if top is None:
-        return ""
-    width = len(_text(rows[top - 1]).strip())
-    if tool == "antigravity":
-        bottom = _antigravity_bottom_rule(rows, top, width)
-    else:
-        bottom = next((i for i in range(len(rows) - 1, row, -1)
-                       if len(rule := _text(rows[i]).strip()) >= width and all(ch == _RULE for ch in rule)), None)
-    if bottom is None or _input_state(screen, tool, cursor_row=top, cursor_column=column) is not False:
-        return ""
-    return "\n".join([f"{row - top}:{column}", *(_text(cells) for cells in rows[top:bottom])])
-
-
-def _claude_draft_frame(screen: str, column: int, row: int) -> str:
-    return _framed_draft_frame(screen, column, row, tool="claude-code")
-
-
-def _opencode_draft_frame(screen: str, column: int, row: int) -> str:
-    if not (isinstance(screen, str) and _is_int(row) and _is_int(column)):
-        return ""
-    raw = screen.splitlines()
-    rows = [_styled_cells(line) for line in raw]
-    bounds = _opencode_composer_bounds(rows)
-    if bounds is None:
-        return ""
-    top, bottom, _bar_col = bounds
-    if not top <= row < bottom - 1:
-        return ""
-    if _opencode_input_state(rows, cursor_row=row, cursor_column=column) is not False:
-        return ""
-    return "\n".join([f"{row - top}:{column}", *(_styled_text(cells) for cells in rows[top:bottom - 1])])
 
 
 def _display_width(text: str) -> int:
@@ -1023,11 +273,6 @@ def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> 
     return None
 
 
-def input_empty(screen: str, tool: str, *, cursor_row: int | None = None,
-                cursor_column: int | None = None) -> bool:
-    """An input line is safe to type into only when known empty."""
-    return _input_state(screen, tool, cursor_row=cursor_row, cursor_column=cursor_column) is True
-
 
 # ---------------------------------------------------------------------------
 # The chat's terminal
@@ -1169,6 +414,17 @@ def _check(data_root: Path, agent_id: str, *, idle_only: bool = False,
     tool = str(meta.get("tool") or "")
     if terminal_sid and tool != "codex":
         return "", None, WHY_NO_TERMINAL
+    if (
+        not draft_probe
+        and draft_text is None
+        and meta.get("pending_turn") is not None
+        and not meta.get("helper")
+    ):
+        stuck = stall.stuck_turn(data_root, agent_id)
+        if stuck is not None and close_stuck_turn(data_root, stuck):
+            meta = chat_meta(data_root, agent_id)
+            if meta is None:
+                return "", None, "no such chat"
     if idle_only and (meta.get("pending_turn") is not None or meta.get("helper")):
         return "", None, WHY_WORKING
     if idle_only and tool == "codex" and not meta.get("prompt_hook"):
@@ -1235,12 +491,12 @@ def _check_screen(
         modal = _antigravity_modal(display)
         if modal is not None:
             return sid, None, WHY_PERMISSION if modal[0] == "permission" else WHY_ACTION
-        if _antigravity_busy(display):
+        if screen_busy(display, tool):
             return sid, None, WHY_WORKING
     elif tool == "opencode":
-        if meta.get("pending_turn") is not None or _opencode_busy(display):
+        if meta.get("pending_turn") is not None or screen_busy(display, tool):
             return sid, None, WHY_WORKING
-    elif idle_only and any("esc to interrupt" in _text(_cells(line)).lower() for line in display.split("\n")):
+    elif idle_only and screen_busy(display, tool):
         return sid, None, WHY_WORKING
     column = int(pane["cursor_x"])
     if draft_text is not None:
@@ -2517,6 +1773,31 @@ def drain_capture_spools(data_root: Path) -> int:
     except Exception:  # noqa: BLE001 — spool replay must never break message delivery
         log.exception("capture spool replay failed")
         return 0
+
+
+def close_stuck_turn(data_root: Path, stuck: dict[str, Any]) -> bool:
+    """Close an open turn that ``stall.stuck_turn`` proved missed its Stop hook."""
+    project = str(stuck.get("project") or "")
+    agent = str(stuck.get("agent_id") or "")
+    turn = stuck.get("turn")
+    started = str(stuck.get("started") or "")
+    if not project or not agent or turn is None:
+        return False
+    try:
+        mod = _capture_module()
+        if mod is None:
+            return False
+        cap = mod.TurnCapture(data_root, project, agent, lock_timeout_s=mod.shared.HOOK_PROMPT_LOCK_TIMEOUT_S)
+        return bool(
+            cap.close_open_turn(
+                reason="stop_missed",
+                expected_turn=int(turn),
+                expected_started=started or None,
+            )
+        )
+    except Exception:  # noqa: BLE001 — never break delivery on a failed close attempt
+        log.exception("failed to close stuck turn for %s", agent)
+        return False
 
 
 @ultralog.measured("loop", "retry_messages")

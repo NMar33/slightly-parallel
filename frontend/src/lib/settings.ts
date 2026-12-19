@@ -7,7 +7,7 @@ export interface SettingSpec {
   key: string
   label: string
   description: string
-  type: 'int' | 'float' | 'bool' | 'choice' | 'text'
+  type: 'int' | 'bool' | 'choice' | 'text'
   default: number | boolean | string
   group: string
   unit: string

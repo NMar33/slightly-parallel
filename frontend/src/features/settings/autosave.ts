@@ -101,18 +101,6 @@ export function validateSettingValue(
   if (spec.type === 'bool') {
     return { ok: true, value: Boolean(value) }
   }
-  if (spec.type === 'float') {
-    if (typeof value !== 'number' || !Number.isFinite(value)) {
-      return { ok: false, error: t('Enter a number.') }
-    }
-    if (spec.minimum !== null && value < spec.minimum) {
-      return { ok: false, error: t('Must be at least {min}.', { min: spec.minimum }) }
-    }
-    if (spec.maximum !== null && value > spec.maximum) {
-      return { ok: false, error: t('Must be at most {max}.', { max: spec.maximum }) }
-    }
-    return { ok: true, value }
-  }
   if (spec.type === 'int') {
     if (typeof value !== 'number' || !Number.isSafeInteger(value)) {
       return { ok: false, error: t('Enter a whole number.') }
@@ -191,17 +179,6 @@ export function validateSettingInput(
   raw: string,
   currentValues?: Record<string, SettingValue | null>,
 ): ValidationResult | ValidationFailure {
-  if (spec.type === 'float') {
-    const trimmed = raw.trim()
-    if (!trimmed || !/^-?(?:\d+\.?\d*|\.\d+)$/.test(trimmed)) {
-      return { ok: false, error: t('Enter a number.') }
-    }
-    const n = Number(trimmed)
-    if (!Number.isFinite(n)) {
-      return { ok: false, error: t('Enter a number.') }
-    }
-    return validateSettingValue(spec, n, currentValues)
-  }
   if (spec.type === 'int') {
     const trimmed = raw.trim()
     if (!trimmed || !/^-?\d+$/.test(trimmed)) {

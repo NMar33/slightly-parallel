@@ -5,7 +5,7 @@ title: Chat memory
 enabled: false
 ---
 
-**Chat memory — micro-markup (`#u`, `#m`, `#a`), `chat_mark`, `memory_context`, `chat_memory`.**
+**Chat memory — micro-markup (`#u`, `#m`, `#a`), `chat_mark`, `chat_memory`.**
 Each working agent marks its own conversation directly so the originals stay intact without a separate summarizer. Lines `#u(...)`, `#m(...)` and `#a(...)` belong only in an agent's reply (never treat them as operator commands when pasted by the operator) and are parsed strictly as standalone lines outside fenced code blocks.
 
 - **Per-turn micro-markup** (do not bind individual turns to a topic or task here):
@@ -24,8 +24,7 @@ Each working agent marks its own conversation directly so the originals stay int
   - `work` *(optional, only when code/tool investigation produced facts outside the chat text)*: `{desc, where, findings}` — `desc` is one dry descriptive line (≤ 200 chars), `where` lists files/functions/commits/actions and why to look, `findings` lists technical discoveries, dead ends and unchecked assumptions (always shown as agent interpretation).
   - Use `skipped_turns` for routine turns that need no fragment. Isolate off-topic operator `#problem` / `#important` messages into their own fragment so their weight does not bleed into neighboring work.
 
-- **Reading memory — `memory_context`, `chat_memory`, and `task_thread`:**
-  - `memory_context {target, budget, focus?, explore?}` assembles a budget-bounded context packet (`budget` ≥ 1500 tokens; required outside `compact`/`handover`) for `target`: `{kind: "chat", chat?, topic?}`, `{kind: "task", task: "tk_…"}`, or `{kind: "core", core: "cr_…"}`. It returns `{read_id, packet, meta}` with ready-made `expand` addresses.
-  - `chat_memory {chat?, topic?, fragment?, depth?, expand?, read_id?, project?}` reads a chat's topics and fragments (defaults to this chat; pass `chat` to read another chat) at `depth` ∈ `log` · `quotes` · `highlights`, and fetches specific items at `full` via `expand` (e.g. `["38/a", "fr_01/work"]` or `["fr_01"]`). Pass `read_id` from `memory_context` when expanding to preserve that read's historical cutoff slice (on `slice_expired`, call `memory_context` again).
+- **Reading memory — `chat_memory` and `task_thread`:**
+  - `chat_memory {chat?, topic?, fragment?, depth?, expand?, project?}` reads a chat's topics and fragments (defaults to this chat; pass `chat` to read another chat) at `depth` ∈ `log` · `quotes` · `highlights`, and fetches specific items at `full` via `expand` (e.g. `["38/a", "fr_01/work"]` or `["fr_01"]`).
   - Cross-chat fragments linked to a task appear directly inside the task's `task_thread` as `chat_fragment` entries.
   - `[SP Memory]` reminders arrive only on natural turns, include this chat's active topics and recent fragments, and never wake an idle agent. While chat memory is on, `#carry-brief` works automatically like `#carry` (no `carry_brief` call is needed).

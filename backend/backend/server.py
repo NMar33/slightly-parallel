@@ -889,7 +889,6 @@ _MCP_WRITE_PATHS = (
     r"/api/messages/inbox",
     r"/api/roles/current",
     rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/mark",
-    rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/context",
 )
 from .routers.messages import PROGRAM_KEY_NEEDED  # noqa: E402 — one sentence for both gates
 MCP_PATH_REFUSAL = (
@@ -941,11 +940,8 @@ def stamped_in_body(path: str, data: Any, *, via_mcp: bool = False) -> list[str]
     # there. The task, scan and architecture creates have routes of their
     # own and dropped the rest without a word.
     own = ("agent_id", "actor", *(("created_date", "created_time") if lens_create(path) else ()))
-    if via_mcp and (
-        path in ("/api/roles/current", "/api/tasks/due", "/api/sudo/proposals", "/api/undo/propose", "/api/undo/apply")
-        or re.fullmatch(rf"{chatstore.CHATS_API_PREFIX}[^/]+/memory/context", path)
-    ):
-        own += ("session_id",)  # The translator (or trusted local compact hook) stamps session_id.
+    if via_mcp and path in ("/api/roles/current", "/api/tasks/due", "/api/sudo/proposals", "/api/undo/propose", "/api/undo/apply"):
+        own += ("session_id",)  # The translator stamps the full session from whoami.
     return sorted(k for k in data if k in mcp_args.STAMPED and k not in own and data[k] not in (None, ""))
 
 

@@ -115,6 +115,5 @@ def test_the_gate_lets_every_tool_through(translator, tool) -> None:
 def test_the_refusal_names_every_tool_that_writes(translator) -> None:
     writes = {tool for tool in mcp.TOOLS
               if any(m == "POST" for m, *_ in _run(translator, tool))}
-    # standup_material posts only to claim the day for the helper; memory_context
-    # posts a structured JSON query body to read assembled context — neither writes.
-    assert writes - {"standup_material", "memory_context"} == set(_WRITE_TOOLS)
+    # standup_material posts only to claim the day for the helper; it reads.
+    assert writes - {"standup_material"} == set(_WRITE_TOOLS)
