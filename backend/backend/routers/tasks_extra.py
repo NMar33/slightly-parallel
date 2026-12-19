@@ -1152,11 +1152,14 @@ def control_center_undo(
 
 @router.get("/api/tasks/{task_id}/thread")
 def tasks_thread(
+    request: Request,
     task_id: str,
     store: ViewStore = Depends(get_read_store),
 ) -> dict[str, Any]:
     """Task Thread entries, clean batch note slices (nt_batch#tk_i), item comments, and active card."""
-    return taskreview.get_task_thread(store, task_id)
+    from .chat_memory import operator_viewer
+
+    return taskreview.get_task_thread(store, task_id, operator_view=operator_viewer(request))
 
 
 @router.post("/api/tasks/{task_id}/entries")

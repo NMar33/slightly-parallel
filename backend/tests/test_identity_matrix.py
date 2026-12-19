@@ -449,6 +449,14 @@ WALK: dict[str, Walk] = {
         },
         (("mark", 0), ("mark", 0, "work")),
     ),
+    "memory_context": (
+        lambda x, n: {
+            "target": {"kind": "chat"},
+            "budget": 1600 + n,
+            "focus": {"mode": "last", "count": 5},
+        },
+        (("target",), ("focus",)),
+    ),
 }
 
 
@@ -481,7 +489,7 @@ def _cell(ctx: Ctx, tool: str, args: dict, value: str, before: dict[str, bytes])
 
 #: Matrix case labels and the MCP tools they call.
 WALKED = {
-    **{tool: tool for tool in (*_server._WRITE_TOOLS, "standup_material", "my_role", "notes")},
+    **{tool: tool for tool in (*_server._WRITE_TOOLS, "standup_material", "my_role", "notes", "memory_context")},
     "core_attach message": "core_attach",
 }
 
@@ -506,6 +514,9 @@ def _mcp_rows(ctx: Ctx) -> tuple[dict[str, dict[str, str]], list[tuple[str, str,
         elif tool == "notes":
             # The chat's read is kept in the server's memory, not on disk.
             assert result["id"] == args["id"] and not wrote
+        elif tool == "memory_context":
+            # Operational read_id slice is kept in the server's memory, not on disk.
+            assert str(result.get("read_id") or "").startswith("mr_") and not wrote
         else:
             assert wrote, f"{tool}: the valid call wrote nothing"
         posted += [(case, p, b or {}) for m, p, b in ctx.tr.api.calls[calls:] if m != "GET"]

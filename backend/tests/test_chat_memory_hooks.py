@@ -1205,6 +1205,9 @@ def test_memory_and_memory_off_tags_across_hooks_and_non_operator_guards(tmp_pat
     sig_off = cap.open_turn("Enough markup for now #memory-off", deliver=True)
     notice_off = capture.format_signals(sig_off, "claude-code")
     assert "[slightly-parallel] #memory-off — chat memory is now OFF for this chat." in notice_off
+    assert "hidden from all agents, including this chat" in notice_off
+    assert "stays on disk and the operator can still view it" in notice_off
+    assert "restore agent access with #memory" in notice_off
     cap.complete_turn("#u(4)\n\nReply after off.\n\n#a(4; 1)", close_if_missing=True)
     assert json.loads((root / "settings.json").read_text(encoding="utf-8"))["chats"][agent]["memory"] is False
     assert "4" not in json.loads((cap.folder / "memory" / "markup.json").read_text(encoding="utf-8"))["by_turn"]

@@ -24,7 +24,7 @@ from pathlib import Path
 import re
 import sys
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 
 def _load_sibling(mod_key: str, filename: str) -> Any:
@@ -960,6 +960,8 @@ def resolve_effective_cutoffs(
     *,
     reader_chat: str,
     reader_project: str = "",
+    allow_source: Callable[[str, Path | None], bool] | None = None,
+    blocked_paths: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """P10-pure polynomial traversal of ``frozen_edges`` over versioned ``(chat_id, snapshot_id)`` nodes.
 
@@ -1046,6 +1048,7 @@ def resolve_effective_cutoffs(
     node_max_branch: dict[tuple[str, int], int] = {}
     node_min_hop: dict[tuple[str, int], int] = {root_node: 0}
 
+    blocked: deque[tuple[tuple[str, int], str]] = deque()
     queue: deque[tuple[str, int]] = deque([root_node])
     while queue:
         u_node = queue.popleft()
@@ -1055,7 +1058,12 @@ def resolve_effective_cutoffs(
             if v_chat == rid:
                 continue
             # Step 1: filter deleted or out-of-scope (`chatmove`) nodes BEFORE touching best_turn!
-            if accessible_folder(v_chat) is None:
+            folder = accessible_folder(v_chat)
+            if allow_source is not None and not allow_source(v_chat, folder):
+                if folder is not None and blocked_paths is not None:
+                    blocked.append(((v_chat, v_snap), v_chat))
+                continue
+            if folder is None:
                 continue
             v_node = (v_chat, v_snap)
             eff_branch = edge_branch if u_node == root_node else u_branch
@@ -1087,6 +1095,22 @@ def resolve_effective_cutoffs(
         h_val = node_min_hop.get((cid, snap), 1)
         if cid not in chat_min_hop or h_val < chat_min_hop[cid]:
             chat_min_hop[cid] = h_val
+
+    # Explain pruned paths using only frozen identifiers. This walk grants no access,
+    # reads no ancestor content and cannot override an independently reachable chat.
+    if blocked_paths is not None:
+        seen: set[tuple[str, int]] = set()
+        while blocked:
+            node, blocker = blocked.popleft()
+            if node in seen:
+                continue
+            seen.add(node)
+            for cid, snap, _, _ in adj.get(node, ()):
+                if cid == rid:
+                    continue
+                if cid not in ancestors:
+                    blocked_paths.setdefault(cid, blocker)
+                blocked.append(((cid, snap), blocker))
 
     last_turn_ns: dict[str, int] = {}
     for cid, cutoff in ancestors.items():

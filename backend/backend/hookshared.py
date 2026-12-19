@@ -4210,7 +4210,7 @@ def carry_marks(data_root: Any, agent_id: str, turns: list[tuple[int, str, str, 
     if chat_folder is not None and not helper and (Path(chat_folder) / QUOTE_SPANS_FILE).is_file():
         sq = _load_spquotes()
         if sq is not None:
-            spans_map = sq.read_quote_spans(Path(chat_folder))
+            spans_map = sq.read_quote_detections(Path(chat_folder))
     for n, at, said, _reply in ([] if helper else turns or []):
         turn_spans: tuple[tuple[int, int], ...] = (
             sq.spans_for_text(None, n, said, cache=spans_map)

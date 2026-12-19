@@ -22,6 +22,7 @@ from . import (
     chatstore,
     corelib,
     hookshared,
+    mcp_memory_context,
     memberships,
     memory_index,
     memory_invalidation,
@@ -71,7 +72,7 @@ def estimate_tokens(text: str) -> int:
     """Deterministic token estimate aligned with Cyrillic + ASCII BPE density."""
     if not text:
         return 0
-    ascii_n = sum(1 for ch in text if ord(ch) < 128)
+    ascii_n = len(text) if text.isascii() else len(text.encode("ascii", "ignore"))
     non_ascii_n = len(text) - ascii_n
     return max(1, round(ascii_n / 3.8 + non_ascii_n / 2.3))
 
@@ -498,6 +499,8 @@ def _verified_turn_messages(
     agent_id: str,
     raw_turns: list[dict[str, Any]],
     stored_by_turn: dict[str, Any],
+    *,
+    strict: bool = False,
 ) -> tuple[dict[int, list[dict[str, str]]], dict[int, dict[str, dict[str, str]]], dict[str, dict[str, str]]]:
     """Build P10-pure verified incoming message tables per turn for ``agent_id``.
 
@@ -506,8 +509,15 @@ def _verified_turn_messages(
     hook-recorded ``memory/markup.json``, or ``landed_turn`` in the ledger.
     """
     mem_dir = chat_folder / chatmarkup_core.MEMORY_DIRNAME
-    inc_doc = chatmarkup_core.read_json_dict(mem_dir / _TURN_INCOMING_FILENAME)
+    inc_path = mem_dir / _TURN_INCOMING_FILENAME
+    inc_doc = chatmarkup_core.read_json_strict(inc_path) if strict else chatmarkup_core.read_json_dict(inc_path)
     raw_inc_map = inc_doc.get("by_turn")
+    if strict and raw_inc_map is not None:
+        if not isinstance(raw_inc_map, dict):
+            raise chatmarkup_core.MemoryStorageError(f"{inc_path}: by_turn must be an object")
+        for tk_key, inc_val in raw_inc_map.items():
+            if not isinstance(inc_val, list) or any(not isinstance(x, str) or not x.strip() for x in inc_val):
+                raise chatmarkup_core.MemoryStorageError(f"{inc_path}: by_turn[{tk_key!r}] must be a list of message IDs")
     inc_by_turn: dict[str, Any] = raw_inc_map if isinstance(raw_inc_map, dict) else {}
 
     candidates_by_turn: dict[int, list[str]] = {}
@@ -537,11 +547,23 @@ def _verified_turn_messages(
     by_turn_map: dict[int, dict[str, dict[str, str]]] = {}
     allowed_msg_rows: dict[str, dict[str, str]] = {}
 
+    all_cand_ids = [mid for cands in candidates_by_turn.values() for mid in cands]
+    rows_cache = _lookup_message_rows_batch(data_root, all_cand_ids)
+    parent_ids_needed = [
+        str(r.get("reply_to") or "").strip()
+        for r in rows_cache.values()
+        if str(r.get("to_agent") or "") == agent_id
+        and str(r.get("reply_to") or "").strip()
+        and str(r.get("reply_to") or "").strip() not in rows_cache
+    ]
+    if parent_ids_needed:
+        rows_cache.update(_lookup_message_rows_batch(data_root, parent_ids_needed))
+
     for tn, cands in candidates_by_turn.items():
         v_list: list[dict[str, str]] = []
         v_map: dict[str, dict[str, str]] = {}
         for mid in cands:
-            row = _lookup_message_row(data_root, mid)
+            row = rows_cache.get(mid)
             if not isinstance(row, dict) or str(row.get("to_agent") or "") != agent_id:
                 continue
             landed = str(row.get("landed_turn") or "").strip()
@@ -562,7 +584,7 @@ def _verified_turn_messages(
             allowed_msg_rows[mid] = clean_row
             parent_id = clean_row["reply_to"]
             if parent_id and parent_id not in allowed_msg_rows:
-                prow = _lookup_message_row(data_root, parent_id)
+                prow = rows_cache.get(parent_id)
                 if isinstance(prow, dict) and (
                     str(prow.get("from_agent") or "") == agent_id or str(prow.get("to_agent") or "") == agent_id
                 ):
@@ -585,6 +607,19 @@ def _tag_bonus(tags: list[str]) -> int:
         elif t in ("vision", "rule", "problem", "pin"):
             bonus = max(bonus, 1)
     return bonus
+
+
+def _lookup_message_rows_batch(data_root: Path, msg_ids: Sequence[str]) -> dict[str, dict[str, str]]:
+    """P10-safe batch read of inter-agent messages: never creates ``sp.sqlite`` if absent."""
+    if not msg_ids:
+        return {}
+    db_path = msgledger.ledger_path(data_root)
+    if not db_path.exists():
+        return {}
+    try:
+        return msgledger.find_many(data_root, msg_ids)
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 def _lookup_message_row(data_root: Path, msg_id: str) -> dict[str, str] | None:
@@ -1406,22 +1441,50 @@ def patch_fragment_operator(
 
     memory_index.invalidate_chat(store.data_root, code, aid)
     # Return updated fragment view via pure read.
-    view = read_chat_memory(store, aid, project=code, depth="highlights", fragment=fid)
+    view = read_chat_memory(store, aid, project=code, depth="highlights", fragment=fid, operator_view=True)
     updated_view = next((f for f in view["fragments"] if f["id"] == fid), target)
     return {"project": code, "agent_id": aid, "fragment": updated_view}
 
 
-def get_chat_lineage(store: ViewStore, url_agent_id: str, *, project: str = "") -> dict[str, Any]:
+def _read_state(store: ViewStore, code: str, aid: str, operator_view: bool) -> dict[str, Any]:
+    state = chatmarkup_core.resolve_chat_memory_state(store.data_root, project=code, agent_id=aid)
+    if not operator_view and state["state"] != "on":
+        reason = "is off" if state["state"] == "off" else "state is unknown"
+        raise ChatMemoryRefused(f"memory not transferred: chat memory {reason} for chat {aid}", status_code=409)
+    return state
+
+
+def _visible_ancestor(data_root: Path, cid: str, folder: Path | None) -> bool:
+    if folder is None:
+        return False
+    mode = chatmarkup_core.resolve_chat_memory_state(data_root, project=chatstore.project_of(folder) or "", agent_id=cid)
+    if mode["state"] == "unknown":
+        raise ChatMemoryRefused(f"memory not transferred: chat memory state is unknown for {cid}", status_code=409)
+    return mode["state"] == "on"
+
+
+def get_chat_lineage(store: ViewStore, url_agent_id: str, *, project: str = "", operator_view: bool = False) -> dict[str, Any]:
     """GET /api/chats/{agent_id}/memory/lineage — P10-pure read of lineage.json + effective cutoffs."""
     aid = _validate_agent_id(url_agent_id)
     code, folder = _resolve_chat_folder(store, aid, project)
+    _read_state(store, code, aid, operator_view)
     try:
         doc = memory_lineage.read_lineage_strict(folder)
         cutoffs = memory_lineage.resolve_effective_cutoffs(
             store.data_root,
             reader_chat=aid,
             reader_project=code,
+            allow_source=None if operator_view else lambda cid, path: _visible_ancestor(store.data_root, cid, path),
         )
+        if not operator_view:
+            visible = set(cutoffs["ancestors"])
+            doc["inherited_from"] = [row for row in doc["inherited_from"] if row["chat"] in visible]
+            for row in doc["inherited_from"]:
+                row["frozen_edges"] = [
+                    edge for edge in row["frozen_edges"]
+                    if (edge["from_chat"] == aid or edge["from_chat"] in visible) and edge["to_chat"] in visible
+                ]
+            doc["suppressed_auto_forks"] = []
     except chatmarkup_core.MemoryStorageError as exc:
         raise ChatMemoryRefused(str(exc), status_code=409) from exc
     return {
@@ -1467,7 +1530,7 @@ def patch_chat_lineage_operator(
         raise ChatMemoryRefused(str(exc), status_code=exc.status_code) from exc
 
     memory_index.invalidate_chat(store.data_root, code, aid)
-    return get_chat_lineage(store, aid, project=code)
+    return get_chat_lineage(store, aid, project=code, operator_view=True)
 
 
 def _resolve_neighbor_context(
@@ -1591,6 +1654,10 @@ def _resolve_neighbor_context(
     }
 
 
+def _frag_max_turn(fr: Mapping[str, Any]) -> int:
+    return max((int(x) for x in (fr.get("turns") or []) if isinstance(x, int) and not isinstance(x, bool)), default=0)
+
+
 def _build_chat_views(
     *,
     data_root: Path,
@@ -1601,18 +1668,58 @@ def _build_chat_views(
     fragment_filter: str = "",
     expand_addrs: list[str] | None = None,
     include_markup: bool = False,
+    operator_view: bool = False,
     scoring_target_kind: str = "chat",
     scoring_scope_id: str = "",
     store: ViewStore | None = None,
+    slice_cutoff: int | None = None,
+    slice_caller_chat: str = "",
+    slice_allowed_cutoffs: Mapping[str, int] | None = None,
 ) -> dict[str, Any]:
     """Pure in-memory builder for ``GET /api/chats/{agent_id}/memory`` and Task Thread fragments."""
     mem_dir = chat_folder / chatmarkup_core.MEMORY_DIRNAME
-    raw_turns = chatmarkup_core.parse_chat_turns(chat_folder / "chat.md")
+    raw_turns_all = chatmarkup_core.parse_chat_turns(chat_folder / "chat.md")
+    raw_turns = list(raw_turns_all)
 
     markup_doc = chatmarkup_core.read_json_dict(mem_dir / chatmarkup_core.MARKUP_FILENAME)
-    stored_by_turn: dict[str, Any] = (
+    stored_by_turn_all: dict[str, Any] = (
         dict(markup_doc["by_turn"]) if isinstance(markup_doc.get("by_turn"), dict) else {}
     )
+    stored_by_turn = dict(stored_by_turn_all)
+    topics_doc, frags_doc = _read_topics_and_fragments_pure(mem_dir)
+    topic_items: list[dict[str, Any]] = [
+        dict(x) for x in (topics_doc.get("items") or []) if isinstance(x, dict) and x.get("id")
+    ]
+    raw_frag_items_all: list[dict[str, Any]] = [
+        dict(x) for x in (frags_doc.get("items") or []) if isinstance(x, dict) and x.get("id")
+    ]
+    raw_frags_by_id: dict[str, dict[str, Any]] = {str(f["id"]): f for f in raw_frag_items_all}
+    skipped_turns = [
+        int(x) for x in (frags_doc.get("skipped_turns") or []) if isinstance(x, int) and not isinstance(x, bool)
+    ]
+
+    if slice_cutoff is not None:
+        if fragment_filter and fragment_filter in raw_frags_by_id:
+            f_max = _frag_max_turn(raw_frags_by_id[fragment_filter])
+            if f_max > slice_cutoff:
+                raise ChatMemoryRefused(
+                    f"slice_out_of_bounds: fragment {fragment_filter} max turn {f_max} exceeds read_id cutoff {slice_cutoff} for {agent_id}",
+                    status_code=422,
+                )
+        raw_turns = [t for t in raw_turns if int(t["turn"]) <= slice_cutoff]
+        stored_by_turn = {
+            k: v
+            for k, v in stored_by_turn.items()
+            if not _ASCII_DIGITS_RE.fullmatch(str(k)) or int(k) <= slice_cutoff
+        }
+        frag_items = [f for f in raw_frag_items_all if _frag_max_turn(f) <= slice_cutoff]
+        skipped_turns = [x for x in skipped_turns if x <= slice_cutoff]
+        if slice_cutoff < _MAX_TURN_NUM:
+            surviving_topics = {str(f.get("topic") or "") for f in frag_items}
+            topic_items = [tp for tp in topic_items if str(tp["id"]) in surviving_topics]
+    else:
+        frag_items = raw_frag_items_all
+
     v_by_turn_list, v_by_turn_map, allowed_msg_rows = _verified_turn_messages(
         data_root,
         chat_folder,
@@ -1620,17 +1727,6 @@ def _build_chat_views(
         raw_turns,
         stored_by_turn,
     )
-
-    topics_doc, frags_doc = _read_topics_and_fragments_pure(mem_dir)
-    topic_items: list[dict[str, Any]] = [
-        dict(x) for x in (topics_doc.get("items") or []) if isinstance(x, dict) and x.get("id")
-    ]
-    frag_items: list[dict[str, Any]] = [
-        dict(x) for x in (frags_doc.get("items") or []) if isinstance(x, dict) and x.get("id")
-    ]
-    skipped_turns = [
-        int(x) for x in (frags_doc.get("skipped_turns") or []) if isinstance(x, int) and not isinstance(x, bool)
-    ]
 
     # Filter stored markup `m` records strictly against verified incoming messages per turn.
     effective_markup: dict[str, Any] = {}
@@ -1655,7 +1751,7 @@ def _build_chat_views(
     # Prepare clean text + live fallback parse of inline #u/#m/#a in chat.md (passing verified incoming_messages!).
     clean_turns: dict[int, dict[str, Any]] = {}
     ordered_turn_nums: list[int] = []
-    quote_spans_map = chatmarkup_core.spquotes.read_quote_spans(chat_folder)
+    quote_spans_map = chatmarkup_core.spquotes.read_quote_detections(chat_folder)
 
     for t in raw_turns:
         tnum = int(t["turn"])
@@ -1668,7 +1764,7 @@ def _build_chat_views(
             v_by_turn_list.get(tnum, []),
         )
         a_clean = parsed_inline["clean_agent_text"]
-        t_spans = chatmarkup_core.spquotes.spans_for_text(None, tnum, u_raw, cache=quote_spans_map)
+        t_spans = chatmarkup_core.spquotes.memory_spans_for_text(None, tnum, u_raw, cache=quote_spans_map)
         op_tags = chatmarkup_core.detect_operator_tags(u_raw, quote_spans=t_spans)
 
         clean_turns[tnum] = {
@@ -1740,12 +1836,12 @@ def _build_chat_views(
     if proj_for_views and frag_items:
         idx_snap = memory_index.get_memory_index(data_root)
         if any(f"{agent_id}/{fr['id']}" in idx_snap.invalidated_by for fr in frag_items):
-            eval_scope = (
-                f"task:{memory_scoring.normalize_task_id(scoring_scope_id)}"
-                if scoring_target_kind == "task" and scoring_scope_id
-                else f"chat:{agent_id}"
-            )
-            all_idx_edges = [ed for edge_list in idx_snap.invalidated_by.values() for ed in edge_list]
+            if scoring_target_kind == "task" and scoring_scope_id:
+                eval_scope = f"task:{memory_scoring.normalize_task_id(scoring_scope_id)}"
+            elif slice_caller_chat and slice_allowed_cutoffs is not None:
+                eval_scope = f"chat:{slice_caller_chat}"
+            else:
+                eval_scope = f"chat:{agent_id}"
             idx_frags_map = {
                 ifr.qualified_id: {
                     "id": ifr.fragment_id,
@@ -1755,9 +1851,18 @@ def _build_chat_views(
                     "cores": list(ifr.cores),
                     "log": ifr.log,
                 }
-                for ifr_list in idx_snap.by_chat.values()
+                for cid, ifr_list in idx_snap.by_chat.items()
+                if operator_view or cid == agent_id or (
+                    ifr_list and chatmarkup_core.resolve_chat_memory_state(
+                        data_root, project=ifr_list[0].project, agent_id=cid,
+                    )["state"] == "on"
+                )
                 for ifr in ifr_list
             }
+            all_idx_edges = [
+                ed for edges in idx_snap.invalidated_by.values() for ed in edges
+                if operator_view or f"{ed.get('from_chat')}/{ed.get('from_frag') or ed.get('from_fragment')}" in idx_frags_map
+            ]
             if store is not None:
                 vis_c, _t2c, c2t_map = memory_invalidation.load_visible_cores(store, proj_for_views)
             else:
@@ -1765,16 +1870,25 @@ def _build_chat_views(
             anc_cut: dict[str, int] | None = None
             l_chats: set[str] | None = None
             if eval_scope.startswith("chat:"):
-                try:
-                    ci_v = memory_lineage.resolve_effective_cutoffs(
-                        data_root,
-                        reader_chat=agent_id,
-                        reader_project=proj_for_views,
-                    )
-                    anc_cut = dict(ci_v.get("ancestors") or {})
-                except chatmarkup_core.MemoryStorageError:
-                    anc_cut = {}
-                l_chats = {agent_id} | set(anc_cut)
+                if slice_allowed_cutoffs is not None:
+                    anc_cut = {str(k): int(v) for k, v in slice_allowed_cutoffs.items()}
+                    if slice_cutoff is not None:
+                        anc_cut[agent_id] = slice_cutoff
+                    l_chats = set(anc_cut.keys())
+                else:
+                    try:
+                        ci_v = memory_lineage.resolve_effective_cutoffs(
+                            data_root,
+                            reader_chat=agent_id,
+                            reader_project=proj_for_views,
+                            allow_source=None if operator_view else lambda cid, path: _visible_ancestor(data_root, cid, path),
+                        )
+                        anc_cut = dict(ci_v.get("ancestors") or {})
+                    except chatmarkup_core.MemoryStorageError:
+                        anc_cut = {}
+                    l_chats = {agent_id} | set(anc_cut)
+                    if slice_cutoff is not None:
+                        anc_cut = {**(anc_cut or {}), agent_id: slice_cutoff}
             for fr in frag_items:
                 fid_v = str(fr["id"])
                 tp_v = topics_map.get(str(fr.get("topic") or ""))
@@ -1804,6 +1918,7 @@ def _build_chat_views(
         agent_id,
         frag_items,
         target_kind=scoring_target_kind,
+        effective_cutoff=slice_cutoff,
         invalidated_frag_ids=view_inv_ids,
     )
 
@@ -2085,8 +2200,20 @@ def _build_chat_views(
         if not addr:
             return
         if _FRAG_ID_RE.fullmatch(addr):
+            if slice_cutoff is not None and addr in raw_frags_by_id:
+                f_max = _frag_max_turn(raw_frags_by_id[addr])
+                if f_max > slice_cutoff:
+                    raise ChatMemoryRefused(
+                        f"slice_out_of_bounds: fragment {addr} max turn {f_max} exceeds read_id cutoff {slice_cutoff} for {agent_id}",
+                        status_code=422,
+                    )
             fr = frags_index.get(addr)
             if not fr:
+                if slice_cutoff is not None:
+                    raise ChatMemoryRefused(
+                        f"slice_out_of_bounds: fragment {addr} is not in read_id slice for {agent_id}",
+                        status_code=422,
+                    )
                 return
             t_nums = [int(x) for x in (fr.get("turns") or []) if isinstance(x, int) and not isinstance(x, bool)]
             turn_payloads: list[dict[str, Any]] = []
@@ -2147,7 +2274,19 @@ def _build_chat_views(
 
         if addr.endswith("/work") and _FRAG_ID_RE.fullmatch(addr[:-5]):
             fid = addr[:-5]
+            if slice_cutoff is not None and fid in raw_frags_by_id:
+                f_max = _frag_max_turn(raw_frags_by_id[fid])
+                if f_max > slice_cutoff:
+                    raise ChatMemoryRefused(
+                        f"slice_out_of_bounds: fragment {fid} max turn {f_max} exceeds read_id cutoff {slice_cutoff} for {agent_id}",
+                        status_code=422,
+                    )
             fr = frags_index.get(fid)
+            if slice_cutoff is not None and fr is None:
+                raise ChatMemoryRefused(
+                    f"slice_out_of_bounds: fragment {fid} is not in read_id slice for {agent_id}",
+                    status_code=422,
+                )
             work_obj = fr.get("work") if fr and isinstance(fr.get("work"), dict) else None
             if not work_obj:
                 return
@@ -2171,6 +2310,25 @@ def _build_chat_views(
         if addr.startswith("msg:"):
             mid = addr[4:].strip()
             if not mid or mid not in allowed_msg_rows:
+                if mid and slice_cutoff is not None:
+                    _all_l, all_v_map, _all_rows = _verified_turn_messages(
+                        data_root,
+                        chat_folder,
+                        agent_id,
+                        raw_turns_all,
+                        stored_by_turn_all,
+                    )
+                    for tn_full, t_map in sorted(all_v_map.items()):
+                        if mid in t_map and tn_full > slice_cutoff:
+                            raise ChatMemoryRefused(
+                                f"slice_out_of_bounds: message {mid} turn {tn_full} exceeds read_id cutoff {slice_cutoff} for {agent_id}",
+                                status_code=422,
+                            )
+                    if mid in _all_rows:
+                        raise ChatMemoryRefused(
+                            f"slice_out_of_bounds: message {mid} parent sits after read_id cutoff {slice_cutoff} for {agent_id}",
+                            status_code=422,
+                        )
                 raise ChatMemoryRefused(f"message {mid or addr} does not belong to chat {agent_id}")
             mrow = allowed_msg_rows[mid]
             mtxt = str(mrow.get("text") or "")
@@ -2190,6 +2348,11 @@ def _build_chat_views(
             if not _ASCII_DIGITS_RE.fullmatch(m_turn.group(1)):
                 raise ChatMemoryRefused(f"invalid turn number in expand: {addr[:40]}")
             tn = int(m_turn.group(1))
+            if slice_cutoff is not None and tn > slice_cutoff:
+                raise ChatMemoryRefused(
+                    f"slice_out_of_bounds: turn {tn} exceeds read_id cutoff {slice_cutoff} for {agent_id}",
+                    status_code=422,
+                )
             side_spec = m_turn.group(2)
             mid = m_turn.group(3) or ""
             ct = clean_turns.get(tn)
@@ -2264,7 +2427,10 @@ def read_chat_memory(
     topic: str = "",
     fragment: str = "",
     expand: list[str] | None = None,
+    read_id: str = "",
+    caller_chat: str = "",
     include_markup: bool = False,
+    operator_view: bool = False,
 ) -> dict[str, Any]:
     """GET /api/chats/{agent_id}/memory (MCP ``chat_memory``). Strictly P10-pure (0 disk writes)."""
     eff_depth = (depth or "").strip().lower()
@@ -2275,11 +2441,34 @@ def read_chat_memory(
 
     aid = _validate_agent_id(agent_id)
     code, folder = _resolve_chat_folder(store, aid, project)
-    mem_state = chatmarkup_core.resolve_chat_memory_state(
-        store.data_root,
-        project=code,
-        agent_id=aid,
-    )
+    mem_state = _read_state(store, code, aid, operator_view)
+    clean_read_id = (read_id or "").strip()
+    slice_cutoff: int | None = None
+    slice_caller_chat = ""
+    slice_allowed_cutoffs: dict[str, int] | None = None
+    if clean_read_id:
+        from . import memory_pack_engine
+
+        try:
+            slice_info = memory_pack_engine.validate_expand_read_slice(
+                store.data_root,
+                read_id=clean_read_id,
+                caller_chat=caller_chat,
+                target_chat=aid,
+            )
+        except memory_pack_engine.SliceExpiredError as exc:
+            raise ChatMemoryRefused(str(exc), status_code=exc.status_code) from exc
+        if not operator_view:
+            # Disable stale slices even when an intermediate ancestor changed mode.
+            for cid in dict.fromkeys([caller_chat, *slice_info["allowed_cutoffs"]]):
+                if cid != aid:
+                    _read_state(store, slice_info["project"], cid, False)
+        if slice_info["target_kind"] == "chat":
+            slice_caller_chat = str(slice_info.get("caller_chat") or "")
+            slice_allowed_cutoffs = {str(k): int(v) for k, v in (slice_info.get("allowed_cutoffs") or {}).items()}
+            if aid in slice_allowed_cutoffs:
+                slice_cutoff = int(slice_allowed_cutoffs[aid])
+
     built = _build_chat_views(
         data_root=store.data_root,
         chat_folder=folder,
@@ -2290,6 +2479,10 @@ def read_chat_memory(
         expand_addrs=expand,
         include_markup=include_markup,
         store=store,
+        slice_cutoff=slice_cutoff,
+        slice_caller_chat=slice_caller_chat,
+        slice_allowed_cutoffs=slice_allowed_cutoffs,
+        operator_view=operator_view,
     )
     return {
         "project": code,
@@ -2298,6 +2491,146 @@ def read_chat_memory(
         "state": mem_state,
         **built,
     }
+
+
+_HOOK_CONTEXT_FIELDS: frozenset[str] = frozenset(
+    ("caller_chat", "source_tool", "delivery_key", "session_id", "turn", "after_turn")
+)
+
+
+def _transfer_error(detail: str) -> str:
+    return detail if detail.startswith("memory not transferred:") else f"memory not transferred: {detail}"
+
+
+def assemble_memory_context(
+    store: ViewStore,
+    url_agent_id: str,
+    body: Any,
+) -> dict[str, Any]:
+    """POST /api/chats/{agent_id}/memory/context (MCP ``memory_context`` and trusted local hooks).
+
+    Strictly P10-pure in Wave 2b: reads memory/lineage/tasks/cores and registers an
+    in-memory operational ``read_id`` slice without touching disk.
+    """
+    if not isinstance(body, dict):
+        raise ChatMemoryRefused("send the body as a JSON object")
+
+    aid = _validate_agent_id(url_agent_id)
+    who = actors.identity_of(body)
+    if actors.is_agent(who) and who != aid:
+        raise ChatMemoryRefused("an agent may only assemble memory_context on its own chat", status_code=403)
+
+    req_proj = body.get("project")
+    if req_proj is not None and not isinstance(req_proj, str):
+        raise ChatMemoryRefused("project is one project code, as text")
+    req_proj_clean = str(req_proj or "").strip()
+    if actors.is_agent(who) and req_proj_clean and chatstore.is_code(req_proj_clean):
+        if req_proj_clean in _known_project_codes(store):
+            ok_req, reason_req = memberships.may_write(store, who, req_proj_clean)
+            if not ok_req:
+                raise ChatMemoryRefused(reason_req, status_code=403)
+    code, _folder = _resolve_chat_folder(store, aid, req_proj_clean)
+    if actors.is_agent(who):
+        ok, reason = memberships.may_write(store, who, code)
+        if not ok:
+            raise ChatMemoryRefused(reason, status_code=403)
+
+    strict_res = hookshared.strict_settings_sections(
+        store.data_root,
+        ("memory", "projects", "chats"),
+        lock_held=False,
+    )
+    if not strict_res.known:
+        raise ChatMemoryRefused(
+            f"memory not transferred: state is unknown for {aid}, settings.json is unreadable or damaged: {strict_res.reason}",
+            status_code=409,
+        )
+
+    mem_state = chatmarkup_core.resolve_chat_memory_state(
+        store.data_root,
+        project=code,
+        agent_id=aid,
+    )
+    if mem_state.get("state") == "unknown":
+        raise ChatMemoryRefused(
+            f"memory not transferred: chat memory state is unknown for {aid}",
+            status_code=409,
+        )
+    if not mem_state.get("enabled"):
+        raise ChatMemoryRefused(
+            f"memory not transferred: chat memory is off for {aid} (enable it with #memory, on the chat or project in the dashboard, or in Settings › Chat memory)",
+            status_code=409,
+        )
+
+    cfg = chatmarkup_core.load_memory_settings(store.data_root)
+    settings_for_ctx: dict[str, Any] = {
+        **cfg,
+        "memory": dict(strict_res.sections.get("memory") or {}),
+    }
+
+    clean_req = {k: v for k, v in body.items() if k not in ("agent_id", "actor")}
+    is_hook = any(k in clean_req for k in _HOOK_CONTEXT_FIELDS)
+
+    try:
+        validated = mcp_memory_context.validate_memory_context_request(
+            clean_req,
+            default_caller_chat=aid,
+            default_project=code,
+            settings_doc=settings_for_ctx,
+            is_hook_endpoint=is_hook,
+            url_agent_id=aid,
+        )
+    except mcp_memory_context.MemoryContextValidationError as exc:
+        raise ChatMemoryRefused(_transfer_error(exc.detail), status_code=exc.status_code) from exc
+
+    resolved_project = str(validated["project"])
+    if resolved_project not in _known_project_codes(store):
+        raise LookupError(f"project:{resolved_project}")
+    if actors.is_agent(who):
+        ok_proj, reason_proj = memberships.may_write(store, who, resolved_project)
+        if not ok_proj:
+            raise ChatMemoryRefused(reason_proj, status_code=403)
+
+    from . import memory_pack_candidates, memory_pack_engine
+
+    try:
+        bundle = memory_pack_candidates.build_candidate_bundle(
+            store,
+            caller_chat=aid,
+            project=resolved_project,
+            target=validated["target"],
+            budget=int(validated["budget"]),
+            focus=validated["focus"],
+            explore=float(validated["explore"]),
+            entry_mode=str(validated["entry_mode"]),
+        )
+    except chatmarkup_core.MemoryStorageError as exc:
+        raise ChatMemoryRefused(_transfer_error(str(exc)), status_code=409) from exc
+    except memory_pack_candidates.MemoryContextRefused as exc:
+        raise ChatMemoryRefused(_transfer_error(exc.detail), status_code=exc.status_code) from exc
+
+    packed = memory_pack_engine.pack_and_render_bundle(bundle, estimate_tokens_fn=estimate_tokens)
+    read_id = memory_pack_engine.register_read_slice(
+        store.data_root,
+        caller_chat=aid,
+        project=resolved_project,
+        target_kind=str(validated["target"]["kind"]),
+        access_epoch=int(bundle["access_epoch"]),
+        allowed_cutoffs=bundle.get("allowed_cutoffs"),
+    )
+    return mcp_memory_context.build_memory_context_envelope(
+        read_id=read_id,
+        packet=str(packed["packet"]),
+        target=validated["target"],
+        budget=int(validated["budget"]),
+        tokens_est=int(packed["tokens_est"]),
+        entry_mode=str(validated["entry_mode"]),
+        explore=float(validated["explore"]),
+        extra_meta={
+            "transfer": packed["transfer"],
+            "collapsed_count": int(packed.get("collapsed_count") or 0),
+        },
+    )
 
 
 def set_chat_memory_mode_operator(store: ViewStore, agent_id: str, body: Any) -> dict[str, Any]:
@@ -2395,7 +2728,7 @@ def _sessions_by_turn(store: ViewStore, agent_id: str) -> dict[int, str]:
     return out
 
 
-def task_chat_fragment_entries(store: ViewStore, task_id: str, project: str = "") -> list[dict[str, Any]]:
+def task_chat_fragment_entries(store: ViewStore, task_id: str, project: str = "", *, operator_view: bool = False) -> list[dict[str, Any]]:
     """Collect ``kind == 'chat_fragment'`` entries for ``taskreview.get_task_thread`` (P10-pure)."""
     entries: list[dict[str, Any]] = []
     target_proj = (project or "").strip() or None
@@ -2414,6 +2747,12 @@ def task_chat_fragment_entries(store: ViewStore, task_id: str, project: str = ""
                     chat_candidates.append((joined_agent, folder))
 
     for agent_id, folder in chat_candidates:
+        if not operator_view:
+            mode = chatmarkup_core.resolve_chat_memory_state(
+                store.data_root, project=chatstore.project_of(folder) or project, agent_id=agent_id,
+            )
+            if mode["state"] != "on":
+                continue
         topics_doc, frags_doc = _read_topics_and_fragments_pure(folder / chatmarkup_core.MEMORY_DIRNAME)
         raw_items = frags_doc.get("items") if isinstance(frags_doc.get("items"), list) else []
         if not raw_items:
@@ -2442,6 +2781,7 @@ def task_chat_fragment_entries(store: ViewStore, task_id: str, project: str = ""
             chat_folder=folder,
             agent_id=agent_id,
             depth="highlights",
+            operator_view=operator_view,
             scoring_target_kind="task",
             scoring_scope_id=task_id,
             store=store,
