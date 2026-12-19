@@ -578,7 +578,7 @@ def test_antigravity_and_opencode_move_and_restore_draft_via_editor_and_signal_s
     token = "a" * 32
     folder = drafteditor.folder_for(tmp_path, SID, token)
     source = tmp_path / "draft.md"
-    source.write_text(draft_text, encoding="utf-8")
+    source.write_bytes(draft_text.encode("utf-8"))
 
     pane_draft = {
         "id": "%1", "session": "$1", "pid": "200", "fg": fg, "dead": "0",
@@ -1782,9 +1782,11 @@ def test_ordinary_editor_uses_delegate_or_falls_back_to_system_editor(tmp_path, 
     # Case 2: delegate empty -> falls back to first available system editor.
     calls.clear()
     monkeypatch.delenv(drafteditor._DELEGATE, raising=False)
-    monkeypatch.setattr(drafteditor.shutil, "which", lambda name: "/usr/bin/nano" if name == "nano" else None)
+    fallback_name = "notepad" if os.name == "nt" else "nano"
+    fallback_path = str(tmp_path / fallback_name)
+    monkeypatch.setattr(drafteditor.shutil, "which", lambda name: fallback_path if name == fallback_name else None)
     drafteditor._ordinary_editor(target)
-    assert calls == [("/usr/bin/nano", ["/usr/bin/nano", str(target)])]
+    assert calls == [(fallback_path, [fallback_path, str(target)])]
 
     # Case 3: connection() refuses when an SP-launched tab (with SP_DRAFT_EDITOR_DELEGATE)
     # has VISUAL/EDITOR overridden away from the SP launcher.
