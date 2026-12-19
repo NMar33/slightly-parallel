@@ -52,7 +52,7 @@ PENDING_WRITE_FILENAME = ".pending_write.json"
 LOCK_STEM = "state"
 
 # (key, label, description, type, default, unit, minimum, maximum)
-MEMORY_SETTING_DEFINITIONS: tuple[tuple[str, str, str, str, Any, str, int | None, int | None], ...] = (
+MEMORY_SETTING_DEFINITIONS: tuple[tuple[str, str, str, str, Any, str, int | float | None, int | float | None], ...] = (
     (
         "memory.enabled",
         "Enable chat markup and reminders",
@@ -223,13 +223,43 @@ MEMORY_SETTING_DEFINITIONS: tuple[tuple[str, str, str, str, Any, str, int | None
         1,
         100,
     ),
+    (
+        "memory.compact_budget",
+        "Compaction memory budget",
+        "Default token budget used by memory_context on compact and handover.",
+        "int",
+        15000,
+        "tokens",
+        1500,
+        200000,
+    ),
+    (
+        "memory.compact_focus_count",
+        "Compaction focus message count",
+        "Default number of recent dialogue units boosted on compact and handover.",
+        "int",
+        35,
+        "messages",
+        1,
+        500,
+    ),
+    (
+        "memory.compact_focus_boost",
+        "Compaction focus boost",
+        "Default score boost applied to recent dialogue units on compact and handover.",
+        "float",
+        1.5,
+        "",
+        0.0,
+        10.0,
+    ),
 )
 
 DEFAULT_MEMORY_SETTINGS: dict[str, Any] = {
     key: default for key, _label, _desc, _typ, default, _unit, _lo, _hi in MEMORY_SETTING_DEFINITIONS
 }
 
-MEMORY_SETTING_BOUNDS: dict[str, tuple[str, Any, int | None, int | None]] = {
+MEMORY_SETTING_BOUNDS: dict[str, tuple[str, Any, int | float | None, int | float | None]] = {
     key: (typ, default, lo, hi)
     for key, _label, _desc, typ, default, _unit, lo, hi in MEMORY_SETTING_DEFINITIONS
 }
@@ -273,6 +303,13 @@ def _coerce_setting(key: str, raw: Any) -> Any:
         raise ValueError(f"{key} must be a number")
     if isinstance(raw, float) and not math.isfinite(raw):
         raise ValueError(f"{key} must be finite")
+    if typ == "float":
+        fval = float(raw)
+        if lo is not None and fval < float(lo):
+            raise ValueError(f"{key} must be >= {lo}")
+        if hi is not None and fval > float(hi):
+            raise ValueError(f"{key} must be <= {hi}")
+        return fval
     try:
         val = int(raw)
     except (ValueError, OverflowError) as exc:
@@ -636,6 +673,14 @@ def read_json_dict(path: Path) -> dict[str, Any]:
         return {}
 
 
+def _validate_str_list_field(obj: dict[str, Any], field: str, where: str) -> None:
+    if field not in obj:
+        return
+    val = obj[field]
+    if not isinstance(val, list) or any(not isinstance(x, str) or not x.strip() for x in val):
+        raise MemoryStorageError(f"{where}.{field} must be a list of non-empty strings")
+
+
 def validate_memory_store_doc_strict(doc: Any, *, label: str, is_fragments: bool) -> dict[str, Any]:
     """Strictly validate ``topics.json`` / ``fragments.json`` structure (P17: explicit null is never absence)."""
     if not isinstance(doc, dict):
@@ -653,21 +698,100 @@ def validate_memory_store_doc_strict(doc: Any, *, label: str, is_fragments: bool
     if "items" not in doc or not isinstance(doc["items"], list):
         raise MemoryStorageError(f"{label} must contain an 'items' list")
     for idx, item in enumerate(doc["items"]):
+        where = f"{label} items[{idx}]"
         if not isinstance(item, dict) or not isinstance(item.get("id"), str) or not str(item["id"]).strip():
-            raise MemoryStorageError(f"{label} items[{idx}] must be an object with string 'id'")
+            raise MemoryStorageError(f"{where} must be an object with string 'id'")
+        _validate_str_list_field(item, "tasks", where)
+        _validate_str_list_field(item, "cores", where)
+        for str_key in ("created_at", "updated_at"):
+            if str_key in item and item[str_key] is not None and not isinstance(item[str_key], str):
+                raise MemoryStorageError(f"{where}.{str_key} must be a string")
         if is_fragments:
             tp_val = item.get("topic")
             if not isinstance(tp_val, str) or not tp_val.strip():
-                raise MemoryStorageError(f"{label} items[{idx}] must specify a non-empty string 'topic'")
-            if "turns" in item:
-                t_list = item["turns"]
-                if not isinstance(t_list, list) or any(isinstance(x, bool) or not isinstance(x, int) for x in t_list):
-                    raise MemoryStorageError(f"{label} items[{idx}].turns must be a list of integers")
+                raise MemoryStorageError(f"{where} must specify a non-empty string 'topic'")
+            if "turns" not in item:
+                raise MemoryStorageError(f"{where} must specify a 'turns' list")
+            t_list = item["turns"]
+            if not isinstance(t_list, list) or any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in t_list):
+                raise MemoryStorageError(f"{where}.turns must be a list of positive integers")
+            for exp_key in ("tasks_explicit", "cores_explicit"):
+                if exp_key in item and not isinstance(item[exp_key], bool):
+                    raise MemoryStorageError(f"{where}.{exp_key} must be a boolean")
+            if "importance" in item:
+                raw_imp = item["importance"]
+                if isinstance(raw_imp, bool) or not isinstance(raw_imp, int):
+                    raise MemoryStorageError(f"{where}.importance must be an integer")
+            if "weight_override" in item and item["weight_override"] is not None:
+                raw_wo = item["weight_override"]
+                if isinstance(raw_wo, bool) or not isinstance(raw_wo, int):
+                    raise MemoryStorageError(f"{where}.weight_override must be an integer or null")
+            for str_key in ("log", "git_sha"):
+                if str_key in item and item[str_key] is not None and not isinstance(item[str_key], str):
+                    raise MemoryStorageError(f"{where}.{str_key} must be a string")
+            if "accepted_at_ns" in item and item["accepted_at_ns"] is not None:
+                raw_ans = item["accepted_at_ns"]
+                if isinstance(raw_ans, bool) or not isinstance(raw_ans, int):
+                    raise MemoryStorageError(f"{where}.accepted_at_ns must be an integer")
+            if "work" in item and item["work"] is not None:
+                w_obj = item["work"]
+                if not isinstance(w_obj, dict):
+                    raise MemoryStorageError(f"{where}.work must be an object or null")
+                extra_w = sorted(set(w_obj) - {"desc", "where", "findings"})
+                if extra_w:
+                    raise MemoryStorageError(f"{where}.work has unexpected key(s): {', '.join(extra_w)}")
+                w_desc = w_obj.get("desc")
+                if not isinstance(w_desc, str) or not w_desc.strip() or len(w_desc.strip()) > 200:
+                    raise MemoryStorageError(f"{where}.work.desc must be a non-empty string (<= 200 chars)")
+                for w_list_key in ("where", "findings"):
+                    if w_list_key in w_obj and w_obj[w_list_key] is not None:
+                        wl = w_obj[w_list_key]
+                        if not isinstance(wl, list) or any(not isinstance(x, str) for x in wl):
+                            raise MemoryStorageError(f"{where}.work.{w_list_key} must be a list of strings")
+            _validate_str_list_field(item, "invalidates", where)
+            if "revoked_invalidations" in item:
+                revs = item["revoked_invalidations"]
+                if not isinstance(revs, list):
+                    raise MemoryStorageError(f"{where}.revoked_invalidations must be a list")
+                for r_idx, rev in enumerate(revs):
+                    ok_rev = (isinstance(rev, str) and bool(rev.strip())) or (
+                        isinstance(rev, dict) and isinstance(rev.get("target"), str) and bool(rev["target"].strip())
+                    )
+                    if not ok_rev:
+                        raise MemoryStorageError(f"{where}.revoked_invalidations[{r_idx}] must name a non-empty target")
+            if "invalidation_edges" in item:
+                edges = item["invalidation_edges"]
+                if not isinstance(edges, list):
+                    raise MemoryStorageError(f"{where}.invalidation_edges must be a list")
+                for e_idx, ed in enumerate(edges):
+                    ewhere = f"{where}.invalidation_edges[{e_idx}]"
+                    if not isinstance(ed, dict) or not isinstance(ed.get("target"), str) or not ed["target"].strip():
+                        raise MemoryStorageError(f"{ewhere} must be an object with non-empty string 'target'")
+                    for efield in ("tasks_at_accept", "raw_tasks_at_accept", "direct_cores_at_accept"):
+                        _validate_str_list_field(ed, efield, ewhere)
+                    for bfield in ("same_chat", "via_inheritance"):
+                        if bfield in ed and not isinstance(ed[bfield], bool):
+                            raise MemoryStorageError(f"{ewhere}.{bfield} must be a boolean")
+                    if "accepted_at_ns" in ed and ed["accepted_at_ns"] is not None:
+                        e_ans = ed["accepted_at_ns"]
+                        if isinstance(e_ans, bool) or not isinstance(e_ans, int):
+                            raise MemoryStorageError(f"{ewhere}.accepted_at_ns must be an integer")
+                    if "target_snapshot_by_scope" in ed and ed["target_snapshot_by_scope"] is not None:
+                        snaps_obj = ed["target_snapshot_by_scope"]
+                        if not isinstance(snaps_obj, dict):
+                            raise MemoryStorageError(f"{ewhere}.target_snapshot_by_scope must be an object")
+                        for sk, sv in snaps_obj.items():
+                            if not isinstance(sk, str) or not isinstance(sv, dict):
+                                raise MemoryStorageError(f"{ewhere}.target_snapshot_by_scope[{sk!r}] must be an object")
+                            for snap_k in ("w_frag", "f_at_inv", "d_before_inv"):
+                                if snap_k in sv and sv[snap_k] is not None:
+                                    if isinstance(sv[snap_k], bool) or not isinstance(sv[snap_k], int):
+                                        raise MemoryStorageError(f"{ewhere}.target_snapshot_by_scope[{sk!r}].{snap_k} must be an integer")
     if is_fragments:
         if "skipped_turns" in doc:
             st = doc["skipped_turns"]
-            if not isinstance(st, list) or any(isinstance(x, bool) or not isinstance(x, int) for x in st):
-                raise MemoryStorageError(f"{label} 'skipped_turns' must be a list of integers")
+            if not isinstance(st, list) or any(isinstance(x, bool) or not isinstance(x, int) or x < 1 for x in st):
+                raise MemoryStorageError(f"{label} 'skipped_turns' must be a list of positive integers")
         if "receipts" in doc and not isinstance(doc["receipts"], dict):
             raise MemoryStorageError(f"{label} 'receipts' must be an object")
     return doc
@@ -1431,11 +1555,11 @@ def check_pre_turn_reminder(
 
     excluded_tag_turns: set[int] = set(operator_tagged_turns or set())
     dialogue_chars_by_turn: dict[int, int] = {}
-    quote_spans_map = spquotes.read_quote_spans(folder)
+    quote_spans_map = spquotes.read_quote_detections(folder)
     for t in completed:
         tnum = int(t["turn"])
         user_txt = t["user"] or ""
-        t_spans = spquotes.spans_for_text(None, tnum, user_txt, cache=quote_spans_map)
+        t_spans = spquotes.memory_spans_for_text(None, tnum, user_txt, cache=quote_spans_map)
         if _EXCLUDED_RATIO_TAG_RE.search(_operator_command_text(user_txt, quote_spans=t_spans)):
             excluded_tag_turns.add(tnum)
         dialogue_chars_by_turn[tnum] = clean_dialogue_char_count(t["user"], t["agent"])

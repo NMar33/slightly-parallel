@@ -1192,14 +1192,14 @@ class TurnCapture:
             meta["chat_bytes"] = fh.tell()
         return stamp
 
-    def _find_quote_spans(self, text: str, *, turn: int, meta: dict) -> list:
-        """Detect confirmed SP quote spans in ``text`` (fail-open, ≤ 30 ms)."""
+    def _detect_quote_spans(self, text: str, *, turn: int, meta: dict) -> tuple[list, bool]:
+        """Detect policy-independent SP quote spans in ``text`` (fail-open, <= 30 ms)."""
         if spquotes is None or not text or "#" not in text:
-            return []
+            return [], False
         try:
             last_task = str(meta.get("last_task") or "").strip()
             tids = (last_task,) if last_task else ()
-            return spquotes.find_sp_quotes(
+            det = spquotes.detect_sp_quotes_result(
                 text,
                 data_root=self.data_root,
                 project=self.project,
@@ -1208,11 +1208,26 @@ class TurnCapture:
                 task_ids=tids,
                 require_hash=True,
             )
+            return list(det.spans), bool(det.whole_agent)
         except Exception as exc:  # noqa: BLE001 — fail open, never break capture
             self._lost("SP quote detection failed", exc)
-            return []
+            return [], False
 
-    def _record_quote_spans(self, *, turn: int, text: str, spans: list) -> None:
+    def _find_quote_spans(self, text: str, *, turn: int, meta: dict) -> list:
+        """Detect command-silencing SP quote spans in ``text`` (fail-open, <= 30 ms)."""
+        detected, whole_agent = self._detect_quote_spans(text, turn=turn, meta=meta)
+        if spquotes is None or not detected:
+            return []
+        return spquotes.silenced_quote_spans(text, detected, whole_agent=whole_agent)
+
+    def _record_quote_spans(
+        self,
+        *,
+        turn: int,
+        text: str,
+        spans: list,
+        whole_agent: bool = False,
+    ) -> None:
         if spquotes is None or not spans:
             return
         try:
@@ -1221,6 +1236,7 @@ class TurnCapture:
                 turn=turn,
                 text=text,
                 spans=spans,
+                whole_agent=whole_agent,
                 append_fn=lambda p, line: shared.append_locked(p, line, timeout_s=self._lock_timeout()),
             )
         except Exception as exc:  # noqa: BLE001 — capture never stops for it
@@ -1798,9 +1814,17 @@ class TurnCapture:
                     resolved_terminal = meta_tid
             snap_copy = dict(snap)
             preview_turn = int(snap.get("message_count", 0)) + 1
+            detected_preview, whole_agent_preview = (
+                ([], False) if (quiet or preview_helper)
+                else self._detect_quote_spans(transformed_text or "", turn=preview_turn, meta=snap)
+            )
             quote_spans_preview = (
-                [] if (quiet or preview_helper)
-                else self._find_quote_spans(transformed_text or "", turn=preview_turn, meta=snap)
+                [] if (spquotes is None or not detected_preview)
+                else spquotes.silenced_quote_spans(
+                    transformed_text or "",
+                    detected_preview,
+                    whole_agent=whole_agent_preview,
+                )
             )
             raw_spans_preview = tuple((sp.start, sp.end) for sp in quote_spans_preview)
             said_preview = (
@@ -1821,6 +1845,8 @@ class TurnCapture:
                 "dirty_before": dirty_before,
                 "resolved_terminal": resolved_terminal,
                 "quote_spans": quote_spans_preview,
+                "detected_quote_spans": detected_preview,
+                "detected_whole_agent": whole_agent_preview,
                 "quote_turn": preview_turn,
                 "quote_text": transformed_text or "",
                 "snap_tasks_seen": snap.get("tasks_seen"),
@@ -2137,19 +2163,36 @@ class TurnCapture:
         started_display, started_dt, started_epoch = _parse_stamp(started_at)
         started = started_display or now_iso()
         if quiet or helper:
+            detected_spans: list = []
+            whole_agent_match = False
             quote_spans = []
         elif pre.get("quote_turn") == turn and pre.get("quote_text") == (effective_text or "") and "quote_spans" in pre:
+            detected_spans = list(pre.get("detected_quote_spans") or pre["quote_spans"])
+            whole_agent_match = bool(pre.get("detected_whole_agent"))
             quote_spans = list(pre["quote_spans"])
         else:
-            quote_spans = self._find_quote_spans(effective_text or "", turn=turn, meta=meta)
+            detected_spans, whole_agent_match = self._detect_quote_spans(effective_text or "", turn=turn, meta=meta)
+            quote_spans = (
+                [] if (spquotes is None or not detected_spans)
+                else spquotes.silenced_quote_spans(
+                    effective_text or "",
+                    detected_spans,
+                    whole_agent=whole_agent_match,
+                )
+            )
         raw_quote_spans = tuple((sp.start, sp.end) for sp in quote_spans)
         said = "" if helper else shared.command_text(effective_text or "", quote_spans=raw_quote_spans)
         easy = shared.easy_targets(said) if "#easy" in said.lower() else {}
         think = shared.think_targets(said) if "#think" in said.lower() else {}
         ordered = any(easy.values()) or any(think.values())
         meta.pop("pending_chat_gap", None)
-        if quote_spans:
-            self._record_quote_spans(turn=turn, text=effective_text or "", spans=quote_spans)
+        if detected_spans:
+            self._record_quote_spans(
+                turn=turn,
+                text=effective_text or "",
+                spans=detected_spans,
+                whole_agent=whole_agent_match,
+            )
         before_bytes = int(meta["chat_bytes"]) if meta.get("chat_bytes") is not None else self._chat_size()
         started = self._append_prompt(meta, turn, started, effective_text, ordered, session_ref if not helper else "")
         after_bytes = int(meta.get("chat_bytes") or self._chat_size())

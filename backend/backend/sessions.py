@@ -1071,7 +1071,7 @@ def _session_id(project: str, agent_id: str, at: datetime) -> str:
 def _fill_quote_spans(path: Path, turns: list[Turn]) -> None:
     if not turns:
         return
-    table = spquotes.read_quote_spans(path.parent)
+    table = spquotes.read_quote_detections(path.parent)
     if not table:
         return
     for turn in turns:

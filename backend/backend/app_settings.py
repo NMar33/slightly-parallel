@@ -14,6 +14,7 @@ point of use). The page needs no change.
 from __future__ import annotations
 
 import logging
+import math
 import re
 import threading
 from collections.abc import Iterator
@@ -66,12 +67,12 @@ class SettingSpec:
     key: str            # dotted path, e.g. "agent.contract_refresh_turns"
     label: str
     description: str
-    type: str           # "int" | "bool" | "choice" | "text"
+    type: str           # "int" | "float" | "bool" | "choice" | "text"
     default: Any
     group: str
     unit: str = ""
-    minimum: int | None = None
-    maximum: int | None = None
+    minimum: int | float | None = None
+    maximum: int | float | None = None
     options: tuple[str, ...] = ()   # for type == "choice"
     # A choice whose options are suggestions: any one-word name is accepted
     # too (a model the operator types, such as claude-opus-5-5).
@@ -947,6 +948,15 @@ def coerce(key: str, value: Any) -> Any:
                     raise ValueError(f"{key} must be a full path (or empty: inside the data folder) — {exc}") from exc
             return value.strip()
         raise ValueError(f"{key} must be one line of text, at most 200 characters")
+    if spec.type == "float":
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(float(value)):
+            raise ValueError(f"{key} must be a finite number")
+        fv = float(value)
+        if spec.minimum is not None and fv < float(spec.minimum):
+            raise ValueError(f"{key} must be >= {spec.minimum}")
+        if spec.maximum is not None and fv > float(spec.maximum):
+            raise ValueError(f"{key} must be <= {spec.maximum}")
+        return fv
     # int
     if key == TERMINAL_SESSION_LIMIT and type(value) is not int:
         raise ValueError(f"{key} must be an integer")
