@@ -1,5 +1,5 @@
-"""Time entries and the smart timer keep their moments with the UTC offset
-(tk_3a363c87): lengths across the hours the clocks change are real time,
+"""Time entries and the smart timer keep their moments with the UTC offset:
+lengths across the hours the clocks change are real time,
 old rows (naive local times) still read, and the migration gives the
 stored rows their offset once, with a copy first, never losing a row.
 
@@ -173,16 +173,16 @@ def test_times_typed_by_hand_are_kept_with_their_offset(la, tmp_path: Path, back
 
 # ------------------------------------------------------------------ the migration
 
-# The shape of the operator's time_entries.csv (2611-18): its header, naive
+# The shape of a real time_entries.csv: its header, naive
 # local times, notes with commas, quotes and a line break, a running and a
 # paused row, an auto row, a row in the hour that came twice whose end reads
 # before its start, and one already written with offsets.
 REAL_SHAPED = [
     HEADER,
-    "tm_58758436,2608-16,00:37,merkhet,operator,2026-08-16T00:37:03,2026-08-16T00:37:10,,0,30,100,,,lll,"
-    "time_entry_details/260816-0037__merkhet__operator.md,,",
-    "tm_47182473,2608-17,11:29,merkhet,operator,2026-08-17T11:29:15,2026-08-17T14:21:13,,8620,28,100,,,,"
-    "time_entry_details/260817-1129__merkhet__operator.md,,",
+    "tm_e0001001,2608-11,09:14,alpha,operator,2026-08-11T09:14:05,2026-08-11T09:14:19,,0,15,95,,,check,"
+    "time_entry_details/260811-0914__alpha__operator.md,,",
+    "tm_e0001002,2608-12,14:20,alpha,operator,2026-08-12T14:20:10,2026-08-12T16:45:40,,4200,75,85,,,,"
+    "time_entry_details/260812-1420__alpha__operator.md,,",
     'tm_a1b2c3d4,2610-02,09:00,alpha,operator,2026-10-02T09:00:00,2026-10-02T10:15:00,,0,75,10,,sp_x,'
     '"design, then ""review""\nand a second line",,tk_one,',
     "tm_dst00001,2611-01,01:40,alpha,operator,2026-11-01T01:40:00,2026-11-01T01:10:00,,0,30,100,,,,,,",
@@ -218,7 +218,7 @@ def test_the_migration_gives_every_moment_its_offset_and_keeps_every_row(la, tmp
             else:
                 assert a[col] == b[col], (b["id"], col)
     by = {r["id"]: r for r in after}
-    assert by["tm_58758436"]["started_at"] == "2026-08-16T00:37:03-07:00"
+    assert by["tm_e0001001"]["started_at"] == "2026-08-11T09:14:05-07:00"
     assert by["tm_pau00001"]["paused_at"] == "2026-11-18T08:40:00-08:00"
     # The hour that came twice: the end before the start is the second 01:10.
     assert by["tm_dst00001"]["started_at"].endswith("-07:00") and by["tm_dst00001"]["ended_at"].endswith("-08:00")

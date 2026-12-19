@@ -168,7 +168,7 @@ def _many_sessions(n: int, start: int = 0) -> list[tuple[str, str, str]]:
 
 
 def test_a_turn_stages_only_the_session_it_changed(data_root: Path, monkeypatch) -> None:
-    """tk_4c1b0caa: a turn in a long chat wrote every row of the chat to a
+    """A turn in a long chat wrote every row of the chat to a
     temp file again (5.4 MB a turn on a 1,041-turn chat). After the chat's
     first change, only the sessions whose rows changed are written; the
     others are copied from the published tables at their place."""

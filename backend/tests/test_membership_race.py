@@ -1,5 +1,4 @@
-"""A leave racing a write (tk_d1d25a4d step 3, note nt_258a7ed7 §8; the
-coordinator's decision of 26 Nov: the window is accepted).
+"""A leave racing a write (the window is accepted).
 
 The rule pinned: a write whose membership check starts after the ``leave``
 row is in the ledger is refused. A write checked while the agent was still

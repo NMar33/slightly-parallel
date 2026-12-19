@@ -1,5 +1,4 @@
-"""A task's commits are read from every repository it lives in (tk_d1d25a4d
-step 3, note nt_258a7ed7 §3 «Commits across repositories»).
+"""A task's commits are read from every repository it lives in.
 
 ALPHA and BETA each have a repository. A task of BETA sees a commit made for
 it in ALPHA's repository when ALPHA is in its ``projects``, when a chat
@@ -110,7 +109,7 @@ def test_a_hash_in_no_repository_of_the_task_is_refused(world) -> None:
 
 
 def test_every_refused_hash_is_named_once(world) -> None:
-    # tk_90c1ba5f: each well-formed hash the repositories refuse, together;
+    # Each well-formed hash the repositories refuse, together;
     # the same hash sent twice is one line (the critic of 7ace3e1d).
     c, root, _repo_a, _signed, _loose = world
     before = (root / "tasks.csv").read_bytes()

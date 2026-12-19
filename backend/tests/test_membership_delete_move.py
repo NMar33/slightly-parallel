@@ -1,5 +1,4 @@
-"""A project delete under the membership rules, and the one-chat move
-(tk_d1d25a4d step 2, note nt_9de63b9e §5, §6).
+"""A project delete under the membership rules, and the one-chat move.
 
 - Rule 1: a project that holds the chat of an agent that is a member
   elsewhere is not deleted; the refusal names each agent and its projects.
@@ -408,7 +407,7 @@ def test_a_crash_between_the_trash_and_the_moved_row(op: TestClient, root: Path,
         chatmove.move(root, A, "BETA")
     monkeypatch.undo()
     assert not chatstore.folder(root, "ALPHA", A).exists() and chatstore.folder(root, "BETA", A).is_dir()
-    # The answer names the exact state, in one line (tk_dc394600).
+    # The answer names the exact state, in one line.
     detail = got.value.detail
     assert got.value.status == 500 and "\n" not in detail
     assert str(chatstore.folder(root, "BETA", A)) in detail and str(root / ".trash") in detail, detail
@@ -757,7 +756,7 @@ def test_a_write_after_the_last_look_is_kept_in_the_trash_and_said(op: TestClien
 
 
 # ---------------------------------------------------------------------------
-# A refused move can be undone from inside the product (tk_dc394600)
+# A refused move can be undone from inside the product
 # ---------------------------------------------------------------------------
 
 def _two_folders(op: TestClient, root: Path, monkeypatch) -> tuple[Path, Path]:
@@ -879,7 +878,7 @@ def test_a_trashed_original_that_cannot_be_read_still_writes_the_moved_row(op: T
 
 
 # ---------------------------------------------------------------------------
-# `to` is one project code, nothing that builds another path (tk_dc394600)
+# `to` is one project code, nothing that builds another path
 # ---------------------------------------------------------------------------
 
 PROBES = ["ALPHA/chats/../../ALPHA", "ALPHA/../ALPHA", "ALPHA\\..\\ALPHA", "..", "../projects/ALPHA",

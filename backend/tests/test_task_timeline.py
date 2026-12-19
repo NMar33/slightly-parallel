@@ -69,12 +69,12 @@ def test_a_mention_carries_the_agent_behind_it(client: TestClient, root: Path) -
         "created_date": "2609-18", "created_time": "01:00", "project": "alpha",
         "agent_id": "operator", "title": "Name me", "status": "todo",
     }).json()["metadata"]["id"]
-    _chat(root, "cc-c0b0e20f", [(t0, f"take {tid} · Name me", "done")])
-    (root / "projects" / "alpha" / "chats" / "cc-c0b0e20f" / "meta.json").write_text(
+    _chat(root, "cc-e0001004", [(t0, f"take {tid} · Name me", "done")])
+    (root / "projects" / "alpha" / "chats" / "cc-e0001004" / "meta.json").write_text(
         json.dumps({
-            "agent_id": "cc-c0b0e20f", "agent_name": "Calendar work",
+            "agent_id": "cc-e0001004", "agent_name": "Calendar work",
             "tool": "claude-code", "cwd": "/w/app",
-            "session_ref": "c0b0e20f-1111-2222-3333-444455556666",
+            "session_ref": "e0001004-1111-2222-3333-444455556666",
         }), encoding="utf-8",
     )
     # A second agent captured before the hook recorded where it ran: named,
@@ -83,10 +83,10 @@ def test_a_mention_carries_the_agent_behind_it(client: TestClient, root: Path) -
     client.app.state.store.rebuild()
 
     rows = client.get(f"/api/tasks/{tid}/mentions").json()["mentions"]
-    named = next(r for r in rows if r["agent_id"] == "cc-c0b0e20f")["agent"]
+    named = next(r for r in rows if r["agent_id"] == "cc-e0001004")["agent"]
     assert named["agent_name"] == "Calendar work"
     assert named["tool"] == "claude-code" and named["cwd"] == "/w/app"
-    assert named["session_ref"] == "c0b0e20f-1111-2222-3333-444455556666"
+    assert named["session_ref"] == "e0001004-1111-2222-3333-444455556666"
 
     older = next(r for r in rows if r["agent_id"] == "cc-0ld00000")["agent"]
     assert older["agent_name"] == "cc-0ld00000"   # no rename: the id stands in

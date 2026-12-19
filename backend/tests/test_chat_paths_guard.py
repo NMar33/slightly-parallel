@@ -1,5 +1,5 @@
-"""Every chat folder's path comes from one place: backend/backend/chatstore.py
-(tk_d1d25a4d, step 1). A path built by hand elsewhere — ``root / "projects" /
+"""Every chat folder's path comes from one place: backend/backend/chatstore.py.
+A path built by hand elsewhere — ``root / "projects" /
 p / "chats" / a``, a glob over ``projects/*/chats/*``, a project read off the
 folder's depth — is what a later change of the layout would miss.
 

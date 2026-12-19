@@ -1,4 +1,4 @@
-"""The one table of MCP tool arguments (backend/mcp_args.py, tk_0b8a32d2).
+"""The one table of MCP tool arguments (backend/mcp_args.py).
 
 The served schemas, the translator and the CI stand all read it; these tests
 hold the served schemas to it, so no copy can drift."""

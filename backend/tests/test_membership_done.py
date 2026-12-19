@@ -1,8 +1,7 @@
-"""#done reads the chat's member projects (tk_d1d25a4d step 3, note
-nt_258a7ed7 §3 «#done»).
+"""#done reads the chat's member projects.
 
 Chat A from ALPHA joined BETA; GAMMA is no project of A's. An id next to
-#done closes a task in any project (the operator's answer 2, dc_f6ec18c8);
+#done closes a task in any project;
 the «last task named» fallback and the other ids count a task as local when
 its project or one of its projects is a member project; a task outside them
 is a doubt, «not a project of this agent».

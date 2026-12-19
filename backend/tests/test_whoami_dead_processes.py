@@ -1,4 +1,4 @@
-"""whoami without a ps run per gone process (tk_ba12a431).
+"""whoami without a ps run per gone process.
 
 A breadcrumb names the processes above a chat's hook when it was written;
 most of them are long gone. Where /proc lists every process, a number
@@ -77,7 +77,7 @@ def _kill_raising(error):
 
 
 def test_without_proc_a_gone_number_is_answered_without_ps(monkeypatch):
-    """macOS, imitated (tk_5db912fd): os.kill(pid, 0) says the number is
+    """macOS, imitated: os.kill(pid, 0) says the number is
     not in use, and ps is not started for it."""
     calls = _no_proc(monkeypatch)
     monkeypatch.setattr(hookshared.os, "kill", _kill_raising(ProcessLookupError()))

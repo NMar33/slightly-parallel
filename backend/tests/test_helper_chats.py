@@ -25,7 +25,7 @@ from tests.conftest import make_chat
 
 HOOKS = Path(__file__).resolve().parents[2] / "scripts" / "hooks"
 FIX = Path(__file__).resolve().parent / "fixtures" / "helpers"
-PARENT_CLAUDE = "ca77654e-a6ba-48c9-8221-caaa2475a406"
+PARENT_CLAUDE = "e0001007-0000-4000-8000-000000000001"
 
 
 def _first(name: str) -> dict:
@@ -40,7 +40,7 @@ def _first(name: str) -> dict:
 def test_codex_first_lines_name_exec_subagent_and_interactive_runs() -> None:
     assert hookshared.codex_helper_kind(_first("codex-exec.jsonl")) == ("codex-exec", "")
     kind, parent = hookshared.codex_helper_kind(_first("codex-subagent.jsonl"))
-    assert kind == "codex-subagent" and parent == "01a1ae2c-b888-7193-987d-757c1266687f"
+    assert kind == "codex-subagent" and parent == "01a1ae2c-b888-7193-987d-757ce0001001"
     # Codex's guardian reviewer: no thread_spawn, the parent beside it.
     kind, parent = hookshared.codex_helper_kind(_first("codex-guardian.jsonl"))
     assert kind == "codex-subagent" and parent == "01a18ee9-c2a8-7512-afda-d4773bc512ce"
@@ -295,7 +295,7 @@ def test_an_opencode_run_spelled_outside_the_known_prefix_is_left_as_on_base(tmp
 def test_the_parent_comes_from_the_variables_its_tool_set() -> None:
     # codex exec started by a Claude Code chat (seen in the hook's own environment).
     env = {"CLAUDE_CODE_SESSION_ID": PARENT_CLAUDE, "CLAUDE_PID": "1", "CLAUDE_EFFORT": "medium"}
-    assert hookshared.helper_parent("codex", "01a1c7d7-a31d-71d2-9d1e-3f9935e20b38", env) == "cc-ca77654e"
+    assert hookshared.helper_parent("codex", "01a1c7d7-a31d-71d2-9d1e-3f9935e20b38", env) == "cc-e0001007"
     # codex exec started by a Codex chat: Codex gives its shell commands CODEX_THREAD_ID.
     env = {"CODEX_THREAD_ID": "01a1c7d9-feb1-7a02-9e8e-748adb87e8e7"}
     assert hookshared.helper_parent("codex", "01a1c7d7-a31d-71d2-9d1e-3f9935e20b38", env) == "codex-db87e8e7"
@@ -315,7 +315,7 @@ def test_two_candidates_go_to_the_one_started_last_or_to_none() -> None:
     # the Claude Code chat started later, so it is the nearer.
     old_thread = "01000000-0000-7000-8000-00000000c0de"   # UUIDv7 time: 1970 + a bit
     env = {"CODEX_THREAD_ID": old_thread, "CLAUDE_CODE_SESSION_ID": PARENT_CLAUDE, "CLAUDE_PID": str(me)}
-    assert hookshared.helper_parent("opencode", "ses_x", env) == "cc-ca77654e"
+    assert hookshared.helper_parent("opencode", "ses_x", env) == "cc-e0001007"
     # A thread made after it (its id's time is now + an hour): the Codex chat is nearer.
     later = format(int((time.time() + 3600) * 1000), "012x")
     new_thread = f"{later[:8]}-{later[8:12]}-7000-8000-00000000beef"
@@ -345,19 +345,19 @@ def test_a_nested_claude_print_finds_its_parent_by_process(tmp_path: Path) -> No
         pytest.skip("this system does not say when a process started")
     root = tmp_path / "data"
     env = {"CLAUDE_CODE_SESSION_ID": "aa3e9edd-a2bd-4ecb-92c3-eebd003f59c6", "CLAUDE_PID": "999999"}
-    _crumb(root, "parent", "cc-ca77654e", me, started)
-    assert hookshared.helper_parent("claude-code", "aa3e9edd-a2bd", env, root, pids=[123, me, 1]) == "cc-ca77654e"
+    _crumb(root, "parent", "cc-e0001007", me, started)
+    assert hookshared.helper_parent("claude-code", "aa3e9edd-a2bd", env, root, pids=[123, me, 1]) == "cc-e0001007"
     # The nearest wins: another chat further up does not.
     parent = os.getppid()
     p_started = hookshared.process_started(parent)
     if p_started is not None:
         _crumb(root, "grand", "cc-11111111", parent, p_started)
-        assert hookshared.helper_parent("claude-code", "aa3e9edd-a2bd", env, root, pids=[me, parent]) == "cc-ca77654e"
+        assert hookshared.helper_parent("claude-code", "aa3e9edd-a2bd", env, root, pids=[me, parent]) == "cc-e0001007"
     # A number used again by another process: the start time differs, no match.
-    _crumb(root, "parent", "cc-ca77654e", me, started - 3600)
+    _crumb(root, "parent", "cc-e0001007", me, started - 3600)
     assert hookshared.helper_parent("claude-code", "aa3e9edd-a2bd", env, root, pids=[me]) == ""
     # Two chats claim the process (a resumed session): unknown.
-    _crumb(root, "parent", "cc-ca77654e", me, started)
+    _crumb(root, "parent", "cc-e0001007", me, started)
     _crumb(root, "twin", "cc-22222222", me, started)
     assert hookshared.helper_parent("claude-code", "aa3e9edd-a2bd", env, root, pids=[me]) == ""
     # Its own process is never its parent.
@@ -455,7 +455,7 @@ def test_a_codex_exec_under_a_claude_chat_names_that_chat(root: Path, tmp_path: 
            "transcript_path": str(rollout), "turn_id": "t1", "prompt": HELPER_PROMPT}, env)
     meta = _meta(root, "alpha", f"codex-{hookshared.session_key('codex', sid)}")
     assert meta["helper"] is True and meta["helper_kind"] == "codex-exec"
-    assert meta["helper_of"] == "cc-ca77654e" and meta["helper_of_by"] == "env"
+    assert meta["helper_of"] == "cc-e0001007" and meta["helper_of_by"] == "env"
     # Codex's breadcrumb never records the Claude Code process it runs under as its own.
     crumbs = [json.loads(p.read_text(encoding="utf-8")) for p in (root / ".sessions").glob("*/*.json")]
     assert crumbs and all("tool_pid" not in c for c in crumbs)
@@ -469,12 +469,12 @@ def test_a_codex_subagent_names_its_parent_thread(root: Path, tmp_path: Path) ->
           {"hook_event_name": "UserPromptSubmit", "session_id": sid, "cwd": str(tmp_path),
            "transcript_path": str(rollout), "prompt": "look at the storage"}, _env())
     meta = _meta(root, "alpha", f"codex-{hookshared.session_key('codex', sid)}")
-    assert meta["helper_kind"] == "codex-subagent" and meta["helper_of"] == "codex-1266687f"
+    assert meta["helper_kind"] == "codex-subagent" and meta["helper_of"] == "codex-e0001001"
     assert meta["helper_of_by"] == "session"
 
 
-CODEX_PARENT = "01a1ed5c-65ce-7863-985c-460dff244127"
-CODEX_SUB = "01a1f1fd-b9aa-7481-994b-f6f172b691a1"
+CODEX_PARENT = "01a1ed5c-65ce-7863-985c-460de0001002"
+CODEX_SUB = "01a1f1fd-b9aa-7481-994b-f6f1e0001003"
 
 
 def test_a_codex_subagent_turn_under_the_parents_session_id_stays_out_of_the_parent(
@@ -484,7 +484,7 @@ def test_a_codex_subagent_turn_under_the_parents_session_id_stays_out_of_the_par
     subagent's own thread: fixtures/helpers/codex-subagent-0170.jsonl, from
     the run of 19 Nov). The turn goes to the subagent's own helper chat; the
     operator's chat stays not a helper, gets no turn from it, and its #now /
-    #now-todo still act (tk_2484f160)."""
+    #now-todo still act."""
     parent_file = tmp_path / f"rollout-2026-11-18T17-33-38-{CODEX_PARENT}.jsonl"
     meta_line = _first("codex-interactive.jsonl")
     meta_line["payload"].update(session_id=CODEX_PARENT, id=CODEX_PARENT)
@@ -502,7 +502,7 @@ def test_a_codex_subagent_turn_under_the_parents_session_id_stays_out_of_the_par
             "transcript_path": str(path), "turn_id": "t", "last_assistant_message": reply}, _env())
         return out.stdout
 
-    parent, sub = "codex-ff244127", "codex-72b691a1"
+    parent, sub = "codex-e0001002", "codex-e0001003"
     assert "#now" in turn(parent_file, "#now look at the charts", "on it")
     turn(sub_file, "Be a critic of the data plan. #now-todo the brief's own tag", "critique done")
     told = turn(parent_file, "#now-todo the note ids come back wrong", "filed")
@@ -558,7 +558,7 @@ def test_an_opencode_run_is_marked_through_the_cli_adapter(root: Path, tmp_path:
     assert proc.returncode == 0, proc.stderr
     assert "ep_" not in proc.stdout and "#now" not in proc.stdout
     meta = _meta(root, "alpha", "oc-qzuy1aol")
-    assert meta["helper_kind"] == "opencode-run" and meta["helper_of"] == "cc-ca77654e"
+    assert meta["helper_kind"] == "opencode-run" and meta["helper_of"] == "cc-e0001007"
     # A helper kind the plugin does not send is not taken.
     proc = subprocess.run([sys.executable, str(HOOKS / "capture-cli.py"), *args[:7], "oc-other001", *args[8:]],
                           input=json.dumps({"text": "hi", "helper": "anything"}),
@@ -579,11 +579,11 @@ def test_a_helper_stays_one_and_a_later_parent_fills_an_empty_one(root: Path) ->
     cap.open_turn("hello")
     cap.note_origin("claude-code", "dddd4444", "/x", helper_kind="claude-print")
     assert _meta(root, "alpha", "cc-dddd4444")["helper_of"] == ""
-    cap.note_origin(helper_kind="claude-print", helper_of="cc-ca77654e", helper_of_by="env")
+    cap.note_origin(helper_kind="claude-print", helper_of="cc-e0001007", helper_of_by="env")
     cap.note_origin(helper_kind="claude-print", helper_of="cc-99999999", helper_of_by="env")
     cap.note_origin()          # no signal on a later prompt: nothing cleared
     meta = _meta(root, "alpha", "cc-dddd4444")
-    assert meta["helper"] is True and meta["helper_of"] == "cc-ca77654e"
+    assert meta["helper"] is True and meta["helper_of"] == "cc-e0001007"
     # A chat never names itself.
     cap2 = cap_mod.TurnCapture(root, "alpha", "cc-eeee5555")
     cap2.open_turn("x")
@@ -668,7 +668,7 @@ def test_the_backfill_marks_old_helpers_from_the_tools_logs(tmp_path: Path) -> N
     m2 = meta(f"codex-{hookshared.session_key('codex', e2)}")
     assert m2["helper"] is True and m2["helper_of"] == "" and "helper_of_by" not in m2
     ms = meta(f"codex-{hookshared.session_key('codex', sub)}")
-    assert (ms["helper_kind"], ms["helper_of"], ms["helper_of_by"]) == ("codex-subagent", "codex-1266687f", "session")
+    assert (ms["helper_kind"], ms["helper_of"], ms["helper_of_by"]) == ("codex-subagent", "codex-e0001001", "session")
     assert "helper" not in meta(f"codex-{hookshared.session_key('codex', inter)}")
     assert meta("cc-dddd4444")["helper_kind"] == "claude-print" and meta("cc-dddd4444")["helper_of"] == "cc-aaaa1111"
     assert meta("oc-eeee5555")["helper_backfill"]["result"] == "no log"

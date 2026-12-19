@@ -358,7 +358,7 @@ def test_identity_is_stamped_over_whatever_the_model_sends() -> None:
     api = _Api()
     tr = mcp.Translator(api, "/somewhere")
     # (a) Identity the model sends is refused, never written over in silence;
-    # a project inside fields is refused with its one shape (tk_0b8a32d2).
+    # a project inside fields is refused with its one shape.
     api.calls.clear()
     with pytest.raises(mcp.ApiError, match="^agent_id is stamped by Slightly Parallel; leave it out$"):
         tr.call("write_entry", {"lens": "decision", "fields": {

@@ -525,7 +525,7 @@ def test_a_window_holds_its_newest_reading(tmp_path: Path) -> None:
 
 
 def test_a_lower_newer_reading_before_the_reset_time_holds(tmp_path: Path) -> None:
-    """The bug of tk_64e1a3d3: the plan's limits were reset before the
+    """The plan's limits were reset before the
     stored reset time. A high reading, then a lower one with a later stamp
     and the same reset time: the page shows the lower one — and so does a
     turn, and the warning hook that reads limits()."""
@@ -605,7 +605,7 @@ def _week(at: str, week: float, *, account: str = "aaaaaaaaaaaa", session: str =
 
 
 def test_a_window_the_tool_stopped_sending_goes_once_its_reset_passed(tmp_path: Path) -> None:
-    """The bug of tk_1d1abcd7: Claude Code stopped sending the 5-hour window.
+    """Claude Code stopped sending the 5-hour window.
     After its reset the weekly-only lines leave it out, and the reading is
     the newest one's — not stale, nothing expired."""
     _write(tmp_path / ".usage" / "limits.jsonl", [

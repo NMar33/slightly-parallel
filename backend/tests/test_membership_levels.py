@@ -1,5 +1,4 @@
-"""Task levels decide where an agent's tasks may go (tk_d1d25a4d step 3,
-note nt_258a7ed7 §3 «Levels»).
+"""Task levels decide where an agent's tasks may go.
 
 A table: level 1–3 × the agent's own task / a task on the operator's #task ×
 home / member / non-member project × named in braces or not. A non-member is

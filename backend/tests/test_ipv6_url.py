@@ -1,4 +1,4 @@
-"""tk_5d76d8bf: a printed URL brackets an IPv6 host; IPv4 and names stay."""
+"""A printed URL brackets an IPv6 host; IPv4 and names stay."""
 
 from __future__ import annotations
 

@@ -175,7 +175,7 @@ def test_antigravity_check_and_stop_leaves_respect_busy_and_draft(tmp_path, monk
     assert msgdeliver.check(tmp_path, agent) == (sid, "")
     assert msgdeliver.stop_leaves(tmp_path, agent) == (sid, "")
 
-    # Busy indicator ("esc to cancel") defers both idle_only and normal checks with WHY_WORKING (tk_91e72c49).
+    # Busy indicator ("esc to cancel") defers both idle_only and normal checks with WHY_WORKING.
     state["screen"] = _agy_screen(footer="esc to cancel                                              Gemini 4 Neon · medium")
     assert msgdeliver._check(tmp_path, agent, idle_only=True)[2] == msgdeliver.WHY_WORKING
     assert msgdeliver.check(tmp_path, agent) == (sid, msgdeliver.WHY_WORKING)
@@ -796,7 +796,7 @@ def test_antigravity_conversation_checkup_freshest_project_and_non_tool_fallback
     """Regression tests for R1 findings: (1) checkup treats identity_source='conversation'
     as SURE; (2) _crumb_by_antigravity_conversation selects the freshest project/breadcrumb
     rather than the first alphabetical folder; (3) whoami without tool=antigravity skips
-    ag-* helpers in both process and folder fallbacks (tk_63b5b3df)."""
+    ag-* helpers in both process and folder fallbacks."""
     import os
     import time
     from fastapi.testclient import TestClient
@@ -898,7 +898,7 @@ def test_agy_now_midturn_writes_card_and_stop_commits_without_duplicate(tmp_path
     """Live agy 1.5.27 PreInvocation/BeforeAgent payload: #now and #now-todo create
     their board cards mid-turn before chat.md is written, chat.md matches on Stop,
     and nowlib.adopt creates no duplicate; non-operator and SP-message prompts are
-    rejected by the same rule as chat.md (tk_9de24ead)."""
+    rejected by the same rule as chat.md."""
     from fastapi.testclient import TestClient
     from backend import msgledger, nowlib
     from backend.server import create_app
@@ -1062,7 +1062,7 @@ def test_agy_now_midturn_merges_unanswered_user_input_after_transient_error(
     BEFORE PreInvocation, and IDE/tests flushing AFTER PreInvocation): a normal turn never
     duplicates its description, consecutive unanswered USER_INPUTs after a transient error
     merge identically to Stop (including Q1 == Q2), and imported chats roll back premature
-    live_from on an aborted turn (tk_9de24ead)."""
+    live_from on an aborted turn."""
     from fastapi.testclient import TestClient
     from backend import nowlib
     from backend.server import create_app
@@ -1156,7 +1156,7 @@ def test_agy_now_midturn_merges_unanswered_user_input_after_transient_error(
 def test_agy_now_midturn_matches_open_turn_sp_marker_classification(tmp_path, monkeypatch):
     """preview_operator_prompt mirrors capture.open_turn across stacked wakes,
     quoted read/hook/landed markers, stray markers with/without operator text,
-    non-late vs late terminal wakes, and pending message-receipts (tk_9de24ead)."""
+    non-late vs late terminal wakes, and pending message-receipts."""
     from fastapi.testclient import TestClient
     from backend import msgledger, nowlib
     from backend.server import create_app
@@ -1341,7 +1341,7 @@ def test_agy_now_midturn_repeated_signals_and_consecutive_turns(
     """Repeating PreInvocation(0) or BeforeAgent x1/x2/x3 on the same turn
     (whether USER_INPUT flushed before x1 or between signals) must keep
     inflight_prompt and the #now card description equal to T, matching chat.md;
-    two consecutive turns produce two separate cards (tk_9de24ead)."""
+    two consecutive turns produce two separate cards."""
     from fastapi.testclient import TestClient
     from backend import nowlib
     from backend.server import create_app

@@ -1,4 +1,4 @@
-"""A waiting message at Claude Code's Stop (tk_40450bfa).
+"""A waiting message at Claude Code's Stop.
 
 Claude Code labels every blocked Stop as a problem ("Stop hook reported a
 problem"). In Slightly Parallel's own terminal the Stop hook no longer

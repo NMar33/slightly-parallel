@@ -1,4 +1,4 @@
-"""A ledger whose last record a crash cut short (tk_7b2c6c3a).
+"""A ledger whose last record a crash cut short.
 
 The series' first run found it: the server killed mid-append left
 «tk_70845411,,,alpha-l» at the end of tasks.csv. The create repeated with

@@ -1,4 +1,4 @@
-"""One reading of a comma-separated project list (tk_d1d25a4d step 2).
+"""One reading of a comma-separated project list.
 
 A task's ``projects`` and, from step 2, an agent's are read in Python, in
 SQL and in TypeScript. testdata/project_codes/table.json holds the odd

@@ -1,4 +1,4 @@
-"""Programs as participants (tk_b7ef3827, programs.py): a program talks to
+"""Programs as participants (programs.py): a program talks to
 Slightly Parallel through the MCP translator with its own key and three
 routes. Each test holds one promise of the contract for the whole class:
 every route other than the three, every way to name a program without its

@@ -781,8 +781,8 @@ def test_dashboard_profile_shell_only_accepts_matching_exit_and_valid_report(
         assert "Synthetic profile:" in summary and "Base:" in summary and "Candidate:" in summary
 
 
-# What the macOS jobs wait for. CI (full): the fast checks only (the
-# operator, 7 Dec, nt_ae05ada1 «1»): frontend (lint, types, build, budgets,
+# What the macOS jobs wait for. CI (full): the fast checks only:
+# frontend (lint, types, build, budgets,
 # case clash), clock; not the dependency audit, which a new advisory turns
 # red whatever the change. The interactive macOS job also waits for its own
 # Linux and Windows run. Terminal window: its checks job (case clash, build,
@@ -820,7 +820,7 @@ def test_macos_waits_for_the_named_linux_and_windows_jobs(workflow):
         assert "inputs.expect_failure ||" not in statement
 
 
-# A result per test, kept for the test hub's history (tk_a9690d07): every
+# A result per test, kept for the test hub's history: every
 # JUnit artifact is uploaded whatever the tests' outcome and kept 90 days.
 JUNIT_UPLOADS = {
     "ci.yml": {

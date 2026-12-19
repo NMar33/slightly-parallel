@@ -1,5 +1,4 @@
-"""The MCP tools write where the agent names, else home, and say where
-(tk_d1d25a4d step 3, note nt_258a7ed7 §2 table).
+"""The MCP tools write where the agent names, else home, and say where.
 
 Fixture: chat A from ALPHA joins BETA; GAMMA is no project of A's. Each
 create tool, through the real translator into the real gated server: no
@@ -119,7 +118,7 @@ def test_a_non_member_project_is_refused_and_writes_nothing(world, tool: str) ->
 
 
 def test_a_fields_project_is_refused_with_the_shape(world) -> None:
-    """It used to be written over by the home without a word (tk_0b8a32d2)."""
+    """It used to be written over by the home without a word."""
     tr, _c, root = world
     before = tree(root)
     with pytest.raises(mcp.ApiError, match=r'put project next to lens.*"project":"GAMMA"'):

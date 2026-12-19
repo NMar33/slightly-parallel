@@ -120,8 +120,8 @@ def _moved_clock():
 #: Tests that fail under a moved clock for a known product bug, with its card.
 #: Strict: the day the bug is fixed, the mark fails and is taken away.
 KNOWN_UNDER_CLOCK: dict[str, tuple[str, set[str]]] = {
-    # None now. tk_3a363c87 (the timer's naive local times in the hour the
-    # clocks go back) was fixed: its moments carry their UTC offset.
+    # None now. The timer's naive local times in the hour the
+    # clocks go back were fixed: its moments carry their UTC offset.
 }
 
 
@@ -637,7 +637,7 @@ class _EveryProject(list):
 def _unrecorded_agents_write_anywhere(request, monkeypatch):
     """The suite posts as agents it never gave a chat (``cc-test``, ``x``):
     in the product an agent Slightly Parallel has not recorded is refused
-    (memberships.may_write, tk_d1d25a4d step 3). Here such an agent is a
+    (memberships.may_write). Here such an agent is a
     member of every project; a recorded agent is checked as in the product.
     Tests marked ``strict_membership`` see the product's refusal."""
     if request.node.get_closest_marker("strict_membership") is not None:

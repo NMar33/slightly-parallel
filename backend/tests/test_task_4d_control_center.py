@@ -1,4 +1,4 @@
-"""Acceptance tests for the 4D task board and Control Center backend (nt_34ba2cd5 v4–v5).
+"""Acceptance tests for the 4D task board and Control Center backend.
 
 Covers mandatory tests A–G plus legacy synthesis/retirement, delete/restore,
 project archive/restore, backup tar recovery, batch-verdict partial commit,

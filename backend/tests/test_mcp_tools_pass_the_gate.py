@@ -1,7 +1,7 @@
 """Every MCP tool, called through the real translator against the real gated
 server, reaches its router: the gate refuses none of them. The gate's path
 list (server._MCP_WRITE_PATHS) is kept by hand beside the translator; the
-#undo tools shipped refused because the list missed them (tk_d032ea2e).
+#undo tools shipped refused because the list missed them.
 Here a new tool that posts somewhere the list does not name fails CI."""
 
 from __future__ import annotations

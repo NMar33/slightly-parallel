@@ -1,4 +1,4 @@
-"""Setup replaces and removes only the hook lines this server's Setup wrote (tk_5de64022).
+"""Setup replaces and removes only the hook lines this server's Setup wrote.
 
 What a line is — Setup's for this data folder, Setup's for another, Setup's
 changed by hand, or another program's — is decided HERE, by how each line

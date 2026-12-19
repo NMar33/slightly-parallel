@@ -9,7 +9,7 @@ read without a damaged file, and take a new write.
 
 A task write does not wait out a backup: the server answers 503 with
 Retry-After and the writer sends the same request again under the same
-request_id (the task contract, note nt_34ba2cd5). However many times a
+request_id (the task contract). However many times a
 request was sent, it makes one task.
 """
 

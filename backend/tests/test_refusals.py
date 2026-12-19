@@ -1,4 +1,4 @@
-"""A refusal names every reason (tk_90c1ba5f): the collector, the wire and
+"""A refusal names every reason: the collector, the wire and
 the MCP translator's text. One reason reads as before, to the byte."""
 
 from __future__ import annotations

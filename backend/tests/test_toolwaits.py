@@ -158,7 +158,7 @@ def test_collector_publishes_and_stops_without_server_hooks(tmp_path):
 def test_the_waits_land_under_the_chat_folders_project(tmp_path, monkeypatch):
     """A chat's waits are counted under the project its folder sits in, as
     summary() filters by it, whatever its meta.json names; a meta project
-    that is not a string does not stop the pass (tk_d1d25a4d)."""
+    that is not a string does not stop the pass."""
     import threading
 
     from backend import chatstore

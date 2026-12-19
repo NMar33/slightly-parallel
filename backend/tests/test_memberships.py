@@ -1,4 +1,4 @@
-"""The membership ledger and its API (tk_d1d25a4d step 2, note nt_9de63b9e §3, §6).
+"""The membership ledger and its API.
 
 - Only the operator writes; every refusal is one line and leaves the data
   folder byte-identical (the test suite #9), wrong shapes included (#8).

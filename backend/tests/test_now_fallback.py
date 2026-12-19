@@ -316,7 +316,7 @@ def test_the_chats_agent_titles_the_now_card_and_no_other_agent_does(env) -> Non
 
 def test_a_lane_the_board_lacks_is_a_new_lane(env) -> None:
     # Braces that name no project and no live lane name a new lane
-    # (tk_d1d25a4d step 3, note nt_258a7ed7 §3; before it, no card).
+    # (previously no card).
     c, root = env
     _chat(root, [(_at(-5), "#now {nowhere} build it", "on it")])
     cards = _cards(c)

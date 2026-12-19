@@ -5,7 +5,7 @@ row in a ledger other records write to is taken back alone, so another
 record's write in between is never lost. «Nothing was written» is then
 true, or the answer names what landed; and the same text sent again
 completes a write left in part — the count, the version, the detail, the
-author or log row (tk_109ea48c, after tk_bf6f841c's three rounds)."""
+author or log row."""
 
 from __future__ import annotations
 
@@ -268,7 +268,7 @@ def test_a_full_disk_at_any_step_writes_nothing_and_the_retry_completes(world, m
 
 
 def test_the_operators_vision_on_a_full_disk_at_the_detail_then_the_retry(world, monkeypatch) -> None:
-    """The unguarded repro (tk_bf6f841c round 1): 507 «nothing was written»
+    """The unguarded repro: 507 «nothing was written»
     while the version file was there; the retry answered 200 over count 0."""
     _tr, _c, root, _ids = world
     files = _bytes(root)
@@ -524,8 +524,7 @@ def test_a_retry_over_a_torn_author_row_refused_again_puts_the_ledger_back(world
 
 
 # ---------------------------------------------------------------------------
-# Another record's write while a refused write is taken back (critic-a,
-# msg_bb864371): it is never lost
+# Another record's write while a refused write is taken back: it is never lost
 # ---------------------------------------------------------------------------
 
 

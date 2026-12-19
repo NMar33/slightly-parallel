@@ -1,5 +1,5 @@
-"""With auto on, an agent's task_update moves a card at most to review
-(dc_48fa64c2, dc_98ae726a; tk_98ca4c69). Done is the operator's; the
+"""With auto on, an agent's task_update moves a card at most to review.
+Done is the operator's; the
 operator, auto off, an agent's own drop and task_report are as before."""
 
 from __future__ import annotations

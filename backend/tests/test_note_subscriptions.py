@@ -1,4 +1,4 @@
-"""Tests for note subscriptions and automatic summary delivery (tk_254d4cbc, Branch I).
+"""Tests for note subscriptions and automatic summary delivery.
 
 Covers every guarantee invariant on invented records:
 - auto-subscription (author + task active chat) and explicit note_subscribe {id, off?};
@@ -234,7 +234,7 @@ def test_real_create_app_restart_sends_exactly_once_and_honest_delivery_states(t
         assert notesubs.flush_due(app2.state.store, now=_future_epoch(180.0)) == []
         assert len(msgledger.read_rows(root)) == 1
 
-        # Honest status (tk_a2eb3e26): terminal delivery with empty landed_at MUST still show "sent", NOT "received"!
+        # Honest status: terminal delivery with empty landed_at MUST still show "sent", NOT "received"!
         with msgledger.editing(root) as mrows:
             mrows[0]["delivered_via"] = "terminal"
             mrows[0]["delivered_at"] = "2026-12-18T10:02:00"

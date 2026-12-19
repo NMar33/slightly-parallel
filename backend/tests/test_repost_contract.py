@@ -1,5 +1,5 @@
 """A create for a project that does not exist, and a repost that is not a
-repeat (tk_103fef81).
+repeat.
 
 * A generic lens create, or an architecture form, naming a project that
   does not exist is refused with 422 and the reason. It used to be written

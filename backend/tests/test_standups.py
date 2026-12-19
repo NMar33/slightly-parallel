@@ -284,8 +284,8 @@ def test_standups_post_appends_and_visible(
 def test_standups_post_cross_project_is_refused(
     standups_client: TestClient, standups_data_root: Path,
 ) -> None:
-    """project=_all names no project folder: a create there is refused
-    (tk_103fef81); the old `_all` rows are still read."""
+    """project=_all names no project folder: a create there is refused;
+    the old `_all` rows are still read."""
     payload = {
         "created_date": "2608-08",
         "created_time": "20:00",

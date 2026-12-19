@@ -977,7 +977,7 @@ def test_evidence_notice_names_the_task(tmp_path):
     """#evidence is typed by hand, so the hook says which task it means."""
     root = tmp_path / "data"
     root.mkdir()
-    (root / "tasks.csv").write_text("id,title\ntk_0e571cfa,Evidences evolution\n", encoding="utf-8")
+    (root / "tasks.csv").write_text("id,title\ntk_e0001002,Evidence check\n", encoding="utf-8")
     cap = capture.TurnCapture(root, "alpha", "cc-ev000001")
 
     # No task named yet in this chat.
@@ -986,11 +986,11 @@ def test_evidence_notice_names_the_task(tmp_path):
     cap.complete_turn("which task?")
 
     # A task is handed over; later #evidence means that one.
-    cap.open_turn("tk_0e571cfa · Evidences evolution\nplease do it")
+    cap.open_turn("tk_e0001002 · Evidence check\nplease do it")
     cap.complete_turn("done")
     later = capture.format_signals(cap.open_turn("ok, #evidence"))
-    assert '#evidence for tk_0e571cfa · Evidences evolution' in later
-    assert 'task_evidence_ask {id: "tk_0e571cfa"}' in later
+    assert '#evidence for tk_e0001002 · Evidence check' in later
+    assert 'task_evidence_ask {id: "tk_e0001002"}' in later
     cap.complete_turn("posted")
 
     # An id in the message itself wins over the remembered one.
@@ -1004,7 +1004,7 @@ def test_evidence_notice_names_the_task(tmp_path):
 
 def test_task_and_now_notices_carry_the_lane_the_board_has(root: Path) -> None:
     """#task {lane} / #now {lane}: the notice names where the card goes, the
-    lane as the board spells it, or a new lane as typed (note nt_258a7ed7 §3)."""
+    lane as the board spells it, or a new lane as typed."""
     import csv
     with open(root / "tasks.csv", "w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh)

@@ -1,4 +1,4 @@
-"""The membership fold (tk_d1d25a4d step 2, note nt_9de63b9e §3): every op,
+"""The membership fold: every op,
 every skipped case, codes that no longer exist."""
 
 from __future__ import annotations

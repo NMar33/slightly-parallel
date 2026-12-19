@@ -1,5 +1,5 @@
-"""scripts/layout_proof.py, the no-change proof on a copy of the data
-(tk_d1d25a4d): what it refuses, and what it leaves behind."""
+"""scripts/layout_proof.py, the no-change proof on a copy of the data:
+what it refuses, and what it leaves behind."""
 
 from __future__ import annotations
 

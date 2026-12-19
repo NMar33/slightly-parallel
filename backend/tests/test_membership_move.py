@@ -1,5 +1,4 @@
-"""Moving a task between projects (tk_d1d25a4d step 3, note nt_258a7ed7 §3
-«The move»): POST /api/tasks/{id}/move and MCP task_move.
+"""Moving a task between projects: POST /api/tasks/{id}/move and MCP task_move.
 
 Fixture: chat A from ALPHA joined BETA; GAMMA is no project of A's. The id
 is kept, ``projects`` loses the old project and its board drops the card,
@@ -297,7 +296,7 @@ def test_an_agent_does_not_move_a_think_task(world) -> None:
 
 
 def test_a_marked_closed_task_gets_the_moves_own_reason_first_and_the_mark_after(world) -> None:
-    # tk_90c1ba5f: every reason, the most general first.
+    # Every reason, the most general first.
     c, root = world
     _level(c, 3)
     task = "tk_alpha_cyr"   # done

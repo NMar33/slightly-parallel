@@ -1,4 +1,4 @@
-"""Messages between agents (tk_c1caab80): the ledger, the routes, the MCP
+"""Messages between agents: the ledger, the routes, the MCP
 tools, and the decision to type into a terminal (a real one, in a sandbox
 tmux). The hook that reads the marker: test_agent_message_hook.py."""
 
@@ -437,7 +437,7 @@ def test_the_mcp_tools_stamp_the_agent_and_cannot_send_as_the_operator(root: Pat
             return tr
 
         # (a) What the model sends as its own name is refused, and nothing is
-        # written (tk_0b8a32d2: it used to be written over in silence).
+        # written (it used to be written over in silence).
         before = snapshot(root, skip=("logs/",))
         for forged in ({"agent_id": "operator"}, {"from": "operator"}, {"agent_id": "operator", "from": "operator"}):
             with pytest.raises(mcp.ApiError, match="stamped by Slightly Parallel; leave (it|them) out$"):
@@ -981,7 +981,7 @@ def test_a_chat_whose_hook_runs_elsewhere_gets_nothing_typed_in_the_terminal_its
     sid, log = _fake_agent(c, root, work, WORKER)
     # The other chat: its hook ran under a process outside the pane (this
     # test's own chain stands for the daemon), its meta names the same
-    # terminal and was active last, as codex-ca00f219's was.
+    # terminal and was active last.
     import os
     from backend.hookshared import ancestors
     _crumb(root, OLD).write_text(json.dumps({"agent_id": OLD, "session_id": OLD, "at": time.time(),
@@ -1397,7 +1397,7 @@ def test_a_line_the_person_clears_never_holds_a_message_back(tmp_path, monkeypat
 
 def test_an_unreadable_input_line_is_tried_with_a_pause_that_doubles_to_twelve_seconds(tmp_path, monkeypatch):
     """An open menu, or a chat compacting its context for minutes
-    (tk_36ff26f2: a try every 3 s was 20 failures in one minute). Tries at
+    (a try every 3 s was 20 failures in one minute). Tries at
     0, 3, 9, 21, 33 … s: the pause doubles from 3 s to 12 s and stays, so
     the message goes in at most 12 s after the line can be read again; the
     log says once that the recipient is held, and for how long when it ends."""

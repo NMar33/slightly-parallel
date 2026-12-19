@@ -1,5 +1,5 @@
-"""The identity and argument refusals of tk_0b8a32d2 name every fault at once
-(tk_90c1ba5f): the MCP translator's argument, stamp, project and nested
+"""Identity and argument refusals name every fault at once: the MCP
+translator's argument, stamp, project and nested
 checks together with the lens's names and vocabulary; the gate's identity
 check over HTTP, top level and nested; a lens create's stamped names; a way
 in's fields. One fault reads as before, to the byte."""

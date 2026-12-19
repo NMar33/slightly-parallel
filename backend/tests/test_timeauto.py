@@ -51,7 +51,7 @@ def test_windows_idle_handles_signed_boundary_and_tick_wrap(monkeypatch, current
 
 
 def _when(stored: str) -> float:
-    """A stored moment as Unix time; it carries its UTC offset (tk_3a363c87)."""
+    """A stored moment as Unix time; it carries its UTC offset."""
     got = datetime.fromisoformat(stored)
     assert got.tzinfo is not None, f"{stored} has no offset"
     return got.timestamp()
@@ -302,7 +302,7 @@ def test_a_beat_from_an_unknown_source_is_refused_and_counts_nothing(env) -> Non
 # ------------------------------------------------------------------ the laptop slept
 #
 # Asleep, the server does not tick, and on wake the idle reading says
-# seconds: the gap since the last tick is the absence (tk_4b371500).
+# seconds: the gap since the last tick is the absence.
 
 
 def test_a_sleep_longer_than_away_pauses_back_to_the_last_tick_and_the_notice_follows(env) -> None:
@@ -447,7 +447,7 @@ def test_a_clock_jump_is_not_a_sleep(env) -> None:
     assert c.get("/api/time/auto").json()["away"] == []
 
 
-# ------------------------------------------------------------------ one project at a time (tk_cdad52a7)
+# ------------------------------------------------------------------ one project at a time
 
 
 def _register_folders(root: Path, folders: dict[str, Path]) -> None:

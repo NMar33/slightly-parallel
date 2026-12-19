@@ -1,4 +1,4 @@
-"""An Ink-style TUI for terminal stream tests (tk_d48702cb).
+"""An Ink-style TUI for terminal stream tests.
 
 Prints some history, then a paragraph whose first row is exactly ``cols``
 characters wide (Cyrillic, two bytes a character), then redraws the whole

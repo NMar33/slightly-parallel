@@ -1,5 +1,4 @@
-"""The readers that list a project's chats include its members (tk_d1d25a4d
-step 2, note nt_9de63b9e §4, §6).
+"""The readers that list a project's chats include its members.
 
 Fixture: chat A from ALPHA joins BETA. Every LIST route shows A in both
 projects, pins and starred messages included; the calendar and the

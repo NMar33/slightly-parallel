@@ -211,7 +211,7 @@ class _UnexpectedEasyOwner(AssertionError):
     pytest.param(True, False, True, id="new_claim-hidden_remark"),
     pytest.param(False, True, False, id="old_claim-same_second", marks=pytest.mark.xfail(
         strict=True, raises=_UnexpectedEasyOwner,
-        reason="tk_6d379f4c: a late #easy-off cannot date an existing claim within the same second",
+        reason="a late #easy-off cannot date an existing claim within the same second",
     )),
     pytest.param(True, True, False, id="new_claim-same_second"),
 ])

@@ -1,4 +1,4 @@
-"""An archived topic is not offered to agents (tk_0c913443). The agents'
+"""An archived topic is not offered to agents. The agents'
 `entrypoints` list leaves it out; the operator's desk still shows it,
 marked, the page folds it; unarchived again it is listed again. The other
 entry point tools for agents never see it either."""
@@ -99,7 +99,7 @@ def test_the_other_agent_tools_never_reach_an_archived_topic(env) -> None:
 
 
 # ---------------------------------------------------------------------------
-# One topic by id (tk_4bad3754): an archived one is read as archived and
+# One topic by id: an archived one is read as archived and
 # takes no agent write; active and unarchived-again ones work as before.
 # ---------------------------------------------------------------------------
 

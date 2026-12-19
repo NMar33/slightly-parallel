@@ -233,7 +233,7 @@ def test_a_rebuild_line_says_whether_it_walked_every_file() -> None:
 
 
 # ---------------------------------------------------------------------------
-# The file: no line is lost when it is cut, compressed and kept (tk_7f5df45d)
+# The file: no line is lost when it is cut, compressed and kept
 # ---------------------------------------------------------------------------
 #
 # Several processes write one log with a cut size of a few kilobytes. A

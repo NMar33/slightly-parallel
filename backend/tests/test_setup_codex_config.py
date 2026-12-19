@@ -315,7 +315,7 @@ def test_codex_edit_stays_ours_checks_nan_and_protects_foreign_and_nested_notify
 
 
 # ---------------------------------------------------------------------------
-# A notify Setup did not write is never changed or removed (tk_8d3d3980)
+# A notify Setup did not write is never changed or removed
 # ---------------------------------------------------------------------------
 #
 # What is Setup's and what is not is decided HERE, by how each value was
@@ -989,7 +989,7 @@ def test_random_configs_with_a_line_at_the_edge_of_setups_table(client, config_p
 
 
 # ---------------------------------------------------------------------------
-# One answer from the status, the removal and the install (tk_5de64022)
+# One answer from the status, the removal and the install
 # ---------------------------------------------------------------------------
 
 #: Our MCP server's table as TOML may write its header, with a notify under it.

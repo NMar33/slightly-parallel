@@ -125,6 +125,19 @@ def tmux_screens(data_root: Path, tool: str) -> dict[str, str | None]:
     return out
 
 
+def _is_live_tool_process(process: Any, programs: tuple[str, ...]) -> bool:
+    import psutil
+
+    try:
+        return (
+            process.name().lower() in programs
+            and "app-server" not in process.cmdline()
+            and hookshared.process_runs(process.pid, process.create_time())
+        )
+    except (psutil.Error, OSError):
+        return False
+
+
 def tmux_program(data_root: Path, tab: str, tool: str) -> tuple[int, float] | None:
     """(pid, started) of the one process of ``tool`` under the tab's shell
     (or the tab's own process when the tool was started without a shell);
@@ -137,7 +150,7 @@ def tmux_program(data_root: Path, tab: str, tool: str) -> tuple[int, float] | No
     try:
         top = psutil.Process(int(termlib.tmux_panes(data_root)[tab]["pid"]))
         found = [process for process in [top, *top.children(recursive=True)]
-                 if process.name().lower() in programs and "app-server" not in process.cmdline()]
+                 if _is_live_tool_process(process, programs)]
         # A program that starts itself again (a launcher and its child of one name) is one program: the outermost.
         outer = [process for process in found if not any(parent in found for parent in process.parents())]
         return (outer[0].pid, outer[0].create_time()) if len(outer) == 1 else None
@@ -147,12 +160,10 @@ def tmux_program(data_root: Path, tab: str, tool: str) -> tuple[int, float] | No
 
 def program_runs(meta: dict[str, Any]) -> bool:
     """Does the program that drew the chat's mark still run (the very process, not a later one with its number)?"""
-    import psutil
-
     try:
         pid, started = meta["tab_program"]
-        return abs(psutil.Process(int(pid)).create_time() - float(started)) < 0.01
-    except (psutil.Error, OSError, KeyError, TypeError, ValueError):
+        return hookshared.process_runs(int(pid), float(started))
+    except (KeyError, TypeError, ValueError, OverflowError):
         return False
 
 

@@ -81,10 +81,10 @@ def test_append_and_replace() -> None:
 
 
 def test_turn_one_keeps_the_bare_id() -> None:
-    assert turn_ref("tk_28b1b490", 1) == "tk_28b1b490"
-    assert turn_ref("tk_28b1b490", 2) == "tk_28b1b490.2"
-    assert parse_ref("tk_28b1b490.2") == ("tk_28b1b490", 2)
-    assert parse_ref("tk_28b1b490") == ("tk_28b1b490", 1)
+    assert turn_ref("tk_e0001001", 1) == "tk_e0001001"
+    assert turn_ref("tk_e0001001", 2) == "tk_e0001001.2"
+    assert parse_ref("tk_e0001001.2") == ("tk_e0001001", 2)
+    assert parse_ref("tk_e0001001") == ("tk_e0001001", 1)
 
 
 def test_migration_rewrites_legacy_documents_once(tmp_path: Path) -> None:

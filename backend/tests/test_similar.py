@@ -37,14 +37,14 @@ def test_words_are_cut_to_the_prefix() -> None:
 
 @pytest.mark.parametrize("text", [
     "the and is of to in on at it a an be", "и в на что это как не для по", "a 1 2 3 2026 10%",
-    "tk_8a88c687 cc-ca77654e 2c53ecd3 84920350", "", "   ",
+    "tk_e0001015 cc-e0001007 2c53ecd3 84920350", "", "   ",
 ])
 def test_stop_words_ids_hashes_and_numbers_are_dropped(text) -> None:
     assert words(text) == []
 
 
 def test_ids_inside_a_sentence_do_not_count() -> None:
-    assert words("Close tk_8a88c687 after commit 2c53ecd3 on day 14") == ["close", "commi", "day"]
+    assert words("Close tk_e0001015 after commit 2c53ecd3 on day 14") == ["close", "commi", "day"]
 
 
 def test_letters_only_so_a_version_is_its_word() -> None:

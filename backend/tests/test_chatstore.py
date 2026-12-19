@@ -1,5 +1,5 @@
-"""The one resolver of chat folders (backend/backend/chatstore.py,
-tk_d1d25a4d step 1): its listings give what the globs they replaced gave, the
+"""The one resolver of chat folders (backend/backend/chatstore.py):
+its listings give what the globs they replaced gave, the
 hook's fallback names the same folder, and a hook that cannot load it still
 writes the turn."""
 
