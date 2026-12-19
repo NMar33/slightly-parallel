@@ -584,3 +584,18 @@ def test_unrelated_post_stop_process_does_not_suppress_message_waits_asleep() ->
         root="/tmp/r2-in-turn",
     )
     assert still_working is None, still_working
+
+
+def test_draft_stuck_priority_and_clear() -> None:
+    root = "/tmp/draft-stuck-state"
+    stall.note_draft_stuck(root, "t1", "cc-aaaa0001", "no_editor_connection", since=NOW - 120)
+    shown = stall.reason(item("waiting"), link=None, now=NOW, offline_since=None, waiting_since=None, root=root)
+    assert shown is not None and shown["code"] == "draft_stuck" and shown["screen"] == "" and shown["why"] == "no_editor_connection"
+    # Higher-priority states still win over draft_stuck.
+    shell = stall.reason(item("shell"), link=None, now=NOW, offline_since=None, waiting_since=None, root=root)
+    assert shell is not None and shell["code"] == "not_running"
+    ended = stall.reason(item("ended"), link=None, now=NOW, offline_since=None, waiting_since=None, root=root)
+    assert ended is None
+    stall.clear_draft_stuck(root, "t1")
+    cleared = stall.reason(item("waiting"), link=None, now=NOW, offline_since=None, waiting_since=None, root=root)
+    assert cleared is None

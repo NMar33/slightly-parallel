@@ -344,7 +344,7 @@ def test_operator_intent_before_grant_does_not_clear_codex_source(tmp_path, monk
 
         monkeypatch.setattr(msgdeliver, "_draft_editor_key", trigger)
         writer = pool.submit(write_key)
-        assert msgdeliver._move_editor_draft(tmp_path, SID, agent) == (None, None)
+        assert msgdeliver._move_draft(tmp_path, SID, agent) == (None, None)
         writer.result(timeout=3)
         assert handoffs
         handoffs[0].result(timeout=3)
@@ -564,18 +564,21 @@ def test_draft_editor_key_selects_by_agent_tool_regardless_of_pane_fg(tmp_path, 
     ("antigravity", "ag-11223344", "agy"),
     ("opencode", "oc-55667788", "opencode"),
 ])
-def test_antigravity_and_opencode_move_and_restore_draft_via_editor_and_refuse_without_connection(
+def test_antigravity_and_opencode_move_and_restore_draft_via_editor_and_signal_stuck_without_connection(
     tmp_path, monkeypatch, tool, agent, fg,
 ):
-    """Unified editor draft move → deliver → restore for Antigravity and OpenCode;
-    without SP_DRAFT_EDITOR connection, drafts are never touched."""
+    """Unified editor draft move → deliver → restore for incomplete/multi-line drafts
+    on Antigravity and OpenCode; without SP_DRAFT_EDITOR (and before force-delivery),
+    an unmovable draft records stall ``draft_stuck`` instead of waiting silently."""
     from concurrent.futures import ThreadPoolExecutor
+    from backend import stall
 
-    draft_text = "keep this draft safe"
+    stall.forget()
+    draft_text = "first line of draft\nsecond line of draft"
     token = "a" * 32
     folder = drafteditor.folder_for(tmp_path, SID, token)
     source = tmp_path / "draft.md"
-    source.write_text(draft_text, encoding="utf-8")
+    source.write_bytes(draft_text.encode("utf-8"))
 
     pane_draft = {
         "id": "%1", "session": "$1", "pid": "200", "fg": fg, "dead": "0",
@@ -593,16 +596,23 @@ def test_antigravity_and_opencode_move_and_restore_draft_via_editor_and_refuse_w
     monkeypatch.setattr(msgdeliver, "_draft_check", fake_draft_check)
     monkeypatch.setattr(msgdeliver, "_pane", lambda _r, _s: pane_empty if state["empty"] else pane_draft)
     monkeypatch.setattr(msgdeliver, "_check", lambda _r, _a, **_k: (SID, pane_empty if state["empty"] else None, "" if state["empty"] else msgdeliver.WHY_INPUT))
-    monkeypatch.setattr(msgdeliver.app_settings, "load", lambda _r: {"agent.draft_idle_seconds": 0})
+    monkeypatch.setattr(msgdeliver.app_settings, "load", lambda _r: {
+        "agent.draft_idle_seconds": 0,
+        "agent.draft_force_delivery": False,
+        "agent.draft_force_minutes": 45,
+    })
     monkeypatch.setattr(draftdelivery, "observe_editor", lambda *_a, **_k: True)
     monkeypatch.setattr(msgdeliver, "_DRAFT_REDRAW_WAIT_S", 0.001)
 
-    # Without SP_DRAFT_EDITOR connection (unsure about restore): never touch the draft.
+    # Without SP_DRAFT_EDITOR connection on an incomplete/multi-line draft (force off):
+    # emit stall ``draft_stuck`` instead of waiting silently.
     monkeypatch.setattr(msgdeliver, "_draft_connection", lambda *_a, **_k: None)
     assert msgdeliver._move_draft(tmp_path, SID, agent) == (None, None)
     assert draftdelivery.saved(tmp_path, SID) is None
+    stuck = stall.draft_stuck_for(tmp_path, SID)
+    assert stuck is not None and stuck["agent_id"] == agent and stuck["cause"] == "no_editor_connection"
 
-    # With SP_DRAFT_EDITOR connection: export, clear, save durably, then restore and verify.
+    # With SP_DRAFT_EDITOR connection: export, clear, save durably, clear draft_stuck, then restore and verify.
     monkeypatch.setattr(msgdeliver, "_draft_connection", lambda *_a, **_k: (folder, token))
 
     def fake_guarded(_r, _s, _p, action, **_k):
@@ -1114,3 +1124,841 @@ def test_draft_editor_can_prepare_the_private_socket_directory_before_tmux_start
     assert env[drafteditor.ENV_KEY]
     assert socket_dir.stat().st_mode & 0o777 == 0o700
     assert (socket_dir / f"{termlib.socket_of(tmp_path)}-draft-{SID}").is_file()
+
+
+# ---------------------------------------------------------------------------
+# Screen-copy primary path, hard delivery (45 min), draft_stuck, _ordinary_editor
+# ---------------------------------------------------------------------------
+
+_TUI_HARNESS = r"""
+import codecs, json, os, select, sys, termios, tty
+
+tool = sys.argv[1]
+log_path = sys.argv[2]
+WIDTH = 80
+RULE = "─" * WIDTH
+lines = [""]
+cur_r = 0
+cur_c = 0
+stash = None
+cc_count = 0
+in_paste = False
+paste_buf = []
+
+
+def render():
+    out = ["\x1b[H\x1b[2J"]
+    if tool == "claude-code":
+        out.append("  Claude synthetic TUI\r\n")
+        if stash is not None:
+            out.append("  \x1b[2mdraft stashed\x1b[0m\r\n")
+        else:
+            out.append("\r\n")
+        out.append(RULE + "\r\n")
+        for i, ln in enumerate(lines):
+            prefix = "❯\u00a0" if i == 0 else "  "
+            out.append(prefix + ln + "\r\n")
+        out.append(RULE + "\r\n")
+        out.append("  \x1b[2m? for shortcuts\x1b[0m")
+        row_1 = 4 + cur_r
+        col_1 = 3 + cur_c
+    elif tool == "antigravity":
+        out.append("  Antigravity synthetic TUI analog\r\n\r\n")
+        out.append(RULE + "\r\n")
+        for i, ln in enumerate(lines):
+            prefix = "> " if i == 0 else "  "
+            out.append(prefix + ln + "\r\n")
+        out.append(RULE + "\r\n")
+        out.append("  \x1b[2m? for shortcuts\x1b[0m")
+        row_1 = 4 + cur_r
+        col_1 = 3 + cur_c
+    elif tool == "codex":
+        out.append("  Codex synthetic TUI\r\n\r\n")
+        out.append(RULE + "\r\n")
+        if len(lines) == 1 and lines[0] == "":
+            out.append("› \x1b[2mAsk Codex to do anything\x1b[0m\r\n")
+        else:
+            for i, ln in enumerate(lines):
+                prefix = "› " if i == 0 else "  "
+                out.append(prefix + ln + "\r\n")
+        out.append(RULE + "\r\n")
+        out.append("  stub-model · /demo\r\n")
+        out.append("  \x1b[1m?\x1b[0m for shortcuts")
+        row_1 = 4 + cur_r
+        col_1 = 3 + cur_c
+    else:  # opencode
+        box_w = 60
+        out.append("  OpenCode synthetic TUI\r\n\r\n")
+        for i, ln in enumerate(lines):
+            if i == 0 and len(lines) == 1 and ln == "":
+                out.append("  ┃  \x1b[2mAsk anything...\x1b[0m\r\n")
+            else:
+                out.append("  ┃  " + ln + "\r\n")
+        out.append("  ┃  Build · Model-X\r\n")
+        out.append("  ╹" + "▀" * box_w + "\r\n")
+        out.append("   /demo ctrl+p commands")
+        row_1 = 3 + cur_r
+        col_1 = 6 + cur_c
+    out.append(f"\x1b[{row_1};{col_1}H")
+    sys.stdout.write("".join(out))
+    sys.stdout.flush()
+
+
+def insert_text(s):
+    global cur_r, cur_c
+    parts = s.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    head = lines[cur_r][:cur_c]
+    tail = lines[cur_r][cur_c:]
+    if len(parts) == 1:
+        lines[cur_r] = head + parts[0] + tail
+        cur_c += len(parts[0])
+    else:
+        new_lines = [head + parts[0], *parts[1:-1], parts[-1] + tail]
+        lines[cur_r:cur_r + 1] = new_lines
+        cur_r += len(parts) - 1
+        cur_c = len(parts[-1])
+
+
+fd = sys.stdin.fileno()
+old = termios.tcgetattr(fd)
+tty.setraw(fd)
+sys.stdout.write("\x1b[?2004h")
+sys.stdout.flush()
+dec = codecs.getincrementaldecoder("utf-8")("replace")
+pending = ""
+try:
+    render()
+    while True:
+        rlist, _, _ = select.select([fd], [], [], 0.2)
+        if not rlist:
+            continue
+        raw = os.read(fd, 4096)
+        if not raw:
+            break
+        pending += dec.decode(raw)
+        while pending:
+            if in_paste:
+                idx = pending.find("\x1b[201~")
+                if idx >= 0:
+                    paste_buf.append(pending[:idx])
+                    insert_text("".join(paste_buf))
+                    paste_buf.clear()
+                    in_paste = False
+                    cc_count = 0
+                    pending = pending[idx + 6:]
+                    continue
+                if "\x1b" in pending:
+                    cut = pending.rfind("\x1b")
+                    if cut > 0:
+                        paste_buf.append(pending[:cut])
+                        pending = pending[cut:]
+                    break
+                paste_buf.append(pending)
+                pending = ""
+                break
+            if pending.startswith("\x1b[200~"):
+                in_paste = True
+                pending = pending[6:]
+                continue
+            if pending.startswith("\x1b[B"):  # Down
+                if cur_r + 1 < len(lines):
+                    cur_r += 1
+                    cur_c = min(cur_c, len(lines[cur_r]))
+                pending = pending[3:]
+                continue
+            if pending.startswith("\x1b[D"):  # Left
+                if cur_c > 0:
+                    cur_c -= 1
+                pending = pending[3:]
+                continue
+            if pending.startswith("\x1b") and len(pending) < 6:
+                break
+            ch = pending[0]
+            pending = pending[1:]
+            if ch == "\x03":  # Ctrl+C
+                if tool == "antigravity":
+                    cc_count += 1
+                    if cc_count >= 2:
+                        sys.exit(0)
+                else:
+                    lines[:] = [""]
+                    cur_r = cur_c = 0
+            elif ch == "\x01":  # Ctrl+A
+                cur_c = 0
+            elif ch == "\x05":  # Ctrl+E
+                cur_c = len(lines[cur_r])
+            elif ch == "\x15":  # Ctrl+U
+                lines[cur_r] = lines[cur_r][cur_c:]
+                cur_c = 0
+            elif ch == "\x0b":  # Ctrl+K
+                lines[cur_r] = lines[cur_r][:cur_c]
+            elif ch in ("\x7f", "\x08"):  # Backspace
+                if cur_c > 0:
+                    lines[cur_r] = lines[cur_r][:cur_c - 1] + lines[cur_r][cur_c:]
+                    cur_c -= 1
+                elif cur_r > 0:
+                    prev_len = len(lines[cur_r - 1])
+                    lines[cur_r - 1] += lines[cur_r]
+                    del lines[cur_r]
+                    cur_r -= 1
+                    cur_c = prev_len
+            elif ch == "\x13" and tool == "claude-code":  # Ctrl+S native stash
+                has_text = any(lines)
+                if has_text and stash is None:
+                    stash = list(lines)
+                    lines[:] = [""]
+                    cur_r = cur_c = 0
+                elif not has_text and stash is not None:
+                    lines[:] = list(stash)
+                    stash = None
+                    cur_r = len(lines) - 1
+                    cur_c = len(lines[cur_r])
+            elif ch in ("\r", "\n"):
+                submitted = "\n".join(lines)
+                with open(log_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"submitted": submitted}, ensure_ascii=False) + "\n")
+                lines[:] = [""]
+                cur_r = cur_c = 0
+                cc_count = 0
+            elif ord(ch) >= 32:
+                insert_text(ch)
+                cc_count = 0
+        render()
+finally:
+    sys.stdout.write("\x1b[?2004l")
+    sys.stdout.flush()
+    termios.tcsetattr(fd, termios.TCSADRAIN, old)
+"""
+
+
+def _setup_real_tmux_tui(tmp_path: Path, *, sid: str, agent: str, tool: str):
+    """Start our real TUI harness inside an isolated tmux session with NO SP_DRAFT_EDITOR,
+    register the real terminal row + chat meta + process breadcrumb, and return
+    (pane_id, submitted_log_path, cleanup_fn)."""
+    import json
+    import time
+
+    from datetime import datetime, timedelta
+
+    from backend import chatstore, stall
+
+    stall.forget()
+    draftdelivery.forget(tmp_path, sid)
+    harness = tmp_path / f"tui_{tool}.py"
+    harness.write_text(_TUI_HARNESS, encoding="utf-8")
+    submitted_log = tmp_path / f"submitted_{sid}.jsonl"
+    termlib.put(tmp_path, {"id": sid, "backend": "tmux", "kind": "shell", "project": "alpha",
+                           "label": f"TUI-{tool}", "agent_id": agent, "created": "1"})
+    chat_dir = chatstore.folder(tmp_path, "alpha", agent)
+    chat_dir.mkdir(parents=True, exist_ok=True)
+    meta = {
+        "agent_id": agent, "project": "alpha", "tool": tool, "terminal": sid,
+        "message_count": 1, "last_active": (datetime.now() - timedelta(hours=2)).isoformat(timespec="seconds"),
+    }
+    if tool == "codex":
+        meta["prompt_hook"] = True
+    (chat_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (chat_dir / "chat.md").write_text("## Turn 1\n**User**: hello\n**Agent**: hi\n", encoding="utf-8")
+
+    sess_name = termlib.PREFIX + sid
+    opened = termlib.tmux(
+        tmp_path, "new-session", "-d", "-s", sess_name, "-x", "80", "-y", "24",
+        "-e", "TERM=xterm-256color", "-e", f"SP_TERMINAL={sid}",
+        sys.executable, str(harness), tool, str(submitted_log),
+    )
+    assert opened.returncode == 0, opened.stderr
+
+    def cleanup():
+        termlib.tmux(tmp_path, "kill-server")
+        stall.forget()
+        draftdelivery.forget(tmp_path, sid)
+
+    # Wait until the TUI draws its initial empty composer and write a real process breadcrumb.
+    pane_id = ""
+    pane_pid = 0
+    end = time.monotonic() + 8.0
+    while time.monotonic() < end:
+        pane = msgdeliver._pane(tmp_path, sid)
+        if pane and pane["pid"].isdecimal():
+            pane_id = pane["id"]
+            pane_pid = int(pane["pid"])
+            cap = termlib.tmux_read(tmp_path, "capture-pane", "-peJ", "-t", pane_id)
+            if cap.returncode == 0 and msgdeliver._input_state(cap.stdout or "", tool, cursor_column=int(pane["cursor_x"])) is True:
+                break
+        time.sleep(0.05)
+    assert pane_pid > 0, "real tmux TUI did not become ready"
+
+    # Real breadcrumb matching the pane process (written AFTER the pane process started,
+    # matching how hooks record ancestry — zero monkeypatch of occupant_why / _check / _pane).
+    sess_dir = tmp_path / ".sessions" / "alpha"
+    sess_dir.mkdir(parents=True, exist_ok=True)
+    # Wait past _CRUMB_SETTLED_S (1s) or stamp at pane start + 0.5s while keeping at >= start.
+    import psutil
+
+    started = psutil.Process(pane_pid).create_time()
+    (sess_dir / f"{agent}.json").write_text(
+        json.dumps({"agent_id": agent, "pids": [pane_pid, pane_pid], "at": max(time.time(), started + 0.5)}),
+        encoding="utf-8",
+    )
+    return pane_id, submitted_log, cleanup
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no tmux on Windows")
+@pytest.mark.parametrize("tool,agent,sid", [
+    ("claude-code", "cc-11aa22bb", "t11aa22bb"),
+    ("codex", "codex-22bb33cc", "t22bb33cc"),
+    ("opencode", "oc-33cc44dd", "t33cc44dd"),
+    ("antigravity", "ag-44dd55ee", "t44dd55ee"),
+])
+def test_real_tmux_screen_draft_delivery_and_restore_all_four_tools(tmp_path, monkeypatch, tool, agent, sid):
+    """Real tmux end-to-end delivery over a Cyrillic draft typed outside SP with NO SP_DRAFT_EDITOR
+    (no mocks of _check, _draft_check, _pane, observe_editor, tmux or settings):
+    copy from screen -> save -> clear -> deliver -> paste back -> verify exact screen match."""
+    import json
+    import time
+
+    from backend import app_settings, codexdelivery, stall
+
+    if termlib.tmux_path() is None:
+        pytest.skip("tmux is not installed")
+    # Force Codex onto the terminal path (no local Codex app-server socket in test).
+    if tool == "codex":
+        monkeypatch.setattr(codexdelivery, "try_delivery", lambda *_a, **_k: (_ for _ in ()).throw(codexdelivery.SocketUnavailable()))
+
+    app_settings.save(tmp_path, {"agent.draft_idle_seconds": 1, "agent.draft_force_delivery": False})
+    pane_id, submitted_log, cleanup = _setup_real_tmux_tui(tmp_path, sid=sid, agent=agent, tool=tool)
+    try:
+        # Type Cyrillic draft "abвг" outside SP (via tmux directly, NOT via draftdelivery.start_input).
+        draft_text = "abвг"
+        assert termlib.tmux(tmp_path, "load-buffer", "-b", "ext", "-", input=draft_text).returncode == 0
+        assert termlib.tmux(tmp_path, "paste-buffer", "-p", "-d", "-b", "ext", "-t", pane_id).returncode == 0
+        end = time.monotonic() + 5.0
+        while time.monotonic() < end:
+            if msgdeliver._check(tmp_path, agent, idle_only=True, terminal_sid=sid if tool == "codex" else "")[2] == msgdeliver.WHY_INPUT:
+                break
+            time.sleep(0.05)
+
+        msg = msgledger.add(tmp_path, project="alpha", from_agent="cc-00001111", to_agent=agent, text="deliver over draft")
+        # First attempt starts the idle clock -> defers with normal WHY_INPUT (NOT draft_stuck).
+        ok1, why1 = msgdeliver.try_delivery(tmp_path, msg["id"])
+        assert not ok1 and why1 == msgdeliver.WHY_INPUT
+        assert stall.draft_stuck_for(tmp_path, sid) is None
+
+        # Wait past real agent.draft_idle_seconds = 1s (real observe_editor clock, no mock!).
+        time.sleep(1.15)
+        ok2, why2 = msgdeliver.try_delivery(tmp_path, msg["id"])
+        assert ok2 and why2 == "", f"expected delivery on {tool}, got ok={ok2} why={why2!r}"
+        assert stall.draft_stuck_for(tmp_path, sid) is None
+
+        # Verify the TUI actually received and submitted the delivered message.
+        end = time.monotonic() + 3.0
+        rows = []
+        while time.monotonic() < end:
+            if submitted_log.is_file():
+                rows = [json.loads(line) for line in submitted_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+                if rows:
+                    break
+            time.sleep(0.05)
+        assert len(rows) == 1 and msg["id"] in rows[0]["submitted"]
+
+        # Automatic restore puts exact "abвг" back and verifies it on screen without SP_DRAFT_EDITOR.
+        waiting = draftdelivery.awaiting_automatic_restore(tmp_path)
+        assert len(waiting) == 1 and waiting[0][0] == sid
+        restored = False
+        for _ in range(5):
+            if msgdeliver.restore_draft(tmp_path, sid, automatic=waiting[0][1]):
+                restored = True
+                break
+            waiting = draftdelivery.awaiting_automatic_restore(tmp_path)
+            if not waiting:
+                break
+            time.sleep(0.1)
+        assert restored is True, f"draft did not restore on {tool}"
+        assert draftdelivery.saved(tmp_path, sid) is None
+
+        # Confirm the live tmux pane literally shows "abвг" again.
+        final_cap = termlib.tmux_read(tmp_path, "capture-pane", "-pe", "-t", pane_id)
+        final_pane = msgdeliver._pane(tmp_path, sid)
+        assert final_pane is not None
+        got = msgdeliver._screen_draft(final_cap.stdout or "", tool,
+                                       int(final_pane["cursor_y"]), int(final_pane["cursor_x"]), int(final_pane["width"]))
+        assert got == (draft_text, True)
+    finally:
+        cleanup()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no tmux on Windows")
+def test_claude_native_stash_moves_multiline_cyrillic_losslessly_without_editor(tmp_path):
+    """Claude Code's native Ctrl+S stashes a multi-line Cyrillic draft losslessly at
+    draft_idle_seconds even with NO SP_DRAFT_EDITOR and force_delivery disabled."""
+    import json
+    import time
+
+    from backend import app_settings
+
+    if termlib.tmux_path() is None:
+        pytest.skip("tmux is not installed")
+    sid, agent = "t55aa66bb", "cc-55aa66bb"
+    app_settings.save(tmp_path, {"agent.draft_idle_seconds": 1, "agent.draft_force_delivery": False})
+    pane_id, submitted_log, cleanup = _setup_real_tmux_tui(tmp_path, sid=sid, agent=agent, tool="claude-code")
+    try:
+        multi = "первая строка черновика\nвторая строка черновика"
+        assert termlib.tmux(tmp_path, "load-buffer", "-b", "ext", "-", input=multi).returncode == 0
+        assert termlib.tmux(tmp_path, "paste-buffer", "-p", "-d", "-b", "ext", "-t", pane_id).returncode == 0
+        time.sleep(0.15)
+
+        msg = msgledger.add(tmp_path, project="alpha", from_agent="cc-00001111", to_agent=agent, text="claude multi")
+        assert msgdeliver.try_delivery(tmp_path, msg["id"]) == (False, msgdeliver.WHY_INPUT)
+        time.sleep(1.15)
+        ok, why = msgdeliver.try_delivery(tmp_path, msg["id"])
+        assert ok and why == ""
+
+        time.sleep(0.15)
+        rows = [json.loads(ln) for ln in submitted_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(rows) == 1 and msg["id"] in rows[0]["submitted"]
+
+        # Restore pops Claude's native stash (both lines back, draft-recovery retired).
+        for _ in range(5):
+            waiting = draftdelivery.awaiting_automatic_restore(tmp_path)
+            if not waiting:
+                break
+            if msgdeliver.restore_draft(tmp_path, sid, automatic=waiting[0][1]):
+                break
+            time.sleep(0.1)
+        assert draftdelivery.saved(tmp_path, sid) is None
+        final_screen = termlib.tmux_read(tmp_path, "capture-pane", "-p", "-t", pane_id).stdout or ""
+        assert "первая строка черновика" in final_screen and "вторая строка черновика" in final_screen
+    finally:
+        cleanup()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no tmux on Windows")
+@pytest.mark.parametrize("tool,agent,sid", [
+    ("codex", "codex-66cc77dd", "t66cc77dd"),
+    ("opencode", "oc-77dd88ee", "t77dd88ee"),
+    ("antigravity", "ag-88ee99ff", "t88ee99ff"),
+])
+def test_real_tmux_draft_stuck_and_two_consecutive_force_deliveries(tmp_path, monkeypatch, caplog, tool, agent, sid):
+    """Multi-line draft with NO SP_DRAFT_EDITOR:
+    1. After draft_idle_seconds (< draft_force_minutes): emits stall draft_stuck + warning log
+       (ZERO draft text in log/stall/checkup!) and immediate stall_draft_stuck in waiting_messages.
+    2. After draft_force_minutes: force-delivers cleanly (without killing agy via Ctrl+C!),
+       pastes best-effort copy back, archives lossy copy without blocking next move, and arms
+       the one-time force_delivery_notice once.
+    3. A SECOND force-delivery WITHOUT dismissing the first succeeds too and keeps BOTH lossy copies.
+    4. Dismissing the notice (or changing settings) retires force_delivery_notice permanently."""
+    import json
+    import logging
+    import time
+
+    from backend import app_settings, checkup, codexdelivery, stall
+    from backend.db import ViewStore
+
+    if termlib.tmux_path() is None:
+        pytest.skip("tmux is not installed")
+    if tool == "codex":
+        monkeypatch.setattr(codexdelivery, "try_delivery", lambda *_a, **_k: (_ for _ in ()).throw(codexdelivery.SocketUnavailable()))
+
+    app_settings.save(tmp_path, {"agent.draft_idle_seconds": 1})
+    pane_id, submitted_log, cleanup = _setup_real_tmux_tui(tmp_path, sid=sid, agent=agent, tool=tool)
+    try:
+        clock = [1000.0]
+        monkeypatch.setattr(draftdelivery.time, "monotonic", lambda: clock[0])
+
+        multi1 = "секретный черновик строка 1\nсекретный черновик строка 2"
+        assert termlib.tmux(tmp_path, "load-buffer", "-b", "ext", "-", input=multi1).returncode == 0
+        assert termlib.tmux(tmp_path, "paste-buffer", "-p", "-d", "-b", "ext", "-t", pane_id).returncode == 0
+        time.sleep(0.15)
+
+        msg1 = msgledger.add(tmp_path, project="alpha", from_agent="cc-00001111", to_agent=agent, text="first force")
+        # t = 1000: starts idle observation -> normal draft wait, NOT stuck yet.
+        assert msgdeliver.try_delivery(tmp_path, msg1["id"]) == (False, msgdeliver.WHY_INPUT)
+        assert stall.draft_stuck_for(tmp_path, sid) is None
+
+        # t = 1005: past draft_idle_seconds (1s), before draft_force_minutes (60s) -> draft_stuck!
+        clock[0] = 1005.0
+        with caplog.at_level(logging.WARNING, logger="sp.messages"):
+            assert msgdeliver.try_delivery(tmp_path, msg1["id"]) == (False, msgdeliver.WHY_INPUT)
+
+        stuck = stall.draft_stuck_for(tmp_path, sid)
+        assert stuck is not None and stuck["agent_id"] == agent and stuck["cause"] == "no_editor_connection"
+        assert msgdeliver.delivery_wait_reason(tmp_path, agent, msgdeliver.WHY_INPUT) == "stall_draft_stuck"
+        msgdeliver.track_waiting(tmp_path, {msg1["id"]: "stall_draft_stuck"})
+        waiting = msgledger.waiting_messages(tmp_path)
+        assert any(w["id"] == msg1["id"] and w["reason"] == "stall_draft_stuck" for w in waiting)
+
+        # Checkup reports tabs.stall_draft_stuck and NEVER leaks draft text!
+        findings = checkup.stalls(ViewStore(tmp_path), time.time())
+        assert isinstance(findings, list) and any(f["reason"] == "tabs.stall_draft_stuck" for f in findings)
+        log_blob = "\n".join(rec.getMessage() for rec in caplog.records)
+        assert "draft blocks delivery" in log_blob
+        assert "секретный черновик" not in log_blob
+        assert "секретный черновик" not in json.dumps(stuck, ensure_ascii=False)
+        assert "секретный черновик" not in json.dumps(findings, ensure_ascii=False)
+
+        # t = 3705: past default draft_force_minutes (45 min = 2700s) -> force delivery runs!
+        clock[0] = 1000.0 + 45 * 60 + 5
+        ok1, why1 = msgdeliver.try_delivery(tmp_path, msg1["id"])
+        assert ok1 and why1 == "", f"first force delivery failed on {tool}: {why1}"
+        assert stall.draft_stuck_for(tmp_path, sid) is None
+        notice = draftdelivery.force_delivery_notice(tmp_path)
+        assert notice == {"agent_id": agent, "minutes": 45}
+
+        # Automatic restore pastes best-effort copy and archives lossy copy so t*.json is cleared!
+        [(w_sid, auto)] = draftdelivery.awaiting_automatic_restore(tmp_path)
+        assert w_sid == sid
+        assert msgdeliver.restore_draft(tmp_path, sid, automatic=auto) is True
+        assert draftdelivery.saved(tmp_path, sid) is None
+        recs1 = draftdelivery.recoveries(tmp_path)
+        assert len(recs1) == 1 and recs1[0]["lossy"] is True and recs1[0]["restored"] is True
+        assert recs1[0]["terminal_id"] == sid
+
+        # Confirm agy (and all tools) is still alive with the pasted draft back in the composer!
+        pane_after = msgdeliver._pane(tmp_path, sid)
+        assert pane_after is not None and pane_after["dead"] == "0"
+
+        # Dismiss the one-time notice permanently.
+        draftdelivery.dismiss_force_notice(tmp_path)
+        assert draftdelivery.force_delivery_notice(tmp_path) is None
+
+        # SECOND consecutive force delivery WITHOUT dismissing the first lossy copy!
+        # Since operator_revision and the restored draft frame stayed unchanged past the 45-min threshold,
+        # the second message force-delivers without waiting another 45 minutes and without blocking on copy #1.
+        msg2 = msgledger.add(tmp_path, project="alpha", from_agent="cc-00001111", to_agent=agent, text="second force")
+        clock[0] = 5000.0
+        ok2, why2 = msgdeliver.try_delivery(tmp_path, msg2["id"])
+        assert ok2 and why2 == "", f"second force delivery failed on {tool}: {why2}"
+        [(w_sid2, auto2)] = draftdelivery.awaiting_automatic_restore(tmp_path)
+        assert msgdeliver.restore_draft(tmp_path, sid, automatic=auto2) is True
+
+        # Both unseen lossy copies survive side by side, and the one-time notice stays dismissed!
+        recs2 = draftdelivery.recoveries(tmp_path)
+        assert len(recs2) == 2 and all(r["lossy"] is True for r in recs2)
+        assert draftdelivery.force_delivery_notice(tmp_path) is None
+        # Dismissing one removes only that copy.
+        assert draftdelivery.dismiss_recovery(tmp_path, recs2[0]["id"]) is True
+        assert len(draftdelivery.recoveries(tmp_path)) == 1
+
+        rows = [json.loads(ln) for ln in submitted_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(rows) == 2 and msg1["id"] in rows[0]["submitted"] and msg2["id"] in rows[1]["submitted"]
+    finally:
+        cleanup()
+
+
+def test_screen_draft_rejects_dim_placeholders_markers_trailing_spaces_and_near_edge():
+    """Tool suggestions (dim), markers ([Image]/[Pasted]), trailing invisible spaces,
+    and right-edge lines are never treated as 100% lossless screen drafts."""
+    rule = "─" * 40
+    # 1. Dim suggestion in Claude/Antigravity -> NOT a draft (None).
+    dim_screen = f"{rule}\n> \x1b[2mTry asking something\x1b[0m\n{rule}\n? for shortcuts"
+    assert msgdeliver._screen_draft(dim_screen, "antigravity", 1, 2, 40) is None
+    # 2. Normal Cyrillic single-line draft with cursor at exact end -> (text, True).
+    ok_screen = f"{rule}\n> abвг\n{rule}\n? for shortcuts"
+    assert msgdeliver._screen_draft(ok_screen, "antigravity", 1, 6, 40) == ("abвг", True)
+    # 3. Cursor beyond visible text (trailing space) -> complete=False.
+    assert msgdeliver._screen_draft(ok_screen, "antigravity", 1, 7, 40) == ("abвг", False)
+    # 3b. Cursor inside line (cannot rule out trailing spaces) -> complete=False on all tools.
+    spaced_agy = f"{rule}\n> abвг  \n{rule}\n? for shortcuts"
+    assert msgdeliver._screen_draft(spaced_agy, "antigravity", 1, 4, 40) == ("abвг", False)
+    spaced_cx = f"\x1b[2m{rule}\x1b[0m\n› abвг  \n\x1b[2m{rule}\x1b[0m\n  stub-model · /demo\n  \x1b[1m?\x1b[0m for shortcuts"
+    assert msgdeliver._screen_draft(spaced_cx, "codex", 1, 4, 40) == ("abвг", False)
+    assert msgdeliver._screen_draft(spaced_cx, "codex", 1, 6, 40) == ("abвг", True)
+    spaced_oc = (
+        "\x1b[38;5;33m┃\x1b[0m  abвг  \n"
+        "\x1b[38;5;33m┃\x1b[0m  \n"
+        "\x1b[38;5;33m╹\x1b[0m" + "▀" * 38
+    )
+    assert msgdeliver._screen_draft(spaced_oc, "opencode", 0, 5, 40) == ("abвг", False)
+    assert msgdeliver._screen_draft(spaced_oc, "opencode", 0, 7, 40) == ("abвг", True)
+    # 4. Attachment marker -> complete=False.
+    marker_screen = f"{rule}\n> look [Image #1]\n{rule}\n? for shortcuts"
+    assert msgdeliver._screen_draft(marker_screen, "antigravity", 1, 17, 40) == ("look [Image #1]", False)
+    # 5. Reaches right margin (end_col >= width - 1) -> complete=False.
+    near_edge = "a" * 37
+    edge_screen = f"{rule}\n> {near_edge}\n{rule}\n? for shortcuts"
+    assert msgdeliver._screen_draft(edge_screen, "antigravity", 1, 39, 40) == (near_edge, False)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no tmux on Windows")
+@pytest.mark.parametrize("tool,agent,sid", [
+    ("codex", "codex-66cc77dd", "t66cc77dd"),
+    ("opencode", "oc-77dd88ee", "t77dd88ee"),
+    ("antigravity", "ag-88ee99ff", "t88ee99ff"),
+])
+def test_real_tmux_trailing_spaces_not_truncated_when_cursor_inside_or_before_spaces(tmp_path, monkeypatch, tool, agent, sid):
+    """Regression: trailing spaces after 'abвг  ' must NEVER be silently stripped on the
+    lossless screen path — neither when the cursor is inside the word (column < end_col)
+    nor when the cursor sits right after 'с' (column == end_col, before the 2 spaces)."""
+    import time
+
+    from backend import app_settings, codexdelivery, stall
+
+    if termlib.tmux_path() is None:
+        pytest.skip("tmux is not installed")
+    if tool == "codex":
+        monkeypatch.setattr(codexdelivery, "try_delivery", lambda *_a, **_k: (_ for _ in ()).throw(codexdelivery.SocketUnavailable()))
+
+    app_settings.save(tmp_path, {"agent.draft_idle_seconds": 1, "agent.draft_force_delivery": False})
+    pane_id, _submitted_log, cleanup = _setup_real_tmux_tui(tmp_path, sid=sid, agent=agent, tool=tool)
+    try:
+        clock = [2000.0]
+        monkeypatch.setattr(draftdelivery.time, "monotonic", lambda: clock[0])
+
+        # Paste "abвг  " (4 visible chars + 2 trailing spaces).
+        assert termlib.tmux(tmp_path, "load-buffer", "-b", "sp", "-", input="abвг  ").returncode == 0
+        assert termlib.tmux(tmp_path, "paste-buffer", "-p", "-d", "-b", "sp", "-t", pane_id).returncode == 0
+        time.sleep(0.15)
+        full_pane = msgdeliver._pane(tmp_path, sid)
+        assert full_pane is not None
+        full_end_x = int(full_pane["cursor_x"])
+
+        msg = msgledger.add(tmp_path, project="alpha", from_agent="cc-00001111", to_agent=agent, text="must not strip spaces")
+
+        # Subcase A: move cursor INSIDE "abвг" (3x Left -> column < end_col).
+        for _ in range(3):
+            assert termlib.tmux(tmp_path, "send-keys", "-t", pane_id, "Left").returncode == 0
+        time.sleep(0.15)
+        assert msgdeliver.try_delivery(tmp_path, msg["id"]) == (False, msgdeliver.WHY_INPUT)
+        clock[0] = 2005.0
+        assert msgdeliver.try_delivery(tmp_path, msg["id"]) == (False, msgdeliver.WHY_INPUT)
+        assert draftdelivery.saved(tmp_path, sid) is None
+        assert stall.draft_stuck_for(tmp_path, sid) is not None
+
+        # Subcase B: move cursor right to end of visible "abвг" (C-e then 2x Left -> column == end_col,
+        # with 2 invisible trailing spaces STILL after the cursor!).
+        assert termlib.tmux(tmp_path, "send-keys", "-t", pane_id, "C-e").returncode == 0
+        time.sleep(0.1)
+        for _ in range(2):
+            assert termlib.tmux(tmp_path, "send-keys", "-t", pane_id, "Left").returncode == 0
+        time.sleep(0.15)
+        stall.clear_draft_stuck(tmp_path, sid)
+        clock[0] = 2010.0
+        assert msgdeliver.try_delivery(tmp_path, msg["id"]) == (False, msgdeliver.WHY_INPUT)
+        clock[0] = 2015.0
+        assert msgdeliver.try_delivery(tmp_path, msg["id"]) == (False, msgdeliver.WHY_INPUT)
+        # Must NOT have cleared or saved a truncated copy; C-a -> C-e revealed trailing spaces!
+        assert draftdelivery.saved(tmp_path, sid) is None
+        stuck = stall.draft_stuck_for(tmp_path, sid)
+        assert stuck is not None and stuck["cause"] == "trailing_whitespace"
+        # Prove both trailing spaces are still intact on the line.
+        assert termlib.tmux(tmp_path, "send-keys", "-t", pane_id, "C-e").returncode == 0
+        time.sleep(0.1)
+        after = msgdeliver._pane(tmp_path, sid)
+        assert after is not None and int(after["cursor_x"]) == full_end_x
+    finally:
+        cleanup()
+
+
+def test_saved_draft_pending_emits_draft_stuck_not_silence(tmp_path, monkeypatch):
+    """When draft-recovery/<sid>.json holds an unrecovered exact copy, _move_draft
+    surfaces stall draft_stuck (saved_draft_pending) instead of returning silently."""
+    from backend import stall
+
+    stall.forget()
+    pane = {"id": "%1", "session": "$1", "pid": "100", "fg": "agy", "clients": ""}
+    cand = draftdelivery.Candidate("ag-11223344", "antigravity", draftdelivery.pane_identity(pane), 0, "old draft", 0)
+    draftdelivery.save(tmp_path, SID, cand, pane)
+    assert msgdeliver._move_draft(tmp_path, SID, "ag-11223344") == (None, None)
+    stuck = stall.draft_stuck_for(tmp_path, SID)
+    assert stuck is not None and stuck["cause"] == "saved_draft_pending"
+    assert "old draft" not in str(stuck)
+
+
+def test_ordinary_editor_uses_delegate_or_falls_back_to_system_editor(tmp_path, monkeypatch):
+    """When the operator opens Ctrl+G manually (no SP request.json):
+    - with SP_DRAFT_EDITOR_DELEGATE set, execs the delegate;
+    - without a delegate (neither VISUAL nor EDITOR configured), falls back to an available
+      system editor instead of failing with 'Neither VISUAL nor EDITOR was configured'."""
+    target = tmp_path / "note.md"
+    target.write_text("hi", encoding="utf-8")
+    calls: list[tuple[str, list[str]]] = []
+    monkeypatch.setattr(drafteditor.os, "execvp", lambda prog, argv: calls.append((prog, list(argv))))
+
+    # Case 1: delegate configured -> uses delegate.
+    monkeypatch.setenv(drafteditor._DELEGATE, "code --wait")
+    drafteditor._ordinary_editor(target)
+    assert calls == [("code", ["code", "--wait", str(target)])]
+
+    # Case 2: delegate empty -> falls back to first available system editor.
+    calls.clear()
+    monkeypatch.delenv(drafteditor._DELEGATE, raising=False)
+    fallback_name = "notepad" if os.name == "nt" else "nano"
+    fallback_path = str(tmp_path / fallback_name)
+    monkeypatch.setattr(drafteditor.shutil, "which", lambda name: fallback_path if name == fallback_name else None)
+    drafteditor._ordinary_editor(target)
+    assert calls == [(fallback_path, [fallback_path, str(target)])]
+
+    # Case 3: connection() refuses when an SP-launched tab (with SP_DRAFT_EDITOR_DELEGATE)
+    # has VISUAL/EDITOR overridden away from the SP launcher.
+    class FakeProc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def environ(self):
+            return {drafteditor.ENV_KEY: "a" * 32, drafteditor._DELEGATE: "", "EDITOR": "/usr/bin/vim"}
+
+    monkeypatch.setattr(drafteditor.psutil, "Process", FakeProc)
+    assert drafteditor.connection(tmp_path, SID, 1234) is None
+
+    # Case 4: synthetic process carrying only SP_DRAFT_EDITOR (no delegate) still resolves
+    # even when the host environment sets EDITOR.
+    class SyntheticProc:
+        def __init__(self, pid):
+            self.pid = pid
+
+        def environ(self):
+            return {drafteditor.ENV_KEY: "a" * 32, "EDITOR": "/usr/bin/vim"}
+
+    monkeypatch.setattr(drafteditor.psutil, "Process", SyntheticProc)
+    assert drafteditor.connection(tmp_path, SID, 1234) == (drafteditor.folder_for(tmp_path, SID, "a" * 32), "a" * 32)
+
+
+def test_draft_settings_defaults_and_force_notice_cleared_on_setting_save(tmp_path):
+    """Default draft idle time is 60s, force delivery is on at 45 min, explicit saved values stay,
+    and saving either force-delivery setting permanently dismisses the one-time notice."""
+    from backend import app_settings
+
+    defaults = app_settings.load(tmp_path)
+    assert defaults["agent.draft_idle_seconds"] == 60
+    assert defaults["agent.draft_force_delivery"] is True
+    assert defaults["agent.draft_force_minutes"] == 45
+
+    # Explicit value preserved across load.
+    app_settings.save(tmp_path, {"agent.draft_idle_seconds": 30})
+    assert app_settings.load(tmp_path)["agent.draft_idle_seconds"] == 30
+
+    # Arm one-time notice, then change force setting -> permanently dismissed.
+    assert draftdelivery.note_force_delivery(tmp_path, "ag-11223344", 45) is True
+    assert draftdelivery.force_delivery_notice(tmp_path) == {"agent_id": "ag-11223344", "minutes": 45}
+    app_settings.save(tmp_path, {"agent.draft_force_minutes": 30})
+    assert draftdelivery.force_delivery_notice(tmp_path) is None
+    assert draftdelivery.note_force_delivery(tmp_path, "ag-11223344", 30) is False
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no tmux on Windows")
+def test_ping_due_moves_idle_draft_and_restores_it(tmp_path):
+    """Keep-alive ping_due uses the same _move_draft + keep_for_automatic_restore path
+    so an idle draft does not block keep-alive pings either."""
+    import json
+    import time
+    from datetime import datetime, timedelta
+
+    from backend import app_settings, pingstate
+
+    if termlib.tmux_path() is None:
+        pytest.skip("tmux is not installed")
+    sid, agent = "t99aa00bb", "ag-99aa00bb"
+    app_settings.save(tmp_path, {"agent.draft_idle_seconds": 1, "ping.interval_minutes": 5, "ping.quiet_hours": ""})
+    pane_id, submitted_log, cleanup = _setup_real_tmux_tui(tmp_path, sid=sid, agent=agent, tool="antigravity")
+    try:
+        pingstate.enroll(tmp_path, agent, enabled=True)
+        assert termlib.tmux(tmp_path, "load-buffer", "-b", "ext", "-", input="abвг").returncode == 0
+        assert termlib.tmux(tmp_path, "paste-buffer", "-p", "-d", "-b", "ext", "-t", pane_id).returncode == 0
+        end = time.monotonic() + 5.0
+        while time.monotonic() < end:
+            if msgdeliver._check(tmp_path, agent, idle_only=True)[2] == msgdeliver.WHY_INPUT:
+                break
+            time.sleep(0.05)
+
+        future = datetime.now() + timedelta(minutes=10)
+        assert msgdeliver.ping_due(tmp_path, now=future) == 0
+        time.sleep(1.15)
+        assert msgdeliver.ping_due(tmp_path, now=future + timedelta(seconds=2)) == 1
+
+        rows = []
+        end = time.monotonic() + 5.0
+        while time.monotonic() < end:
+            if submitted_log.is_file():
+                rows = [json.loads(ln) for ln in submitted_log.read_text(encoding="utf-8").splitlines() if ln.strip()]
+                if rows:
+                    break
+            time.sleep(0.05)
+        assert len(rows) == 1 and "SP" in rows[0]["submitted"]
+
+        [(w_sid, auto)] = draftdelivery.awaiting_automatic_restore(tmp_path)
+        assert w_sid == sid and msgdeliver.restore_draft(tmp_path, sid, automatic=auto) is True
+        assert draftdelivery.saved(tmp_path, sid) is None
+    finally:
+        cleanup()
+
+
+def test_retry_waiting_clears_stale_draft_stuck_unless_ping_still_waits(tmp_path):
+    """When a message is delivered another way (Stop hook / inbox), the next retry_waiting
+    round clears draft_stuck so the amber word does not stick forever — while preserving
+    draft_stuck for an agent whose keep-alive ping still has draft_wait active."""
+    from backend import pingstate, stall
+
+    stall.forget()
+    sid_msg, agent_msg = "t11aa22bb", "ag-11aa22bb"
+    sid_ping, agent_ping = "t22bb33cc", "ag-22bb33cc"
+
+    # Message agent: stuck on draft, then message is claimed by a hook.
+    msg = msgledger.add(tmp_path, project="alpha", from_agent="cc-00001111", to_agent=agent_msg, text="via hook")
+    stall.note_draft_stuck(tmp_path, sid_msg, agent_msg, "no_editor_connection")
+    claimed = msgledger.claim_for_hook(tmp_path, agent_msg)
+    assert [r["id"] for r in claimed] == [msg["id"]]
+
+    # Ping agent: stuck on draft with active ping draft_wait.
+    pingstate.enroll(tmp_path, agent_ping, enabled=True)
+    ping_path = tmp_path / pingstate.DIRECTORY / f"{agent_ping}.json"
+    pingstate.record_draft_wait(ping_path, sid_ping, 100.0, 200.0, 300)
+    stall.note_draft_stuck(tmp_path, sid_ping, agent_ping, "no_editor_connection")
+
+    msgdeliver.retry_waiting(tmp_path)
+
+    assert stall.draft_stuck_for(tmp_path, sid_msg) is None
+    assert stall.draft_stuck_for(tmp_path, sid_ping) is not None
+    stall.forget()
+
+
+def test_claude_partial_stash_backup_marked_lossy_and_archived_if_native_restore_fails(tmp_path, monkeypatch):
+    """When Claude C-s stashes a draft without an exact SP_DRAFT_EDITOR export — whether
+    multi-line OR single-line with unproved end-of-line (e.g. cursor before trailing spaces) —
+    the disk backup is marked lossy=True so if native C-s restore later fails, recovery
+    archives it as incomplete rather than pasting an unproved copy as exact."""
+    agent = "cc-11aa22bb"
+    rule = "─" * 40
+    spaced_screen = f"{rule}\n❯ abвг  \n{rule}\n? for shortcuts"
+    extracted_spaced = msgdeliver._screen_draft(spaced_screen, "claude-code", 1, 6, 40)
+    assert extracted_spaced == ("abвг", True)
+
+    for idx, (draft_row, extracted) in enumerate((
+        ("1:8\nline one\nline two", ("line one\nline two", False)),
+        ("0:6\nabвг", extracted_spaced),
+    )):
+        case_root = tmp_path / f"case_{idx}"
+        case_root.mkdir()
+        pane = {
+            "id": "%1", "session": "$1", "pid": "200", "fg": "claude", "dead": "0",
+            "cursor_x": "6", "cursor_y": "1", "width": "40", "attached": "0", "clients": "",
+            "draft_row": draft_row,
+        }
+        identity = draftdelivery.pane_identity(pane)
+        empty_pane = {**pane, "cursor_x": "2", "cursor_y": "1", "draft_row": ""}
+        stashed = {"done": False}
+
+        def fake_draft_check(_root, _sid, _ag, _p=pane, _e=empty_pane, _st=stashed, **kwargs):
+            if kwargs.get("draft_probe"):
+                return None if _st["done"] else _p
+            return _e if _st["done"] else None
+
+        monkeypatch.setattr(msgdeliver, "_draft_check", fake_draft_check)
+        monkeypatch.setattr(msgdeliver, "_claude_stash_present", lambda _r, _p, _st=stashed: _st["done"])
+        monkeypatch.setattr(msgdeliver, "_guarded_pane_action", lambda *_a, _st=stashed, **_k: (_st.__setitem__("done", True) or True))
+        monkeypatch.setattr(msgdeliver, "_DRAFT_REDRAW_WAIT_S", 0.001)
+
+        moved = msgdeliver._move_claude_native_stash(
+            case_root, SID, agent, pane, identity, 0, extracted, None,
+        )
+        assert moved is not None
+        saved = draftdelivery.saved(case_root, SID)
+        assert saved is not None and saved["method"] == "claude_stash" and saved["lossy"] is True
+
+        # Simulate Claude restarting (stash gone): restore must NOT paste unproved text as exact;
+        # instead it archives as a lossy copy and clears draft-recovery/<sid>.json.
+        stashed["done"] = False
+        monkeypatch.setattr(msgdeliver, "_check", lambda *_a, _e=empty_pane, **_k: (SID, _e, ""))
+        assert msgdeliver.restore_draft(case_root, SID) is False
+        assert draftdelivery.saved(case_root, SID) is None
+        recs = draftdelivery.recoveries(case_root)
+        assert len(recs) == 1 and recs[0]["lossy"] is True and recs[0]["restored"] is False

@@ -26,10 +26,14 @@ export const PAGE_DELAY = 250
  * arrives after PAGE_DELAY); `through` loads at once up to a note, for a
  * click in the list or on a tile. A new order starts again at one page.
  */
-export function useFeedPages(ids: string[], size = PAGE) {
+export function useFeedPages(ids: string[], size = PAGE, ensureId?: string) {
   const key = ids.join()
-  const [state, setState] = useState({ key, count: size, loading: false })
-  const cur = state.key === key ? state : { key, count: size, loading: false }
+  const needed = (list: string[]) => {
+    const at = ensureId ? list.indexOf(ensureId) : -1
+    return at >= 0 ? Math.max(size, at + 1) : size
+  }
+  const [state, setState] = useState(() => ({ key, count: needed(ids), loading: false }))
+  const cur = state.key === key ? state : { key, count: needed(ids), loading: false }
   if (cur !== state) setState(cur)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   useEffect(() => () => { if (timer.current) clearTimeout(timer.current); timer.current = null }, [key])

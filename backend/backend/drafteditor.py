@@ -8,6 +8,7 @@ import os
 import re
 import secrets
 import shlex
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -46,11 +47,20 @@ def _paths(folder: Path) -> tuple[Path, Path, Path]:
     return folder / "request.json", folder / "prepared.json", folder / "grant.json"
 
 
+_FALLBACK_EDITORS = ("notepad",) if os.name == "nt" else ("sensible-editor", "nano", "vim", "vi")
+
+
 def _ordinary_editor(path: Path) -> int:
     raw = os.environ.get(_DELEGATE, "")
     argv = shlex.split(raw)
     if argv:
         os.execvp(argv[0], [*argv, str(path)])
+        return 0
+    for candidate in _FALLBACK_EDITORS:
+        found = shutil.which(candidate)
+        if found:
+            os.execvp(found, [found, str(path)])
+            return 0
     print("Neither VISUAL nor EDITOR was configured.", file=sys.stderr)
     return 1
 
@@ -168,6 +178,7 @@ def for_restore(root: Path, sid: str, executable: str) -> list[str]:
         if value:
             env[_DELEGATE] = value
             break
+    env.setdefault(_DELEGATE, "")
     return [arg for key, value in env.items() for arg in ("-e", f"{key}={value}")]
 
 
@@ -179,8 +190,15 @@ def close(root: Path, sid: str) -> None:
 
 def connection(root: Path, sid: str, pid: int) -> tuple[Path, str] | None:
     try:
-        token = psutil.Process(pid).environ().get(ENV_KEY, "")
-        return folder_for(root, sid, token), token
+        env = psutil.Process(pid).environ()
+        token = env.get(ENV_KEY, "")
+        folder = folder_for(root, sid, token)
+        if _DELEGATE in env:
+            active = env.get("VISUAL") or env.get("EDITOR")
+            expected_suffix = f"-draft-{sid}"
+            if not active or not active.endswith(expected_suffix) or not Path(active).is_file():
+                return None
+        return folder, token
     except (psutil.Error, OSError, ValueError):
         return None
 

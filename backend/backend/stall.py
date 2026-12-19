@@ -44,7 +44,7 @@ import time
 from datetime import datetime
 from typing import Any, Callable
 
-REASONS = ("not_running", "signin", "question", "offline", "asleep")
+REASONS = ("not_running", "signin", "question", "offline", "draft_stuck", "asleep")
 #: A message waiting this long for an agent whose turn is over, with no
 #: movement in its tab: the operator's rule in the task.
 QUIET_S = 30 * 60
@@ -55,6 +55,10 @@ WOKE_S = 10 * 60
 #: process created inside [turn_start, stop] to that Stop even when no
 #: inspection occurred during the turn itself.
 STOP_OBSERVE_WINDOW_S = 60.0
+#: Quiet duration (from both turn start and last terminal output) before an
+#: open turn whose live prompt is idle with zero live child processes counts
+#: as a missed Stop hook.
+STOP_MISSED_QUIET_S = 60.0
 
 _QUESTIONS = ("update", "trust", "survey")
 
@@ -80,6 +84,43 @@ _TURN_SEEN: dict[tuple[str, str], tuple[str, dict[int, float]]] = {}
 # second kind of «asleep» is not told until the agent's next Stop.
 _LEFT: dict[tuple[str, str], tuple[str, dict[int, float], float | None]] = {}
 _LEFT_LOCK = threading.Lock()
+# Tabs whose draft blocked delivery and could not be moved losslessly:
+# (str(data_root), sid) -> {"agent_id", "since", "cause"}. Never stores draft text.
+_DRAFT_STUCK: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def note_draft_stuck(data_root: Any, sid: str, agent_id: str, cause: str, *, since: float | None = None) -> dict[str, Any]:
+    """Record that a draft in ``sid`` blocks delivery for ``agent_id`` (never stores draft text)."""
+    key = (str(data_root), str(sid))
+    at = time.time() if since is None else float(since)
+    with _LEFT_LOCK:
+        prev = _DRAFT_STUCK.get(key)
+        started = prev["since"] if (prev is not None and prev.get("agent_id") == agent_id) else at
+        entry = {"agent_id": str(agent_id), "since": started, "cause": str(cause or "draft_stuck")}
+        _DRAFT_STUCK[key] = entry
+        return dict(entry)
+
+
+def clear_draft_stuck(data_root: Any, sid: str) -> None:
+    with _LEFT_LOCK:
+        _DRAFT_STUCK.pop((str(data_root), str(sid)), None)
+
+
+def draft_stuck_for(data_root: Any, sid: str) -> dict[str, Any] | None:
+    with _LEFT_LOCK:
+        entry = _DRAFT_STUCK.get((str(data_root), str(sid)))
+        return dict(entry) if entry is not None else None
+
+
+def draft_stuck_entries(data_root: Any) -> list[tuple[str, str]]:
+    """Return ``(sid, agent_id)`` pairs currently marked ``draft_stuck`` for ``data_root``."""
+    prefix = str(data_root)
+    with _LEFT_LOCK:
+        return [
+            (sid, str(entry.get("agent_id") or ""))
+            for (root_key, sid), entry in _DRAFT_STUCK.items()
+            if root_key == prefix
+        ]
 
 
 def turn_processes(
@@ -149,10 +190,78 @@ def _probe_processes(
     return processes(since)
 
 
+def _has_pending_spool(data_root: Any, link: dict[str, Any] | None) -> bool | None:
+    """True when undrained capture spool files exist, False when absent or
+    empty, and None when the spool cannot be checked (fail closed)."""
+    if not data_root or not link:
+        return None
+    project = str(link.get("project") or "")
+    agent = str(link.get("agent_id") or "")
+    if not project or not agent:
+        return None
+    from pathlib import Path
+    from . import chatstore, hookshared
+    try:
+        folder = chatstore.folder(Path(data_root), project, agent)
+    except ValueError:
+        return None
+    return hookshared.has_pending_spool(folder)
+
+
+def stop_missed(
+    item: dict[str, Any],
+    *,
+    link: dict[str, Any] | None,
+    now: float,
+    processes: Callable[..., dict[int, float] | None] | None = None,
+    has_pending_spool: bool | None = False,
+) -> dict[str, Any] | None:
+    """Positive proof that an agent's open turn missed its Stop hook.
+
+    Every «unknown» fails closed (returns None): unreadable process table,
+    missing screen probe (Windows plain terminals), active busy/modal/question
+    screen, helper chats, pending or unreadable capture spool, recent output,
+    or any live child process started since the turn began.
+    """
+    agent = str(item.get("agent_id") or item.get("remembered_agent") or "")
+    state = str(item.get("state") or "")
+    if not agent or state != "waiting" or not link or link.get("helper") or has_pending_spool is not False:
+        return None
+    pending_turn = link.get("pending_turn")
+    if pending_turn is None:
+        return None
+    if item.get("startup_question") or item.get("agent_permission") or item.get("agent_error"):
+        return None
+    if item.get("prompt_idle") is not True:
+        return None
+    started_raw = str(link.get("pending_started") or "")
+    began = _epoch(started_raw or str(link.get("last_active") or ""))
+    stopped = _epoch(str(link.get("last_stop") or ""))
+    if began is None or (stopped is not None and stopped >= began):
+        return None
+    moved = float(item.get("last_output") or 0) or None
+    if moved is None or now - began < STOP_MISSED_QUIET_S or now - moved < STOP_MISSED_QUIET_S:
+        return None
+    raw_live = _probe_processes(processes, began, None)
+    if raw_live is None:
+        return None
+    turn_live = {pid: ct for pid, ct in raw_live.items() if began - 1 <= ct <= now + 1}
+    if turn_live:
+        return None
+    return {
+        "agent_id": agent,
+        "project": str(link.get("project") or item.get("project") or ""),
+        "turn": int(pending_turn),
+        "started": started_raw,
+        "since": _iso(max(began, moved)),
+        "sid": str(item.get("id") or ""),
+    }
+
+
 def reason(item: dict[str, Any], *, link: dict[str, Any] | None, now: float,
            offline_since: float | None, waiting_since: float | None,
            processes: Callable[..., dict[int, float] | None] | None = None,
-           root: str = "") -> dict[str, Any] | None:
+           root: str = "", has_pending_spool: bool | None = False) -> dict[str, Any] | None:
     """The reason the agent's tab ``item`` (a row of termlib.listing) stands
     still, or None. ``link``: the chat's link (last_active, last_stop);
     ``waiting_since``: when the oldest message waiting for the agent was
@@ -199,10 +308,19 @@ def reason(item: dict[str, Any], *, link: dict[str, Any] | None, now: float,
     if offline_since is not None:
         return {"code": "offline", "since": _iso(offline_since), "screen": str((item.get("agent_error") or {}).get("text") or ""),
                 "agent_id": agent}
+    stuck = draft_stuck_for(root, str(item.get("id") or "")) if root else None
+    if stuck is not None and stuck.get("agent_id") == agent:
+        return {"code": "draft_stuck", "since": _iso(stuck.get("since")), "screen": "",
+                "agent_id": agent, "why": str(stuck.get("cause") or "draft_stuck")}
     if state != "waiting" or not link:
         return None
     if began is None or stopped is None or stopped < began:
-        return None  # the turn is not over
+        if stop_missed(item, link=link, now=now, processes=processes, has_pending_spool=has_pending_spool) is None:
+            return None  # the turn is not over (or cannot be proved finished)
+        if waiting_since is not None and now - waiting_since >= QUIET_S and (moved is None or now - moved >= QUIET_S):
+            return {"code": "asleep", "since": _iso(max(waiting_since, moved or 0)), "screen": "", "agent_id": agent,
+                    "why": "message_waits"}
+        return None
     # Positive proof rule: if we cannot read live processes, we do not know
     # whether work of the turn is still running -> never say «asleep».
     raw_live = _probe_processes(processes, began, stopped)
@@ -274,6 +392,7 @@ def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
     from . import netcheck
     offline = netcheck.down_since()
     waits: dict[str, float] | None = None
+    stuck_seen: dict[str, dict[str, Any]] = {}
     for item in items:
         if not (item.get("agent_id") or item.get("remembered_agent")):
             continue
@@ -282,13 +401,19 @@ def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
         sid = str(item.get("id") or "")
         agent = str(item.get("agent_id") or item.get("remembered_agent") or "")
         pid = pids.get(sid)
+        link = links.get(sid)
+        proc_fn = (lambda since, until=None, pid=pid: turn_processes(int(pid), since, until=until)) if pid else None
+        pending_spool = _has_pending_spool(data_root, link)
         got = reason(
-            item, link=links.get(sid), now=now_s, offline_since=offline, waiting_since=waits.get(agent),
-            processes=(lambda since, until=None, pid=pid: turn_processes(int(pid), since, until=until)) if pid else None,
+            item, link=link, now=now_s, offline_since=offline, waiting_since=waits.get(agent),
+            processes=proc_fn,
             root=str(data_root),
+            has_pending_spool=pending_spool,
         )
         if got:
             item["stall"] = got
+        if stuck := stop_missed(item, link=link, now=now_s, processes=proc_fn, has_pending_spool=pending_spool):
+            stuck_seen[agent] = stuck
     seen = {
         str(i.get("agent_id") or i.get("remembered_agent") or ""): i["stall"]
         for i in items
@@ -298,10 +423,13 @@ def annotate(data_root: Any, items: list[dict[str, Any]], links: dict[str, Any],
     # latest listing is removed immediately and never lingers for LAST_FRESH_S.
     with _LAST_LOCK:
         _LAST[str(data_root)] = (now_s, seen)
+        _STUCK[str(data_root)] = (now_s, stuck_seen)
 
 
 # The latest tab-list snapshot per data_root: (inspected_at, {agent: stall}).
 _LAST: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
+# The latest stuck open-turn snapshot per data_root: (inspected_at, {agent: stuck}).
+_STUCK: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
 _LAST_LOCK = threading.Lock()
 #: An answer older than this is not used without a fresh refresh.
 LAST_FRESH_S = 120.0
@@ -342,13 +470,25 @@ def for_agent(data_root: Any, agent: str) -> dict[str, Any] | None:
     return refresh(data_root).get(agent)
 
 
+def stuck_turn(data_root: Any, agent: str) -> dict[str, Any] | None:
+    """Fresh positive-proof answer for whether ``agent`` has a stuck open turn
+    whose Stop hook was missed. Runs through ``termlib.listing`` (single source)."""
+    from . import termlib
+    termlib.listing(data_root, fresh_links=True)
+    with _LAST_LOCK:
+        snap = _STUCK.get(str(data_root))
+    return dict(snap[1][agent]) if snap is not None and agent in snap[1] else None
+
+
 def forget() -> None:
     """Tests: what the Stops left running, and the last answers."""
     with _LEFT_LOCK:
         _TURN_SEEN.clear()
         _LEFT.clear()
+        _DRAFT_STUCK.clear()
     with _LAST_LOCK:
         _LAST.clear()
+        _STUCK.clear()
     _WAITING.clear()
 
 

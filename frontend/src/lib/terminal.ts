@@ -27,15 +27,15 @@ export type TermState = 'shell' | 'working' | 'waiting' | 'running' | 'ended' | 
 
 /** Why an agent's tab stands still (backend stall.py): the reason and since when. */
 export interface TermStall {
-  code: 'not_running' | 'signin' | 'question' | 'offline' | 'asleep'
+  code: 'not_running' | 'signin' | 'question' | 'offline' | 'draft_stuck' | 'asleep'
   since: string
   /** What its screen shows, when that is the evidence (a question's text, an error line). */
   screen: string
   agent_id: string
   /** Structured prompt kind for «question» (update, trust, survey, permission, action). */
   question?: string
-  /** «asleep»: a message waits for it, or the background work it waited for ended. */
-  why?: 'message_waits' | 'background_ended'
+  /** «asleep» / «draft_stuck»: structured sub-reason code (never raw draft text). */
+  why?: string
 }
 
 export interface TermSession {

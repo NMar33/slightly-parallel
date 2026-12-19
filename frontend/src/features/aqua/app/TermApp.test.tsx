@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { flushSync } from 'react-dom'
 import { MemoryRouter } from 'react-router-dom'
@@ -68,7 +68,8 @@ interface World {
   evidence?: { evidence: EvidenceItem[]; work: { commit_list: Array<{ sha: string; subject: string }>; files?: WorkFile[] } }
   pingStatuses?: Record<string, unknown>
   waitingMessages?: WaitingMessage[]
-  drafts?: Array<{ id: string; agent_id: string }>
+  drafts?: Array<{ id: string; agent_id: string; terminal_id?: string; lossy?: boolean; restored?: boolean }>
+  forceDeliveryNotice?: { agent_id: string; minutes: number }
 }
 let world: World
 const posts: Array<[string, unknown]> = []
@@ -153,7 +154,12 @@ beforeEach(() => {
     }
     if (path.startsWith('/api/tasks?project=')) return answer({ tasks: [{ id: 'tk_1', title: 'Fix the bill', status: 'todo' }, { id: 'tk_2', title: 'Old', status: 'done' }] })
     if (path === '/api/terminal/groups') return world.groups ? answer({ groups: world.groups }) : answer({ detail: 'Not Found' }, 404)
-    if (path === '/api/terminal/drafts') return answer({ drafts: world.drafts ?? [] })
+    if (path === '/api/terminal/drafts') {
+      return answer({
+        drafts: world.drafts ?? [],
+        ...(world.forceDeliveryNotice ? { force_delivery_notice: world.forceDeliveryNotice } : {}),
+      })
+    }
     if (path === '/api/terminal/restore') return world.restore ? answer(world.restore) : answer({ detail: 'Not Found' }, 404)
     if (path.startsWith('/api/pins') || path.startsWith('/api/carries') || path.startsWith('/api/forks')) return answer({ items: [] })
     if (path.startsWith('/api/sessions')) return answer({ sessions: [] })
@@ -251,6 +257,59 @@ describe('SP Aqua at /term', () => {
     expect(screen.getByText('The saved conversation is unavailable.', { selector: 'div[role="status"]' })).toBeVisible()
     expect(screen.getByRole('button', { name: 'Copy draft' })).toBeVisible()
     expect(screen.queryByTestId('screen')).toBeNull()
+  })
+
+  it('shows force-delivery notice even when the matching lossy draft tab is closed or asleep', async () => {
+    // Case 1: matching lossy copy belongs to a closed tab -> standalone notice with agent_id and Got it on active tab.
+    const active = row({ label: 'other chat', agent_id: 'ag-11aa22bb' })
+    world = {
+      sessions: [active],
+      drafts: [{ id: 'lossy-t99cc88dd-1000-abcd', terminal_id: 't99cc88dd', agent_id: 'ag-99cc88dd', lossy: true, restored: true }],
+      forceDeliveryNotice: { agent_id: 'ag-99cc88dd', minutes: 45 },
+    }
+    page()
+    expect(await screen.findByText(/Force draft delivery ran after 45 min/i)).toBeVisible()
+    expect(screen.getByText('ag-99cc88dd')).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Got it' })).toBeVisible()
+
+    // Case 2: matching lossy copy's tab is asleep (both when backgrounded and when selected).
+    cleanup()
+    const sleeper = row({ id: 't99cc88dd', label: 'sleeping chat', agent_id: 'ag-99cc88dd', state: 'asleep', asleep: true })
+    world = {
+      sessions: [active, sleeper],
+      drafts: [{ id: 'lossy-t99cc88dd-1000-abcd', terminal_id: 't99cc88dd', agent_id: 'ag-99cc88dd', lossy: true, restored: true }],
+      forceDeliveryNotice: { agent_id: 'ag-99cc88dd', minutes: 45 },
+    }
+    page()
+    // While 'other chat' is active and 'sleeping chat' is in background, notice is still visible on active tab.
+    expect(await screen.findByText(/Force draft delivery ran after 45 min/i)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Got it' })).toBeVisible()
+    // Switching to the sleeping tab itself mounts its DraftRecovery with the embedded notice and Got it.
+    fireEvent.click(screen.getByRole('tab', { name: /sleeping chat/ }))
+    expect(await screen.findByText(/sleeping chat is asleep/i)).toBeVisible()
+    expect(screen.getByText(/Force draft delivery ran after 45 min/i)).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Got it' })).toBeVisible()
+    expect(screen.getByRole('button', { name: 'Dismiss' })).toBeVisible()
+  })
+
+  it('shows only one force-delivery notice and Got it across split panes for the same agent while keeping both Copy draft buttons', async () => {
+    const leftTab = row({ id: 't11aa22bb', label: 'left tab', agent_id: 'ag-99cc88dd' })
+    const rightTab = row({ id: 't22bb33cc', label: 'right tab', agent_id: 'ag-99cc88dd' })
+    world = {
+      sessions: [leftTab, rightTab],
+      drafts: [
+        { id: 'lossy-t11aa22bb-1000-aaaa', terminal_id: 't11aa22bb', agent_id: 'ag-99cc88dd', lossy: true, restored: true },
+        { id: 'lossy-t22bb33cc-2000-bbbb', terminal_id: 't22bb33cc', agent_id: 'ag-99cc88dd', lossy: true, restored: true },
+      ],
+      forceDeliveryNotice: { agent_id: 'ag-99cc88dd', minutes: 45 },
+    }
+    page()
+    expect(await screen.findByText(/Force draft delivery ran after 45 min/i)).toBeVisible()
+    fireEvent.contextMenu(screen.getByRole('tab', { name: /right tab/ }))
+    fireEvent.click(screen.getByText('Open on the right'))
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Copy draft' })).toHaveLength(2))
+    expect(screen.getAllByText(/Force draft delivery ran after 45 min/i)).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: 'Got it' })).toHaveLength(1)
   })
 
   it('shows how long a ping and a message have waited on the draft in their tab', async () => {

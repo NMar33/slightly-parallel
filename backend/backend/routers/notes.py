@@ -69,9 +69,11 @@ def note_image_file(image_id: str, store: ViewStore = Depends(get_store)) -> Fil
 @router.get("/api/notes/{note_id}/full")
 def note_full(note_id: str, v: int | None = Query(None), store: ViewStore = Depends(get_store)) -> dict[str, Any]:
     try:
-        # An earlier version's text never changes; its marks do (an answer can
-        # still be given on it): it carries the revision like the current one.
-        return {**N.one(store, note_id, v), "notes_revision": N.feed_stamp(store)}
+        # Capture the revision BEFORE reading the note (same order as notes_feed),
+        # so a concurrent write between read and stamp cannot attach a newer
+        # notes_revision to an older snapshot.
+        revision = N.feed_stamp(store)
+        return {**N.one(store, note_id, v), "notes_revision": revision}
     except LookupError:
         raise not_found("note", note_id if v is None else f"{note_id} v{v}") from None
 

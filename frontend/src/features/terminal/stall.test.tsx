@@ -2,6 +2,7 @@ import { act, cleanup, render, screen } from '@testing-library/react'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { loadDictionaries, setLangForTests } from '../../i18n'
 import { STATE_COLOR, type TermSession, type TermStall } from '../../lib/terminal'
 import { Dot } from '../aqua/app/parts'
 import type { AquaSession } from '../aqua/app/model'
@@ -47,6 +48,7 @@ describe('why an agent tab stands still, on the page', () => {
     expect(showsAlertIcon({ stall: stall('not_running'), startup_question: 'login' })).toBe(false)
     expect(showsAlertIcon({ stall: stall('asleep') })).toBe(false)
     expect(showsAlertIcon({ stall: stall('offline') })).toBe(false)
+    expect(showsAlertIcon({ stall: stall('draft_stuck') })).toBe(false)
     expect(showsAlertIcon({ startup_question: 'login' })).toBe(true)
     expect(showsAlertIcon({ agent_permission: { text: 'Run tests?', at: 1 } })).toBe(true)
     expect(showsAlertIcon({})).toBe(false)
@@ -63,6 +65,7 @@ describe('why an agent tab stands still, on the page', () => {
     expect(waitsForYou(at('shell', 'not_running'))).toBe(false)
     expect(waitsForYou(at('waiting', 'not_running'))).toBe(false)
     expect(waitsForYou(at('waiting', 'asleep'))).toBe(false)
+    expect(waitsForYou(at('waiting', 'draft_stuck'))).toBe(false)
     expect(waitsForYou(at('waiting', 'offline'))).toBe(false)
     expect(waitsForYou(at('working', 'offline'))).toBe(false)
   })
@@ -105,6 +108,7 @@ describe('why an agent tab stands still, on the page', () => {
       { code: 'question', state: 'waiting', counts: true, announces: true, tabWord: 'question' },
       { code: 'offline', state: 'waiting', counts: false, announces: false, tabWord: null },
       { code: 'asleep', state: 'waiting', counts: false, announces: false, tabWord: 'asleep' },
+      { code: 'draft_stuck', state: 'waiting', counts: false, announces: false, tabWord: 'draft' },
       { code: 'not_running', state: 'shell', counts: false, announces: false, tabWord: 'not running' },
     ]
     const notified: string[] = []
@@ -229,6 +233,7 @@ describe('why an agent tab stands still, on the page', () => {
     for (const [code, aquaCls, label] of [
       ['offline', 'idle', 'no network'],
       ['asleep', 'asleep', 'asleep'],
+      ['draft_stuck', 'idle', 'draft'],
       ['not_running', 'idle', 'not running'],
     ] as const) {
       const { container } = render(
@@ -250,5 +255,21 @@ describe('why an agent tab stands still, on the page', () => {
     const { container: signinC } = render(<StateDot state="working" stall={stall('signin')} size={8} />)
     expect(signinC.innerHTML).toContain(STATE_COLOR.waiting)
     expect(signinC.innerHTML).not.toContain(STATE_COLOR.working)
+  })
+
+  it('re-translates draft_stuck when switching language from English to Russian', async () => {
+    await loadDictionaries()
+    setLangForTests('en')
+    try {
+      const { rerender } = render(<StallWord s={{ stall: stall('draft_stuck') }} />)
+      expect(document.querySelector('[data-stall="draft_stuck"]')).toHaveTextContent('draft')
+      setLangForTests('ru')
+      rerender(<StallWord s={{ stall: stall('draft_stuck') }} />)
+      const el = document.querySelector('[data-stall="draft_stuck"]')
+      expect(el).toHaveTextContent('черновик')
+      expect(el?.getAttribute('title')).toContain('Черновик')
+    } finally {
+      setLangForTests('en')
+    }
   })
 })

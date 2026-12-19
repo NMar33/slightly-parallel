@@ -376,3 +376,216 @@ def test_cli_runs_full_core_against_the_local_model(cli, monkeypatch, tmp_path):
         assert set(task["fields"]) == {"title", "description", "status", "tags"}
         assert task["fields"]["status"] == "agent"
         assert task["fields"]["description"] == "Verify the disposable calculator task is recorded."
+
+
+@pytest.mark.skipif(os.name == "nt", reason="no tmux on Windows")
+@pytest.mark.parametrize("cli", ["claude-code", "codex", "opencode"])
+def test_interactive_cli_delivers_over_untracked_cyrillic_draft(cli, prepared_opencode_sdk, monkeypatch, tmp_path):
+    """Real pinned CLI in a real tmux tab with NO SP_DRAFT_EDITOR:
+    a Cyrillic draft typed outside SP is copied from screen, cleared, the waiting
+    SP message is delivered and answered, and the exact draft is pasted back."""
+    import re
+    import time
+
+    from backend import app_settings, codexdelivery, draftdelivery, msgdeliver, msgledger, termlib
+
+    if termlib.tmux_path() is None:
+        pytest.skip("tmux is not installed")
+    for folder in (REPO / "scripts" / "ci", REPO / "scripts" / "fresh_user"):
+        monkeypatch.syspath_prepend(str(folder))
+    import stub_model
+    import stub_responses
+    from agents import give_login, tools
+    from common import Space, free_port, http, wait_for
+    from screen import codex_pty_args
+    from stages import make_sample
+
+    space = Space(tmp_path, free_port())
+    space.home.mkdir()
+    space.data.mkdir()
+    make_sample(space)
+    tool = tools()[cli]
+    binary = shutil.which(tool.binary)
+    assert binary, f"{cli} must be installed for this test"
+    monkeypatch.setenv("SP_PORT", str(space.port))
+    codex_config = space.home / ".codex" / "config.toml"
+    monkeypatch.setattr(setup, "CODEX_CONFIG_PATH", codex_config)
+    monkeypatch.setattr(setup, "_MCP_PYTHON", Path(sys.executable))
+    monkeypatch.setenv("CODEX_HOME", str(codex_config.parent))
+    if cli == "codex":
+        monkeypatch.setattr(codexdelivery, "try_delivery", lambda *_a, **_k: (_ for _ in ()).throw(codexdelivery.SocketUnavailable()))
+
+    sid = "t1234abcd"
+    model_log = tmp_path / "draft-model.jsonl"
+    app_settings.save(space.data, {"agent.draft_idle_seconds": 1, "agent.draft_force_delivery": False})
+    with ExitStack() as stack:
+        provider = stub_responses if cli == "codex" else stub_model
+        port = _serve(stack, provider.serve(0, str(model_log), interactive=True))
+        endpoint = f"http://127.0.0.1:{port}"
+        app = create_app(data_root=space.data, watch=True, run_monitor=False)
+        server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=space.port, log_level="error"))
+        web = threading.Thread(target=server.run, daemon=True)
+        web.start()
+
+        def stop_app():
+            server.should_exit = True
+            web.join(timeout=10)
+
+        stack.callback(stop_app)
+        assert wait_for(space, "/api/health", 15), "Slightly Parallel did not start"
+        http(space.url + "/api/setup/integrate", {
+            "project_code": "cli", "project_dir": str(space.sample),
+            tool.integrate_flag: True, "write_claude_hooks": cli == "claude-code",
+            "write_claude_statusline": False,
+        })
+        env = space.env()
+        env.update(
+            HTTP_PROXY="http://127.0.0.1:9", HTTPS_PROXY="http://127.0.0.1:9",
+            ALL_PROXY="http://127.0.0.1:9", NO_PROXY="127.0.0.1,localhost",
+            SP_TERMINAL=sid, TERM="xterm-256color",
+        )
+        env.pop("SP_DRAFT_EDITOR", None)
+        args = [binary]
+        if cli == "codex":
+            codex_config.parent.mkdir(exist_ok=True)
+            mcp = codex_config.read_text(encoding="utf-8")
+            sample_str = str(space.sample.resolve()).replace("\\", "\\\\").replace('"', '\\"')
+            codex_config.write_text(
+                'model = "stub-model"\nmodel_provider = "stub"\ndisable_paste_burst = true\n'
+                '[model_providers.stub]\nname = "stub"\nwire_api = "responses"\n'
+                f'base_url = "{endpoint}/v1"\n\n'
+                f'[projects."{sample_str}"]\ntrust_level = "trusted"\n\n{mcp}',
+                encoding="utf-8",
+            )
+            env.update(OPENAI_API_KEY="sp-local-model-test-credential")
+            args = codex_pty_args(binary)
+        elif cli == "claude-code":
+            monkeypatch.setenv("ANTHROPIC_API_KEY", "sp-local-model-test-credential")
+            give_login(tool, space.home, space, env)
+            profile = space.home / ".claude.json"
+            values = json.loads(profile.read_text(encoding="utf-8"))
+            project = space.sample.resolve()
+            values.update(
+                theme="dark", hasCompletedOnboarding=True,
+                projects={p: {"hasTrustDialogAccepted": True} for p in {str(project), project.as_posix()}},
+            )
+            profile.write_text(json.dumps(values), encoding="utf-8")
+            (space.home / "settings.json").write_text('{"enableAllProjectMcpServers":true}', encoding="utf-8")
+            env.update(
+                CLAUDE_CONFIG_DIR=str(space.home), ANTHROPIC_BASE_URL=endpoint, DISABLE_TELEMETRY="1",
+                CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1", ENABLE_TOOL_SEARCH="false",
+            )
+            args += ["--session-id", tool.session, "--mcp-config", ".mcp.json", "--permission-mode", "default",
+                     "--allowedTools", "mcp__slightly-parallel"]
+        else:
+            tool.prepare_interactive(space, space.sample, env, sdk_seed=prepared_opencode_sdk)
+            model = "anthropic/claude-sonnet-4-5"
+            path = space.sample / "opencode.json"
+            config = json.loads(path.read_text(encoding="utf-8"))
+            config.update(
+                provider={"anthropic": {"options": {"baseURL": f"{endpoint}/v1"}}},
+                enabled_providers=["anthropic"], autoupdate=False, model=model, small_model=model,
+            )
+            path.write_text(json.dumps(config), encoding="utf-8")
+            env.update(ANTHROPIC_API_KEY="sp-local-model-test-credential", OPENCODE_DISABLE_MODELS_FETCH="1")
+            env.update(tool.extra_env())
+            args += ["--model", model]
+
+        termlib.put(space.data, {
+            "id": sid, "backend": "tmux", "kind": "shell", "project": "cli",
+            "label": f"CLI-{cli}", "agent_id": "", "created": "1",
+        })
+        sess = termlib.PREFIX + sid
+        tmux_cmd = ["new-session", "-d", "-s", sess, "-x", "100", "-y", "30", "-c", str(space.sample)]
+        for key, val in env.items():
+            tmux_cmd += ["-e", f"{key}={val}"]
+        tmux_cmd += args
+        opened = termlib.tmux(space.data, *tmux_cmd)
+        assert opened.returncode == 0, opened.stderr
+        stack.callback(lambda: termlib.tmux(space.data, "kill-server"))
+
+        # Wait for the real CLI composer to become empty and ready.
+        pane = None
+        last_cap = ""
+        end = time.monotonic() + 35.0
+        while time.monotonic() < end:
+            p = msgdeliver._pane(space.data, sid)
+            if p:
+                cap = termlib.tmux_read(space.data, "capture-pane", "-peJ", "-t", p["id"])
+                last_cap = cap.stdout or ""
+                if cap.returncode == 0 and msgdeliver._input_state(last_cap, cli, cursor_column=int(p["cursor_x"])) is True:
+                    pane = p
+                    break
+                if cli == "codex":
+                    plain = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", last_cap)
+                    if "Trust all and continue" in plain:
+                        if "› 2." in plain:
+                            termlib.tmux(space.data, "send-keys", "-t", p["id"], "Enter")
+                        else:
+                            termlib.tmux(space.data, "send-keys", "-t", p["id"], "Down")
+                        time.sleep(0.5)
+                        continue
+                    if "Yes, continue" in plain or "Do you trust" in plain or "Trust and continue" in plain:
+                        termlib.tmux(space.data, "send-keys", "-t", p["id"], "Enter")
+                        time.sleep(0.5)
+                        continue
+            time.sleep(0.25)
+        assert pane is not None, f"{cli} did not reach ready composer in tmux:\n{last_cap}"
+
+        # Turn 1: establishes chat capture, meta.json, and process breadcrumb.
+        hello = "Say hello for sp-stub-hello."
+        assert termlib.tmux(space.data, "load-buffer", "-b", "t1", "-", input=hello).returncode == 0
+        assert termlib.tmux(space.data, "paste-buffer", "-p", "-d", "-b", "t1", "-t", pane["id"]).returncode == 0
+        time.sleep(0.2)
+        assert termlib.tmux(space.data, "send-keys", "-t", pane["id"], "Enter").returncode == 0
+
+        chats_dir = space.data / "projects/cli/chats"
+        chat_path = None
+        end = time.monotonic() + 35.0
+        while time.monotonic() < end:
+            matches = [p for p in chats_dir.glob(f"{tool.id_prefix}*/chat.md") if "## Turn 1" in p.read_text(encoding="utf-8") and "**Agent**:" in p.read_text(encoding="utf-8")]
+            if matches:
+                chat_path = matches[0]
+                break
+            time.sleep(0.3)
+        assert chat_path is not None, f"{cli} did not complete Turn 1"
+        agent = chat_path.parent.name
+
+        # Wait until the CLI composer is idle & empty again.
+        end = time.monotonic() + 15.0
+        while time.monotonic() < end:
+            _, ready_pane, why = msgdeliver._check(space.data, agent, idle_only=True, terminal_sid=sid if cli == "codex" else "")
+            if ready_pane is not None and why == "":
+                pane = ready_pane
+                break
+            time.sleep(0.25)
+
+        # Paste untracked Cyrillic draft "abвг" outside SP with NO SP_DRAFT_EDITOR.
+        draft_text = "abвг"
+        assert termlib.tmux(space.data, "load-buffer", "-b", "dr", "-", input=draft_text).returncode == 0
+        assert termlib.tmux(space.data, "paste-buffer", "-p", "-d", "-b", "dr", "-t", pane["id"]).returncode == 0
+        time.sleep(0.4)
+
+        msg = msgledger.add(space.data, project="cli", from_agent="cc-00001111", to_agent=agent,
+                            text="Draft delivery check sp-stub-hello.")
+        ok1, why1 = msgdeliver.try_delivery(space.data, msg["id"])
+        assert not ok1 and why1 == msgdeliver.WHY_INPUT
+        time.sleep(1.2)
+        ok2, why2 = msgdeliver.try_delivery(space.data, msg["id"])
+        assert ok2 and why2 == "", f"{cli} delivery over draft failed: {why2}"
+
+        # Wait for Turn 2 reply, then restore the draft and verify exact "abвг" on screen.
+        end = time.monotonic() + 35.0
+        while time.monotonic() < end:
+            if chat_path.read_text(encoding="utf-8").count("\n## Turn ") >= 1 and "## Turn 2" in chat_path.read_text(encoding="utf-8"):
+                restored = False
+                for _w_sid, auto in draftdelivery.awaiting_automatic_restore(space.data):
+                    if msgdeliver.restore_draft(space.data, sid, automatic=auto):
+                        restored = True
+                        break
+                if restored:
+                    break
+            time.sleep(0.3)
+        assert draftdelivery.saved(space.data, sid) is None
+        final_screen = termlib.tmux_read(space.data, "capture-pane", "-p", "-t", pane["id"]).stdout or ""
+        assert draft_text in final_screen, f"{cli} did not restore {draft_text!r}: {final_screen}"

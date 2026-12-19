@@ -6,14 +6,12 @@
  */
 
 import { useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
 
 import { Button } from '../../components/primitives/Button'
 import { LABEL } from '../../components/ui'
 import { t } from '../../i18n/scope/handover'
-import { getJson } from '../../lib/getJson'
 import { ServerNoteEnv } from '../notes/page/ServerEnv'
-import { toNote, type WireNote } from '../notes/page/data'
+import { toNote, useNoteFull } from '../notes/page/data'
 import { NoteText } from '../notes/render/blocks'
 import { ProjectMark } from '../notes/render/parts'
 import { NoteRead } from '../notes/render/reader'
@@ -93,11 +91,7 @@ export function Summary({ batch }: { batch: ControlCenterBatchView }) {
 
 /** A note that is not a summary of the desk: the server's, in the Notes page's reader. */
 function ServerNote({ id }: { id: string }) {
-  const got = useQuery({
-    queryKey: ['notes', 'full', id],
-    queryFn: ({ signal }) => getJson<WireNote>(`/api/notes/${encodeURIComponent(id)}/full`, signal),
-    retry: false,
-  })
+  const got = useNoteFull(id)
   return (
     <div className="px-32 py-24 min-w-0" data-window={id}>
       {got.isPending && <p className="m-0 text-13 text-tertiary" role="status">{t('Loading the note…')}</p>}

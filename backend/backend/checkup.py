@@ -400,6 +400,7 @@ _STALL_REASONS = {
     "signin": "tabs:stall_signin",
     "question": "tabs:stall_question",
     "offline": "tabs:stall_offline",
+    "draft_stuck": "tabs:stall_draft_stuck",
     "asleep": "tabs:stall_asleep",
 }
 
@@ -408,6 +409,7 @@ _STALL_TITLES = {
     "signin": "its program waits for sign-in",
     "question": "its program waits for an answer to its own question",
     "offline": "there is no network",
+    "draft_stuck": "a draft blocks message delivery",
     "asleep": "it sleeps while work waits for it",
 }
 

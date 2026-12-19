@@ -41,11 +41,9 @@ import { AgentTerminalActions } from './AgentTerminalMenu'
 import { DashboardRecord } from '../../aqua/app/dashboard'
 import { detachUrl } from '../../aqua/app/model'
 import { VIEW_COLUMNS } from '../../project/kanban/model'
-import { toNote, useNotesFeed, type WireNote } from '../../notes/page/data'
+import { isDirectNoteFresher, toNote, useNoteFull, useNotesFeed } from '../../notes/page/data'
 import { ServerNoteEnv } from '../../notes/page/ServerEnv'
 import { NoteRead } from '../../notes/render/reader'
-import { getJson } from '../../../lib/getJson'
-import { useQuery } from '@tanstack/react-query'
 import { t, tn } from '../../../i18n/scope/msgmenu'
 import type { ScreenApi, ScreenHooks } from '../Screen'
 import type { FoundId, IdKind } from './ids'
@@ -537,18 +535,15 @@ function NoteCard({ id, close }: { id: string; close: () => void }) {
   const openRecord = useContext(DashboardRecord)
   const feed = useNotesFeed({})
   const inFeed = feed.data?.notes.find((n) => n.id === id)
-  // An archived note is not in the feed: read on its own.
-  const alone = useQuery({
-    queryKey: ['notes', 'one', id],
-    queryFn: ({ signal }) => getJson<WireNote>(`/api/notes/${encodeURIComponent(id)}/full`, signal),
-    enabled: !!feed.data && !inFeed,
-    retry: false,
-  })
-  const wire = inFeed ?? alone.data
+  // Open immediately via /api/notes/{id}/full without waiting for the whole feed (covers archived notes too).
+  const alone = useNoteFull(id, !inFeed)
+  const preferAlone = isDirectNoteFresher(alone.data, inFeed, feed.data, alone.dataUpdatedAt, feed.dataUpdatedAt)
+  const wire = preferAlone ? alone.data : (inFeed ?? alone.data)
   const note = useMemo(() => (wire ? toNote(wire) : null), [wire])
   const box = useRef<HTMLDivElement>(null)
   useEffect(() => { box.current?.focus() }, [])
-  const failed = feed.isError || alone.isError
+  const aloneNotFound = (alone.error as { status?: number } | null)?.status === 404
+  const failed = !note && (aloneNotFound || (alone.isError && !feed.isPending) || (feed.isError && !alone.isPending))
   return (
     <div className="mm-pop absolute inset-0 z-30 flex items-start justify-center p-16" style={{ background: 'color-mix(in srgb, var(--term-ground) 55%, transparent)' }}
       onPointerDown={(e) => { if (e.target === e.currentTarget) close() }}>
@@ -565,7 +560,7 @@ function NoteCard({ id, close }: { id: string; close: () => void }) {
         </div>
         <div className="flex-1 min-h-0 overflow-auto px-20 py-16">
           {note ? (
-            <ServerNoteEnv feed={feed.data} extraNote={inFeed ? undefined : alone.data}>
+            <ServerNoteEnv feed={feed.data} extraNote={preferAlone ? alone.data : undefined}>
               <NoteRead note={note} size="mid" />
             </ServerNoteEnv>
           ) : (

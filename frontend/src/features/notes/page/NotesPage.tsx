@@ -24,7 +24,7 @@ import { t, tn } from '../../../i18n/scope/notes'
 import type { Guide } from '../../visions/guides'
 import { PageGuide } from '../../visions/parts'
 import { Workspace3 } from '../render/Workspace'
-import { toNote, useNotesFeed } from './data'
+import { isDirectNoteFresher, toNote, useNoteFull, useNotesFeed } from './data'
 import { ServerNoteEnv } from './ServerEnv'
 
 const GUIDE: Guide = {
@@ -48,20 +48,47 @@ const GUIDE: Guide = {
 export function NotesPage() {
   const [params] = useSearchParams()
   const archived = params.get('archived') === '1'
+  const noteId = params.get('note')?.trim() || ''
   const feed = useNotesFeed({ archived })
+  const inFeed = noteId ? feed.data?.notes.find((n) => n.id === noteId) : undefined
+  // Direct link (?note=): fetch the single note immediately via /api/notes/{id}/full
+  // while the feed loads behind it; also covers archived notes opened directly.
+  const direct = useNoteFull(noteId || null, Boolean(noteId) && !inFeed)
   useEffect(() => { document.title = `${t('Notes')} — Slightly Parallel` }, [])
-  const notes = (feed.data?.notes ?? []).map((w) => toNote(w))
+
+  const directWire = direct.data && direct.data.id === noteId ? direct.data : undefined
+  const preferDirect = isDirectNoteFresher(directWire, inFeed, feed.data, direct.dataUpdatedAt, feed.dataUpdatedAt)
+  const wireNotes = (() => {
+    if (feed.data) {
+      if (directWire && !inFeed) return [directWire, ...feed.data.notes]
+      if (directWire && preferDirect) return feed.data.notes.map((n) => (n.id === directWire.id ? directWire : n))
+      return feed.data.notes
+    }
+    return directWire ? [directWire] : []
+  })()
+  const notes = wireNotes.map((w) => toNote(w))
+  const extraNote = preferDirect ? directWire : undefined
+  const missingDirect = Boolean(noteId && direct.isError && !inFeed && !directWire)
+  const directNotFound = (direct.error as { status?: number } | null)?.status === 404
+
   const body = (() => {
-    if (feed.isPending) return <LoadingSkeleton variant="card" count={3} label={t('Loading the notes')} />
-    if (feed.isError) return <ErrorBanner title={t('Could not load the notes.')} message={String((feed.error as Error).message)} onRetry={() => void feed.refetch()} hideDismiss />
+    if (feed.isPending && !directWire) return <LoadingSkeleton variant="card" count={3} label={t('Loading the notes')} />
+    if (feed.isError && !directWire) return <ErrorBanner title={t('Could not load the notes.')} message={String((feed.error as Error).message)} onRetry={() => void feed.refetch()} hideDismiss />
     if (!notes.length) {
       return <EmptyState icon={<NotebookText size={24} />} title={archived ? t('No archived notes.') : t('No notes yet.')}
         subtitle={t('An agent writes a note when a text is too long for the chat or is one you will read again: context for later, a text to paste, a plan, a report, steps for you. It calls the Slightly Parallel tool note_write, and the note appears here with its task and chat. The skill write-a-note tells it how.')} />
     }
-    return <Workspace3 v="k" notes={notes} initial={params.get('note') ?? undefined} initialAt={params.get('at') ?? undefined} />
+    return (
+      <>
+        {feed.isError && (
+          <ErrorBanner title={t('Could not load the notes.')} message={String((feed.error as Error).message)} onRetry={() => void feed.refetch()} hideDismiss />
+        )}
+        <Workspace3 v="k" notes={notes} initial={noteId || undefined} initialAt={params.get('at') ?? undefined} />
+      </>
+    )
   })()
   return (
-    <ServerNoteEnv feed={feed.data}>
+    <ServerNoteEnv feed={feed.data} extraNote={extraNote}>
       <div className="flex flex-col gap-16 min-w-0">
         <PageHeader variant="lens" icon={NotebookText} title={archived ? t('Archived notes') : t('Notes')}
           count={feed.data ? tn(notes.length, '{n} note', '{n} notes') : undefined}
@@ -71,6 +98,14 @@ export function NotesPage() {
             </Link>
           )} />
         <PageGuide id="notes" guide={GUIDE} examples={0} />
+        {missingDirect && (
+          <ErrorBanner
+            title={directNotFound ? t('{id}: not found', { id: noteId }) : t('Could not load the notes.')}
+            message={String((direct.error as Error).message)}
+            onRetry={directNotFound ? undefined : () => void direct.refetch()}
+            hideDismiss
+          />
+        )}
         {body}
       </div>
     </ServerNoteEnv>

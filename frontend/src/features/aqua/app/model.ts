@@ -82,6 +82,7 @@ export function stateBucketOf(s: DotSession): StateBucket {
   if (code === 'offline') return 'offline'
   if (code === 'asleep') return 'asleep'
   if (code === 'not_running') return 'not_running'
+  if (code === 'draft_stuck') return 'idle'
   return shownOf(s)
 }
 

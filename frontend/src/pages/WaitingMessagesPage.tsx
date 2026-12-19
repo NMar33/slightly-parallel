@@ -3,7 +3,7 @@ import { MessagesSquare } from 'lucide-react'
 import { PageHeader } from '../components/PageHeader'
 import { ErrorBanner, LoadingSkeleton } from '../components/states'
 import { scoped, locale } from '../i18n'
-import { DraftRecovery, useSavedDrafts } from '../features/terminal/DraftRecovery'
+import { DraftRecovery, ForceDeliveryNotice, useSavedDrafts } from '../features/terminal/DraftRecovery'
 import { useWaitingMessages, waitAge, waitingReason } from '../lib/waitingMessages'
 import { isProgram } from '../lib/programs'
 
@@ -12,10 +12,17 @@ const { t } = scoped('messages')
 export default function WaitingMessagesPage() {
   const waiting = useWaitingMessages()
   const drafts = useSavedDrafts()
+  const savedDrafts = drafts.data?.drafts ?? []
+  const forceNotice = drafts.data?.force_delivery_notice
+  const noticeIdx = forceNotice ? savedDrafts.findIndex((d) => d.lossy && d.agent_id === forceNotice.agent_id) : -1
   return (
     <div className="flex flex-col gap-16">
       <PageHeader icon={MessagesSquare} title={t('Messages')} tagline={t('Messages still waiting for delivery')} />
-      {drafts.data?.drafts.map((draft) => <DraftRecovery key={draft.id} draft={draft} />)}
+      {savedDrafts.map((draft, idx) => (
+        <DraftRecovery key={draft.id} draft={draft}
+          forceNotice={idx === noticeIdx ? forceNotice : undefined} />
+      ))}
+      {noticeIdx < 0 && forceNotice && <ForceDeliveryNotice notice={forceNotice} />}
       {waiting.isLoading && <LoadingSkeleton variant="card" count={2} />}
       {waiting.isError && <ErrorBanner title={t('Could not load waiting messages')} onRetry={() => void waiting.refetch()} />}
       {waiting.data?.total === 0 && <p className="text-13 text-secondary">{t('No messages are waiting for delivery.')}</p>}
@@ -29,7 +36,7 @@ export default function WaitingMessagesPage() {
                 <span aria-hidden="true">→</span>
                 <ChatLink id={message.to_agent} />
                 <time dateTime={message.sent_at} className="text-tertiary">
-                  {message.reason === 'draft' ? waitAge(message.age_seconds)
+                  {(message.reason === 'draft' || message.reason === 'stall_draft_stuck') ? waitAge(message.age_seconds)
                     : new Date(message.sent_at).toLocaleString(locale())}
                 </time>
               </div>
