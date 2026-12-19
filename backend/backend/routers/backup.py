@@ -17,6 +17,7 @@ the one list an operator must never be shown.
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,11 @@ from ..db import ViewStore
 from .deps import get_read_store, get_store, not_found
 
 router = APIRouter()
+
+#: Maximum wait for active background writers (and external collector) to finish
+#: before refusing a restore cleanly instead of hanging.
+RESTORE_LOCK_WAIT_SECONDS = 10.0
+RESTORE_BUSY_DETAIL = "Slightly Parallel is busy writing background data; try restoring again in a moment."
 
 
 def _roots(store: ViewStore) -> tuple[Path, Path]:
@@ -282,6 +288,13 @@ async def backup_delete(name: str, store: ViewStore = Depends(get_store)) -> dic
             "state": await asyncio.to_thread(_state, data_root)}
 
 
+def _pause_wait_collector(app: Any, timeout: float):
+    collector = getattr(app.state, "wait_collector", None)
+    if collector is None or not hasattr(collector, "pause_for_restore"):
+        return nullcontext()
+    return collector.pause_for_restore(timeout=timeout)
+
+
 def _restore(data_root: Path, backup_root: Path, name: str) -> dict[str, Any]:
     # The state being replaced gets an archive of its own, once the archive
     # being restored has proved it will read (backup.restore_with_safety).
@@ -309,9 +322,37 @@ async def backup_restore(
     data_root, backup_root = _roots(store)
 
     def restore_live() -> dict[str, Any]:
-        # The example rebuilds the views before it releases its own slot.
-        with backup.BUSY, example.ready_for_restore(request.app), store.task_sources_lock, store.source_files_lock:
-            return _restore(data_root, backup_root, name)
+        # Strict lock order: data_root_swap_lock -> backup.BUSY ->
+        # example.ready_for_restore -> wait_collector -> store locks.
+        swap_lock = getattr(request.app.state, "data_root_swap_lock", None)
+        if swap_lock is not None and not swap_lock.acquire(timeout=RESTORE_LOCK_WAIT_SECONDS):
+            raise TimeoutError(RESTORE_BUSY_DETAIL)
+        try:
+            current_store = request.app.state.store
+            try:
+                same_root = Path(current_store.data_root).resolve() == Path(data_root).resolve()
+            except OSError:
+                same_root = False
+            if current_store is not store or not same_root:
+                raise backup.BackupError("The active data folder changed before restore started; try again.")
+            # The example rebuilds the views before it releases its own slot.
+            with (
+                backup.BUSY,
+                example.ready_for_restore(request.app),
+                _pause_wait_collector(request.app, timeout=RESTORE_LOCK_WAIT_SECONDS),
+                store.task_sources_lock,
+                store.source_files_lock,
+            ):
+                out = _restore(data_root, backup_root, name)
+                request.app.state.restore_epoch = getattr(request.app.state, "restore_epoch", 0) + 1
+            # Rebuild the captured store while still holding data_root_swap_lock
+            # (after releasing BUSY and store locks) so no swap or background
+            # writer can observe stale views or race ahead of the rebuild.
+            store.rebuild()
+            return out
+        finally:
+            if swap_lock is not None:
+                swap_lock.release()
 
     try:
         result = await asyncio.to_thread(restore_live)
@@ -319,7 +360,7 @@ async def backup_restore(
         raise _fail(exc) from exc
     except example.ExampleBuildTimeout as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    # The views are a cache of a directory that just changed underneath them.
-    await asyncio.to_thread(request.app.state.store.rebuild)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=409, detail=str(exc) or RESTORE_BUSY_DETAIL) from exc
     result["state"] = await asyncio.to_thread(_state, data_root)
     return result
