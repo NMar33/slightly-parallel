@@ -7032,7 +7032,7 @@ def get_control_center_snapshot(store: "ViewStore", *, project: str = "") -> dic
     }
 
 
-def get_task_thread(store: "ViewStore", task_id: str) -> dict[str, Any]:
+def get_task_thread(store: "ViewStore", task_id: str, *, operator_view: bool = False) -> dict[str, Any]:
     """GET /api/tasks/{id}/thread (MCP task_thread) -> TaskThreadResponse."""
     resume_board_sync_ops_if_pending(store, task_id)
     root = store.data_root
@@ -7153,7 +7153,7 @@ def get_task_thread(store: "ViewStore", task_id: str) -> dict[str, Any]:
     from . import chatmemory
 
     base_entries = [_public_entry_view(e) for e in folded_entries]
-    chat_entries = chatmemory.task_chat_fragment_entries(store, task_id, t_proj)
+    chat_entries = chatmemory.task_chat_fragment_entries(store, task_id, t_proj, operator_view=operator_view)
     if chat_entries:
         tagged = [(0, idx, e) for idx, e in enumerate(base_entries)] + [
             (1, idx, e) for idx, e in enumerate(chat_entries)

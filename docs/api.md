@@ -252,12 +252,26 @@ together, every refusal in one answer.
   `agent_name` in the agent's `meta.json`. Answers: `agent_id`, `agent_name`.
   Both of these are presentation only; the ids never change.
 - `GET /api/chat/{agent_id}?range=a-b` — a raw `chat.md` line slice.
-- `GET /api/chats/{agent_id}/memory?project=&depth=&topic=&fragment=&expand=&include_markup=` —
+- `GET /api/chats/{agent_id}/memory?project=&depth=&topic=&fragment=&expand=&read_id=&caller_chat=&include_markup=` —
   the chat's memory views (`log`, `quotes`, `highlights`), 3-level `state`
   (`state`, `enabled`, `source`, `chat_mode`, `project_mode`, `global_enabled`, `project`),
   turn coverage, and selectively `expanded` full items (`38/u`, `38/a`,
   `38/m:msg_…`, `fr_01/work`, `fr_01`), plus `markup_by_turn` when
-  `include_markup=1`. Pure read: writes nothing to disk.
+  `include_markup=1`. When `read_id` (`mr_…`) is given, `caller_chat` must match
+  the `read_id` owner (`403` otherwise) and turns/fragments are bound to that
+  read's historical cutoff slice (`409` `slice_expired` or `422`
+  `slice_out_of_bounds`). With `state="off"`, agent reads including `expand`
+  return `409` even with a prior `read_id`. The operator can still view the
+  history in the browser. This read writes nothing to disk.
+- `POST /api/chats/{agent_id}/memory/context` — assemble a budget-bounded memory
+  context packet (`>= 1500` tokens; MCP `memory_context {target, budget?, focus?, explore?, entry_mode?, project?}`
+  and trusted local compaction/handover hooks) for a chat (with inherited
+  lineage), a task (`tk_…`), or a core (`cr_…`). Answers `{read_id, packet, meta}`,
+  keeping the dynamic `read_id` outside the start of `packet` for KV-cache
+  stability. Disabled chats and inheritance paths through them are excluded.
+  A disabled caller or an explicitly requested disabled chat returns `409`.
+  `meta.transfer.transferred` lists sources and counts. `meta.transfer.not_transferred`
+  lists skipped chats and reasons. This read writes nothing to disk.
 - `POST /api/chats/{agent_id}/memory/mark` — agent batch session write (MCP
   `chat_mark {mark?, skipped_turns?, link_fragments?, project?, request_id?}`):
   groups turns into topics (`tp_…`) and fragments (`fr_…`) with factual `log`,
@@ -278,7 +292,9 @@ together, every refusal in one answer.
   (and keeps its topic's `tasks`/`cores` union in sync).
 - `GET /api/chats/{agent_id}/memory/lineage?project=` — the chat's inheritance
   lineage (`snapshot_id`, `inherited_from`, `suppressed_auto_forks`) and resolved
-  `effective_cutoffs`. Pure read: writes nothing to disk.
+  `effective_cutoffs`. Agent requests for a disabled chat return `409`.
+  Agent views omit disabled branches. The operator retains the full lineage
+  in the browser. This read writes nothing to disk.
 - `PATCH /api/chats/{agent_id}/memory/lineage?project=` — the operator's only.
   Body: `inherited_from` (list of `{chat, up_to_turn?}`). Validates the DAG and
   project boundaries under `.lineage.lock`, freezes `frozen_edges`, and answers
@@ -617,7 +633,8 @@ An agent reports; the operator judges. The report is never the verdict.
 - `GET /api/tasks/{task_id}/thread` — MCP (`task_thread`). Full task thread:
   `task_text`, chronological `entries` (`progress` and `decision`), per-task
   `batch_slices` (`intro_md` + own `slice_md` only), `item_comments`,
-  `active_card`, and 4D state.
+  `active_card`, and 4D state. Agents receive no `chat_fragment` entries from
+  disabled chats. The operator still sees them in the browser.
 - `POST /api/tasks/{task_id}/entries` — MCP (`task_entry_write`) or operator.
   Body: `request_id`, `entry_class` (`progress` · `decision`), `kind`,
   `stage?`, `ball?`, `headline?` (optional when `choices` is non-empty),

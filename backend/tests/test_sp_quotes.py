@@ -759,3 +759,135 @@ def test_quoted_memory_tag_does_not_toggle_chat_memory(tmp_path: Path):
     assert "memory" in (sig_real_then_quoted.get("commands") or [])
     assert "memory-off" not in (sig_real_then_quoted.get("commands") or [])
     assert "_quote_spans" not in sig_real_then_quoted
+
+
+def test_quote_detection_separated_from_silencing_policy_and_memory_weights_invariant(
+    tmp_path: Path,
+    monkeypatch,
+):
+    """Quote detection always finds partial user-turn quotes and whole agent-turn templates
+    regardless of SILENCE_*, and toggling SILENCE_* never alters memory_spans_for_text or W."""
+    from backend import memory_scoring
+
+    cap_mod = _load_capture()
+    root = _setup_project(tmp_path)
+
+    # 1. Agent writes a ready-made prompt template containing #important.
+    tpl_text = "Inspect every lock order across storage writers and record #important findings carefully."
+    cap_tpl = _make_capture(cap_mod, root, "demo", "synth-tpl-src")
+    cap_tpl.open_turn("Draft a prompt template for the storage check", snapshot_work=False)
+    cap_tpl.complete_turn(tpl_text)
+
+    # 2. Chat B: Turn 1 sends an operator prompt with #vision; Turn 2 quotes part of Turn 1 user text
+    #    with a new first line; Turn 3 pastes the whole agent prompt template verbatim.
+    shared_user_tail = "Review archive rotation boundaries and keep #vision notes consistent across modules."
+    cap_b = _make_capture(cap_mod, root, "demo", "synth-mem-chat")
+    cap_b.open_turn("First module:\n" + shared_user_tail, snapshot_work=False)
+    cap_b.complete_turn("Reviewed first module.")
+
+    edited_user_prompt = "Second module:\n" + shared_user_tail
+    det_partial_user = spquotes.detect_sp_quotes(
+        edited_user_prompt,
+        data_root=root,
+        project="demo",
+        agent="synth-mem-chat",
+        current_turn=2,
+        require_hash=False,
+    )
+    assert len(det_partial_user) == 1 and det_partial_user[0].role == "user"
+    assert spquotes.find_sp_quotes(
+        edited_user_prompt,
+        data_root=root,
+        project="demo",
+        agent="synth-mem-chat",
+        current_turn=2,
+        require_hash=False,
+        apply_silence_policy=False,
+    ) == det_partial_user
+
+    # Capture Turn 2 (partial user quote) and Turn 3 (whole agent prompt template) with default SILENCE_* = False.
+    sig_t2 = cap_b.open_turn(edited_user_prompt, snapshot_work=False)
+    cap_b.complete_turn("Reviewed second module.")
+    assert any(k.get("kind") == "vision" for k in (sig_t2.get("kept") or []))  # default SILENCE_PARTIAL_USER_MATCH=False
+
+    cap_b.open_turn(tpl_text, snapshot_work=False)
+    cap_b.complete_turn("Executed pasted template.")
+
+    folder_b = chatstore.folder(root, "demo", "synth-mem-chat")
+    # quote-spans.jsonl recorded BOTH detected quotes at capture time!
+    detections = spquotes.read_quote_detections(folder_b)
+    assert 2 in detections and detections[2][1][0].role == "user"
+    assert 3 in detections and detections[3][2] is True  # whole_agent=True
+
+    frags = [
+        {"id": "fr_01", "topic": "tp_01", "turns": [2], "importance": 1, "log": "Turn 2."},
+        {"id": "fr_02", "topic": "tp_01", "turns": [3], "importance": 1, "log": "Turn 3."},
+    ]
+    baseline_weights = memory_scoring.score_chat_fragments_on_disk(
+        root, folder_b, "synth-mem-chat", frags, target_kind="chat",
+    )
+    # In memory scoring: Turn 2 quoted #vision from earlier user turn is masked (W=1),
+    # while Turn 3 pasted agent prompt template keeps #important live (W=3)!
+    assert baseline_weights == {"fr_01": 1, "fr_02": 3}
+
+    # Flipping command tag-silencing flags SILENCE_* changes spans_for_text,
+    # while leaving memory_spans_for_text and memory weights 100% invariant!
+    for s_whole in (False, True):
+        for s_partial in (False, True):
+            monkeypatch.setattr(spquotes, "SILENCE_WHOLE_AGENT_MATCH", s_whole)
+            monkeypatch.setattr(spquotes, "SILENCE_PARTIAL_USER_MATCH", s_partial)
+            assert bool(spquotes.spans_for_text(folder_b, 2, edited_user_prompt)) is s_partial
+            assert bool(spquotes.spans_for_text(folder_b, 3, tpl_text)) is s_whole
+            assert bool(spquotes.memory_spans_for_text(folder_b, 2, edited_user_prompt)) is True
+            assert spquotes.memory_spans_for_text(folder_b, 3, tpl_text) == ()
+            w_now = memory_scoring.score_chat_fragments_on_disk(
+                root, folder_b, "synth-mem-chat", frags, target_kind="chat",
+            )
+            assert w_now == baseline_weights
+
+    # Multi-snippet agent paste (2 distinct agent turns pasted back-to-back with 0 unquoted words)
+    # is NOT a single whole-turn template repeat, so both quoted #tag spans stay masked!
+    monkeypatch.setattr(spquotes, "SILENCE_WHOLE_AGENT_MATCH", False)
+    snip_a = "First agent snippet checks storage lock order and mentions #important invariant."
+    snip_b = "Second agent snippet checks archive rotation and mentions #good coverage."
+    cap_tpl.open_turn("Ask for two separate outputs", snapshot_work=False)
+    cap_tpl.complete_turn(snip_a)
+    cap_tpl.open_turn("Ask for second separate output", snapshot_work=False)
+    cap_tpl.complete_turn(snip_b)
+    two_snippets = f"{snip_a}\n\n{snip_b}"
+    det_multi = spquotes.detect_sp_quotes_result(
+        two_snippets,
+        data_root=root,
+        project="demo",
+        agent="synth-mem-chat",
+        current_turn=4,
+        require_hash=False,
+    )
+    assert det_multi.whole_agent is False and len(det_multi.spans) == 2
+    assert len(spquotes.silenced_quote_spans(two_snippets, det_multi.spans, whole_agent=det_multi.whole_agent)) == 2
+    assert len(spquotes.memory_quote_spans(two_snippets, det_multi.spans, whole_agent=det_multi.whole_agent)) == 2
+
+    # Partial newer agent turn + full older agent turn (stored span w < prompt words, "wa": true)
+    # stays exempted in hookshared.carry_marks and sessions._fill_quote_spans via read_quote_detections!
+    from backend import hookshared, sessions
+
+    carry_tpl = "Verify lineage snapshot freeze boundaries carefully and keep #carry note intact."
+    partial_newer = "Verify lineage snapshot freeze boundaries carefully and keep #carry"
+    cap_tpl.open_turn("Full carry template", snapshot_work=False)
+    cap_tpl.complete_turn(carry_tpl)
+    cap_tpl.open_turn("Partial echo of template", snapshot_work=False)
+    cap_tpl.complete_turn(partial_newer)
+    cap_b.open_turn(carry_tpl, snapshot_work=False)
+    cap_b.complete_turn("Applied carry template.")
+    det_t4 = spquotes.read_quote_detections(folder_b)[4]
+    assert det_t4[2] is True and sum(sp.words for sp in det_t4[1]) < len(carry_tpl.split())
+    marks = hookshared.carry_marks(
+        root,
+        "synth-mem-chat",
+        turns=[(4, "2026-12-18T12:00:00", carry_tpl, "Applied carry template.")],
+        chat_folder=folder_b,
+    )
+    assert any(m.get("turn") == "4" and m.get("kind") == "carry" for m in marks)
+    parsed_turns, _total = sessions.parse_chat(folder_b / "chat.md")
+    t4_obj = next(t for t in parsed_turns if t.number == 4)
+    assert t4_obj.quote_spans == ()
