@@ -49,6 +49,7 @@ import logging
 import re
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -862,6 +863,166 @@ def _opencode_draft_frame(screen: str, column: int, row: int) -> str:
     return "\n".join([f"{row - top}:{column}", *(_styled_text(cells) for cells in rows[top:bottom - 1])])
 
 
+def _display_width(text: str) -> int:
+    total = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        total += _WIDE_CELL_WIDTH if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return total
+
+
+def _has_unsafe_draft_chars(text: str) -> bool:
+    raw = text.encode("utf-8", errors="replace")
+    return bool(drafteditor._CONTROL.search(raw) or drafteditor._MARKER.search(raw))
+
+
+def _strip_continuation_indent(line: str) -> str:
+    prefix = " " * _CONTINUATION_INDENT
+    return line[len(prefix):] if line.startswith(prefix) else line
+
+
+def _codex_composer_end(rows: list[list[tuple[str, bool]]], raw_rows: list[str], top: int) -> int:
+    if _codex_rule_like(rows, top - 1):
+        bottom = next((i for i in range(top + 1, len(rows)) if _codex_rule_like(rows, i)), None)
+        if bottom is not None:
+            return bottom
+    end = len(rows)
+    while end > top + 1 and not _text(rows[end - 1]).strip():
+        end -= 1
+    if end > top + 1 and _CODEX_SHORTCUTS.fullmatch(_CODEX_COLOR.sub("", raw_rows[end - 1])):
+        end -= 1
+        while end > top + 1:
+            row = rows[end - 1]
+            txt = _text(row)
+            if not txt.strip():
+                end -= 1
+                break
+            non_blank = [(ch, dim) for ch, dim in row if not _blank(ch)]
+            if non_blank and (all(dim for _, dim in non_blank) or _CODEX_STATUS_ROW.fullmatch(txt)):
+                end -= 1
+                continue
+            break
+    while end > top + 1 and not _text(rows[end - 1]).strip():
+        end -= 1
+    return end
+
+
+def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> tuple[str, bool] | None:
+    """Extract the composer draft from physical ``capture-pane -pe`` output.
+
+    Returns ``(text, complete)`` where ``complete`` is True ONLY when a single
+    non-empty input line is provably visible in full (no dim placeholder cells,
+    no wrap/scroll near the right edge, no trailing invisible spaces, and no
+    control chars or attachment markers). When ``complete`` is False, ``text``
+    is the best-effort visible composer text for force-delivery only.
+    Uses ``_styled_cells`` so tool suggestions/placeholders are never treated as drafts.
+    """
+    if not (isinstance(screen, str) and isinstance(tool, str)
+            and _is_int(row) and _is_int(column) and _is_int(width) and width > _INPUT_START_COLUMN):
+        return None
+    raw_lines = screen.splitlines()
+    if not raw_lines or not 0 <= row < len(raw_lines):
+        return None
+    styled_rows = [_styled_cells(line) for line in raw_lines]
+    rows = [[(ch, dim) for ch, dim, _ in sr] for sr in styled_rows]
+
+    if tool in ("claude-code", "antigravity"):
+        glyph = _prompt_glyph(tool)
+        if not glyph or row == 0:
+            return None
+        top = next((i for i in range(row, 0, -1)
+                    if _after_prompt(rows[i], glyph) is not None and _is_rule(rows[i - 1])), None)
+        if top is None:
+            return None
+        top_width = len(_text(rows[top - 1]).strip())
+        if tool == "antigravity":
+            bottom = _antigravity_bottom_rule(rows, top, top_width)
+        else:
+            bottom = next((i for i in range(len(rows) - 1, row, -1)
+                           if len(rule := _text(rows[i]).strip()) >= top_width and all(ch == _RULE for ch in rule)), None)
+        if bottom is None or not (top <= row < bottom):
+            return None
+        if _input_state(screen, tool, cursor_row=top, cursor_column=column) is not False:
+            return None
+        body0 = _after_prompt(rows[top], glyph)
+        if body0 is None:
+            return None
+        text0 = _text(body0).rstrip(" ")
+        has_dim0 = any(dim and not _blank(ch) for ch, dim in body0)
+        end_col = _INPUT_START_COLUMN + _display_width(text0)
+        if (bottom == top + 1 and row == top and text0 and not has_dim0
+                and not _has_unsafe_draft_chars(text0)
+                and column == end_col
+                and end_col < width - _RIGHT_MARGIN_CELLS):
+            return text0, True
+        lines = [text0] + [_strip_continuation_indent(_text(r).rstrip(" ")) for r in rows[top + 1:bottom]]
+        while len(lines) > 1 and not lines[-1]:
+            lines.pop()
+        joined = "\n".join(lines).rstrip("\n")
+        return (joined, False) if joined.strip() else None
+
+    if tool == "opencode":
+        bounds = _opencode_composer_bounds(styled_rows)
+        if bounds is None:
+            return None
+        top, bottom, bar_col = bounds
+        input_end = bottom - 1
+        if not (top <= row < input_end):
+            return None
+        if _opencode_input_state(styled_rows, cursor_row=row, cursor_column=column) is not False:
+            return None
+        start_col = bar_col + _OPENCODE_INPUT_OFFSET
+        right_edge = min(width, len(_styled_text(styled_rows[bottom]).rstrip(" ")))
+        non_empty: list[tuple[int, list[tuple[str, bool, str]], str]] = []
+        for idx in range(top, input_end):
+            cells = styled_rows[idx][start_col:]
+            txt = _styled_text(cells).rstrip(" ")
+            if txt:
+                non_empty.append((idx, cells, txt))
+        if not non_empty:
+            return None
+        if len(non_empty) == 1 and non_empty[0][0] == row:
+            _, cells0, text0 = non_empty[0]
+            has_dim0 = any(dim and not _blank(ch) for ch, dim, _ in cells0)
+            end_col = start_col + _display_width(text0)
+            if (not has_dim0 and not _has_unsafe_draft_chars(text0)
+                    and column == end_col
+                    and end_col < right_edge - _RIGHT_MARGIN_CELLS):
+                return text0, True
+        return "\n".join(txt for _, _, txt in non_empty), False
+
+    if tool == "codex":
+        top = next((i for i in range(len(rows) - 1, -1, -1)
+                    if _after_prompt(rows[i], _CODEX_PROMPT) is not None), None)
+        if top is None or row < top:
+            return None
+        if _input_state(screen, "codex", cursor_column=column) is not False:
+            return None
+        comp_end = _codex_composer_end(rows, raw_lines, top)
+        if row >= comp_end:
+            return None
+        body0 = _after_prompt(rows[top], _CODEX_PROMPT)
+        if body0 is None:
+            return None
+        text0 = _text(body0).rstrip(" ")
+        has_dim0 = any(dim and not _blank(ch) for ch, dim in body0)
+        end_col = _INPUT_START_COLUMN + _display_width(text0)
+        extra_non_empty = [r for r in rows[top + 1:comp_end] if _text(r).strip()]
+        if (not extra_non_empty and row == top and text0 and not has_dim0
+                and not _has_unsafe_draft_chars(text0)
+                and column == end_col
+                and end_col < width - _RIGHT_MARGIN_CELLS):
+            return text0, True
+        lines = [text0] + [_strip_continuation_indent(_text(r).rstrip(" ")) for r in rows[top + 1:comp_end]]
+        while len(lines) > 1 and not lines[-1]:
+            lines.pop()
+        joined = "\n".join(lines).rstrip("\n")
+        return (joined, False) if joined.strip() else None
+
+    return None
+
+
 def input_empty(screen: str, tool: str, *, cursor_row: int | None = None,
                 cursor_column: int | None = None) -> bool:
     """An input line is safe to type into only when known empty."""
@@ -1095,20 +1256,28 @@ def _check_screen(
     if draft_probe:
         if tool in ("claude-code", "antigravity"):
             physical = termlib.tmux_read(data_root, "capture-pane", "-pe", "-t", pane["id"])
-            composer = _framed_draft_frame(physical.stdout or "", int(pane["cursor_x"]), int(pane["cursor_y"]), tool=tool)
-            return (sid, {**pane, "draft_row": composer}, "") if composer and not physical.returncode else (sid, None, WHY_INPUT)
+            phys_out = physical.stdout or ""
+            composer = _framed_draft_frame(phys_out, int(pane["cursor_x"]), int(pane["cursor_y"]), tool=tool)
+            if composer and not physical.returncode:
+                return sid, {**pane, "draft_row": composer, "draft_physical": phys_out}, ""
+            return sid, None, WHY_INPUT
         if tool == "opencode":
             physical = termlib.tmux_read(data_root, "capture-pane", "-pe", "-t", pane["id"])
-            composer = _opencode_draft_frame(physical.stdout or "", int(pane["cursor_x"]), int(pane["cursor_y"]))
-            return (sid, {**pane, "draft_row": composer}, "") if composer and not physical.returncode else (sid, None, WHY_INPUT)
+            phys_out = physical.stdout or ""
+            composer = _opencode_draft_frame(phys_out, int(pane["cursor_x"]), int(pane["cursor_y"]))
+            if composer and not physical.returncode:
+                return sid, {**pane, "draft_row": composer, "draft_physical": phys_out}, ""
+            return sid, None, WHY_INPUT
         if state is not False:
             return sid, None, WHY_INPUT
+        physical = termlib.tmux_read(data_root, "capture-pane", "-pe", "-t", pane["id"])
+        phys_out = physical.stdout or "" if not physical.returncode else display
         rows = display.split("\n")
         top = next((i for i in range(len(rows) - 1, -1, -1)
                     if _after_prompt(_cells(rows[i]), _CODEX_PROMPT) is not None), None)
         if top is None:
             return sid, None, WHY_UNREADABLE_INPUT
-        return sid, {**pane, "draft_row": "\n".join(rows[top:])}, ""
+        return sid, {**pane, "draft_row": "\n".join(rows[top:]), "draft_physical": phys_out}, ""
     if state is True and tool in ("claude-code", "antigravity"):
         prompt_glyph = _prompt_glyph(tool)
         # Count joined rows from the physical cursor to the bottom. Wrapped
@@ -1283,6 +1452,36 @@ def try_terminal(data_root: Path, msg_id: str) -> tuple[bool, str]:
 
 _DRAFT_REDRAW_WAIT_S = 0.04
 _DRAFT_REDRAW_ATTEMPTS = 25
+_DRAFT_STUCK_LOG_INTERVAL_S = 300.0
+_FORCE_CLEAR_MAX_STEPS = 25
+_SECONDS_PER_MINUTE = 60
+_WIDE_CELL_WIDTH = 2
+_CONTINUATION_INDENT = 2
+_RIGHT_MARGIN_CELLS = 1
+
+_draft_stuck_log_lock = threading.Lock()
+_draft_stuck_logged: dict[tuple[str, str], tuple[str, float]] = {}
+
+
+def _note_draft_stuck(root: Path, sid: str, agent: str, cause: str) -> None:
+    """Record draft_stuck in stall.py and write a throttled warning (never draft text)."""
+    stall.note_draft_stuck(root, sid, agent, cause)
+    key = (str(root), sid)
+    now = time.monotonic()
+    should_log = False
+    with _draft_stuck_log_lock:
+        prev = _draft_stuck_logged.get(key)
+        if prev is None or prev[0] != cause or now - prev[1] >= _DRAFT_STUCK_LOG_INTERVAL_S:
+            _draft_stuck_logged[key] = (cause, now)
+            should_log = True
+    if should_log:
+        log.warning("draft blocks delivery in %s (%s): %s", sid, agent, cause)
+
+
+def _clear_draft_stuck(root: Path, sid: str) -> None:
+    stall.clear_draft_stuck(root, sid)
+    with _draft_stuck_log_lock:
+        _draft_stuck_logged.pop((str(root), sid), None)
 
 
 def _draft_check(root: Path, sid: str, agent: str, **kwargs: Any) -> dict[str, str] | None:
@@ -1294,44 +1493,347 @@ def _tool_of_agent(agent: str) -> str:
     return agent_tool_of(agent)
 
 
+def _extract_pane_screen_draft(pane: dict[str, str], tool: str) -> tuple[str, bool] | None:
+    physical = pane.get("draft_physical")
+    if not isinstance(physical, str) or not physical:
+        return None
+    try:
+        col = int(pane["cursor_x"])
+        row = int(pane["cursor_y"])
+        width = int(pane["width"])
+    except (KeyError, TypeError, ValueError):
+        return None
+    return _screen_draft(physical, tool, row, col, width)
+
+
+def _screen_draft_start_col(pane: dict[str, str], tool: str) -> int | None:
+    if tool in ("claude-code", "antigravity", "codex"):
+        return _INPUT_START_COLUMN
+    if tool == "opencode":
+        phys = pane.get("draft_physical")
+        if not isinstance(phys, str) or not phys:
+            return None
+        bounds = _opencode_composer_bounds([_styled_cells(line) for line in phys.splitlines()])
+        return None if bounds is None else bounds[2] + _OPENCODE_INPUT_OFFSET
+    return None
+
+
+def _prove_screen_draft_end(
+    root: Path,
+    sid: str,
+    agent: str,
+    pane: dict[str, str],
+    identity: tuple[str, ...],
+    revision: int,
+    tool: str,
+    text: str,
+) -> tuple[dict[str, str] | None, dict[str, str]]:
+    """Prove via C-a -> C-e that no invisible trailing whitespace sits past ``text``.
+
+    Returns ``(proved_pane, latest_pane)``. ``proved_pane`` is non-None ONLY when
+    C-a moves the cursor to ``start_col`` and C-e moves it back to exactly ``end_col``.
+    If C-e lands past ``end_col`` (invisible trailing spaces/tabs), the draft is left
+    untouched on screen and the idle timer carries onto the updated cursor frame.
+    """
+    start_col = _screen_draft_start_col(pane, tool)
+    if start_col is None:
+        return None, pane
+    end_col = start_col + _display_width(text)
+    if end_col <= start_col or int(pane.get("cursor_x") or -1) != end_col:
+        return None, pane
+    if _guarded_pane_action(root, sid, pane, f"send-keys -t {pane['id']} C-a") is not True:
+        return None, pane
+    at_start: dict[str, str] | None = None
+    for _ in range(_DRAFT_REDRAW_ATTEMPTS):
+        if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
+            return None, pane
+        cur = _draft_check(root, sid, agent, draft_probe=True)
+        if (cur is not None and draftdelivery.pane_identity(cur) == identity
+                and int(cur["cursor_x"]) == start_col):
+            got = _extract_pane_screen_draft(cur, tool)
+            if got is not None and got[0] == text:
+                at_start = cur
+                break
+        time.sleep(_DRAFT_REDRAW_WAIT_S)
+    if at_start is None:
+        return None, pane
+    if _guarded_pane_action(root, sid, at_start, f"send-keys -t {at_start['id']} C-e") is not True:
+        draftdelivery.carry_editor_frame(root, sid, revision, pane, at_start)
+        return None, at_start
+    at_end: dict[str, str] | None = None
+    for _ in range(_DRAFT_REDRAW_ATTEMPTS):
+        if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
+            return None, at_start
+        cur = _draft_check(root, sid, agent, draft_probe=True)
+        if (cur is not None and draftdelivery.pane_identity(cur) == identity
+                and int(cur["cursor_x"]) >= end_col):
+            at_end = cur
+            break
+        time.sleep(_DRAFT_REDRAW_WAIT_S)
+    if at_end is None:
+        draftdelivery.carry_editor_frame(root, sid, revision, pane, at_start)
+        return None, at_start
+    if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
+        return None, at_end
+    got_end = _extract_pane_screen_draft(at_end, tool)
+    if got_end == (text, True) and int(at_end["cursor_x"]) == end_col:
+        return at_end, at_end
+    draftdelivery.carry_editor_frame(root, sid, revision, pane, at_end)
+    return None, at_end
+
+
+def _single_line_clear_action(tool: str, target: str) -> str:
+    if tool == "codex":
+        return f"send-keys -t {target} C-a ; send-keys -t {target} C-k"
+    return f"send-keys -t {target} C-e ; send-keys -t {target} C-u"
+
+
+def _wait_for_empty_composer(root: Path, sid: str, agent: str, identity: tuple[str, ...], revision: int, *,
+                             require_claude_stash: bool = False) -> dict[str, str] | None:
+    for _ in range(_DRAFT_REDRAW_ATTEMPTS):
+        if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
+            break
+        empty = _draft_check(root, sid, agent)
+        if (empty and draftdelivery.pane_identity(empty) == identity
+                and (not require_claude_stash or _claude_stash_present(root, empty) is True)):
+            return empty
+        time.sleep(_DRAFT_REDRAW_WAIT_S)
+    return None
+
+
+def _clear_composer_force(root: Path, sid: str, agent: str, pane: dict[str, str],
+                          identity: tuple[str, ...], revision: int, tool: str) -> dict[str, str] | None:
+    """Clear a multi-line or unmovable draft strictly after proving it is still present.
+
+    Antigravity treats a second Ctrl+C as process exit, so it is cleared bottom-up
+    with guarded Down / Ctrl+E Ctrl+U Backspace steps instead of Ctrl+C.
+    """
+    if tool != "antigravity":
+        if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
+            return None
+        fresh = _draft_check(root, sid, agent, draft_probe=True)
+        if fresh is None or draftdelivery.pane_identity(fresh) != identity:
+            return None
+        if _guarded_pane_action(root, sid, fresh, f"send-keys -t {fresh['id']} C-c") is not True:
+            return None
+        return _wait_for_empty_composer(root, sid, agent, identity, revision)
+
+    for _ in range(_FORCE_CLEAR_MAX_STEPS):
+        if termlib.operator_revision(root, sid) != revision or termlib.operator_editing(root, sid):
+            return None
+        empty = _draft_check(root, sid, agent)
+        if empty and draftdelivery.pane_identity(empty) == identity:
+            return empty
+        current = _draft_check(root, sid, agent, draft_probe=True)
+        if current is None or draftdelivery.pane_identity(current) != identity:
+            return None
+        target = current["id"]
+        # Move to the bottom composer line when cursor is above it, then clear line + join up.
+        phys = current.get("draft_physical") or ""
+        cur_y = int(current["cursor_y"])
+        at_bottom = True
+        if phys:
+            rows = [_cells(ln) for ln in phys.splitlines()]
+            top = next((i for i in range(cur_y, 0, -1)
+                        if _after_prompt(rows[i], _ANTIGRAVITY_PROMPT) is not None and _is_rule(rows[i - 1])), None)
+            if top is not None:
+                bottom = _antigravity_bottom_rule(rows, top, len(_text(rows[top - 1]).strip()))
+                if bottom is not None and cur_y < bottom - 1:
+                    at_bottom = False
+        action = (f"send-keys -t {target} Down" if not at_bottom
+                  else f"send-keys -t {target} C-e ; send-keys -t {target} C-u ; send-keys -t {target} BSpace")
+        if _guarded_pane_action(root, sid, current, action) is not True:
+            return None
+        time.sleep(_DRAFT_REDRAW_WAIT_S)
+    return _wait_for_empty_composer(root, sid, agent, identity, revision)
+
+
 def _move_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None, draftdelivery.Candidate | None]:
-    if agent.startswith(("codex-", "ag-", "oc-")):
-        return _move_editor_draft(root, sid, agent)
-    if (pane := _draft_check(root, sid, agent, draft_probe=True)) and _draft_connection(root, sid, agent, pane):
-        return _move_editor_draft(root, sid, agent)
-    candidate = draftdelivery.candidate_for(root, sid, agent)
-    if candidate is None:
-        return None, None
+    """Move an idle draft out of the input line before delivery.
+
+    Order:
+    1. Wait ``agent.draft_idle_seconds`` (default 60 s) with unchanged screen and revision.
+    2. Lossless move first:
+       - Claude Code native stash (C-s) when no stash is already present (lossless for
+         single-line, multi-line and attachments alike);
+       - Screen-copy (primary for all 4 tools, works without SP_DRAFT_EDITOR) when a
+         single-line draft is provably visible in full;
+       - External editor (SP_DRAFT_EDITOR) when connected and screen is incomplete.
+    3. When lossless move is impossible: emit stall ``draft_stuck`` + throttled warning.
+       If ``agent.draft_force_delivery`` is enabled and the same draft stays unchanged for
+       ``agent.draft_force_minutes`` (default 45 min), copy what is visible to draft-recovery
+       with ``lossy=True``, clear the composer, and deliver (restoring best-effort afterwards).
+    """
     try:
         with acquire_flock(termlib.input_lock(root, sid), timeout_s=0):
             if draftdelivery.saved(root, sid):
+                _note_draft_stuck(root, sid, agent, "saved_draft_pending")
                 return None, None
-            pane = _draft_check(root, sid, agent, draft_text=candidate.text, reject_stash=True)
-            wait = int(app_settings.load(root)["agent.draft_idle_seconds"])
-            if (pane is None or candidate.pane != draftdelivery.pane_identity(pane)
-                    or not draftdelivery.observe(root, sid, candidate, pane, wait)):
+            pane = _draft_check(root, sid, agent, draft_probe=True)
+            if pane is None:
                 return None, None
-            draftdelivery.save(root, sid, candidate, pane)
-            fresh = _draft_check(root, sid, agent, draft_text=candidate.text, reject_stash=True)
-            if (fresh != pane or termlib.operator_editing(root, sid)
-                    or termlib.operator_revision(root, sid) != candidate.revision):
-                draftdelivery.forget(root, sid)
+            revision = termlib.operator_revision(root, sid)
+            identity = draftdelivery.pane_identity(pane)
+            cfg = app_settings.load(root)
+            idle_wait = int(cfg["agent.draft_idle_seconds"])
+            if not draftdelivery.observe_editor(root, sid, revision, pane, idle_wait):
+                _clear_draft_stuck(root, sid)
                 return None, None
-            moved = _guarded_pane_action(root, sid, pane, f"send-keys -t {pane['id']} C-s")
-            if moved is False:
+            if (_draft_check(root, sid, agent, draft_probe=True) != pane
+                    or termlib.operator_revision(root, sid) != revision
+                    or termlib.operator_editing(root, sid)):
+                return None, None
+
+            tool = _tool_of_agent(agent)
+            extracted = _extract_pane_screen_draft(pane, tool)
+            connection = _draft_connection(root, sid, agent, pane)
+            stuck_cause = "no_editor_connection"
+
+            # Path A: Claude Code native stash (lossless even for multi-line/images).
+            if tool == "claude-code" and _claude_stash_present(root, pane) is False:
+                moved_claude = _move_claude_native_stash(root, sid, agent, pane, identity, revision, extracted, connection)
+                if moved_claude is not None:
+                    _clear_draft_stuck(root, sid)
+                    return moved_claude
+                stuck_cause = "stash_failed"
+
+            # Path B: Primary lossless screen-copy (all 4 tools, no SP_DRAFT_EDITOR needed).
+            if extracted is not None and extracted[1] is True:
+                text = extracted[0]
+                proved, latest = _prove_screen_draft_end(root, sid, agent, pane, identity, revision, tool, text)
+                pane = latest
+                if termlib.operator_editing(root, sid) or termlib.operator_revision(root, sid) != revision:
+                    return None, None
+                if proved is not None:
+                    candidate = draftdelivery.Candidate(agent, tool or "codex", identity, revision, text, 0)
+                    draftdelivery.save(root, sid, candidate, proved, frame=proved["draft_row"], method="screen")
+                    fresh = _draft_check(root, sid, agent, draft_probe=True)
+                    if (fresh != proved or termlib.operator_editing(root, sid)
+                            or termlib.operator_revision(root, sid) != revision):
+                        draftdelivery.discard_saved(root, sid)
+                        return None, None
+                    cleared = _guarded_pane_action(root, sid, proved, _single_line_clear_action(tool, proved["id"]))
+                    if cleared is True:
+                        empty = _wait_for_empty_composer(root, sid, agent, identity, revision)
+                        if empty is not None:
+                            _clear_draft_stuck(root, sid)
+                            return empty, candidate
+                    after_clear = _draft_check(root, sid, agent, draft_probe=True)
+                    if cleared is False or (after_clear is not None and after_clear.get("draft_row") == proved["draft_row"]):
+                        draftdelivery.discard_saved(root, sid)
+                    stuck_cause = "clear_failed"
+                else:
+                    stuck_cause = "trailing_whitespace"
+
+            # Path C: Secondary lossless external editor (multi-line / wrapped / markers).
+            if connection is not None and not (tool == "claude-code" and _claude_stash_present(root, pane) is not False):
+                moved_editor = _transfer_via_editor(root, sid, agent, pane, identity, revision, tool, connection)
+                if moved_editor is not None:
+                    _clear_draft_stuck(root, sid)
+                    return moved_editor
+                stuck_cause = "transfer_failed"
+
+            # Lossless move was impossible: check hard delivery threshold (same observe_editor clock).
+            force_on = bool(cfg.get("agent.draft_force_delivery", True))
+            force_minutes = int(cfg.get("agent.draft_force_minutes", app_settings.DRAFT_FORCE_DEFAULT_MINUTES))
+            force_wait = max(idle_wait, force_minutes * _SECONDS_PER_MINUTE)
+            if not force_on or not draftdelivery.observe_editor(root, sid, revision, pane, force_wait):
+                _note_draft_stuck(root, sid, agent, stuck_cause)
+                return None, None
+
+            # Hard delivery after threshold: save best-effort visible text, clear composer, deliver.
+            best_text = extracted[0] if extracted is not None else _fallback_visible_text(pane)
+            candidate = draftdelivery.Candidate(agent, tool or "codex", identity, revision, best_text, 0)
+            draftdelivery.save(root, sid, candidate, pane, frame=pane["draft_row"], method="force", lossy=True)
+            empty = _clear_composer_force(root, sid, agent, pane, identity, revision, tool)
+            if empty is not None:
+                draftdelivery.note_force_delivery(root, agent, force_minutes)
+                _clear_draft_stuck(root, sid)
+                log.warning("force-moved unmovable draft in %s (%s) after %d min (%s)",
+                            sid, agent, force_minutes, stuck_cause)
+                return empty, candidate
+            after_force = _draft_check(root, sid, agent, draft_probe=True)
+            if after_force is not None and after_force.get("draft_row") == pane["draft_row"]:
                 draftdelivery.discard_saved(root, sid)
-            if moved is not True:
-                return None, None
-            for _ in range(_DRAFT_REDRAW_ATTEMPTS):
-                if termlib.operator_revision(root, sid) != candidate.revision or termlib.operator_editing(root, sid):
-                    break
-                empty = _draft_check(root, sid, agent)
-                if empty and draftdelivery.pane_identity(empty) == candidate.pane and _claude_stash_present(root, empty) is True:
-                    return empty, candidate
-                time.sleep(_DRAFT_REDRAW_WAIT_S)
+            _note_draft_stuck(root, sid, agent, "force_clear_failed")
     except (OSError, ValueError, termlib.TmuxError):
         log.warning("could not move the saved terminal draft in %s", sid)
+        _note_draft_stuck(root, sid, agent, "draft_error")
     return None, None
+
+
+def _fallback_visible_text(pane: dict[str, str]) -> str:
+    raw = str(pane.get("draft_row") or "")
+    lines = raw.splitlines()
+    if lines and re.fullmatch(r"\d+:\d+", lines[0].strip()):
+        lines = lines[1:]
+    return "\n".join(lines).strip()
+
+
+def _move_claude_native_stash(
+    root: Path,
+    sid: str,
+    agent: str,
+    pane: dict[str, str],
+    identity: tuple[str, ...],
+    revision: int,
+    extracted: tuple[str, bool] | None,
+    connection: tuple[Path, str] | None,
+) -> tuple[dict[str, str], draftdelivery.Candidate] | None:
+    if connection is not None:
+        exported: list[str] = []
+
+        def accept_export(before: str) -> bool:
+            if termlib.operator_editing(root, sid) or termlib.operator_revision(root, sid) != revision or not before:
+                return False
+            current = _pane(root, sid)
+            if current is None or draftdelivery.pane_identity(current) != identity:
+                return False
+            exported.append(before)
+            return True
+
+        if drafteditor.transfer(
+            *connection, "verify", "",
+            lambda: _draft_editor_key(root, sid, agent, pane), accept_export,
+            publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant),
+        ) and exported:
+            text = exported[0]
+            candidate = draftdelivery.Candidate(agent, "claude-code", identity, revision, text, 0)
+            draftdelivery.save(root, sid, candidate, pane, frame=pane["draft_row"], method="claude_stash")
+            if not _stash_exported_claude(root, sid, agent, pane, revision):
+                draftdelivery.discard_saved(root, sid)
+                return None
+            empty = _wait_for_empty_composer(root, sid, agent, identity, revision, require_claude_stash=True)
+            if empty is not None:
+                return empty, candidate
+            still = _draft_check(root, sid, agent, draft_probe=True)
+            if still is not None and still.get("draft_row") == pane["draft_row"] and _claude_stash_present(root, still) is False:
+                draftdelivery.discard_saved(root, sid)
+            return None
+    # Native C-s stashes and restores losslessly inside Claude Code, but without an exact
+    # editor export the fallback disk copy comes only from the screen (unproved end-of-line),
+    # so mark it lossy=True in case the native stash is ever lost on restart.
+    text = extracted[0] if extracted is not None else _fallback_visible_text(pane)
+    candidate = draftdelivery.Candidate(agent, "claude-code", identity, revision, text, 0)
+    draftdelivery.save(root, sid, candidate, pane, frame=pane["draft_row"], method="claude_stash", lossy=True)
+    fresh = _draft_check(root, sid, agent, draft_probe=True)
+    if (fresh is None or fresh != pane or termlib.operator_editing(root, sid)
+            or termlib.operator_revision(root, sid) != revision
+            or _claude_stash_present(root, fresh) is not False):
+        draftdelivery.discard_saved(root, sid)
+        return None
+    moved = _guarded_pane_action(root, sid, pane, f"send-keys -t {pane['id']} C-s")
+    if moved is False:
+        draftdelivery.discard_saved(root, sid)
+    if moved is not True:
+        return None
+    empty = _wait_for_empty_composer(root, sid, agent, identity, revision, require_claude_stash=True)
+    if empty is not None:
+        return empty, candidate
+    still = _draft_check(root, sid, agent, draft_probe=True)
+    if still is not None and still.get("draft_row") == pane["draft_row"] and _claude_stash_present(root, still) is False:
+        draftdelivery.discard_saved(root, sid)
+    return None
 
 
 def _draft_connection(root: Path, sid: str, agent: str, pane: dict[str, str]) -> tuple[Path, str] | None:
@@ -1352,66 +1854,56 @@ def _draft_connection(root: Path, sid: str, agent: str, pane: dict[str, str]) ->
     return None
 
 
-def _move_editor_draft(root: Path, sid: str, agent: str) -> tuple[dict[str, str] | None, draftdelivery.Candidate | None]:
-    try:
-        with acquire_flock(termlib.input_lock(root, sid), timeout_s=0):
-            if draftdelivery.saved(root, sid):
-                return None, None
-            pane = _draft_check(root, sid, agent, draft_probe=True)
-            if pane is None or (connection := _draft_connection(root, sid, agent, pane)) is None:
-                return None, None
-            revision = termlib.operator_revision(root, sid)
-            identity = draftdelivery.pane_identity(pane)
-            wait = int(app_settings.load(root)["agent.draft_idle_seconds"])
-            if not draftdelivery.observe_editor(root, sid, revision, pane, wait):
-                return None, None
-            if (_draft_check(root, sid, agent, draft_probe=True) != pane
-                    or termlib.operator_revision(root, sid) != revision):
-                return None, None
-            tool = _tool_of_agent(agent)
-            native = tool == "claude-code"
-            opencode = tool == "opencode"
-            if native and _claude_stash_present(root, pane) is not False:
-                return None, None
-            candidate = None
+def _transfer_via_editor(
+    root: Path,
+    sid: str,
+    agent: str,
+    pane: dict[str, str],
+    identity: tuple[str, ...],
+    revision: int,
+    tool: str,
+    connection: tuple[Path, str],
+) -> tuple[dict[str, str], draftdelivery.Candidate] | None:
+    native = tool == "claude-code"
+    opencode = tool == "opencode"
+    if native and _claude_stash_present(root, pane) is not False:
+        return None
+    candidate = None
 
-            def accept(text: str) -> bool:
-                nonlocal candidate
-                if termlib.operator_editing(root, sid) or termlib.operator_revision(root, sid) != revision:
-                    return False
-                current = _pane(root, sid)
-                if current is None or draftdelivery.pane_identity(current) != identity:
-                    return False
-                if not text:
-                    return False
-                candidate = draftdelivery.Candidate(agent, tool or "codex", identity, revision, text, 0)
-                draftdelivery.save(root, sid, candidate, pane, frame=pane["draft_row"] if native else "")
-                return termlib.operator_revision(root, sid) == revision and not termlib.operator_editing(root, sid)
+    def accept(text: str) -> bool:
+        nonlocal candidate
+        if termlib.operator_editing(root, sid) or termlib.operator_revision(root, sid) != revision:
+            return False
+        current = _pane(root, sid)
+        if current is None or draftdelivery.pane_identity(current) != identity:
+            return False
+        if not text:
+            return False
+        candidate = draftdelivery.Candidate(agent, tool or "codex", identity, revision, text, 0)
+        draftdelivery.save(
+            root, sid, candidate, pane,
+            frame=pane["draft_row"] if native else "",
+            method="claude_stash" if native else "editor",
+        )
+        return termlib.operator_revision(root, sid) == revision and not termlib.operator_editing(root, sid)
 
-            mode = "verify" if (native or opencode) else "stash"
-            if not drafteditor.transfer(*connection, mode, "",
-                                        lambda: _draft_editor_key(root, sid, agent, pane), accept,
-                                        publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant)):
-                return None, None
-            if native and not _stash_exported_claude(root, sid, agent, pane, revision):
-                return None, None
-            if opencode:
-                cleared = _clear_exported_opencode(root, sid, agent, pane, revision)
-                if cleared is False:
-                    draftdelivery.discard_saved(root, sid)
-                if cleared is not True:
-                    return None, None
-            for _ in range(_DRAFT_REDRAW_ATTEMPTS):
-                if termlib.operator_revision(root, sid) != revision:
-                    break
-                empty = _draft_check(root, sid, agent)
-                if (empty and draftdelivery.pane_identity(empty) == identity
-                        and (not native or _claude_stash_present(root, empty) is True)):
-                    return empty, candidate
-                time.sleep(_DRAFT_REDRAW_WAIT_S)
-    except (OSError, ValueError, termlib.TmuxError):
-        log.warning("could not move the saved terminal draft in %s", sid)
-    return None, None
+    mode = "verify" if (native or opencode) else "stash"
+    if not drafteditor.transfer(*connection, mode, "",
+                                lambda: _draft_editor_key(root, sid, agent, pane), accept,
+                                publish=lambda grant: termlib.commit_operator_action(root, sid, revision, grant)):
+        return None
+    if native and not _stash_exported_claude(root, sid, agent, pane, revision):
+        return None
+    if opencode:
+        cleared = _clear_exported_opencode(root, sid, agent, pane, revision)
+        if cleared is False:
+            draftdelivery.discard_saved(root, sid)
+        if cleared is not True:
+            return None
+    empty = _wait_for_empty_composer(root, sid, agent, identity, revision, require_claude_stash=native)
+    if empty is not None and candidate is not None:
+        return empty, candidate
+    return None
 
 
 def _claude_stash_present(root: Path, pane: dict[str, str]) -> bool | None:
@@ -1455,8 +1947,64 @@ def _draft_editor_key(root: Path, sid: str, agent: str, pane: dict[str, str]) ->
     return _guarded_pane_action(root, sid, pane, action)
 
 
+def _frame_body(frame: str) -> str:
+    """Composer text rows without the leading ``row:col`` cursor line."""
+    lines = frame.splitlines()
+    if lines and re.fullmatch(r"\d+:\d+", lines[0].strip()):
+        return "\n".join(lines[1:])
+    return frame
+
+
+def _retire_automatic(root: Path, sid: str, record: dict[str, Any]) -> None:
+    if record.get("lossy"):
+        draftdelivery.archive_lossy(root, sid, restored=False)
+    else:
+        draftdelivery.manual(root, sid)
+
+
+def _paste_and_verify_screen(
+    root: Path,
+    sid: str,
+    agent: str,
+    pane: dict[str, str],
+    identity: tuple[str, ...],
+    text: str,
+    revision: int,
+    *,
+    tool: str,
+    lossy: bool,
+) -> bool:
+    if not text:
+        return True
+    buf = f"sp-draft-{sid}"
+    target = pane["id"]
+    if termlib.tmux(root, "load-buffer", "-b", buf, "-", input=text).returncode != 0:
+        return False
+    try:
+        if (_draft_check(root, sid, agent) != pane or termlib.operator_editing(root, sid)
+                or termlib.operator_revision(root, sid) != revision):
+            return False
+        if _guarded_pane_action(root, sid, pane, f"paste-buffer -p -d -b {buf} -t {target}") is not True:
+            return False
+        for _ in range(_DRAFT_REDRAW_ATTEMPTS):
+            if termlib.operator_revision(root, sid) != revision:
+                break
+            verified = _draft_check(root, sid, agent, draft_probe=True)
+            if verified and draftdelivery.pane_identity(verified) == identity:
+                if lossy:
+                    return True
+                got = _extract_pane_screen_draft(verified, tool)
+                if got is not None and got[1] is True and got[0] == text:
+                    return True
+            time.sleep(_DRAFT_REDRAW_WAIT_S)
+        return False
+    finally:
+        termlib.tmux(root, "delete-buffer", "-b", buf)
+
+
 def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRestore | None = None) -> bool:
     """Recover into a proved empty editor, leaving the saved copy on any ambiguity."""
+    record: dict[str, Any] | None = None
     try:
         with acquire_flock(termlib.input_lock(root, sid), timeout_s=0):
             record = draftdelivery.saved(root, sid)
@@ -1464,11 +2012,17 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
                 draftdelivery.manual(root, sid)
                 return False
             agent, text = str(record.get("agent_id") or ""), record["text"]
+            tool = str(record.get("tool") or _tool_of_agent(agent))
+            method = str(record.get("method") or "")
+            is_lossy = bool(record.get("lossy")) or method == "force"
             revision = termlib.operator_revision(root, sid)
             if automatic is not None and automatic.revision != revision:
-                draftdelivery.manual(root, sid)
+                _retire_automatic(root, sid, record)
                 return False
-            editor_restore = record.get("tool") in ("codex", "antigravity", "opencode")
+            screen_restore = method in ("screen", "force") or (is_lossy and method != "claude_stash")
+            editor_restore = (not screen_restore
+                              and method != "claude_stash"
+                              and record.get("tool") in ("codex", "antigravity", "opencode"))
             if editor_restore and automatic is not None and automatic.verifying:
                 if _verify_codex_draft(root, sid, agent, automatic.pane, text, revision):
                     draftdelivery.forget(root, sid)
@@ -1476,15 +2030,16 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
                 if time.monotonic() >= automatic.settle_until:
                     draftdelivery.manual(root, sid)
                 return False
-            if automatic is not None and record.get("frame"):
+            if not screen_restore and not editor_restore and automatic is not None and record.get("frame"):
                 restored = _draft_check(root, sid, agent, draft_probe=True)
                 if (restored and draftdelivery.pane_identity(restored) == automatic.pane
-                        and restored["draft_row"] == record["frame"] and _claude_stash_present(root, restored) is False):
+                        and _frame_body(restored["draft_row"]) == _frame_body(record["frame"])
+                        and _claude_stash_present(root, restored) is False):
                     draftdelivery.forget(root, sid)
                     return True
                 if automatic.verifying:
                     if time.monotonic() >= automatic.settle_until:
-                        draftdelivery.manual(root, sid)
+                        _retire_automatic(root, sid, record)
                     return False
             current, pane, why = _check(root, agent, idle_only=True, terminal_sid=sid if agent.startswith("codex-") else "")
             if pane is None or current != sid:
@@ -1495,10 +2050,21 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
                     settling = why in (WHY_INPUT, WHY_UNREADABLE_INPUT) and time.monotonic() < automatic.settle_until
                     busy = why in (WHY_WORKING, WHY_BUSY) or meta.get("pending_turn") is not None
                     if not (same_pane and (busy or settling)):
-                        draftdelivery.manual(root, sid)
+                        _retire_automatic(root, sid, record)
                 return False
             identity = draftdelivery.pane_identity(pane)
             if automatic is not None and identity != automatic.pane:
+                _retire_automatic(root, sid, record)
+                return False
+            if screen_restore:
+                ok_screen = _paste_and_verify_screen(root, sid, agent, pane, identity, text, revision,
+                                                     tool=tool, lossy=is_lossy)
+                if is_lossy:
+                    draftdelivery.archive_lossy(root, sid, restored=ok_screen)
+                    return ok_screen
+                if ok_screen:
+                    draftdelivery.forget(root, sid)
+                    return True
                 draftdelivery.manual(root, sid)
                 return False
             if editor_restore:
@@ -1518,27 +2084,30 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
             stash = _claude_stash_present(root, pane)
             if stash is None:
                 if automatic is None or time.monotonic() >= automatic.settle_until:
-                    draftdelivery.manual(root, sid)
+                    _retire_automatic(root, sid, record)
                 return False
             native = stash and record.get("tool") == "claude-code" and list(identity) == record.get("pane")
             if stash and not native:
-                draftdelivery.manual(root, sid)
+                _retire_automatic(root, sid, record)
+                return False
+            if not native and is_lossy:
+                _retire_automatic(root, sid, record)
                 return False
             buf = f"sp-draft-{sid}"
             if native:
                 action = f"send-keys -t {target} C-s"
             else:
                 if termlib.tmux(root, "load-buffer", "-b", buf, "-", input=text).returncode != 0:
-                    draftdelivery.manual(root, sid)
+                    _retire_automatic(root, sid, record)
                     return False
                 action = f"paste-buffer -p -d -b {buf} -t {target}"
             try:
                 if (_draft_check(root, sid, agent) != pane or termlib.operator_editing(root, sid)
                         or termlib.operator_revision(root, sid) != revision):
-                    draftdelivery.manual(root, sid)
+                    _retire_automatic(root, sid, record)
                     return False
                 if _guarded_pane_action(root, sid, pane, action) is not True:
-                    draftdelivery.manual(root, sid)
+                    _retire_automatic(root, sid, record)
                     return False
                 if native and record.get("frame") and automatic is not None:
                     draftdelivery.verify_when_ready(root, sid, automatic)
@@ -1550,7 +2119,7 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
                     verified = (_draft_check(root, sid, agent, draft_probe=True) if frame
                                 else _draft_check(root, sid, agent, draft_text=text))
                     if (verified and draftdelivery.pane_identity(verified) == identity
-                            and (not frame or verified["draft_row"] == frame)
+                            and (not frame or _frame_body(verified["draft_row"]) == _frame_body(frame))
                             and _claude_stash_present(root, verified) is False):
                         draftdelivery.forget(root, sid)
                         return True
@@ -1558,11 +2127,14 @@ def restore_draft(root: Path, sid: str, *, automatic: draftdelivery.AutomaticRes
             finally:
                 if not native:
                     termlib.tmux(root, "delete-buffer", "-b", buf)
-            draftdelivery.manual(root, sid)
+            _retire_automatic(root, sid, record)
     except FileSafetyError:
         return False
     except (OSError, ValueError, termlib.TmuxError):
-        draftdelivery.manual(root, sid)
+        if record is not None:
+            _retire_automatic(root, sid, record)
+        else:
+            draftdelivery.manual(root, sid)
         log.warning("could not restore the saved terminal draft in %s", sid)
     return False
 
@@ -1654,6 +2226,8 @@ def _try_in_pane(data_root: Path, sid: str, msg_id: str) -> tuple[bool, str]:
     moved = None
     if current == sid and pane is None and why == WHY_INPUT:
         pane, moved = _move_draft(data_root, sid, agent)
+    else:
+        _clear_draft_stuck(data_root, sid)
     if pane is None:
         return False, why
     if current != sid:
@@ -1828,7 +2402,7 @@ _NO_BACKOFF = ("draft", "copy")
 #: minute). The pause between tries doubles from the first to the longest:
 #: 3, 6, 12, 12 … seconds. A message goes in at most that long after the
 #: menu closes, which a person at the terminal does not notice.
-_GROWING = ("unreadable", "permission", "action")
+_GROWING = ("unreadable", "permission", "action", "draft_stuck")
 UNREADABLE_FIRST_PAUSE_S = 3.0
 UNREADABLE_MAX_PAUSE_S = 12.0
 
@@ -1974,6 +2548,8 @@ def retry_waiting(data_root: Path) -> int:
         typed += ok
         code = "" if ok else waiting_reason(agent, why)
         if not ok:
+            if code == "draft":
+                stalls = None
             if stalls is None and code not in ("startup", "permission", "action"):
                 try:
                     stalls = stall.refresh(data_root)
@@ -1985,9 +2561,11 @@ def retry_waiting(data_root: Path) -> int:
         if not ok and r["wait_reason"] != told:
             reasons[r["id"]] = told
         # One count per recipient and round: a success wins, else the
-        # first failure's reason. Backoff always uses transport's own code.
+        # first failure's reason. Backoff uses transport's own code except
+        # stuck drafts which reuse _GROWING so retries keep going without spinning.
+        backoff_code = "draft_stuck" if told == "stall_draft_stuck" else code
         if ok or agent not in rounds:
-            rounds[agent] = (bool(ok), code)
+            rounds[agent] = (bool(ok), backoff_code)
     for agent, (sent, code) in rounds.items():
         _note_round(data_root, agent, sent, code, now)
     # A recipient with nothing waiting any more (its messages went another
@@ -1998,6 +2576,15 @@ def retry_waiting(data_root: Path) -> int:
     waiting_ids = {r["id"] for r in rows}
     for gone in [k for k in _failing if k[0] == str(data_root) and k[1] not in waiting_ids]:
         del _failing[gone]
+    for stuck_sid, stuck_agent in stall.draft_stuck_entries(data_root):
+        if stuck_agent in waiting_for:
+            continue
+        ping_file = data_root / pingstate.DIRECTORY / f"{stuck_agent}.json"
+        if ping_file.is_file():
+            pstate = pingstate.read(ping_file)
+            if pstate.get("enabled") and pstate.get("draft_wait"):
+                continue
+        _clear_draft_stuck(data_root, stuck_sid)
     track_waiting(data_root, reasons)
     return typed
 
@@ -2053,14 +2640,26 @@ def _ping_one(root: Path, path: Path, clock: Callable[[], datetime], seconds: in
 
     with acquire_flock(termlib.delivery_lock(root, sid), timeout_s=0):
         current, pinned, why = _check(root, agent, idle_only=True, columns=columns)
-        if current == sid and why == WHY_INPUT:
-            pingstate.record_draft_wait(path, sid, ended, clock().timestamp(), seconds)
-        elif state.get("draft_wait") and why != WHY_BUSY:
-            with pingstate.edit(path, timeout=0) as current_state:
-                current_state.pop("draft_wait", None)
+        moved = None
+        if current == sid and pinned is None and why == WHY_INPUT:
+            emptied, moved = _move_draft(root, sid, agent)
+            if emptied is not None and int(emptied.get("width") or 0) >= columns:
+                pinned, why = emptied, ""
+            else:
+                if moved is not None:
+                    draftdelivery.keep_for_automatic_restore(root, sid, moved)
+                    moved = None
+                pingstate.record_draft_wait(path, sid, ended, clock().timestamp(), seconds)
+        else:
+            _clear_draft_stuck(root, sid)
+            if state.get("draft_wait") and why != WHY_BUSY:
+                with pingstate.edit(path, timeout=0) as current_state:
+                    current_state.pop("draft_wait", None)
         if current != sid or pinned is None:
             return False
         if termlib.tmux(root, "load-buffer", "-b", buf, "-", input=text).returncode != 0:
+            if moved is not None:
+                draftdelivery.keep_for_automatic_restore(root, sid, moved)
             return False
         sent = None
         try:
@@ -2079,6 +2678,8 @@ def _ping_one(root: Path, path: Path, clock: Callable[[], datetime], seconds: in
                     pingstate.record_draft_wait(path, sid, ended, clock().timestamp(), seconds)
             return sent is True
         finally:
+            if moved is not None:
+                draftdelivery.keep_for_automatic_restore(root, sid, moved)
             if sent is not True:
                 termlib.tmux(root, "delete-buffer", "-b", buf)
 

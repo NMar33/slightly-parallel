@@ -22,23 +22,30 @@ export const OFFLINE_BAND_HEIGHT = 28
 type Code = TermStall['code']
 
 export const STALL_WORD: Record<Code, string> = {
-  not_running: t('not running'), signin: t('sign-in'), question: t('question'), offline: t('no network'), asleep: t('asleep'),
+  get not_running() { return t('not running') },
+  get signin() { return t('sign-in') },
+  get question() { return t('question') },
+  get offline() { return t('no network') },
+  get draft_stuck() { return t('draft') },
+  get asleep() { return t('asleep') },
 }
 
-const TODO: Record<Code, string> = {
-  not_running: t('Resume the chat in its tab.'),
-  signin: t('Sign in in its tab.'),
-  question: t('Answer it in its tab.'),
-  offline: t('Check the network; the agents go on when it is back.'),
-  asleep: t('Wake it with a line in its tab.'),
+const TODO: Record<Code, () => string> = {
+  not_running: () => t('Resume the chat in its tab.'),
+  signin: () => t('Sign in in its tab.'),
+  question: () => t('Answer it in its tab.'),
+  offline: () => t('Check the network; the agents go on when it is back.'),
+  draft_stuck: () => t('Send or clear the draft in its tab.'),
+  asleep: () => t('Wake it with a line in its tab.'),
 }
 
-const WHAT: Record<Code, string> = {
-  not_running: t('Its program is not running: a shell is in front.'),
-  signin: t('Its program shows its sign-in screen.'),
-  question: t('Its program asks a question of its own.'),
-  offline: t('The server has had no network.'),
-  asleep: t('Its turn is over and nothing it started still runs.'),
+const WHAT: Record<Code, () => string> = {
+  not_running: () => t('Its program is not running: a shell is in front.'),
+  signin: () => t('Its program shows its sign-in screen.'),
+  question: () => t('Its program asks a question of its own.'),
+  offline: () => t('The server has had no network.'),
+  draft_stuck: () => t('A draft in its input line could not be moved automatically.'),
+  asleep: () => t('Its turn is over and nothing it started still runs.'),
 }
 
 /** Elapsed time since an ISO stamp, via the shared duration formatter. */
@@ -72,7 +79,7 @@ export function stallLine(stall: TermStall, now: Date = new Date()): string {
   const asleep = stall.code === 'asleep'
     ? (stall.why === 'background_ended' ? t('The background work it waited for ended.') : t('A message waits for it.'))
     : ''
-  let what = WHAT[stall.code]
+  let what = WHAT[stall.code]()
   let screenText = stall.screen
   if (stall.code === 'question') {
     if (stall.question) {
@@ -87,7 +94,7 @@ export function stallLine(stall: TermStall, now: Date = new Date()): string {
   }
   const head = what && !/[.!?]$/.test(what) ? `${what}.` : what
   const since = Number.isNaN(Date.parse(stall.since)) ? '' : t('For {time}.', { time: stallFor(stall.since, now) })
-  return [head, asleep, screenText, since, TODO[stall.code]].filter(Boolean).join(' ')
+  return [head, asleep, screenText, since, TODO[stall.code]()].filter(Boolean).join(' ')
 }
 
 /** The word on a tab or a list row; nothing for «no network» (the band says it) or no stall. */
@@ -111,7 +118,7 @@ export function waitsForYou(s: { state: TermSession['state'] | 'asleep'; stall?:
   if (s.asleep || s.state === 'asleep') return false
   const code = s.stall?.code
   if (code === 'signin' || code === 'question') return true
-  if (code === 'offline' || code === 'asleep' || code === 'not_running') return false
+  if (code === 'offline' || code === 'asleep' || code === 'not_running' || code === 'draft_stuck') return false
   return s.state === 'waiting'
 }
 
@@ -133,7 +140,7 @@ export function terminalDotAppearance(
     return { color: 'var(--text-tertiary)', pulse: false, ring: false, active: false }
   }
   const code = s.stall?.code
-  if (code === 'offline' || code === 'not_running' || code === 'asleep') {
+  if (code === 'offline' || code === 'not_running' || code === 'asleep' || code === 'draft_stuck') {
     return { color: 'var(--text-tertiary)', pulse: false, ring: false, active: false }
   }
   if (code === 'signin' || code === 'question') {

@@ -2528,12 +2528,21 @@ Every route refuses a foreign `Origin` or a cross-site request.
 - `GET /api/terminal/sessions/{sid}/excerpts` — the first and last captured
   operator messages or tmux history lines. Returns `kind`, `first`, and `last`.
   Both reads leave the session and its history untouched.
-- `GET /api/terminal/drafts` — `{drafts}` lists saved drafts by `id` (terminal ID)
-  and `agent_id`. A draft can remain after its terminal closes.
-- `GET /api/terminal/drafts/{sid}` — `{text}` gives the saved draft verbatim.
+- `GET /api/terminal/drafts` — `{drafts}` lists saved drafts by `id` (terminal ID
+  for exact drafts, or `lossy-<sid>-<ms>-<hex4>` for best-effort copies with
+  `terminal_id`, `lossy: true`, and `restored`) and `agent_id`. Includes
+  `force_delivery_notice: {agent_id, minutes}` once when force draft delivery
+  has run for the first time and has not yet been dismissed. A draft can remain
+  after its terminal closes.
+- `GET /api/terminal/drafts/{sid}` — `{text}` gives the saved draft verbatim
+  (accepts exact terminal IDs and `lossy-*` recovery IDs).
 - `POST /api/terminal/drafts/{sid}/restore` — put the saved text back into a
   verified idle tmux composer. Returns `{restored: true}` after confirmation,
-  or `409` with the saved copy available for recovery. All three routes
+  or `409` with the saved copy available for recovery.
+- `POST /api/terminal/drafts/{sid}/dismiss` — delete one saved or best-effort
+  draft recovery copy by ID. Returns `{dismissed: true}`.
+- `POST /api/terminal/drafts/force-notice/dismiss` — permanently dismiss the
+  one-time force-delivery notice. Returns `{dismissed: true}`. All five routes
   require the operator's page and send `Cache-Control: no-store`.
 - `GET /api/terminal/sessions/{sid}/input-line` — the line the cursor stands
   on (`line`), the cursor's column (`x`), `wrapped` (that line continues the

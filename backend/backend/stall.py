@@ -44,7 +44,7 @@ import time
 from datetime import datetime
 from typing import Any, Callable
 
-REASONS = ("not_running", "signin", "question", "offline", "asleep")
+REASONS = ("not_running", "signin", "question", "offline", "draft_stuck", "asleep")
 #: A message waiting this long for an agent whose turn is over, with no
 #: movement in its tab: the operator's rule in the task.
 QUIET_S = 30 * 60
@@ -80,6 +80,43 @@ _TURN_SEEN: dict[tuple[str, str], tuple[str, dict[int, float]]] = {}
 # second kind of «asleep» is not told until the agent's next Stop.
 _LEFT: dict[tuple[str, str], tuple[str, dict[int, float], float | None]] = {}
 _LEFT_LOCK = threading.Lock()
+# Tabs whose draft blocked delivery and could not be moved losslessly:
+# (str(data_root), sid) -> {"agent_id", "since", "cause"}. Never stores draft text.
+_DRAFT_STUCK: dict[tuple[str, str], dict[str, Any]] = {}
+
+
+def note_draft_stuck(data_root: Any, sid: str, agent_id: str, cause: str, *, since: float | None = None) -> dict[str, Any]:
+    """Record that a draft in ``sid`` blocks delivery for ``agent_id`` (never stores draft text)."""
+    key = (str(data_root), str(sid))
+    at = time.time() if since is None else float(since)
+    with _LEFT_LOCK:
+        prev = _DRAFT_STUCK.get(key)
+        started = prev["since"] if (prev is not None and prev.get("agent_id") == agent_id) else at
+        entry = {"agent_id": str(agent_id), "since": started, "cause": str(cause or "draft_stuck")}
+        _DRAFT_STUCK[key] = entry
+        return dict(entry)
+
+
+def clear_draft_stuck(data_root: Any, sid: str) -> None:
+    with _LEFT_LOCK:
+        _DRAFT_STUCK.pop((str(data_root), str(sid)), None)
+
+
+def draft_stuck_for(data_root: Any, sid: str) -> dict[str, Any] | None:
+    with _LEFT_LOCK:
+        entry = _DRAFT_STUCK.get((str(data_root), str(sid)))
+        return dict(entry) if entry is not None else None
+
+
+def draft_stuck_entries(data_root: Any) -> list[tuple[str, str]]:
+    """Return ``(sid, agent_id)`` pairs currently marked ``draft_stuck`` for ``data_root``."""
+    prefix = str(data_root)
+    with _LEFT_LOCK:
+        return [
+            (sid, str(entry.get("agent_id") or ""))
+            for (root_key, sid), entry in _DRAFT_STUCK.items()
+            if root_key == prefix
+        ]
 
 
 def turn_processes(
@@ -199,6 +236,10 @@ def reason(item: dict[str, Any], *, link: dict[str, Any] | None, now: float,
     if offline_since is not None:
         return {"code": "offline", "since": _iso(offline_since), "screen": str((item.get("agent_error") or {}).get("text") or ""),
                 "agent_id": agent}
+    stuck = draft_stuck_for(root, str(item.get("id") or "")) if root else None
+    if stuck is not None and stuck.get("agent_id") == agent:
+        return {"code": "draft_stuck", "since": _iso(stuck.get("since")), "screen": "",
+                "agent_id": agent, "why": str(stuck.get("cause") or "draft_stuck")}
     if state != "waiting" or not link:
         return None
     if began is None or stopped is None or stopped < began:
@@ -347,6 +388,7 @@ def forget() -> None:
     with _LEFT_LOCK:
         _TURN_SEEN.clear()
         _LEFT.clear()
+        _DRAFT_STUCK.clear()
     with _LAST_LOCK:
         _LAST.clear()
     _WAITING.clear()

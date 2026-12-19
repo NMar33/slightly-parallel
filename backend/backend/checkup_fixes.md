@@ -327,6 +327,13 @@ Rules for every recipe:
 - **Steps:** tell the operator; they check the machine's network. Nothing to do in the tabs: the agents go on when it is back. The check is the setting «Network check» (its addresses beside it).
 - **Stop if:** you would restart agents or the server: never.
 
+## tabs.stall_draft_stuck
+
+- **Applies:** a draft in an agent's input line blocks delivery and could not be moved losslessly (for example, a multi-line or wrapped draft without an external editor connection, or a pending recovery copy).
+- **Who:** operator.
+- **Steps:** tell the operator which tab has a blocking draft; they can send or clear it, or wait for Force draft delivery (Settings → Agent signals) if enabled. Never include the draft's text.
+- **Stop if:** you would clear or type into the tab yourself: never.
+
 ## tabs.stall_asleep
 
 - **Applies:** an agent finished its turn, nothing it started runs any more, and either a message has waited for it for half an hour with no movement in its tab, or the background work it ended its turn on ended ten minutes ago and no turn began.

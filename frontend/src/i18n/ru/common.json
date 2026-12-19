@@ -447,5 +447,7 @@
   "{n} entry point": "{n} точка входа",
   "Open topics": "Открытые темы",
   "Close the topic": "Закрыть тему",
-  "Closed": "Закрыто"
+  "Closed": "Закрыто",
+  "Send or clear the draft in its tab.": "Отправьте или очистите черновик во вкладке агента.",
+  "A draft in its input line could not be moved automatically.": "Черновик в строке ввода не удалось перенести автоматически."
 }

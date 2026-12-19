@@ -25,6 +25,7 @@ const reasons = {
   stall_signin: [() => t('Waiting for delivery: the recipient waits for sign-in.'), () => t('Sign in in the recipient’s terminal.')],
   stall_question: [() => t('Waiting for delivery: the recipient’s program asks a question.'), () => t('Answer it in the recipient’s terminal.')],
   stall_offline: [() => t('Waiting for delivery: there is no network.'), () => t('Check the network; the agents go on when it is back.')],
+  stall_draft_stuck: [() => t('Waiting for delivery: a draft could not be moved cleanly.'), () => t('Send or clear the draft, or check draft delivery settings.')],
   stall_asleep: [() => t('Waiting for delivery: the recipient sleeps.'), () => t('Wake it with a line in its terminal.')],
 } satisfies Record<string, readonly [() => string, () => string]>
 

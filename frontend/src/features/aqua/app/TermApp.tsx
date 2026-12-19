@@ -39,7 +39,7 @@ import { smoothOn } from '../../terminal/smoothScroll'
 
 import '../design/aqua.css'
 import { Modal } from '../../../components/Modal'
-import { DraftRecovery, useSavedDrafts } from '../../terminal/DraftRecovery'
+import { DraftRecovery, ForceDeliveryNotice, useSavedDrafts } from '../../terminal/DraftRecovery'
 import { Screen } from '../../terminal/Screen'
 import { MessageLayer } from '../../terminal/messageMenu/MessageMenu'
 import { PYWINPTY, useTerminalActions, useTerminalStatus } from '../../../lib/terminal'
@@ -1119,8 +1119,20 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   const kept = [activeId, right?.id ?? '', ...recent].filter((id, i, all) => id && all.indexOf(id) === i)
     .map((id) => byId.get(id)).filter((x): x is AquaSession => !!x && screenable(x)).slice(0, KEEP_SCREENS)
     .sort((a, b) => a.id.localeCompare(b.id))
+  const visibleOrder = [front?.id, right?.id, (!front && active) ? active.id : ''].filter((id): id is string => !!id)
+  const allDrafts = drafts.data?.drafts ?? []
+  const forceNotice = drafts.data?.force_delivery_notice
+  // Choose one single notice owner across the whole window so split panes never duplicate Got it.
+  const noticeOwnerDraftId = (() => {
+    if (!forceNotice) return ''
+    for (const sid of visibleOrder) {
+      const match = allDrafts.find((d) => (d.terminal_id ?? d.id) === sid && d.lossy && d.agent_id === forceNotice.agent_id)
+      if (match) return match.id
+    }
+    return ''
+  })()
   const recoveryOf = (x: AquaSession) => {
-    const recoverable = drafts.data?.drafts.find(({ id }) => id === x.id)
+    const recoverables = allDrafts.filter((d) => (d.terminal_id ?? d.id) === x.id)
     const errTime = x.agent_error ? formatErrorClock(x.agent_error.at) : ''
     const permTime = x.agent_permission ? formatErrorClock(x.agent_permission.at) : ''
     return <>
@@ -1153,7 +1165,11 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
           </button>
         </div>
       )}
-      {recoverable && <DraftRecovery draft={recoverable} />}
+      {recoverables.map((recoverable) => (
+        <DraftRecovery key={recoverable.id} draft={recoverable}
+          forceNotice={recoverable.id === noticeOwnerDraftId ? forceNotice : undefined} />
+      ))}
+      {!noticeOwnerDraftId && forceNotice && x.id === activeId && <ForceDeliveryNotice notice={forceNotice} />}
     </>
   }
   // Only the terminal in front wears .aqua-screen (refocus, the tests); the others are hidden whole.
@@ -1194,6 +1210,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
     isAsleep(active) ? (
       <div className="h-full flex flex-col items-center justify-center gap-10" style={{ background: 'var(--term-ground)', color: 'var(--term-text)' }}>
         <span className="text-13">{t('{name} is asleep: the agent is stopped, the chat is kept.', { name: active.label })}</span>
+        {recoveryOf(active)}
         {canSleep && !owner && <button type="button" className="aq-btn solid" onClick={() => void sleepOne(active, false)}><Sun size={12} />{t('Wake')}</button>}
       </div>
     ) : (
@@ -1213,6 +1230,7 @@ function AquaWindow({ status, restoreFocus }: { status: Status; restoreFocus?: R
   ) : (
     <div className="h-full flex flex-col items-center justify-center gap-10" style={{ background: 'var(--term-ground)', color: 'var(--term-muted)' }}>
       <span className="text-13">{!loaded ? '' : kind === 'chat' ? t('This terminal is gone.') : t('No terminal in this workspace.')}</span>
+      {drafts.data?.force_delivery_notice && <ForceDeliveryNotice notice={drafts.data.force_delivery_notice} />}
       {loaded && kind !== 'chat' && <button type="button" className="aq-btn solid" onClick={() => void newTerminal('shell')}><Plus size={12} />{t('New terminal')}</button>}
     </div>
   )

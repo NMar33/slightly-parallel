@@ -49,7 +49,8 @@ MESSAGE_PROTECTED_DAYS = "storage.message_protected_workdays"
 SERVER_LOG_KEEP_DAYS = "storage.server_log_days"
 SERVER_LOG_MAX_MB = "storage.server_log_max_mb"
 SETTINGS_FILENAME = "settings.json"
-DRAFT_IDLE_DEFAULT_SECONDS = 30
+DRAFT_IDLE_DEFAULT_SECONDS = 60
+DRAFT_FORCE_DEFAULT_MINUTES = 45
 TERMINAL_SESSION_LIMIT = "terminal.max_sessions"
 DEFAULT_TERMINAL_SESSIONS = 32
 MAX_TERMINAL_SESSIONS = 256
@@ -200,6 +201,16 @@ SPECS: tuple[SettingSpec, ...] = (
         key="agent.draft_idle_seconds", label="Draft idle time",
         description="Seconds a verified terminal draft must stay unchanged before delivery can save and move it.",
         type="int", default=DRAFT_IDLE_DEFAULT_SECONDS, group="Agent signals", unit="s", minimum=1,
+    ),
+    SettingSpec(
+        key="agent.draft_force_delivery", label="Force draft delivery",
+        description="When a draft cannot be saved losslessly, copy what is visible and deliver anyway after the wait below.",
+        type="bool", default=True, group="Agent signals",
+    ),
+    SettingSpec(
+        key="agent.draft_force_minutes", label="Force draft delivery after",
+        description="Minutes an unmovable draft must stay unchanged before best-effort delivery runs.",
+        type="int", default=DRAFT_FORCE_DEFAULT_MINUTES, group="Agent signals", unit="min", minimum=1,
     ),
     SettingSpec(
         key="agent.contract_refresh_turns",
@@ -1222,6 +1233,13 @@ def save(data_root: Path, updates: dict[str, Any]) -> dict[str, Any]:
             raise OSError(
                 f"Cannot save {settings_path}: {exc}. Fix the file path and try again."
             ) from exc
+    if updates.keys() & {"agent.draft_force_delivery", "agent.draft_force_minutes"}:
+        try:
+            from . import draftdelivery
+
+            draftdelivery.dismiss_force_notice(data_root)
+        except OSError:
+            pass
     result = saved[0]
     state = server_log_limit_state(data_root, retry_absent=False)
     result[SERVER_LOG_KEEP_DAYS] = state.days

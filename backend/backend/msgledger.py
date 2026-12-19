@@ -1135,6 +1135,7 @@ WAIT_REASONS = {
     "stall_signin": ("the recipient waits for sign-in", "sign in in the recipient’s terminal"),
     "stall_question": ("the recipient’s program waits for an answer to its own question", "answer it in the recipient’s terminal"),
     "stall_offline": ("there is no network", "check the machine’s network; the agents go on when it is back"),
+    "stall_draft_stuck": ("a draft blocks delivery and could not be moved cleanly", "send or clear the draft, or check draft delivery settings"),
     "stall_asleep": ("the recipient sleeps", "wake it with a line in its terminal"),
 }
 
@@ -1182,7 +1183,7 @@ def waiting_messages(data_root: Any) -> list[dict[str, str | int]]:
         if row["delivered_via"]:
             continue
         view = _wait_view(row, now)
-        if view["reason"] in ("draft", "permission", "action"):
+        if view["reason"] in ("draft", "stall_draft_stuck", "permission", "action"):
             sent = _shared.epoch_of(row["sent_at"])
             waiting.append({**view, "age_seconds": max(0, int(at - sent)) if sent is not None else 0})
         elif _overdue(row, cutoff):

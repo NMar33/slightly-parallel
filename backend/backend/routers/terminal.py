@@ -519,15 +519,25 @@ def _register_terminal_sessions(router: APIRouter, hub: TerminalHub) -> None:
     @router.get("/api/terminal/drafts")
     def terminal_drafts(request: Request, response: Response) -> dict:
         _private_read(request, response, "saved drafts")
-        return {"drafts": draftdelivery.recoveries(request.app.state.settings.data_root)}
+        root = request.app.state.settings.data_root
+        out: dict[str, Any] = {"drafts": draftdelivery.recoveries(root)}
+        notice = draftdelivery.force_delivery_notice(root)
+        if notice is not None:
+            out["force_delivery_notice"] = notice
+        return out
+
+    @router.post("/api/terminal/drafts/force-notice/dismiss")
+    def terminal_dismiss_force_notice(request: Request, response: Response, body: dict = Body(default={})) -> dict:
+        _private_read(request, response, "saved drafts")
+        operator_only(body, "Dismissing the force-delivery notice")
+        draftdelivery.dismiss_force_notice(request.app.state.settings.data_root)
+        return {"dismissed": True}
 
     @router.get("/api/terminal/drafts/{sid}")
     def terminal_draft(sid: str, request: Request, response: Response) -> dict:
         _private_read(request, response, "saved drafts")
-        if not termlib.SAFE_ID.fullmatch(sid):
-            raise not_found("draft", sid)
         try:
-            record = draftdelivery.saved(request.app.state.settings.data_root, sid)
+            record = draftdelivery.read_recovery(request.app.state.settings.data_root, sid)
         except (OSError, ValueError):
             raise not_found("draft", sid) from None
         if not record:
@@ -543,6 +553,16 @@ def _register_terminal_sessions(router: APIRouter, hub: TerminalHub) -> None:
         if not msgdeliver.restore_saved_draft(root, sid):
             raise HTTPException(status_code=409, detail="The draft could not be restored to this terminal.")
         return {"restored": True}
+
+    @router.post("/api/terminal/drafts/{sid}/dismiss")
+    def terminal_dismiss_draft(sid: str, request: Request, response: Response, body: dict = Body(default={})) -> dict:
+        _private_read(request, response, "saved drafts")
+        operator_only(body, "Dismissing a saved draft")
+        try:
+            draftdelivery.dismiss_recovery(request.app.state.settings.data_root, sid)
+        except (OSError, ValueError):
+            raise not_found("draft", sid) from None
+        return {"dismissed": True}
 
     @router.post("/api/terminal/sessions/{sid}/capture")
     def terminal_capture(sid: str, request: Request, body: dict = Body(...)) -> dict:
