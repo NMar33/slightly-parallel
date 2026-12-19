@@ -76,18 +76,26 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
       return rest
     })
   }, [])
-  // The feed's marks, and a note read on its own (the Control Center's note window) with its own.
+  // The feed's marks, and a note read on its own (direct ?note= or Control Center window) with its own.
+  // When extraNote carries its own marks, strip that note's keys from a possibly older feed so cleared marks do not leak back.
   const fromFeed = feed?.marks
   const fromNote = extraNote?.marks
   const marks = useMemo<Marks>(() => {
-    const answers = { ...(fromFeed?.answers ?? {}), ...(fromNote?.answers ?? {}), ...mine.answers }
+    const prefix = fromNote && extraNote ? `${extraNote.id}:` : null
+    const withoutNote = <T,>(map: Record<string, T> | undefined): Record<string, T> => {
+      if (!map || !prefix) return map ?? {}
+      const out: Record<string, T> = {}
+      for (const [k, v] of Object.entries(map)) if (!k.startsWith(prefix)) out[k] = v
+      return out
+    }
+    const answers = { ...withoutNote(fromFeed?.answers), ...(fromNote?.answers ?? {}), ...mine.answers }
     for (const [k, v] of Object.entries(answers)) if (v < 0) delete answers[k]
     return {
-      ticks: { ...(fromFeed?.ticks ?? {}), ...(fromNote?.ticks ?? {}), ...mine.ticks }, answers,
-      copied: { ...(fromFeed?.copied ?? {}), ...(fromNote?.copied ?? {}), ...mine.copied },
+      ticks: { ...withoutNote(fromFeed?.ticks), ...(fromNote?.ticks ?? {}), ...mine.ticks }, answers,
+      copied: { ...withoutNote(fromFeed?.copied), ...(fromNote?.copied ?? {}), ...mine.copied },
       earlier: [...(fromFeed?.earlier ?? []).filter((e) => e.note_id !== extraNote?.id), ...(fromNote?.earlier ?? [])],
     }
-  }, [fromFeed, fromNote, extraNote?.id, mine])
+  }, [fromFeed, fromNote, extraNote, mine])
   const postComment = comment.mutateAsync
   const comments = useMemo<NoteEnv['comments']>(() => {
     const byNote = new Map<string, NoteComment[]>()
@@ -97,8 +105,9 @@ export function ServerNoteEnv({ feed, extraNote, children }: { feed: Feed | unde
       else byNote.set(c.note_id, [c])
     }
     if (extraNote) byNote.set(extraNote.id, extraNote.comments ?? [])
+    const feedWritable = feed?.comments ? feed.notes.filter((n) => n.id !== extraNote?.id) : []
     const writable = new Set(
-      [...(feed?.comments ? feed.notes : []), ...(extraNote?.comments ? [extraNote] : [])].filter((n) => !n.archived_at).map((n) => n.id),
+      [...feedWritable, ...(extraNote?.comments ? [extraNote] : [])].filter((n) => !n.archived_at).map((n) => n.id),
     )
     return {
       forNote: (id) => byNote.get(id) ?? [],

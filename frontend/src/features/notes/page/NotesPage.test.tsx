@@ -522,6 +522,365 @@ describe('the Notes page on the server\'s notes', () => {
     expect(await within(choiceBlock).findByText(/demo-agent read, 14:02/)).toBeTruthy()
     expect(tickBox.checked).toBe(false)
   })
+
+  it('opens a direct ?note= immediately via /full while /feed is still pending, then merges the feed without unmounting or losing a comment draft', async () => {
+    const target: WireNote = {
+      ...PLAN,
+      id: 'nt_90000009',
+      title: 'Target note deep in feed',
+      updated: '2026-11-10T10:00:00',
+      body: '# Target note deep in feed\n\n## Details\n\n- [ ] Check deployment\n',
+      marks: { ticks: {}, answers: {}, copied: {} },
+      comments: [],
+    }
+    const newerNotes: WireNote[] = Array.from({ length: 6 }, (_, i) => ({
+      ...REVIEW,
+      id: `nt_9000000${i}`,
+      title: `Newer note ${i}`,
+      updated: `2026-11-1${6 - i}T10:00:00`,
+      body: `# Newer note ${i}\n\nSummary ${i}.\n`,
+    }))
+    let resolveFeed!: (res: Response) => void
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === `/api/notes/${target.id}/full`) return json(target)
+      if (url.startsWith('/api/notes/feed')) {
+        return await new Promise<Response>((resolve) => { resolveFeed = resolve })
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    render(wrap(<NotesPage />, `/notes?note=${target.id}`))
+    // Target note renders immediately before /api/notes/feed responds.
+    expect(await screen.findByRole('heading', { name: 'Target note deep in feed' })).toBeTruthy()
+    expect(screen.queryByText('Newer note 0')).toBeNull()
+
+    // Start typing a comment draft while the feed is still pending.
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on the note' }))
+    const editor = screen.getByRole('textbox', { name: 'Comment' })
+    fireEvent.change(editor, { target: { value: 'Draft kept across feed arrival' } })
+
+    // Now the full feed arrives with 6 newer notes prepended before target (beyond PAGE=3).
+    await act(async () => {
+      resolveFeed(json({
+        notes: [...newerNotes, target],
+        marks: { ticks: {}, answers: {}, copied: {} },
+        comments: [],
+        entities: {},
+        projects: ['harbor-app'],
+      }))
+    })
+
+    // Full feed loaded AND target remained mounted with the operator's draft intact.
+    const noteFeed = screen.getByTestId('note-feed')
+    expect(await within(noteFeed).findByRole('heading', { name: 'Newer note 0' })).toBeTruthy()
+    expect(screen.getByRole('textbox', { name: 'Comment' })).toHaveValue('Draft kept across feed arrival')
+  })
+
+  it('opens an archived note via direct ?note= even when the active feed omits it', async () => {
+    const archivedNote: WireNote = {
+      ...PLAN,
+      id: 'nt_a0000001',
+      title: 'Archived decision memo',
+      archived_at: '2026-11-17T09:00:00',
+      body: '# Archived decision memo\n\nStill readable by direct link.\n',
+      marks: { ticks: {}, answers: {}, copied: {} },
+      comments: [],
+    }
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === `/api/notes/${archivedNote.id}/full`) return json(archivedNote)
+      if (url.startsWith('/api/notes/feed')) return json(FEED)
+      return new Response('{}', { status: 404 })
+    }))
+
+    render(wrap(<NotesPage />, `/notes?note=${archivedNote.id}`))
+    expect(await screen.findByRole('heading', { name: 'Archived decision memo' })).toBeTruthy()
+    expect(await screen.findByRole('heading', { name: 'Release steps' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: 'Restore' })).toBeTruthy()
+  })
+
+  it('shows a not-found notice for a missing ?note= while still loading the feed', async () => {
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === '/api/notes/nt_missing1/full') return json({ detail: 'note nt_missing1 not found' }, 404)
+      if (url.startsWith('/api/notes/feed')) return json(FEED)
+      return new Response('{}', { status: 404 })
+    }))
+
+    render(wrap(<NotesPage />, '/notes?note=nt_missing1'))
+    expect(await screen.findByText('nt_missing1: not found')).toBeTruthy()
+    expect(await screen.findByRole('heading', { name: 'Release steps' })).toBeTruthy()
+  })
+
+  it('does not roll back a newer direct ?note= snapshot when an older feed arrives later', async () => {
+    const choiceKey = `${PLAN.id}:q:${hashOf('Which icon?' + 'The wave|The moon')}`
+    const fresherDirect: WireNote = {
+      ...PLAN,
+      versions: 3,
+      updated: '2026-11-16T12:00:00',
+      body: '# Release steps v3\n\n## Pick one\n\n```choice Which icon?\n1. The wave\n2. The moon\n```\n',
+      // Choice was cleared in the newer direct snapshot (must not leak back from stale feed).
+      marks: { ticks: {}, answers: {}, copied: {} },
+      comments: [{
+        id: 'nc_fresh1', note_id: PLAN.id, item: '', text: 'Fresh operator comment',
+        section: '', label: '', version: 3, at: '2026-11-16T12:01:00',
+      }],
+    }
+    const staleFeed: Feed = {
+      ...FEED,
+      notes: [PLAN, REVIEW],
+      marks: { ticks: {}, answers: { [choiceKey]: 1 }, copied: {} },
+      comments: [],
+    }
+    let resolveFeed!: (res: Response) => void
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === `/api/notes/${PLAN.id}/full`) return json(fresherDirect)
+      if (url.startsWith('/api/notes/feed')) {
+        return await new Promise<Response>((resolve) => { resolveFeed = resolve })
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    render(wrap(<NotesPage />, `/notes?note=${PLAN.id}`))
+    expect(await screen.findByRole('heading', { name: 'Release steps v3' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on the note' }))
+    expect(await screen.findByText('Fresh operator comment')).toBeTruthy()
+
+    await act(async () => { resolveFeed(json(staleFeed)) })
+    expect(await screen.findByRole('heading', { name: 'Home page review' })).toBeTruthy()
+    // Newer direct note heading, comment, and cleared answer stayed intact.
+    expect(screen.getByRole('heading', { name: 'Release steps v3' })).toBeTruthy()
+    expect(screen.getByText('Fresh operator comment')).toBeTruthy()
+    expect(screen.getByRole('button', { name: /The moon/ })).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('keeps a directly opened ?note= readable when /api/notes/feed fails', async () => {
+    const directNote: WireNote = { ...PLAN, marks: { ticks: {}, answers: {}, copied: {} }, comments: [] }
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === `/api/notes/${PLAN.id}/full`) return json(directNote)
+      if (url.startsWith('/api/notes/feed')) return json({ detail: 'feed unavailable' }, 503)
+      return new Response('{}', { status: 404 })
+    }))
+
+    render(wrap(<NotesPage />, `/notes?note=${PLAN.id}`))
+    expect(await screen.findByRole('heading', { name: 'Release steps' })).toBeTruthy()
+    expect(await screen.findByText('Could not load the notes.')).toBeTruthy()
+  })
+
+  it('uses notes_revision so a stale feed with the same version and updated cannot restore a cleared choice', async () => {
+    const choiceKey = `${PLAN.id}:q:${hashOf('Which icon?' + 'The wave|The moon')}`
+    const directCleared: WireNote = {
+      ...PLAN,
+      notes_revision: '0:1700000000000000000:100:1700000000000000200:250:0',
+      marks: { ticks: {}, answers: {}, copied: {} },
+      comments: [],
+    }
+    const olderFeed: Feed = {
+      ...FEED,
+      notes: [PLAN, REVIEW],
+      notes_revision: '0:1700000000000000000:100:1700000000000000100:200:0',
+      marks: { ticks: {}, answers: { [choiceKey]: 1 }, copied: {} },
+      comments: [],
+    }
+    let resolveFeed!: (res: Response) => void
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input)
+      if (url === `/api/notes/${PLAN.id}/full`) return json(directCleared)
+      if (url.startsWith('/api/notes/feed')) {
+        return await new Promise<Response>((resolve) => { resolveFeed = resolve })
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    render(wrap(<NotesPage />, `/notes?note=${PLAN.id}`))
+    expect(await screen.findByRole('button', { name: /The moon/ })).toHaveAttribute('aria-pressed', 'false')
+
+    await act(async () => { resolveFeed(json(olderFeed)) })
+    expect(await screen.findByRole('heading', { name: 'Home page review' })).toBeTruthy()
+    expect(screen.getByRole('button', { name: /The moon/ })).toHaveAttribute('aria-pressed', 'false')
+  })
+
+  it('unlocks and clears the comment editor immediately after saving even while /api/notes/feed refetch is held', async () => {
+    const directNote: WireNote = { ...PLAN, marks: { ticks: {}, answers: {}, copied: {} }, comments: [] }
+    const savedComment: NoteComment = {
+      id: 'nc_fast1', note_id: PLAN.id, item: '', text: 'Saved while feed pending',
+      section: '', label: '', version: PLAN.versions, at: '2026-11-16T10:10:00',
+    }
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST' && url.endsWith('/comments')) {
+        return json({ comment: savedComment })
+      }
+      if (url === `/api/notes/${PLAN.id}/full`) return json(directNote)
+      if (url.startsWith('/api/notes/feed')) {
+        return await new Promise<Response>(() => {})
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    render(wrap(<NotesPage />, `/notes?note=${PLAN.id}`))
+    expect(await screen.findByRole('heading', { name: 'Release steps' })).toBeTruthy()
+    fireEvent.click(screen.getByRole('button', { name: 'Comment on the note' }))
+    const editor = screen.getByRole('textbox', { name: 'Comment' })
+    fireEvent.change(editor, { target: { value: 'Saved while feed pending' } })
+    fireEvent.click(screen.getByRole('button', { name: 'Send comment' }))
+
+    expect(await screen.findByText('Saved while feed pending')).toBeTruthy()
+    await waitFor(() => expect(screen.getByRole('textbox', { name: 'Comment' })).toHaveValue(''))
+    expect(screen.getByRole('textbox', { name: 'Comment' })).not.toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Cancel' })).not.toBeDisabled()
+  })
+
+  it('enables Restore immediately after archiving a direct ?note= even while /api/notes/feed refetch is held', async () => {
+    let archivedAt = ''
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST' && url === `/api/notes/${PLAN.id}/archive`) {
+        archivedAt = '2611-16'
+        return json({ note: { id: PLAN.id, archived_at: archivedAt } })
+      }
+      if (url === `/api/notes/${PLAN.id}/full`) {
+        return json({ ...PLAN, archived_at: archivedAt, marks: { ticks: {}, answers: {}, copied: {} }, comments: [] })
+      }
+      if (url.startsWith('/api/notes/feed')) {
+        return await new Promise<Response>(() => {})
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    render(wrap(<NotesPage />, `/notes?note=${PLAN.id}`))
+    const article = await waitFor(() => {
+      const el = document.querySelector(`article[data-note="${PLAN.id}"]`) as HTMLElement | null
+      expect(el).not.toBeNull()
+      return el!
+    })
+    const archiveBtn = within(article).getByRole('button', { name: 'Archive' })
+    fireEvent.click(archiveBtn)
+
+    const restoreBtn = await within(article).findByRole('button', { name: 'Restore' })
+    await waitFor(() => expect(restoreBtn).not.toBeDisabled())
+  })
+
+  it('switches Archive to enabled Restore immediately when the note is already in the feed cache and feed refetch is delayed', async () => {
+    let feedCalls = 0
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST' && url === `/api/notes/${PLAN.id}/archive`) {
+        return json({ note: { id: PLAN.id, archived_at: '2611-16' } })
+      }
+      if (url.startsWith('/api/notes/feed')) {
+        feedCalls += 1
+        if (feedCalls === 1) return json(FEED)
+        return await new Promise<Response>(() => {})
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    render(wrap(<NotesPage />, `/notes?note=${PLAN.id}`))
+    const article = await waitFor(() => {
+      const el = document.querySelector(`article[data-note="${PLAN.id}"]`) as HTMLElement | null
+      expect(el).not.toBeNull()
+      return el!
+    })
+    const archiveBtn = within(article).getByRole('button', { name: 'Archive' })
+    fireEvent.click(archiveBtn)
+
+    const restoreBtn = await within(article).findByRole('button', { name: 'Restore' })
+    await waitFor(() => expect(restoreBtn).not.toBeDisabled())
+  })
+
+  it('keeps stale delivery receipts hidden after feed loads and disables direct query until post-mark feed refetch finishes', async () => {
+    const choiceKey = `${PLAN.id}:q:${hashOf('Which icon?' + 'The wave|The moon')}`
+    const initialDelivery = {
+      [PLAN.id]: {
+        subscribers: ['demo-agent'],
+        items: { [choiceKey]: [{ chat: 'demo-agent', state: 'read' as const, at: '2026-11-16T14:02:00', msg_id: 'msg_demo0001' }] },
+      },
+    }
+    const feedWithDelivery: Feed = {
+      ...FEED,
+      marks: { ticks: {}, answers: { [choiceKey]: 1 }, copied: {} },
+      delivery: initialDelivery,
+    }
+    let feedCalls = 0
+    let resolveSecondFeed!: (res: Response) => void
+    const json = (body: unknown, status = 200) =>
+      new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input)
+      if (init?.method === 'POST' && url.endsWith('/marks')) {
+        return json({ ok: true })
+      }
+      if (url === `/api/notes/${PLAN.id}/full`) {
+        return json({
+          ...PLAN,
+          marks: { ticks: {}, answers: { [choiceKey]: 1 }, copied: {} },
+          comments: [],
+          delivery: initialDelivery[PLAN.id],
+        })
+      }
+      if (url.startsWith('/api/notes/feed')) {
+        feedCalls += 1
+        if (feedCalls === 1) return json(feedWithDelivery)
+        return await new Promise<Response>((resolve) => { resolveSecondFeed = resolve })
+      }
+      return new Response('{}', { status: 404 })
+    }))
+
+    render(wrap(<NotesPage />, `/notes?note=${PLAN.id}`))
+    expect(await screen.findByRole('heading', { name: 'Home page review' })).toBeTruthy()
+    expect(await screen.findByText(/demo-agent read, 14:02/)).toBeTruthy()
+
+    // Now the direct query is cached but disabled; toggling choice must wait for the feed refetch before clearing dirtyDelivery.
+    fireEvent.click(screen.getByRole('button', { name: /The wave/ }))
+    await waitFor(() => expect(feedCalls).toBeGreaterThanOrEqual(2))
+    expect(screen.queryByText(/demo-agent read, 14:02/)).toBeNull()
+
+    await act(async () => {
+      resolveSecondFeed(json({
+        ...feedWithDelivery,
+        marks: { ticks: {}, answers: { [choiceKey]: 0 }, copied: {} },
+        delivery: {
+          [PLAN.id]: {
+            subscribers: ['demo-agent'],
+            items: { [choiceKey]: [{ chat: 'demo-agent', state: 'pending' as const, at: '', msg_id: '' }] },
+          },
+        },
+      }))
+    })
+    expect(await screen.findByText(/demo-agent/)).toBeTruthy()
+  })
 })
 
 describe('a task\'s notes in its window', () => {

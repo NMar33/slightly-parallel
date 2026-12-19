@@ -322,10 +322,23 @@ def _decode_fs_path(raw: bytes, label: str) -> str:
 
 _HEX_BYTES = frozenset(b"0123456789abcdefABCDEF")
 _BAD_REF_BYTES = frozenset(b" ~^:?*[\\")
+MAX_REF_BYTES = 4096
+
+
+def read_ref_bytes(path: Path) -> bytes | None:
+    """Read a git ``HEAD`` or loose ref file up to ``MAX_REF_BYTES``; ``None`` if oversized."""
+    with path.open("rb") as fh:
+        chunk = fh.read(MAX_REF_BYTES + 1)
+    return None if len(chunk) > MAX_REF_BYTES else chunk
 
 
 def _is_valid_full_refname(ref: bytes) -> bool:
-    """Validate a full git refname under ``refs/`` per git-check-ref-format rules."""
+    """Validate a full git refname under ``refs/`` per git-check-ref-format rules.
+
+    Git forbids ``"@"`` as the entire refname (excluded by the ``refs/``
+    prefix) and ``"@{"`` anywhere, while allowing ``"@"`` as a path component
+    such as ``refs/heads/feature/@/fix``.
+    """
     if not ref.startswith(b"refs/") or len(ref) <= 5:
         return False
     if ref.endswith((b"/", b".")) or b"//" in ref or b".." in ref or b"@{" in ref:
@@ -333,9 +346,30 @@ def _is_valid_full_refname(ref: bytes) -> bool:
     if any(b < 0x20 or b == 0x7F or b in _BAD_REF_BYTES for b in ref):
         return False
     for part in ref.split(b"/"):
-        if not part or part == b"@" or part.startswith(b".") or part.endswith(b".lock"):
+        if not part or part.startswith(b".") or part.endswith(b".lock"):
             return False
     return True
+
+
+def parse_head_bytes(raw: bytes) -> tuple[str, str] | None:
+    """Parse raw ``HEAD`` (or loose ref) bytes into ``("ref", refname)`` or ``("oid", sha)``, or ``None``.
+
+    Accepts ``ref:`` followed by optional spaces/tabs and a valid full refname
+    under ``refs/``, or a 40/64-character hex commit OID (normalized to
+    lowercase). Strips a single trailing LF or CRLF without stripping inner
+    whitespace.
+    """
+    head_raw = _strip_line_end(raw)
+    if not head_raw or b"\x00" in head_raw:
+        return None
+    if head_raw.startswith(b"ref:"):
+        ref_bytes = head_raw[4:].lstrip(b" \t")
+        if _is_valid_full_refname(ref_bytes):
+            return ("ref", os.fsdecode(ref_bytes))
+        return None
+    if len(head_raw) in (40, 64) and all(b in _HEX_BYTES for b in head_raw):
+        return ("oid", head_raw.decode("ascii").lower())
+    return None
 
 
 def _require_valid_gitdir(git_dir: Path, commondir: Path, label: str) -> None:
@@ -350,20 +384,14 @@ def _require_valid_gitdir(git_dir: Path, commondir: Path, label: str) -> None:
         head_st = os.stat(head)
         if not stat.S_ISREG(head_st.st_mode):
             raise MirrorError(f"not a valid git directory ({label}): HEAD is missing or not a file in {git_dir}")
-        with head.open("rb") as fh:
-            chunk = fh.read(4097)
-        if len(chunk) > 4096:
+        chunk = read_ref_bytes(head)
+        if chunk is None:
             raise MirrorError(f"not a valid git directory ({label}): HEAD too large in {git_dir}")
-        head_raw = _strip_line_end(chunk)
     except MirrorError:
         raise
     except (OSError, ValueError, RuntimeError) as exc:
         raise MirrorError(f"not a valid git directory ({label}): cannot read HEAD in {git_dir}: {exc}") from exc
-    if not head_raw or b"\x00" in head_raw:
-        raise MirrorError(f"not a valid git directory ({label}): invalid HEAD in {git_dir}")
-    is_symref = head_raw.startswith(b"ref:") and _is_valid_full_refname(head_raw[4:].lstrip(b" \t"))
-    is_oid = len(head_raw) in (40, 64) and all(b in _HEX_BYTES for b in head_raw)
-    if not (is_symref or is_oid):
+    if parse_head_bytes(chunk) is None:
         raise MirrorError(f"not a valid git directory ({label}): invalid HEAD in {git_dir}")
     try:
         has_objects = stat.S_ISDIR(os.stat(commondir / "objects").st_mode)
@@ -405,7 +433,7 @@ def _commondir_of_gitdir(git_dir: Path) -> Path:
     return resolved
 
 
-def _git_entry_commondir(folder: Path) -> tuple[Path, Path] | None:
+def resolve_git_entry(folder: Path) -> tuple[Path, Path] | None:
     """If ``folder`` has a ``.git`` entry (folder, gitdir file or link), return ``(git_dir, commondir)``.
 
     Requires git's exact ``gitdir: `` prefix (with space) and verifies that the
@@ -551,7 +579,7 @@ def _check_ancestors_against_source(mirror: Path, source_git: Path) -> None:
             raise
         except (OSError, ValueError) as exc:
             raise MirrorError(f"cannot inspect {folder} to verify the mirror's place: {exc}") from exc
-        found = _git_entry_commondir(folder)
+        found = resolve_git_entry(folder)
         if found is None:
             continue
         found_git, found_common = found

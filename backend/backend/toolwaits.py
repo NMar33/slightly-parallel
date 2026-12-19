@@ -11,8 +11,10 @@ import math
 import statistics
 import multiprocessing
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
+import time
 
 from . import chatstore
 from .file_safety import atomic_write_json
@@ -23,6 +25,8 @@ log = logging.getLogger(__name__)
 LIMIT = 4 << 20
 COLLECTOR_JOIN_TIMEOUT_S = 2
 COLLECTION_INTERVAL_S = 60
+PAUSE_RESTORE_TIMEOUT_S = 10.0
+PAUSE_POLL_S = 0.05
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS cursors(path TEXT PRIMARY KEY, identity TEXT, offset INTEGER, skipping INTEGER);
 CREATE TABLE IF NOT EXISTS pending(path TEXT, id TEXT, start REAL, family TEXT, job TEXT,
@@ -349,9 +353,15 @@ class Collector:
 
     def __init__(self, root):
         context = multiprocessing.get_context("spawn")
+        self.root = Path(root)
         self.halt = context.Event()
+        self.pause_req = context.Event()
+        self.io_lock = context.Lock()
         self.process = context.Process(
-            target=_collect, args=(root, self.halt), name="sp-tool-waits", daemon=True
+            target=_collect,
+            args=(root, self.halt, self.pause_req, self.io_lock),
+            name="sp-tool-waits",
+            daemon=True,
         )
 
     def start(self):
@@ -364,8 +374,35 @@ class Collector:
             self.process.terminate()
             self.process.join(timeout=COLLECTOR_JOIN_TIMEOUT_S)
 
+    @contextmanager
+    def pause_for_restore(self, timeout: float = PAUSE_RESTORE_TIMEOUT_S):
+        """Pause the child collector and wait until it closes its SQLite handle."""
+        if not self.process.is_alive():
+            yield
+            return
+        self.pause_req.set()
+        acquired = False
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        try:
+            while True:
+                if not self.process.is_alive():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "Slightly Parallel is busy writing background data; try restoring again in a moment."
+                    )
+                if self.io_lock.acquire(timeout=min(PAUSE_POLL_S, remaining)):
+                    acquired = True
+                    break
+            yield
+        finally:
+            if acquired:
+                self.io_lock.release()
+            self.pause_req.clear()
 
-def _collect(root, halt):
+
+def _collect(root, halt, pause_req=None, io_lock=None):
     if hasattr(os, "nice"):
         try:
             os.nice(10)
@@ -373,7 +410,17 @@ def _collect(root, halt):
             pass
     paths = {}
     while not halt.is_set():
+        if pause_req is not None and pause_req.is_set():
+            halt.wait(PAUSE_POLL_S)
+            continue
+        locked = False
         try:
+            if io_lock is not None:
+                if not io_lock.acquire(timeout=PAUSE_POLL_S):
+                    continue
+                locked = True
+                if halt.is_set() or (pause_req is not None and pause_req.is_set()):
+                    continue
             folder = root / ".usage"
             folder.mkdir(exist_ok=True)
             db = sqlite3.connect(folder / "tool-waits.sqlite")
@@ -381,11 +428,15 @@ def _collect(root, halt):
                 db.executescript(SCHEMA)
                 unread_bytes = 0
                 missing = 0
+                paused = False
                 cutoff = (datetime.now() - timedelta(days=31)).timestamp()
                 for folder_project, _a, chat in chatstore.iter_chats(root, has="meta.json", sort=False):
                     meta = chat / "meta.json"
                     if halt.is_set():
                         return
+                    if pause_req is not None and pause_req.is_set():
+                        paused = True
+                        break
                     try:
                         data = json.loads(meta.read_bytes())
                         if not isinstance(data, dict):
@@ -420,6 +471,9 @@ def _collect(root, halt):
                             for source in sources:
                                 if halt.is_set():
                                     return
+                                if pause_req is not None and pause_req.is_set():
+                                    paused = True
+                                    break
                                 if source.stat().st_mtime < cutoff:
                                     continue
                                 unread_bytes += advance(
@@ -428,20 +482,29 @@ def _collect(root, halt):
                                     folder_project,  # the folder's project, as summary() filters by it
                                     meta.parent.name if source == path else source.stem,
                                 )
+                            if paused:
+                                break
                     except (ValueError, OSError, TypeError):
                         continue
-                with db:
-                    for table, column in (
-                        ("pending", "start"),
-                        ("calls", "end"),
-                        ("jobs", "launched"),
-                    ):
-                        db.execute(f"DELETE FROM {table} WHERE {column}<?", (cutoff,))
-                report = snapshot(db, datetime.now())
-                report.update(unread_bytes=unread_bytes, missing=missing)
-                atomic_write_json(folder / "tool-waits.json", report)
+                if not paused and not (pause_req is not None and pause_req.is_set()):
+                    with db:
+                        for table, column in (
+                            ("pending", "start"),
+                            ("calls", "end"),
+                            ("jobs", "launched"),
+                        ):
+                            db.execute(f"DELETE FROM {table} WHERE {column}<?", (cutoff,))
+                    report = snapshot(db, datetime.now())
+                    report.update(unread_bytes=unread_bytes, missing=missing)
+                    atomic_write_json(folder / "tool-waits.json", report)
             finally:
                 db.close()
         except Exception:
             log.exception("Tool wait collection paused until next pass")
-        halt.wait(COLLECTION_INTERVAL_S)
+        finally:
+            if locked and io_lock is not None:
+                io_lock.release()
+        if pause_req is not None and pause_req.is_set():
+            halt.wait(PAUSE_POLL_S)
+        else:
+            halt.wait(COLLECTION_INTERVAL_S)

@@ -275,8 +275,29 @@ def clean_text(text: str) -> str:
     return _CONTROL_RE.sub("", (text or "").replace("\r\n", "\n").replace("\r", "\n")).strip()
 
 
+BATCH_FIND_IDS_LIMIT = 500
+
+
 def find(data_root: Any, msg_id: str, *, for_write: bool = False) -> dict[str, str] | None:
     return _find(data_root, "id", msg_id)
+
+
+def find_many(data_root: Any, msg_ids: Any) -> dict[str, dict[str, str]]:
+    """Read-only batch lookup of message rows by ID in one SQLite connection (P10-pure)."""
+    if not ledger_path(data_root).exists():
+        return {}
+    unique_ids = list(dict.fromkeys(str(m).strip() for m in msg_ids if isinstance(m, str) and m.strip()))
+    if not unique_ids:
+        return {}
+    out: dict[str, dict[str, str]] = {}
+    with messagedb.connection(data_root) as db:
+        for start in range(0, len(unique_ids), BATCH_FIND_IDS_LIMIT):
+            chunk = unique_ids[start : start + BATCH_FIND_IDS_LIMIT]
+            placeholders = ",".join("?" for _ in chunk)
+            for row in db.execute(f"SELECT * FROM messages WHERE id IN ({placeholders})", tuple(chunk)):
+                pub = _public_message(row)
+                out[pub["id"]] = pub
+    return out
 
 
 def _find(root, column, value):

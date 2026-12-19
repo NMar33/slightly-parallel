@@ -680,3 +680,223 @@ def test_planned_replay_honors_unsubscribe_and_archive_unarchive_and_retry_uses_
     assert len(res) == 1
     assert len(msgledger.read_rows(r3)) == 1
     assert "Retried comment" in msgledger.read_rows(r3)[0]["text"]
+
+
+def test_delivery_status_batch_matches_single_pass_reference_across_all_edge_cases(tmp_path: Path) -> None:
+    """Single-pass delivery_status must match per-note reference evaluation
+    across unsubscribes, archived chats, non-members, closed/archived tasks,
+    owner changes in task_agent_state.csv, pending acts, and sent/received/read messages."""
+    root = _setup_root(tmp_path)
+    (root / "projects" / "beta").mkdir(parents=True)
+    _make_chat(root, "alpha", "cc-44444444", archived=True)
+    _make_chat(root, "beta", "cc-55555555")
+    _make_chat(root, "alpha", "codex-66666666")
+
+    # Open task (with owner transfer), done task, archived task.
+    (root / "tasks.csv").write_text(
+        "id,title,status,project,agent_id,agent_done_by,archived_at\n"
+        "tk_10000001,Open transfer,doing,alpha,cc-22222222,,\n"
+        "tk_10000002,Closed work,done,alpha,cc-22222222,codex-66666666,\n"
+        "tk_10000003,Archived work,todo,alpha,cc-22222222,,2026-12-18T12:00:00\n",
+        encoding="utf-8",
+    )
+    # Owner transferred from cc-22222222 -> ag-33333333, followed by a blank-owner row that must not erase it.
+    (root / "task_agent_state.csv").write_text(
+        "task_id,owner_agent,agent_id\n"
+        "tk_10000001,cc-22222222,cc-22222222\n"
+        "tk_10000001,ag-33333333,ag-33333333\n"
+        "tk_10000001,,\n",
+        encoding="utf-8",
+    )
+    store = ViewStore(root)
+    store.rebuild()
+
+    # Note B first (so flush_due only dispatches Note B, leaving Note A/C/E pending):
+    # closed task (no task auto-subs) + sent items in sent, received, and read states.
+    note_b = _write_note(store, agent_id="cc-11111111", task_id="tk_10000002")["id"]
+    notesubs.subscribe(store, note_b, "codex-66666666")
+    b_full = notelib.one(store, note_b)
+    q_b = _first_item(note_b, b_full["body"], "choice")
+    k_b = _first_item(note_b, b_full["body"], "check")
+    notelib.mark(store, note_b, {"item": q_b, "kind": "answer", "value": 0, "version": 1})
+    sent_q = notesubs.flush_due(store, now=_future_epoch(120.0))
+    assert len(sent_q) == 2
+    by_chat_q = {r["chat"]: r["msg_id"] for r in sent_q}
+    # Mark one message as read, one as received via terminal landing.
+    with msgledger.editing(root, "id=?", (by_chat_q["cc-11111111"],)) as rows:
+        rows[0]["read_at"] = "2026-12-18T12:05:00"
+    with msgledger.editing(root, "id=?", (by_chat_q["codex-66666666"],)) as rows:
+        rows[0]["delivered_via"] = "terminal"
+        rows[0]["landed_at"] = "2026-12-18T12:04:00"
+    # Second act stays in plain "sent" state.
+    notelib.mark(store, note_b, {"item": k_b, "kind": "tick", "value": True, "version": 1})
+    sent_k = notesubs.flush_due(store, now=_future_epoch(240.0))
+    assert len(sent_k) == 2
+
+    # Note A: open task with owner transfer + unsubscribe cc-22222222 + archived subscriber + pending comment.
+    note_a = _write_note(store, agent_id="cc-11111111", task_id="tk_10000001")["id"]
+    notesubs.subscribe(store, note_a, "cc-22222222", off=True)
+    notesubs.subscribe(store, note_a, "cc-44444444")
+    notelib.comment(store, note_a, {"text": "Pending on note A", "request_id": "req-eq-a"})
+
+    # Note C: archived task + non-member (beta-only) manually present in subscriptions.csv + pending tick.
+    note_c = _write_note(store, agent_id="cc-11111111", task_id="tk_10000003")["id"]
+    notesubs.append_row(root / notesubs.SUBSCRIPTIONS_FILE, notesubs.SUBSCRIPTION_COLUMNS, {
+        "id": "ns_nonmember01", "note_id": note_c, "chat": "cc-55555555",
+        "source": "manual", "created_at": "2026-12-18T11:00:00", "off_at": "",
+    })
+    c_full = notelib.one(store, note_c)
+    k_c = _first_item(note_c, c_full["body"], "check")
+    notelib.mark(store, note_c, {"item": k_c, "kind": "tick", "value": True, "version": 1})
+
+    # Note D: no pending acts and no dispatches — must still report full subscribers list.
+    note_d = _write_note(store, agent_id="cc-11111111", task_id="tk_10000001")["id"]
+
+    # Note E: pending tick toggled on then off before send -> collapsed to no pending entry.
+    note_e = _write_note(store, agent_id="cc-11111111")["id"]
+    e_full = notelib.one(store, note_e)
+    k_e = _first_item(note_e, e_full["body"], "check")
+    notelib.mark(store, note_e, {"item": k_e, "kind": "tick", "value": True, "version": 1})
+    notelib.mark(store, note_e, {"item": k_e, "kind": "tick", "value": False, "version": 1})
+
+    all_ids = {note_a, note_b, note_c, note_d, note_e}
+    batch_store = notesubs.delivery_status(store, all_ids)
+    batch_path = notesubs.delivery_status(root, all_ids)
+    feed_delivery = notelib.feed(store)["delivery"]
+
+    # Reference per-note calculation without any batch pre-reads.
+    expected = {nid: notesubs.delivery_status(store, {nid})[nid] for nid in all_ids}
+    assert batch_store == expected
+    assert batch_path == expected
+    assert feed_delivery == expected
+
+    # Spot-check key invariants explicitly.
+    # Note A: author + transferred owner ag-33333333 + archived cc-44444444 (cc-22222222 unsubscribed).
+    assert batch_store[note_a]["subscribers"] == ["ag-33333333", "cc-11111111", "cc-44444444"]
+    # Pending excludes archived cc-44444444.
+    assert [e["chat"] for e in batch_store[note_a]["items"][notesubs.NOTE_ITEM_KEY]] == ["ag-33333333", "cc-11111111"]
+    # Note B: closed task excluded cc-22222222; live states reflect read / received / sent.
+    assert batch_store[note_b]["subscribers"] == ["cc-11111111", "codex-66666666"]
+    states_q = {e["chat"]: e["state"] for e in batch_store[note_b]["items"][q_b]}
+    assert states_q == {"cc-11111111": "read", "codex-66666666": "received"}
+    states_k = {e["chat"]: e["state"] for e in batch_store[note_b]["items"][k_b]}
+    assert states_k == {"cc-11111111": "sent", "codex-66666666": "sent"}
+    # Note C: non-member appears in subscribers but is excluded from pending.
+    assert batch_store[note_c]["subscribers"] == ["cc-11111111", "cc-55555555"]
+    assert [e["chat"] for e in batch_store[note_c]["items"][k_c]] == ["cc-11111111"]
+    # Note D: no pending acts, still has full subscribers list.
+    assert batch_store[note_d]["subscribers"] == ["ag-33333333", "cc-11111111", "cc-22222222"]
+    assert batch_store[note_d]["items"] == {}
+    # Note E: toggled on-then-off collapsed to empty items.
+    assert batch_store[note_e]["items"] == {}
+
+
+def test_delivery_status_and_feed_do_constant_file_reads_for_many_notes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """For N notes in a feed, delivery_status reads each CSV once, uses one
+    msgledger.find_many call, and evaluates chat_meta at most once per unique
+    subscriber of pending notes (never per note without pending acts)."""
+    root = _setup_root(tmp_path)
+    task_lines = ["id,title,status,project,agent_id,archived_at"]
+    state_lines = ["task_id,owner_agent,agent_id"]
+    for i in range(10):
+        tid = f"tk_200000{i:02d}"
+        task_lines.append(f"{tid},Task {i},doing,alpha,cc-22222222,")
+        state_lines.append(f"{tid},ag-33333333,ag-33333333")
+    (root / "tasks.csv").write_text("\n".join(task_lines) + "\n", encoding="utf-8")
+    (root / "task_agent_state.csv").write_text("\n".join(state_lines) + "\n", encoding="utf-8")
+
+    store = ViewStore(root)
+    store.rebuild()
+
+    note_ids: list[str] = []
+    for i in range(25):
+        tid = f"tk_200000{i % 10:02d}"
+        nid = _write_note(store, agent_id="cc-11111111", task_id=tid)["id"]
+        note_ids.append(nid)
+
+    # Give 4 notes sent dispatches and 2 notes pending comments sharing subscribers.
+    for nid in note_ids[:4]:
+        notelib.comment(store, nid, {"text": f"Sent comment on {nid}", "request_id": f"req-s-{nid}"})
+    assert len(notesubs.flush_due(store, now=_future_epoch(120.0))) == 12
+    for nid in note_ids[4:6]:
+        notelib.comment(store, nid, {"text": f"Pending comment on {nid}", "request_id": f"req-p-{nid}"})
+
+    counts = {"read_rows": 0, "chat_meta": 0, "find": 0, "find_many": 0}
+    real_read_rows = notesubs.read_rows
+    real_chat_meta = notesubs.msgdeliver.chat_meta
+    real_find = msgledger.find
+    real_find_many = msgledger.find_many
+
+    def spy_read_rows(path: Path, *args, **kwargs):
+        counts["read_rows"] += 1
+        return real_read_rows(path, *args, **kwargs)
+
+    def spy_chat_meta(data_root: Path, agent_id: str):
+        counts["chat_meta"] += 1
+        return real_chat_meta(data_root, agent_id)
+
+    def spy_find(*args, **kwargs):
+        counts["find"] += 1
+        return real_find(*args, **kwargs)
+
+    def spy_find_many(*args, **kwargs):
+        counts["find_many"] += 1
+        return real_find_many(*args, **kwargs)
+
+    monkeypatch.setattr(notesubs, "read_rows", spy_read_rows)
+    monkeypatch.setattr(notesubs.msgdeliver, "chat_meta", spy_chat_meta)
+    monkeypatch.setattr(msgledger, "find", spy_find)
+    monkeypatch.setattr(msgledger, "find_many", spy_find_many)
+
+    feed = notelib.feed(store)
+    assert len(feed["notes"]) == 25
+    assert len(feed["delivery"]) == 25
+    # Constant reads inside notesubs (dispatches, marks, comments, subscriptions, tasks, task_agent_state = 6).
+    assert counts["read_rows"] <= 6, counts
+    assert counts["find"] == 0, counts
+    assert counts["find_many"] == 1, counts
+    # Only the 3 unique subscribers of the 2 pending notes are checked via chat_meta (once each).
+    assert counts["chat_meta"] == 3, counts
+    # Notes without pending acts still keep their full subscribers list.
+    assert feed["delivery"][note_ids[-1]]["subscribers"] == ["ag-33333333", "cc-11111111", "cc-22222222"]
+
+
+def test_note_full_captures_notes_revision_before_reading_note(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """GET /api/notes/{id}/full must capture feed_stamp BEFORE reading N.one
+    (matching /api/notes/feed) so a concurrent write after the read cannot stamp
+    a newer notes_revision onto an older snapshot."""
+    root = _setup_root(tmp_path)
+    store = ViewStore(root)
+    store.rebuild()
+    nid = _write_note(store)["id"]
+
+    order: list[str] = []
+    real_stamp = notelib.feed_stamp
+    real_one = notelib.one
+
+    def spy_stamp(s: ViewStore) -> str:
+        order.append("stamp")
+        return real_stamp(s)
+
+    def spy_one(s: ViewStore, note_id: str, v: int | None = None) -> dict:
+        order.append("one")
+        out = real_one(s, note_id, v)
+        # Simulate a concurrent write landing after N.one read the note.
+        notelib.comment(s, note_id, {"text": "Concurrent write after read", "request_id": "req-race-full"})
+        return out
+
+    monkeypatch.setattr(notelib, "feed_stamp", spy_stamp)
+    monkeypatch.setattr(notelib, "one", spy_one)
+
+    stamp_before = real_stamp(store)
+    from backend.routers import notes as notes_router
+    full = notes_router.note_full(nid, None, store)
+    stamp_after = real_stamp(store)
+
+    assert order == ["stamp", "one"], order
+    assert full["notes_revision"] == stamp_before
+    assert full["notes_revision"] != stamp_after

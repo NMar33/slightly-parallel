@@ -395,6 +395,7 @@
   "Restore {version}. The current text is kept as a version.": "Вернуть {version}. Текущий текст сохранится как версия.",
   "Restored {n} files. The state you replaced is saved as {name}.": "Восстановлено файлов: {n}. Заменённое состояние сохранено как {name}.",
   "Restored.": "Восстановлено.",
+  "Slightly Parallel is busy writing background data; try restoring again in a moment.": "Slightly Parallel сейчас записывает фоновые данные. Попробуйте восстановить ещё раз через несколько секунд.",
   "Return to Overview": "Вернуться к обзору",
   "Run the data check": "Запустить проверку данных",
   "Running sprints in every project": "Идущие спринты во всех проектах",

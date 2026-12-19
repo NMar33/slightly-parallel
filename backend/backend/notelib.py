@@ -419,7 +419,12 @@ def comments_of(store: ViewStore, note_ids: set[str]) -> list[dict[str, Any]]:
 
 
 def feed_stamp(store: ViewStore) -> str:
-    """A cheap disk revision for the notes, their marks, and the entities shown on their chips."""
+    """A cheap disk revision for the notes, their marks, and the entities shown on their chips.
+
+    Note: ``compareNotesRevision`` in ``frontend/src/features/notes/page/data.ts``
+    compares the ordered ``mtime_ns:size`` / ``0`` segments produced here. Keep
+    its segment count and ordering in sync if this format changes.
+    """
     stamps = []
     for name in (COMMENTS_FILE, VERSIONS_FILE, MARKS_FILE, IMAGES_FILE,
                  *(ENTITIES[k].csv for k in ("note", "task", "decision", "entrypoint", "publish"))):
@@ -629,7 +634,9 @@ def _replaced_by(rows: list[dict[str, str]]) -> dict[str, str]:
     return out
 
 
-def _notes(store: ViewStore, project: str, task: str, archived: bool) -> tuple[list[dict[str, Any]], dict[str, Any], _Shelf]:
+def _notes(
+    store: ViewStore, project: str, task: str, archived: bool,
+) -> tuple[list[dict[str, Any]], dict[str, Any], _Shelf, dict[str, dict[str, str]]]:
     """The notes of a feed, newest first, and the marks they were read with."""
     rows = all_rows(store)
     by = _replaced_by(rows)
@@ -645,27 +652,29 @@ def _notes(store: ViewStore, project: str, task: str, archived: bool) -> tuple[l
     shelf = _Shelf(store)
     marks: dict[str, Any] = {"ticks": {}, "answers": {}, "copied": {}, "earlier": []}
     notes = []
+    raw_by_id: dict[str, dict[str, str]] = {}
     for r in picked:
         note, m = view(store, r, rows=rows_by.get(str(r["id"]), []), replaced_by=by, shelf=shelf)
         if task and not (note["task"] == task or task in note["refs"]):
             continue
         notes.append(note)
+        raw_by_id[str(r["id"])] = r
         merge_marks(marks, m)
     notes.sort(key=lambda n: n["updated"], reverse=True)
-    return notes, marks, shelf
+    return notes, marks, shelf, raw_by_id
 
 
 def feed(store: ViewStore, *, project: str = "", task: str = "", archived: bool = False,
          review_candidates: bool = False) -> dict[str, Any]:
     """Every live note (of a project, or naming a task) with its text, its
     pictures and what waits on the operator; the marks; the chips' titles."""
-    notes, marks, shelf = _notes(store, project, task, archived)
+    notes, marks, shelf, raw_by_id = _notes(store, project, task, archived)
     named: set[str] = set()
     for n in notes:
         named.update(n["refs"])
         named.update(x for x in (n["task"], n["entrypoint"]) if x)
     from . import notesubs
-    delivery = notesubs.delivery_status(store, {n["id"] for n in notes})
+    delivery = notesubs.delivery_status(store, {n["id"] for n in notes}, notes_by_id=raw_by_id)
     return {"notes": notes,
             "marks": marks,
             "comments": _settled_comments(store, notes, shelf),
@@ -840,7 +849,7 @@ def _unread_acts(store: ViewStore, row: dict[str, Any], who: str) -> tuple[list[
 
 def listing(store: ViewStore, project: str = "", task: str = "") -> dict[str, Any]:
     # The notes only: a list shows no comments and no chips, so it does not read them (a feed does).
-    notes, _marks, _shelf = _notes(store, project, task, False)
+    notes, _marks, _shelf, _raw = _notes(store, project, task, False)
     return {"notes": [{k: n[k] for k in ("id", "project", "kind", "title", "task", "entrypoint", "versions", "updated",
                                          "chat", "open", "replaced_by", "words")} for n in notes]}
 

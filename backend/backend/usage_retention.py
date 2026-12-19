@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from collections import Counter, deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +17,8 @@ from .file_safety import acquire_flock, atomic_write, lock_path
 log = logging.getLogger(__name__)
 
 FACTS_FILE = "facts.jsonl"
+BUSY_RETRY_BUDGET_S = 60.0
+BUSY_RETRY_POLL_S = 0.1
 TOOLS = frozenset({"Read", "Bash", "Grep", "Glob", "Edit", "Write", "Agent", "Task", "WebFetch", "WebSearch", "MCP"})
 BUCKETS = {
     "appended": {"operator", "notices", "agent_text", "agent_tool_calls", "thinking", "images"}
@@ -106,7 +110,28 @@ def compact_facts(path: Path, limit: int) -> None:
                          before_replace=still_current)
 
 
-def maintain(root: Path) -> None:
+def _run_write_step(
+    root: Path,
+    fn: Callable[[Path], Any],
+    write_gate: Callable[..., str] | None,
+) -> bool:
+    """Run one write step under ``write_gate`` (per item), retrying briefly on busy."""
+    if write_gate is None:
+        fn(root)
+        return True
+    deadline = time.monotonic() + BUSY_RETRY_BUDGET_S
+    while True:
+        status = write_gate(fn, blocking=False, expected_root=root)
+        if status == "ran":
+            return True
+        if status == "stopped":
+            return False
+        if time.monotonic() >= deadline:
+            return True
+        time.sleep(BUSY_RETRY_POLL_S)
+
+
+def maintain(root: Path, *, write_gate: Callable[..., str] | None = None) -> None:
     settings = app_settings.load(root)
     limit = settings["storage.facts_detail_kib"] * 1024
     canonical_root = root.resolve()
@@ -114,7 +139,12 @@ def maintain(root: Path) -> None:
         path = folder / FACTS_FILE
         try:
             if path.resolve().is_relative_to(canonical_root):
-                compact_facts(path, limit)
+                if not _run_write_step(root, lambda _r, p=path: compact_facts(p, limit), write_gate):
+                    return
         except (OSError, ValueError, KeyError) as exc:
             log.warning("turn facts not compacted in %s: %s", folder, exc)
-    usageinsights.prune(root, days=settings["storage.insights_days"], ref=usagelib.now())
+    _run_write_step(
+        root,
+        lambda active_root: usageinsights.prune(active_root, days=settings["storage.insights_days"], ref=usagelib.now()),
+        write_gate,
+    )

@@ -277,6 +277,60 @@ describe('ids in the terminal', () => {
     fireEvent.keyDown(window, { key: 'Escape' })
     expect(screen.queryByRole('dialog')).toBeNull()
   })
+
+  it('a note id opens immediately via /full without waiting for /api/notes/feed', async () => {
+    const baseFetch = globalThis.fetch
+    let holdFeed!: (res: Response) => void
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      const path = String(url)
+      if (path === '/api/notes/nt_0123abcd/full') {
+        return answer({
+          id: 'nt_0123abcd', project: 'harbor', kind: 'report', title: 'Быстрое открытие заметки',
+          task: '', entrypoint: '', chat: '', agent_id: 'cc-1', created: '2026-11-18T10:00:00',
+          updated: '2026-11-18T10:00:00', versions: 1, archived_at: '', replaces: [], replaced_by: '',
+          words: 4, body: '# Быстрое открытие заметки\n\nБез ожидания ленты.', images: [],
+          marks: { ticks: {}, answers: {}, copied: {} }, comments: [],
+        })
+      }
+      if (path.startsWith('/api/notes/feed')) {
+        return new Promise<Response>((resolve) => { holdFeed = resolve })
+      }
+      return baseFetch(url, init)
+    }))
+
+    const r = rig()
+    const f = fakeTerm('заметка nt_0123abcd')
+    document.body.appendChild(f.term.element!)
+    act(() => r.slot.hooks.terminal?.(f.term, 'live'))
+    const [link] = await f.links()
+    act(() => link!.activate(new MouseEvent('mouseup', { clientX: 50, clientY: 5 })))
+    const card = await screen.findByRole('dialog', { name: 'Note nt_0123abcd' })
+    await waitFor(() => expect(within(card).getAllByText('Быстрое открытие заметки').length).toBeGreaterThan(0))
+    expect(typeof holdFeed).toBe('function')
+  })
+
+  it('a missing note id shows an error immediately on 404 from /full even while /api/notes/feed is still pending', async () => {
+    const baseFetch = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn((url: string, init?: RequestInit) => {
+      const path = String(url)
+      if (path === '/api/notes/nt_deadbeef/full') {
+        return answer({ detail: 'note nt_deadbeef not found' }, 404)
+      }
+      if (path.startsWith('/api/notes/feed')) {
+        return new Promise<Response>(() => {})
+      }
+      return baseFetch(url, init)
+    }))
+
+    const r = rig()
+    const f = fakeTerm('заметка nt_deadbeef')
+    document.body.appendChild(f.term.element!)
+    act(() => r.slot.hooks.terminal?.(f.term, 'live'))
+    const [link] = await f.links()
+    act(() => link!.activate(new MouseEvent('mouseup', { clientX: 50, clientY: 5 })))
+    const card = await screen.findByRole('dialog', { name: 'Note nt_deadbeef' })
+    expect(await within(card).findByText('The note could not be read.')).toBeTruthy()
+  })
 })
 
 /* ------------------------------------------------------------ commands */

@@ -34,7 +34,7 @@ import { ArrowLeft, BookOpen, ChevronRight, LayoutGrid } from 'lucide-react'
 import { Switch } from '../../../components/Switch'
 import { EmptyState } from '../../../components/states'
 import { LABEL } from '../../../components/ui'
-import { isTypingTarget, letter } from '../../../lib/typing'
+import { isTypingElement, isTypingTarget, letter } from '../../../lib/typing'
 import { t, tn } from '../../../i18n/scope/notes'
 import { Divider, ListBar } from './Divider'
 import { openOf, useMarks } from './env'
@@ -126,16 +126,18 @@ export function Workspace3({ v, notes, initial, initialAt, keysLine }: {
   const ordered = page.byTask ? groups.flatMap((g) => g.notes) : [...filtered].sort(newestFirst)
   const idKey = ordered.map((n) => n.id).join()
   const ids = useMemo(() => (idKey ? idKey.split(',') : []), [idKey])
-  const pages = useFeedPages(ids)
+  const lastGo = useRef<string | null>(null)
+  const keepNoteId = lastGo.current ?? (initial && ids.includes(initial) ? initial : undefined)
+  const pages = useFeedPages(ids, undefined, keepNoteId)
   const { through } = pages
   const inView = useInView(initial && ids.includes(initial) ? initial : ids[0], `${pages.count}|${page.list}|${page.rail}|${view}|${idKey}|${page.byTask}`)
   const current = ordered.find((n) => n.id === inView.note) ?? ordered[0]
 
   /* --- where the reader was, and where to put them back --- */
   /** The note opened last (a tile, the list, j / k). */
-  const lastGo = useRef<string | null>(null)
   const left = useRef<Anchor | null>(initial ? { note: initial, at: initialAt, offset: 0 } : null)
   const pending = useRef<Pending | null>(initial && !tiles ? { note: initial, anchor: initialAt ? { note: initial, at: initialAt, offset: 0 } : undefined } : null)
+  const prevIds = useRef<string[]>(ids)
   const [tick, setTick] = useState(0)
   // Back (or a link) from the tiles to reading with no tile picked: the line left comes back.
   const wasTiles = useRef(tiles)
@@ -145,17 +147,29 @@ export function Workspace3({ v, notes, initial, initialAt, keysLine }: {
   }
   useEffect(() => { if (pending.current && !tiles) through(pending.current.note) }, [through, tiles, tick])
   useLayoutEffect(() => {
+    const prev = prevIds.current
+    prevIds.current = ids
+    const room = 40 + (v === 'l' ? 32 : 0) + (page.byTask ? 36 : 0) + 8
+    // When the full feed arrives after a direct ?note= opened alone, keep the reader anchored on it without stealing focus.
+    if (!pending.current && !tiles && keepNoteId && prev.includes(keepNoteId) && ids.includes(keepNoteId) && prev.indexOf(keepNoteId) !== ids.indexOf(keepNoteId)) {
+      const anchor = left.current?.note === keepNoteId && left.current.at
+        ? left.current
+        : { note: keepNoteId, offset: room - window.innerHeight * LINE }
+      restore(anchor)
+      return
+    }
     const p = pending.current
     if (!p || tiles) return
     // A note opened at its top lands just under what sticks over the feed (the toolbar, K's tab or L's path, a task band).
-    const room = 40 + (v === 'l' ? 32 : 0) + (page.byTask ? 36 : 0) + 8
     const done = restore(p.anchor ?? { note: p.note, offset: room - window.innerHeight * LINE })
     if (done) {
       pending.current = null
-      // The note's heading takes the focus without moving the page: a screen reader starts there.
-      document.querySelector<HTMLElement>(`[data-feed-note="${p.note}"] h1`)?.focus({ preventScroll: true })
+      // The note's heading takes the focus without moving the page: a screen reader starts there, unless the reader is already typing.
+      if (!isTypingElement(document.activeElement)) {
+        document.querySelector<HTMLElement>(`[data-feed-note="${p.note}"] h1`)?.focus({ preventScroll: true })
+      }
     }
-  }, [tiles, pages.count, tick, v, page.byTask])
+  }, [tiles, pages.count, tick, v, page.byTask, ids, keepNoteId])
   // In the tiles, the tile of the note left has the focus, in the middle of the screen (a page that opens on the tiles stays at its top).
   useLayoutEffect(() => {
     if (!tiles) return

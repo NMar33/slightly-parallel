@@ -12,7 +12,7 @@ import { render, screen, fireEvent, waitFor, within } from '@testing-library/rea
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { MemoryRouter } from 'react-router-dom'
 
-import { setLangForTests } from '../i18n'
+import { loadDictionaries, setLangForTests } from '../i18n'
 import BackupsPage from './BackupsPage'
 
 const said = vi.hoisted(() => Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }))
@@ -394,5 +394,39 @@ describe('BackupsPage', () => {
       'Cannot read or write backups in the current folder until its path is fixed.',
     )
     expect(screen.queryByText(/No backups yet/)).toBeNull()
+  })
+
+  it('translates the busy-writer 409 restore refusal into Russian', async () => {
+    await loadDictionaries()
+    setLangForTests('ru')
+    try {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string, init?: RequestInit) => {
+          if (init?.method === 'POST' && url.endsWith('/restore')) {
+            return Response.json(
+              { detail: 'Slightly Parallel is busy writing background data; try restoring again in a moment.' },
+              { status: 409 },
+            )
+          }
+          return Response.json({
+            ...STATE,
+            archives: [archive('2609-07-151833__auto', 0, { reasons: ['newest'] })],
+          })
+        }),
+      )
+      renderPage()
+      const row = await screen.findByRole('group', { name: '2609-07-151833__auto' })
+      fireEvent.click(within(row).getByRole('button', { name: /Восстановить$/ }))
+      const field = await screen.findByLabelText('Введите имя копии для подтверждения')
+      fireEvent.change(field, { target: { value: '2609-07-151833__auto' } })
+      fireEvent.click(screen.getByRole('button', { name: /Восстановить эту копию/ }))
+      await waitFor(() => expect(said.error).toHaveBeenCalled())
+      expect(said.error).toHaveBeenCalledWith(
+        'Slightly Parallel сейчас записывает фоновые данные. Попробуйте восстановить ещё раз через несколько секунд.',
+      )
+    } finally {
+      setLangForTests('en')
+    }
   })
 })

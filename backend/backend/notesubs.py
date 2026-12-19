@@ -107,13 +107,22 @@ def _note_row(root: Path, note_id: str, *, for_write: bool = False) -> dict[str,
     return next((r for r in rows if r.get("id") == note_id), None)
 
 
-def _task_active_chats(root: Path, task_id: str) -> set[str]:
+def _task_active_chats(
+    root: Path,
+    task_id: str,
+    *,
+    tasks_by_id: dict[str, dict[str, str]] | None = None,
+    state_owners: dict[str, str] | None = None,
+) -> set[str]:
     """Return active agent chats associated with an open, non-archived task."""
     tid = str(task_id or "").strip()
     if not tid:
         return set()
     out: set[str] = set()
-    task_row = next((r for r in read_rows(root / ENTITIES["task"].csv) if r.get("id") == tid), None)
+    if tasks_by_id is None:
+        task_row = next((r for r in read_rows(root / ENTITIES["task"].csv) if r.get("id") == tid), None)
+    else:
+        task_row = tasks_by_id.get(tid)
     if task_row is None:
         return out
     if str(task_row.get("archived_at") or "").strip():
@@ -124,16 +133,21 @@ def _task_active_chats(root: Path, task_id: str) -> set[str]:
         who = str(task_row.get(field) or "").strip()
         if is_agent(who):
             out.add(who)
-    state_csv = root / "task_agent_state.csv"
-    if state_csv.is_file():
-        latest_owner = ""
-        for r in read_rows(state_csv):
-            if r.get("task_id") == tid:
-                owner = str(r.get("owner_agent") or r.get("agent_id") or "").strip()
-                if owner:
-                    latest_owner = owner
+    if state_owners is not None:
+        latest_owner = state_owners.get(tid, "")
         if is_agent(latest_owner):
             out.add(latest_owner)
+    else:
+        state_csv = root / "task_agent_state.csv"
+        if state_csv.is_file():
+            latest_owner = ""
+            for r in read_rows(state_csv):
+                if r.get("task_id") == tid:
+                    owner = str(r.get("owner_agent") or r.get("agent_id") or "").strip()
+                    if owner:
+                        latest_owner = owner
+            if is_agent(latest_owner):
+                out.add(latest_owner)
     return out
 
 
@@ -145,7 +159,13 @@ def _chat_is_archived(meta: dict[str, Any] | None) -> bool:
     return bool(str(meta.get("archived_at") or "").strip())
 
 
-def _chat_projects(store_or_root: Any, chat: str, meta: dict[str, Any] | None) -> set[str]:
+def _chat_projects(
+    store_or_root: Any,
+    chat: str,
+    meta: dict[str, Any] | None,
+    *,
+    disk_ledger_box: list[tuple[list[dict[str, str]], int, set[str]]] | None = None,
+) -> set[str]:
     projects: set[str] = set()
     if hasattr(store_or_root, "agents"):
         try:
@@ -161,13 +181,23 @@ def _chat_projects(store_or_root: Any, chat: str, meta: dict[str, Any] | None) -
         root = _root_of(store_or_root)
         origins = tuple(dict.fromkeys(o for o, _f, _m in memberships.chats_on_disk(root, chat)))
         if origins:
-            try:
-                rows, cut = membership_fold.read(memberships.ledger(root))
-            except (OSError, UnicodeDecodeError):
-                rows, cut = [], 0
+            if disk_ledger_box is not None:
+                if not disk_ledger_box:
+                    try:
+                        d_rows, d_cut = membership_fold.read(memberships.ledger(root))
+                    except (OSError, UnicodeDecodeError):
+                        d_rows, d_cut = [], 0
+                    disk_ledger_box.append((d_rows, d_cut, memberships.existing_codes(root)))
+                rows, cut, existing = disk_ledger_box[0]
+            else:
+                try:
+                    rows, cut = membership_fold.read(memberships.ledger(root))
+                except (OSError, UnicodeDecodeError):
+                    rows, cut = [], 0
+                existing = memberships.existing_codes(root)
             one = membership_fold.fold(
                 [r for r in rows if r.get("agent_id") == chat],
-                memberships.existing_codes(root),
+                existing,
                 {chat: origins},
                 cut,
             )
@@ -182,20 +212,39 @@ def _chat_projects(store_or_root: Any, chat: str, meta: dict[str, Any] | None) -
     return projects
 
 
-def _chat_is_project_member(store_or_root: Any, chat: str, note_project: str, meta: dict[str, Any] | None) -> bool:
+def _chat_is_project_member(
+    store_or_root: Any,
+    chat: str,
+    note_project: str,
+    meta: dict[str, Any] | None,
+    *,
+    disk_ledger_box: list[tuple[list[dict[str, str]], int, set[str]]] | None = None,
+) -> bool:
     if not note_project:
         return True
-    projects = _chat_projects(store_or_root, chat, meta)
+    projects = _chat_projects(store_or_root, chat, meta, disk_ledger_box=disk_ledger_box)
     return not projects or note_project in projects
 
 
-def _chat_eligibility(store_or_root: Any, chat: str, note_project: str) -> str:
+def _chat_eligibility(
+    store_or_root: Any,
+    chat: str,
+    note_project: str,
+    *,
+    meta_cache: dict[str, dict[str, Any] | None] | None = None,
+    disk_ledger_box: list[tuple[list[dict[str, str]], int, set[str]]] | None = None,
+) -> str:
     """Return ``'ok'``, ``'skipped_archived'``, or ``'skipped_non_member'``."""
     root = _root_of(store_or_root)
-    meta = msgdeliver.chat_meta(root, chat)
+    if meta_cache is not None and chat in meta_cache:
+        meta = meta_cache[chat]
+    else:
+        meta = msgdeliver.chat_meta(root, chat)
+        if meta_cache is not None:
+            meta_cache[chat] = meta
     if _chat_is_archived(meta):
         return "skipped_archived"
-    if not _chat_is_project_member(store_or_root, chat, note_project, meta):
+    if not _chat_is_project_member(store_or_root, chat, note_project, meta, disk_ledger_box=disk_ledger_box):
         return "skipped_non_member"
     return "ok"
 
@@ -205,7 +254,15 @@ def _chat_eligibility(store_or_root: Any, chat: str, note_project: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def subscribers(store_or_root: Any, note_row: dict[str, str], *, for_write: bool = False) -> list[str]:
+def subscribers(
+    store_or_root: Any,
+    note_row: dict[str, str],
+    *,
+    for_write: bool = False,
+    tasks_by_id: dict[str, dict[str, str]] | None = None,
+    state_owners: dict[str, str] | None = None,
+    subs_by_note: dict[str, list[dict[str, str]]] | None = None,
+) -> list[str]:
     """Effective subscriber chats for ``note_row`` (auto-subscribers + explicit,
     minus explicit unsubscribes). Preserves archived chats' subscriptions."""
     root = _root_of(store_or_root)
@@ -216,12 +273,21 @@ def subscribers(store_or_root: Any, note_row: dict[str, str], *, for_write: bool
     author = str(note_row.get("agent_id") or note_row.get("chat") or "").strip()
     if is_agent(author):
         active.add(author)
-    active.update(_task_active_chats(root, str(note_row.get("task_id") or note_row.get("task") or "")))
+    active.update(
+        _task_active_chats(
+            root,
+            str(note_row.get("task_id") or note_row.get("task") or ""),
+            tasks_by_id=None if for_write else tasks_by_id,
+            state_owners=None if for_write else state_owners,
+        )
+    )
 
-    reader = read_rows_for_write if for_write else read_rows
-    for row in reader(root / SUBSCRIPTIONS_FILE):
-        if row.get("note_id") != note_id:
-            continue
+    if subs_by_note is not None and not for_write:
+        sub_rows = subs_by_note.get(note_id, ())
+    else:
+        reader = read_rows_for_write if for_write else read_rows
+        sub_rows = (r for r in reader(root / SUBSCRIPTIONS_FILE) if r.get("note_id") == note_id)
+    for row in sub_rows:
         chat = str(row.get("chat") or "").strip()
         if not is_agent(chat):
             continue
@@ -987,10 +1053,17 @@ def delivery_status(
         return {}
     root = _root_of(store_or_root)
     dispatches_rows = read_rows(root / DISPATCHES_FILE)
-    marks_by_id, comments_by_id = _confirmed_primary_rows(root)
-    pending_by_note = _pending_acts_by_note(
-        dispatches_rows, marks_by_id=marks_by_id, comments_by_id=comments_by_id,
+    has_pending_candidates = any(
+        str(row.get("note_id") or "") in note_ids and str(row.get("status") or "") in ("queued", "intent")
+        for row in dispatches_rows
     )
+    if has_pending_candidates:
+        marks_by_id, comments_by_id = _confirmed_primary_rows(root)
+        pending_by_note = _pending_acts_by_note(
+            dispatches_rows, marks_by_id=marks_by_id, comments_by_id=comments_by_id,
+        )
+    else:
+        pending_by_note = {}
 
     # Latest sent dispatch per (note_id, item_key, chat) and per (note_id, (kind, item_key)).
     latest_sent: dict[str, dict[str, dict[str, tuple[str, str]]]] = {}
@@ -1012,22 +1085,61 @@ def delivery_status(
             sent_kind_keys.setdefault(nid, set()).add((kind, ikey))
             needed_mids.add(mid)
 
-    ledger_rows: dict[str, dict[str, str] | None] = {
-        mid: msgledger.find(root, mid) for mid in needed_mids
-    }
+    ledger_rows: dict[str, dict[str, str]] = (
+        msgledger.find_many(root, needed_mids) if needed_mids else {}
+    )
 
     if notes_by_id is None:
         all_notes = {str(r.get("id") or ""): r for r in read_rows(root / ENTITIES["note"].csv) if r.get("id") in note_ids}
     else:
         all_notes = notes_by_id
 
+    # Request-scoped single-pass pre-reads so subscribers/_task_active_chats do
+    # O(1) CSV reads for the whole feed instead of re-reading per note.
+    subs_by_note: dict[str, list[dict[str, str]]] = {}
+    for row in read_rows(root / SUBSCRIPTIONS_FILE):
+        rnid = str(row.get("note_id") or "")
+        if rnid in note_ids:
+            subs_by_note.setdefault(rnid, []).append(row)
+
+    needed_tids = {
+        str(note.get("task_id") or note.get("task") or "").strip()
+        for note in all_notes.values()
+        if note is not None
+    } - {""}
+    tasks_by_id: dict[str, dict[str, str]] = {}
+    state_owners: dict[str, str] = {}
+    if needed_tids:
+        for row in read_rows(root / ENTITIES["task"].csv):
+            tid = str(row.get("id") or "")
+            if tid in needed_tids and tid not in tasks_by_id:
+                tasks_by_id[tid] = row
+        state_csv = root / "task_agent_state.csv"
+        if state_csv.is_file():
+            for row in read_rows(state_csv):
+                tid = str(row.get("task_id") or "")
+                if tid in needed_tids:
+                    owner = str(row.get("owner_agent") or row.get("agent_id") or "").strip()
+                    if owner:
+                        state_owners[tid] = owner
+
+    meta_cache: dict[str, dict[str, Any] | None] = {}
+    elig_cache: dict[tuple[str, str], str] = {}
+    disk_ledger_box: list[tuple[list[dict[str, str]], int, set[str]]] = []
+
     out: dict[str, dict[str, Any]] = {}
     for nid in note_ids:
         note = all_notes.get(nid)
-        subs = subscribers(store_or_root, note) if note is not None else []
-        active_subs = (
-            [c for c in subs if _chat_eligibility(store_or_root, c, str(note.get("project") or "")) == "ok"]
-            if note is not None else []
+        subs = (
+            subscribers(
+                store_or_root,
+                note,
+                tasks_by_id=tasks_by_id,
+                state_owners=state_owners,
+                subs_by_note=subs_by_note,
+            )
+            if note is not None
+            else []
         )
         items_map: dict[str, list[dict[str, Any]]] = {}
 
@@ -1044,6 +1156,25 @@ def delivery_status(
         # 2. Pending items (quiet window still open — overrides prior sent state on that item).
         # Collapse rapid edits within the window so a pick-then-unpick before any send shows no pending notice.
         pending = pending_by_note.get(nid, [])
+        if pending and note is not None and subs:
+            note_project = str(note.get("project") or "")
+            active_subs: list[str] = []
+            for chat in subs:
+                key = (chat, note_project)
+                elig = elig_cache.get(key)
+                if elig is None:
+                    elig = _chat_eligibility(
+                        store_or_root,
+                        chat,
+                        note_project,
+                        meta_cache=meta_cache,
+                        disk_ledger_box=disk_ledger_box,
+                    )
+                    elig_cache[key] = elig
+                if elig == "ok":
+                    active_subs.append(chat)
+        else:
+            active_subs = []
         if pending and active_subs:
             prior_kinds = sent_kind_keys.get(nid, set())
             latest_pending_mark: dict[tuple[str, str], dict[str, Any]] = {}

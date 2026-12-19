@@ -328,3 +328,197 @@ def test_head_is_read_from_the_repo_without_starting_git(tmp_path, monkeypatch):
     subprocess.run(["git", "pack-refs", "--all"], cwd=repo, check=True)
     assert gitwork.head(repo) == expected
     assert calls["n"] == 1
+
+
+def test_fast_head_shares_strict_git_entry_parser_with_gitmirror(tmp_path: Path, monkeypatch) -> None:
+    """_fast_head uses gitmirror.resolve_git_entry and parse_head_bytes: agrees on spoofed .git and real layouts."""
+    from backend import gitmirror
+
+    def _run_git(cwd: Path, *args: str) -> str:
+        out = subprocess.run(
+            ["git", "-C", str(cwd), *args],
+            capture_output=True, text=True, check=True,
+        )
+        return out.stdout.strip()
+
+    def _init(path: Path) -> Path:
+        path.mkdir(parents=True)
+        _run_git(path, "init", "-q", "-b", "main")
+        _run_git(path, "config", "user.email", "test@example.com")
+        _run_git(path, "config", "user.name", "Test")
+        (path / "f.txt").write_text("hello\n", encoding="utf-8")
+        _run_git(path, "add", "f.txt")
+        _run_git(path, "commit", "-q", "-m", "init")
+        return path
+
+    # Build real layouts BEFORE blocking gitwork.git so _fast_head proves 0 git subprocess calls.
+    repo = _init(tmp_path / "repo")
+    _run_git(repo, "checkout", "-q", "-b", "feature/@/fix")
+    (repo / "f.txt").write_text("at-branch\n", encoding="utf-8")
+    _run_git(repo, "add", "f.txt")
+    _run_git(repo, "commit", "-q", "-m", "at-branch")
+    repo_sha = _run_git(repo, "rev-parse", "HEAD")
+
+    wt = tmp_path / "linked-wt"
+    _run_git(repo, "worktree", "add", "-q", "-b", "wt/@/side", str(wt))
+    (wt / "w.txt").write_text("wt\n", encoding="utf-8")
+    _run_git(wt, "add", "w.txt")
+    _run_git(wt, "commit", "-q", "-m", "wt commit")
+    wt_sha = _run_git(wt, "rev-parse", "HEAD")
+
+    upstream = _init(tmp_path / "sub-upstream")
+    parent = _init(tmp_path / "superproject")
+    subprocess.run(
+        ["git", "-C", str(parent), "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(upstream), "sub"],
+        check=True, capture_output=True, text=True,
+    )
+    _run_git(parent, "commit", "-q", "-m", "add sub")
+    sub = parent / "sub"
+    sub_sha = _run_git(sub, "rev-parse", "HEAD")
+
+    sep_work = tmp_path / "sep-work"
+    sep_git = tmp_path / "sep-git"
+    sep_work.mkdir()
+    subprocess.run(
+        ["git", "init", "-q", "-b", "main", "--separate-git-dir", str(sep_git), str(sep_work)],
+        check=True, capture_output=True, text=True,
+    )
+    _run_git(sep_work, "config", "user.email", "test@example.com")
+    _run_git(sep_work, "config", "user.name", "Test")
+    (sep_work / "s.txt").write_text("sep\n", encoding="utf-8")
+    _run_git(sep_work, "add", "s.txt")
+    _run_git(sep_work, "commit", "-q", "-m", "sep")
+    sep_sha = _run_git(sep_work, "rev-parse", "HEAD")
+
+    # Block gitwork.git so any subprocess attempt fails the test.
+    def _forbid_git(*_a, **_kw):
+        raise AssertionError("_fast_head must not invoke git")
+
+    monkeypatch.setattr(gitwork, "git", _forbid_git)
+
+    # 1. Valid layouts: normal (@-component branch), linked worktree, submodule, separate-git-dir.
+    assert gitwork._fast_head(repo) == repo_sha
+    assert gitwork._fast_head(wt) == wt_sha
+    assert gitwork._fast_head(sub) == sub_sha
+    assert gitwork._fast_head(sep_work) == sep_sha
+
+    # Tab after "ref:" uses the same shared HEAD parser as gitmirror._require_valid_gitdir.
+    (repo / ".git" / "HEAD").write_bytes(b"ref:\trefs/heads/feature/@/fix\n")
+    assert gitmirror.resolve_git_entry(repo) is not None
+    assert gitwork._fast_head(repo) == repo_sha
+    (repo / ".git" / "HEAD").write_bytes(b"ref: refs/heads/feature/@/fix\n")
+
+    # Packed refs in both main repo and linked worktree.
+    _run_git(repo, "pack-refs", "--all")
+    assert gitwork._fast_head(repo) == repo_sha
+    assert gitwork._fast_head(wt) == wt_sha
+
+    # Detached HEAD (lowercase, uppercase 40-hex matching git rev-parse HEAD, and uppercase 64-hex OID).
+    (sep_git / "HEAD").write_text(f"{sep_sha}\n", encoding="utf-8")
+    assert gitwork._fast_head(sep_work) == sep_sha
+    (sep_git / "HEAD").write_text(f"{sep_sha.upper()}\n", encoding="utf-8")
+    assert _run_git(sep_work, "rev-parse", "HEAD") == sep_sha
+    assert gitwork._fast_head(sep_work) == sep_sha
+    sha256_upper = ("A1B2C3D4" * 8)
+    (sep_git / "HEAD").write_text(f"{sha256_upper}\n", encoding="utf-8")
+    assert gitwork._fast_head(sep_work) == sha256_upper.lower()
+    (sep_git / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+
+    # Loose symbolic ref shadowing a stale packed-refs entry of the same name must never return the stale SHA.
+    sym_repo = _init(tmp_path / "sym-shadow")
+    _run_git(sym_repo, "checkout", "-q", "-b", "feature/@/fix")
+    (sym_repo / "f.txt").write_text("commit-a\n", encoding="utf-8")
+    _run_git(sym_repo, "add", "f.txt")
+    _run_git(sym_repo, "commit", "-q", "-m", "A")
+    sha_a = _run_git(sym_repo, "rev-parse", "HEAD")
+    _run_git(sym_repo, "pack-refs", "--all")
+    _run_git(sym_repo, "checkout", "-q", "-b", "other")
+    (sym_repo / "f.txt").write_text("commit-b\n", encoding="utf-8")
+    _run_git(sym_repo, "add", "f.txt")
+    _run_git(sym_repo, "commit", "-q", "-m", "B")
+    sha_b = _run_git(sym_repo, "rev-parse", "HEAD")
+    assert sha_a != sha_b
+    _run_git(sym_repo, "symbolic-ref", "refs/heads/feature/@/fix", "refs/heads/other")
+    _run_git(sym_repo, "symbolic-ref", "HEAD", "refs/heads/feature/@/fix")
+    assert _run_git(sym_repo, "rev-parse", "HEAD") == sha_b
+    assert gitwork._fast_head(sym_repo) == sha_b
+
+    # Corrupt loose ref or symref cycle shadowing packed-refs must return "", never stale sha_a.
+    loose_at = sym_repo / ".git" / "refs" / "heads" / "feature" / "@" / "fix"
+    loose_at.write_bytes(b"not-a-valid-ref\n")
+    assert gitwork._fast_head(sym_repo) == ""
+    (sym_repo / ".git" / "refs" / "heads" / "cyc1").write_bytes(b"ref: refs/heads/cyc2\n")
+    (sym_repo / ".git" / "refs" / "heads" / "cyc2").write_bytes(b"ref: refs/heads/cyc1\n")
+    loose_at.write_bytes(b"ref: refs/heads/cyc1\n")
+    assert gitwork._fast_head(sym_repo) == ""
+
+    # Symref depth boundary matches Git's SYMREF_MAXDEPTH: HEAD -> s3 -> s2 -> s1 -> branch succeeds,
+    # while HEAD -> s4 -> s3 -> s2 -> s1 -> branch is rejected by both real git and _fast_head.
+    depth_repo = _init(tmp_path / "sym-depth")
+    _run_git(depth_repo, "checkout", "-q", "-b", "feature/@/fix")
+    depth_sha = _run_git(depth_repo, "rev-parse", "HEAD")
+    _run_git(depth_repo, "symbolic-ref", "refs/heads/s1", "refs/heads/feature/@/fix")
+    _run_git(depth_repo, "symbolic-ref", "refs/heads/s2", "refs/heads/s1")
+    _run_git(depth_repo, "symbolic-ref", "refs/heads/s3", "refs/heads/s2")
+    _run_git(depth_repo, "symbolic-ref", "refs/heads/s4", "refs/heads/s3")
+
+    _run_git(depth_repo, "symbolic-ref", "HEAD", "refs/heads/s3")
+    git_s3 = subprocess.run(["git", "-C", str(depth_repo), "rev-parse", "--verify", "HEAD"], capture_output=True, text=True)
+    assert git_s3.returncode == 0 and git_s3.stdout.strip() == depth_sha
+    assert gitwork._fast_head(depth_repo) == depth_sha
+
+    _run_git(depth_repo, "symbolic-ref", "HEAD", "refs/heads/s4")
+    git_s4 = subprocess.run(["git", "-C", str(depth_repo), "rev-parse", "--verify", "HEAD"], capture_output=True, text=True)
+    assert git_s4.returncode != 0
+    assert gitwork._fast_head(depth_repo) == ""
+
+    # 2. Missing .git returns None in resolve_git_entry and "" in _fast_head.
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert gitmirror.resolve_git_entry(plain) is None
+    assert gitwork._fast_head(plain) == ""
+
+    # 3. Spoofed / invalid .git entries: resolve_git_entry raises MirrorError and _fast_head returns "".
+    empty_target = tmp_path / "empty-dir"
+    empty_target.mkdir()
+    spoof_empty = tmp_path / "spoof-empty"
+    spoof_empty.mkdir()
+    (spoof_empty / ".git").write_text(f"gitdir: {empty_target}\n", encoding="utf-8")
+
+    # Spoofed gitdir with a fake 40-hex HEAD but no objects/ or refs/ — old _fast_head would have returned the SHA.
+    fake_head_dir = tmp_path / "fake-head-only"
+    fake_head_dir.mkdir()
+    (fake_head_dir / "HEAD").write_text(f"{repo_sha}\n", encoding="utf-8")
+    spoof_head = tmp_path / "spoof-head"
+    spoof_head.mkdir()
+    (spoof_head / ".git").write_text(f"gitdir: {fake_head_dir}\n", encoding="utf-8")
+
+    # Missing space after "gitdir:" even pointing at a real .git directory.
+    no_space = tmp_path / "no-space"
+    no_space.mkdir()
+    (no_space / ".git").write_text(f"gitdir:{repo / '.git'}\n", encoding="utf-8")
+
+    # Trailing extra line in .git file.
+    extra_line = tmp_path / "extra-line"
+    extra_line.mkdir()
+    (extra_line / ".git").write_text(f"gitdir: {repo / '.git'}\nextra\n", encoding="utf-8")
+
+    # Broken commondir file pointing to nonexistent directory.
+    bad_common_git = tmp_path / "bad-common-git"
+    bad_common_git.mkdir()
+    (bad_common_git / "HEAD").write_text(f"{repo_sha}\n", encoding="utf-8")
+    (bad_common_git / "commondir").write_text("does-not-exist\n", encoding="utf-8")
+    bad_common = tmp_path / "bad-common"
+    bad_common.mkdir()
+    (bad_common / ".git").write_text(f"gitdir: {bad_common_git}\n", encoding="utf-8")
+
+    # Invalid symref in HEAD (bare "@" and "@{").
+    bad_symref = _init(tmp_path / "bad-symref")
+    (bad_symref / ".git" / "HEAD").write_bytes(b"ref: @\n")
+    bad_reflog = _init(tmp_path / "bad-reflog")
+    (bad_reflog / ".git" / "HEAD").write_bytes(b"ref: refs/heads/a@{0}\n")
+
+    for bad_path in (spoof_empty, spoof_head, no_space, extra_line, bad_common, bad_symref, bad_reflog):
+        with pytest.raises(gitmirror.MirrorError):
+            gitmirror.resolve_git_entry(bad_path)
+        assert gitwork._fast_head(bad_path) == "", bad_path

@@ -2972,3 +2972,190 @@ def test_invalid_head_symref_in_outer_repo_refuses_while_real_foreign_repo_allow
         assert gitmirror.fresh(mirror, sha, source_git, now=T0)[0] is True
         with file_safety.acquire_flock(gitmirror.lock_path(mirror), timeout_s=0):
             assert gitmirror.fresh_locked(mirror, sha, source_git, now=T0)[0] is True
+
+
+def test_is_valid_full_refname_matches_git_check_ref_format() -> None:
+    """Generative parity check of _is_valid_full_refname against real ``git check-ref-format``."""
+    import random
+
+    # Non-refs/ names (including bare "@") are rejected by the full-refname check.
+    for non_refs in (b"", b"@", b"HEAD", b"refs", b"refs/", b"heads/main", b"a/b"):
+        assert gitmirror._is_valid_full_refname(non_refs) is False, non_refs
+
+    # Non-printable / non-UTF-8 / NUL bytes checked directly on bytes.
+    for bad_bytes in (b"refs/heads/a\x00b", b"refs/heads/a\x01b", b"refs/heads/a\x1fb", b"refs/heads/a\x7fb"):
+        assert gitmirror._is_valid_full_refname(bad_bytes) is False, bad_bytes
+    assert gitmirror._is_valid_full_refname(b"refs/heads/a\x80b") is True
+
+    curated = [
+        "refs/heads/main",
+        "refs/heads/@",
+        "refs/heads/feature/@/fix",
+        "refs/heads/@/a",
+        "refs/heads/a/@",
+        "refs/heads/@@",
+        "refs/heads/@a",
+        "refs/heads/a@",
+        "refs/heads/a@b",
+        "refs/heads/a@{0}",
+        "refs/heads/@{",
+        "refs/heads/a{b}",
+        "refs/heads/a}b",
+        "refs/heads/a.b",
+        "refs/heads/.a",
+        "refs/heads/a/.b",
+        "refs/heads/a.",
+        "refs/heads/a./b",
+        "refs/heads/a..b",
+        "refs/heads/a.lock",
+        "refs/heads/a.lock/b",
+        "refs/heads/a.lockb",
+        "refs/heads/.lock",
+        "refs/heads/@.lock",
+        "refs/heads/",
+        "refs/heads//a",
+        "refs/heads/a/b/",
+        "refs/heads/a b",
+        "refs/heads/a~1",
+        "refs/heads/a^1",
+        "refs/heads/a:b",
+        "refs/heads/a?b",
+        "refs/heads/a*b",
+        "refs/heads/a[b",
+        "refs/heads/a]b",
+        "refs/heads/a\\b",
+        "refs/@",
+        "refs/tags/v1.0",
+    ]
+    rng = random.Random(20261219)
+    tokens = ["@", "@{", ".", "..", ".lock", "/", "a", "b", "1", "-", "_", "{", "}", "~", "^", ":", "?", "*", "[", "]", " "]
+    generated: list[str] = []
+    for _ in range(45):
+        n = rng.randint(1, 5)
+        generated.append("refs/heads/" + "".join(rng.choice(tokens) for _ in range(n)))
+
+    for cand in (*curated, *generated):
+        proc = subprocess.run(["git", "check-ref-format", cand], env=ENV, capture_output=True)
+        git_ok = proc.returncode == 0
+        got_ok = gitmirror._is_valid_full_refname(cand.encode("utf-8"))
+        assert got_ok is git_ok, f"ref={cand!r}: git={git_ok}, ours={got_ok}"
+
+    # Shared HEAD parser: accepts spaces/tabs after ref:, rejects bare @ and @{ and trailing spaces.
+    assert gitmirror.parse_head_bytes(b"ref: refs/heads/feature/@/fix\n") == ("ref", "refs/heads/feature/@/fix")
+    assert gitmirror.parse_head_bytes(b"ref:\trefs/heads/@\r\n") == ("ref", "refs/heads/@")
+    assert gitmirror.parse_head_bytes(b"0" * 40 + b"\n") == ("oid", "0" * 40)
+    for bad_head in (
+        b"", b"ref: @\n", b"ref: refs/heads/a@{0}\n", b"ref: refs/heads/main \n",
+        b"ref: refs/heads/main\nextra\n", b"ref: nope\n", b"0" * 39 + b"\n",
+    ):
+        assert gitmirror.parse_head_bytes(bad_head) is None, bad_head
+
+
+def test_mirror_accepts_branch_with_at_component_in_foreign_and_source_repos(tmp_path: Path) -> None:
+    """Real git repositories checked out on ``feature/@/fix`` and ``@`` mirror cleanly."""
+    outer = make_repo(tmp_path / "foreign-outer")
+    git(outer, "checkout", "--quiet", "-b", "feature/@/fix")
+    commit(outer, "foreign on at-component branch")
+
+    source = make_repo(tmp_path / "source-repo")
+    git(source, "checkout", "--quiet", "-b", "feature/@/fix")
+    sha_at_path = commit(source, "source on feature/@/fix")
+    git(source, "checkout", "--quiet", "-b", "@")
+    sha_at_only = commit(source, "source on @")
+
+    data_root = outer / "sp-data"
+    data_root.mkdir()
+    folders = [("demo", str(source))]
+    source_git = source / ".git"
+
+    [target] = gitmirror.targets(data_root, folders)
+    assert target.refused == "", target.refused
+    [turn] = gitmirror.sync_all(data_root, folders, general=True, now=T0)
+    assert turn.error == "", turn.error
+
+    mirrored = heads(target.mirror)
+    assert mirrored["feature/@/fix"] == sha_at_path
+    assert mirrored["@"] == sha_at_only
+
+    assert gitmirror.fresh(target.mirror, sha_at_only, source_git, now=T0)[0] is True
+    with file_safety.acquire_flock(gitmirror.lock_path(target.mirror), timeout_s=0):
+        assert gitmirror.fresh_locked(target.mirror, sha_at_only, source_git, now=T0)[0] is True
+
+    # Foreign outer repo checked out on branch "@" itself is also accepted.
+    git(outer, "checkout", "--quiet", "-b", "@")
+    commit(outer, "foreign on @ branch")
+    [t2] = gitmirror.targets(data_root, folders)
+    assert t2.refused == "", t2.refused
+    [turn2] = gitmirror.sync_all(data_root, folders, general=True, now=T0 + 60)
+    assert turn2.error == "", turn2.error
+    assert gitmirror.fresh(target.mirror, sha_at_only, source_git, now=T0 + 60)[0] is True
+
+
+def test_mirror_and_resolve_git_entry_handle_worktree_submodule_and_separate_git_dir(tmp_path: Path) -> None:
+    """Real linked worktree, submodule, and --separate-git-dir work end-to-end through gitmirror."""
+    # 1. Linked worktree synced through gitmirror.
+    main_repo = make_repo(tmp_path / "main-repo")
+    wt = tmp_path / "linked-wt"
+    git(main_repo, "worktree", "add", "--quiet", "-b", "feature/@/wt", str(wt))
+    wt_sha = commit(wt, "worktree commit")
+
+    wt_git_dir, wt_common = gitmirror.resolve_git_entry(wt) or (None, None)
+    assert wt_git_dir is not None and wt_common is not None
+    assert os.path.samefile(wt_common, main_repo / ".git")
+
+    data_wt = tmp_path / "data-wt"
+    data_wt.mkdir()
+    [wt_target] = gitmirror.targets(data_wt, [("wt", str(wt))])
+    assert wt_target.refused == "", wt_target.refused
+    [wt_turn] = gitmirror.sync_all(data_wt, [("wt", str(wt))], general=True, now=T0)
+    assert wt_turn.error == "", wt_turn.error
+    assert heads(wt_target.mirror)["feature/@/wt"] == wt_sha
+    assert gitmirror.fresh(wt_target.mirror, wt_sha, wt_common, now=T0)[0] is True
+
+    # 2. Submodule synced through gitmirror into a data_root outside the superproject.
+    upstream = make_repo(tmp_path / "sub-upstream")
+    parent = make_repo(tmp_path / "superproject")
+    subprocess.run(
+        ["git", "-C", str(parent), "-c", "protocol.file.allow=always", "submodule", "add", "--quiet", str(upstream), "sub"],
+        env=ENV, check=True, capture_output=True, text=True,
+    )
+    git(parent, "commit", "--quiet", "-m", "add submodule")
+    sub = parent / "sub"
+    sub_sha = git(sub, "rev-parse", "HEAD")
+
+    sub_git_dir, sub_common = gitmirror.resolve_git_entry(sub) or (None, None)
+    assert sub_git_dir is not None and sub_common is not None
+    assert os.path.samefile(sub_git_dir, parent / ".git" / "modules" / "sub")
+    assert os.path.samefile(sub_common, sub_git_dir)
+
+    data_sub = tmp_path / "data-sub"
+    data_sub.mkdir()
+    [sub_target] = gitmirror.targets(data_sub, [("sub", str(sub))])
+    assert sub_target.refused == "", sub_target.refused
+    [sub_turn] = gitmirror.sync_all(data_sub, [("sub", str(sub))], general=True, now=T0)
+    assert sub_turn.error == "", sub_turn.error
+    assert heads(sub_target.mirror)["main"] == sub_sha
+    assert gitmirror.fresh(sub_target.mirror, sub_sha, sub_common, now=T0)[0] is True
+
+    # 3. Separate git dir synced through gitmirror.
+    sep_work = tmp_path / "sep-work"
+    sep_git = tmp_path / "sep-git"
+    sep_work.mkdir()
+    subprocess.run(
+        ["git", "init", "--quiet", "-b", "main", "--separate-git-dir", str(sep_git), str(sep_work)],
+        env=ENV, check=True, capture_output=True, text=True,
+    )
+    sep_sha = commit(sep_work, "separate git dir commit")
+
+    sep_dir, sep_common = gitmirror.resolve_git_entry(sep_work) or (None, None)
+    assert sep_dir is not None and sep_common is not None
+    assert os.path.samefile(sep_dir, sep_git) and os.path.samefile(sep_common, sep_git)
+
+    data_sep = tmp_path / "data-sep"
+    data_sep.mkdir()
+    [sep_target] = gitmirror.targets(data_sep, [("sep", str(sep_work))])
+    assert sep_target.refused == "", sep_target.refused
+    [sep_turn] = gitmirror.sync_all(data_sep, [("sep", str(sep_work))], general=True, now=T0)
+    assert sep_turn.error == "", sep_turn.error
+    assert heads(sep_target.mirror)["main"] == sep_sha
+    assert gitmirror.fresh(sep_target.mirror, sep_sha, sep_common, now=T0)[0] is True

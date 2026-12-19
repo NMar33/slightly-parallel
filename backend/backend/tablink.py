@@ -74,6 +74,8 @@ PROGRAM_START_SLACK_S = 1.0
 #: A mark the server first meets when it is already too old is said as not looked for — while
 #: it is this young; an older one is history from before the server ran.
 NOT_LOOKED_FOR_S = 3600.0
+BUSY_WRITE_RETRY_BUDGET_S = 15.0
+BUSY_WRITE_RETRY_POLL_S = 0.1
 
 #: The screens of the tabs that have the tool in front: tab → its text, or None for a tab
 #: whose screen could not be read (not "read, and the mark is not there").
@@ -87,6 +89,7 @@ _settling_lock = threading.Lock()
 _met: deque[str] = deque(maxlen=2000)
 #: The last marks that could not be looked for because the tabs' screens could not be read.
 _unread: deque[dict[str, Any]] = deque(maxlen=50)
+_WRITE_GATE: ContextVar[Any] = ContextVar("tablink_write_gate", default=None)
 
 
 def waiting_mark(meta: Any, now: float) -> tuple[str, str] | None:
@@ -125,6 +128,19 @@ def tmux_screens(data_root: Path, tool: str) -> dict[str, str | None]:
     return out
 
 
+def _is_live_tool_process(process: Any, programs: tuple[str, ...]) -> bool:
+    import psutil
+
+    try:
+        return (
+            process.name().lower() in programs
+            and "app-server" not in process.cmdline()
+            and hookshared.process_runs(process.pid, process.create_time())
+        )
+    except (psutil.Error, OSError):
+        return False
+
+
 def tmux_program(data_root: Path, tab: str, tool: str) -> tuple[int, float] | None:
     """(pid, started) of the one process of ``tool`` under the tab's shell
     (or the tab's own process when the tool was started without a shell);
@@ -137,7 +153,7 @@ def tmux_program(data_root: Path, tab: str, tool: str) -> tuple[int, float] | No
     try:
         top = psutil.Process(int(termlib.tmux_panes(data_root)[tab]["pid"]))
         found = [process for process in [top, *top.children(recursive=True)]
-                 if process.name().lower() in programs and "app-server" not in process.cmdline()]
+                 if _is_live_tool_process(process, programs)]
         # A program that starts itself again (a launcher and its child of one name) is one program: the outermost.
         outer = [process for process in found if not any(parent in found for parent in process.parents())]
         return (outer[0].pid, outer[0].create_time()) if len(outer) == 1 else None
@@ -147,17 +163,16 @@ def tmux_program(data_root: Path, tab: str, tool: str) -> tuple[int, float] | No
 
 def program_runs(meta: dict[str, Any]) -> bool:
     """Does the program that drew the chat's mark still run (the very process, not a later one with its number)?"""
-    import psutil
-
     try:
         pid, started = meta["tab_program"]
-        return abs(psutil.Process(int(pid)).create_time() - float(started)) < 0.01
-    except (psutil.Error, OSError, KeyError, TypeError, ValueError):
+        return hookshared.process_runs(int(pid), float(started))
+    except (KeyError, TypeError, ValueError, OverflowError):
         return False
 
 
 def look(data_root: Path, meta_path: Path, *, screens: Screens = tmux_screens, program: Program = tmux_program,
-         now: Callable[[], float] = time.time, faults: list[str] | None = None) -> str | None:
+         now: Callable[[], float] = time.time, faults: list[str] | None = None,
+         write_gate: Callable[..., str] | None = None, busy_flag: list[bool] | None = None) -> str | None:
     """One look for the mark ``meta_path`` waits on. The tab it was accepted
     for; "" when there is nothing more to wait for (no mark, too old, or
     refused — the mark is then spent); None when nothing can be said yet
@@ -178,7 +193,11 @@ def look(data_root: Path, meta_path: Path, *, screens: Screens = tmux_screens, p
     if not owners.parent.is_dir():
         return ""           # no tab was ever opened here
     with hookshared.locked(owners) as held:
-        return _decide(data_root, meta_path, mark, screens, program, now, faults) if held else None
+        return (
+            _decide(data_root, meta_path, mark, screens, program, now, faults,
+                    write_gate=write_gate, busy_flag=busy_flag)
+            if held else None
+        )
 
 
 def _read_screens(screens: Screens, data_root: Path, tool: str, faults: list[str] | None) -> Mapping[str, str | None]:
@@ -189,8 +208,34 @@ def _read_screens(screens: Screens, data_root: Path, tool: str, faults: list[str
     return shown
 
 
+def _run_write(
+    data_root: Path,
+    write_gate: Callable[..., str] | None,
+    fn: Callable[[], str | None],
+    busy_flag: list[bool] | None,
+) -> str | None:
+    """Run one short meta.json write under ``write_gate`` (never across screen waits)."""
+    gate = write_gate if write_gate is not None else _WRITE_GATE.get()
+    if gate is None:
+        return fn()
+    outcome: list[str | None] = [None]
+
+    def run_under_lock(_root: Path) -> None:
+        outcome[0] = fn()
+
+    status = gate(run_under_lock, blocking=False, expected_root=data_root)
+    if status == "busy":
+        if busy_flag is not None:
+            busy_flag[0] = True
+        return None
+    if status == "stopped":
+        return ""
+    return outcome[0]
+
+
 def _decide(data_root: Path, meta_path: Path, mark: str, screens: Screens, program: Program,
-            now: Callable[[], float], faults: list[str] | None = None) -> str | None:
+            now: Callable[[], float], faults: list[str] | None = None,
+            write_gate: Callable[..., str] | None = None, busy_flag: list[bool] | None = None) -> str | None:
     """Under the owners' lock: everything is read again, and the tab is given
     to this chat only when nothing speaks against it. Whatever is not certain
     leaves a proved link as it is."""
@@ -203,7 +248,8 @@ def _decide(data_root: Path, meta_path: Path, mark: str, screens: Screens, progr
     if not first:
         return None
     if len(first) > 1:
-        return _spent(meta_path, mark, f"on {len(first)} screens")
+        return _spent(data_root, meta_path, mark, f"on {len(first)} screens",
+                      write_gate=write_gate, busy_flag=busy_flag)
     tab = first[0]
     # One snapshot of every screen decides, taken between two reads of the program in the tab:
     # the mark is on that tab's screen and on no other, and one and the same process stood in
@@ -215,12 +261,15 @@ def _decide(data_root: Path, meta_path: Path, mark: str, screens: Screens, progr
     if any(screen is None for screen in snapshot.values()):
         return None        # a screen that could not be read may show the mark too: one tab is not proved
     if last and last != [tab]:
-        return _spent(meta_path, mark, f"on other screens now: {', '.join(last)}")
+        return _spent(data_root, meta_path, mark, f"on other screens now: {', '.join(last)}",
+                      write_gate=write_gate, busy_flag=busy_flag)
     if not last or runs is None or again != runs:
         return None
     if runs[1] + PROGRAM_START_SLACK_S > made:
-        return _spent(meta_path, mark, f"older than the program now in tab {tab}")
-    return _change_owner(data_root, meta_path, mark, tab, runs, made, now)
+        return _spent(data_root, meta_path, mark, f"older than the program now in tab {tab}",
+                      write_gate=write_gate, busy_flag=busy_flag)
+    return _change_owner(data_root, meta_path, mark, tab, runs, made, now,
+                         write_gate=write_gate, busy_flag=busy_flag)
 
 
 def _tabs_showing(shown: Mapping[str, str | None], mark: str, tool: str) -> list[str]:
@@ -228,24 +277,29 @@ def _tabs_showing(shown: Mapping[str, str | None], mark: str, tool: str) -> list
     return sorted(tid for tid, screen in shown.items() if screen is not None and mark in hookshared.tab_marks_on(screen, tool))
 
 
-def _spent(meta_path: Path, mark: str, why: str) -> str | None:
+def _spent(data_root: Path, meta_path: Path, mark: str, why: str, *,
+           write_gate: Callable[..., str] | None = None, busy_flag: list[bool] | None = None) -> str | None:
     """The mark was seen and refused: it is not to be looked for again. ""
     when it is spent (or is not the waiting mark any more); None when the
     meta could not be locked — the look is made again, and the mark dies of
     age in any case."""
-    with hookshared.locked(meta_path) as held:
-        if not held:
-            return None
-        meta = _read(meta_path)
-        if isinstance(meta, dict) and meta.get("tab_mark") == mark:
-            meta["tab_mark"] = ""
-            atomic_write_json(meta_path, meta)
-    log.info("tab link by mark: the mark of %s is %s, not accepted", meta_path.parent.name, why)
-    return ""
+    def do_write() -> str | None:
+        with hookshared.locked(meta_path) as held:
+            if not held:
+                return None
+            meta = _read(meta_path)
+            if isinstance(meta, dict) and meta.get("tab_mark") == mark:
+                meta["tab_mark"] = ""
+                atomic_write_json(meta_path, meta)
+        log.info("tab link by mark: the mark of %s is %s, not accepted", meta_path.parent.name, why)
+        return ""
+
+    return _run_write(data_root, write_gate, do_write, busy_flag)
 
 
 def _change_owner(data_root: Path, meta_path: Path, mark: str, tab: str, runs: tuple[int, float], made: float,
-                  now: Callable[[], float]) -> str | None:
+                  now: Callable[[], float], *, write_gate: Callable[..., str] | None = None,
+                  busy_flag: list[bool] | None = None) -> str | None:
     """The tab names this chat from now on: all of it or nothing.
 
     The locks of every meta the change touches — this chat's and each chat's
@@ -257,45 +311,49 @@ def _change_owner(data_root: Path, meta_path: Path, mark: str, tab: str, runs: t
     that names nobody — never two chats, and never an older chat back."""
     others = [folder / "meta.json" for _project, _agent, folder in chatstore.iter_chats(data_root, has="meta.json")]
     named = [path for path in others if path != meta_path and _names(_read(path), tab)]
-    with ExitStack() as locks:
-        for path in sorted([meta_path, *named], key=str):
-            if not locks.enter_context(hookshared.locked(path)):
-                return None
-        meta = _read(meta_path)
-        waiting = waiting_mark(meta, now())
-        if waiting is None or waiting[1] != mark:
-            return ""
-        before = {path: read for path in named if _names(read := _read(path), tab)}
-        for other in before.values():
-            # A chat proved in this tab, for this run of the program, by a later prompt keeps it:
-            # the look for an older mark may come second, the older prompt never wins.
-            at = other.get("terminal_mark_at")
-            later = isinstance(at, (int, float)) and not isinstance(at, bool) and at >= made
-            if later and other.get("terminal_by") == "mark" and other.get("tab_program") == list(runs):
-                meta["tab_mark"] = ""
-                atomic_write_json(meta_path, meta)
-                log.info("tab link by mark: tab %s names a chat with a later prompt, the mark of %s is not accepted",
-                         tab, meta_path.parent.name)
+
+    def do_write() -> str | None:
+        with ExitStack() as locks:
+            for path in sorted([meta_path, *named], key=str):
+                if not locks.enter_context(hookshared.locked(path)):
+                    return None
+            meta = _read(meta_path)
+            waiting = waiting_mark(meta, now())
+            if waiting is None or waiting[1] != mark:
                 return ""
-        at = hookshared.now_dt().isoformat(timespec="microseconds")
-        for path, other in before.items():
-            for key in ("terminal", "codex_tab"):
-                if other.get(key) == tab:
-                    other[key], other[key + "_at"] = "", at
-            other["terminal_by"] = ""
-            atomic_write_json(path, other)
-        was = str(meta.get("terminal") or "").strip()
-        meta.update({"tab_mark": "", "terminal": tab, "terminal_at": at, "terminal_by": "mark", "terminal_mark_at": made,
-                     "tab_mark_tries": 0, "tab_program": list(runs)})
-        if meta.get("tool") == "codex":
-            meta.update({"codex_tab": tab, "codex_tab_at": at})
-        if was and was != tab:
-            meta.update({"moved_from": was, "moved_at": at})
-        elif meta.get("moved_from") == tab:
-            meta.update({"moved_from": "", "moved_at": ""})
-        atomic_write_json(meta_path, meta)
-    log.info("tab link by mark: %s is in tab %s", meta_path.parent.name, tab)
-    return tab
+            before = {path: read for path in named if _names(read := _read(path), tab)}
+            for other in before.values():
+                # A chat proved in this tab, for this run of the program, by a later prompt keeps it:
+                # the look for an older mark may come second, the older prompt never wins.
+                at = other.get("terminal_mark_at")
+                later = isinstance(at, (int, float)) and not isinstance(at, bool) and at >= made
+                if later and other.get("terminal_by") == "mark" and other.get("tab_program") == list(runs):
+                    meta["tab_mark"] = ""
+                    atomic_write_json(meta_path, meta)
+                    log.info("tab link by mark: tab %s names a chat with a later prompt, the mark of %s is not accepted",
+                             tab, meta_path.parent.name)
+                    return ""
+            at = hookshared.now_dt().isoformat(timespec="microseconds")
+            for path, other in before.items():
+                for key in ("terminal", "codex_tab"):
+                    if other.get(key) == tab:
+                        other[key], other[key + "_at"] = "", at
+                other["terminal_by"] = ""
+                atomic_write_json(path, other)
+            was = str(meta.get("terminal") or "").strip()
+            meta.update({"tab_mark": "", "terminal": tab, "terminal_at": at, "terminal_by": "mark", "terminal_mark_at": made,
+                         "tab_mark_tries": 0, "tab_program": list(runs)})
+            if meta.get("tool") == "codex":
+                meta.update({"codex_tab": tab, "codex_tab_at": at})
+            if was and was != tab:
+                meta.update({"moved_from": was, "moved_at": at})
+            elif meta.get("moved_from") == tab:
+                meta.update({"moved_from": "", "moved_at": ""})
+            atomic_write_json(meta_path, meta)
+        log.info("tab link by mark: %s is in tab %s", meta_path.parent.name, tab)
+        return tab
+
+    return _run_write(data_root, write_gate, do_write, busy_flag)
 
 
 def _names(meta: Any, tab: str) -> bool:
@@ -304,7 +362,8 @@ def _names(meta: Any, tab: str) -> bool:
 
 
 def settle(data_root: Path, meta_path: Path, *, screens: Screens = tmux_screens, program: Program = tmux_program,
-           now: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep) -> str:
+           now: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
+           write_gate: Callable[..., str] | None = None) -> str:
     """Look for the mark until it is settled or too old. The tab, or "".
 
     However it ends without a tab, a mark that is still the chat's waiting
@@ -314,12 +373,15 @@ def settle(data_root: Path, meta_path: Path, *, screens: Screens = tmux_screens,
     list of looks run out, or the mark grown too old on a slow machine."""
     began = _mark_in(_read(meta_path))
     waited, faults = 0.0, []          # the faults of the last look that read the screens
+    busy_write = [False]
     for at in LOOKS_AT_S:
         sleep(at - waited)
         waited = at
         met: list[str] = []
+        busy_write[0] = False
         try:
-            got = look(data_root, meta_path, screens=screens, program=program, now=now, faults=met)
+            got = look(data_root, meta_path, screens=screens, program=program, now=now, faults=met,
+                       write_gate=write_gate, busy_flag=busy_write)
         except Exception as exc:  # noqa: BLE001 — a look that breaks links nothing, and is said
             log.exception("tab link by mark: a look failed for %s", meta_path)
             faults, got = [f"a look failed ({type(exc).__name__})"], ""
@@ -330,6 +392,27 @@ def settle(data_root: Path, meta_path: Path, *, screens: Screens = tmux_screens,
             return got
         if got == "":
             break
+    # If the final look found the mark but the shared write lock was temporarily
+    # held by another turn or restore, retry briefly while the mark stays live.
+    if busy_write[0] and (write_gate is not None or _WRITE_GATE.get() is not None):
+        retry_deadline = time.monotonic() + BUSY_WRITE_RETRY_BUDGET_S
+        while time.monotonic() < retry_deadline and waiting_mark(_read(meta_path), now()) is not None:
+            sleep(BUSY_WRITE_RETRY_POLL_S)
+            busy_write[0] = False
+            met = []
+            try:
+                got = look(data_root, meta_path, screens=screens, program=program, now=now, faults=met,
+                           write_gate=write_gate, busy_flag=busy_write)
+            except Exception as exc:  # noqa: BLE001
+                log.exception("tab link by mark: a retry look failed for %s", meta_path)
+                faults = [f"a look failed ({type(exc).__name__})"]
+                break
+            if got:
+                return got
+            if got == "":
+                break
+            if not busy_write[0]:
+                break
     if not began or _mark_in(_read(meta_path)) != began:
         return ""             # spent by a refusal, or another mark is the chat's now: nothing was left unlooked for
     # The mark grew old unseen. That is the ordinary end for a chat that runs outside the
@@ -385,7 +468,12 @@ def _mark_in(meta: Any) -> str:
     return mark if isinstance(mark, str) and len(mark) == 64 else ""
 
 
-def meta_changed(data_root: Path, path: str) -> None:
+def meta_changed(
+    data_root: Path,
+    path: str,
+    *,
+    write_gate: Callable[..., str] | None = None,
+) -> None:
     """The file watcher of ``data_root`` saw a chat's meta.json change (its
     thread). When a mark is in it, deal with it — on a thread of its own, one
     per chat at a time.
@@ -408,7 +496,7 @@ def meta_changed(data_root: Path, path: str) -> None:
         try:
             while True:
                 try:
-                    _deal_with(data_root, meta_path)
+                    _deal_with(data_root, meta_path, write_gate=write_gate)
                 except Exception as exc:  # noqa: BLE001 — one pass that breaks ends neither the thread nor what waits behind it
                     log.exception("tab link by mark: dealing with %s failed", meta_path)
                     _not_looked_for(data_root, meta_path, f"the look for it failed ({type(exc).__name__})")
@@ -433,7 +521,12 @@ def meta_changed(data_root: Path, path: str) -> None:
         _not_looked_for(data_root, meta_path, f"no thread could be started to look for it ({type(exc).__name__})")
 
 
-def _deal_with(data_root: Path, meta_path: Path) -> None:
+def _deal_with(
+    data_root: Path,
+    meta_path: Path,
+    *,
+    write_gate: Callable[..., str] | None = None,
+) -> None:
     """Look for the mark the meta carries now, unless this server met it already."""
     meta = _read(meta_path)
     mark = _mark_in(meta)
@@ -443,7 +536,11 @@ def _deal_with(data_root: Path, meta_path: Path) -> None:
         _met.append(mark)
     try:
         if waiting_mark(meta, time.time()) is not None:
-            settle(data_root, meta_path)
+            token = _WRITE_GATE.set(write_gate)
+            try:
+                settle(data_root, meta_path)
+            finally:
+                _WRITE_GATE.reset(token)
             return
     except BaseException:
         with _settling_lock:           # not dealt with: a later change of the meta may try this mark again
