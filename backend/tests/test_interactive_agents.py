@@ -20,13 +20,17 @@ from backend.routers import setup
 from backend.server import create_app
 
 REPO = Path(__file__).resolve().parents[2]
-pytestmark = pytest.mark.skipif(os.environ.get("SP_REAL_INTERACTIVE") != "1",
-                                reason="the pinned interactive CLI CI job owns this check")
+_REAL_INTERACTIVE_ONLY = pytest.mark.skipif(
+    os.environ.get("SP_REAL_INTERACTIVE") != "1",
+    reason="the pinned interactive CLI CI job owns this check",
+)
 
 
 @pytest.fixture(autouse=True)
-def prepared_opencode_sdk(cli: str, monkeypatch) -> Path | None:
+def prepared_opencode_sdk(request: pytest.FixtureRequest, monkeypatch) -> Path | None:
     """Setup installs the pinned SDK before these offline CLI tests run."""
+    callspec = getattr(request.node, "callspec", None)
+    cli = callspec.params.get("cli") if callspec is not None else None
     if cli not in {"opencode", "opencode-run"}:
         return None
     seed = os.environ.get("SP_OPENCODE_SDK_SEED")
@@ -50,6 +54,7 @@ def _serve(stack, server):
     return server.server_address[1]
 
 
+@_REAL_INTERACTIVE_ONLY
 @pytest.mark.parametrize("cli", ["claude-code", "codex", "opencode", "opencode-run"])
 def test_interactive_cli_captures_turns_and_board_commands(cli, prepared_opencode_sdk, monkeypatch, tmp_path):
     for folder in (REPO / "scripts" / "ci", REPO / "scripts" / "fresh_user"):
@@ -298,6 +303,7 @@ def test_interactive_cli_captures_turns_and_board_commands(cli, prepared_opencod
                         shutil.copy2(path, folder / path.name)
 
 
+@_REAL_INTERACTIVE_ONLY
 @pytest.mark.parametrize("cli", ["claude-code", "codex", "opencode"])
 def test_cli_runs_full_core_against_the_local_model(cli, monkeypatch, tmp_path):
     for folder in (REPO / "scripts" / "ci", REPO / "scripts" / "fresh_user"):
@@ -378,6 +384,64 @@ def test_cli_runs_full_core_against_the_local_model(cli, monkeypatch, tmp_path):
         assert task["fields"]["description"] == "Verify the disposable calculator task is recorded."
 
 
+def _await_terminal_delivery(
+    data_root: Path,
+    msg_id: str,
+    *,
+    timeout_s: float = 10.0,
+    try_fn=None,
+) -> tuple[bool, str]:
+    """Wait for ``msg_id`` to be delivered via terminal either by ``try_fn`` or by a
+    concurrent ``server._message_loop`` (``msgdeliver.retry_waiting``)."""
+    import time
+
+    from backend import msgdeliver, msgledger
+
+    runner = msgdeliver.try_delivery if try_fn is None else try_fn
+    why = ""
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        stored = msgledger.find(data_root, msg_id)
+        if stored and stored.get("delivered_via") == "terminal":
+            return True, ""
+        ok, why = runner(data_root, msg_id)
+        if ok and why == "":
+            return True, ""
+        after = msgledger.find(data_root, msg_id)
+        if after and after.get("delivered_via") == "terminal":
+            return True, ""
+        in_flight_terminal = bool(
+            after and not after.get("delivered_via") and after.get("terminal_state") == "sending"
+        )
+        if why != msgdeliver.WHY_BUSY and not in_flight_terminal:
+            return False, why
+        time.sleep(0.05)
+    after = msgledger.find(data_root, msg_id)
+    if after and after.get("delivered_via") == "terminal":
+        return True, ""
+    return False, why
+
+
+def _restore_draft_with_concurrent_loop(data_root: Path, sid: str) -> bool:
+    """Attempt one automatic draft restore step serialized with ``server._message_loop``."""
+    from backend import draftdelivery, msgdeliver, termlib
+    from backend.file_safety import FileSafetyError, acquire_flock
+
+    if draftdelivery.saved(data_root, sid) is None:
+        return True
+    try:
+        with acquire_flock(termlib.delivery_lock(data_root, sid), timeout_s=0):
+            if draftdelivery.saved(data_root, sid) is None:
+                return True
+            for w_sid, auto in draftdelivery.awaiting_automatic_restore(data_root):
+                if w_sid == sid and msgdeliver.restore_draft(data_root, sid, automatic=auto):
+                    return True
+    except FileSafetyError:
+        return draftdelivery.saved(data_root, sid) is None
+    return draftdelivery.saved(data_root, sid) is None
+
+
+@_REAL_INTERACTIVE_ONLY
 @pytest.mark.skipif(os.name == "nt", reason="no tmux on Windows")
 @pytest.mark.parametrize("cli", ["claude-code", "codex", "opencode"])
 def test_interactive_cli_delivers_over_untracked_cyrillic_draft(cli, prepared_opencode_sdk, monkeypatch, tmp_path):
@@ -396,8 +460,9 @@ def test_interactive_cli_delivers_over_untracked_cyrillic_draft(cli, prepared_op
     import stub_model
     import stub_responses
     from agents import give_login, tools
-    from common import Space, free_port, http, wait_for
-    from screen import codex_pty_args
+    from common import Space, free_port, http, redact_diagnostics, wait_for
+    from interactive import STARTUP_TIMEOUT_S, UP, _ready, _startup_failure
+    from screen import COLS, DOWN, ENTER, ROWS, codex_pty_args
     from stages import make_sample
 
     space = Space(tmp_path, free_port())
@@ -449,15 +514,12 @@ def test_interactive_cli_delivers_over_untracked_cyrillic_draft(cli, prepared_op
         if cli == "codex":
             codex_config.parent.mkdir(exist_ok=True)
             mcp = codex_config.read_text(encoding="utf-8")
-            sample_str = str(space.sample.resolve()).replace("\\", "\\\\").replace('"', '\\"')
             codex_config.write_text(
                 'model = "stub-model"\nmodel_provider = "stub"\ndisable_paste_burst = true\n'
                 '[model_providers.stub]\nname = "stub"\nwire_api = "responses"\n'
-                f'base_url = "{endpoint}/v1"\n\n'
-                f'[projects."{sample_str}"]\ntrust_level = "trusted"\n\n{mcp}',
+                f'base_url = "{endpoint}/v1"\n\n{mcp}',
                 encoding="utf-8",
             )
-            env.update(OPENAI_API_KEY="sp-local-model-test-credential")
             args = codex_pty_args(binary)
         elif cli == "claude-code":
             monkeypatch.setenv("ANTHROPIC_API_KEY", "sp-local-model-test-credential")
@@ -496,7 +558,7 @@ def test_interactive_cli_delivers_over_untracked_cyrillic_draft(cli, prepared_op
             "label": f"CLI-{cli}", "agent_id": "", "created": "1",
         })
         sess = termlib.PREFIX + sid
-        tmux_cmd = ["new-session", "-d", "-s", sess, "-x", "100", "-y", "30", "-c", str(space.sample)]
+        tmux_cmd = ["new-session", "-d", "-s", sess, "-x", str(COLS), "-y", str(ROWS), "-c", str(space.sample)]
         for key, val in env.items():
             tmux_cmd += ["-e", f"{key}={val}"]
         tmux_cmd += args
@@ -504,88 +566,260 @@ def test_interactive_cli_delivers_over_untracked_cyrillic_draft(cli, prepared_op
         assert opened.returncode == 0, opened.stderr
         stack.callback(lambda: termlib.tmux(space.data, "kill-server"))
 
-        # Wait for the real CLI composer to become empty and ready.
-        pane = None
-        last_cap = ""
-        end = time.monotonic() + 35.0
-        while time.monotonic() < end:
+        class _TmuxReadyScreen:
+            def __init__(self) -> None:
+                self.exited = False
+                self.rendered = ""
+                self.text = ""
+                self.history = ""
+                self.pane_id = ""
+
+            def read(self) -> None:
+                p = msgdeliver._pane(space.data, sid)
+                if p is None or p.get("dead") == "1":
+                    self.exited = True
+                    return
+                self.pane_id = p["id"]
+                cap = termlib.tmux_read(space.data, "capture-pane", "-p", "-J", "-t", self.pane_id)
+                if cap.returncode == 0:
+                    self.rendered = (cap.stdout or "").strip("\n")
+                    self.text = self.rendered
+
+            def send(self, keys: str) -> None:
+                target = self.pane_id or f"={sess}:"
+                key_name = {ENTER: "Enter", DOWN: "Down", UP: "Up"}.get(keys)
+                if key_name is not None:
+                    termlib.tmux(space.data, "send-keys", "-t", target, key_name)
+                else:
+                    termlib.tmux(space.data, "send-keys", "-t", target, "-l", keys)
+
+        tmux_screen = _TmuxReadyScreen()
+        answered: list[str] = []
+
+        def tmux_snapshot() -> str:
             p = msgdeliver._pane(space.data, sid)
-            if p:
-                cap = termlib.tmux_read(space.data, "capture-pane", "-peJ", "-t", p["id"])
-                last_cap = cap.stdout or ""
-                if cap.returncode == 0 and msgdeliver._input_state(last_cap, cli, cursor_column=int(p["cursor_x"])) is True:
-                    pane = p
-                    break
-                if cli == "codex":
-                    plain = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", last_cap)
-                    if "Trust all and continue" in plain:
-                        if "› 2." in plain:
-                            termlib.tmux(space.data, "send-keys", "-t", p["id"], "Enter")
-                        else:
-                            termlib.tmux(space.data, "send-keys", "-t", p["id"], "Down")
-                        time.sleep(0.5)
-                        continue
-                    if "Yes, continue" in plain or "Do you trust" in plain or "Trust and continue" in plain:
-                        termlib.tmux(space.data, "send-keys", "-t", p["id"], "Enter")
-                        time.sleep(0.5)
-                        continue
-            time.sleep(0.25)
-        assert pane is not None, f"{cli} did not reach ready composer in tmux:\n{last_cap}"
+            target = p["id"] if p else (tmux_screen.pane_id or f"={sess}:")
+            cap = termlib.tmux_read(space.data, "capture-pane", "-p", "-J", "-S", "-80", "-t", target)
+            raw = cap.stdout if cap.returncode == 0 and cap.stdout else tmux_screen.rendered
+            return redact_diagnostics(raw or "<empty tmux capture>")
 
-        # Turn 1: establishes chat capture, meta.json, and process breadcrumb.
-        hello = "Say hello for sp-stub-hello."
-        assert termlib.tmux(space.data, "load-buffer", "-b", "t1", "-", input=hello).returncode == 0
-        assert termlib.tmux(space.data, "paste-buffer", "-p", "-d", "-b", "t1", "-t", pane["id"]).returncode == 0
-        time.sleep(0.2)
-        assert termlib.tmux(space.data, "send-keys", "-t", pane["id"], "Enter").returncode == 0
+        def tmux_diag(headline: str) -> str:
+            trusted = (
+                "n/a" if cli != "codex"
+                else str(codex_config.is_file() and "trusted_hash" in codex_config.read_text(encoding="utf-8"))
+            )
+            reqs = len(model_log.read_text(encoding="utf-8").splitlines()) if model_log.is_file() else 0
+            return (
+                f"{headline}\n"
+                f"answered={answered!r} codex_trusted={trusted} exited={tmux_screen.exited} model_lines={reqs}\n"
+                f"--- tmux capture ({sess}) ---\n{tmux_snapshot()}"
+            )
 
-        chats_dir = space.data / "projects/cli/chats"
-        chat_path = None
-        end = time.monotonic() + 35.0
-        while time.monotonic() < end:
-            matches = [p for p in chats_dir.glob(f"{tool.id_prefix}*/chat.md") if "## Turn 1" in p.read_text(encoding="utf-8") and "**Agent**:" in p.read_text(encoding="utf-8")]
-            if matches:
-                chat_path = matches[0]
-                break
-            time.sleep(0.3)
-        assert chat_path is not None, f"{cli} did not complete Turn 1"
-        agent = chat_path.parent.name
+        def wait_pane_text(needle: str, seconds: float = 8.0) -> bool:
+            want = re.sub(r"\s+", "", needle)
+            deadline = time.monotonic() + seconds
+            while time.monotonic() < deadline:
+                tmux_screen.read()
+                if want in re.sub(r"\s+", "", tmux_screen.rendered):
+                    return True
+                time.sleep(0.15)
+            return False
 
-        # Wait until the CLI composer is idle & empty again.
-        end = time.monotonic() + 15.0
-        while time.monotonic() < end:
-            _, ready_pane, why = msgdeliver._check(space.data, agent, idle_only=True, terminal_sid=sid if cli == "codex" else "")
-            if ready_pane is not None and why == "":
-                pane = ready_pane
-                break
-            time.sleep(0.25)
+        try:
+            # Wait for readiness via the shared _ready(..., codex_config) dialog & trusted_hash check.
+            assert _ready(
+                tmux_screen, tool, STARTUP_TIMEOUT_S, answered, codex_config if cli == "codex" else None,
+            ), tmux_diag(_startup_failure(tmux_screen, cli))
 
-        # Paste untracked Cyrillic draft "abвг" outside SP with NO SP_DRAFT_EDITOR.
-        draft_text = "abвг"
-        assert termlib.tmux(space.data, "load-buffer", "-b", "dr", "-", input=draft_text).returncode == 0
-        assert termlib.tmux(space.data, "paste-buffer", "-p", "-d", "-b", "dr", "-t", pane["id"]).returncode == 0
-        time.sleep(0.4)
-
-        msg = msgledger.add(space.data, project="cli", from_agent="cc-00001111", to_agent=agent,
-                            text="Draft delivery check sp-stub-hello.")
-        ok1, why1 = msgdeliver.try_delivery(space.data, msg["id"])
-        assert not ok1 and why1 == msgdeliver.WHY_INPUT
-        time.sleep(1.2)
-        ok2, why2 = msgdeliver.try_delivery(space.data, msg["id"])
-        assert ok2 and why2 == "", f"{cli} delivery over draft failed: {why2}"
-
-        # Wait for Turn 2 reply, then restore the draft and verify exact "abвг" on screen.
-        end = time.monotonic() + 35.0
-        while time.monotonic() < end:
-            if chat_path.read_text(encoding="utf-8").count("\n## Turn ") >= 1 and "## Turn 2" in chat_path.read_text(encoding="utf-8"):
-                restored = False
-                for _w_sid, auto in draftdelivery.awaiting_automatic_restore(space.data):
-                    if msgdeliver.restore_draft(space.data, sid, automatic=auto):
-                        restored = True
+            pane = None
+            end = time.monotonic() + 10.0
+            while time.monotonic() < end:
+                p = msgdeliver._pane(space.data, sid)
+                if p:
+                    cap = termlib.tmux_read(space.data, "capture-pane", "-peJ", "-t", p["id"])
+                    if cap.returncode == 0 and msgdeliver._input_state(
+                        cap.stdout or "", cli, cursor_column=int(p["cursor_x"]),
+                    ) is True:
+                        pane = p
                         break
-                if restored:
+                time.sleep(0.2)
+            assert pane is not None, tmux_diag(f"{cli} did not reach empty allowlisted composer in tmux")
+
+            # Turn 1: establishes chat capture, meta.json, and process breadcrumb.
+            hello = "Say hello for sp-stub-hello."
+            assert termlib.tmux(space.data, "load-buffer", "-b", "t1", "-", input=hello).returncode == 0
+            assert termlib.tmux(space.data, "paste-buffer", "-p", "-d", "-b", "t1", "-t", pane["id"]).returncode == 0
+            assert wait_pane_text("sp-stub-hello", 8.0), tmux_diag(f"{cli} did not display pasted Turn 1 prompt")
+            assert termlib.tmux(space.data, "send-keys", "-t", pane["id"], "Enter").returncode == 0
+
+            chats_dir = space.data / "projects/cli/chats"
+            chat_path = None
+            end = time.monotonic() + 35.0
+            while time.monotonic() < end:
+                matches = [
+                    p for p in chats_dir.glob(f"{tool.id_prefix}*/chat.md")
+                    if "## Turn 1" in (body := p.read_text(encoding="utf-8")) and "**Agent**:" in body
+                ]
+                if matches:
+                    chat_path = matches[0]
                     break
-            time.sleep(0.3)
-        assert draftdelivery.saved(space.data, sid) is None
-        final_screen = termlib.tmux_read(space.data, "capture-pane", "-p", "-t", pane["id"]).stdout or ""
-        assert draft_text in final_screen, f"{cli} did not restore {draft_text!r}: {final_screen}"
+                time.sleep(0.3)
+            assert chat_path is not None, tmux_diag(f"{cli} did not complete Turn 1")
+            agent = chat_path.parent.name
+
+            # Wait until the CLI composer is idle & empty again.
+            idle_pane = None
+            last_why = ""
+            end = time.monotonic() + 15.0
+            while time.monotonic() < end:
+                _, ready_pane, last_why = msgdeliver._check(
+                    space.data, agent, idle_only=True, terminal_sid=sid if cli == "codex" else "",
+                )
+                if ready_pane is not None and last_why == "":
+                    idle_pane = ready_pane
+                    break
+                time.sleep(0.25)
+            assert idle_pane is not None, tmux_diag(
+                f"{cli} did not return to idle empty composer after Turn 1 (why={last_why!r})",
+            )
+            pane = idle_pane
+
+            # Paste untracked Cyrillic draft "abвг" outside SP with NO SP_DRAFT_EDITOR.
+            draft_text = "abвг"
+            assert termlib.tmux(space.data, "load-buffer", "-b", "dr", "-", input=draft_text).returncode == 0
+            assert termlib.tmux(space.data, "paste-buffer", "-p", "-d", "-b", "dr", "-t", pane["id"]).returncode == 0
+            assert wait_pane_text(draft_text, 8.0), tmux_diag(f"{cli} did not display pasted Cyrillic draft")
+
+            msg = msgledger.add(space.data, project="cli", from_agent="cc-00001111", to_agent=agent,
+                                text="Draft delivery check sp-stub-hello.")
+            ok1, why1 = False, msgdeliver.WHY_BUSY
+            busy_deadline = time.monotonic() + 0.8
+            while why1 == msgdeliver.WHY_BUSY and time.monotonic() < busy_deadline:
+                ok1, why1 = msgdeliver.try_delivery(space.data, msg["id"])
+                if why1 == msgdeliver.WHY_BUSY:
+                    time.sleep(0.05)
+            assert not ok1 and why1 == msgdeliver.WHY_INPUT, tmux_diag(
+                f"{cli} expected WHY_INPUT on fresh draft, got ok={ok1} why={why1!r}",
+            )
+            time.sleep(1.2)
+            delivered, why2 = _await_terminal_delivery(space.data, msg["id"], timeout_s=10.0)
+            assert delivered, tmux_diag(f"{cli} delivery over draft failed: {why2}")
+
+            # The background loop may restore first. Require the notice and
+            # its reply in Turn 2 even if the saved draft is already gone.
+            end = time.monotonic() + 35.0
+            while time.monotonic() < end:
+                body = chat_path.read_text(encoding="utf-8")
+                turn = body.partition("\n## Turn 2 ")[2].partition("\n## Turn ")[0]
+                prompt, _, reply = turn.partition("\n**Agent**: ")
+                if msg["id"] in prompt and reply.strip():
+                    if _restore_draft_with_concurrent_loop(space.data, sid):
+                        break
+                time.sleep(0.3)
+            else:
+                pytest.fail(tmux_diag(f"{cli} did not complete Turn 2 and restore the draft"))
+            assert draftdelivery.saved(space.data, sid) is None, tmux_diag(
+                f"{cli} did not automatically restore saved draft after Turn 2",
+            )
+            # History can contain the same text. Check the active input.
+            end = time.monotonic() + 8.0
+            while time.monotonic() < end:
+                current = msgdeliver._draft_check(space.data, sid, agent, draft_probe=True)
+                if current and msgdeliver._extract_pane_screen_draft(current, cli) == (draft_text, True):
+                    break
+                time.sleep(0.15)
+            else:
+                pytest.fail(tmux_diag(f"{cli} did not restore exactly {draft_text!r} in the composer"))
+        finally:
+            if output := os.environ.get("SP_INTERACTIVE_ARTIFACTS"):
+                folder = Path(output) / f"{cli}-draft"
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "last-tmux-frame.txt").write_text(tmux_snapshot() + "\n", encoding="utf-8")
+                if model_log.is_file():
+                    shutil.copy2(model_log, folder / model_log.name)
+
+
+def test_await_terminal_delivery_handles_concurrent_message_loop(tmp_path: Path) -> None:
+    """Verify TOCTOU safety when server._message_loop finishes or holds terminal delivery
+    between msgledger.find and try_delivery, while rejecting non-terminal delivery."""
+    from backend import draftdelivery, msgdeliver, msgledger, termlib
+    from backend.file_safety import acquire_flock
+
+    # 1. _message_loop finishes terminal send between initial find() and try_delivery():
+    #    real try_delivery returns (False, "already delivered (terminal)").
+    m1 = msgledger.add(tmp_path, project="cli", from_agent="cc-00001111", to_agent="cc-00002222", text="race-1")
+
+    def loop_finishes_before_try_terminal(root: Path, mid: str) -> tuple[bool, str]:
+        assert msgledger.claim_terminal(root, mid, "t1234abcd", "sending") is not None
+        msgledger.finish_terminal(root, mid, sent=True)
+        return msgdeliver.try_delivery(root, mid)
+
+    assert _await_terminal_delivery(
+        tmp_path, m1["id"], timeout_s=1.0, try_fn=loop_finishes_before_try_terminal,
+    ) == (True, "")
+
+    # 2. _message_loop finishes between outer _try_delivery check and _try_in_pane:
+    #    try_delivery returns (False, "taken by another way meanwhile").
+    m2 = msgledger.add(tmp_path, project="cli", from_agent="cc-00001111", to_agent="codex-00002222", text="race-2")
+
+    def loop_finishes_before_try_in_pane(root: Path, mid: str) -> tuple[bool, str]:
+        assert msgledger.claim_terminal(root, mid, "t1234abcd", "sending") is not None
+        msgledger.finish_terminal(root, mid, sent=True)
+        return False, "taken by another way meanwhile"
+
+    assert _await_terminal_delivery(
+        tmp_path, m2["id"], timeout_s=1.0, try_fn=loop_finishes_before_try_in_pane,
+    ) == (True, "")
+
+    # 3. _message_loop currently has terminal_state == "sending" on pass 1, finishes on pass 2.
+    m3 = msgledger.add(tmp_path, project="cli", from_agent="cc-00001111", to_agent="cc-00002222", text="race-3")
+    calls = 0
+
+    def loop_sending_then_done(root: Path, mid: str) -> tuple[bool, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            assert msgledger.claim_terminal(root, mid, "t1234abcd", "sending") is not None
+            return False, "this message already has a terminal send"
+        msgledger.finish_terminal(root, mid, sent=True)
+        return msgdeliver.try_delivery(root, mid)
+
+    assert _await_terminal_delivery(
+        tmp_path, m3["id"], timeout_s=1.0, try_fn=loop_sending_then_done,
+    ) == (True, "")
+
+    # 4. Non-terminal delivery (e.g. inbox) must NEVER be accepted as terminal draft delivery.
+    m4 = msgledger.add(tmp_path, project="cli", from_agent="cc-00001111", to_agent="cc-00003333", text="race-4")
+
+    def taken_by_inbox(root: Path, mid: str) -> tuple[bool, str]:
+        msgledger.inbox(root, "cc-00003333")
+        return msgdeliver.try_delivery(root, mid)
+
+    ok4, why4 = _await_terminal_delivery(tmp_path, m4["id"], timeout_s=0.5, try_fn=taken_by_inbox)
+    assert not ok4 and "inbox" in why4
+
+    # 5. _restore_draft_with_concurrent_loop must not enter restore_draft without delivery_lock.
+    sid = "t1234abcd"
+    pane = {
+        "id": "%1", "session": "$1", "pid": "100", "fg": "codex", "dead": "0",
+        "width": "160", "height": "45", "cursor_x": "6", "cursor_y": "1",
+        "attached": "0", "clients": "", "draft_row": "0:6\n› abвг",
+    }
+    cand = draftdelivery.Candidate("codex-00002222", "codex", draftdelivery.pane_identity(pane), 0, "abвг", 0)
+    draftdelivery.save(tmp_path, sid, cand, pane, frame=pane["draft_row"], method="screen")
+    draftdelivery.keep_for_automatic_restore(tmp_path, sid, cand)
+    entered_unlocked = False
+    real_restore = msgdeliver.restore_draft
+
+    def fail_if_called_while_locked(*_a, **_k) -> bool:
+        nonlocal entered_unlocked
+        entered_unlocked = True
+        return False
+
+    msgdeliver.restore_draft = fail_if_called_while_locked  # type: ignore[assignment]
+    try:
+        with acquire_flock(termlib.delivery_lock(tmp_path, sid), timeout_s=0):
+            assert not _restore_draft_with_concurrent_loop(tmp_path, sid)
+            assert not entered_unlocked
+    finally:
+        msgdeliver.restore_draft = real_restore  # type: ignore[assignment]
