@@ -388,7 +388,6 @@ def handle(
     conversation = str(UUID(event["conversationId"]))
     agent = "ag-" + conversation[:8]
     cap = TurnCapture(root, project, agent)
-    cap.defer_guide_ack = True
     name = event.get("hookEventName")
     if name not in ("SessionStart", "PreInvocation", "BeforeAgent", "Stop"):
         return {}
@@ -424,7 +423,7 @@ def handle(
                 cap, prompt, root, project, agent,
                 unanswered=unanswered, transcript_path=resolved_str, is_helper=is_helper,
             )
-            notice = format_signals(signals, "antigravity")
+            notice = format_signals(signals, "antigravity", cap=cap)
             if notice:
                 if after_output is not None:
                     after_output.append(cap)
@@ -492,7 +491,7 @@ def main() -> None:
             record_failure(args.data_root, args.project, "?", "antigravity", str(exc))
     print(json.dumps(reply), flush=True)
     for cap in after_output:
-        cap.acknowledge_memory_guide()
+        cap.acknowledge_output()
 
 
 if __name__ == "__main__":

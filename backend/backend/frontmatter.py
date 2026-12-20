@@ -35,8 +35,6 @@ from __future__ import annotations
 
 from typing import Any
 
-import yaml
-
 __all__ = ["end_of", "block", "pairs", "meta", "body_of"]
 
 _OPEN = "---\n"
@@ -101,6 +99,8 @@ def meta(text: str) -> tuple[dict[str, Any] | None, str]:
     cut = end_of(text)
     if cut < 0:
         return None, text
+    import yaml
+
     try:
         data = yaml.safe_load(_head(text))
     except yaml.YAMLError:
