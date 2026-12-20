@@ -19,6 +19,7 @@ loaded machine takes Codex's keys tens of seconds late.
 
 import json
 import os
+import shlex
 import shutil
 import sys
 import threading
@@ -241,10 +242,15 @@ def tabs(request, tmp_path, monkeypatch):
     home = _codex_home(tmp_path, work, monkeypatch, model.server_address[1] if model else 1)
     # The project's own hooks, as Setup writes them, into this test's data folder.
     hook = Path(__file__).resolve().parents[2] / "scripts/hooks/claude-code-capture.py"
-    command = f'{json.dumps(sys.executable)} {json.dumps(str(hook))} --project alpha --data-root {json.dumps(str(root))} --tool codex || exit 0'
+    command = f'{json.dumps(sys.executable)} {json.dumps(str(hook))} --project alpha --data-root {json.dumps(str(root))} --tool codex'
+    # Stop closes pending_turn before it claims queued messages. Signal only
+    # after the real hook exits, without changing its stdout or the product.
+    stop = f"{command} && printf . >> {shlex.quote(str(home / 'stops'))}"
     (work / ".codex").mkdir(exist_ok=True)
     (work / ".codex/hooks.json").write_text(json.dumps({"hooks": {
-        event: [{"hooks": [{"type": "command", "command": command}]}] for event in ("SessionStart", "UserPromptSubmit", "Stop")}}), encoding="utf-8")
+        event: [{"hooks": [{"type": "command", "command": f"{cmd} || exit 0"}]}]
+        for event, cmd in (("SessionStart", command), ("UserPromptSubmit", command), ("Stop", stop))
+    }}), encoding="utf-8")
     try:
         for tab in TABS:
             monkeypatch.setenv("SP_TERMINAL", tab)
@@ -430,10 +436,20 @@ def _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch):
     # The server types into a tab when Codex's own way in (the shared process's socket) cannot be
     # reached; here that is arranged where the server finds the socket, and the rest is the
     # server's own delivery, begun where it begins for every message.
-    from backend import codexdelivery, msgdeliver, msgledger
+    from backend import codexdelivery, hookshared, msgdeliver, msgledger
 
     monkeypatch.setattr(codexdelivery, "_control_socket", lambda: home / "no-such-socket.sock")
-    before = {path.parent.name: _meta(path).get("pending_user_text") for path in chats.glob("*/meta.json")}
+    # Only the target tab receives prompts in these two probes.
+    stops = home / "stops"
+    turns = _meta(chats / agent / "meta.json")["message_count"]
+    assert turns > 0
+    assert _wait(lambda: stops.exists() and stops.stat().st_size == turns, 60), _screen(root, tab)
+
+    def idle() -> bool:
+        sid, pane, why = msgdeliver._check(root, agent, idle_only=True, terminal_sid=tab)
+        return sid == tab and pane is not None and not why
+
+    assert _wait(idle, 60), (_proofs(root, agent), _screen(root, tab)[-600:])
     row = msgledger.add(root, project="alpha", from_agent="cc-0a0a0a0a", to_agent=agent, text="advice for the chat in this tab")
     tries: list[tuple[bool, str]] = []
 
@@ -445,10 +461,13 @@ def _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch):
 
     assert _wait(delivered, 60) == "terminal", (tries[-3:], _proofs(root, agent), _screen(root, tab)[-300:])
     notice = msgledger.terminal_text(row)
-    assert _wait(lambda: _meta(chats / agent / "meta.json").get("pending_user_text") == notice), _screen(root, tab)
-    # It came as a turn to the chat of THIS tab and to no other chat.
-    after = {path.parent.name: _meta(path).get("pending_user_text") for path in chats.glob("*/meta.json")}
-    assert {name for name in after if after[name] != before.get(name)} == {agent}, (before, after)
+    assert _wait(lambda: stops.stat().st_size > turns, 60), _screen(root, tab)
+    received = [
+        (path.parent.name, prompt) for path in chats.glob("*/chat.md")
+        for _, _, prompt, _ in hookshared.chat_turns(path) if row["id"] in prompt
+    ]
+    assert received == [(agent, msgledger.wrap(row, notice))], (received, _screen(root, tab)[-600:])
+    assert _meta(chats / agent / "meta.json")["message_count"] == turns + 1
 
 
 def _completed_prompt(meta: dict) -> dict:

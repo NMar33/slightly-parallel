@@ -277,27 +277,72 @@ def _all_origins_on_disk(root: Path) -> dict[str, tuple[str, ...]]:
     return {k: tuple(v) for k, v in out.items()}
 
 
+class MembershipLedger:
+    """One request's rows. Visibility and lineage can have different origin sets."""
+
+    def __init__(self, root: Path, *, strict: bool = False) -> None:
+        path = Path(mf.path(root))
+        self.unreadable = path.is_symlink() and not path.exists()
+        try:
+            self.rows, self.cut = mf.read(path)
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            if strict:
+                raise LineageRefused(f"membership ledger cannot be read: {exc}", status_code=409) from exc
+            log.warning("membership ledger unreadable during pure lineage read (%s): falling back to origins", exc)
+            self.rows, self.cut = [], 0
+            self.unreadable = True
+
+    def fold(self, existing: set[str] | None, origins: dict[str, tuple[str, ...]]) -> Any:
+        folded = mf.fold(self.rows, existing, origins, self.cut)
+        if self.unreadable:
+            folded.skips["unreadable"] += 1
+        return folded
+
+
 def _build_membership_fold(
     root: Path,
     *,
     extra_origins: dict[str, tuple[str, ...]] | None = None,
     strict: bool = False,
+    ledger: MembershipLedger | None = None,
+    known_origins: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[Any, set[str]]:
     existing = _existing_project_codes(root)
-    origins = _all_origins_on_disk(root)
+    origins = _all_origins_on_disk(root) if known_origins is None else dict(known_origins)
     for aid, codes in (extra_origins or {}).items():
         if aid not in origins and codes:
             origins[aid] = codes
-    ledger_file = Path(mf.path(root))
-    try:
-        rows, cut = mf.read(ledger_file)
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        if strict:
-            raise LineageRefused(f"membership ledger cannot be read: {exc}", status_code=409) from exc
-        log.warning("membership ledger unreadable during pure lineage read (%s): falling back to origins", exc)
-        rows, cut = [], 0
-    existing_arg: set[str] | None = existing if existing else None
-    return mf.fold(rows, existing_arg, origins, cut), existing
+    source = ledger or MembershipLedger(root, strict=strict)
+    return source.fold(existing or None, origins), existing
+
+
+class LineageContext:
+    """One read operation's membership and validated lineage documents."""
+
+    def __init__(self, root: Path, origins: dict[str, tuple[str, ...]],
+                 documents: dict[Path, dict[str, Any]], ledger: MembershipLedger | None = None) -> None:
+        self.ledger = ledger
+        self.root = root
+        self.origins = origins
+        self.documents = documents
+        self._membership: tuple[Any, set[str]] | None = None
+        self._allowed: dict[tuple[str, str], frozenset[str]] = {}
+
+    def membership(self) -> tuple[Any, set[str]]:
+        if self._membership is None:
+            self._membership = _build_membership_fold(self.root, known_origins=self.origins, ledger=self.ledger)
+        return self._membership
+
+    def allowed(self, agent_id: str, home: str = "") -> set[str]:
+        aid = _validate_agent_id(agent_id)
+        key = aid, home
+        if key not in self._allowed:
+            fold, existing = self.membership()
+            members = set(fold.members(aid))
+            if not members and home and chatstore.is_code(home) and (not existing or home in existing):
+                members.add(home)
+            self._allowed[key] = frozenset(members)
+        return set(self._allowed[key])
 
 
 def allowed_projects_for_chat(
@@ -1032,6 +1077,7 @@ def resolve_effective_cutoffs(
     reader_project: str = "",
     allow_source: Callable[[str, Path | None], bool] | None = None,
     blocked_paths: dict[str, str] | None = None,
+    context: LineageContext | None = None,
 ) -> dict[str, Any]:
     """P10-pure polynomial traversal of ``frozen_edges`` over versioned ``(chat_id, snapshot_id)`` nodes.
 
@@ -1043,13 +1089,11 @@ def resolve_effective_cutoffs(
     rid = _validate_agent_id(reader_chat, label="reader_chat")
     pref_proj = (reader_project or "").strip()
 
-    extra: dict[str, tuple[str, ...]] = {}
-    if pref_proj and chatstore.is_code(pref_proj):
-        extra[rid] = (pref_proj,)
-    fold, existing = _build_membership_fold(root, extra_origins=extra, strict=False)
-    allowed_projs = set(fold.members(rid))
-    if not allowed_projs and pref_proj and chatstore.is_code(pref_proj) and (not existing or pref_proj in existing):
-        allowed_projs.add(pref_proj)
+    if context is None:
+        extra = {rid: (pref_proj,)} if pref_proj and chatstore.is_code(pref_proj) else {}
+        context = LineageContext(root, {**extra, **_all_origins_on_disk(root)}, {})
+    fold, _existing = context.membership()
+    allowed_projs = context.allowed(rid, pref_proj)
 
     reader_folder: Path | None = None
     eff_proj = pref_proj
@@ -1075,7 +1119,10 @@ def resolve_effective_cutoffs(
             "ancestor_order": [],
         }
 
-    doc = read_lineage_strict(reader_folder)
+    doc = context.documents.get(reader_folder)
+    if doc is None:
+        doc = read_lineage_strict(reader_folder)
+        context.documents[reader_folder] = doc
     root_snap = int(doc["snapshot_id"])
     inherited_entries: list[dict[str, Any]] = list(doc["inherited_from"])
     if not inherited_entries:

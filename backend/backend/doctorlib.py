@@ -172,9 +172,11 @@ def check(store: ViewStore) -> dict:
 
     # 6. Membership rows the fold skipped (membership_fold.SKIP_REASONS):
     #    each is a row that changes nothing, counted, never raised.
-    from . import memberships
+    from . import memberships, memory_lineage
     from .membership_fold import LEDGER, QUIET_SKIPS
-    for reason, n in sorted(memberships.skip_counts(store).items()):
+    ledger = memory_lineage.MembershipLedger(root)
+    listing = ledger.fold({pf.code for pf in store.projects}, memberships.origins_of(store.agents()))
+    for reason, n in sorted(listing.skips.items()):
         if n and reason not in QUIET_SKIPS:
             _issue(issues, "warning", "membership-skipped", LEDGER,
                    f"{n} row(s) skipped: {reason} — they change no agent's projects")
@@ -193,7 +195,7 @@ def check(store: ViewStore) -> dict:
 
     # 8. Stage 2 chat & agent memory health (invalidates pulse, Core budget, weight profiles, tail & syntax).
     from . import memory_telemetry
-    for mem_issue in memory_telemetry.doctor_memory_health(store).get("issues", ()):
+    for mem_issue in memory_telemetry.doctor_memory_health(store, ledger=ledger).get("issues", ()):
         _issue(
             issues,
             str(mem_issue["severity"]),

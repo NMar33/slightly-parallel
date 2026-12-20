@@ -136,10 +136,36 @@ def origins_of(agents: Iterable[dict[str, Any]]) -> dict[str, tuple[str, ...]]:
     return {k: tuple(v) for k, v in out.items()}
 
 
-def current(store: Any) -> mf.Membership:
+class RequestMembership:
+    """Share one ledger read with a memory snapshot. Never cache this fold across requests."""
+
+    def __init__(self, store: Any) -> None:
+        from .memory_lineage import MembershipLedger
+
+        self.store = store
+        self.signature = _sig(ledger(store.data_root))
+        self.source = MembershipLedger(store.data_root)
+        self.folded: mf.Membership | None = None
+
+    def validate(self, store: Any) -> None:
+        if self.store is not store or self.signature != _sig(ledger(store.data_root)):
+            raise Refused(409, "membership changed during the read, please retry")
+
+    def current(self, store: Any) -> mf.Membership:
+        self.validate(store)
+        if self.folded is not None:
+            return self.folded
+        result = self.source.fold({pf.code for pf in store.projects}, origins_of(store.agents()))
+        self.folded = result
+        return result
+
+
+def current(store: Any, *, request: RequestMembership | None = None) -> mf.Membership:
     """The fold for this request. An unreadable ledger reads as no rows,
     with the failure counted under ``unreadable`` and logged: the lists
     show what they showed before the ledger, and doctor says why."""
+    if request is not None:
+        return request.current(store)
     path = ledger(store.data_root)
     key = (_sig(path), store.view_mtime)
     cache_key = str(store.data_root)
@@ -395,7 +421,8 @@ def unrecorded(agent: str) -> AgentView | None:
     return None
 
 
-def agent_view(store: Any, agent: str, *, for_write: bool = False) -> AgentView | None:
+def agent_view(store: Any, agent: str, *, for_write: bool = False,
+               request: RequestMembership | None = None) -> AgentView | None:
     """The agent's member projects, home and level, or None when Slightly
     Parallel has no chat of it: not in the store's index and no chat folder
     on disk (a chat folder the watcher has not indexed yet counts). Never
@@ -404,7 +431,7 @@ def agent_view(store: Any, agent: str, *, for_write: bool = False) -> AgentView 
     if not agent:
         return None
     if not for_write:
-        m = current(store)
+        m = current(store, request=request)
         if m.origins(agent):
             stay = tuple(o for o in m.origins(agent) if o not in m.left(agent))
             return AgentView(agent, m.members(agent), m.home(agent), m.level(agent), stay)
@@ -416,7 +443,10 @@ def agent_view(store: Any, agent: str, *, for_write: bool = False) -> AgentView 
     if not origins:
         return unrecorded(agent)
     try:
-        rows, cut = mf.read(ledger(store.data_root))
+        if request is not None and not for_write:
+            rows, cut = request.source.rows, request.source.cut
+        else:
+            rows, cut = mf.read(ledger(store.data_root))
     except (OSError, UnicodeDecodeError) as exc:
         log.warning("membership ledger unreadable (%s): %s writes in its origin only", exc, agent)
         rows, cut = [], 0
@@ -426,11 +456,12 @@ def agent_view(store: Any, agent: str, *, for_write: bool = False) -> AgentView 
     return AgentView(agent, one.members(agent), one.home(agent), one.level(agent), stay)
 
 
-def may_write(store: Any, agent: str, project: str, *, for_write: bool = False) -> tuple[bool, str]:
+def may_write(store: Any, agent: str, project: str, *, for_write: bool = False,
+              request: RequestMembership | None = None) -> tuple[bool, str]:
     """May ``agent`` write a new entry in ``project``? ``(True, "")`` for a
     member project; ``(False, line)`` otherwise, the line the refusal shows.
     An agent Slightly Parallel has not recorded is refused."""
-    view = agent_view(store, agent, for_write=for_write)
+    view = agent_view(store, agent, for_write=for_write, request=request)
     if view is None:
         return False, UNINDEXED.format(agent=agent)
     if _member(store, view, project):

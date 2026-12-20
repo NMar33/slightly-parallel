@@ -201,6 +201,7 @@ class IndexedFragment:
 @dataclass
 class _CachedChatState:
     project: str
+    origin: str
     agent_id: str
     folder: Path
     meta_sig: tuple[int, int, int] | None
@@ -227,6 +228,86 @@ def _edge_chrono_key(edge: dict[str, Any]) -> tuple[int, str, tuple[int, int, st
         str(edge.get("from_chat") or ""),
         natural_fragment_key(str(edge.get("from_fragment") or "")),
     )
+
+
+class MemorySnapshot:
+    """Stable projections from one refresh. The index replaces these maps on rebuild."""
+
+    def __init__(self, index: MemoryIndex, ledger: memory_lineage.MembershipLedger | None = None) -> None:
+        with index._lock:
+            self.access_epoch = index._access_epoch
+            self.by_chat = index._by_chat
+            self.by_task = index._by_task
+            self.by_direct_core = index._by_direct_core
+            self.invalidated_by = index._invalidated_by
+            self.chats = index._per_chat
+        origins: dict[str, list[str]] = {}
+        docs: dict[Path, dict[str, Any]] = {}
+        self.locations: dict[str, tuple[str, Path]] = {}
+        self._modes: dict[tuple[str, str], dict[str, Any]] = {}
+        meta_origins: dict[str, list[str]] = {}
+        self.errors: dict[str, str] = {}
+        for (_, aid), chat in self.chats.items():
+            self.locations.setdefault(aid, (chat.origin, chat.folder))
+            if chat.meta_sig is not None:
+                meta_codes = meta_origins.setdefault(aid, [])
+                if chat.origin not in meta_codes:
+                    meta_codes.append(chat.origin)
+            if chat.meta_sig is not None or (chat.folder / "chat.md").is_file():
+                codes = origins.setdefault(aid, [])
+                if chat.origin not in codes:
+                    codes.append(chat.origin)
+            if chat.lineage_doc is not None:
+                docs[chat.folder] = chat.lineage_doc
+            if chat.storage_error:
+                self.errors.setdefault(aid, chat.storage_error)
+        self.ledger = ledger or memory_lineage.MembershipLedger(index.data_root)
+        self._meta_origins = {aid: tuple(codes) for aid, codes in meta_origins.items()}
+        self.lineage = memory_lineage.LineageContext(
+            index.data_root, {aid: tuple(codes) for aid, codes in origins.items()}, docs, self.ledger,
+        )
+
+        self._by_agent: dict[str, list[dict[str, str]]] = {}
+        for row in self.ledger.rows:
+            self._by_agent.setdefault(row.get("agent_id", "").strip(), []).append(row)
+
+    def state(self, aid: str, project: str) -> dict[str, Any]:
+        key = aid, project
+        if key not in self._modes:
+            fold, existing = self.lineage.membership()
+            # Mode resolution uses only meta origins, with the requested project
+            # as fallback. A resumed chat may also have a folder without meta.
+            origins = self._meta_origins.get(aid, (project,))
+            if origins != self.lineage.origins.get(aid) or project not in existing:
+                fold = memory_lineage.mf.fold(
+                    self._by_agent.get(aid, ()), existing | {project}, {aid: origins}, self.ledger.cut,
+                )
+            home = fold.home(aid) or origins[0]
+            self._modes[key] = chatmarkup_core.resolve_chat_memory_state(
+                self.lineage.root, project=project, agent_id=aid, resolved_home=(home, self.ledger.unreadable),
+            )
+        return self._modes[key]
+
+    def mode(self, aid: str, project: str) -> str:
+        return self.state(aid, project)["state"]
+
+    def raise_if_corrupt(self, *, chat_ids: Sequence[str]) -> None:
+        for aid in chat_ids:
+            if aid in self.errors:
+                raise chatmarkup_core.MemoryStorageError(self.errors[aid])
+
+    def core_fragments(self, project: str, core_id: str, tasks: set[str],
+                       visible_agents: set[str]) -> list[IndexedFragment]:
+        linked = [*self.by_direct_core.get(core_id, ())]
+        for task in tasks:
+            linked.extend(self.by_task.get(task, ()))
+        merged = {(fr.chat_id, fr.fragment_id): fr for fr in linked
+                  if fr.project == project or fr.chat_id in visible_agents}
+        return sorted(merged.values(), key=_fragment_chrono_key)
+
+
+def read_snapshot(data_root: str | os.PathLike[str], ledger: memory_lineage.MembershipLedger | None = None) -> MemorySnapshot:
+    return MemorySnapshot(get_memory_index(data_root), ledger)
 
 
 class MemoryIndex:
@@ -538,6 +619,9 @@ class MemoryIndex:
         self.chats_parsed_count += 1
         return _CachedChatState(
             project=eff_project,
+            # Match the access checks in _all_origins_on_disk even if the
+            # strict fragment reader accepts a BOM that project_of rejects.
+            origin=chatstore.project_of(folder) if meta_sig is not None else proj_dir_name,
             agent_id=agent_id,
             folder=folder,
             meta_sig=meta_sig,

@@ -274,16 +274,6 @@ def _validate_agent_id_or_422(raw: Any, *, field_name: str) -> str:
     return aid
 
 
-def _live_chat_folder(data_root: Path, chat_id: str) -> tuple[str, Path] | None:
-    if not chat_id or not _AGENT_ID_RE.fullmatch(chat_id) or ".." in chat_id:
-        return None
-    for proj_dir_name, folder in chatstore.folders_of(data_root, chat_id):
-        if folder.is_dir() and not folder.is_symlink():
-            eff_proj = chatstore.project_of(folder) or proj_dir_name
-            return eff_proj, folder
-    return None
-
-
 OFF_REASON = "память чата выключена"
 MISSING_REASON = "чат не найден или вне доступных проектов"
 
@@ -291,29 +281,32 @@ MISSING_REASON = "чат не найден или вне доступных пр
 class _AccessChecker:
     """P10-pure project isolation helper backed strictly by ``memory_lineage.allowed_projects_for_chat``."""
 
-    def __init__(self, data_root: Path, caller_chat: str, project: str) -> None:
+    def __init__(self, data_root: Path, caller_chat: str, project: str, snapshot: memory_index.MemorySnapshot) -> None:
+        self.snapshot = snapshot
+        self._checked = False
+        self._project_graph: tuple[dict[str, dict[str, Any]], list[dict[str, Any]]] | None = None
+        self._bindings: dict[str, list[str]] | None = None
         self.data_root = data_root
         self.project = project
         if caller_chat:
             self.caller_projects = set(
-                memory_lineage.allowed_projects_for_chat(data_root, caller_chat, project),
+                snapshot.lineage.allowed(caller_chat, project),
             )
             self.caller_projects.add(project)
         else:
             self.caller_projects = {project}
         self.excluded: dict[str, str] = {}
-        self._enabled: dict[str, bool] = {}
         self._chat_cache: dict[str, tuple[str, Path] | None] = {}
 
     def locate_accessible_chat(self, chat_id: str) -> tuple[str, Path] | None:
         if chat_id in self._chat_cache:
             return self._chat_cache[chat_id]
-        found = _live_chat_folder(self.data_root, chat_id)
+        found = self.snapshot.locations.get(chat_id) if _AGENT_ID_RE.fullmatch(chat_id) and ".." not in chat_id else None
         if found is None:
             self._chat_cache[chat_id] = None
             return None
         eff_proj, folder = found
-        chat_projs = memory_lineage.allowed_projects_for_chat(self.data_root, chat_id, "")
+        chat_projs = self.snapshot.lineage.allowed(chat_id)
         if not chat_projs and eff_proj:
             chat_projs = {eff_proj}
         if not (chat_projs & self.caller_projects):
@@ -323,12 +316,10 @@ class _AccessChecker:
         return (eff_proj, folder)
 
     def enabled(self, cid: str, project: str) -> bool:
-        if cid not in self._enabled:
-            mode = chatmarkup_core.resolve_chat_memory_state(self.data_root, project=project, agent_id=cid)
-            if mode.get("state") not in ("on", "off"):
-                raise chatmarkup_core.MemoryStorageError(f"memory not transferred: chat memory state is unknown for {cid}")
-            self._enabled[cid] = mode["state"] == "on"
-        return self._enabled[cid]
+        mode = self.snapshot.mode(cid, project)
+        if mode not in ("on", "off"):
+            raise chatmarkup_core.MemoryStorageError(f"memory not transferred: chat memory state is unknown for {cid}")
+        return mode == "on"
 
     def source(self, cid: str) -> tuple[str, Path] | None:
         loc = self.locate_accessible_chat(cid)
@@ -342,6 +333,60 @@ class _AccessChecker:
             self.excluded[cid] = MISSING_REASON
             return False
         return self.source(cid) is not None
+
+    def bound_chats(self, tasks: set[str]) -> list[str]:
+        # Validate damaged active stores even when their index links were lost.
+        if not self._checked or (tasks and self._bindings is None):
+            checked: set[str] = set()
+            bindings: dict[str, list[str]] = {}
+            for (origin, aid), chat in self.snapshot.chats.items():
+                loc = self.locate_accessible_chat(aid)
+                if not loc:
+                    continue
+                if self.enabled(aid, loc[0]) and self.project in (origin, loc[0]):
+                    checked.add(aid)
+                if tasks:
+                    meta = chatmarkup_core.read_json_strict(chat.folder / "meta.json")
+                    for task in _meta_tasks(meta):
+                        bindings.setdefault(task, []).append(aid)
+            self.snapshot.raise_if_corrupt(chat_ids=sorted(checked))
+            self._checked = True
+            if tasks:
+                self._bindings = bindings
+        if not self._bindings:
+            return []
+        return sorted({aid for task in tasks for aid in self._bindings.get(task, ())})
+
+    def fragment_graph(
+        self, target_kind: str, target_id: str, cutoffs: dict[str, int],
+    ) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
+        # Task and core scopes share visibility. Chat scopes have distinct
+        # frozen ancestor cutoffs and blocked paths, so never reuse their graph.
+        if target_kind != "chat" and self._project_graph is not None:
+            return self._project_graph
+        fragments: dict[str, dict[str, Any]] = {}
+        for cid, fr_list in self.snapshot.by_chat.items():
+            if cid in self.excluded:
+                continue
+            location = self.locate_accessible_chat(cid)
+            if not location or not self.enabled(cid, location[0]):
+                continue
+            for fr in fr_list:
+                if target_kind == "chat" and cid in cutoffs and cid != target_id:
+                    if not fr.turns or fr.max_turn > cutoffs[cid]:
+                        continue
+                fragments[fr.qualified_id] = fr.to_dict()
+
+        edges = []
+        for edge_list in self.snapshot.invalidated_by.values():
+            for ed in edge_list:
+                fc = str(ed.get("from_chat") or "").strip()
+                ff = str(ed.get("from_frag") or ed.get("from_fragment") or "").strip()
+                if f"{fc}/{ff}" in fragments:
+                    edges.append(ed)
+        if target_kind != "chat":
+            self._project_graph = fragments, edges
+        return fragments, edges
 
     def check_focus(self, focus: Mapping[str, Any] | None) -> None:
         if not focus or focus.get("mode") != "range":
@@ -458,8 +503,6 @@ def _load_chat_on_disk(
 
     mem_dir = folder / chatmarkup_core.MEMORY_DIRNAME
     meta = chatmarkup_core.read_json_strict(folder / "meta.json")
-    if (mem_dir / memory_lineage.LINEAGE_FILENAME).exists():
-        memory_lineage.read_lineage_strict(folder)
 
     raw_turns_all = chatmarkup_core.parse_chat_turns(folder / "chat.md")
     raw_turns = [
@@ -780,17 +823,12 @@ def _truncate_tail_turn(
     return best
 
 
-def _chat_bound_to_target_meta(meta: Mapping[str, Any], target_tasks: set[str]) -> bool:
-    for key in ("task_id", "task"):
-        raw = str(meta.get(key) or "").strip()
-        if raw and memory_scoring.normalize_task_id(raw) in target_tasks:
-            return True
+def _meta_tasks(meta: Mapping[str, Any]) -> set[str]:
+    values = [str(meta.get(k) or "").strip() for k in ("task_id", "task")]
     raw_list = meta.get("tasks")
     if isinstance(raw_list, list):
-        for item in raw_list:
-            if isinstance(item, str) and memory_scoring.normalize_task_id(item) in target_tasks:
-                return True
-    return False
+        values.extend(item for item in raw_list if isinstance(item, str))
+    return {memory_scoring.normalize_task_id(item) for item in values if item}
 
 
 def _build_tail_items(
@@ -832,7 +870,7 @@ def _build_tail_items(
         # task / core: collect attached active chats (strictly with memory state == "on") ordered from freshest unfragmented activity backwards.
         attached_chats: list[tuple[int, int, str, _LoadedChat, list[_TurnSlot]]] = []
         for cid, lchat in loaded_chats.items():
-            meta_bound = _chat_bound_to_target_meta(lchat.meta, target_task_set)
+            meta_bound = bool(_meta_tasks(lchat.meta) & target_task_set)
             latest_chat_frag_in_target = False
             latest_frag_ns = 0
             if lchat.all_fragments:
@@ -1253,6 +1291,42 @@ def _compute_focus_boosts(
 # ---------------------------------------------------------------------------
 
 
+class CandidateContext:
+    """Request-local index and per-project inputs shared by all reference packs."""
+
+    def __init__(self, store: ViewStore, snapshot: memory_index.MemorySnapshot | None = None) -> None:
+        self.store = store
+        self.snapshot = snapshot or memory_index.read_snapshot(store.data_root)
+        self._access: dict[tuple[str, str], _AccessChecker] = {}
+        self._tasks: dict[str, tuple[set[str], dict[str, str]]] = {}
+        self._cores: dict[str, tuple[set[str], dict[str, set[str]], dict[str, set[str]]]] = {}
+        self._visible: dict[str, set[str]] = {}
+
+    def tasks(self, project: str) -> tuple[set[str], dict[str, str]]:
+        if project not in self._tasks:
+            self._tasks[project] = memory_invalidation.load_project_tasks(self.store, project)
+        return self._tasks[project]
+
+    def cores(self, project: str) -> tuple[set[str], dict[str, set[str]], dict[str, set[str]]]:
+        if project not in self._cores:
+            self._cores[project] = memory_invalidation.load_visible_cores(self.store, project)
+        return self._cores[project]
+
+    def core_fragments(self, project: str, cid: str) -> list[memory_index.IndexedFragment]:
+        if project not in self._visible:
+            fold, _ = self.snapshot.lineage.membership()
+            self._visible[project] = fold.listed_in(project)
+        return self.snapshot.core_fragments(project, cid, self.cores(project)[2].get(cid, set()), self._visible[project])
+
+    def access(self, caller: str, project: str) -> _AccessChecker:
+        key = caller, project
+        if key not in self._access:
+            self._access[key] = _AccessChecker(self.store.data_root, caller, project, self.snapshot)
+        access = self._access[key]
+        access.excluded.clear()
+        return access
+
+
 def build_candidate_bundle(
     store: ViewStore,
     *,
@@ -1260,12 +1334,17 @@ def build_candidate_bundle(
     project: str,
     target: Mapping[str, Any],
     budget: int,
+    context: CandidateContext | None = None,
     focus: Mapping[str, Any] | None = None,
     explore: float = 0.0,
     entry_mode: str = "fresh",
     exp_badge: str = "",
 ) -> dict[str, Any]:
-    """Assemble the P10-pure Stage 2 slice, Step-1 header/tail, and Step-2 candidates (§6.1–§6.3)."""
+    """Collect candidates without writing to disk.
+
+    Pass the same context to score several cores in one request. Each call
+    selects its own scope and cutoffs from that request's snapshot.
+    """
     if isinstance(budget, bool) or not isinstance(budget, int) or budget < MIN_BUDGET_TOKENS:
         raise MemoryContextRefused(
             f"budget must be an integer >= {MIN_BUDGET_TOKENS}",
@@ -1294,15 +1373,18 @@ def build_candidate_bundle(
         raise MemoryContextRefused(f"unsupported target.kind: {target_kind!r}", status_code=HTTP_BAD_REQUEST_CODE)
 
     data_root = store.data_root
-    access = _AccessChecker(data_root, caller, proj)
+    context = context or CandidateContext(store)
+    if context.store is not store:
+        raise ValueError("candidate context belongs to a different store")
+    access = context.access(caller, proj)
     if caller and not access.enabled(caller, proj):
         raise MemoryContextRefused(f"memory not transferred: chat memory is off for {caller}", status_code=409)
 
     access.check_focus(focus)
-    idx = memory_index.get_memory_index(data_root)
+    idx = context.snapshot
     access_epoch = idx.access_epoch
-    existing_task_ids, task_statuses = memory_invalidation.load_project_tasks(store, proj)
-    visible_core_ids, _task_to_cores, core_to_tasks = memory_invalidation.load_visible_cores(store, proj)
+    existing_task_ids, task_statuses = context.tasks(proj)
+    visible_core_ids, _task_to_cores, core_to_tasks = context.cores(proj)
     by_chat_all = idx.by_chat
     invalidated_by_all = idx.invalidated_by
 
@@ -1339,6 +1421,7 @@ def build_candidate_bundle(
                 f"memory not transferred: chat memory is off for target chat {target_id}", status_code=409,
             )
 
+        idx.raise_if_corrupt(chat_ids=[target_id])
         blocked_paths: dict[str, str] = {}
         try:
             cut_res = memory_lineage.resolve_effective_cutoffs(
@@ -1346,6 +1429,7 @@ def build_candidate_bundle(
                 reader_chat=target_id,
                 reader_project=target_chat_proj,
                 allow_source=access.allow_ancestor,
+                context=idx.lineage,
                 blocked_paths=blocked_paths,
             )
         except memory_lineage.LineageRefused as exc:
@@ -1480,7 +1564,7 @@ def build_candidate_bundle(
         target_title = _single_line(core_row.get("name")) or target_id
         target_summary = _single_line(core_row.get("text"))
 
-        linked = idx.fragments_for_core(store, proj, target_id)
+        linked = context.core_fragments(proj, target_id)
 
     if target_kind != "chat":
         for fr in linked:
@@ -1491,26 +1575,12 @@ def build_candidate_bundle(
             chat_slice_fragments.setdefault(fr.chat_id, []).append(fr)
             scope_fragments.append(fr)
 
-        # Damaged active stores may have lost their index links. Validate the whole
-        # active project, but do not let an unreadable disabled store block it.
-        checked = set(chats_to_load)
-        for origin, aid, folder in chatstore.iter_chats(data_root):
-            if folder.is_symlink() or aid in chats_to_load:
-                continue
-            loc = access.locate_accessible_chat(aid)
-            if not loc:
-                continue
-            active = access.enabled(aid, loc[0])
-            if active and proj in (origin, loc[0]):
-                checked.add(aid)
-            if target_task_set:
-                meta_doc = chatmarkup_core.read_json_strict(folder / "meta.json")
-                if _chat_bound_to_target_meta(meta_doc, target_task_set):
-                    if active:
-                        chats_to_load[aid] = (*loc, None)
-                    else:
-                        access.excluded[aid] = OFF_REASON
-        idx.raise_if_corrupt(chat_ids=sorted(checked | set(chats_to_load)))
+        for aid in access.bound_chats(target_task_set):
+            if aid not in chats_to_load:
+                loc = access.source(aid)
+                if loc:
+                    chats_to_load[aid] = (*loc, None)
+        idx.raise_if_corrupt(chat_ids=sorted(chats_to_load))
 
     # Load all participating chats once (P10-pure).
     loaded_chats: dict[str, _LoadedChat] = {}
@@ -1572,34 +1642,16 @@ def build_candidate_bundle(
     # 3. Step 2: Slice invalidations, chronology, scoring, focus & links
     # ------------------------------------------------------------------
     # Build accessible fragment map & slice-filtered invalidation edges BEFORE math (§6.1).
-    accessible_frags_by_key: dict[str, dict[str, Any]] = {}
-    for cid, fr_list in by_chat_all.items():
-        if cid in access.excluded:
-            continue
-        location = access.locate_accessible_chat(cid)
-        if not location or not access.enabled(cid, location[0]):
-            continue
-        for fr in fr_list:
-            if target_kind == "chat" and cid in ancestor_cutoffs and cid != target_id:
-                if not fr.turns or fr.max_turn > ancestor_cutoffs[cid]:
-                    continue
-            accessible_frags_by_key[fr.qualified_id] = fr.to_dict()
-
-    allowed_edges: list[dict[str, Any]] = []
-    for edge_list in invalidated_by_all.values():
-        for ed in edge_list:
-            fc = str(ed.get("from_chat") or "").strip()
-            ff = str(ed.get("from_frag") or ed.get("from_fragment") or "").strip()
-            from_qual = f"{fc}/{ff}"
-            if from_qual not in accessible_frags_by_key:
-                continue
-            allowed_edges.append(ed)
+    accessible_frags_by_key, allowed_edges = access.fragment_graph(target_kind, target_id, ancestor_cutoffs)
 
     line_chats: set[str] | None = ({target_id} | set(ancestor_cutoffs)) if target_kind == "chat" else None
 
     # Pass 1: discover suppressed keys in scope_key for exact A <- B <- C active-head chain resolution.
     prelim_suppressed: set[str] = set()
-    for qid, f_dict in accessible_frags_by_key.items():
+    for qid in invalidated_by_all:
+        f_dict = accessible_frags_by_key.get(qid)
+        if f_dict is None:
+            continue
         fc = str(f_dict.get("chat_id") or "")
         st1 = memory_invalidation.evaluate_invalidation_status(
             target_frag=f_dict,

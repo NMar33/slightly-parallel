@@ -1228,7 +1228,9 @@ def test_paired_arrows_priority_1_to_5_one_hop_and_soft_neighbors_no_recursion(
         assert "маркер бета" not in m_6a["soft_neighbors"][0]["text"]
 
 
+@pytest.mark.parametrize("missing_meta", [False, True])
 def test_project_isolation_and_memory_mode_off_visibility(
+    missing_meta: bool,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1331,6 +1333,10 @@ def test_project_isolation_and_memory_mode_off_visibility(
         ],
     )
 
+    if missing_meta:
+        for folder in (self_folder, joined_folder, foreign_folder):
+            (folder / "meta.json").rename(folder / "saved-meta.json")
+
     # Sibling chat in PROJ_HOME whose memory is explicitly OFF (bound to TASK_SYNTH_A in meta.json):
     # its raw unfragmented chat.md tail must NEVER enter task/core bundles!
     off_sibling_id = "synth-home-off"
@@ -1426,6 +1432,17 @@ def test_project_isolation_and_memory_mode_off_visibility(
             assert CHAT_FOREIGN not in serialized
             assert all(t["chat_id"] not in (CHAT_JOINED, off_sibling_id) for t in b["tail_items"])
 
+        # A joined chat keeps the membership from the ledger even without
+        # metadata. The other project's unjoined fragment stays invisible.
+        chatmarkup_core.atomic_write_json(data_root / "settings.json", {
+            "memory": {"enabled": True}, "chats": {off_sibling_id: {"memory": False}},
+        })
+        for target in ({"kind": "task", "task": TASK_SYNTH_A}, {"kind": "core", "core": core_home}):
+            bundle = mpc.build_candidate_bundle(
+                store, caller_chat=CHAT_SELF, project=PROJ_HOME, target=target, budget=3000,
+            )
+            assert {fr["chat_id"] for fr in bundle["fragments"]} == {CHAT_SELF, CHAT_JOINED}
+            assert CHAT_FOREIGN not in json.dumps(bundle)
 
 
 def test_disabled_path_stops_before_grandparent_and_direct_path_keeps_own_cutoff(tmp_path: Path) -> None:

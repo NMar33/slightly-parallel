@@ -443,7 +443,9 @@ def _load_chatstore() -> Any:
     return mod
 
 
-def _resolve_home_project_strict(data_root: Path, fallback_project: str, agent_id: str) -> tuple[str, bool]:
+def _resolve_home_project_strict(
+    data_root: Path, fallback_project: str, agent_id: str, *, ledger: Any = None,
+) -> tuple[str, bool]:
     """Resolve ``agent_id``'s home project from ``agent_memberships.csv`` (P10-pure, stdlib-only).
 
     Returns ``(home_project, had_error)`` where ``had_error`` is ``True`` when
@@ -475,7 +477,11 @@ def _resolve_home_project_strict(data_root: Path, fallback_project: str, agent_i
         if ledger_path.is_symlink() and not ledger_path.exists():
             had_error = True
         else:
-            rows, cut = mf.read(ledger_path)
+            if ledger is None:
+                rows, cut = mf.read(ledger_path)
+            else:
+                rows, cut = ledger.rows, ledger.cut
+                had_error = had_error or ledger.unreadable
             agent_rows = [r for r in rows if str(r.get("agent_id") or "").strip() == aid]
             if agent_rows or origins:
                 folded = mf.fold(agent_rows, codes or None, {aid: tuple(origins) or (clean_fallback,)}, cut)
@@ -510,6 +516,7 @@ def resolve_chat_memory_state(
     *,
     project: str = "",
     agent_id: str = "",
+    resolved_home: tuple[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Single source of truth for 3-level chat memory activation (``chats -> projects -> memory.enabled``).
 
@@ -547,7 +554,7 @@ def resolve_chat_memory_state(
     global_enabled = bool(DEFAULT_MEMORY_SETTINGS["memory.enabled"])
     if not res.present:
         if aid:
-            home, home_err = _resolve_home_project_strict(root, clean_project, aid)
+            home, home_err = resolved_home or _resolve_home_project_strict(root, clean_project, aid)
             if home_err:
                 return _unknown_memory_state(home, global_enabled)
         else:
@@ -591,7 +598,7 @@ def resolve_chat_memory_state(
             chat_choice = chat_entry["memory"]
 
     if aid:
-        home, home_err = _resolve_home_project_strict(root, clean_project, aid)
+        home, home_err = resolved_home or _resolve_home_project_strict(root, clean_project, aid)
     else:
         home, home_err = clean_project, False
 
