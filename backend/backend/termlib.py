@@ -2352,6 +2352,137 @@ def _codex_composer_end(
     return end
 
 
+def codex_last_user_turn(screen: str) -> tuple[tuple[str, ...], int] | None:
+    """Extract ``(lines, wrap_min)`` of the last submitted Codex user-prompt bubble strictly
+    above Codex's allowlisted bottom composer, or None when unproved / cut off / ambiguous."""
+    if not isinstance(screen, str) or not screen:
+        return None
+    try:
+        raw_rows = screen.split("\n")
+        styled = _styled_rows(screen)
+        plain = ["".join(c[0] for c in row) for row in styled]
+        end = len(styled)
+        while end > 0 and not plain[end - 1]:
+            end -= 1
+        boundary = _codex_composer_boundary(styled, plain, raw_rows, end)
+        if boundary is None:
+            return None
+        composer_top, wrap_min = boundary
+
+        history_start = 0
+        for idx in range(composer_top):
+            if plain[idx].startswith("  >_ OpenAI Codex") and all(not c[4] for c in styled[idx]):
+                history_start = idx + 1
+
+        last_bubble: list[str] | None = None
+        last_bubble_end = history_start - 1
+        r = history_start
+        while r < composer_top:
+            row = styled[r]
+            if not row:
+                r += 1
+                continue
+            first_ch, first_bold, _first_dim, _first_fg, first_bg = row[0]
+            if first_bg:
+                if (
+                    not first_bold
+                    or first_ch != _CODEX_PROMPT
+                    or len(row) < 2
+                    or row[1][0] != " "
+                    or row[1][4] != first_bg
+                    or any(c[4] != first_bg or c[2] for c in row[2:])
+                ):
+                    return None
+                bubble_bg = first_bg
+                b_lines = ["".join(c[0] for c in row[2:]).rstrip(" ")]
+                k = r + 1
+                pending_blanks = 0
+                while k < composer_top:
+                    crow = styled[k]
+                    if not crow:
+                        pending_blanks += 1
+                        k += 1
+                        continue
+                    if crow[0][0] == _CODEX_PROMPT and crow[0][1] and crow[0][4]:
+                        break
+                    if all(not c[4] for c in crow):
+                        break
+                    if (
+                        any(c[4] != bubble_bg or c[2] for c in crow)
+                        or len(crow) < 2
+                        or crow[0][0] != " "
+                        or crow[1][0] != " "
+                    ):
+                        return None
+                    if pending_blanks:
+                        b_lines.extend([""] * pending_blanks)
+                        pending_blanks = 0
+                    b_lines.append("".join(c[0] for c in crow[2:]).rstrip(" "))
+                    k += 1
+                if not any(b_lines):
+                    return None
+                last_bubble = b_lines
+                last_bubble_end = k - pending_blanks - 1
+                r = k
+                continue
+            r += 1
+
+        if last_bubble is None:
+            return None
+        for idx in range(last_bubble_end + 1, composer_top):
+            stripped_color = _CODEX_COLOR.sub("", raw_rows[idx])
+            if _CODEX_SHORTCUTS.fullmatch(stripped_color) or _CODEX_WARNINGS_ONLY.fullmatch(stripped_color):
+                return None
+            if styled[idx] and styled[idx][0][0] == _CODEX_PROMPT and (len(styled[idx]) == 1 or styled[idx][1][0] == " "):
+                return None
+        return tuple(last_bubble), wrap_min
+    except _SCREEN_PARSE_ERRORS:
+        return None
+
+
+def codex_turn_matches(prompt: str, bubble: tuple[tuple[str, ...], int]) -> bool:
+    """True when ``prompt`` (from ``hookshared.chat_turns(..., strip=False)``) renders
+    as ``bubble`` after trailing-space normalization and Codex width wrapping."""
+    if not isinstance(prompt, str) or not bubble:
+        return False
+    b_lines, wrap_min = bubble
+    if not b_lines:
+        return False
+    norm = "\n".join(
+        ln.rstrip(" ")
+        for ln in prompt.replace("\r\n", "\n").replace("\r", "\n").rstrip().split("\n")
+    )
+    if not norm:
+        return False
+    pos = 0
+    total = len(norm)
+    for idx, piece in enumerate(b_lines):
+        if idx == 0:
+            if not norm.startswith(piece):
+                return False
+            pos = len(piece)
+            continue
+        prev = b_lines[idx - 1]
+        if pos < total and norm[pos] == "\n" and norm.startswith(piece, pos + 1):
+            pos += 1 + len(piece)
+            continue
+        if piece and prev:
+            first_word = piece.split(" ", 1)[0]
+            if (
+                pos < total
+                and norm[pos] == " "
+                and len(prev) + 1 + len(first_word) >= wrap_min
+                and norm.startswith(piece, pos + 1)
+            ):
+                pos += 1 + len(piece)
+                continue
+            if len(prev) >= wrap_min and norm.startswith(piece, pos):
+                pos += len(piece)
+                continue
+        return False
+    return pos == total
+
+
 def draft_matches(screen: str, tool: str, row: int, column: int, text: str, *, reject_stash: bool = False) -> bool:
     """A plain, unwrapped line must equal the operator bytes and have no hidden continuation."""
     if not (isinstance(screen, str) and isinstance(tool, str) and isinstance(text, str)
@@ -3754,6 +3885,8 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
     newest: dict[str, tuple[int, str]] = {}
     marked_tids: set[str] = set()
     ambiguous_marks: set[str] = set()
+    turn_tids: set[str] = set()
+    ambiguous_turns: set[str] = set()
     crumbs = None
     hot_after_ns = (_link_clock() - LINK_HOT_S) * 1e9
     # A read of every chat builds a path object for each meta.json, as it
@@ -3790,12 +3923,12 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
         if meta is None or meta.get("helper"):
             continue
         agent = str(meta.get("agent_id") or folder_name)
-        if not need_panes and (meta.get("tool") == "codex" or agent.startswith("codex-") or meta.get("terminal_by") == "mark"):
+        if not need_panes and (meta.get("tool") == "codex" or agent.startswith("codex-") or tablink.has_recorded_screen_link(meta)):
             need_panes = True
         entries.append((agent, meta))
     if need_panes and panes is None:
         panes = tmux_panes(root)
-    mark_candidates = [(agent, meta) for agent, meta in entries if meta.get("terminal_by") == "mark"]
+    mark_candidates = [(agent, meta) for agent, meta in entries if tablink.has_recorded_screen_link(meta)]
     marks = tablink.mark_snapshot(root, candidates=mark_candidates, panes=panes or {})
     helper_cache: dict[str, bool] = {}
 
@@ -3809,8 +3942,8 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
         tid = str(meta["terminal"])
         activity = max(str(meta.get("last_active") or ""), str(meta.get("terminal_at") or ""))
         codex = meta.get("tool") == "codex" or agent.startswith("codex-")
-        marked = meta.get("terminal_by") == "mark"
-        pane = panes.get(tid) if (codex or marked) and panes is not None else None
+        screen_linked = tablink.has_recorded_screen_link(meta)
+        pane = panes.get(tid) if (codex or screen_linked) and panes is not None else None
         if codex and meta.get("codex_tab") == tid:
             activity = max(activity, str(meta.get("codex_tab_at") or ""))
             if tid not in out.remembered or out.remembered[tid][0] < activity:
@@ -3833,12 +3966,23 @@ def _scan_agent_links(root: Path, meta_cache: _LinkMetadataCache, panes: dict[st
                 out.pop(tid, None)
                 continue
             marked_tids.add(tid)
+        elif held_by == "turn":
+            if tid in ambiguous_turns:
+                continue
+            if tid in turn_tids:
+                ambiguous_turns.add(tid)
+                if out.get(tid, {}).get("by") == "turn":
+                    out.pop(tid, None)
+                    newest.pop(tid, None)
+                continue
+            turn_tids.add(tid)
         moved_from = str(meta.get("moved_from") or "").strip()
         if moved_from and moved_from != tid:
             moved_at = str(meta.get("moved_at") or activity)
             if moved_from not in out.moved or out.moved[moved_from][0] < moved_at:
                 out.moved[moved_from] = (moved_at, {"agent_id": agent, "to": tid})
-        rank = (1 if held_by == "mark" else 0, activity)
+        tier = 3 if held_by == "mark" else 1 if held_by == "turn" else 2
+        rank = (tier, activity)
         if tid in newest and newest[tid] >= rank:
             continue
         newest[tid] = rank
@@ -4093,11 +4237,7 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
     moved_map = links.moved if isinstance(links, _AgentLinks) else {}
     label_of = {r["id"]: str(r.get("label") or r.get("project") or r["id"]) for r in rs}
     live_ids = set(label_of)
-    owner_tab: dict[str, str] = {
-        str(info["agent_id"]): tid
-        for tid, info in links.items()
-        if tid in live_ids and info.get("agent_id")
-    }
+    owner_tab: dict[str, str] = {}
     from . import tablink
 
     marks = tablink.mark_snapshot(data_root, panes=panes)
@@ -4121,7 +4261,7 @@ def listing(data_root: Path, plain: PlainStatus | Callable[[], tuple[PlainStatus
         tui_agent = tablink.accept_writer_lock(data_root, sid, raw_tui, links=links, marks=marks) if raw_tui else ""
         live_row = st not in ("ended", "asleep")
         chosen = tablink.tab_current_agent(link, tui_agent, live=live_row)
-        if chosen and (tui_agent or live_row):
+        if chosen and (tui_agent or live_row or link):
             owner_tab[chosen] = sid
         prepared.append((r, sid, link, p, st, fg, last, chosen))
     out = []

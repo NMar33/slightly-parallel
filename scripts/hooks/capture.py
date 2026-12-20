@@ -4423,7 +4423,7 @@ class TurnCapture:
         proved = bool(meta.get("terminal")) and meta.get("terminal_by") == "mark"
         if new_start:
             updates: dict = {"tab_mark_tries": 0, "tab_mark": ""}
-            if proved:
+            if shared.has_screen_tab_link(meta):
                 at = shared.now_dt().isoformat(timespec="microseconds")
                 updates.update({"terminal": "", "terminal_at": at, "terminal_by": "", "codex_tab": "", "codex_tab_at": at})
             if any(meta.get(key) != value for key, value in updates.items()):
