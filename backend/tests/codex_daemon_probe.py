@@ -24,6 +24,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import psutil
 import pytest
@@ -399,7 +400,7 @@ def test_the_server_links_a_codex_tab_by_itself_and_types_a_message_into_it(tabs
     client, root, work, home = tabs
     if _shared_process(home) is None:
         need("a Codex with the shared process (0.170 or later)")
-    from backend import hookshared, msgdeliver, msgledger, tablink
+    from backend import hookshared, tablink
 
     tab, chats = TABS[1], root / "projects/alpha/chats"
 
@@ -422,10 +423,14 @@ def test_the_server_links_a_codex_tab_by_itself_and_types_a_message_into_it(tabs
     # The server types only into a chat whose turn is over: the model answered, Codex said so.
     assert _wait(lambda: "pending_turn" not in _meta(chats / agent / "meta.json"), 60), (
         _links(chats), _meta(chats / agent / "meta.json").get("pending_turn"), _screen(root, tab)[-600:])
+    _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch)
+
+
+def _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch):
     # The server types into a tab when Codex's own way in (the shared process's socket) cannot be
     # reached; here that is arranged where the server finds the socket, and the rest is the
     # server's own delivery, begun where it begins for every message.
-    from backend import codexdelivery
+    from backend import codexdelivery, msgdeliver, msgledger
 
     monkeypatch.setattr(codexdelivery, "_control_socket", lambda: home / "no-such-socket.sock")
     before = {path.parent.name: _meta(path).get("pending_user_text") for path in chats.glob("*/meta.json")}
@@ -446,6 +451,20 @@ def test_the_server_links_a_codex_tab_by_itself_and_types_a_message_into_it(tabs
     assert {name for name in after if after[name] != before.get(name)} == {agent}, (before, after)
 
 
+def _completed_prompt(meta: dict) -> dict:
+    # prompt_hook is recorded before the first pending_turn is installed.
+    return meta if meta.get("message_count") and "pending_turn" not in meta else {}
+
+
+def test_origin_without_a_pending_turn_does_not_signal_completion():
+    origin = {"prompt_hook": True, "message_count": 0}
+    assert not _completed_prompt(origin)
+    opened = origin | {"message_count": 1, "pending_turn": 1}
+    assert not _completed_prompt(opened)
+    closed = origin | {"message_count": 1}
+    assert _completed_prompt(closed) == closed
+
+
 @pytest.mark.parametrize("tabs", [("answering", TABS[0], TABS[1])], indirect=True)
 def test_an_unmarked_chat_under_the_shared_process_never_claims_or_types_into_the_first_tab(tabs, monkeypatch):
     """Negative guarantee under a real shared Codex app-server: when a prompt
@@ -457,7 +476,8 @@ def test_an_unmarked_chat_under_the_shared_process_never_claims_or_types_into_th
     client, root, work, home = tabs
     if _shared_process(home) is None:
         need("a Codex with the shared process (0.170 or later)")
-    from backend import codexdelivery, msgdeliver, msgledger, pingstate, pingstatus, tablink
+    from backend import codexdelivery, hookshared, msgdeliver, msgledger, pingstate, pingstatus, tablink
+    from backend.file_safety import atomic_write_json
 
     chats = root / "projects/alpha/chats"
     _turn(root, TABS[1], "unmarked shared probe")
@@ -469,8 +489,8 @@ def test_an_unmarked_chat_under_the_shared_process_never_claims_or_types_into_th
         60,
     )
     assert meta_path, _screen(root, TABS[1])
-    assert _wait(lambda: "pending_turn" not in _meta(meta_path), 60), _screen(root, TABS[1])[-600:]
-    meta = _meta(meta_path)
+    meta = _wait(lambda: _completed_prompt(_meta(meta_path)), 60)
+    assert meta, _screen(root, TABS[1])[-600:]
     agent = str(meta["agent_id"])
     assert meta.get("terminal_by") != "mark"
 
@@ -483,8 +503,10 @@ def test_an_unmarked_chat_under_the_shared_process_never_claims_or_types_into_th
     assert tablink.occupant_why(root, agent, first_pid) == tablink.WHY_SHARED_DAEMON
 
     # Even if stale metadata points at the first tab, every consumer rejects it.
-    stale = meta | {"terminal": TABS[0], "codex_tab": TABS[0]}
-    meta_path.write_text(json.dumps(stale), encoding="utf-8")
+    with hookshared.locked(meta_path) as held:
+        assert held
+        stale = _meta(meta_path) | {"terminal": TABS[0], "codex_tab": TABS[0]}
+        atomic_write_json(meta_path, stale)
     pingstate.enroll(root, agent, enabled=True)
 
     sessions = {
@@ -496,7 +518,12 @@ def test_an_unmarked_chat_under_the_shared_process_never_claims_or_types_into_th
     assert strip[TABS[0]]["agent_id"] == "" and strip[TABS[1]]["agent_id"] == "", strip
     assert msgdeliver._codex_terminal(root, agent) == ""
     assert msgdeliver._draft_connection(root, TABS[0], agent, panes[TABS[0]]) is None
-    assert pingstatus.statuses(root)[agent]["state"] == "waiting_input"
+    # Record the exact pane observation used by the status check. Another
+    # list-panes call after a timeout can already show a healthy terminal.
+    with patch.object(pingstatus, "_status", wraps=pingstatus._status) as status:
+        state = pingstatus.statuses(root)[agent]["state"]
+        observed = status.call_args.args[6].get(TABS[0])
+        assert state == "waiting_input", (observed, _meta(meta_path).get("terminal"))
 
     monkeypatch.setattr(codexdelivery, "_control_socket", lambda: home / "no-such-socket.sock")
     before_first = _screen(root, TABS[0])
@@ -510,17 +537,16 @@ def test_an_unmarked_chat_under_the_shared_process_never_claims_or_types_into_th
 
 
 @pytest.mark.parametrize("tabs", [("watching", "answering", TABS[0], TABS[1])], indirect=True)
-def test_the_server_links_a_codex_tab_by_its_turn_when_no_mark_is_printed_and_refuses_typing(tabs, monkeypatch):
+def test_the_server_links_a_codex_tab_by_its_turn_when_no_mark_is_printed_and_types_only_there(tabs, monkeypatch):
     """Real Codex under its shared daemon with TAB_MARK_TRIES exhausted: the next operator prompt
     prints zero hook mark line on the screen, yet the server's file watcher reads the real ANSI
     screen (capture-pane -p -e -J -S -200), matches the allowlisted user prompt bubble on the
     second tab, shows the chat on the second tab in both sessions and tab strip (never the first
-    tab), stores zero prompt text in meta.json after the turn ends, and refuses terminal typing
-    while TURN_ALLOWS_TYPING is False."""
+    tab), stores zero prompt text in meta.json after the turn ends, and delivers only to that chat."""
     client, root, work, home = tabs
     if _shared_process(home) is None:
         need("a Codex with the shared process (0.170 or later)")
-    from backend import codexdelivery, hookshared, msgdeliver, msgledger, tablink
+    from backend import hookshared, tablink
 
     tab, chats = TABS[1], root / "projects/alpha/chats"
 
@@ -566,16 +592,6 @@ def test_the_server_links_a_codex_tab_by_its_turn_when_no_mark_is_printed_and_re
     assert strip[tab]["agent_id"] == agent and strip[TABS[0]]["agent_id"] == "", strip
 
     panes = termlib.tmux_panes(root)
-    assert tablink.TURN_ALLOWS_TYPING is False
-    assert tablink.occupant_why(root, agent, int(panes[tab]["pid"]), tid=tab) == tablink.WHY_TURN_UNTYPED
-
-    monkeypatch.setattr(codexdelivery, "_control_socket", lambda: home / "no-such-socket.sock")
-    before_tab = _screen(root, tab)
-    before_first = _screen(root, TABS[0])
-    row = msgledger.add(
-        root, project="alpha", from_agent="cc-0a0a0a0a", to_agent=agent, text="do not type on turn link",
-    )
-    assert msgdeliver.try_terminal(root, row["id"]) == (False, msgdeliver.WHY_NO_TERMINAL)
-    assert msgdeliver.try_delivery(root, row["id"]) == (False, codexdelivery.SOCKET_UNAVAILABLE)
-    assert msgledger.find(root, row["id"])["delivered_via"] == ""
-    assert _screen(root, tab) == before_tab and _screen(root, TABS[0]) == before_first
+    assert tablink.TURN_ALLOWS_TYPING is True
+    assert tablink.occupant_why(root, agent, int(panes[tab]["pid"]), tid=tab) == ""
+    _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch)

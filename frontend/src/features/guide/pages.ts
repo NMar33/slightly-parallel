@@ -202,7 +202,7 @@ export const GUIDE_PAGES: GuidePage[] = [
     route: '/pins',
     title: t('Pins'),
     text:
-      t('The messages you marked to do something with later, in three lists. #pin: a message to come back to; the agent reads it again when you say "go back to the pin". #carry: after a context compaction the agent is given the message back whole, with its reply. #carry-brief: the agent writes a short brief of it now, and the brief is given back instead. #fork-later: work another agent could take later, with the command that starts a copy of that chat with the message as its first prompt, and a state you set. Each tag is also a button on every message in the chat reader.'),
+      t('The messages you marked to do something with later, in three lists. #pin: a message to come back to; the agent reads it again when you say "go back to the pin". #carry: keeps the message across compactions — given back whole with its reply when chat memory is off, or prioritized in the memory packet when on. #carry-brief: writes a short brief now when memory is off, or works like #carry when on. #fork-later: work another agent could take later, with the command to start a copy of that chat. Each tag is also a button in the chat reader.'),
   },
   {
     route: '/notes',

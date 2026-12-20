@@ -113,8 +113,10 @@ def test_the_gate_lets_every_tool_through(translator, tool) -> None:
 
 
 def test_the_refusal_names_every_tool_that_writes(translator) -> None:
+    # /memory/observe is best-effort read-path telemetry posted by search/chat_memory/task_thread.
     writes = {tool for tool in mcp.TOOLS
-              if any(m == "POST" for m, *_ in _run(translator, tool))}
+              if any(m == "POST" and not p.endswith("/memory/observe")
+                     for m, p, *_ in _run(translator, tool))}
     # standup_material posts only to claim the day for the helper; memory_context
     # posts a structured JSON query body to read assembled context — neither writes.
     assert writes - {"standup_material", "memory_context"} == set(_WRITE_TOOLS)

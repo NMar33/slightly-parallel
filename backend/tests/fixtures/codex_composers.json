@@ -23,5 +23,10 @@
     "name": "narrow-after-erasing-draft",
     "column": 2,
     "screen": "\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m      \n \n  local-test default · /tmp/sample-worktree/work · bas…\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts     ⚠ 2 warnings · \u001b[1mf2\u001b[0m to view"
+  },
+  {
+    "name": "codex-0170-unshaded-wrapped-status-warning",
+    "column": 2,
+    "screen": "\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\u001b[0m                    \n \n  \u001b[38;5;223mstub-model default\u001b[39m · \u001b[38;5;151m/workspace/demo-project-alpha/submodules/sample\u001b[39m ·\n  \u001b[38;5;224mSay hello for demo-alpha-turn.\u001b[39m\n  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts                      ⚠ \u001b[38;5;179m1 warning\u001b[39m · \u001b[1mf2\u001b[0m to view"
   }
 ]

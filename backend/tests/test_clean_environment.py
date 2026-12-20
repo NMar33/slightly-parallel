@@ -4,7 +4,7 @@ A shell in Slightly Parallel's own terminal exports SP_ENABLE_TERMINAL and
 SP_TERMINAL; an agent's shell exports its session. Before conftest cleared
 them, four terminal tests failed for every agent working in that terminal
 and passed on CI. These tests run a pytest with such a shell's variables and
-see the same four pass.
+check the environment and see the same four pass.
 """
 
 from __future__ import annotations
@@ -51,12 +51,19 @@ LEAKY_SHELL = {
     "CODEX_THREAD_ID": "leaked-thread",
     "TMUX": "/tmp/tmux-0/default,1,0",
     "TMUX_PANE": "%0",
+    "NO_COLOR": "1",
+    "FORCE_COLOR": "0",
+    "CLICOLOR": "0",
+    "CLICOLOR_FORCE": "1",
+    "NODE_DISABLE_COLORS": "1",
 }
 
 
 def test_this_run_sees_none_of_the_shells_variables() -> None:
     left = {n for n in os.environ if leaked(n)} - SET_BY_CONFTEST
     assert left == set()
+    assert leaked("NO_COLOR")
+    assert (LEAKY_SHELL.keys() & os.environ.keys()) <= SET_BY_CONFTEST
     assert os.environ["SP_SANDBOX"] == "1"
 
 
@@ -70,8 +77,9 @@ def test_the_terminal_tests_pass_under_a_leaky_shell() -> None:
     env = {**os.environ, **LEAKY_SHELL}
     run = subprocess.run(
         [sys.executable, "-m", "pytest", "-p", "no:cacheprovider", "-o", "addopts=",
-         "-q", *WERE_FAILING],
+         "-q", *WERE_FAILING,
+         "tests/test_clean_environment.py::test_this_run_sees_none_of_the_shells_variables"],
         cwd=BACKEND, env=env, capture_output=True, text=True, timeout=300,
     )
     assert run.returncode == 0, run.stdout[-3000:] + run.stderr[-2000:]
-    assert f"{len(WERE_FAILING)} passed" in run.stdout
+    assert f"{len(WERE_FAILING) + 1} passed" in run.stdout

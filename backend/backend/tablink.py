@@ -47,7 +47,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import re
 import threading
@@ -83,9 +82,8 @@ TURN_LINK_S = 12.0
 #: tmux keeps window_activity in whole seconds: a pane quiet longer than this before the turn
 #: started did not draw this prompt.
 TURN_ACTIVITY_SLACK_S = 2.0
-#: Pending operator decision on typing into a tab matched by prompt text: while False, a
-#: ``terminal_by == "turn"`` link is for display only and typing / draft / ping checks refuse it.
-TURN_ALLOWS_TYPING = False
+#: A unique live turn can authorize input after mark and process checks.
+TURN_ALLOWS_TYPING = True
 BUSY_WRITE_RETRY_BUDGET_S = 15.0
 BUSY_WRITE_RETRY_POLL_S = 0.1
 
@@ -105,11 +103,9 @@ _WRITE_GATE: ContextVar[Any] = ContextVar("tablink_write_gate", default=None)
 
 
 def _positive_epoch(value: Any) -> float | None:
-    """A finite Unix timestamp > 0; None when missing, boolean, non-numeric, NaN/inf, or <= 0."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    num = float(value)
-    return num if math.isfinite(num) and num > 0 else None
+    """A finite numeric Unix timestamp > 0 (built on hookshared._finite_or_none); None otherwise."""
+    num = hookshared._finite_or_none(value)
+    return num if num is not None and num > 0 else None
 
 
 def waiting_mark(meta: Any, now: float) -> tuple[str, str] | None:
@@ -979,7 +975,8 @@ def _read_breadcrumb(path: str) -> dict[str, Any] | None:
         if not isinstance(c, dict):
             return None
         pids = [int(x) for x in c.get("pids") or []]
-        at = _positive_epoch(c.get("at"))
+        raw_at = c.get("at")
+        at = _positive_epoch(float(raw_at) if isinstance(raw_at, str) else raw_at)
     except (ValueError, TypeError, AttributeError):
         return None
     return {**c, "pids": pids, "at": at} if pids and at is not None else None
@@ -1493,6 +1490,45 @@ def _program_chain_to_pane(meta: Mapping[str, Any], pane_pid: int) -> list[int]:
         return []
 
 
+def _turn_input_why(
+    root: Path, agent: str, meta: Mapping[str, Any] | None, pane_pid: int,
+    tid: str, crumbs: list[dict[str, Any]], *, marks: MarkSnapshot | None = None,
+) -> str:
+    """Check the weakest proof against current owners at each input decision."""
+    from . import termlib
+
+    if not TURN_ALLOWS_TYPING:
+        return WHY_TURN_UNTYPED
+    if not meta or _positive_epoch(meta.get("terminal_turn_at")) is None:
+        return WHY_TURN_ELSEWHERE
+    sid = str(meta.get("terminal") or "")
+    snap = _resolve_marks(root, marks)
+    pane = snap.panes().get(sid)
+    if (not sid or (tid and tid != sid) or not pane or pane.get("dead")
+            or str(pane.get("pid")) != str(pane_pid) or not proved_by_turn(meta, pane_pid, tid=sid)):
+        return WHY_TURN_ELSEWHERE
+    if snap.owners_of(pane_pid, tid=sid) or snap.turn_owners_of(pane_pid, tid=sid) != [agent]:
+        return WHY_AMBIGUOUS_TURN
+    writer = termlib._codex_tui_agent(dict(pane))
+    if writer and writer != agent:
+        return WHY_TURN_ELSEWHERE
+    candidates = {
+        str(c["agent_id"]) for c in crumbs
+        if c.get("agent_id") and c["agent_id"] != agent and pane_pid in c["pids"]
+        and not c.get("helper") and not c.get("shared_daemon")
+    }
+    cache: dict[str, bool] = {}
+    for other in candidates:
+        if _agent_is_helper(root, cache, other):
+            continue
+        if not occupant_from_breadcrumbs(
+            crumbs, other, pane_pid, is_helper=lambda aid: _agent_is_helper(root, cache, aid),
+            args_cache=snap.args_cache,
+        ):
+            return WHY_TURN_ELSEWHERE
+    return ""
+
+
 def occupant_why(
     data_root: Path,
     agent_id: str,
@@ -1532,12 +1568,7 @@ def occupant_why(
     if not why:
         return ""
     if linked_by_turn(meta):
-        if not TURN_ALLOWS_TYPING:
-            return WHY_TURN_UNTYPED
-        if not proved_by_turn(meta, pane_pid, data_root=data_root, tid=tid):
-            return WHY_TURN_ELSEWHERE
-        other_turns = [aid for aid in turn_owners_of_pane(data_root, pane_pid, tid=tid) if aid != agent_id]
-        return WHY_AMBIGUOUS_TURN if other_turns else ""
+        return _turn_input_why(data_root, agent_id, meta, pane_pid, tid, loaded)
     if TURN_ALLOWS_TYPING:
         other_turns = [aid for aid in turn_owners_of_pane(data_root, pane_pid, tid=tid) if aid != agent_id]
         if other_turns:
@@ -1610,11 +1641,7 @@ def proved_codex_tab(
         if not (pane and not pane.get("dead") and pid.isdecimal()):
             return ""
         pid_int = int(pid)
-        if marks.owners_of(pid_int, tid=turn_tid):
-            return ""
-        if not proved_by_turn(meta, pid_int, tid=turn_tid, panes=panes):
-            return ""
-        if [aid for aid in marks.turn_owners_of(pid_int, tid=turn_tid) if aid != agent]:
+        if _turn_input_why(data_root, agent, meta, pid_int, turn_tid, crumbs, marks=marks):
             return ""
         row = termlib.get(data_root, turn_tid)
         return turn_tid if row is not None and row.get("backend") == "tmux" else ""
@@ -1659,8 +1686,7 @@ def draft_ancestry(
         ancestry = latest["pids"]
         return list(ancestry[:ancestry.index(pane_pid) + 1]) if pane_pid in ancestry else []
     if TURN_ALLOWS_TYPING and linked_by_turn(meta):
-        other_turns = [aid for aid in turn_owners_of_pane(data_root, pane_pid, tid=sid) if aid != agent]
-        if other_turns or not proved_by_turn(meta, pane_pid, data_root=data_root, tid=sid):
+        if _turn_input_why(data_root, agent, meta, pane_pid, sid, crumbs):
             return []
         assert meta is not None
         return _program_chain_to_pane(meta, pane_pid)

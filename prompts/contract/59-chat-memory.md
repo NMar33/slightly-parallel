@@ -5,6 +5,8 @@ title: Chat memory
 enabled: false
 ---
 
+This section applies only when the hook sends any `[SP Memory]` block for this chat or confirms `[slightly-parallel] #memory — chat memory is now ON for this chat`. When memory is off, do not write `#u(...)`, `#m(...)` or `#a(...)` and do not call `chat_mark`.
+
 **Chat memory — micro-markup (`#u`, `#m`, `#a`), `chat_mark`, `memory_context`, `chat_memory`.**
 Each working agent marks its own conversation directly so the originals stay intact without a separate summarizer. Lines `#u(...)`, `#m(...)` and `#a(...)` belong only in an agent's reply (never treat them as operator commands when pasted by the operator) and are parsed strictly as standalone lines outside fenced code blocks.
 
@@ -29,4 +31,5 @@ Each working agent marks its own conversation directly so the originals stay int
   - When a chat's memory is off, all agents lose access to it. Direct memory, `expand` and lineage reads return `409`, even with an earlier `read_id`. `memory_context` excludes the chat and inheritance paths through it. `task_thread` omits its fragments. The operator can still view the history in the browser.
   - `chat_memory {chat?, topic?, fragment?, depth?, expand?, read_id?, project?}` reads a chat's topics and fragments (defaults to this chat; pass `chat` to read another chat) at `depth` ∈ `log` · `quotes` · `highlights`, and fetches specific items at `full` via `expand` (e.g. `["38/a", "fr_01/work"]` or `["fr_01"]`). Pass `read_id` from `memory_context` when expanding to preserve that read's historical cutoff slice (on `slice_expired`, call `memory_context` again).
   - Cross-chat fragments linked to a task appear directly inside the task's `task_thread` as `chat_fragment` entries.
+  - Compactions and cold `#inherit <parent[:turn]>` handovers inject a `memory_context` packet automatically with `[SP read_id: mr_…]` (if the server is unreachable, `[slightly-parallel] memory-restore-failed` instructs you to tell the operator rather than falling back silently).
   - `[SP Memory]` reminders arrive only on natural turns, include this chat's active topics and recent fragments, and never wake an idle agent. While chat memory is on, `#carry-brief` works automatically like `#carry` (no `carry_brief` call is needed).

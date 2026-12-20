@@ -2502,16 +2502,44 @@ def _transfer_error(detail: str) -> str:
     return detail if detail.startswith("memory not transferred:") else f"memory not transferred: {detail}"
 
 
+def _is_critical_target_task(store: ViewStore, project: str, target: dict[str, Any]) -> bool:
+    if str(target.get("kind") or "") != "task":
+        return False
+    tid = memory_scoring.normalize_task_id(str(target.get("task") or ""))
+    if not tid:
+        return False
+    try:
+        row = store.query_one(
+            "SELECT human_attention, priority, tags FROM tasks_mutual WHERE project = ? AND id = ?",
+            (project, tid),
+        )
+    except Exception:  # noqa: BLE001
+        row = None
+    if not isinstance(row, dict):
+        return False
+    if str(row.get("human_attention") or "").strip() == "critical":
+        return True
+    return str(row.get("priority") or "").strip().lower() in ("p0", "critical")
+
+
+def _apply_experiment_bundle_overrides(
+    data_root: Path,
+    bundle: dict[str, Any],
+    engine_overrides: dict[str, Any],
+) -> dict[str, Any]:
+    from . import memory_telemetry
+
+    return memory_telemetry.apply_experiment_bundle_overrides(data_root, bundle, engine_overrides)
+
+
 def assemble_memory_context(
     store: ViewStore,
     url_agent_id: str,
     body: Any,
+    *,
+    hook_projects: tuple[str, ...] = (),
 ) -> dict[str, Any]:
-    """POST /api/chats/{agent_id}/memory/context (MCP ``memory_context`` and trusted local hooks).
-
-    Strictly P10-pure in Wave 2b: reads memory/lineage/tasks/cores and registers an
-    in-memory operational ``read_id`` slice without touching disk.
-    """
+    """POST /api/chats/{agent_id}/memory/context (MCP ``memory_context`` and X-SP-Stop-Proof hooks)."""
     if not isinstance(body, dict):
         raise ChatMemoryRefused("send the body as a JSON object")
 
@@ -2520,17 +2548,22 @@ def assemble_memory_context(
     if actors.is_agent(who) and who != aid:
         raise ChatMemoryRefused("an agent may only assemble memory_context on its own chat", status_code=403)
 
+    clean_req = {k: v for k, v in body.items() if k not in ("agent_id", "actor")}
+    is_hook = any(k in clean_req for k in _HOOK_CONTEXT_FIELDS)
+    if is_hook and not hook_projects:
+        raise ChatMemoryRefused("hook memory_context fields are for the chat's own capture hook", status_code=403)
+
     req_proj = body.get("project")
     if req_proj is not None and not isinstance(req_proj, str):
         raise ChatMemoryRefused("project is one project code, as text")
     req_proj_clean = str(req_proj or "").strip()
     if actors.is_agent(who) and req_proj_clean and chatstore.is_code(req_proj_clean):
-        if req_proj_clean in _known_project_codes(store):
+        if req_proj_clean in _known_project_codes(store) and req_proj_clean not in hook_projects:
             ok_req, reason_req = memberships.may_write(store, who, req_proj_clean)
             if not ok_req:
                 raise ChatMemoryRefused(reason_req, status_code=403)
     code, _folder = _resolve_chat_folder(store, aid, req_proj_clean)
-    if actors.is_agent(who):
+    if actors.is_agent(who) and code not in hook_projects:
         ok, reason = memberships.may_write(store, who, code)
         if not ok:
             raise ChatMemoryRefused(reason, status_code=403)
@@ -2562,54 +2595,110 @@ def assemble_memory_context(
             status_code=409,
         )
 
-    cfg = chatmarkup_core.load_memory_settings(store.data_root)
+    from . import app_settings
+
+    try:
+        raw_settings = chatmarkup_core.read_json_strict(store.data_root / chatmarkup_core.SETTINGS_FILENAME)
+    except chatmarkup_core.MemoryStorageError as exc:
+        raise ChatMemoryRefused(str(exc), status_code=409) from exc
     settings_for_ctx: dict[str, Any] = {
-        **cfg,
-        "memory": dict(strict_res.sections.get("memory") or {}),
+        **app_settings.memory_options(raw_settings),
+        "memory": raw_settings.get("memory", {}),
     }
 
-    clean_req = {k: v for k, v in body.items() if k not in ("agent_id", "actor")}
-    is_hook = any(k in clean_req for k in _HOOK_CONTEXT_FIELDS)
+    from . import memory_pack_candidates, memory_pack_engine, memory_telemetry
 
+    raw_t = clean_req.get("target")
+    raw_target_preview: dict[str, Any] = dict(raw_t) if isinstance(raw_t, dict) else {}
+    is_crit = _is_critical_target_task(store, req_proj_clean or code, raw_target_preview)
     try:
-        validated = mcp_memory_context.validate_memory_context_request(
-            clean_req,
-            default_caller_chat=aid,
-            default_project=code,
-            settings_doc=settings_for_ctx,
-            is_hook_endpoint=is_hook,
-            url_agent_id=aid,
-        )
-    except mcp_memory_context.MemoryContextValidationError as exc:
-        raise ChatMemoryRefused(_transfer_error(exc.detail), status_code=exc.status_code) from exc
-
-    resolved_project = str(validated["project"])
-    if resolved_project not in _known_project_codes(store):
-        raise LookupError(f"project:{resolved_project}")
-    if actors.is_agent(who):
-        ok_proj, reason_proj = memberships.may_write(store, who, resolved_project)
-        if not ok_proj:
-            raise ChatMemoryRefused(reason_proj, status_code=403)
-
-    from . import memory_pack_candidates, memory_pack_engine
-
-    try:
-        bundle = memory_pack_candidates.build_candidate_bundle(
-            store,
+        exp_info: dict[str, Any] = memory_telemetry.resolve_experiment_arm(
+            store.data_root,
+            project=req_proj_clean or code,
             caller_chat=aid,
-            project=resolved_project,
-            target=validated["target"],
-            budget=int(validated["budget"]),
-            focus=validated["focus"],
-            explore=float(validated["explore"]),
-            entry_mode=str(validated["entry_mode"]),
+            settings_doc=settings_for_ctx,
+            is_critical_task=is_crit,
+            persist=False,
         )
-    except chatmarkup_core.MemoryStorageError as exc:
-        raise ChatMemoryRefused(_transfer_error(str(exc)), status_code=409) from exc
-    except memory_pack_candidates.MemoryContextRefused as exc:
-        raise ChatMemoryRefused(_transfer_error(exc.detail), status_code=exc.status_code) from exc
+    except memory_telemetry.ExperimentStateError as exc:
+        raise ChatMemoryRefused(str(exc), status_code=409) from exc
+    except memory_telemetry.ExperimentConfigError:
+        exp_info = {"active": False}
 
-    packed = memory_pack_engine.pack_and_render_bundle(bundle, estimate_tokens_fn=estimate_tokens)
+    def _validate_and_build(cur_exp: dict[str, Any]) -> tuple[dict[str, Any], str, dict[str, Any]]:
+        try:
+            val_req = mcp_memory_context.validate_memory_context_request(
+                clean_req,
+                default_caller_chat=aid,
+                default_project=code,
+                settings_doc=settings_for_ctx,
+                exp_arm_overrides=cur_exp.get("exp_arm_overrides") or None,
+                is_hook_endpoint=bool(hook_projects),
+                url_agent_id=aid,
+            )
+        except mcp_memory_context.MemoryContextValidationError as exc:
+            raise ChatMemoryRefused(_transfer_error(exc.detail), status_code=exc.status_code) from exc
+
+        res_proj = str(val_req["project"])
+        if res_proj not in _known_project_codes(store):
+            raise LookupError(f"project:{res_proj}")
+        if actors.is_agent(who) and res_proj not in hook_projects:
+            ok_proj, reason_proj = memberships.may_write(store, who, res_proj)
+            if not ok_proj:
+                raise ChatMemoryRefused(reason_proj, status_code=403)
+
+        try:
+            cand_bundle = memory_pack_candidates.build_candidate_bundle(
+                store,
+                caller_chat=aid,
+                project=res_proj,
+                target=val_req["target"],
+                budget=int(val_req["budget"]),
+                focus=val_req["focus"],
+                explore=float(val_req["explore"]),
+                entry_mode=str(val_req["entry_mode"]),
+                exp_badge=str(cur_exp.get("exp_badge") or ""),
+            )
+        except chatmarkup_core.MemoryStorageError as exc:
+            raise ChatMemoryRefused(_transfer_error(str(exc)), status_code=409) from exc
+        except memory_pack_candidates.MemoryContextRefused as exc:
+            raise ChatMemoryRefused(_transfer_error(exc.detail), status_code=exc.status_code) from exc
+        return val_req, res_proj, cand_bundle
+
+    validated, resolved_project, bundle = _validate_and_build(exp_info)
+
+    # P24: persist experiment enrollment ONLY after all validation, ACL, and storage checks pass!
+    if exp_info.get("needs_persist"):
+        try:
+            persisted_exp: dict[str, Any] = memory_telemetry.resolve_experiment_arm(
+                store.data_root,
+                project=resolved_project,
+                caller_chat=aid,
+                settings_doc=settings_for_ctx,
+                is_critical_task=is_crit,
+                persist=True,
+            )
+        except memory_telemetry.ExperimentStateError as exc:
+            raise ChatMemoryRefused(_transfer_error(str(exc)), status_code=409) from exc
+        except memory_telemetry.ExperimentConfigError:
+            persisted_exp = {"active": False}
+        if persisted_exp.get("exp_arm") != exp_info.get("exp_arm"):
+            exp_info = persisted_exp
+            validated, resolved_project, bundle = _validate_and_build(exp_info)
+        else:
+            exp_info = persisted_exp
+
+    eng_overrides = dict(exp_info.get("engine_overrides") or {})
+    bundle = _apply_experiment_bundle_overrides(
+        store.data_root,
+        bundle,
+        eng_overrides,
+    )
+    packed = memory_pack_engine.pack_and_render_bundle(
+        bundle, estimate_tokens_fn=estimate_tokens,
+        gamma=float(eng_overrides.get("gamma", memory_pack_engine.RANK_COST_EXPONENT)),
+    )
+
     read_id = memory_pack_engine.register_read_slice(
         store.data_root,
         caller_chat=aid,
@@ -2618,6 +2707,38 @@ def assemble_memory_context(
         access_epoch=int(bundle["access_epoch"]),
         allowed_cutoffs=bundle.get("allowed_cutoffs"),
     )
+
+    eff_params: dict[str, Any] = {
+        "budget": int(validated["budget"]),
+        "focus": validated["focus"],
+        "explore": float(validated["explore"]),
+        **eng_overrides,
+    }
+    memory_telemetry.record_memory_read(
+        store.data_root,
+        project=resolved_project,
+        caller_chat=aid,
+        read_id=read_id,
+        target=validated["target"],
+        budget=int(validated["budget"]),
+        focus=validated["focus"],
+        explore=float(validated["explore"]),
+        entry_mode=str(validated["entry_mode"]),
+        source_tool=str(validated.get("source_tool") or "mcp_memory_context"),
+        delivery_key=validated.get("delivery_key"),
+        session_id=str(validated.get("session_id") or ""),
+        turn=validated.get("turn"),
+        after_turn=validated.get("after_turn"),
+        explicit_fields=validated.get("explicit_fields") or (),
+        exp_id=exp_info.get("exp_id"),
+        exp_arm=exp_info.get("exp_arm"),
+        exp_frozen=bool(exp_info.get("frozen")),
+        effective_params=eff_params,
+        bundle=bundle,
+        packed=packed,
+        settings_doc=settings_for_ctx,
+    )
+
     return mcp_memory_context.build_memory_context_envelope(
         read_id=read_id,
         packet=str(packed["packet"]),
@@ -2631,6 +2752,186 @@ def assemble_memory_context(
             "collapsed_count": int(packed.get("collapsed_count") or 0),
         },
     )
+
+
+_OBSERVATION_MAX_ITEMS = 128
+_EXPAND_ADDRESS = re.compile(
+    r"(?:fr_[0-9]{2,6}(?:/work)?|msg:msg_[A-Za-z0-9_.-]{1,64}|[1-9][0-9]{0,8}/(?:u|a|m(?::msg_[A-Za-z0-9_.-]{1,64})?))"
+)
+_PROBLEM_REF = re.compile(r"pb_[A-Za-z0-9_-]{1,64}")
+
+
+def _observation_ids(raw: Any, name: str, pattern: re.Pattern[str]) -> list[str]:
+    if (not isinstance(raw, list) or len(raw) > _OBSERVATION_MAX_ITEMS
+            or any(not isinstance(item, str) or not pattern.fullmatch(item) or ".." in item for item in raw)):
+        raise ChatMemoryRefused(f"{name} must contain at most {_OBSERVATION_MAX_ITEMS} valid IDs or addresses")
+    return raw
+
+
+def _target_ref(body: dict[str, Any], event: str) -> str:
+    value = body.get("target_ref", "")
+    if value == "" and event in ("mcp_search", "operator_problem"):
+        return ""
+    pattern = {"operator_problem": _PROBLEM_REF, "raw_chat_memory": _AGENT_ID_RE, "task_thread_detail": _TASK_ID_RE}.get(event)
+    if not pattern or not isinstance(value, str) or len(value) > 80 or not pattern.fullmatch(value) or ".." in value:
+        raise ChatMemoryRefused("invalid target_ref for memory observation")
+    return value
+
+
+def ack_chat_memory_hook(
+    store: ViewStore,
+    url_agent_id: str,
+    body: Any,
+    *,
+    hook_projects: tuple[str, ...],
+) -> dict[str, Any]:
+    """POST /api/chats/{agent_id}/memory/ack — X-SP-Stop-Proof hook telemetry ack & observations."""
+    if not isinstance(body, dict):
+        raise ChatMemoryRefused("send the body as a JSON object")
+    aid = _validate_agent_id(url_agent_id)
+    who = actors.identity_of(body)
+    if not actors.is_agent(who) or who != aid or not hook_projects:
+        raise ChatMemoryRefused("a chat memory hook call is for its own capture hook", status_code=403)
+
+    req_proj = body.get("project")
+    if req_proj is not None and not isinstance(req_proj, str):
+        raise ChatMemoryRefused("project is one project code, as text")
+    code, _folder = _resolve_chat_folder(store, aid, str(req_proj or "").strip())
+    if code not in hook_projects:
+        ok, reason = memberships.may_write(store, who, code, for_write=True)
+        if not ok:
+            raise ChatMemoryRefused(reason, status_code=403)
+
+    from . import memory_telemetry
+
+    kind = str(body.get("kind") or "").strip()
+    if kind == "delivery_ack":
+        raw_dk = body.get("delivery_key")
+        raw_rid = body.get("read_id")
+        if not isinstance(raw_rid, str) or not raw_rid.strip():
+            raise ChatMemoryRefused("read_id must be a non-empty string")
+        if not (isinstance(raw_dk, str) or (isinstance(raw_dk, list) and len(raw_dk) == 2)):
+            raise ChatMemoryRefused("delivery_key must be a non-empty string or 2-element list")
+        return memory_telemetry.ack_memory_delivery(
+            store.data_root,
+            project=code,
+            caller_chat=aid,
+            delivery_key=raw_dk,
+            read_id=raw_rid.strip(),
+        )
+    if kind == "stop_observed":
+        raw_turn = body.get("turn")
+        if isinstance(raw_turn, bool) or not isinstance(raw_turn, int) or raw_turn < 0:
+            raise ChatMemoryRefused("turn must be a non-negative integer")
+        raw_targets = _observation_ids(body.get("raw_chat_md_targets", []), "raw_chat_md_targets", _AGENT_ID_RE)
+        result = memory_telemetry.record_stop_observation(
+            store.data_root, project=code, caller_chat=aid, turn=raw_turn, raw_chat_md_targets=raw_targets,
+        )
+        hint = None
+        if result.get("recorded"):
+            try:
+                hint = memory_telemetry.check_weight_calibration_hint(
+                    store.data_root, project=code, agent_id=aid, current_turn=raw_turn + 1, persist_cooldown=False,
+                )
+            except (OSError, chatmarkup_core.MemoryStorageError):
+                # A failed optional hint must not cause duplicate stop observations on retry.
+                pass
+        return {**result, "calibration_hint": hint}
+    if kind == "problem_observed":
+        raw_turn = body.get("turn")
+        if raw_turn is not None and (isinstance(raw_turn, bool) or not isinstance(raw_turn, int) or raw_turn < 0):
+            raise ChatMemoryRefused("turn must be a non-negative integer")
+        target_ref = _target_ref(body, "operator_problem")
+        return memory_telemetry.record_memory_bypass(
+            store.data_root,
+            project=code,
+            caller_chat=aid,
+            event_kind="operator_problem",
+            target_ref=target_ref,
+            turn=raw_turn,
+            ambiguity="high",
+        )
+    raise ChatMemoryRefused(f"unsupported memory ack kind: {kind!r}")
+
+
+def observe_chat_memory_mcp(store: ViewStore, url_agent_id: str, body: Any) -> dict[str, Any]:
+    """POST /api/chats/{agent_id}/memory/observe — MCP read-tool sidecar for expand & bypass telemetry."""
+    if not isinstance(body, dict):
+        raise ChatMemoryRefused("send the body as a JSON object")
+    allowed_keys = {
+        "agent_id",
+        "actor",
+        "project",
+        "kind",
+        "read_id",
+        "target_chat",
+        "requested_addrs",
+        "expanded_unique_addrs",
+        "tokens_added",
+        "event_kind",
+        "target_ref",
+    }
+    unknown = sorted(str(k) for k in body if k not in allowed_keys)
+    if unknown:
+        raise ChatMemoryRefused(f"unknown field(s) in memory observe: {', '.join(unknown)}")
+
+    aid = _validate_agent_id(url_agent_id)
+    who = actors.identity_of(body)
+    if actors.is_agent(who) and who != aid:
+        raise ChatMemoryRefused("an agent may only record memory observations on its own chat", status_code=403)
+
+    req_proj = body.get("project")
+    if req_proj is not None and not isinstance(req_proj, str):
+        raise ChatMemoryRefused("project is one project code, as text")
+    req_proj_clean = str(req_proj or "").strip()
+    if actors.is_agent(who) and req_proj_clean and chatstore.is_code(req_proj_clean):
+        if req_proj_clean in _known_project_codes(store):
+            ok_req, reason_req = memberships.may_write(store, who, req_proj_clean, for_write=True)
+            if not ok_req:
+                raise ChatMemoryRefused(reason_req, status_code=403)
+    code, _folder = _resolve_chat_folder(store, aid, req_proj_clean)
+    if actors.is_agent(who):
+        ok, reason = memberships.may_write(store, who, code, for_write=True)
+        if not ok:
+            raise ChatMemoryRefused(reason, status_code=403)
+
+    from . import memory_telemetry
+
+    kind = str(body.get("kind") or "").strip()
+    read_id = str(body.get("read_id") or "").strip()
+    if kind == "expand":
+        req_addrs = _observation_ids(body.get("requested_addrs"), "requested_addrs", _EXPAND_ADDRESS)
+        exp_addrs = body.get("expanded_unique_addrs")
+        if exp_addrs is not None:
+            exp_addrs = _observation_ids(exp_addrs, "expanded_unique_addrs", _EXPAND_ADDRESS)
+        tok_added = body.get("tokens_added", 0)
+        if isinstance(tok_added, bool) or not isinstance(tok_added, int) or tok_added < 0:
+            raise ChatMemoryRefused("tokens_added must be a non-negative integer")
+        target_chat = _observation_ids([body.get("target_chat", aid)], "target_chat", _AGENT_ID_RE)[0]
+        return memory_telemetry.record_memory_expand(
+            store.data_root,
+            project=code,
+            caller_chat=aid,
+            read_id=read_id,
+            target_chat=target_chat,
+            requested_addrs=req_addrs,
+            expanded_unique_addrs=exp_addrs,
+            tokens_added=tok_added,
+        )
+    if kind == "bypass":
+        ev_kind = str(body.get("event_kind") or "").strip()
+        if ev_kind not in ("raw_chat_memory", "task_thread_detail", "mcp_search"):
+            raise ChatMemoryRefused(f"unsupported MCP bypass event_kind: {ev_kind!r}")
+        target_ref = _target_ref(body, ev_kind)
+        return memory_telemetry.record_memory_bypass(
+            store.data_root,
+            project=code,
+            caller_chat=aid,
+            event_kind=ev_kind,
+            target_ref=target_ref,
+            read_id=read_id,
+        )
+    raise ChatMemoryRefused(f"unsupported memory observe kind: {kind!r}")
 
 
 def set_chat_memory_mode_operator(store: ViewStore, agent_id: str, body: Any) -> dict[str, Any]:

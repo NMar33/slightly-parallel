@@ -42,6 +42,8 @@ LEAKED_NAMES = frozenset({
     # an agent's session and its terminal (hookshared, termlib)
     "CLAUDECODE", "CLAUDE_PID", "CLAUDE_CONFIG_DIR", "CODEX_THREAD_ID",
     "CODEX_HOME", "TMUX", "TMUX_PANE",
+    # A new tmux server inherits pytest color overrides before new-session -e.
+    "NO_COLOR", "FORCE_COLOR", "CLICOLOR", "CLICOLOR_FORCE", "NODE_DISABLE_COLORS",
 })
 LEAKED_PREFIXES = ("SP_", "CLAUDE_CODE_")
 

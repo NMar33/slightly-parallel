@@ -2,7 +2,9 @@
 
 Routes:
   GET    /api/chats/{agent_id}/memory                      read topics, fragments, depths, state, and expanded items (P10-pure)
-  POST   /api/chats/{agent_id}/memory/context              assemble budget-bounded memory context packet and operational read_id (P10-pure)
+  POST   /api/chats/{agent_id}/memory/context              assemble budget-bounded memory context packet and operational read_id
+  POST   /api/chats/{agent_id}/memory/ack                  capture-hook delivery ack and Stop/problem observation (X-SP-Stop-Proof only)
+  POST   /api/chats/{agent_id}/memory/observe              MCP read-tool telemetry sidecar for expand and bypass events
   POST   /api/chats/{agent_id}/memory/mark                 batch fragment & topic session write (MCP chat_mark)
   POST   /api/chats/{agent_id}/memory/mode                 operator-only chat memory switch (true / false / null)
   PATCH  /api/chats/{agent_id}/memory/fragments/{frag_id}  operator-only edit of turns, importance/weight_override, tasks, cores, revoked_invalidations
@@ -19,7 +21,7 @@ from typing import Any
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
-from .. import chatmemory as CM, chatstore
+from .. import chatmemory as CM, chatstore, msgledger
 from ..db import ViewStore
 from .deps import get_store, not_found, operator_only
 
@@ -72,18 +74,70 @@ def chat_memory_read(
         raise _refused(exc) from None
 
 
+def _hook_projects_of(request: Request, store: ViewStore, agent_id: str) -> tuple[str, ...]:
+    from ..server import mcp_marked
+
+    if mcp_marked(request.headers.raw):
+        return ()
+    cached = getattr(request.state, "sp_hook_memory_projects", None)
+    if isinstance(cached, tuple) and cached:
+        return cached
+    proof = request.headers.get(msgledger.STOP_PROOF_HEADER, "").strip()
+    if not proof:
+        return ()
+    return msgledger.stop_proof_projects(store.data_root, agent_id, proof)
+
+
 @router.post(f"{chatstore.CHATS_API}/{{agent_id}}/memory/context")
 def chat_memory_context(
+    agent_id: str,
+    request: Request,
+    body: Any = Body(...),
+    store: ViewStore = Depends(get_store),
+) -> dict[str, Any]:
+    hook_projs = _hook_projects_of(request, store, agent_id)
+    try:
+        return CM.assemble_memory_context(store, agent_id, body, hook_projects=hook_projs)
+    except LookupError as exc:
+        what, _, target = str(exc).partition(":")
+        if what in ("chat", "task", "core", "project") and target.strip():
+            raise not_found(what, target.strip()) from None
+        raise not_found("chat", agent_id) from None
+    except CM.ChatMemoryRefused as exc:
+        raise _refused(exc) from None
+
+
+@router.post(f"{chatstore.CHATS_API}/{{agent_id}}/memory/ack")
+def chat_memory_ack(
+    agent_id: str,
+    request: Request,
+    body: Any = Body(...),
+    store: ViewStore = Depends(get_store),
+) -> dict[str, Any]:
+    hook_projs = _hook_projects_of(request, store, agent_id)
+    if not hook_projs:
+        raise HTTPException(status_code=403, detail="a chat memory hook call is for its own capture hook")
+    try:
+        return CM.ack_chat_memory_hook(store, agent_id, body, hook_projects=hook_projs)
+    except CM.chatmarkup_core.MemoryStorageError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LookupError:
+        raise not_found("chat", agent_id) from None
+    except CM.ChatMemoryRefused as exc:
+        raise _refused(exc) from None
+
+
+@router.post(f"{chatstore.CHATS_API}/{{agent_id}}/memory/observe")
+def chat_memory_observe(
     agent_id: str,
     body: Any = Body(...),
     store: ViewStore = Depends(get_store),
 ) -> dict[str, Any]:
     try:
-        return CM.assemble_memory_context(store, agent_id, body)
-    except LookupError as exc:
-        what, _, target = str(exc).partition(":")
-        if what in ("chat", "task", "core", "project") and target.strip():
-            raise not_found(what, target.strip()) from None
+        return CM.observe_chat_memory_mcp(store, agent_id, body)
+    except CM.chatmarkup_core.MemoryStorageError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except LookupError:
         raise not_found("chat", agent_id) from None
     except CM.ChatMemoryRefused as exc:
         raise _refused(exc) from None

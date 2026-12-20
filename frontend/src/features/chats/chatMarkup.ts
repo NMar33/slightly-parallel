@@ -119,12 +119,46 @@ export interface ExpandedWorkView {
 
 export type ExpandedItemView = ExpandedMessageView | ExpandedWorkView
 
+export interface ChatLineageParent {
+  chat: string
+  up_to_turn?: number | null
+  added_at?: string
+  source?: string
+}
+
+export interface ChatLineageDoc {
+  snapshot_id?: number
+  inherited_from: ChatLineageParent[]
+  suppressed_auto_forks?: string[]
+}
+
+export interface ChatLineageResponse {
+  project: string
+  agent_id: string
+  lineage: ChatLineageDoc
+  effective_cutoffs: Record<string, number>
+  ancestor_order: string[]
+}
+
+export interface FragmentRevokedInvalidationView {
+  from_chat?: string
+  from_frag?: string
+  target: string
+  revoked_at?: string
+  revoked_by?: string
+}
+
 export interface ChatFragmentView {
   id: string
   topic: string
   turns: number[]
   importance: number
   importance_effective: number
+  weight_override?: number | null
+  memory_weight?: number
+  invalidates?: string[]
+  invalidation_edges?: Array<Record<string, unknown>>
+  revoked_invalidations?: FragmentRevokedInvalidationView[]
   operator_tags: string[]
   tasks: string[]
   cores: string[]
@@ -149,15 +183,20 @@ export interface ChatMemoryResponse {
 
 export interface FragmentPatchBody {
   importance?: number
+  weight_override?: number | null
   turns?: number[]
   tasks?: string[]
   cores?: string[]
+  revoked_invalidations?: Array<string | FragmentRevokedInvalidationView>
 }
+
+export type FragmentPatchPayload = FragmentPatchBody
 
 const FENCE_OPEN_RE = /^[ ]{0,3}(`{3,}|~{3,})(.*)$/
 const CMD_LINE_RE = /^[ \t]*#([uam])\(([^()\r\n]*)\)[ \t]*$/
 const WEIGHT_TOKEN_RE = /^(?:([<>])?([0-4])|([0-4])([<>])?)$/
 const MSG_ID_RE = /^[A-Za-z][A-Za-z0-9_.:-]{0,79}$/
+const AGENT_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$/
 const INT_RE = /^\d{1,9}$/
 
 function parseWeightToken(tok: string): { weight: number; link: string } | null {
@@ -325,6 +364,75 @@ export function parsePrefixedIds(raw: string, prefix: 'tk_' | 'cr_'): { ids: str
   return { ids, invalid }
 }
 
+export type InheritedSpecErrorCode = 'empty' | 'invalid_chat' | 'invalid_turn' | 'conflicting_duplicate'
+
+export interface ParsedInheritedSpec {
+  parents: Array<{ chat: string; up_to_turn?: number }>
+  error: InheritedSpecErrorCode | null
+  invalidToken?: string
+}
+
+/** Parse "<chat>" or "<chat>:<turn>" (space/comma separated) for inherited_from input. */
+export function parseInheritedSpec(raw: string): ParsedInheritedSpec {
+  const tokens = raw.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean)
+  if (tokens.length === 0) {
+    return { parents: [], error: 'empty' }
+  }
+  const parents: Array<{ chat: string; up_to_turn?: number }> = []
+  const seenTurn = new Map<string, number | undefined>()
+
+  for (const tok of tokens) {
+    let chat = tok
+    let upToTurn: number | undefined
+    if (tok.includes(':')) {
+      const parts = tok.split(':')
+      if (parts.length !== 2) {
+        return { parents: [], error: 'invalid_turn', invalidToken: tok }
+      }
+      chat = parts[0]!.trim()
+      const turnPart = parts[1]!.trim()
+      if (!chat || !AGENT_ID_RE.test(chat) || chat.includes('..')) {
+        return { parents: [], error: 'invalid_chat', invalidToken: tok }
+      }
+      if (!/^\d+$/.test(turnPart)) {
+        return { parents: [], error: 'invalid_turn', invalidToken: tok }
+      }
+      const parsedTurn = Number(turnPart)
+      if (!Number.isSafeInteger(parsedTurn) || parsedTurn < 1) {
+        return { parents: [], error: 'invalid_turn', invalidToken: tok }
+      }
+      upToTurn = parsedTurn
+    } else if (!AGENT_ID_RE.test(chat) || chat.includes('..')) {
+      return { parents: [], error: 'invalid_chat', invalidToken: tok }
+    }
+
+    if (seenTurn.has(chat)) {
+      if (seenTurn.get(chat) !== upToTurn) {
+        return { parents: [], error: 'conflicting_duplicate', invalidToken: chat }
+      }
+      continue
+    }
+    seenTurn.set(chat, upToTurn)
+    parents.push(upToTurn === undefined ? { chat } : { chat, up_to_turn: upToTurn })
+  }
+
+  return { parents, error: null }
+}
+
+/** Resolve active displayed weight for a fragment (manual override wins over computed weight). */
+export function effectiveFragmentWeight(fragment: Pick<ChatFragmentView, 'weight_override' | 'memory_weight' | 'importance_effective' | 'importance'>): {
+  weight: number
+  overridden: boolean
+} {
+  if (typeof fragment.weight_override === 'number') {
+    return { weight: fragment.weight_override, overridden: true }
+  }
+  return {
+    weight: fragment.memory_weight ?? fragment.importance_effective ?? fragment.importance,
+    overridden: false,
+  }
+}
+
 export function buildChatMemoryUrl(
   agentId: string,
   project: string,
@@ -401,15 +509,43 @@ export async function fetchChatMemory(
   return normalizeChatMemory(raw, agentId, project)
 }
 
-export async function patchChatFragment(
-  agentId: string,
-  fragmentId: string,
-  project: string,
-  body: FragmentPatchBody,
-  signal?: AbortSignal,
-): Promise<ChatFragmentView> {
+export function buildChatLineageUrl(agentId: string, project: string): string {
   const qs = project ? `?project=${encodeURIComponent(project)}` : ''
-  const path = `/api/chats/${encodeURIComponent(agentId)}/memory/fragments/${encodeURIComponent(fragmentId)}${qs}`
+  return `/api/chats/${encodeURIComponent(agentId)}/memory/lineage${qs}`
+}
+
+export function normalizeChatLineage(
+  raw: Partial<ChatLineageResponse> | null | undefined,
+  agentId: string,
+  project: string,
+): ChatLineageResponse {
+  const doc = raw?.lineage
+  const inheritedFrom = Array.isArray(doc?.inherited_from)
+    ? doc.inherited_from.filter((item): item is ChatLineageParent => Boolean(item && typeof item.chat === 'string'))
+    : []
+  const cutoffsRaw = raw?.effective_cutoffs
+  const effectiveCutoffs: Record<string, number> = {}
+  if (cutoffsRaw && typeof cutoffsRaw === 'object') {
+    for (const [k, v] of Object.entries(cutoffsRaw)) {
+      if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0) {
+        effectiveCutoffs[k] = v
+      }
+    }
+  }
+  return {
+    project: raw?.project ?? project,
+    agent_id: raw?.agent_id ?? agentId,
+    lineage: {
+      snapshot_id: typeof doc?.snapshot_id === 'number' ? doc.snapshot_id : 0,
+      inherited_from: inheritedFrom,
+      suppressed_auto_forks: Array.isArray(doc?.suppressed_auto_forks) ? doc.suppressed_auto_forks : [],
+    },
+    effective_cutoffs: effectiveCutoffs,
+    ancestor_order: Array.isArray(raw?.ancestor_order) ? raw.ancestor_order.filter((x): x is string => typeof x === 'string') : [],
+  }
+}
+
+async function patchJson<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(path, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
@@ -425,5 +561,43 @@ export async function patchChatFragment(
       : `${path} answered ${res.status}`
     throw new ApiError(detail, res.status, data)
   }
-  return data as ChatFragmentView
+  return data as T
+}
+
+export async function fetchChatLineage(
+  agentId: string,
+  project: string,
+  signal?: AbortSignal,
+): Promise<ChatLineageResponse> {
+  const raw = await getJson<Partial<ChatLineageResponse>>(buildChatLineageUrl(agentId, project), signal)
+  return normalizeChatLineage(raw, agentId, project)
+}
+
+export async function patchChatLineage(
+  agentId: string,
+  project: string,
+  inheritedFrom: ChatLineageParent[],
+  signal?: AbortSignal,
+): Promise<ChatLineageResponse> {
+  const sanitized = inheritedFrom.map(({ chat, up_to_turn }) =>
+    typeof up_to_turn === 'number' ? { chat, up_to_turn } : { chat },
+  )
+  const raw = await patchJson<Partial<ChatLineageResponse>>(
+    buildChatLineageUrl(agentId, project),
+    { inherited_from: sanitized },
+    signal,
+  )
+  return normalizeChatLineage(raw, agentId, project)
+}
+
+export async function patchChatFragment(
+  agentId: string,
+  fragmentId: string,
+  project: string,
+  body: FragmentPatchBody,
+  signal?: AbortSignal,
+): Promise<ChatFragmentView> {
+  const qs = project ? `?project=${encodeURIComponent(project)}` : ''
+  const path = `/api/chats/${encodeURIComponent(agentId)}/memory/fragments/${encodeURIComponent(fragmentId)}${qs}`
+  return patchJson<ChatFragmentView>(path, body, signal)
 }

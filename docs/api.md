@@ -265,13 +265,24 @@ together, every refusal in one answer.
   history in the browser. This read writes nothing to disk.
 - `POST /api/chats/{agent_id}/memory/context` — assemble a budget-bounded memory
   context packet (`>= 1500` tokens; MCP `memory_context {target, budget?, focus?, explore?, entry_mode?, project?}`
-  and trusted local compaction/handover hooks) for a chat (with inherited
+  and `X-SP-Stop-Proof`-authenticated compaction/handover hooks) for a chat (with inherited
   lineage), a task (`tk_…`), or a core (`cr_…`). Answers `{read_id, packet, meta}`,
   keeping the dynamic `read_id` outside the start of `packet` for KV-cache
   stability. Disabled chats and inheritance paths through them are excluded.
   A disabled caller or an explicitly requested disabled chat returns `409`.
   `meta.transfer.transferred` lists sources and counts. `meta.transfer.not_transferred`
-  lists skipped chats and reasons. This read writes nothing to disk.
+  lists skipped chats and reasons. The server records operational zero-text telemetry
+  plus an optional textless `.json.gz` Offline Replay snapshot under
+  `projects/<project>/memory/` when chat memory and telemetry are enabled.
+- `POST /api/chats/{agent_id}/memory/ack` — capture-hook telemetry endpoint
+  authenticated exclusively with the chat's `X-SP-Stop-Proof` header (`403`
+  otherwise). Confirms compaction/handover packet delivery (`delivery_ack`) and
+  records `Stop` raw `chat.md` bypass or operator `#problem` observations.
+- `POST /api/chats/{agent_id}/memory/observe` — MCP translator telemetry sidecar
+  recording `chat_memory(expand=…)` expansions and MCP read-tool bypasses
+  (`raw_chat_memory`, `task_thread_detail`, `mcp_search`) while keeping all HTTP
+  `GET` routes strictly zero-write.
+
 - `POST /api/chats/{agent_id}/memory/mark` — agent batch session write (MCP
   `chat_mark {mark?, skipped_turns?, link_fragments?, project?, request_id?}`):
   groups turns into topics (`tp_…`) and fragments (`fr_…`) with factual `log`,

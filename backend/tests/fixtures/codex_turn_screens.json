@@ -32,6 +32,18 @@
     "bg_composer": {
       "prompt": "alpha single line turn probe",
       "screen": "\u001b[1m\u001b[38;5;255m\u001b[48;5;238m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238malpha single line turn probe\n\n\n\u001b[2m\u001b[39m\u001b[49m• \u001b[0mStub reply.\n\n\u001b[1m\u001b[48;5;237m›\u001b[0m\u001b[48;5;237m \u001b[2mAsk Codex to do anything\n\u001b[0m\u001b[48;5;237m \n\u001b[49m  \u001b[38;5;223mGPT-6.2-Sol medium\u001b[38;5;245m · \u001b[38;5;151m~/work/demo-alpha\n\u001b[39m  \u001b[1m\u001b[38;5;188m←\u001b[0m\u001b[38;5;245m for agents · \u001b[1m\u001b[38;5;188m?\u001b[0m\u001b[38;5;245m for shortcuts\u001b[39m      \u001b[38;5;245m⚠ \u001b[38;5;179m1 warning\u001b[38;5;245m · \u001b[1m\u001b[38;5;188mf2\u001b[0m\u001b[38;5;245m to view\n"
+    },
+    "bg_composer_top_padding": {
+      "prompt": "alpha single line turn probe",
+      "screen": "\u001b[1m\u001b[38;5;255m\u001b[48;5;238m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238malpha single line turn probe\n\n\n\u001b[2m\u001b[39m\u001b[49m• \u001b[0mStub reply.\n\n\u001b[48;5;237m \n\u001b[1m\u001b[48;5;237m›\u001b[0m\u001b[48;5;237m \u001b[2mAsk Codex to do anything\n\u001b[0m\u001b[48;5;237m \n\u001b[49m  \u001b[38;5;223mGPT-6.2-Sol medium\u001b[38;5;245m · \u001b[38;5;151m~/work/demo-alpha\n\u001b[39m  \u001b[1m\u001b[38;5;188m←\u001b[0m\u001b[38;5;245m for agents · \u001b[1m\u001b[38;5;188m?\u001b[0m\u001b[38;5;245m for shortcuts\u001b[39m      \u001b[38;5;245m⚠ \u001b[38;5;179m1 warning\u001b[38;5;245m · \u001b[1m\u001b[38;5;188mf2\u001b[0m\u001b[38;5;245m to view\n"
+    },
+    "unshaded_0170_idle": {
+      "prompt": "fourth operator turn without hook mark",
+      "screen": "  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.170.0)\n\u001b[0m     \u001b[2m~/work/demo-alpha\n\n\u001b[0m  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra\n  performance at a lower cost.\n\n\n\u001b[1;2m\u001b[38;5;255m\u001b[48;5;238m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238minitial warmup prompt\n\n\n\u001b[2m\u001b[39m\u001b[49m• \u001b[0mStub reply.\n\n\u001b[2m  Worked for 2s • 2:57 AM\n\n\n\u001b[1m\u001b[38;5;255m\u001b[48;5;238m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238mfourth operator turn without hook mark\n\n\n\u001b[2m\u001b[39m\u001b[49m• \u001b[0mStub reply.\n\n\u001b[2m  Worked for <1s • 2:57 AM\n\u001b[0m \n\n\u001b[1m›\u001b[0m \u001b[2mAsk Codex to do anything\n\u001b[0m \n  \u001b[38;5;223mfixture default\u001b[39m · \u001b[38;5;151m~/work/demo-alpha\u001b[39m · \u001b[38;5;224minitial warmup prompt\n\u001b[39m  \u001b[1m←\u001b[0m for agents · \u001b[1m?\u001b[0m for shortcuts                      ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view\n"
+    },
+    "unshaded_0170_multiline_draft": {
+      "prompt": "submitted turn",
+      "screen": "  \u001b[38;5;75m>_ \u001b[1m\u001b[39mOpenAI Codex\u001b[0;2m (v0.170.0)\n\u001b[0m     \u001b[2m~/work/demo-alpha\n\n\u001b[0m  \u001b[1m\u001b[38;5;211mTip:\u001b[0m Maximize usage with GPT-6.1 Sol. Try it on complex work for near-Astra\n  performance at a lower cost.\n\n\n\u001b[1;2m\u001b[38;5;255m\u001b[48;5;238m› \u001b[0m\u001b[38;5;255m\u001b[48;5;238msubmitted turn\n\n\n\u001b[2m\u001b[39m\u001b[49m• \u001b[0mStub reply.\n\n\u001b[2m  Worked for <1s • 2:58 AM\n\u001b[0m \n \n\u001b[1m›\u001b[0m draft line one\n  draft line two\n \n  \u001b[38;5;223mfixture default\u001b[39m · \u001b[38;5;151m~/work/demo-alpha\u001b[39m · \u001b[38;5;111msubmitted turn\n\u001b[39m                                                      ⚠ \u001b[38;5;179m2 warnings\u001b[39m · \u001b[1mf2\u001b[0m to view\n"
     }
   }
 }

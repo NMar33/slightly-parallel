@@ -14,7 +14,7 @@ files, or lockfiles created.
 from __future__ import annotations
 
 from collections import deque
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import datetime
 import importlib.util
 import json
@@ -551,6 +551,8 @@ def apply_inherit(
     source: str,
     command_key: str | None = None,
     added_at: str | None = None,
+    validate_only: bool = False,
+    staged: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Atomically validate and record ``#inherit``, ``auto_fork``, or ``ui`` parent links in ``self/memory/lineage.json``."""
     root = Path(data_root)
@@ -590,7 +592,7 @@ def apply_inherit(
 
     def _validate_inherit_state() -> tuple[dict[str, Any], list[tuple[str, int | None]], dict[str, tuple[int, dict[str, Any]]] | None, dict[str, Any] | None]:
         try:
-            cur = read_lineage_strict(self_folder)
+            cur = staged if validate_only and staged is not None else read_lineage_strict(self_folder)
         except chatmarkup_core.MemoryStorageError as exc:
             raise LineageRefused(str(exc), status_code=409) from exc
 
@@ -662,9 +664,10 @@ def apply_inherit(
         return cur, act_specs, res_parents, None
 
     # Optimistic pre-check BEFORE creating/acquiring .lineage.lock so 4xx refusals write 0 bytes to disk.
-    _validate_inherit_state()
+    if not validate_only:
+        _validate_inherit_state()
 
-    with lineage_lock(root):
+    with nullcontext() if validate_only else lineage_lock(root):
         current, active_specs, resolved_parents_opt, early_reply = _validate_inherit_state()
         if early_reply is not None:
             return early_reply
@@ -739,7 +742,8 @@ def apply_inherit(
             "inherited_from": new_items,
             "suppressed_auto_forks": suppressed,
         }
-        _write_self_lineage(root, self_folder, self_id, new_doc)
+        if not validate_only:
+            _write_self_lineage(root, self_folder, self_id, new_doc)
         return {"applied": True, "existing": False, "lineage": new_doc}
 
 
@@ -749,29 +753,38 @@ def apply_inherit_off(
     self_agent_id: str,
     self_project: str,
     target_parent: str | None = None,
+    validate_only: bool = False,
+    staged: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Remove one parent (or clear all when ``target_parent`` is None/empty), record suppression, and bump ``snapshot_id``."""
     root = Path(data_root)
     _eff_project, self_folder = _resolve_self_folder(root, self_agent_id, self_project)
     self_id = _validate_agent_id(self_agent_id, label="self_agent_id")
 
-    tp_clean = (target_parent or "").strip() if target_parent is not None else ""
-    if target_parent is not None and not isinstance(target_parent, str):
-        raise LineageRefused("target_parent must be a string or None")
-    if tp_clean:
-        tp_clean = _validate_agent_id(tp_clean, label="target_parent")
+    if target_parent is not None:
+        if not isinstance(target_parent, str) or not target_parent.strip():
+            raise LineageRefused("target_parent must be a non-empty chat id or None")
+        tp_clean = _validate_agent_id(target_parent, label="target_parent")
+    else:
+        tp_clean = ""
 
-    try:
-        read_lineage_strict(self_folder)
-    except chatmarkup_core.MemoryStorageError as exc:
-        raise LineageRefused(str(exc), status_code=409) from exc
-
-    with lineage_lock(root):
+    def checked_lineage() -> dict[str, Any]:
         try:
-            current = read_lineage_strict(self_folder)
+            cur = staged if validate_only and staged is not None else read_lineage_strict(self_folder)
         except chatmarkup_core.MemoryStorageError as exc:
             raise LineageRefused(str(exc), status_code=409) from exc
+        if tp_clean == self_id:
+            raise LineageRefused("cannot remove self as parent")
+        if tp_clean and not any(e["chat"] == tp_clean for e in cur["inherited_from"]):
+            allowed, fold = _allowed_projects_strict(root, self_id, _eff_project)
+            if _locate_accessible_chat_folder(root, tp_clean, allowed, fold) is None:
+                raise LineageRefused(f"parent chat {tp_clean} does not exist or is outside allowed projects")
+        return cur
 
+    if not validate_only:
+        checked_lineage()
+    with nullcontext() if validate_only else lineage_lock(root):
+        current = checked_lineage()
         old_snap = int(current["snapshot_id"])
         new_snap = old_snap + 1
         existing_items: list[dict[str, Any]] = list(current["inherited_from"])
@@ -804,8 +817,44 @@ def apply_inherit_off(
             "inherited_from": kept,
             "suppressed_auto_forks": suppressed,
         }
-        _write_self_lineage(root, self_folder, self_id, new_doc)
+        if not validate_only:
+            _write_self_lineage(root, self_folder, self_id, new_doc)
         return {"applied": True, "lineage": new_doc}
+
+
+def apply_inherit_turn(
+    root: Path, self_id: str, project: str,
+    commands: list[tuple[str, list[tuple[str, int | None]], str]],
+) -> dict[str, Any]:
+    """Stage the whole turn twice, publishing only the final validated graph under the lock."""
+    _, folder = _resolve_self_folder(root, self_id, project)
+
+    def stage() -> tuple[dict[str, Any], bool]:
+        current = read_lineage_strict(folder)
+        initial = current
+        for kind, specs, key in commands:
+            try:
+                if kind == "inherit-off":
+                    result = apply_inherit_off(
+                        root, self_agent_id=self_id, self_project=project,
+                        target_parent=specs[0][0] if specs else None, validate_only=True, staged=current,
+                    )
+                else:
+                    result = apply_inherit(
+                        root, self_agent_id=self_id, self_project=project, specs=specs,
+                        source="command", command_key=key, validate_only=True, staged=current,
+                    )
+            except LineageRefused as exc:
+                raise LineageRefused(f"#{kind} refused — {exc}", status_code=exc.status_code) from exc
+            current = result["lineage"]
+        return current, current is not initial
+
+    stage()
+    with lineage_lock(root):
+        doc, changed = stage()
+        if changed:
+            _write_self_lineage(root, folder, self_id, doc)
+        return doc
 
 
 def set_lineage_operator(
@@ -932,8 +981,26 @@ def set_lineage_operator(
         return {"applied": True, "lineage": new_doc}
 
 
-def _iso_to_epoch_ns(raw_at: str) -> int:
-    s = (raw_at or "").strip()
+_FRAG_NUM_RE = re.compile(r"^fr_([0-9]+)$")
+
+
+def natural_frag_id_key(frag_id: str) -> tuple[int, int, str]:
+    """Natural sort key for fragment IDs so ``fr_99 < fr_100``."""
+    s = (frag_id or "").strip()
+    m = _FRAG_NUM_RE.fullmatch(s)
+    if m is not None:
+        try:
+            return (0, int(m.group(1)), s)
+        except ValueError:
+            pass
+    return (1, 0, s)
+
+
+def iso_to_epoch_ns(raw_at: Any) -> int:
+    if not isinstance(raw_at, str):
+        s = str(raw_at or "").strip() if raw_at is not None else ""
+    else:
+        s = raw_at.strip()
     if not s:
         return 0
     try:
@@ -941,6 +1008,9 @@ def _iso_to_epoch_ns(raw_at: str) -> int:
     except ValueError:
         return 0
     return int(dt.timestamp() * 1_000_000_000)
+
+
+_iso_to_epoch_ns = iso_to_epoch_ns
 
 
 def _last_turn_ns_in_slice(chat_folder: Path, cutoff_turn: int) -> int:

@@ -90,6 +90,7 @@ from .termlib import (
     _cells as _cells,
     _claude_draft_frame as _claude_draft_frame,
     _codex_between_rules as _codex_between_rules,
+    _codex_composer_end as _codex_composer_end,
     _codex_rule as _codex_rule,
     _codex_rule_like as _codex_rule_like,
     _framed_draft_frame as _framed_draft_frame,
@@ -130,32 +131,6 @@ def _has_unsafe_draft_chars(text: str) -> bool:
 def _strip_continuation_indent(line: str) -> str:
     prefix = " " * _CONTINUATION_INDENT
     return line[len(prefix):] if line.startswith(prefix) else line
-
-
-def _codex_composer_end(rows: list[list[tuple[str, bool]]], raw_rows: list[str], top: int) -> int:
-    if _codex_rule_like(rows, top - 1):
-        bottom = next((i for i in range(top + 1, len(rows)) if _codex_rule_like(rows, i)), None)
-        if bottom is not None:
-            return bottom
-    end = len(rows)
-    while end > top + 1 and not _text(rows[end - 1]).strip():
-        end -= 1
-    if end > top + 1 and _CODEX_SHORTCUTS.fullmatch(_CODEX_COLOR.sub("", raw_rows[end - 1])):
-        end -= 1
-        while end > top + 1:
-            row = rows[end - 1]
-            txt = _text(row)
-            if not txt.strip():
-                end -= 1
-                break
-            non_blank = [(ch, dim) for ch, dim in row if not _blank(ch)]
-            if non_blank and (all(dim for _, dim in non_blank) or _CODEX_STATUS_ROW.fullmatch(txt)):
-                end -= 1
-                continue
-            break
-    while end > top + 1 and not _text(rows[end - 1]).strip():
-        end -= 1
-    return end
 
 
 def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> tuple[str, bool] | None:
@@ -216,17 +191,17 @@ def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> 
         bounds = _opencode_composer_bounds(styled_rows)
         if bounds is None:
             return None
-        top, bottom, bar_col = bounds
+        top, bottom, bar_col, box_end = bounds
         input_end = bottom - 1
         if not (top <= row < input_end):
             return None
         if _opencode_input_state(styled_rows, cursor_row=row, cursor_column=column) is not False:
             return None
         start_col = bar_col + _OPENCODE_INPUT_OFFSET
-        right_edge = min(width, len(_styled_text(styled_rows[bottom]).rstrip(" ")))
+        right_edge = min(width, box_end)
         non_empty: list[tuple[int, list[tuple[str, bool, str]], str]] = []
         for idx in range(top, input_end):
-            cells = styled_rows[idx][start_col:]
+            cells = styled_rows[idx][start_col:box_end]
             txt = _styled_text(cells).rstrip(" ")
             if txt:
                 non_empty.append((idx, cells, txt))
@@ -249,7 +224,7 @@ def _screen_draft(screen: str, tool: str, row: int, column: int, width: int) -> 
             return None
         if _input_state(screen, "codex", cursor_column=column) is not False:
             return None
-        comp_end = _codex_composer_end(rows, raw_lines, top)
+        comp_end = _codex_composer_end(rows, raw_lines, top, cursor_row=row)
         if row >= comp_end:
             return None
         body0 = _after_prompt(rows[top], _CODEX_PROMPT)
@@ -770,7 +745,10 @@ def _screen_draft_start_col(pane: dict[str, str], tool: str) -> int | None:
         if not isinstance(phys, str) or not phys:
             return None
         bounds = _opencode_composer_bounds([_styled_cells(line) for line in phys.splitlines()])
-        return None if bounds is None else bounds[2] + _OPENCODE_INPUT_OFFSET
+        if bounds is None:
+            return None
+        _, _, bar_col, _ = bounds
+        return bar_col + _OPENCODE_INPUT_OFFSET
     return None
 
 

@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -11,10 +11,12 @@ import {
   AGENT_INTERPRETATION_DISCLAIMER,
   formatTurnsRange,
   isMarkupLine,
+  parseInheritedSpec,
   parsePrefixedIds,
   parseTurnsInput,
   stripChatMarkup,
   type ChatFragmentView,
+  type ChatLineageResponse,
   type ChatMemoryResponse,
   type ChatMemoryStateView,
 } from './chatMarkup'
@@ -86,6 +88,30 @@ describe('chatMarkup helpers', () => {
       ids: ['cr_alpha1', 'cr_beta2'],
       invalid: ['bad_domain'],
     })
+  })
+
+  it('parses inherited_from specs (<chat> and <chat>:<turn>) and rejects invalid or conflicting tokens', () => {
+    expect(parseInheritedSpec('synth-parent-01')).toEqual({
+      parents: [{ chat: 'synth-parent-01' }],
+      error: null,
+    })
+    expect(parseInheritedSpec('synth-parent-01:12 synth-parent-02')).toEqual({
+      parents: [
+        { chat: 'synth-parent-01', up_to_turn: 12 },
+        { chat: 'synth-parent-02' },
+      ],
+      error: null,
+    })
+    expect(parseInheritedSpec('synth-parent-01:5, synth-parent-01:5')).toEqual({
+      parents: [{ chat: 'synth-parent-01', up_to_turn: 5 }],
+      error: null,
+    })
+    expect(parseInheritedSpec('   ').error).toBe('empty')
+    expect(parseInheritedSpec('synth-parent-01:0').error).toBe('invalid_turn')
+    expect(parseInheritedSpec('synth-parent-01:-3').error).toBe('invalid_turn')
+    expect(parseInheritedSpec('synth-parent-01:abc').error).toBe('invalid_turn')
+    expect(parseInheritedSpec('../escape').error).toBe('invalid_chat')
+    expect(parseInheritedSpec('synth-parent-01:5 synth-parent-01:12').error).toBe('conflicting_duplicate')
   })
 })
 
@@ -217,8 +243,13 @@ describe('ChatMemoryPanel', () => {
 
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       if (init?.method === 'PATCH') {
-        patchedBodies.push(JSON.parse(String(init.body)))
-        return Response.json({ ...baseMemory.fragments[0], importance: 4, cores: ['cr_demo0001', 'cr_demo0002'] })
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        patchedBodies.push(body)
+        return Response.json({
+          ...baseMemory.fragments[0],
+          weight_override: body.weight_override,
+          cores: ['cr_demo0001', 'cr_demo0002'],
+        })
       }
       if (url.includes('expand=fr_01%2Fwork')) {
         return Response.json({
@@ -375,7 +406,7 @@ describe('ChatMemoryPanel', () => {
         expect(patchedBodies).toHaveLength(1)
       })
       expect(patchedBodies[0]).toEqual({
-        importance: 4,
+        weight_override: 4,
         turns: [1, 2],
         tasks: ['tk_demo0001'],
         cores: ['cr_demo0001', 'cr_demo0002'],
@@ -518,7 +549,7 @@ describe('ChatMemoryPanel', () => {
       })
       expect(patches[0]!.url).toContain('/api/chats/ag-beta/memory/fragments/fr_01')
       expect(patches[0]!.body).toEqual({
-        importance: 2,
+        weight_override: null,
         turns: [7, 8],
         tasks: ['tk_beta01'],
         cores: ['cr_beta01'],
@@ -1585,6 +1616,570 @@ describe('ChatFragmentEntry inside Task Thread', () => {
         expect(pill.textContent).toContain('Memory: off')
         expect(dialogOff.getAttribute('aria-checked')).toBe('true')
       })
+    } finally {
+      view.unmount()
+      client.clear()
+    }
+  })
+
+  it('displays and edits fragment weight_override (0..6 and Auto/null reset) without mutating raw importance', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    let currentWeightOverride: number | null = null
+    const patchBodies: Array<Record<string, unknown>> = []
+
+    const makeResponse = (): ChatMemoryResponse => ({
+      project: 'DEMO',
+      agent_id: 'synth-weight-chat',
+      coverage: { total_turns: 4, unmarked_turns: [], unfragmented_turns: [], skipped_turns: [] },
+      topics: [{ id: 'tp_01', created_at: '2026-12-19T10:00:00', tasks: ['tk_demo0001'], cores: [] }],
+      fragments: [{
+        id: 'fr_01',
+        topic: 'tp_01',
+        turns: [1, 2],
+        importance: 2,
+        importance_effective: 2,
+        memory_weight: 2,
+        weight_override: currentWeightOverride,
+        operator_tags: [],
+        tasks: ['tk_demo0001'],
+        cores: [],
+        created_at: '2026-12-19T10:05:00',
+        tokens_est: 180,
+        log: 'Synthetic fragment for weight_override UI test.',
+      }],
+    })
+
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body)) as Record<string, unknown>
+        patchBodies.push(body)
+        currentWeightOverride = (body.weight_override as number | null) ?? null
+        return Response.json({
+          project: 'DEMO',
+          agent_id: 'synth-weight-chat',
+          fragment: makeResponse().fragments[0],
+        })
+      }
+      return Response.json(makeResponse())
+    }))
+
+    const { container, unmount } = render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <ChatMemoryPanel agentId="synth-weight-chat" project="DEMO" onJumpToTurn={() => {}} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    )
+
+    try {
+      await waitFor(() => {
+        const badge = container.querySelector('[data-fragment-weight="fr_01"]')
+        expect(badge?.textContent).toBe('★2')
+        expect(badge?.getAttribute('data-weight-override')).toBe('auto')
+      })
+
+      // Set manual weight_override = 6.
+      fireEvent.click(container.querySelector('[data-edit-btn="fr_01"]') as HTMLButtonElement)
+      fireEvent.click(screen.getByRole('radio', { name: '6' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+      await waitFor(() => {
+        expect(patchBodies).toHaveLength(1)
+        const badge = container.querySelector('[data-fragment-weight="fr_01"]')
+        expect(badge?.textContent).toContain('★6')
+        expect(badge?.textContent).toContain('manual')
+        expect(badge?.getAttribute('data-weight-override')).toBe('6')
+      })
+      expect(patchBodies[0]).toEqual({
+        weight_override: 6,
+        turns: [1, 2],
+        tasks: ['tk_demo0001'],
+        cores: [],
+      })
+
+      // Reset weight_override back to Auto (null).
+      fireEvent.click(container.querySelector('[data-edit-btn="fr_01"]') as HTMLButtonElement)
+      fireEvent.click(screen.getByRole('radio', { name: 'Auto' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+
+      await waitFor(() => {
+        expect(patchBodies).toHaveLength(2)
+        const badge = container.querySelector('[data-fragment-weight="fr_01"]')
+        expect(badge?.textContent).toBe('★2')
+        expect(badge?.getAttribute('data-weight-override')).toBe('auto')
+      })
+      expect(patchBodies[1]).toEqual({
+        weight_override: null,
+        turns: [1, 2],
+        tasks: ['tk_demo0001'],
+        cores: [],
+      })
+    } finally {
+      unmount()
+      client.clear()
+    }
+  })
+
+  it('views, adds, removes, clears inherited_from parents in ChatMemoryPill and displays server 422 errors', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    let parents: Array<{ chat: string; up_to_turn: number; added_at: string; source: string }> = [
+      { chat: 'synth-parent-01', up_to_turn: 8, added_at: '2026-12-19T09:00:00', source: 'ui' },
+    ]
+    const patchPayloads: unknown[] = []
+
+    const makeLineage = (): ChatLineageResponse => ({
+      project: 'DEMO',
+      agent_id: 'synth-lineage-chat',
+      lineage: {
+        snapshot_id: 2,
+        inherited_from: parents,
+        suppressed_auto_forks: [],
+      },
+      effective_cutoffs: Object.fromEntries(parents.map((p) => [p.chat, p.up_to_turn])),
+      ancestor_order: parents.map((p) => p.chat),
+    })
+
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      if (url.includes('/memory/lineage')) {
+        if (init?.method === 'PATCH') {
+          const body = JSON.parse(String(init.body)) as { inherited_from: Array<{ chat: string; up_to_turn?: number }> }
+          patchPayloads.push(body)
+          if (body.inherited_from.some((p) => p.chat === 'synth-cycle-chat')) {
+            return new Response(
+              JSON.stringify({ detail: 'inheritance cycle detected: synth-cycle-chat -> synth-lineage-chat' }),
+              { status: 422, headers: { 'Content-Type': 'application/json' } },
+            )
+          }
+          parents = body.inherited_from.map((p) => ({
+            chat: p.chat,
+            up_to_turn: p.up_to_turn ?? 15,
+            added_at: '2026-12-19T09:10:00',
+            source: 'ui',
+          }))
+          return Response.json(makeLineage())
+        }
+        return Response.json(makeLineage())
+      }
+      return Response.json({
+        project: 'DEMO',
+        agent_id: 'synth-lineage-chat',
+        state: {
+          enabled: true,
+          source: 'chat',
+          chat_mode: 'on',
+          project_mode: 'inherit',
+          global_enabled: false,
+          project: 'DEMO',
+        },
+        coverage: { total_turns: 4, unmarked_turns: [], unfragmented_turns: [], skipped_turns: [] },
+        topics: [],
+        fragments: [],
+      })
+    }))
+
+    const { container, unmount } = render(
+      <QueryClientProvider client={client}>
+        <ChatMemoryPill agentId="synth-lineage-chat" project="DEMO" />
+      </QueryClientProvider>,
+    )
+
+    try {
+      const pill = await waitFor(() => {
+        const el = container.querySelector('[data-chat-memory-pill="synth-lineage-chat"]') as HTMLButtonElement | null
+        expect(el?.textContent).toContain('Memory: on')
+        return el!
+      })
+      fireEvent.click(pill)
+
+      await waitFor(() => {
+        expect(container.querySelector('[data-lineage-parent="synth-parent-01"]')?.textContent).toContain('synth-parent-01:8')
+      })
+
+      // Add a parent with explicit :turn; existing parent extra fields (added_at/source) must be stripped.
+      const input = container.querySelector('[data-lineage-input]') as HTMLInputElement
+      fireEvent.change(input, { target: { value: 'synth-parent-02:12' } })
+      fireEvent.click(container.querySelector('[data-lineage-add]') as HTMLButtonElement)
+
+      await waitFor(() => {
+        expect(container.querySelector('[data-lineage-parent="synth-parent-02"]')?.textContent).toContain('synth-parent-02:12')
+      })
+      expect(patchPayloads[0]).toEqual({
+        inherited_from: [
+          { chat: 'synth-parent-01', up_to_turn: 8 },
+          { chat: 'synth-parent-02', up_to_turn: 12 },
+        ],
+      })
+      expect(input.value).toBe('')
+
+      // Server 422 (DAG cycle) shows detail inline without corrupting current parent list.
+      fireEvent.change(input, { target: { value: 'synth-cycle-chat' } })
+      fireEvent.click(container.querySelector('[data-lineage-add]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(container.querySelector('[data-lineage-error]')?.textContent).toContain('inheritance cycle detected')
+      })
+      expect(container.querySelector('[data-lineage-parent="synth-parent-01"]')).not.toBeNull()
+      expect(container.querySelector('[data-lineage-parent="synth-parent-02"]')).not.toBeNull()
+
+      // Remove one parent via x button.
+      fireEvent.click(container.querySelector('[data-lineage-remove="synth-parent-01"]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(container.querySelector('[data-lineage-parent="synth-parent-01"]')).toBeNull()
+        expect(container.querySelector('[data-lineage-parent="synth-parent-02"]')).not.toBeNull()
+      })
+
+      // Clear remaining parents.
+      fireEvent.click(container.querySelector('[data-lineage-clear]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(container.querySelector('[data-lineage-empty]')).not.toBeNull()
+      })
+      expect(patchPayloads[patchPayloads.length - 1]).toEqual({ inherited_from: [] })
+    } finally {
+      unmount()
+      client.clear()
+    }
+  })
+
+  it('prevents stale PATCH /memory/lineage responses from corrupting chats across A -> B -> A switches', async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const serverParents: Record<string, Array<{ chat: string; up_to_turn: number }>> = {
+      'synth-chat-a': [{ chat: 'synth-root-a', up_to_turn: 5 }],
+      'synth-chat-b': [{ chat: 'synth-root-b', up_to_turn: 3 }],
+    }
+    const pendingPatches: Record<string, Array<() => void>> = {
+      'synth-chat-a': [],
+      'synth-chat-b': [],
+    }
+    let failNextAPatch = false
+
+    const makeLineage = (agent: string): ChatLineageResponse => ({
+      project: 'DEMO',
+      agent_id: agent,
+      lineage: {
+        snapshot_id: 1,
+        inherited_from: serverParents[agent] ?? [],
+        suppressed_auto_forks: [],
+      },
+      effective_cutoffs: Object.fromEntries((serverParents[agent] ?? []).map((p) => [p.chat, p.up_to_turn])),
+      ancestor_order: (serverParents[agent] ?? []).map((p) => p.chat),
+    })
+
+    vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = init?.method ?? 'GET'
+      const match = url.match(/\/api\/chats\/([^/]+)\/memory/)
+      const agent = match ? decodeURIComponent(match[1]) : 'synth-chat-a'
+
+      if (url.includes('/memory/lineage')) {
+        if (method === 'PATCH') {
+          const body = JSON.parse(String(init?.body ?? '{}')) as {
+            inherited_from: Array<{ chat: string; up_to_turn?: number }>
+          }
+          const shouldFail = agent === 'synth-chat-a' && failNextAPatch
+          return new Promise<Response>((resolve) => {
+            pendingPatches[agent] = pendingPatches[agent] ?? []
+            pendingPatches[agent].push(() => {
+              if (shouldFail) {
+                resolve(new Response(
+                  JSON.stringify({ detail: 'parent chat synth-foreign is outside allowed projects' }),
+                  { status: 422, headers: { 'Content-Type': 'application/json' } },
+                ))
+                return
+              }
+              serverParents[agent] = body.inherited_from.map((p) => ({
+                chat: p.chat,
+                up_to_turn: p.up_to_turn ?? 10,
+              }))
+              resolve(Response.json(makeLineage(agent)))
+            })
+          })
+        }
+        return Promise.resolve(Response.json(makeLineage(agent)))
+      }
+
+      return Promise.resolve(Response.json({
+        project: 'DEMO',
+        agent_id: agent,
+        state: {
+          enabled: true,
+          source: 'chat',
+          chat_mode: 'on',
+          project_mode: 'inherit',
+          global_enabled: false,
+          project: 'DEMO',
+        },
+        coverage: { total_turns: 4, unmarked_turns: [], unfragmented_turns: [], skipped_turns: [] },
+        topics: [],
+        fragments: [],
+      }))
+    }))
+
+    const view = render(
+      <QueryClientProvider client={client}>
+        <ChatMemoryPill agentId="synth-chat-a" project="DEMO" />
+      </QueryClientProvider>,
+    )
+
+    try {
+      // 1) Open Chat A, start a slow PATCH adding synth-added-a:9.
+      const pillA = await waitFor(() => {
+        const el = view.container.querySelector('[data-chat-memory-pill="synth-chat-a"]') as HTMLButtonElement | null
+        expect(el?.textContent).toContain('Memory: on')
+        return el!
+      })
+      fireEvent.click(pillA)
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-lineage-parent="synth-root-a"]')).not.toBeNull()
+      })
+
+      fireEvent.change(view.container.querySelector('[data-lineage-input]') as HTMLInputElement, {
+        target: { value: 'synth-added-a:9' },
+      })
+      fireEvent.click(view.container.querySelector('[data-lineage-add]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(pendingPatches['synth-chat-a']).toHaveLength(1)
+        expect((view.container.querySelector('[data-lineage-add]') as HTMLButtonElement).disabled).toBe(true)
+      })
+
+      // 2) Switch A -> B while A's PATCH is in flight.
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ChatMemoryPill agentId="synth-chat-b" project="DEMO" />
+        </QueryClientProvider>,
+      )
+      const pillB = await waitFor(() => {
+        const el = view.container.querySelector('[data-chat-memory-pill="synth-chat-b"]') as HTMLButtonElement | null
+        expect(el?.textContent).toContain('Memory: on')
+        return el!
+      })
+      fireEvent.click(pillB)
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-lineage-parent="synth-root-b"]')).not.toBeNull()
+      })
+      expect((view.container.querySelector('[data-lineage-input]') as HTMLInputElement).value).toBe('')
+      expect((view.container.querySelector('[data-lineage-add]') as HTMLButtonElement).disabled).toBe(false)
+
+      // Start a PATCH on Chat B as well.
+      fireEvent.change(view.container.querySelector('[data-lineage-input]') as HTMLInputElement, {
+        target: { value: 'synth-added-b:6' },
+      })
+      fireEvent.click(view.container.querySelector('[data-lineage-add]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(pendingPatches['synth-chat-b']).toHaveLength(1)
+        expect((view.container.querySelector('[data-lineage-add]') as HTMLButtonElement).disabled).toBe(true)
+      })
+
+      // 3) Switch B -> A before either PATCH finishes: A MUST still be locked!
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ChatMemoryPill agentId="synth-chat-a" project="DEMO" />
+        </QueryClientProvider>,
+      )
+      fireEvent.click(view.container.querySelector('[data-chat-memory-pill="synth-chat-a"]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-lineage-parent="synth-root-a"]')).not.toBeNull()
+      })
+      expect((view.container.querySelector('[data-lineage-add]') as HTMLButtonElement).disabled).toBe(true)
+
+      // Finishing B's PATCH while viewing A must NOT corrupt A or unlock A.
+      pendingPatches['synth-chat-b'].shift()!()
+      await waitFor(() => {
+        const bCache = client.getQueryData<ChatLineageResponse>(['chat-memory-lineage', 'DEMO', 'synth-chat-b'])
+        expect(bCache?.lineage.inherited_from.map((p) => p.chat)).toEqual(['synth-root-b', 'synth-added-b'])
+      })
+      expect(view.container.querySelector('[data-lineage-parent="synth-added-b"]')).toBeNull()
+      expect((view.container.querySelector('[data-lineage-add]') as HTMLButtonElement).disabled).toBe(true)
+
+      // Finishing A's PATCH unlocks A and shows synth-added-a:9.
+      pendingPatches['synth-chat-a'].shift()!()
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-lineage-parent="synth-added-a"]')?.textContent).toContain('synth-added-a:9')
+        expect((view.container.querySelector('[data-lineage-add]') as HTMLButtonElement).disabled).toBe(false)
+      })
+
+      // 4) Start a failing 422 PATCH on A, switch A -> B, resolve A's error while on B:
+      // B must NEVER show A's error; returning B -> A shows A's error cleanly.
+      failNextAPatch = true
+      fireEvent.change(view.container.querySelector('[data-lineage-input]') as HTMLInputElement, {
+        target: { value: 'synth-foreign' },
+      })
+      fireEvent.click(view.container.querySelector('[data-lineage-add]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(pendingPatches['synth-chat-a']).toHaveLength(1)
+      })
+
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ChatMemoryPill agentId="synth-chat-b" project="DEMO" />
+        </QueryClientProvider>,
+      )
+      fireEvent.click(view.container.querySelector('[data-chat-memory-pill="synth-chat-b"]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-lineage-parent="synth-added-b"]')).not.toBeNull()
+      })
+
+      pendingPatches['synth-chat-a'].shift()!()
+      await new Promise((r) => setTimeout(r, 20))
+      expect(view.container.querySelector('[data-lineage-error]')).toBeNull()
+      expect(view.container.querySelector('[data-lineage-parent="synth-root-b"]')).not.toBeNull()
+      expect(view.container.querySelector('[data-lineage-parent="synth-added-b"]')).not.toBeNull()
+
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ChatMemoryPill agentId="synth-chat-a" project="DEMO" />
+        </QueryClientProvider>,
+      )
+      fireEvent.click(view.container.querySelector('[data-chat-memory-pill="synth-chat-a"]') as HTMLButtonElement)
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-lineage-error]')?.textContent).toContain('outside allowed projects')
+      })
+    } finally {
+      view.unmount()
+      client.clear()
+    }
+  })
+
+  it.each([true, false])('refetches after stale weight_override PATCH across A -> B -> A (newer succeeds: %s)', async (success) => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
+    const makeMemory = (aid: string, wo1: number | null = null): ChatMemoryResponse => ({
+      project: 'DEMO',
+      agent_id: aid,
+      coverage: { total_turns: 4, unmarked_turns: [], unfragmented_turns: [], skipped_turns: [] },
+      topics: [{ id: 'tp_01', created_at: '2026-12-18T10:00:00', tasks: [], cores: [] }],
+      fragments: [
+        {
+          id: 'fr_01',
+          topic: 'tp_01',
+          turns: [1, 2],
+          importance: 3,
+          importance_effective: wo1 ?? 3,
+          weight_override: wo1,
+          memory_weight: wo1 ?? 3,
+          operator_tags: [],
+          log: `First fragment of ${aid}.`,
+          tasks: [],
+          cores: [],
+          tokens_est: 90,
+          created_at: '2026-12-18T10:01:00',
+        },
+        {
+          id: 'fr_02',
+          topic: 'tp_01',
+          turns: [3, 4],
+          importance: 2,
+          importance_effective: 2,
+          weight_override: null,
+          memory_weight: 2,
+          operator_tags: [],
+          log: `Second fragment of ${aid}.`,
+          tasks: [],
+          cores: [],
+          tokens_est: 80,
+          created_at: '2026-12-18T10:02:00',
+        },
+      ],
+    })
+
+    const patchResolvers: Array<(resp: Response) => void> = []
+    let latestWo1: number | null = null
+    vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input.toString()
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'PATCH' && url.includes('/api/chats/synth-frag-a/memory/fragments/fr_01')) {
+        return await new Promise<Response>((resolve) => {
+          patchResolvers.push(resolve)
+        })
+      }
+      if (url.includes('/api/chats/synth-frag-a/memory')) {
+        return Response.json(makeMemory('synth-frag-a', latestWo1))
+      }
+      if (url.includes('/api/chats/synth-frag-b/memory')) {
+        return Response.json(makeMemory('synth-frag-b', null))
+      }
+      return Response.json({})
+    }))
+
+    const view = render(
+      <QueryClientProvider client={client}>
+        <ChatMemoryPanel agentId="synth-frag-a" project="DEMO" onJumpToTurn={() => {}} />
+      </QueryClientProvider>,
+    )
+
+    try {
+      await waitFor(() => {
+        expect(screen.getByText('First fragment of synth-frag-a.')).toBeInTheDocument()
+      })
+
+      // 1) Open fr_01 on A, pick weight_override = 5, submit PATCH #1 (stays in flight).
+      fireEvent.click(view.container.querySelector('[data-edit-btn="fr_01"]') as HTMLButtonElement)
+      fireEvent.click(within(view.container.querySelector('[data-edit-fragment="fr_01"]') as HTMLElement).getByRole('radio', { name: '5' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => {
+        expect(patchResolvers).toHaveLength(1)
+      })
+
+      // 2) Switch A -> B -> A while PATCH #1 is still in flight; editingKey resets cleanly on scope change.
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ChatMemoryPanel agentId="synth-frag-b" project="DEMO" onJumpToTurn={() => {}} />
+        </QueryClientProvider>,
+      )
+      await waitFor(() => {
+        expect(screen.getByText('First fragment of synth-frag-b.')).toBeInTheDocument()
+      })
+      expect(view.container.querySelector('[data-edit-fragment]')).toBeNull()
+
+      view.rerender(
+        <QueryClientProvider client={client}>
+          <ChatMemoryPanel agentId="synth-frag-a" project="DEMO" onJumpToTurn={() => {}} />
+        </QueryClientProvider>,
+      )
+      await waitFor(() => {
+        expect(screen.getByText('First fragment of synth-frag-a.')).toBeInTheDocument()
+      })
+
+      // 3) Submit newer PATCH #2 (weight_override = 1) on fr_01 AND open fr_02 editor; resolve PATCH #2 first!
+      fireEvent.click(view.container.querySelector('[data-edit-btn="fr_01"]') as HTMLButtonElement)
+      fireEvent.click(within(view.container.querySelector('[data-edit-fragment="fr_01"]') as HTMLElement).getByRole('radio', { name: '1' }))
+      fireEvent.click(screen.getByRole('button', { name: 'Save' }))
+      await waitFor(() => {
+        expect(patchResolvers).toHaveLength(2)
+      })
+
+      if (!success) {
+        patchResolvers[1]!(Response.json({ detail: 'invalid weight' }, { status: 422 }))
+        await waitFor(() => expect(screen.getByRole('button', { name: 'Save' })).toBeEnabled())
+        latestWo1 = 5
+        patchResolvers[0]!(Response.json({ fragment: makeMemory('synth-frag-a', 5).fragments[0] }))
+        await waitFor(() => {
+          const memory = client.getQueryData<ChatMemoryResponse>(['chat-memory', 'DEMO', 'synth-frag-a', 'log'])
+          expect(memory?.fragments[0]?.weight_override).toBe(5)
+        })
+        expect(view.container.querySelector('[data-edit-fragment="fr_01"]')).not.toBeNull()
+        return
+      }
+
+      latestWo1 = 1
+      patchResolvers[1]!(Response.json({
+        fragment: { ...makeMemory('synth-frag-a', 1).fragments[0] },
+      }))
+      await waitFor(() => {
+        expect(view.container.querySelector('[data-edit-fragment="fr_01"]')).toBeNull()
+      })
+
+      // Open fr_02 editor with unsaved turns draft, then resolve stale PATCH #1 (weight_override = 5):
+      // fr_02 editor MUST stay open, and fr_01 cache MUST remain weight_override = 1!
+      fireEvent.click(view.container.querySelector('[data-edit-btn="fr_02"]') as HTMLButtonElement)
+      expect(view.container.querySelector('[data-edit-fragment="fr_02"]')).not.toBeNull()
+
+      patchResolvers[0]!(Response.json({
+        fragment: { ...makeMemory('synth-frag-a', 5).fragments[0] },
+      }))
+      await new Promise((r) => setTimeout(r, 20))
+
+      expect(view.container.querySelector('[data-edit-fragment="fr_02"]')).not.toBeNull()
+      const cachedA = client.getQueryData<ChatMemoryResponse>(['chat-memory', 'DEMO', 'synth-frag-a', 'log'])
+      expect(cachedA?.fragments.find((f) => f.id === 'fr_01')?.weight_override).toBe(1)
     } finally {
       view.unmount()
       client.clear()

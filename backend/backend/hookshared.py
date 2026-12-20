@@ -1842,7 +1842,7 @@ TAB_MARK_S = 10.0
 #: chat that runs outside Slightly Parallel's tabs has no screen to be found on.
 TAB_MARK_TRIES = 3
 #: Values of ``meta["terminal_by"]`` written when the server links a chat from a tab's screen.
-TAB_LINK_PROOFS = frozenset({"mark", "turn"})
+TAB_LINK_PROOFS = ("mark", "turn")
 _TAB_MARK = re.compile(r"SP · sp:([a-z2-7]{16})(?![a-z0-9])")
 
 
@@ -3770,9 +3770,13 @@ def _limits_news(seen: list[dict[str, Any]], line: dict[str, Any]) -> bool:
 
 
 def _finite_or_none(v: Any) -> float | None:
-    if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return float(v)
+    try:
+        number = float(v)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
 
 
 def limits_history_sizes(root: Path) -> tuple[int, int]:
@@ -4152,57 +4156,10 @@ def briefs_of(data_root: Any, agent_id: str = "") -> dict[str, dict[str, str]]:
 
 
 def _load_spquotes() -> Any:
-    for mod_name in ("backend.spquotes", "sp_spquotes"):
-        mod = sys.modules.get(mod_name)
-        if mod is not None:
-            return mod
-    import importlib.util
-
-    path = Path(__file__).with_name("spquotes.py")
-    spec = importlib.util.spec_from_file_location("sp_spquotes", path)
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["sp_spquotes"] = mod
     try:
-        spec.loader.exec_module(mod)
+        return load_beside("spquotes")
     except Exception:  # noqa: BLE001 — fail open
-        sys.modules.pop("sp_spquotes", None)
         return None
-    return mod
-
-
-def _load_chatmarkup_core() -> Any:
-    for mod_name in ("backend.chatmarkup_core", "sp_chatmarkup_core"):
-        mod = sys.modules.get(mod_name)
-        if mod is not None:
-            return mod
-    import importlib.util
-
-    path = Path(__file__).with_name("chatmarkup_core.py")
-    spec = importlib.util.spec_from_file_location("sp_chatmarkup_core", path)
-    if spec is None or spec.loader is None:
-        return None
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["sp_chatmarkup_core"] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except Exception:  # noqa: BLE001 — fail open
-        sys.modules.pop("sp_chatmarkup_core", None)
-        return None
-    return mod
-
-
-def _chat_memory_is_on(data_root: Any, agent_id: str, chat_folder: Path) -> bool:
-    cm = _load_chatmarkup_core()
-    if cm is None:
-        return False
-    try:
-        proj = cm._load_chatstore().project_of(chat_folder) or ""
-        st = cm.resolve_chat_memory_state(Path(data_root), project=proj, agent_id=agent_id)
-        return str(st.get("state") or "") == "on"
-    except Exception:  # noqa: BLE001 — fail closed to legacy off behavior
-        return False
 
 
 def carry_marks(data_root: Any, agent_id: str, turns: list[tuple[int, str, str, str]] | None = None,
@@ -4296,7 +4253,6 @@ def carried_items(data_root: Any, agent_id: str, chat_path: Any, *, reply_cap: i
     by_n = {n: (at, user, agent) for n, at, user, agent in turns}
     briefs = briefs_of(data_root, agent_id)
     chat_folder = Path(chat_path).parent
-    mem_on = _chat_memory_is_on(data_root, agent_id, chat_folder) if not helper else False
     out: list[dict[str, Any]] = []
     for r in carry_marks(data_root, agent_id, turns, helper=helper, chat_folder=chat_folder):
         parsed = parse_target(str(r["target"]))
@@ -4309,7 +4265,7 @@ def carried_items(data_root: Any, agent_id: str, chat_path: Any, *, reply_cap: i
         text = agent if side == REPLY_SIDE else user
         brief = briefs.get(str(r["target"])) if r["kind"] != "carry" else None
         brief_text = str(brief.get("text") or "") if brief else ""
-        eff_kind = "carry" if (r["kind"] == "carry" or (mem_on and not brief_text)) else str(r["kind"])
+        eff_kind = str(r["kind"])
         item: dict[str, Any] = {"target": r["target"], "kind": eff_kind, "turn": n, "side": side,
                                 "at": at, "marked_at": r.get("marked_at") or ""}
         if eff_kind == "carry":

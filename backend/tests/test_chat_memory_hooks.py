@@ -70,6 +70,103 @@ def _run_hook(
 # ---------------------------------------------------------------------------
 
 
+def test_first_prompt_announces_project_memory_once_before_grace(tmp_path: Path) -> None:
+    capture = _load_capture()
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({
+        "projects": {"DEMO": {"memory": True}}, "chats": {"synth-off": {"memory": False}},
+    }), encoding="utf-8")
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-start")
+    notice = cap.open_turn("First prompt.", deliver=True)["memory_reminder"]
+    assert notice.startswith("[SP Memory] chat memory is ON for this chat.")
+    assert all(tag in notice for tag in ("#u(", "#m(", "#a(", "chat_mark"))
+    cap.complete_turn("#u(0)\n\nDone.\n\n#a(0)", close_if_missing=True)
+    assert not cap.open_turn("Next prompt.", deliver=True)["memory_reminder"]
+
+    for agent, prompt in (("synth-off", "First prompt."), ("synth-disable", "#memory-off"), ("synth-enable", "#memory")):
+        other = capture.TurnCapture(tmp_path, "DEMO", agent)
+        out = capture.format_signals(other.open_turn(prompt, deliver=True), "claude-code")
+        assert "[SP Memory]" not in out
+        assert out.count("chat memory is now ON") == int(prompt == "#memory")
+
+    settings.write_text("{", encoding="utf-8")
+    unknown = capture.TurnCapture(tmp_path, "DEMO", "synth-unknown")
+    assert not unknown.open_turn("First prompt.", deliver=True)["memory_reminder"]
+
+
+def test_first_visible_memory_guide_can_coincide_with_contract_refresh(tmp_path: Path) -> None:
+    capture = _load_capture()
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "agent": {"contract_refresh_turns": 2}, "memory": {"enabled": True},
+    }), encoding="utf-8")
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-refresh")
+    for turn in range(1, 5):
+        sig = cap.open_turn(f"Prompt {turn}", quiet=turn == 1, deliver=True)
+        assert bool(sig.get("contract_refresh_due")) == (turn in (2, 4))
+        assert ("chat memory is ON" in (sig.get("memory_reminder") or "")) == (turn == 2)
+        cap.complete_turn("#u(0)\n\nDone.\n\n#a(0)", close_if_missing=True)
+
+
+@pytest.mark.parametrize("scope", ["projects", "chats"])
+def test_memory_guide_follows_operator_setting_changes(tmp_path: Path, scope: str) -> None:
+    capture = _load_capture()
+    agent = "synth-interval"
+    key = "DEMO" if scope == "projects" else agent
+    for turn in range(1, 14):
+        enabled = turn in (8, 9, 11, 12, 13)
+        (tmp_path / "settings.json").write_text(json.dumps({
+            scope: {key: {"memory": enabled}},
+        }), encoding="utf-8")
+        cap = capture.TurnCapture(tmp_path, "DEMO", agent)
+        sig = cap.open_turn(f"Turn {turn}", deliver=True)
+        out = capture.format_signals(sig, "claude-code")
+        assert out.count(capture.MEMORY_START_NOTICE) == int(turn in (8, 11))
+        cap.complete_turn("Done.", close_if_missing=True)
+
+
+def test_memory_guide_survives_spooling_and_failed_output(tmp_path: Path) -> None:
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True})
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-delivery", lock_timeout_s=0.01)
+    cap.folder.mkdir(parents=True)
+    with capture.shared.locked(cap.meta_path, timeout_s=1.0) as held:
+        assert held
+        sig = cap.open_turn("First prompt.", deliver=True)
+        assert sig["spooled"] and not sig.get("memory_reminder")
+    for n in range(3):
+        cap = capture.TurnCapture(tmp_path, "DEMO", "synth-delivery")
+        cap.defer_guide_ack = True
+        sig = cap.open_turn(f"Retry {n}", deliver=True)
+        assert (capture.MEMORY_START_NOTICE in capture.format_signals(sig)) == (n < 2)
+        if n == 1:
+            cap.acknowledge_memory_guide()
+        cap.complete_turn("Done.", close_if_missing=True)
+
+
+def test_unknown_memory_state_preserves_delivered_guide(tmp_path: Path) -> None:
+    capture = _load_capture()
+    for turn, raw in enumerate(('{"memory":{"enabled":true}}', "{", '{"memory":{"enabled":true}}'), start=1):
+        (tmp_path / "settings.json").write_text(raw, encoding="utf-8")
+        cap = capture.TurnCapture(tmp_path, "DEMO", "synth-transient")
+        out = capture.format_signals(cap.open_turn(f"Turn {turn}", deliver=True))
+        assert (capture.MEMORY_START_NOTICE in out) == (turn == 1)
+        cap.complete_turn("Done.", close_if_missing=True)
+
+
+def test_stray_first_message_does_not_consume_memory_guide(tmp_path: Path) -> None:
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True})
+    row = msgledger.add(tmp_path, project="DEMO", from_agent="ag-source", to_agent="cc-other", text="Advice")
+    assert msgledger.claim_terminal(tmp_path, row["id"], "t0000aaaa")
+    assert msgledger.begin_terminal(tmp_path, row["id"])
+    msgledger.finish_terminal(tmp_path, row["id"], sent=True)
+    cap = capture.TurnCapture(tmp_path, "DEMO", "codex-stray")
+    sig = cap.open_turn(msgledger.terminal_text(row), deliver=True)
+    assert sig["message_stray"] and not sig.get("memory_reminder")
+    cap.complete_turn("Acknowledged.", close_if_missing=True)
+    assert capture.MEMORY_START_NOTICE in capture.format_signals(cap.open_turn("Proceed.", deliver=True))
+
+
 def test_disabled_by_default_writes_nothing_and_changes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -277,7 +374,7 @@ def test_real_caller_codex_via_claude_code_capture(tmp_path: Path) -> None:
     cwd = str(tmp_path)
 
     # Turn 1 with markup.
-    _run_hook(
+    first = _run_hook(
         "claude-code-capture.py",
         ["--project", "DEMO", "--data-root", str(root), "--tool", "codex"],
         json.dumps({
@@ -287,6 +384,7 @@ def test_real_caller_codex_via_claude_code_capture(tmp_path: Path) -> None:
             "cwd": cwd,
         }),
     )
+    assert "[SP Memory] chat memory is ON for this chat." in json.loads(first.stdout)["hookSpecificOutput"]["additionalContext"]
     _run_hook(
         "claude-code-capture.py",
         ["--project", "DEMO", "--data-root", str(root), "--tool", "codex"],
@@ -605,9 +703,9 @@ def test_operator_pasting_markup_lines_triggers_no_command_hint_or_write(tmp_pat
         ],
         json.dumps({"text": pasted_prompt}),
     )
-    # Only the first-turn identity notice may appear — zero command/tag/memory notices.
-    assert "#u" not in oc_res.stdout and "#m" not in oc_res.stdout and "#a" not in oc_res.stdout
-    assert "[SP Memory]" not in oc_res.stdout
+    # A first prompt always gets the same startup guide, independent of the pasted markup.
+    assert oc_res.stdout.count("[SP Memory] chat memory is ON for this chat.") == 1
+    assert "#u(4; 1,50)" not in oc_res.stdout
     _run_hook(
         "capture-cli.py",
         [
@@ -640,8 +738,8 @@ def test_operator_pasting_markup_lines_triggers_no_command_hint_or_write(tmp_pat
         }),
         env=ag_env,
     )
-    assert "#u" not in ag_res.stdout and "#m" not in ag_res.stdout and "#a" not in ag_res.stdout
-    assert "[SP Memory]" not in ag_res.stdout
+    assert ag_res.stdout.count("[SP Memory] chat memory is ON for this chat.") == 1
+    assert "#u(4; 1,50)" not in ag_res.stdout
     with ag_tr.open("w", encoding="utf-8", newline="\n") as fh:
         fh.write(json.dumps({"type": "USER_INPUT", "source": "USER_EXPLICIT", "content": pasted_prompt, "created_at": "2026-12-17T10:10:00Z"}, ensure_ascii=False) + "\n")
         fh.write(json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "Принял цитату, разметки нет.", "created_at": "2026-12-17T10:10:05Z"}, ensure_ascii=False) + "\n")
@@ -1093,18 +1191,17 @@ def test_contract_part_disabled_by_default_and_uses_canonical_terms() -> None:
     assert part.key == "chat-memory"
     assert part.enabled is False
     assert part.commands == []
+    guard = part.body.strip().splitlines()[0]
+    for term in ("only when", "[SP Memory]", "this chat", "do not write", "#u(", "#m(", "#a(", "do not call", "chat_mark"):
+        assert term in guard
 
-    # Committed SLIGHTLY-PARALLEL.md stays byte-for-byte identical while enabled is false.
     parts = contract_parts.load_parts(_REPO)
-    composed_default = contract_parts.compose(parts)
-    assert composed_default == (_REPO / "SLIGHTLY-PARALLEL.md").read_text(encoding="utf-8")
-    assert "chat_mark" not in composed_default
-
-    # When enabled, composed contract includes canonical terms and zero legacy L1-L4 / domains terms.
-    for p in parts:
-        if p.key == "chat-memory":
-            p.enabled = True
+    default = contract_parts.compose(parts)
+    assert default == (_REPO / "SLIGHTLY-PARALLEL.md").read_text(encoding="utf-8")
+    assert guard not in default
+    next(p for p in parts if p.key == part.key).enabled = True
     composed_on = contract_parts.compose(parts)
+    assert guard in composed_on
     for required in ("chat_mark", "chat_memory {chat?", "task_thread", "log", "quotes", "highlights", "full", "cores", "cr_"):
         assert required in composed_on
     for forbidden in ("L1", "L2", "L3", "L4", "domains", "agent_id"):
@@ -1547,26 +1644,29 @@ def test_carry_brief_unified_gate_on_off_and_old_debt(tmp_path: Path) -> None:
     assert f"{chat_id}#1" in (root / "marks.csv").read_text(encoding="utf-8")
     cap.complete_turn("#u(3)\n\nReply while on.\n\n#a(2; 1)", close_if_missing=True)
 
-    # 3b. Compaction give_back_carried while memory state == "on":
-    #     - unbriefed #carry-brief (1,200+ chars) is returned WHOLE with its tail and agent reply
-    #       via the #carry branch (no 600-char clip, no "write the brief now" prompt);
-    #     - an already-authored brief (written earlier) is returned as its saved brief.
+    # 3b. Compaction restore while memory state == "on" routes through memory_context (never legacy give_back_carried
+    #     or "write the brief now" prompts), while preserving turn 4 in chat history for later off -> legacy check.
     long_tail_marker = "TAIL_MARKER_BEYOND_600_CHARS_END"
     long_prompt = ("Important specification paragraph " * 32) + f" #carry-brief {long_tail_marker}"
     assert len(long_prompt) > 1100
     cap.open_turn(long_prompt, deliver=False)
     cap.complete_turn("#u(3)\n\nDetailed agent reply for long carry-brief.\n\n#a(3; 1)", close_if_missing=True)
-
-    # Write a pre-existing brief on turn 3 (`chat_id#3`), leaving turn 1 (`chat_id#1`) and turn 4 (`chat_id#4`) unbriefed.
     (root / "carry_briefs.csv").write_text(
         f"target,agent_id,turn,text,written_at\n{chat_id}#3,{chat_id},3,Saved earlier brief for turn three.,2026-12-18T10:00:00\n",
         encoding="utf-8",
     )
-    given_while_on = cap.give_back_carried("test-compact-on", compact_at=100.0)
-    assert long_tail_marker in given_while_on
-    assert "Detailed agent reply for long carry-brief." in given_while_on
-    assert "Saved earlier brief for turn three." in given_while_on
-    assert "write the brief now" not in given_while_on
+    with _StubMemoryServer() as stub_srv:
+        prev_port = os.environ.get("SP_PORT")
+        os.environ["SP_PORT"] = str(stub_srv.port)
+        try:
+            restored_on = cap.handle_compaction_restore(via="session-start", session_id="ses-carry-on", event_id="ev-carry-on")
+        finally:
+            if prev_port is None:
+                os.environ.pop("SP_PORT", None)
+            else:
+                os.environ["SP_PORT"] = prev_port
+    assert "Synthetic memory packet" in restored_on
+    assert "write the brief now" not in restored_on
 
     # 4. Transition ON -> OFF in the same message as #carry-brief: BOTH old unbriefed debt (#1) and current tag (#5) return!
     sig_back_off = cap.open_turn("Turn memory off and brief this #memory-off #carry-brief", deliver=True)
@@ -1607,6 +1707,7 @@ def test_carry_brief_unified_gate_on_off_and_old_debt(tmp_path: Path) -> None:
     )
     ag_on_msg = json.loads(pre_on.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "#memory — chat memory is now ON" in ag_on_msg
+    assert ag_on_msg.count("Emit standalone micro-markup") == 1
     assert "carry_brief" not in ag_on_msg
 
     pre_off = _run_hook(
@@ -1672,3 +1773,1483 @@ def test_detect_operator_tags_preserves_pasted_and_code_masks_only_quote_spans()
     quoted_mute = "Old #mute text; live #vision #carry"
     qm_end = quoted_mute.index("; live")
     assert chatmarkup_core.detect_operator_tags(quoted_mute, ((0, qm_end),), include_carry=True) == ["vision", "carry"]
+
+
+# ---------------------------------------------------------------------------
+# 8. Wave 2c: #inherit / #inherit-off, conservative auto_fork, unified
+#    auto-compact restore (pending_restore.json), and Stop raw chat.md bypass
+# ---------------------------------------------------------------------------
+
+
+def _seed_completed_chat(
+    root: Path,
+    agent_id: str,
+    turns: list[tuple[str, str]],
+    *,
+    project: str = "DEMO",
+    session_id: str = "",
+    transcript_path: Path | None = None,
+) -> Path:
+    folder = chatstore.folder(root, project, agent_id)
+    folder.mkdir(parents=True, exist_ok=True)
+    meta: dict[str, Any] = {
+        "agent_id": agent_id,
+        "agent_name": agent_id,
+        "project": project,
+        "created_date": "2612-18",
+        "last_active": "2026-12-18T10:00:00",
+        "message_count": len(turns),
+        "schema_version": 2,
+        "capture": "hooks",
+    }
+    if session_id:
+        meta["session_id"] = session_id
+        meta["sessions"] = [session_id]
+    if transcript_path is not None:
+        meta["transcript_pos"] = {"path": str(transcript_path), "pos": 0}
+    (folder / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    lines = [f"# Chat log — {agent_id}\n*Started 2026-12-18T10:00:00.*\n\n---\n"]
+    for idx, (u_text, a_text) in enumerate(turns, start=1):
+        lines.append(f"\n## Turn {idx} · 2026-12-18T10:{idx:02d}:00\n**User**: {u_text}\n**Agent**: {a_text}\n")
+    (folder / "chat.md").write_text("".join(lines), encoding="utf-8")
+    return folder
+
+
+class _StubMemoryServer:
+    """Tiny local loopback HTTP server for Wave 2c hook integration tests."""
+
+    def __init__(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        self.context_calls: list[dict[str, Any]] = []
+        self.ack_calls: list[dict[str, Any]] = []
+        self.context_handler: Any = None
+        self.ack_status: int = 200
+        self.ack_hint: str | None = None
+        self._seq = 0
+        owner = self
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length).decode("utf-8", errors="replace")
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    parsed = {"_raw": raw}
+                record = {
+                    "path": self.path,
+                    "headers": {k.lower(): v for k, v in self.headers.items()},
+                    "body": parsed,
+                }
+                if self.path.endswith("/memory/context"):
+                    owner.context_calls.append(record)
+                    if owner.context_handler is not None:
+                        status, payload = owner.context_handler(record)
+                    else:
+                        owner._seq += 1
+                        status = 200
+                        payload = json.dumps({
+                            "read_id": f"mr_synth_{owner._seq}",
+                            "packet": f"Synthetic memory packet #{owner._seq}",
+                            "meta": {"entry_mode": parsed.get("entry_mode", "compact")},
+                        })
+                    data = payload.encode("utf-8") if isinstance(payload, str) else json.dumps(payload).encode("utf-8")
+                    self.send_response(int(status))
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                if self.path.endswith("/memory/ack"):
+                    owner.ack_calls.append(record)
+                    data = json.dumps({"ok": True, "calibration_hint": owner.ack_hint}).encode()
+                    self.send_response(int(owner.ack_status))
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        self._httpd = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.port = int(self._httpd.server_address[1])
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+
+    def __enter__(self) -> _StubMemoryServer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+        self._thread.join(timeout=2.0)
+
+
+def test_inherit_commands_atomicity_suppression_idempotency_and_off_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`#inherit` / `#inherit-off` honors `command_text` suppression (`#mute`, `###`, `sp_quote`,
+    keeping `<pasted_content>` and code live), refuses atomically on invalid/conflicting targets,
+    freezes `up_to_turn` per `command_key`, and records lineage without HTTP when `state == 'off'`."""
+    capture = _load_capture()
+    root = tmp_path / "data"
+    root.mkdir()
+    _seed_completed_chat(root, "synth-par-alpha", [("Alpha q1", "Alpha a1"), ("Alpha q2", "Alpha a2")])
+    _seed_completed_chat(root, "synth-par-beta", [("Beta q1", "Beta a1"), ("Beta q2", "Beta a2"), ("Beta q3", "Beta a3")])
+    _seed_completed_chat(root, "synth-par-empty", [])
+
+    # Memory OFF by default: zero HTTP calls must ever fire.
+    http_calls: list[Any] = []
+    monkeypatch.setattr(
+        capture.TurnCapture,
+        "_post_memory_endpoint",
+        lambda self, suffix, body, *, timeout_s: (http_calls.append((suffix, body)) or (200, {})),
+    )
+
+    cap = capture.TurnCapture(root, "DEMO", "synth-child-01")
+    lineage_file = cap.folder / "memory" / "lineage.json"
+
+    # 1. Suppressed commands (#mute, ###, sp_quote) write nothing.
+    cap.open_turn("Please check #mute #inherit synth-par-alpha", deliver=True)
+    cap.complete_turn("Muted reply.", close_if_missing=True)
+    assert not lineage_file.exists()
+
+    cap.open_turn("###now task note #inherit synth-par-alpha", deliver=True)
+    cap.complete_turn("Loud-only reply.", close_if_missing=True)
+    assert not lineage_file.exists()
+
+    quoted_text = "Quoted #inherit synth-par-alpha from earlier."
+    q_end = quoted_text.index(" from")
+    assert cap.apply_inherit_commands(quoted_text, turn_number=3, quote_spans=((0, q_end),)) == []
+    assert not lineage_file.exists()
+
+    # 2. Atomic refusal on empty parent or conflicting duplicates -> ZERO partial writes!
+    sig_bad_empty = cap.open_turn("#inherit synth-par-alpha synth-par-empty", deliver=True)
+    notice_bad_empty = capture.format_signals(sig_bad_empty, "claude-code")
+    assert "#inherit refused" in notice_bad_empty
+    assert not lineage_file.exists()
+    cap.complete_turn("Ack refusal.", close_if_missing=True)
+
+    sig_conflict = cap.open_turn("#inherit synth-par-alpha:1 synth-par-alpha:2", deliver=True)
+    assert "#inherit refused" in capture.format_signals(sig_conflict, "claude-code")
+    assert not lineage_file.exists()
+    cap.complete_turn("Ack conflict.", close_if_missing=True)
+
+    # 2b. Atomic refusal on malformed secondary tokens in #inherit -> ZERO partial writes (alpha NOT written)!
+    for bad_inherit in (
+        "#inherit synth-par-alpha synth-par-beta:1:2",
+        "#inherit synth-par-alpha @synth-par-beta",
+        "#inherit synth-par-alpha ..",
+        "#inherit synth-par-alpha synth-par-beta:0",
+        "#inherit synth-par-alpha synth-par-beta:",
+        "#inherit synth-par-alpha :2",
+        "#inherit synth-par-alpha ../beta",
+        "#inherit synth-par-alpha <bad>",
+        "#inherit synth-par-alpha continue @beta",
+        "#inherit",
+    ):
+        sig_mal = cap.open_turn(bad_inherit, deliver=True)
+        assert "#inherit refused" in capture.format_signals(sig_mal, "claude-code"), bad_inherit
+        assert not lineage_file.exists(), bad_inherit
+        cap.complete_turn("Ack malformed #inherit.", close_if_missing=True)
+
+    # 3. <pasted_content> and fenced code KEEP #inherit live (C02 parity with command_text).
+    #    With memory OFF, lineage.json is saved with max_completed_turn=2 and ZERO HTTP calls occur.
+    sig_live = cap.open_turn("<pasted_content>#inherit synth-par-alpha</pasted_content>", deliver=True)
+    notice_live = capture.format_signals(sig_live, "claude-code")
+    assert "#inherit — linked synth-par-alpha:2" in notice_live
+    assert "chat memory is off" in notice_live
+    assert http_calls == []
+    assert not (cap.folder / "memory" / "pending_restore.json").exists()
+    saved = json.loads(lineage_file.read_text(encoding="utf-8"))
+    assert [(e["chat"], e["up_to_turn"], e["source"]) for e in saved["inherited_from"]] == [
+        ("synth-par-alpha", 2, "command"),
+    ]
+    live_turn = int(sig_live["turn_number"])
+    cap.complete_turn("Linked while off.", close_if_missing=True)
+
+    # 4. Idempotent command_key replay NEVER expands up_to_turn even after parent grows!
+    _seed_completed_chat(
+        root,
+        "synth-par-alpha",
+        [("Alpha q1", "Alpha a1"), ("Alpha q2", "Alpha a2"), ("Alpha q3", "Alpha a3")],
+    )
+    cap.apply_inherit_commands("#inherit synth-par-alpha", turn_number=live_turn)
+    saved_replay = json.loads(lineage_file.read_text(encoding="utf-8"))
+    assert [(e["chat"], e["up_to_turn"]) for e in saved_replay["inherited_from"]] == [("synth-par-alpha", 2)]
+
+    # 5. #inherit-off <parent> (even with trailing prose) removes that parent and suppresses auto_fork for it.
+    sig_off_one = cap.open_turn("#inherit-off synth-par-alpha continue work", deliver=True)
+    assert "removed synth-par-alpha" in capture.format_signals(sig_off_one, "claude-code")
+    saved_off_one = json.loads(lineage_file.read_text(encoding="utf-8"))
+    assert saved_off_one["inherited_from"] == []
+    assert "synth-par-alpha" in saved_off_one["suppressed_auto_forks"]
+    cap.complete_turn("Unlinked one.", close_if_missing=True)
+
+    # 6. Multi-parent #inherit; malformed #inherit-off or malformed #inherit leaves lineage.json BYTE-FOR-BYTE UNCHANGED!
+    sig_multi = cap.open_turn("#inherit synth-par-alpha:1 synth-par-beta:2", deliver=True)
+    assert "synth-par-alpha:1, synth-par-beta:2" in capture.format_signals(sig_multi, "claude-code")
+    saved_multi = json.loads(lineage_file.read_text(encoding="utf-8"))
+    assert [(e["chat"], e["up_to_turn"]) for e in saved_multi["inherited_from"]] == [
+        ("synth-par-alpha", 1),
+        ("synth-par-beta", 2),
+    ]
+    cap.complete_turn("Linked two.", close_if_missing=True)
+
+    frozen_lineage_bytes = lineage_file.read_bytes()
+    for bad_off in (
+        "#inherit-off @synth-par-alpha",
+        "#inherit-off synth-par-alpha:1",
+        "#inherit-off ..",
+        "#inherit-off <bad>",
+        "#inherit-off synth-par-alpha synth-par-beta",
+        "#inherit-off synth-par-alpha @bad",
+        "#inherit-off typo",
+    ):
+        sig_bad_off = cap.open_turn(bad_off, deliver=True)
+        assert "#inherit-off refused" in capture.format_signals(sig_bad_off, "claude-code"), bad_off
+        assert lineage_file.read_bytes() == frozen_lineage_bytes, bad_off
+        cap.complete_turn("Ack malformed #inherit-off.", close_if_missing=True)
+
+    # Also verify memory_lineage.apply_inherit_off core guard refuses empty string (never global-clears)!
+    from backend import memory_lineage
+
+    with pytest.raises(memory_lineage.LineageRefused, match="non-empty"):
+        memory_lineage.apply_inherit_off(
+            root,
+            self_agent_id="synth-child-01",
+            self_project="DEMO",
+            target_parent="   ",
+        )
+    assert lineage_file.read_bytes() == frozen_lineage_bytes
+
+    # Malformed multi-arg #inherit against existing lineage.json leaves it BYTE-FOR-BYTE UNCHANGED!
+    sig_bad_inh2 = cap.open_turn("#inherit synth-par-alpha:3 synth-par-beta:1:2", deliver=True)
+    assert "#inherit refused" in capture.format_signals(sig_bad_inh2, "claude-code")
+    assert lineage_file.read_bytes() == frozen_lineage_bytes
+    cap.complete_turn("Ack bad inherit on existing lineage.", close_if_missing=True)
+
+    # Bare #inherit-off (including inside known closing wrappers) still clears all cleanly!
+    sig_off_all = cap.open_turn("<pasted_content>#inherit-off</pasted_content>", deliver=True)
+    assert "cleared inherited_from" in capture.format_signals(sig_off_all, "claude-code")
+    saved_off_all = json.loads(lineage_file.read_text(encoding="utf-8"))
+    assert saved_off_all["inherited_from"] == []
+    assert "*" in saved_off_all["suppressed_auto_forks"]
+
+
+def test_inherit_parser_generative_boundary_and_unicode_digit_fuzz(tmp_path: Path) -> None:
+    """Combinatorial generative check over glue prefixes x malformed tails for both
+    `#inherit-off` and `#inherit` (single-arg and second-arg after valid parent), plus
+    known closing wrappers (`</pasted_content…>`, `</USER_REQUEST>`) and ASCII-only turn
+    digits in both `capture.py` and `memory_telemetry.py`."""
+    from backend import memory_telemetry
+
+    capture = _load_capture()
+    root = tmp_path / "data"
+    root.mkdir()
+    _seed_completed_chat(root, "synth-par-alpha", [("A1", "AR1"), ("A2", "AR2")])
+    _seed_completed_chat(root, "synth-par-beta", [("B1", "BR1"), ("B2", "BR2")])
+
+    cap = capture.TurnCapture(root, "DEMO", "synth-fuzz-child")
+    lineage_file = cap.folder / "memory" / "lineage.json"
+    sig_seed = cap.open_turn("#inherit synth-par-alpha:1 synth-par-beta:2", deliver=True)
+    assert "synth-par-alpha:1, synth-par-beta:2" in capture.format_signals(sig_seed, "claude-code")
+    cap.complete_turn("Seeded.", close_if_missing=True)
+    frozen_lineage_bytes = lineage_file.read_bytes()
+
+    prefixes = ["", " ", "  \t "]
+    bad_tails = [
+        "#synth-par-alpha",
+        "##synth-par-alpha",
+        "###synth-par-alpha",
+        "#pin",
+        "</bad>",
+        "<bad>",
+        "<pasted_content>",
+        "@synth-par-alpha",
+        "..",
+        "../alpha",
+        ",",
+        ".",
+        ")",
+        "''",
+        ":1",
+        ":0",
+        ":-1",
+        ":1:2",
+        ":²",
+        ":³",
+        ":٢",
+        ":０",
+        "synth-par-alpha:²",
+        "synth-par-alpha #synth-par-beta",
+        "synth-par-alpha </bad>",
+        "synth-par-alpha#synth-par-beta",
+    ]
+
+    turn_seq = 100
+    for sep in prefixes:
+        for tail in bad_tails:
+            word_glued = sep == "" and (tail[0].isalnum() or tail[0] in ("_", "-"))
+
+            # 1) #inherit-off with glued/spaced malformed tail must NEVER clear or modify lineage.json!
+            cmd_off = f"#inherit-off{sep}{tail}"
+            said_off = capture.shared.command_text(cmd_off)
+            notices_off = cap.apply_inherit_commands(cmd_off, turn_number=turn_seq)
+            turn_seq += 1
+            if word_glued:
+                assert notices_off == [], (cmd_off, notices_off)
+            elif capture._INHERIT_TAG_RE.search(said_off):
+                assert any("#inherit-off refused" in n for n in notices_off), (cmd_off, notices_off)
+            else:
+                # Loud-only ### tail muted single-# #inherit-off; verify loud ###inherit-off also refuses!
+                loud_off = f"###inherit-off{sep}{tail}"
+                loud_notices = cap.apply_inherit_commands(loud_off, turn_number=turn_seq)
+                turn_seq += 1
+                assert any("#inherit-off refused" in n for n in loud_notices), (loud_off, loud_notices)
+            assert lineage_file.read_bytes() == frozen_lineage_bytes, cmd_off
+
+            # 2) #inherit with single malformed tail must NEVER mutate lineage.json!
+            cmd_inh1 = f"#inherit{sep}{tail}"
+            said_inh1 = capture.shared.command_text(cmd_inh1)
+            notices_inh1 = cap.apply_inherit_commands(cmd_inh1, turn_number=turn_seq)
+            turn_seq += 1
+            if word_glued:
+                assert notices_inh1 == [], (cmd_inh1, notices_inh1)
+            elif capture._INHERIT_TAG_RE.search(said_inh1):
+                assert any("#inherit refused" in n for n in notices_inh1), (cmd_inh1, notices_inh1)
+            else:
+                loud_inh1 = f"###inherit{sep}{tail}"
+                loud_notices1 = cap.apply_inherit_commands(loud_inh1, turn_number=turn_seq)
+                turn_seq += 1
+                assert any("#inherit refused" in n for n in loud_notices1), (loud_inh1, loud_notices1)
+            assert lineage_file.read_bytes() == frozen_lineage_bytes, cmd_inh1
+
+            # 3) #inherit with malformed second token after valid synth-par-alpha must NEVER write partial alpha!
+            #    Skip valid SP tag '#pin' after whitespace and single trailing sentence punctuation glued to token 0.
+            if (tail == "#pin" and sep != "") or (sep == "" and tail in (",", ".", ")")):
+                continue
+            cmd_inh2 = f"#inherit synth-par-alpha:2{sep}{tail}"
+            said_inh2 = capture.shared.command_text(cmd_inh2)
+            notices_inh2 = cap.apply_inherit_commands(cmd_inh2, turn_number=turn_seq)
+            turn_seq += 1
+            if capture._INHERIT_TAG_RE.search(said_inh2):
+                assert any("#inherit refused" in n for n in notices_inh2), (cmd_inh2, notices_inh2)
+            else:
+                loud_inh2 = f"###inherit synth-par-alpha:2{sep}{tail}"
+                loud_notices2 = cap.apply_inherit_commands(loud_inh2, turn_number=turn_seq)
+                turn_seq += 1
+                assert any("#inherit refused" in n for n in loud_notices2), (loud_inh2, loud_notices2)
+            assert lineage_file.read_bytes() == frozen_lineage_bytes, cmd_inh2
+
+    # Verify Unicode digits in memory_telemetry expand/turn helpers never crash with ValueError.
+    assert memory_telemetry._canonicalize_expand_addr("synth-a", "synth-a", "²/u") == "²/u"
+    parsed_uni = memory_telemetry._parse_needed_item("synth-a/²/u", default_chat="synth-a", msg_parent_frags={})
+    assert parsed_uni is not None and parsed_uni["turn"] == 0
+
+    # Positive cases: genuine SP tag after valid #inherit and known closing wrappers for bare #inherit-off.
+    cap_pos = capture.TurnCapture(root, "DEMO", "synth-pos-wrappers")
+    sig_tag = cap_pos.open_turn("#inherit synth-par-alpha #pin", deliver=True)
+    assert "#inherit — linked synth-par-alpha:2" in capture.format_signals(sig_tag, "claude-code")
+    cap_pos.complete_turn("Linked with #pin.", close_if_missing=True)
+
+    for wrapper_off in (
+        "<pasted_content>#inherit-off</pasted_content>",
+        '<pasted_content id="a1">#inherit-off</pasted_content id="a1">',
+        "<USER_REQUEST>#inherit-off</USER_REQUEST>",
+    ):
+        cap_pos.apply_inherit_commands("#inherit synth-par-alpha:1", turn_number=turn_seq)
+        turn_seq += 1
+        out_off = cap_pos.apply_inherit_commands(wrapper_off, turn_number=turn_seq)
+        turn_seq += 1
+        assert any("cleared inherited_from" in n for n in out_off), (wrapper_off, out_off)
+        doc_after = json.loads((cap_pos.folder / "memory" / "lineage.json").read_text(encoding="utf-8"))
+        assert doc_after["inherited_from"] == [] and "*" in doc_after["suppressed_auto_forks"]
+
+
+def test_inherit_warm_fork_vs_cold_handover_retry_and_same_turn_compact_collapse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Warm `/fork` confirms in 1 line without HTTP; compacted fork or mixed warm+cold parent
+    runs cold handover; delivery failure preserves `lineage.json` + durable debt and retries on
+    the next turn without expanding `up_to_turn`; same-turn `#inherit` + compaction collapses
+    into one `entry_mode='compact'` delivery."""
+    from backend import mcp_memory_context
+
+    capture = _load_capture()
+    root = tmp_path / "data"
+    root.mkdir()
+    _write_settings(root, {"enabled": True, "grace_turns": 20})
+
+    _seed_completed_chat(
+        root, "synth-warm-par", [("W1", "WA1"), ("W2", "WA2")], session_id="ses-warm-par-01",
+    )
+    _seed_completed_chat(
+        root, "synth-cold-par", [("C1", "CA1"), ("C2", "CA2")], session_id="ses-cold-par-01",
+    )
+
+    with _StubMemoryServer() as srv:
+        monkeypatch.setenv("SP_PORT", str(srv.port))
+
+        # 1. Warm /fork (uncompacted transcript carrying 2 copied turns from synth-warm-par): ZERO HTTP calls!
+        warm_tr = tmp_path / "warm-fork.jsonl"
+        warm_tr.write_text(
+            "\n".join([
+                json.dumps({"type": "user", "forkedFrom": {"sessionId": "ses-warm-par-01", "messageUuid": "u1"}, "message": {"content": "W1"}}),
+                json.dumps({"type": "assistant", "forkedFrom": {"sessionId": "ses-warm-par-01", "messageUuid": "a1"}, "message": {"content": "WA1"}}),
+                json.dumps({"type": "user", "forkedFrom": {"sessionId": "ses-warm-par-01", "messageUuid": "u2"}, "message": {"content": "W2"}}),
+                json.dumps({"type": "assistant", "forkedFrom": {"sessionId": "ses-warm-par-01", "messageUuid": "a2"}, "message": {"content": "WA2"}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        warm_cap = capture.TurnCapture(root, "DEMO", "synth-warm-child")
+        sig_warm = warm_cap.open_turn("#inherit synth-warm-par:2", deliver=True, transcript_path=str(warm_tr))
+        warm_notice = capture.format_signals(sig_warm, "claude-code")
+        assert "warm fork window already holds parent turns" in warm_notice
+        assert srv.context_calls == []
+        warm_cap.complete_turn("Continuing warm fork.", close_if_missing=True)
+
+        # 2. Compacted transcript OR multi-parent (1 warm + 1 cold) is NOT warm -> triggers cold handover!
+        sig_mixed = warm_cap.open_turn(
+            "#inherit synth-warm-par:2 synth-cold-par:2", deliver=True, transcript_path=str(warm_tr),
+        )
+        mixed_notice = capture.format_signals(sig_mixed, "claude-code")
+        assert "#inherit — memory_context packet transferred" in mixed_notice
+        assert "Synthetic memory packet #1" in mixed_notice
+        assert "[SP read_id: mr_synth_1]" in mixed_notice
+        assert len(srv.context_calls) == 1
+        req1 = srv.context_calls[0]["body"]
+        assert req1["entry_mode"] == "handover"
+        assert req1["source_tool"] == "hook_handover"
+        assert "budget" not in req1 and "focus" not in req1
+        # Confirm exact schema acceptance by Wave 2b contract validator and X-SP-Stop-Proof auth (NO X-SP-Via: mcp)!
+        ctx_hdrs = srv.context_calls[0]["headers"]
+        assert "x-sp-via" not in ctx_hdrs
+        stop_tok_file = warm_cap.folder / msgledger.STOP_TOKEN_FILE
+        stop_tok = json.loads(stop_tok_file.read_text(encoding="utf-8"))["token"]
+        expected_proof = msgledger.stop_proof(root, stop_tok)
+        assert ctx_hdrs.get(msgledger.STOP_PROOF_HEADER.lower()) == expected_proof
+        validated = mcp_memory_context.validate_memory_context_request(
+            {k: v for k, v in req1.items() if k != "agent_id"},
+            default_caller_chat="synth-warm-child",
+            default_project="DEMO",
+            is_hook_endpoint=True,
+            url_agent_id="synth-warm-child",
+        )
+        assert validated["entry_mode"] == "handover"
+        assert len(srv.ack_calls) == 1
+        ack_hdrs = srv.ack_calls[0]["headers"]
+        assert "x-sp-via" not in ack_hdrs
+        assert ack_hdrs.get(msgledger.STOP_PROOF_HEADER.lower()) == expected_proof
+        assert srv.ack_calls[0]["body"]["kind"] == "delivery_ack"
+        assert srv.ack_calls[0]["body"]["read_id"] == "mr_synth_1"
+        warm_cap.complete_turn("Got mixed handover.", close_if_missing=True)
+
+        # Compacted fork transcript with only warm parent still triggers cold handover.
+        with warm_tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "cmp-warm-1", "timestamp": "2026-12-18T11:00:00Z"}) + "\n")
+        compacted_fork_cap = capture.TurnCapture(root, "DEMO", "synth-compacted-fork")
+        sig_cf = compacted_fork_cap.open_turn("#inherit synth-warm-par:2", deliver=True, transcript_path=str(warm_tr))
+        assert "Synthetic memory packet #2" in capture.format_signals(sig_cf, "claude-code")
+        assert len(srv.context_calls) == 2
+
+        # 3. Cold handover delivery failure (HTTP 500) keeps lineage.json + durable debt;
+        #    next turn retries with same delivery_key and frozen up_to_turn!
+        srv.context_handler = lambda _rec: (500, {"detail": "boom"})
+        cold_cap = capture.TurnCapture(root, "DEMO", "synth-cold-child")
+        sig_fail = cold_cap.open_turn("#inherit synth-cold-par", deliver=True)
+        fail_notice = capture.format_signals(sig_fail, "claude-code")
+        assert capture.MEMORY_RESTORE_FAILED_NOTICE in fail_notice
+        lin_after_fail = json.loads((cold_cap.folder / "memory" / "lineage.json").read_text(encoding="utf-8"))
+        assert [(e["chat"], e["up_to_turn"]) for e in lin_after_fail["inherited_from"]] == [("synth-cold-par", 2)]
+        pr_after_fail = json.loads((cold_cap.folder / "memory" / "pending_restore.json").read_text(encoding="utf-8"))
+        assert len(pr_after_fail["pending"]) == 1
+        assert pr_after_fail["pending"][0]["in_flight_pid"] is None
+        first_dk = pr_after_fail["pending"][0]["delivery_key"]
+        cold_cap.complete_turn("Blocked waiting for SP.", close_if_missing=True)
+
+        # Parent grows to 3 turns while SP is recovering; retry must keep up_to_turn=2 and same delivery_key.
+        _seed_completed_chat(
+            root, "synth-cold-par", [("C1", "CA1"), ("C2", "CA2"), ("C3", "CA3")], session_id="ses-cold-par-01",
+        )
+        srv.context_handler = None
+        sig_retry = cold_cap.open_turn("Try again now that server is up.", deliver=True)
+        retry_notice = capture.format_signals(sig_retry, "claude-code")
+        assert "Synthetic memory packet #3" in retry_notice
+        assert "[SP read_id: mr_synth_3]" in retry_notice
+        assert srv.context_calls[-1]["body"]["delivery_key"] == first_dk
+        lin_after_retry = json.loads((cold_cap.folder / "memory" / "lineage.json").read_text(encoding="utf-8"))
+        assert [(e["chat"], e["up_to_turn"]) for e in lin_after_retry["inherited_from"]] == [("synth-cold-par", 2)]
+        pr_after_retry = json.loads((cold_cap.folder / "memory" / "pending_restore.json").read_text(encoding="utf-8"))
+        assert pr_after_retry["pending"] == []
+        assert any(d["delivery_key"] == first_dk and d["read_id"] == "mr_synth_3" for d in pr_after_retry["delivered_boundaries"])
+
+        # 4. Same-turn #inherit + compaction collapse into ONE compact delivery via real claude-code-capture.py!
+        calls_before = len(srv.context_calls)
+        sid_col = "synthcol-0000-4000-8000-000000000001"
+        col_tr = tmp_path / f"{sid_col}.jsonl"
+        col_tr.write_text(
+            json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "cmp-same-turn", "timestamp": "2026-12-18T12:00:00Z"}) + "\n",
+            encoding="utf-8",
+        )
+        sub_env = {**os.environ, "SP_PORT": str(srv.port)}
+        res_col = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": sid_col,
+                "transcript_path": str(col_tr),
+                "prompt": "#inherit synth-warm-par:1 continue work",
+                "cwd": str(tmp_path),
+            }),
+            env=sub_env,
+        )
+        assert len(srv.context_calls) == calls_before + 1
+        assert srv.context_calls[-1]["body"]["entry_mode"] == "compact"
+        assert "Synthetic memory packet #4" in res_col.stdout
+        assert "[SP read_id: mr_synth_4]" in res_col.stdout
+        col_pr = json.loads(
+            (chatstore.folder(root, "DEMO", "cc-synthcol") / "memory" / "pending_restore.json").read_text(encoding="utf-8"),
+        )
+        assert col_pr["pending"] == []
+        assert len(col_pr["delivered_boundaries"]) == 2
+
+
+@pytest.mark.parametrize("kind", ["ordinary", "fork", "ambiguous", "oversize", "deferred", "removed", "torn", "sidechain", "long", "busy", "storage", "io", "exact", "over", "byte_cap", "line_cap"])
+def test_auto_fork_bounded_once_after_memory_enabled(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str) -> None:
+    import builtins
+
+    capture = _load_capture()
+    root = tmp_path / "data"
+    root.mkdir()
+    parent = tmp_path / "parent.jsonl"
+    rows = [{"type": role, "uuid": str(n), "message": {"content": "Copied"}}
+            for n, role in enumerate(("user", "assistant", "user", "assistant"), 1)]
+    parent.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    _seed_completed_chat(root, "synth-parent", [("Q", "A"), ("Q2", "A2")], session_id="parent", transcript_path=parent)
+    tr = tmp_path / "child.jsonl"
+    copied = [dict(r, forkedFrom={"sessionId": "parent", "messageUuid": r["uuid"]}) for r in rows]
+    if kind in ("ambiguous", "deferred"):
+        copied[-1]["forkedFrom"]["sessionId"] = "different"
+    text = "".join(json.dumps(r) + "\r\n" for r in copied) if kind != "ordinary" else ""
+    if kind in ("exact", "over"):
+        monkeypatch.setattr(capture, "AUTO_FORK_COPY_ROWS", len(copied) - int(kind == "over"))
+        text = '\n{"type":"system"}\n' + text + json.dumps(dict(copied[0], isSidechain=True)) + "\n"
+    if kind == "torn":
+        text += '{"type":"user","forkedFrom":'
+    if kind == "sidechain":
+        text = json.dumps(dict(copied[0], isSidechain=True)) + "\n"
+    if kind == "long":
+        copied[0]["message"]["content"] = "x" * (2 * 1024 * 1024)
+        text = json.dumps(copied[0]) + "\n" + (json.dumps(copied[1]) + "\n") * 1500 + text
+    if kind == "oversize":
+        text += "x" * (capture.AUTO_FORK_PREFIX_BYTES + 10)
+    mention = {"type": "assistant", "message": {"content": ["forkedFrom", {"forkedFrom": {"sessionId": "noise"}}]}}
+    tail = "" if kind == "torn" else (json.dumps(mention) + "\n") * 12000
+    if kind == "byte_cap":
+        monkeypatch.setattr(capture, "AUTO_FORK_PREFIX_BYTES", 64)
+        text = json.dumps({"type": "user", "message": {"content": "x" * 128}}) + "\n"
+    if kind == "line_cap":
+        monkeypatch.setattr(capture, "AUTO_FORK_MAX_PHYSICAL_LINES", 3)
+        text, tail = '{"type":"system"}\n' * 3, ""
+    tr.write_text(text + tail, encoding="utf-8")
+    positions: list[int] = []
+    original, original_builtin = Path.open, builtins.open
+
+    class Probe:
+        def __enter__(self):
+            self.fh = original(tr, "rb")
+            return self.fh
+
+        def __exit__(self, *args):
+            positions.append(self.fh.tell())
+            self.fh.close()
+
+    monkeypatch.setattr(Path, "open", lambda path, *a, **kw: Probe() if path == tr else original(path, *a, **kw))
+    monkeypatch.setattr(builtins, "open", lambda path, *a, **kw: Probe() if str(path) == str(tr) else original_builtin(path, *a, **kw))
+
+    def check(sid: str = "child", deliver: bool = True) -> str:
+        cap = capture.TurnCapture(root, "DEMO", "synth-child")
+        return cap.maybe_auto_fork(str(tr), session_id=sid, deliver=deliver)
+
+    for raw in ('{"memory":{"enabled":false}}', "{"):
+        (root / "settings.json").write_text(raw, encoding="utf-8")
+        assert not check() and not positions
+        assert not chatstore.folder(root, "DEMO", "synth-child").exists()
+    _write_settings(root, {"enabled": True})
+    if kind in ("storage", "io"):
+        def unavailable(*args: Any, **kwargs: Any) -> None:
+            if kind == "storage":
+                raise capture.lineage_mod.chatmarkup_core.MemoryStorageError("transient")
+            raise OSError("temporary read failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(capture.lineage_mod, "read_lineage_strict", unavailable)
+            assert not check()
+        assert len(positions) == 1
+        positions.clear()
+    if kind == "busy":
+        monkeypatch.setattr(capture.lineage_mod, "LINEAGE_LOCK_TIMEOUT_S", 0.01)
+        with capture.shared.locked(root / ".lineage", timeout_s=1.0) as held:
+            assert held
+            assert not check()
+        assert len(positions) == 1
+        positions.clear()
+    if kind in ("deferred", "removed"):
+        assert not check(deliver=False)
+    if kind == "removed":
+        cap = capture.TurnCapture(root, "DEMO", "synth-child")
+        assert "cleared" in " ".join(cap.apply_inherit_commands("#inherit-off", turn_number=2))
+    result = check()
+    if kind in ("ordinary", "removed", "sidechain", "byte_cap", "line_cap"):
+        assert result == ""
+    elif kind in ("fork", "long", "busy", "storage", "io", "exact"):
+        assert "linked synth-parent:2" in result
+    else:
+        assert "auto-fork skipped" in result
+        assert "#inherit synth-parent:<turn>" in result
+    assert not check()
+    assert len(positions) == 1 and 0 < positions[0] <= capture.AUTO_FORK_COPY_BYTES
+    if kind == "ordinary":
+        assert positions[0] < 1024 < tr.stat().st_size
+    if kind == "long":
+        assert positions[0] > 2 * 1024 * 1024
+    check("another")
+    assert not check()
+    assert len(positions) == 2
+
+
+@pytest.mark.parametrize("preamble", ["", '{"type":"system","subtype":"init"}\n{"type":"file-history-snapshot"}\n'])
+def test_auto_fork_waits_for_first_flushed_message(tmp_path: Path, preamble: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True})
+    parent = tmp_path / "parent.jsonl"
+    parent.write_text('{"type":"user","uuid":"q"}\n{"type":"assistant","uuid":"a"}\n', encoding="utf-8")
+    _seed_completed_chat(tmp_path, "synth-parent", [("Q", "A")], session_id="parent", transcript_path=parent)
+    tr = tmp_path / "child.jsonl"
+    tr.write_text(preamble, encoding="utf-8")
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-child")
+    assert not cap.maybe_auto_fork(str(tr), session_id="child")
+    assert not (cap.folder / "memory" / "auto_fork.json").exists()
+    with tr.open("a", encoding="utf-8") as fh:
+        fh.write('{"type":"assistant","forkedFrom":{"sessionId":"parent","messageUuid":"a"}}\n')
+    assert "linked synth-parent:1" in cap.maybe_auto_fork(str(tr), session_id="child")
+    original = Path.open
+
+    def no_reopen(path: Path, *args: Any, **kwargs: Any) -> Any:
+        assert path != tr
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", no_reopen)
+    assert not cap.maybe_auto_fork(str(tr), session_id="child")
+
+
+def test_auto_fork_checkpoint_survives_interrupted_chat_move(tmp_path: Path) -> None:
+    from contextlib import ExitStack
+    from shutil import copytree
+
+    from backend import chatmove
+
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True})
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-moving")
+    tr = tmp_path / "native.jsonl"
+    tr.write_text('{"type":"user","message":{"content":"Hello"}}\n', encoding="utf-8")
+    assert not cap.maybe_auto_fork(str(tr), session_id="first")
+    memory = cap.folder / "memory"
+    assert (memory / "auto_fork.lock").is_file()
+    assert (memory / "auto_fork.json").is_file()
+    target = copytree(cap.folder, tmp_path / "target")
+    assert not cap.maybe_auto_fork(str(tr), session_id="second")
+    assert chatmove.newer(cap.folder, target) == "original"
+    with capture.shared.locked(memory / "auto_fork", timeout_s=0) as held, ExitStack() as stack:
+        assert held
+        with pytest.raises(chatmove.MoveRefused, match="memory/auto_fork lock"):
+            chatmove._hold_chat_locks(stack, cap.folder, cap.agent_name)
+
+
+def test_auto_fork_follows_first_prompt_commands(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    root.mkdir()
+    parent = tmp_path / "parent.jsonl"
+    parent.write_text('{"type":"user","uuid":"q"}\n{"type":"assistant","uuid":"a"}\n', encoding="utf-8")
+    _seed_completed_chat(root, "synth-parent", [("Q", "A")], session_id="parent", transcript_path=parent)
+    tr = tmp_path / "child.jsonl"
+    tr.write_text('{"type":"assistant","forkedFrom":{"sessionId":"parent","messageUuid":"a"}}\n', encoding="utf-8")
+
+    def prompt(session: str, text: str) -> str:
+        return _run_hook("claude-code-capture.py", ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+                         json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": session, "prompt": text,
+                                     "transcript_path": str(tr), "cwd": str(tmp_path)})).stdout
+
+    assert "auto-fork — linked synth-parent:1" in prompt("enabled-chat", "#memory")
+    assert "auto-fork" not in prompt("enabled-chat", "Next")
+    _write_settings(root, {"enabled": True})
+    assert "auto-fork" not in prompt("disabled-chat", "#memory-off")
+    suppressed = prompt("suppress-chat", "#inherit-off")
+    assert "auto-fork — linked" not in suppressed
+    assert "suppressed all parents" in suppressed
+
+
+def test_auto_fork_conservative_resolution_suppression_and_ambiguity_hint(tmp_path: Path) -> None:
+    """`maybe_auto_fork` writes `source='auto_fork'` ONLY when both `sessionId -> parent_id`
+    and `messageUuid -> parent completed turn` are unambiguous; never overwrites manual
+    `#inherit`; respects `suppressed_auto_forks`; never guesses `max_turn` on ambiguity and
+    emits 1 concise hint once."""
+    capture = _load_capture()
+    root = tmp_path / "data"
+    root.mkdir()
+    _write_settings(root, {"enabled": True})
+    parent_sid = "ses-autofork-parent-01"
+    parent_tr = tmp_path / f"{parent_sid}.jsonl"
+    parent_tr.write_text(
+        "\n".join([
+            json.dumps({"type": "user", "uuid": "u-t1", "message": {"content": "Turn 1 user"}}),
+            json.dumps({"type": "assistant", "uuid": "a-t1", "message": {"id": "msg-a1", "content": "Turn 1 reply"}}),
+            json.dumps({"type": "user", "uuid": "u-t2", "message": {"content": "Turn 2 user"}}),
+            json.dumps({"type": "assistant", "uuid": "a-t2", "message": {"id": "msg-a2", "content": "Turn 2 reply"}}),
+            json.dumps({"type": "user", "uuid": "u-t3", "message": {"content": "Turn 3 user"}}),
+            json.dumps({"type": "assistant", "uuid": "a-t3", "message": {"id": "msg-a3", "content": "Turn 3 reply"}}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    _seed_completed_chat(
+        root,
+        "synth-af-parent",
+        [("Turn 1 user", "Turn 1 reply"), ("Turn 2 user", "Turn 2 reply"), ("Turn 3 user", "Turn 3 reply")],
+        session_id=parent_sid,
+        transcript_path=parent_tr,
+    )
+
+    # 1. Unambiguous forkedFrom (pointing to turn 2, even though parent now has 3 turns!) -> up_to_turn == 2!
+    child_tr = tmp_path / "child-af-ok.jsonl"
+    child_tr.write_text(
+        json.dumps({"type": "assistant", "forkedFrom": {"sessionId": parent_sid, "messageUuid": "a-t2"}, "message": {"content": "Turn 2 reply"}}) + "\n",
+        encoding="utf-8",
+    )
+    cap_ok = capture.TurnCapture(root, "DEMO", "synth-af-child-ok")
+    assert "auto-fork — linked synth-af-parent:2" in cap_ok.maybe_auto_fork(str(child_tr), session_id="ses-child-ok")
+    lin_ok = json.loads((cap_ok.folder / "memory" / "lineage.json").read_text(encoding="utf-8"))
+    assert [(e["chat"], e["up_to_turn"], e["source"]) for e in lin_ok["inherited_from"]] == [
+        ("synth-af-parent", 2, "auto_fork"),
+    ]
+
+    # 2. Manual #inherit synth-af-parent:1 is NEVER overwritten or expanded by auto_fork!
+    cap_man = capture.TurnCapture(root, "DEMO", "synth-af-child-man")
+    cap_man.open_turn("#inherit synth-af-parent:1", deliver=True)
+    cap_man.complete_turn("Manual link.", close_if_missing=True)
+    assert "already linked" in cap_man.maybe_auto_fork(str(child_tr), session_id="ses-child-man")
+    lin_man = json.loads((cap_man.folder / "memory" / "lineage.json").read_text(encoding="utf-8"))
+    assert [(e["chat"], e["up_to_turn"], e["source"]) for e in lin_man["inherited_from"]] == [
+        ("synth-af-parent", 1, "command"),
+    ]
+
+    # 3. #inherit-off suppresses auto_fork permanently for that parent.
+    cap_man.open_turn("#inherit-off synth-af-parent", deliver=True)
+    cap_man.complete_turn("Unlinked.", close_if_missing=True)
+    assert cap_man.maybe_auto_fork(str(child_tr), session_id="ses-child-man") == ""
+    lin_sup = json.loads((cap_man.folder / "memory" / "lineage.json").read_text(encoding="utf-8"))
+    assert lin_sup["inherited_from"] == []
+
+    # 4. Ambiguous forkedFrom (no messageUuid) NEVER guesses max_turn and emits 1 hint ONCE!
+    ambig_tr = tmp_path / "child-af-ambig.jsonl"
+    ambig_tr.write_text(
+        json.dumps({"type": "user", "forkedFrom": {"sessionId": parent_sid}, "message": {"content": "Copied"}}) + "\n",
+        encoding="utf-8",
+    )
+    cap_ambig = capture.TurnCapture(root, "DEMO", "synth-af-child-ambig")
+    cap_ambig.open_turn("First turn.", deliver=False)
+    cap_ambig.complete_turn("Reply.", close_if_missing=True)
+    hint1 = cap_ambig.maybe_auto_fork(str(ambig_tr), session_id="ses-child-ambig")
+    assert "auto-fork skipped for synth-af-parent" in hint1
+    assert "#inherit synth-af-parent:<turn>" in hint1
+    assert not (cap_ambig.folder / "memory" / "lineage.json").exists()
+    # Second call does not repeat the hint.
+    assert cap_ambig.maybe_auto_fork(str(ambig_tr), session_id="ses-child-ambig") == ""
+
+
+def test_unified_compaction_restore_three_states_two_within_60s_pos0_lease_and_no_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unified auto-compact handler covers: SessionStart(resume) silent; state=off legacy;
+    state=unknown fail-closed keeping debt without give_back_carried; state=on delivering 2
+    compactions within 60s and pos==0 without Stop; strict no-fallback across 500/422/malformed-200/
+    connection-refused with next-turn retry & best-effort ack; and PID lease anti-race."""
+    capture = _load_capture()
+    root = tmp_path / "data"
+    root.mkdir()
+    cwd = str(tmp_path)
+
+    with _StubMemoryServer() as srv:
+        sub_env = {**os.environ, "SP_PORT": str(srv.port)}
+        monkeypatch.setenv("SP_PORT", str(srv.port))
+
+        # 1. state == "off": SessionStart(compact) runs legacy give_back_carried with ZERO HTTP calls.
+        sid_off = "synthoff-0000-4000-8000-000000000001"
+        _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_off, "prompt": "Keep rule #carry", "cwd": cwd}),
+            env=sub_env,
+        )
+        _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "Stop", "session_id": sid_off, "last_assistant_message": "Saved rule.", "cwd": cwd}),
+            env=sub_env,
+        )
+        off_cmp = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "SessionStart", "source": "compact", "session_id": sid_off, "cwd": cwd}),
+            env=sub_env,
+        )
+        assert "Keep rule #carry" in off_cmp.stdout
+        assert srv.context_calls == []
+        assert not (chatstore.folder(root, "DEMO", "cc-synthoff") / "memory").exists()
+
+        # 2. state == "unknown" (corrupt settings.json): NEVER falls back to give_back_carried,
+        #    keeps durable debt in pending_restore.json, releases lease, emits exact notice;
+        #    then repairing settings.json to off resolves debt via legacy once!
+        (root / "settings.json").write_text("{corrupt json", encoding="utf-8")
+        unk_cmp = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "SessionStart", "source": "compact", "session_id": sid_off, "cwd": cwd}),
+            env=sub_env,
+        )
+        assert capture.MEMORY_RESTORE_FAILED_NOTICE in unk_cmp.stdout
+        assert "Keep rule #carry" not in unk_cmp.stdout
+        assert srv.context_calls == []
+        unk_pr = json.loads((chatstore.folder(root, "DEMO", "cc-synthoff") / "memory" / "pending_restore.json").read_text(encoding="utf-8"))
+        assert len(unk_pr["pending"]) == 1
+        assert unk_pr["pending"][0]["in_flight_pid"] is None
+
+        # Transition unknown -> valid off clears debt once via give_back_carried.
+        _write_settings(root, {"enabled": False})
+        off_recover = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_off, "prompt": "Proceed.", "cwd": cwd}),
+            env=sub_env,
+        )
+        assert "Keep rule #carry" in off_recover.stdout
+        rec_pr = json.loads((chatstore.folder(root, "DEMO", "cc-synthoff") / "memory" / "pending_restore.json").read_text(encoding="utf-8"))
+        assert rec_pr["pending"] == []
+
+        # 3. state == "on":
+        #    - SessionStart(resume) injects NOTHING and makes ZERO HTTP calls.
+        #    - 2 distinct compactions within 60 seconds BOTH deliver (no 60s grace loss!).
+        _write_settings(root, {"enabled": True, "grace_turns": 20})
+        sid_on = "synthon1-0000-4000-8000-000000000001"
+        on_tr = tmp_path / f"{sid_on}.jsonl"
+        on_tr.write_text("", encoding="utf-8")
+        _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_on, "transcript_path": str(on_tr), "prompt": "Important spec #carry", "cwd": cwd}),
+            env=sub_env,
+        )
+        _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "Stop", "session_id": sid_on, "transcript_path": str(on_tr), "last_assistant_message": "Recorded spec.", "cwd": cwd}),
+            env=sub_env,
+        )
+        res_resume = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "SessionStart", "source": "resume", "session_id": sid_on, "transcript_path": str(on_tr), "cwd": cwd}),
+            env=sub_env,
+        )
+        assert res_resume.stdout.strip() == ""
+        assert srv.context_calls == []
+
+        # Compaction #1 at t=10:00:00Z via SessionStart(compact)
+        with on_tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "cmp-one", "timestamp": "2026-12-18T10:00:00Z"}) + "\n")
+        res_c1 = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "SessionStart", "source": "compact", "session_id": sid_on, "transcript_path": str(on_tr), "cwd": cwd}),
+            env=sub_env,
+        )
+        assert "memory-restored (compact)" in res_c1.stdout
+        assert res_c1.stdout.count(capture.MEMORY_START_NOTICE) == 1
+        assert "Synthetic memory packet #1" in res_c1.stdout
+        assert "[SP read_id: mr_synth_1]" in res_c1.stdout
+        assert len(srv.context_calls) == 1
+        assert srv.context_calls[0]["body"]["entry_mode"] == "compact"
+        assert srv.context_calls[0]["body"]["source_tool"] == "hook_compact"
+        assert "budget" not in srv.context_calls[0]["body"] and "focus" not in srv.context_calls[0]["body"]
+
+        # Prompt immediately after Compaction #1 does NOT double-deliver!
+        res_p1 = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_on, "transcript_path": str(on_tr), "prompt": "After first compact.", "cwd": cwd}),
+            env=sub_env,
+        )
+        assert "Synthetic memory packet" not in res_p1.stdout
+        assert capture.MEMORY_START_NOTICE not in res_p1.stdout
+        assert len(srv.context_calls) == 1
+
+        # Compaction #2 only 15 seconds later -> MUST deliver!
+        with on_tr.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "cmp-two", "timestamp": "2026-12-18T10:00:15Z"}) + "\n")
+        res_c2 = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_on, "transcript_path": str(on_tr), "prompt": "After second compact.", "cwd": cwd}),
+            env=sub_env,
+        )
+        assert "Synthetic memory packet #2" in res_c2.stdout
+        assert "[SP read_id: mr_synth_2]" in res_c2.stdout
+        assert len(srv.context_calls) == 2
+
+        # 4. pos == 0 without Stop: transcript has a compact boundary on a chat that never ran Stop.
+        sid_pos0 = "synthp00-0000-4000-8000-000000000001"
+        pos0_tr = tmp_path / f"{sid_pos0}.jsonl"
+        pos0_tr.write_text(
+            json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "cmp-pos0", "timestamp": "2026-12-18T10:05:00Z"}) + "\n",
+            encoding="utf-8",
+        )
+        res_pos0 = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_pos0, "transcript_path": str(pos0_tr), "prompt": "First prompt after pos0 compact.", "cwd": cwd}),
+            env=sub_env,
+        )
+        assert "Synthetic memory packet #3" in res_pos0.stdout
+        assert "[SP read_id: mr_synth_3]" in res_pos0.stdout
+
+        # 5. Failure modes (timeout, 500, 422, malformed 200, empty packet, connection refused):
+        #    NEVER call give_back_carried, keep debt, release lease, then retry cleanly (even if /ack fails!).
+        import time as _time
+
+        assert 1.0 <= capture.MEMORY_RESTORE_HTTP_TIMEOUT_S <= 5.0
+        cap_fail = capture.TurnCapture(root, "DEMO", "synth-fail-retry")
+        calls_before_ordinary = len(srv.context_calls)
+        cap_fail.open_turn("Critical invariant #carry", deliver=True)
+        cap_fail.complete_turn("Noted invariant.", close_if_missing=True)
+        assert len(srv.context_calls) == calls_before_ordinary
+
+        fail_tr = tmp_path / "fail-retry.jsonl"
+        fail_tr.write_text(
+            json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "cmp-fail-1", "timestamp": "2026-12-18T10:10:00Z"}) + "\n",
+            encoding="utf-8",
+        )
+        # Timeout failure: short hook HTTP timeout fails fast without falling back to give_back_carried.
+        monkeypatch.setattr(capture, "MEMORY_RESTORE_HTTP_TIMEOUT_S", 0.15)
+        srv.context_handler = lambda _r: (_time.sleep(0.4) or (200, {"read_id": "mr_late", "packet": "Too late"}))
+        out_timeout = cap_fail.handle_compaction_restore(
+            via="prompt", session_id="ses-fail-1", transcript_path=str(fail_tr), turn_number=2,
+        )
+        assert capture.MEMORY_RESTORE_FAILED_NOTICE in out_timeout
+        assert "Critical invariant" not in out_timeout
+        monkeypatch.setattr(capture, "MEMORY_RESTORE_HTTP_TIMEOUT_S", 5.0)
+
+        bad_responses: list[Any] = [
+            lambda _r: (500, {"detail": "internal"}),
+            lambda _r: (422, {"detail": "validation"}),
+            lambda _r: (200, "not-json"),
+            lambda _r: (200, {"read_id": "mr_empty", "packet": "   "}),
+            lambda _r: (200, {"packet": "Missing read_id"}),
+        ]
+        for handler in bad_responses:
+            srv.context_handler = handler
+            out_fail = cap_fail.handle_compaction_restore(
+                via="prompt", session_id="ses-fail-1", transcript_path=str(fail_tr), turn_number=2,
+            )
+            assert capture.MEMORY_RESTORE_FAILED_NOTICE in out_fail
+            assert "Critical invariant" not in out_fail
+            pr_doc = json.loads((cap_fail.folder / "memory" / "pending_restore.json").read_text(encoding="utf-8"))
+            assert len(pr_doc["pending"]) == 1
+            assert pr_doc["pending"][0]["in_flight_pid"] is None
+
+        # Connection refused (unreachable loopback port)
+        monkeypatch.setenv("SP_PORT", "1")
+        out_conn = cap_fail.handle_compaction_restore(
+            via="prompt", session_id="ses-fail-1", transcript_path=str(fail_tr), turn_number=2,
+        )
+        assert capture.MEMORY_RESTORE_FAILED_NOTICE in out_conn
+        monkeypatch.setenv("SP_PORT", str(srv.port))
+
+        # Concurrent hook PID lease: alive other PID (parent process) holds active lease -> skips duplicate HTTP!
+        pr_path = cap_fail.folder / "memory" / "pending_restore.json"
+        pr_doc = json.loads(pr_path.read_text(encoding="utf-8"))
+        pr_doc["pending"][0]["in_flight_pid"] = os.getppid()
+        pr_doc["pending"][0]["lease_until_ts"] = capture.shared.now_epoch() + 60.0
+        pr_path.write_text(json.dumps(pr_doc), encoding="utf-8")
+        calls_before_lease = len(srv.context_calls)
+        srv.context_handler = None
+        assert cap_fail.run_pending_memory_restore(via="prompt", turn_number=2) == ""
+        assert len(srv.context_calls) == calls_before_lease
+
+        # Stale/expired lease is reclaimed; ack HTTP 500 does NOT break delivery!
+        pr_doc["pending"][0]["lease_until_ts"] = capture.shared.now_epoch() - 5.0
+        pr_path.write_text(json.dumps(pr_doc), encoding="utf-8")
+        srv.ack_status = 500
+        recovered = cap_fail.run_pending_memory_restore(via="prompt", turn_number=3)
+        assert "Synthetic memory packet #" in recovered
+        assert "[SP read_id: mr_synth_" in recovered
+        pr_done = json.loads(pr_path.read_text(encoding="utf-8"))
+        assert pr_done["pending"] == []
+        assert any(d["delivery_key"] == ["ses-fail-1", "uuid:cmp-fail-1"] for d in pr_done["delivered_boundaries"])
+
+        # 6. Unified sync with carried.jsonl & compactions_due on `on -> off`:
+        #    A compaction already served while `state == "on"` MUST NOT be delivered a second time
+        #    by legacy `give_back_carried` after switching memory OFF!
+        carried_rows = capture.shared.carried_deliveries(cap_fail.folder)
+        assert any(r.get("source") == "memory_context" and r.get("read_id") for r in carried_rows)
+        cmp_ts = capture.shared.epoch_of("2026-12-18T10:10:00Z")
+        assert cmp_ts is not None
+        cap_fail.note_compacts([float(cmp_ts)])
+        _write_settings(root, {"enabled": False})
+        assert cap_fail.compactions_due(str(fail_tr)) == []
+        assert cap_fail.handle_compaction_restore(via="prompt", session_id="ses-fail-1", transcript_path=str(fail_tr), turn_number=4) == ""
+        assert cap_fail.handle_compaction_restore(via="session-start", session_id="ses-fail-1", transcript_path=str(fail_tr)) == ""
+        # A brand-new compaction AFTER switching to OFF IS delivered once via legacy give_back_carried.
+        future_ts = max(capture.shared.now_epoch(), float(cmp_ts)) + 300.0
+        cap_fail.note_compacts([future_ts])
+        assert cap_fail.compactions_due(str(fail_tr)) == [future_ts]
+        legacy_after_off = cap_fail.handle_compaction_restore(via="prompt", session_id="ses-fail-1", transcript_path=str(fail_tr), turn_number=5)
+        assert "Critical invariant #carry" in legacy_after_off
+
+
+def test_stop_hook_raw_chat_md_bypass_detector_and_antigravity_handover(
+    tmp_path: Path,
+) -> None:
+    """Claude Code `Stop` reports foreign `*/chats/<other>/chat.md` reads via best-effort
+    `stop_observed` when memory is ON (excluding self, silent when OFF); Antigravity
+    `PreInvocation` delivers cold `#inherit` handover."""
+    root = tmp_path / "data"
+    root.mkdir()
+    cwd = str(tmp_path)
+    _seed_completed_chat(root, "synth-ag-par", [("AG par q1", "AG par a1")])
+
+    with _StubMemoryServer() as srv:
+        sub_env = {**os.environ, "SP_PORT": str(srv.port)}
+
+        # 1. Stop bypass detector when memory == "on"
+        _write_settings(root, {"enabled": True, "grace_turns": 20})
+        sid = "synthstp-0000-4000-8000-000000000001"
+        tr = tmp_path / f"{sid}.jsonl"
+        tr.write_text(
+            "\n".join([
+                json.dumps({"type": "user", "message": {"content": "Check other chats."}}),
+                json.dumps({
+                    "type": "assistant",
+                    "message": {
+                        "content": [
+                            {"type": "tool_use", "id": "tu1", "name": "Read", "input": {"file_path": "/data/projects/DEMO/chats/synth-foreign-a/chat.md"}},
+                            {"type": "tool_use", "id": "tu2", "name": "Bash", "input": {"command": "cat projects/DEMO/chats/synth-foreign-b/chat.md projects/DEMO/chats/cc-synthstp/chat.md"}},
+                            {"type": "text", "text": "Done reading."},
+                        ],
+                    },
+                }),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid, "transcript_path": str(tr), "prompt": "Check other chats.", "cwd": cwd}),
+            env=sub_env,
+        )
+        _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "Stop", "session_id": sid, "transcript_path": str(tr), "last_assistant_message": "Done reading.", "cwd": cwd}),
+            env=sub_env,
+        )
+        stop_acks = [c for c in srv.ack_calls if c["body"].get("kind") == "stop_observed"]
+        assert len(stop_acks) == 1
+        assert stop_acks[0]["body"]["turn"] == 1
+        assert stop_acks[0]["body"]["raw_chat_md_targets"] == ["synth-foreign-a", "synth-foreign-b"]
+
+        # 2. Stop bypass detector is silent when memory == "off"
+        _write_settings(root, {"enabled": False})
+        acks_before = len(srv.ack_calls)
+        _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid, "transcript_path": str(tr), "prompt": "Second check while off.", "cwd": cwd}),
+            env=sub_env,
+        )
+        _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "Stop", "session_id": sid, "transcript_path": str(tr), "last_assistant_message": "Done off.", "cwd": cwd}),
+            env=sub_env,
+        )
+        assert len(srv.ack_calls) == acks_before
+
+        # 3. Antigravity PreInvocation cold #inherit handover when memory == "on"
+        _write_settings(root, {"enabled": True, "grace_turns": 20})
+        ag_home = tmp_path / "agy-inherit"
+        ag_conv = "00000000-0000-4000-8000-000000000009"
+        ag_tr = ag_home / ".gemini" / "antigravity-cli" / "brain" / ag_conv / ".system_generated" / "logs" / "transcript.jsonl"
+        ag_tr.parent.mkdir(parents=True, exist_ok=True)
+        ag_tr.write_text("", encoding="utf-8")
+        ag_env = {**_home_env(ag_home), "SP_PORT": str(srv.port)}
+        ag_res = _run_hook(
+            "antigravity_capture.py",
+            ["--project", "DEMO", "--data-root", str(root)],
+            json.dumps({
+                "hookEventName": "PreInvocation",
+                "invocationNum": 0,
+                "conversationId": ag_conv,
+                "cwd": cwd,
+                "workspacePaths": [cwd],
+                "transcriptPath": str(ag_tr),
+                "lastUserInput": "<USER_REQUEST>Continue #inherit synth-ag-par</USER_REQUEST>",
+            }),
+            env=ag_env,
+        )
+        ag_msg = json.loads(ag_res.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+        assert "#inherit — linked synth-ag-par:1" in ag_msg
+        assert "Synthetic memory packet #" in ag_msg
+        assert "[SP read_id: mr_synth_" in ag_msg
+
+        # 4. OFF -> ON transition: a compaction already served by give_back_carried while OFF
+        #    must NOT trigger a phantom memory_context packet when memory is later switched ON!
+        _write_settings(root, {"enabled": False})
+        sid_offon = "synthoff-0000-4000-8000-000000000002"
+        tr_offon = tmp_path / f"{sid_offon}.jsonl"
+        tr_offon.write_text(
+            "\n".join([
+                json.dumps({"type": "user", "message": {"content": "#carry Keep this note."}}),
+                json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "Noted while off."}]}}),
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_offon, "transcript_path": str(tr_offon), "prompt": "#carry Keep this note.", "cwd": cwd}),
+            env=sub_env,
+        )
+        _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "Stop", "session_id": sid_offon, "transcript_path": str(tr_offon), "last_assistant_message": "Noted while off.", "cwd": cwd}),
+            env=sub_env,
+        )
+        with tr_offon.open("a", encoding="utf-8") as fh:
+            fh.write(
+                json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "cmp-while-off", "timestamp": "2026-12-18T11:30:00Z"}) + "\n",
+            )
+        off_compact_res = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_offon, "transcript_path": str(tr_offon), "prompt": "Post-compact while off.", "cwd": cwd}),
+            env=sub_env,
+        )
+        assert "Keep this note." in off_compact_res.stdout
+        ctx_before_on = len(srv.context_calls)
+        _write_settings(root, {"enabled": True, "grace_turns": 20})
+        on_after_res = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_offon, "transcript_path": str(tr_offon), "prompt": "Turn after enabling memory.", "cwd": cwd}),
+            env=sub_env,
+        )
+        assert len(srv.context_calls) == ctx_before_on
+        assert "Synthetic memory packet #" not in on_after_res.stdout
+
+        # 5. Malformed pending_restore.json entries (scalar/unhashable delivery_key, non-numeric lease_until_ts)
+        #    must fail visibly without dropping any part of the ledger.
+        mal_folder = chatstore.folder(root, "DEMO", "cc-synthoff")
+        (mal_folder / "memory").mkdir(parents=True, exist_ok=True)
+        (mal_folder / "memory" / "pending_restore.json").write_text(
+            json.dumps({
+                "delivered_boundaries": [{"delivery_key": 123}, {"delivery_key": [{"bad": 1}, "x"]}],
+                "pending": [
+                    {"delivery_key": "not-a-pair", "lease_until_ts": "bad"},
+                    {
+                        "delivery_key": [sid_offon, "cmp-valid-after-on"],
+                        "entry_mode": "compact",
+                        "source_tool": "hook_compact",
+                        "session_id": sid_offon,
+                        "boundary_key": "cmp-valid-after-on",
+                        "lease_until_ts": "not-a-float",
+                    },
+                ],
+            }),
+            encoding="utf-8",
+        )
+        damaged = mal_folder / "memory" / "pending_restore.json"
+        original = damaged.read_bytes()
+        mal_res = _run_hook(
+            "claude-code-capture.py",
+            ["--project", "DEMO", "--data-root", str(root), "--tool", "claude-code"],
+            json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_offon, "transcript_path": str(tr_offon), "prompt": "Keep damaged debt intact.", "cwd": cwd}),
+            env=sub_env,
+        )
+        assert "memory-restore-failed" in mal_res.stdout
+        assert damaged.read_bytes() == original
+
+
+def test_inherit_whole_turn_refusal_and_scope(tmp_path: Path) -> None:
+    capture = _load_capture()
+    root = tmp_path
+    _write_settings(root, {"enabled": True})
+    _seed_completed_chat(root, "synth-par-alpha", [("Question", "Answer")])
+    _seed_completed_chat(root, "synth-foreign", [("Question", "Answer")], project="OTHER")
+    _seed_completed_chat(root, "synth-child", [("Question", "Answer")])
+    cap = capture.TurnCapture(root, "DEMO", "synth-child")
+    cap.apply_inherit_commands("(see #inherit synth-par-alpha).", turn_number=2)
+    path = cap.folder / "memory" / "lineage.json"
+    pending = path.with_name("pending_restore.json")
+    frozen = path.read_bytes(), pending.read_bytes()
+    cases = [
+        "#inherit-off</pasted_content @bad>",
+        "#inherit #inherit-off", "#inherit @bad #inherit-off", "#inherit-off synth-par-alpa",
+        "#inherit-off synth-child", "#inherit-off synth-foreign", "#inherit-off synth-par-alpha.,",
+        "#inherit-off</pasted_content>@synth-par-alpha",
+        "<pasted_content>#inherit synth-par-alpha</pasted_content> synth-par-beta:1:2",
+        "#inherit synth-par-alpha:" + "1" * 5000,
+    ]
+    cases.extend(f"#inherit-off</pasted_content{suffix}>" for suffix in ("-bad", ":bad", "@bad"))
+    cases.extend(f"<pasted_content>#inherit-off</pasted_content> {arg}" for arg in ("synth-par-alpha", "@synth-par-alpha"))
+    for sep in (" ", "\t", "\n", "\r\n"):
+        for bad in ("#inherit @bad", "#inherit synth-missing", "#inherit-off synth-foreign"):
+            cases.append(f"#inherit synth-par-alpha{sep}{bad}")
+    for text in cases:
+        result = cap.apply_inherit_commands(text, turn_number=3)
+        assert "refused" in " ".join(result), (text, result)
+        assert (path.read_bytes(), pending.read_bytes()) == frozen, text
+    # The first removal must not leak out if a later command targets a now inaccessible chat.
+    parent = chatstore.folder(root, "DEMO", "synth-par-alpha")
+    parent.rename(tmp_path / "outside")
+    for first in ("#inherit-off", "#inherit-off synth-par-alpha"):
+        result = cap.apply_inherit_commands(first + "\n#inherit-off synth-par-alpha", turn_number=4)
+        assert "refused" in " ".join(result)
+        assert (path.read_bytes(), pending.read_bytes()) == frozen
+    cap.apply_inherit_commands("Please #inherit-off synth-par-alpha.", turn_number=4)
+    assert json.loads(path.read_bytes())["suppressed_auto_forks"] == ["synth-par-alpha"]
+    for digit in ("²", "٣", "３", "⁴"):
+        assert chatmarkup_core._natural_id_key("tp_1" + digit)[-1] == (1, digit)
+
+
+def test_spooled_inherit_off_parent_and_empty_compact(tmp_path: Path) -> None:
+    capture = _load_capture()
+    parent = "synth-par-alpha"
+    _seed_completed_chat(tmp_path, parent, [("Question", "Answer")])
+    _seed_completed_chat(tmp_path, "synth-par-beta", [("Question", "Answer")])
+    _seed_completed_chat(tmp_path, "synth-child", [("Question", "Answer")])
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-child")
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "memory": {"enabled": True}, "chats": {parent: {"memory": False}},
+    }), encoding="utf-8")
+    with capture.shared.locked(cap.meta_path, timeout_s=1.0) as held:
+        assert held
+        sig = cap.open_turn("#inherit synth-par-alpha", deliver=True)
+        assert sig.get("spooled")
+        assert "state=off" in " ".join(sig["inherit_notices"])
+        assert not (cap.folder / "memory" / "pending_restore.json").exists()
+        second = cap.open_turn("#inherit synth-par-beta", deliver=True, defer_restore=True)
+        assert second["turn_number"] == sig["turn_number"]
+        assert "linked synth-par-beta:1" in " ".join(second["inherit_notices"])
+        off = cap.open_turn("#inherit-off synth-par-alpha", deliver=True, defer_restore=True)
+        assert "removed synth-par-alpha" in " ".join(off["inherit_notices"])
+    _write_settings(tmp_path, {"enabled": False})
+    cap.run_pending_memory_restore(via="prompt", turn_number=2)
+    cap.note_compacts([capture.shared.now_epoch()])
+    ledger = cap.folder / "carried.jsonl"
+
+    def check_once(expected: int, **kwargs: str) -> None:
+        for _ in range(2):
+            assert not cap.handle_compaction_restore(**kwargs)
+            lines = ledger.read_text(encoding="utf-8").splitlines()
+            assert len(lines) == expected
+            assert json.loads(lines[-1])["chars"] == 0
+
+    check_once(1, via="prompt", session_id="child", transcript_path="")
+    for count, key in enumerate(("first", "second"), start=2):
+        check_once(count, via="session-start", event_id=key, session_id="child")
+
+    transcript = tmp_path / "compact.jsonl"
+    transcript.write_text('{"subtype":"compact_boundary"}\n', encoding="utf-8")
+    check_once(4, via="prompt", transcript_path=str(transcript))
+
+
+def test_restore_lease_uses_shared_process_check(monkeypatch: pytest.MonkeyPatch) -> None:
+    capture = _load_capture()
+    other = os.getpid() + 1
+    starts = {other: 0.0, other + 1: None}
+    monkeypatch.setattr(capture.shared, "process_started", starts.__getitem__)
+    assert not capture._pid_is_alive_other(os.getpid())
+    assert capture._pid_is_alive_other(other)
+    assert not capture._pid_is_alive_other(other + 1)
+
+
+def test_inherit_masked_commands_wrappers_and_missing_module(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    capture = _load_capture()
+    for tail in ("##pin", "##now", "###pin"):
+        text = f"#inherit synth-par-alpha {tail}"
+        if tail.startswith("###"):
+            text = "#" * 2 + text
+        assert capture._parse_inherit_commands(text) == [("inherit", ["synth-par-alpha"], None)]
+    text = "#inherit synth-par-alpha #pin"
+    for said, spans in (("###inherit synth-par-alpha #now", ()), (text, ((text.index("#pin"), len(text)),))):
+        assert capture._parse_inherit_commands(said, quote_spans=spans) == [("inherit", ["synth-par-alpha"], None)]
+    for count in (1, 4000, 20000):
+        wrappers = "</pasted_content>" * count
+        assert capture._strip_closing_wrappers("prefix" + wrappers) == "prefix"
+        assert capture._strip_closing_wrappers(wrappers + "x") == wrappers + "x"
+    assert len(capture._parse_inherit_commands("#inherit synth-a " * 4000)) == 4000
+    long_args = capture._parse_inherit_commands("#inherit synth-a " + "a " * 4000 + "synth-b")
+    assert len(long_args[0][1]) == 4002
+    monkeypatch.setattr(capture, "lineage_mod", None)
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-child")
+    signals = cap.open_turn("#inherit synth-par-alpha", deliver=True)
+    assert "#inherit not applied: lineage module unavailable" in capture.format_signals(signals)
+
+
+def test_damaged_restore_doc_never_replaced(tmp_path: Path) -> None:
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True})
+    folder = _seed_completed_chat(tmp_path, "synth-child", [("Question", "Answer")])
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-child")
+    path = folder / "memory" / "pending_restore.json"
+    path.parent.mkdir(exist_ok=True)
+    invalid_pid = json.dumps({"delivered_boundaries": [], "pending": [{
+        "entry_mode": "compact", "source_tool": "hook_compact", "delivery_key": ["s", "k"],
+        "session_id": "s", "boundary_key": "k", "in_flight_pid": 1 << 32, "lease_until_ts": 1e12,
+    }]}).encode()
+    duplicate = b'{"pending":[{}],"pending":[],"delivered_boundaries":[]}'
+    for raw in (invalid_pid, duplicate, b'{"pending":[],}', b'[]', b'{}', b'\xff', b'{"pending":{},"delivered_boundaries":[]}'):
+        path.write_bytes(raw)
+        assert "memory-restore-failed" in cap.handle_compaction_restore(via="session-start", event_id="synth")
+        assert "memory-restore-failed" in cap.run_pending_memory_restore(via="prompt")
+        assert "memory-restore-failed" in cap.apply_inherit_commands("#inherit-off", turn_number=2)[0]
+        assert path.read_bytes() == raw
+        assert set(path.parent.iterdir()) == {path}
+
+
+def test_inherit_reports_pruned_path(tmp_path: Path) -> None:
+    capture = _load_capture()
+    for name in ("synth-child", "synth-parent", "synth-grand"):
+        _seed_completed_chat(tmp_path, name, [("Question", "Answer")])
+    parent = capture.TurnCapture(tmp_path, "DEMO", "synth-parent")
+    parent.apply_inherit_commands("#inherit synth-grand", turn_number=2)
+    (tmp_path / "settings.json").write_text(json.dumps({
+        "memory": {"enabled": True}, "chats": {"synth-parent": {"memory": False}},
+    }), encoding="utf-8")
+    child = capture.TurnCapture(tmp_path, "DEMO", "synth-child")
+    notices = child.apply_inherit_commands("#inherit synth-parent", turn_number=2)
+    assert "synth-grand не передан: путь идёт через чат synth-parent с выключенной памятью; унаследуй synth-grand прямо, если он нужен" in " ".join(notices)
+    assert not child._pending_restore_path().exists()
+
+
+def test_stop_calibration_reaches_prompt_once_per_interval(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True, "weight_calibration_hints": True, "grace_turns": 1})
+    _seed_completed_chat(tmp_path, "synth-child", [("Question", "Answer")] * 20)
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-child")
+    monkeypatch.setenv("SP_PORT", "1")
+    monkeypatch.setattr(cap, "_post_memory_endpoint", lambda *_a, **_kw: (
+        200, {"calibration_hint": "[SP Memory] Weight calibration hint: synthetic"},
+    ))
+    for turn, expected in ((20, True), (21, False), (34, False), (35, True)):
+        cap.report_stop_bypass_reads(turn_number=turn, raw_chat_targets=[])
+        assert ("Weight calibration hint" in cap.memory_reminder(turn + 1)) is expected
+        assert "Weight calibration hint" not in cap.memory_reminder(turn + 1)
+    cap.report_stop_bypass_reads(turn_number=50, raw_chat_targets=[])
+    assert "Weight calibration hint" in cap.memory_reminder(53)
+    assert "Weight calibration hint" not in cap.memory_reminder(54)
+
+
+def test_empty_role_session_waits_for_compact_boundary(tmp_path: Path) -> None:
+    capture = _load_capture()
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-empty")
+    cap.folder.mkdir(parents=True)
+    cap.meta_path.write_text('{"session_ref":"empty"}', encoding="utf-8")
+    assert not cap.handle_compaction_restore(via="session-start", session_id="empty", after_turn=0)
+    assert not (cap.folder / "carried.jsonl").exists()
+    notice = cap.handle_compaction_restore(via="session-start", session_id="empty", event_id="explicit")
+    assert not notice
+    assert json.loads((cap.folder / "carried.jsonl").read_text(encoding="utf-8"))["chars"] == 0
+
+
+def test_deep_inherit_state_and_restore_race(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    capture = _load_capture()
+    for cid in ("synth-root", "synth-active", "synth-disabled", "synth-grand"):
+        _seed_completed_chat(tmp_path, cid, [("Question", "Answer")])
+    for cid, pid in (("synth-disabled", "synth-grand"), ("synth-active", "synth-disabled")):
+        cap = capture.TurnCapture(tmp_path, "DEMO", cid)
+        cap.apply_inherit_commands(f"#inherit {pid}", turn_number=2)
+    root = capture.TurnCapture(tmp_path, "DEMO", "synth-root")
+    for state in ("off", "unknown"):
+        monkeypatch.setattr(root, "_memory_state", lambda cid="", mode=state: mode if cid == "synth-disabled" else "on")
+        msg = " ".join(root.apply_inherit_commands("#inherit synth-active", turn_number=2))
+        if state == "off":
+            assert "synth-disabled не передан: память чата выключена" in msg
+            assert "synth-grand не передан: путь идёт через чат synth-disabled с выключенной памятью; унаследуй synth-grand прямо, если он нужен" in msg
+        else:
+            assert "synth-grand не передан: memory not transferred: chat memory state is unknown for synth-disabled" in msg
+            assert "выключенной" not in msg
+
+    def failed_read(*args: Any, **kwargs: Any) -> None:
+        raise capture.lineage_mod.chatmarkup_core.MemoryStorageError("damaged lineage")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(capture.lineage_mod, "resolve_effective_cutoffs", failed_read)
+        msg = " ".join(root.apply_inherit_commands("#inherit synth-active", turn_number=3))
+        assert "could not verify ancestor paths after linking" in msg
+        assert "linked synth-active:1" in msg
+        debt = json.loads(root._pending_restore_path().read_bytes())["pending"]
+        assert any(entry["turn"] == 3 for entry in debt)
+
+    original = root.enqueue_memory_restore
+
+    def damage(**kwargs: Any) -> bool:
+        root._pending_restore_path().write_bytes(b"[")
+        return original(**kwargs)
+
+    monkeypatch.setattr(root, "enqueue_memory_restore", damage)
+    sig = root.open_turn("#inherit synth-active", deliver=True)
+    assert "memory-restore-failed" in capture.format_signals(sig)
+    assert root._pending_restore_path().read_bytes() == b"["
+
+
+@pytest.mark.parametrize("tool", ["codex", "antigravity"])
+def test_calibration_stop_callers(tmp_path: Path, tool: str) -> None:
+    _write_settings(tmp_path, {"enabled": True, "grace_turns": 0, "weight_calibration_hints": True})
+    with _StubMemoryServer() as srv:
+        srv.ack_hint = "[SP Memory] Weight calibration hint: synthetic"
+        env = {**_home_env(tmp_path), "SP_PORT": str(srv.port)}
+        sid = "00000000-0000-4000-8000-000000000039"
+        args = ["--project", "DEMO", "--data-root", str(tmp_path)]
+        tr = tmp_path / ".gemini" / "antigravity-cli" / "brain" / sid / ".system_generated" / "logs" / "transcript.jsonl"
+        if tool == "codex":
+            args.extend(["--tool", tool])
+            script = "claude-code-capture.py"
+            prompt = {"hook_event_name": "UserPromptSubmit", "session_id": sid, "prompt": "First", "cwd": str(tmp_path)}
+            stop = {"hook_event_name": "Stop", "session_id": sid, "turn_id": "cx1", "last_assistant_message": "Answer", "cwd": str(tmp_path)}
+            follow = {**prompt, "prompt": "Next"}
+        else:
+            script = "antigravity_capture.py"
+            tr.parent.mkdir(parents=True)
+            tr.write_text("", encoding="utf-8")
+            prompt = {"hookEventName": "PreInvocation", "conversationId": sid, "cwd": str(tmp_path),
+                      "transcriptPath": str(tr), "lastUserInput": "First"}
+            stop = {**prompt, "hookEventName": "Stop"}
+            follow = {**prompt, "lastUserInput": "Next"}
+        _run_hook(script, args, json.dumps(prompt), env=env)
+        if tool == "antigravity":
+            tr.write_text('{"type":"USER_INPUT","source":"USER_EXPLICIT","content":"First"}\n'
+                          '{"type":"PLANNER_RESPONSE","source":"MODEL","status":"DONE","content":"Answer"}\n', encoding="utf-8")
+        _run_hook(script, args, json.dumps(stop), env=env)
+        assert any(c["body"]["kind"] == "stop_observed" for c in srv.ack_calls)
+        result = _run_hook(script, args, json.dumps(follow), env=env)
+        assert "Weight calibration hint: synthetic" in result.stdout

@@ -47,8 +47,8 @@ from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from capture import (OPEN_TURN_REASONS, TurnCapture, _turntimes, describe_stop, format_signals, msgs,  # noqa: E402
-                     record_failure, shared, terminal_types, usage_only)
+from capture import (OPEN_TURN_REASONS, TurnCapture, _turntimes, describe_stop, extract_raw_chat_md_reads,  # noqa: E402
+                     format_signals, msgs, record_failure, shared, terminal_types, usage_only)
 
 
 _PREFIX = {"claude-code": "cc", "codex": "codex"}
@@ -264,6 +264,7 @@ class Segment:
         self.title = ""
         self.skills: list[dict] = []
         self.touched: list[str] = []
+        self.raw_chat_reads: list[str] = []
         self.committed = False
         self.points: list = []
         # The turn's shell calls that may make a commit, with their times.
@@ -345,7 +346,7 @@ class Segment:
                 self.compacts.append(at)
         if _is_human_prompt(rec):
             # Everything before this prompt belongs to an earlier turn.
-            self.text, self.skills, self.touched = "", [], []
+            self.text, self.skills, self.touched, self.raw_chat_reads = "", [], [], []
             self.committed = False
             self.calls = shared.CommitCalls()
             content = (rec.get("message") or {}).get("content")
@@ -381,6 +382,9 @@ class Segment:
         for path in shared.touched_files(rec):
             if path not in self.touched:
                 self.touched.append(path)
+        for other_chat in extract_raw_chat_md_reads(rec):
+            if other_chat not in self.raw_chat_reads:
+                self.raw_chat_reads.append(other_chat)
         if shared.ran_commit(rec):
             self.committed = True
         self.calls.take(rec)
@@ -760,9 +764,9 @@ def main() -> int:
             said: dict[str, object] = {"hookSpecificOutput": {"hookEventName": event, "additionalContext": text}}
             if tab_line:
                 said["systemMessage"] = tab_line.pop()   # one JSON answer: the notice and the tab's mark together
-            print(json.dumps(said))
+            print(json.dumps(said), flush=True)
         else:
-            print(text, file=say)
+            print(text, file=say, flush=True)
     if not Path(args.data_root).is_dir():
         # Never build a data root from here: an unmounted drive or a moved
         # folder would get a stray tree. Say so, where it is read.
@@ -776,6 +780,7 @@ def main() -> int:
             else shared.HOOK_STOP_LOCK_TIMEOUT_S
         )
         cap = TurnCapture(args.data_root, args.project, agent, lock_timeout_s=lock_timeout_s)
+        cap.defer_guide_ack = True
         if event == "SessionStart":
             source = payload.get("source")
             if args.tool in ("claude-code", "codex") and session_id and not other_thread:
@@ -792,9 +797,16 @@ def main() -> int:
                                     helper_of_by=by, session_start=True)
                     write_breadcrumb(args.data_root, args.project, session_id, cwd, tool=args.tool)
             if args.tool == "claude-code" and source == "compact":
-                carried = cap.give_back_carried("session-start", shared.now_epoch())
-                if carried:
-                    print(carried)
+                restored = cap.handle_compaction_restore(
+                    via="session-start",
+                    session_id=session_id,
+                    transcript_path=str(payload.get("transcript_path") or ""),
+                    event_id=str(payload.get("compact_event_id") or payload.get("uuid") or ""),
+                    after_turn=cap.last_turn_number(),
+                )
+                if restored:
+                    print(restored, flush=True)
+                    cap.acknowledge_memory_guide()
             if session_id and source in ("resume", "compact"):
                 role = cap.role_context(session_id)
                 if role:
@@ -836,22 +848,39 @@ def main() -> int:
                 close_overtaken(cap, prompt, transcript)
             elif args.tool == "codex" and transcript and session_ref:
                 cap.complete_turn("", transcript=transcript, recover_session=session_ref)
-            signals = cap.open_turn(prompt, deliver=True, session_ref=session_ref)
+            signals = cap.open_turn(
+                prompt,
+                deliver=True,
+                session_ref=session_ref,
+                transcript_path=transcript,
+                defer_restore=args.tool == "claude-code",
+            )
+            fork_hint = ""
+            if args.tool == "claude-code" and transcript and not signals.get("ping"):
+                fork_hint = cap.maybe_auto_fork(
+                    transcript, session_id=session_id,
+                    deliver=not (signals.get("spooled") or signals.get("message_stray") or signals.get("mid_turn_wake")),
+                )
             if args.tool == "codex" and not other_thread and not kind and shared.codex_daemon_above():
                 # After the turn is recorded: the mark's line is this answer's.
                 line = cap.tab_mark()
                 if line:
                     tab_line.append(line)
-            notice = format_signals(signals, args.tool)
+            role_ctx = ""
             if args.tool == "claude-code" and not signals.get("ping") and not cap.is_helper():
-                # A compaction no SessionStart answered (a folder set up before
-                # that hook): the carried messages come with this prompt.
-                due = cap.compactions_due(str(payload.get("transcript_path") or ""))
-                if due:
-                    carried = cap.give_back_carried("prompt", due[-1])
-                    notice = "\n".join(filter(None, (notice, carried, cap.role_context(session_id))))
+                restored = cap.handle_compaction_restore(
+                    via="prompt",
+                    session_id=session_id,
+                    transcript_path=transcript,
+                    turn_number=int(signals.get("turn_number") or 0) or None,
+                )
+                if restored:
+                    role_ctx = cap.role_context(session_id) if cap._last_restore_mode == "compact" else ""
+                    signals["memory_restore_notice"] = restored
+            notice = "\n".join(filter(None, (fork_hint, format_signals(signals, args.tool), role_ctx)))
             if notice:
                 tell(notice)
+                cap.acknowledge_memory_guide()
             if tab_line:
                 print(json.dumps({"systemMessage": tab_line.pop()}, ensure_ascii=False))
         elif event == "Stop" or event in _USAGE_ONLY_EVENTS:
@@ -926,6 +955,13 @@ def main() -> int:
                               if transcript_path else None, stop_observation=observation)
             if not ping:
                 cap.note_chat_title(seg.title)
+                if args.tool == "claude-code" and not cap.is_helper():
+                    cap.report_stop_bypass_reads(
+                        turn_number=turn or cap.last_turn_number(),
+                        raw_chat_targets=seg.raw_chat_reads,
+                    )
+                elif args.tool == "codex":
+                    cap.request_calibration_hint()
             response = {}
             parts: list[str] = []
             if not ping and args.tool == "claude-code":

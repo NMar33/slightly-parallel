@@ -1923,7 +1923,7 @@ def test_real_codex_clean_home_turn_frames_match_only_their_latest_prompt():
         if label in ("wrapped", "without_mark", "scrolled_200"):
             assert not termlib.codex_turn_matches("alpha single line turn probe", bubble), label
             assert not termlib.codex_turn_matches("delta fifth turn without hook mark", bubble), label
-        if label == "multiline_with_draft":
+        if label in ("multiline_with_draft", "unshaded_0170_multiline_draft"):
             assert not termlib.codex_turn_matches("draft line one\ndraft line two", bubble)
             assert not termlib.codex_turn_matches("draft line one", bubble)
 
@@ -2215,6 +2215,7 @@ def test_a_codex_chat_without_a_mark_links_only_on_an_unambiguous_live_turn(
             assert tablink.linked_by_turn(meta)
         else:
             assert not meta.get("terminal") and not meta.get("terminal_by")
+            assert tablink.proved_codex_tab(root, chat) == ""
             if case == "negative_unreadable_other_tab":
                 assert any(first in line for line in faults)
     finally:
@@ -2357,24 +2358,20 @@ def test_a_turn_link_never_overwrites_mark_or_direct_process_and_upgrades_or_dro
         world.close()
 
 
-def test_turn_link_is_display_only_across_all_consumers_and_controlled_by_one_condition(
+def test_turn_link_controls_display_and_typing_across_all_consumers(
     tmp_path: Path, capture, monkeypatch
 ):
-    """While tablink.TURN_ALLOWS_TYPING is False (default, pending operator decision):
-    - Display consumers (agent_links, listing, pane_titles + plain_tab_agents, terminal_tabs) show
-      a live 'turn' link in strict order mark > process (breadcrumb & writer-lock) > turn, and fail
-      closed on tampered double live 'turn' while still allowing 'mark'/'process' to win.
-    - Typing / draft / keep-alive consumers (occupant_why, _codex_terminal, _draft_connection,
-      pingstatus) reject 'turn' (occupant_why == WHY_TURN_UNTYPED, pingstatus == 'waiting_input').
-    - Flipping the single boolean tablink.TURN_ALLOWS_TYPING = True enables all 4 typing consumers
-      for 'turn' while preserving mark > process > turn."""
+    """Display and input require unique ownership, in order mark > process > turn.
+    Disabling turn input keeps the display link while blocking all four input consumers."""
+    from itertools import product
+
     from fastapi.testclient import TestClient
 
     from backend import chatstore, drafteditor, msgdeliver, pingstate, pingstatus, terminal_limit
     from backend.routers import termwin
     from backend.server import create_app
 
-    assert tablink.TURN_ALLOWS_TYPING is False
+    assert tablink.TURN_ALLOWS_TYPING is True
 
     root = tmp_path / "data"
     (root / "projects/alpha/chats").mkdir(parents=True)
@@ -2502,12 +2499,6 @@ def test_turn_link_is_display_only_across_all_consumers_and_controlled_by_one_co
                 if tablink.tab_current_agent(links_map.get(tid), plain_obs.get(tid, ""), live=True) == agent
             ]
 
-            by_occ = [tid for tid in (t1, t2) if msgdeliver.occupant_why(root, agent, int(panes[tid]["pid"])) == ""]
-            chosen = msgdeliver._codex_terminal(root, agent)
-            by_choice = [chosen] if chosen else []
-            by_draft = [tid for tid in (t1, t2) if msgdeliver._draft_connection(root, tid, agent, panes[tid]) is not None]
-            p_info = pingstatus.statuses(root)[agent]
-            by_ping = [str(world.meta(agent).get("terminal"))] if p_info["state"] in ("eligible", "scheduled", "quiet_hours") else []
             return (
                 {
                     "agent_links": by_links,
@@ -2516,27 +2507,34 @@ def test_turn_link_is_display_only_across_all_consumers_and_controlled_by_one_co
                     "plain_tab_agents": by_plain,
                     "terminal_tabs": by_tabs,
                 },
-                {
-                    "occupant_why": by_occ,
-                    "terminal_choice": by_choice,
-                    "draft_connection": by_draft,
-                    "pingstatus": by_ping,
-                },
+                query_input(agent),
             )
 
-        # Default TURN_ALLOWS_TYPING = False: display shows [t2], typing refuses everywhere.
-        display_ans, typing_ans = query_consumers(turn_chat)
-        assert display_ans == {k: [t2] for k in display_ans}, display_ans
-        assert typing_ans == {k: [] for k in typing_ans}, typing_ans
-        assert msgdeliver.occupant_why(root, turn_chat, p2) == tablink.WHY_TURN_UNTYPED
-        assert pingstatus.statuses(root)[turn_chat]["state"] == "waiting_input"
+        def query_input(agent: str) -> dict[str, list[str]]:
+            by_occ = [tid for tid in (t1, t2) if msgdeliver.occupant_why(root, agent, int(panes[tid]["pid"])) == ""]
+            chosen = msgdeliver._codex_terminal(root, agent)
+            by_choice = [chosen] if chosen else []
+            by_draft = [tid for tid in (t1, t2) if msgdeliver._draft_connection(root, tid, agent, panes[tid]) is not None]
+            p_info = pingstatus.statuses(root)[agent]
+            by_ping = [str(world.meta(agent).get("terminal"))] if p_info["state"] in ("eligible", "scheduled", "quiet_hours") else []
+            return {
+                "occupant_why": by_occ,
+                "terminal_choice": by_choice,
+                "draft_connection": by_draft,
+                "pingstatus": by_ping,
+            }
 
-        # Single-condition check: flipping TURN_ALLOWS_TYPING = True enables all 4 typing consumers on [t2].
-        monkeypatch.setattr(tablink, "TURN_ALLOWS_TYPING", True)
+        with monkeypatch.context() as disabled:
+            disabled.setattr(tablink, "TURN_ALLOWS_TYPING", False)
+            display_ans, typing_ans = query_consumers(turn_chat)
+            assert display_ans == {k: [t2] for k in display_ans}, display_ans
+            assert typing_ans == {k: [] for k in typing_ans}, typing_ans
+            assert msgdeliver.occupant_why(root, turn_chat, p2) == tablink.WHY_TURN_UNTYPED
+            assert pingstatus.statuses(root)[turn_chat]["state"] == "waiting_input"
+
         display_on, typing_on = query_consumers(turn_chat)
         assert display_on == {k: [t2] for k in display_on}, display_on
         assert typing_on == {k: [t2] for k in typing_on}, typing_on
-        monkeypatch.setattr(tablink, "TURN_ALLOWS_TYPING", False)
 
         # Strength order: direct writer-lock (process) on t2 overrides turn_chat on t2 (and clears owner_tab in listing).
         lock_chat = world.chat()
@@ -2562,6 +2560,26 @@ def test_turn_link_is_display_only_across_all_consumers_and_controlled_by_one_co
         assert listed[t1].get("moved_to") != t2
         writer_locks.clear()
         termlib.put(root, {"id": t1, "backend": "tmux", "kind": "shell", "project": "alpha", "agent_id": ""})
+
+        # New proof can arrive after the turn link, without any listing refresh.
+        original = world.meta(lock_chat)
+        rival_path = crumb_dir / f"{lock_chat}.json"
+        for marked, writer, direct in product((False, True), repeat=3):
+            rival = dict(original)
+            if marked:
+                rival.update(terminal=t2, terminal_by="mark", tab_program=world.meta(turn_chat)["tab_program"])
+            world.meta_path(lock_chat).write_text(json.dumps(rival), encoding="utf-8")
+            writer_locks[t2] = lock_chat if writer else ""
+            crumb = {"agent_id": lock_chat, "session_id": lock_chat, "at": time.time(),
+                     "pids": [p2], "shared_daemon": False}
+            rival_path.write_text(json.dumps(crumb if direct else {}), encoding="utf-8")
+            actual = query_input(turn_chat)
+            expected = [] if marked or writer or direct else [t2]
+            assert actual == {k: expected for k in actual}, (marked, writer, direct, actual)
+        writer_locks.clear()
+        rival_path.write_text("{}", encoding="utf-8")
+        world.meta_path(lock_chat).write_text(json.dumps(original), encoding="utf-8")
+        assert all(tabs == [t2] for tabs in query_input(turn_chat).values())
 
         # Tampered double live 'turn' on t2 fails closed for both turn chats, while a direct process chat still wins t2.
         second_turn = world.chat()
@@ -3259,6 +3277,7 @@ def test_turn_link_fails_closed_when_tmux_pane_metadata_or_owner_turn_timestamp_
         assert got == want
         assert not world.meta(chat).get("terminal")
         assert "tab_program" not in world.meta(chat)
+        assert tablink.proved_codex_tab(root, chat) == ""
         if resident:
             assert world.meta(resident).get("terminal") == tab
     finally:
@@ -3280,3 +3299,81 @@ def test_zero_or_negative_tool_started_in_newer_breadcrumb_still_conflicts():
         pane_is_agent=lambda _pid: False,
     )
     assert "codex-0000000b" in why
+
+
+def test_unhashable_link_proof_is_ignored():
+    for proof in ([], {}):
+        meta = {"terminal": "tab", "terminal_by": proof}
+        assert not tablink.has_recorded_screen_link(meta)
+        assert not hookshared.has_screen_tab_link(meta)
+
+
+def test_positive_epoch_rejects_strings_while_read_breadcrumb_converts_legacy_numeric_strings(tmp_path):
+    """_positive_epoch is built on hookshared._finite_or_none (strings rejected across meta fields),
+    while _read_breadcrumb converts legacy numeric string ``"at"`` values (e.g. ``"at": "20"`` in
+    test_breadcrumb_cache.py) before checking _positive_epoch."""
+    assert tablink._positive_epoch(20) == 20.0
+    assert tablink._positive_epoch(1797690000.25) == 1797690000.25
+    for bad in ("20", "1797690000.25", "0", "0.0", "-1", "", "nan", "inf", "-inf", "abc", 0, 0.0, -1, True, False, None):
+        assert tablink._positive_epoch(bad) is None, repr(bad)
+
+    sess = tmp_path / ".sessions" / "alpha"
+    sess.mkdir(parents=True)
+    (sess / "ok.json").write_text(
+        json.dumps({"agent_id": "cc-00000002", "at": "20", "pids": [21]}),
+        encoding="utf-8",
+    )
+    (sess / "zero.json").write_text(
+        json.dumps({"agent_id": "cc-00000003", "at": "0", "pids": [31]}),
+        encoding="utf-8",
+    )
+    (sess / "neg.json").write_text(
+        json.dumps({"agent_id": "cc-00000004", "at": "-5", "pids": [41]}),
+        encoding="utf-8",
+    )
+    (sess / "huge.json").write_text(
+        json.dumps({"agent_id": "cc-00000006", "at": 10**400, "pids": [61]}),
+        encoding="utf-8",
+    )
+    (sess / "nan.json").write_text(
+        json.dumps({"agent_id": "cc-00000005", "at": "nan", "pids": [51]}),
+        encoding="utf-8",
+    )
+    crumbs = tablink.process_breadcrumbs(tmp_path)
+    assert [(c["agent_id"], c["at"]) for c in crumbs] == [("cc-00000002", 20.0)]
+
+
+def test_codex_0170_unshaded_composer_allowlist_and_closed_failures():
+    """Codex 0.170 in detached tmux (without OSC 11 background reply) renders the submitted
+    user-prompt bubble with background 48;5;238, and the bottom composer without horizontal
+    rules and without composer background (bold '›', blank spacer above status, and shortcuts
+    or warnings footer). Verify both 0-warning and N-warning footers pass while unbold '›',
+    orphan top rule, unindented continuation, dim history line, or missing footer fail closed."""
+    base = _TURN_FIXTURE["frames"]["unshaded_0170_idle"]["screen"]
+    no_warn = base.replace("                      ⚠ \x1b[38;5;179m2 warnings\x1b[39m · \x1b[1mf2\x1b[0m to view", "")
+    one_warn = base.replace("2 warnings", "1 warning")
+    for variant in (base, no_warn, one_warn):
+        bubble = termlib.codex_last_user_turn(variant)
+        assert bubble is not None
+        assert termlib.codex_turn_matches("fourth operator turn without hook mark", bubble)
+        assert not termlib.codex_turn_matches("initial warmup prompt", bubble)
+
+    # Negative mutations on Shape C must all fail closed (None).
+    unbold_glyph = base.replace("\x1b[1m›\x1b[0m \x1b[2mAsk Codex", "› \x1b[2mAsk Codex")
+    orphan_top_rule = base.replace(
+        "\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex",
+        f"\n{'─' * 80}\n\x1b[1m›\x1b[0m \x1b[2mAsk Codex",
+    )
+    unindented_draft_cont = _TURN_FIXTURE["frames"]["unshaded_0170_multiline_draft"]["screen"].replace(
+        "\n  draft line two\n", "\ndraft line two\n",
+    )
+    no_composer_row = base.replace("\x1b[1m›\x1b[0m \x1b[2mAsk Codex to do anything\n", "")
+    no_footer_hint = "\n".join(base.rstrip("\n").split("\n")[:-1]) + "\n"
+    for name, bad_screen in (
+        ("unbold_glyph", unbold_glyph),
+        ("orphan_top_rule", orphan_top_rule),
+        ("unindented_draft_cont", unindented_draft_cont),
+        ("no_composer_row", no_composer_row),
+        ("no_footer_hint", no_footer_hint),
+    ):
+        assert termlib.codex_last_user_turn(bad_screen) is None, name

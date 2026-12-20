@@ -260,6 +260,21 @@ def test_a_join_elsewhere_and_the_delete_never_both_pass(root: Path, tmp_path: P
 # The one-chat move
 # ---------------------------------------------------------------------------
 
+def test_move_refuses_while_root_lineage_is_locked(op: TestClient, root: Path) -> None:
+    from backend import hookshared, memory_lineage
+
+    post(op, A, op="join", project="BETA")
+    with hookshared.locked(root / memory_lineage.LINEAGE_LOCK_STEM) as held:
+        assert held
+        before = tree(root)
+        response = op.post(f"/api/agents/{A}/move-chat", json={"to": "BETA"})
+        assert response.status_code == 409
+        assert ".lineage" in response.json()["detail"]
+        assert tree(root) == before
+    assert (root / ".lineage.lock").is_file()
+    assert not (root / "projects" / ".lineage.lock").exists()
+
+
 def test_the_move_happy_path_then_the_delete(op: TestClient, root: Path) -> None:
     post(op, A, op="join", project="BETA")
     src = chatstore.folder(root, "ALPHA", A)
@@ -934,3 +949,24 @@ def test_notes_cores_and_capture_take_one_project_code(op: TestClient, root: Pat
               op.post("/api/capture/ignore", json={"project": code, "tool": "claude"})):
         assert r.status_code == 422, r.text
     assert tree(root) == before
+
+
+@pytest.mark.parametrize("abandon", [False, True], ids=["finish", "abandon"])
+def test_lineage_locked_through_trash_rename(op: TestClient, root: Path, monkeypatch, abandon: bool) -> None:
+    from backend import hookshared, memory_lineage
+
+    src, dst = _two_folders(op, root, monkeypatch)
+    observed = []
+
+    def check_lock(folder: Path) -> None:
+        with hookshared.locked(root / memory_lineage.LINEAGE_LOCK_STEM, timeout_s=0) as held:
+            observed.append((folder, held))
+
+    _rename_into_trash(monkeypatch, before=check_lock)
+    if abandon:
+        chatmove.abandon(root, A, "BETA")
+    else:
+        chatmove.move(root, A, "BETA")
+    assert observed == [(dst if abandon else src, False)]
+    with hookshared.locked(root / memory_lineage.LINEAGE_LOCK_STEM, timeout_s=0) as released:
+        assert released

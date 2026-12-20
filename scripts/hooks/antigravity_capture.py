@@ -275,6 +275,18 @@ def _pre_turn_signals(
     memory_toggle = shared.memory_tag_command(operator_prompt, quote_spans=raw_quote_spans) if operator_prompt else None
     if memory_toggle is not None and not same_active_signal:
         cap.apply_memory_tag(memory_toggle)
+    inherit_notices: list[str] = []
+    if ("inherit" in commands or "inherit-off" in commands) and operator_prompt and not same_active_signal:
+        inherit_notices = cap.apply_inherit_commands(
+            operator_prompt,
+            turn_number=turn_number,
+            session_ref=agent,
+            transcript_path=transcript_path,
+            quote_spans=raw_quote_spans,
+        )
+    restore_notice = ""
+    if operator_prompt and not same_active_signal and cap._has_pending_restore_file():
+        restore_notice = cap.run_pending_memory_restore(via="prompt", turn_number=turn_number)
     task_cmd = any(c == "task" or c.startswith("now") for c in commands)
     where_sig = cap._task_where(said) if task_cmd else None
     waiting = msgs.claim_for_hook(root, agent, folder=cap.folder) if operator_prompt else []
@@ -289,6 +301,8 @@ def _pre_turn_signals(
         "messages": waiting,
         "memory_reminder": memory_rem or None,
         "memory_toggle": memory_toggle,
+        "inherit_notices": inherit_notices or None,
+        "memory_restore_notice": restore_notice or None,
     }
     if "carry-brief" in commands:
         cap.apply_carry_brief_gate(out)
@@ -368,10 +382,13 @@ def _transcript_path(event: dict, conversation: str) -> Path:
     return resolved
 
 
-def handle(event: dict, root: Path, project: str) -> dict:
+def handle(
+    event: dict, root: Path, project: str, *, after_output: list[TurnCapture] | None = None,
+) -> dict:
     conversation = str(UUID(event["conversationId"]))
     agent = "ag-" + conversation[:8]
     cap = TurnCapture(root, project, agent)
+    cap.defer_guide_ack = True
     name = event.get("hookEventName")
     if name not in ("SessionStart", "PreInvocation", "BeforeAgent", "Stop"):
         return {}
@@ -409,6 +426,8 @@ def handle(event: dict, root: Path, project: str) -> dict:
             )
             notice = format_signals(signals, "antigravity")
             if notice:
+                if after_output is not None:
+                    after_output.append(cap)
                 return {"injectSteps": [{"systemMessage": {"systemMessage": notice}}]}
             return {}
         with cap._meta_lock():
@@ -447,6 +466,8 @@ def handle(event: dict, root: Path, project: str) -> dict:
                 changed = True
             if changed:
                 _atomic_write_json(cap.meta_path, meta)
+        if not is_helper:
+            cap.request_calibration_hint()
         if not is_helper and not (msgs.stop_waiting(root, agent) and terminal_types(str(root), agent, cap.meta_path)):
             notice = msgs.stop_notice(root, agent, folder=cap.folder)
             if notice:
@@ -460,15 +481,18 @@ def main() -> None:
     parser.add_argument("--data-root", type=Path, required=True)
     args = parser.parse_args()
     reply = {}
+    after_output: list[TurnCapture] = []
     try:
         if not args.data_root.is_dir():
             raise FileNotFoundError("capture data root is unavailable")
-        reply = handle(json.load(sys.stdin.buffer), args.data_root, args.project)
+        reply = handle(json.load(sys.stdin.buffer), args.data_root, args.project, after_output=after_output)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         print(f"[slightly-parallel] Antigravity capture: {exc}", file=sys.stderr)
         if args.data_root.is_dir():
             record_failure(args.data_root, args.project, "?", "antigravity", str(exc))
-    print(json.dumps(reply))
+    print(json.dumps(reply), flush=True)
+    for cap in after_output:
+        cap.acknowledge_memory_guide()
 
 
 if __name__ == "__main__":

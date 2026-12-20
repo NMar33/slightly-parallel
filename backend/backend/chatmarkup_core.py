@@ -253,6 +253,86 @@ MEMORY_SETTING_DEFINITIONS: tuple[tuple[str, str, str, str, Any, str, int | floa
         0.0,
         10.0,
     ),
+    (
+        "memory.telemetry.enabled",
+        "Memory read telemetry",
+        "Record operational memory_context read, expand, and bypass events (contains zero chat text).",
+        "bool",
+        True,
+        "",
+        None,
+        None,
+    ),
+    (
+        "memory.telemetry.reads_retention_days",
+        "Keep memory telemetry events for",
+        "Retention horizon in days for operational memory_reads.jsonl events.",
+        "int",
+        365,
+        "days",
+        1,
+        3650,
+    ),
+    (
+        "memory.telemetry.replay_snapshots",
+        "Save textless Offline Replay snapshots",
+        "Save compact numeric feature snapshots (.json.gz, zero chat text, excluded from backups) for Offline Replay.",
+        "bool",
+        True,
+        "",
+        None,
+        None,
+    ),
+    (
+        "memory.telemetry.replay_retention_days",
+        "Keep Offline Replay snapshots for",
+        "Retention horizon in days for textless memory_replay snapshots.",
+        "int",
+        90,
+        "days",
+        1,
+        3650,
+    ),
+    (
+        "memory.weight_calibration_hints",
+        "Weight calibration hints",
+        "Show an [SP Memory] hint when a model over-assigns weight 4 without invalidations or zeroes most turns (15-turn cooldown).",
+        "bool",
+        False,
+        "",
+        None,
+        None,
+    ),
+    (
+        "memory.experiment.enabled",
+        "Memory online experiment",
+        "Enable the deterministic 3-arm online memory parameter experiment configured in settings.json.",
+        "bool",
+        False,
+        "",
+        None,
+        None,
+    ),
+    (
+        "memory.experiment.freeze",
+        "Freeze memory experiment",
+        "Temporarily freeze experiment arm overrides and serve default memory parameters.",
+        "bool",
+        False,
+        "",
+        None,
+        None,
+    ),
+    (
+        "memory.experiment.max_chats",
+        "Memory experiment reader limit",
+        "Maximum unique reader chats enrolled in an active memory experiment.",
+        "int",
+        50,
+        "chats",
+        1,
+        5000,
+    ),
 )
 
 DEFAULT_MEMORY_SETTINGS: dict[str, Any] = {
@@ -278,7 +358,7 @@ _CMD_LINE_RE = re.compile(r"^[ \t]*#([uam])\(([^()\r\n]*)\)[ \t]*$")
 _WEIGHT_TOKEN_RE = re.compile(r"^(?:([<>])?([0-4])|([0-4])([<>])?)$")
 _MSG_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_.:-]{0,79}$")
 _INT_RE = re.compile(r"^[0-9]{1,9}$")
-_NATURAL_ID_RE = re.compile(r"(\d+)")
+_NATURAL_ID_RE = re.compile(r"([0-9]+)")
 _PARA_GAP_RE = re.compile(r"\n[ \t]*\n+")
 
 MAX_REMINDER_ACTIVE_FRAGMENTS = 8
@@ -571,16 +651,18 @@ def resolve_project_memory_state(data_root: Path, project: str) -> dict[str, Any
     }
 
 
+MEMORY_MARKUP_GUIDE = (
+    "Emit standalone micro-markup lines outside code blocks: #u(<weight>; <coords>) at the top of your reply "
+    "(and #m(...) when inter-agent messages arrived) and #a(<weight>; <coords>) at the end (weights 0–4; "
+    "< links back, > links forward). Group settled stretches of turns into immutable fragments with MCP tool "
+    "chat_mark {mark: [{topic, turns, importance, log, tasks?, cores?, work?}], skipped_turns?}."
+)
+
+
 def memory_tag_notice(enabled: bool) -> str:
     """Hook confirmation notice emitted when the operator types ``#memory`` or ``#memory-off``."""
     if enabled:
-        return (
-            "[slightly-parallel] #memory — chat memory is now ON for this chat. "
-            "Emit standalone micro-markup lines outside code blocks: #u(<weight>; <coords>) at the top of your reply "
-            "(and #m(...) when inter-agent messages arrived) and #a(<weight>; <coords>) at the end (weights 0–4; "
-            "< links back, > links forward). Group settled stretches of turns into immutable fragments with MCP tool "
-            "chat_mark {mark: [{topic, turns, importance, log, tasks?, cores?, work?}], skipped_turns?}."
-        )
+        return "[slightly-parallel] #memory — chat memory is now ON for this chat. " + MEMORY_MARKUP_GUIDE
     return (
         "[slightly-parallel] #memory-off — chat memory is now OFF for this chat. "
         "This chat's memory is hidden from all agents, including this chat. "
@@ -598,12 +680,18 @@ def load_memory_settings(data_root: Path) -> dict[str, Any]:
     if not stored:
         return out
     candidates: dict[str, Any] = {}
-    mem_sec = stored.get("memory")
-    if isinstance(mem_sec, dict):
-        for k, v in mem_sec.items():
-            full = f"memory.{k}"
+
+    def _collect_nested(prefix: str, obj: dict[str, Any]) -> None:
+        for k, v in obj.items():
+            full = f"{prefix}.{k}"
             if full in _SETTING_BOUNDS:
                 candidates[full] = v
+            elif isinstance(v, dict):
+                _collect_nested(full, v)
+
+    mem_sec = stored.get("memory")
+    if isinstance(mem_sec, dict):
+        _collect_nested("memory", mem_sec)
     for k, v in stored.items():
         if k in _SETTING_BOUNDS:
             candidates[k] = v
@@ -1530,6 +1618,25 @@ def extract_question_tail(clean_agent_text: str, excluded_ranges: list[list[int]
     return joined
 
 
+CALIBRATION_HINT_COOLDOWN_STEPS = 15
+
+
+def store_calibration_hint(folder: Path, turn: int, hint: str) -> None:
+    """Queue the server's Stop hint locally without scanning other chats on the prompt path."""
+    if not hint.startswith("[SP Memory]") or not hint.strip():
+        return
+    with memory_lock(folder) as held:
+        if not held:
+            return
+        path = folder / MEMORY_DIRNAME / REMINDER_STATE_FILENAME
+        doc = read_json_strict(path)
+        last = doc.get("last_calibration_hint_turn")
+        if type(last) is int and turn - last < CALIBRATION_HINT_COOLDOWN_STEPS:
+            return
+        doc["calibration_hint"] = {"turn": turn, "text": hint}
+        atomic_write_json(path, doc)
+
+
 def check_pre_turn_reminder(
     chat_folder: Path,
     data_root: Path,
@@ -1686,7 +1793,17 @@ def check_pre_turn_reminder(
                             f"Доля выделений {label} за последние {win_n} сообщ.: {pct}% (рекомендуемый коридор {pct_lo}–{pct_hi}%).",
                         ))
 
-        if not debt_can_fire and not ratio_warnings:
+        calib_hint = ""
+        queued = rem_state.get("calibration_hint")
+        if cfg.get("memory.weight_calibration_hints") is True and isinstance(queued, dict):
+            last = rem_state.get("last_calibration_hint_turn")
+            ready = type(last) is not int or current_turn - last >= CALIBRATION_HINT_COOLDOWN_STEPS
+            hint = queued.get("text")
+            due = queued.get("turn")
+            if ready and type(due) is int and 0 < due <= current_turn and isinstance(hint, str):
+                calib_hint = hint.removeprefix("[SP Memory]").strip()
+
+        if not debt_can_fire and not ratio_warnings and not calib_hint:
             return ""
 
         lines_out: list[str] = ["[SP Memory]"]
@@ -1703,15 +1820,25 @@ def check_pre_turn_reminder(
                 )
         for _side, msg in ratio_warnings:
             lines_out.append(msg)
+        if calib_hint:
+            lines_out.append(calib_hint)
         lines_out.extend(_build_local_reminder_hints(topics_doc, frag_items, aid))
 
         new_last_rem = max(last_rem, current_turn) if debt_can_fire else last_rem
         new_ratio = dict(ratio_state)
         for side, _msg in ratio_warnings:
             new_ratio[side] = max(new_ratio[side], current_turn)
+        next_rem_doc: dict[str, Any] = {
+            **rem_state,
+            "last_reminded_turn": new_last_rem,
+            "last_ratio_warn_turn": new_ratio,
+        }
+        if calib_hint:
+            next_rem_doc.pop("calibration_hint", None)
+            next_rem_doc["last_calibration_hint_turn"] = current_turn
         atomic_write_json(
             mem_dir / REMINDER_STATE_FILENAME,
-            {"last_reminded_turn": new_last_rem, "last_ratio_warn_turn": new_ratio},
+            next_rem_doc,
         )
         return "\n".join(lines_out)
 
@@ -1721,7 +1848,7 @@ def _natural_id_key(item_id: str) -> tuple[tuple[int, int | str], ...]:
     for piece in _NATURAL_ID_RE.split(item_id):
         if not piece:
             continue
-        if piece.isdigit():
+        if piece.isascii() and piece.isdigit():
             parts.append((0, int(piece)))
         else:
             parts.append((1, piece))

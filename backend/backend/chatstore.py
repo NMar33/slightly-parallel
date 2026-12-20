@@ -48,6 +48,7 @@ CHATS = "chats"
 CHATS_API = "/api/chats"
 CHATS_API_PREFIX = "/api/chats/"
 MEMORY = "memory"
+MEMORY_REPLAY = "memory_replay"
 PENDING_CAPTURE = "pending-capture"
 #: A chat folder on its way into a project (the one-chat move, chatmove.py):
 #: ``<chats>/.incoming-<agent>``. No listing counts it as a chat.
@@ -114,6 +115,24 @@ def is_chat_memory_file(rel: str | os.PathLike[str]) -> bool:
     """A path relative to the data root inside a chat's memory folder:
     ``projects/<project>/chats/<agent>/memory/…``."""
     return is_chat_memory_parts(PurePath(rel).parts)
+
+
+def is_project_memory_parts(parts: tuple[str, ...]) -> bool:
+    """``parts`` relative to the data root lie inside a project's operational memory folder:
+    ``projects/<project>/memory/…`` (never matches a project named ``memory``)."""
+    return len(parts) >= 3 and parts[0] == PROJECTS and parts[2] == MEMORY
+
+
+def is_project_memory_file(rel: str | os.PathLike[str]) -> bool:
+    """A path relative to the data root inside a project's operational memory folder:
+    ``projects/<project>/memory/…``."""
+    return is_project_memory_parts(PurePath(rel).parts)
+
+
+def is_project_memory_replay_parts(parts: tuple[str, ...]) -> bool:
+    """``parts`` relative to the data root lie inside a project's textless replay snapshot cache:
+    ``projects/<project>/memory/memory_replay/…`` (including ``memory_replay`` itself)."""
+    return len(parts) >= 4 and parts[0] == PROJECTS and parts[2] == MEMORY and parts[3] == MEMORY_REPLAY
 
 
 def folders_in(chats: str | os.PathLike[str], *, skip_symlinks: bool = False) -> list[Path]:
@@ -200,4 +219,4 @@ def project_of(folder: str | os.PathLike[str], meta: dict[str, Any] | None = Non
             got = None
         meta = got if isinstance(got, dict) else {}
     named = meta.get("project")
-    return named if named else folder.parent.parent.name
+    return named.strip() if isinstance(named, str) and named.strip() else folder.parent.parent.name

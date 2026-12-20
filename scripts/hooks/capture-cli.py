@@ -123,10 +123,12 @@ def main() -> int:
             # "is the hook installed?" while the contract promised identity.
             _write_breadcrumb(args.data_root, args.project, args.agent, args.session, args.cwd, args.tool or "cli")
         if args.phase == "open":
+            cap.defer_guide_ack = True
             signals = cap.open_turn(args.text, deliver=args.tool == "opencode", session_ref=args.session)
             notice = format_signals(signals, args.tool)
             if notice:
-                print(notice)
+                print(notice, flush=True)
+                cap.acknowledge_memory_guide()
         elif args.phase == "complete":
             try:
                 times = json.loads(args.times) if args.times else None

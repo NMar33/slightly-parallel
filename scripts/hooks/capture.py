@@ -192,6 +192,10 @@ try:
 except Exception:  # noqa: BLE001 — capture never stops for it
     chatmarkup = None
 try:
+    lineage_mod = shared.load_beside("memory_lineage")
+except Exception:  # noqa: BLE001 — capture never stops for it
+    lineage_mod = None
+try:
     spquotes = _backend_module("spquotes")
 except Exception:  # noqa: BLE001 — capture never stops for it
     spquotes = None
@@ -210,12 +214,60 @@ CHAT_TAIL_BYTES = 8192
 DONE_LOOKUP_TIMEOUT_S = 2
 _SPOOL_KEY_LIMIT = 64
 
+MEMORY_RESTORE_FILENAME = "pending_restore.json"
+MEMORY_RESTORE_LOCK_STEM = "restore"
+MEMORY_START_NOTICE = "[SP Memory] chat memory is ON for this chat. "
+MEMORY_RESTORE_HTTP_TIMEOUT_S = 5.0
+MEMORY_ACK_HTTP_TIMEOUT_S = 3.0
+MEMORY_RESTORE_LEASE_TTL_S = 45
+MAX_DELIVERED_BOUNDARY_ITEMS = 64
+# Claude may copy tens of MiB, including individual records larger than 1 MiB.
+AUTO_FORK_PREFIX_BYTES = 16 * 1024 * 1024
+AUTO_FORK_COPY_BYTES = 128 * 1024 * 1024
+AUTO_FORK_COPY_ROWS = 50_000
+AUTO_FORK_MAX_PHYSICAL_LINES = 100_000  # Also bound blank lines, metadata and sidechains.
+MEMORY_RESTORE_FAILED_NOTICE = (
+    "[slightly-parallel] memory-restore-failed — контекст был сжат, но сервер SP недоступен "
+    "(или вернул ошибку), память чата НЕ загружена. Сообщи оператору, дождись подъёма сервера "
+    "и не вноси правок вслепую."
+)
+_INHERIT_TAG_RE = re.compile(r"(?<![\w#])#(inherit-off|inherit)(?![\w-])", re.IGNORECASE)
+_CLOSING_WRAPPER_RE = re.compile(
+    r"</(?:pasted_content(?:[ \t]+[a-z_][\w.-]*=(?:\"[^\"<>]*\"|'[^'<>]*'))*[ \t]*|USER_REQUEST)>[ \t]*", re.IGNORECASE,
+)
+_INHERIT_CHAT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+MAX_INHERIT_TURN_DIGITS = 128
+MAX_MASKED_TAG_SCAN = 128
+MAX_RESTORE_PID = (1 << 31) - 1
+_INHERIT_FIRST_TOKEN = re.compile(r"\S+")
+_INHERIT_NEXT_HASH = re.compile(r"(?<=[ \t])#{1,3}(?=\w)")
+_INHERIT_ASCII_DIGITS_RE = re.compile(r"^[0-9]+$")
+_INHERIT_ID_SIGNAL_RE = re.compile(r"[-_:0-9]")
+_RAW_CHAT_MD_RE = re.compile(r"""(?:^|[\s"'`=:(])(?:[^\s"'`]*[/\\])?chats[/\\]([^/\\\s"'`]+)[/\\]chat\.md\b""")
+
 # Single table of placeholder replies when an open turn is closed without Stop
 # (hook overtaken or server recovery after a missed Stop).
 OPEN_TURN_REASONS: dict[str, str] = {
     "overtaken": "(no reply yet when the next message was typed)",
     "stop_missed": "(no reply recorded before the chat became idle)",
 }
+
+
+class RestoreStateError(ValueError):
+    """A damaged durable restore ledger must never be replaced with empty state."""
+
+
+_RESTORE_CORRUPT = "[slightly-parallel] memory-restore-failed — unreadable pending_restore.json. Memory not transferred."
+
+
+def _report_restore_error(fn):
+    @functools.wraps(fn)
+    def guarded(self, *args, **kwargs):
+        try:
+            return fn(self, *args, **kwargs)
+        except RestoreStateError:
+            return _RESTORE_CORRUPT
+    return guarded
 
 
 def _with_meta_lock(fn):
@@ -351,13 +403,15 @@ _COMMANDS: dict[str, tuple[str, str]] = {
             "MCP tool pins reads the pins when you are told to go back to one"),
     "fork-later": ("", "nothing to write: the server lists this message as work to fork to another agent later; "
                    "go on with the message as usual"),
-    "carry": ("", "nothing to write: the server gives this message and your reply to it back to you whole "
-              "after a context compaction"),
+    "carry": ("", "nothing to write: when chat memory is off, the server gives this message and your reply to it back "
+              "to you whole after a context compaction; when chat memory is on, it raises the message's memory weight across compactions"),
     # The brief is the agent's: the notice of the briefs owed names the message (format_signals).
     "carry-brief": ("", "MCP tool carry_brief {message, text}: now, a short brief of this message with the "
                     "context needed to understand it; after a compaction the brief is given back instead of the message"),
     "memory": ("", "chat memory is now ON for this chat"),
     "memory-off": ("", "chat memory is now OFF for this chat"),
+    "inherit": ("", "nothing to write: the hook links the named parent chat(s) in lineage.json"),
+    "inherit-off": ("", "nothing to write: the hook removes inherited parent link(s) from lineage.json"),
 }
 # Built from the table, so a command is added in one place. Longest first,
 # so `#important-task` is not read as `#important`; a space in a command
@@ -931,6 +985,9 @@ class TurnCapture:
         # caller then keeps its read positions, so the next one reads again).
         self.usage_failed = False
         self._last_closed_markup: tuple[int, str, str, bool, bool, bool] | None = None
+        self._last_restore_mode: str = ""
+        self.defer_guide_ack = False
+        self._guide_pending = False
         self._pending_origin: dict | None = None
 
     def role_context(self, session_id: str) -> str:
@@ -1411,7 +1468,7 @@ class TurnCapture:
             last_ns = 0
             if existing:
                 head = existing[-1].name.split("-", 1)[0]
-                if head.isdigit():
+                if head.isascii() and head.isdigit() and len(head) <= 20:
                     last_ns = int(head)
             stamp_ns = max(time.time_ns(), last_ns + 1)
             nonce = secrets.token_hex(6)
@@ -1818,7 +1875,8 @@ class TurnCapture:
     def open_turn(self, user_text: str, *, quiet: bool = False, deliver: bool = False,
                   session_ref: str = "", snapshot_work: bool = True,
                   codex_notify: tuple[str, str, str | None] | None = None,
-                  started_at: str | None = None) -> dict:
+                  started_at: str | None = None,
+                  transcript_path: str = "", defer_restore: bool = False) -> dict:
         """Record the user's message; the answer arrives via complete_turn.
 
         Slow non-meta I/O (git status, scans.csv, standup check, task scans,
@@ -1944,7 +2002,7 @@ class TurnCapture:
             started_stamp = _parse_stamp(started_at)[0] or now_iso()
             origin = self._pending_origin
             self._pending_origin = None
-            self._spool_event("open", {
+            event_path = self._spool_event("open", {
                 "user_text": user_text,
                 "quiet": quiet,
                 "session_ref": session_ref,
@@ -1958,6 +2016,7 @@ class TurnCapture:
             return {
                 "turn_number": est_turn,
                 "spooled": True,
+                "_inherit_event": event_path.stem,
                 "capture_warnings": [],
                 "standup_due": False,
                 "decision_hint": None,
@@ -2097,6 +2156,18 @@ class TurnCapture:
 
         if turn_incoming_ids and turn > 0:
             self.note_turn_incoming(turn, turn_incoming_ids)
+        if not quiet and not is_helper and not spooled and not signals.get("duplicate"):
+            for k_item in signals.get("kept") or ():
+                if isinstance(k_item, dict) and k_item.get("kind") == "problem":
+                    if self._memory_state() == "on":
+                        self._send_memory_ack({
+                            "agent_id": self.agent_name,
+                            "project": self.project,
+                            "kind": "problem_observed",
+                            "turn": int(turn),
+                            "target_ref": str(k_item.get("id") or ""),
+                        })
+                    break
         if deliver and check_memory and not mid_turn_wake and not spooled and message_stray is None:
             signals["memory_reminder"] = self.memory_reminder(turn) or None
         signals.pop("duplicate", None)
@@ -2989,13 +3060,13 @@ class TurnCapture:
         self._last_closed_markup = None
         return item
 
-    def _memory_state(self) -> str:
+    def _memory_state(self, agent_id: str = "") -> str:
         """Return ``'on' | 'off' | 'unknown'`` via ``resolve_chat_memory_state``."""
         if chatmarkup is None:
             return "off"
         try:
             st = chatmarkup.resolve_chat_memory_state(
-                self.data_root, project=self.project, agent_id=self.agent_name,
+                self.data_root, project=self.project, agent_id=agent_id or self.agent_name,
             )
             val = str(st.get("state") or "")
             if val in ("on", "off", "unknown"):
@@ -3019,10 +3090,901 @@ class TurnCapture:
         else:
             signals.pop("suppress_carry_brief", None)
 
+    # -- Stage 2 memory: #inherit / auto_fork / unified compact restore / Stop bypass --
+
+    def last_turn_number(self) -> int:
+        try:
+            meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+            return max(0, int(meta.get("message_count") or 0))
+        except (OSError, ValueError, TypeError):
+            return 0
+
+    def _memory_dir(self) -> Path:
+        dirname = getattr(chatmarkup, "MEMORY_DIRNAME", "memory") if chatmarkup is not None else "memory"
+        return self.folder / dirname
+
+    def _pending_restore_path(self) -> Path:
+        return self._memory_dir() / MEMORY_RESTORE_FILENAME
+
+    def _restore_lock(self):
+        # Refuse before creating a lock file, then re-read under the lock for races.
+        self._read_pending_restore_doc()
+        mem_dir = self._memory_dir()
+        mem_dir.mkdir(parents=True, exist_ok=True)
+        return shared.locked(mem_dir / MEMORY_RESTORE_LOCK_STEM, timeout_s=self._lock_timeout())
+
+    def _read_pending_restore_doc(self) -> dict[str, Any]:
+        def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+            doc = dict(pairs)
+            if len(doc) != len(pairs):
+                raise RestoreStateError
+            return doc
+
+        path = self._pending_restore_path()
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+        except FileNotFoundError as exc:
+            if path.is_symlink():
+                raise RestoreStateError from exc
+            return {"delivered_boundaries": [], "pending": []}
+        except (OSError, ValueError, RecursionError) as exc:
+            raise RestoreStateError from exc
+        if not isinstance(raw, dict):
+            raise RestoreStateError
+        seen: set[tuple[str, str]] = set()
+        for group in ("delivered_boundaries", "pending"):
+            items = raw.get(group)
+            if not isinstance(items, list):
+                raise RestoreStateError
+            for item in items:
+                if not isinstance(item, dict):
+                    raise RestoreStateError
+                key = item.get("delivery_key")
+                if not isinstance(key, list) or len(key) != 2 or not all(isinstance(k, str) and k.strip() for k in key):
+                    raise RestoreStateError
+                pair = (key[0], key[1])
+                if pair in seen:
+                    raise RestoreStateError
+                seen.add(pair)
+                for field in ("lease_until_ts", "compact_at", "created_at", "delivered_at"):
+                    value = item.get(field)
+                    if value is not None and (type(value) not in (int, float) or not 0 <= value <= sys.float_info.max):
+                        raise RestoreStateError
+                if group == "delivered_boundaries":
+                    if item.get("delivered_at") is None or not isinstance(item.get("read_id"), str):
+                        raise RestoreStateError
+                if group == "pending":
+                    if item.get("lease_until_ts") is None:
+                        raise RestoreStateError
+                    mode = item.get("entry_mode")
+                    if mode not in ("compact", "handover") or item.get("source_tool") != f"hook_{mode}":
+                        raise RestoreStateError
+                    if key != [item.get("session_id"), item.get("boundary_key")]:
+                        raise RestoreStateError
+                    for field in ("in_flight_pid", "turn", "after_turn"):
+                        value = item.get(field)
+                        limit = MAX_RESTORE_PID if field == "in_flight_pid" else sys.maxsize
+                        if value is not None and (type(value) is not int or not 0 <= value <= limit):
+                            raise RestoreStateError
+        return raw
+
+    def _write_pending_restore_doc(self, doc: dict[str, Any]) -> None:
+        path = self._pending_restore_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if chatmarkup is not None and hasattr(chatmarkup, "atomic_write_json"):
+            chatmarkup.atomic_write_json(path, doc)
+        else:
+            _atomic_write_json(path, doc)
+
+    def _has_pending_restore_file(self) -> bool:
+        try:
+            return bool(self._read_pending_restore_doc()["pending"])
+        except RestoreStateError:
+            return True  # Route the damaged document through the visible failure path.
+
+    def _post_memory_endpoint(self, suffix: str, body: dict[str, Any], *, timeout_s: float) -> tuple[int, Any]:
+        from urllib.error import HTTPError, URLError
+        from urllib.parse import quote
+        from urllib.request import ProxyHandler, Request, build_opener
+
+        self._ensure_folder()
+        try:
+            token = _stop_token(self.folder)
+        except OSError:
+            return 0, None
+        if not token or chatstore is None:
+            return 0, None
+        url = f"{server_url()}{chatstore.CHATS_API_PREFIX}{quote(self.agent_name, safe='')}/memory/{suffix}"
+        raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        req = Request(
+            url,
+            data=raw_body,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                msgs.STOP_PROOF_HEADER: msgs.stop_proof(self.data_root, token),
+            },
+        )
+        opener = build_opener(ProxyHandler({}))
+        try:
+            with opener.open(req, timeout=timeout_s) as resp:
+                status = int(getattr(resp, "status", 200))
+                text = resp.read().decode("utf-8", errors="replace")
+        except HTTPError as exc:
+            return int(exc.code), None
+        except (URLError, TimeoutError, OSError):
+            return 0, None
+        try:
+            return status, json.loads(text)
+        except ValueError:
+            return status, None
+
+    def _send_memory_ack(self, body: dict[str, Any]) -> None:
+        if os.environ.get("SP_CHAT_SIGNAL") == "0" and not (os.environ.get("SP_PORT") or "").strip():
+            return
+        try:
+            status, response = self._post_memory_endpoint("ack", body, timeout_s=MEMORY_ACK_HTTP_TIMEOUT_S)
+            if status == 200 and body.get("kind") == "stop_observed" and isinstance(response, dict):
+                hint = response.get("calibration_hint")
+                if chatmarkup is not None and isinstance(hint, str) and hint:
+                    chatmarkup.store_calibration_hint(self.folder, int(body["turn"]) + 1, hint)
+        except Exception:  # noqa: BLE001 — best-effort ack must never break capture or delivery
+            pass
+
+    def _is_warm_fork_for_parents(self, parent_cutoffs: list[tuple[str, int]], transcript_path: str) -> bool:
+        """Return True ONLY when every parent's turns ``1..up_to_turn`` are provably present
+        in the active uncompressed CLI window (no compaction in transcript)."""
+        if not parent_cutoffs or not transcript_path:
+            return False
+        tpath = Path(transcript_path)
+        if not tpath.is_file():
+            return False
+
+        parent_sids: dict[str, set[str]] = {}
+        for pid, _cutoff in parent_cutoffs:
+            sids = _known_session_ids_for_agent(self.data_root, pid)
+            if not sids:
+                return False
+            parent_sids[pid] = sids
+
+        copied_human_by_sid: dict[str, int] = {}
+        copied_uuids_by_sid: dict[str, list[str]] = {}
+        try:
+            with open(tpath, "rb") as fh:
+                for raw in fh:
+                    try:
+                        rec = json.loads(raw.decode("utf-8", errors="replace"))
+                    except ValueError:
+                        continue
+                    if not isinstance(rec, dict):
+                        continue
+                    if shared.is_compact(rec) or rec.get("subtype") == "compact_boundary":
+                        return False
+                    fork = rec.get("forkedFrom")
+                    if not isinstance(fork, dict):
+                        continue
+                    fsid = str(fork.get("sessionId") or "").strip()
+                    if not fsid:
+                        continue
+                    mu = str(fork.get("messageUuid") or "").strip()
+                    if mu:
+                        copied_uuids_by_sid.setdefault(fsid, []).append(mu)
+                    if rec.get("type") == "user" and not rec.get("isSidechain"):
+                        copied_human_by_sid[fsid] = copied_human_by_sid.get(fsid, 0) + 1
+        except OSError:
+            return False
+
+        for pid, cutoff in parent_cutoffs:
+            matched_sid = next((sid for sid in parent_sids[pid] if sid in copied_human_by_sid or sid in copied_uuids_by_sid), "")
+            if not matched_sid:
+                return False
+            # Provable warm window: either copied human turns cover 1..cutoff, or messageUuid maps to >= cutoff.
+            if copied_human_by_sid.get(matched_sid, 0) >= cutoff:
+                continue
+            uuids = copied_uuids_by_sid.get(matched_sid) or []
+            mapped = _map_parent_message_uuid_to_turn(
+                self.data_root, pid, matched_sid, uuids[-1] if uuids else "", sibling_dir=tpath.parent,
+            )
+            if mapped is None or mapped < cutoff:
+                return False
+        return True
+
+    def apply_inherit_commands(
+        self,
+        user_text: str,
+        *,
+        turn_number: int,
+        spool_event: str = "",
+        session_ref: str = "",
+        transcript_path: str = "",
+        quote_spans: tuple[tuple[int, int], ...] = (),
+    ) -> list[str]:
+        """Parse and execute ``#inherit`` and ``#inherit-off`` operator commands on this turn."""
+        if not user_text or not shared.operator_wrote(user_text):
+            return []
+        parsed_cmds = _parse_inherit_commands(user_text, quote_spans=quote_spans)
+        if not parsed_cmds:
+            return []
+
+        if lineage_mod is None:
+            return [f"[slightly-parallel] #{parsed_cmds[0][0]} not applied: lineage module unavailable. Memory not transferred."]
+        try:
+            self._read_pending_restore_doc()
+        except RestoreStateError:
+            return [_RESTORE_CORRUPT]
+
+        # Distinct queued prompts may have the same estimated turn under a busy meta lock.
+        command_prefix = f"spool:{spool_event}" if spool_event else f"{self.agent_name}#{int(turn_number)}"
+        commands: list[tuple[str, list[tuple[str, int | None]], str]] = []
+        for idx, (kind, tokens, error) in enumerate(parsed_cmds):
+            if error:
+                return [f"[slightly-parallel] #{kind} refused — {error} (no changes written). Memory not transferred."]
+            specs = _parse_inherit_token_specs(tokens) if tokens else []
+            commands.append((kind, specs, f"{command_prefix}:{idx}"))
+        try:
+            lineage_doc = lineage_mod.apply_inherit_turn(self.data_root, self.agent_name, self.project, commands)
+        except Exception as exc:  # noqa: BLE001
+            detail = str(exc)
+            if not detail.startswith("#inherit"):
+                detail = f"#{commands[0][0]} refused — {detail}"
+            return [f"[slightly-parallel] {detail} (no changes written). Memory not transferred."]
+
+        notices: list[str] = []
+        requested: dict[str, str] = {}
+        for cmd_kind, specs, command_key in commands:
+            if cmd_kind == "inherit-off":
+                target_parent = specs[0][0] if specs else None
+                if target_parent:
+                    notices.append(
+                        f"[slightly-parallel] #inherit-off — removed {target_parent} from inherited_from and suppressed auto-fork."
+                    )
+                else:
+                    notices.append(
+                        "[slightly-parallel] #inherit-off — cleared inherited_from and suppressed auto-fork."
+                    )
+                if target_parent:
+                    requested.pop(target_parent, None)
+                else:
+                    requested.clear()
+            else:
+                for pid, _ in specs:
+                    requested[pid] = command_key
+        if not requested:
+            return notices
+        command_key = next(iter(requested.values()))
+        by_chat = {e["chat"]: e["up_to_turn"] for e in lineage_doc["inherited_from"]}
+        linked_pairs = [(pid, by_chat[pid]) for pid in requested]
+        summary = ", ".join(f"{pid}:{cutoff}" for pid, cutoff in linked_pairs)
+        mem_state = self._memory_state()
+        available = []
+        states = {pid: self._memory_state(pid) for pid in requested}
+        for pid, cutoff in linked_pairs:
+            if states[pid] == "off":
+                notices.append(
+                    f"[slightly-parallel] #inherit — linked {pid}:{cutoff}. Memory not transferred from {pid}: "
+                    "parent chat memory is off (state=off)."
+                )
+            else:
+                if states[pid] == "unknown":
+                    notices.append(f"[slightly-parallel] #inherit — memory not transferred: chat memory state is unknown for {pid}.")
+                available.append((pid, cutoff))
+
+        if any(len(e["frozen_edges"]) > 1 for e in lineage_doc["inherited_from"]):
+            blocked: dict[str, str] = {}
+
+            def enabled(cid: str, folder: Path | None) -> bool:
+                if folder is None:
+                    return False
+                if cid not in states:
+                    states[cid] = self._memory_state(cid)
+                return states[cid] == "on"
+
+            try:
+                lineage_mod.resolve_effective_cutoffs(
+                    self.data_root, reader_chat=self.agent_name, reader_project=self.project,
+                    allow_source=enabled, blocked_paths=blocked,
+                )
+            except (OSError, ValueError, lineage_mod.chatmarkup_core.MemoryStorageError):
+                notices.append("[slightly-parallel] #inherit — could not verify ancestor paths after linking.")
+            for cid, state in states.items():
+                if cid in requested or state == "on":
+                    continue
+                why = "память чата выключена" if state == "off" else f"memory not transferred: chat memory state is unknown for {cid}"
+                notices.append(f"[slightly-parallel] #inherit — {cid} не передан: {why}")
+            for ancestor, blocker in blocked.items():
+                reason = (
+                    f"путь идёт через чат {blocker} с выключенной памятью; унаследуй {ancestor} прямо, если он нужен"
+                    if states[blocker] == "off" else f"memory not transferred: chat memory state is unknown for {blocker}"
+                )
+                notices.append(f"[slightly-parallel] #inherit — {ancestor} не передан: {reason}")
+        if mem_state == "off":
+            notices.append(
+                f"[slightly-parallel] #inherit — linked {summary} (memory not transferred because this chat memory is off; enable #memory to inject context)."
+            )
+            return notices
+        if not available:
+            return notices
+        if mem_state == "on" and self._is_warm_fork_for_parents(available, transcript_path):
+            notices.append(
+                f"[slightly-parallel] #inherit — linked {summary} (memory not transferred: warm fork window already holds parent turns; memory_context applies on next compaction)."
+            )
+            return notices
+
+        # Cold handover (or unknown memory state): persist durable handover debt before HTTP!
+        notices.append(f"[slightly-parallel] #inherit — linked {summary}.")
+        try:
+            self.enqueue_memory_restore(
+                delivery_key=[session_ref or self.agent_name, f"handover:{command_key}"],
+                entry_mode="handover",
+                source_tool="hook_handover",
+                session_id=session_ref or self.agent_name,
+                boundary_key=f"handover:{command_key}",
+                compact_at=shared.now_epoch(),
+                turn=int(turn_number) if int(turn_number) > 0 else None,
+                after_turn=None,
+            )
+        except RestoreStateError:
+            notices.append(_RESTORE_CORRUPT)
+        return notices
+
+    def maybe_auto_fork(self, transcript_path: str, *, session_id: str = "", deliver: bool = True) -> str:
+        """Check a Claude session once. An empty saved result also means checked."""
+        if not transcript_path or lineage_mod is None or chatmarkup is None or not self._memory_enabled() or self.is_helper():
+            return ""
+        key = session_id or self.agent_name
+        path = self._memory_dir() / "auto_fork.json"
+        lock_stem = path.with_suffix("")
+        try:
+            self._ensure_folder()
+            if path.parent.is_symlink() or shared.lock_path(lock_stem).is_symlink():
+                return ""
+            path.parent.mkdir(exist_ok=True)
+            # A dedicated lock serializes concurrent prompts without holding the meta lock over I/O.
+            with shared.locked(lock_stem, timeout_s=self._lock_timeout()) as held:
+                if not held or path.is_symlink():
+                    return ""
+                results = chatmarkup.read_json_strict(path)
+                if key in results:
+                    notice = results[key]
+                    if not deliver or not isinstance(notice, str) or not notice:
+                        return ""
+                    # A deferred confirmation can outlive its link (e.g. #inherit-off).
+                    prefix = "[slightly-parallel] auto-fork — linked "
+                    if notice.startswith(prefix):
+                        links = lineage_mod.read_lineage_strict(self.folder)["inherited_from"]
+                        if not any(e["source"] == "auto_fork" and notice.startswith(
+                            f"{prefix}{e['chat']}:{e['up_to_turn']}."
+                        ) for e in links):
+                            notice = ""
+                else:
+                    transcript = Path(transcript_path)
+                    if not transcript.is_file():
+                        return ""
+                    notice = self._check_auto_fork(transcript, session_id)
+                    if notice is None:  # Claude may not have flushed any messages yet.
+                        return ""
+                results[key] = "" if deliver else notice
+                _atomic_write_json(path, results)
+                return notice if deliver else ""
+        except (OSError, ValueError, RecursionError, TypeError, AttributeError,
+                chatmarkup.MemoryStorageError, lineage_mod.chatmarkup_core.MemoryStorageError) as exc:
+            self._lost("auto-fork check unavailable", exc)
+            return ""
+
+    def _check_auto_fork(self, tpath: Path, session_id: str) -> str | None:
+        """Copied records share a parent session, with a distinct UUID per message."""
+        def skipped(reason: str) -> str:
+            return f"[slightly-parallel] auto-fork skipped {reason}. Memory not transferred."
+
+        parent_sid = msg_uuid = problem = ""
+        with tpath.open("rb") as fh:
+            size = os.fstat(fh.fileno()).st_size
+            copied = 0
+            reached_native = False
+            for _ in range(AUTO_FORK_MAX_PHYSICAL_LINES):
+                limit = AUTO_FORK_COPY_BYTES if parent_sid else AUTO_FORK_PREFIX_BYTES
+                remaining = limit - fh.tell()
+                if remaining <= 0:
+                    break
+                raw = fh.readline(min(remaining, AUTO_FORK_PREFIX_BYTES))
+                if not raw and not parent_sid:
+                    return None  # Only an early EOF can gain evidence within the probe limits.
+                if not raw or (not raw.endswith(b"\n") and fh.tell() < size):
+                    break
+                if not raw.strip():
+                    continue
+                # A native user/assistant row ends the copy even without fork metadata.
+                if not parent_sid and not any(token in raw for token in (b'"forkedFrom"', b'"user"', b'"assistant"')):
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except (ValueError, RecursionError):
+                    if parent_sid:
+                        problem = "the copied history is incomplete"
+                        break
+                    continue
+                if not isinstance(rec, dict) or rec.get("isSidechain"):
+                    continue
+                if rec.get("type") not in ("user", "assistant", "attachment", "system"):
+                    continue
+                fork = rec.get("forkedFrom")
+                if not isinstance(fork, dict):
+                    if rec.get("type") in ("user", "assistant"):
+                        reached_native = True  # The first native message ends the copied block.
+                        break
+                    continue
+                copied += 1
+                if copied > AUTO_FORK_COPY_ROWS:
+                    problem = "the copied history exceeds the probe limit"
+                    break
+                sid = fork.get("sessionId")
+                if (not isinstance(sid, str) or not re.fullmatch(r"[a-zA-Z0-9_-]+", sid)
+                        or sid == session_id or (parent_sid and sid != parent_sid)):
+                    problem = "the parent session is missing or ambiguous"
+                    break
+                parent_sid = sid
+                uuid = fork.get("messageUuid")
+                msg_uuid = uuid.strip() if isinstance(uuid, str) else ""
+            if not parent_sid:
+                if problem:
+                    return skipped(f"because {problem}")
+                return ""
+            if not problem and not reached_native and fh.tell() < size:
+                problem = "the copied history exceeds the probe limit"
+
+        try:
+            cur_lineage = lineage_mod.read_lineage_strict(self.folder)
+            suppressed = set(cur_lineage.get("suppressed_auto_forks") or [])
+            if "*" in suppressed:
+                return skipped("because #inherit-off suppressed all parents")
+            candidates = [c for c in _resolve_agents_by_session_id(self.data_root, parent_sid) if c != self.agent_name]
+            if len(candidates) != 1:
+                return skipped("because the session did not map uniquely to one parent chat")
+            parent_id = candidates[0]
+            if parent_id in suppressed:
+                return skipped(f"for {parent_id} because #inherit-off suppressed this parent")
+            if any(e["chat"] == parent_id for e in cur_lineage["inherited_from"]):
+                return skipped(f"for {parent_id} because the parent is already linked")
+            if problem:
+                return skipped(f"for {parent_id} because {problem} — run #inherit {parent_id}:<turn>")
+            if not msg_uuid:
+                return skipped(f"for {parent_id} (forkedFrom has no messageUuid) — run #inherit {parent_id}:<turn>")
+            mapped_turn = _map_parent_message_uuid_to_turn(
+                self.data_root, parent_id, parent_sid, msg_uuid, sibling_dir=tpath.parent, retry_io=True,
+            )
+            if mapped_turn is None:
+                return skipped(f"for {parent_id} (could not map messageUuid to a completed turn) — run #inherit {parent_id}:<turn>")
+            self._ensure_folder()
+            result = lineage_mod.apply_inherit(
+                self.data_root, self_agent_id=self.agent_name, self_project=self.project,
+                specs=[(parent_id, mapped_turn)], source="auto_fork",
+            )
+            if not result.get("applied"):
+                return skipped(f"for {parent_id} because it was already linked or suppressed")
+        except lineage_mod.LineageRefused as exc:
+            if exc.status_code == 503 or isinstance(exc.__cause__, (OSError, lineage_mod.chatmarkup_core.MemoryStorageError)):
+                raise  # No completed result: retry on the next enabled prompt.
+            return skipped(f"because {exc}")
+
+        states = [(self.agent_name, self._memory_state()), (parent_id, self._memory_state(parent_id))]
+        reason = ", ".join(f"{aid} memory is {state}" for aid, state in states if state != "on")
+        if not reason:
+            reason = f"turns 1..{mapped_turn} in the fork window; memory_context applies after compaction"
+        return f"[slightly-parallel] auto-fork — linked {parent_id}:{mapped_turn}. Memory not transferred now: {reason}."
+
+    def enqueue_memory_restore(
+        self,
+        *,
+        delivery_key: list[str],
+        entry_mode: str,
+        source_tool: str,
+        session_id: str,
+        boundary_key: str,
+        compact_at: float | None = None,
+        turn: int | None = None,
+        after_turn: int | None = None,
+    ) -> bool:
+        """Durably record a pending restore boundary in ``memory/pending_restore.json`` under short lock."""
+        self._ensure_folder()
+        dk = [str(delivery_key[0]), str(delivery_key[1])]
+        with self._restore_lock() as held:
+            if not held:
+                return False
+            doc = self._read_pending_restore_doc()
+            delivered_keys = {
+                tuple(d.get("delivery_key") or ())
+                for d in doc["delivered_boundaries"]
+                if isinstance(d, dict)
+            }
+            if tuple(dk) in delivered_keys:
+                return False
+            for existing in doc["pending"]:
+                if isinstance(existing, dict) and list(existing.get("delivery_key") or []) == dk:
+                    return False
+            doc["pending"].append({
+                "delivery_key": dk,
+                "entry_mode": entry_mode,
+                "source_tool": source_tool,
+                "session_id": session_id,
+                "boundary_key": boundary_key,
+                "compact_at": compact_at,
+                "turn": turn,
+                "after_turn": after_turn,
+                "created_at": shared.now_epoch(),
+                "in_flight_pid": None,
+                "lease_until_ts": 0.0,
+            })
+            self._write_pending_restore_doc(doc)
+            return True
+
+    @_report_restore_error
+    def run_pending_memory_restore(
+        self,
+        *,
+        via: str,
+        turn_number: int | None = None,
+    ) -> str:
+        """Execute pending durable restore(s) with PID lease (released BEFORE HTTP) and strict no-fallback.
+
+        Collapses same-turn ``handover`` + ``compact`` debts into one ``compact`` delivery.
+        """
+        if self.is_helper():
+            return ""
+        self._last_restore_mode = ""
+        self._ensure_folder()
+        now = shared.now_epoch()
+        chosen: dict[str, Any] | None = None
+        collapsed_keys: list[list[str]] = []
+
+        # Step A: claim lease under short local lock, then release lock BEFORE checking state or HTTP.
+        with self._restore_lock() as held:
+            if not held:
+                return ""
+            doc = self._read_pending_restore_doc()
+            pending = [p for p in doc["pending"] if isinstance(p, dict)]
+            if not pending:
+                return ""
+            compact_items = [p for p in pending if p.get("entry_mode") == "compact"]
+            if compact_items:
+                chosen = compact_items[-1]
+                collapsed_keys = [
+                    list(p.get("delivery_key") or [])
+                    for p in pending
+                    if list(p.get("delivery_key") or []) != list(chosen.get("delivery_key") or [])
+                ]
+            else:
+                chosen = pending[0]
+
+            holder_pid = chosen.get("in_flight_pid")
+            lease_until = float(chosen.get("lease_until_ts") or 0.0)
+            if (
+                isinstance(holder_pid, int)
+                and not isinstance(holder_pid, bool)
+                and lease_until > now
+                and _pid_is_alive_other(holder_pid)
+            ):
+                return ""
+            chosen["in_flight_pid"] = os.getpid()
+            chosen["lease_until_ts"] = now + MEMORY_RESTORE_LEASE_TTL_S
+            if turn_number is not None and turn_number > 0 and chosen.get("turn") is None:
+                chosen["turn"] = int(turn_number)
+            chosen_copy = dict(chosen)
+            self._write_pending_restore_doc(doc)
+
+        assert chosen_copy is not None
+        chosen_dk = list(chosen_copy.get("delivery_key") or [])
+        all_done_keys = [chosen_dk, *collapsed_keys]
+        chosen_mode = str(chosen_copy.get("entry_mode") or "compact")
+        chosen_compact_at = chosen_copy.get("compact_at")
+
+        def _release_lease_keep_debt() -> None:
+            with self._restore_lock() as held2:
+                if not held2:
+                    return
+                doc2 = self._read_pending_restore_doc()
+                for entry in doc2["pending"]:
+                    if isinstance(entry, dict) and list(entry.get("delivery_key") or []) == chosen_dk:
+                        entry["in_flight_pid"] = None
+                        entry["lease_until_ts"] = 0.0
+                self._write_pending_restore_doc(doc2)
+
+        def _mark_delivered(read_id: str) -> None:
+            done_set = {tuple(k) for k in all_done_keys if len(k) == 2}
+            with self._restore_lock() as held2:
+                if not held2:
+                    return
+                doc2 = self._read_pending_restore_doc()
+                doc2["pending"] = [
+                    p for p in doc2["pending"]
+                    if not (isinstance(p, dict) and tuple(p.get("delivery_key") or ()) in done_set)
+                ]
+                delivered = list(doc2["delivered_boundaries"])
+                existing_dks = {tuple(d.get("delivery_key") or ()) for d in delivered if isinstance(d, dict)}
+                stamp = shared.now_epoch()
+                for dk in all_done_keys:
+                    if len(dk) == 2 and tuple(dk) not in existing_dks:
+                        rec: dict[str, Any] = {
+                            "delivery_key": dk,
+                            "read_id": read_id,
+                            "delivered_at": stamp,
+                        }
+                        if isinstance(chosen_compact_at, (int, float)):
+                            rec["compact_at"] = float(chosen_compact_at)
+                        delivered.append(rec)
+                        existing_dks.add(tuple(dk))
+                doc2["delivered_boundaries"] = delivered[-MAX_DELIVERED_BOUNDARY_ITEMS:]
+                self._write_pending_restore_doc(doc2)
+
+        # Step B: resolve 3-state memory state (lock is NOT held!).
+        if chosen_mode == "compact":
+            self._set_guide_told(False)
+        mem_state = self._memory_state()
+        if mem_state == "off":
+            text = "[slightly-parallel] #inherit — memory not transferred: this chat memory is off."
+            if chosen_mode == "compact":
+                text = self.give_back_carried(via, chosen_compact_at)
+                self._last_restore_mode = "compact" if text else ""
+            _mark_delivered("")
+            return text
+
+        if mem_state != "on":
+            # state == "unknown": keep durable debt, release lease, NEVER call give_back_carried!
+            _release_lease_keep_debt()
+            return MEMORY_RESTORE_FAILED_NOTICE + " Memory not transferred: memory state unknown."
+
+        req_body: dict[str, Any] = {
+            "agent_id": self.agent_name,
+            "caller_chat": self.agent_name,
+            "project": self.project,
+            "entry_mode": chosen_mode,
+            "source_tool": str(chosen_copy.get("source_tool") or "hook_compact"),
+            "delivery_key": chosen_dk,
+            "session_id": str(chosen_copy.get("session_id") or ""),
+        }
+        raw_turn = chosen_copy.get("turn")
+        raw_after = chosen_copy.get("after_turn")
+        if isinstance(raw_turn, int) and not isinstance(raw_turn, bool) and raw_turn >= 1:
+            req_body["turn"] = raw_turn
+        elif isinstance(raw_after, int) and not isinstance(raw_after, bool) and raw_after >= 0:
+            req_body["after_turn"] = raw_after
+
+        status, resp_data = self._post_memory_endpoint("context", req_body, timeout_s=MEMORY_RESTORE_HTTP_TIMEOUT_S)
+        packet = resp_data.get("packet") if isinstance(resp_data, dict) else None
+        read_id = resp_data.get("read_id") if isinstance(resp_data, dict) else None
+        if status != 200 or not isinstance(packet, str) or not packet.strip() or not isinstance(read_id, str) or not read_id.strip():
+            _release_lease_keep_debt()
+            reason = "invalid response" if status == 200 else f"HTTP {status}" if status else "connection failed"
+            return f"{MEMORY_RESTORE_FAILED_NOTICE} Memory not transferred ({chosen_mode}): {reason}."
+
+        clean_read_id = read_id.strip()
+        header = (
+            "[slightly-parallel] memory-restored (compact)"
+            if chosen_mode == "compact" else "[slightly-parallel] #inherit — memory_context packet transferred"
+        )
+        out_text = f"{header}\n{packet}\n\n[SP read_id: {clean_read_id}]"
+        if chosen_mode == "compact" and chatmarkup is not None:
+            out_text += "\n" + MEMORY_START_NOTICE + chatmarkup.MEMORY_MARKUP_GUIDE
+            self._guide_pending = True
+        self._last_restore_mode = chosen_mode
+        _mark_delivered(clean_read_id)
+        if chosen_mode == "compact":
+            at_ep = (
+                max(shared.now_epoch(), float(chosen_compact_at))
+                if isinstance(chosen_compact_at, (int, float))
+                else shared.now_epoch()
+            )
+            carried_rec = {
+                "at": now_iso(),
+                "at_epoch": at_ep,
+                "via": via,
+                "compact_at": chosen_compact_at,
+                "given": [],
+                "left_out": [],
+                "chars": len(out_text),
+                "source": "memory_context",
+                "read_id": clean_read_id,
+            }
+            try:
+                shared.append_locked(
+                    self.folder / shared.CARRIED_FILE,
+                    json.dumps(carried_rec, ensure_ascii=False) + "\n",
+                    timeout_s=self._lock_timeout(),
+                )
+            except OSError as exc:
+                self._lost("compaction delivery not synced to carried.jsonl", exc)
+        self._send_memory_ack({
+            "agent_id": self.agent_name,
+            "project": self.project,
+            "kind": "delivery_ack",
+            "delivery_key": chosen_dk,
+            "read_id": clean_read_id,
+        })
+        if not self.defer_guide_ack:
+            self.acknowledge_memory_guide()
+        return out_text
+
+    @_report_restore_error
+    def handle_compaction_restore(
+        self,
+        *,
+        via: str,
+        session_id: str = "",
+        transcript_path: str = "",
+        event_id: str = "",
+        after_turn: int | None = None,
+        turn_number: int | None = None,
+    ) -> str:
+        """Unified entry point for ``SessionStart(compact)`` and transcript compaction detection."""
+        self._last_restore_mode = ""
+        if self.is_helper():
+            return ""
+        # Legacy fast-path when memory is validly OFF and there is no pre-existing pending debt:
+        # preserves exact give_back_carried / compactions_due behavior without creating memory/ files,
+        # while honoring boundaries already delivered under memory ON (e.g. after on -> off).
+        mem_state = self._memory_state()
+        sid = (session_id or self.agent_name).strip()
+        if mem_state == "off" and not self._has_pending_restore_file():
+            pos = 0 if via == "session-start" else self.transcript_pos(transcript_path) if transcript_path else 0
+            bounds = _transcript_compact_boundaries(transcript_path, pos) if transcript_path else []
+            boundary = bounds[-1][0] if bounds else f"event:{event_id.strip()}" if event_id.strip() else ""
+            if boundary:
+                key = [sid, boundary]
+                already_sent = any(
+                    r.get("delivery_key") == key for r in shared.carried_deliveries(self.folder)
+                    if isinstance(r, dict)
+                ) or any(
+                    d.get("delivery_key") == key for d in self._read_pending_restore_doc().get("delivered_boundaries") or []
+                    if isinstance(d, dict)
+                )
+                if not already_sent:
+                    at = bounds[-1][1] if bounds else shared.now_epoch()
+                    text = self.give_back_carried(via, at, delivery_key=key)
+                    if text:
+                        self._last_restore_mode = "compact"
+                    return text
+                if via == "session-start":
+                    return ""
+            # Session metadata alone can be created by a role refresh before any captured turn.
+            if via == "session-start" and not after_turn and not self.chat_path.is_file():
+                return ""
+            due = [shared.now_epoch()] if via == "session-start" else self.compactions_due(transcript_path)
+            if due:
+                text = self.give_back_carried(via, due[-1])
+                if text:
+                    self._last_restore_mode = "compact"
+                return text
+            return ""
+
+        # Boundaries already delivered via legacy give_back_carried while memory was OFF must NOT re-fire
+        # when the operator later switches memory from OFF -> ON!
+        legacy_served_until = max(
+            (
+                float(r["at_epoch"])
+                for r in shared.carried_deliveries(self.folder)
+                if isinstance(r, dict)
+                and r.get("source") != "memory_context"
+                and isinstance(r.get("at_epoch"), (int, float))
+                and not isinstance(r.get("at_epoch"), bool)
+            ),
+            default=0.0,
+        )
+
+        boundaries: list[tuple[str, float]] = []
+        if transcript_path:
+            # Scan transcript from pos (including pos == 0!) so compactions without Stop are never missed.
+            pos = self.transcript_pos(transcript_path)
+            boundaries = _transcript_compact_boundaries(transcript_path, pos)
+            if via == "session-start" and not boundaries and pos > 0:
+                boundaries = _transcript_compact_boundaries(transcript_path, 0)
+            if via != "session-start" and legacy_served_until > 0.0:
+                boundaries = [
+                    (bk, cat) for bk, cat in boundaries if cat > legacy_served_until + 1.0
+                ]
+
+        if via == "session-start":
+            if boundaries:
+                bkey, compact_at = boundaries[-1]
+            elif event_id.strip():
+                bkey, compact_at = f"event:{event_id.strip()}", shared.now_epoch()
+            else:
+                now_ts = shared.now_epoch()
+                bkey, compact_at = f"session_start:{time.time_ns()}", now_ts
+            self.enqueue_memory_restore(
+                delivery_key=[sid, bkey],
+                entry_mode="compact",
+                source_tool="hook_compact",
+                session_id=sid,
+                boundary_key=bkey,
+                compact_at=compact_at,
+                turn=turn_number,
+                after_turn=after_turn if turn_number is None else None,
+            )
+        else:
+            # Prompt path: detect any new transcript boundaries AND meta carry_compacts (even without Stop / pos == 0).
+            meta_ts = [
+                ts for ts in self._meta_compact_timestamps()
+                if legacy_served_until <= 0.0 or ts > legacy_served_until + 1.0
+            ]
+            if meta_ts:
+                all_tr = _transcript_compact_boundaries(transcript_path, 0) if transcript_path else []
+                delivered_ts = [
+                    float(d["compact_at"])
+                    for d in self._read_pending_restore_doc().get("delivered_boundaries") or []
+                    if isinstance(d, dict) and isinstance(d.get("compact_at"), (int, float))
+                ]
+                seen_bkeys = {bk for bk, _ in boundaries}
+                for ts in meta_ts:
+                    matched = next((pair for pair in all_tr if abs(pair[1] - ts) <= 1.0), None)
+                    if matched is not None:
+                        if matched[0] not in seen_bkeys:
+                            seen_bkeys.add(matched[0])
+                            boundaries.append(matched)
+                    elif not any(abs(dts - ts) <= 1.0 for dts in delivered_ts):
+                        fallback_key = f"ts:{ts:.6f}"
+                        if fallback_key not in seen_bkeys:
+                            seen_bkeys.add(fallback_key)
+                            boundaries.append((fallback_key, ts))
+            for bkey, compact_at in boundaries:
+                self.enqueue_memory_restore(
+                    delivery_key=[sid, bkey],
+                    entry_mode="compact",
+                    source_tool="hook_compact",
+                    session_id=sid,
+                    boundary_key=bkey,
+                    compact_at=compact_at,
+                    turn=turn_number,
+                    after_turn=after_turn if turn_number is None else None,
+                )
+
+        if not self._has_pending_restore_file():
+            return ""
+        return self.run_pending_memory_restore(via=via, turn_number=turn_number)
+
+    def _meta_compact_timestamps(self) -> list[float]:
+        try:
+            meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return []
+        if not isinstance(meta, dict):
+            return []
+        raw_compacts = meta.get("carry_compacts")
+        if not isinstance(raw_compacts, list):
+            return []
+        return sorted({
+            float(c)
+            for c in raw_compacts
+            if isinstance(c, (int, float)) and not isinstance(c, bool)
+        })
+
+    def request_calibration_hint(self) -> None:
+        """Opt in to Stop hints only after a real turn, outside transcript and metadata locks."""
+        if not getattr(self, "_last_turn_closed", False) or chatmarkup is None or self.is_helper():
+            return
+        if chatmarkup.load_memory_settings(self.data_root).get("memory.weight_calibration_hints") is True:
+            self.report_stop_bypass_reads(turn_number=self.last_turn_number(), raw_chat_targets=[])
+
+    def report_stop_bypass_reads(self, *, turn_number: int, raw_chat_targets: list[str]) -> None:
+        """Best-effort ``Stop`` hook telemetry: report foreign ``*/chats/<other>/chat.md`` reads when memory is ON."""
+        if self.is_helper() or turn_number <= 0:
+            return
+        if self._memory_state() != "on":
+            return
+        foreign = [cid for cid in dict.fromkeys(str(c).strip() for c in raw_chat_targets if c) if cid != self.agent_name]
+        self._send_memory_ack({
+            "agent_id": self.agent_name,
+            "project": self.project,
+            "kind": "stop_observed",
+            "turn": int(turn_number),
+            "raw_chat_md_targets": foreign,
+        })
+
     def apply_memory_tag(self, enabled: bool) -> None:
         """Persist operator ``#memory`` / ``#memory-off`` for this chat in ``settings.json["chats"][agent_id]["memory"]``."""
         try:
             shared.set_chat_feature_choice(self.data_root, self.agent_name, "memory", bool(enabled))
+            if not enabled:
+                self._guide_pending = False
+                self._set_guide_told(False)
         except Exception as exc:  # noqa: BLE001 — capture must never break the tool
             self._lost("chat memory tag not saved", exc)
 
@@ -3086,24 +4048,51 @@ class TurnCapture:
             self._lost("chat markup incoming ids not read", exc)
             return []
 
-    def memory_reminder(self, turn_number: int) -> str:
-        """Return a batched ``[SP Memory]`` reminder for a natural turn, or ``""``."""
-        if chatmarkup is None or turn_number <= 1:
-            return ""
+    def _set_guide_told(self, told: bool) -> None:
+        """Update only an existing, readable capture checkpoint under its sidecar lock."""
         try:
-            return str(
-                chatmarkup.check_pre_turn_reminder(
-                    self.folder,
-                    self.data_root,
-                    turn_number,
-                    project=self.project,
-                    agent_id=self.agent_name,
-                )
-                or ""
-            )
+            with self._meta_lock():
+                meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict) or (meta.get("memory_guide_told") is True) == told:
+                    return
+                if told:
+                    meta["memory_guide_told"] = True
+                else:
+                    meta.pop("memory_guide_told", None)
+                _atomic_write_json(self.meta_path, meta)
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, RecursionError) as exc:
+            self._lost("memory guide checkpoint unavailable", exc)
+
+    def acknowledge_memory_guide(self) -> None:
+        """Hook adapters call this only after flushing the agent-facing response."""
+        if self._guide_pending:
+            self._guide_pending = False
+            self._set_guide_told(True)
+
+    def memory_reminder(self, turn_number: int) -> str:
+        """Offer the guide once per enabled interval, independently of debt reminders."""
+        if chatmarkup is None or turn_number < 1:
+            return ""
+        guide = ""
+        try:
+            told = self._load_meta().get("memory_guide_told") is True
+            state = self._memory_state()
+            if state != "on":
+                if told and state == "off":
+                    self._set_guide_told(False)
+                return ""
+            if not told:
+                guide = MEMORY_START_NOTICE + chatmarkup.MEMORY_MARKUP_GUIDE
+                self._guide_pending = True
+            debt = chatmarkup.check_pre_turn_reminder(
+                self.folder, self.data_root, turn_number, project=self.project, agent_id=self.agent_name,
+            ) if turn_number > 1 else ""
+            return "\n".join(filter(None, (guide, debt)))
         except Exception as exc:  # noqa: BLE001 — capture must never break the tool
             self._lost("chat memory reminder failed", exc)
-            return ""
+            return guide
 
     def _incoming_for_markup(self, msg_ids: list[str] | None = None) -> list[dict]:
         """Resolve only inter-agent messages delivered to this chat on the current turn."""
@@ -3511,13 +4500,25 @@ class TurnCapture:
             _atomic_write_json(self.meta_path, meta)
 
     def _last_given(self) -> float:
-        """When carried messages were last given back (or a compaction
-        found nothing to give): every compaction before it is answered."""
+        """When carried messages were last given back (or a compaction was
+        answered via memory_context): every compaction before it is answered."""
         last = shared.carried_deliveries(self.folder)
         try:
-            return float(last[-1].get("at_epoch") or 0) if last else 0.0
+            best = float(last[-1].get("at_epoch") or 0) if last else 0.0
         except (TypeError, ValueError):
-            return 0.0
+            best = 0.0
+        if self._pending_restore_path().is_file():
+            for rec in self._read_pending_restore_doc().get("delivered_boundaries") or []:
+                if not isinstance(rec, dict):
+                    continue
+                delivery = rec.get("delivery_key")
+                if isinstance(delivery, list) and len(delivery) == 2 and str(delivery[1]).startswith("handover:"):
+                    continue
+                for key in ("compact_at", "delivered_at"):
+                    val = rec.get(key)
+                    if isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > best:
+                        best = float(val)
+        return best
 
     def compactions_due(self, transcript_path: str = "") -> list[float]:
         """The compactions after the last time carried messages were given
@@ -3538,7 +4539,7 @@ class TurnCapture:
         last = self._last_given()
         return sorted({c for c in seen if c > last + _CARRY_GRACE_S})
 
-    def give_back_carried(self, via: str, compact_at: float | None = None) -> str:
+    def give_back_carried(self, via: str, compact_at: float | None = None, *, delivery_key: list[str] | None = None) -> str:
         """The chat's carried messages as one text for the agent, once per
         compaction: each call is recorded in carried.jsonl (a compaction
         with nothing carried too, so it is not answered again later)."""
@@ -3548,7 +4549,8 @@ class TurnCapture:
         items = shared.carried_items(self.data_root, self.agent_name, self.chat_path,
                                      reply_cap=lim.CARRY_REPLY_CAP)
         text, given, left = shared.compose_carried(items, lim.CARRY_BUDGET)
-        rec = {"at": now_iso(), "at_epoch": shared.now_epoch(), "via": via,
+        rec = {"at": now_iso(), "at_epoch": max(shared.now_epoch(), compact_at or 0), "via": via,
+               "delivery_key": delivery_key,
                "compact_at": compact_at, "given": given, "left_out": left, "chars": len(text)}
         try:
             shared.append_locked(self.folder / shared.CARRIED_FILE, json.dumps(rec, ensure_ascii=False) + "\n",
@@ -4767,6 +5769,359 @@ def _think_notice(name: str, ids: list[str], creates: bool, doing: bool = False,
             "with #think tk_…. Nothing to write. " + THINK_RULE)
 
 
+def _pid_is_alive_other(pid: int) -> bool:
+    """True when ``pid`` is another currently running process (not our own PID)."""
+    return pid != os.getpid() and shared.process_started(pid) is not None
+
+
+def _transcript_compact_boundaries(transcript_path: str, pos: int = 0) -> list[tuple[str, float]]:
+    """Read compaction boundaries from a Claude Code JSONL transcript starting at ``pos`` (including ``pos == 0``).
+
+    Returns ``[(boundary_key, timestamp_epoch), ...]`` so two real compactions within 60 seconds
+    produce distinct ``boundary_key`` entries and neither is dropped.
+    """
+    out: list[tuple[str, float]] = []
+    seen_keys: set[str] = set()
+    try:
+        with open(transcript_path, "rb") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            offset = pos if 0 <= pos <= size else 0
+            fh.seek(offset)
+            while True:
+                line_start = fh.tell()
+                raw = fh.readline()
+                if not raw:
+                    break
+                if b"compact" not in raw and b"summary" not in raw:
+                    continue
+                try:
+                    rec = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if not (shared.is_compact(rec) or rec.get("subtype") == "compact_boundary"):
+                    continue
+                at = shared.epoch_of(rec.get("timestamp"))
+                ts = float(at) if at is not None else shared.now_epoch()
+                uid = str(rec.get("uuid") or (rec.get("message") or {}).get("id") or "").strip()
+                bkey = f"uuid:{uid}" if uid else f"off:{line_start}:{hashlib.sha256(raw).hexdigest()}"
+                if bkey not in seen_keys:
+                    seen_keys.add(bkey)
+                    out.append((bkey, ts))
+    except (OSError, TypeError):
+        return []
+    return out
+
+
+def _strip_inherit_trailing_punct(raw: str) -> str:
+    """Candidate stem after removing at most one trailing clause punctuation mark."""
+    tok = raw
+    if len(tok) > 1 and tok.endswith((",", ";", ".")) and not tok.endswith(".."):
+        tok = tok[:-1]
+    if len(tok) > 1 and tok.endswith(")") and "(" not in tok:
+        tok = tok[:-1]
+    return tok
+
+
+def _is_inherit_prose_token(tok: str) -> bool:
+    cand = _strip_inherit_trailing_punct(tok)
+    return cand in ("—", "–") or cand.isalpha()
+
+
+def _is_valid_inherit_chat_id(cid: str) -> bool:
+    return bool(_INHERIT_CHAT_ID_RE.fullmatch(cid)) and not cid.endswith(".") and ".." not in cid
+
+
+def _validate_inherit_arg(tok: str) -> str | None:
+    if tok.count(":") > 1:
+        return f"invalid #inherit cutoff {tok!r}; expected <chat_id>:<positive_turn>"
+    if ":" in tok:
+        pid, _, turn_raw = tok.partition(":")
+        if not _is_valid_inherit_chat_id(pid):
+            return f"invalid parent chat ID {pid!r}"
+        if _INHERIT_ASCII_DIGITS_RE.fullmatch(turn_raw) is None or not turn_raw.strip("0") or len(turn_raw) > MAX_INHERIT_TURN_DIGITS:
+            return f"invalid #inherit cutoff {tok!r}; expected <chat_id>:<positive_turn>"
+        return None
+    if not _is_valid_inherit_chat_id(tok):
+        return f"invalid parent chat ID {tok!r}"
+    return None
+
+
+def _clean_inherit_arg(raw: str, *, allow_cutoff: bool) -> str:
+    """Strip trailing clause punctuation ONLY when the remaining stem is a valid target."""
+    if allow_cutoff:
+        if _validate_inherit_arg(raw) is None:
+            return raw
+        stem = _strip_inherit_trailing_punct(raw)
+        return stem if (stem != raw and _validate_inherit_arg(stem) is None) else raw
+    if _is_valid_inherit_chat_id(raw):
+        return raw
+    stem = _strip_inherit_trailing_punct(raw)
+    return stem if (stem != raw and _is_valid_inherit_chat_id(stem)) else raw
+
+
+def _strip_closing_wrappers(tail: str) -> str:
+    """Track the last contiguous run in one pass, even on a long malformed suffix."""
+    end = start = 0
+    tail = tail.rstrip("\r")
+    for wrapper in _CLOSING_WRAPPER_RE.finditer(tail):
+        if wrapper.start() != end:
+            start = wrapper.start()
+        end = wrapper.end()
+    return tail[:start] if end == len(tail) else tail
+
+
+def _inherit_segment(said: str, start: int, end: int) -> str:
+    """Only a known tag after the first argument can end this command.
+
+    Scan up to the next boundary without copying the remaining line for each tag.
+    command_text doubles the hash of masked tags.
+    """
+    first = _INHERIT_FIRST_TOKEN.search(said, start, end)
+    if first:
+        for marker in _INHERIT_NEXT_HASH.finditer(said, first.end(), end):
+            token = "#" + said[marker.end():min(end, marker.end() + MAX_MASKED_TAG_SCAN)]
+            if any(pat.match(token) for pat in (_COMMAND_RE, _ANY_TAG_RE, _EVIDENCE_RE)):
+                return said[start:marker.start()]
+    return _strip_closing_wrappers(said[start:end])
+
+
+def _parse_inherit_commands(
+    user_text: str,
+    *,
+    quote_spans: tuple[tuple[int, int], ...] = (),
+) -> list[tuple[str, list[str], str | None]]:
+    """Extract ordered ``('inherit' | 'inherit-off', tokens, parse_error)`` triples after ``shared.command_text``.
+
+    Inspects the raw remainder of the line before stripping only known hook closing wrappers
+    (``</pasted_content…>``, ``</USER_REQUEST>``) and subsequent genuine SP commands after at least
+    one argument, so glued symbols, arbitrary ``</…>`` tags, unknown ``#…`` tokens, or Unicode digits
+    can never silently clear ``lineage.json`` or trigger partial writes.
+    """
+    said = shared.command_text(user_text or "", quote_spans=quote_spans)
+    if not said or "#inherit" not in said.lower():
+        return []
+    out: list[tuple[str, list[str], str | None]] = []
+    cursor = line_end = 0
+    while (m := _INHERIT_TAG_RE.search(said, cursor)) is not None:
+        kind = m.group(1).lower()
+        if m.end() > line_end:
+            nl = said.find("\n", m.end())
+            line_end = len(said) if nl == -1 else nl
+        cursor = line_end
+        segment = _inherit_segment(said, m.end(), line_end)
+        if segment and segment[0] not in (" ", "\t", "\r"):
+            out.append((kind, [], f"unexpected token immediately after #{kind}: {segment[:24]!r}"))
+            continue
+
+        if kind == "inherit-off":
+            if segment.strip() == "":
+                out.append((kind, [], None))
+                continue
+            raw_tokens = segment.split()
+            tok0 = _clean_inherit_arg(raw_tokens[0], allow_cutoff=False)
+            if ":" in tok0 or not _is_valid_inherit_chat_id(tok0):
+                out.append((kind, [], f"invalid target chat ID {raw_tokens[0]!r} after #inherit-off"))
+                continue
+            rest = raw_tokens[1:]
+            if rest and not all(_is_inherit_prose_token(t) for t in rest):
+                out.append((kind, [], f"#inherit-off accepts at most one parent chat id (unexpected: {rest[0]!r})"))
+                continue
+            cursor = m.end() + len(segment)
+            out.append((kind, [tok0], None))
+            continue
+
+        if segment.strip() == "":
+            out.append((kind, [], "specify at least one parent chat id after #inherit"))
+            continue
+        raw_tokens = segment.split()
+        selected: list[str] = []
+        parse_error: str | None = None
+        while len(raw_tokens) > 1 and _is_inherit_prose_token(raw_tokens[-1]):
+            raw_tokens.pop()
+        for raw_tok in raw_tokens:
+            tok = _clean_inherit_arg(raw_tok, allow_cutoff=True)
+            err = _validate_inherit_arg(tok)
+            if err is not None:
+                selected = []
+                parse_error = err
+                break
+            selected.append(tok)
+        if parse_error is None:
+            cursor = m.end() + len(segment)
+        out.append((kind, selected, parse_error))
+    return out
+
+
+def _parse_inherit_token_specs(tokens: list[str]) -> list[tuple[str, int | None]]:
+    """Parse ``['parent-a', 'parent-b:5']`` into ``[('parent-a', None), ('parent-b', 5)]``."""
+    if not tokens:
+        raise ValueError("specify at least one parent chat id after #inherit")
+    specs: list[tuple[str, int | None]] = []
+    for tok in tokens:
+        err = _validate_inherit_arg(tok)
+        if err is not None:
+            raise ValueError(err)
+        if ":" in tok:
+            pid, _, turn_raw = tok.partition(":")
+            specs.append((pid, int(turn_raw)))
+        else:
+            specs.append((tok, None))
+    return specs
+
+
+def _known_session_ids_for_agent(data_root: Path, agent_id: str) -> set[str]:
+    """Collect Claude Code session IDs recorded in ``meta.json`` for ``agent_id`` (read-only)."""
+    out: set[str] = set()
+    if chatstore is None or not agent_id:
+        return out
+    for _proj, folder in chatstore.folders_of(data_root, agent_id, has="meta.json"):
+        try:
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        sid = str(meta.get("session_id") or "").strip()
+        if sid:
+            out.add(sid)
+        raw_sessions = meta.get("sessions")
+        for s in (raw_sessions if isinstance(raw_sessions, list) else []):
+            if isinstance(s, str) and s.strip():
+                out.add(s.strip())
+    return out
+
+
+def _resolve_agents_by_session_id(data_root: Path, session_id: str) -> list[str]:
+    """Find live chat agent IDs whose ``meta.json`` owns ``session_id`` (read-only)."""
+    found: list[str] = []
+    if chatstore is None or not session_id:
+        return found
+    for _proj, agent_id, folder in chatstore.iter_chats(data_root, has="meta.json", sort=False):
+        try:
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        except (FileNotFoundError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        sids = {str(meta.get("session_id") or "").strip()}
+        raw_sessions = meta.get("sessions")
+        for s in (raw_sessions if isinstance(raw_sessions, list) else []):
+            if isinstance(s, str) and s.strip():
+                sids.add(s.strip())
+        if session_id in sids and agent_id not in found:
+            found.append(agent_id)
+    return found
+
+
+def _map_parent_message_uuid_to_turn(
+    data_root: Path,
+    parent_id: str,
+    parent_session_id: str,
+    message_uuid: str,
+    *,
+    sibling_dir: Path | None = None,
+    retry_io: bool = False,
+) -> int | None:
+    """Unambiguously map a parent transcript ``messageUuid`` to a completed SP turn in ``parent_id``.
+
+    Returns ``None`` whenever the transcript is unavailable or the mapping is ambiguous.
+    """
+    if not message_uuid or chatstore is None or chatmarkup is None:
+        return None
+    parent_folder: Path | None = None
+    transcript_candidates: list[Path] = []
+    for _proj, folder in chatstore.folders_of(data_root, parent_id, has="meta.json"):
+        parent_folder = folder
+        try:
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            if retry_io and isinstance(exc, OSError):
+                raise
+            meta = {}
+        tp = meta.get("transcript_pos") if isinstance(meta, dict) else None
+        if isinstance(tp, dict) and isinstance(tp.get("path"), str) and tp["path"].strip():
+            transcript_candidates.append(Path(tp["path"]))
+        break
+    if parent_folder is None:
+        return None
+    if sibling_dir is not None and parent_session_id:
+        transcript_candidates.append(sibling_dir / f"{parent_session_id}.jsonl")
+
+    parent_transcript = next((p for p in transcript_candidates if p.is_file()), None)
+    if parent_transcript is None:
+        return None
+
+    turns = chatmarkup.parse_chat_turns(parent_folder / "chat.md")
+    completed_turns = [int(t["turn"]) for t in turns if (t.get("user") or t.get("agent"))]
+    if not completed_turns:
+        return None
+    max_turn = max(completed_turns)
+
+    matches: list[int] = []
+    current_turn = 0
+    try:
+        with open(parent_transcript, "rb") as fh:
+            for raw in fh:
+                try:
+                    rec = json.loads(raw.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict) or rec.get("isSidechain"):
+                    continue
+                rtype = rec.get("type")
+                if rtype == "user":
+                    content = (rec.get("message") or {}).get("content")
+                    is_tool_result = isinstance(content, list) and any(
+                        isinstance(p, dict) and p.get("type") == "tool_result" for p in content
+                    )
+                    if not is_tool_result:
+                        current_turn += 1
+                rec_uuid = str(rec.get("uuid") or "").strip()
+                msg_id = str((rec.get("message") or {}).get("id") or "").strip()
+                if message_uuid in (rec_uuid, msg_id):
+                    if rtype == "user":
+                        # A user prompt alone is not yet a completed turn; the last completed copied turn is current_turn - 1.
+                        matches.append(current_turn - 1)
+                    else:
+                        matches.append(current_turn)
+    except OSError:
+        if retry_io:
+            raise
+        return None
+
+    uniq = sorted(set(matches))
+    if len(uniq) != 1:
+        return None
+    turn_val = uniq[0]
+    if turn_val < 1 or turn_val > max_turn:
+        return None
+    return turn_val
+
+
+def extract_raw_chat_md_reads(rec: dict[str, Any]) -> list[str]:
+    """Extract target chat IDs from Claude Code assistant tool calls that read ``*/chats/<id>/chat.md``."""
+    content = (rec.get("message") or {}).get("content")
+    if rec.get("type") != "assistant" or not isinstance(content, list):
+        return []
+    out: list[str] = []
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "tool_use":
+            continue
+        inp = block.get("input")
+        if not isinstance(inp, dict):
+            continue
+        for val in inp.values():
+            if not isinstance(val, str) or "chat.md" not in val:
+                continue
+            for m in _RAW_CHAT_MD_RE.finditer(val):
+                cid = m.group(1).strip()
+                if cid and cid not in out:
+                    out.append(cid)
+    return out
+
+
 _raw_open_turn = TurnCapture.open_turn
 
 
@@ -4777,8 +6132,11 @@ def _open_turn_with_memory_tag(
     *,
     quiet: bool = False,
     deliver: bool = False,
+    transcript_path: str = "",
+    defer_restore: bool = False,
     **kwargs,
 ) -> dict:
+    self._guide_pending = False
     signals = _raw_open_turn(self, user_text, quiet=quiet, deliver=deliver, **kwargs)
     quote_spans = signals.pop("_quote_spans", None)
     if (
@@ -4791,7 +6149,7 @@ def _open_turn_with_memory_tag(
     ):
         cmds = signals.get("commands") or ()
         spooled_prompt = bool(signals.get("spooled")) and not msgs.MARKER_RE.match(user_text or "")
-        if "memory" in cmds or "memory-off" in cmds or spooled_prompt:
+        if "memory" in cmds or "memory-off" in cmds or "inherit" in cmds or "inherit-off" in cmds or spooled_prompt:
             if quote_spans is None and spooled_prompt:
                 quote_spans = tuple(
                     (sp.start, sp.end)
@@ -4801,10 +6159,13 @@ def _open_turn_with_memory_tag(
                         meta=self._load_meta(),
                     )
                 )
+        if "memory" in cmds or "memory-off" in cmds or spooled_prompt:
             toggle = shared.memory_tag_command(user_text or "", quote_spans=quote_spans or ())
             if toggle is not None:
                 signals["memory_toggle"] = toggle
                 self.apply_memory_tag(toggle)
+                if toggle and deliver and not signals.get("spooled") and self._memory_enabled():
+                    self._guide_pending = True
                 if deliver and not toggle:
                     signals["memory_reminder"] = None
                 elif deliver and toggle and not signals.get("spooled") and not signals.get("memory_reminder"):
@@ -4813,6 +6174,25 @@ def _open_turn_with_memory_tag(
                         signals["memory_reminder"] = self.memory_reminder(turn_no) or None
         if "carry-brief" in cmds or signals.get("briefs_owed"):
             self.apply_carry_brief_gate(signals)
+        if "inherit" in cmds or "inherit-off" in cmds or spooled_prompt:
+            turn_no = int(signals.get("turn_number") or 0)
+            inherit_notes = self.apply_inherit_commands(
+                user_text or "",
+                turn_number=turn_no,
+                spool_event=signals.pop("_inherit_event", ""),
+                session_ref=str(kwargs.get("session_ref") or ""),
+                transcript_path=transcript_path,
+                quote_spans=quote_spans or (),
+            )
+            if inherit_notes:
+                signals["inherit_notices"] = inherit_notes
+        if deliver and not defer_restore and self._has_pending_restore_file():
+            turn_no = int(signals.get("turn_number") or 0)
+            restored = self.run_pending_memory_restore(via="prompt", turn_number=turn_no if turn_no > 0 else None)
+            if restored:
+                signals["memory_restore_notice"] = restored
+    if deliver and not self.defer_guide_ack:
+        self.acknowledge_memory_guide()
     return signals
 
 
@@ -4889,6 +6269,8 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
                     notes.append(chatmarkup.memory_tag_notice(bool(toggle_val)))
                 else:
                     notes.append(f"[slightly-parallel] #{name} — {start}.")
+            continue
+        if name in ("inherit", "inherit-off") and signals.get("inherit_notices"):
             continue
         if name == "due":
             notes.append(
@@ -5114,8 +6496,17 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
             f"\"select:mcp__slightly-parallel__{m.group(1) if m else 'write_entry'}\". A write that did not "
             "answer with an id did not happen: never say it did."
         )
-    if signals.get("memory_reminder"):
-        notes.append(str(signals["memory_reminder"]))
+    for line in signals.get("inherit_notices") or []:
+        notes.append(str(line))
+    restored = signals.get("memory_restore_notice") or ""
+    reminder = signals.get("memory_reminder") or ""
+    if chatmarkup is not None:
+        guide = MEMORY_START_NOTICE + chatmarkup.MEMORY_MARKUP_GUIDE
+        if signals.get("memory_toggle") is not None or restored.endswith(guide):
+            reminder = reminder.removeprefix(guide).lstrip("\n")
+        if signals.get("memory_toggle") is not None:
+            restored = restored.removesuffix("\n" + guide)
+    notes.extend(filter(None, (restored, reminder)))
     return "\n".join(notes)
 
 
