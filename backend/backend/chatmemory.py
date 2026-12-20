@@ -2842,19 +2842,7 @@ def ack_chat_memory_hook(
 
     kind = str(body.get("kind") or "").strip()
     if kind == "delivery_ack":
-        raw_dk = body.get("delivery_key")
-        raw_rid = body.get("read_id")
-        if not isinstance(raw_rid, str) or not raw_rid.strip():
-            raise ChatMemoryRefused("read_id must be a non-empty string")
-        if not (isinstance(raw_dk, str) or (isinstance(raw_dk, list) and len(raw_dk) == 2)):
-            raise ChatMemoryRefused("delivery_key must be a non-empty string or 2-element list")
-        return memory_telemetry.ack_memory_delivery(
-            store.data_root,
-            project=code,
-            caller_chat=aid,
-            delivery_key=raw_dk,
-            read_id=raw_rid.strip(),
-        )
+        raise ChatMemoryRefused("only the final chat_memory page confirms delivery", status_code=403)
     if kind == "stop_observed":
         raw_turn = body.get("turn")
         if isinstance(raw_turn, bool) or not isinstance(raw_turn, int) or raw_turn < 0:

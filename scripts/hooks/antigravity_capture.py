@@ -491,7 +491,7 @@ def main() -> None:
             record_failure(args.data_root, args.project, "?", "antigravity", str(exc))
     print(json.dumps(reply), flush=True)
     for cap in after_output:
-        cap.acknowledge_memory_guide()
+        cap.acknowledge_output()
 
 
 if __name__ == "__main__":

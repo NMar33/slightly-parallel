@@ -11,6 +11,7 @@ directories, lockfiles, or state files on disk (audit rule P10).
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import math
@@ -1661,6 +1662,116 @@ def store_calibration_hint(folder: Path, turn: int, hint: str) -> None:
         atomic_write_json(path, doc)
 
 
+_TURN_INDEX_FORMAT = 1
+_REMINDER_TAIL = 256 * 1024
+_ANCHOR_BYTES = 256
+_TURN_LINE = re.compile(rb"(?m)^## Turn ([^ \r\n]+) \xc2\xb7 ([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})[^\n]*")
+
+
+def _valid_headers(raw: bytes) -> Iterator[re.Match[bytes]]:
+    for match in _TURN_LINE.finditer(raw.replace(b"\r", b"\n")):
+        try:
+            datetime.fromisoformat(match[2].decode("ascii"))
+            number = match[1].decode("utf-8", "replace")
+            # Use the same legacy number grammar as the full chat parser.
+            if not shared._CHAT_TURN_RE.match(match[0].decode("utf-8", "replace")):
+                continue
+            int(number)
+        except ValueError:
+            continue
+        yield match
+
+
+def _summary_rows(folder: Path, old: Any, *, rebuild: bool) -> dict | None:
+    """Reparse the last (possibly continued) turn and the newly appended bytes."""
+    path = folder / "chat.md"
+    with path.open("rb") as stream:
+        stat = os.fstat(stream.fileno())
+        identity = [stat.st_dev, stat.st_ino]
+        size = stat.st_size
+        old = old if isinstance(old, dict) else {}
+        offset = old.get("offset")
+        rows = old.get("rows")
+
+        def anchor(pos: int) -> str:
+            stream.seek(max(0, pos - _ANCHOR_BYTES))
+            return hashlib.sha256(stream.read(min(pos, _ANCHOR_BYTES))).hexdigest()
+
+        if not (
+            type(old.get("format")) is int and old["format"] == _TURN_INDEX_FORMAT
+            and old.get("file") == identity and type(offset) is int and 0 <= offset <= size
+            and old.get("anchor") == anchor(offset)
+            and (old.get("size") != size or old.get("mtime") == stat.st_mtime_ns)
+            and isinstance(rows, list) and all(
+                isinstance(row, list) and len(row) == 3 and type(row[0]) is int
+                and type(row[1]) is int and type(row[2]) is bool for row in rows
+            )
+        ):
+            offset, rows = 0, []
+        else:
+            rows = rows.copy()
+            prior_size = old.get("size")
+            final_row = old.get("final")
+            if (type(prior_size) is int and offset <= prior_size < size
+                    and isinstance(final_row, list) and len(final_row) <= 1
+                    and all(isinstance(r, list) and len(r) == 3 and type(r[0]) is int
+                            and type(r[1]) is int and type(r[2]) is bool for r in final_row)
+                    and old.get("end") == anchor(prior_size)):
+                stream.seek(prior_size)
+                first = next(_valid_headers(stream.read(128).lstrip(b"\r\n")), None)
+                if first is not None and first.start() == 0:
+                    offset = prior_size
+                    rows.extend(final_row)
+        if size - offset > _REMINDER_TAIL and not rebuild:
+            return None
+        stream.seek(offset)
+        raw = stream.read(size - offset)
+        if len(raw) != size - offset:
+            return None
+        headers = list(_valid_headers(raw))
+        if not headers:
+            return None
+        last = offset + headers[-1].start()
+        digest = anchor(last)
+        end_digest = anchor(size)
+    # Match ping_turn_numbers, which reads physical lines delimited by LF.
+    pings = {
+        int(m[1].decode()) for m in headers
+        if (not m.start() or raw[m.start() - 1:m.start()] == b"\n")
+        and m[0].endswith(shared.CHAT_PING_SUFFIX.encode())
+        and (m.end() == len(raw) or raw[m.end():m.end() + 2].startswith((b"\n", b"\r\n")))
+    }
+    quotes = spquotes.read_quote_detections(folder)
+    turns = shared.parse_chat_text(raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n"), strip=False)
+    final = []
+    for index, (number, _, user, agent) in enumerate(turns):
+        if number in pings or not (user or agent):
+            continue
+        spans = spquotes.memory_spans_for_text(None, number, user, cache=quotes)
+        excluded = bool(_EXCLUDED_RATIO_TAG_RE.search(_operator_command_text(user, quote_spans=spans)))
+        row = [number, clean_dialogue_char_count(user, agent), excluded]
+        (final if index == len(turns) - 1 else rows).append(row)
+    return {"format": _TURN_INDEX_FORMAT, "file": identity, "offset": last, "anchor": digest,
+            "size": size, "mtime": stat.st_mtime_ns, "rows": rows, "final": final, "end": end_digest}
+
+
+def prime_reminder_cache(folder: Path) -> None:
+    """Only Stop may bootstrap a large existing history. No text is cached."""
+    try:
+        if (folder / "chat.md").stat().st_size <= _REMINDER_TAIL:
+            return
+        path = folder / MEMORY_DIRNAME / REMINDER_STATE_FILENAME
+        with memory_lock(folder) as held:
+            if not held:
+                return
+            state = read_json_strict(path)
+            cache = _summary_rows(folder, state.get("turn_index"), rebuild=True)
+            if cache:
+                atomic_write_json(path, {**state, "turn_index": cache})
+    except (OSError, MemoryStorageError):
+        return
+
+
 def check_pre_turn_reminder(
     chat_folder: Path,
     data_root: Path,
@@ -1682,22 +1793,8 @@ def check_pre_turn_reminder(
     if not state["enabled"]:
         return ""
     cfg = load_memory_settings(data_root)
-    turns = parse_chat_turns(folder / "chat.md")
-    completed = [t for t in turns if int(t["turn"]) < current_turn and (t["user"] or t["agent"])]
-    if len(completed) < cfg["memory.grace_turns"]:
+    if current_turn <= cfg["memory.grace_turns"]:
         return ""
-
-    excluded_tag_turns: set[int] = set(operator_tagged_turns or set())
-    dialogue_chars_by_turn: dict[int, int] = {}
-    quote_spans_map = spquotes.read_quote_detections(folder)
-    for t in completed:
-        tnum = int(t["turn"])
-        user_txt = t["user"] or ""
-        t_spans = spquotes.memory_spans_for_text(None, tnum, user_txt, cache=quote_spans_map)
-        if _EXCLUDED_RATIO_TAG_RE.search(_operator_command_text(user_txt, quote_spans=t_spans)):
-            excluded_tag_turns.add(tnum)
-        dialogue_chars_by_turn[tnum] = clean_dialogue_char_count(t["user"], t["agent"])
-
     mem_dir = folder / MEMORY_DIRNAME
     with memory_lock(folder) as held:
         if not held:
@@ -1716,6 +1813,22 @@ def check_pre_turn_reminder(
             rem_state = read_json_strict(mem_dir / REMINDER_STATE_FILENAME)
         except MemoryStorageError:
             return ""
+
+        try:
+            cache = _summary_rows(folder, rem_state.get("turn_index"), rebuild=False)
+            if cache is None:
+                return ""
+            if cache != rem_state.get("turn_index"):
+                rem_state["turn_index"] = cache
+                atomic_write_json(mem_dir / REMINDER_STATE_FILENAME, rem_state)
+        except OSError:
+            return ""
+        completed = [row for row in cache["rows"] + cache["final"] if row[0] < current_turn]
+        if len(completed) < cfg["memory.grace_turns"]:
+            return ""
+        excluded_tag_turns = set(operator_tagged_turns or set())
+        excluded_tag_turns.update(n for n, _, excluded in completed if excluded)
+        dialogue_chars_by_turn = {n: chars for n, chars, _ in completed}
 
         raw_by_turn = markup_doc.get("by_turn")
         by_turn: dict[str, Any] = raw_by_turn if isinstance(raw_by_turn, dict) else {}
@@ -1737,8 +1850,7 @@ def check_pre_turn_reminder(
         unmarked_turns: list[int] = []
         unfragmented_turns: list[int] = []
         unfragmented_chars = 0
-        for t in completed:
-            tnum = int(t["turn"])
+        for tnum, _, _ in completed:
             t_mark = by_turn.get(str(tnum))
             is_marked = isinstance(t_mark, dict) and ("u" in t_mark or "a" in t_mark or bool(t_mark.get("m")))
             if not is_marked:
@@ -1783,8 +1895,7 @@ def check_pre_turn_reminder(
             if ratio_state[side] != 0 and (current_turn - ratio_state[side]) < cooldown:
                 continue
             samples: list[tuple[int, int]] = []
-            for t in reversed(completed):
-                tnum = int(t["turn"])
+            for tnum, _, _ in reversed(completed):
                 if tnum in excluded_tag_turns:
                     continue
                 t_mark = by_turn.get(str(tnum))

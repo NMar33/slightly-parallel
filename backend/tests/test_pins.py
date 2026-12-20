@@ -247,6 +247,7 @@ def test_a_removed_carry_is_not_given_back(env):
 def _capture():
     import importlib.util
     spec = importlib.util.spec_from_file_location("sp_capture_pins", HOOKS / "capture.py")
+    assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     sys.modules["sp_capture_pins"] = mod
     spec.loader.exec_module(mod)
@@ -262,6 +263,8 @@ def test_once_per_compaction(tmp_path: Path):
     assert cap.compactions_due() == [1000.0]
     text = cap.give_back_carried("prompt", 1000.0)
     assert "keep #carry" in text and "the answer" in text
+    assert cap.compactions_due() == [1000.0]
+    cap.acknowledge_output()
     assert cap.compactions_due() == []                 # answered
     cap.note_compacts([1000.0])                        # the same one read again
     assert cap.compactions_due() == []
@@ -334,3 +337,57 @@ def test_a_pinned_message_says_so_in_search(env):
     searchlib.forget()
     hits = {h.id: h.meta for h in searchlib.search(c.app.state.store, "zebra") if h.kind == "turn"}
     assert hits[f"{AGENT}#1.user"].get("pinned") is True and "pinned" not in hits[f"{AGENT}#1.agent"]
+
+
+@pytest.mark.parametrize("tool", ["claude-code", "codex", "opencode", "antigravity"])
+def test_carry_budget_with_neighbors(tmp_path: Path, tool: str):
+    capture = _capture()
+    _chat(tmp_path, [("keep #carry " + "я" * 18_000, "done")])
+    cap = capture.TurnCapture(tmp_path, "alpha", AGENT)
+    original = cap.give_back_carried("prompt", 1000.0)
+    assert len(original) > 15_000
+    out = capture.format_signals({"memory_restore_notice": original}, tool, cap=cap, before="Fork", after="Role")
+    assert capture.hook_output_fits(tool, out) and out.endswith("\nRole")
+    if tool == "opencode":
+        assert original in out
+    else:
+        assert "я" not in out and f"{AGENT}#1" in out and 'pins {kind: "carry"}' in out
+        assert ("-byte budget" if tool == "codex" else "-character budget") in out
+    assert not hookshared.carried_deliveries(cap.folder)
+    cap.acknowledge_output()
+    rec, = hookshared.carried_deliveries(cap.folder)
+    assert rec["left_out" if tool != "opencode" else "given"] == [f"{AGENT}#1"]
+
+
+def test_carry_deferred_until_pins_notice_fits(tmp_path: Path):
+    capture = _capture()
+    _chat(tmp_path, [("keep #carry " + "я" * 6000, "done")])
+    cap = capture.TurnCapture(tmp_path, "alpha", AGENT)
+    text = cap.give_back_carried("session-start", 1000.0, delivery_key=["s", "compact"])
+    out = capture.format_signals({"memory_restore_notice": text, "capture_warnings": ["界" * 3280]},
+                                 "codex", cap=cap, before="Fork", after="Role")
+    assert capture.hook_output_fits("codex", out) and "Left out" not in out
+    cap.acknowledge_output()
+    assert not hookshared.carried_deliveries(cap.folder)
+    cap = capture.TurnCapture(tmp_path, "alpha", AGENT)
+    retry = cap.handle_compaction_restore(via="prompt", session_id="s", turn_number=2)
+    out = capture.format_signals({"memory_restore_notice": retry}, "codex", cap=cap)
+    assert "Left out" in out and "pins" in out and "я" not in out
+    cap.acknowledge_output()
+    assert not cap._has_pending_restore_file()
+    assert hookshared.carried_deliveries(cap.folder)[0]["given"] == []
+
+
+def test_carry_budget_whole_messages_or_named_omissions(tmp_path: Path):
+    _chat(tmp_path, [("keep #carry " + "я" * 5000, "done")])
+    items = hookshared.carried_items(tmp_path, AGENT, tmp_path / "projects/alpha/chats" / AGENT / "chat.md", reply_cap=100)
+    for budget in (0, 40, 300, 9872, 12000):
+        text, given, left = hookshared.compose_carried(items, budget, measure=lambda s: len(s.encode()), unit="byte")
+        assert len(text.encode()) <= budget
+        assert (given or left) == [f"{AGENT}#1"]
+        if budget >= 12000:
+            assert given and "я" * 5000 in text
+        elif budget >= 300:
+            assert left and f"{AGENT}#1" in text and "pins" in text and "я" not in text
+        else:
+            assert not text and not given

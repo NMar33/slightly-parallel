@@ -97,6 +97,16 @@ def chat_memory_context(
 ) -> dict[str, Any]:
     hook_projs = _hook_projects_of(request, store, agent_id)
     try:
+        from .. import memory_delivery
+        from ..server import mcp_marked
+
+        if isinstance(body, dict):
+            if "read_id" in body:
+                if not mcp_marked(request.headers.raw):
+                    raise HTTPException(status_code=403, detail="restore packets require MCP chat_memory")
+                return memory_delivery.fetch(store, agent_id, body)
+            if hook_projs:
+                return memory_delivery.offer(store, agent_id, body, hook_projs)
         return CM.assemble_memory_context(store, agent_id, body, hook_projects=hook_projs)
     except LookupError as exc:
         what, _, target = str(exc).partition(":")
