@@ -19,11 +19,12 @@ Each working agent marks its own conversation directly so the originals stay int
 
 - **Batch fragments and topics — `chat_mark`:**
   When a line of work settles, before handover, or when `[SP Memory]` reminds you on a natural turn, group completed turns into immutable fragments in one batch call:
-  `chat_mark {mark: [{topic, turns, importance, log, tasks?, cores?, work?}], skipped_turns?, link_fragments?, request_id?}`.
+  `chat_mark {mark: [{topic, turns, importance, log, tasks?, cores?, work?, invalidates?}], skipped_turns?, link_fragments?, request_id?}`.
   - `topic`: an existing `tp_…` of this chat, `"new"`, or `"new:<alias>"` (shared by multiple fragments in the same call). Topics are pure containers with no title or text of their own.
   - `log`: 1–3 dry factual sentences on what was discussed, checked, tried or changed (naming concrete files/mechanisms for search). Never write titles, decisions ("decided not to…") or action directives.
   - `tasks`: `["tk_…"]`; `cores`: existing project core ids `["cr_…"]` only. Use `link_fragments` to attach tasks or cores retroactively.
   - `work` *(optional, only when code/tool investigation produced facts outside the chat text)*: `{desc, where, findings}` — `desc` is one dry descriptive line (≤ 200 chars), `where` lists files/functions/commits/actions and why to look, `findings` lists technical discoveries, dead ends and unchecked assumptions (always shown as agent interpretation).
+  - `invalidates` (optional) lists only fragment IDs such as `["fr_04", "<chat_id>/fr_06"]` whose decisions or conclusions were explicitly overturned or disproved. Explain why in `log`. Omit it for continuations, refinements and next steps.
   - Use `skipped_turns` for routine turns that need no fragment. Isolate off-topic operator `#problem` / `#important` messages into their own fragment so their weight does not bleed into neighboring work.
 
 - **Reading memory — `memory_context`, `chat_memory`, and `task_thread`:**

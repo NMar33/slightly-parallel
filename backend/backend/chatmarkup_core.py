@@ -21,6 +21,7 @@ import tempfile
 import time
 from contextlib import contextmanager
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Sequence
 
@@ -40,6 +41,7 @@ def _load_sibling(mod_key: str, filename: str) -> Any:
 
 
 shared = _load_sibling("hookshared", "hookshared.py")
+frontmatter = _load_sibling("frontmatter", "frontmatter.py")
 spquotes = _load_sibling("spquotes", "spquotes.py")
 
 SETTINGS_FILENAME = "settings.json"
@@ -443,7 +445,9 @@ def _load_chatstore() -> Any:
     return mod
 
 
-def _resolve_home_project_strict(data_root: Path, fallback_project: str, agent_id: str) -> tuple[str, bool]:
+def _resolve_home_project_strict(
+    data_root: Path, fallback_project: str, agent_id: str, *, ledger: Any = None,
+) -> tuple[str, bool]:
     """Resolve ``agent_id``'s home project from ``agent_memberships.csv`` (P10-pure, stdlib-only).
 
     Returns ``(home_project, had_error)`` where ``had_error`` is ``True`` when
@@ -475,7 +479,11 @@ def _resolve_home_project_strict(data_root: Path, fallback_project: str, agent_i
         if ledger_path.is_symlink() and not ledger_path.exists():
             had_error = True
         else:
-            rows, cut = mf.read(ledger_path)
+            if ledger is None:
+                rows, cut = mf.read(ledger_path)
+            else:
+                rows, cut = ledger.rows, ledger.cut
+                had_error = had_error or ledger.unreadable
             agent_rows = [r for r in rows if str(r.get("agent_id") or "").strip() == aid]
             if agent_rows or origins:
                 folded = mf.fold(agent_rows, codes or None, {aid: tuple(origins) or (clean_fallback,)}, cut)
@@ -510,6 +518,7 @@ def resolve_chat_memory_state(
     *,
     project: str = "",
     agent_id: str = "",
+    resolved_home: tuple[str, bool] | None = None,
 ) -> dict[str, Any]:
     """Single source of truth for 3-level chat memory activation (``chats -> projects -> memory.enabled``).
 
@@ -547,7 +556,7 @@ def resolve_chat_memory_state(
     global_enabled = bool(DEFAULT_MEMORY_SETTINGS["memory.enabled"])
     if not res.present:
         if aid:
-            home, home_err = _resolve_home_project_strict(root, clean_project, aid)
+            home, home_err = resolved_home or _resolve_home_project_strict(root, clean_project, aid)
             if home_err:
                 return _unknown_memory_state(home, global_enabled)
         else:
@@ -591,7 +600,7 @@ def resolve_chat_memory_state(
             chat_choice = chat_entry["memory"]
 
     if aid:
-        home, home_err = _resolve_home_project_strict(root, clean_project, aid)
+        home, home_err = resolved_home or _resolve_home_project_strict(root, clean_project, aid)
     else:
         home, home_err = clean_project, False
 
@@ -651,18 +660,33 @@ def resolve_project_memory_state(data_root: Path, project: str) -> dict[str, Any
     }
 
 
-MEMORY_MARKUP_GUIDE = (
-    "Emit standalone micro-markup lines outside code blocks: #u(<weight>; <coords>) at the top of your reply "
-    "(and #m(...) when inter-agent messages arrived) and #a(<weight>; <coords>) at the end (weights 0–4; "
-    "< links back, > links forward). Group settled stretches of turns into immutable fragments with MCP tool "
-    "chat_mark {mark: [{topic, turns, importance, log, tasks?, cores?, work?}], skipped_turns?}."
-)
+MEMORY_GUIDE_UNAVAILABLE = "Chat memory guide unavailable. Check prompts/contract/59-chat-memory.md."
 
 
-def memory_tag_notice(enabled: bool) -> str:
+@lru_cache(maxsize=1)
+def _read_memory_guide(path: Path) -> str:
+    """Share one successful read across a hook invocation. Hooks cannot import PyYAML."""
+    text = path.read_text(encoding="utf-8-sig")
+    body = frontmatter.body_of(text)
+    if frontmatter.end_of(text) < 0 or not body.strip():
+        raise ValueError("missing memory contract header or body")
+    return body
+
+
+def memory_markup_guide() -> str:
+    """Leave failed reads uncached so the next natural turn can retry."""
+    try:
+        return _read_memory_guide(Path(__file__).resolve().parents[2] / "prompts" / "contract" / "59-chat-memory.md")
+    except (OSError, ValueError):
+        return ""
+
+
+def memory_tag_notice(enabled: bool, *, guide: str | None = None) -> str:
     """Hook confirmation notice emitted when the operator types ``#memory`` or ``#memory-off``."""
     if enabled:
-        return "[slightly-parallel] #memory — chat memory is now ON for this chat. " + MEMORY_MARKUP_GUIDE
+        if guide is None:
+            guide = memory_markup_guide() or MEMORY_GUIDE_UNAVAILABLE
+        return "[slightly-parallel] #memory — chat memory is now ON for this chat.\n" + guide
     return (
         "[slightly-parallel] #memory-off — chat memory is now OFF for this chat. "
         "This chat's memory is hidden from all agents, including this chat. "

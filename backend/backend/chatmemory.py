@@ -104,7 +104,8 @@ def _validate_agent_id(agent_id: str) -> str:
     return aid
 
 
-def _resolve_chat_folder(store: ViewStore, agent_id: str, project: str = "") -> tuple[str, Path]:
+def _resolve_chat_folder(store: ViewStore, agent_id: str, project: str = "", *,
+                         request: memberships.RequestMembership | None = None) -> tuple[str, Path]:
     aid = _validate_agent_id(agent_id)
     code = (project or "").strip()
     if code:
@@ -114,7 +115,7 @@ def _resolve_chat_folder(store: ViewStore, agent_id: str, project: str = "") -> 
         if folder.is_dir():
             return code, folder
         matches = list(chatstore.folders_of(store.data_root, aid))
-        if matches and code in memberships.current(store).members(aid):
+        if matches and code in memberships.current(store, request=request).members(aid):
             return code, matches[0][1]
         proj_dir = chatstore.project_dir(store.data_root, code)
         if not proj_dir.is_dir():
@@ -1446,18 +1447,42 @@ def patch_fragment_operator(
     return {"project": code, "agent_id": aid, "fragment": updated_view}
 
 
-def _read_state(store: ViewStore, code: str, aid: str, operator_view: bool) -> dict[str, Any]:
-    state = chatmarkup_core.resolve_chat_memory_state(store.data_root, project=code, agent_id=aid)
+class _MemoryRequest(memberships.RequestMembership):
+    """Report a concurrent membership change through the memory API's refusal path."""
+
+    def validate(self, store: ViewStore) -> None:
+        try:
+            super().validate(store)
+        except memberships.Refused as exc:
+            raise ChatMemoryRefused(exc.detail, status_code=exc.status) from exc
+
+    def snapshot(self) -> memory_index.MemorySnapshot:
+        snapshot = memory_index.read_snapshot(self.store.data_root, self.source)
+        self.validate(self.store)
+        return snapshot
+
+
+def _read_state(store: ViewStore, code: str, aid: str, operator_view: bool,
+                snapshot: memory_index.MemorySnapshot | None = None, *,
+                ledger: memory_lineage.MembershipLedger | None = None) -> dict[str, Any]:
+    if snapshot is not None:
+        state = snapshot.state(aid, code)
+    else:
+        home = chatmarkup_core._resolve_home_project_strict(store.data_root, code, aid, ledger=ledger)
+        state = chatmarkup_core.resolve_chat_memory_state(store.data_root, project=code, agent_id=aid, resolved_home=home)
     if not operator_view and state["state"] != "on":
         reason = "is off" if state["state"] == "off" else "state is unknown"
         raise ChatMemoryRefused(f"memory not transferred: chat memory {reason} for chat {aid}", status_code=409)
     return state
 
 
-def _visible_ancestor(data_root: Path, cid: str, folder: Path | None) -> bool:
+def _visible_ancestor(data_root: Path, cid: str, folder: Path | None,
+                      snapshot: memory_index.MemorySnapshot | None = None) -> bool:
     if folder is None:
         return False
-    mode = chatmarkup_core.resolve_chat_memory_state(data_root, project=chatstore.project_of(folder) or "", agent_id=cid)
+    project = chatstore.project_of(folder) or ""
+    mode = (snapshot.state(cid, project) if snapshot is not None else
+            chatmarkup_core.resolve_chat_memory_state(data_root, project=project, agent_id=cid))
     if mode["state"] == "unknown":
         raise ChatMemoryRefused(f"memory not transferred: chat memory state is unknown for {cid}", status_code=409)
     return mode["state"] == "on"
@@ -1675,6 +1700,7 @@ def _build_chat_views(
     slice_cutoff: int | None = None,
     slice_caller_chat: str = "",
     slice_allowed_cutoffs: Mapping[str, int] | None = None,
+    snapshot: memory_index.MemorySnapshot | None = None,
 ) -> dict[str, Any]:
     """Pure in-memory builder for ``GET /api/chats/{agent_id}/memory`` and Task Thread fragments."""
     mem_dir = chat_folder / chatmarkup_core.MEMORY_DIRNAME
@@ -1834,7 +1860,7 @@ def _build_chat_views(
     view_inv_ids: set[str] = set()
     proj_for_views = chatstore.project_of(chat_folder) or ""
     if proj_for_views and frag_items:
-        idx_snap = memory_index.get_memory_index(data_root)
+        idx_snap = snapshot or memory_index.read_snapshot(data_root)
         if any(f"{agent_id}/{fr['id']}" in idx_snap.invalidated_by for fr in frag_items):
             if scoring_target_kind == "task" and scoring_scope_id:
                 eval_scope = f"task:{memory_scoring.normalize_task_id(scoring_scope_id)}"
@@ -1853,9 +1879,7 @@ def _build_chat_views(
                 }
                 for cid, ifr_list in idx_snap.by_chat.items()
                 if operator_view or cid == agent_id or (
-                    ifr_list and chatmarkup_core.resolve_chat_memory_state(
-                        data_root, project=ifr_list[0].project, agent_id=cid,
-                    )["state"] == "on"
+                    ifr_list and idx_snap.mode(cid, ifr_list[0].project) == "on"
                 )
                 for ifr in ifr_list
             }
@@ -1881,7 +1905,8 @@ def _build_chat_views(
                             data_root,
                             reader_chat=agent_id,
                             reader_project=proj_for_views,
-                            allow_source=None if operator_view else lambda cid, path: _visible_ancestor(data_root, cid, path),
+                            context=idx_snap.lineage,
+                            allow_source=None if operator_view else lambda cid, path: _visible_ancestor(data_root, cid, path, idx_snap),
                         )
                         anc_cut = dict(ci_v.get("ancestors") or {})
                     except chatmarkup_core.MemoryStorageError:
@@ -2440,8 +2465,10 @@ def read_chat_memory(
         raise ChatMemoryRefused(f"depth must be one of: {', '.join(VALID_DEPTHS)}")
 
     aid = _validate_agent_id(agent_id)
-    code, folder = _resolve_chat_folder(store, aid, project)
-    mem_state = _read_state(store, code, aid, operator_view)
+    request = _MemoryRequest(store)
+    code, folder = _resolve_chat_folder(store, aid, project, request=request)
+    mem_state = _read_state(store, code, aid, operator_view, ledger=request.source)
+    snapshot = request.snapshot()
     clean_read_id = (read_id or "").strip()
     slice_cutoff: int | None = None
     slice_caller_chat = ""
@@ -2453,6 +2480,7 @@ def read_chat_memory(
             slice_info = memory_pack_engine.validate_expand_read_slice(
                 store.data_root,
                 read_id=clean_read_id,
+                snapshot=snapshot,
                 caller_chat=caller_chat,
                 target_chat=aid,
             )
@@ -2462,7 +2490,7 @@ def read_chat_memory(
             # Disable stale slices even when an intermediate ancestor changed mode.
             for cid in dict.fromkeys([caller_chat, *slice_info["allowed_cutoffs"]]):
                 if cid != aid:
-                    _read_state(store, slice_info["project"], cid, False)
+                    _read_state(store, slice_info["project"], cid, False, snapshot)
         if slice_info["target_kind"] == "chat":
             slice_caller_chat = str(slice_info.get("caller_chat") or "")
             slice_allowed_cutoffs = {str(k): int(v) for k, v in (slice_info.get("allowed_cutoffs") or {}).items()}
@@ -2482,6 +2510,7 @@ def read_chat_memory(
         slice_cutoff=slice_cutoff,
         slice_caller_chat=slice_caller_chat,
         slice_allowed_cutoffs=slice_allowed_cutoffs,
+        snapshot=snapshot,
         operator_view=operator_view,
     )
     return {
@@ -2526,10 +2555,11 @@ def _apply_experiment_bundle_overrides(
     data_root: Path,
     bundle: dict[str, Any],
     engine_overrides: dict[str, Any],
+    snapshot: memory_index.MemorySnapshot,
 ) -> dict[str, Any]:
     from . import memory_telemetry
 
-    return memory_telemetry.apply_experiment_bundle_overrides(data_root, bundle, engine_overrides)
+    return memory_telemetry.apply_experiment_bundle_overrides(data_root, bundle, engine_overrides, snapshot=snapshot)
 
 
 def assemble_memory_context(
@@ -2556,15 +2586,16 @@ def assemble_memory_context(
     req_proj = body.get("project")
     if req_proj is not None and not isinstance(req_proj, str):
         raise ChatMemoryRefused("project is one project code, as text")
+    request = _MemoryRequest(store)
     req_proj_clean = str(req_proj or "").strip()
     if actors.is_agent(who) and req_proj_clean and chatstore.is_code(req_proj_clean):
         if req_proj_clean in _known_project_codes(store) and req_proj_clean not in hook_projects:
-            ok_req, reason_req = memberships.may_write(store, who, req_proj_clean)
+            ok_req, reason_req = memberships.may_write(store, who, req_proj_clean, request=request)
             if not ok_req:
                 raise ChatMemoryRefused(reason_req, status_code=403)
-    code, _folder = _resolve_chat_folder(store, aid, req_proj_clean)
+    code, _folder = _resolve_chat_folder(store, aid, req_proj_clean, request=request)
     if actors.is_agent(who) and code not in hook_projects:
-        ok, reason = memberships.may_write(store, who, code)
+        ok, reason = memberships.may_write(store, who, code, request=request)
         if not ok:
             raise ChatMemoryRefused(reason, status_code=403)
 
@@ -2579,11 +2610,8 @@ def assemble_memory_context(
             status_code=409,
         )
 
-    mem_state = chatmarkup_core.resolve_chat_memory_state(
-        store.data_root,
-        project=code,
-        agent_id=aid,
-    )
+    home = chatmarkup_core._resolve_home_project_strict(store.data_root, code, aid, ledger=request.source)
+    mem_state = chatmarkup_core.resolve_chat_memory_state(store.data_root, project=code, agent_id=aid, resolved_home=home)
     if mem_state.get("state") == "unknown":
         raise ChatMemoryRefused(
             f"memory not transferred: chat memory state is unknown for {aid}",
@@ -2608,6 +2636,7 @@ def assemble_memory_context(
 
     from . import memory_pack_candidates, memory_pack_engine, memory_telemetry
 
+    snapshot = request.snapshot()
     raw_t = clean_req.get("target")
     raw_target_preview: dict[str, Any] = dict(raw_t) if isinstance(raw_t, dict) else {}
     is_crit = _is_critical_target_task(store, req_proj_clean or code, raw_target_preview)
@@ -2619,11 +2648,14 @@ def assemble_memory_context(
             settings_doc=settings_for_ctx,
             is_critical_task=is_crit,
             persist=False,
+            snapshot=snapshot,
         )
     except memory_telemetry.ExperimentStateError as exc:
         raise ChatMemoryRefused(str(exc), status_code=409) from exc
     except memory_telemetry.ExperimentConfigError:
         exp_info = {"active": False}
+
+    context = memory_pack_candidates.CandidateContext(store, snapshot)
 
     def _validate_and_build(cur_exp: dict[str, Any]) -> tuple[dict[str, Any], str, dict[str, Any]]:
         try:
@@ -2643,7 +2675,7 @@ def assemble_memory_context(
         if res_proj not in _known_project_codes(store):
             raise LookupError(f"project:{res_proj}")
         if actors.is_agent(who) and res_proj not in hook_projects:
-            ok_proj, reason_proj = memberships.may_write(store, who, res_proj)
+            ok_proj, reason_proj = memberships.may_write(store, who, res_proj, request=request)
             if not ok_proj:
                 raise ChatMemoryRefused(reason_proj, status_code=403)
 
@@ -2658,6 +2690,7 @@ def assemble_memory_context(
                 explore=float(val_req["explore"]),
                 entry_mode=str(val_req["entry_mode"]),
                 exp_badge=str(cur_exp.get("exp_badge") or ""),
+                context=context,
             )
         except chatmarkup_core.MemoryStorageError as exc:
             raise ChatMemoryRefused(_transfer_error(str(exc)), status_code=409) from exc
@@ -2677,6 +2710,7 @@ def assemble_memory_context(
                 settings_doc=settings_for_ctx,
                 is_critical_task=is_crit,
                 persist=True,
+                snapshot=snapshot,
             )
         except memory_telemetry.ExperimentStateError as exc:
             raise ChatMemoryRefused(_transfer_error(str(exc)), status_code=409) from exc
@@ -2693,6 +2727,7 @@ def assemble_memory_context(
         store.data_root,
         bundle,
         eng_overrides,
+        context.snapshot,
     )
     packed = memory_pack_engine.pack_and_render_bundle(
         bundle, estimate_tokens_fn=estimate_tokens,
@@ -2716,6 +2751,7 @@ def assemble_memory_context(
     }
     memory_telemetry.record_memory_read(
         store.data_root,
+        snapshot=context.snapshot,
         project=resolved_project,
         caller_chat=aid,
         read_id=read_id,
@@ -3035,25 +3071,17 @@ def task_chat_fragment_entries(store: ViewStore, task_id: str, project: str = ""
     target_proj = (project or "").strip() or None
 
     has_mem = chatmarkup_core.MEMORY_DIRNAME
-    chat_candidates: list[tuple[str, Path]] = []
-    seen_folders: set[Path] = set()
-    for _proj, agent_id, folder in chatstore.iter_chats(store.data_root, target_proj, has=has_mem):
-        seen_folders.add(folder)
-        chat_candidates.append((agent_id, folder))
-    if target_proj is not None:
-        for joined_agent in sorted(memberships.listing(store, target_proj).joined):
-            for _own_proj, folder in chatstore.folders_of(store.data_root, joined_agent):
-                if folder not in seen_folders and (folder / has_mem).exists():
-                    seen_folders.add(folder)
-                    chat_candidates.append((joined_agent, folder))
-
-    for agent_id, folder in chat_candidates:
-        if not operator_view:
-            mode = chatmarkup_core.resolve_chat_memory_state(
-                store.data_root, project=chatstore.project_of(folder) or project, agent_id=agent_id,
-            )
-            if mode["state"] != "on":
-                continue
+    snapshot = memory_index.read_snapshot(store.data_root)
+    fold, _ = snapshot.lineage.membership()
+    joined = {aid for aid in fold.agents() if target_proj in fold.joined(aid)} if target_proj else set()
+    for (origin, agent_id), chat in snapshot.chats.items():
+        if target_proj and origin != target_proj and agent_id not in joined:
+            continue
+        folder = chat.folder
+        if not (folder / has_mem).exists():
+            continue
+        if not operator_view and snapshot.mode(agent_id, chat.origin) != "on":
+            continue
         topics_doc, frags_doc = _read_topics_and_fragments_pure(folder / chatmarkup_core.MEMORY_DIRNAME)
         raw_items = frags_doc.get("items") if isinstance(frags_doc.get("items"), list) else []
         if not raw_items:
@@ -3084,6 +3112,7 @@ def task_chat_fragment_entries(store: ViewStore, task_id: str, project: str = ""
             depth="highlights",
             operator_view=operator_view,
             scoring_target_kind="task",
+            snapshot=snapshot,
             scoring_scope_id=task_id,
             store=store,
         )

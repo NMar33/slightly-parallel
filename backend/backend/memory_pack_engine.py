@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
-from . import chatmemory, chatstore, memory_index, memory_lineage
+from . import chatmemory, chatstore, memory_index
 
 # ---------------------------------------------------------------------------
 # Constants (named for refactoring_budget.py compliance)
@@ -167,6 +167,7 @@ def validate_expand_read_slice(
     target_chat: str,
     requested_turns: Iterable[int] = (),
     fragment_max_turn: int | None = None,
+    snapshot: memory_index.MemorySnapshot | None = None,
 ) -> dict[str, Any]:
     """Validate ``read_id`` on ``expand`` against owner, ``access_epoch``, project rights, and cutoffs (§6.1).
 
@@ -199,7 +200,8 @@ def validate_expand_read_slice(
         )
 
     # Check global access_epoch first: any chatmove/deletion/membership mutation invalidates read_id.
-    current_epoch = memory_index.get_memory_index(rkey).access_epoch
+    snapshot = snapshot or memory_index.read_snapshot(rkey)
+    current_epoch = snapshot.access_epoch
     if current_epoch != stored.access_epoch:
         _evict_read_slice(rkey, rid)
         raise SliceExpiredError(
@@ -238,8 +240,8 @@ def validate_expand_read_slice(
         raise SliceExpiredError(
             f"slice_expired: chat '{t_chat}' was deleted or moved — call memory_context again",
         )
-    allowed_projects = memory_lineage.allowed_projects_for_chat(rkey, stored.caller_chat, stored.project)
-    target_projects = set(memory_lineage.allowed_projects_for_chat(rkey, t_chat, ""))
+    allowed_projects = snapshot.lineage.allowed(stored.caller_chat, stored.project)
+    target_projects = snapshot.lineage.allowed(t_chat)
     if not target_projects:
         target_projects = {chatstore.project_of(folder) or proj for proj, folder in live_matches}
     if not (target_projects & allowed_projects):

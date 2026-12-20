@@ -57,6 +57,7 @@ from . import (
     hookshared,
     memory_index,
     memory_invalidation,
+    memory_lineage,
     memory_pack_candidates,
     memory_pack_engine,
     memory_scoring,
@@ -266,7 +267,10 @@ def _extract_telemetry_config(raw_settings: Mapping[str, Any]) -> dict[str, Any]
     }
 
 
-def _is_chat_memory_on(data_root: Path, project: str, agent_id: str) -> bool:
+def _is_chat_memory_on(data_root: Path, project: str, agent_id: str,
+                       snapshot: memory_index.MemorySnapshot | None = None) -> bool:
+    if snapshot is not None:
+        return snapshot.mode(agent_id, project) == "on"
     state_info = chatmarkup_core.resolve_chat_memory_state(
         data_root,
         project=project,
@@ -804,6 +808,7 @@ def apply_experiment_bundle_overrides(
     data_root: str | Path,
     bundle: dict[str, Any],
     engine_overrides: Mapping[str, Any],
+    snapshot: memory_index.MemorySnapshot | None = None,
 ) -> dict[str, Any]:
     """Apply online experiment ``half_life_scale`` and/or ``d_log`` overrides to ``bundle``."""
     if not engine_overrides:
@@ -824,7 +829,7 @@ def apply_experiment_bundle_overrides(
     target_id = str(target_obj.get("id") or "")
     scope_key = f"{target_kind}:{target_id}"
 
-    idx = memory_index.get_memory_index(root)
+    idx = snapshot or memory_index.read_snapshot(root)
     inv_by = idx.invalidated_by
     ifr_by_qual = {ifr.qualified_id: ifr for flist in idx.by_chat.values() for ifr in flist}
     core_tasks_set = _load_core_task_ids(root, target_kind, target_id)
@@ -966,10 +971,11 @@ def build_textless_replay_snapshot(
     exp_arm: str | None = None,
     ts: str = "",
     ts_epoch: float = 0.0,
+    snapshot: memory_index.MemorySnapshot | None = None,
 ) -> dict[str, Any]:
     """Build a 100% textless pre-threshold replay snapshot (§7.1, fork #5A)."""
     root = Path(data_root)
-    idx = memory_index.get_memory_index(root)
+    idx = snapshot or memory_index.read_snapshot(root)
     by_chat = idx.by_chat
     inv_by = idx.invalidated_by
     ifr_by_qual: dict[str, memory_index.IndexedFragment] = {
@@ -1962,12 +1968,13 @@ def record_memory_read(
     packed: Mapping[str, Any] | None = None,
     settings_doc: Mapping[str, Any] | None = None,
     now_ts: float | None = None,
+    snapshot: memory_index.MemorySnapshot | None = None,
 ) -> dict[str, Any]:
     """Record a ``kind='read'`` event and optional textless ``.json.gz`` snapshot (fault-tolerant)."""
     root = Path(data_root)
     proj = str(project or "").strip()
     caller = str(caller_chat or "").strip()
-    if not proj or not _is_chat_memory_on(root, proj, caller):
+    if not proj or not _is_chat_memory_on(root, proj, caller, snapshot):
         return {"recorded": False, "reason": "memory_off"}
 
     raw_settings = _read_raw_settings_doc(root, settings_doc)
@@ -2095,6 +2102,7 @@ def record_memory_read(
         if write_snapshot and bundle is not None and packed is not None:
             snap_payload = build_textless_replay_snapshot(
                 root,
+                snapshot=snapshot,
                 read_id=str(read_id),
                 project=proj,
                 caller_chat=caller,
@@ -2913,6 +2921,7 @@ def resolve_experiment_arm(
     settings_doc: Mapping[str, Any] | None = None,
     is_critical_task: bool = False,
     persist: bool = True,
+    snapshot: memory_index.MemorySnapshot | None = None,
 ) -> dict[str, Any]:
     """Resolve the active experiment arm for ``caller_chat`` under ``telemetry.lock`` (§7.3).
 
@@ -2936,7 +2945,7 @@ def resolve_experiment_arm(
         "engine_overrides": {},
         "exp_badge": "",
     }
-    if not proj or not caller or not _is_chat_memory_on(root, proj, caller):
+    if not proj or not caller or not _is_chat_memory_on(root, proj, caller, snapshot):
         return inactive_base
 
     raw_settings = _read_raw_settings_doc(root, settings_doc)
@@ -3061,22 +3070,23 @@ def _p90_int(values: Sequence[int]) -> int:
     return ordered[idx]
 
 
-def _collect_weight_profiles_and_syntax(data_root: Path) -> tuple[dict[tuple[str, str, str], dict[str, Any]], dict[str, dict[str, Any]], list[int]]:
+def _collect_weight_profiles_and_syntax(
+    data_root: Path, snapshot: memory_index.MemorySnapshot | None = None,
+) -> tuple[dict[tuple[str, str, str], dict[str, Any]], dict[str, dict[str, Any]], list[int]]:
     """Scan chats P10-purely for weight distributions, unfragmented tails, and broken #u/#m/#a syntax."""
-    idx = memory_index.get_memory_index(data_root)
+    idx = snapshot or memory_index.read_snapshot(data_root)
     by_chat = idx.by_chat
 
     profiles: dict[tuple[str, str, str], dict[str, Any]] = {}
     syntax_by_model: dict[str, dict[str, int]] = {}
     tail_lengths: list[int] = []
 
-    for proj_dir_name, agent_id, folder in chatstore.iter_chats(data_root):
-        if folder.is_symlink():
-            continue
-        eff_proj = chatstore.project_of(folder) or proj_dir_name
+    for (_, agent_id), chat in idx.chats.items():
+        folder = chat.folder
+        eff_proj = chat.origin
         mem_dir = folder / chatmarkup_core.MEMORY_DIRNAME
         has_mem_files = (mem_dir / chatmarkup_core.FRAGMENTS_FILENAME).is_file() or (mem_dir / chatmarkup_core.MARKUP_FILENAME).is_file()
-        is_on = _is_chat_memory_on(data_root, eff_proj, agent_id)
+        is_on = idx.mode(agent_id, eff_proj) == "on"
         if not is_on and not has_mem_files:
             continue
 
@@ -3108,11 +3118,7 @@ def _collect_weight_profiles_and_syntax(data_root: Path) -> tuple[dict[tuple[str
         )
 
         raw_turns = chatmarkup_core.parse_chat_turns(folder / "chat.md")
-        _topics_doc, frags_doc = memory_index._read_chat_memory_pair_pure(mem_dir)
-        skipped = {
-            int(x) for x in (frags_doc.get("skipped_turns") or ())
-            if isinstance(x, int) and not isinstance(x, bool)
-        }
+        skipped = chat.skipped_turns
         chat_frags = by_chat.get(agent_id, [])
         covered: set[int] = set(skipped)
         for fr in chat_frags:
@@ -3195,13 +3201,92 @@ def _collect_weight_profiles_and_syntax(data_root: Path) -> tuple[dict[tuple[str
     return profiles, syntax_summary, tail_lengths
 
 
-def doctor_memory_health(store: ViewStore, *, now_ts: float | None = None) -> dict[str, Any]:
+def _memory_configured(settings: Mapping[str, Any]) -> bool:
+    """All activation switches live in settings.json, never in a chat directory."""
+    memory = settings.get("memory", {})
+    projects = settings.get("projects", {})
+    chats = settings.get("chats", {})
+    if not isinstance(memory, dict) or not isinstance(projects, dict) or not isinstance(chats, dict):
+        return False
+    nested = memory.get("enabled")
+    flat = settings.get("memory.enabled")
+    if any(value is not None and not isinstance(value, bool) for value in (nested, flat)):
+        return False
+    return (nested if nested is not None else flat) is True or any(
+        isinstance(entry, dict) and entry.get("memory") is True
+        for section in (projects, chats) for entry in section.values()
+    )
+
+
+def _has_fragment_source(store: ViewStore) -> bool:
+    """Probe known chats first. A folder can hold memory before the store has metadata."""
+    def has_items(folder: Path) -> bool:
+        mem = folder / chatmarkup_core.MEMORY_DIRNAME
+        if not any((mem / name).is_file() for name in (
+            chatmarkup_core.FRAGMENTS_FILENAME, chatmarkup_core.PENDING_WRITE_FILENAME,
+        )):
+            return False
+        _, fragments = memory_index._read_chat_memory_pair_pure(mem)
+        return bool(fragments.get("items"))
+
+    known: set[Path] = set()
+    for agent in store.agents():
+        path = agent.get("_chat_path")
+        if not path:
+            continue
+        folder = Path(path).parent
+        known.add(folder)
+        if not folder.is_symlink() and has_items(folder):
+            return True
+    # Without complete metadata a negative answer from store.agents() is
+    # inconclusive. Let the index validate any unlisted memory folders.
+    for project in memory_lineage._existing_project_codes(store.data_root):
+        chats = chatstore.chats_in(chatstore.project_dir(store.data_root, project))
+        for name in chatstore.folder_names(str(chats)):
+            folder = chats / name
+            if folder not in known and not folder.is_symlink() and has_items(folder):
+                return True
+    return False
+
+
+def doctor_memory_health(
+    store: ViewStore, *, now_ts: float | None = None, ledger: memory_lineage.MembershipLedger | None = None,
+) -> dict[str, Any]:
     """Read-only Stage 2 memory health check returning ``doctorlib``-compatible ``issues`` and ``metrics`` (§7.4)."""
     root = store.data_root
     cur_ts, _iso = _now_iso(now_ts)
     issues: list[dict[str, Any]] = []
 
-    idx = memory_index.get_memory_index(root)
+    empty = {"ok": True, "issues": issues, "metrics": {}}
+    proj_codes = {pf.code for pf in store.projects if pf.code}
+    try:
+        settings = _read_raw_settings_doc(root)
+        if not _memory_configured(settings):
+            return empty
+        config = _extract_telemetry_config(settings)
+        if config["enabled"] and config["experiment"]["enabled"]:
+            exp_id, knob, arms = validate_experiment_settings(settings)
+            for project in sorted(proj_codes):
+                state_path = experiment_state_path(root, project)
+                try:
+                    _, record, _ = _parse_experiment_state_strict(state_path, exp_id)
+                    if record and record["config_hash"] != _experiment_config_hash(knob, arms):
+                        raise ExperimentConfigError("Experiment settings changed under an existing id")
+                except ExperimentConfigError as exc:
+                    _append_doctor_issue(issues, "warning", "memory_experiment", str(state_path.relative_to(root)), str(exc))
+    except chatmarkup_core.MemoryStorageError as exc:
+        _append_doctor_issue(issues, "warning", "memory_experiment", "settings.json", str(exc))
+        return empty
+    except ExperimentConfigError as exc:
+        _append_doctor_issue(issues, "warning", "memory_experiment", "settings.json", str(exc))
+
+    if not _has_fragment_source(store):
+        return empty
+
+    idx = memory_index.read_snapshot(root, ledger)
+    if not any(idx.mode(aid, chat.origin) == "on" for (_, aid), chat in idx.chats.items() if chat.fragments):
+        return empty
+    context = memory_pack_candidates.CandidateContext(store, idx)
     by_chat = idx.by_chat
     by_task = idx.by_task
     inv_by = idx.invalidated_by
@@ -3215,27 +3300,8 @@ def doctor_memory_health(store: ViewStore, *, now_ts: float | None = None) -> di
     revoked_n = sum(len(fr.revoked_targets) for fr in all_frags)
 
     # 1. Invalidates pulse in multi-chat tasks and visible cores (suppressing <1% warning when N < 50).
-    proj_codes: set[str] = {pf.code for pf in store.projects if pf.code}
-    for p_name, _ag, _f in chatstore.iter_chats(root, sort=False):
-        if not p_name.startswith(".") and chatstore.is_code(p_name):
-            proj_codes.add(p_name)
-
-    try:
-        settings = _read_raw_settings_doc(root)
-        config = _extract_telemetry_config(settings)
-        if config["enabled"] and config["experiment"]["enabled"]:
-            exp_id, knob, arms = validate_experiment_settings(settings)
-            for project in sorted(proj_codes):
-                state_path = experiment_state_path(root, project)
-                try:
-                    _, record, _ = _parse_experiment_state_strict(state_path, exp_id)
-                    if record and record["config_hash"] != _experiment_config_hash(knob, arms):
-                        raise ExperimentConfigError("Experiment settings changed under an existing id")
-                except ExperimentConfigError as exc:
-                    _append_doctor_issue(issues, "warning", "memory_experiment", str(state_path.relative_to(root)), str(exc))
-    except (ExperimentConfigError, chatmarkup_core.MemoryStorageError) as exc:
-        _append_doctor_issue(issues, "warning", "memory_experiment", "settings.json", str(exc))
-
+    proj_codes.update(proj for proj, _ in idx.chats if not proj.startswith(".") and chatstore.is_code(proj))
+    fragments_by_id = {fr.qualified_id: fr for fr in all_frags}
     multi_chat_frags_map: dict[str, memory_index.IndexedFragment] = {}
     for _tk, t_frags in by_task.items():
         if len({f.chat_id for f in t_frags}) >= 2:
@@ -3244,10 +3310,10 @@ def doctor_memory_health(store: ViewStore, *, now_ts: float | None = None) -> di
 
     visible_cores_list: list[tuple[str, str]] = []
     for proj in sorted(proj_codes):
-        vis_c, _t2c, _c2t = memory_invalidation.load_visible_cores(store, proj)
+        vis_c, _t2c, _c2t = context.cores(proj)
         for cid in sorted(vis_c):
             visible_cores_list.append((proj, cid))
-            c_frags = idx.fragments_for_core(store, proj, cid)
+            c_frags = context.core_fragments(proj, cid)
             if len({f.chat_id for f in c_frags}) >= 2:
                 for f in c_frags:
                     multi_chat_frags_map[f.qualified_id] = f
@@ -3290,16 +3356,17 @@ def doctor_memory_health(store: ViewStore, *, now_ts: float | None = None) -> di
                 project=proj,
                 target={"kind": "core", "core": cid},
                 budget=DOCTOR_CORE_REF_BUDGET_LIMIT,
+                context=context,
             )
             c_packed = memory_pack_engine.pack_and_render_bundle(
                 c_bundle,
                 estimate_tokens_fn=chatmemory.estimate_tokens,
             )
-        except Exception:  # noqa: BLE001
+        except (memory_pack_candidates.MemoryContextRefused, chatmarkup_core.MemoryStorageError):
             continue
 
-        _, task_statuses = memory_invalidation.load_project_tasks(store, proj)
-        _, _, c2t = memory_invalidation.load_visible_cores(store, proj)
+        _, task_statuses = context.tasks(proj)
+        _, _, c2t = context.cores(proj)
         core_tasks = c2t.get(cid) or set()
 
         eternal_tok = 0
@@ -3315,10 +3382,7 @@ def doctor_memory_health(store: ViewStore, *, now_ts: float | None = None) -> di
                 continue
             wf = int(fd.get("w_frag") or 0)
             ltok = int(fd.get("log_tokens") or 0)
-            ifr = multi_chat_frags_map.get(qid)
-            if ifr is None:
-                c_list = by_chat.get(str(fd["chat_id"]), [])
-                ifr = next((x for x in c_list if x.qualified_id == qid), None)
+            ifr = fragments_by_id.get(qid)
             closed_c = (
                 memory_scoring.is_closed_in_core(ifr.tasks, ifr.cores, cid, core_tasks, task_statuses)
                 if ifr is not None
@@ -3379,7 +3443,7 @@ def doctor_memory_health(store: ViewStore, *, now_ts: float | None = None) -> di
             )
 
     # 3. Weight profiles by (model_id, cli, effort) + 4. Tail p90 & broken syntax %.
-    raw_profiles, syntax_summary, tail_lengths = _collect_weight_profiles_and_syntax(root)
+    raw_profiles, syntax_summary, tail_lengths = _collect_weight_profiles_and_syntax(root, idx)
     profile_reports: list[dict[str, Any]] = []
 
     for (_m, _c, _e), pb in sorted(raw_profiles.items()):

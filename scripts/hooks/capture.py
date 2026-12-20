@@ -216,7 +216,8 @@ _SPOOL_KEY_LIMIT = 64
 
 MEMORY_RESTORE_FILENAME = "pending_restore.json"
 MEMORY_RESTORE_LOCK_STEM = "restore"
-MEMORY_START_NOTICE = "[SP Memory] chat memory is ON for this chat. "
+MEMORY_GUIDE_OUTPUT_LIMIT = 10_000
+MEMORY_START_NOTICE = "[SP Memory] chat memory is ON for this chat.\n"
 MEMORY_RESTORE_HTTP_TIMEOUT_S = 5.0
 MEMORY_ACK_HTTP_TIMEOUT_S = 3.0
 MEMORY_RESTORE_LEASE_TTL_S = 45
@@ -986,7 +987,6 @@ class TurnCapture:
         self.usage_failed = False
         self._last_closed_markup: tuple[int, str, str, bool, bool, bool] | None = None
         self._last_restore_mode: str = ""
-        self.defer_guide_ack = False
         self._guide_pending = False
         self._pending_origin: dict | None = None
 
@@ -3717,6 +3717,7 @@ class TurnCapture:
 
         # Step B: resolve 3-state memory state (lock is NOT held!).
         if chosen_mode == "compact":
+            self._guide_pending = False
             self._set_guide_told(False)
         mem_state = self._memory_state()
         if mem_state == "off":
@@ -3762,9 +3763,6 @@ class TurnCapture:
             if chosen_mode == "compact" else "[slightly-parallel] #inherit — memory_context packet transferred"
         )
         out_text = f"{header}\n{packet}\n\n[SP read_id: {clean_read_id}]"
-        if chosen_mode == "compact" and chatmarkup is not None:
-            out_text += "\n" + MEMORY_START_NOTICE + chatmarkup.MEMORY_MARKUP_GUIDE
-            self._guide_pending = True
         self._last_restore_mode = chosen_mode
         _mark_delivered(clean_read_id)
         if chosen_mode == "compact":
@@ -3799,8 +3797,6 @@ class TurnCapture:
             "delivery_key": chosen_dk,
             "read_id": clean_read_id,
         })
-        if not self.defer_guide_ack:
-            self.acknowledge_memory_guide()
         return out_text
 
     @_report_restore_error
@@ -3982,9 +3978,8 @@ class TurnCapture:
         """Persist operator ``#memory`` / ``#memory-off`` for this chat in ``settings.json["chats"][agent_id]["memory"]``."""
         try:
             shared.set_chat_feature_choice(self.data_root, self.agent_name, "memory", bool(enabled))
-            if not enabled:
-                self._guide_pending = False
-                self._set_guide_told(False)
+            self._guide_pending = False
+            self._set_guide_told(False)
         except Exception as exc:  # noqa: BLE001 — capture must never break the tool
             self._lost("chat memory tag not saved", exc)
 
@@ -4065,6 +4060,12 @@ class TurnCapture:
         except (OSError, ValueError, RecursionError) as exc:
             self._lost("memory guide checkpoint unavailable", exc)
 
+    def _memory_start_notice(self) -> str:
+        if chatmarkup is None:
+            return ""
+        body = chatmarkup.memory_markup_guide()
+        return MEMORY_START_NOTICE + (body or chatmarkup.MEMORY_GUIDE_UNAVAILABLE)
+
     def acknowledge_memory_guide(self) -> None:
         """Hook adapters call this only after flushing the agent-facing response."""
         if self._guide_pending:
@@ -4084,8 +4085,7 @@ class TurnCapture:
                     self._set_guide_told(False)
                 return ""
             if not told:
-                guide = MEMORY_START_NOTICE + chatmarkup.MEMORY_MARKUP_GUIDE
-                self._guide_pending = True
+                guide = self._memory_start_notice()
             debt = chatmarkup.check_pre_turn_reminder(
                 self.folder, self.data_root, turn_number, project=self.project, agent_id=self.agent_name,
             ) if turn_number > 1 else ""
@@ -6164,14 +6164,14 @@ def _open_turn_with_memory_tag(
             if toggle is not None:
                 signals["memory_toggle"] = toggle
                 self.apply_memory_tag(toggle)
-                if toggle and deliver and not signals.get("spooled") and self._memory_enabled():
-                    self._guide_pending = True
                 if deliver and not toggle:
                     signals["memory_reminder"] = None
                 elif deliver and toggle and not signals.get("spooled") and not signals.get("memory_reminder"):
                     turn_no = int(signals.get("turn_number") or 0)
                     if turn_no > 1:
                         signals["memory_reminder"] = self.memory_reminder(turn_no) or None
+                if toggle and deliver and not signals.get("spooled") and self._memory_enabled():
+                    signals["memory_tag_guide"] = self._memory_start_notice().removeprefix(MEMORY_START_NOTICE)
         if "carry-brief" in cmds or signals.get("briefs_owed"):
             self.apply_carry_brief_gate(signals)
         if "inherit" in cmds or "inherit-off" in cmds or spooled_prompt:
@@ -6191,18 +6191,20 @@ def _open_turn_with_memory_tag(
             restored = self.run_pending_memory_restore(via="prompt", turn_number=turn_no if turn_no > 0 else None)
             if restored:
                 signals["memory_restore_notice"] = restored
-    if deliver and not self.defer_guide_ack:
-        self.acknowledge_memory_guide()
     return signals
 
 
 TurnCapture.open_turn = _open_turn_with_memory_tag  # type: ignore[method-assign]
 
 
-def format_signals(signals: dict, tool: str = "claude-code") -> str:
+def format_signals(
+    signals: dict, tool: str = "claude-code", *, cap: TurnCapture | None = None,
+    before: str = "", after: str = "",
+) -> str:
     """Human-readable context notice; empty when nothing is due. ``tool``:
     the one the notice is for, so a helper is offered the way it starts one."""
     notes = ["[slightly-parallel] " + " ".join(signals["capture_warnings"])] if signals.get("capture_warnings") else []
+    tag_on = False
     models = signals.get("helper_models") or {}
     def offer(job: str, fallback: str) -> tuple[str, str]:
         return helper_offer(tool, job, (models.get(job) or {}).get(_tool_key(tool)) or fallback)
@@ -6266,7 +6268,10 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
                 toggle_val = name == "memory"
             if (name == "memory") == bool(toggle_val):
                 if chatmarkup is not None and hasattr(chatmarkup, "memory_tag_notice"):
-                    notes.append(chatmarkup.memory_tag_notice(bool(toggle_val)))
+                    if toggle_val:
+                        tag_on = True
+                    else:
+                        notes.append(chatmarkup.memory_tag_notice(False))
                 else:
                     notes.append(f"[slightly-parallel] #{name} — {start}.")
             continue
@@ -6498,16 +6503,47 @@ def format_signals(signals: dict, tool: str = "claude-code") -> str:
         )
     for line in signals.get("inherit_notices") or []:
         notes.append(str(line))
+    return _format_memory_output(signals, tool, notes, tag_on, cap, before, after)
+
+
+def _format_memory_output(
+    signals: dict, tool: str, notes: list[str], tag_on: bool, cap: TurnCapture | None,
+    before: str, after: str,
+) -> str:
+    """Budget the complete client-visible string and arm the acknowledgement only for a full guide."""
     restored = signals.get("memory_restore_notice") or ""
     reminder = signals.get("memory_reminder") or ""
+    if cap is not None:
+        cap._guide_pending = False
+    guide = ""
+    short = ""
     if chatmarkup is not None:
-        guide = MEMORY_START_NOTICE + chatmarkup.MEMORY_MARKUP_GUIDE
-        if signals.get("memory_toggle") is not None or restored.endswith(guide):
+        if reminder.startswith(MEMORY_START_NOTICE):
+            warning = MEMORY_START_NOTICE + chatmarkup.MEMORY_GUIDE_UNAVAILABLE
+            guide = warning if reminder.startswith(warning) else MEMORY_START_NOTICE + chatmarkup.memory_markup_guide()
             reminder = reminder.removeprefix(guide).lstrip("\n")
-        if signals.get("memory_toggle") is not None:
-            restored = restored.removesuffix("\n" + guide)
-    notes.extend(filter(None, (restored, reminder)))
-    return "\n".join(notes)
+        elif restored and cap is not None and cap._last_restore_mode == "compact" and cap._memory_enabled():
+            guide = cap._memory_start_notice()
+        if tag_on:
+            guide = chatmarkup.memory_tag_notice(True, guide=signals.get("memory_tag_guide"))
+            short = chatmarkup.memory_tag_notice(True, guide="").rstrip()
+        elif signals.get("memory_toggle") is False:
+            guide = ""
+
+    def render(start: str) -> str:
+        return "\n".join(filter(None, (before, *notes, start, restored, reminder, after)))
+
+    output = render(guide)
+    if guide and chatmarkup is not None:
+        # Plain stdout includes print's line ending. JSON clients consume the decoded field.
+        plain = tool not in ("codex", "antigravity")
+        size = len((output + "\n").replace("\n", os.linesep)) if plain else len(output)
+        fits = size <= MEMORY_GUIDE_OUTPUT_LIMIT
+        if cap is not None:
+            cap._guide_pending = fits and not signals.get("spooled") and not guide.endswith(chatmarkup.MEMORY_GUIDE_UNAVAILABLE)
+        if not fits:
+            return render(short)
+    return output
 
 
 def drain_all_spools(data_root: str | Path) -> int:

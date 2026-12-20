@@ -26,6 +26,7 @@ All identifiers, names, and texts in this file are 100% synthetic.
 
 from __future__ import annotations
 
+from collections import Counter
 import csv
 import gzip
 import hashlib
@@ -44,6 +45,8 @@ from backend import (
     chatstore,
     corelib,
     mcp_memory_context,
+    membership_fold,
+    memberships,
     memory_index,
     memory_lineage,
     memory_pack_candidates as mpc,
@@ -1780,3 +1783,269 @@ def test_snapshot_clock_jump_checks_event_time_only_outside_window(tmp_path: Pat
     assert {p.name for p in folder.iterdir()} == {
         "valid.json.gz", "restored.json.gz", "slack.json.gz", "undated.json.gz", "future.json.gz", "outside.json.gz",
     }
+
+
+def _seed_doctor_chat(root: Path, aid: str, count: int) -> None:
+    make_chat(root, PROJ_HOME, aid, _make_turns(max(1, count)))
+    _write_chat_memory_docs(
+        chatstore.folder(root, PROJ_HOME, aid),
+        topics=[{"id": "tp_01", "tasks": ["tk_synth_health"], "cores": []}],
+        fragments=[{
+            "id": f"fr_{n:02d}", "topic": "tp_01", "turns": [n], "importance": 3,
+            "log": f"Sample {n}", "tasks": ["tk_synth_health"], "tasks_explicit": True,
+            "accepted_at_ns": n, "created_at": "2026-11-12T10:05:00",
+        } for n in range(1, count + 1)],
+    )
+
+
+def test_disabled_doctor_never_discovers_chats(tmp_path: Path, monkeypatch) -> None:
+    from backend import doctorlib
+
+    _seed_doctor_chat(tmp_path, CHAT_MAIN, 3)
+    app = create_app(data_root=tmp_path, watch=False, run_monitor=False)
+    with TestClient(app):
+        store = app.state.store
+        for warm in (False, True):
+            if warm:
+                assert memory_index.get_memory_index(tmp_path).by_chat
+            for doc in ({}, {"memory": {"enabled": False}}, {"memory": {"enabled": "bad"}}):
+                chatmarkup_core.atomic_write_json(tmp_path / "settings.json", doc)
+                with monkeypatch.context() as mp:
+                    def unexpected(*args, **kwargs):
+                        pytest.fail("disabled doctor attempted to discover chats")
+
+                    mp.setattr(chatstore, "iter_chats", unexpected)
+                    mp.setattr(memory_index, "get_memory_index", unexpected)
+                    with mp.context() as disabled:
+                        disabled.setattr(membership_fold, "read", unexpected)
+                        disabled.setattr(memory_lineage, "read_lineage_strict", unexpected)
+                        assert mt.doctor_memory_health(store) == {"ok": True, "issues": [], "metrics": {}}
+                    doctorlib.check(store)
+                    for call in (
+                        lambda: chatmemory.read_chat_memory(store, CHAT_MAIN, project=PROJ_HOME),
+                        lambda: chatmemory.assemble_memory_context(
+                            store, CHAT_MAIN, {"actor": CHAT_MAIN, "project": PROJ_HOME, "target": {"kind": "chat"}},
+                        ),
+                    ):
+                        with pytest.raises(chatmemory.ChatMemoryRefused) as refused:
+                            call()
+                        assert refused.value.status_code == 409
+
+
+@pytest.mark.parametrize(("level", "chats", "fragments", "core_count"), [
+    ("global", 3, 1, 2),
+    ("global", 6, 5, 5),
+    ("project", 3, 4, 3),
+    ("chat", 3, 4, 3),
+])
+def test_doctor_and_live_reads_share_one_walk_per_request(
+    tmp_path: Path, monkeypatch, level: str, chats: int, fragments: int, core_count: int,
+) -> None:
+    from backend import doctorlib, taskreview
+
+    settings = {
+        "global": {"memory": {"enabled": True}},
+        "project": {"projects": {PROJ_HOME: {"memory": True}}},
+        "chat": {"chats": {CHAT_MAIN: {"memory": True}}},
+    }
+    chatmarkup_core.atomic_write_json(tmp_path / "settings.json", settings[level])
+    (tmp_path / "tasks.csv").write_text(
+        "id,project,title,text,status,created_at,updated_at\n"
+        f"tk_synth_health,{PROJ_HOME},Sample,,doing,2026-11-12T09:00:00,2026-11-12T09:00:00\n",
+        encoding="utf-8",
+    )
+    for n in range(chats):
+        aid = CHAT_MAIN if n == 0 else f"synth-extra-{n}"
+        _seed_doctor_chat(tmp_path, aid, fragments)
+        folder = chatstore.folder(tmp_path, PROJ_HOME, aid)
+        chatmarkup_core.atomic_write_json(folder / "memory" / "lineage.json", memory_lineage.default_lineage_doc())
+        if n % 2:
+            (folder / "meta.json").rename(folder / "saved-meta.json")
+    app = create_app(data_root=tmp_path, watch=False, run_monitor=False)
+    with TestClient(app):
+        store = app.state.store
+        cores = []
+        for number in range(core_count):
+            cid = corelib.create(store, {
+                "project": PROJ_HOME, "name": f"Sample {number}", "type": "internals",
+                "text": "Sample", "actor": "operator",
+            })["core"]["id"]
+            corelib.link(store, cid, {"kind": "task", "target": "tk_synth_health", "actor": "operator"})
+            cores.append(cid)
+
+        reads: Counter[Path] = Counter()
+        read_ledger = membership_fold.read
+        read_lineage = memory_lineage.read_lineage_strict
+
+        def ledger(path):
+            reads[Path(path)] += 1
+            return read_ledger(path)
+
+        def lineage(folder):
+            reads[Path(folder) / "memory" / "lineage.json"] += 1
+            return read_lineage(folder)
+
+        walks = []
+        folds = []
+        original = chatstore.iter_chats
+        build_fold = memory_lineage._build_membership_fold
+
+        def counted(*args, **kwargs):
+            walks.append(args)
+            return original(*args, **kwargs)
+
+        def counted_fold(*args, **kwargs):
+            folds.append(args)
+            return build_fold(*args, **kwargs)
+
+        def once(call, *args, **kwargs):
+            reads.clear()
+            walks.clear()
+            folds.clear()
+            result = call(*args, **kwargs)
+            assert len(walks) <= 1, call
+            assert len(folds) <= 1, call
+            assert max(reads.values(), default=0) <= 1, (call, reads)
+            if call is mt.doctor_memory_health:
+                assert len(walks) == len(folds) == reads[tmp_path / membership_fold.LEDGER] == 1
+            return result
+
+        monkeypatch.setattr(membership_fold, "read", ledger)
+        monkeypatch.setattr(memory_lineage, "read_lineage_strict", lineage)
+        monkeypatch.setattr(chatstore, "iter_chats", counted)
+        monkeypatch.setattr(memory_lineage, "_build_membership_fold", counted_fold)
+        memory_index.invalidate_chat(tmp_path)
+        report = once(mt.doctor_memory_health, store)
+        assert len([path for path in reads if path.name == "lineage.json"]) == chats
+        assert report["metrics"]["invalidates"]["multi_chat_window_n"] == chats * fragments
+        once(mt.doctor_memory_health, store)
+        assert not any(path.name == "lineage.json" for path in reads)
+        assert set(report["metrics"]["cores"]) == set(cores)
+        once(doctorlib.check, store)
+        bundle = once(mpc.build_candidate_bundle, store, caller_chat=CHAT_MAIN, project=PROJ_HOME,
+                      target={"kind": "core", "core": cores[0]}, budget=2500)
+        assert len(bundle["fragments"]) == (fragments if level == "chat" else chats * fragments)
+        once(chatmemory.assemble_memory_context, store, CHAT_MAIN,
+             {"actor": CHAT_MAIN, "project": PROJ_HOME, "target": {"kind": "chat"}, "budget": 2500})
+        result = once(chatmemory.assemble_memory_context, store, CHAT_MAIN,
+                      {"actor": "operator", "target": {"kind": "chat"}, "budget": 2500})
+        once(chatmemory.read_chat_memory, store, CHAT_MAIN, project=PROJ_HOME,
+             read_id=result["read_id"], caller_chat=CHAT_MAIN)
+        thread = once(taskreview.get_task_thread, store, "tk_synth_health")
+        assert any(row["kind"] == "chat_fragment" for row in thread["entries"])
+
+        def fail(*args, **kwargs):
+            raise TimeoutError("synthetic timeout")
+
+        monkeypatch.setattr(mpc, "build_candidate_bundle", fail)
+        with pytest.raises(TimeoutError, match="synthetic timeout"):
+            mt.doctor_memory_health(store)
+
+
+@pytest.mark.parametrize("empty_pair", [True, False])
+def test_doctor_without_fragments_skips_index_and_packing(tmp_path: Path, monkeypatch, empty_pair: bool) -> None:
+    _enable_memory(tmp_path)
+    if empty_pair:
+        _seed_doctor_chat(tmp_path, CHAT_MAIN, 0)
+    else:
+        make_chat(tmp_path, PROJ_HOME, CHAT_MAIN, _make_turns(1))
+    app = create_app(data_root=tmp_path, watch=False, run_monitor=False)
+    with TestClient(app):
+        store = app.state.store
+        with monkeypatch.context() as mp:
+            mp.setattr(chatstore, "iter_chats", lambda *a, **kw: pytest.fail("empty index scan"))
+            mp.setattr(mpc, "build_candidate_bundle", lambda *a, **kw: pytest.fail("empty bundle"))
+            assert mt.doctor_memory_health(store) == {"ok": True, "issues": [], "metrics": {}}
+
+@pytest.mark.parametrize("keep_chat", [True, False])
+def test_doctor_discovers_memory_without_any_indexed_metadata(tmp_path: Path, keep_chat: bool) -> None:
+    _enable_memory(tmp_path)
+    for aid in (CHAT_MAIN, CHAT_PEER):
+        _seed_doctor_chat(tmp_path, aid, 2)
+        folder = chatstore.folder(tmp_path, PROJ_HOME, aid)
+        (folder / "meta.json").rename(folder / "saved-meta.json")
+        if not keep_chat:
+            (folder / "chat.md").rename(folder / "saved-chat.md")
+    store = ViewStore(tmp_path)
+    store.rebuild()
+    assert not store.agents()
+    report = mt.doctor_memory_health(store)
+    assert report["metrics"]["invalidates"]["multi_chat_window_n"] == 4
+
+def test_damaged_lineage_is_refused_after_one_index_read(tmp_path: Path, monkeypatch) -> None:
+    _enable_memory(tmp_path)
+    _seed_doctor_chat(tmp_path, CHAT_MAIN, 1)
+    folder = chatstore.folder(tmp_path, PROJ_HOME, CHAT_MAIN)
+    (folder / "memory" / "lineage.json").write_text("{broken", encoding="utf-8")
+    store = ViewStore(tmp_path)
+    store.rebuild()
+    reads = []
+    read = memory_lineage.read_lineage_strict
+
+    def counted(path):
+        reads.append(path)
+        return read(path)
+
+    monkeypatch.setattr(memory_lineage, "read_lineage_strict", counted)
+    with pytest.raises(chatmarkup_core.MemoryStorageError, match="lineage"):
+        mpc.build_candidate_bundle(store, caller_chat=CHAT_MAIN, project=PROJ_HOME,
+                                   target={"kind": "chat", "chat": CHAT_MAIN}, budget=2500)
+    assert reads == [folder]
+
+
+def test_snapshot_origin_matches_chatstore_for_bom_metadata(tmp_path: Path) -> None:
+    _seed_doctor_chat(tmp_path, CHAT_MAIN, 1)
+    folder = chatstore.folder(tmp_path, PROJ_HOME, CHAT_MAIN)
+    chatstore.project_dir(tmp_path, "other").mkdir()
+    (folder / "meta.json").write_text('{"project":"other"}', encoding="utf-8-sig")
+    snapshot = memory_index.read_snapshot(tmp_path)
+    assert snapshot.locations[CHAT_MAIN][0] == chatstore.project_of(folder)
+    assert snapshot.lineage.allowed(CHAT_MAIN) == memory_lineage.allowed_projects_for_chat(tmp_path, CHAT_MAIN)
+
+def test_joined_memory_read_reuses_ledger_and_rejects_a_stale_grant(tmp_path: Path, monkeypatch) -> None:
+    _enable_memory(tmp_path)
+    _seed_doctor_chat(tmp_path, CHAT_MAIN, 1)
+    chatstore.project_dir(tmp_path, "other").mkdir()
+    memberships.write(tmp_path, CHAT_MAIN, "join", "other")
+    store = ViewStore(tmp_path)
+    store.rebuild()
+    reads = []
+    read = membership_fold.read
+
+    def counted(path):
+        reads.append(Path(path))
+        return read(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(membership_fold, "read", counted)
+        result = chatmemory.read_chat_memory(store, CHAT_MAIN, project="other")
+        assert result["project"] == "other"
+        assert reads == [memberships.ledger(tmp_path)]
+    request = memberships.RequestMembership(store)
+    assert memberships.may_write(store, CHAT_MAIN, "other", request=request)[0]
+    memberships.write(tmp_path, CHAT_MAIN, "leave", "other")
+    with pytest.raises(memberships.Refused, match="membership changed"):
+        memberships.may_write(store, CHAT_MAIN, "other", request=request)
+    assert not memberships.may_write(store, CHAT_MAIN, "other", for_write=True, request=request)[0]
+    with pytest.raises(LookupError):
+        chatmemory.read_chat_memory(store, CHAT_MAIN, project="other")
+
+
+@pytest.mark.parametrize("joined", [False, True])
+def test_membership_change_before_authorization_is_a_memory_conflict(tmp_path: Path, monkeypatch, joined: bool) -> None:
+    _enable_memory(tmp_path)
+    _seed_doctor_chat(tmp_path, CHAT_MAIN, 1)
+    chatstore.project_dir(tmp_path, "other").mkdir()
+    memberships.write(tmp_path, CHAT_MAIN, "join", "other")
+    store = ViewStore(tmp_path)
+    store.rebuild()
+    signatures = iter([(1,), (2,)])
+    monkeypatch.setattr(memberships, "_sig", lambda path: next(signatures))
+    with pytest.raises(chatmemory.ChatMemoryRefused, match="membership changed") as refused:
+        if joined:
+            chatmemory.read_chat_memory(store, CHAT_MAIN, project="other")
+        else:
+            chatmemory.assemble_memory_context(
+                store, CHAT_MAIN, {"actor": CHAT_MAIN, "project": PROJ_HOME, "target": {"kind": "chat"}},
+            )
+    assert refused.value.status_code == 409

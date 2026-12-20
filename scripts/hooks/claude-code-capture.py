@@ -780,7 +780,6 @@ def main() -> int:
             else shared.HOOK_STOP_LOCK_TIMEOUT_S
         )
         cap = TurnCapture(args.data_root, args.project, agent, lock_timeout_s=lock_timeout_s)
-        cap.defer_guide_ack = True
         if event == "SessionStart":
             source = payload.get("source")
             if args.tool in ("claude-code", "codex") and session_id and not other_thread:
@@ -806,7 +805,6 @@ def main() -> int:
                 )
                 if restored:
                     print(restored, flush=True)
-                    cap.acknowledge_memory_guide()
             if session_id and source in ("resume", "compact"):
                 role = cap.role_context(session_id)
                 if role:
@@ -877,7 +875,7 @@ def main() -> int:
                 if restored:
                     role_ctx = cap.role_context(session_id) if cap._last_restore_mode == "compact" else ""
                     signals["memory_restore_notice"] = restored
-            notice = "\n".join(filter(None, (fork_hint, format_signals(signals, args.tool), role_ctx)))
+            notice = format_signals(signals, args.tool, cap=cap, before=fork_hint, after=role_ctx)
             if notice:
                 tell(notice)
                 cap.acknowledge_memory_guide()

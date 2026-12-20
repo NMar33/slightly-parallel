@@ -25,6 +25,11 @@ _REPO = Path(__file__).resolve().parents[2]
 _HOOKS = _REPO / "scripts" / "hooks"
 
 
+def _guide_body() -> str:
+    path = _REPO / "prompts" / "contract" / "59-chat-memory.md"
+    return contract_parts.parse_part(path.read_text(encoding="utf-8"), path.name).body
+
+
 def _load_capture():
     spec = importlib.util.spec_from_file_location("sp_capture_mem_test", _HOOKS / "capture.py")
     assert spec is not None and spec.loader is not None
@@ -77,17 +82,22 @@ def test_first_prompt_announces_project_memory_once_before_grace(tmp_path: Path)
         "projects": {"DEMO": {"memory": True}}, "chats": {"synth-off": {"memory": False}},
     }), encoding="utf-8")
     cap = capture.TurnCapture(tmp_path, "DEMO", "synth-start")
-    notice = cap.open_turn("First prompt.", deliver=True)["memory_reminder"]
+    sig = cap.open_turn("First prompt.", deliver=True)
+    notice = sig["memory_reminder"]
+    assert notice in capture.format_signals(sig, cap=cap)
+    cap.acknowledge_memory_guide()
     assert notice.startswith("[SP Memory] chat memory is ON for this chat.")
-    assert all(tag in notice for tag in ("#u(", "#m(", "#a(", "chat_mark"))
+    assert notice == capture.MEMORY_START_NOTICE + _guide_body()
     cap.complete_turn("#u(0)\n\nDone.\n\n#a(0)", close_if_missing=True)
     assert not cap.open_turn("Next prompt.", deliver=True)["memory_reminder"]
 
     for agent, prompt in (("synth-off", "First prompt."), ("synth-disable", "#memory-off"), ("synth-enable", "#memory")):
         other = capture.TurnCapture(tmp_path, "DEMO", agent)
         out = capture.format_signals(other.open_turn(prompt, deliver=True), "claude-code")
-        assert "[SP Memory]" not in out
-        assert out.count("chat memory is now ON") == int(prompt == "#memory")
+        assert capture.MEMORY_START_NOTICE not in out
+        assert out.count(_guide_body()) == int(prompt == "#memory")
+        if prompt != "#memory":
+            assert "[SP Memory]" not in out
 
     settings.write_text("{", encoding="utf-8")
     unknown = capture.TurnCapture(tmp_path, "DEMO", "synth-unknown")
@@ -102,6 +112,8 @@ def test_first_visible_memory_guide_can_coincide_with_contract_refresh(tmp_path:
     cap = capture.TurnCapture(tmp_path, "DEMO", "synth-refresh")
     for turn in range(1, 5):
         sig = cap.open_turn(f"Prompt {turn}", quiet=turn == 1, deliver=True)
+        capture.format_signals(sig, cap=cap)
+        cap.acknowledge_memory_guide()
         assert bool(sig.get("contract_refresh_due")) == (turn in (2, 4))
         assert ("chat memory is ON" in (sig.get("memory_reminder") or "")) == (turn == 2)
         cap.complete_turn("#u(0)\n\nDone.\n\n#a(0)", close_if_missing=True)
@@ -119,7 +131,8 @@ def test_memory_guide_follows_operator_setting_changes(tmp_path: Path, scope: st
         }), encoding="utf-8")
         cap = capture.TurnCapture(tmp_path, "DEMO", agent)
         sig = cap.open_turn(f"Turn {turn}", deliver=True)
-        out = capture.format_signals(sig, "claude-code")
+        out = capture.format_signals(sig, "claude-code", cap=cap)
+        cap.acknowledge_memory_guide()
         assert out.count(capture.MEMORY_START_NOTICE) == int(turn in (8, 11))
         cap.complete_turn("Done.", close_if_missing=True)
 
@@ -135,9 +148,8 @@ def test_memory_guide_survives_spooling_and_failed_output(tmp_path: Path) -> Non
         assert sig["spooled"] and not sig.get("memory_reminder")
     for n in range(3):
         cap = capture.TurnCapture(tmp_path, "DEMO", "synth-delivery")
-        cap.defer_guide_ack = True
         sig = cap.open_turn(f"Retry {n}", deliver=True)
-        assert (capture.MEMORY_START_NOTICE in capture.format_signals(sig)) == (n < 2)
+        assert (capture.MEMORY_START_NOTICE in capture.format_signals(sig, cap=cap)) == (n < 2)
         if n == 1:
             cap.acknowledge_memory_guide()
         cap.complete_turn("Done.", close_if_missing=True)
@@ -148,7 +160,8 @@ def test_unknown_memory_state_preserves_delivered_guide(tmp_path: Path) -> None:
     for turn, raw in enumerate(('{"memory":{"enabled":true}}', "{", '{"memory":{"enabled":true}}'), start=1):
         (tmp_path / "settings.json").write_text(raw, encoding="utf-8")
         cap = capture.TurnCapture(tmp_path, "DEMO", "synth-transient")
-        out = capture.format_signals(cap.open_turn(f"Turn {turn}", deliver=True))
+        out = capture.format_signals(cap.open_turn(f"Turn {turn}", deliver=True), cap=cap)
+        cap.acknowledge_memory_guide()
         assert (capture.MEMORY_START_NOTICE in out) == (turn == 1)
         cap.complete_turn("Done.", close_if_missing=True)
 
@@ -637,7 +650,8 @@ def test_operator_pasting_markup_lines_triggers_no_command_hint_or_write(tmp_pat
 
     # 3a. Direct TurnCapture + format_signals (after identity is already told).
     cap = capture.TurnCapture(root, "DEMO", "cc-paste001")
-    cap.open_turn("Начинаем разговор.", deliver=True)
+    capture.format_signals(cap.open_turn("Начинаем разговор.", deliver=True), cap=cap)
+    cap.acknowledge_memory_guide()
     cap.complete_turn("Ок, слушаю.", close_if_missing=True)
 
     sig = cap.open_turn(pasted_prompt, deliver=True)
@@ -792,6 +806,8 @@ def test_inter_agent_message_markup_and_guards(tmp_path: Path, monkeypatch: pyte
     cap = capture.TurnCapture(root, "DEMO", "cc-worker01")
     sig = cap.open_turn("Проверь входящее сообщение координатора.", deliver=True)
     assert any(m["id"] == mid for m in sig["messages"])
+    capture.format_signals(sig, cap=cap)
+    cap.acknowledge_memory_guide()
     cap.complete_turn(
         f"#m({mid}; 4; 1,40)\n\n"
         f"{'А' * 120}\n\n"
@@ -1160,7 +1176,8 @@ def test_muted_vision_tags_do_not_exclude_ratio_while_active_vision_does(tmp_pat
 
     # Muted ##vision and ###now ... #vision must NOT exclude turns from #u ratio window.
     cap_muted = capture.TurnCapture(root, "DEMO", "cc-mutedvis")
-    cap_muted.open_turn("##vision " + "А" * 120, deliver=True)
+    capture.format_signals(cap_muted.open_turn("##vision " + "А" * 120, deliver=True), cap=cap_muted)
+    cap_muted.acknowledge_memory_guide()
     cap_muted.complete_turn("#u(4)\n\nОк.\n\n#a(0)", close_if_missing=True)
     cap_muted.open_turn("###now проверить парсер #vision " + "Б" * 120, deliver=True)
     cap_muted.complete_turn("#u(4)\n\nОк.\n\n#a(0)", close_if_missing=True)
@@ -1170,7 +1187,8 @@ def test_muted_vision_tags_do_not_exclude_ratio_while_active_vision_does(tmp_pat
 
     # Active #vision DOES exclude those turns from #u ratio window.
     cap_active = capture.TurnCapture(root, "DEMO", "cc-activevis")
-    cap_active.open_turn("#vision " + "А" * 120, deliver=True)
+    capture.format_signals(cap_active.open_turn("#vision " + "А" * 120, deliver=True), cap=cap_active)
+    cap_active.acknowledge_memory_guide()
     cap_active.complete_turn("#u(4)\n\nОк.\n\n#a(0)", close_if_missing=True)
     cap_active.open_turn("#vision " + "Б" * 120, deliver=True)
     cap_active.complete_turn("#u(4)\n\nОк.\n\n#a(0)", close_if_missing=True)
@@ -1183,6 +1201,140 @@ def test_muted_vision_tags_do_not_exclude_ratio_while_active_vision_does(tmp_pat
 # ---------------------------------------------------------------------------
 
 
+def test_hook_reads_full_guide_without_pyyaml() -> None:
+    script = """
+import sys
+sys.modules["yaml"] = None
+sys.path.insert(0, sys.argv[1])
+import capture
+sys.stdout.buffer.write(capture.chatmarkup.memory_markup_guide().encode("utf-8"))
+"""
+    output = subprocess.check_output([sys.executable, "-I", "-S", "-B", "-c", script, str(_HOOKS)])
+    assert output == _guide_body().encode("utf-8")
+
+
+@pytest.mark.parametrize("newline", ["\n", "\r\n"])
+@pytest.mark.parametrize("bom", ["", "\ufeff"])
+def test_memory_guide_preserves_body(tmp_path: Path, monkeypatch, newline: str, bom: str) -> None:
+    monkeypatch.setattr(chatmarkup_core, "__file__", str(tmp_path / "backend/backend/chatmarkup_core.py"))
+    path = tmp_path / "prompts/contract/59-chat-memory.md"
+    path.parent.mkdir(parents=True)
+    body = "Guard\n---\n正文 ３ < >\n\n"
+    header = "---\nenabled: false\n---"
+    for raw, expected in ((body, ""), ("---\nenabled: false\n", ""), (header, ""), (header + "\n\n" + body, body)):
+        path.write_bytes((bom + raw.replace("\n", newline)).encode())
+        assert chatmarkup_core.memory_markup_guide() == expected
+
+
+@pytest.mark.parametrize("prompt", ["Start", "#memory"])
+def test_failed_guide_read_retries_after_recovery(tmp_path: Path, monkeypatch, prompt: str) -> None:
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": prompt != "#memory"})
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-retry-guide")
+    path = tmp_path / "prompts/contract/59-chat-memory.md"
+    monkeypatch.setattr(capture.chatmarkup, "__file__", str(tmp_path / "backend/backend/chatmarkup_core.py"))
+    signals = cap.open_turn(prompt, deliver=True)
+    path.parent.mkdir(parents=True)
+    path.write_text("---\nenabled: false\n---\nRecovered\n", encoding="utf-8")
+    first = capture.format_signals(signals)
+    assert first.count("Chat memory guide unavailable") == 1
+    cap.complete_turn("Done.", close_if_missing=True)
+    second = cap.open_turn("Next", deliver=True)
+    assert second["memory_reminder"] == capture.MEMORY_START_NOTICE + "Recovered\n"
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "read_text", lambda *a, **kw: pytest.fail("guide reread"))
+        assert "Recovered" not in capture.format_signals({
+            "commands": ["memory-off"], "memory_toggle": False,
+            "memory_restore_notice": "Packet", "memory_reminder": second["memory_reminder"],
+        })
+
+
+@pytest.mark.parametrize("toggle", [True, False, None])
+def test_compact_and_start_share_one_guide_and_keep_debt(toggle: bool | None) -> None:
+    capture = _load_capture()
+    guide = capture.MEMORY_START_NOTICE + _guide_body()
+    out = capture.format_signals({
+        "commands": [] if toggle is None else ["memory" if toggle else "memory-off"],
+        "memory_toggle": toggle,
+        "memory_restore_notice": "Packet",
+        "memory_reminder": guide + "\nDebt" if toggle is not False else "",
+    })
+    assert out.count(_guide_body()) == int(toggle is not False)
+    assert out.count(capture.MEMORY_START_NOTICE) == int(toggle is None)
+    assert out.count("Debt") == int(toggle is not False)
+    assert "Packet" in out
+    if toggle is not False:
+        assert out.index(_guide_body()) < out.index("Packet")
+
+
+@pytest.mark.parametrize("prompt", ["Start", "#memory"])
+@pytest.mark.parametrize("extra", [-1, 0, 1])
+def test_guide_budget_includes_neighboring_notices(tmp_path: Path, prompt: str, extra: int) -> None:
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True})
+    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-limit")
+    sig = cap.open_turn(prompt, deliver=True)
+    sig["capture_warnings"] = ["Notice"]
+    baseline = capture.format_signals(sig, "codex", cap=cap, before="Fork", after="Role")
+    assert baseline.count(_guide_body()) == 1
+    pad = "界" * (10_000 - len(baseline) + extra)
+    out = capture.format_signals(sig, "codex", cap=cap, before="Fork", after="Role" + pad)
+    assert out.startswith("Fork\n") and out.endswith("Role" + pad)
+    assert "Notice" in out
+    assert out.count(_guide_body()) == int(extra <= 0)
+    if prompt == "#memory":
+        assert "chat memory is now ON" in out
+    if extra <= 0:
+        assert len(out) == 10_000 + extra
+    assert not cap._load_meta().get("memory_guide_told")
+    cap.acknowledge_memory_guide()
+    assert bool(cap._load_meta().get("memory_guide_told")) == (extra <= 0)
+    cap.complete_turn("Done.", close_if_missing=True)
+    retry = capture.format_signals(cap.open_turn("Next", deliver=True), cap=cap)
+    assert retry.count(_guide_body()) == int(extra > 0)
+    assert len(retry) < 10_000
+    cap.acknowledge_memory_guide()
+    assert cap._load_meta()["memory_guide_told"]
+
+
+@pytest.mark.parametrize("session_start", [True, False])
+def test_large_compact_defers_guide_until_next_prompt(tmp_path: Path, session_start: bool) -> None:
+    capture = _load_capture()
+    _write_settings(tmp_path, {"enabled": True})
+    sid = "syntheti-0000-4000-8000-000000000001"
+    cap = capture.TurnCapture(tmp_path, "DEMO", "cc-" + sid[:8])
+    args = ["--project", "DEMO", "--data-root", str(tmp_path), "--tool", "claude-code"]
+    packet = "P" * 15_000
+    with _StubMemoryServer() as srv:
+        srv.context_handler = lambda _: (200, {"read_id": "mr_synth_large", "packet": packet})
+
+        def run(event: str, **kwargs: Any) -> str:
+            return _run_hook(
+                "claude-code-capture.py", args,
+                json.dumps({"hook_event_name": event, "session_id": sid, "cwd": str(tmp_path), **kwargs}),
+                env={**_home_env(tmp_path), "SP_PORT": str(srv.port)},
+            ).stdout
+
+        assert _guide_body() in run("UserPromptSubmit", prompt="Begin")
+        run("Stop", last_assistant_message="Done.")
+        assert cap._load_meta()["memory_guide_told"]
+        if session_start:
+            restored = run("SessionStart", source="compact", compact_event_id="cmp-large")
+        else:
+            cap.enqueue_memory_restore(
+                delivery_key=[sid, "cmp-large"], entry_mode="compact", source_tool="hook_compact",
+                session_id=sid, boundary_key="cmp-large",
+            )
+            restored = run("UserPromptSubmit", prompt="Restore")
+            run("Stop", last_assistant_message="Restored.")
+        assert packet in restored and _guide_body() not in restored
+        assert not cap._load_meta().get("memory_guide_told")
+        next_out = run("UserPromptSubmit", prompt="Continue")
+        assert packet not in next_out and next_out.count(_guide_body()) == 1
+        assert len(next_out) <= 10_000
+        assert cap._load_meta()["memory_guide_told"]
+
+
 def test_contract_part_disabled_by_default_and_uses_canonical_terms() -> None:
     part_path = _REPO / "prompts" / "contract" / "59-chat-memory.md"
     assert part_path.is_file()
@@ -1190,6 +1342,10 @@ def test_contract_part_disabled_by_default_and_uses_canonical_terms() -> None:
     part = contract_parts.parse_part(raw, part_path.name)
     assert part.key == "chat-memory"
     assert part.enabled is False
+    assert "`invalidates`" in part.body
+    assert chatmarkup_core.memory_tag_notice(True) == (
+        "[slightly-parallel] #memory — chat memory is now ON for this chat.\n" + part.body
+    )
     assert part.commands == []
     guard = part.body.strip().splitlines()[0]
     for term in ("only when", "[SP Memory]", "this chat", "do not write", "#u(", "#m(", "#a(", "do not call", "chat_mark"):
@@ -1579,6 +1735,7 @@ def test_pre_turn_reminder_includes_local_topics_and_last_k_active_fragments(tmp
 
     rem = chatmarkup_core.check_pre_turn_reminder(cap.folder, root, 6, project="DEMO", agent_id=chat_id)
     assert rem.startswith("[SP Memory]")
+    assert _guide_body().splitlines()[0] not in rem
     assert "Топики чата: tp_01, tp_02, tp_10" in rem
     for excluded in ("fr_91:", "fr_92:", "fr_93:"):
         assert excluded not in rem
@@ -1625,10 +1782,12 @@ def test_carry_brief_unified_gate_on_off_and_old_debt(tmp_path: Path) -> None:
 
     # 2. Transition OFF -> ON with #memory #carry-brief in one message: suppresses BOTH notices.
     sig_on_same = cap.open_turn("Enable memory and mark #memory #carry-brief", deliver=True)
-    notice_on_same = capture.format_signals(sig_on_same, "claude-code")
+    notice_on_same = capture.format_signals(sig_on_same, "claude-code", cap=cap)
+    cap.acknowledge_memory_guide()
     assert sig_on_same["briefs_owed"] == []
     assert sig_on_same.get("suppress_carry_brief") is True
     assert "#memory — chat memory is now ON" in notice_on_same
+    notice_on_same = notice_on_same.replace(_guide_body(), "")
     assert "carry_brief" not in notice_on_same
     assert "#carry-brief" not in notice_on_same
     cap.complete_turn("#u(3)\n\nReply while turning on.\n\n#a(2; 1)", close_if_missing=True)
@@ -1665,6 +1824,7 @@ def test_carry_brief_unified_gate_on_off_and_old_debt(tmp_path: Path) -> None:
                 os.environ.pop("SP_PORT", None)
             else:
                 os.environ["SP_PORT"] = prev_port
+    assert _guide_body() not in restored_on
     assert "Synthetic memory packet" in restored_on
     assert "write the brief now" not in restored_on
 
@@ -1707,8 +1867,8 @@ def test_carry_brief_unified_gate_on_off_and_old_debt(tmp_path: Path) -> None:
     )
     ag_on_msg = json.loads(pre_on.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
     assert "#memory — chat memory is now ON" in ag_on_msg
-    assert ag_on_msg.count("Emit standalone micro-markup") == 1
-    assert "carry_brief" not in ag_on_msg
+    assert ag_on_msg.count(_guide_body()) == 1
+    assert "carry_brief" not in ag_on_msg.replace(_guide_body(), "")
 
     pre_off = _run_hook(
         "antigravity_capture.py",
@@ -2682,7 +2842,7 @@ def test_unified_compaction_restore_three_states_two_within_60s_pos0_lease_and_n
             env=sub_env,
         )
         assert "memory-restored (compact)" in res_c1.stdout
-        assert res_c1.stdout.count(capture.MEMORY_START_NOTICE) == 1
+        assert capture.MEMORY_START_NOTICE not in res_c1.stdout
         assert "Synthetic memory packet #1" in res_c1.stdout
         assert "[SP read_id: mr_synth_1]" in res_c1.stdout
         assert len(srv.context_calls) == 1
@@ -2698,7 +2858,8 @@ def test_unified_compaction_restore_three_states_two_within_60s_pos0_lease_and_n
             env=sub_env,
         )
         assert "Synthetic memory packet" not in res_p1.stdout
-        assert capture.MEMORY_START_NOTICE not in res_p1.stdout
+        assert res_p1.stdout.count(_guide_body()) == 1
+        assert len(res_p1.stdout) <= 10_000
         assert len(srv.context_calls) == 1
 
         # Compaction #2 only 15 seconds later -> MUST deliver!
@@ -2710,7 +2871,7 @@ def test_unified_compaction_restore_three_states_two_within_60s_pos0_lease_and_n
             json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_on, "transcript_path": str(on_tr), "prompt": "After second compact.", "cwd": cwd}),
             env=sub_env,
         )
-        assert "Synthetic memory packet #2" in res_c2.stdout
+        assert res_c2.stdout.index(_guide_body()) < res_c2.stdout.index("Synthetic memory packet #2")
         assert "[SP read_id: mr_synth_2]" in res_c2.stdout
         assert len(srv.context_calls) == 2
 
