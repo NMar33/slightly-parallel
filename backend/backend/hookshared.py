@@ -4295,49 +4295,36 @@ def _item_text(i: dict[str, Any]) -> str:
             f"(MCP tool carry_brief {{message: \"{i['target']}\", text}})\n{i.get('text') or ''}")
 
 
-def compose_carried(
-    items: list[dict[str, Any]], budget: int, *, measure: Callable[[str], int] = len, unit: str = "character",
-) -> tuple[str, list[str], list[str]]:
+def compose_carried(items: list[dict[str, Any]], budget: int) -> tuple[str, list[str], list[str]]:
     """(the text given back to the agent, the targets in it, the targets
     left out). Items go in the order given (whole ones first, then briefs,
-    newest first) while they fit the measured budget; one that does not
+    newest first) while they fit ``budget`` characters; one that does not
     fit is left out and named, and a smaller one after it may still go in."""
     if not items:
         return "", [], []
     head = ("[slightly-parallel] carried — the context was just compacted. The operator marked these messages "
             "to survive it: #carry gives a message back whole with your reply to it, #carry-brief gives back the "
             "brief written for it. Read them as part of what you know about this chat before going on.")
-    parts: list[tuple[int, str, int]] = []
-    used = measure(head)
-    for index, item in enumerate(items):
-        block = "\n\n" + _item_text(item)
-        cost = measure(block)
-        if used + cost <= budget:
-            parts.append((index, block, cost))
-            used += cost
-    if len(parts) == len(items):
-        return head + "".join(block for _, block, _ in parts), [str(i["target"]) for i in items], []
-
-    prefix = f"Left out, over the {budget}-{unit} budget: "
-    suffix = '. MCP tool pins {kind: "carry"} gives every carried message whole.'
-    names = [f"{i['target']} (turn {i['turn']}, #{i['kind']})" for i in items]
-    selected = {idx for idx, _, _ in parts}
-    # Reserve the omission notice itself. Never truncate a message to fit it.
-    omitted = sum(measure(", " + name) for idx, name in enumerate(names) if idx not in selected)
-    while parts and used + measure("\n\n" + prefix + suffix) + omitted - measure(", ") > budget:
-        idx, _, cost = parts.pop()
-        selected.remove(idx)
-        used -= cost
-        omitted += measure(", " + names[idx])
-    given = [str(items[idx]["target"]) for idx, _, _ in parts]
-    left = [str(i["target"]) for idx, i in enumerate(items) if idx not in selected]
-    body = head + "".join(block for _, block, _ in parts) + "\n\n" if parts else ""
-    text = body + prefix + ", ".join(n for idx, n in enumerate(names) if idx not in selected) + suffix
-    if measure(text) > budget:
-        text = prefix + ", ".join(left) + suffix
-    if measure(text) > budget:
-        text = f"Left out {len(left)} carried messages" + suffix
-    return text if measure(text) <= budget else "", given, left
+    parts: list[str] = []
+    given: list[str] = []
+    left: list[dict[str, Any]] = []
+    used = len(head)
+    for i in items:
+        block = _item_text(i)
+        if used + len(block) + 2 > budget:
+            left.append(i)
+            continue
+        parts.append(block)
+        given.append(str(i["target"]))
+        used += len(block) + 2
+    if not given:
+        return "", [], [str(i["target"]) for i in left]
+    text = head + "\n\n" + "\n\n".join(parts)
+    if left:
+        named = ", ".join(f"{i['target']} (turn {i['turn']}, #{i['kind']})" for i in left)
+        text += (f"\n\nLeft out, over the {budget}-character budget: {named}. MCP tool pins "
+                 "{kind: \"carry\"} gives every carried message whole.")
+    return text, given, [str(i["target"]) for i in left]
 
 
 def carried_deliveries(folder: Any) -> list[dict[str, Any]]:
@@ -4375,92 +4362,3 @@ def compactions_in(transcript_path: Any, pos: int = 0) -> list[float]:
     except (OSError, TypeError):
         return []
     return out
-
-
-MAX_RESTORE_PID = (1 << 31) - 1
-MAX_DELIVERED_BOUNDARY_ITEMS = 64
-
-
-class RestoreStateError(ValueError):
-    """A damaged durable restore ledger must never be replaced with empty state."""
-
-
-def valid_restore_id(value: Any) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"mr_[A-Za-z0-9_-]{1,64}", value) is not None
-
-
-def read_restore_doc(path: Path) -> dict[str, Any]:
-    """Read pending_restore.json. Pending entries may cache a packet read_id and
-    refresh_at (Unix seconds to recheck it). Older entries request a fresh link.
-    """
-    def unique_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-        doc = dict(pairs)
-        if len(doc) != len(pairs):
-            raise RestoreStateError
-        return doc
-
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
-    except FileNotFoundError as exc:
-        if path.is_symlink():
-            raise RestoreStateError from exc
-        return {"delivered_boundaries": [], "pending": []}
-    except (OSError, ValueError, RecursionError) as exc:
-        raise RestoreStateError from exc
-    if not isinstance(raw, dict):
-        raise RestoreStateError
-    seen: set[tuple[str, str]] = set()
-    for group in ("delivered_boundaries", "pending"):
-        items = raw.get(group)
-        if not isinstance(items, list):
-            raise RestoreStateError
-        for item in items:
-            if not isinstance(item, dict):
-                raise RestoreStateError
-            key = item.get("delivery_key")
-            if not isinstance(key, list) or len(key) != 2 or not all(isinstance(k, str) and k.strip() for k in key):
-                raise RestoreStateError
-            pair = (key[0], key[1])
-            if pair in seen:
-                raise RestoreStateError
-            seen.add(pair)
-            for field in ("lease_until_ts", "compact_at", "created_at", "delivered_at", "refresh_at"):
-                value = item.get(field)
-                if value is not None and (type(value) not in (int, float) or not 0 <= value <= sys.float_info.max):
-                    raise RestoreStateError
-            if group == "delivered_boundaries":
-                if item.get("delivered_at") is None or not isinstance(item.get("read_id"), str):
-                    raise RestoreStateError
-            if group == "pending":
-                if item.get("lease_until_ts") is None:
-                    raise RestoreStateError
-                if "refresh_at" in item and item["refresh_at"] is None:
-                    raise RestoreStateError
-                if "read_id" in item and not valid_restore_id(item["read_id"]):
-                    raise RestoreStateError
-                mode = item.get("entry_mode")
-                if mode not in ("compact", "handover") or item.get("source_tool") != f"hook_{mode}":
-                    raise RestoreStateError
-                if key != [item.get("session_id"), item.get("boundary_key")]:
-                    raise RestoreStateError
-                for field in ("in_flight_pid", "turn", "after_turn"):
-                    value = item.get(field)
-                    limit = MAX_RESTORE_PID if field == "in_flight_pid" else sys.maxsize
-                    if value is not None and (type(value) is not int or not 0 <= value <= limit):
-                        raise RestoreStateError
-    return raw
-
-def finish_restore(doc: dict[str, Any], keys: list[list[str]], read_id: str) -> None:
-    """Move only the selected event(s) from pending to delivered under the restore lock."""
-    wanted = {tuple(key) for key in keys}
-    remaining = []
-    for item in doc["pending"]:
-        if tuple(item["delivery_key"]) not in wanted:
-            remaining.append(item)
-            continue
-        record = {"delivery_key": item["delivery_key"], "read_id": read_id, "delivered_at": now_epoch()}
-        if item.get("compact_at") is not None:
-            record["compact_at"] = item["compact_at"]
-        doc["delivered_boundaries"].append(record)
-    doc["pending"] = remaining
-    doc["delivered_boundaries"] = doc["delivered_boundaries"][-MAX_DELIVERED_BOUNDARY_ITEMS:]

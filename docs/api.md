@@ -274,15 +274,10 @@ together, every refusal in one answer.
   lists skipped chats and reasons. The server records operational zero-text telemetry
   plus an optional textless `.json.gz` Offline Replay snapshot under
   `projects/<project>/memory/` when chat memory and telemetry are enabled.
-  Hooks with a delivery key receive only the read ID and metadata. MCP `chat_memory {read_id, cursor?}`
-  posts to the same context route to retrieve immutable pages of at most 24,000 UTF-8 bytes. Only the last page confirms delivery.
-  In the chat's `memory/pending_restore.json`, a pending entry may cache `read_id` (the packet ID)
-  and `refresh_at` (Unix seconds when the hook should revalidate the link). Older entries
-  without these fields request a fresh link on retry.
-  The server retains up to 64 packets for 15 minutes. Pending hooks retry after restart or expiry.
 - `POST /api/chats/{agent_id}/memory/ack` — capture-hook telemetry endpoint
   authenticated exclusively with the chat's `X-SP-Stop-Proof` header (`403`
-  otherwise). Rejects premature delivery acknowledgements and records `Stop` raw `chat.md` bypass or operator `#problem` observations.
+  otherwise). Confirms compaction/handover packet delivery (`delivery_ack`) and
+  records `Stop` raw `chat.md` bypass or operator `#problem` observations.
 - `POST /api/chats/{agent_id}/memory/observe` — MCP translator telemetry sidecar
   recording `chat_memory(expand=…)` expansions and MCP read-tool bypasses
   (`raw_chat_memory`, `task_thread_detail`, `mcp_search`) while keeping all HTTP

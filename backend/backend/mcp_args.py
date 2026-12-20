@@ -117,7 +117,7 @@ _ARGS: dict[str, tuple[str, ...]] = {
     "my_role": (),
     "messages": ("recent",),
     "chat_mark": ("mark", "skipped_turns", "link_fragments"),
-    "chat_memory": ("chat", "topic", "fragment", "depth", "expand", "read_id", "cursor"),
+    "chat_memory": ("chat", "topic", "fragment", "depth", "expand", "read_id"),
     "memory_context": ("target", "budget", "focus", "explore", "entry_mode"),
 }
 

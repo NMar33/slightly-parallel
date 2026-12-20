@@ -1277,8 +1277,7 @@ def test_guide_budget_includes_neighboring_notices(tmp_path: Path, prompt: str, 
     sig["capture_warnings"] = ["Notice"]
     baseline = capture.format_signals(sig, "codex", cap=cap, before="Fork", after="Role")
     assert baseline.count(_guide_body()) == 1
-    limit = 10_000 - capture.HOOK_OUTPUT_RESERVE
-    pad = "x" * (limit - len(baseline.encode()) + extra)
+    pad = "界" * (10_000 - len(baseline) + extra)
     out = capture.format_signals(sig, "codex", cap=cap, before="Fork", after="Role" + pad)
     assert out.startswith("Fork\n") and out.endswith("Role" + pad)
     assert "Notice" in out
@@ -1286,7 +1285,7 @@ def test_guide_budget_includes_neighboring_notices(tmp_path: Path, prompt: str, 
     if prompt == "#memory":
         assert "chat memory is now ON" in out
     if extra <= 0:
-        assert len(out.encode()) == limit + extra
+        assert len(out) == 10_000 + extra
     assert not cap._load_meta().get("memory_guide_told")
     cap.acknowledge_memory_guide()
     assert bool(cap._load_meta().get("memory_guide_told")) == (extra <= 0)
@@ -1299,7 +1298,7 @@ def test_guide_budget_includes_neighboring_notices(tmp_path: Path, prompt: str, 
 
 
 @pytest.mark.parametrize("session_start", [True, False])
-def test_large_compact_uses_read_id_and_repeats_until_read(tmp_path: Path, session_start: bool) -> None:
+def test_large_compact_defers_guide_until_next_prompt(tmp_path: Path, session_start: bool) -> None:
     capture = _load_capture()
     _write_settings(tmp_path, {"enabled": True})
     sid = "syntheti-0000-4000-8000-000000000001"
@@ -1328,14 +1327,10 @@ def test_large_compact_uses_read_id_and_repeats_until_read(tmp_path: Path, sessi
             )
             restored = run("UserPromptSubmit", prompt="Restore")
             run("Stop", last_assistant_message="Restored.")
-        assert packet not in restored and "mr_synth_large" in restored
-        assert len(restored) < 10_000
-        assert (_guide_body() in restored) != session_start
-        assert bool(cap._load_meta().get("memory_guide_told")) != session_start
+        assert packet in restored and _guide_body() not in restored
+        assert not cap._load_meta().get("memory_guide_told")
         next_out = run("UserPromptSubmit", prompt="Continue")
-        assert packet not in next_out and next_out.count(_guide_body()) == int(session_start)
-        assert "mr_synth_large" in next_out
-        assert all(call["body"]["kind"] != "delivery_ack" for call in srv.ack_calls)
+        assert packet not in next_out and next_out.count(_guide_body()) == 1
         assert len(next_out) <= 10_000
         assert cap._load_meta()["memory_guide_told"]
 
@@ -1830,7 +1825,7 @@ def test_carry_brief_unified_gate_on_off_and_old_debt(tmp_path: Path) -> None:
             else:
                 os.environ["SP_PORT"] = prev_port
     assert _guide_body() not in restored_on
-    assert "chat_memory" in restored_on and "Synthetic memory packet" not in restored_on
+    assert "Synthetic memory packet" in restored_on
     assert "write the brief now" not in restored_on
 
     # 4. Transition ON -> OFF in the same message as #carry-brief: BOTH old unbriefed debt (#1) and current tag (#5) return!
@@ -2385,8 +2380,8 @@ def test_inherit_warm_fork_vs_cold_handover_retry_and_same_turn_compact_collapse
             "#inherit synth-warm-par:2 synth-cold-par:2", deliver=True, transcript_path=str(warm_tr),
         )
         mixed_notice = capture.format_signals(sig_mixed, "claude-code")
-        assert "Memory ready (handover)" in mixed_notice
-        assert "Synthetic memory packet #1" not in mixed_notice
+        assert "#inherit — memory_context packet transferred" in mixed_notice
+        assert "Synthetic memory packet #1" in mixed_notice
         assert "[SP read_id: mr_synth_1]" in mixed_notice
         assert len(srv.context_calls) == 1
         req1 = srv.context_calls[0]["body"]
@@ -2408,7 +2403,12 @@ def test_inherit_warm_fork_vs_cold_handover_retry_and_same_turn_compact_collapse
             url_agent_id="synth-warm-child",
         )
         assert validated["entry_mode"] == "handover"
-        assert not srv.ack_calls
+        assert len(srv.ack_calls) == 1
+        ack_hdrs = srv.ack_calls[0]["headers"]
+        assert "x-sp-via" not in ack_hdrs
+        assert ack_hdrs.get(msgledger.STOP_PROOF_HEADER.lower()) == expected_proof
+        assert srv.ack_calls[0]["body"]["kind"] == "delivery_ack"
+        assert srv.ack_calls[0]["body"]["read_id"] == "mr_synth_1"
         warm_cap.complete_turn("Got mixed handover.", close_if_missing=True)
 
         # Compacted fork transcript with only warm parent still triggers cold handover.
@@ -2416,7 +2416,7 @@ def test_inherit_warm_fork_vs_cold_handover_retry_and_same_turn_compact_collapse
             fh.write(json.dumps({"type": "system", "subtype": "compact_boundary", "uuid": "cmp-warm-1", "timestamp": "2026-12-18T11:00:00Z"}) + "\n")
         compacted_fork_cap = capture.TurnCapture(root, "DEMO", "synth-compacted-fork")
         sig_cf = compacted_fork_cap.open_turn("#inherit synth-warm-par:2", deliver=True, transcript_path=str(warm_tr))
-        assert "mr_synth_2" in capture.format_signals(sig_cf, "claude-code")
+        assert "Synthetic memory packet #2" in capture.format_signals(sig_cf, "claude-code")
         assert len(srv.context_calls) == 2
 
         # 3. Cold handover delivery failure (HTTP 500) keeps lineage.json + durable debt;
@@ -2441,14 +2441,14 @@ def test_inherit_warm_fork_vs_cold_handover_retry_and_same_turn_compact_collapse
         srv.context_handler = None
         sig_retry = cold_cap.open_turn("Try again now that server is up.", deliver=True)
         retry_notice = capture.format_signals(sig_retry, "claude-code")
-        assert "Synthetic memory packet #3" not in retry_notice
+        assert "Synthetic memory packet #3" in retry_notice
         assert "[SP read_id: mr_synth_3]" in retry_notice
         assert srv.context_calls[-1]["body"]["delivery_key"] == first_dk
         lin_after_retry = json.loads((cold_cap.folder / "memory" / "lineage.json").read_text(encoding="utf-8"))
         assert [(e["chat"], e["up_to_turn"]) for e in lin_after_retry["inherited_from"]] == [("synth-cold-par", 2)]
         pr_after_retry = json.loads((cold_cap.folder / "memory" / "pending_restore.json").read_text(encoding="utf-8"))
-        assert len(pr_after_retry["pending"]) == 1
-        assert any(d["delivery_key"] == first_dk and d["read_id"] == "mr_synth_3" for d in pr_after_retry["pending"])
+        assert pr_after_retry["pending"] == []
+        assert any(d["delivery_key"] == first_dk and d["read_id"] == "mr_synth_3" for d in pr_after_retry["delivered_boundaries"])
 
         # 4. Same-turn #inherit + compaction collapse into ONE compact delivery via real claude-code-capture.py!
         calls_before = len(srv.context_calls)
@@ -2473,13 +2473,13 @@ def test_inherit_warm_fork_vs_cold_handover_retry_and_same_turn_compact_collapse
         )
         assert len(srv.context_calls) == calls_before + 1
         assert srv.context_calls[-1]["body"]["entry_mode"] == "compact"
-        assert "Synthetic memory packet #4" not in res_col.stdout
+        assert "Synthetic memory packet #4" in res_col.stdout
         assert "[SP read_id: mr_synth_4]" in res_col.stdout
         col_pr = json.loads(
             (chatstore.folder(root, "DEMO", "cc-synthcol") / "memory" / "pending_restore.json").read_text(encoding="utf-8"),
         )
-        assert len(col_pr["pending"]) == 2
-        assert not col_pr["delivered_boundaries"]
+        assert col_pr["pending"] == []
+        assert len(col_pr["delivered_boundaries"]) == 2
 
 
 @pytest.mark.parametrize("kind", ["ordinary", "fork", "ambiguous", "oversize", "deferred", "removed", "torn", "sidechain", "long", "busy", "storage", "io", "exact", "over", "byte_cap", "line_cap"])
@@ -2841,9 +2841,9 @@ def test_unified_compaction_restore_three_states_two_within_60s_pos0_lease_and_n
             json.dumps({"hook_event_name": "SessionStart", "source": "compact", "session_id": sid_on, "transcript_path": str(on_tr), "cwd": cwd}),
             env=sub_env,
         )
-        assert "Memory ready (compact)" in res_c1.stdout
+        assert "memory-restored (compact)" in res_c1.stdout
         assert capture.MEMORY_START_NOTICE not in res_c1.stdout
-        assert "Synthetic memory packet #1" not in res_c1.stdout
+        assert "Synthetic memory packet #1" in res_c1.stdout
         assert "[SP read_id: mr_synth_1]" in res_c1.stdout
         assert len(srv.context_calls) == 1
         assert srv.context_calls[0]["body"]["entry_mode"] == "compact"
@@ -2871,7 +2871,7 @@ def test_unified_compaction_restore_three_states_two_within_60s_pos0_lease_and_n
             json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_on, "transcript_path": str(on_tr), "prompt": "After second compact.", "cwd": cwd}),
             env=sub_env,
         )
-        assert res_c2.stdout.index(_guide_body()) < res_c2.stdout.index("Memory ready")
+        assert res_c2.stdout.index(_guide_body()) < res_c2.stdout.index("Synthetic memory packet #2")
         assert "[SP read_id: mr_synth_2]" in res_c2.stdout
         assert len(srv.context_calls) == 2
 
@@ -2888,7 +2888,7 @@ def test_unified_compaction_restore_three_states_two_within_60s_pos0_lease_and_n
             json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": sid_pos0, "transcript_path": str(pos0_tr), "prompt": "First prompt after pos0 compact.", "cwd": cwd}),
             env=sub_env,
         )
-        assert "Synthetic memory packet #3" not in res_pos0.stdout
+        assert "Synthetic memory packet #3" in res_pos0.stdout
         assert "[SP read_id: mr_synth_3]" in res_pos0.stdout
 
         # 5. Failure modes (timeout, 500, 422, malformed 200, empty packet, connection refused):
@@ -2921,7 +2921,7 @@ def test_unified_compaction_restore_three_states_two_within_60s_pos0_lease_and_n
             lambda _r: (500, {"detail": "internal"}),
             lambda _r: (422, {"detail": "validation"}),
             lambda _r: (200, "not-json"),
-            lambda _r: (200, {"read_id": "mr_invalid\nnotice"}),
+            lambda _r: (200, {"read_id": "mr_empty", "packet": "   "}),
             lambda _r: (200, {"packet": "Missing read_id"}),
         ]
         for handler in bad_responses:
@@ -2959,20 +2959,11 @@ def test_unified_compaction_restore_three_states_two_within_60s_pos0_lease_and_n
         pr_path.write_text(json.dumps(pr_doc), encoding="utf-8")
         srv.ack_status = 500
         recovered = cap_fail.run_pending_memory_restore(via="prompt", turn_number=3)
-        assert "Synthetic memory packet #" not in recovered
+        assert "Synthetic memory packet #" in recovered
         assert "[SP read_id: mr_synth_" in recovered
         pr_done = json.loads(pr_path.read_text(encoding="utf-8"))
-        assert pr_done["pending"][0]["delivery_key"] == ["ses-fail-1", "uuid:cmp-fail-1"]
-        assert not pr_done["delivered_boundaries"]
-        assert not capture.shared.carried_deliveries(cap_fail.folder)
-        from backend import memory_delivery
-        item = memory_delivery.Packet(
-            expires=0, cursors=("",), meta={}, read_id=pr_done["pending"][0]["read_id"], key=tuple(pr_done["pending"][0]["delivery_key"]),
-            pages=("Synthetic",), chars=len("Synthetic"), root=root, caller=cap_fail.agent_name, project="DEMO",
-        )
-        with monkeypatch.context() as patch:
-            patch.setattr(memory_delivery, "_authorize", lambda *_: cap_fail.folder)
-            memory_delivery._finish(cap_fail.folder, item, memory_delivery.ViewStore(root))
+        assert pr_done["pending"] == []
+        assert any(d["delivery_key"] == ["ses-fail-1", "uuid:cmp-fail-1"] for d in pr_done["delivered_boundaries"])
 
         # 6. Unified sync with carried.jsonl & compactions_due on `on -> off`:
         #    A compaction already served while `state == "on"` MUST NOT be delivered a second time
@@ -3086,7 +3077,7 @@ def test_stop_hook_raw_chat_md_bypass_detector_and_antigravity_handover(
         )
         ag_msg = json.loads(ag_res.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
         assert "#inherit — linked synth-ag-par:1" in ag_msg
-        assert "Synthetic memory packet #" not in ag_msg
+        assert "Synthetic memory packet #" in ag_msg
         assert "[SP read_id: mr_synth_" in ag_msg
 
         # 4. OFF -> ON transition: a compaction already served by give_back_carried while OFF
@@ -3423,124 +3414,3 @@ def test_calibration_stop_callers(tmp_path: Path, tool: str) -> None:
         assert any(c["body"]["kind"] == "stop_observed" for c in srv.ack_calls)
         result = _run_hook(script, args, json.dumps(follow), env=env)
         assert "Weight calibration hint: synthetic" in result.stdout
-
-
-@pytest.mark.parametrize("size", [0, 1, 4_950, 5_000, 9_800, 10_001, 15_000, 765_800])
-def test_adapter_output_units(size: int) -> None:
-    capture = _load_capture()
-    for char in ("x", "я", "界", "🙂", "\n"):
-        text = char * size
-        assert capture.hook_output_fits("codex", text) == (len(text.encode()) <= 9872)
-        assert capture.hook_output_fits("opencode", text)
-        assert capture.hook_output_fits("antigravity", text) == (len(text) <= 14872)
-        plain = (text + "\n").replace("\n", os.linesep)
-        assert capture.hook_output_fits("claude-code", text) == (len(plain.encode("utf-16-le")) <= 19744)
-
-
-def test_codex_guide_retries_after_multibyte_notice(tmp_path: Path) -> None:
-    capture = _load_capture()
-    _write_settings(tmp_path, {"enabled": True})
-    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-cyrillic")
-    sig = cap.open_turn("#memory", deliver=True)
-    out = capture.format_signals(sig, "codex", cap=cap, after="я" * 3000)
-    assert _guide_body() not in out and "chat memory is now ON" in out
-    cap.acknowledge_output()
-    assert not cap._load_meta().get("memory_guide_told")
-    cap.complete_turn("Done.", close_if_missing=True)
-    assert _guide_body() in capture.format_signals(cap.open_turn("Next", deliver=True), "codex", cap=cap)
-
-
-def test_restore_link_requires_a_committed_checkpoint(tmp_path: Path, monkeypatch) -> None:
-    from contextlib import nullcontext
-
-    capture = _load_capture()
-    _write_settings(tmp_path, {"enabled": True})
-    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-checkpoint")
-    cap.enqueue_memory_restore(
-        delivery_key=["session", "boundary"], entry_mode="compact", source_tool="hook_compact",
-        session_id="session", boundary_key="boundary",
-    )
-    original = cap._restore_lock
-
-    def busy(*a, **kw):
-        monkeypatch.setattr(cap, "_restore_lock", lambda: nullcontext(False))
-        return 200, {"read_id": "mr_retry"}
-
-    monkeypatch.setattr(cap, "_post_memory_endpoint", busy)
-    out = cap.run_pending_memory_restore(via="prompt")
-    assert "mr_retry" not in out and "checkpoint busy" in out
-    monkeypatch.setattr(cap, "_restore_lock", original)
-    doc = cap._read_pending_restore_doc()
-    assert "read_id" not in doc["pending"][0]
-    doc["pending"][0].update(lease_until_ts=0, read_id="mr_retry", refresh_at=None)
-    cap._write_pending_restore_doc(doc)
-    assert "unreadable" in cap.run_pending_memory_restore(via="prompt")
-
-
-def test_off_restore_keeps_carry_on_busy_meta_and_bad_timestamp(tmp_path: Path) -> None:
-    capture = _load_capture()
-    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-carry-lock", lock_timeout_s=0.01)
-    cap.open_turn("Keep #carry intact.", deliver=True)
-    cap.complete_turn("Done.", close_if_missing=True)
-    cap.enqueue_memory_restore(
-        delivery_key=["s", "boundary"], entry_mode="compact", source_tool="hook_compact",
-        session_id="s", boundary_key="boundary",
-    )
-    with capture.shared.locked(cap.meta_path) as held:
-        assert held
-        assert not cap.run_pending_memory_restore(via="prompt")
-    assert cap._read_pending_restore_doc()["pending"]
-    assert not capture.shared.carried_deliveries(cap.folder)
-    assert "Keep #carry" in cap.run_pending_memory_restore(via="prompt")
-    assert cap._read_pending_restore_doc()["pending"]
-    cap.acknowledge_output()
-    assert not cap._read_pending_restore_doc()["pending"]
-    for bad in ("yesterday", [], True, -1):
-        assert not cap.give_back_carried("prompt", bad)
-
-
-def test_legacy_pending_restore_without_read_id_or_refresh_at(tmp_path: Path, monkeypatch) -> None:
-    capture = _load_capture()
-    _write_settings(tmp_path, {"enabled": True})
-    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-legacy")
-    cap.enqueue_memory_restore(
-        delivery_key=["s", "compact"], entry_mode="compact", source_tool="hook_compact",
-        session_id="s", boundary_key="compact",
-    )
-    old = cap._read_pending_restore_doc()["pending"][0]
-    assert "read_id" not in old and "refresh_at" not in old
-    rid = "mr_" + "a" * 32
-    monkeypatch.setattr(cap, "_post_memory_endpoint", lambda *a, **kw: (200, {"read_id": rid}))
-    notice = cap.run_pending_memory_restore(via="prompt")
-    assert rid in notice
-    for tool, warning in (("codex", "界" * 3280), ("claude-code", "x" * 9840)):
-        for guide in ("", capture.MEMORY_START_NOTICE + _guide_body()):
-            signals = {"memory_restore_notice": notice, "capture_warnings": [warning],
-                       "memory_reminder": guide, "session_start": True}
-            out = capture.format_signals(signals, tool, cap=cap, before="Fork", after="Role")
-            assert warning in out and rid not in out and capture.hook_output_fits(tool, out)
-            cap.acknowledge_output()
-            pending = cap._read_pending_restore_doc()["pending"][0]
-            assert pending["read_id"] == rid and pending["refresh_at"] > 0
-            retry = cap.run_pending_memory_restore(via="prompt")
-            assert notice == retry
-            assert notice in capture.format_signals({"memory_restore_notice": retry}, tool, cap=cap)
-
-
-def test_late_carry_flush_preserves_new_memory_read(tmp_path: Path) -> None:
-    capture = _load_capture()
-    cap = capture.TurnCapture(tmp_path, "DEMO", "synth-late")
-    cap.open_turn("Keep #carry intact.", deliver=True)
-    cap.complete_turn("Done.", close_if_missing=True)
-    cap.enqueue_memory_restore(
-        delivery_key=["s", "event"], entry_mode="compact", source_tool="hook_compact",
-        session_id="s", boundary_key="event",
-    )
-    assert cap.run_pending_memory_restore(via="prompt")
-    with cap._restore_lock() as held:
-        assert held
-        doc = cap._read_pending_restore_doc()
-        doc["pending"][0]["read_id"] = "mr_new"
-        cap._write_pending_restore_doc(doc)
-    cap.acknowledge_output()
-    assert cap._read_pending_restore_doc()["pending"][0]["read_id"] == "mr_new"

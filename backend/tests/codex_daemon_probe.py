@@ -426,13 +426,10 @@ def test_the_server_links_a_codex_tab_by_itself_and_types_a_message_into_it(tabs
     meta = _meta(chats / agent / "meta.json")
     assert (meta["terminal"], meta["terminal_by"], meta["tab_mark"]) == (tab, "mark", "")
 
-    # The server types only into a chat whose turn is over: the model answered, Codex said so.
-    assert _wait(lambda: "pending_turn" not in _meta(chats / agent / "meta.json"), 60), (
-        _links(chats), _meta(chats / agent / "meta.json").get("pending_turn"), _screen(root, tab)[-600:])
-    _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch)
+    _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch, turns=attempt)
 
 
-def _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch):
+def _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch, *, turns: int):
     # The server types into a tab when Codex's own way in (the shared process's socket) cannot be
     # reached; here that is arranged where the server finds the socket, and the rest is the
     # server's own delivery, begun where it begins for every message.
@@ -441,8 +438,10 @@ def _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch):
     monkeypatch.setattr(codexdelivery, "_control_socket", lambda: home / "no-such-socket.sock")
     # Only the target tab receives prompts in these two probes.
     stops = home / "stops"
-    turns = _meta(chats / agent / "meta.json")["message_count"]
     assert turns > 0
+    meta_path = chats / agent / "meta.json"
+    assert _wait(lambda: _completed_prompt(_meta(meta_path), turns), 60), (
+        _links(chats), _meta(meta_path).get("pending_turn"), _screen(root, tab)[-600:])
     assert _wait(lambda: stops.exists() and stops.stat().st_size == turns, 60), _screen(root, tab)
 
     def idle() -> bool:
@@ -470,18 +469,22 @@ def _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch):
     assert _meta(chats / agent / "meta.json")["message_count"] == turns + 1
 
 
-def _completed_prompt(meta: dict) -> dict:
-    # prompt_hook is recorded before the first pending_turn is installed.
-    return meta if meta.get("message_count") and "pending_turn" not in meta else {}
+def _completed_prompt(meta: dict, expected: int) -> dict:
+    # Until the new prompt opens, the previous turn also has no pending_turn.
+    return meta if meta.get("message_count") == expected and "pending_turn" not in meta else {}
 
 
 def test_origin_without_a_pending_turn_does_not_signal_completion():
     origin = {"prompt_hook": True, "message_count": 0}
-    assert not _completed_prompt(origin)
+    assert not _completed_prompt(origin, 1)
     opened = origin | {"message_count": 1, "pending_turn": 1}
-    assert not _completed_prompt(opened)
+    assert not _completed_prompt(opened, 1)
     closed = origin | {"message_count": 1}
-    assert _completed_prompt(closed) == closed
+    assert _completed_prompt(closed, 1) == closed
+    assert not _completed_prompt(closed, 2)
+    assert not _completed_prompt({"message_count": 3}, 2)
+    assert not _completed_prompt({"message_count": 2, "pending_turn": 2}, 2)
+    assert _completed_prompt({"message_count": 2}, 2)
 
 
 @pytest.mark.parametrize("tabs", [("answering", TABS[0], TABS[1])], indirect=True)
@@ -508,7 +511,7 @@ def test_an_unmarked_chat_under_the_shared_process_never_claims_or_types_into_th
         60,
     )
     assert meta_path, _screen(root, TABS[1])
-    meta = _wait(lambda: _completed_prompt(_meta(meta_path)), 60)
+    meta = _wait(lambda: _completed_prompt(_meta(meta_path), 1), 60)
     assert meta, _screen(root, TABS[1])[-600:]
     agent = str(meta["agent_id"])
     assert meta.get("terminal_by") != "mark"
@@ -578,7 +581,7 @@ def test_the_server_links_a_codex_tab_by_its_turn_when_no_mark_is_printed_and_ty
     agent = shown(tab)
     meta_path = chats / agent / "meta.json"
     assert _wait(
-        lambda: "pending_turn" not in _meta(meta_path) and _meta(meta_path).get("terminal_by") == "mark",
+        lambda: _completed_prompt(_meta(meta_path), 1).get("terminal_by") == "mark",
         60,
     ), (_links(chats), _screen(root, tab)[-600:])
 
@@ -599,10 +602,10 @@ def test_the_server_links_a_codex_tab_by_its_turn_when_no_mark_is_printed_and_ty
     prompt_text = "fourth operator turn without hook mark"
     _turn(root, tab, prompt_text)
     assert _wait(lambda: shown(tab) == agent, 40), (_links(chats), _history(root, tab))
-    assert _wait(lambda: "pending_turn" not in _meta(meta_path), 60), _screen(root, tab)[-600:]
+    meta = _wait(lambda: _completed_prompt(_meta(meta_path), 2), 60)
+    assert meta, _screen(root, tab)[-600:]
 
     assert _history(root, tab).count("SP · sp:") == marks_before
-    meta = _meta(meta_path)
     assert (meta["terminal"], meta["codex_tab"], meta["terminal_by"]) == (tab, tab, "turn")
     assert isinstance(meta.get("terminal_turn_at"), (int, float))
     assert prompt_text not in meta_path.read_text(encoding="utf-8")
@@ -613,4 +616,4 @@ def test_the_server_links_a_codex_tab_by_its_turn_when_no_mark_is_printed_and_ty
     panes = termlib.tmux_panes(root)
     assert tablink.TURN_ALLOWS_TYPING is True
     assert tablink.occupant_why(root, agent, int(panes[tab]["pid"]), tid=tab) == ""
-    _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch)
+    _verify_terminal_delivery(root, home, chats, agent, tab, monkeypatch, turns=2)

@@ -545,7 +545,7 @@ def validate_memory_context_request(
 READ_ID_PARAM_SCHEMA: dict[str, Any] = {
     "type": "string",
     "description": (
-        "Use the hook read_id alone to fetch a restore page. A memory_context read_id binds expand to that "
+        "Optional read_id (`mr_...`) returned by `memory_context`; binds `expand` to that "
         "read's historical cutoff slice and fails with `slice_expired` if access or the slice expired."
     ),
 }

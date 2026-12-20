@@ -127,7 +127,7 @@ def main() -> int:
             notice = format_signals(signals, args.tool, cap=cap)
             if notice:
                 print(notice, flush=True)
-                cap.acknowledge_output()
+                cap.acknowledge_memory_guide()
         elif args.phase == "complete":
             try:
                 times = json.loads(args.times) if args.times else None

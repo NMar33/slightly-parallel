@@ -795,7 +795,6 @@ def main() -> int:
                     cap.note_origin(args.tool, session_id, cwd, helper_kind=kind, helper_of=parent,
                                     helper_of_by=by, session_start=True)
                     write_breadcrumb(args.data_root, args.project, session_id, cwd, tool=args.tool)
-            restored = ""
             if args.tool == "claude-code" and source == "compact":
                 restored = cap.handle_compaction_restore(
                     via="session-start",
@@ -804,12 +803,11 @@ def main() -> int:
                     event_id=str(payload.get("compact_event_id") or payload.get("uuid") or ""),
                     after_turn=cap.last_turn_number(),
                 )
-            if restored or (session_id and source in ("resume", "compact")):
-                role = cap.role_context(session_id) if session_id else ""
                 if restored:
-                    tell(format_signals({"memory_restore_notice": restored, "session_start": True}, args.tool, cap=cap, after=role))
-                    cap.acknowledge_output()
-                elif role:
+                    print(restored, flush=True)
+            if session_id and source in ("resume", "compact"):
+                role = cap.role_context(session_id)
+                if role:
                     if args.tool == "codex":
                         print(json.dumps({"hookSpecificOutput": {"hookEventName": event, "additionalContext": role}}))
                     else:
@@ -880,7 +878,7 @@ def main() -> int:
             notice = format_signals(signals, args.tool, cap=cap, before=fork_hint, after=role_ctx)
             if notice:
                 tell(notice)
-                cap.acknowledge_output()
+                cap.acknowledge_memory_guide()
             if tab_line:
                 print(json.dumps({"systemMessage": tab_line.pop()}, ensure_ascii=False))
         elif event == "Stop" or event in _USAGE_ONLY_EVENTS:

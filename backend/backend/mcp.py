@@ -1819,7 +1819,6 @@ class Translator:
              }}},
             {"name": "chat_memory",
              "description": (
-                 "Use a hook read_id alone to fetch a restore packet. Follow next_cursor until null. "
                  "Read chat topics, fragments, and turn coverage at `depth` (`log`, `quotes`, or `highlights`), "
                  "and selectively expand individual messages (`38/u`, `38/a`, `38/m`, `38/m:msg_…`, `msg:msg_…`), "
                  "a fragment's technical `work` block (`fr_01/work`), or a whole fragment (`fr_01`) into `expanded`. "
@@ -1832,7 +1831,6 @@ class Translator:
                  "expand": {"type": ["array", "string"], "items": {"type": "string"},
                             "description": "item address(es) to expand in full: 38/u, 38/a, 38/m:msg_…, msg:msg_…, fr_01/work, fr_01"},
                  "read_id": dict(mcp_memory_context.READ_ID_PARAM_SCHEMA),
-                 "cursor": {"type": "string", "description": "Pass next_cursor from a restore page with its read_id."},
              }}},
             {
                 **mcp_memory_context.MEMORY_CONTEXT_TOOL_SCHEMA,
@@ -2164,13 +2162,6 @@ class Translator:
             assert who is not None
             query["read_id"] = read_id_arg
             query["caller_chat"] = str(who["agent_id"])
-        if read_id_arg and not (chat_arg or exp or any(query.get(k) for k in ("depth", "topic", "fragment"))):
-            payload: dict[str, Any] = {"agent_id": target_chat, "project": project, "read_id": read_id_arg}
-            if "cursor" in args:
-                payload["cursor"] = args["cursor"]
-            return self.api.post(f"{chatstore.CHATS_API_PREFIX}{urllib.parse.quote(target_chat, safe='')}/memory/context", payload)
-        if "cursor" in args:
-            raise ApiError("cursor requires a restore read_id alone")
         qs = f"?{urllib.parse.urlencode(query)}" if query else ""
         got = self.api.get(f"{chatstore.CHATS_API_PREFIX}{urllib.parse.quote(target_chat, safe='')}/memory{qs}")
         caller_aid = str(who.get("agent_id") or "").strip() if isinstance(who, dict) else ""
